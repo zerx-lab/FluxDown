@@ -911,9 +911,17 @@ fn group_menu_item_windowed(
     })
 }
 
+struct CachedRowHeights {
+    heading: Pixels,
+    task: Pixels,
+    heights: Rc<Vec<Pixels>>,
+}
+
 pub(crate) struct DownloadTableDelegate {
     pub(crate) strings: DownloadStrings,
     pub(crate) columns: Vec<DownloadColumn>,
+    /// 随可见投影失效；纯进度刷新不重建行高列表。
+    row_heights: RefCell<Option<CachedRowHeights>>,
     store: Rc<TaskStore>,
     categories: Rc<CategoryIndex>,
     visible: Vec<VisibleRow>,
@@ -1014,6 +1022,7 @@ impl DownloadTableDelegate {
                 .into_iter()
                 .map(DownloadColumn::new)
                 .collect(),
+            row_heights: RefCell::new(None),
             store,
             categories: Rc::new(CategoryIndex::default()),
             visible: Vec::new(),
@@ -1388,6 +1397,7 @@ impl DownloadTableDelegate {
         }
         self.visible = self.compute_visible(content_only, now);
         self.revalidate_selection(&change);
+        *self.row_heights.get_mut() = None;
         true
     }
 
@@ -3046,7 +3056,7 @@ impl DownloadTableDelegate {
             .size_full()
             .flex()
             .flex_col()
-            .justify_end()
+            .justify_center()
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(on_click)
@@ -3592,6 +3602,35 @@ impl TableDelegate for DownloadTableDelegate {
         self.visible.len()
     }
 
+    fn row_heights(&self, cx: &App) -> Option<Rc<Vec<Pixels>>> {
+        if self.prefs.group_by == ViewGroupBy::None || self.visible.is_empty() {
+            return None;
+        }
+        let heading = table_header_height(cx);
+        let task = self.prefs.density.row_height(active_theme(cx).density());
+        let mut cache = self.row_heights.borrow_mut();
+        if let Some(cached) = cache.as_ref()
+            && (cached.heading, cached.task) == (heading, task)
+        {
+            return Some(Rc::clone(&cached.heights));
+        }
+        let heights = Rc::new(
+            self.visible
+                .iter()
+                .map(|row| match row {
+                    VisibleRow::GroupHeader { .. } => heading,
+                    _ => task,
+                })
+                .collect(),
+        );
+        *cache = Some(CachedRowHeights {
+            heading,
+            task,
+            heights: Rc::clone(&heights),
+        });
+        Some(heights)
+    }
+
     /// 空态：图标 + 标题 + 引导；任务表分页载入期间改为加载态（行集合只是占位，
     /// 不能说「暂无下载任务」）。
     fn render_empty(
@@ -3817,8 +3856,7 @@ impl TableDelegate for DownloadTableDelegate {
             .into_any_element()
     }
 
-    /// 行高按密度覆盖 DataTable 的统一尺寸（DataTable 用 `refine_style` 合并本样式，
-    /// 高度以这里为准）；分组头行与任务行等高（uniform_list 要求）。
+    /// 任务行沿用视图密度，分组标题用独立行高。
     fn render_tr(
         &mut self,
         row_ix: usize,
@@ -3846,7 +3884,6 @@ impl TableDelegate for DownloadTableDelegate {
                 return div()
                     .id(("download-group-row", row_ix))
                     .relative()
-                    .h(row_height)
                     .child(div().absolute().inset_0().child(header));
             }
             None => return div().id(("download-group-row", row_ix)).h(row_height),
@@ -5439,6 +5476,92 @@ mod tests {
         let kept = delegate.selected_tasks.clone();
         delegate.apply_row_sweep(3, 3, true, &kept);
         assert_eq!(delegate.selected_tasks.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_group_heading_keeps_adjacent_task_clickable() -> Result<(), I18nError> {
+        use gpui::{
+            AppContext as _, Context, Entity, IntoElement, MouseButton, ParentElement as _, Render,
+            Styled as _, TestApp, Window, div, point, px,
+        };
+        use gpui_component::table::TableState;
+
+        struct Host(Entity<TableState<DownloadTableDelegate>>);
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().flex().child(render_download_table(
+                    "compact-group-heading-test",
+                    &self.0,
+                    cx,
+                ))
+            }
+        }
+
+        let mut delegate = delegate(&[3, 3, 3])?;
+        delegate.set_prefs(ViewPrefs {
+            group_by: ViewGroupBy::Status,
+            ..ViewPrefs::default()
+        });
+        delegate.refresh_view();
+        let first = delegate.row_key_at(1).expect("first task");
+        let second = delegate.row_key_at(2).expect("second task");
+        let mut app = TestApp::new();
+        app.update(|cx| {
+            gpui_component::init(cx);
+            fluxdown_ui_theme::init(cx);
+        });
+        let mut win = app.open_window(move |window, cx| {
+            Host(cx.new(|cx| {
+                TableState::new(delegate, window, cx)
+                    .row_selectable(false)
+                    .col_selectable(false)
+            }))
+        });
+        let redraw = |win: &mut gpui::TestAppWindow<Host>| {
+            for _ in 0..3 {
+                win.draw();
+                app.run_until_parked();
+            }
+        };
+        redraw(&mut win);
+        let (heading_end, task_height) = win.read(|host, cx| {
+            let density = host.0.read(cx).delegate().prefs.density;
+            (
+                table_header_height(cx) * 2.,
+                density.row_height(super::active_theme(cx).density()),
+            )
+        });
+        let heading = point(px(100.), heading_end - px(2.));
+        let task = point(px(100.), heading_end + px(3.));
+
+        win.simulate_mouse_move(heading);
+        win.simulate_click(heading, MouseButton::Left);
+        redraw(&mut win);
+        assert_eq!(
+            win.read(|host, cx| host.0.read(cx).delegate().visible.len()),
+            1
+        );
+        win.simulate_click(heading, MouseButton::Left);
+        redraw(&mut win);
+        assert_eq!(
+            win.read(|host, cx| host.0.read(cx).delegate().visible.len()),
+            4
+        );
+
+        for (pos, expected) in [
+            (task, first.clone()),
+            (point(px(100.), heading_end + task_height - px(3.)), first),
+            (point(px(100.), heading_end + task_height + px(3.)), second),
+        ] {
+            win.simulate_mouse_move(pos);
+            win.simulate_click(pos, MouseButton::Left);
+            assert_eq!(
+                win.read(|host, cx| host.0.read(cx).delegate().selected_keys()),
+                [expected]
+            );
+        }
         Ok(())
     }
 
