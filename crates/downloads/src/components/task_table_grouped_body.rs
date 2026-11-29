@@ -51,7 +51,10 @@ pub(super) fn render_body(
         };
         let trigger = entity.downgrade();
         cx.subscribe_self(move |_, _: &gpui::DismissEvent, cx| {
-            let _ = trigger.update(cx, |table, cx| {
+            let Some(trigger) = trigger.upgrade() else {
+                return;
+            };
+            trigger.update(cx, |table, cx| {
                 if table.right_clicked_row() == Some(row_ix) {
                     table.set_right_clicked_row(None, cx);
                 }

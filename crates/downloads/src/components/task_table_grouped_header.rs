@@ -59,7 +59,9 @@ impl Render for HeaderResizeDrag {
 fn persist(delegate: &DownloadTableDelegate, cx: &mut Context<TableState<DownloadTableDelegate>>) {
     if let Some(host) = delegate.host.clone() {
         cx.defer(move |cx| {
-            let _ = host.update(cx, |view, cx| view.schedule_persist_prefs(cx));
+            if let Some(host) = host.upgrade() {
+                host.update(cx, |view, cx| view.schedule_persist_prefs(cx));
+            }
         });
     }
 }
@@ -268,13 +270,15 @@ pub(super) fn render_header(
                     }),
                 )
                 .on_drag(HeaderResizeDrag(entity), move |drag, _, window, cx| {
-                    let _ = weak_table.update(cx, |table, cx| {
-                        if let Some(resize) = &mut table.delegate_mut().grouped_list.resize {
-                            resize.active = true;
-                            resize.width = resize.width_at(window.mouse_position().x);
-                            cx.notify();
-                        }
-                    });
+                    if let Some(table) = weak_table.upgrade() {
+                        table.update(cx, |table, cx| {
+                            if let Some(resize) = &mut table.delegate_mut().grouped_list.resize {
+                                resize.active = true;
+                                resize.width = resize.width_at(window.mouse_position().x);
+                                cx.notify();
+                            }
+                        });
+                    }
                     cx.new(|_| *drag)
                 })
                 .child(
