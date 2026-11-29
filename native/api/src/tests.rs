@@ -1829,6 +1829,7 @@ async fn create_group_returns_group_id_and_forwards_items() {
     .await;
     let body = json!({
         "sourceUrl": "https://example.com/share",
+        "browserOriginalUrl": "https://example.com/start",
         "groupName": "合集",
         "items": [
             {"resolverItem": "a", "fileName": "a.mp4"},
@@ -1850,6 +1851,7 @@ async fn create_group_returns_group_id_and_forwards_items() {
     assert_eq!(created.len(), 1);
     assert_eq!(created[0].group_name, "合集");
     assert_eq!(created[0].items.len(), 2);
+    assert!(created[0].browser_original_url.is_none());
 }
 
 #[tokio::test]
@@ -1937,6 +1939,33 @@ async fn group_action_on_unknown_id_returns_404() {
         ))
         .await;
     assert_eq!(resp.status, 404);
+}
+
+#[tokio::test]
+async fn resolve_preview_does_not_forward_browser_original_url() {
+    let server = TestServer::start(MockHost::new(), |c| {
+        c.token.set("T");
+        c.management_enabled = true;
+    })
+    .await;
+    let url = "https://example.com/share";
+    let body = json!({
+        "url": url,
+        "browserOriginalUrl": "https://example.com/start",
+    })
+    .to_string();
+    let resp = server
+        .send(&request(
+            "POST",
+            routes::API_RESOLVE_PREVIEW,
+            &[("X-FluxDown-Token", "T")],
+            &body,
+        ))
+        .await;
+    assert_eq!(resp.status, 200);
+    let requests = server.host.resolve_preview_requests();
+    assert_eq!(requests[0].url, url);
+    assert!(requests[0].browser_original_url.is_none());
 }
 
 #[tokio::test]

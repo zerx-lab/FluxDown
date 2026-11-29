@@ -1,5 +1,5 @@
 /**
- * 导航请求事务（method + body）记录的纯逻辑：按 URL 缓存、跨重定向传递、发送时查找。
+ * 导航请求事务：webRequest 的 requestId 跨重定向不变；它与 downloads 的 id 无关。
  * webRequest 监听接线见 `request-cache.ts`。
  */
 
@@ -7,56 +7,137 @@ export type CapturedBody =
   | { kind: "formData"; fields: Record<string, string[]> }
   | { kind: "raw"; bytesB64: string; contentType?: string };
 
+export interface RequestAuth {
+  cookies: string;
+  headers: Record<string, string>;
+}
+
 export interface RequestRecord {
-  url: string;
-  method: string;
-  body?: CapturedBody;
-  ts: number;
+  readonly requestId: string;
+  readonly firstUrl: string;
+  readonly url: string;
+  readonly method: string;
+  readonly body?: CapturedBody;
+  readonly bodyUnavailable?: boolean;
+  readonly auth?: RequestAuth;
+  readonly ts: number;
+  readonly consumed?: boolean;
 }
 
 export type RequestRecordCache = Map<string, RequestRecord>;
+export const REQUEST_RECORD_TTL_MS = 60_000;
 
-/**
- * 记录一次非 GET（或带体）的导航请求。307/308 跳转后的下一跳浏览器可能不再给出
- * requestBody，此时沿用 [`carryAcrossRedirect`] 带过来的同方法请求体。
- */
+/** A fragment belongs to the download URL but is not part of the HTTP request. */
+export function networkRequestUrl(url: string): string {
+  const fragment = url.indexOf("#");
+  return fragment < 0 ? url : url.slice(0, fragment);
+}
+
 export function recordCapturedRequest(
   cache: RequestRecordCache,
+  requestId: string,
   url: string,
   method: string,
   body: CapturedBody | undefined,
   now: number,
+  bodyUnavailable = false,
 ): void {
-  const previous = cache.get(url);
-  const keptBody = body ?? (previous?.method === method ? previous.body : undefined);
-  cache.set(url, { url, method, body: keptBody, ts: now });
+  url = networkRequestUrl(url);
+  const previous = cache.get(requestId);
+  // 307/308 的下一跳可能不给 requestBody。只沿用同一 requestId、
+  // 同一目标及方法的快照，不从另一条同 URL 的请求取体。
+  const sameHop = previous?.url === url && previous.method === method;
+  const missedRedirect = previous !== undefined && previous.url !== url && method !== "GET" && method !== "HEAD";
+  cache.set(requestId, {
+    requestId,
+    firstUrl: previous?.firstUrl ?? url,
+    url,
+    method,
+    body: body ?? (sameHop && !bodyUnavailable ? previous.body : undefined),
+    bodyUnavailable: !body && (bodyUnavailable || missedRedirect || (sameHop && previous.bodyUnavailable)),
+    auth: sameHop ? previous.auth : undefined,
+    ts: now,
+    consumed: previous?.consumed,
+  });
 }
 
-/**
- * 重定向时传递请求事务：只有 307 / 308 保持原方法与请求体；301 / 302 / 303 后
- * 浏览器改发 GET（Fetch 规范），目标 URL 不能继承跳转前的 POST——否则引擎会对
- * 只收 GET 的直链（如 file.xiecdn.com）发 POST 而被断开连接，且 POST 任务不可恢复。
- */
 export function carryAcrossRedirect(
   cache: RequestRecordCache,
+  requestId: string,
   fromUrl: string,
   toUrl: string,
   statusCode: number,
   now: number,
 ): void {
-  if (statusCode !== 307 && statusCode !== 308) return;
-  const record = cache.get(fromUrl);
-  if (!record) return;
-  cache.set(toUrl, { ...record, url: toUrl, ts: now });
+  const record = cache.get(requestId);
+  if (record?.url !== networkRequestUrl(fromUrl)) return;
+  const keepBody = statusCode === 307 || statusCode === 308;
+  const method =
+    ((statusCode === 301 || statusCode === 302) && record.method === "POST") ||
+    (statusCode === 303 && record.method !== "GET" && record.method !== "HEAD")
+      ? "GET"
+      : record.method;
+  cache.set(requestId, {
+    ...record,
+    url: networkRequestUrl(toUrl),
+    method,
+    body: keepBody ? record.body : undefined,
+    bodyUnavailable: keepBody ? record.bodyUnavailable : method !== "GET" && method !== "HEAD",
+    // Cookie、Authorization 等只属于实际发送的这一跳。
+    auth: undefined,
+    ts: now,
+  });
 }
 
-/** 取出下载 URL 自身的 (method, body)；GET 不回传（默认值，节省 NM 协议字节）。 */
-export function lookupRequestRecord(
+export function needsRequestReplay(record: RequestRecord): boolean {
+  return record.method !== "GET" || record.body !== undefined || record.bodyUnavailable === true;
+}
+
+export type DownloadRequestEvidence =
+  | { url: string; firstUrl?: string; finalUrlUnknown?: boolean }
+  | { url: string; requestId: string; method: string };
+
+/**
+ * Firefox blocking 直接有 requestId；下载项只有 URL、没有 webRequest id。
+ * Chromium 用实际首跳与终点缩小候选，Firefox 下载项只能用其 URL。
+ * `false` 表示不能无损关联或重放：调用方不得取消浏览器下载。
+ */
+export function matchDownloadRequest(
   cache: RequestRecordCache,
-  url: string,
-): { method?: string; body?: CapturedBody } {
-  const record = cache.get(url);
-  if (!record) return {};
-  const method = record.method !== "GET" ? record.method : undefined;
-  return { method, body: record.body };
+  evidence: DownloadRequestEvidence,
+  now = Date.now(),
+): RequestRecord | undefined | false {
+  const url = networkRequestUrl(evidence.url);
+  if ("requestId" in evidence) {
+    const record = cache.get(evidence.requestId);
+    if (record?.url === url && record.method === evidence.method && now - record.ts <= REQUEST_RECORD_TTL_MS) {
+      return record.bodyUnavailable ? false : record;
+    }
+    return evidence.method === "GET" ? undefined : false;
+  }
+
+  const firstUrl = evidence.firstUrl === undefined ? undefined : networkRequestUrl(evidence.firstUrl);
+  let match: RequestRecord | undefined;
+  let multiple = false;
+  let needsReplay = false;
+  for (const record of cache.values()) {
+    if (now - record.ts > REQUEST_RECORD_TTL_MS) continue;
+    if (firstUrl !== undefined && record.firstUrl !== firstUrl) continue;
+    if (record.url !== url) {
+      // 没有 finalUrl 时，已跳走的请求不能按首跳 URL 重发。
+      if (evidence.finalUrlUnknown && record.firstUrl === url) return false;
+      continue;
+    }
+    multiple ||= match !== undefined;
+    needsReplay ||= needsRequestReplay(record);
+    match = record;
+  }
+  if (multiple) return needsReplay ? false : undefined;
+  return match?.bodyUnavailable ? false : match;
+}
+
+export function consumeRequestRecord(cache: RequestRecordCache, record: RequestRecord): void {
+  if (cache.get(record.requestId) !== record) return;
+  // 保留关联以识别短窗内的重复下载项，也避免删除后误认为另一个同 URL 的候选唯一。
+  cache.set(record.requestId, { ...record, consumed: true });
 }

@@ -263,12 +263,19 @@ impl<'s> HttpRequest<'s> {
             }
         }
 
-        let captured = if request_headers_apply {
-            header_value(spec, "cookie").unwrap_or(&spec.cookies).trim()
-        } else {
-            ""
+        let (captured, patched_cookie_origin) = match extra_header(spec, "cookie") {
+            Some((name, value)) => (value, spec.patched_credential_origins.get(name)),
+            None => (&*spec.cookies, spec.patched_cookies_origin.as_ref()),
         };
-        if !captured.is_empty() && anchor.is_some_and(|a| credential_scope::cookies_apply(a, url)) {
+        let captured = captured.trim();
+        let cookie_applies = match patched_cookie_origin {
+            Some(origin) => credential_scope::same_origin(origin, url),
+            None => {
+                request_headers_apply
+                    && anchor.is_some_and(|a| credential_scope::cookies_apply(a, url))
+            }
+        };
+        if !captured.is_empty() && cookie_applies {
             // 手动 Cookie 头会让 reqwest 跳过 jar：并入本链内下发、作用于本跳的 Cookie。
             let fresh = learned
                 .iter()
@@ -283,7 +290,7 @@ impl<'s> HttpRequest<'s> {
         }
 
         let referer = if request_headers_apply {
-            header_value(spec, "referer").unwrap_or(&spec.referrer)
+            extra_header(spec, "referer").map_or(&*spec.referrer, |(_, value)| value)
         } else {
             ""
         };
@@ -374,12 +381,12 @@ fn set_cookie_pairs(resp: &Response) -> impl Iterator<Item = String> + '_ {
         .map(str::to_owned)
 }
 
-/// `extra_headers` 里名为 `name`（不分大小写）的值：扩展捕获的同名头覆盖 spec 字段。
-fn header_value<'a>(spec: &'a RequestSpec, name: &str) -> Option<&'a str> {
+/// `extra_headers` 里的非空同名头（不分大小写）覆盖 spec 字段。
+fn extra_header<'a>(spec: &'a RequestSpec, name: &str) -> Option<(&'a str, &'a str)> {
     spec.extra_headers
         .iter()
         .find(|(key, value)| key.eq_ignore_ascii_case(name) && !value.trim().is_empty())
-        .map(|(_, value)| value.as_str())
+        .map(|(key, value)| (key.as_str(), value.as_str()))
 }
 
 /// 改为无体 GET 后不再适用的请求体描述头（Fetch 规范 request-body-header name）。
@@ -725,7 +732,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_can_authorize_a_new_port_without_rebinding_inherited_headers() {
+    async fn prepare_can_set_credentials_for_a_new_port_without_rebinding_inherited_headers() {
         use crate::intercept::{ProtocolKind, RequestPatch, RequestTarget, apply_request_patch};
 
         fn route(seen: &Seen, port: u16) -> String {
@@ -768,6 +775,7 @@ mod tests {
             },
             &RequestPatch {
                 url: Some(format!("http://main.prepared.test:{port}/prepared")),
+                cookies: Some("sid=prepared".to_owned()),
                 set_headers: Some(
                     [("authorization".to_owned(), "Bearer prepared".to_owned())].into(),
                 ),
@@ -786,13 +794,149 @@ mod tests {
         assert_eq!(seen.len(), 3);
         for hop in &seen[..2] {
             assert_eq!(hop.header("authorization"), Some("Bearer prepared"));
+            assert_eq!(hop.header("cookie"), Some("sid=prepared"));
         }
         assert_eq!(seen[2].host, "other.prepared.test");
         assert_eq!(seen[2].header("authorization"), None);
+        assert_eq!(seen[2].header("cookie"), None);
         for hop in &seen {
-            assert_eq!(hop.header("cookie"), None);
             assert_eq!(hop.header("x-secret"), None);
         }
+    }
+
+    #[test]
+    fn cookie_patch_precedence_and_clear_preserve_origin_scope() {
+        use crate::intercept::{ProtocolKind, RequestPatch, RequestTarget, apply_request_patch};
+
+        let captured = "http://patch-cookie.test:8001/captured";
+        let prepared = "http://patch-cookie.test:8002/prepared";
+        let refreshed = "http://patch-cookie.test:8003/refreshed";
+        let mut url = captured.to_owned();
+        let mut file_name = "old.bin".to_owned();
+        let mut spec = RequestSpec {
+            browser_request_origin: Some(Arc::new(reqwest::Url::parse(captured).unwrap())),
+            cookies: "sid=captured".to_owned(),
+            extra_headers: [("COOKIE".to_owned(), "sid=captured-header".to_owned())].into(),
+            ..RequestSpec::empty_get()
+        };
+        let client = reqwest::Client::new();
+        let assert_cookie = |spec: &RequestSpec, url: &str, expected: Option<&str>| {
+            let request = build_request(&client, url, reqwest::Method::GET, spec).first_hop();
+            assert_eq!(
+                request.headers().get("cookie").map(|v| v.to_str().unwrap()),
+                expected,
+                "{url}",
+            );
+        };
+        let apply = |url: &mut String,
+                     spec: &mut RequestSpec,
+                     file_name: Option<&mut String>,
+                     patch: RequestPatch| {
+            apply_request_patch(
+                &mut RequestTarget {
+                    url,
+                    spec,
+                    file_name,
+                    segment_count: None,
+                    connection_cap: None,
+                    hint_file_size: None,
+                    range_verified: None,
+                    is_resume: false,
+                    kind: ProtocolKind::Http,
+                    has_audio_track: false,
+                },
+                &patch,
+            )
+            .unwrap()
+        };
+        assert_cookie(&spec, captured, Some("sid=captured-header"));
+        apply(
+            &mut url,
+            &mut spec,
+            Some(&mut file_name),
+            RequestPatch {
+                url: Some(prepared.to_owned()),
+                file_name: Some("new.bin".to_owned()),
+                ..RequestPatch::default()
+            },
+        );
+        assert_eq!(file_name, "new.bin");
+        assert_cookie(&spec, &url, None);
+        assert_cookie(&spec, captured, Some("sid=captured-header"));
+
+        apply(
+            &mut url,
+            &mut spec,
+            None,
+            RequestPatch {
+                cookies: Some("sid=field".to_owned()),
+                remove_headers: Some(vec!["cOoKiE".to_owned()]),
+                set_headers: Some([("CoOkIe".to_owned(), "sid=prepared".to_owned())].into()),
+                ..RequestPatch::default()
+            },
+        );
+        assert_cookie(&spec, prepared, Some("sid=prepared"));
+        assert_cookie(&spec, captured, None);
+
+        apply(
+            &mut url,
+            &mut spec,
+            None,
+            RequestPatch {
+                url: Some(refreshed.to_owned()),
+                set_headers: Some([("cookie".to_owned(), "sid=refreshed".to_owned())].into()),
+                ..RequestPatch::default()
+            },
+        );
+        assert_cookie(&spec, &url, Some("sid=refreshed"));
+        assert_cookie(&spec, prepared, None);
+
+        apply(
+            &mut url,
+            &mut spec,
+            Some(&mut file_name),
+            RequestPatch {
+                file_name: Some("renamed.bin".to_owned()),
+                ..RequestPatch::default()
+            },
+        );
+        assert_eq!(file_name, "renamed.bin");
+        assert_cookie(&spec, &url, Some("sid=refreshed"));
+        assert_cookie(&spec, prepared, None);
+
+        apply(
+            &mut url,
+            &mut spec,
+            None,
+            RequestPatch {
+                remove_headers: Some(vec!["cOoKiE".to_owned()]),
+                ..RequestPatch::default()
+            },
+        );
+        assert_cookie(&spec, &url, None);
+
+        apply(
+            &mut url,
+            &mut spec,
+            None,
+            RequestPatch {
+                cookies: Some("sid=field".to_owned()),
+                ..RequestPatch::default()
+            },
+        );
+        assert_cookie(&spec, &url, Some("sid=field"));
+
+        apply(
+            &mut url,
+            &mut spec,
+            None,
+            RequestPatch {
+                cookies: Some(String::new()),
+                ..RequestPatch::default()
+            },
+        );
+        assert_cookie(&spec, &url, None);
+        assert_cookie(&spec, captured, None);
     }
 
     /// 302 里 `Set-Cookie` 下发的值要和捕获的 Cookie 一起发往下一跳（同名以新值为准）。

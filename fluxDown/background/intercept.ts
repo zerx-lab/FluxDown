@@ -35,7 +35,8 @@ import { linkCapture } from "./link-capture";
 import { sleep } from "./notify";
 import type { DispatchTarget } from "@/utils/download-dispatch";
 import { sawNetworkRequest } from "./request-cache";
-import { fallbackAfterSendFailure, sendToFluxDown } from "./sender";
+import { fallbackAfterSendFailure, prepareBrowserRequest, sendToFluxDown } from "./sender";
+import type { SendOutcome } from "./sender";
 import { getCachedProfiles, getCachedSettings, peekCachedProfiles, peekCachedSettings } from "./settings-cache";
 import { loadServiceWorkerScopes, peekServiceWorkerScopes } from "./sw-scopes";
 import { getTabPageUrl, sameOrigin, whenRestored } from "./tab-state";
@@ -223,6 +224,14 @@ function itemFinalUrl(item: Browser.downloads.DownloadItem): string | undefined 
 
 function chromiumOriginalUrl(url: string, finalUrl?: string): string | undefined {
   return import.meta.env.FIREFOX ? undefined : observedBrowserOriginalUrl(url, finalUrl);
+}
+
+function prepareDownloadItemRequest(url: string, itemUrl: string, finalUrl?: string) {
+  return prepareBrowserRequest({
+    url,
+    firstUrl: import.meta.env.FIREFOX ? undefined : itemUrl,
+    finalUrlUnknown: !import.meta.env.FIREFOX && finalUrl === undefined,
+  });
 }
 
 /** 响应头缓存按响应 URL 记录：重定向下载要用 finalUrl 才能命中（原始 URL 只有 3xx）。 */
@@ -427,7 +436,8 @@ async function handleResponseCacheHit(
       originalItem.referrer,
       itemInfo,
       headerFallbackUrl,
-      chromiumOriginalUrl(url, finalUrl),
+      url,
+      finalUrl,
     );
   } finally {
     responseDownloadCache.delete(url);
@@ -503,7 +513,8 @@ async function handleDownloadMetaHit(
     itemInfo,
     // 重定向场景：传入原始 URL，让 sendToFluxDown 可回退查找 headers 缓存
     fallbackDownloadUrl !== url ? url : undefined,
-    chromiumOriginalUrl(url, finalUrl),
+    url,
+    finalUrl,
   );
 }
 
@@ -520,9 +531,16 @@ async function executeFallbackIntercept(
   url: string,
   referrer: string | undefined,
   itemInfo: DownloadItemInfo,
-  originalUrl?: string,
-  browserOriginalUrl?: string,
+  originalUrl: string | undefined,
+  itemUrl: string,
+  finalUrl?: string,
 ) {
+  const browserRequest = prepareDownloadItemRequest(url, itemUrl, finalUrl);
+  if (browserRequest === false) {
+    handledDownloads.set(downloadId, "released");
+    return;
+  }
+
   // 标记为 fallback 已处理，阻止其他层重复拦截
   handledDownloads.set(downloadId, "fallback");
 
@@ -540,21 +558,20 @@ async function executeFallbackIntercept(
   void eraseWhenSettled(downloadId);
 
   // 再发送到 FluxDown
-  let sendOk = false;
+  let outcome: SendOutcome | undefined;
   try {
-    sendOk = (
-      await sendToFluxDown({
-        url,
-        referrer,
-        filename: cleanFilename,
-        fileSize: itemInfo.fileSize,
-        mimeType: itemInfo.mime,
-        originalUrl,
-        browserOriginalUrl,
-        origin: "intercept",
-        downloadId,
-      })
-    ).success;
+    outcome = await sendToFluxDown({
+      url,
+      referrer,
+      filename: cleanFilename,
+      fileSize: itemInfo.fileSize,
+      mimeType: itemInfo.mime,
+      originalUrl,
+      browserOriginalUrl: chromiumOriginalUrl(itemUrl, finalUrl),
+      browserRequest,
+      origin: "intercept",
+      downloadId,
+    });
   } catch (e) {
     logError(
       "[FluxDown] executeFallbackIntercept: sendToFluxDown threw:",
@@ -562,14 +579,14 @@ async function executeFallbackIntercept(
     );
   }
 
-  if (!sendOk) {
+  if (!outcome?.success) {
     // 发送失败，先 ping 确认 App 是否在线再决定是否回退
     logWarn(
       "[FluxDown] executeFallbackIntercept: send failed, checking app status before fallback:",
       url,
     );
     handledDownloads.delete(downloadId);
-    await fallbackAfterSendFailure(url, cleanFilename);
+    await fallbackAfterSendFailure(url, cleanFilename, { outcome, request: browserRequest });
   }
 }
 
@@ -656,6 +673,13 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     referrer: string | undefined,
     manual?: { channel?: DispatchTarget },
   ) => {
+    // 右键链接通过 downloads.download 发起 GET，不是表单请求。
+    const browserRequest = manual ? undefined : prepareDownloadItemRequest(downloadUrl, url, finalUrl);
+    if (browserRequest === false) {
+      releaseToBrowser();
+      return;
+    }
+    let outcome: SendOutcome | undefined;
     let cancellationSucceeded = false;
     let cleanFilename: string | undefined;
     try {
@@ -685,24 +709,25 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         downloadUrl,
         itemInfo.mime,
       );
-      const sendOk = (
-        await sendToFluxDown({
-          url: downloadUrl,
-          referrer,
-          filename: cleanFilename,
-          fileSize: itemInfo.fileSize,
-          mimeType: itemInfo.mime,
-          // Keep the headers-cache fallback independent of the resolver hint.
-          originalUrl: downloadUrl !== url ? url : undefined,
-          browserOriginalUrl: chromiumOriginalUrl(url, finalUrl),
-          origin: manual ? undefined : "intercept",
-          downloadId: downloadItem.id,
-          channel: manual?.channel,
-        })
-      ).success;
-      if (!sendOk) {
+      outcome = await sendToFluxDown({
+        url: downloadUrl,
+        referrer,
+        filename: cleanFilename,
+        fileSize: itemInfo.fileSize,
+        mimeType: itemInfo.mime,
+        // Keep the headers-cache fallback independent of the resolver hint.
+        originalUrl: downloadUrl !== url ? url : undefined,
+        browserOriginalUrl: chromiumOriginalUrl(url, finalUrl),
+        browserRequest,
+        origin: manual ? undefined : "intercept",
+        downloadId: downloadItem.id,
+        channel: manual?.channel,
+      });
+      if (!outcome.success) {
         handledDownloads.delete(downloadItem.id);
-        await fallbackAfterSendFailure(downloadUrl, cleanFilename, false, manual?.channel).catch(
+        await fallbackAfterSendFailure(downloadUrl, cleanFilename, {
+          channel: manual?.channel, outcome, request: browserRequest,
+        }).catch(
           (error) =>
             logError(
               "[FluxDown] failed to restore browser download after send failure:",
@@ -717,7 +742,9 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       );
       if (cancellationSucceeded) {
         handledDownloads.delete(downloadItem.id);
-        await fallbackAfterSendFailure(downloadUrl, cleanFilename, false, manual?.channel).catch(
+        await fallbackAfterSendFailure(downloadUrl, cleanFilename, {
+          channel: manual?.channel, outcome, request: browserRequest,
+        }).catch(
           (fallbackError) =>
             logError(
               "[FluxDown] failed to restore browser download after interception error:",
@@ -1084,6 +1111,13 @@ const onDownloadHeadersBlocking = (
     return undefined;
   }
 
+  const browserRequest = prepareBrowserRequest({
+    url: details.url,
+    requestId: details.requestId,
+    method: details.method,
+  });
+  if (browserRequest === false) return undefined;
+
   // 命中：同步取消该请求（浏览器不创建下载项），异步发送到 FluxDown
   console.log("[FluxDown] Firefox blocking intercept (cancel at source):", {
     url: details.url,
@@ -1110,29 +1144,28 @@ const onDownloadHeadersBlocking = (
       contentType,
     );
     try {
-      const ok = (
-        await sendToFluxDown({
-          url: details.url,
-          referrer,
-          filename: cleanFilename,
-          fileSize: itemInfo.fileSize,
-          mimeType: itemInfo.mime,
-          origin: "intercept",
-        })
-      ).success;
-      if (!ok) {
+      const outcome = await sendToFluxDown({
+        url: details.url,
+        referrer,
+        filename: cleanFilename,
+        fileSize: itemInfo.fileSize,
+        mimeType: itemInfo.mime,
+        browserRequest,
+        origin: "intercept",
+      });
+      if (!outcome.success) {
         logWarn(
           "[FluxDown] Firefox blocking: send failed, falling back to browser download:",
           details.url,
         );
-        await fallbackAfterSendFailure(details.url, cleanFilename);
+        await fallbackAfterSendFailure(details.url, cleanFilename, { outcome, request: browserRequest });
       }
     } catch (e) {
       logError(
         "[FluxDown] Firefox blocking: sendToFluxDown threw:",
         e,
       );
-      await fallbackAfterSendFailure(details.url, cleanFilename).catch(
+      await fallbackAfterSendFailure(details.url, cleanFilename, { request: browserRequest }).catch(
         () => {},
       );
     }

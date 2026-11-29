@@ -209,6 +209,13 @@ async fn serve(mut stream: TcpStream, server: Arc<Server>) {
         b"HTTP/1.1 405 Method Not Allowed\r\nAllow: OPTIONS, POST\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             .to_vec()
     };
+    #[cfg(feature = "plugins")]
+    if path == PREPARED_HLS_FALLBACK_PATH && method == "POST" {
+        let gate = server.prepared_zip_response_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.await;
+        }
+    }
     let _ignored = stream.write_all(&response).await;
 }
 
@@ -219,6 +226,8 @@ struct Server {
     log: Mutex<Vec<String>>,
     truncate_next_zip: AtomicBool,
     share_response: Mutex<Option<ShareResponse>>,
+    #[cfg(feature = "plugins")]
+    prepared_zip_response_gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 struct TestDir(std::path::PathBuf);
@@ -698,15 +707,40 @@ async fn hls_fallback_applies_http_prepare_to_the_original_post() {
                     return {{
                         url: ctx.request.url.replace("{MISLEADING_HLS_PATH}", "{PREPARED_HLS_FALLBACK_PATH}"),
                         fileName: "{prepared_name}",
-                        setHeaders: {{ "X-Prepared": "fixture" }}{body_patch}
+                        setHeaders: {{ "X-Prepared": "fixture" }},
+                        ephemeral: true,
+                        totalBytes: {}{body_patch}
                     }};
-                }};"#
+                }};"#,
+                ZIP_BODY.len(),
             ),
         )
         .await;
 
         h.engine.manager.set_max_auto_retries(0);
+        let response_gate = if path == MISLEADING_HLS_PATH {
+            let (release, gate) = tokio::sync::oneshot::channel();
+            *h.server.prepared_zip_response_gate.lock().unwrap() = Some(gate);
+            Some(release)
+        } else {
+            None
+        };
         h.engine.manager.resume_task(&id).await;
+        if let Some(release) = response_gate {
+            let request = format!("POST {PREPARED_HLS_FALLBACK_PATH}");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !h.requests().contains(&request) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the prepared POST reached the server");
+            // The server hasn't sent any headers yet. Only the ephemeral hint
+            // can initialize the download's size before that response.
+            let started = h.engine.db.load_task_by_id(&id).await.unwrap().unwrap();
+            assert_eq!(started.total_bytes, ZIP_BODY.len() as i64, "{case}");
+            release.send(()).unwrap();
+        }
         let row = h.finish(&id).await;
         assert_eq!(row.status, 3, "{case}: {}", row.error_message);
         let requests = h.requests();

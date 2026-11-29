@@ -198,13 +198,37 @@ pub fn apply_request_patch(
         return Err(crate::downloader::RequestSpec::CAPTURED_BODY_ORIGIN_MISMATCH.to_owned());
     }
 
+    // Explicit credentials belong to the URL after this patch's URL rewrite.
+    // Leave the browser origin (and everything still inherited from it) unchanged.
+    let patched_origin = if spec.browser_request_origin.is_some()
+        && (patch
+            .cookies
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty())
+            || patch.set_headers.as_ref().is_some_and(|headers| {
+                headers.keys().any(|name| {
+                    name.eq_ignore_ascii_case("cookie")
+                        || credential_scope::is_authorization_header(name)
+                })
+            })) {
+        reqwest::Url::parse(&url).ok().map(Arc::new)
+    } else {
+        None
+    };
+
     // 5. cookies。
     if let Some(cookies) = &patch.cookies {
         if is_ftp {
             return Err(FTP_HEADER_REJECT.to_string());
         }
         spec.cookies = cookies.clone();
+        spec.patched_cookies_origin = patched_origin
+            .as_ref()
+            .filter(|_| !cookies.trim().is_empty())
+            .cloned();
         remove_header_ci(&mut spec.extra_headers, "cookie");
+        spec.patched_credential_origins
+            .retain(|name, _| !name.eq_ignore_ascii_case("cookie"));
         out.mark("Cookie");
     }
 
@@ -251,6 +275,7 @@ pub fn apply_request_patch(
                 .retain(|key, _| !key.eq_ignore_ascii_case(name));
             if name.eq_ignore_ascii_case("cookie") {
                 spec.cookies.clear();
+                spec.patched_cookies_origin = None;
             } else if name.eq_ignore_ascii_case("referer") {
                 spec.referrer.clear();
                 spec.pins.referrer = true;
@@ -269,21 +294,12 @@ pub fn apply_request_patch(
         for (name, value) in headers {
             validate_header(name, value)?;
         }
-        // A plugin can explicitly supply credentials for the URL it prepared.
-        // Do not move the browser origin (or any other inherited headers).
-        let patched_origin = if spec.browser_request_origin.is_some()
-            && headers
-                .keys()
-                .any(|name| credential_scope::is_authorization_header(name))
-        {
-            reqwest::Url::parse(&url).ok().map(Arc::new)
-        } else {
-            None
-        };
         for (name, value) in headers {
             remove_header_ci(&mut spec.extra_headers, name);
             spec.extra_headers.insert(name.clone(), value.clone());
-            if credential_scope::is_authorization_header(name) {
+            if name.eq_ignore_ascii_case("cookie")
+                || credential_scope::is_authorization_header(name)
+            {
                 spec.patched_credential_origins
                     .retain(|key, _| !key.eq_ignore_ascii_case(name));
                 if let Some(origin) = &patched_origin {

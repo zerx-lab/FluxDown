@@ -96,7 +96,6 @@ export interface GroupItemRequest {
 /** 创建任务组请求；`items` 不可为空。 */
 export interface CreateGroupRequest {
   sourceUrl?: string;
-  browserOriginalUrl?: string;
   /** 仅用于显示，不参与目录；全体成员共享公共目录时宿主改用该目录名。 */
   groupName?: string;
   saveDir?: string;
@@ -130,7 +129,6 @@ export interface CreateGroupResponse {
 /** 前置预解析请求（只读，不建任务）。 */
 export interface ResolvePreviewRequest {
   url: string;
-  browserOriginalUrl?: string;
   cookies?: string;
   referrer?: string;
   userAgent?: string;

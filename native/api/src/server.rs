@@ -2069,7 +2069,7 @@ pub(crate) async fn api_resolve_preview(
     if let Err(resp) = guard(&state, &headers) {
         return *resp;
     }
-    let req: ResolvePreviewRequest = match serde_json::from_slice(&body) {
+    let mut req: ResolvePreviewRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
             return result_response(
@@ -2082,6 +2082,7 @@ pub(crate) async fn api_resolve_preview(
     if req.url.trim().is_empty() {
         return result_response(StatusCode::BAD_REQUEST, false, "url is required");
     }
+    req.browser_original_url = None;
     match state.host.resolve_preview(req).await {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => e.into_response(),
@@ -2128,7 +2129,7 @@ pub(crate) async fn api_create_group(
     if let Err(resp) = guard(&state, &headers) {
         return *resp;
     }
-    let req: CreateGroupRequest = match serde_json::from_slice(&body) {
+    let mut req: CreateGroupRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
             return result_response(
@@ -2141,6 +2142,7 @@ pub(crate) async fn api_create_group(
     if req.items.is_empty() {
         return result_response(StatusCode::BAD_REQUEST, false, "items is required");
     }
+    req.browser_original_url = None;
     match state.host.create_task_group(req).await {
         Ok(created) => Json(created).into_response(),
         Err(e) => e.into_response(),

@@ -213,10 +213,28 @@ impl Fixture {
             "fluxdown-plugin-choice-{}",
             uuid::Uuid::new_v4().simple()
         )));
-        let dir = work.0.to_string_lossy().into_owned();
         tokio::fs::create_dir_all(&work.0)
             .await
             .expect("mkdir work");
+        let (engine, resolve_rx, done_rx) = Self::open(&work.0, selector).await;
+        Self {
+            servers: JoinSet::new(),
+            engine,
+            resolve_rx,
+            done_rx,
+            work,
+        }
+    }
+
+    async fn open(
+        work: &Path,
+        selector: Arc<dyn HostSelection>,
+    ) -> (
+        Engine,
+        tokio::sync::mpsc::UnboundedReceiver<fluxdown_engine::download_manager::ResolveOutcome>,
+        tokio::sync::mpsc::Receiver<fluxdown_engine::download_manager::TaskDone>,
+    ) {
+        let dir = work.to_string_lossy().into_owned();
         let mut engine = Engine::new(
             EngineConfig {
                 max_concurrent: 4,
@@ -227,7 +245,7 @@ impl Fixture {
                 bt_config: BtConfig::default(),
                 proxy_config: ProxyConfig::default(),
                 user_agent: String::new(),
-                data_dir_override: Some(work.0.clone()),
+                data_dir_override: Some(work.to_path_buf()),
                 database_url: None,
             },
             Arc::new(NoopSink),
@@ -238,8 +256,21 @@ impl Fixture {
         engine.manager.set_max_auto_retries(0);
         let resolve_rx = engine.manager.take_resolve_rx().expect("resolve_rx");
         let done_rx = engine.manager.take_done_rx().expect("done_rx");
+        (engine, resolve_rx, done_rx)
+    }
+
+    async fn restart(self) -> Self {
+        let Self {
+            servers,
+            mut engine,
+            work,
+            ..
+        } = self;
+        engine.manager.shutdown().await;
+        drop(engine);
+        let (engine, resolve_rx, done_rx) = Self::open(&work.0, Arc::new(NoopSelection)).await;
         Self {
-            servers: JoinSet::new(),
+            servers,
             engine,
             resolve_rx,
             done_rx,
@@ -1296,8 +1327,14 @@ async fn hls_http_fallback_keeps_the_probed_resolver_endpoint() {
     let mut fx = Fixture::empty(Arc::new(NoopSelection)).await;
     let (origin, requests) = fx
         .server(|path| match path {
-            "/transfer.m3u8" => (OK, FILE_BODY),
-            "/transfer.m3u8?token=prepared" => (OK, FILE_BODY),
+            "/transfer.m3u8"
+            | "/transfer.m3u8?token=prepared"
+            | "/top-level.m3u8?token=prepared"
+            | "/direct.m3u8?token=prepared"
+            | "/stable-path.m3u8"
+            | "/probe-only-path.m3u8?token=prepared"
+            | "/userinfo.m3u8"
+            | "/userinfo.m3u8?token=prepared" => (OK, FILE_BODY),
             _ => (NOT_FOUND, b""),
         })
         .await;
@@ -1305,13 +1342,20 @@ async fn hls_http_fallback_keeps_the_probed_resolver_endpoint() {
         "playlist@site",
         Resolver::on("*://*.origin.test/*"),
         &format!(
-            r#"globalThis.resolve = () => ({{
-                url: "{origin}/logical.m3u8",
-                request: {{
-                    url: "{origin}/transfer.m3u8",
-                    setHeaders: {{ "X-Resolver": "explicit" }}
-                }}
-            }});"#
+            r#"globalThis.resolve = (ctx) => {{
+                if (ctx.url.endsWith("&top-level")) return {{ url: "{origin}/top-level.m3u8" }};
+                if (ctx.url.endsWith("&headers-only")) return {{
+                    url: "{origin}/top-level.m3u8",
+                    request: {{ setHeaders: {{ "X-Resolver": "explicit" }} }}
+                }};
+                return {{
+                    url: "{origin}/logical.m3u8",
+                    request: {{
+                        url: "{origin}/transfer.m3u8",
+                        setHeaders: {{ "X-Resolver": "explicit" }}
+                    }}
+                }};
+            }};"#,
         ),
     )
     .await;
@@ -1351,12 +1395,14 @@ async fn hls_http_fallback_keeps_the_probed_resolver_endpoint() {
     tokio::fs::write(
         src.join("intercept.js"),
         r#"globalThis.intercept = (ctx) => {
-            if (ctx.task.protocol === "hls") return {
-                url: ctx.request.url + "?token=prepared",
-                setHeaders: { "X-HLS-Only": "probe" }
-            };
-            if (!ctx.request.url.endsWith("/transfer.m3u8?token=prepared"))
-                throw new Error("HTTP Prepare didn't receive the probed URL");
+            if (ctx.task.protocol === "hls") {
+                let url = ctx.request.url.replace("/stable-path.m3u8", "/probe-only-path.m3u8");
+                if (url.endsWith("/userinfo.m3u8")) url = url.replace("http://", "http://probe@");
+                return {
+                    url: url + "?token=prepared",
+                    setHeaders: { "X-HLS-Only": "probe" }
+                };
+            }
             return { setHeaders: { "X-HTTP-Only": "transfer" } };
         };"#,
     )
@@ -1368,30 +1414,272 @@ async fn hls_http_fallback_keeps_the_probed_resolver_endpoint() {
         .await
         .unwrap();
     pm.set_enabled(&plugin, true).await.unwrap();
-    requests.0.lock().unwrap().clear();
-
-    let id = fx.create("prepared-fallback.bin", true).await;
-    fx.drive(&id, true).await;
-    fx.assert_downloaded(&id, FILE_BODY).await;
-    let transfers = requests.for_path("/transfer.m3u8?token=prepared");
-    assert!(
-        transfers
+    for (case, input, probed, transferred, resolver_header) in [
+        (
+            "request-url",
+            PAGE_URL.to_owned(),
+            "/transfer.m3u8?token=prepared",
+            "/transfer.m3u8?token=prepared",
+            true,
+        ),
+        (
+            "top-level",
+            format!("{PAGE_URL}&top-level"),
+            "/top-level.m3u8?token=prepared",
+            "/top-level.m3u8?token=prepared",
+            false,
+        ),
+        (
+            "headers-only",
+            format!("{PAGE_URL}&headers-only"),
+            "/top-level.m3u8?token=prepared",
+            "/top-level.m3u8?token=prepared",
+            true,
+        ),
+        (
+            "direct",
+            format!("{origin}/direct.m3u8"),
+            "/direct.m3u8?token=prepared",
+            "/direct.m3u8?token=prepared",
+            false,
+        ),
+        (
+            "separate-probe-path",
+            format!("{origin}/stable-path.m3u8"),
+            "/probe-only-path.m3u8?token=prepared",
+            "/stable-path.m3u8",
+            false,
+        ),
+        (
+            "separate-probe-userinfo",
+            format!("{origin}/userinfo.m3u8"),
+            "/userinfo.m3u8?token=prepared",
+            "/userinfo.m3u8",
+            false,
+        ),
+    ] {
+        requests.0.lock().unwrap().clear();
+        let id = fx
+            .create_task(NewTaskSpec {
+                url: input,
+                file_name: format!("{case}.bin"),
+                unattended_selection: true,
+                ..Default::default()
+            })
+            .await;
+        fx.drive(&id, true).await;
+        fx.assert_downloaded(&id, FILE_BODY).await;
+        let all = requests.0.lock().unwrap();
+        assert!(
+            all.iter().any(|req| {
+                req.starts_with(&format!("get {probed} "))
+                    && req.contains("\r\nx-hls-only: probe\r\n")
+            }),
+            "{case}: {all:?}"
+        );
+        let http: Vec<_> = all
             .iter()
-            .any(|req| { req.starts_with("get ") && req.contains("\r\nx-hls-only: probe\r\n") }),
-        "{transfers:?}"
-    );
-    assert!(
-        transfers.iter().any(|req| {
-            req.starts_with("get ")
-                && req.contains("\r\nx-http-only: transfer\r\n")
-                && req.contains("\r\nx-resolver: explicit\r\n")
-                && !req.contains("\r\nx-hls-only:")
-        }),
-        "{transfers:?}"
-    );
-    assert!(requests.for_path("/transfer.m3u8").is_empty());
-    assert!(requests.for_path("/logical.m3u8").is_empty());
+            .filter(|req| req.contains("\r\nx-http-only: transfer\r\n"))
+            .collect();
+        assert!(
+            http.iter().any(|req| req.starts_with("get ")),
+            "{case}: {all:?}"
+        );
+        assert!(
+            http.iter().all(|req| {
+                req.split_whitespace().nth(1) == Some(transferred)
+                    && req.contains("\r\nx-resolver: explicit\r\n") == resolver_header
+                    && !req.contains("\r\nx-hls-only:")
+            }),
+            "{case}: {all:?}"
+        );
+        assert!(
+            all.iter()
+                .all(|req| req.split_whitespace().nth(1) != Some("/logical.m3u8")),
+            "{case}: {all:?}"
+        );
+    }
     fx.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolver_hls_fallback_resumes_its_original_http_partial() {
+    use sha2::{Digest as _, Sha256};
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    const MIB: usize = 1024 * 1024;
+    const TOTAL: usize = 2 * MIB;
+    const PREFIX: usize = MIB + MIB / 2;
+    let mut body = vec![b'b'; TOTAL];
+    body[..PREFIX].fill(b'a');
+    let body: Arc<[u8]> = body.into();
+    for (with_checksum, restart) in [(false, false), (true, false), (true, true)] {
+        let mut fx = Fixture::empty(Arc::new(NoopSelection)).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Requests::default());
+        let recorded = Arc::clone(&requests);
+        let payload = Arc::clone(&body);
+        fx.servers.spawn(async move {
+            let mut plain_gets = 0;
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    if socket.read_line(&mut line).await.unwrap_or_default() == 0 {
+                        break;
+                    }
+                    request.push_str(&line);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                if !request.ends_with("\r\n\r\n") {
+                    continue;
+                }
+                let request = request.to_ascii_lowercase();
+                recorded.0.lock().unwrap().push(request.clone());
+                let target = request.split_whitespace().nth(1).unwrap();
+                let stream = socket.get_mut();
+                if target != "/transfer.m3u8" {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    continue;
+                }
+                if let Some(range) = request.lines().find_map(|line| line.strip_prefix("range: bytes=")) {
+                    let (start, end) = range.split_once('-').unwrap();
+                    let start: usize = start.parse().unwrap();
+                    let end = end.parse::<usize>().unwrap_or(TOTAL - 1).min(TOTAL - 1);
+                    let size = end - start + 1;
+                    let headers = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {size}\r\nContent-Range: bytes {start}-{end}/{TOTAL}\r\nConnection: close\r\n\r\n"
+                    );
+                    if stream.write_all(headers.as_bytes()).await.is_ok() {
+                        let _ = stream.write_all(&payload[start..=end]).await;
+                    }
+                    continue;
+                }
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {TOTAL}\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+                );
+                if stream.write_all(headers.as_bytes()).await.is_err() || request.starts_with("head ") {
+                    continue;
+                }
+                plain_gets += 1;
+                match plain_gets {
+                    1 => stream.write_all(&payload).await.unwrap(),
+                    2 => {
+                        stream.write_all(&payload[..PREFIX]).await.unwrap();
+                        // Leave the ordinary HTTP response in flight until the worker pauses.
+                        assert!(stream.read_u8().await.is_err());
+                    }
+                    3 if !with_checksum => stream.write_all(&payload).await.unwrap(),
+                    _ => panic!("ordinary HTTP transfer restarted from byte zero"),
+                }
+            }
+        });
+        fx.install(
+            "partial@site",
+            Resolver::on("*://*.origin.test/*"),
+            &format!(
+                r#"globalThis.resolve = () => ({{
+                    url: "{origin}/logical.m3u8",
+                    fileName: "resolver-suggestion.m3u8",
+                    request: {{
+                        url: "{origin}/transfer.m3u8",
+                        setHeaders: {{ "X-Resolver": "partial" }}
+                    }}
+                }});"#
+            ),
+        )
+        .await;
+        let checksum = if with_checksum {
+            format!("sha256={:x}", Sha256::digest(&body))
+        } else {
+            String::new()
+        };
+        tokio::fs::write(fx.work.0.join("transfer.m3u8"), b"sibling")
+            .await
+            .unwrap();
+        let id = fx
+            .create_task(NewTaskSpec {
+                url: PAGE_URL.to_owned(),
+                checksum: checksum.clone(),
+                unattended_selection: true,
+                ..Default::default()
+            })
+            .await;
+        fx.drive(&id, false).await;
+        let mut name = "transfer (1).m3u8";
+        let mut partial = fx.work.0.join(format!("{name}.fdownloading"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !tokio::fs::metadata(&partial)
+                .await
+                .is_ok_and(|metadata| metadata.len() >= MIB as u64)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("HTTP fallback wrote a resumable prefix");
+        fx.engine.manager.pause_task(&id).await;
+        fx.drive(&id, true).await;
+        let paused = fx.engine.db.load_task_by_id(&id).await.unwrap().unwrap();
+        assert_eq!((paused.status, paused.file_name.as_str()), (2, name));
+        if restart {
+            name = "renamed.bin";
+            fx.engine.manager.rename_task(&id, name).await.unwrap();
+            assert!(!partial.exists());
+            partial = fx.work.0.join(format!("{name}.fdownloading"));
+            assert!(partial.exists());
+            fx = fx.restart().await;
+        }
+        requests.0.lock().unwrap().clear();
+
+        fx.engine.manager.resume_task(&id).await;
+        fx.drive(&id, true).await;
+        fx.assert_downloaded(&id, &body).await;
+        let completed = fx.engine.db.load_task_by_id(&id).await.unwrap().unwrap();
+        assert_eq!(completed.file_name, name);
+        if with_checksum {
+            assert_eq!(completed.file_hash, checksum);
+        }
+        assert!(
+            !partial.exists(),
+            "completion must consume the original partial"
+        );
+        assert_eq!(
+            tokio::fs::read(fx.work.0.join("transfer.m3u8"))
+                .await
+                .unwrap(),
+            b"sibling"
+        );
+        let resumed = requests.for_path("/transfer.m3u8");
+        assert!(
+            resumed
+                .iter()
+                .any(|req| req.contains(&format!("\r\nrange: bytes={MIB}-"))),
+            "{resumed:?}"
+        );
+        assert!(
+            resumed
+                .iter()
+                .all(|req| req.contains("\r\nx-resolver: partial\r\n"))
+        );
+        assert_eq!(
+            resumed
+                .iter()
+                .filter(|req| req.starts_with("get ") && !req.contains("\r\nrange:"))
+                .count(),
+            usize::from(!with_checksum),
+            "{resumed:?}"
+        );
+        assert!(requests.for_path("/logical.m3u8").is_empty());
+        fx.cleanup().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1256,6 +1256,31 @@ fn checksum_temp_path(task: &TaskInfo) -> Option<PathBuf> {
     is_safe_file_name(&task.file_name).then(|| download_temp_path(&task.save_dir, &task.file_name))
 }
 
+async fn persisted_http_fallback(
+    db: &crate::db::Db,
+    task: &TaskInfo,
+) -> Result<bool, crate::db::DbError> {
+    if db
+        .get_config(&format!("hls_resume_{}", task.task_id))
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let owns_http_partial = db
+        .load_cleanup_task(&task.task_id)
+        .await?
+        .is_some_and(|task| {
+            task.http_partial_name.strip_suffix(downloader::TEMP_EXT)
+                == Some(task.file_name.as_str())
+        });
+    // Single streams register their partials, while segmented transfers have
+    // an HTTP segment plan. Keep the old name check for pre-registration rows.
+    Ok(owns_http_partial
+        || hls_downloader::is_hls_url(&task.file_name)
+        || db.has_segment_checkpoint(&task.task_id).await?)
+}
+
 async fn open_checksum_partial(path: PathBuf) -> std::io::Result<Option<std::fs::File>> {
     tokio::task::spawn_blocking(move || {
         match std::fs::symlink_metadata(&path) {
@@ -1911,40 +1936,45 @@ fn lock_reserved(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// HLS 分类误判恢复：`hls_downloader::run_hls_download` 返回
-/// `Some(params)` 时，`params.file_name` 仍是 `finalize_start_file_name`
-/// Step 3 强制归一化过的 `.ts` 名字——但内容其实根本不是 HLS 播放列表
-/// （典型场景：WebDAV 把普通文件恰好命名为 `.m3u8`）。这里把文件名换回
-/// 从 URL 重新解出的原始扩展名（`.m3u8`/`.m3u`），使随后交棒的普通 HTTP
-/// 下载器把文件按字面原样保存，而不是继续顶着一个暗示"视频文件"的
-/// `.ts` 名字。
-///
 /// Reserve the actual HTTP path before releasing the abandoned HLS reservation.
+/// Only a fresh handoff needs a new name: a resumed HTTP partial already owns
+/// the name that was persisted by the HTTP downloader.
 async fn reserve_non_hls_file_name(
     params: &mut DownloadParams,
     reserved: &Arc<Mutex<HashSet<PathBuf>>>,
-    prepared_name: &str,
-) -> Result<ReservedTempPath, tokio::task::JoinError> {
-    let restored = if prepared_name.is_empty() {
-        naming::extract_from_url(&params.url).unwrap_or_else(|| "download.m3u8".to_string())
+    prepared_name: Option<&str>,
+) -> Result<ReservedTempPath, downloader::DownloadError> {
+    let temp = if let Some(prepared_name) = prepared_name {
+        let restored = if prepared_name.is_empty() {
+            naming::extract_from_url(&params.url).unwrap_or_else(|| "download.m3u8".to_string())
+        } else {
+            naming::sanitize_filename(prepared_name)
+        };
+        let (deduped, temp) = reserve_deduped_name(
+            reserved,
+            Path::new(&params.save_dir),
+            &restored,
+            &params.overwrite,
+            false,
+            false,
+        )
+        .await
+        .map_err(std::io::Error::other)?;
+        params.file_name = deduped;
+        temp
     } else {
-        naming::sanitize_filename(prepared_name)
+        // Match the downloader's basename normalization before reserving.
+        let name = naming::sanitize_filename(&params.file_name);
+        let path = download_temp_path(&params.save_dir, &name);
+        ReservedTempPath::try_new(reserved, path).ok_or_else(|| {
+            downloader::DownloadError::Other(format!("download partial is reserved: {name}"))
+        })?
     };
-    let (deduped, temp) = reserve_deduped_name(
-        reserved,
-        Path::new(&params.save_dir),
-        &restored,
-        &params.overwrite,
-        false,
-        false,
-    )
-    .await?;
     log_info!(
         "[download] task {} not an HLS playlist, falling back to plain HTTP download as {}",
         params.task_id,
-        deduped
+        params.file_name
     );
-    params.file_name = deduped;
     Ok(temp)
 }
 
@@ -2759,18 +2789,54 @@ async fn complete_skipped_task(params: &DownloadParams, size: i64, checksum: Opt
     }
 }
 
+fn same_transfer_endpoint(base: &str, probed: &str) -> bool {
+    base == probed
+        || reqwest::Url::parse(base)
+            .ok()
+            .zip(reqwest::Url::parse(probed).ok())
+            .is_some_and(|(base, probed)| {
+                base.origin() == probed.origin()
+                    && base.path() == probed.path()
+                    && base.username() == probed.username()
+                    && base.password() == probed.password()
+            })
+}
+
+#[derive(PartialEq, Eq)]
+enum HlsFallback {
+    None,
+    Probed,
+    ConfirmedPartial,
+}
+
 /// 起跑前的请求改写：resolver 补丁（失败即任务失败）→ `prepare` 阶段 → 镜像字段回填。
 /// `first_run` 为真（有启动序幕、尚未定名）时允许改写文件名。
 async fn prepare_request(
     params: &mut DownloadParams,
     first_run: bool,
-    resolver_patch: Option<&(String, crate::intercept::RequestPatch)>,
+    mut resolver_patch: Option<&mut (String, crate::intercept::RequestPatch)>,
     kind: crate::intercept::ProtocolKind,
+    hls_fallback: HlsFallback,
     fallback_name: Option<&mut String>,
 ) -> Result<bool, String> {
     use crate::intercept::{InterceptStage, drive, wants};
+    // A new POST (including a Prepare method rewrite) must not inherit sizes
+    // from a previous request. Restore a carried hint only if both sides of
+    // the handoff are GET-like and Prepare did not supply an explicit size.
+    let prior_get_hint = if hls_fallback == HlsFallback::Probed {
+        let hint = std::mem::take(&mut params.hint_file_size);
+        if params.spec.is_get_like() {
+            hint
+        } else {
+            params.is_resume = false;
+            0
+        }
+    } else {
+        0
+    };
     let run_prepare = wants(params.interceptor.as_ref(), InterceptStage::Prepare);
-    if resolver_patch.is_some() || run_prepare {
+    let patches_request = resolver_patch.is_some() || run_prepare;
+    if patches_request {
         let interceptor = Arc::clone(&params.interceptor);
         let cancel = params.cancel_token.clone();
         let run_meta = params.run_meta.clone();
@@ -2779,6 +2845,37 @@ async fn prepare_request(
         let task_ctx = crate::intercept::ctx::task_ctx(params, kind);
         let notes = crate::intercept::ActivityNotes::of(params);
         let is_resume = params.is_resume;
+        // The partial has already established that this is an HTTP transfer.
+        // Validate a playlist-shaped resolver endpoint as HLS, then apply the
+        // other fields and HTTP Prepare to the actual transaction. The final
+        // HTTP body-origin check still runs before any request is sent.
+        if hls_fallback == HlsFallback::ConfirmedPartial
+            && kind == crate::intercept::ProtocolKind::Http
+            && let Some((identity, patch)) = resolver_patch.as_deref_mut()
+            && let Some(url) = patch.url.take_if(|url| {
+                crate::intercept::protocol_kind(url, has_audio_track)
+                    == crate::intercept::ProtocolKind::Hls
+            })
+        {
+            let mut probe_spec = downloader::RequestSpec::empty_get();
+            let mut target = crate::intercept::RequestTarget {
+                url: &mut params.url,
+                spec: &mut probe_spec,
+                file_name: None,
+                segment_count: None,
+                connection_cap: None,
+                hint_file_size: None,
+                range_verified: None,
+                is_resume,
+                kind: crate::intercept::ProtocolKind::Hls,
+                has_audio_track,
+            };
+            let patch = crate::intercept::RequestPatch {
+                url: Some(url),
+                ..Default::default()
+            };
+            drive::apply_resolver_patch(&notes, identity, &patch, &mut target).await?;
+        }
         let mut target = crate::intercept::RequestTarget {
             url: &mut params.url,
             spec: &mut params.spec,
@@ -2810,6 +2907,15 @@ async fn prepare_request(
         {
             return Ok(false);
         }
+    }
+    if hls_fallback == HlsFallback::Probed {
+        if !params.spec.is_get_like() {
+            params.is_resume = false;
+        } else if prior_get_hint != 0 && params.hint_file_size <= 0 {
+            params.hint_file_size = prior_get_hint;
+        }
+    }
+    if patches_request {
         params.sync_request_mirrors();
         // 续传声明 ephemeral 却未给大小：沿用库中已知大小，避免以「大小未知」续传。
         if params.is_resume && params.hint_file_size == -1 {
@@ -2831,26 +2937,28 @@ async fn prepare_request(
 async fn prepared_for_transfer(
     params: &mut DownloadParams,
     first_run: bool,
-    patch: Option<&(String, crate::intercept::RequestPatch)>,
+    patch: Option<&mut (String, crate::intercept::RequestPatch)>,
     kind: crate::intercept::ProtocolKind,
+    hls_fallback: HlsFallback,
     fallback_name: Option<&mut String>,
 ) -> bool {
     let replays_http_request = kind == crate::intercept::ProtocolKind::Http;
-    let message = match prepare_request(params, first_run, patch, kind, fallback_name).await {
-        Ok(false) => return false,
-        Ok(true)
-            if replays_http_request
-                && params.spec.missing_browser_body
-                && !params.spec.is_get_like() =>
-        {
-            downloader::POST_ONLY_RESUME_MESSAGE.to_owned()
-        }
-        Ok(true) if replays_http_request && !params.spec.can_send_body_to(&params.url) => {
-            downloader::RequestSpec::CAPTURED_BODY_ORIGIN_MISMATCH.to_owned()
-        }
-        Ok(true) => return true,
-        Err(message) => message,
-    };
+    let message =
+        match prepare_request(params, first_run, patch, kind, hls_fallback, fallback_name).await {
+            Ok(false) => return false,
+            Ok(true)
+                if replays_http_request
+                    && params.spec.missing_browser_body
+                    && !params.spec.is_get_like() =>
+            {
+                downloader::POST_ONLY_RESUME_MESSAGE.to_owned()
+            }
+            Ok(true) if replays_http_request && !params.spec.can_send_body_to(&params.url) => {
+                downloader::RequestSpec::CAPTURED_BODY_ORIGIN_MISMATCH.to_owned()
+            }
+            Ok(true) => return true,
+            Err(message) => message,
+        };
     match params
         .db
         .record_worker_failure(&params.task_id, &message, &params.cancel_token)
@@ -2962,8 +3070,13 @@ async fn run_http_family_task(run: HttpFamilyRun) {
             && !prepared_for_transfer(
                 &mut params,
                 first_run,
-                resolver_patch.as_ref().filter(|_| !html_only),
+                resolver_patch.as_mut().filter(|_| !html_only),
                 kind,
+                if hls_http_fallback {
+                    HlsFallback::ConfirmedPartial
+                } else {
+                    HlsFallback::None
+                },
                 None,
             )
             .await)
@@ -3094,26 +3207,15 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                         if let Some((url, spec, segments, cap, hint, range, client, proxy, auto)) =
                             hls_inputs
                         {
-                            // Keep the probed URL when HLS Prepare merely refreshed the
-                            // resolver endpoint's query. Replay the rest of the resolver
-                            // patch, but don't overwrite the confirmed URL with its stale
-                            // query. HLS-only rewrites to other endpoints don't carry over.
-                            if let Some((_, patch)) = &mut resolver_patch
-                                && patch
-                                    .url
-                                    .as_deref()
-                                    .and_then(|url| reqwest::Url::parse(url).ok())
-                                    .zip(reqwest::Url::parse(&fallback_params.url).ok())
-                                    .is_some_and(|(resolved, probed)| {
-                                        resolved.origin() == probed.origin()
-                                            && resolved.path() == probed.path()
-                                            && resolved.username() == probed.username()
-                                            && resolved.password() == probed.password()
-                                    })
-                            {
-                                patch.url = None;
-                            } else {
-                                fallback_params.url = url;
+                            // The HLS stage already validated the resolver URL. Keep a
+                            // query refresh on that endpoint, but never carry an HLS-only
+                            // origin, path or userinfo change into the HTTP transaction.
+                            let effective = resolver_patch
+                                .as_mut()
+                                .and_then(|(_, patch)| patch.url.take())
+                                .unwrap_or(url);
+                            if !same_transfer_endpoint(&effective, &fallback_params.url) {
+                                fallback_params.url = effective;
                             }
                             fallback_params.spec = spec;
                             fallback_params.segment_count = segments;
@@ -3134,8 +3236,9 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                             if !prepared_for_transfer(
                                 &mut fallback_params,
                                 first_run,
-                                resolver_patch.as_ref(),
+                                resolver_patch.as_mut(),
                                 ProtocolKind::Http,
+                                HlsFallback::Probed,
                                 first_run.then_some(&mut fallback_name),
                             )
                             .await
@@ -3145,10 +3248,6 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                                 send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen))
                                     .await;
                                 return;
-                            }
-                            if !fallback_params.spec.is_get_like() {
-                                fallback_params.is_resume = false;
-                                fallback_params.hint_file_size = 0;
                             }
                         }
                         if resolver_patch.is_some()
@@ -3167,7 +3266,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                         match reserve_non_hls_file_name(
                             &mut fallback_params,
                             &reserved_set,
-                            &fallback_name,
+                            first_run.then_some(fallback_name.as_str()),
                         )
                         .await
                         {
@@ -14285,6 +14384,8 @@ impl DownloadManager {
         #[cfg(not(feature = "plugins"))]
         let (bodyless_override, replaces_body) = (false, false);
         #[cfg(feature = "plugins")]
+        let mut hls_resolved_name = None;
+        #[cfg(feature = "plugins")]
         let (
             plugin_patch,
             plugin_audio_url,
@@ -14303,7 +14404,11 @@ impl DownloadManager {
                 && !name.is_empty()
                 && !html_only
             {
-                task.file_name = name;
+                if hls_downloader::is_hls_url(&task.url) {
+                    hls_resolved_name = Some(name);
+                } else {
+                    task.file_name = name;
+                }
             }
             (
                 (res.extra_headers.is_some() || res.request.is_some()).then(|| {
@@ -14874,11 +14979,9 @@ impl DownloadManager {
                 && !self.checksum_preludes.contains_key(task_id)
                 && let Some(path) = checksum_temp_path(&task)
             {
-                // HTTP fallbacks keep their playlist extension; genuine HLS
-                // downloads use a video name and their own checkpoint.
-                if use_hls && hls_downloader::is_hls_url(&task.file_name) {
-                    match self.db.get_config(&format!("hls_resume_{task_id}")).await {
-                        Ok(checkpoint) => hls_http_fallback = checkpoint.is_none(),
+                if use_hls {
+                    match persisted_http_fallback(&self.db, &task).await {
+                        Ok(confirmed) => hls_http_fallback = confirmed,
                         Err(error) => {
                             persist_task_failure(
                                 &tid,
@@ -14900,6 +15003,10 @@ impl DownloadManager {
                     return;
                 };
                 resume_reservation = Some(reservation);
+            }
+            #[cfg(feature = "plugins")]
+            if fresh && let Some(name) = hls_resolved_name {
+                task.file_name = name;
             }
 
             // 普通 HTTP 续传已持久化文件大小、分段进度与原始 validator。

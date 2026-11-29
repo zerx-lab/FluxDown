@@ -704,6 +704,8 @@ pub struct RequestSpec {
     /// Restrict resolver-inherited headers to the effective primary origin.
     /// Does not apply to explicitly scoped plugin credentials.
     pub browser_request_origin: Option<std::sync::Arc<reqwest::Url>>,
+    /// Origin of an explicit patch to `cookies`, independent of any Cookie header override.
+    pub patched_cookies_origin: Option<std::sync::Arc<reqwest::Url>>,
     /// Origins of explicitly patched credential headers, keyed like `extra_headers`.
     /// Kept separate from the inherited browser credentials' origin.
     pub patched_credential_origins: std::collections::HashMap<String, std::sync::Arc<reqwest::Url>>,

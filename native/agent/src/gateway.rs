@@ -903,8 +903,19 @@ impl GatewayService {
                 .and_then(to_value),
             method::AGENT_UPDATE_CANCEL => to_value(self.update.cancel()),
             name if name.starts_with("daemon.") => {
+                let mut params = request.params;
+                // 通用 RPC 客户端不能声明浏览器观测结果；NMH 捕获服务直接调用 daemon。
+                if matches!(
+                    name,
+                    method::DAEMON_TASK_CREATE
+                        | method::DAEMON_GROUP_CREATE
+                        | method::DAEMON_GROUP_RESOLVE_PREVIEW
+                ) && let Some(serde_json::Value::Object(params)) = &mut params
+                {
+                    params.remove("browserOriginalUrl");
+                }
                 self.daemon
-                    .call::<serde_json::Value, serde_json::Value>(name, request.params)
+                    .call::<serde_json::Value, serde_json::Value>(name, params)
                     .await
             }
             _ => Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false)),
@@ -1403,11 +1414,14 @@ impl GatewayService {
             .get("request")
             .cloned()
             .unwrap_or_else(|| params.clone());
-        let request = serde_json::from_value::<fluxdown_protocol::DownloadRequest>(request_value)
-            .map_err(|error| {
+        let mut request = serde_json::from_value::<fluxdown_protocol::DownloadRequest>(
+            request_value,
+        )
+        .map_err(|error| {
             tracing::debug!(error = %error, "rejected capture request");
             RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
         })?;
+        request.browser_original_url = None;
         // 本机调用方：`silent=true` 是系统打开的链接（桌面 / 外壳交来），按「免打扰下载」偏好
         // 直接建任务或排入确认队列（`SystemOpen`）；否则（剪贴板监听）恒请用户确认。外部接管走
         // HTTP / NMH，由 `CaptureOrigin::External` 分流。

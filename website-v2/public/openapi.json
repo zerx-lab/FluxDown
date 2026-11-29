@@ -4337,13 +4337,6 @@
               }
             ]
           },
-          "browserOriginalUrl": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Optional browser redirect origin carried into selected members."
-          },
           "categoryRoute": {
             "oneOf": [
               {
@@ -4581,13 +4574,6 @@
                 "description": "浏览器原始请求体（仅在非 GET 时有意义）。"
               }
             ]
-          },
-          "browserOriginalUrl": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Observed pre-redirect browser download URL, not a replay target."
           },
           "cookies": {
             "type": "string"
@@ -6210,13 +6196,6 @@
           "url"
         ],
         "properties": {
-          "browserOriginalUrl": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Optional browser redirect origin used for resolver matching."
-          },
           "cookies": {
             "type": "string"
           },

@@ -18,6 +18,7 @@ interface Entry<T> {
 export interface SendDeduper<T extends { success: boolean }> {
   /** 复用窗口内的发送结果，否则调用 `send`。`reused` 表示命中了去重。 */
   run(key: string, send: () => Promise<T>): { promise: Promise<T>; reused: boolean };
+  has(key: string): boolean;
 }
 
 export function createSendDeduper<T extends { success: boolean }>(
@@ -33,6 +34,10 @@ export function createSendDeduper<T extends { success: boolean }>(
   };
 
   return {
+    has(key) {
+      prune(now());
+      return entries.has(key);
+    },
     run(key, send) {
       const at = now();
       prune(at);
@@ -59,16 +64,4 @@ export function createSendDeduper<T extends { success: boolean }>(
       return { promise: entry.promise, reused: false };
     },
   };
-}
-
-/**
- * 同一端点（OA / 导出接口）的不同表单 POST 是不同下载；汇聚到同一最终 URL 的不同浏览器
- * 首跳也可能匹配不同的解析器。`record` 取自 `lookupRequestRecord`（GET 不回传 method）。
- */
-export function interceptDedupeKey(
-  url: string,
-  record: { method?: string; body?: unknown },
-  browserOriginalUrl?: string,
-): string {
-  return JSON.stringify([record.method ?? "GET", url, browserOriginalUrl ?? null, record.body ?? null]);
 }

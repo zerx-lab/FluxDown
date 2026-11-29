@@ -1901,6 +1901,7 @@ pub struct DownloadRequest {
     #[serde(rename = "audioUrl", default)]
     pub audio_url: Option<String>,
     /// Observed pre-redirect browser download URL, not a replay target.
+    #[cfg_attr(feature = "openapi", schema(ignore))]
     #[serde(
         rename = "browserOriginalUrl",
         default,
@@ -2931,6 +2932,7 @@ pub struct CreateGroupRequest {
     #[serde(default)]
     pub source_url: String,
     /// Optional browser redirect origin carried into selected members.
+    #[cfg_attr(feature = "openapi", schema(ignore))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_original_url: Option<String>,
     /// 组名（仅用于显示，不参与目录）；全体成员共享公共目录时宿主改用该目录名。
@@ -3000,6 +3002,7 @@ pub struct CreateGroupResponse {
 pub struct ResolvePreviewRequest {
     pub url: String,
     /// Optional browser redirect origin used for resolver matching.
+    #[cfg_attr(feature = "openapi", schema(ignore))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_original_url: Option<String>,
     #[serde(default)]
