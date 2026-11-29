@@ -141,7 +141,7 @@ impl<'s> HttpRequest<'s> {
                 None => None,
             };
             let client = routed.as_ref().unwrap_or(&self.client);
-            let resp = self.hop(client, &hop).send().await?;
+            let resp = self.hop(client, &hop)?.send().await?;
             let status = resp.status();
             if !is_redirect(status) {
                 return Ok(resp);
@@ -202,12 +202,13 @@ impl<'s> HttpRequest<'s> {
                 deadline: None,
             },
         )
+        .unwrap()
         .build()
         .unwrap()
     }
 
     /// 构造一跳。
-    fn hop(&self, client: &Client, hop: &Hop<'_>) -> RequestBuilder {
+    fn hop(&self, client: &Client, hop: &Hop<'_>) -> Result<RequestBuilder, DownloadError> {
         let Hop {
             url,
             method,
@@ -318,6 +319,15 @@ impl<'s> HttpRequest<'s> {
             && *method != Method::HEAD
             && let Some(body) = &spec.body
         {
+            if spec
+                .captured_body_origin
+                .as_ref()
+                .is_some_and(|origin| !credential_scope::same_origin(origin, url))
+            {
+                return Err(DownloadError::Other(
+                    RequestSpec::CAPTURED_BODY_ORIGIN_MISMATCH.to_owned(),
+                ));
+            }
             req = attach_body(req, body);
         }
         for (name, value) in &self.headers {
@@ -326,7 +336,7 @@ impl<'s> HttpRequest<'s> {
         if let Some(deadline) = deadline {
             req = req.timeout(deadline.saturating_duration_since(Instant::now()));
         }
-        req
+        Ok(req)
     }
 }
 
@@ -455,8 +465,8 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{MAX_REDIRECTS, configure_download_client};
-    use crate::downloader::{RequestBodyDecoded, RequestSpec, build_request};
+    use super::{Hop, MAX_REDIRECTS, configure_download_client};
+    use crate::downloader::{DownloadError, RequestBodyDecoded, RequestSpec, build_request};
 
     /// 服务端看到的一次请求（头名小写）。
     #[derive(Clone, Debug)]
@@ -769,6 +779,41 @@ mod tests {
         let after_307 = &seen[3];
         assert_eq!(after_307.method, "POST");
         assert_eq!(after_307.body, "k=v");
+    }
+
+    #[tokio::test]
+    async fn captured_body_cannot_be_attached_to_a_different_origin() {
+        let client = reqwest::Client::new();
+        let capture = "https://form.method.test/submit";
+        let mut spec = RequestSpec {
+            method: reqwest::Method::POST,
+            body: Some(RequestBodyDecoded::Urlencoded("k=v".to_owned())),
+            ..RequestSpec::empty_get()
+        };
+        spec.bind_captured_body(capture);
+        let request = build_request(&client, capture, reqwest::Method::POST, &spec);
+        let url = reqwest::Url::parse("https://form.method.test:8443/file").unwrap();
+        let hop = Hop {
+            url: &url,
+            method: &reqwest::Method::POST,
+            keeps_body: true,
+            anchor: None,
+            previous: None,
+            learned: &[],
+            deadline: None,
+        };
+        assert!(matches!(
+            request.hop(&client, &hop),
+            Err(DownloadError::Other(message))
+                if message == RequestSpec::CAPTURED_BODY_ORIGIN_MISMATCH
+        ));
+        let get = Hop {
+            method: &reqwest::Method::GET,
+            keeps_body: false,
+            ..hop
+        };
+        let get = request.hop(&client, &get).unwrap().build().unwrap();
+        assert!(get.body().is_none());
     }
 
     /// 重定向环在上限处、跳往非 http(s) 地址时都报错，绝不把 3xx 交给调用方当成数据响应。

@@ -38,7 +38,7 @@ import { sawNetworkRequest } from "./request-cache";
 import { fallbackAfterSendFailure, sendToFluxDown } from "./sender";
 import { getCachedProfiles, getCachedSettings, peekCachedProfiles, peekCachedSettings } from "./settings-cache";
 import { loadServiceWorkerScopes, peekServiceWorkerScopes } from "./sw-scopes";
-import { getTabPageUrl, whenRestored } from "./tab-state";
+import { getTabPageUrl, sameOrigin, whenRestored } from "./tab-state";
 import { logError, logWarn } from "@/utils/error-log";
 import { hasDownloadsApi } from "@/utils/platform";
 
@@ -375,7 +375,8 @@ async function handleResponseCacheHit(
     return;
   }
 
-  let finalUrl = itemFinalUrl(originalItem);
+  const snapshotFinalUrl = itemFinalUrl(originalItem);
+  let finalUrl = snapshotFinalUrl;
   if (!import.meta.env.FIREFOX && (!finalUrl || finalUrl === url)) {
     try {
       const refreshed = (await browser.downloads.search({ id: downloadId })).find(
@@ -389,6 +390,11 @@ async function handleResponseCacheHit(
     if (handledDownloads.has(downloadId)) return;
   }
   const fallbackAUrl = finalUrl || url;
+  // 刷新发现的新终点不能沿用其他源的请求头；resolver 首跳提示不受此限制。
+  const headerFallbackUrl =
+    fallbackAUrl !== url && (fallbackAUrl === snapshotFinalUrl || sameOrigin(url, fallbackAUrl))
+      ? url
+      : undefined;
   if (isBrowserOnly([url, fallbackAUrl], await loadServiceWorkerScopes())) return;
 
   const dispositionFilename = await resolveResponseDispositionFilename(rc);
@@ -420,8 +426,7 @@ async function handleResponseCacheHit(
       fallbackAUrl,
       originalItem.referrer,
       itemInfo,
-      // 重定向场景：传入原始 URL，让 sendToFluxDown 可回退查找 headers 缓存
-      fallbackAUrl !== url ? url : undefined,
+      headerFallbackUrl,
       chromiumOriginalUrl(url, finalUrl),
     );
   } finally {
