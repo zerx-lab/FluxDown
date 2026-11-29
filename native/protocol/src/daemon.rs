@@ -309,6 +309,9 @@ pub struct DaemonCreateTaskParams {
     /// 主名不变；缺省 / 空串 = 无参照。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_hint: Option<String>,
+    /// Observed pre-redirect browser download URL, for resolver input only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_original_url: Option<String>,
     /// 分类目录路由：调用方未替用户选定保存目录时（外部捕获）携带，引擎据此按初始名与
     /// 下载完成时的最终文件名把产物放进命中分类的目录；`request.saveDir` 为路由未命中时
     /// 的基准目录（空 = daemon 默认）。缺省 = 保存目录即最终目录。
@@ -1897,6 +1900,13 @@ pub struct DownloadRequest {
     /// 空/缺省 = 普通单 URL 下载。
     #[serde(rename = "audioUrl", default)]
     pub audio_url: Option<String>,
+    /// Observed pre-redirect browser download URL, not a replay target.
+    #[serde(
+        rename = "browserOriginalUrl",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub browser_original_url: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2920,6 +2930,9 @@ pub struct CreateGroupRequest {
     /// 原始分享/清单链接（组行 `source_url`，展示/复制用）。
     #[serde(default)]
     pub source_url: String,
+    /// Optional browser redirect origin carried into selected members.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_original_url: Option<String>,
     /// 组名（仅用于显示，不参与目录）；全体成员共享公共目录时宿主改用该目录名。
     #[serde(default)]
     pub group_name: String,
@@ -2986,6 +2999,9 @@ pub struct CreateGroupResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ResolvePreviewRequest {
     pub url: String,
+    /// Optional browser redirect origin used for resolver matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_original_url: Option<String>,
     #[serde(default)]
     pub cookies: String,
     #[serde(default)]

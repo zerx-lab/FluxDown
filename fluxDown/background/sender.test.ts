@@ -100,3 +100,15 @@ describe("sendToFluxDown 自动拦截去重接线", () => {
     expect(dispatched).toHaveLength(4);
   });
 });
+
+test("first-hop metadata does not change the replay URL or POST association", async () => {
+  const browserOriginalUrl = "https://oa.example.com/submit";
+  recordCapturedRequest(requestRecordCache, browserOriginalUrl, "POST", form("1"), Date.now());
+  await sendToFluxDown({ url, originalUrl: browserOriginalUrl, browserOriginalUrl });
+  await sendToFluxDown({ url, originalUrl: browserOriginalUrl });
+
+  expect(dispatched[0]).toMatchObject({ url, browserOriginalUrl });
+  expect(dispatched[0].method).toBeUndefined();
+  expect(dispatched[0].body).toBeUndefined();
+  expect(dispatched[1].browserOriginalUrl).toBeUndefined();
+});

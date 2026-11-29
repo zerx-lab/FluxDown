@@ -194,6 +194,35 @@ fn log_terminal_task_failure(task: &crate::model::TaskInfo, generation: u64, aut
     );
 }
 
+async fn fail_resume(db: &Db, sink: &dyn EventSink, task_id: &str, msg: &str) {
+    if let Err(error) = db.update_task_status(task_id, 4, msg).await {
+        crate::logger::report_error("download-manager", "persist resume failure", &error);
+        return;
+    }
+    match db.load_task_by_id(task_id).await {
+        Ok(Some(task)) => sink.emit(EngineEvent::TaskProgress {
+            task_id: task.task_id,
+            status: task.status,
+            downloaded_bytes: task.downloaded_bytes,
+            total_bytes: task.total_bytes,
+            speed: 0,
+            file_name: task.file_name,
+            save_dir: task.save_dir,
+            url: task.url,
+            error_message: task.error_message,
+            upload_speed_bps: 0,
+            uploaded_bytes: task.uploaded_bytes,
+            seeding_status: task.seeding_status,
+            seeding_message: task.seeding_message,
+            seeding_time_secs: task.seeding_time_secs,
+        }),
+        Ok(None) => {}
+        Err(error) => {
+            crate::logger::report_error("download-manager", "load resume failure", &error)
+        }
+    }
+}
+
 async fn persist_task_failure(
     task_id: &str,
     msg: String,
@@ -1894,9 +1923,13 @@ fn lock_reserved(
 async fn reserve_non_hls_file_name(
     params: &mut DownloadParams,
     reserved: &Arc<Mutex<HashSet<PathBuf>>>,
+    prepared_name: &str,
 ) -> Result<ReservedTempPath, tokio::task::JoinError> {
-    let restored =
-        naming::extract_from_url(&params.url).unwrap_or_else(|| "download.m3u8".to_string());
+    let restored = if prepared_name.is_empty() {
+        naming::extract_from_url(&params.url).unwrap_or_else(|| "download.m3u8".to_string())
+    } else {
+        naming::sanitize_filename(prepared_name)
+    };
     let (deduped, temp) = reserve_deduped_name(
         reserved,
         Path::new(&params.save_dir),
@@ -2731,8 +2764,10 @@ async fn complete_skipped_task(params: &DownloadParams, size: i64, checksum: Opt
 async fn prepare_request(
     params: &mut DownloadParams,
     first_run: bool,
-    resolver_patch: Option<(String, crate::intercept::RequestPatch)>,
-) -> Result<(), String> {
+    resolver_patch: Option<&(String, crate::intercept::RequestPatch)>,
+    http_fallback: bool,
+    fallback_name: Option<&mut String>,
+) -> Result<bool, String> {
     use crate::intercept::{InterceptStage, drive, protocol_kind, wants};
     let run_prepare = wants(params.interceptor.as_ref(), InterceptStage::Prepare);
     if resolver_patch.is_some() || run_prepare {
@@ -2740,7 +2775,11 @@ async fn prepare_request(
         let cancel = params.cancel_token.clone();
         let run_meta = params.run_meta.clone();
         let auto_max = params.auto_max_connections;
-        let kind = protocol_kind(&params.url, params.audio_url.is_some());
+        let kind = if http_fallback {
+            crate::intercept::ProtocolKind::Http
+        } else {
+            protocol_kind(&params.url, params.audio_url.is_some())
+        };
         let has_audio_track = params.audio_url.is_some();
         let task_ctx = crate::intercept::ctx::task_ctx(params, kind);
         let notes = crate::intercept::ActivityNotes::of(params);
@@ -2748,7 +2787,7 @@ async fn prepare_request(
         let mut target = crate::intercept::RequestTarget {
             url: &mut params.url,
             spec: &mut params.spec,
-            file_name: first_run.then_some(&mut params.file_name),
+            file_name: fallback_name.or_else(|| first_run.then_some(&mut params.file_name)),
             segment_count: Some(&mut params.segment_count),
             connection_cap: Some(&mut params.connection_cap),
             hint_file_size: Some(&mut params.hint_file_size),
@@ -2757,11 +2796,11 @@ async fn prepare_request(
             kind,
             has_audio_track,
         };
-        if let Some((identity, patch)) = &resolver_patch {
+        if let Some((identity, patch)) = resolver_patch {
             drive::apply_resolver_patch(&notes, identity, patch, &mut target).await?;
         }
         if run_prepare
-            && let Err(abort) = drive::run_prepare(
+            && drive::run_prepare(
                 interceptor.as_ref(),
                 &notes,
                 &cancel,
@@ -2771,8 +2810,10 @@ async fn prepare_request(
                 &mut target,
             )
             .await
+            .map_err(|abort| abort.to_string())?
+            .cancelled
         {
-            return Err(abort.to_string());
+            return Ok(false);
         }
         params.sync_request_mirrors();
         // 续传声明 ephemeral 却未给大小：沿用库中已知大小，避免以「大小未知」续传。
@@ -2787,7 +2828,59 @@ async fn prepare_request(
             }
         }
     }
-    Ok(())
+    Ok(!params.cancel_token.is_cancelled())
+}
+
+// Worker failures follow prior progress frames; the synchronous actor-side
+// refusal uses fail_resume directly because it has no worker or queued probe.
+async fn prepared_for_transfer(
+    params: &mut DownloadParams,
+    first_run: bool,
+    patch: Option<&(String, crate::intercept::RequestPatch)>,
+    http_fallback: bool,
+    fallback_name: Option<&mut String>,
+) -> bool {
+    let message =
+        match prepare_request(params, first_run, patch, http_fallback, fallback_name).await {
+            Ok(false) => return false,
+            Ok(true) if params.spec.missing_browser_body && !params.spec.is_get_like() => {
+                downloader::POST_ONLY_RESUME_MESSAGE.to_owned()
+            }
+            Ok(true) if !params.spec.can_send_body_to(&params.url) => {
+                downloader::RequestSpec::CAPTURED_BODY_ORIGIN_MISMATCH.to_owned()
+            }
+            Ok(true) => return true,
+            Err(message) => message,
+        };
+    match params
+        .db
+        .record_worker_failure(&params.task_id, &message, &params.cancel_token)
+        .await
+    {
+        Ok(Some(task)) => {
+            if params
+                .progress_tx
+                .send(ProgressUpdate {
+                    task_id: task.task_id,
+                    downloaded_bytes: task.downloaded_bytes,
+                    total_bytes: task.total_bytes,
+                    status: 4,
+                    error_message: message,
+                    file_name: task.file_name,
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+            {
+                tracing::debug!("download progress receiver closed");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            crate::logger::report_error("download-manager", "record worker failure", &error)
+        }
+    }
+    false
 }
 
 async fn run_http_family_task(run: HttpFamilyRun) {
@@ -2811,14 +2904,51 @@ async fn run_http_family_task(run: HttpFamilyRun) {
     let panic_db = params.db.clone();
     let panic_progress_tx = params.progress_tx.clone();
     let mut params = params;
+    // The playlist probe is GET-only. Keep the original transaction apart
+    // until the probe tells us whether the actual downloader is HTTP.
+    let hls_request = hls_discard.as_ref().map(|_| {
+        (
+            std::mem::take(&mut params.spec.method),
+            params.spec.body.take(),
+            std::mem::take(&mut params.spec.missing_browser_body),
+        )
+    });
+    // HLS hooks prepare the probe, not the HTTP transaction. Save the
+    // unpatched inputs only when a plugin can actually change them.
+    let hls_inputs = (hls_request.is_some()
+        && (resolver_patch.is_some()
+            || crate::intercept::wants(
+                params.interceptor.as_ref(),
+                crate::intercept::InterceptStage::Prepare,
+            )))
+    .then(|| {
+        (
+            params.url.clone(),
+            params.spec.clone(),
+            params.segment_count,
+            params.connection_cap,
+            params.hint_file_size,
+            params.range_verified,
+            params.client.clone(),
+            params.proxy_config.clone(),
+            params.auto_proxy.clone(),
+        )
+    });
     // 拦截阶段的插件请求跟随任务出口（Prepare 用起跑出口；改道 / PAC 后再同步一次）。
     crate::intercept::sync_egress(&params);
     // HTML saves replay the stored request, without resolver or Prepare patches.
-    if !html_only
-        && !use_ed2k
-        && let Err(message) = prepare_request(&mut params, prelude.is_some(), resolver_patch).await
+    let first_run = prelude.is_some();
+    if params.cancel_token.is_cancelled()
+        || (!use_ed2k
+            && !prepared_for_transfer(
+                &mut params,
+                first_run,
+                resolver_patch.as_ref().filter(|_| !html_only),
+                hls_http_fallback,
+                None,
+            )
+            .await)
     {
-        persist_task_failure(&task_id, message, &panic_db, &panic_progress_tx).await;
         finish_worker_reservation(checksum_prelude.as_ref()).await;
         send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
         return;
@@ -2843,7 +2973,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
     // 被取消时直接放行，由下载器在自己的取消检查点走正常终态。
     // 站点规则：最终链接若命中另一条规则则整体改道，此时出口已由规则决定，不再套 PAC。
     let rule_decided = !use_ed2k && crate::rule_route::apply(&mut params).await;
-    let pac_proxy = if use_ed2k || rule_decided {
+    let mut pac_proxy = if use_ed2k || rule_decided {
         None
     } else {
         let cancel = params.cancel_token.clone();
@@ -2930,13 +3060,86 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                     .catch_unwind()
                     .await
             } else if let Some(discard) = &hls_discard {
-                let hls_result =
-                    std::panic::AssertUnwindSafe(hls_downloader::run_hls_download(params, discard))
-                        .catch_unwind()
-                        .await;
+                let browser_post = hls_request
+                    .as_ref()
+                    .is_some_and(|(method, _, _)| *method == reqwest::Method::POST);
+                let hls_result = std::panic::AssertUnwindSafe(hls_downloader::run_hls_download(
+                    params,
+                    discard,
+                    browser_post,
+                ))
+                .catch_unwind()
+                .await;
                 match hls_result {
                     Ok(Some(mut fallback_params)) => {
-                        match reserve_non_hls_file_name(&mut fallback_params, &reserved_set).await {
+                        if let Some((url, spec, segments, cap, hint, range, client, proxy, auto)) =
+                            hls_inputs
+                        {
+                            // A resolver target that was itself probed and rejected
+                            // as HLS is already confirmed as an HTTP endpoint.
+                            if resolver_patch
+                                .as_ref()
+                                .and_then(|(_, patch)| patch.url.as_deref())
+                                != Some(fallback_params.url.as_str())
+                            {
+                                fallback_params.url = url;
+                            }
+                            fallback_params.spec = spec;
+                            fallback_params.segment_count = segments;
+                            fallback_params.connection_cap = cap;
+                            fallback_params.hint_file_size = hint;
+                            fallback_params.range_verified = range;
+                            fallback_params.client = client;
+                            fallback_params.proxy_config = proxy;
+                            fallback_params.auto_proxy = auto;
+                            fallback_params.sync_request_mirrors();
+                            crate::intercept::sync_egress(&fallback_params);
+                        }
+                        let mut fallback_name = String::new();
+                        if let Some((method, body, missing)) = hls_request {
+                            fallback_params.spec.method = method;
+                            fallback_params.spec.body = body;
+                            fallback_params.spec.missing_browser_body = missing;
+                            if !prepared_for_transfer(
+                                &mut fallback_params,
+                                first_run,
+                                resolver_patch.as_ref(),
+                                true,
+                                first_run.then_some(&mut fallback_name),
+                            )
+                            .await
+                            {
+                                drop(reservation);
+                                finish_worker_reservation(checksum_prelude.as_ref()).await;
+                                send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen))
+                                    .await;
+                                return;
+                            }
+                            if !fallback_params.spec.is_get_like() {
+                                fallback_params.is_resume = false;
+                                fallback_params.hint_file_size = 0;
+                            }
+                        }
+                        if resolver_patch.is_some()
+                            || crate::intercept::wants(
+                                fallback_params.interceptor.as_ref(),
+                                crate::intercept::InterceptStage::Prepare,
+                            )
+                        {
+                            pac_proxy = if crate::rule_route::apply(&mut fallback_params).await {
+                                None
+                            } else {
+                                crate::pac_route::apply(&mut fallback_params, pac_routing).await
+                            };
+                            crate::intercept::sync_egress(&fallback_params);
+                        }
+                        match reserve_non_hls_file_name(
+                            &mut fallback_params,
+                            &reserved_set,
+                            &fallback_name,
+                        )
+                        .await
+                        {
                             Ok(fallback_reservation) => {
                                 reservation = claim_worker_reservation(
                                     checksum_prelude.as_ref(),
@@ -3206,6 +3409,8 @@ fn due_schedule_actions<'a>(
 pub struct NewTaskSpec {
     /// 下载 URL（http/https/ftp/magnet/ed2k/…）。
     pub url: String,
+    /// Pre-redirect browser URL, used only to select and inform a resolver.
+    pub browser_original_url: Option<String>,
     /// 保存目录。
     pub save_dir: String,
     /// 文件名（空 = 探测/URL 推断）。
@@ -3370,6 +3575,8 @@ struct PreparedTask {
     db_url: String,
     /// 展示用原始来源（thunder 原链接 / 种子任务的 http 来源）；空 = 无。
     origin_url: String,
+    browser_original_url: Option<String>,
+    resolver_multi_only: bool,
     save_dir: String,
     file_name: String,
     /// hint 稍后下载任务的 URL 推断占位名及其「推断」标记；随创建行一并落库。
@@ -3452,6 +3659,8 @@ impl PreparedTask {
             referrer: &self.referrer,
             extra_headers_json: &self.extra_headers_json,
             origin_url: &self.origin_url,
+            browser_original_url: self.browser_original_url.as_deref(),
+            resolver_multi_only: self.resolver_multi_only,
             audio_url: self
                 .audio_url
                 .as_deref()
@@ -3524,6 +3733,7 @@ struct SiteAuthSession {
 enum CreationAnnounce {
     /// 单个创建：每个任务一条 [`EngineEvent::TaskChanged`]（建组/裂变抑制时不发）。
     Single,
+    SingleManifest,
     /// 批量创建：整批一条 [`EngineEvent::TasksChanged`]。
     Batch,
 }
@@ -3543,11 +3753,24 @@ pub struct GroupItemSpec {
     pub size: i64,
 }
 
+fn is_browser_redirect(original: &str, url: &str) -> bool {
+    fn http_url(raw: &str) -> Option<reqwest::Url> {
+        let parsed = reqwest::Url::parse(raw).ok()?;
+        (matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some())
+            .then_some(parsed)
+    }
+    original.len() <= 8192
+        && http_url(original)
+            .zip(http_url(url))
+            .is_some_and(|(first, last)| first != last)
+}
+
 /// [`DownloadManager::create_task_group`] 的建组请求（B3 契约）。
 #[derive(Clone, Default)]
 pub struct CreateGroupSpec {
     /// 原始分享/清单链接（组行 `source_url`，展示/复制用）。
     pub source_url: String,
+    pub browser_original_url: Option<String>,
     /// 组名（`task_groups.name`；仅用于显示，不参与目录）。成员共享公共目录时由引擎改用
     /// 该目录名。
     pub group_name: String,
@@ -3712,6 +3935,7 @@ struct QueuedTask {
     source_url: String,
     /// resolver 下发的请求补丁（`(插件 ID, 补丁)`），每次运行起跑前应用。
     resolver_patch: Option<(String, crate::intercept::RequestPatch)>,
+    browser_request_origin: Option<Arc<reqwest::Url>>,
 }
 
 impl QueuedTask {
@@ -3745,6 +3969,7 @@ impl QueuedTask {
             resolver_item: String::new(),
             source_url: String::new(),
             resolver_patch: None,
+            browser_request_origin: None,
         }
     }
 }
@@ -3825,6 +4050,16 @@ impl PendingQueue {
     fn push_front(&mut self, queued: QueuedTask) {
         self.counts.add(&queued);
         self.items.push_front(queued);
+    }
+
+    fn reload_edited_task_on_start(&mut self, task_id: &str) {
+        if let Some(queued) = self
+            .items
+            .iter_mut()
+            .find(|queued| queued.task_id == task_id)
+        {
+            queued.is_resume = true;
+        }
     }
 
     /// 队首（仅测试：断言 FIFO 头部）。
@@ -4252,6 +4487,14 @@ fn manifest_item_to_info(item: crate::plugin::ManifestItem) -> crate::model::Man
 /// ephemeral 走 skip-probe hint 路径。
 #[cfg(feature = "plugins")]
 fn apply_resolve_to_queued(queued: &mut QueuedTask, res: crate::plugin::ResolveResult) {
+    if res.reset_browser_request {
+        queued.method = None;
+        queued.body = None;
+        queued.cookies.clear();
+        queued.referrer.clear();
+        queued.extra_headers.clear();
+    }
+    queued.browser_request_origin = res.browser_request_origin;
     if !res.url.is_empty() {
         queued.url = res.url;
     }
@@ -4946,8 +5189,9 @@ impl DownloadManager {
     async fn plugin_bind_resolver(
         &self,
         url: &str,
+        browser_original_url: Option<&str>,
         explicit: &str,
-        group_id: &str,
+        manifest_member: bool,
         resolver_item: &str,
     ) -> (String, bool, bool) {
         let Some(pm) = &self.plugin_manager else {
@@ -4962,16 +5206,19 @@ impl DownloadManager {
             }
             return (explicit.to_owned(), false, !available);
         }
-        let group_member = !group_id.is_empty() && !resolver_item.is_empty();
-        let (identity, pending) = self.plugin_auto_resolver(url, group_member).await;
+        let group_member = manifest_member && !resolver_item.is_empty();
+        let (identity, pending) = self
+            .plugin_auto_resolver(url, browser_original_url, group_member)
+            .await;
         (identity, pending, false)
     }
     #[cfg(not(feature = "plugins"))]
     async fn plugin_bind_resolver(
         &self,
         _url: &str,
+        _browser_original_url: Option<&str>,
         _explicit: &str,
-        _group_id: &str,
+        _manifest_member: bool,
         _resolver_item: &str,
     ) -> (String, bool, bool) {
         (String::new(), false, false)
@@ -4980,20 +5227,29 @@ impl DownloadManager {
     /// 没有显式绑定时的自动路由：任务组成员按预览同款规则 `match_multi_resolver`（保证
     /// 成员与清单同源），其余任务（含 RSS 二段解析条目）按 `route_resolver`。无命中为空串。
     #[cfg(feature = "plugins")]
-    async fn plugin_auto_resolver(&self, url: &str, group_member: bool) -> (String, bool) {
+    async fn plugin_auto_resolver(
+        &self,
+        url: &str,
+        browser_original_url: Option<&str>,
+        group_member: bool,
+    ) -> (String, bool) {
         let Some(pm) = &self.plugin_manager else {
             return (String::new(), false);
         };
         if group_member {
             return (
-                pm.match_multi_resolver(url).await.unwrap_or_default(),
+                pm.match_captured_multi_resolver(url, browser_original_url)
+                    .await
+                    .unwrap_or_default(),
                 false,
             );
         }
-        pm.route_resolver(url).await.map_or_else(
-            || (String::new(), false),
-            |route| (route.identity, route.choice_pending),
-        )
+        pm.route_captured_resolver(url, browser_original_url)
+            .await
+            .map_or_else(
+                || (String::new(), false),
+                |route| (route.identity, route.choice_pending),
+            )
     }
 
     /// 二段解析任务（`resolver_item` 非空）的绑定为空（旧版 fail-closed 建档、卸载清绑定、
@@ -5013,8 +5269,19 @@ impl DownloadManager {
                 return None;
             }
         };
+        let (original, multi_only) = match self.db.resolver_rebind_context(task_id).await {
+            Ok(original) => original,
+            Err(error) => {
+                crate::logger::report_error(
+                    "download-manager",
+                    "load second-stage browser URL",
+                    &error,
+                );
+                return None;
+            }
+        };
         let (identity, _) = self
-            .plugin_auto_resolver(&task.url, !task.group_id.is_empty())
+            .plugin_auto_resolver(&task.url, original.as_deref(), multi_only)
             .await;
         if identity.is_empty() {
             return None;
@@ -5054,8 +5321,14 @@ impl DownloadManager {
         user_agent: String,
         extra_headers: HashMap<String, String>,
     ) {
-        let rx =
-            self.spawn_resolve_preview(url.clone(), cookies, referrer, user_agent, extra_headers);
+        let rx = self.spawn_resolve_preview(
+            url.clone(),
+            None,
+            cookies,
+            referrer,
+            user_agent,
+            extra_headers,
+        );
         let sink = self.sink.clone();
         tokio::spawn(async move {
             let outcome = rx.await.unwrap_or_else(|_| {
@@ -5083,6 +5356,7 @@ impl DownloadManager {
     pub fn spawn_resolve_preview(
         &self,
         url: String,
+        browser_original_url: Option<String>,
         cookies: String,
         referrer: String,
         user_agent: String,
@@ -5098,7 +5372,12 @@ impl DownloadManager {
         };
         let handle = pm.runtime_handle();
         handle.spawn(async move {
-            let Some(identity) = pm.match_multi_resolver(&url).await else {
+            let browser_original_url =
+                browser_original_url.filter(|original| is_browser_redirect(original, &url));
+            let Some(identity) = pm
+                .match_captured_multi_resolver(&url, browser_original_url.as_deref())
+                .await
+            else {
                 if tx.send(ResolvePreviewOutcome::empty()).is_err() {
                     // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
                     tracing::debug!("download-manager notification receiver closed");
@@ -5106,6 +5385,7 @@ impl DownloadManager {
                 return;
             };
             let req = crate::plugin::ResolveRequest {
+                browser_original_url,
                 task_id: String::new(),
                 url: url.clone(),
                 auth_ref: String::new(),
@@ -5151,6 +5431,7 @@ impl DownloadManager {
     pub fn spawn_resolve_preview(
         &self,
         _url: String,
+        _browser_original_url: Option<String>,
         _cookies: String,
         _referrer: String,
         _user_agent: String,
@@ -5200,7 +5481,12 @@ impl DownloadManager {
                     ResolverReselect::No => false,
                     ResolverReselect::Pending => true,
                     ResolverReselect::IfSuperseded => {
-                        pm.bound_resolver_superseded(&req.url, &identity).await
+                        pm.bound_resolver_superseded(
+                            &req.url,
+                            req.browser_original_url.as_deref(),
+                            &identity,
+                        )
+                        .await
                     }
                 };
             if reselect_now {
@@ -5208,6 +5494,7 @@ impl DownloadManager {
                     c = pm.choose_task_resolver(
                         &task_id,
                         &req.url,
+                        req.browser_original_url.as_deref(),
                         &identity,
                         unattended,
                         selector.as_ref(),
@@ -5312,6 +5599,24 @@ impl DownloadManager {
                     )
                 });
                 egress = replacement_egress;
+            }
+            if let Ok(Some(res)) = &mut result
+                && res.matched_browser_original_url
+            {
+                let primary = res
+                    .request
+                    .as_ref()
+                    .and_then(|patch| patch.url.as_deref())
+                    .or_else(|| (!res.url.is_empty()).then_some(res.url.as_str()))
+                    .unwrap_or(&subject_url);
+                let primary = reqwest::Url::parse(primary).ok();
+                res.reset_browser_request = !reqwest::Url::parse(&subject_url)
+                    .ok()
+                    .zip(primary.as_ref())
+                    .is_some_and(|(source, target)| {
+                        crate::credential_scope::same_origin(&source, target)
+                    });
+                res.browser_request_origin = primary.map(Arc::new);
             }
             if tx
                 .send(ResolveOutcome {
@@ -5810,6 +6115,7 @@ impl DownloadManager {
                 resolver_item,
                 source_url: task.url.clone(),
                 resolver_patch: None,
+                browser_request_origin: None,
             };
             self.begin_resolve_start(new_queued).await;
             self.send_tasks_snapshot().await;
@@ -5971,6 +6277,7 @@ impl DownloadManager {
                 resolver_item: mother_resolver_item,
                 source_url: task.url.clone(),
                 resolver_patch: None,
+                browser_request_origin: None,
             };
             self.begin_resolve_start(mother_queued).await;
 
@@ -6005,6 +6312,7 @@ impl DownloadManager {
                     resolver_item: sib.resolver_item,
                     source_url: task.url.clone(),
                     resolver_patch: None,
+                    browser_request_origin: None,
                 };
                 self.enqueue_persisted_task(sib_queued, true).await;
             }
@@ -6225,6 +6533,9 @@ impl DownloadManager {
     #[cfg(feature = "plugins")]
     async fn begin_resolve_start(&mut self, queued: QueuedTask) {
         let task_id = queued.task_id.clone();
+        let Ok(browser_original_url) = self.load_browser_original_url(&task_id).await else {
+            return;
+        };
         let identity = queued.resolver_plugin_id.clone();
         // 占位插入 active_tasks（用原始 url 算 is_bt，真实 generation/cancel_token）：
         // resolve 期间任务可被 pause/cancel 触达、正确占并发计数；再入时被覆盖。
@@ -6246,6 +6557,7 @@ impl DownloadManager {
             },
         );
         let req = crate::plugin::ResolveRequest {
+            browser_original_url,
             task_id: task_id.clone(),
             url: queued.url.clone(),
             auth_ref: String::new(),
@@ -6404,6 +6716,9 @@ impl DownloadManager {
                 return;
             }
         };
+        let Ok(browser_original_url) = self.load_browser_original_url(task_id).await else {
+            return;
+        };
         let (cookies, referrer, extra_headers) =
             match crate::task_edit::request_context(&self.db, &task).await {
                 Ok(context) => context,
@@ -6472,6 +6787,7 @@ impl DownloadManager {
             },
         );
         let req = crate::plugin::ResolveRequest {
+            browser_original_url,
             task_id: task_id.to_string(),
             url: task.url.clone(),
             auth_ref: String::new(),
@@ -6501,6 +6817,21 @@ impl DownloadManager {
             reselect,
             resolve_token,
         );
+    }
+
+    #[cfg(feature = "plugins")]
+    async fn load_browser_original_url(&self, task_id: &str) -> Result<Option<String>, DbError> {
+        let original = self.db.browser_original_url(task_id).await;
+        if let Err(error) = &original {
+            persist_task_failure(
+                task_id,
+                format!("load browser redirect metadata: {error:#}"),
+                &self.db,
+                &self.progress_tx,
+            )
+            .await;
+        }
+        original
     }
 
     /// 检查任务是否仍处于"可自动重试的 error(4)"状态，供 actor loop 在自动
@@ -10588,10 +10919,16 @@ impl DownloadManager {
     /// 与 [`Self::create_tasks_batch`] 共用同一条「准备 → 落库 → 发布」流水线，
     /// 单个创建就是只含一项、无幂等记录的批次，创建事实以 `TaskChanged` 发布。
     pub async fn create_task(&mut self, spec: NewTaskSpec) -> Option<String> {
-        match self
-            .create_tasks_inner(None, vec![spec], CreationAnnounce::Single)
+        self.create_single_task(spec, CreationAnnounce::Single)
             .await
-        {
+    }
+
+    async fn create_single_task(
+        &mut self,
+        spec: NewTaskSpec,
+        announce: CreationAnnounce,
+    ) -> Option<String> {
+        match self.create_tasks_inner(None, vec![spec], announce).await {
             Ok(outcomes) => match outcomes.into_iter().next() {
                 Some(BatchItemOutcome::Created(task_id)) => Some(task_id),
                 Some(BatchItemOutcome::Rejected(reason)) => {
@@ -10772,7 +11109,14 @@ impl DownloadManager {
         let mut outcomes = Vec::with_capacity(specs.len());
         let mut prepared: Vec<PreparedTask> = Vec::with_capacity(specs.len());
         for spec in specs {
-            match self.prepare_new_task(spec, &mut context).await {
+            match self
+                .prepare_new_task(
+                    spec,
+                    &mut context,
+                    matches!(announce, CreationAnnounce::SingleManifest),
+                )
+                .await
+            {
                 PrepareOutcome::Ready(task) => {
                     context.note_accepted(&task);
                     outcomes.push(BatchItemOutcome::Created(task.task_id.clone()));
@@ -10846,9 +11190,11 @@ impl DownloadManager {
         &self,
         spec: NewTaskSpec,
         context: &mut CreateBatchContext,
+        single_manifest: bool,
     ) -> PrepareOutcome {
         let NewTaskSpec {
             mut url,
+            browser_original_url,
             save_dir,
             file_name,
             name_hint,
@@ -11032,8 +11378,16 @@ impl DownloadManager {
                 }
             }
         };
+        let browser_original_url = browser_original_url
+            .filter(|original| db_url == url && is_browser_redirect(original, &url));
         let (resolver_plugin_id, choice_pending, resolver_fail_closed) = self
-            .plugin_bind_resolver(&url, &explicit_resolver, &group_id, &resolver_item)
+            .plugin_bind_resolver(
+                &url,
+                browser_original_url.as_deref(),
+                &explicit_resolver,
+                single_manifest || !group_id.is_empty(),
+                &resolver_item,
+            )
             .await;
         // 二段解析任务（resolver_item 非空）不进入多插件选择：组成员由预览同款规则 / 显式
         // 绑定定案，RSS 条目沿用 `route_resolver` 的首选。
@@ -11106,6 +11460,7 @@ impl DownloadManager {
             url,
             db_url,
             origin_url,
+            browser_original_url,
             save_dir,
             file_name,
             provisional_name,
@@ -11126,6 +11481,7 @@ impl DownloadManager {
             body,
             audio_url,
             start_paused,
+            resolver_multi_only: single_manifest || !group_id.is_empty(),
             group_id,
             resolver_item,
             unattended_selection,
@@ -11150,7 +11506,7 @@ impl DownloadManager {
         announce: CreationAnnounce,
     ) {
         match announce {
-            CreationAnnounce::Single => {
+            CreationAnnounce::Single | CreationAnnounce::SingleManifest => {
                 if !self.suppress_bulk_broadcasts {
                     for task in tasks {
                         self.sink.emit(EngineEvent::TaskChanged(Box::new(task)));
@@ -11356,6 +11712,7 @@ impl DownloadManager {
             resolver_item,
             source_url: db_url,
             resolver_patch: None,
+            browser_request_origin: None,
         };
         self.enqueue_persisted_task(queued, has_resolver).await;
     }
@@ -12269,6 +12626,7 @@ impl DownloadManager {
             resolver_item: _,
             source_url,
             resolver_patch,
+            browser_request_origin,
         } = queued;
 
         // Four-tier segment count priority:
@@ -12655,7 +13013,9 @@ impl DownloadManager {
                 extra_headers.clone(),
                 body.clone(),
             );
+            spec.bind_captured_body(&source_url);
             spec.egress = egress_router;
+            spec.browser_request_origin = browser_request_origin;
             spec.site_request_headers = self.site_request_headers.clone();
             spec.explicit_user_agent = !user_agent.trim().is_empty();
 
@@ -13755,31 +14115,6 @@ impl DownloadManager {
         self.sync_queue_occupancy();
     }
 
-    /// 浏览器 POST 接管任务无法恢复：以 [`downloader::POST_ONLY_RESUME_MESSAGE`]
-    /// 落为失败并通知宿主（进度不清，用户回浏览器重新发起即可）。
-    async fn fail_post_only_resume(&mut self, task_id: &str, task: &TaskInfo) {
-        let msg = downloader::POST_ONLY_RESUME_MESSAGE;
-        if let Err(error) = self.db.update_task_status(task_id, 4, msg).await {
-            crate::logger::report_error("download-manager", "persist task state", &error);
-        }
-        self.sink.emit(EngineEvent::TaskProgress {
-            task_id: task_id.to_string(),
-            status: 4,
-            downloaded_bytes: task.downloaded_bytes,
-            total_bytes: task.total_bytes,
-            speed: 0,
-            file_name: task.file_name.clone(),
-            save_dir: task.save_dir.clone(),
-            url: task.url.clone(),
-            error_message: msg.to_string(),
-            upload_speed_bps: 0,
-            uploaded_bytes: task.uploaded_bytes,
-            seeding_status: task.seeding_status,
-            seeding_message: task.seeding_message.clone(),
-            seeding_time_secs: task.seeding_time_secs,
-        });
-    }
-
     /// Internal: actually spawn the resume (no concurrency check).
     async fn do_resume_task(&mut self, task_id: &str) {
         #[cfg(feature = "plugins")]
@@ -13874,12 +14209,55 @@ impl DownloadManager {
         #[cfg(feature = "plugins")]
         let plugin_resolved = plugin_applied.is_some();
         #[cfg(feature = "plugins")]
+        let reset_browser_request = plugin_applied
+            .as_ref()
+            .is_some_and(|result| result.reset_browser_request);
+        #[cfg(not(feature = "plugins"))]
+        let reset_browser_request = false;
+        // Verify credential ownership against the stored URL, before applying resolver overrides.
+        let (resume_cookies, resume_referrer, resume_extra_headers) = if reset_browser_request {
+            (String::new(), String::new(), HashMap::new())
+        } else {
+            match crate::task_edit::request_context(&self.db, &task).await {
+                Ok(context) => context,
+                Err(error) => {
+                    persist_task_failure(
+                        task_id,
+                        format!("load request credentials: {error:#}"),
+                        &self.db,
+                        &self.progress_tx,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        };
+        #[cfg(not(feature = "plugins"))]
+        let browser_request_origin = None;
+        #[cfg(feature = "plugins")]
+        let request_patch = plugin_applied
+            .as_ref()
+            .and_then(|result| result.request.as_ref());
+        #[cfg(feature = "plugins")]
+        let bodyless_override = request_patch
+            .and_then(|patch| patch.method.as_deref())
+            .is_some_and(|method| {
+                let method = method.trim();
+                method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
+            });
+        #[cfg(feature = "plugins")]
+        let replaces_body =
+            request_patch.is_some_and(|patch| patch.clear_body || patch.body.is_some());
+        #[cfg(not(feature = "plugins"))]
+        let (bodyless_override, replaces_body) = (false, false);
+        #[cfg(feature = "plugins")]
         let (
             plugin_patch,
             plugin_audio_url,
             plugin_ephemeral,
             plugin_total_bytes,
             plugin_range_supported,
+            browser_request_origin,
         ) = if let Some(res) = plugin_applied {
             if !res.url.is_empty() {
                 task.url = res.url;
@@ -13907,97 +14285,11 @@ impl DownloadManager {
                 res.ephemeral,
                 res.total_bytes.unwrap_or(0),
                 res.range_supported,
+                res.browser_request_origin,
             )
         } else {
-            (None, None, false, 0, false)
+            (None, None, false, 0, false, None)
         };
-
-        // 浏览器 POST 接管的任务：请求体（常含令牌）不落库。同一引擎生命周期内仍在内存的
-        // 请求事务（[`ReplayableRequest`]）原样重放并从 0 重下；不在（引擎已重启）时
-        // 改发 GET（HEAD + Range 探测）对只收 POST 的端点必然 405，对表单端点则会下到
-        // 错误内容，因此明确失败，提示回浏览器重新发起。插件 resolve 已给出新的请求
-        // （`plugin_resolved`）时不受此限。
-        #[cfg(feature = "plugins")]
-        let request_replaced = plugin_resolved && !html_only;
-        #[cfg(not(feature = "plugins"))]
-        let request_replaced = false;
-        let mut replay: Option<ReplayableRequest> = None;
-        if !request_replaced {
-            match self.db.load_task_request_method(task_id).await {
-                Ok(method) if !method.is_empty() => {
-                    match self
-                        .replayable_requests
-                        .get(task_id)
-                        .filter(|request| request.method == method)
-                    {
-                        Some(request) => {
-                            log_info!(
-                                "[manager] resume_task {}: replaying the captured {} request \
-                                 from the start (non-GET responses cannot be range-resumed)",
-                                task_id,
-                                method
-                            );
-                            replay = Some(request.clone());
-                        }
-                        None => {
-                            log_info!(
-                                "[manager] resume_task {}: started by a {} request whose body is \
-                                 no longer available — refusing to resume",
-                                task_id,
-                                method
-                            );
-                            self.fail_post_only_resume(task_id, &task).await;
-                            return;
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => crate::logger::report_error(
-                    "download-manager",
-                    "load task request method",
-                    &error,
-                ),
-            }
-        }
-
-        // 恢复持久化的浏览器请求上下文：鉴权站点（cookie+token 双因子的 fnOS、
-        // 带 Authorization 的私有服务）缺它们 resume 必然 4xx。
-        // 旧任务（升级前创建）三者皆空 → 行为与既往完全一致。
-        let (resume_cookies, resume_referrer, resume_extra_headers) =
-            match crate::task_edit::request_context(&self.db, &task).await {
-                Ok(context) => context,
-                Err(error) => {
-                    persist_task_failure(
-                        task_id,
-                        format!("load request credentials: {error:#}"),
-                        &self.db,
-                        &self.progress_tx,
-                    )
-                    .await;
-                    return;
-                }
-            };
-
-        // resolver 的 extraHeaders / request 补丁在 run_http_family_task 起跑前应用；
-        // 这里的 resume_extra_headers 只来自 DB 中的基础请求上下文。
-        // Read actual segment count from DB.  0 means "auto" — the downloader
-        // will dynamically calculate the optimal count.
-        let seg_count: i32 = self.db.get_task_segments(task_id).await.unwrap_or_default();
-
-        // 域名单连接策略缓存覆盖（同 do_start_task）。
-        let seg_count = if seg_count != 1 && is_single_conn_domain(&task.url) {
-            log_info!(
-                "[manager] resume task {} 域名命中单连接缓存，强制 segments=1",
-                task_id
-            );
-            1
-        } else {
-            seg_count
-        };
-
-        self.generation += 1;
-        let spawn_gen = self.generation;
-        let cancel_token = CancellationToken::new();
 
         let use_ftp = !html_only && is_ftp_url(&task.url);
         let use_hls = !html_only && hls_downloader::is_hls_url(&task.url);
@@ -14020,6 +14312,29 @@ impl DownloadManager {
         let use_dash =
             !html_only && (dash_downloader::is_dash_url(&task.url) || audio_url.is_some());
         let use_bt = !html_only && is_bt_url(&task.url);
+        let use_ed2k = !html_only && is_ed2k_url(&task.url);
+
+        // resolver 的 extraHeaders / request 补丁在 run_http_family_task 起跑前应用；
+        // 这里的 resume_extra_headers 只来自 DB 中的基础请求上下文。
+        // Read actual segment count from DB.  0 means "auto" — the downloader
+        // will dynamically calculate the optimal count.
+        let seg_count: i32 = self.db.get_task_segments(task_id).await.unwrap_or_default();
+
+        // 域名单连接策略缓存覆盖（同 do_start_task）。
+        let seg_count = if seg_count != 1 && is_single_conn_domain(&task.url) {
+            log_info!(
+                "[manager] resume task {} 域名命中单连接缓存，强制 segments=1",
+                task_id
+            );
+            1
+        } else {
+            seg_count
+        };
+
+        self.generation += 1;
+        let spawn_gen = self.generation;
+        let cancel_token = CancellationToken::new();
+
         if use_bt && !self.bt_config.enabled {
             crate::log_warn!(
                 "[manager] cannot resume BT task {}: {}",
@@ -14031,7 +14346,6 @@ impl DownloadManager {
             self.park_bt_disabled_task(task_id).await;
             return;
         }
-        let use_ed2k = !html_only && is_ed2k_url(&task.url);
         use crate::file_exists::ExistsDecision;
         let decision = if use_bt || html_only {
             ExistsDecision::None
@@ -14069,6 +14383,64 @@ impl DownloadManager {
                 }
             }
         };
+
+        let interceptor = if html_only || use_bt {
+            crate::intercept::noop()
+        } else {
+            self.task_interceptor(task_id, &source_url, &task.url).await
+        };
+        let mut missing_browser_body = false;
+        let mut replay = None;
+        if !use_bt
+            && !use_ed2k
+            && !use_ftp
+            && (use_hls || !use_dash)
+            && !reset_browser_request
+            && !bodyless_override
+        {
+            match self.db.load_task_request_method(task_id).await {
+                Ok(method) if !method.is_empty() => {
+                    replay = if replaces_body {
+                        Some(ReplayableRequest { method, body: None })
+                    } else if let Some(request) = self
+                        .replayable_requests
+                        .get(task_id)
+                        .filter(|request| request.method == method)
+                    {
+                        Some(request.clone())
+                    } else {
+                        if !use_hls
+                            && !crate::intercept::wants(
+                                interceptor.as_ref(),
+                                crate::intercept::InterceptStage::Prepare,
+                            )
+                        {
+                            fail_resume(
+                                &self.db,
+                                self.sink.as_ref(),
+                                task_id,
+                                downloader::POST_ONLY_RESUME_MESSAGE,
+                            )
+                            .await;
+                            return;
+                        }
+                        missing_browser_body = true;
+                        Some(ReplayableRequest { method, body: None })
+                    };
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    fail_resume(
+                        &self.db,
+                        self.sink.as_ref(),
+                        task_id,
+                        &format!("load task request method: {error:#}"),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
 
         // Insert placeholder entry (handle filled in after tokio::spawn).
         self.active_tasks.insert(
@@ -14547,7 +14919,8 @@ impl DownloadManager {
             };
             // 重放非 GET 请求事务：探测发出的就是那唯一一次提交（单请求探测，响应即数据
             // 连接），库里的大小属于上一次响应，不能当 hint 跳过它。
-            let resume_hint = if replay.is_some() { 0 } else { resume_hint };
+            let restart_http_request = is_plain_http && replay.is_some();
+            let resume_hint = if restart_http_request { 0 } else { resume_hint };
 
             // 多 CDN 聚合输入与主请求使用同一份恢复 UA。
             let cdn = self.cdn_task_input(task.ignore_tls_errors, &task_proxy, &resume_user_agent);
@@ -14575,11 +14948,6 @@ impl DownloadManager {
                 crate::file_exists::OverwritePolicy::Never
             };
             let support = ask_support(&task.url, audio_url.is_some(), replay.is_some());
-            let interceptor = if html_only {
-                crate::intercept::noop()
-            } else {
-                self.task_interceptor(&tid, &source_url, &task.url).await
-            };
             let run_meta = crate::intercept::RunMeta {
                 proxy_url: task.proxy_url.clone(),
                 ignore_tls_errors: task.ignore_tls_errors,
@@ -14597,7 +14965,7 @@ impl DownloadManager {
                 segment_count: seg_count,
                 // 重放的非 GET 事务从 0 重下（`is_resume: false` → 截断临时文件、不复用
                 // 上一次响应的大小与 validator），理由见 [`ReplayableRequest`]。
-                is_resume: !fresh && replay.is_none(),
+                is_resume: !fresh && !restart_http_request,
                 db: self.db.clone(),
                 client: task_client,
                 progress_tx: self.progress_tx.clone(),
@@ -14612,9 +14980,6 @@ impl DownloadManager {
                 selector: self.selector.clone(),
                 checksum: task.checksum,
                 extra_headers: resume_extra_headers.clone(),
-                // 请求体不落库：非 GET 任务只有在内存仍有请求事务（`replay`）时走到这里，
-                // 其余已在体首以 POST_ONLY_RESUME_MESSAGE 失败。cookies/referrer/
-                // extra_headers 从 DB 恢复，保住鉴权站点的 resume。
                 spec: {
                     let (method, body) = match replay {
                         Some(request) => (Some(request.method), request.body),
@@ -14627,7 +14992,10 @@ impl DownloadManager {
                         resume_extra_headers,
                         body,
                     );
+                    spec.bind_captured_body(&source_url);
+                    spec.missing_browser_body = missing_browser_body;
                     spec.egress = egress_router;
+                    spec.browser_request_origin = browser_request_origin;
                     spec.site_request_headers = self.site_request_headers.clone();
                     spec.explicit_user_agent = !persisted_ua.trim().is_empty();
                     spec
@@ -17477,6 +17845,7 @@ impl DownloadManager {
             };
             self.create_task(NewTaskSpec {
                 url: spec.source_url.clone(),
+                browser_original_url: spec.browser_original_url.clone(),
                 save_dir,
                 file_name: item.file_name.clone(),
                 segments: spec.segments,
@@ -17534,34 +17903,33 @@ impl DownloadManager {
         };
         // 清单条目归产出清单的插件：未显式给出时按预览同款规则选 multi resolver（与组成员
         // 一致），不走普通任务的 `route_resolver`，免得交给不认识该条目标识的插件。
-        #[cfg(feature = "plugins")]
-        let resolver_plugin_id =
-            if spec.resolver_plugin_id.is_empty() && !item.resolver_item.is_empty() {
-                self.plugin_auto_resolver(&spec.source_url, true).await.0
-            } else {
-                spec.resolver_plugin_id.clone()
-            };
-        #[cfg(not(feature = "plugins"))]
-        let resolver_plugin_id = spec.resolver_plugin_id.clone();
-        self.create_task(NewTaskSpec {
-            url: spec.source_url.clone(),
-            save_dir,
-            file_name: item.file_name.clone(),
-            segments: spec.segments,
-            cookies: spec.cookies.clone(),
-            referrer: spec.referrer.clone(),
-            hint_file_size: item.size,
-            proxy_url: spec.proxy_url.clone(),
-            user_agent: spec.user_agent.clone(),
-            queue_id: spec.queue_id.clone(),
-            ignore_tls_errors: spec.ignore_tls_errors,
-            extra_headers: spec.extra_headers.clone(),
-            start_paused: spec.start_paused,
-            resolver_item: item.resolver_item.clone(),
-            resolver_plugin_id,
-            category_route,
-            ..Default::default()
-        })
+        let browser_original_url = spec
+            .browser_original_url
+            .as_deref()
+            .filter(|original| is_browser_redirect(original, &spec.source_url));
+        self.create_single_task(
+            NewTaskSpec {
+                url: spec.source_url.clone(),
+                browser_original_url: browser_original_url.map(str::to_owned),
+                save_dir,
+                file_name: item.file_name.clone(),
+                segments: spec.segments,
+                cookies: spec.cookies.clone(),
+                referrer: spec.referrer.clone(),
+                hint_file_size: item.size,
+                proxy_url: spec.proxy_url.clone(),
+                user_agent: spec.user_agent.clone(),
+                queue_id: spec.queue_id.clone(),
+                ignore_tls_errors: spec.ignore_tls_errors,
+                extra_headers: spec.extra_headers.clone(),
+                start_paused: spec.start_paused,
+                resolver_item: item.resolver_item.clone(),
+                resolver_plugin_id: spec.resolver_plugin_id.clone(),
+                category_route,
+                ..Default::default()
+            },
+            CreationAnnounce::SingleManifest,
+        )
         .await
     }
 
@@ -17927,7 +18295,32 @@ impl DownloadManager {
         if t.url == decoded_new {
             return Ok(());
         }
-        if let Err(e) = self.db.update_task_url(task_id, &decoded_new).await {
+        #[cfg(feature = "plugins")]
+        let replacement_resolver = if self
+            .db
+            .browser_original_url(task_id)
+            .await
+            .map_err(|error| format!("db: {error:#}"))?
+            .is_some()
+        {
+            Some(self.plugin_auto_resolver(&decoded_new, None, false).await)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "plugins"))]
+        let replacement_resolver: Option<(String, bool)> = None;
+        if let Err(e) = self
+            .db
+            .update_task_url(
+                task_id,
+                &t.url,
+                &decoded_new,
+                replacement_resolver
+                    .as_ref()
+                    .map(|(identity, pending)| (identity.as_str(), *pending)),
+            )
+            .await
+        {
             log_info!("[manager] change_task_url {} db error: {}", task_id, e);
             return Err(format!("db: {e}"));
         }
@@ -17961,6 +18354,7 @@ impl DownloadManager {
         self.auto_failover_attempts.remove(task_id);
         // 换上的是普通链接（库里的非 GET 方法已随换源清空）：旧表单事务不再适用。
         self.replayable_requests.remove(task_id);
+        self.pending_queue.reload_edited_task_on_start(task_id);
         log_info!(
             "[manager] change_task_url {}: '{}' -> '{}'",
             task_id,
@@ -19631,6 +20025,7 @@ mod tests {
                 resolver_item: String::new(),
                 source_url: String::new(),
                 resolver_patch: None,
+                browser_request_origin: None,
             }
         }
 
@@ -22327,6 +22722,7 @@ mod tests {
             resolver_item: String::new(),
             source_url: String::new(),
             resolver_patch: None,
+            browser_request_origin: None,
         };
         let status_of = |db: &Db, id: &str| {
             let db = db.clone();
@@ -23863,6 +24259,45 @@ mod tests {
             .await
             .expect("connect fault injector");
         (dir, db, injector)
+    }
+
+    #[cfg(feature = "plugins")]
+    #[tokio::test]
+    async fn browser_redirect_metadata_read_error_blocks_resolver_start_and_resume() {
+        let (dir, db, injector) = sqlite_fault_fixture("browser_redirect_read_failure").await;
+        for (id, status) in [("start", 0), ("resume", 2)] {
+            insert_task_at_status(&db, id, &dir.to_string_lossy(), "capture.bin", status).await;
+        }
+        sqlx::query("ALTER TABLE tasks RENAME COLUMN browser_original_url TO unavailable")
+            .execute(&injector)
+            .await
+            .expect("make redirect metadata unavailable");
+
+        let mut manager = sched_manager(&db, 1);
+        let start = db.load_task_by_id("start").await.unwrap().unwrap();
+        let mut queued = QueuedTask::for_resume(start);
+        queued.resolver_plugin_id = "test@redirect".to_owned();
+        manager.begin_resolve_start(queued).await;
+        manager
+            .begin_resolve_resume("resume", "test@redirect".to_owned())
+            .await;
+
+        let no_active_resolves =
+            manager.active_tasks.is_empty() && manager.pending_resolve.is_empty();
+        let start = db.load_task_by_id("start").await.unwrap().unwrap();
+        let resume = db.load_task_by_id("resume").await.unwrap().unwrap();
+        drop(manager);
+        injector.close().await;
+        db.pool().close().await;
+        std::fs::remove_dir_all(dir).expect("remove metadata read fault fixture");
+        assert!(no_active_resolves);
+        for task in [start, resume] {
+            assert_eq!(task.status, 4);
+            assert!(
+                task.error_message
+                    .contains("load browser redirect metadata")
+            );
+        }
     }
 
     #[tokio::test]
@@ -25498,6 +25933,7 @@ mod tests {
             resolver_item: String::new(),
             source_url: String::new(),
             resolver_patch: None,
+            browser_request_origin: None,
         })
         .await;
 

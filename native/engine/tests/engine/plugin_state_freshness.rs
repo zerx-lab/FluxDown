@@ -517,6 +517,7 @@ async fn preview_outcome_carries_producing_plugin_id() {
         .manager
         .spawn_resolve_preview(
             SHARE_URL.to_owned(),
+            None,
             String::new(),
             String::new(),
             String::new(),
@@ -533,6 +534,7 @@ async fn preview_outcome_carries_producing_plugin_id() {
         .manager
         .spawn_resolve_preview(
             "http://nothing.test/x".to_owned(),
+            None,
             String::new(),
             String::new(),
             String::new(),

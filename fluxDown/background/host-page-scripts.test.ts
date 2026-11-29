@@ -1,18 +1,10 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
 import type { NmhPortLike } from "@/utils/nmh-dedicated";
 
-/** 共享端口上的请求（`nmhCall`）与专用端口上的连接（`connectNative`）分别记录。 */
-const sharedCalls: Array<{ action: string; payload: unknown; timeoutMs: number | undefined }> = [];
+/** 共享端口与插件专用端口分别记录。 */
+const sharedCalls: Array<Record<string, unknown>> = [];
 const connections: Array<{ name: string; port: NmhPortLike & { sent: Array<Record<string, unknown>>; reply(data: object): void } }> = [];
 let sharedReply: { success: boolean; message?: string; data?: unknown } = { success: true };
-
-mock.module("@/utils/native-messaging", () => ({
-  NMH_NAME: "com.fluxdown.nmh",
-  nmhCall: async (action: string, payload: unknown, timeoutMs?: number) => {
-    sharedCalls.push({ action, payload, timeoutMs });
-    return sharedReply;
-  },
-}));
 // 与 sender.test.ts 共享同一进程内的 mock.module：这里必须列全 download-dispatch 的导出，
 // 否则 sender / breaker 等模块（已被先加载）重链接时会因缺失具名导出而报错。
 mock.module("@/utils/download-dispatch", () => ({
@@ -28,12 +20,20 @@ mock.module("@/utils/download-dispatch", () => ({
 mock.module("wxt/browser", () => ({
   browser: {
     runtime: {
+      sendMessage: async () => ({ ok: true }),
       connectNative(name: string) {
         const messageListeners: Array<(m: unknown) => void> = [];
         const port = {
           sent: [] as Array<Record<string, unknown>>,
-          postMessage(message: unknown) {
-            port.sent.push(message as Record<string, unknown>);
+          postMessage(message: Record<string, unknown>) {
+            if (message.action === "plugin_invoke") {
+              if (port.sent.length === 0) connections.push({ name, port });
+              port.sent.push(message);
+              return;
+            }
+            // Record the JSON that crosses the browser's Native Messaging boundary.
+            sharedCalls.push(JSON.parse(JSON.stringify(message)));
+            for (const listener of messageListeners) listener({ msg_id: message.msg_id, ...sharedReply });
           },
           disconnect() {},
           onMessage: { addListener: (l: (m: unknown) => void) => void messageListeners.push(l) },
@@ -43,15 +43,15 @@ mock.module("wxt/browser", () => ({
             for (const l of messageListeners) l({ success: true, msg_id: msgId, data });
           },
         };
-        connections.push({ name, port });
         return port;
       },
     },
   },
 }));
 
-// 必须在 mock.module 安装之后再加载 host（静态 import 会先于 mock 求值，host 会拿到真实的 wxt/browser 与 NMH）。
+// Dynamic imports let Bun install the wxt/browser mock before the real transport is loaded.
 const host = await import("./host");
+const { nmhSendDownloadRequest, nmhSendBatchDownloadRequest } = await import("@/utils/native-messaging");
 
 beforeEach(() => {
   sharedCalls.length = 0;
@@ -102,7 +102,7 @@ describe("page script requests use the shared port", () => {
     sharedReply = { success: false, message: "page script too large" };
     expect(await host.fetchPageScriptSource("a@x", "one")).toEqual({ ok: false, message: "page script too large" });
     expect(sharedCalls.map((c) => c.action)).toEqual(["page_scripts", "page_script_source"]);
-    expect(sharedCalls[1].payload).toEqual({ identity: "a@x", id: "one" });
+    expect(sharedCalls[1]).toMatchObject({ identity: "a@x", id: "one" });
     expect(connections).toHaveLength(0);
   });
 
@@ -119,4 +119,18 @@ describe("page script requests use the shared port", () => {
     expect(host.supportsPageScripts({ protocol: 1, connected: true, actions: ["page_scripts"] })).toBe(false);
     expect(host.supportsPageScripts({ protocol: 2, connected: false, actions: ["page_scripts"] })).toBe(false);
   });
+});
+
+test("desktop NMH serializes the first-hop URL separately from the replay URL", async () => {
+  const request = {
+    url: "https://cdn.invalid/replay",
+    browserOriginalUrl: "https://origin.invalid/start?token=local-only",
+    method: "POST",
+    body: { kind: "formData" as const, fields: { id: ["1"] } },
+  };
+  expect((await nmhSendDownloadRequest(request)).success).toBe(true);
+  expect((await nmhSendBatchDownloadRequest([request])).success).toBe(true);
+  expect(sharedCalls).toHaveLength(2);
+  expect(sharedCalls[0]).toMatchObject({ action: "download", ...request });
+  expect(sharedCalls[1]).toMatchObject({ action: "batch_download", items: [request] });
 });

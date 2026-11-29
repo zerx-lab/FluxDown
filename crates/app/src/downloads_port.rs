@@ -524,6 +524,7 @@ impl AgentDownloadsPort {
                             unattended: false,
                             hint_file_size: None,
                             name_hint: None,
+                            browser_original_url: None,
                             category_route: None,
                         })?,
                     )
@@ -798,6 +799,7 @@ fn preview_request(
     apply_basic_auth(&mut extra_headers, &request);
     fluxdown_protocol::ResolvePreviewRequest {
         url: request.url,
+        browser_original_url: None,
         cookies: request.cookies,
         referrer: request.referrer,
         user_agent: request.user_agent,

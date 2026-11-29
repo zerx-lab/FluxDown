@@ -90,6 +90,7 @@ defineInterceptors({
 | `url` | 最多 8 KiB，有效 URL，**同主机**，且**协议分类不得更改**（HTTP 保持为 HTTP，HLS 保持为 HLS……）。对于跨站重写，请使用解析器。 |
 | `method` | 仅限 HTTP 任务；不区分大小写；`OPTIONS` 被拒绝。 |
 | `body` / `clearBody` | 仅限 HTTP 任务。`body` 是 `{kind:"formData",fields}`、`{kind:"urlencoded",raw}` 或 `{kind:"raw",bytesB64,contentType?}`；`clearBody: true` 会将其移除。 |
+| | 改写 URL 时不得把浏览器捕获的请求体重放到另一个源（协议、主机或端口不同）。可清除或显式替换请求体，或改用 GET / HEAD。 |
 | `cookies` | 替换 cookie 字符串，并丢弃任何 `Cookie` 头。 |
 | `referrer` | 为空，或一个 http(s) URL。固定 Referer，使引擎自身的 Referer 推断功能不再修改它。 |
 | `userAgent` | 非空，不含控制字符。固定 User-Agent：引擎的反机器人 UA 切换、探测拒绝适配和机器人挑战规避功能将不再更改它。 |

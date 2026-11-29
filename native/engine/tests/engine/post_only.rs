@@ -3,6 +3,7 @@
 //! - 浏览器 POST 接管的任务按原 method + body 下载完成，且表单只向服务端提交一次；
 //! - 同一引擎内恢复 / 重试这类任务时按内存里的原请求事务重放，从 0 重下，不拼接上一次的残片；
 //! - 引擎重启后请求体已不在（不落库），恢复必须明确失败，且不得改发 HEAD / GET；
+//! - `.m3u8` 误判回退到 HTTP 时仍遵守 POST 重放契约；HTTP Prepare 可补齐正文或请求头；
 //! - 换源后任务按新地址的 GET 续传，不再当作 POST 任务；
 //! - 以 GET 建的任务撞上 `405 + Allow: OPTIONS, POST`，给出可读错误、不做无意义的重试。
 //!
@@ -28,6 +29,12 @@ use tokio::net::{TcpListener, TcpStream};
 const ZIP_BODY: &[u8] = b"PK\x03\x04 fake zip payload for the POST-only endpoint";
 const FORM: &str = "zipFileName=OneDrive.zip&files=%7B%22items%22%3A%5B%5D%7D";
 const ZIP_PATH: &str = "/transform/zip?cs=abc";
+const RENEWED_ZIP_PATH: &str = "/transform/zip?cs=renewed";
+const MISLEADING_HLS_PATH: &str = "/fallback.m3u8";
+const POST_ONLY_HLS_PATH: &str = "/post-only.m3u8";
+const PREPARED_ZIP_PATH: &str = "/transform/zip?cs=prepared";
+const PREPARED_FORM: &str = "zipFileName=Fresh.zip&token=prepared";
+const PREPARED_HLS_FALLBACK_PATH: &str = "/fallback.m3u8?token=prepared";
 /// 换源用的普通直链：GET 返回同一份内容。
 const PLAIN_PATH: &str = "/plain/OneDrive.zip";
 /// 表单端点：POST + 表单 → 303 到 [`SIGNED_PATH`]（服务端按表单签出直链的形态）。
@@ -85,6 +92,43 @@ fn zip_response(body: &[u8]) -> Vec<u8> {
     head
 }
 
+#[cfg(feature = "plugins")]
+fn media_response(path: &str, method: &str, request_body: &str) -> Option<Vec<u8>> {
+    let (content_type, body) = match path {
+        "/stream.m3u8" => (
+            "application/vnd.apple.mpegurl",
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n\
+             #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\nhls-video\n#EXT-X-ENDLIST\n",
+        ),
+        "/stream.mpd" => (
+            "application/dash+xml",
+            r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static"
+              mediaPresentationDuration="PT1S" minBufferTime="PT1S">
+              <Period duration="PT1S"><AdaptationSet contentType="video" mimeType="video/mp4">
+                <Representation id="v" bandwidth="100">
+                  <SegmentList><SegmentURL media="dash-video"/></SegmentList>
+                </Representation>
+              </AdaptationSet></Period>
+            </MPD>"#,
+        ),
+        "/init.mp4" => ("video/mp4", "init"),
+        "/hls-video" => ("video/mp4", "hls video"),
+        "/dash-video" => ("video/mp4", "dash video"),
+        _ => return None,
+    };
+    if method != "GET" || !request_body.is_empty() {
+        return None;
+    }
+    Some(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes(),
+    )
+}
+
 /// 模拟端点：打包地址只认 POST + 表单 → 200 zip，其余方法 → 405 `Allow: OPTIONS, POST`；
 /// [`FORM_PATH`] 的 POST + 表单 → 303 到 [`SIGNED_PATH`]（GET → 200 zip）；[`PLAIN_PATH`]
 /// 的 GET → 200 zip。`truncate_next_zip` 置位时下一个 zip 响应只发一半就断开。
@@ -93,6 +137,11 @@ async fn serve(mut stream: TcpStream, server: Arc<Server>) {
         return;
     };
     server.log.lock().unwrap().push(format!("{method} {path}"));
+    #[cfg(feature = "plugins")]
+    if let Some(response) = media_response(&path, &method, &body) {
+        let _ignored = stream.write_all(&response).await;
+        return;
+    }
     let zip = || {
         if server.truncate_next_zip.swap(false, Ordering::SeqCst) {
             zip_response(&ZIP_BODY[..ZIP_BODY.len() / 2])
@@ -125,8 +174,29 @@ async fn serve(mut stream: TcpStream, server: Arc<Server>) {
         response
     } else if path == PLAIN_PATH && method == "GET" {
         zip_response(ZIP_BODY)
-    } else if (path == ZIP_PATH && method == "POST" && body == FORM)
+    } else if path == MISLEADING_HLS_PATH && method == "GET" && body.is_empty() {
+        // It is safe to inspect this as an HLS candidate, but not to save it as the POST result.
+        let body = "signed-out response, not an HLS playlist";
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    } else if (matches!(
+        path.as_str(),
+        ZIP_PATH | RENEWED_ZIP_PATH | MISLEADING_HLS_PATH
+    ) && method == "POST"
+        && body == FORM)
+        || (path == POST_ONLY_HLS_PATH && method == "POST" && body == FORM)
+        || (path == PREPARED_ZIP_PATH && method == "POST" && body == PREPARED_FORM)
         || (path == SIGNED_PATH && method == "GET")
+        || (path == PREPARED_HLS_FALLBACK_PATH
+            && method == "POST"
+            && matches!(body.as_str(), FORM | PREPARED_FORM)
+            && head
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("x-prepared: fixture")))
     {
         zip()
     } else if path == FORM_PATH && method == "POST" && body == FORM {
@@ -151,12 +221,32 @@ struct Server {
     share_response: Mutex<Option<ShareResponse>>,
 }
 
+struct TestDir(std::path::PathBuf);
+
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cleanup {}: {error}", self.display());
+        }
+    }
+}
+
 struct Harness {
     engine: Engine,
     done_rx: tokio::sync::mpsc::Receiver<fluxdown_engine::download_manager::TaskDone>,
     addr: SocketAddr,
     server: Arc<Server>,
-    work_dir: std::path::PathBuf,
+    work_dir: TestDir,
 }
 
 async fn open_engine(
@@ -190,12 +280,12 @@ async fn open_engine(
 
 impl Harness {
     async fn new(name: &str) -> Self {
-        let work_dir =
-            std::env::temp_dir().join(format!("fluxdown_post_only_{name}_{}", std::process::id()));
-        if let Err(error) = tokio::fs::remove_dir_all(&work_dir).await {
-            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-        }
-        tokio::fs::create_dir_all(&work_dir).await.unwrap();
+        let work_dir = std::env::temp_dir().join(format!(
+            "fluxdown_post_only_{name}_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        tokio::fs::create_dir(&work_dir).await.unwrap();
+        let work_dir = TestDir(work_dir);
 
         let server = Arc::new(Server::default());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -296,12 +386,8 @@ impl Harness {
         self.server.log.lock().unwrap().clear();
     }
 
-    async fn cleanup(self) {
-        let work_dir = self.work_dir.clone();
-        drop(self);
-        if let Err(error) = tokio::fs::remove_dir_all(&work_dir).await {
-            eprintln!("cleanup {}: {error}", work_dir.display());
-        }
+    async fn cleanup(mut self) {
+        self.engine.manager.shutdown().await;
     }
 }
 
@@ -450,6 +536,361 @@ async fn resuming_a_post_task_after_restart_fails_clearly_without_sending_get() 
         h.requests()
     );
     h.cleanup().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn hls_misclassification_replays_post_only_while_body_is_available() {
+    for reboot in [false, true] {
+        let mut h = Harness::new("post_hls_fallback").await;
+        let mut spec = h.spec(Some("POST"), true);
+        spec.url = format!("http://{}{MISLEADING_HLS_PATH}", h.addr);
+        spec.file_name = "fallback.m3u8".into();
+        spec.hint_file_size = -1; // Do not start the paused task's background metadata probe.
+        let id = h.engine.manager.create_task(spec).await.unwrap();
+        if reboot {
+            h = h.restart_engine().await;
+        }
+        h.engine.manager.set_max_auto_retries(0);
+        h.engine.manager.resume_task(&id).await;
+        let row = h.finish(&id).await;
+
+        let probe = format!("GET {MISLEADING_HLS_PATH}");
+        if reboot {
+            assert_eq!(
+                (row.status, row.error_message.as_str()),
+                (4, POST_ONLY_RESUME_MESSAGE)
+            );
+            assert_eq!(h.requests(), [probe], "only the HLS classification probe");
+            assert!(!h.work_dir.join("fallback.m3u8").exists());
+            assert!(!h.work_dir.join(&row.file_name).exists());
+        } else {
+            assert_eq!(row.status, 3, "{}", row.error_message);
+            assert_eq!(h.output(&row).await, ZIP_BODY);
+            assert_eq!(h.requests(), [probe, format!("POST {MISLEADING_HLS_PATH}")]);
+        }
+        h.cleanup().await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn post_only_hls_candidate_falls_back_after_get_is_not_allowed() {
+    let mut h = Harness::new("post_hls_405").await;
+    let mut spec = h.spec(Some("POST"), true);
+    spec.url = format!("http://{}{POST_ONLY_HLS_PATH}", h.addr);
+    spec.hint_file_size = -1;
+    let id = h.engine.manager.create_task(spec).await.unwrap();
+
+    h.engine.manager.set_max_auto_retries(0);
+    h.engine.manager.resume_task(&id).await;
+    let row = h.finish(&id).await;
+    assert_eq!(row.status, 3, "{}", row.error_message);
+    assert_eq!(h.output(&row).await, ZIP_BODY);
+    assert_eq!(
+        h.requests(),
+        [
+            format!("GET {POST_ONLY_HLS_PATH}"),
+            format!("POST {POST_ONLY_HLS_PATH}"),
+        ]
+    );
+    h.cleanup().await;
+}
+
+#[cfg(feature = "plugins")]
+#[tokio::test(flavor = "current_thread")]
+async fn prepare_can_supply_a_new_post_body_after_restart() {
+    let mut h = Harness::new("post_prepare_after_restart").await;
+    let mut spec = h.spec(Some("POST"), true);
+    spec.hint_file_size = -1;
+    let id = h.engine.manager.create_task(spec).await.unwrap();
+    let mut h = h.restart_engine().await;
+
+    install_prepare(
+        &h,
+        &format!(
+            r#"globalThis.intercept = () => ({{
+                url: "http://{}{PREPARED_ZIP_PATH}",
+                body: {{ kind: "urlencoded", raw: "{PREPARED_FORM}" }}
+            }});"#,
+            h.addr
+        ),
+    )
+    .await;
+
+    h.engine.manager.set_max_auto_retries(0);
+    h.engine.manager.resume_task(&id).await;
+    let row = h.finish(&id).await;
+    assert_eq!(row.status, 3, "{}", row.error_message);
+    assert_eq!(h.output(&row).await, ZIP_BODY);
+    assert_eq!(h.requests(), [format!("POST {PREPARED_ZIP_PATH}")]);
+    h.cleanup().await;
+}
+
+#[cfg(feature = "plugins")]
+async fn install_prepare(h: &Harness, script: &str) {
+    let dir = h.work_dir.join("plugin_src");
+    tokio::fs::create_dir(&dir).await.unwrap();
+    tokio::fs::write(
+        dir.join("manifest.json"),
+        r#"{
+          "identity": "tester@post-prepare",
+          "name": "POST Prepare Test",
+          "version": "1.0.0",
+          "permissions": ["intercept"],
+          "interceptors": {
+            "match": { "urls": ["http://127.0.0.1*"] },
+            "entry": "intercept.js",
+            "stages": ["prepare"],
+            "onFailure": "fail"
+          }
+        }"#,
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(dir.join("intercept.js"), script)
+        .await
+        .unwrap();
+    let pm = h.engine.manager.plugin_manager().unwrap();
+    let plugin = pm.install_dev(&dir).await.unwrap();
+    pm.grant_consent(&plugin, &["intercept".into()], &[])
+        .await
+        .unwrap();
+    pm.set_enabled(&plugin, true).await.unwrap();
+}
+
+#[cfg(feature = "plugins")]
+#[tokio::test(flavor = "current_thread")]
+async fn hls_fallback_applies_http_prepare_to_the_original_post() {
+    for (case, path, reboot) in [
+        ("replace_missing_body", MISLEADING_HLS_PATH, true),
+        ("keep_captured_body", MISLEADING_HLS_PATH, false),
+        ("genuine_hls", "/stream.m3u8", false),
+    ] {
+        let mut h = Harness::new(case).await;
+        let mut spec = h.spec(Some("POST"), true);
+        spec.url = format!("http://{}{path}", h.addr);
+        spec.file_name = if path == MISLEADING_HLS_PATH {
+            "fallback.m3u8"
+        } else {
+            "stream.mp4"
+        }
+        .into();
+        spec.hint_file_size = -1;
+        spec.unattended_selection = true;
+        let id = h.engine.manager.create_task(spec).await.unwrap();
+        if reboot {
+            h = h.restart_engine().await;
+        }
+        let prepared_name = if reboot {
+            "fallback.mp4"
+        } else {
+            "prepared.zip"
+        };
+        let body_patch = if reboot {
+            format!(r#", body: {{ kind: "urlencoded", raw: "{PREPARED_FORM}" }}"#)
+        } else {
+            String::new()
+        };
+        install_prepare(
+            &h,
+            &format!(
+                r#"globalThis.intercept = (ctx) => {{
+                    if (ctx.task.protocol !== "http" || ctx.request.method !== "POST") return null;
+                    return {{
+                        url: ctx.request.url.replace("{MISLEADING_HLS_PATH}", "{PREPARED_HLS_FALLBACK_PATH}"),
+                        fileName: "{prepared_name}",
+                        setHeaders: {{ "X-Prepared": "fixture" }}{body_patch}
+                    }};
+                }};"#
+            ),
+        )
+        .await;
+
+        h.engine.manager.set_max_auto_retries(0);
+        h.engine.manager.resume_task(&id).await;
+        let row = h.finish(&id).await;
+        assert_eq!(row.status, 3, "{case}: {}", row.error_message);
+        let requests = h.requests();
+        if path == MISLEADING_HLS_PATH {
+            assert_eq!(row.file_name, prepared_name, "{case}");
+            assert_eq!(h.output(&row).await, ZIP_BODY);
+            assert_eq!(
+                requests,
+                [
+                    format!("GET {path}"),
+                    format!("POST {PREPARED_HLS_FALLBACK_PATH}")
+                ],
+                "{case}"
+            );
+        } else {
+            assert_eq!(h.output(&row).await, b"inithls video");
+            for path in [path, "/init.mp4", "/hls-video"] {
+                assert!(requests.contains(&format!("GET {path}")), "{requests:?}");
+            }
+            assert!(requests.iter().all(|request| request.starts_with("GET ")));
+        }
+        h.cleanup().await;
+    }
+}
+
+#[cfg(feature = "plugins")]
+#[tokio::test(flavor = "current_thread")]
+async fn hls_fallback_does_not_forward_the_original_post_body_to_another_port() {
+    let mut h = Harness::new("post_hls_cross_origin_prepare").await;
+    let other_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other_addr = other_origin.local_addr().unwrap();
+    assert_ne!(h.addr.port(), other_addr.port());
+
+    let mut spec = h.spec(Some("POST"), true);
+    spec.url = format!("http://{}{MISLEADING_HLS_PATH}", h.addr);
+    spec.file_name = "fallback.m3u8".into();
+    spec.hint_file_size = -1;
+    let id = h.engine.manager.create_task(spec).await.unwrap();
+    install_prepare(
+        &h,
+        &format!(
+            r#"globalThis.intercept = (ctx) => {{
+                if (ctx.task.protocol !== "http" || ctx.request.method !== "POST") return null;
+                return {{ url: "http://{other_addr}{ZIP_PATH}" }};
+            }};"#
+        ),
+    )
+    .await;
+
+    h.engine.manager.set_max_auto_retries(0);
+    h.engine.manager.resume_task(&id).await;
+    let row = tokio::select! {
+        biased;
+        conn = other_origin.accept() => {
+            panic!("Prepare must reject the cross-origin replay before connecting: {conn:?}");
+        }
+        row = h.finish(&id) => row,
+    };
+    assert_eq!(row.status, 4, "{}", row.error_message);
+    assert!(row.error_message.contains("body"), "{}", row.error_message);
+    assert_eq!(h.requests(), [format!("GET {MISLEADING_HLS_PATH}")]);
+    h.cleanup().await;
+}
+
+#[cfg(feature = "plugins")]
+#[tokio::test(flavor = "current_thread")]
+async fn browser_redirect_resolver_preserves_post_resume_contract() {
+    for (case, result, expected_path, media) in [
+        ("passthrough", "null".to_owned(), ZIP_PATH, None),
+        (
+            "post_method",
+            r#"{ url: ctx.url, request: { method: "POST" } }"#.to_owned(),
+            ZIP_PATH,
+            None,
+        ),
+        (
+            "same_origin",
+            format!("{{ url: ctx.url.replace('{ZIP_PATH}', '{RENEWED_ZIP_PATH}') }}"),
+            RENEWED_ZIP_PATH,
+            None,
+        ),
+        (
+            "same_origin_hls",
+            format!("{{ url: ctx.url.replace('{ZIP_PATH}', '/stream.m3u8') }}"),
+            "/stream.m3u8",
+            Some((
+                b"inithls video".as_slice(),
+                &["/init.mp4", "/hls-video"][..],
+            )),
+        ),
+        (
+            "same_origin_dash",
+            format!("{{ url: ctx.url.replace('{ZIP_PATH}', '/stream.mpd') }}"),
+            "/stream.mpd",
+            Some((b"dash video".as_slice(), &["/dash-video"][..])),
+        ),
+    ] {
+        for reboot in [false, true] {
+            let name = format!("redirect_{case}_reboot_{reboot}");
+            let mut h = Harness::new(&name).await;
+            let dir = h.work_dir.join("plugin_src");
+            tokio::fs::create_dir(&dir).await.unwrap();
+            tokio::fs::write(
+                dir.join("manifest.json"),
+                r#"{
+                "identity":"tester@post-redirect", "name":"POST redirect", "version":"1.0.0",
+                "resolvers":[{"entry":"resolve.js","match":{
+                    "urls":["https://origin.example/*"],"browserOriginalUrl":true
+                }}]
+            }"#,
+            )
+            .await
+            .unwrap();
+            tokio::fs::write(
+                dir.join("resolve.js"),
+                format!(
+                    r#"
+                globalThis.resolve = ctx => {{
+                    if (!ctx.browserOriginalUrl) throw new Error("missing redirect context");
+                    return {result};
+                }};
+            "#
+                ),
+            )
+            .await
+            .unwrap();
+            h.engine
+                .manager
+                .plugin_manager()
+                .unwrap()
+                .install_from_dir(&dir)
+                .await
+                .unwrap();
+            let mut spec = h.spec(Some("POST"), true);
+            spec.browser_original_url = Some("https://origin.example/form".into());
+            if media.is_some() {
+                spec.file_name = "stream.mp4".into();
+                spec.unattended_selection = true;
+            }
+            let id = h.engine.manager.create_task(spec).await.expect("create");
+            if reboot {
+                h = h.restart_engine().await;
+            }
+            let mut resolver = h.engine.manager.take_resolve_rx().unwrap();
+            h.engine.manager.resume_task(&id).await;
+            let outcome = tokio::time::timeout(Duration::from_secs(5), resolver.recv())
+                .await
+                .expect("resolver deadline")
+                .expect("resolver outcome");
+            h.engine.manager.on_resolve_ready(outcome).await;
+            if let Some((output, segments)) = media {
+                let row = h.finish(&id).await;
+                assert_eq!(row.status, 3, "{case}: {}", row.error_message);
+                assert_eq!(h.output(&row).await, output, "{case}");
+                let requests = h.requests();
+                for path in std::iter::once(expected_path).chain(segments.iter().copied()) {
+                    assert!(
+                        requests.contains(&format!("GET {path}")),
+                        "{case}: {requests:?}"
+                    );
+                }
+                assert!(
+                    requests
+                        .iter()
+                        .all(|request| request.starts_with("GET ") && !request.ends_with(ZIP_PATH)),
+                    "{case}: {requests:?}"
+                );
+            } else if reboot {
+                let row = h.engine.db.load_task_by_id(&id).await.unwrap().unwrap();
+                assert_eq!(
+                    (row.status, row.error_message.as_str()),
+                    (4, POST_ONLY_RESUME_MESSAGE),
+                    "{case}"
+                );
+                assert!(h.requests().is_empty(), "{case}: {:?}", h.requests());
+            } else {
+                let row = h.finish(&id).await;
+                assert_eq!(row.status, 3, "{case}: {}", row.error_message);
+                assert_eq!(h.output(&row).await, ZIP_BODY, "{case}");
+                assert_eq!(h.requests(), [format!("POST {expected_path}")], "{case}");
+            }
+            h.cleanup().await;
+        }
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -228,6 +228,7 @@ async fn hls_live_recording_runs_until_endlist() {
     let fallback = fluxdown_engine::hls_downloader::run_hls_download(
         make_params(&url, &work_dir, &db, tx, CancellationToken::new()),
         &CancellationToken::new(),
+        false,
     )
     .await;
     collector.await.unwrap();
@@ -277,6 +278,7 @@ async fn hls_live_user_stop_finalizes_recorded_content() {
     let fallback = fluxdown_engine::hls_downloader::run_hls_download(
         make_params(&url, &work_dir, &db, tx, cancel),
         &CancellationToken::new(),
+        false,
     )
     .await;
     collector.await.unwrap();

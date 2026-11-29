@@ -218,6 +218,18 @@ impl<'s> HttpRequest<'s> {
             deadline,
         } = *hop;
         let spec = self.spec;
+        let browser_origin = spec.browser_request_origin.as_deref();
+        let request_headers_apply =
+            browser_origin.is_none_or(|origin| credential_scope::same_origin(origin, url));
+        let anchor = browser_origin.or(anchor);
+        let authorized = anchor.is_some_and(|a| credential_scope::authorization_applies(a, url));
+        let sends_extra_header = |name: &str| {
+            request_headers_apply
+                && !(name.eq_ignore_ascii_case("cookie")
+                    || name.eq_ignore_ascii_case("referer")
+                    || (!authorized && credential_scope::is_authorization_header(name))
+                    || (!keeps_body && is_body_header(name)))
+        };
         let mut req = client.request(method.clone(), url.clone());
         let defaults = spec
             .site_request_headers
@@ -230,10 +242,11 @@ impl<'s> HttpRequest<'s> {
                 if name != REFERER
                     && !(spec.explicit_user_agent && key == "user-agent")
                     && (keeps_body || !is_body_header(key))
-                    && !spec
-                        .extra_headers
-                        .keys()
-                        .any(|k| k.eq_ignore_ascii_case(key))
+                    && !spec.extra_headers.iter().any(|(name, value)| {
+                        name.eq_ignore_ascii_case(key)
+                            && sends_extra_header(name)
+                            && reqwest::header::HeaderValue::from_str(value).is_ok()
+                    })
                     && !self
                         .headers
                         .iter()
@@ -244,7 +257,11 @@ impl<'s> HttpRequest<'s> {
             }
         }
 
-        let captured = header_value(spec, "cookie").unwrap_or(&spec.cookies).trim();
+        let captured = if request_headers_apply {
+            header_value(spec, "cookie").unwrap_or(&spec.cookies).trim()
+        } else {
+            ""
+        };
         if !captured.is_empty() && anchor.is_some_and(|a| credential_scope::cookies_apply(a, url)) {
             // 手动 Cookie 头会让 reqwest 跳过 jar：并入本链内下发、作用于本跳的 Cookie。
             let fresh = learned
@@ -259,7 +276,11 @@ impl<'s> HttpRequest<'s> {
             );
         }
 
-        let referer = header_value(spec, "referer").unwrap_or(&spec.referrer);
+        let referer = if request_headers_apply {
+            header_value(spec, "referer").unwrap_or(&spec.referrer)
+        } else {
+            ""
+        };
         if crate::downloader::is_valid_referrer(referer) {
             if credential_scope::referer_applies(referer, url) {
                 req = req.header(REFERER, referer.trim());
@@ -283,13 +304,13 @@ impl<'s> HttpRequest<'s> {
             }
         }
 
-        let authorized = anchor.is_some_and(|a| credential_scope::authorization_applies(a, url));
-        req = crate::downloader::apply_extra_headers_where(req, &spec.extra_headers, |name| {
-            !(name.eq_ignore_ascii_case("cookie")
-                || name.eq_ignore_ascii_case("referer")
-                || (!authorized && credential_scope::is_authorization_header(name))
-                || (!keeps_body && is_body_header(name)))
-        });
+        if request_headers_apply {
+            req = crate::downloader::apply_extra_headers_where(
+                req,
+                &spec.extra_headers,
+                sends_extra_header,
+            );
+        }
         req = crate::downloader::apply_origin_headers(req, url.as_str(), &spec.origin_headers);
 
         if keeps_body
@@ -529,10 +550,16 @@ mod tests {
         let (port, log) = serve(route).await;
         let client = client(port, &["files.rules.test", "cdn.rules.test"]);
         let origin = format!("http://files.rules.test:{port}");
-        let raw = serde_json::json!([{
-            "origin": origin,
-            "headers": {"Referer": "http://source.rules.test/page", "X-Mode": "default"}
-        }]);
+        let raw = serde_json::json!([
+            {
+                "origin": origin,
+                "headers": {"Referer": "http://source.rules.test/page", "X-Mode": "default"}
+            },
+            {
+                "origin": format!("http://cdn.rules.test:{port}"),
+                "headers": {"X-Mode": "cdn-default"}
+            }
+        ]);
         let rules =
             Arc::new(SiteRequestHeaders::parse(&raw.to_string()).map_err(anyhow::Error::msg)?);
         let mut spec = RequestSpec {
@@ -562,6 +589,16 @@ mod tests {
         .send()
         .await?
         .error_for_status()?;
+        spec.browser_request_origin = Some(Arc::new(reqwest::Url::parse(&origin)?));
+        build_request(
+            &client,
+            &format!("{origin}/redirect"),
+            reqwest::Method::GET,
+            &spec,
+        )
+        .send()
+        .await?
+        .error_for_status()?;
 
         let seen = hops(&log);
         for hop in &seen[..2] {
@@ -573,12 +610,15 @@ mod tests {
             seen[2].header("referer"),
             Some(format!("{origin}/redirect").as_str())
         );
-        assert_eq!(seen[2].header("x-mode"), None);
+        assert_eq!(seen[2].header("x-mode"), Some("cdn-default"));
         assert_eq!(
             seen[3].header("referer"),
             Some("http://source.rules.test/explicit")
         );
         assert_eq!(seen[3].header("x-mode"), Some("explicit"));
+        assert_eq!(seen[4].header("x-mode"), Some("explicit"));
+        assert_eq!(seen[5].host, "cdn.rules.test");
+        assert_eq!(seen[5].header("x-mode"), Some("cdn-default"));
         Ok(())
     }
 

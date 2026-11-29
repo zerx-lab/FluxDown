@@ -1,7 +1,37 @@
 import { expect, spyOn, test } from "bun:test";
-import { REMOTE_MANAGEMENT_UNAVAILABLE, remoteListTasks, remoteRemoveTask, remoteVerify } from "./remote-server";
+import {
+  REMOTE_MANAGEMENT_UNAVAILABLE, remoteListTasks, remoteRemoveTask,
+  remoteSendBatchDownloadRequest, remoteSendDownloadRequest, remoteVerify,
+} from "./remote-server";
 
 const config = { remoteUrl: "https://fluxdown.invalid/proxy", remoteToken: "example-key" };
+
+test("first-hop URLs never enter the single or batch remote HTTP body", async () => {
+  const replay = {
+    url: "https://cdn.invalid/replay",
+    method: "POST",
+    body: { kind: "formData" as const, fields: { id: ["1"] } },
+    headers: { Accept: "*/*" },
+  };
+  const anotherReplay = { url: "https://cdn.invalid/other" };
+  const request = { ...replay, browserOriginalUrl: "https://origin.invalid/start?secret=one" };
+  const otherItem = { ...anotherReplay, browserOriginalUrl: "https://origin.invalid/start?secret=two" };
+  const fetch = spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json({ success: true }))
+    .mockResolvedValueOnce(Response.json({ success: true }));
+  try {
+    expect((await remoteSendDownloadRequest(request, config)).success).toBe(true);
+    expect((await remoteSendBatchDownloadRequest([request, otherItem], config)).success).toBe(true);
+
+    expect(fetch.mock.calls.map(([url, init]) => [url, init?.method, JSON.parse(String(init?.body))])).toEqual([
+      [`${config.remoteUrl}/download`, "POST", replay],
+      [`${config.remoteUrl}/download/batch`, "POST", { items: [replay, anotherReplay] }],
+    ]);
+    expect(request.browserOriginalUrl).toBe("https://origin.invalid/start?secret=one");
+  } finally {
+    fetch.mockRestore();
+  }
+});
 
 test("remote task polling exposes current progress but not unrelated server fields", async () => {
   const task = {

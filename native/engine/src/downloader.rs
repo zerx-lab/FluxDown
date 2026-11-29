@@ -689,6 +689,10 @@ pub struct RequestSpec {
     pub referrer: String,
     pub extra_headers: std::collections::HashMap<String, String>,
     pub body: Option<RequestBodyDecoded>,
+    /// Origin that received the captured body; an explicit replacement clears it.
+    pub captured_body_origin: Option<std::sync::Arc<reqwest::Url>>,
+    /// A persisted browser method whose in-memory transaction was lost on restart.
+    pub missing_browser_body: bool,
     /// 插件锁定的 UA / Referer：自适应改写（换 UA、补 Referer、质询脱困）跳过被锁字段。
     pub pins: RequestPins,
     /// 按站点附加的请求头（插件下发，不落库）。
@@ -697,6 +701,9 @@ pub struct RequestSpec {
     /// `None` = 不限。与 `origin_headers` 同属插件按次运行叠加的改写，不落库。
     /// 读取请用 [`RequestSpec::range_window_cap`]。
     pub max_range_bytes: Option<i64>,
+    /// Restrict resolver-inherited headers to the effective primary origin.
+    /// Other origins require explicit `origin_headers`.
+    pub browser_request_origin: Option<std::sync::Arc<reqwest::Url>>,
     /// Host-local request header defaults, captured for this run. Never persisted on a task.
     pub site_request_headers:
         Option<std::sync::Arc<crate::site_request_headers::SiteRequestHeaders>>,
@@ -800,6 +807,26 @@ impl RequestSpec {
     pub fn is_get_like(&self) -> bool {
         self.method == reqwest::Method::GET || self.method == reqwest::Method::HEAD
     }
+
+    pub(crate) fn bind_captured_body(&mut self, captured_url: &str) {
+        if self.body.is_some() {
+            self.captured_body_origin = reqwest::Url::parse(captured_url)
+                .ok()
+                .map(std::sync::Arc::new);
+        }
+    }
+
+    pub(crate) fn can_send_body_to(&self, url: &str) -> bool {
+        self.body.is_none()
+            || self.is_get_like()
+            || self.captured_body_origin.as_ref().is_none_or(|origin| {
+                reqwest::Url::parse(url)
+                    .is_ok_and(|target| crate::credential_scope::same_origin(origin, &target))
+            })
+    }
+
+    pub(crate) const CAPTURED_BODY_ORIGIN_MISMATCH: &str =
+        "Captured request body cannot be replayed to another origin";
 
     /// 从浏览器扩展/Native Messaging 捕获的原始字段构造。
     ///

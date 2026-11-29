@@ -144,13 +144,16 @@ pub fn apply_request_patch(
             return Err("url 超过 8 KiB".to_string());
         }
         let parsed = reqwest::Url::parse(next).map_err(|_| "url 非法".to_string())?;
-        let current_host = reqwest::Url::parse(&url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string));
-        if parsed.host_str().map(str::to_string) != current_host {
+        let current = reqwest::Url::parse(&url).map_err(|_| "当前 url 非法".to_string())?;
+        if parsed.host_str() != current.host_str() {
             return Err("url 只能在同一主机内改写（跨站改写请使用 resolver）".to_string());
         }
-        if protocol_kind(next, target.has_audio_track) != kind {
+        // A confirmed HTTP fallback can retain a playlist-looking path. A
+        // query refresh on that same endpoint cannot change its protocol.
+        let same_endpoint = parsed.origin() == current.origin() && parsed.path() == current.path();
+        if protocol_kind(next, target.has_audio_track) != kind
+            && !(kind == ProtocolKind::Http && same_endpoint)
+        {
             return Err("url 不能改变下载协议类别".to_string());
         }
         url = next.clone();
@@ -184,7 +187,12 @@ pub fn apply_request_patch(
         } else {
             None
         };
+        spec.captured_body_origin = None;
+        spec.missing_browser_body = false;
         out.mark("请求体");
+    }
+    if (patch.url.is_some() || patch.method.is_some()) && !spec.can_send_body_to(&url) {
+        return Err(crate::downloader::RequestSpec::CAPTURED_BODY_ORIGIN_MISMATCH.to_owned());
     }
 
     // 5. cookies。

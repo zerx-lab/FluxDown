@@ -1228,12 +1228,14 @@ fn decrypt_segment(
 ///   把文件名恢复为 URL 派生的原始扩展名，逐字节保存该文件本身。
 ///
 /// `discard` 只属于本次运行；与普通停止不同，取消它会阻止直播定稿。
+/// `browser_post` lets an unconfirmed playlist URL fall back when its root rejects GET with 405.
 pub async fn run_hls_download(
     mut params: DownloadParams,
     discard: &CancellationToken,
+    browser_post: bool,
 ) -> Option<DownloadParams> {
     let task_id_log = params.task_id.clone();
-    let result = match run_hls_download_inner(&params, discard).await {
+    let result = match run_hls_download_inner(&params, discard, browser_post).await {
         Err(error) if root_playlist_forbidden(&error, &params.url) => {
             // 只拒绝 HTTP/1.1 的 WAF(Cloudflare 等):换协商 HTTP/2 的同出口 client 重跑。
             // 根播放列表就被拒说明尚未建临时文件、未写任何字节,重跑等同首次运行。
@@ -1242,7 +1244,7 @@ pub async fn run_hls_download(
                 task_id_log
             );
             match use_http2_transport(&mut params).await {
-                Ok(()) => run_hls_download_inner(&params, discard).await,
+                Ok(()) => run_hls_download_inner(&params, discard, browser_post).await,
                 Err(build_error) => {
                     crate::logger::report_error(
                         "hls-download",
@@ -1525,6 +1527,7 @@ fn should_write_init(last_written: Option<&MapKey>, current: Option<&MapKey>) ->
 async fn run_hls_download_inner(
     p: &DownloadParams,
     discard: &CancellationToken,
+    browser_post: bool,
 ) -> Result<i64, DownloadError> {
     tracing::info!(task_id = %p.task_id, resume = p.is_resume, "HLS task starting");
 
@@ -1552,13 +1555,14 @@ async fn run_hls_download_inner(
     let ffmpeg = ffmpeg_usable(candidate)
         .await
         .then(|| candidate.to_path_buf());
-    run_hls_download_with_ffmpeg(p, ffmpeg, discard).await
+    run_hls_download_with_ffmpeg(p, ffmpeg, discard, browser_post).await
 }
 
 async fn run_hls_download_with_ffmpeg(
     p: &DownloadParams,
     ffmpeg: Option<PathBuf>,
     discard: &CancellationToken,
+    browser_post: bool,
 ) -> Result<i64, DownloadError> {
     // 续传检查点先于解析读取:(1) 据此沿用上次所选变体、不再重复弹窗并保证
     // 续传前后是同一画质;(2) 已有检查点说明此 URL 早已确认是 HLS,之后解析
@@ -1594,7 +1598,16 @@ async fn run_hls_download_with_ffmpeg(
     let playlist = parse_m3u8(&p.client, &p.url, &root_ctx, &p.cancel_token)
         .await
         .map_err(RequestFailure::into_error)
-        .map_err(|e| if confirmed_hls { reject_not_hls(e) } else { e });
+        .map_err(|error| match error {
+            error if confirmed_hls => reject_not_hls(error),
+            DownloadError::Request(error)
+                if browser_post
+                    && error.status() == Some(reqwest::StatusCode::METHOD_NOT_ALLOWED) =>
+            {
+                DownloadError::NotAnHlsPlaylist("root endpoint rejected GET".to_owned())
+            }
+            error => error,
+        });
     if let Err(error) = &playlist {
         tracing::info!(
             task_id = %p.task_id,
@@ -7810,7 +7823,7 @@ v360.m3u8\n\
         // during prefetch means no mux process is needed by this test.
         let discard = tokio_util::sync::CancellationToken::new();
         let download =
-            super::run_hls_download_with_ffmpeg(&params, Some("ffmpeg".into()), &discard);
+            super::run_hls_download_with_ffmpeg(&params, Some("ffmpeg".into()), &discard, false);
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(download, observe)
         })
@@ -7852,7 +7865,7 @@ v360.m3u8\n\
         params.segment_count = 1;
         params.progress_tx = tx;
         let discard = tokio_util::sync::CancellationToken::new();
-        let download = super::run_hls_download(params, &discard);
+        let download = super::run_hls_download(params, &discard, false);
         let drain = async {
             let mut terminal = Vec::new();
             while let Some(update) = rx.recv().await {
@@ -7917,7 +7930,7 @@ v360.m3u8\n\
 
         let total = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            super::run_hls_download_inner(&params, &super::CancellationToken::new()),
+            super::run_hls_download_inner(&params, &super::CancellationToken::new(), false),
         )
         .await??;
 
@@ -8063,7 +8076,7 @@ v360.m3u8\n\
         params.segment_count = 2;
         params.progress_tx = progress_tx;
         let download = tokio::spawn(async move {
-            super::run_hls_download_inner(&params, &super::CancellationToken::new()).await
+            super::run_hls_download_inner(&params, &super::CancellationToken::new(), false).await
         });
 
         let later: Vec<String> = (1..SEGMENTS).map(|i| format!("/s{i}.ts")).collect();
@@ -8175,7 +8188,7 @@ v360.m3u8\n\
         params.progress_tx = progress_tx;
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            super::run_hls_download_inner(&params, &super::CancellationToken::new()),
+            super::run_hls_download_inner(&params, &super::CancellationToken::new(), false),
         )
         .await??;
         drop(params);
@@ -8328,7 +8341,7 @@ v360.m3u8\n\
 
         let total = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            super::run_hls_download_inner(&params, &super::CancellationToken::new()),
+            super::run_hls_download_inner(&params, &super::CancellationToken::new(), false),
         )
         .await??;
 
@@ -8582,7 +8595,7 @@ v360.m3u8\n\
 
         let total = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            super::run_hls_download_inner(&params, &super::CancellationToken::new()),
+            super::run_hls_download_inner(&params, &super::CancellationToken::new(), false),
         )
         .await??;
 
@@ -8629,7 +8642,7 @@ v360.m3u8\n\
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(60),
-            super::run_hls_download_inner(&params, &super::CancellationToken::new()),
+            super::run_hls_download_inner(&params, &super::CancellationToken::new(), false),
         )
         .await?;
 

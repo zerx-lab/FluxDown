@@ -89,6 +89,7 @@ Returned from `prepare`, and accepted as the `request` field of a [resolver](/do
 | `url` | At most 8 KiB, valid URL, **same host** as before, and the **protocol category must not change** (HTTP stays HTTP, HLS stays HLS …). For cross-site rewrites use a resolver. |
 | `method` | HTTP tasks only; case-insensitive; `OPTIONS` rejected. |
 | `body` / `clearBody` | HTTP tasks only. `body` is `{kind:"formData",fields}`, `{kind:"urlencoded",raw}` or `{kind:"raw",bytesB64,contentType?}`; `clearBody: true` removes it. |
+| | A URL rewrite cannot replay a browser-captured body to a different origin (scheme, host, or port). Clear or replace the body, or switch to GET or HEAD. |
 | `cookies` | Replaces the cookie string and drops any `Cookie` header. |
 | `referrer` | Empty, or an http(s) URL. Pins the Referer so the engine's own Referer inference leaves it alone. |
 | `userAgent` | Non-empty, no control characters. Pins the User-Agent: the engine's anti-bot UA switching, probe-rejection adaptation and bot-challenge escape no longer change it. |
