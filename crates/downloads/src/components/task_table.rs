@@ -55,6 +55,11 @@ use crate::{
 mod groups;
 use groups::GroupRow;
 
+#[path = "task_table_grouped_body.rs"]
+mod grouped_body;
+#[path = "task_table_grouped_header.rs"]
+mod grouped_header;
+
 #[path = "task_table_directories.rs"]
 mod directories;
 
@@ -911,17 +916,17 @@ fn group_menu_item_windowed(
     })
 }
 
-struct CachedRowHeights {
-    heading: Pixels,
-    task: Pixels,
-    heights: Rc<Vec<Pixels>>,
+struct GroupedList {
+    state: gpui::ListState,
+    metrics: Option<(Pixels, Pixels, f32)>,
+    resize: Option<grouped_header::ResizePreview>,
+    horizontal: gpui::ScrollHandle,
 }
 
 pub(crate) struct DownloadTableDelegate {
     pub(crate) strings: DownloadStrings,
     pub(crate) columns: Vec<DownloadColumn>,
-    /// 随可见投影失效；纯进度刷新不重建行高列表。
-    row_heights: RefCell<Option<CachedRowHeights>>,
+    grouped_list: GroupedList,
     store: Rc<TaskStore>,
     categories: Rc<CategoryIndex>,
     visible: Vec<VisibleRow>,
@@ -1022,7 +1027,12 @@ impl DownloadTableDelegate {
                 .into_iter()
                 .map(DownloadColumn::new)
                 .collect(),
-            row_heights: RefCell::new(None),
+            grouped_list: GroupedList {
+                state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(200.)),
+                metrics: None,
+                resize: None,
+                horizontal: gpui::ScrollHandle::new(),
+            },
             store,
             categories: Rc::new(CategoryIndex::default()),
             visible: Vec::new(),
@@ -1397,7 +1407,7 @@ impl DownloadTableDelegate {
         }
         self.visible = self.compute_visible(content_only, now);
         self.revalidate_selection(&change);
-        *self.row_heights.get_mut() = None;
+        self.grouped_list.metrics = None;
         true
     }
 
@@ -3602,35 +3612,6 @@ impl TableDelegate for DownloadTableDelegate {
         self.visible.len()
     }
 
-    fn row_heights(&self, cx: &App) -> Option<Rc<Vec<Pixels>>> {
-        if self.prefs.group_by == ViewGroupBy::None || self.visible.is_empty() {
-            return None;
-        }
-        let heading = table_header_height(cx);
-        let task = self.prefs.density.row_height(active_theme(cx).density());
-        let mut cache = self.row_heights.borrow_mut();
-        if let Some(cached) = cache.as_ref()
-            && (cached.heading, cached.task) == (heading, task)
-        {
-            return Some(Rc::clone(&cached.heights));
-        }
-        let heights = Rc::new(
-            self.visible
-                .iter()
-                .map(|row| match row {
-                    VisibleRow::GroupHeader { .. } => heading,
-                    _ => task,
-                })
-                .collect(),
-        );
-        *cache = Some(CachedRowHeights {
-            heading,
-            task,
-            heights: Rc::clone(&heights),
-        });
-        Some(heights)
-    }
-
     /// 空态：图标 + 标题 + 引导；任务表分页载入期间改为加载态（行集合只是占位，
     /// 不能说「暂无下载任务」）。
     fn render_empty(
@@ -4411,6 +4392,86 @@ fn meta_cell(text: impl Into<SharedString>, color: Hsla, numeric: bool, cx: &App
         .into_any_element()
 }
 
+#[derive(gpui::IntoElement)]
+struct GroupedDownloadTable(Entity<TableState<DownloadTableDelegate>>);
+
+impl gpui::RenderOnce for GroupedDownloadTable {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.0.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            let heading = table_header_height(cx);
+            let task = delegate.prefs.density.row_height(active_theme(cx).density());
+            let mut widths = (0..delegate.columns_count(cx))
+                .map(|col| delegate.column(col, cx).width)
+                .collect::<Vec<_>>();
+            grouped_header::apply_resize_preview(delegate, &mut widths);
+            let widths = Rc::new(widths);
+            let group = &mut delegate.grouped_list;
+            let count = delegate.visible.len();
+            let old_count = group.state.item_count();
+            if old_count != count {
+                group.state.splice(
+                    count.min(old_count)..old_count,
+                    count.saturating_sub(old_count),
+                );
+            }
+            let metrics = (heading, task, delegate.viewport_width);
+            if group.metrics != Some(metrics) {
+                group.state.remeasure();
+                group.metrics = Some(metrics);
+            }
+            let list = group.state.clone();
+            let horizontal = group.horizontal.clone();
+            let content_width = widths.iter().copied().sum::<Pixels>() + px(TABLE_TRAILING_GUTTER);
+            let header = grouped_header::render_header(table, &widths, window, cx);
+            let body = grouped_body::render_body(table, &list, widths, window, cx);
+            let inspector = window.is_inspector_picking(cx);
+            div()
+                .id("grouped-download-table")
+                .size_full()
+                .relative()
+                .role(gpui::Role::Table)
+                .aria_row_count(count + 1)
+                .aria_column_count(table.delegate().columns_count(cx))
+                .child(
+                    div()
+                        .id("grouped-download-scroll")
+                        .size_full()
+                        .overflow_x_scroll()
+                        .track_scroll(&horizontal)
+                        .child(
+                            v_flex()
+                                .h_full()
+                                .min_w(px(metrics.2))
+                                .w(content_width)
+                                .child(header)
+                                .child(body),
+                        ),
+                )
+                .when(!inspector && count > 0, |root| {
+                    root.child(
+                        div()
+                            .absolute()
+                            .top(heading)
+                            .right_0()
+                            .bottom_0()
+                            .w(Scrollbar::width())
+                            .child(Scrollbar::vertical(&list).viewport_from_layout().max_fps(60)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(Scrollbar::width())
+                            .child(Scrollbar::horizontal(&horizontal).viewport_from_layout()),
+                    )
+                })
+        })
+    }
+}
+
 /// 下载任务表（主窗口与任务组详情共用）：表头高取 `density.control`、行高按密度、表格底色 surface。
 ///
 /// 文件名列吸收剩余宽度：prepaint 测得容器宽后只做比较，确需更新时用
@@ -4439,11 +4500,18 @@ pub(crate) fn render_download_table(
         .capture_any_mouse_down(clear_context_row_on_left_press(table_state))
         .child(
             div().absolute().inset_0().child(
-                DataTable::new(table_state)
-                    .with_size(Size::Size(table_header_height(cx)))
-                    .stripe(false)
-                    .bordered(false)
-                    .scrollbar_visible(true, true),
+                if table_state.read(cx).delegate().prefs.group_by != ViewGroupBy::None {
+                    GroupedDownloadTable(table_state.clone()).into_any_element()
+                } else {
+                    let density = table_state.read(cx).delegate().prefs.density;
+                    DataTable::new(table_state)
+                        .with_size(Size::Size(density.row_height(active_theme(cx).density())))
+                        .header_row_height(table_header_height(cx))
+                        .stripe(false)
+                        .bordered(false)
+                        .scrollbar_visible(true, true)
+                        .into_any_element()
+                },
             ),
         )
         .on_prepaint(move |bounds, window, cx| {

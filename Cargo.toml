@@ -68,10 +68,6 @@ librqbit-utp = { git = "https://github.com/zerx-lab/librqbit-utp", rev = "f6d509
 # 上游修复发布后删除本条与 third_party/ 副本。
 librqbit-dualstack-sockets = { path = "third_party/librqbit-dualstack-sockets" }
 
-# Backport variable-height download group rows onto the published 0.9.1 source.
-# Only the DataTable delegate and body layout are patched; see third_party/gpui-component.
-gpui-component = { path = "third_party/gpui-component" }
-
 [profile.dev]
 codegen-units = 16
 debug = "limited"
