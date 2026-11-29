@@ -873,6 +873,8 @@ const zhCN = {
   "rules.validate.id_prefix_mismatch": "规则 ID 前缀与层级不符",
   "rules.validate.manifest_path_invalid": "manifest.path 须为字符串",
   "rules.validate.match_invalid": "match 不是对象",
+  "rules.validate.hooks_mode_invalid": "hooks.mode 只能是 off",
+  "rules.validate.hooks_scope_invalid": "hooks 规则只能用 match.pageHost 限定站点，且不得带 exclude",
   "rules.validate.match_missing": "缺少 match",
   "rules.validate.mirror_hosts_invalid": "mirror.hosts 不合法（至少两个域名）",
   "rules.validate.mirror_out_of_scope": "镜像域名 {param} 不在规则限定的站点内",

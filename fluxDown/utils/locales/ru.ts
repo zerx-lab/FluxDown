@@ -889,6 +889,8 @@ const ru: Record<MessageKey, string> = {
   "rules.validate.id_prefix_mismatch": "Префикс ID правила не соответствует его уровню",
   "rules.validate.manifest_path_invalid": "manifest.path должен быть строкой",
   "rules.validate.match_invalid": "match не объект",
+  "rules.validate.hooks_mode_invalid": "hooks.mode must be off",
+  "rules.validate.hooks_scope_invalid": "Hooks rules may only be scoped with match.pageHost and cannot use exclude",
   "rules.validate.match_missing": "Нет match",
   "rules.validate.mirror_hosts_invalid": "Неверный mirror.hosts (нужно минимум два хоста)",
   "rules.validate.mirror_out_of_scope": "Зеркальный хост {param} вне области действия правила",

@@ -875,6 +875,8 @@ const zhTW = {
   "rules.validate.id_prefix_mismatch": "規則 ID 前綴與層級不符",
   "rules.validate.manifest_path_invalid": "manifest.path 須為字串",
   "rules.validate.match_invalid": "match 不是物件",
+  "rules.validate.hooks_mode_invalid": "hooks.mode must be off",
+  "rules.validate.hooks_scope_invalid": "Hooks rules may only be scoped with match.pageHost and cannot use exclude",
   "rules.validate.match_missing": "缺少 match",
   "rules.validate.mirror_hosts_invalid": "mirror.hosts 不合法（至少兩個網域）",
   "rules.validate.mirror_out_of_scope": "鏡像網域 {param} 不在規則限定的站點內",
