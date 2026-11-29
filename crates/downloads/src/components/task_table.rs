@@ -18,7 +18,7 @@ use gpui::{
     linear_gradient, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ElementExt as _, Icon, IconName, Sizable as _, Size, h_flex,
+    ElementExt as _, FocusableExt as _, Icon, IconName, Sizable as _, Size, h_flex,
     menu::{PopupMenu, PopupMenuItem},
     scroll::Scrollbar,
     spinner::Spinner,
@@ -4500,18 +4500,27 @@ pub(crate) fn render_download_table(
         .capture_any_mouse_down(clear_context_row_on_left_press(table_state))
         .child(
             div().absolute().inset_0().child(
-                if table_state.read(cx).delegate().prefs.group_by != ViewGroupBy::None {
-                    GroupedDownloadTable(table_state.clone()).into_any_element()
-                } else {
-                    let density = table_state.read(cx).delegate().prefs.density;
-                    DataTable::new(table_state)
-                        .with_size(Size::Size(density.row_height(active_theme(cx).density())))
-                        .header_row_height(table_header_height(cx))
-                        .stripe(false)
-                        .bordered(false)
-                        .scrollbar_visible(true, true)
-                        .into_any_element()
-                },
+                // 表格整块获焦时 gpui-component 会在键盘输入后描一圈 ring 色边线
+                // （Cmd+A / Esc 后闪现，鼠标一动又消失）；行选中高亮已表达焦点位置。
+                DataTable::new(table_state)
+                    .with_size(Size::Size(table_header_height(cx)))
+                    .stripe(false)
+                    .bordered(false)
+                    .focus_ring(false)
+                    .scrollbar_visible(true, true)
+                    .map(|table| {
+                        let delegate = table_state.read(cx).delegate();
+                        if delegate.prefs.group_by != ViewGroupBy::None {
+                            GroupedDownloadTable(table_state.clone()).into_any_element()
+                        } else {
+                            table
+                                .with_size(Size::Size(
+                                    delegate.prefs.density.row_height(active_theme(cx).density()),
+                                ))
+                                .header_row_height(table_header_height(cx))
+                                .into_any_element()
+                        }
+                    }),
             ),
         )
         .on_prepaint(move |bounds, window, cx| {
