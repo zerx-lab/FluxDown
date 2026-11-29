@@ -47,6 +47,9 @@ import com.fluxdown.fluxui.overlay.FluxSheet
 import com.fluxdown.fluxui.overlay.FluxSheetDetent
 import com.fluxdown.fluxui.overlay.FluxSheetFooter
 import com.fluxdown.fluxui.overlay.FluxSheetHeader
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 internal const val SITE_USER_AGENT_RULES_KEY = "site_user_agent_rules"
@@ -61,11 +64,28 @@ internal data class SiteUaRule(
     fun encode() = jsonObject("domain" to domain, "includeSubdomains" to includeSubdomains, "userAgent" to userAgent)
 }
 
-internal suspend fun replaceSiteUserAgentRules(port: DaemonConfigPort, baseWire: String, rules: List<SiteUaRule>) {
-    val config = port.fetchConfig()
-    if (config.values[SITE_USER_AGENT_RULES_KEY] != baseWire) throw HostException(HostErrorCode.Conflict)
-    // Positional changes cannot be replayed after a revision conflict.
-    port.patchConfig(config.revision, mapOf(SITE_USER_AGENT_RULES_KEY to JsonValue.Arr(rules.map(SiteUaRule::encode)).toJson()))
+internal suspend fun replaceSiteUserAgentRules(
+    port: DaemonConfigPort,
+    baseWire: String,
+    rules: List<SiteUaRule>,
+    isSessionCurrent: () -> Boolean,
+) {
+    try {
+        currentCoroutineContext().ensureActive()
+        if (!isSessionCurrent()) throw HostException(HostErrorCode.Unavailable)
+        val config = port.fetchConfig()
+        currentCoroutineContext().ensureActive()
+        if (!isSessionCurrent()) throw HostException(HostErrorCode.Unavailable)
+        if (config.values[SITE_USER_AGENT_RULES_KEY] != baseWire) throw HostException(HostErrorCode.Conflict)
+        // Positional changes cannot be replayed after a revision conflict.
+        port.patchConfig(config.revision, mapOf(SITE_USER_AGENT_RULES_KEY to JsonValue.Arr(rules.map(SiteUaRule::encode)).toJson()))
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: IllegalStateException) {
+        // The pinned native session may have been closed during either call.
+        currentCoroutineContext().ensureActive()
+        throw HostException(HostErrorCode.Unavailable, cause = e)
+    }
 }
 
 // Only decode the wire shape here. The host validates domains and header values.
@@ -88,6 +108,7 @@ private data class RuleEdit(val baseWire: String, val base: List<SiteUaRule>, va
 internal fun SiteUserAgentRulesSheet(
     wire: String,
     session: HostSession,
+    isSessionCurrent: () -> Boolean,
     readOnly: Boolean,
     presets: List<SelectOption<String>>,
     onDismiss: () -> Unit,
@@ -132,7 +153,7 @@ internal fun SiteUserAgentRulesSheet(
         writeError = null
         scope.launch {
             try {
-                replaceSiteUserAgentRules(port, baseWire, next)
+                replaceSiteUserAgentRules(port, baseWire, next, isSessionCurrent)
                 edit = null
             } catch (e: HostException) {
                 writeError = daemonWriteErrorText(context, e)

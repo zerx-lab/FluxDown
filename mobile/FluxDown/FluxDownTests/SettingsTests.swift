@@ -255,6 +255,41 @@ struct SettingsRowVisibilityTests {
         #expect(throws: (any Error).self) { try SiteUserAgentRule.decodeList("{}") }
     }
 
+    @Test func siteUserAgentRulesRequireTheAdvertisedWireBytes() async throws {
+        let key = SettingsDownloadRow.siteUserAgentRules.configKey
+        let raw = #"[{"domain":"example.com","includeSubdomains":false,"userAgent":"Caf"# + "\u{e9}" + #""}]"#
+        let equivalent = raw.replacingOccurrences(of: "\u{e9}", with: "e\u{301}")
+        #expect(raw == equivalent)
+        #expect(!raw.utf8.elementsEqual(equivalent.utf8))
+
+        let port = FakeConfigTransport(config: [key: equivalent])
+        await #expect(throws: HostError(.conflict)) {
+            try await SiteUserAgentRule.replaceList([], replacing: raw, on: port) { true }
+        }
+        port.config = [:]
+        await #expect(throws: HostError(.conflict)) {
+            try await SiteUserAgentRule.replaceList([], replacing: "", on: port) { true }
+        }
+        #expect(port.patches.isEmpty)
+
+        port.config = [key: ""]
+        try await SiteUserAgentRule.replaceList([], replacing: "", on: port) { true }
+        #expect(port.patches.count == 1)
+        #expect(port.patches.first?.values == [key: "[]"])
+    }
+
+    @Test func siteUserAgentRulesDoNotPatchAfterSessionChangesDuringFetch() async {
+        let key = SettingsDownloadRow.siteUserAgentRules.configKey
+        let port = FakeConfigTransport(config: [key: "[]"])
+        var isCurrent = true
+        port.onFetchConfig = { isCurrent = false }
+        await #expect(throws: HostError(.unavailable)) {
+            try await SiteUserAgentRule.replaceList([], replacing: "[]", on: port) { isCurrent }
+        }
+        #expect(!isCurrent)
+        #expect(port.patches.isEmpty)
+    }
+
     @Test func rowIdsAreUniqueAndKeysAreInTheCatalog() {
         let ids = SettingsDownloadRow.allCases.map(\.id)
         #expect(Set(ids).count == ids.count)
@@ -318,6 +353,7 @@ final class FakeConfigTransport: ConfigTransport, DaemonConfigPort {
     /// 依次抛出的错误；空 = 成功。`.conflict` 模拟「主机已推进 revision」。
     var pendingErrors: [HostError] = []
     var pendingPrefErrors: [HostError] = []
+    var onFetchConfig: (() -> Void)?
 
     init(config: [String: String], prefs: [String: JSONValue] = [:]) {
         self.config = config
@@ -330,6 +366,7 @@ final class FakeConfigTransport: ConfigTransport, DaemonConfigPort {
 
     func fetchConfig() async throws(HostError) -> DaemonConfigSnapshotDto {
         guard let cachedConfig else { throw HostError(.unavailable) }
+        onFetchConfig?()
         return cachedConfig
     }
 

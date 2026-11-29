@@ -10,8 +10,8 @@ use fluxdown_ui_components::{
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    Anchor, App, AppContext as _, ClickEvent, Context, Entity, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, Window, prelude::FluentBuilder as _,
+    Anchor, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Window, prelude::FluentBuilder as _,
 };
 use gpui_component::{
     Disableable as _, WindowExt as _,
@@ -35,6 +35,8 @@ struct Editor {
     user_agent: Entity<InputState>,
     include_subdomains: bool,
     saving: bool,
+    saved: bool,
+    dialog_focus: Option<FocusHandle>,
     hold: BusyHold,
     error: Option<&'static str>,
 }
@@ -79,23 +81,43 @@ pub(super) fn open(
             domain,
             user_agent,
             saving: false,
+            saved: false,
+            dialog_focus: None,
             hold: BusyHold::default(),
             error: None,
         }
     });
     let focus = view.read(cx).domain.clone();
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let saving = view.read(cx).saving;
+    window.open_dialog(cx, {
         let view = view.clone();
-        dialog
-            .title(dialog_title(title.clone(), cx))
-            .w(active_theme(cx).text_extent(520.))
-            .close_button(!saving)
-            .keyboard(!saving)
-            .overlay_closable(!saving)
-            .on_ok(|_, _, _| false)
-            .content(move |content, _, _| content.min_h_0().child(view.clone()))
+        move |dialog, window, cx| {
+            let editor = view.read(cx);
+            let saving = editor.saving;
+            if editor.saved
+                && let Some(focus) = editor.dialog_focus.as_ref()
+                && focus.contains_focused(window, cx)
+            {
+                let focus = focus.clone();
+                window.defer(cx, move |window, cx| {
+                    if focus.contains_focused(window, cx) {
+                        window.close_dialog(cx);
+                    }
+                });
+            }
+            let view = view.clone();
+            dialog
+                .title(dialog_title(title.clone(), cx))
+                .w(active_theme(cx).text_extent(520.))
+                .close_button(!saving)
+                .keyboard(!saving)
+                .overlay_closable(!saving)
+                .on_ok(|_, _, _| false)
+                .content(move |content, _, _| content.min_h_0().child(view.clone()))
+        }
     });
+    // open_dialog focuses its own scope before the input takes focus.
+    let dialog_focus = window.focused(cx);
+    view.update(cx, |editor, _| editor.dialog_focus = dialog_focus);
     focus.update(cx, |input, cx| input.focus(window, cx));
 }
 
@@ -105,7 +127,7 @@ impl Editor {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || !self.store.read(cx).daemon_connected() {
+        if self.saving || self.saved || !self.store.read(cx).daemon_connected() {
             return;
         }
         let domain = self.domain.read(cx).value();
@@ -139,7 +161,18 @@ impl Editor {
             |this, result, window, cx| {
                 this.saving = false;
                 match result {
-                    Ok(()) => window.close_dialog(cx),
+                    Ok(()) => {
+                        this.saved = true;
+                        // If covered, wait for this dialog's scope to regain focus.
+                        if this
+                            .dialog_focus
+                            .as_ref()
+                            .is_some_and(|focus| focus.contains_focused(window, cx))
+                        {
+                            window.close_dialog(cx);
+                        }
+                        cx.notify();
+                    }
                     Err(key) => {
                         this.error = Some(key);
                         cx.notify();
@@ -283,7 +316,7 @@ impl Render for Editor {
                         loading,
                         cx,
                     )
-                    .disabled(loading || !self.store.read(cx).daemon_connected())
+                    .disabled(loading || self.saved || !self.store.read(cx).daemon_connected())
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)))
                     .into_any_element(),
                 ],

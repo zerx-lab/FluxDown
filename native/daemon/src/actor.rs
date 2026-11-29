@@ -3286,7 +3286,7 @@ async fn patch_config(
         .map_err(ActorError::InvalidArgument)?;
     let site_user_agent_rules = values
         .get(fluxdown_engine::site_user_agent::CONFIG_KEY)
-        .map(|raw| fluxdown_engine::site_user_agent::Rules::parse(raw))
+        .map(|raw| fluxdown_engine::site_user_agent::Rules::parse_update(raw))
         .transpose()
         .map_err(ActorError::InvalidArgument)?;
     for (key, value) in &values {

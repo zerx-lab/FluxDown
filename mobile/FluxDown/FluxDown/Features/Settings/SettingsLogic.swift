@@ -422,10 +422,19 @@ nonisolated struct SiteUserAgentRule: Codable, Equatable {
     }
 
     @MainActor
-    static func replaceList(_ rules: [Self], replacing raw: String, on port: any DaemonConfigPort) async throws(HostError) {
+    static func replaceList(
+        _ rules: [Self],
+        replacing raw: String,
+        on port: any DaemonConfigPort,
+        isSessionCurrent: () -> Bool
+    ) async throws(HostError) {
         let key = SettingsDownloadRow.siteUserAgentRules.configKey
-        guard let config = port.cachedConfig else { throw HostError(.unavailable) }
-        guard (config.values[key] ?? "") == raw else { throw HostError(.conflict) }
+        guard !Task.isCancelled, isSessionCurrent() else { throw HostError(.unavailable) }
+        let config = try await port.fetchConfig()
+        guard !Task.isCancelled, isSessionCurrent() else { throw HostError(.unavailable) }
+        guard let current = config.values[key], current.utf8.elementsEqual(raw.utf8) else {
+            throw HostError(.conflict)
+        }
         let wire: String
         do {
             wire = try encodeList(rules)

@@ -18,20 +18,23 @@ struct SiteUserAgentRulesRows: View {
         let index: Int?
         let rules: [SiteUserAgentRule]
         let raw: String
+        let session: any HostSession
     }
 
     var body: some View {
-        let raw = editor.form.string(row.configKey)
-        let rules = try? SiteUserAgentRule.decodeList(raw)
+        let session = container.session
+        let raw = editor.form.host[row.configKey]
+        let rules = raw.flatMap { try? SiteUserAgentRule.decodeList($0) }
         Section {
             SettingsText(title: L(row.titleKey), detail: L(row.detailKey))
                 .settingsRow(row.id, failureKey: row.configKey)
-            if let rules {
+            if let rules, let raw {
                 ForEach(rules.indices, id: \.self) { index in
-                    ruleRow(rules, at: index, raw: raw)
+                    ruleRow(rules, at: index, raw: raw, session: session)
                 }
                 SettingsActionRow(title: L("siteUserAgentAdd"), systemImage: FluxSymbol.add) {
-                    target = EditTarget(index: nil, rules: rules, raw: raw)
+                    guard container.session === session else { return }
+                    target = EditTarget(index: nil, rules: rules, raw: raw, session: session)
                 }
                 .disabled(rules.count >= SiteUserAgentRule.maxCount)
             }
@@ -48,16 +51,17 @@ struct SiteUserAgentRulesRows: View {
             ) { updated in
                 var next = target.rules
                 if let index = target.index { next[index] = updated } else { next.append(updated) }
-                return await save(next, replacing: target.raw)
+                return await save(next, replacing: target.raw, session: target.session)
             }
         }
     }
 
-    private func ruleRow(_ rules: [SiteUserAgentRule], at index: Int, raw: String) -> some View {
+    private func ruleRow(_ rules: [SiteUserAgentRule], at index: Int, raw: String, session: any HostSession) -> some View {
         let rule = rules[index]
         return HStack(spacing: 12) {
             Button {
-                target = EditTarget(index: index, rules: rules, raw: raw)
+                guard container.session === session else { return }
+                target = EditTarget(index: index, rules: rules, raw: raw, session: session)
             } label: {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(rule.domain)
@@ -82,17 +86,17 @@ struct SiteUserAgentRulesRows: View {
 
             Menu {
                 Button(L("siteUserAgentMoveUp"), systemImage: "arrow.up") {
-                    move(rules, from: index, to: index - 1, raw: raw)
+                    move(rules, from: index, to: index - 1, raw: raw, session: session)
                 }
                 .disabled(index == rules.startIndex)
                 Button(L("siteUserAgentMoveDown"), systemImage: "arrow.down") {
-                    move(rules, from: index, to: index + 1, raw: raw)
+                    move(rules, from: index, to: index + 1, raw: raw, session: session)
                 }
                 .disabled(index + 1 == rules.endIndex)
                 Button(L("delete"), systemImage: FluxSymbol.delete, role: .destructive) {
                     var next = rules
                     next.remove(at: index)
-                    write(next, replacing: raw)
+                    write(next, replacing: raw, session: session)
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
@@ -103,26 +107,28 @@ struct SiteUserAgentRulesRows: View {
         }
     }
 
-    private func move(_ rules: [SiteUserAgentRule], from: Int, to: Int, raw: String) {
+    private func move(_ rules: [SiteUserAgentRule], from: Int, to: Int, raw: String, session: any HostSession) {
         guard rules.indices.contains(to) else { return }
         var next = rules
         next.swapAt(from, to)
-        write(next, replacing: raw)
+        write(next, replacing: raw, session: session)
     }
 
-    private func write(_ rules: [SiteUserAgentRule], replacing raw: String) {
-        guard !isWriting else { return }
+    private func write(_ rules: [SiteUserAgentRule], replacing raw: String, session: any HostSession) {
+        guard !isWriting, container.session === session else { return }
         isWriting = true
         writeError = nil
         Task {
             defer { isWriting = false }
-            writeError = await save(rules, replacing: raw)
+            writeError = await save(rules, replacing: raw, session: session)
         }
     }
 
-    private func save(_ rules: [SiteUserAgentRule], replacing raw: String) async -> String? {
+    private func save(_ rules: [SiteUserAgentRule], replacing raw: String, session: any HostSession) async -> String? {
         do throws(HostError) {
-            try await SiteUserAgentRule.replaceList(rules, replacing: raw, on: ContainerDaemonConfigPort(container))
+            try await SiteUserAgentRule.replaceList(rules, replacing: raw, on: ContainerDaemonConfigPort(session: session)) {
+                container.session === session && !editor.isReadOnly
+            }
             return nil
         } catch {
             return error.code == .invalidArgument ? L("siteUserAgentInvalid") : ErrorText.describe(error)

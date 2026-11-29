@@ -254,7 +254,8 @@ internal fun DownloadPage() {
 
     val ctx = rememberSettingsCtx { picker = it }
     val siteUserAgentWire = ctx.form.host[SITE_USER_AGENT_RULES_KEY]
-    var siteUserAgentSession by remember(hostRef, siteUserAgentWire != null) { mutableStateOf<HostSession?>(null) }
+    val ruleHostSession = container.session
+    var siteUserAgentSession by remember(hostRef, ruleHostSession, siteUserAgentWire != null) { mutableStateOf<HostSession?>(null) }
     var siteHeaderTarget by remember(hostRef.id) { mutableStateOf<SiteHeaderTarget?>(null) }
     val gate = rememberFlowInGate()
     val animateSize = Modifier.animateContentSize(motion.of(motion.fluid))
@@ -463,8 +464,8 @@ internal fun DownloadPage() {
                                                 chevron = true,
                                                 enabled = !ctx.readOnly,
                                                 onClick = {
-                                                    if (container.host.value == hostRef) {
-                                                        siteUserAgentSession = container.session
+                                                    if (container.host.value == hostRef && container.session === ruleHostSession) {
+                                                        siteUserAgentSession = ruleHostSession
                                                     }
                                                 },
                                             )
@@ -490,6 +491,7 @@ internal fun DownloadPage() {
                 SiteUserAgentRulesSheet(
                     wire = siteUserAgentWire,
                     session = session,
+                    isSessionCurrent = { container.session === session },
                     readOnly = readOnly,
                     presets = UaPresets.map { SelectOption(it.ua, str(it.label)) },
                     onDismiss = { siteUserAgentSession = null },

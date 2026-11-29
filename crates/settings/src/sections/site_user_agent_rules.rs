@@ -41,7 +41,9 @@ fn parse(raw: &str) -> Result<Vec<Rule>, &'static str> {
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-    serde_json::from_str(raw).map_err(|_| INVALID)
+    // Older hosts accepted duplicate object keys with last-value-wins semantics.
+    let value: serde_json::Value = serde_json::from_str(raw).map_err(|_| INVALID)?;
+    serde_json::from_value(value).map_err(|_| INVALID)
 }
 
 enum Change {
@@ -453,6 +455,8 @@ mod tests {
         assert_eq!(serde_json::to_string(&rules).unwrap(), raw);
         assert!(parse("").unwrap().is_empty());
         assert!(parse(r#"[{"domain":"example.com","userAgent":"Example/1.0"}]"#).is_err());
+        let legacy = r#"[{"domain":"example.com","includeSubdomains":true,"userAgent":"Old","userAgent":"Example/1.0"}]"#;
+        assert_eq!(parse(legacy).unwrap(), rules);
     }
 
     #[test]

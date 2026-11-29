@@ -3,11 +3,41 @@
 use std::sync::Arc;
 
 use reqwest::header::HeaderValue;
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use url::{Host, Url};
 
 /// Daemon configuration key for the ordered JSON list.
 pub const CONFIG_KEY: &str = "site_user_agent_rules";
+
+struct UniqueRuleFields(Map<String, Value>);
+
+impl<'de> Deserialize<'de> for UniqueRuleFields {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RuleFieldsVisitor;
+
+        impl<'de> Visitor<'de> for RuleFieldsVisitor {
+            type Value = UniqueRuleFields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a rule object without duplicate fields")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+                let mut fields = Map::new();
+                while let Some((key, value)) = access.next_entry::<String, Value>()? {
+                    if fields.insert(key, value).is_some() {
+                        return Err(de::Error::custom("duplicate rule field"));
+                    }
+                }
+                Ok(UniqueRuleFields(fields))
+            }
+        }
+
+        deserializer.deserialize_map(RuleFieldsVisitor)
+    }
+}
 
 #[derive(Debug)]
 struct Rule {
@@ -29,13 +59,28 @@ impl Rules {
     /// assert!(Rules::parse("not JSON").is_err());
     /// ```
     pub fn parse(raw: &str) -> Result<Option<Arc<Self>>, String> {
+        Self::parse_rules(raw, false)
+    }
+
+    /// Validate a new write without accepting duplicate fields from legacy settings.
+    pub fn parse_update(raw: &str) -> Result<Option<Arc<Self>>, String> {
+        Self::parse_rules(raw, true)
+    }
+
+    fn parse_rules(raw: &str, reject_duplicates: bool) -> Result<Option<Arc<Self>>, String> {
         if raw.trim().is_empty() {
             return Ok(None);
         }
         if raw.len() > 512 * 1024 {
             return Err(format!("{CONFIG_KEY}: rule list is too large"));
         }
-        let inputs: Vec<Map<String, Value>> = serde_json::from_str(raw).map_err(|error| {
+        let inputs: Vec<Map<String, Value>> = if reject_duplicates {
+            serde_json::from_str::<Vec<UniqueRuleFields>>(raw)
+                .map(|rules| rules.into_iter().map(|rule| rule.0).collect())
+        } else {
+            serde_json::from_str(raw)
+        }
+        .map_err(|error| {
             format!(
                 "{CONFIG_KEY}: invalid rule list (line {}, column {})",
                 error.line(),
@@ -163,6 +208,17 @@ mod tests {
                 expected
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn site_user_agent_rejects_duplicate_fields_on_new_writes_but_loads_legacy_rules()
+    -> Result<(), String> {
+        let raw = r#"[{"domain":"example.test","includeSubdomains":false,"userAgent":"Old","user\u0041gent":"New"}]"#;
+        assert!(Rules::parse_update(raw).is_err());
+        let rules = Rules::parse(raw)?.ok_or("missing legacy rule")?;
+        let url = Url::parse("https://example.test/").map_err(|error| error.to_string())?;
+        assert_eq!(rules.for_url(&url).and_then(|ua| ua.to_str().ok()), Some("New"));
         Ok(())
     }
 

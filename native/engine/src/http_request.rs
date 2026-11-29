@@ -437,12 +437,15 @@ pub(crate) fn snapshot_user_agent(spec: &RequestSpec, url: &str, client_ua: &str
     client_ua.to_owned()
 }
 
-pub(crate) fn used_site_user_agent(spec: &RequestSpec, url: &Url) -> bool {
-    spec.site_user_agent_rules.is_some()
-        && matches!(
-            HopHeaders::new(spec, url).user_agent(false),
-            Some(UserAgent::SiteRule(_))
-        )
+pub(crate) fn effective_site_user_agent<'a>(
+    spec: &'a RequestSpec,
+    url: &'a Url,
+) -> Option<&'a HeaderValue> {
+    spec.site_user_agent_rules.as_ref()?;
+    match HopHeaders::new(spec, url).user_agent(false) {
+        Some(UserAgent::SiteRule(ua)) => Some(ua),
+        _ => None,
+    }
 }
 
 /// 响应 `Set-Cookie` 的 `name=value` 部分（属性丢弃；作用范围由下发方 URL 按站点判定）。
@@ -974,6 +977,148 @@ mod tests {
         crate::downloader::persist_adapted_spec(&db, "t", &adapted).await;
         let (_, _, headers) = db.load_task_request_context("t").await.unwrap().unwrap();
         assert!(headers.contains(r#""User-Agent":"FluxDown/"#));
+    }
+
+    #[tokio::test]
+    async fn plain_probe_rejections_fall_back_to_client_ua_with_referrer() {
+        use crate::downloader::{DEFAULT_BROWSER_UA, resolve_file_info_held};
+
+        fn route(seen: &Seen, port: u16) -> String {
+            if seen.header("user-agent") == Some("Queue-UA")
+                && seen.header("referer") == Some(format!("http://probe.ua.test:{port}/").as_str())
+            {
+                return response("200 OK", "Content-Type: application/octet-stream\r\n", "data");
+            }
+            let status = if seen.path == "/limited.bin" {
+                "429 Too Many Requests"
+            } else {
+                "403 Forbidden"
+            };
+            response(status, "", "")
+        }
+
+        let (port, log) = serve(route).await;
+        let client = configure_download_client(
+            reqwest::Client::builder()
+                .no_proxy()
+                .user_agent("Queue-UA")
+                .resolve("probe.ua.test", SocketAddr::from(([127, 0, 0, 1], port))),
+            false,
+        )
+        .build()
+        .unwrap();
+        let spec = RequestSpec {
+            site_user_agent_rules: crate::site_user_agent::Rules::parse(
+                r#"[{"domain":"probe.ua.test","includeSubdomains":false,"userAgent":"Site-UA"}]"#,
+            )
+            .unwrap(),
+            ..RequestSpec::empty_get()
+        };
+        for path in ["/forbidden.bin", "/limited.bin"] {
+            let url = format!("http://probe.ua.test:{port}{path}");
+            let (info, adapted, _) = resolve_file_info_held(&client, &url, &spec).await.unwrap();
+            assert_eq!(info.total_bytes, 4);
+            let adapted = adapted.expect("probe required the client UA and inferred Referer");
+            assert!(adapted.temporary_adapted_user_agent);
+            let seen = hops(&log);
+            assert_eq!(
+                seen.iter()
+                    .filter(|hop| hop.path == path)
+                    .map(|hop| hop.header("user-agent"))
+                    .collect::<Vec<_>>(),
+                [Some("Site-UA"), Some(DEFAULT_BROWSER_UA), Some("Queue-UA")],
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_data_403_uses_site_ua_at_redirect_target_and_retries_temporarily()
+    -> anyhow::Result<()> {
+        use crate::downloader::{
+            PreprobedInfo, resolve_file_info_with_ua_fallback, run_download,
+            test_support::params_with_interceptor,
+        };
+
+        fn route(seen: &Seen, port: u16) -> String {
+            if seen.host == "source.ua.test" {
+                return redirect(
+                    "302 Found",
+                    &format!("http://payload.ua.test:{port}/f.bin"),
+                    "",
+                );
+            }
+            if seen.method == "HEAD" || seen.header("range").is_some() {
+                return response("200 OK", "Content-Type: application/octet-stream\r\n", "data");
+            }
+            if !seen
+                .header("user-agent")
+                .is_some_and(|ua| ua.starts_with("FluxDown/"))
+            {
+                return response("403 Forbidden", "", "");
+            }
+            response("200 OK", "Content-Type: application/octet-stream\r\n", "data")
+        }
+
+        let (port, log) = serve(route).await;
+        let url = format!("http://source.ua.test:{port}/f.bin");
+        let client = client(port, &["source.ua.test", "payload.ua.test"]);
+        for preprobed in [false, true] {
+            log.lock().unwrap().clear();
+            let mut params = params_with_interceptor(&url, crate::intercept::noop())
+                .await
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            let dir = std::env::temp_dir().join(format!("fluxdown_site_ua_{}", uuid::Uuid::new_v4()));
+            tokio::fs::create_dir_all(&dir).await?;
+            params.client = client.clone();
+            params.save_dir = dir.to_string_lossy().into_owned();
+            params.segment_count = 1;
+            params.spec.site_user_agent_rules = crate::site_user_agent::Rules::parse(
+                r#"[{"domain":"payload.ua.test","includeSubdomains":false,"userAgent":"Site-UA"}]"#,
+            )
+            .unwrap();
+            if preprobed {
+                let (info, adapted) =
+                    resolve_file_info_with_ua_fallback(&client, &url, &params.spec).await?;
+                assert!(adapted.is_none());
+                params.preprobed = Some(Ok(PreprobedInfo {
+                    info,
+                    adapted,
+                    held: None,
+                }));
+            } else {
+                params.hint_file_size = 4;
+            }
+            let db = params.db.clone();
+            let task_id = params.task_id.clone();
+            let original_context = db.load_task_request_context(&task_id).await?.unwrap();
+            run_download(params).await;
+
+            let task = db.load_task_by_id(&task_id).await?.unwrap();
+            assert_eq!(task.status, 3, "preprobed={preprobed}: {}", task.error_message);
+            assert_eq!(tokio::fs::read(dir.join("f.bin")).await?.as_slice(), b"data");
+            assert_eq!(
+                db.load_task_request_context(&task_id).await?.unwrap(),
+                original_context,
+            );
+            let seen = hops(&log);
+            let data: Vec<_> = seen
+                .iter()
+                .filter(|hop| {
+                    hop.host == "payload.ua.test"
+                        && hop.method == "GET"
+                        && hop.header("range").is_none()
+                })
+                .collect();
+            assert_eq!(data.len(), 2, "preprobed={preprobed}");
+            assert_eq!(data[0].header("user-agent"), Some("Site-UA"));
+            assert!(
+                data[1]
+                    .header("user-agent")
+                    .is_some_and(|ua| ua.starts_with("FluxDown/"))
+            );
+            tokio::fs::remove_dir_all(&dir).await?;
+        }
+        Ok(())
     }
 
     #[tokio::test]

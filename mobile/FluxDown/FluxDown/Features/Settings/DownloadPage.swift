@@ -83,7 +83,7 @@ struct DownloadPage: View {
                 SiteUserAgentRulesRows(
                     presets: uaPresets.map { .init(id: $0.ua, label: L($0.labelKey)) }
                 )
-                .id(container.host.id)
+                .id(ObjectIdentifier(container.session))
             }
             CategoriesSection(editing: $categoryTarget, readOnly: readOnly)
         }
