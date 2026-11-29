@@ -12,7 +12,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::db::Db;
+use crate::db::{Db, DbError};
 use crate::events::EventSink;
 use crate::file_hash::HashAlgorithm;
 use crate::logger::{log_info, log_warn};
@@ -4388,6 +4388,75 @@ async fn discard_segment_data(db: &Db, task_id: &str, path: &Path) -> Result<(),
     Ok(())
 }
 
+async fn replace_http_partial(
+    db: &Db,
+    task_id: &str,
+    dest: &Path,
+    name: &str,
+    total_bytes: i64,
+    etag: &str,
+    last_modified: &str,
+) -> Result<File, DownloadError> {
+    let partial_name = output::file_name(dest)?;
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let tx = db
+        .prepare_http_partial_replacement(
+            task_id,
+            partial_name,
+            name,
+            total_bytes,
+            etag,
+            last_modified,
+        )
+        .await?;
+    if !tokio::fs::symlink_metadata(dest).await?.is_file() {
+        return Err(std::io::Error::other("HTTP checkpoint is not a regular file").into());
+    }
+
+    // Keep the old inode until the database commits. A failed commit must not
+    // leave a preallocated file paired with a reset or missing segment plan.
+    let backup_dir = parent.join(format!(".fluxdown-checkpoint-{}", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir(&backup_dir).await?;
+    let backup = backup_dir.join(partial_name);
+    if let Err(error) = tokio::fs::rename(dest, &backup).await {
+        if let Err(cleanup) = tokio::fs::remove_dir(&backup_dir).await {
+            tracing::warn!(%task_id, %cleanup, "remove empty HTTP checkpoint backup directory");
+        }
+        return Err(error.into());
+    }
+    let opened = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .await;
+    let result = match opened {
+        Ok(file) => match tx.commit().await {
+            Ok(()) => Ok(file),
+            Err(error) => {
+                drop(file);
+                if let Err(cleanup) = tokio::fs::remove_file(dest).await
+                    && cleanup.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(%task_id, %cleanup, "remove unused HTTP replacement file");
+                }
+                Err(DbError::from(error).into())
+            }
+        },
+        Err(error) => Err(error.into()),
+    };
+    let cleanup = if result.is_ok() {
+        tokio::fs::remove_file(&backup).await
+    } else {
+        claim_rename(&backup, dest).await
+    };
+    if let Err(error) = cleanup {
+        tracing::warn!(%task_id, path = %backup.display(), %error, "HTTP checkpoint backup retained");
+    } else if let Err(error) = tokio::fs::remove_dir(&backup_dir).await {
+        tracing::warn!(%task_id, %error, "remove empty HTTP checkpoint backup directory");
+    }
+    result
+}
+
 fn range_restart_failed(error: DownloadError) -> DownloadError {
     match error {
         DownloadError::Cancelled => error,
@@ -6593,6 +6662,11 @@ async fn download_single_once(
             .unwrap_or("")
             .to_string()
     });
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
 
     // Capture the response's own Content-Length before consuming the body.
     // For resumed downloads (206), this is the *remaining* length, not total.
@@ -6617,7 +6691,21 @@ async fn download_single_once(
         file = tokio::io::BufWriter::with_capacity(BUF_WRITER_CAPACITY, raw_file);
     } else {
         downloaded = 0;
-        let raw_file = if let Some(db) = checkpoint {
+        let raw_file = if let (Some(db), Some(name)) = (checkpoint, replacement_name) {
+            if cancel_token.is_cancelled() {
+                return Err(DownloadError::Cancelled);
+            }
+            replace_http_partial(
+                db,
+                task_id,
+                dest,
+                name,
+                total_bytes,
+                etag,
+                latched_last_modified.as_deref().unwrap_or(""),
+            )
+            .await?
+        } else if let Some(db) = checkpoint {
             if cancel_token.is_cancelled() {
                 return Err(DownloadError::Cancelled);
             }
@@ -6636,24 +6724,16 @@ async fn download_single_once(
             db.record_http_partial(task_id, output::file_name(dest)?)
                 .await?;
             raw_file.set_len(0).await?;
-            if let Some(name) = replacement_name {
-                db.update_task_file_info(task_id, name, total_bytes).await?;
-                if let Err(error) = db.set_task_range_verified(task_id, false).await {
-                    tracing::warn!(%task_id, %error, "failed to reset Range verification");
-                }
-            }
             raw_file
         } else {
             File::create(dest).await?
         };
         file = tokio::io::BufWriter::with_capacity(BUF_WRITER_CAPACITY, raw_file);
     }
-    if persist_checkpoint && let Some(lm) = &latched_last_modified {
-        let etag = resp
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+    if replacement_name.is_none()
+        && persist_checkpoint
+        && let Some(lm) = &latched_last_modified
+    {
         if let Err(e) = db.set_task_validator(task_id, etag, lm).await {
             log_warn!(
                 "[download-single] task {} failed to refresh stored validator: {}",
@@ -11518,6 +11598,111 @@ mod single_resume_tests {
         assert!(after_registration.http_partial_name.is_empty());
         assert_eq!(after_registration.downloaded_bytes, partial.len() as i64);
         assert_eq!(retained, partial);
+    }
+
+    #[tokio::test]
+    async fn post_replacement_keeps_get_checkpoint_when_metadata_write_fails() {
+        let dir =
+            std::env::temp_dir().join(format!("fluxdown_post_checkpoint_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let dest = dir.join("f.bin.fdownloading");
+        let old_bytes = b"preallocated";
+        std::fs::write(&dest, old_bytes).unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let port = spawn_http(|_| response("200 OK", "ETag: \"new\"\r\n", b"new")).await;
+        let url = format!("http://127.0.0.1:{port}/f.bin");
+        db.insert_task(
+            "t1",
+            &url,
+            "f.bin",
+            dir.to_str().unwrap(),
+            1,
+            0,
+            "",
+            "",
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+        let old_total = old_bytes.len() as i64;
+        db.update_task_total_bytes("t1", old_total).await.unwrap();
+        db.update_task_progress("t1", 4).await.unwrap();
+        db.insert_segments("t1", &[(0, 0, old_total - 1)])
+            .await
+            .unwrap();
+        db.set_task_range_verified("t1", true).await.unwrap();
+        db.set_task_validator("t1", "\"old\"", "").await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_post_size BEFORE UPDATE OF total_bytes ON tasks
+             WHEN NEW.total_bytes = 3
+             BEGIN SELECT RAISE(ABORT, 'replacement size rejected'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        let limiter = SpeedLimiter::new(0);
+        let spec = super::DownloadSpec::new(RequestSpec {
+            method: reqwest::Method::POST,
+            ..Default::default()
+        });
+        let attempt = || {
+            download_single(
+                "t1",
+                &url,
+                &dest,
+                3,
+                false,
+                &client,
+                &db,
+                &NoopSink,
+                &tx,
+                &cancel,
+                &limiter,
+                &spec,
+                "",
+                "",
+                false,
+                Some("f.bin"),
+            )
+        };
+
+        let result = attempt().await;
+        let retained = std::fs::read(&dest).unwrap();
+        let task = db.load_task_by_id("t1").await.unwrap().unwrap();
+        let old_segments = db.load_segments("t1").await.unwrap();
+        let old_validator = db.get_task_validator("t1").await.unwrap();
+        let old_range_verified = db.get_task_range_verified("t1").await.unwrap();
+        sqlx::query("DROP TRIGGER reject_post_size")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let retry = attempt().await;
+        let replaced = std::fs::read(&dest).unwrap();
+        let updated = db.load_task_by_id("t1").await.unwrap().unwrap();
+        let segments = db.load_segments("t1").await.unwrap();
+        let validator = db.get_task_validator("t1").await.unwrap();
+        let range_verified = db.get_task_range_verified("t1").await.unwrap();
+        let entries = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(matches!(result, Err(DownloadError::Db(_))));
+        assert_eq!(retained, old_bytes);
+        assert_eq!((task.total_bytes, task.downloaded_bytes), (old_total, 4));
+        assert!(!old_segments.is_empty());
+        assert_eq!(old_validator.0, "\"old\"");
+        assert!(old_range_verified);
+        retry.unwrap();
+        assert_eq!(replaced, b"new");
+        assert_eq!((updated.total_bytes, updated.downloaded_bytes), (3, 3));
+        assert!(segments.is_empty());
+        assert_eq!(validator.0, "\"new\"");
+        assert!(!range_verified);
+        assert_eq!(entries, 1, "replacement must not leave a backup");
     }
 
     #[tokio::test]

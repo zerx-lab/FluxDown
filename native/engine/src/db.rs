@@ -3683,6 +3683,42 @@ impl Db {
         Ok(())
     }
 
+    /// Prepare the replacement checkpoint without publishing it until the
+    /// downloader has secured a new file and can still restore the old one.
+    pub(crate) async fn prepare_http_partial_replacement(
+        &self,
+        task_id: &str,
+        partial_name: &str,
+        file_name: &str,
+        total_bytes: i64,
+        etag: &str,
+        last_modified: &str,
+    ) -> Result<sqlx::Transaction<'static, Any>, DbError> {
+        let mut tx = self.begin_write().await?;
+        sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
+            .bind(task_id)
+            .execute(&mut *tx)
+            .await?;
+        let updated = sqlx::query(
+            "UPDATE tasks SET http_partial_name = $1, file_name = $2, total_bytes = $3,
+                 orig_etag = $4, orig_last_modified = $5, range_verified = 0, source_changed = 0,
+                 downloaded_bytes = 0, src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0
+             WHERE id = $6",
+        )
+        .bind(partial_name)
+        .bind(file_name)
+        .bind(total_bytes)
+        .bind(etag)
+        .bind(last_modified)
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
+        Ok(tx)
+    }
+
     pub(crate) async fn record_audio_partial(&self, task: &str, name: &str) -> Result<(), DbError> {
         sqlx::query("UPDATE tasks SET audio_partial_name = $1 WHERE id = $2")
             .bind(name)
