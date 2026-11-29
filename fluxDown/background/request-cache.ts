@@ -153,6 +153,17 @@ export const SKIP_HEADERS = new Set([
   "if-range", // 与 Range 配套的条件头，同样不应透传
 ]);
 
+// 仅允许以下协商与 Fetch 元数据请求头跨源回退。
+const CROSS_ORIGIN_FALLBACK_HEADERS = [
+  "accept",
+  "accept-language",
+  "user-agent",
+  "sec-fetch-dest",
+  "sec-fetch-mode",
+  "sec-fetch-site",
+  "sec-fetch-user",
+];
+
 /** 缺少 User-Agent 时补上浏览器真实 UA；所有下载路径共用。 */
 export function withBrowserUserAgent(
   headers: Record<string, string>,
@@ -176,17 +187,34 @@ export function extractAuthFromCache(
   cookies: string | undefined;
   headers: Record<string, string> | undefined;
 } {
-  const cached =
-    requestHeaderCache.get(url) ||
-    (fallbackUrl && fallbackUrl !== url
-      ? requestHeaderCache.get(fallbackUrl)
-      : undefined);
+  let cached = requestHeaderCache.get(url);
+  let crossOriginFallback = false;
+  if (!cached && fallbackUrl && fallbackUrl !== url) {
+    try {
+      const target = new URL(url);
+      const source = new URL(fallbackUrl);
+      if (
+        (target.protocol === "http:" || target.protocol === "https:") &&
+        (source.protocol === "http:" || source.protocol === "https:")
+      ) {
+        cached = requestHeaderCache.get(fallbackUrl);
+        crossOriginFallback = target.origin !== source.origin;
+      }
+    } catch {
+      // 无效 URL 不参与回退。
+    }
+  }
   if (!cached) return { cookies: undefined, headers: undefined };
 
-  const cookies = cached.cookies || undefined;
+  const cookies = crossOriginFallback ? undefined : cached.cookies || undefined;
   const filtered: Record<string, string> = {};
   for (const [name, value] of Object.entries(cached.headers)) {
-    if (!SKIP_HEADERS.has(name.toLowerCase())) {
+    const lowerName = name.toLowerCase();
+    if (
+      crossOriginFallback
+        ? CROSS_ORIGIN_FALLBACK_HEADERS.includes(lowerName)
+        : !SKIP_HEADERS.has(lowerName)
+    ) {
       filtered[name] = value;
     }
   }
