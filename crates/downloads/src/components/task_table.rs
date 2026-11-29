@@ -4486,6 +4486,19 @@ pub(crate) fn render_download_table(
     cx: &App,
 ) -> Stateful<Div> {
     let observed = table_state.clone();
+    let render_body = |table: DataTable<DownloadTableDelegate>| {
+        let delegate = table_state.read(cx).delegate();
+        if delegate.prefs.group_by != ViewGroupBy::None {
+            GroupedDownloadTable(table_state.clone()).into_any_element()
+        } else {
+            table
+                .with_size(Size::Size(
+                    delegate.prefs.density.row_height(active_theme(cx).density()),
+                ))
+                .header_row_height(table_header_height(cx))
+                .into_any_element()
+        }
+    };
     div()
         .id(id)
         .relative()
@@ -4499,7 +4512,7 @@ pub(crate) fn render_download_table(
         .capture_any_mouse_down(note_pointer::<MouseDownEvent>(table_state, cx))
         .capture_any_mouse_down(clear_context_row_on_left_press(table_state))
         .child(
-            div().absolute().inset_0().child(
+            div().absolute().inset_0().child(render_body(
                 // 表格整块获焦时 gpui-component 会在键盘输入后描一圈 ring 色边线
                 // （Cmd+A / Esc 后闪现，鼠标一动又消失）；行选中高亮已表达焦点位置。
                 DataTable::new(table_state)
@@ -4507,21 +4520,8 @@ pub(crate) fn render_download_table(
                     .stripe(false)
                     .bordered(false)
                     .focus_ring(false)
-                    .scrollbar_visible(true, true)
-                    .map(|table| {
-                        let delegate = table_state.read(cx).delegate();
-                        if delegate.prefs.group_by != ViewGroupBy::None {
-                            GroupedDownloadTable(table_state.clone()).into_any_element()
-                        } else {
-                            table
-                                .with_size(Size::Size(
-                                    delegate.prefs.density.row_height(active_theme(cx).density()),
-                                ))
-                                .header_row_height(table_header_height(cx))
-                                .into_any_element()
-                        }
-                    }),
-            ),
+                    .scrollbar_visible(true, true),
+            )),
         )
         .on_prepaint(move |bounds, window, cx| {
             let width = f32::from(bounds.size.width);
