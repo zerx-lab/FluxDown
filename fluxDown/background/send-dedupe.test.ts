@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createSendDeduper } from "./send-dedupe";
+import { createCancellationDeduper, createSendDeduper } from "./send-dedupe";
 
 type Outcome = { success: boolean; id?: number };
 
@@ -67,5 +67,42 @@ describe("createSendDeduper", () => {
     expect(other.reused).toBe(false);
     await other.promise;
     expect(calls()).toBe(2);
+  });
+});
+
+describe("createCancellationDeduper", () => {
+  const notOwner = async () => { throw new Error("unexpected capture owner"); };
+
+  test("最早绑定项取消失败仍不阻塞后来成功项，全部失败时释放事务", async () => {
+    const deduper = createCancellationDeduper(3000);
+    const slowCancellation = Promise.withResolvers<boolean>();
+    const first = deduper.run("post", () => slowCancellation.promise, notOwner);
+    let count = 0;
+    expect(await deduper.run("post", async () => true, async () => { count++; })).toBe(true);
+    slowCancellation.resolve(false);
+    expect(await first).toBe(false);
+    expect(count).toBe(1);
+
+    expect(await deduper.run("retry", async () => false, notOwner)).toBe(false);
+    const failure = new Error("cancel failed");
+    await expect(deduper.run("retry", async () => { throw failure; }, notOwner)).rejects.toBe(failure);
+    expect(deduper.has("retry")).toBe(false);
+    expect(await deduper.run("retry", async () => true, async () => { count++; })).toBe(true);
+    expect(count).toBe(2);
+  });
+
+  test("落定窗口过期也不会撤销取消前已绑定的共享结果", async () => {
+    let clock = 1000;
+    const deduper = createCancellationDeduper(3000, () => clock);
+    const slowCancellation = Promise.withResolvers<boolean>();
+    const failure = new Error("capture failed");
+    const first = deduper.run("post", async () => true, async () => { throw failure; });
+    const second = deduper.run("post", () => slowCancellation.promise, notOwner);
+    await expect(first).rejects.toBe(failure);
+    expect(deduper.has("post")).toBe(true);
+    clock += 3000;
+    expect(deduper.has("post")).toBe(false);
+    slowCancellation.resolve(true);
+    await expect(second).rejects.toBe(failure);
   });
 });

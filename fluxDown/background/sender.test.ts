@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, mock, test } from "bun:test";
 import { createStorageArea } from "@/utils/storage-mock.test-util";
 import type { DownloadRequest } from "@/utils/native-messaging";
 import type { Browser } from "wxt/browser";
+import type { SendOutcome } from "./sender";
 
 const local = createStorageArea();
 const sync = createStorageArea();
@@ -20,6 +21,8 @@ mock.module("wxt/browser", () => ({
 // （host-page-scripts.test.ts）也会替换它，所以不能依赖「真实模块」的导出。
 const dispatched: DownloadRequest[] = [];
 let dispatchSucceeds = true;
+let dispatchThrows = false;
+let appReachable = true;
 mock.module("@/utils/download-dispatch", () => ({
   checkFluxDownAvailable: async () => true,
   checkFluxDownAvailableWithRetry: async () => true,
@@ -30,6 +33,7 @@ mock.module("@/utils/download-dispatch", () => ({
   warmupNativeHost: () => {},
   sendDownloadRequest: async (request: DownloadRequest) => {
     dispatched.push(request);
+    if (dispatchThrows) throw new Error("dispatch disconnected");
     return { success: dispatchSucceeds, channel: "local", message: dispatchSucceeds ? undefined : "rejected" };
   },
 }));
@@ -40,12 +44,12 @@ mock.module("./breaker", () => ({
   claimAppDownNotice: () => true,
   markAppDown: () => {},
   markAppUp: () => {},
-  probeAppReachable: async () => true,
+  probeAppReachable: async () => appReachable,
 }));
 mock.module("./tasks", () => ({ maybeArmTaskPollForChannel: () => {} }));
 
 // 必须先 mock 再加载被测模块（与 host-page-scripts.test.ts 同一约定），故此处动态导入。
-const { fallbackAfterSendFailure, prepareBrowserRequest, sendToFluxDown } = await import("./sender");
+const { captureAfterBrowserCancellation, fallbackAfterSendFailure, prepareBrowserRequest, sendToFluxDown } = await import("./sender");
 const { requestHeaderCache, requestRecordCache } = await import("./request-cache");
 const { carryAcrossRedirect, recordCapturedRequest } = await import("./request-record");
 
@@ -74,6 +78,8 @@ beforeEach(() => {
   dispatched.length = 0;
   restored.length = 0;
   dispatchSucceeds = true;
+  dispatchThrows = false;
+  appReachable = true;
   requestHeaderCache.clear();
   requestRecordCache.clear();
 });
@@ -177,6 +183,64 @@ describe("sendToFluxDown 自动拦截去重接线", () => {
     await sendToFluxDown({ url, origin: "intercept", channel: "local" });
     await sendToFluxDown({ url, origin: "intercept", channel: "local" });
     expect(dispatched).toHaveLength(4);
+  });
+});
+
+describe("Chrome 浏览器取消前绑定回放事务", () => {
+  function capture(requestId: string, downloadId: number, cancel: () => Promise<boolean>) {
+    const request = prepareBrowserRequest({ url, requestId, method: "POST" }, true);
+    if (!request) throw new Error("unexpected unmatched POST");
+    return captureAfterBrowserCancellation(request, cancel, async () => {
+      let outcome: SendOutcome | undefined;
+      try {
+        outcome = await sendToFluxDown({ url, browserRequest: request, origin: "intercept", downloadId });
+      } catch {
+        // 没拿到发送结果时走探活回退。
+      }
+      if (!outcome?.success) await fallbackAfterSendFailure(url, undefined, { outcome, request });
+    });
+  }
+
+  for (const throws of [false, true]) {
+    test(`第二项取消错峰完成：首项投递${throws ? "抛错" : "失败"}后仍只回放一次`, async () => {
+      dispatchSucceeds = false;
+      dispatchThrows = throws;
+      appReachable = false;
+      post("1");
+      const slowCancellation = Promise.withResolvers<boolean>();
+      const cancellations: number[] = [];
+
+      const first = capture("1", 1, async () => {
+        cancellations.push(1);
+        return true;
+      });
+      const second = capture("1", 2, () => {
+        cancellations.push(2);
+        return slowCancellation.promise;
+      });
+      expect(cancellations).toEqual([1, 2]);
+      expect(await first).toBe(true);
+      expect(dispatched).toHaveLength(1);
+      expect(restored).toHaveLength(1);
+
+      // 此时 sender 的失败去重项已经删除，第二项才完成自己的取消。
+      slowCancellation.resolve(true);
+      expect(await second).toBe(true);
+      expect(dispatched).toHaveLength(1);
+      expect(restored.map((entry) => [entry.url, entry.method, entry.body])).toEqual([
+        [url, "POST", "id=1"],
+      ]);
+    });
+  }
+
+  test("同终点的不同 requestId 各自拥有投递结果", async () => {
+    post("1");
+    post("2");
+    await Promise.all([
+      capture("1", 1, async () => true),
+      capture("2", 2, async () => true),
+    ]);
+    expect(dispatched.map((request) => request.body)).toEqual([form("1"), form("2")]);
   });
 });
 

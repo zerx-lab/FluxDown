@@ -2823,7 +2823,7 @@ async fn prepare_request(
     // A new POST (including a Prepare method rewrite) must not inherit sizes
     // from a previous request. Restore a carried hint only if both sides of
     // the handoff are GET-like and Prepare did not supply an explicit size.
-    let prior_get_hint = if hls_fallback == HlsFallback::Probed {
+    let prior_get_hint = if hls_fallback != HlsFallback::None {
         let hint = std::mem::take(&mut params.hint_file_size);
         if params.spec.is_get_like() {
             hint
@@ -2908,7 +2908,7 @@ async fn prepare_request(
             return Ok(false);
         }
     }
-    if hls_fallback == HlsFallback::Probed {
+    if hls_fallback != HlsFallback::None {
         if !params.spec.is_get_like() {
             params.is_resume = false;
         } else if prior_get_hint != 0 && params.hint_file_size <= 0 {

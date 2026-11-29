@@ -6193,10 +6193,12 @@ async fn download_single_once(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
         Err(error) => return Err(error.into()),
     };
+    let mut used = spec.current();
 
-    // 续传时临时文件已写满（收尾阶段被中断/失败）：无需任何网络请求，直接交给
-    // 调用方的完整性检查与收尾，避免把数 GB 整文件从 0 重下。
+    // 仅 GET 类续传可直接收尾已写满的临时文件。非 GET 必须消费本次请求的响应，
+    // 即使旧文件恰好同样长；保留的首响应在下方消费，不重复发送请求。
     if !spec.html_only
+        && used.is_get_like()
         && is_resume
         && !clean_boundary
         && total_bytes > 0
@@ -6231,7 +6233,7 @@ async fn download_single_once(
     // 任务以续传身份进入也必须消费它，否则同一表单会被再提交一次。
     let use_held = spec.has_held_response();
     let want_resume = !spec.html_only
-        && spec.current().is_get_like()
+        && used.is_get_like()
         && supports_range
         && !use_held
         && physical_existing_len > 0
@@ -6301,7 +6303,6 @@ async fn download_single_once(
             req
         }
     });
-    let mut used = spec.current();
     let mut refetched_full = false;
     let mut resp = match use_held.then(|| spec.take_held_response()).flatten() {
         Some(held) => held,

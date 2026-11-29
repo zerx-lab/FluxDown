@@ -23,7 +23,7 @@ import { logError, logWarn } from "@/utils/error-log";
 import { hasDownloadsApi, isAndroidPlatform } from "@/utils/platform";
 import { ANDROID_UNSUPPORTED_MESSAGES } from "./android-handoff";
 import { openInHandoffTab } from "./handoff-tab";
-import { createSendDeduper } from "./send-dedupe";
+import { createCancellationDeduper, createSendDeduper } from "./send-dedupe";
 
 /**
  * 补上 request 阶段 headers 规则为该 URL 声明的请求头，只补缺失的名字（浏览器真实请求头优先）。
@@ -121,6 +121,7 @@ const handledReplayFailures = new WeakSet<SendOutcome>();
 // GET 沿用 URL + 首跳短窗去重；有重放数据的下载只在同一 requestId 内去重。
 const INTERCEPT_DEDUPE_WINDOW_MS = 3000;
 const interceptDeduper = createSendDeduper<SendOutcome>(INTERCEPT_DEDUPE_WINDOW_MS);
+const chromeReplayDeduper = createCancellationDeduper(INTERCEPT_DEDUPE_WINDOW_MS);
 
 function requestDedupeKey(url: string, browserOriginalUrl?: string, record?: RequestRecord): string {
   return record && needsRequestReplay(record)
@@ -129,12 +130,37 @@ function requestDedupeKey(url: string, browserOriginalUrl?: string, record?: Req
 }
 
 /** 必须在取消浏览器下载之前关联；false 表示放行，而不是猜测 GET/POST。 */
-export function prepareBrowserRequest(evidence: DownloadRequestEvidence): RequestRecord | undefined | false {
+export function prepareBrowserRequest(
+  evidence: DownloadRequestEvidence,
+  chromiumDownload = false,
+): RequestRecord | undefined | false {
   const record = matchDownloadRequest(requestRecordCache, evidence);
-  if (record && record.consumed && !interceptDeduper.has(requestDedupeKey(evidence.url, undefined, record))) {
-    return false;
+  if (record?.consumed) {
+    const deduper = chromiumDownload && needsRequestReplay(record) ? chromeReplayDeduper : interceptDeduper;
+    if (!deduper.has(requestDedupeKey(evidence.url, undefined, record))) return false;
   }
   return record;
+}
+
+/** Chrome POST 等回放事务在 cancel 前认领；GET 和手动捕获仍按下载项处理。 */
+export async function captureAfterBrowserCancellation(
+  replay: RequestRecord | undefined,
+  cancel: () => Promise<boolean>,
+  intercept: () => Promise<void>,
+): Promise<boolean> {
+  if (replay) {
+    return chromeReplayDeduper.run(requestDedupeKey(replay.url, undefined, replay), cancel, () => {
+      const current = requestRecordCache.get(replay.requestId);
+      // cancel 等待期间记录可能补到了请求头。只消费同一跳，发送仍用已认领的快照。
+      if (current?.url === replay.url && current.method === replay.method) {
+        consumeRequestRecord(requestRecordCache, current);
+      }
+      return intercept();
+    });
+  }
+  if (!await cancel()) return false;
+  await intercept();
+  return true;
 }
 
 // ===== 核心：发送下载请求到 FluxDown App =====

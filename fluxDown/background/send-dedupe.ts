@@ -65,3 +65,55 @@ export function createSendDeduper<T extends { success: boolean }>(
     },
   };
 }
+
+/** 先绑定事务，再取消各下载项；最先取消成功的一项负责投递及失败回退。 */
+export function createCancellationDeduper(windowMs: number, now: () => number = Date.now) {
+  interface Capture {
+    cancelling: number;
+    result?: Promise<void>;
+    expiresAt?: number;
+  }
+
+  const captures = new Map<string, Capture>();
+  const forget = (key: string, capture: Capture) => {
+    if (captures.get(key) === capture) captures.delete(key);
+  };
+  const find = (key: string): Capture | undefined => {
+    const capture = captures.get(key);
+    if (capture?.expiresAt !== undefined && now() >= capture.expiresAt) {
+      forget(key, capture);
+      return undefined;
+    }
+    return capture;
+  };
+
+  return {
+    has(key: string): boolean {
+      return find(key) !== undefined;
+    },
+    async run(
+      key: string,
+      cancel: () => Promise<boolean>,
+      intercept: () => Promise<void>,
+    ): Promise<boolean> {
+      // 已消费的事务在匹配时同步检查窗口；这里不再重查时钟，避免跨过边界重新认领。
+      const existing = captures.get(key);
+      const capture: Capture = existing ?? { cancelling: 0 };
+      if (!existing) captures.set(key, capture);
+      capture.cancelling++;
+      try {
+        if (!await cancel()) return false;
+        // 已绑定的下载项在自己的 cancel 落定后仍复用此结果（包括失败），
+        // 即使期间发送去重项或这里的短窗索引已经过期。
+        capture.result ??= Promise.resolve().then(intercept).finally(() => {
+          capture.expiresAt = now() + windowMs;
+          setTimeout(() => forget(key, capture), windowMs);
+        });
+      } finally {
+        if (--capture.cancelling === 0 && !capture.result) forget(key, capture);
+      }
+      await capture.result;
+      return true;
+    },
+  };
+}

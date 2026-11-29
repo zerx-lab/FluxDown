@@ -210,7 +210,11 @@ async fn serve(mut stream: TcpStream, server: Arc<Server>) {
             .to_vec()
     };
     #[cfg(feature = "plugins")]
-    if path == PREPARED_HLS_FALLBACK_PATH && method == "POST" {
+    if matches!(
+        path.as_str(),
+        PREPARED_HLS_FALLBACK_PATH | PREPARED_ZIP_PATH
+    ) && method == "POST"
+    {
         let gate = server.prepared_zip_response_gate.lock().unwrap().take();
         if let Some(gate) = gate {
             let _ = gate.await;
@@ -762,6 +766,127 @@ async fn hls_fallback_applies_http_prepare_to_the_original_post() {
             }
             assert!(requests.iter().all(|request| request.starts_with("GET ")));
         }
+        h.cleanup().await;
+    }
+}
+
+#[cfg(feature = "plugins")]
+#[tokio::test(flavor = "current_thread")]
+async fn prepare_rewrites_get_to_post_without_completing_from_the_old_file() {
+    use fluxdown_engine::downloader::TEMP_EXT;
+    use sha2::{Digest as _, Sha256};
+
+    let size = ZIP_BODY.len() as i64;
+    let sized_patch = format!(", ephemeral: true, totalBytes: {size}");
+    for (case, hls, confirmed, hint_patch, before_headers) in [
+        ("confirmed_no_hint", true, true, "", (5, size)),
+        (
+            "confirmed_unknown_size",
+            true,
+            true,
+            ", ephemeral: true",
+            (1, 0),
+        ),
+        (
+            "confirmed_known_size",
+            true,
+            true,
+            sized_patch.as_str(),
+            (1, size),
+        ),
+        (
+            "probed_known_size",
+            true,
+            false,
+            sized_patch.as_str(),
+            (1, size),
+        ),
+        (
+            "ordinary_http",
+            false,
+            false,
+            sized_patch.as_str(),
+            (1, size),
+        ),
+    ] {
+        let mut h = Harness::new(case).await;
+        let (path, prepared, name) = if hls {
+            (
+                MISLEADING_HLS_PATH,
+                PREPARED_HLS_FALLBACK_PATH,
+                "fallback.m3u8",
+            )
+        } else {
+            (ZIP_PATH, PREPARED_ZIP_PATH, "fallback.zip")
+        };
+        let mut spec = h.spec(None, true);
+        spec.url = format!("http://{}{path}", h.addr);
+        spec.file_name = name.into();
+        spec.hint_file_size = -1;
+        if confirmed {
+            // With the HLS-shaped file name, a persisted checksum task's
+            // partial identifies a previously confirmed HTTP fallback.
+            spec.checksum = format!("sha256={:x}", Sha256::digest(ZIP_BODY));
+        }
+        let id = h.engine.manager.create_task(spec).await.unwrap();
+        let partial = h.work_dir.join(format!("{name}{TEMP_EXT}"));
+        tokio::fs::write(&partial, vec![b'x'; ZIP_BODY.len()])
+            .await
+            .unwrap();
+        h.engine
+            .db
+            .update_task_total_bytes(&id, size)
+            .await
+            .unwrap();
+        h.engine.db.update_task_progress(&id, size).await.unwrap();
+        install_prepare(
+            &h,
+            &format!(
+                r#"globalThis.intercept = (ctx) => {{
+                    if (ctx.task.protocol !== "http" || ctx.request.method !== "GET") return null;
+                    return {{
+                        url: ctx.request.url.replace("{path}", "{prepared}"),
+                        method: "POST",
+                        body: {{ kind: "urlencoded", raw: "{PREPARED_FORM}" }},
+                        setHeaders: {{ "X-Prepared": "fixture" }}{hint_patch}
+                    }};
+                }};"#
+            ),
+        )
+        .await;
+
+        h.engine.manager.set_max_auto_retries(0);
+        let (release, gate) = tokio::sync::oneshot::channel();
+        *h.server.prepared_zip_response_gate.lock().unwrap() = Some(gate);
+        h.engine.manager.resume_task(&id).await;
+        let post = format!("POST {prepared}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !h.requests().contains(&post) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the old full-size file must not skip the POST"));
+        // Probe mode is still waiting for response headers. Ephemeral mode
+        // has initialized the download without borrowing the old size.
+        let started = h.engine.db.load_task_by_id(&id).await.unwrap().unwrap();
+        assert_eq!(
+            (started.status, started.total_bytes),
+            before_headers,
+            "{case}"
+        );
+        release.send(()).unwrap();
+
+        let row = h.finish(&id).await;
+        assert_eq!(row.status, 3, "{case}: {}", row.error_message);
+        assert_eq!(h.output(&row).await, ZIP_BODY, "{case}");
+        assert!(!partial.exists(), "{case}");
+        let expected = if hls && !confirmed {
+            vec![format!("GET {path}"), post]
+        } else {
+            vec![post]
+        };
+        assert_eq!(h.requests(), expected, "{case}");
         h.cleanup().await;
     }
 }
