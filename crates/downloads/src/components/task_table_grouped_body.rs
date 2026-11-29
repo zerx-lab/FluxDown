@@ -76,11 +76,11 @@ fn render_row(
     let right_clicked = table.right_clicked_row() == Some(row_ix);
     let delegate = table.delegate_mut();
     let heading = matches!(delegate.visible.get(row_ix), Some(VisibleRow::GroupHeader { .. }));
-    let height = if heading {
-        table_header_height(cx)
-    } else {
-        delegate.prefs.density.row_height(active_theme(cx).density())
-    };
+    let height = grouped_row_height(
+        heading,
+        table_header_height(cx),
+        delegate.prefs.density.row_height(active_theme(cx).density()),
+    );
     let row = delegate
         .render_tr(row_ix, window, cx)
         .h_flex()

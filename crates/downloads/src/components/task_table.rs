@@ -4974,29 +4974,21 @@ pub(crate) fn render_download_table(
         })
         .child(
             div().absolute().inset_0().child(
-                // 表格整块获焦时 gpui-component 会在键盘输入后描一圈 ring 色边线
-                // （Cmd+A / Esc 后闪现，鼠标一动又消失）；行选中高亮已表达焦点位置。
-                DataTable::new(table_state)
-                    .with_size(Size::Size(
-                        table_state.read(cx).delegate().prefs.density
-                            .row_height(active_theme(cx).density()),
-                    ))
-                    .header_row_height(table_header_height(cx))
-                    .stripe(false)
-                    .bordered(false)
-                    .focus_ring(false)
-                    .scrollbar_visible(true, true),
-            )
-            .map(|ungrouped| {
-                if table_state.read(cx).delegate().prefs.group_by == ViewGroupBy::None {
-                    ungrouped
+                if table_state.read(cx).delegate().prefs.group_by != ViewGroupBy::None {
+                    GroupedDownloadTable(table_state.clone()).into_any_element()
                 } else {
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .child(GroupedDownloadTable(table_state.clone()))
-                }
-            }),
+                    let density = table_state.read(cx).delegate().prefs.density;
+                    DataTable::new(table_state)
+                        .with_size(Size::Size(density.row_height(active_theme(cx).density())))
+                        .header_row_height(table_header_height(cx))
+                        .stripe(false)
+                        .bordered(false)
+                        // 行选中高亮已表达焦点，不再给整个表格描边。
+                        .focus_ring(false)
+                        .scrollbar_visible(true, true)
+                        .into_any_element()
+                },
+            ),
         )
         .on_prepaint(move |bounds, window, cx| {
             sweep_bounds.set(bounds);
@@ -5037,6 +5029,51 @@ pub(crate) fn render_download_table(
         })
 }
 
+fn grouped_row_height(heading_row: bool, heading: Pixels, task: Pixels) -> Pixels {
+    if heading_row { heading } else { task }
+}
+
+/// Count rows intersecting the laid-out viewport, not the virtual list's overdraw.
+fn grouped_visible_rows(delegate: &DownloadTableDelegate, cx: &App) -> std::ops::Range<usize> {
+    let list = &delegate.grouped_list.state;
+    let viewport_height = list.viewport_bounds().size.height;
+    let scroll = list.logical_scroll_top();
+    let start = scroll.item_ix.min(delegate.visible.len());
+    if viewport_height <= px(0.) {
+        return start..start;
+    }
+    let heading = table_header_height(cx);
+    let task = delegate.prefs.density.row_height(active_theme(cx).density());
+    let mut top = -scroll.offset_in_item;
+    let mut first = start;
+    let mut end = start;
+    for row in &delegate.visible[start..] {
+        if top >= viewport_height {
+            break;
+        }
+        top += grouped_row_height(matches!(row, VisibleRow::GroupHeader { .. }), heading, task);
+        end += 1;
+        if top <= px(0.) {
+            first = end;
+        }
+    }
+    first..end
+}
+
+fn scroll_table_to_top(table: &TableState<DownloadTableDelegate>, row: usize) {
+    let delegate = table.delegate();
+    if delegate.prefs.group_by == ViewGroupBy::None {
+        table
+            .vertical_scroll_handle
+            .scroll_to_item_strict(row, ScrollStrategy::Top);
+    } else {
+        delegate.grouped_list.state.scroll_to(gpui::ListOffset {
+            item_ix: row,
+            offset_in_item: px(0.),
+        });
+    }
+}
+
 fn visible_failed_tasks_change(
     table: &TableState<DownloadTableDelegate>,
     window: &Window,
@@ -5053,6 +5090,8 @@ fn visible_failed_tasks_change(
     let rows = delegate.visible.len();
     let range = if rows == 0 {
         0..0
+    } else if delegate.prefs.group_by != ViewGroupBy::None {
+        grouped_visible_rows(delegate, cx)
     } else {
         let scroll = table.vertical_scroll_handle.0.borrow();
         let size = scroll.last_item_size?;
@@ -5096,6 +5135,15 @@ fn note_pointer<E: 'static>(
 /// The empty body below the final row is a sweep anchor just after that row.
 fn sweep_blank(delegate: &DownloadTableDelegate, position: Point<Pixels>, cx: &App) -> bool {
     let bounds = delegate.sweep_bounds.get();
+    if delegate.prefs.group_by != ViewGroupBy::None {
+        return position.y < bounds.bottom() - Scrollbar::width()
+            && delegate
+                .visible
+                .len()
+                .checked_sub(1)
+                .and_then(|last| delegate.grouped_list.state.bounds_for_item(last))
+                .is_some_and(|last| position.y > last.bottom());
+    }
     let height = delegate
         .prefs
         .density
@@ -5162,9 +5210,7 @@ fn start_sweep_scroll(
                     table.delegate_mut().sweep_to(end);
                     table.delegate().interaction_hold().note(Instant::now());
                     // The new top row is usually already visible.
-                    table
-                        .vertical_scroll_handle
-                        .scroll_to_item_strict(top, ScrollStrategy::Top);
+                    scroll_table_to_top(table, top);
                     cx.notify();
                     true
                 } else {
@@ -5221,7 +5267,11 @@ fn sweep_scroll_step(
     {
         return None;
     }
-    let rows = table.visible_range().rows();
+    let rows = if delegate.prefs.group_by == ViewGroupBy::None {
+        table.visible_range().rows().clone()
+    } else {
+        grouped_visible_rows(delegate, cx)
+    };
     if position.y < top + edge && rows.start > 0 {
         let step = 1 + (3. * ((top + edge - position.y) / edge)) as usize;
         let next = rows.start.saturating_sub(step);
@@ -6191,6 +6241,16 @@ mod tests {
 
     #[test]
     fn watched_failed_rows_follow_scroll_and_stationary_status_changes() -> Result<(), I18nError> {
+        verify_watched_failed_rows(ViewGroupBy::None)
+    }
+
+    #[test]
+    fn grouped_watched_failed_rows_follow_scroll_and_stationary_status_changes()
+    -> Result<(), I18nError> {
+        verify_watched_failed_rows(ViewGroupBy::Directory)
+    }
+
+    fn verify_watched_failed_rows(group_by: ViewGroupBy) -> Result<(), I18nError> {
         use gpui::{
             AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, ScrollDelta,
             ScrollEvent, Styled as _, TestApp, Window, div, point, px,
@@ -6217,6 +6277,7 @@ mod tests {
         statuses[79] = 4;
         let mut delegate = delegate(&statuses)?;
         delegate.set_prefs(ViewPrefs {
+            group_by,
             sort_key: ViewSortKey::Created,
             sort_dir: SortDir::Desc,
             ..ViewPrefs::default()
@@ -6242,12 +6303,25 @@ mod tests {
         }
         win.read(|host, cx| assert_eq!(host.failed.read(cx), &["t0"]));
 
-        win.update(|host, _, cx| {
-            host.table
-                .update(cx, |table, cx| table.scroll_to_row(79, cx));
-        });
-        win.draw();
-        app.run_until_parked();
+        if group_by == ViewGroupBy::None {
+            win.update(|host, _, cx| {
+                host.table.update(cx, |table, cx| table.scroll_to_row(79, cx));
+            });
+            win.draw();
+            app.run_until_parked();
+        } else {
+            // Advance in wheel-sized steps so the virtual list can measure
+            // newly revealed rows before the next scroll.
+            for _ in 0..16 {
+                win.simulate_event(ScrollEvent {
+                    position: point(px(100.), px(100.)),
+                    delta: ScrollDelta::Lines(point(0., -10.)),
+                    ..ScrollEvent::default()
+                });
+                win.draw();
+                app.run_until_parked();
+            }
+        }
         win.read(|host, cx| assert_eq!(host.failed.read(cx), &["t79"]));
 
         win.update(|host, _, cx| {
@@ -6713,7 +6787,38 @@ mod tests {
         expected.sort();
         assert_eq!(selected(&win), expected);
 
+        verify_edge_sweep(&mut app, other_x, ViewGroupBy::None)?;
+        verify_edge_sweep(&mut app, other_x, ViewGroupBy::Status)
+    }
+
+    fn verify_edge_sweep(
+        app: &mut gpui::TestApp,
+        other_x: f32,
+        group_by: ViewGroupBy,
+    ) -> Result<(), I18nError> {
+        use gpui::{
+            AppContext as _, Context, Entity, IntoElement, Modifiers, MouseButton, MouseMoveEvent,
+            ParentElement as _, Render, Styled as _, Window, div, point, px,
+        };
+        use gpui_component::table::TableState;
+
+        struct Host {
+            table: Entity<TableState<DownloadTableDelegate>>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().flex().child(render_download_table(
+                    "edge-sweep-test",
+                    &self.table,
+                    cx,
+                ))
+            }
+        }
         let mut long_delegate = self::delegate(&[3; 100])?;
+        long_delegate.set_prefs(ViewPrefs {
+            group_by,
+            ..ViewPrefs::default()
+        });
         long_delegate.set_filter(TableFilter::Download(DownloadFilter::status(
             DownloadStatusFilter::Completed,
         )));
@@ -6729,18 +6834,34 @@ mod tests {
             long.draw();
             app.run_until_parked();
         }
-        let (edge, viewport_end) = long.read(|host, cx| {
+        let (start, edge, first_hidden_task) = long.read(|host, cx| {
             let table = host.table.read(cx);
-            let bounds = table.delegate().sweep_bounds.get();
-            let bottom = bounds.bottom() - gpui_component::scroll::Scrollbar::width();
+            let delegate = table.delegate();
+            let bounds = delegate.sweep_bounds.get();
+            let heading = table_header_height(cx);
+            let grouped = group_by != ViewGroupBy::None;
+            let first_task_y = bounds.top() + heading * if grouped { 2. } else { 1. };
+            let viewport_end = if grouped {
+                super::grouped_visible_rows(delegate, cx).end
+            } else {
+                table.visible_range().rows().end
+            };
             (
-                point(px(other_x), bottom - px(2.)),
-                table.visible_range().rows().end,
+                point(px(other_x), first_task_y + px(3.)),
+                point(
+                    px(other_x),
+                    bounds.bottom() - gpui_component::scroll::Scrollbar::width() - px(2.),
+                ),
+                delegate.row_key_at(viewport_end).expect("task below viewport"),
             )
         });
-        long.simulate_mouse_move(at(other_x, 0));
-        long.simulate_mouse_down(at(other_x, 0), MouseButton::Left);
-        drag_to(&mut long, edge);
+        long.simulate_mouse_move(start);
+        long.simulate_mouse_down(start, MouseButton::Left);
+        long.simulate_event(MouseMoveEvent {
+            position: edge,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
         app.run_until_parked();
         let table = long.read(|host, _| host.table.clone());
         app.update(|cx| {
@@ -6760,7 +6881,17 @@ mod tests {
             app.run_until_parked();
         }
         long.simulate_mouse_up(edge, MouseButton::Left);
-        assert!(selected(&long).len() > viewport_end);
+        long.read(|host, cx| {
+            let table = host.table.read(cx);
+            let delegate = table.delegate();
+            assert!(delegate.selected_keys().contains(&first_hidden_task));
+            let first_visible = if group_by == ViewGroupBy::None {
+                table.visible_range().rows().start
+            } else {
+                super::grouped_visible_rows(delegate, cx).start
+            };
+            assert!(first_visible > 0, "edge sweep must scroll the rendered list");
+        });
 
         // Force the restart into the same effect cycle as the old timer's deferred
         // cleanup instead of depending on input/timer dispatch order.

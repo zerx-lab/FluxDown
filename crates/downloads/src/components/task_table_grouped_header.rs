@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{AppContext as _, DragMoveEvent, Empty, EntityId, Role};
+use gpui::{DragMoveEvent, Empty, EntityId, Role};
 
 const RESIZE_HALF_WIDTH: Pixels = px(4.);
 
