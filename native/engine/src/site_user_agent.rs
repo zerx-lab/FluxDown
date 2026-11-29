@@ -218,7 +218,10 @@ mod tests {
         assert!(Rules::parse_update(raw).is_err());
         let rules = Rules::parse(raw)?.ok_or("missing legacy rule")?;
         let url = Url::parse("https://example.test/").map_err(|error| error.to_string())?;
-        assert_eq!(rules.for_url(&url).and_then(|ua| ua.to_str().ok()), Some("New"));
+        assert_eq!(
+            rules.for_url(&url).and_then(|ua| ua.to_str().ok()),
+            Some("New")
+        );
         Ok(())
     }
 

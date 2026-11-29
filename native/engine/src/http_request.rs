@@ -402,7 +402,11 @@ impl<'a> HopHeaders<'a> {
     fn user_agent(&self, request_ua: bool) -> Option<UserAgent<'a>> {
         // originHeaders replace captured headers, and later matching rules replace earlier ones.
         let mut has_ua_header = false;
-        for headers in self.origin_headers().rev().chain([&self.spec.extra_headers]) {
+        for headers in self
+            .origin_headers()
+            .rev()
+            .chain([&self.spec.extra_headers])
+        {
             let mut ua = None;
             for (name, value) in headers {
                 if name.eq_ignore_ascii_case("user-agent") {
@@ -416,7 +420,8 @@ impl<'a> HopHeaders<'a> {
                 return Some(UserAgent::Header(ua));
             }
         }
-        if has_ua_header || request_ua || self.spec.explicit_user_agent || self.spec.pins.user_agent {
+        if has_ua_header || request_ua || self.spec.explicit_user_agent || self.spec.pins.user_agent
+        {
             return None;
         }
         if let Some(ua) = self
@@ -995,7 +1000,11 @@ mod tests {
         fn route(seen: &Seen, port: u16) -> String {
             if seen.host == "entry.ua.test" {
                 if seen.header("user-agent") == Some(DEFAULT_BROWSER_UA) {
-                    return response("200 OK", "Content-Type: application/octet-stream\r\n", "data");
+                    return response(
+                        "200 OK",
+                        "Content-Type: application/octet-stream\r\n",
+                        "data",
+                    );
                 }
                 return redirect(
                     "302 Found",
@@ -1006,7 +1015,11 @@ mod tests {
             if seen.header("user-agent") == Some("Queue-UA")
                 && seen.header("referer") == Some(format!("http://probe.ua.test:{port}/").as_str())
             {
-                return response("200 OK", "Content-Type: application/octet-stream\r\n", "data");
+                return response(
+                    "200 OK",
+                    "Content-Type: application/octet-stream\r\n",
+                    "data",
+                );
             }
             let status = if seen.path == "/limited.bin" {
                 "429 Too Many Requests"
@@ -1063,7 +1076,9 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let (info, adapted, _) = resolve_file_info_held(&client, &url, &pinned).await.unwrap();
+        let (info, adapted, _) = resolve_file_info_held(&client, &url, &pinned)
+            .await
+            .unwrap();
         assert_eq!(info.total_bytes, 4);
         assert!(adapted.unwrap().temporary_adapted_user_agent);
         assert_eq!(
@@ -1077,7 +1092,9 @@ mod tests {
 
         log.lock().unwrap().clear();
         let url = format!("http://entry.ua.test:{port}/start.bin");
-        let (info, _, _) = resolve_file_info_held(&client, &url, &pinned).await.unwrap();
+        let (info, _, _) = resolve_file_info_held(&client, &url, &pinned)
+            .await
+            .unwrap();
         assert_eq!(info.total_bytes, 4);
         assert_eq!(
             hops(&log)
@@ -1109,7 +1126,11 @@ mod tests {
                 );
             }
             if seen.method == "HEAD" || seen.header("range").is_some() {
-                return response("200 OK", "Content-Type: application/octet-stream\r\n", "data");
+                return response(
+                    "200 OK",
+                    "Content-Type: application/octet-stream\r\n",
+                    "data",
+                );
             }
             if !seen
                 .header("user-agent")
@@ -1117,7 +1138,11 @@ mod tests {
             {
                 return response("403 Forbidden", "", "");
             }
-            response("200 OK", "Content-Type: application/octet-stream\r\n", "data")
+            response(
+                "200 OK",
+                "Content-Type: application/octet-stream\r\n",
+                "data",
+            )
         }
 
         let (port, log) = serve(route).await;
@@ -1128,7 +1153,8 @@ mod tests {
             let mut params = params_with_interceptor(&url, crate::intercept::noop())
                 .await
                 .map_err(|err| anyhow::anyhow!("{err}"))?;
-            let dir = std::env::temp_dir().join(format!("fluxdown_site_ua_{}", uuid::Uuid::new_v4()));
+            let dir =
+                std::env::temp_dir().join(format!("fluxdown_site_ua_{}", uuid::Uuid::new_v4()));
             tokio::fs::create_dir_all(&dir).await?;
             params.client = client.clone();
             params.save_dir = dir.to_string_lossy().into_owned();
@@ -1161,7 +1187,10 @@ mod tests {
                 "preprobed={preprobed}, resume={resume}: {}",
                 task.error_message
             );
-            assert_eq!(tokio::fs::read(dir.join("f.bin")).await?.as_slice(), b"data");
+            assert_eq!(
+                tokio::fs::read(dir.join("f.bin")).await?.as_slice(),
+                b"data"
+            );
             assert_eq!(
                 db.load_task_request_context(&task_id).await?.unwrap(),
                 original_context,

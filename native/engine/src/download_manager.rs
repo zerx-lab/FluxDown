@@ -26334,6 +26334,7 @@ mod tests {
                     handle: None,
                     is_bt: true,
                     queue_id: String::new(),
+                    site_user_agent_rules: None,
                 },
             );
             manager

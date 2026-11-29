@@ -2336,15 +2336,9 @@ pub(crate) async fn adapt_probe_request(
         let mut rejected = ProbeRejections::default();
         let attempted = match kind {
             ProbeKind::HeadAndRange => {
-                resolve_file_info_once(
-                    client,
-                    url,
-                    attempt_spec,
-                    final_attempt,
-                    &mut rejected,
-                )
-                .await
-                .map(|info| (info, None))
+                resolve_file_info_once(client, url, attempt_spec, final_attempt, &mut rejected)
+                    .await
+                    .map(|info| (info, None))
             }
             ProbeKind::Held => {
                 resolve_file_info_held_once(client, url, attempt_spec, &mut rejected)
