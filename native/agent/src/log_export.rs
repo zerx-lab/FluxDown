@@ -423,7 +423,11 @@ fn is_secret_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     matches!(
         key.as_str(),
-        "proxy_username" | "proxy_password" | "proxy_rules" | "webhook.endpoints"
+        "proxy_username"
+            | "proxy_password"
+            | "proxy_rules"
+            | "site_request_headers"
+            | "webhook.endpoints"
     ) || key.starts_with("proxy_protocol_")
         || ["password", "secret", "token", "authorization", "cookie"]
             .iter()
@@ -502,6 +506,8 @@ mod tests {
                     "proxy_protocol_bt": "socks5://private-user:p2p-secret@relay.example:1080",
                     "webhook.endpoints":
                         "[{\"url\":\"https://hooks.example.com/x\",\"signSecret\":\"s3cr3t\"}]",
+                    "site_request_headers":
+                        "[{\"origin\":\"https://files.example\",\"headers\":{\"X-Api-Key\":\"site-key-123\"}}]",
                     "max_concurrent_downloads": "3",
                 }
             },
@@ -517,6 +523,7 @@ mod tests {
             "hooks.example.com",
             "private-user",
             "p2p-secret",
+            "site-key-123",
         ] {
             assert!(!text.contains(leaked), "{leaked} leaked: {text}");
         }
