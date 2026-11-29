@@ -225,11 +225,16 @@ impl<'s> HttpRequest<'s> {
         let anchor = browser_origin.or(anchor);
         let authorized = anchor.is_some_and(|a| credential_scope::authorization_applies(a, url));
         let sends_extra_header = |name: &str| {
-            request_headers_apply
-                && !(name.eq_ignore_ascii_case("cookie")
-                    || name.eq_ignore_ascii_case("referer")
-                    || (!authorized && credential_scope::is_authorization_header(name))
-                    || (!keeps_body && is_body_header(name)))
+            !(name.eq_ignore_ascii_case("cookie")
+                || name.eq_ignore_ascii_case("referer")
+                || (!keeps_body && is_body_header(name)))
+                && match spec.patched_credential_origins.get(name) {
+                    Some(origin) => credential_scope::same_origin(origin, url),
+                    None => {
+                        request_headers_apply
+                            && (authorized || !credential_scope::is_authorization_header(name))
+                    }
+                }
         };
         let mut req = client.request(method.clone(), url.clone());
         let defaults = spec
@@ -305,7 +310,7 @@ impl<'s> HttpRequest<'s> {
             }
         }
 
-        if request_headers_apply {
+        if request_headers_apply || !spec.patched_credential_origins.is_empty() {
             req = crate::downloader::apply_extra_headers_where(
                 req,
                 &spec.extra_headers,
@@ -717,6 +722,77 @@ mod tests {
         assert_eq!(evil.host, "evil.test");
         assert_eq!(evil.header("cookie"), None);
         assert_eq!(evil.header("authorization"), None);
+    }
+
+    #[tokio::test]
+    async fn prepare_can_authorize_a_new_port_without_rebinding_inherited_headers() {
+        use crate::intercept::{ProtocolKind, RequestPatch, RequestTarget, apply_request_patch};
+
+        fn route(seen: &Seen, port: u16) -> String {
+            match seen.path.as_str() {
+                "/prepared" => redirect("302 Found", "/same-port", ""),
+                "/same-port" => redirect(
+                    "302 Found",
+                    &format!("http://other.prepared.test:{port}/file"),
+                    "",
+                ),
+                _ => response("200 OK", "", ""),
+            }
+        }
+
+        let (port, log) = serve(route).await;
+        let client = client(port, &["main.prepared.test", "other.prepared.test"]);
+        let mut url = "http://main.prepared.test:1/captured".to_owned();
+        let mut spec = RequestSpec {
+            browser_request_origin: Some(Arc::new(reqwest::Url::parse(&url).unwrap())),
+            cookies: "sid=captured".to_owned(),
+            extra_headers: [
+                ("Authorization".to_owned(), "Bearer captured".to_owned()),
+                ("X-Secret".to_owned(), "captured".to_owned()),
+            ]
+            .into(),
+            ..RequestSpec::empty_get()
+        };
+        apply_request_patch(
+            &mut RequestTarget {
+                url: &mut url,
+                spec: &mut spec,
+                file_name: None,
+                segment_count: None,
+                connection_cap: None,
+                hint_file_size: None,
+                range_verified: None,
+                is_resume: false,
+                kind: ProtocolKind::Http,
+                has_audio_track: false,
+            },
+            &RequestPatch {
+                url: Some(format!("http://main.prepared.test:{port}/prepared")),
+                set_headers: Some(
+                    [("authorization".to_owned(), "Bearer prepared".to_owned())].into(),
+                ),
+                ..RequestPatch::default()
+            },
+        )
+        .unwrap();
+        build_request(&client, &url, reqwest::Method::GET, &spec)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let seen = hops(&log);
+        assert_eq!(seen.len(), 3);
+        for hop in &seen[..2] {
+            assert_eq!(hop.header("authorization"), Some("Bearer prepared"));
+        }
+        assert_eq!(seen[2].host, "other.prepared.test");
+        assert_eq!(seen[2].header("authorization"), None);
+        for hop in &seen {
+            assert_eq!(hop.header("cookie"), None);
+            assert_eq!(hop.header("x-secret"), None);
+        }
     }
 
     /// 302 里 `Set-Cookie` 下发的值要和捕获的 Cookie 一起发往下一跳（同名以新值为准）。

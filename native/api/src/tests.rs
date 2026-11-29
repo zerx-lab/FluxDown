@@ -761,6 +761,7 @@ async fn download_with_client_header_submits_without_token() {
     let server = TestServer::start(MockHost::new(), |_| {}).await;
     let body = json!({
         "url": "https://example.com/f.zip",
+        "browserOriginalUrl": "https://example.com/start",
         "filename": "f.zip",
         "cookies": "a=b",
     })
@@ -782,6 +783,7 @@ async fn download_with_client_header_submits_without_token() {
     assert_eq!(submitted[0].url, "https://example.com/f.zip");
     assert_eq!(submitted[0].filename, "f.zip");
     assert_eq!(submitted[0].cookies, "a=b");
+    assert!(submitted[0].browser_original_url.is_none());
 }
 
 #[tokio::test]
@@ -808,6 +810,7 @@ async fn download_batch_joins_urls_and_submits() {
     let server = TestServer::start(MockHost::new(), |_| {}).await;
     let body = json!({
         "urls": ["https://a/1.zip", "https://b/2.zip"],
+        "browserOriginalUrl": "https://a/start",
         "referrer": "https://p/",
     })
     .to_string();
@@ -824,6 +827,7 @@ async fn download_batch_joins_urls_and_submits() {
     assert_eq!(submitted.len(), 1);
     assert_eq!(submitted[0].url, "https://a/1.zip\nhttps://b/2.zip");
     assert_eq!(submitted[0].referrer, "https://p/");
+    assert!(submitted[0].browser_original_url.is_none());
 }
 
 // ---------------------------------------------------------------------------

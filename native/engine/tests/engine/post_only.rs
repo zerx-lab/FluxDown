@@ -893,6 +893,85 @@ async fn browser_redirect_resolver_preserves_post_resume_contract() {
     }
 }
 
+#[cfg(feature = "plugins")]
+#[tokio::test(flavor = "current_thread")]
+async fn cross_origin_dash_resolver_uses_get_instead_of_the_captured_post() {
+    let mut h = Harness::new("post_cross_origin_dash").await;
+    let captured = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let captured_addr = captured.local_addr().unwrap();
+    let dir = h.work_dir.join("plugin_src");
+    tokio::fs::create_dir(&dir).await.unwrap();
+    tokio::fs::write(
+        dir.join("manifest.json"),
+        format!(
+            r#"{{
+                "identity":"tester@post-dash", "name":"POST to DASH", "version":"1.0.0",
+                "resolvers":[{{"entry":"resolve.js","match":{{"urls":["http://{captured_addr}/*"]}}}}]
+            }}"#
+        ),
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(
+        dir.join("resolve.js"),
+        format!(
+            r#"globalThis.resolve = () => ({{
+                url: "http://{addr}/logical.mpd",
+                request: {{ url: "http://{addr}/stream.mpd" }}
+            }});"#,
+            addr = h.addr
+        ),
+    )
+    .await
+    .unwrap();
+    h.engine
+        .manager
+        .plugin_manager()
+        .unwrap()
+        .install_from_dir(&dir)
+        .await
+        .unwrap();
+    h.engine.manager.set_max_auto_retries(0);
+    let mut resolver = h.engine.manager.take_resolve_rx().unwrap();
+    for start_paused in [false, true] {
+        let mut spec = h.spec(Some("POST"), start_paused);
+        spec.url = format!("http://{captured_addr}{ZIP_PATH}");
+        spec.file_name = format!("stream-{start_paused}.mp4");
+        spec.unattended_selection = true;
+        let id = h.engine.manager.create_task(spec).await.unwrap();
+        if start_paused {
+            h.engine.manager.resume_task(&id).await;
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(5), resolver.recv())
+            .await
+            .expect("resolver deadline")
+            .expect("resolver outcome");
+        h.engine.manager.on_resolve_ready(outcome).await;
+        let row = h.finish(&id).await;
+        assert_eq!(
+            row.status, 3,
+            "start_paused={start_paused}: {}",
+            row.error_message
+        );
+        assert_eq!(h.output(&row).await, b"dash video");
+        let requests = h.requests();
+        for path in ["GET /stream.mpd", "GET /dash-video"] {
+            assert!(
+                requests.iter().any(|request| request == path),
+                "{requests:?}"
+            );
+        }
+        assert!(
+            requests.iter().all(|request| {
+                matches!(request.as_str(), "GET /stream.mpd" | "GET /dash-video")
+            }),
+            "{requests:?}"
+        );
+        h.clear_requests();
+    }
+    h.cleanup().await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "binds a local port; run with --ignored"]
 async fn changing_the_url_of_a_post_task_downloads_the_new_link_with_get() {

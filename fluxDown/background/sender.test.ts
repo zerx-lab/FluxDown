@@ -92,6 +92,19 @@ describe("sendToFluxDown 自动拦截去重接线", () => {
     expect(dispatched.map((r) => r.method)).toEqual([undefined, "POST"]);
   });
 
+  test("同 URL、同 POST body 但不同浏览器首跳的自动拦截分别发送", async () => {
+    const firstHop = "https://oa.example.com/submit/1";
+    const secondHop = "https://oa.example.com/submit/2";
+    for (const browserOriginalUrl of [firstHop, secondHop, firstHop]) {
+      post("1");
+      await sendToFluxDown({ url, origin: "intercept", browserOriginalUrl });
+    }
+    expect(dispatched.map((r) => [r.url, r.browserOriginalUrl, r.method, r.body])).toEqual([
+      [url, firstHop, "POST", form("1")],
+      [url, secondHop, "POST", form("1")],
+    ]);
+  });
+
   test("手动发送与带 channel 的发送不去重", async () => {
     await sendToFluxDown({ url });
     await sendToFluxDown({ url });

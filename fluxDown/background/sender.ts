@@ -119,7 +119,7 @@ let _lastRejectNotifyAt = 0;
 
 // ===== 自动拦截的短窗去重（#1048） =====
 // 一次点击在部分 Chromium 分支会产生两个 download item，按 id 互斥拦不住；
-// 同 method + URL + 请求体在发送中 / 成功后 3s 内再次自动发送，复用第一次的结果（调用方照常取消多余的下载项）。
+// 同 method + URL + 浏览器首跳 URL + 请求体在发送中 / 成功后 3s 内再次自动发送，复用第一次的结果。
 const INTERCEPT_DEDUPE_WINDOW_MS = 3000;
 const interceptDeduper = createSendDeduper<SendOutcome>(INTERCEPT_DEDUPE_WINDOW_MS);
 
@@ -129,7 +129,11 @@ export function sendToFluxDown(input: SendInput): Promise<SendOutcome> {
   if (input.origin !== "intercept" || input.channel) return deliverToFluxDown(input);
   // 键必须在同步段（任何 await 之前）算出：deliverToFluxDown 之后会消费并清掉该 URL 的请求记录。
   // 与 deliverToFluxDown 一致只认下载 URL 自身的记录，键才对应真正送出的 method / body。
-  const key = interceptDedupeKey(input.url, lookupRequestRecord(requestRecordCache, input.url));
+  const key = interceptDedupeKey(
+    input.url,
+    lookupRequestRecord(requestRecordCache, input.url),
+    input.browserOriginalUrl,
+  );
   const { promise, reused } = interceptDeduper.run(key, () => deliverToFluxDown(input));
   if (reused) {
     console.info(

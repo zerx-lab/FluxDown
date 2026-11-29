@@ -2194,6 +2194,22 @@ impl Db {
             .map_err(DbError::from)
     }
 
+    /// None 表示没有首跳元数据；空串表示有首跳，但没有已绑定的清单选择。
+    #[cfg(feature = "plugins")]
+    pub(crate) async fn captured_selected_resolver(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        sqlx::query_scalar(
+            "SELECT CASE WHEN resolver_item <> '' THEN resolver_plugin_id ELSE '' END \
+             FROM tasks WHERE id = $1 AND browser_original_url IS NOT NULL",
+        )
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(DbError::from)
+    }
+
     #[cfg(feature = "plugins")]
     pub(crate) async fn resolver_rebind_context(
         &self,
@@ -6534,8 +6550,7 @@ impl Db {
     /// 分段/进度行（`task_segments` 按 `task_id` 索引，与 `url` 无关）。续传时由
     /// [`Self::settle_source_change`] 决定已下进度能否沿用。用户换上的是普通链接：同时
     /// 清掉浏览器接管时记录的非 GET 方法（`request_method`），新地址按 GET 续传。
-    /// Browser provenance and its resolver binding are invalidated atomically with the URL.
-    /// `replacement_resolver` is the normal route for the new URL, if the old task was captured.
+    /// 清除旧首跳；只有新地址仍由原解析器处理时才保留该解析器选中的条目。
     pub async fn update_task_url(
         &self,
         task_id: &str,
@@ -6578,7 +6593,7 @@ impl Db {
              referrer = CASE WHEN $3 = 1 THEN '' ELSE referrer END, \
              extra_headers = CASE WHEN $3 = 1 THEN '' ELSE extra_headers END, \
              resolver_plugin_id = CASE WHEN browser_original_url IS NULL THEN resolver_plugin_id ELSE COALESCE($4, '') END, \
-             resolver_item = CASE WHEN browser_original_url IS NULL THEN resolver_item ELSE '' END, \
+             resolver_item = CASE WHEN browser_original_url IS NULL OR resolver_plugin_id = NULLIF($4, '') THEN resolver_item ELSE '' END, \
              resolver_choice_pending = CASE WHEN browser_original_url IS NULL THEN resolver_choice_pending ELSE $5 END, \
              edit_properties = COALESCE($6, edit_properties), browser_original_url = NULL \
              WHERE id = $2 AND url = $7",

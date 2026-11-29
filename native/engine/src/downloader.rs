@@ -702,8 +702,11 @@ pub struct RequestSpec {
     /// 读取请用 [`RequestSpec::range_window_cap`]。
     pub max_range_bytes: Option<i64>,
     /// Restrict resolver-inherited headers to the effective primary origin.
-    /// Other origins require explicit `origin_headers`.
+    /// Does not apply to explicitly scoped plugin credentials.
     pub browser_request_origin: Option<std::sync::Arc<reqwest::Url>>,
+    /// Origins of explicitly patched credential headers, keyed like `extra_headers`.
+    /// Kept separate from the inherited browser credentials' origin.
+    pub patched_credential_origins: std::collections::HashMap<String, std::sync::Arc<reqwest::Url>>,
     /// Host-local request header defaults, captured for this run. Never persisted on a task.
     pub site_request_headers:
         Option<std::sync::Arc<crate::site_request_headers::SiteRequestHeaders>>,

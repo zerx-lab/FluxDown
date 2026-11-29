@@ -1492,7 +1492,9 @@ pub(crate) async fn takeover_download_batch(
     }
 }
 
-async fn submit_external(state: &AppState, dl: DownloadRequest) -> Response {
+async fn submit_external(state: &AppState, mut dl: DownloadRequest) -> Response {
+    // This resolver hint is carried only by the desktop Chromium native-messaging path.
+    dl.browser_original_url = None;
     if dl.url.trim().is_empty() {
         return result_response(StatusCode::BAD_REQUEST, false, "url is required");
     }

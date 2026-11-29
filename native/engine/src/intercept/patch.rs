@@ -3,11 +3,13 @@
 //! 所有规则先作用在副本上，全部通过后一次性提交；任一规则失败目标保持原样。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::Deserialize;
 
 use super::ctx::{RequestCtx, RunMeta};
 use super::{ProtocolKind, protocol_kind};
+use crate::credential_scope;
 use crate::downloader::{
     BLOCKED_REQUEST_HEADERS, CapturedRequestBody, OriginHeaders, RequestSpec, decode_captured_body,
     encode_decoded_body, is_valid_referrer,
@@ -129,6 +131,7 @@ pub fn apply_request_patch(
     // 1. resolver extraHeaders：整表替换。
     if let Some(headers) = &patch.replace_headers {
         spec.extra_headers = headers.clone();
+        spec.patched_credential_origins.clear();
         if headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
             spec.pins.user_agent = true;
         }
@@ -244,6 +247,8 @@ pub fn apply_request_patch(
         }
         for name in names {
             remove_header_ci(&mut spec.extra_headers, name);
+            spec.patched_credential_origins
+                .retain(|key, _| !key.eq_ignore_ascii_case(name));
             if name.eq_ignore_ascii_case("cookie") {
                 spec.cookies.clear();
             } else if name.eq_ignore_ascii_case("referer") {
@@ -264,9 +269,28 @@ pub fn apply_request_patch(
         for (name, value) in headers {
             validate_header(name, value)?;
         }
+        // A plugin can explicitly supply credentials for the URL it prepared.
+        // Do not move the browser origin (or any other inherited headers).
+        let patched_origin = if spec.browser_request_origin.is_some()
+            && headers
+                .keys()
+                .any(|name| credential_scope::is_authorization_header(name))
+        {
+            reqwest::Url::parse(&url).ok().map(Arc::new)
+        } else {
+            None
+        };
         for (name, value) in headers {
             remove_header_ci(&mut spec.extra_headers, name);
             spec.extra_headers.insert(name.clone(), value.clone());
+            if credential_scope::is_authorization_header(name) {
+                spec.patched_credential_origins
+                    .retain(|key, _| !key.eq_ignore_ascii_case(name));
+                if let Some(origin) = &patched_origin {
+                    spec.patched_credential_origins
+                        .insert(name.clone(), Arc::clone(origin));
+                }
+            }
             if name.eq_ignore_ascii_case("user-agent") {
                 spec.pins.user_agent = true;
             } else if name.eq_ignore_ascii_case("referer") {

@@ -997,6 +997,64 @@ async fn browser_original_url_previews_and_downloads_only_the_selected_item() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refreshing_a_captured_manifest_link_preserves_the_selected_item() {
+    let mut fx = Fixture::empty(Arc::new(NoopSelection)).await;
+    let (origin, requests) = fx.server(|_| (OK, FILE_BODY)).await;
+    let pattern = format!("{origin}/*");
+    let resolver = Resolver {
+        multi: true,
+        ..Resolver::on(&pattern)
+    };
+    fx.install(
+        "zzz-chosen@site",
+        resolver,
+        &format!(
+            r#"globalThis.resolve = ctx => {{
+                if (ctx.resolverItem !== "keep") throw new Error("lost selected item");
+                return {{ url: "{origin}/keep.bin" }};
+            }};"#
+        ),
+    )
+    .await;
+    let Some(GroupCreation::Task(id)) = fx
+        .engine
+        .manager
+        .create_task_group(CreateGroupSpec {
+            source_url: format!("{origin}/capture.bin?sig=old"),
+            browser_original_url: Some(PAGE_URL.to_owned()),
+            base_save_dir: fx.work.0.to_string_lossy().into_owned(),
+            resolver_plugin_id: "zzz-chosen@site".to_owned(),
+            items: vec![GroupItemSpec {
+                resolver_item: "keep".to_owned(),
+                file_name: "keep.bin".to_owned(),
+                ..Default::default()
+            }],
+            start_paused: true,
+            ..Default::default()
+        })
+        .await
+    else {
+        panic!("expected a single selected task");
+    };
+    fx.install(
+        "aaa-other@site",
+        resolver,
+        "globalThis.resolve = () => { throw new Error('ran unintended resolver'); };",
+    )
+    .await;
+    fx.engine
+        .manager
+        .change_task_url(&id, &format!("{origin}/capture.bin?sig=new"))
+        .await
+        .unwrap();
+    fx.engine.manager.resume_task(&id).await;
+    fx.drive(&id, true).await;
+    fx.assert_downloaded(&id, FILE_BODY).await;
+    assert!(!requests.for_path("/keep.bin").is_empty());
+    fx.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_manifest_item_cannot_bind_an_oversized_browser_first_hop() {
     let mut fx = Fixture::empty(Arc::new(NoopSelection)).await;
     let (origin, requests) = fx.server(|_| (OK, FILE_BODY)).await;
@@ -1234,11 +1292,12 @@ async fn browser_redirect_resume_scopes_credentials_to_request_url_override() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hls_http_fallback_keeps_the_resolver_request_url() {
+async fn hls_http_fallback_keeps_the_probed_resolver_endpoint() {
     let mut fx = Fixture::empty(Arc::new(NoopSelection)).await;
     let (origin, requests) = fx
         .server(|path| match path {
             "/transfer.m3u8" => (OK, FILE_BODY),
+            "/transfer.m3u8?token=prepared" => (OK, FILE_BODY),
             _ => (NOT_FOUND, b""),
         })
         .await;
@@ -1248,7 +1307,10 @@ async fn hls_http_fallback_keeps_the_resolver_request_url() {
         &format!(
             r#"globalThis.resolve = () => ({{
                 url: "{origin}/logical.m3u8",
-                request: {{ url: "{origin}/transfer.m3u8" }}
+                request: {{
+                    url: "{origin}/transfer.m3u8",
+                    setHeaders: {{ "X-Resolver": "explicit" }}
+                }}
             }});"#
         ),
     )
@@ -1265,6 +1327,69 @@ async fn hls_http_fallback_keeps_the_resolver_request_url() {
             >= 2,
         "playlist probe and HTTP transfer must both reach the request URL: {transfers:?}"
     );
+    assert!(requests.for_path("/logical.m3u8").is_empty());
+
+    let src = fx.work.0.join("prepare");
+    tokio::fs::create_dir(&src).await.unwrap();
+    tokio::fs::write(
+        src.join("manifest.json"),
+        r#"{
+            "identity": "prepare@site",
+            "name": "HLS fallback Prepare",
+            "version": "1.0.0",
+            "permissions": ["intercept"],
+            "interceptors": {
+                "match": { "urls": ["http://127.0.0.1*"] },
+                "entry": "intercept.js",
+                "stages": ["prepare"],
+                "onFailure": "fail"
+            }
+        }"#,
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(
+        src.join("intercept.js"),
+        r#"globalThis.intercept = (ctx) => {
+            if (ctx.task.protocol === "hls") return {
+                url: ctx.request.url + "?token=prepared",
+                setHeaders: { "X-HLS-Only": "probe" }
+            };
+            if (!ctx.request.url.endsWith("/transfer.m3u8?token=prepared"))
+                throw new Error("HTTP Prepare didn't receive the probed URL");
+            return { setHeaders: { "X-HTTP-Only": "transfer" } };
+        };"#,
+    )
+    .await
+    .unwrap();
+    let pm = fx.engine.manager.plugin_manager().unwrap();
+    let plugin = pm.install_dev(&src).await.unwrap();
+    pm.grant_consent(&plugin, &["intercept".into()], &[])
+        .await
+        .unwrap();
+    pm.set_enabled(&plugin, true).await.unwrap();
+    requests.0.lock().unwrap().clear();
+
+    let id = fx.create("prepared-fallback.bin", true).await;
+    fx.drive(&id, true).await;
+    fx.assert_downloaded(&id, FILE_BODY).await;
+    let transfers = requests.for_path("/transfer.m3u8?token=prepared");
+    assert!(
+        transfers
+            .iter()
+            .any(|req| { req.starts_with("get ") && req.contains("\r\nx-hls-only: probe\r\n") }),
+        "{transfers:?}"
+    );
+    assert!(
+        transfers.iter().any(|req| {
+            req.starts_with("get ")
+                && req.contains("\r\nx-http-only: transfer\r\n")
+                && req.contains("\r\nx-resolver: explicit\r\n")
+                && !req.contains("\r\nx-hls-only:")
+        }),
+        "{transfers:?}"
+    );
+    assert!(requests.for_path("/transfer.m3u8").is_empty());
     assert!(requests.for_path("/logical.m3u8").is_empty());
     fx.cleanup().await;
 }

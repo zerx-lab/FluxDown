@@ -206,6 +206,18 @@ impl PluginManager {
         candidates
     }
 
+    pub(crate) async fn resolver_matches_url(&self, identity: &str, url: &str) -> bool {
+        self.plugins.read().await.iter().any(|plugin| {
+            plugin.enabled
+                && plugin.manifest.identity == identity
+                && plugin
+                    .manifest
+                    .resolver_urls()
+                    .iter()
+                    .any(|pattern| url_glob_match(pattern, url))
+        })
+    }
+
     async fn task_resolver_candidates<'a>(
         &self,
         url: &'a str,

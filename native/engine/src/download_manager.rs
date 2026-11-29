@@ -2765,21 +2765,16 @@ async fn prepare_request(
     params: &mut DownloadParams,
     first_run: bool,
     resolver_patch: Option<&(String, crate::intercept::RequestPatch)>,
-    http_fallback: bool,
+    kind: crate::intercept::ProtocolKind,
     fallback_name: Option<&mut String>,
 ) -> Result<bool, String> {
-    use crate::intercept::{InterceptStage, drive, protocol_kind, wants};
+    use crate::intercept::{InterceptStage, drive, wants};
     let run_prepare = wants(params.interceptor.as_ref(), InterceptStage::Prepare);
     if resolver_patch.is_some() || run_prepare {
         let interceptor = Arc::clone(&params.interceptor);
         let cancel = params.cancel_token.clone();
         let run_meta = params.run_meta.clone();
         let auto_max = params.auto_max_connections;
-        let kind = if http_fallback {
-            crate::intercept::ProtocolKind::Http
-        } else {
-            protocol_kind(&params.url, params.audio_url.is_some())
-        };
         let has_audio_track = params.audio_url.is_some();
         let task_ctx = crate::intercept::ctx::task_ctx(params, kind);
         let notes = crate::intercept::ActivityNotes::of(params);
@@ -2837,21 +2832,25 @@ async fn prepared_for_transfer(
     params: &mut DownloadParams,
     first_run: bool,
     patch: Option<&(String, crate::intercept::RequestPatch)>,
-    http_fallback: bool,
+    kind: crate::intercept::ProtocolKind,
     fallback_name: Option<&mut String>,
 ) -> bool {
-    let message =
-        match prepare_request(params, first_run, patch, http_fallback, fallback_name).await {
-            Ok(false) => return false,
-            Ok(true) if params.spec.missing_browser_body && !params.spec.is_get_like() => {
-                downloader::POST_ONLY_RESUME_MESSAGE.to_owned()
-            }
-            Ok(true) if !params.spec.can_send_body_to(&params.url) => {
-                downloader::RequestSpec::CAPTURED_BODY_ORIGIN_MISMATCH.to_owned()
-            }
-            Ok(true) => return true,
-            Err(message) => message,
-        };
+    let replays_http_request = kind == crate::intercept::ProtocolKind::Http;
+    let message = match prepare_request(params, first_run, patch, kind, fallback_name).await {
+        Ok(false) => return false,
+        Ok(true)
+            if replays_http_request
+                && params.spec.missing_browser_body
+                && !params.spec.is_get_like() =>
+        {
+            downloader::POST_ONLY_RESUME_MESSAGE.to_owned()
+        }
+        Ok(true) if replays_http_request && !params.spec.can_send_body_to(&params.url) => {
+            downloader::RequestSpec::CAPTURED_BODY_ORIGIN_MISMATCH.to_owned()
+        }
+        Ok(true) => return true,
+        Err(message) => message,
+    };
     match params
         .db
         .record_worker_failure(&params.task_id, &message, &params.cancel_token)
@@ -2884,6 +2883,8 @@ async fn prepared_for_transfer(
 }
 
 async fn run_http_family_task(run: HttpFamilyRun) {
+    use crate::intercept::ProtocolKind;
+
     let HttpFamilyRun {
         params,
         use_ftp,
@@ -2897,13 +2898,31 @@ async fn run_http_family_task(run: HttpFamilyRun) {
         hls_http_fallback,
         done_tx,
         spawn_gen,
-        resolver_patch,
+        mut resolver_patch,
         pac_routing,
     } = run;
     let task_id = params.task_id.clone();
     let panic_db = params.db.clone();
     let panic_progress_tx = params.progress_tx.clone();
     let mut params = params;
+    let kind = if html_only {
+        ProtocolKind::Http
+    } else if use_ftp {
+        ProtocolKind::Ftp
+    } else if hls_discard.is_some() {
+        ProtocolKind::Hls
+    } else if use_dash && !hls_http_fallback {
+        ProtocolKind::Dash
+    } else {
+        ProtocolKind::Http
+    };
+    // DASH uses GET for both the manifest and tracks. Match resume, which
+    // doesn't load the captured transaction for DASH.
+    if kind == ProtocolKind::Dash {
+        params.spec.method = reqwest::Method::GET;
+        params.spec.body = None;
+        params.spec.missing_browser_body = false;
+    }
     // The playlist probe is GET-only. Keep the original transaction apart
     // until the probe tells us whether the actual downloader is HTTP.
     let hls_request = hls_discard.as_ref().map(|_| {
@@ -2944,7 +2963,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                 &mut params,
                 first_run,
                 resolver_patch.as_ref().filter(|_| !html_only),
-                hls_http_fallback,
+                kind,
                 None,
             )
             .await)
@@ -3075,13 +3094,25 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                         if let Some((url, spec, segments, cap, hint, range, client, proxy, auto)) =
                             hls_inputs
                         {
-                            // A resolver target that was itself probed and rejected
-                            // as HLS is already confirmed as an HTTP endpoint.
-                            if resolver_patch
-                                .as_ref()
-                                .and_then(|(_, patch)| patch.url.as_deref())
-                                != Some(fallback_params.url.as_str())
+                            // Keep the probed URL when HLS Prepare merely refreshed the
+                            // resolver endpoint's query. Replay the rest of the resolver
+                            // patch, but don't overwrite the confirmed URL with its stale
+                            // query. HLS-only rewrites to other endpoints don't carry over.
+                            if let Some((_, patch)) = &mut resolver_patch
+                                && patch
+                                    .url
+                                    .as_deref()
+                                    .and_then(|url| reqwest::Url::parse(url).ok())
+                                    .zip(reqwest::Url::parse(&fallback_params.url).ok())
+                                    .is_some_and(|(resolved, probed)| {
+                                        resolved.origin() == probed.origin()
+                                            && resolved.path() == probed.path()
+                                            && resolved.username() == probed.username()
+                                            && resolved.password() == probed.password()
+                                    })
                             {
+                                patch.url = None;
+                            } else {
                                 fallback_params.url = url;
                             }
                             fallback_params.spec = spec;
@@ -3104,7 +3135,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                                 &mut fallback_params,
                                 first_run,
                                 resolver_patch.as_ref(),
-                                true,
+                                ProtocolKind::Http,
                                 first_run.then_some(&mut fallback_name),
                             )
                             .await
@@ -6117,7 +6148,9 @@ impl DownloadManager {
                 resolver_patch: None,
                 browser_request_origin: None,
             };
-            self.begin_resolve_start(new_queued).await;
+            if !self.begin_resolve_start(new_queued).await {
+                self.drain_queue().await;
+            }
             self.send_tasks_snapshot().await;
             self.broadcast_queue_positions();
             return;
@@ -6531,10 +6564,10 @@ impl DownloadManager {
 
     /// do_start_task 体首守卫调用：占位 + 存 pending_resolve + spawn off-actor worker。
     #[cfg(feature = "plugins")]
-    async fn begin_resolve_start(&mut self, queued: QueuedTask) {
+    async fn begin_resolve_start(&mut self, queued: QueuedTask) -> bool {
         let task_id = queued.task_id.clone();
         let Ok(browser_original_url) = self.load_browser_original_url(&task_id).await else {
-            return;
+            return false;
         };
         let identity = queued.resolver_plugin_id.clone();
         // 占位插入 active_tasks（用原始 url 算 is_bt，真实 generation/cancel_token）：
@@ -6594,6 +6627,7 @@ impl DownloadManager {
             reselect,
             resolve_token,
         );
+        true
     }
 
     /// 起跑前是否要为任务重新选择 resolver 插件（见 [`ResolverReselect`]）。读库失败按
@@ -18296,14 +18330,20 @@ impl DownloadManager {
             return Ok(());
         }
         #[cfg(feature = "plugins")]
-        let replacement_resolver = if self
+        let replacement_resolver = if let Some(bound) = self
             .db
-            .browser_original_url(task_id)
+            .captured_selected_resolver(task_id)
             .await
             .map_err(|error| format!("db: {error:#}"))?
-            .is_some()
         {
-            Some(self.plugin_auto_resolver(&decoded_new, None, false).await)
+            if let Some(pm) = &self.plugin_manager
+                && !bound.is_empty()
+                && pm.resolver_matches_url(&bound, &decoded_new).await
+            {
+                Some((bound, false))
+            } else {
+                Some(self.plugin_auto_resolver(&decoded_new, None, false).await)
+            }
         } else {
             None
         };
@@ -24265,9 +24305,12 @@ mod tests {
     #[tokio::test]
     async fn browser_redirect_metadata_read_error_blocks_resolver_start_and_resume() {
         let (dir, db, injector) = sqlite_fault_fixture("browser_redirect_read_failure").await;
-        for (id, status) in [("start", 0), ("resume", 2)] {
+        for (id, status) in [("start", 0), ("resume", 2), ("split", 0), ("waiting", 0)] {
             insert_task_at_status(&db, id, &dir.to_string_lossy(), "capture.bin", status).await;
         }
+        db.set_task_resolver("waiting", "test@redirect")
+            .await
+            .unwrap();
         sqlx::query("ALTER TABLE tasks RENAME COLUMN browser_original_url TO unavailable")
             .execute(&injector)
             .await
@@ -24282,16 +24325,42 @@ mod tests {
             .begin_resolve_resume("resume", "test@redirect".to_owned())
             .await;
 
+        let waiting = db.load_task_by_id("waiting").await.unwrap().unwrap();
+        let mut queued = QueuedTask::for_resume(waiting);
+        queued.is_resume = false;
+        queued.resolver_plugin_id = "test@redirect".to_owned();
+        manager.pending_queue.push_back(queued);
+        let split = db.load_task_by_id("split").await.unwrap().unwrap();
+        manager
+            .apply_manifest_fission(
+                split,
+                "test@redirect".to_owned(),
+                crate::plugin::ResolveResult {
+                    manifest: Some(crate::plugin::ResolveManifest {
+                        items: vec![crate::plugin::ManifestItem {
+                            id: "selected".to_owned(),
+                            name: "selected.bin".to_owned(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+
         let no_active_resolves =
             manager.active_tasks.is_empty() && manager.pending_resolve.is_empty();
         let start = db.load_task_by_id("start").await.unwrap().unwrap();
         let resume = db.load_task_by_id("resume").await.unwrap().unwrap();
+        let split = db.load_task_by_id("split").await.unwrap().unwrap();
+        let waiting = db.load_task_by_id("waiting").await.unwrap().unwrap();
         drop(manager);
         injector.close().await;
         db.pool().close().await;
         std::fs::remove_dir_all(dir).expect("remove metadata read fault fixture");
         assert!(no_active_resolves);
-        for task in [start, resume] {
+        for task in [start, resume, split, waiting] {
             assert_eq!(task.status, 4);
             assert!(
                 task.error_message
