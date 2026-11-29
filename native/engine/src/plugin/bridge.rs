@@ -780,22 +780,51 @@ fn build_client(
     // 代理解析主机名，GuardResolver 的 DNS 级内网过滤随之失效。坏代理地址报错，
     // 绝不静默直连（会把本该走代理的流量放到明网上）。
     builder = match proxy {
-        Some(endpoint) => {
-            let no_proxy = if allow_private {
-                format!("{},{DEV_PRIVATE_NO_PROXY}", endpoint.no_proxy)
-            } else {
-                endpoint.no_proxy.clone()
-            };
+        Some(endpoint) if allow_private => {
+            let no_proxy = format!("{},{DEV_PRIVATE_NO_PROXY}", endpoint.no_proxy);
             let proxy = reqwest::Proxy::all(&endpoint.url)
                 .map_err(|e| PluginError::Runtime(format!("{label} Client 代理地址无效: {e}")))?;
             builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_string(&no_proxy)))
         }
+        Some(endpoint) => builder.proxy(
+            guarded_proxy(endpoint)
+                .map_err(|e| PluginError::Runtime(format!("{label} Client 代理地址无效: {e}")))?,
+        ),
         None => builder.no_proxy(),
     };
 
     builder
         .build()
         .map_err(|e| PluginError::Runtime(format!("构建{label} Client 失败: {e}")))
+}
+
+/// 装了 [`GuardResolver`] 的 client 用的代理：代理主机名同样走该解析器（reqwest 只有一个解析器），
+/// 系统代理常写成 `localhost:<port>`，解析出环回会被当成 SSRF 目标拦下，请求连代理都发不出。
+/// 代理地址来自用户 / 系统设置而非插件，这里把 `localhost` / `*.localhost` 换成 IP 字面量
+/// `127.0.0.1`（字面量不经解析器）；目标主机的守卫不变。
+pub(super) fn guarded_proxy(
+    endpoint: &crate::egress::ProxyEndpoint,
+) -> Result<reqwest::Proxy, reqwest::Error> {
+    let proxy = reqwest::Proxy::all(loopback_proxy_literal(&endpoint.url).as_ref())?;
+    Ok(proxy.no_proxy(reqwest::NoProxy::from_string(&endpoint.no_proxy)))
+}
+
+/// 解析失败原样返回，由 `reqwest::Proxy::all` 报地址无效。
+fn loopback_proxy_literal(proxy_url: &str) -> std::borrow::Cow<'_, str> {
+    let Ok(mut parsed) = url::Url::parse(proxy_url) else {
+        return std::borrow::Cow::Borrowed(proxy_url);
+    };
+    let is_localhost = parsed.domain().is_some_and(|domain| {
+        let domain = domain
+            .strip_suffix('.')
+            .unwrap_or(domain)
+            .to_ascii_lowercase();
+        domain == "localhost" || domain.ends_with(".localhost")
+    });
+    if !is_localhost || parsed.set_host(Some("127.0.0.1")).is_err() {
+        return std::borrow::Cow::Borrowed(proxy_url);
+    }
+    std::borrow::Cow::Owned(parsed.into())
 }
 
 fn collect_response_headers(headers: &reqwest::header::HeaderMap) -> HashMap<String, String> {
@@ -2588,6 +2617,62 @@ mod tests {
         assert!(
             !egress.observer().transport_suspect(&err, true),
             "guard block must not trigger an Auto proxy retry"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn loopback_proxy_literal_rewrites_only_localhost_names() {
+        assert_eq!(
+            super::loopback_proxy_literal("http://user:pw@LocalHost:29758"),
+            "http://user:pw@127.0.0.1:29758/"
+        );
+        assert_eq!(
+            super::loopback_proxy_literal("socks5h://a.localhost.:1080"),
+            "socks5h://127.0.0.1:1080"
+        );
+        assert_eq!(
+            super::loopback_proxy_literal("http://proxy.example.com:8080"),
+            "http://proxy.example.com:8080"
+        );
+        assert_eq!(
+            super::loopback_proxy_literal("http://notlocalhost:8080"),
+            "http://notlocalhost:8080"
+        );
+    }
+
+    /// 回归：系统代理 `localhost:<port>` 不得被守卫当成内网目标拦下（YouTube 插件首个请求即失败）。
+    #[tokio::test]
+    async fn guarded_client_reaches_localhost_proxy() -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let proxy = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await?;
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await?;
+            Ok::<_, std::io::Error>(head)
+        });
+        let endpoint = crate::egress::ProxyEndpoint {
+            url: format!("http://localhost:{port}"),
+            no_proxy: String::new(),
+        };
+        let client = super::build_client(Some(&endpoint), false, false, None)?;
+        let body = client
+            .get("http://www.example.com/probe")
+            .send()
+            .await?
+            .text()
+            .await?;
+        assert_eq!(body, "ok");
+        let head = proxy.await??;
+        assert!(
+            head.starts_with("GET http://www.example.com/probe"),
+            "{head}"
         );
         Ok(())
     }
