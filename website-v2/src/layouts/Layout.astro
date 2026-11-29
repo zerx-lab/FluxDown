@@ -190,13 +190,15 @@ const loadAnalytics = import.meta.env.PROD && BASE === "";
     <!-- 自动语言:键名与 src/lib/locale-pref.ts 的 LOCALE_KEY 一致;判定规则与 config.ts 的 matchLangTag /
          lib/locale-detect.ts 对齐(内联脚本无法 import,规则在此有一份副本)。
          langHrefs 为 null 的页面(显式语言 URL)直接跳过。 -->
-    <script is:inline define:vars={{ langHrefs: autoLangHrefs, langs: LANGS }}>
+    <script is:inline define:vars={{ langHrefs: autoLangHrefs, defaultLang: DEFAULT_LANG }}>
       (function () {
         if (!langHrefs) {
           // 已到达目标语言页:清掉防循环标记,之后回到英文页仍可正常自动跳转。
           try { sessionStorage.removeItem("fluxdown-auto-lang"); } catch (e) {}
           return;
         }
+        // langHrefs 覆盖除默认语言外的全部 LANGS。
+        var langs = [defaultLang].concat(Object.keys(langHrefs));
         function match(tag) {
           tag = String(tag).trim().toLowerCase().replace(/_/g, "-");
           if (tag.indexOf("zh") === 0) {
