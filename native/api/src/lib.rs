@@ -52,6 +52,7 @@ mod jsonrpc;
 mod jsonrpc_ws;
 mod mcp;
 pub mod openapi;
+mod public_request;
 pub mod routes;
 pub mod server;
 pub mod service;

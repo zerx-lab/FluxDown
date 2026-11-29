@@ -761,7 +761,8 @@ async fn download_with_client_header_submits_without_token() {
     let server = TestServer::start(MockHost::new(), |_| {}).await;
     let body = json!({
         "url": "https://example.com/f.zip",
-        "browserOriginalUrl": "https://example.com/start",
+        "browserOriginalUrl": {"ignored": [false, null]},
+        "unknownPublicField": true,
         "filename": "f.zip",
         "cookies": "a=b",
     })
@@ -810,7 +811,7 @@ async fn download_batch_joins_urls_and_submits() {
     let server = TestServer::start(MockHost::new(), |_| {}).await;
     let body = json!({
         "urls": ["https://a/1.zip", "https://b/2.zip"],
-        "browserOriginalUrl": "https://a/start",
+        "browserOriginalUrl": ["ignored"],
         "referrer": "https://p/",
     })
     .to_string();
@@ -1829,7 +1830,7 @@ async fn create_group_returns_group_id_and_forwards_items() {
     .await;
     let body = json!({
         "sourceUrl": "https://example.com/share",
-        "browserOriginalUrl": "https://example.com/start",
+        "browserOriginalUrl": false,
         "groupName": "合集",
         "items": [
             {"resolverItem": "a", "fileName": "a.mp4"},
@@ -1951,7 +1952,7 @@ async fn resolve_preview_does_not_forward_browser_original_url() {
     let url = "https://example.com/share";
     let body = json!({
         "url": url,
-        "browserOriginalUrl": "https://example.com/start",
+        "browserOriginalUrl": 123,
     })
     .to_string();
     let resp = server

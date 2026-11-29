@@ -114,8 +114,9 @@ function onBeforeRedirectHandler(details: Browser.webRequest.OnBeforeRedirectDet
   );
 }
 
-function onRequestHopObserved(details: { requestId: string; url: string; method: string }): void {
+function onRequestHopObserved(details: { requestId: string; url: string; method: string }): undefined {
   observeRequestHop(requestRecordCache, details.requestId, details.url, details.method, Date.now());
+  return undefined;
 }
 
 function onSendHeadersHandler(

@@ -228,7 +228,7 @@ impl<'s> HttpRequest<'s> {
             !(name.eq_ignore_ascii_case("cookie")
                 || name.eq_ignore_ascii_case("referer")
                 || (!keeps_body && is_body_header(name)))
-                && match spec.patched_credential_origins.get(name) {
+                && match spec.patched_header_origins.get(name) {
                     Some(origin) => credential_scope::same_origin(origin, url),
                     None => {
                         request_headers_apply
@@ -264,7 +264,7 @@ impl<'s> HttpRequest<'s> {
         }
 
         let (captured, patched_cookie_origin) = match extra_header(spec, "cookie") {
-            Some((name, value)) => (value, spec.patched_credential_origins.get(name)),
+            Some((name, value)) => (value, spec.patched_header_origins.get(name)),
             None => (&*spec.cookies, spec.patched_cookies_origin.as_ref()),
         };
         let captured = captured.trim();
@@ -289,8 +289,14 @@ impl<'s> HttpRequest<'s> {
             );
         }
 
-        let referer = if request_headers_apply {
-            extra_header(spec, "referer").map_or(&*spec.referrer, |(_, value)| value)
+        let (referer, patched_referrer_origin) = match extra_header(spec, "referer") {
+            Some((name, value)) => (value, spec.patched_header_origins.get(name)),
+            None => (&*spec.referrer, spec.patched_referrer_origin.as_ref()),
+        };
+        let referer = if patched_referrer_origin.map_or(request_headers_apply, |origin| {
+            credential_scope::same_origin(origin, url)
+        }) {
+            referer
         } else {
             ""
         };
@@ -317,7 +323,7 @@ impl<'s> HttpRequest<'s> {
             }
         }
 
-        if request_headers_apply || !spec.patched_credential_origins.is_empty() {
+        if request_headers_apply || !spec.patched_header_origins.is_empty() {
             req = crate::downloader::apply_extra_headers_where(
                 req,
                 &spec.extra_headers,
@@ -732,13 +738,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_can_set_credentials_for_a_new_port_without_rebinding_inherited_headers() {
+    async fn prepare_scopes_explicit_headers_to_the_new_port() {
         use crate::intercept::{ProtocolKind, RequestPatch, RequestTarget, apply_request_patch};
 
         fn route(seen: &Seen, port: u16) -> String {
             match seen.path.as_str() {
-                "/prepared" => redirect("302 Found", "/same-port", ""),
-                "/same-port" => redirect(
+                "/prepared" => redirect("307 Temporary Redirect", "/same-port", ""),
+                "/same-port" => redirect("303 See Other", "/without-body", ""),
+                "/without-body" => redirect(
                     "302 Found",
                     &format!("http://other.prepared.test:{port}/file"),
                     "",
@@ -753,37 +760,71 @@ mod tests {
         let mut spec = RequestSpec {
             browser_request_origin: Some(Arc::new(reqwest::Url::parse(&url).unwrap())),
             cookies: "sid=captured".to_owned(),
+            referrer: "http://captured.prepared.test/page".to_owned(),
             extra_headers: [
                 ("Authorization".to_owned(), "Bearer captured".to_owned()),
                 ("X-Secret".to_owned(), "captured".to_owned()),
+                ("X-Captured".to_owned(), "inherited".to_owned()),
             ]
             .into(),
             ..RequestSpec::empty_get()
         };
-        apply_request_patch(
-            &mut RequestTarget {
-                url: &mut url,
-                spec: &mut spec,
-                file_name: None,
-                segment_count: None,
-                connection_cap: None,
-                hint_file_size: None,
-                range_verified: None,
-                is_resume: false,
-                kind: ProtocolKind::Http,
-                has_audio_track: false,
-            },
-            &RequestPatch {
+        let apply = |url: &mut String, spec: &mut RequestSpec, patch: RequestPatch| {
+            apply_request_patch(
+                &mut RequestTarget {
+                    url,
+                    spec,
+                    file_name: None,
+                    segment_count: None,
+                    connection_cap: None,
+                    hint_file_size: None,
+                    range_verified: None,
+                    is_resume: false,
+                    kind: ProtocolKind::Http,
+                    has_audio_track: false,
+                },
+                &patch,
+            )
+            .unwrap();
+        };
+        apply(
+            &mut url,
+            &mut spec,
+            RequestPatch {
                 url: Some(format!("http://main.prepared.test:{port}/prepared")),
                 cookies: Some("sid=prepared".to_owned()),
+                method: Some("POST".to_owned()),
+                body: Some(crate::downloader::CapturedRequestBody::Raw {
+                    bytes_b64: "cHJlcGFyZWQ=".to_owned(),
+                    content_type: None,
+                }),
+                referrer: Some("http://source.prepared.test/explicit".to_owned()),
+                user_agent: Some("Prepared-UA".to_owned()),
                 set_headers: Some(
-                    [("authorization".to_owned(), "Bearer prepared".to_owned())].into(),
+                    [
+                        ("authorization".to_owned(), "Bearer prepared".to_owned()),
+                        ("X-Stage".to_owned(), "prepared".to_owned()),
+                        (
+                            "Content-Type".to_owned(),
+                            "application/octet-stream".to_owned(),
+                        ),
+                    ]
+                    .into(),
                 ),
                 ..RequestPatch::default()
             },
+        );
+        let original = build_request(
+            &client,
+            "http://main.prepared.test:1/captured",
+            reqwest::Method::GET,
+            &spec,
         )
-        .unwrap();
-        build_request(&client, &url, reqwest::Method::GET, &spec)
+        .first_hop();
+        assert_eq!(original.headers()["x-captured"], "inherited");
+        assert!(!original.headers().contains_key("x-stage"));
+
+        build_request(&client, &url, spec.method.clone(), &spec)
             .send()
             .await
             .unwrap()
@@ -791,17 +832,82 @@ mod tests {
             .unwrap();
 
         let seen = hops(&log);
-        assert_eq!(seen.len(), 3);
+        assert_eq!(seen.len(), 4);
         for hop in &seen[..2] {
+            assert_eq!(hop.method, "POST");
+            assert_eq!(hop.body, "prepared");
+            assert_eq!(hop.header("content-type"), Some("application/octet-stream"));
+        }
+        assert_eq!(seen[2].method, "GET");
+        assert!(seen[2].body.is_empty());
+        assert_eq!(seen[2].header("content-type"), None);
+        for hop in &seen[..3] {
+            assert_eq!(hop.header("x-stage"), Some("prepared"));
+            assert_eq!(
+                hop.header("referer"),
+                Some("http://source.prepared.test/explicit")
+            );
+            assert_eq!(hop.header("user-agent"), Some("Prepared-UA"));
             assert_eq!(hop.header("authorization"), Some("Bearer prepared"));
             assert_eq!(hop.header("cookie"), Some("sid=prepared"));
         }
-        assert_eq!(seen[2].host, "other.prepared.test");
-        assert_eq!(seen[2].header("authorization"), None);
-        assert_eq!(seen[2].header("cookie"), None);
+        let off_origin = &seen[3];
+        assert_eq!(off_origin.host, "other.prepared.test");
+        for name in ["authorization", "cookie", "x-stage", "content-type"] {
+            assert_eq!(off_origin.header(name), None, "{name}");
+        }
+        assert_ne!(off_origin.header("user-agent"), Some("Prepared-UA"));
+        assert_eq!(
+            off_origin.header("referer"),
+            Some(format!("http://main.prepared.test:{port}/without-body").as_str())
+        );
         for hop in &seen {
             assert_eq!(hop.header("x-secret"), None);
+            assert_eq!(hop.header("x-captured"), None);
         }
+
+        let prepared_url = url.clone();
+        let assert_referer = |spec: &RequestSpec, url: &str, expected: Option<&str>| {
+            let req = build_request(&client, url, reqwest::Method::GET, spec).first_hop();
+            assert_eq!(
+                req.headers()
+                    .get("referer")
+                    .map(|value| value.to_str().unwrap()),
+                expected,
+                "{url}",
+            );
+        };
+        apply(
+            &mut url,
+            &mut spec,
+            RequestPatch {
+                url: Some("http://main.prepared.test:2/updated".to_owned()),
+                set_headers: Some(
+                    [(
+                        "rEfErEr".to_owned(),
+                        "http://source.prepared.test/override".to_owned(),
+                    )]
+                    .into(),
+                ),
+                ..RequestPatch::default()
+            },
+        );
+        assert_referer(&spec, &url, Some("http://source.prepared.test/override"));
+        assert_referer(&spec, &prepared_url, None);
+        apply(
+            &mut url,
+            &mut spec,
+            RequestPatch {
+                set_headers: Some([("Referer".to_owned(), String::new())].into()),
+                ..RequestPatch::default()
+            },
+        );
+        assert_referer(&spec, &url, None);
+        assert_referer(
+            &spec,
+            &prepared_url,
+            Some("http://source.prepared.test/explicit"),
+        );
     }
 
     #[test]

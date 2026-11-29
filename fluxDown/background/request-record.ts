@@ -218,9 +218,17 @@ interface CompletedRequest {
   responseHeaders?: readonly { name: string; value?: string }[];
 }
 
+export function isNoContentWithoutDisposition(
+  statusCode: number,
+  headers: readonly { name: string }[],
+): boolean {
+  return statusCode === 204 && !headers.some(({ name }) => name.toLowerCase() === "content-disposition");
+}
+
 function isNonDownloadNavigation(details: CompletedRequest): boolean {
   if ((details.type !== "main_frame" && details.type !== "sub_frame") || !details.responseHeaders ||
       details.statusCode < 200 || details.statusCode >= 300 || details.statusCode === 206) return false;
+  if (isNoContentWithoutDisposition(details.statusCode, details.responseHeaders)) return true;
   let contentType: string | undefined;
   let hasDisposition = false;
   for (const { name, value } of details.responseHeaders) {

@@ -7,10 +7,11 @@ import type { SendOutcome } from "./sender";
 const local = createStorageArea();
 const sync = createStorageArea();
 const restored: Browser.downloads.DownloadOptions[] = [];
+const androidPlatform = Promise.withResolvers<{ os: "android" }>();
 mock.module("wxt/browser", () => ({
   browser: {
     storage: { local, sync },
-    runtime: { getPlatformInfo: async () => ({ os: "linux" }) },
+    runtime: { getPlatformInfo: () => androidPlatform.promise },
     cookies: { getAll: async () => [] },
     downloads: { download: async (options: Browser.downloads.DownloadOptions) => restored.push(options) },
     alarms: { get: async () => undefined, create: async () => {}, clear: async () => {} },
@@ -49,7 +50,7 @@ mock.module("./breaker", () => ({
 mock.module("./tasks", () => ({ maybeArmTaskPollForChannel: () => {} }));
 
 // 必须先 mock 再加载被测模块（与 host-page-scripts.test.ts 同一约定），故此处动态导入。
-const { captureAfterBrowserCancellation, fallbackAfterSendFailure, prepareBrowserRequest, sendToFluxDown } = await import("./sender");
+const { captureAfterBrowserCancellation, fallbackAfterSendFailure, prepareBrowserDownloadRequest, prepareBrowserRequest, sendToFluxDown } = await import("./sender");
 const { requestHeaderCache, requestRecordCache } = await import("./request-cache");
 const { carryAcrossRedirect, recordCapturedRequest } = await import("./request-record");
 
@@ -104,6 +105,36 @@ describe("sendToFluxDown 自动拦截去重接线", () => {
     await Promise.all(sends);
     expect(dispatched.map((r) => r.method)).toEqual(["POST", "POST"]);
     expect(dispatched.map((r) => r.body)).toEqual([form("1"), form("2")]);
+  });
+
+  test("桌面协议模式不接管需回放的 POST；不影响普通 GET 和原生通道", () => {
+    post("post");
+    const protocol = { enableFluxdownProtocol: true, android: false };
+    expect(prepareBrowserRequest({ url, firstUrl: url }, { ...protocol, chromiumDownload: true })).toBe(false);
+    expect(prepareBrowserRequest({ url }, protocol)).toBe(false);
+    expect(prepareBrowserRequest({ url, requestId: "post", method: "POST" }, protocol)).toBe(false);
+    expect(requestRecordCache.get("post")?.consumed).toBeFalsy();
+    expect(prepareBrowserRequest({ url, firstUrl: url }, { chromiumDownload: true }))
+      .toMatchObject({ requestId: "post", method: "POST" });
+    const getUrl = `${url}&get`;
+    recordCapturedRequest(requestRecordCache, "get", getUrl, "GET", undefined, Date.now());
+    expect(prepareBrowserRequest({ url: getUrl, firstUrl: getUrl }, protocol))
+      .toMatchObject({ requestId: "get", method: "GET" });
+  });
+
+  test("Chromium 冷启动等待确认 Android，Firefox 未知平台不抢占回放请求", async () => {
+    post("post");
+    const protocol = { enableFluxdownProtocol: true };
+    const navigation = { url, requestId: "post", method: "POST" };
+    expect(prepareBrowserRequest(navigation, protocol)).toBe(false);
+    const pending = prepareBrowserDownloadRequest({ url, firstUrl: url }, { ...protocol, chromiumDownload: true });
+    expect(pending).toBeInstanceOf(Promise);
+    expect(requestRecordCache.get("post")?.consumed).toBeFalsy();
+    recordCapturedRequest(requestRecordCache, "get", url, "GET", undefined, Date.now());
+    androidPlatform.resolve({ os: "android" });
+    expect(await pending).toMatchObject({ requestId: "post", method: "POST", body: form("post") });
+    expect(prepareBrowserRequest(navigation, { ...protocol, android: true }))
+      .toMatchObject({ requestId: "post", method: "POST" });
   });
 
   test("无首跳的直接 POST 仍可回放，同一事务的重复下载项只送达一次", async () => {
@@ -212,7 +243,7 @@ describe("sendToFluxDown 自动拦截去重接线", () => {
 
 describe("Chrome 浏览器取消前绑定回放事务", () => {
   function capture(requestId: string, downloadId: number, cancel: () => Promise<boolean>) {
-    const request = prepareBrowserRequest({ url, requestId, method: "POST" }, true);
+    const request = prepareBrowserRequest({ url, requestId, method: "POST" }, { chromiumDownload: true });
     if (!request) throw new Error("unexpected unmatched POST");
     return captureAfterBrowserCancellation(request, cancel, async () => {
       let outcome: SendOutcome | undefined;

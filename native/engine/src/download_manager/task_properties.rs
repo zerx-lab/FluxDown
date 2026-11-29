@@ -50,7 +50,7 @@ impl DownloadManager {
         if edit.original.file_name != edit.updated.file_name
             || edit.original.save_dir != edit.updated.save_dir
         {
-            self.check_file_clear_path_edit(&edit.original)?;
+            self.check_task_path_edit(&edit.original).await?;
         }
         #[cfg(feature = "bt")]
         if edit.relocate
@@ -121,6 +121,14 @@ impl DownloadManager {
         {
             self.abandon_task_edit(session).await;
             return Err("edit-conflict".into());
+        }
+        // The writer may have journaled a swap while it was stopping.
+        if (session.edit.original.file_name != session.edit.updated.file_name
+            || session.edit.original.save_dir != session.edit.updated.save_dir)
+            && let Err(error) = self.check_task_path_edit(&current).await
+        {
+            self.abandon_task_edit(session).await;
+            return Err(error);
         }
         if session.edit.relocate {
             #[cfg(feature = "bt")]

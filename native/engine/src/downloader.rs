@@ -12,7 +12,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::db::{Db, DbError};
+use crate::db::Db;
 use crate::events::EventSink;
 use crate::file_hash::HashAlgorithm;
 use crate::logger::{log_info, log_warn};
@@ -702,13 +702,15 @@ pub struct RequestSpec {
     /// 读取请用 [`RequestSpec::range_window_cap`]。
     pub max_range_bytes: Option<i64>,
     /// Restrict resolver-inherited headers to the effective primary origin.
-    /// Does not apply to explicitly scoped plugin credentials.
+    /// Does not apply to explicitly scoped plugin headers.
     pub browser_request_origin: Option<std::sync::Arc<reqwest::Url>>,
     /// Origin of an explicit patch to `cookies`, independent of any Cookie header override.
     pub patched_cookies_origin: Option<std::sync::Arc<reqwest::Url>>,
-    /// Origins of explicitly patched credential headers, keyed like `extra_headers`.
-    /// Kept separate from the inherited browser credentials' origin.
-    pub patched_credential_origins: std::collections::HashMap<String, std::sync::Arc<reqwest::Url>>,
+    /// Origin of an explicit structured referrer, independent of a Referer header override.
+    pub patched_referrer_origin: Option<std::sync::Arc<reqwest::Url>>,
+    /// Origins of explicitly patched headers, keyed like `extra_headers`.
+    /// Kept separate from the inherited browser headers' origin.
+    pub patched_header_origins: std::collections::HashMap<String, std::sync::Arc<reqwest::Url>>,
     /// Host-local request header defaults, captured for this run. Never persisted on a task.
     pub site_request_headers:
         Option<std::sync::Arc<crate::site_request_headers::SiteRequestHeaders>>,
@@ -4397,64 +4399,91 @@ async fn replace_http_partial(
     etag: &str,
     last_modified: &str,
 ) -> Result<File, DownloadError> {
-    let partial_name = output::file_name(dest)?;
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let tx = db
-        .prepare_http_partial_replacement(
-            task_id,
-            partial_name,
-            name,
-            total_bytes,
-            etag,
-            last_modified,
-        )
-        .await?;
     if !tokio::fs::symlink_metadata(dest).await?.is_file() {
         return Err(std::io::Error::other("HTTP checkpoint is not a regular file").into());
     }
-
-    // Keep the old inode until the database commits. A failed commit must not
-    // leave a preallocated file paired with a reset or missing segment plan.
-    let backup_dir = parent.join(format!(".fluxdown-checkpoint-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir(&backup_dir).await?;
-    let backup = backup_dir.join(partial_name);
-    if let Err(error) = tokio::fs::rename(dest, &backup).await {
-        if let Err(cleanup) = tokio::fs::remove_dir(&backup_dir).await {
-            tracing::warn!(%task_id, %cleanup, "remove empty HTTP checkpoint backup directory");
+    let (dir, staged) = http_partial_swap_paths(dest, task_id);
+    clean_http_restart_staging(&dir).await?;
+    tokio::fs::create_dir(&dir).await?;
+    let staged_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .await;
+    let file = match staged_file {
+        Ok(file) => file,
+        Err(error) => {
+            clean_partial_swap_dir(task_id, &dir).await;
+            return Err(error.into());
+        }
+    };
+    drop(file);
+    if let Err(error) = db
+        .commit_http_partial_swap(task_id, dest, name, total_bytes, etag, last_modified)
+        .await
+    {
+        // A disconnected database may have committed before returning an error.
+        if matches!(db.pending_http_partial_swap(task_id).await, Ok(None)) {
+            clean_partial_swap_dir(task_id, &dir).await;
         }
         return Err(error.into());
     }
-    let opened = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest)
-        .await;
-    let result = match opened {
-        Ok(file) => match tx.commit().await {
-            Ok(()) => Ok(file),
-            Err(error) => {
-                drop(file);
-                if let Err(cleanup) = tokio::fs::remove_file(dest).await
-                    && cleanup.kind() != std::io::ErrorKind::NotFound
-                {
-                    tracing::warn!(%task_id, %cleanup, "remove unused HTTP replacement file");
-                }
-                Err(DbError::from(error).into())
-            }
-        },
-        Err(error) => Err(error.into()),
-    };
-    let cleanup = if result.is_ok() {
-        tokio::fs::remove_file(&backup).await
-    } else {
-        claim_rename(&backup, dest).await
-    };
-    if let Err(error) = cleanup {
-        tracing::warn!(%task_id, path = %backup.display(), %error, "HTTP checkpoint backup retained");
-    } else if let Err(error) = tokio::fs::remove_dir(&backup_dir).await {
-        tracing::warn!(%task_id, %error, "remove empty HTTP checkpoint backup directory");
+    finish_http_partial_swap(db, task_id, dest).await?;
+    Ok(OpenOptions::new().write(true).open(dest).await?)
+}
+
+fn http_partial_swap_paths(dest: &Path, task_id: &str) -> (PathBuf, PathBuf) {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let dir = http_restart_dir(parent, task_id);
+    let staged = dir.join("download");
+    (dir, staged)
+}
+
+async fn clean_partial_swap_dir(task_id: &str, dir: &Path) {
+    if let Err(error) = clean_http_restart_staging(dir).await {
+        tracing::warn!(%task_id, %error, "clean HTTP checkpoint staging");
     }
-    result
+}
+
+async fn finish_http_partial_swap(
+    db: &Db,
+    task_id: &str,
+    dest: &Path,
+) -> Result<(), DownloadError> {
+    let (dir, staged) = http_partial_swap_paths(dest, task_id);
+    // Until the DB commit, the original file remains in place. After commit,
+    // a crash leaves either the staged file or the already swapped destination.
+    match tokio::fs::symlink_metadata(&staged).await {
+        Ok(metadata) if metadata.is_file() && metadata.len() == 0 => {
+            tokio::fs::rename(staged, dest).await?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // No body bytes are written until the journal is cleared. A nonempty
+            // destination is not evidence of a completed swap.
+            let metadata = tokio::fs::symlink_metadata(dest).await?;
+            if !metadata.is_file() || metadata.len() != 0 {
+                return Err(
+                    std::io::Error::other("HTTP checkpoint staging file is missing").into(),
+                );
+            }
+        }
+        Ok(_) => {
+            return Err(std::io::Error::other("invalid HTTP checkpoint staging file").into());
+        }
+        Err(error) => return Err(error.into()),
+    }
+    db.clear_http_partial_swap(task_id).await?;
+    clean_partial_swap_dir(task_id, &dir).await;
+    Ok(())
+}
+
+pub(crate) async fn recover_http_partial_swap(db: &Db, task_id: &str) -> Result<(), DownloadError> {
+    if let Some(dest) = db.pending_http_partial_swap(task_id).await? {
+        let dest = Path::new(&dest);
+        let _guard = TempFileGuard::acquire(dest, task_id).await?;
+        finish_http_partial_swap(db, task_id, dest).await?;
+    }
+    Ok(())
 }
 
 fn range_restart_failed(error: DownloadError) -> DownloadError {
@@ -4527,6 +4556,8 @@ async fn run_download_inner(
     range_restart: &mut Option<RangeRestart>,
 ) -> Result<(i64, Option<String>), DownloadError> {
     log_info!("[download] task {} starting", p.task_id);
+    // Recover in the task worker so an unavailable volume cannot stall engine startup.
+    recover_http_partial_swap(&p.db, &p.task_id).await?;
     // 恢复任务进入 preparing 时保留已落库进度，避免 UI 在真正发出续传
     // Range 前短暂显示为 0。后续 status=1 继续复用同一基线，不重复查库。
     let (resume_downloaded, resume_total) = if p.is_resume {
@@ -11702,7 +11733,65 @@ mod single_resume_tests {
         assert!(segments.is_empty());
         assert_eq!(validator.0, "\"new\"");
         assert!(!range_verified);
-        assert_eq!(entries, 1, "replacement must not leave a backup");
+        assert_eq!(entries, 1, "replacement must not leave staging files");
+    }
+
+    #[tokio::test]
+    async fn post_checkpoint_swap_recovers_across_restart() {
+        for (renamed, missing) in [(false, false), (true, false), (false, true)] {
+            let dir =
+                std::env::temp_dir().join(format!("fluxdown_post_swap_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let dest = dir.join("f.bin.fdownloading");
+            std::fs::write(&dest, b"old bytes").unwrap();
+            let (staging, staged) = super::http_partial_swap_paths(&dest, "t1");
+            std::fs::create_dir(&staging).unwrap();
+            std::fs::write(&staged, b"").unwrap();
+            let db_url = crate::db::sqlite_url(&dir.join("tasks.db"));
+            let db = Db::connect(&db_url).await.unwrap();
+            db.insert_task(
+                "t1",
+                "https://example.test/file",
+                "f.bin",
+                dir.to_str().unwrap(),
+                1,
+                0,
+                "",
+                "",
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+            db.commit_http_partial_swap("t1", &dest, "f.bin", 3, "", "")
+                .await
+                .unwrap();
+            if renamed {
+                std::fs::rename(&staged, &dest).unwrap();
+            } else if missing {
+                std::fs::remove_file(&staged).unwrap();
+            }
+
+            db.pool().close().await;
+            let db = Db::connect(&db_url).await.unwrap();
+            let recovered = super::recover_http_partial_swap(&db, "t1").await;
+            let retained = std::fs::read(&dest).unwrap();
+            let has_staging = staging.exists();
+            let pending = db.pending_http_partial_swap("t1").await.unwrap();
+            db.pool().close().await;
+            std::fs::remove_dir_all(&dir).unwrap();
+
+            if missing {
+                assert!(recovered.is_err());
+                assert_eq!(retained, b"old bytes");
+                assert!(pending.is_some());
+                continue;
+            }
+            recovered.unwrap();
+            assert!(retained.is_empty(), "old content survived the swap");
+            assert!(!has_staging);
+            assert_eq!(pending, None);
+        }
     }
 
     #[tokio::test]

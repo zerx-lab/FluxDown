@@ -1331,6 +1331,9 @@ async fn hls_http_fallback_keeps_the_probed_resolver_endpoint() {
             | "/transfer.m3u8?token=prepared"
             | "/top-level.m3u8?token=prepared"
             | "/direct.m3u8?token=prepared"
+            | "/signed.m3u8?token=prepared"
+            | "/http-rewrite.m3u8?token=prepared"
+            | "/actual-transfer.bin"
             | "/stable-path.m3u8"
             | "/probe-only-path.m3u8?token=prepared"
             | "/userinfo.m3u8"
@@ -1403,7 +1406,13 @@ async fn hls_http_fallback_keeps_the_probed_resolver_endpoint() {
                     setHeaders: { "X-HLS-Only": "probe" }
                 };
             }
-            return { setHeaders: { "X-HTTP-Only": "transfer" } };
+            if (ctx.request.url.includes("?token=")) throw new Error("HTTP saw HLS signing");
+            let url;
+            if (ctx.request.url.endsWith("/signed.m3u8")) url = ctx.request.url + "?token=prepared";
+            if (ctx.request.url.endsWith("/http-rewrite.m3u8")) {
+                url = ctx.request.url.replace("/http-rewrite.m3u8", "/actual-transfer.bin");
+            }
+            return { url, setHeaders: { "X-HTTP-Only": "transfer" } };
         };"#,
     )
     .await
@@ -1441,6 +1450,20 @@ async fn hls_http_fallback_keeps_the_probed_resolver_endpoint() {
             format!("{origin}/direct.m3u8"),
             "/direct.m3u8?token=prepared",
             "/direct.m3u8?token=prepared",
+            false,
+        ),
+        (
+            "non-idempotent-signing",
+            format!("{origin}/signed.m3u8"),
+            "/signed.m3u8?token=prepared",
+            "/signed.m3u8?token=prepared",
+            false,
+        ),
+        (
+            "separate-http-path",
+            format!("{origin}/http-rewrite.m3u8"),
+            "/http-rewrite.m3u8?token=prepared",
+            "/actual-transfer.bin",
             false,
         ),
         (
@@ -1532,9 +1555,11 @@ async fn resolver_hls_fallback_resumes_its_original_http_partial() {
         let resumed_target = if !with_checksum {
             "/transfer.m3u8"
         } else if rewrite_hls_path {
-            "/transfer.m3u8?token=http-explicit&http=1"
+            "/transfer.m3u8?token=resolver"
+        } else if restart {
+            "/transfer.m3u8?token=resolver&signature=resumed"
         } else {
-            "/transfer.m3u8?token=resumed&http=1"
+            "/transfer.m3u8?token=resolver&signature=http"
         };
         fx.servers.spawn(async move {
             let mut plain_gets = 0;
@@ -1564,7 +1589,8 @@ async fn resolver_hls_fallback_resumes_its_original_http_partial() {
                 } else if with_checksum {
                     matches!(
                         target,
-                        "/transfer.m3u8?token=initial" | "/transfer.m3u8?token=initial&http=1"
+                        "/transfer.m3u8?token=resolver&signature=initial"
+                            | "/transfer.m3u8?token=resolver&signature=http"
                     )
                 } else {
                     target == "/transfer.m3u8"
@@ -1649,18 +1675,17 @@ async fn resolver_hls_fallback_resumes_its_original_http_partial() {
                     r#"globalThis.intercept = (ctx) => {{
                         let url = ctx.request.url;
                         if (ctx.task.protocol === "hls") {{
-                            const token = ctx.task.isResume ? "resumed" : "initial";
-                            url = url.replace(/\?.*$/, "?token=" + token);
+                            const signature = ctx.task.isResume ? "resumed" : "initial";
+                            url += "&signature=" + signature;
                             if (ctx.task.isResume && {rewrite_hls_path}) {{
                                 url = url.replace("/transfer.m3u8", "/probe-only.m3u8");
                             }}
                             return {{ url, setHeaders: {{ "X-HLS-Only": "probe" }} }};
                         }}
-                        if (ctx.task.isResume && {rewrite_hls_path}) {{
-                            url = url.replace("?token=resolver", "?token=http-explicit");
-                        }}
+                        if (!url.endsWith("?token=resolver")) throw new Error("HTTP saw HLS signing");
+                        const sign = !ctx.task.isResume || (!{restart} && !{rewrite_hls_path});
                         return {{
-                            url: url + "&http=1",
+                            url: sign ? url + "&signature=http" : undefined,
                             setHeaders: {{ "X-HTTP-Only": "transfer" }}
                         }};
                     }};"#
@@ -1759,7 +1784,7 @@ async fn resolver_hls_fallback_resumes_its_original_http_partial() {
                 .iter()
                 .filter(|req| req.starts_with("get ") && !req.contains("\r\nrange:"))
                 .count(),
-            usize::from(!with_checksum),
+            0,
             "{resumed:?}"
         );
         assert!(requests.for_path("/logical.m3u8").is_empty());

@@ -3,6 +3,7 @@ import {
   carryAcrossRedirect,
   completeRequest,
   consumeRequestRecord,
+  isNoContentWithoutDisposition,
   matchDownloadRequest,
   MAX_GET_REQUEST_RECORDS,
   MAX_LOST_REQUEST_RECORDS,
@@ -146,7 +147,9 @@ describe("request record lifecycle", () => {
     const cache = postedForm();
     recordCapturedRequest(cache, "get", FORM, "GET", undefined, 1);
     fillCache(cache, "POST", MAX_REPLAY_REQUEST_RECORDS);
-    expect(cache.get("post")).toMatchObject({ body: undefined, bodyUnavailable: true });
+    const evicted = cache.get("post");
+    expect(evicted?.bodyUnavailable).toBe(true);
+    expect(evicted?.body).toBeUndefined();
     expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, 2)).toBe(false);
     carryAcrossRedirect(cache, "post", FORM, CDN, 307, 3, "POST");
     recordCapturedRequest(cache, "post", CDN, "POST", undefined, 4);
@@ -194,6 +197,31 @@ describe("request record lifecycle", () => {
     });
   });
 
+  test("a 204 POST with a content type does not block a same-URL GET download", () => {
+    const cache = postedForm();
+    recordCapturedRequest(cache, "get", FORM, "GET", undefined, 2);
+    completeRequest(cache, {
+      ...htmlCompletion,
+      statusCode: 204,
+      responseHeaders: [{ name: "Content-Type", value: "application/octet-stream" }],
+    }, 3);
+    expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, 3)).toMatchObject({
+      requestId: "get", method: "GET",
+    });
+  });
+
+  test("download sniffing ignores a 204 MIME/size hint but not a real download's headers", () => {
+    const headers = [
+      { name: "Content-Type", value: "application/octet-stream" },
+      { name: "Content-Length", value: "0" },
+    ];
+    expect(isNoContentWithoutDisposition(204, headers)).toBe(true);
+    expect(isNoContentWithoutDisposition(200, headers)).toBe(false);
+    expect(isNoContentWithoutDisposition(204, [
+      ...headers, { name: "cOnTeNt-DisPoSiTiOn", value: "attachment" },
+    ])).toBe(false);
+  });
+
   test("a completed ordinary GET navigation does not block a later POST download", () => {
     const cache = new RequestRecordCache();
     recordCapturedRequest(cache, "get", FORM, "GET", undefined, 1);
@@ -213,6 +241,9 @@ describe("request record lifecycle", () => {
   for (const [name, completion] of [
     ["attachment even with HTML MIME", { responseHeaders: [
       ...htmlCompletion.responseHeaders, { name: "Content-Disposition", value: "attachment" },
+    ] }],
+    ["204 with an attachment", { statusCode: 204, responseHeaders: [
+      { name: "Content-Disposition", value: "attachment" },
     ] }],
     ["binary response", { responseHeaders: [{ name: "Content-Type", value: "application/octet-stream" }] }],
     ["unobservable headers", { responseHeaders: undefined }],

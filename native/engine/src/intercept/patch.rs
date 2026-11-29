@@ -9,7 +9,6 @@ use serde::Deserialize;
 
 use super::ctx::{RequestCtx, RunMeta};
 use super::{ProtocolKind, protocol_kind};
-use crate::credential_scope;
 use crate::downloader::{
     BLOCKED_REQUEST_HEADERS, CapturedRequestBody, OriginHeaders, RequestSpec, decode_captured_body,
     encode_decoded_body, is_valid_referrer,
@@ -95,6 +94,12 @@ fn remove_header_ci(headers: &mut HashMap<String, String>, name: &str) {
     headers.retain(|k, _| !k.eq_ignore_ascii_case(name));
 }
 
+fn remove_extra_header(spec: &mut RequestSpec, name: &str) {
+    remove_header_ci(&mut spec.extra_headers, name);
+    spec.patched_header_origins
+        .retain(|key, _| !key.eq_ignore_ascii_case(name));
+}
+
 fn validate_header(name: &str, value: &str) -> Result<(), String> {
     let parsed = reqwest::header::HeaderName::from_bytes(name.as_bytes())
         .map_err(|_| format!("请求头 '{name}' 非法"))?;
@@ -131,7 +136,7 @@ pub fn apply_request_patch(
     // 1. resolver extraHeaders：整表替换。
     if let Some(headers) = &patch.replace_headers {
         spec.extra_headers = headers.clone();
-        spec.patched_credential_origins.clear();
+        spec.patched_header_origins.clear();
         if headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
             spec.pins.user_agent = true;
         }
@@ -198,19 +203,23 @@ pub fn apply_request_patch(
         return Err(crate::downloader::RequestSpec::CAPTURED_BODY_ORIGIN_MISMATCH.to_owned());
     }
 
-    // Explicit credentials belong to the URL after this patch's URL rewrite.
+    // Explicit headers belong to the URL after this patch's URL rewrite.
     // Leave the browser origin (and everything still inherited from it) unchanged.
     let patched_origin = if spec.browser_request_origin.is_some()
         && (patch
             .cookies
             .as_ref()
             .is_some_and(|value| !value.trim().is_empty())
-            || patch.set_headers.as_ref().is_some_and(|headers| {
-                headers.keys().any(|name| {
-                    name.eq_ignore_ascii_case("cookie")
-                        || credential_scope::is_authorization_header(name)
-                })
-            })) {
+            || patch
+                .referrer
+                .as_ref()
+                .is_some_and(|value| !value.is_empty())
+            || patch.user_agent.is_some()
+            || patch
+                .set_headers
+                .as_ref()
+                .is_some_and(|headers| !headers.is_empty()))
+    {
         reqwest::Url::parse(&url).ok().map(Arc::new)
     } else {
         None
@@ -226,9 +235,7 @@ pub fn apply_request_patch(
             .as_ref()
             .filter(|_| !cookies.trim().is_empty())
             .cloned();
-        remove_header_ci(&mut spec.extra_headers, "cookie");
-        spec.patched_credential_origins
-            .retain(|name, _| !name.eq_ignore_ascii_case("cookie"));
+        remove_extra_header(&mut spec, "cookie");
         out.mark("Cookie");
     }
 
@@ -241,7 +248,11 @@ pub fn apply_request_patch(
             return Err("referrer 必须是 http(s) 链接".to_string());
         }
         spec.referrer = referrer.clone();
-        remove_header_ci(&mut spec.extra_headers, "referer");
+        spec.patched_referrer_origin = patched_origin
+            .as_ref()
+            .filter(|_| !referrer.is_empty())
+            .cloned();
+        remove_extra_header(&mut spec, "referer");
         spec.pins.referrer = true;
         out.mark("Referer");
     }
@@ -257,9 +268,13 @@ pub fn apply_request_patch(
         {
             return Err("userAgent 非法".to_string());
         }
-        remove_header_ci(&mut spec.extra_headers, "user-agent");
+        remove_extra_header(&mut spec, "user-agent");
         spec.extra_headers
             .insert("User-Agent".to_string(), ua.clone());
+        if let Some(origin) = &patched_origin {
+            spec.patched_header_origins
+                .insert("User-Agent".to_owned(), Arc::clone(origin));
+        }
         spec.pins.user_agent = true;
         out.mark("User-Agent");
     }
@@ -270,14 +285,13 @@ pub fn apply_request_patch(
             return Err(FTP_HEADER_REJECT.to_string());
         }
         for name in names {
-            remove_header_ci(&mut spec.extra_headers, name);
-            spec.patched_credential_origins
-                .retain(|key, _| !key.eq_ignore_ascii_case(name));
+            remove_extra_header(&mut spec, name);
             if name.eq_ignore_ascii_case("cookie") {
                 spec.cookies.clear();
                 spec.patched_cookies_origin = None;
             } else if name.eq_ignore_ascii_case("referer") {
                 spec.referrer.clear();
+                spec.patched_referrer_origin = None;
                 spec.pins.referrer = true;
             } else if name.eq_ignore_ascii_case("user-agent") {
                 spec.pins.user_agent = true;
@@ -295,17 +309,11 @@ pub fn apply_request_patch(
             validate_header(name, value)?;
         }
         for (name, value) in headers {
-            remove_header_ci(&mut spec.extra_headers, name);
+            remove_extra_header(&mut spec, name);
             spec.extra_headers.insert(name.clone(), value.clone());
-            if name.eq_ignore_ascii_case("cookie")
-                || credential_scope::is_authorization_header(name)
-            {
-                spec.patched_credential_origins
-                    .retain(|key, _| !key.eq_ignore_ascii_case(name));
-                if let Some(origin) = &patched_origin {
-                    spec.patched_credential_origins
-                        .insert(name.clone(), Arc::clone(origin));
-                }
+            if let Some(origin) = &patched_origin {
+                spec.patched_header_origins
+                    .insert(name.clone(), Arc::clone(origin));
             }
             if name.eq_ignore_ascii_case("user-agent") {
                 spec.pins.user_agent = true;

@@ -35,15 +35,15 @@ import { linkCapture } from "./link-capture";
 import { sleep } from "./notify";
 import type { DispatchTarget } from "@/utils/download-dispatch";
 import { sawNetworkRequest } from "./request-cache";
-import { needsRequestReplay } from "./request-record";
+import { isNoContentWithoutDisposition, needsRequestReplay } from "./request-record";
 import type { RequestRecord } from "./request-record";
-import { captureAfterBrowserCancellation, fallbackAfterSendFailure, prepareBrowserRequest, sendToFluxDown } from "./sender";
+import { captureAfterBrowserCancellation, fallbackAfterSendFailure, prepareBrowserDownloadRequest, prepareBrowserRequest, sendToFluxDown } from "./sender";
 import type { SendOutcome } from "./sender";
 import { getCachedProfiles, getCachedSettings, peekCachedProfiles, peekCachedSettings } from "./settings-cache";
 import { loadServiceWorkerScopes, peekServiceWorkerScopes } from "./sw-scopes";
 import { getTabPageUrl, sameOrigin, whenRestored } from "./tab-state";
 import { logError, logWarn } from "@/utils/error-log";
-import { hasDownloadsApi } from "@/utils/platform";
+import { hasDownloadsApi, isAndroidPlatform, peekAndroidPlatform } from "@/utils/platform";
 
 // 响应头缓存 —— 当 HTTP 响应指示"这是一个下载"时，缓存其元数据
 // 这是第三层兜底拦截的关键数据来源
@@ -230,12 +230,12 @@ function chromiumOriginalUrl(url: string, finalUrl?: string): string | undefined
   return import.meta.env.FIREFOX ? undefined : observedBrowserOriginalUrl(url, finalUrl);
 }
 
-function prepareDownloadItemRequest(url: string, itemUrl: string, finalUrl?: string) {
-  return prepareBrowserRequest({
+function prepareDownloadItemRequest(url: string, itemUrl: string, finalUrl: string | undefined, enableFluxdownProtocol: boolean) {
+  return prepareBrowserDownloadRequest({
     url,
     firstUrl: import.meta.env.FIREFOX ? undefined : itemUrl,
     finalUrlUnknown: !import.meta.env.FIREFOX && finalUrl === undefined,
-  }, !import.meta.env.FIREFOX);
+  }, { chromiumDownload: !import.meta.env.FIREFOX, enableFluxdownProtocol });
 }
 
 function chromiumReplayRequest(request: RequestRecord | undefined): RequestRecord | undefined {
@@ -446,6 +446,7 @@ async function handleResponseCacheHit(
       headerFallbackUrl,
       url,
       finalUrl,
+      settings.enableFluxdownProtocol,
     );
   } finally {
     responseDownloadCache.delete(url);
@@ -523,6 +524,7 @@ async function handleDownloadMetaHit(
     fallbackDownloadUrl !== url ? url : undefined,
     url,
     finalUrl,
+    settings.enableFluxdownProtocol,
   );
 }
 
@@ -541,9 +543,12 @@ async function executeFallbackIntercept(
   itemInfo: DownloadItemInfo,
   originalUrl: string | undefined,
   itemUrl: string,
-  finalUrl?: string,
+  finalUrl: string | undefined,
+  enableFluxdownProtocol: boolean,
 ) {
-  const browserRequest = prepareDownloadItemRequest(url, itemUrl, finalUrl);
+  const prepared = prepareDownloadItemRequest(url, itemUrl, finalUrl, enableFluxdownProtocol);
+  const browserRequest = prepared instanceof Promise ? await prepared : prepared;
+  if (handledDownloads.has(downloadId)) return;
   if (browserRequest === false) {
     handledDownloads.set(downloadId, "released");
     return;
@@ -688,10 +693,14 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
   const interceptAfterCancellation = async (
     itemInfo: DownloadItemInfo,
     referrer: string | undefined,
-    manual?: { channel?: DispatchTarget },
+    capture: { enableFluxdownProtocol: boolean } | { manual: { channel?: DispatchTarget } },
   ) => {
+    const manual = "manual" in capture ? capture.manual : undefined;
     // 右键链接通过 downloads.download 发起 GET，不是表单请求。
-    const browserRequest = manual ? undefined : prepareDownloadItemRequest(downloadUrl, url, finalUrl);
+    const prepared = "enableFluxdownProtocol" in capture
+      ? prepareDownloadItemRequest(downloadUrl, url, finalUrl, capture.enableFluxdownProtocol)
+      : undefined;
+    const browserRequest = prepared instanceof Promise ? await prepared : prepared;
     if (browserRequest === false) {
       releaseToBrowser();
       return;
@@ -794,7 +803,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         fileSize: itemInfo.fileSize,
         mode: settings.interceptMode,
       });
-      await interceptAfterCancellation(itemInfo, referrer);
+      await interceptAfterCancellation(itemInfo, referrer, settings);
     } catch (error) {
       logError(
         "[FluxDown] failed while resolving interception settings:",
@@ -835,7 +844,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       fileSize: itemInfo.fileSize,
     });
     void interceptAfterCancellation(itemInfo, linkClaim.request.referrer || undefined, {
-      channel: linkClaim.request.channel,
+      manual: { channel: linkClaim.request.channel },
     }).finally(() => downloadItemCache.delete(downloadItem.id));
     return true;
   }
@@ -905,7 +914,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         fileSize: itemInfo.fileSize,
         mode: cachedSettings.interceptMode,
       });
-      void interceptAfterCancellation(itemInfo, referrer).finally(() => {
+      void interceptAfterCancellation(itemInfo, referrer, cachedSettings).finally(() => {
         downloadItemCache.delete(downloadItem.id);
       });
       return true;
@@ -1067,6 +1076,9 @@ const onDownloadHeadersBlocking = (
     }
   }
 
+  // 204 无响应体；仅有下载 MIME 不会生成下载，让请求正常完成并退役。
+  if (isNoContentWithoutDisposition(details.statusCode, details.responseHeaders)) return undefined;
+
   const isAttachment = contentDisposition
     .toLowerCase()
     .startsWith("attachment");
@@ -1121,6 +1133,10 @@ const onDownloadHeadersBlocking = (
     url: details.url,
     requestId: details.requestId,
     method: details.method,
+  }, {
+    enableFluxdownProtocol: settings.enableFluxdownProtocol,
+    // Firefox for Android 无 downloads API，此时没有可异步等待平台的兜底层。
+    android: peekAndroidPlatform() ?? (!downloadsApi ? true : null),
   });
   if (browserRequest === false) return undefined;
 
@@ -1269,6 +1285,7 @@ export function setInterceptListenersActive(active: boolean): void {
 
 /** 同步注册拦截监听；由 startBackground 调用一次。 */
 export function installIntercept(): void {
+  if (import.meta.env.FIREFOX) void isAndroidPlatform();
   setInterceptListenersActive(true);
 }
 

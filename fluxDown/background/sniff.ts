@@ -10,6 +10,7 @@ import { hostOf } from "@/rules/url";
 import { isDownloadContentType, responseDownloadCache, urlHost } from "./intercept";
 import type { ResponseDownloadInfo } from "./intercept";
 import { extractAuthFromCache } from "./request-cache";
+import { isNoContentWithoutDisposition } from "./request-record";
 import { recordRuleHit } from "./rule-hits";
 import { getEngine } from "./rules-store";
 import { peekCachedProfiles, peekCachedSettings } from "./settings-cache";
@@ -80,6 +81,7 @@ function sniffAllowed(tabId: number, pageUrl: string): boolean {
 function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetails): void {
   // 只关注主框架导航（sub_frame、xhr 等交给正常 download 流程处理）
   if (details.type !== "main_frame" || !details.responseHeaders) return;
+  if (isNoContentWithoutDisposition(details.statusCode, details.responseHeaders)) return;
   const h = parseHeaders(details.responseHeaders);
   const isAttachment = h.contentDisposition.toLowerCase().startsWith("attachment");
   if (!isAttachment && !isDownloadContentType(h.contentType)) return;
@@ -130,6 +132,7 @@ function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): 
   if (details.tabId < 0 || !details.responseHeaders) return;
   // 跳过非成功响应（重定向、客户端/服务器错误）
   if (details.statusCode < 200 || details.statusCode >= 400) return;
+  if (isNoContentWithoutDisposition(details.statusCode, details.responseHeaders)) return;
   const { documentUrl, originUrl } = details as Browser.webRequest.OnHeadersReceivedDetails & {
     documentUrl?: string;
     originUrl?: string;

@@ -9,6 +9,8 @@ use serde_json::Value;
 
 use fluxdown_protocol::daemon::DownloadRequest;
 
+use crate::public_request::PublicRequest;
+
 /// 解析批量下载请求体。
 ///
 /// 支持两种形态：
@@ -18,7 +20,7 @@ use fluxdown_protocol::daemon::DownloadRequest;
 /// 统一合并为**单个** [`DownloadRequest`]，`url` 以换行符连接 —— 与 GPUI/Web 新建下载框
 /// 「按换行拆分批量创建」的既有约定一致，用户只需确认一次。
 pub(crate) fn parse_batch(body: &[u8]) -> Result<DownloadRequest, String> {
-    let v: Value = serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+    let mut v: Value = serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
 
     // 形态 A：urls 数组 + 共享字段
     if let Some(urls) = v.get("urls").and_then(|u| u.as_array()) {
@@ -57,10 +59,13 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<DownloadRequest, String> {
     }
 
     // 形态 B：items 数组（每项是一个 DownloadRequest）
-    if let Some(items) = v.get("items").and_then(|i| i.as_array()) {
-        let parsed: Vec<DownloadRequest> = items
-            .iter()
-            .filter_map(|item| serde_json::from_value::<DownloadRequest>(item.clone()).ok())
+    if let Some(Value::Array(items)) = v.get_mut("items") {
+        let parsed: Vec<DownloadRequest> = std::mem::take(items)
+            .into_iter()
+            .filter_map(|item| {
+                let PublicRequest(dl) = serde_json::from_value(item).ok()?;
+                Some(dl)
+            })
             .collect();
         if parsed.is_empty() {
             return Err("items is empty or invalid".to_string());
@@ -136,11 +141,12 @@ mod tests {
 
     #[test]
     fn parse_batch_items_form_uses_first_non_empty_cookies() {
-        let body = br#"{"items":[{"url":"https://a.com/1.zip","cookies":"s=1"},{"url":"https://b.com/2.zip","saveDir":"D:/dl"}]}"#;
+        let body = br#"{"items":[{"url":"https://a.com/1.zip","cookies":"s=1","browserOriginalUrl":{"ignored":true}},{"url":"https://b.com/2.zip","saveDir":"D:/dl","browserOriginalUrl":false}]}"#;
         let dl = parse_batch(body).unwrap();
         assert_eq!(dl.url, "https://a.com/1.zip\nhttps://b.com/2.zip");
         assert_eq!(dl.cookies, "s=1");
         assert_eq!(dl.save_dir, "D:/dl");
+        assert!(dl.browser_original_url.is_none());
     }
 
     #[test]

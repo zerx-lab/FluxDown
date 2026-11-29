@@ -20,7 +20,7 @@ import { incrementStat } from "./stats";
 import { maybeArmTaskPollForChannel } from "./tasks";
 import { getEngine } from "./rules-store";
 import { logError, logWarn } from "@/utils/error-log";
-import { hasDownloadsApi, isAndroidPlatform } from "@/utils/platform";
+import { hasDownloadsApi, isAndroidPlatform, peekAndroidPlatform } from "@/utils/platform";
 import { ANDROID_UNSUPPORTED_MESSAGES } from "./android-handoff";
 import { openInHandoffTab } from "./handoff-tab";
 import { createCancellationDeduper, createSendDeduper } from "./send-dedupe";
@@ -132,14 +132,35 @@ function requestDedupeKey(url: string, browserOriginalUrl?: string, record?: Req
 /** 必须在取消浏览器下载之前关联；false 表示放行，而不是猜测 GET/POST。 */
 export function prepareBrowserRequest(
   evidence: DownloadRequestEvidence,
-  chromiumDownload = false,
+  { chromiumDownload = false, enableFluxdownProtocol = false, android = null as boolean | null } = {},
 ): RequestRecord | undefined | false {
   const record = matchDownloadRequest(requestRecordCache, evidence);
+  if (record === false) return false;
+  const replay = record !== undefined && needsRequestReplay(record);
+  // 桌面协议只能携带 URL；必须保留浏览器中的原始请求，不改投 NMH/远程。
+  if (replay && enableFluxdownProtocol && android !== true) return false;
   if (record?.consumed) {
-    const deduper = chromiumDownload && needsRequestReplay(record) ? chromeReplayDeduper : interceptDeduper;
+    const deduper = chromiumDownload && replay ? chromeReplayDeduper : interceptDeduper;
     if (!deduper.has(requestDedupeKey(evidence.url, undefined, record))) return false;
   }
   return record;
+}
+
+/** 下载项回调能等待平台探测，避免在 Android 冷启动时误用桌面协议策略。 */
+export function prepareBrowserDownloadRequest(
+  evidence: DownloadRequestEvidence,
+  options: { chromiumDownload: boolean; enableFluxdownProtocol: boolean },
+): RequestRecord | undefined | false | Promise<RequestRecord | undefined | false> {
+  const record = prepareBrowserRequest(evidence, { chromiumDownload: options.chromiumDownload });
+  if (!record || !options.enableFluxdownProtocol || !needsRequestReplay(record)) return record;
+  const android = peekAndroidPlatform();
+  if (android !== null) return android ? record : false;
+  return isAndroidPlatform().then((android) => android
+    ? prepareBrowserRequest(
+      { url: record.url, requestId: record.requestId, method: record.method },
+      { ...options, android },
+    )
+    : false);
 }
 
 /** Chrome POST 等回放事务在 cancel 前认领；GET 和手动捕获仍按下载项处理。 */
@@ -202,8 +223,8 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   // 限制：不经过 NMH，Cookie/Headers/method/body 无法携带，适用于公开文件。仅桌面：Android 由 Intent 交接（可携带 Cookie / 请求头）取代。
   {
     const protocolSettings = await getCachedSettings();
-    // fluxdown:// 只承载单 URL；分轨对或需回放的请求继续走 NMH/远程，
-    // 否则会丢掉音频轨或把浏览器请求错误降为 GET。
+    // 自动拦截已在取消前放行协议不能承载的回放请求。分轨对、显式通道
+    // 与 Android 仍沿用各自的交接路径。
     if (protocolSettings.enableFluxdownProtocol && !audioUrl && !requiresReplay && !channel && !(await isAndroidPlatform())) {
       const ok = await openProtocolUrl(url, filename);
       await incrementStat(ok ? "sent" : "failed");

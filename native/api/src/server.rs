@@ -34,6 +34,7 @@ use crate::auth::{TokenCell, check_management_auth, check_takeover_auth, header_
 use crate::jsonrpc::handle_jsonrpc;
 use crate::jsonrpc_ws::run_session;
 use crate::mcp::handle_mcp;
+use crate::public_request::PublicRequest;
 use crate::routes;
 use crate::service::{ApiError, ApiHost, LinkAuthReason, UNKNOWN_ENDPOINT_MESSAGE};
 use crate::takeover::parse_batch;
@@ -1450,7 +1451,7 @@ pub(crate) async fn takeover_download(
     if let Err((code, msg)) = check_takeover_auth(&headers, &state.config.token.get()) {
         return result_response(status_from(code), false, msg);
     }
-    let dl: DownloadRequest = match serde_json::from_slice(&body) {
+    let PublicRequest(dl): PublicRequest<DownloadRequest> = match serde_json::from_slice(&body) {
         Ok(dl) => dl,
         Err(e) => {
             return result_response(
@@ -1492,9 +1493,7 @@ pub(crate) async fn takeover_download_batch(
     }
 }
 
-async fn submit_external(state: &AppState, mut dl: DownloadRequest) -> Response {
-    // This resolver hint is carried only by the desktop Chromium native-messaging path.
-    dl.browser_original_url = None;
+async fn submit_external(state: &AppState, dl: DownloadRequest) -> Response {
     if dl.url.trim().is_empty() {
         return result_response(StatusCode::BAD_REQUEST, false, "url is required");
     }
@@ -2069,20 +2068,20 @@ pub(crate) async fn api_resolve_preview(
     if let Err(resp) = guard(&state, &headers) {
         return *resp;
     }
-    let mut req: ResolvePreviewRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => {
-            return result_response(
-                StatusCode::BAD_REQUEST,
-                false,
-                &format!("invalid resolve preview payload: {e}"),
-            );
-        }
-    };
+    let PublicRequest(req): PublicRequest<ResolvePreviewRequest> =
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return result_response(
+                    StatusCode::BAD_REQUEST,
+                    false,
+                    &format!("invalid resolve preview payload: {e}"),
+                );
+            }
+        };
     if req.url.trim().is_empty() {
         return result_response(StatusCode::BAD_REQUEST, false, "url is required");
     }
-    req.browser_original_url = None;
     match state.host.resolve_preview(req).await {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => e.into_response(),
@@ -2129,7 +2128,8 @@ pub(crate) async fn api_create_group(
     if let Err(resp) = guard(&state, &headers) {
         return *resp;
     }
-    let mut req: CreateGroupRequest = match serde_json::from_slice(&body) {
+    let PublicRequest(req): PublicRequest<CreateGroupRequest> = match serde_json::from_slice(&body)
+    {
         Ok(r) => r,
         Err(e) => {
             return result_response(
@@ -2142,7 +2142,6 @@ pub(crate) async fn api_create_group(
     if req.items.is_empty() {
         return result_response(StatusCode::BAD_REQUEST, false, "items is required");
     }
-    req.browser_original_url = None;
     match state.host.create_task_group(req).await {
         Ok(created) => Json(created).into_response(),
         Err(e) => e.into_response(),

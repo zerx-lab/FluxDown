@@ -2931,10 +2931,6 @@ pub struct CreateGroupRequest {
     /// 原始分享/清单链接（组行 `source_url`，展示/复制用）。
     #[serde(default)]
     pub source_url: String,
-    /// Optional browser redirect origin carried into selected members.
-    #[cfg_attr(feature = "openapi", schema(ignore))]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub browser_original_url: Option<String>,
     /// 组名（仅用于显示，不参与目录）；全体成员共享公共目录时宿主改用该目录名。
     #[serde(default)]
     pub group_name: String,
@@ -2979,6 +2975,10 @@ pub struct CreateGroupRequest {
     /// 组成员清单（不可为空，见本类型文档）。
     #[serde(default)]
     pub items: Vec<GroupItemRequest>,
+    /// Optional browser redirect origin carried into selected members.
+    #[cfg_attr(feature = "openapi", schema(ignore))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_original_url: Option<String>,
 }
 
 /// 创建任务组响应（`POST /api/v1/groups`）。只有一个条目时不建组，直接建普通任务：
@@ -3001,10 +3001,6 @@ pub struct CreateGroupResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ResolvePreviewRequest {
     pub url: String,
-    /// Optional browser redirect origin used for resolver matching.
-    #[cfg_attr(feature = "openapi", schema(ignore))]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub browser_original_url: Option<String>,
     #[serde(default)]
     pub cookies: String,
     #[serde(default)]
@@ -3013,6 +3009,10 @@ pub struct ResolvePreviewRequest {
     pub user_agent: String,
     #[serde(default)]
     pub extra_headers: HashMap<String, String>,
+    /// Optional browser redirect origin used for resolver matching.
+    #[cfg_attr(feature = "openapi", schema(ignore))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_original_url: Option<String>,
 }
 
 /// [`ResolvePreviewRequest`] 的结果。`items` 为空且 `error` 为空 = 插件未

@@ -4,6 +4,7 @@
 //! - 同一引擎内恢复 / 重试这类任务时按内存里的原请求事务重放，从 0 重下，不拼接上一次的残片；
 //! - 引擎重启后请求体已不在（不落库），恢复必须明确失败，且不得改发 HEAD / GET；
 //! - `.m3u8` 误判回退到 HTTP 时仍遵守 POST 重放契约；HTTP Prepare 可补齐正文或请求头；
+//! - 无 checksum 的 `.m3u8` 误判任务从 HTTP 检查点续传时只请求缺口，不再探测 HLS；
 //! - 换源后任务按新地址的 GET 续传，不再当作 POST 任务；
 //! - 以 GET 建的任务撞上 `405 + Allow: OPTIONS, POST`，给出可读错误、不做无意义的重试。
 //!
@@ -31,6 +32,8 @@ const FORM: &str = "zipFileName=OneDrive.zip&files=%7B%22items%22%3A%5B%5D%7D";
 const ZIP_PATH: &str = "/transform/zip?cs=abc";
 const RENEWED_ZIP_PATH: &str = "/transform/zip?cs=renewed";
 const MISLEADING_HLS_PATH: &str = "/fallback.m3u8";
+const RENEWED_HLS_FALLBACK_PATH: &str = "/fallback.m3u8?token=renewed";
+const HTTP_CHECKPOINT_PREFIX: usize = 1024 * 1024;
 const POST_ONLY_HLS_PATH: &str = "/post-only.m3u8";
 const PREPARED_ZIP_PATH: &str = "/transform/zip?cs=prepared";
 const PREPARED_FORM: &str = "zipFileName=Fresh.zip&token=prepared";
@@ -92,7 +95,6 @@ fn zip_response(body: &[u8]) -> Vec<u8> {
     head
 }
 
-#[cfg(feature = "plugins")]
 fn media_response(path: &str, method: &str, request_body: &str) -> Option<Vec<u8>> {
     let (content_type, body) = match path {
         "/stream.m3u8" => (
@@ -137,7 +139,6 @@ async fn serve(mut stream: TcpStream, server: Arc<Server>) {
         return;
     };
     server.log.lock().unwrap().push(format!("{method} {path}"));
-    #[cfg(feature = "plugins")]
     if let Some(response) = media_response(&path, &method, &body) {
         let _ignored = stream.write_all(&response).await;
         return;
@@ -174,15 +175,51 @@ async fn serve(mut stream: TcpStream, server: Arc<Server>) {
         response
     } else if path == PLAIN_PATH && method == "GET" {
         zip_response(ZIP_BODY)
-    } else if path == MISLEADING_HLS_PATH && method == "GET" && body.is_empty() {
-        // It is safe to inspect this as an HLS candidate, but not to save it as the POST result.
-        let body = "signed-out response, not an HLS playlist";
-        format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\
-             Connection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .into_bytes()
+    } else if matches!(
+        path.as_str(),
+        MISLEADING_HLS_PATH | RENEWED_HLS_FALLBACK_PATH
+    ) && (method == "GET" || (path == RENEWED_HLS_FALLBACK_PATH && method == "HEAD"))
+        && body.is_empty()
+    {
+        let total = HTTP_CHECKPOINT_PREFIX + ZIP_BODY.len();
+        let end = total - 1;
+        let range = format!("range: bytes={HTTP_CHECKPOINT_PREFIX}-{end}");
+        if method == "HEAD" && path == RENEWED_HLS_FALLBACK_PATH {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\n\
+                 Content-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes()
+        } else if path == RENEWED_HLS_FALLBACK_PATH
+            && head
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("range: bytes=0-0"))
+        {
+            format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: application/zip\r\n\
+                 Content-Range: bytes 0-0/{total}\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx"
+            )
+            .into_bytes()
+        } else if method == "GET" && head.lines().any(|line| line.eq_ignore_ascii_case(&range)) {
+            let mut response = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: application/zip\r\n\
+                 Content-Range: bytes {HTTP_CHECKPOINT_PREFIX}-{end}/{total}\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                ZIP_BODY.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(ZIP_BODY);
+            response
+        } else {
+            // Safe to inspect as an HLS candidate, but not to save as the POST result.
+            let body = "signed-out response, not an HLS playlist";
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        }
     } else if (matches!(
         path.as_str(),
         ZIP_PATH | RENEWED_ZIP_PATH | MISLEADING_HLS_PATH
@@ -605,6 +642,142 @@ async fn post_only_hls_candidate_falls_back_after_get_is_not_allowed() {
             format!("POST {POST_ONLY_HLS_PATH}"),
         ]
     );
+    h.cleanup().await;
+}
+
+async fn seed_hls_http_gap(h: &mut Harness, checksum: bool) -> String {
+    use fluxdown_engine::downloader::TEMP_EXT;
+    use sha2::{Digest, Sha256};
+
+    let prefix = HTTP_CHECKPOINT_PREFIX as i64;
+    let size = prefix + ZIP_BODY.len() as i64;
+    // A previous HTTP transfer preallocated the file and finished the first segment.
+    let checkpoint = vec![b'x'; size as usize];
+    let mut spec = NewTaskSpec {
+        url: format!("http://{}{MISLEADING_HLS_PATH}", h.addr),
+        segments: 2,
+        hint_file_size: -1,
+        ..h.spec(None, true)
+    };
+    if checksum {
+        let digest = Sha256::new()
+            .chain_update(&checkpoint[..HTTP_CHECKPOINT_PREFIX])
+            .chain_update(ZIP_BODY)
+            .finalize();
+        spec.checksum = format!("sha256={digest:x}");
+    }
+    let partial = h.work_dir.join(format!("{}{TEMP_EXT}", spec.file_name));
+    let id = h.engine.manager.create_task(spec).await.unwrap();
+    tokio::fs::write(partial, &checkpoint).await.unwrap();
+    let db = &h.engine.db;
+    db.update_task_total_bytes(&id, size).await.unwrap();
+    db.insert_segments(&id, &[(0, 0, prefix - 1), (1, prefix, size - 1)])
+        .await
+        .unwrap();
+    db.update_segment_progress(&id, 0, prefix).await.unwrap();
+    db.update_task_progress(&id, prefix).await.unwrap();
+    db.set_task_range_verified(&id, true).await.unwrap();
+    id
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn hls_fallback_resumes_a_persisted_http_gap_without_checksum_or_probe() {
+    let mut h = Harness::new("hls_http_checkpoint").await;
+    let id = seed_hls_http_gap(&mut h, false).await;
+
+    let mut h = h.restart_engine().await;
+    h.engine.manager.set_max_auto_retries(0);
+    h.engine.manager.resume_task(&id).await;
+    let row = h.finish(&id).await;
+    assert_eq!(row.status, 3, "{}", row.error_message);
+    let output = h.output(&row).await;
+    assert_eq!(output.len(), HTTP_CHECKPOINT_PREFIX + ZIP_BODY.len());
+    assert!(
+        output[..HTTP_CHECKPOINT_PREFIX]
+            .iter()
+            .all(|&byte| byte == b'x')
+    );
+    assert_eq!(&output[HTTP_CHECKPOINT_PREFIX..], ZIP_BODY);
+    assert_eq!(h.requests(), [format!("GET {MISLEADING_HLS_PATH}")]);
+    h.cleanup().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn renewing_an_hls_shaped_http_url_rechecks_then_resumes_the_old_gap() {
+    let mut h = Harness::new("renewed_hls_http_checkpoint").await;
+    let id = seed_hls_http_gap(&mut h, true).await;
+    h.engine
+        .manager
+        .change_task_url(
+            &id,
+            &format!("http://{}{RENEWED_HLS_FALLBACK_PATH}", h.addr),
+        )
+        .await
+        .unwrap();
+
+    let mut h = h.restart_engine().await;
+    h.engine.manager.set_max_auto_retries(0);
+    h.engine.manager.resume_task(&id).await;
+    let row = h.finish(&id).await;
+    assert_eq!(row.status, 3, "{}", row.error_message);
+    let output = h.output(&row).await;
+    assert_eq!(output.len(), HTTP_CHECKPOINT_PREFIX + ZIP_BODY.len());
+    assert!(
+        output[..HTTP_CHECKPOINT_PREFIX]
+            .iter()
+            .all(|&byte| byte == b'x')
+    );
+    assert_eq!(&output[HTTP_CHECKPOINT_PREFIX..], ZIP_BODY);
+    let get = format!("GET {RENEWED_HLS_FALLBACK_PATH}");
+    let requests = h.requests();
+    assert_eq!(
+        requests.first(),
+        Some(&get),
+        "classify the new source first"
+    );
+    assert!(requests.contains(&format!("HEAD {RENEWED_HLS_FALLBACK_PATH}")));
+    assert!(requests.iter().filter(|request| *request == &get).count() >= 2);
+    h.cleanup().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn changing_an_http_task_to_a_real_playlist_does_not_reuse_the_http_checkpoint() {
+    use fluxdown_engine::downloader::TEMP_EXT;
+
+    let mut h = Harness::new("changed_http_to_hls").await;
+    let spec = NewTaskSpec {
+        url: format!("http://{}{MISLEADING_HLS_PATH}", h.addr),
+        // HLS and HTTP both use this partial path; the HLS run must replace its bytes.
+        file_name: "old.ts".into(),
+        hint_file_size: -1,
+        ..h.spec(None, true)
+    };
+    let partial = h.work_dir.join(format!("{}{TEMP_EXT}", spec.file_name));
+    let id = h.engine.manager.create_task(spec).await.unwrap();
+    let db = &h.engine.db;
+    db.insert_segments(&id, &[(0, 0, 15)]).await.unwrap();
+    db.update_segment_progress(&id, 0, 8).await.unwrap();
+    db.update_task_total_bytes(&id, 16).await.unwrap();
+    db.update_task_progress(&id, 8).await.unwrap();
+    tokio::fs::write(&partial, b"old HTTP").await.unwrap();
+    h.engine
+        .manager
+        .change_task_url(&id, &format!("http://{}/stream.m3u8", h.addr))
+        .await
+        .unwrap();
+
+    let mut h = h.restart_engine().await;
+    h.engine.manager.set_max_auto_retries(0);
+    h.engine.manager.resume_task(&id).await;
+    let row = h.finish(&id).await;
+    assert_eq!(row.status, 3, "{}", row.error_message);
+    assert_eq!(h.output(&row).await, b"inithls video");
+    let requests = h.requests();
+    assert_eq!(
+        requests.first().map(String::as_str),
+        Some("GET /stream.m3u8")
+    );
+    assert!(requests.iter().any(|request| request == "GET /hls-video"));
     h.cleanup().await;
 }
 

@@ -294,6 +294,11 @@ CREATE TABLE IF NOT EXISTS task_artifacts (
     PRIMARY KEY (task_id, file_name),
     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS http_partial_swaps (
+    task_id TEXT PRIMARY KEY,
+    destination TEXT NOT NULL,
+    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS task_groups (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -599,6 +604,11 @@ CREATE TABLE IF NOT EXISTS task_artifacts (
     task_id TEXT NOT NULL,
     file_name TEXT NOT NULL,
     PRIMARY KEY (task_id, file_name),
+    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS http_partial_swaps (
+    task_id TEXT PRIMARY KEY,
+    destination TEXT NOT NULL,
     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS task_groups (
@@ -3683,17 +3693,21 @@ impl Db {
         Ok(())
     }
 
-    /// Prepare the replacement checkpoint without publishing it until the
-    /// downloader has secured a new file and can still restore the old one.
-    pub(crate) async fn prepare_http_partial_replacement(
+    /// Persist the new checkpoint and the pending file swap in one transaction.
+    pub(crate) async fn commit_http_partial_swap(
         &self,
         task_id: &str,
-        partial_name: &str,
+        destination: &std::path::Path,
         file_name: &str,
         total_bytes: i64,
         etag: &str,
         last_modified: &str,
-    ) -> Result<sqlx::Transaction<'static, Any>, DbError> {
+    ) -> Result<(), DbError> {
+        let partial_name = crate::output::file_name(destination)
+            .map_err(|error| DbError::InvalidConfig(error.to_string()))?;
+        let destination = destination.to_str().ok_or_else(|| {
+            DbError::InvalidConfig("HTTP checkpoint path is not UTF-8".to_string())
+        })?;
         let mut tx = self.begin_write().await?;
         sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
             .bind(task_id)
@@ -3716,7 +3730,43 @@ impl Db {
         if updated.rows_affected() == 0 {
             return Err(sqlx::Error::RowNotFound.into());
         }
-        Ok(tx)
+        sqlx::query("INSERT INTO http_partial_swaps (task_id, destination) VALUES ($1, $2)")
+            .bind(task_id)
+            .bind(destination)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn pending_http_partial_swaps(
+        &self,
+    ) -> Result<Vec<(String, String)>, DbError> {
+        Ok(
+            sqlx::query_as("SELECT task_id, destination FROM http_partial_swaps")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    pub(crate) async fn pending_http_partial_swap(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        Ok(
+            sqlx::query_scalar("SELECT destination FROM http_partial_swaps WHERE task_id = $1")
+                .bind(task_id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    pub(crate) async fn clear_http_partial_swap(&self, task_id: &str) -> Result<(), DbError> {
+        sqlx::query("DELETE FROM http_partial_swaps WHERE task_id = $1")
+            .bind(task_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn record_audio_partial(&self, task: &str, name: &str) -> Result<(), DbError> {
