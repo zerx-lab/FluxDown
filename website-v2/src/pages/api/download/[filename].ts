@@ -11,13 +11,16 @@
  * 并带 `X-Download-Limit`。
  * 123 另外要求（不分地区）：≥ 0.6.0 更新器 User-Agent（isPan123Updater）、资产在当前更新清单里
  * （isUpdateAsset）、该 IP 未超签发配额（hasPan123Quota）；官网浏览器下载不走 123。
+ * 会员（FluxCloud 能力 downloadUnlimited，见 download-member.ts）不受成本闸与 123 签发配额限制、也不计入，
+ * 浏览器的会员通行证同时代替验证码通行证；会员走镜像的响应带 `X-Download-Member: 1`。
  * source=github：仅 GitHub；source=oss：大陆准入访客在镜像都不可用时返回 503（成本闸挡回的仍走 GitHub），其余同 auto。
  */
 import type { APIRoute } from "astro";
 import { CN_CDN_DAILY_BUDGET_GB, DOWNLOAD_PASS_SECRET, GITHUB_TOKEN, GITHUB_REPO } from "astro:env/server";
 import { getCached, setCached } from "@/lib/api-cache";
 import { getClientCountry, getClientIp } from "@/lib/client-ip";
-import { readDownloadPass, verifyDownloadPass } from "@/lib/download-pass";
+import { hasMemberPass, readDownloadPass, verifyDownloadPass } from "@/lib/download-pass";
+import { hasMemberToken } from "@/lib/download-member";
 import {
   checkMirrorQuota,
   hasPan123Quota,
@@ -128,7 +131,9 @@ export const GET: APIRoute = async ({ params, url, request, clientAddress }) => 
   const source = downloadSource(url.searchParams.get("source"));
   const ip = getClientIp(request, clientAddress);
   const userAgent = request.headers.get("user-agent");
-  const hasPass = !DOWNLOAD_PASS_SECRET || verifyDownloadPass(DOWNLOAD_PASS_SECRET, readDownloadPass(request), ip);
+  const memberPass = !!DOWNLOAD_PASS_SECRET && hasMemberPass(DOWNLOAD_PASS_SECRET, request, ip);
+  const hasPass = !DOWNLOAD_PASS_SECRET || memberPass ||
+    verifyDownloadPass(DOWNLOAD_PASS_SECRET, readDownloadPass(request), ip);
   const admitted = source !== "github" && mayUseMirror(ip, userAgent, hasPass);
   const network = mirrorNetworkId(ip);
   const wantsMirror = admitted && network !== null && getClientCountry(request) === "CN";
@@ -155,22 +160,26 @@ export const GET: APIRoute = async ({ params, url, request, clientAddress }) => 
     // 过期缓存只允许 GitHub 公共 URL：撤回/转草稿后由 GitHub 自身拒绝访问。
     if (!stale && (wantsPan123 || wantsMirror)) {
       const key = releaseObjectKey(release.tag_name, asset.name);
-      if (wantsPan123 && pan123Configured && isUpdateAsset(release.tag_name, asset.name) && hasPan123Quota(ip)) {
+      // 只有更新器会带访问令牌，且只在拿镜像链接前核验一次（缓存见 download-member.ts）。
+      const member = memberPass || await hasMemberToken(request, ip);
+      if (wantsPan123 && pan123Configured && isUpdateAsset(release.tag_name, asset.name) &&
+        (member || hasPan123Quota(ip))) {
         const link = await pan123DownloadUrl(key, asset.size);
         if (link) {
-          recordPan123Link(ip);
-          return downloadRedirect(link, "pan123");
+          if (!member) recordPan123Link(ip);
+          return downloadRedirect(link, "pan123", false, null, member);
         }
       }
       if (wantsMirror && network !== null && cdnConfigured && ossConfigured) {
-        const quota = mirrorAssetAllowed(userAgent, release.tag_name, asset.name)
-          ? checkMirrorQuota(ip, key, asset.size, !needsDownloadPass(userAgent), CN_CDN_DAILY_BUDGET_GB * 1e9)
-          : "asset";
+        const updater = !needsDownloadPass(userAgent);
+        const quota = !mirrorAssetAllowed(userAgent, release.tag_name, asset.name)
+          ? "asset"
+          : member ? "ok" : checkMirrorQuota(ip, key, asset.size, updater, CN_CDN_DAILY_BUDGET_GB * 1e9);
         if (quota !== "ok") {
           limit = quota;
         } else if (await ossHasAsset(key, asset.size)) {
-          recordMirrorLink(ip, key, asset.size);
-          return downloadRedirect(cdnDownloadUrl(key, network), "cdn");
+          if (!member) recordMirrorLink(ip, key, asset.size);
+          return downloadRedirect(cdnDownloadUrl(key, network), "cdn", false, null, member);
         }
       }
     }

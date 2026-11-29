@@ -20,6 +20,8 @@ export interface AccountEntitlements {
   notifyMonthlyQuota: number;
   /** 0 = 不限。 */
   notifyMaxChannels: number;
+  /** 官网下载与应用内更新不受下载镜像流量限制（见 `src/lib/download-member.ts`）。 */
+  downloadUnlimited: boolean;
 }
 
 export interface AccountSubscription {
