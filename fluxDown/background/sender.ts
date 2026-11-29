@@ -174,7 +174,15 @@ export function sendToFluxDown(input: SendInput): Promise<SendOutcome> {
   if (input.origin !== "intercept" || input.channel) return deliver();
   // 键、请求体和请求头来自同一快照，不在异步投递中按 URL 再取一次。
   const key = requestDedupeKey(input.url, input.browserOriginalUrl, record);
-  const { promise, reused } = interceptDeduper.run(key, deliver);
+  const { promise, reused } = interceptDeduper.run(key, () => {
+    const sending = deliver();
+    if (record && needsRequestReplay(record)) return sending;
+    // 在共享 Promise 内统一转换异常；保留探活语义，不当作 App 明确拒绝。
+    return sending.catch((error: unknown): SendOutcome => {
+      logError("[FluxDown] automatic GET delivery failed:", error);
+      return { success: false };
+    });
+  });
   if (reused) {
     console.info(
       "[FluxDown] duplicate intercept send suppressed:",

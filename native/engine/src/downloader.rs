@@ -5280,9 +5280,8 @@ async fn run_download_inner(
         //     产出含空洞的损坏文件。
         // 与 RangeNotSupported 回退路径一致地清理：删除 DB segment 行 + 删除预分配
         // 的临时文件，使 download_single 从 existing_len=0 的干净状态开始，无损坏风险。
-        // Prepare 可能已关闭续传；非 GET 替换文件时仍须废弃旧分段。
-        let replaces_partial = !spec_ref.current().is_get_like();
-        if p.is_resume || (replaces_partial && p.db.has_segment_checkpoint(&p.task_id).await?) {
+        // 非 GET 在响应通过检查、即将写入时才废弃原检查点。
+        if p.is_resume && spec_ref.current().is_get_like() {
             let existing_segs = p.db.load_segments(&p.task_id).await?;
             if !existing_segs.is_empty() {
                 log_info!(
@@ -6626,6 +6625,14 @@ async fn download_single_once(
     } else {
         downloaded = 0;
         let raw_file = if let Some(db) = checkpoint {
+            if cancel_token.is_cancelled() {
+                return Err(DownloadError::Cancelled);
+            }
+            if !used.is_get_like() && db.has_segment_checkpoint(task_id).await? {
+                // 保留失败或取消请求之前可续传的 GET 文件。确认替换后，仍先移除
+                // 预分配文件，再清除分段，避免旧文件被误认为完整单流残片。
+                discard_segment_data(db, task_id, dest).await?;
+            }
             // Claim only an opened file, and preserve its contents if the checkpoint reset fails.
             let raw_file = OpenOptions::new()
                 .write(true)

@@ -795,6 +795,13 @@ async fn prepare_rewrites_get_to_post_without_completing_from_the_old_file() {
             (1, size),
         ),
         (
+            "confirmed_rejected",
+            true,
+            true,
+            sized_patch.as_str(),
+            (1, size),
+        ),
+        (
             "probed_known_size",
             true,
             false,
@@ -839,7 +846,8 @@ async fn prepare_rewrites_get_to_post_without_completing_from_the_old_file() {
             .await
             .unwrap();
         h.engine.db.update_task_progress(&id, size).await.unwrap();
-        let replaces_segments = case == "confirmed_known_size";
+        let rejected = case == "confirmed_rejected";
+        let replaces_segments = rejected || case == "confirmed_known_size";
         if replaces_segments {
             h.engine
                 .db
@@ -847,6 +855,7 @@ async fn prepare_rewrites_get_to_post_without_completing_from_the_old_file() {
                 .await
                 .unwrap();
         }
+        let form = if rejected { "invalid=1" } else { PREPARED_FORM };
         install_prepare(
             &h,
             &format!(
@@ -855,7 +864,7 @@ async fn prepare_rewrites_get_to_post_without_completing_from_the_old_file() {
                     return {{
                         url: ctx.request.url.replace("{path}", "{prepared}"),
                         method: "POST",
-                        body: {{ kind: "urlencoded", raw: "{PREPARED_FORM}" }},
+                        body: {{ kind: "urlencoded", raw: "{form}" }},
                         setHeaders: {{ "X-Prepared": "fixture" }}{hint_patch}
                     }};
                 }};"#
@@ -884,16 +893,31 @@ async fn prepare_rewrites_get_to_post_without_completing_from_the_old_file() {
             "{case}"
         );
         if replaces_segments {
-            // The POST is waiting for headers: the old GET plan must already
-            // be gone before this response can overwrite its temporary file.
-            assert!(h.engine.db.load_segments(&id).await.unwrap().is_empty());
+            assert!(!h.engine.db.load_segments(&id).await.unwrap().is_empty());
+            assert_eq!(
+                tokio::fs::read(&partial).await.unwrap(),
+                vec![b'x'; ZIP_BODY.len()]
+            );
         }
         release.send(()).unwrap();
 
         let row = h.finish(&id).await;
+        if rejected {
+            assert_eq!(row.status, 4, "{case}: {}", row.error_message);
+            assert!(!h.engine.db.load_segments(&id).await.unwrap().is_empty());
+            assert_eq!(
+                tokio::fs::read(&partial).await.unwrap(),
+                vec![b'x'; ZIP_BODY.len()]
+            );
+            h.cleanup().await;
+            continue;
+        }
         assert_eq!(row.status, 3, "{case}: {}", row.error_message);
         assert_eq!(h.output(&row).await, ZIP_BODY, "{case}");
         assert!(!partial.exists(), "{case}");
+        if replaces_segments {
+            assert!(h.engine.db.load_segments(&id).await.unwrap().is_empty());
+        }
         let expected = if hls && !confirmed {
             vec![format!("GET {path}"), post]
         } else {
