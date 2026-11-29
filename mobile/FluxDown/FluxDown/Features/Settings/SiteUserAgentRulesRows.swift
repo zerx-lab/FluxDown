@@ -157,7 +157,7 @@ private struct SiteUserAgentRuleSheet: View {
 
     private var canSave: Bool {
         !isSaving && !editor.isReadOnly && !rule.domain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !rule.userAgent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && rule.userAgent.utf8.contains { $0 != 0x20 && $0 != 0x09 }
     }
 
     var body: some View {

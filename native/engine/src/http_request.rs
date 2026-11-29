@@ -105,6 +105,14 @@ impl<'s> HttpRequest<'s> {
     /// 超过 [`MAX_REDIRECTS`] 跳或跳往非 http(s) 地址时报错；`Location` 缺失或无法解析
     /// 时把该 3xx 原样返回（与 reqwest 一致）。
     pub(crate) async fn send(self) -> Result<Response, DownloadError> {
+        self.send_tracking_redirects(&mut false).await
+    }
+
+    /// Records any followed redirect, including chains that return to the original URL.
+    pub(crate) async fn send_tracking_redirects(
+        self,
+        redirected: &mut bool,
+    ) -> Result<Response, DownloadError> {
         let Ok(mut url) = Url::parse(&self.url) else {
             // 交给 reqwest 产出与直接发送一致的 URL 构建错误。
             return Ok(self
@@ -171,6 +179,7 @@ impl<'s> HttpRequest<'s> {
                     self.url
                 )));
             }
+            *redirected = true;
             hops += 1;
             learned.extend(set_cookie_pairs(&resp).map(|pair| (url.clone(), pair)));
             if rewrites_to_get(status, &method) {
@@ -984,6 +993,16 @@ mod tests {
         use crate::downloader::{DEFAULT_BROWSER_UA, resolve_file_info_held};
 
         fn route(seen: &Seen, port: u16) -> String {
+            if seen.host == "entry.ua.test" {
+                if seen.header("user-agent") == Some(DEFAULT_BROWSER_UA) {
+                    return response("200 OK", "Content-Type: application/octet-stream\r\n", "data");
+                }
+                return redirect(
+                    "302 Found",
+                    &format!("http://probe.ua.test:{port}/redirected.bin"),
+                    "",
+                );
+            }
             if seen.header("user-agent") == Some("Queue-UA")
                 && seen.header("referer") == Some(format!("http://probe.ua.test:{port}/").as_str())
             {
@@ -1002,7 +1021,8 @@ mod tests {
             reqwest::Client::builder()
                 .no_proxy()
                 .user_agent("Queue-UA")
-                .resolve("probe.ua.test", SocketAddr::from(([127, 0, 0, 1], port))),
+                .resolve("probe.ua.test", SocketAddr::from(([127, 0, 0, 1], port)))
+                .resolve("entry.ua.test", SocketAddr::from(([127, 0, 0, 1], port))),
             false,
         )
         .build()
@@ -1053,6 +1073,22 @@ mod tests {
                 .map(|hop| hop.header("user-agent"))
                 .collect::<Vec<_>>(),
             [Some(DEFAULT_BROWSER_UA), Some("Queue-UA")],
+        );
+
+        log.lock().unwrap().clear();
+        let url = format!("http://entry.ua.test:{port}/start.bin");
+        let (info, _, _) = resolve_file_info_held(&client, &url, &pinned).await.unwrap();
+        assert_eq!(info.total_bytes, 4);
+        assert_eq!(
+            hops(&log)
+                .iter()
+                .map(|hop| (hop.host.as_str(), hop.header("user-agent")))
+                .collect::<Vec<_>>(),
+            [
+                ("entry.ua.test", Some("Queue-UA")),
+                ("probe.ua.test", Some(DEFAULT_BROWSER_UA)),
+                ("entry.ua.test", Some(DEFAULT_BROWSER_UA)),
+            ],
         );
     }
 

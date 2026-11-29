@@ -188,7 +188,8 @@ internal fun SiteUserAgentRulesSheet(
                                     if (current.index == null) add(current.draft) else set(current.index, current.draft)
                                 }
                             },
-                            enabled = canSave && current.draft.domain.isNotBlank() && current.draft.userAgent.isNotBlank(),
+                            enabled = canSave && current.draft.domain.isNotBlank() &&
+                                current.draft.userAgent.any { it != ' ' && it != '\t' },
                             loading = busy,
                             modifier = Modifier.weight(1f),
                         )

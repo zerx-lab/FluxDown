@@ -1652,6 +1652,7 @@ struct ProbeRejections {
     site_ua: bool,
     // At least one rejecting hop did not use the built-in browser UA from a site rule.
     other_ua: bool,
+    redirected: bool,
 }
 
 /// 非 2xx 探测响应的状态描述：状态码，命中反机器人质询时追加 [`BOT_CHALLENGE_TAG`]，
@@ -2407,9 +2408,11 @@ pub(crate) async fn adapt_probe_request(
                             }
                         } else {
                             // 场景 B（NVIDIA / Akamai 反盗链/爬虫）：默认 UA（FluxDown/*）或缺 Referer 被拒
-                            // 固定 Referer 且被拒的站点 UA 已是内置浏览器 UA 时，跳过相同身份。
-                            let browser_retry_is_duplicate =
-                                spec.pins.referrer && rejected.site_ua && !rejected.other_ua;
+                            // 逐跳 UA 可能不同，只有未重定向的探测才能按被拒的 UA 去重。
+                            let browser_retry_is_duplicate = spec.pins.referrer
+                                && rejected.site_ua
+                                && !rejected.other_ua
+                                && !rejected.redirected;
                             if attempt == 0 && !browser_retry_is_duplicate {
                                 log_info!(
                                     "[resolve] server rejection (403/429): adapting with browser UA and inferred origin Referer"
@@ -2549,14 +2552,16 @@ async fn resolve_file_info_once(
     // Content-Encoding, Range requests are safe for multi-segment downloads
     // even when HEAD advertised compression.
 
+    let mut head_redirected = false;
+    let mut get_redirected = false;
     let head_fut = build_request(client, url, reqwest::Method::HEAD, spec)
         .timeout(PROBE_TIMEOUT)
-        .send();
+        .send_tracking_redirects(&mut head_redirected);
 
     let get_fut = build_request(client, url, reqwest::Method::GET, spec)
         .header("Range", "bytes=0-0")
         .timeout(PROBE_TIMEOUT)
-        .send();
+        .send_tracking_redirects(&mut get_redirected);
 
     let (head_result, get_result) = await_probe_pair(
         head_fut,
@@ -2570,6 +2575,7 @@ async fn resolve_file_info_once(
         PROBE_HEAD_GRACE,
     )
     .await;
+    rejected.redirected |= head_redirected || get_redirected;
     // 两路都没拿到任何 HTTP 响应（TLS 握手 EOF、连接重置、超时……）：这是链路
     // 抖动，不是服务器拒绝 HEAD / Range 的证据。
     let transport_only_failure = matches!(head_result, Some(Err(_))) && get_result.is_err();
@@ -2933,7 +2939,7 @@ async fn resolve_file_info_plain_get_fallback(
 
     let resp = match build_request(client, url, reqwest::Method::GET, spec)
         .timeout(PROBE_TIMEOUT)
-        .send()
+        .send_tracking_redirects(&mut rejected.redirected)
         .await
     {
         Ok(r) if r.status().is_success() => r,
@@ -3058,7 +3064,7 @@ async fn resolve_file_info_held_once(
     };
     let sent = tokio::time::timeout(
         PROBE_TIMEOUT,
-        build_request(client, url, method, spec).send(),
+        build_request(client, url, method, spec).send_tracking_redirects(&mut rejected.redirected),
     )
     .await;
     let resp = match sent {
