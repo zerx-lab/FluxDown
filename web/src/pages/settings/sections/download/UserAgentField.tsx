@@ -19,6 +19,7 @@ export function UserAgentRow() {
   </SettingsRow>
 }
 
+const MAX_SITE_USER_AGENT_RULES = 200
 const EMPTY_RULE = { domain: '', includeSubdomains: false, userAgent: '' }
 
 interface RuleEditor {
@@ -125,7 +126,7 @@ export function SiteUserAgentRulesRow() {
           </ol>
         ) : null}
         <div className="flex justify-end">
-          <Button variant="outline" disabled={disabled || !rules} onClick={() => openEditor(null)}>{t('siteUserAgentAdd')}</Button>
+          <Button variant="outline" disabled={disabled || !rules || rules.length >= MAX_SITE_USER_AGENT_RULES} onClick={() => openEditor(null)}>{t('siteUserAgentAdd')}</Button>
         </div>
       </div>
       {editor ? (

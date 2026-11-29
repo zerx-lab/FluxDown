@@ -162,6 +162,19 @@ struct SettingsRowVisibilityTests {
         #expect(SettingsDownloadRow.siteRequestHeaders.isVisible(in: context(["site_request_headers": ""])))
     }
 
+    @Test func siteUserAgentRulesRequireSupportFromTheConnectedHost() {
+        let row = SettingsDownloadRow.siteUserAgentRules
+        let unsupported = SettingsConfigForm(
+            host: ["max_concurrent_tasks": "5"], optimistic: [row.configKey: "[]"]
+        )
+        #expect(!row.isVisible(in: SettingsDownloadContext(form: unsupported, isLocalHost: false)))
+
+        let supported = context([row.configKey: ""])
+        #expect(row.isVisible(in: supported))
+        let search = SettingsSearchContext(form: supported.form, isLocalHost: false, capabilities: [])
+        #expect(DownloadPage.searchEntries(search).contains { $0.id == row.id })
+    }
+
     @Test func preferenceRowsAreAlwaysAvailableWithCatalogDefaults() {
         let ctx = context([:])
         #expect(SettingsDownloadRow.rememberLastSaveDir.isVisible(in: ctx))
@@ -282,7 +295,7 @@ struct SettingsRowVisibilityTests {
         )
         let ids = DownloadPage.searchEntries(ctx).map(\.id)
         #expect(ids.contains("download.maxConcurrent"))
-        #expect(ids.contains(SettingsDownloadRow.siteUserAgentRules.id))
+        #expect(!ids.contains(SettingsDownloadRow.siteUserAgentRules.id))
         #expect(!ids.contains("download.autoMaxConnections")) // 线程数 ≠ 0
         #expect(!ids.contains("download.idleFileScan")) // 本机隐藏
         #expect(!ids.contains("download.silentAutoCategory")) // 免打扰关

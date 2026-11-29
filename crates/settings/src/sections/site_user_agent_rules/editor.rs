@@ -85,10 +85,15 @@ pub(super) fn open(
     });
     let focus = view.read(cx).domain.clone();
     window.open_dialog(cx, move |dialog, _, cx| {
+        let saving = view.read(cx).saving;
         let view = view.clone();
         dialog
             .title(dialog_title(title.clone(), cx))
             .w(active_theme(cx).text_extent(520.))
+            .close_button(!saving)
+            .keyboard(!saving)
+            .overlay_closable(!saving)
+            .on_ok(|_, _, _| false)
             .content(move |content, _, _| content.min_h_0().child(view.clone()))
     });
     focus.update(cx, |input, cx| input.focus(window, cx));

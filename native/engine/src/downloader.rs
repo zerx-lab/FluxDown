@@ -555,14 +555,6 @@ pub struct PreprobedInfo {
 ///     媒体时对 `.m4s`/流分段发的 `Range: bytes=<seek偏移>-` 若被透传到整轨
 ///     或整段 GET，会与引擎自己的 Range 冲突：偏移越界即触发 416 Range Not
 ///     Satisfiable（B站 DASH 音频轨实测），或悄悄只下回一小片导致文件损坏。
-pub(crate) fn apply_extra_headers(
-    req: reqwest::RequestBuilder,
-    extra_headers: &std::collections::HashMap<String, String>,
-) -> reqwest::RequestBuilder {
-    apply_extra_headers_where(req, extra_headers, |_| true)
-}
-
-/// [`apply_extra_headers`]，但只应用 `keep(name)` 为真的头（`name` 为原始大小写）。
 pub(crate) fn apply_extra_headers_where(
     req: reqwest::RequestBuilder,
     extra_headers: &std::collections::HashMap<String, String>,
@@ -618,24 +610,6 @@ pub(crate) const BLOCKED_REQUEST_HEADERS: [&str; 8] = [
 pub struct OriginHeaders {
     pub origin: String,
     pub headers: std::collections::HashMap<String, String>,
-}
-
-/// 对 `url` 所属站点附加 `rules` 中匹配的请求头（过滤规则同 [`apply_extra_headers`]）。
-pub(crate) fn apply_origin_headers(
-    mut req: reqwest::RequestBuilder,
-    url: &str,
-    rules: &[OriginHeaders],
-) -> reqwest::RequestBuilder {
-    if rules.is_empty() {
-        return req;
-    }
-    let Some(site) = crate::auth::site_key(url) else {
-        return req;
-    };
-    for rule in rules.iter().filter(|r| r.origin == site) {
-        req = apply_extra_headers(req, &rule.headers);
-    }
-    req
 }
 
 /// 插件显式指定、引擎自适应逻辑不得改动的请求身份字段。
@@ -695,6 +669,8 @@ pub struct RequestSpec {
     pub origin_headers: Vec<OriginHeaders>,
     /// Host-local download defaults; shared for this attempt and never persisted with the task.
     pub site_user_agent_rules: Option<std::sync::Arc<crate::site_user_agent::Rules>>,
+    /// A fallback caused by a site UA rule must not become an explicit UA on resume.
+    pub temporary_adapted_user_agent: bool,
     /// 插件声明的单个 HTTP 数据请求的 Range 跨度上限（字节，插件 `maxRangeBytes`）；
     /// `None` = 不限。与 `origin_headers` 同属插件按次运行叠加的改写，不落库。
     /// 读取请用 [`RequestSpec::range_window_cap`]。
@@ -788,22 +764,6 @@ impl RequestSpec {
     /// HTTP 请求场景(如 BT/HLS 元数据获取,无浏览器会话上下文)。
     pub fn empty_get() -> Self {
         Self::default()
-    }
-
-    pub(crate) fn site_user_agent(
-        &self,
-        url: &reqwest::Url,
-    ) -> Option<&reqwest::header::HeaderValue> {
-        let rules = self.site_user_agent_rules.as_ref()?;
-        if self.pins.user_agent
-            || self
-                .extra_headers
-                .keys()
-                .any(|name| name.eq_ignore_ascii_case("user-agent"))
-        {
-            return None;
-        }
-        rules.for_url(url)
     }
 
     /// 生效的 Range 跨度上限：仅 GET-like 请求（非 GET 强制单流且不发 Range）且值为正时 `Some`。
@@ -1689,15 +1649,28 @@ fn is_bot_challenge(headers: &reqwest::header::HeaderMap) -> bool {
 
 /// 非 2xx 探测响应的状态描述：状态码，命中反机器人质询时追加 [`BOT_CHALLENGE_TAG`]，
 /// 405 且只允许 POST 时追加 [`POST_ONLY_TAG`]。
-fn probe_status_desc(resp: &reqwest::Response) -> String {
+fn probe_status_desc(
+    resp: &reqwest::Response,
+    spec: &RequestSpec,
+    site_ua_rejection: &mut Option<ProbeRejection>,
+) -> String {
     let status = resp.status().as_u16();
     let tag = if is_bot_challenge(resp.headers()) {
+        if crate::http_request::used_site_user_agent(spec, resp.url()) {
+            *site_ua_rejection = Some(ProbeRejection::BotChallenge);
+        }
         BOT_CHALLENGE_TAG
     } else if resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED
         && allows_only_post(resp.headers())
     {
         POST_ONLY_TAG
     } else {
+        if matches!(status, 403 | 429)
+            && site_ua_rejection.is_none()
+            && crate::http_request::used_site_user_agent(spec, resp.url())
+        {
+            *site_ua_rejection = Some(ProbeRejection::Forbidden);
+        }
         ""
     };
     let mut desc = status.to_string();
@@ -1838,7 +1811,8 @@ fn has_unlocked_non_neutral_ua(spec: &RequestSpec) -> bool {
 /// 两种运行中切换对本次运行内其后的全部请求立即生效：
 /// - 反机器人质询 / 浏览器 UA 被拒：探测被跳过（hint 模式）时首个真实请求才可能撞上质询或
 ///   无质询头的 403（浏览器 UA × rustls 指纹）。请求点经 [`Self::escape_bot_challenge`] 切到
-///   中性 UA 重发一次，并落库供续传沿用（无质询头的 403 待 2xx 后才落库）。
+///   中性 UA 重发一次，并落库供续传沿用（站点 UA 规则触发的切换只用于本次运行；
+///   无质询头的 403 待 2xx 后才落库）。
 /// - 凭据刷新：请求被拒（401 / 403 / 410）且有插件声明 `refresh` 阶段时，经
 ///   [`Self::refresh_after_rejection`] 单飞换发凭据（并发失败的请求合并为一次插件调用），
 ///   新凭据只活在本次运行内、不落库。
@@ -1999,7 +1973,7 @@ impl DownloadSpec {
     /// `resp` 是用 `used` 发出的下载请求的响应。需要换中性 UA 重发时返回新请求头；
     /// 否则 `None`，调用方照常按状态码处理。两种触发，都要求 `used` 未锁定 UA 且
     /// 还不是中性 UA（所以每个请求最多重发一次）：
-    /// - 反机器人质询（`cf-mitigated: challenge`，状态码不限）：立即切换并落库。
+    /// - 反机器人质询（`cf-mitigated: challenge`，状态码不限）：立即切换；非站点 UA 才落库。
     /// - hint 跳过探测后的 403（探测阶梯里「403 就剥浏览器 UA」不会跑）：仅 GET/HEAD、
     ///   本次运行还没有 2xx、没有 refresh 插件会先处理 403、请求头带非中性 UA 时切换。
     ///   此时只改内存身份，重发得到 2xx 后由 [`Self::persist_confirmed_ua`] 落库。
@@ -2032,7 +2006,10 @@ impl DownloadSpec {
             if state.neutral {
                 (state.current.clone(), false)
             } else {
-                state.current = std::sync::Arc::new(spec_with_neutral_ua(&state.current));
+                let mut adapted = spec_with_neutral_ua(&state.current);
+                adapted.temporary_adapted_user_agent |= used.temporary_adapted_user_agent
+                    || (challenge && crate::http_request::used_site_user_agent(used, resp.url()));
+                state.current = std::sync::Arc::new(adapted);
                 state.generation += 1;
                 state.neutral = true;
                 if !challenge {
@@ -2195,8 +2172,8 @@ fn fill_inferred_referrer(s: &mut RequestSpec, url: &str) {
 
 /// 把请求头自适应结果写回任务的持久化请求头，使后续分段 worker 与续传（尤其免探测的 hint 续传）沿用。
 ///
-/// 自适应只改 UA 与 Referer，因此只同步这两项（且跳过插件锁定的字段）；其余请求头
-/// 可能是插件按次运行叠加的改写，绝不写回持久化的基础上下文。
+/// 自适应只改 UA 与 Referer，因此只同步这两项，跳过插件锁定的字段和站点规则触发的临时 UA。
+/// 其余请求头可能是插件按次运行叠加的改写，绝不写回持久化的基础上下文。
 pub(crate) async fn persist_adapted_spec(db: &Db, task_id: &str, adapted: &RequestSpec) {
     let Ok(Some((cookies, current_referrer, headers_json))) =
         db.load_task_request_context(task_id).await
@@ -2223,7 +2200,7 @@ pub(crate) async fn persist_adapted_spec(db: &Db, task_id: &str, adapted: &Reque
     let before_headers = headers.clone();
     let before_referrer = current_referrer.clone();
 
-    if !adapted.pins.user_agent {
+    if !adapted.pins.user_agent && !adapted.temporary_adapted_user_agent {
         headers.retain(|k, _| !k.eq_ignore_ascii_case("user-agent"));
         if let Some((k, v)) = adapted
             .extra_headers
@@ -2333,6 +2310,7 @@ pub(crate) async fn adapt_probe_request(
 
     let mut last_err = None;
     let mut current_adapted: Option<RequestSpec> = None;
+    let mut temporary_ua = spec.temporary_adapted_user_agent;
 
     for attempt in 0..PROBE_MAX_RETRIES {
         let attempt_spec = if attempt == 0 {
@@ -2344,15 +2322,24 @@ pub(crate) async fn adapt_probe_request(
         };
 
         let final_attempt = attempt + 1 == PROBE_MAX_RETRIES;
+        let mut site_ua_rejection = None;
         let attempted = match kind {
             ProbeKind::HeadAndRange => {
-                resolve_file_info_once(client, url, attempt_spec, final_attempt)
-                    .await
-                    .map(|info| (info, None))
-            }
-            ProbeKind::Held => resolve_file_info_held_once(client, url, attempt_spec)
+                resolve_file_info_once(
+                    client,
+                    url,
+                    attempt_spec,
+                    final_attempt,
+                    &mut site_ua_rejection,
+                )
                 .await
-                .map(|(info, resp)| (info, Some(resp))),
+                .map(|info| (info, None))
+            }
+            ProbeKind::Held => {
+                resolve_file_info_held_once(client, url, attempt_spec, &mut site_ua_rejection)
+                    .await
+                    .map(|(info, resp)| (info, Some(resp)))
+            }
         };
         match attempted {
             Ok((info, held)) => return Ok((info, current_adapted, held)),
@@ -2371,6 +2358,7 @@ pub(crate) async fn adapt_probe_request(
                     return Err(DownloadError::Other(POST_ONLY_ENDPOINT_MESSAGE.to_string()));
                 }
                 let rejection = probe_rejection(&e);
+                temporary_ua |= rejection.is_some() && rejection == site_ua_rejection;
                 last_err = Some(e);
                 // 仅在可能触发去重时才快照刚发出的请求身份（锁定了 UA / Referer）。
                 let sent_identity = (spec.pins.user_agent || spec.pins.referrer).then(|| {
@@ -2427,6 +2415,9 @@ pub(crate) async fn adapt_probe_request(
                         // 最后一轮重试前的兜底降级（即便不是明确 403）：尝试剥离浏览器 UA（保留可能已设置的 Referer）
                         let base = current_adapted.as_ref().unwrap_or(spec);
                         current_adapted = Some(spec_without_browser_ua(base));
+                    }
+                    if let Some(adapted) = &mut current_adapted {
+                        adapted.temporary_adapted_user_agent |= temporary_ua;
                     }
 
                     // 锁定（插件指定 UA / Referer）后自适应阶梯可能原样重发：下一轮请求身份
@@ -2519,6 +2510,7 @@ async fn resolve_file_info_once(
     url: &str,
     spec: &RequestSpec,
     final_attempt: bool,
+    site_ua_rejection: &mut Option<ProbeRejection>,
 ) -> Result<FileInfo, DownloadError> {
     let cookies = spec.cookies.as_str();
     // --- Concurrent HEAD + GET probe ----------------------------------------
@@ -2595,7 +2587,7 @@ async fn resolve_file_info_once(
             Some((h, u))
         }
         Some(Ok(r)) => {
-            head_status_desc = probe_status_desc(&r);
+            head_status_desc = probe_status_desc(&r, spec, site_ua_rejection);
             log_info!(
                 "[resolve] HEAD failed: status={}, url={}, cookies_len={}",
                 r.status(),
@@ -2631,7 +2623,7 @@ async fn resolve_file_info_once(
             Some((h, u, got_206, get_range_compressed))
         }
         Ok(r) => {
-            get_status_desc = probe_status_desc(&r);
+            get_status_desc = probe_status_desc(&r, spec, site_ua_rejection);
             log_info!(
                 "[resolve] GET failed: status={}, url={}, cookies_len={}",
                 r.status(),
@@ -2687,6 +2679,7 @@ async fn resolve_file_info_once(
                 &head_status_desc,
                 &get_status_desc,
                 transport_class,
+                site_ua_rejection,
             )
             .await;
         }
@@ -2908,6 +2901,7 @@ async fn resolve_file_info_plain_get_fallback(
     head_status_desc: &str,
     get_status_desc: &str,
     prior_transport: Option<crate::net_failure::NetFailure>,
+    site_ua_rejection: &mut Option<ProbeRejection>,
 ) -> Result<FileInfo, DownloadError> {
     log_info!(
         "[resolve] both probes failed (HEAD={}, ranged GET={}), falling back to plain GET \
@@ -2924,7 +2918,7 @@ async fn resolve_file_info_plain_get_fallback(
     {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
-            let plain_status_desc = probe_status_desc(&r);
+            let plain_status_desc = probe_status_desc(&r, spec, site_ua_rejection);
             log_info!(
                 "[resolve] plain GET fallback also failed: status={}, url={}",
                 r.status(),
@@ -3035,6 +3029,7 @@ async fn resolve_file_info_held_once(
     client: &Client,
     url: &str,
     spec: &RequestSpec,
+    site_ua_rejection: &mut Option<ProbeRejection>,
 ) -> Result<(FileInfo, reqwest::Response), DownloadError> {
     let (method, label) = if spec.is_get_like() {
         (reqwest::Method::GET, "plain GET")
@@ -3073,7 +3068,7 @@ async fn resolve_file_info_held_once(
     };
     // 对无 Range 请求回 206 不合规：响应体起点未知，无法当全量流写盘。
     if !resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-        let desc = probe_status_desc(&resp);
+        let desc = probe_status_desc(&resp, spec, site_ua_rejection);
         log_info!(
             "[resolve] {} failed: status={}, url={}",
             label,
@@ -8862,7 +8857,7 @@ mod tests {
         let mut headers = HashMap::new();
         headers.insert("Authorization".to_string(), "Bearer token123".to_string());
         let req = client.get("https://example.com/file.zip");
-        let req = super::apply_extra_headers(req, &headers);
+        let req = super::apply_extra_headers_where(req, &headers, |_| true);
         // 构建请求并验证 header 已正确添加
         let built = req.build().unwrap();
         assert_eq!(
@@ -8882,7 +8877,7 @@ mod tests {
         let client = reqwest::Client::new();
         let headers = HashMap::new();
         let req = client.get("https://example.com/file.zip");
-        let req = super::apply_extra_headers(req, &headers);
+        let req = super::apply_extra_headers_where(req, &headers, |_| true);
         let built = req.build().unwrap();
         assert!(built.headers().get("Authorization").is_none());
     }
@@ -8896,7 +8891,7 @@ mod tests {
         headers.insert("Invalid Header".to_string(), "value".to_string());
         headers.insert("Valid-Header".to_string(), "good".to_string());
         let req = client.get("https://example.com/file.zip");
-        let req = super::apply_extra_headers(req, &headers);
+        let req = super::apply_extra_headers_where(req, &headers, |_| true);
         let built = req.build().unwrap();
         // 有效 header 正常添加
         assert_eq!(
@@ -8928,7 +8923,7 @@ mod tests {
         // This one should pass through
         headers.insert("Authorization".to_string(), "Bearer ok".to_string());
         let req = client.get("https://example.com/file.zip");
-        let req = super::apply_extra_headers(req, &headers);
+        let req = super::apply_extra_headers_where(req, &headers, |_| true);
         let built = req.build().unwrap();
         assert!(built.headers().get("Accept-Encoding").is_none());
         assert!(built.headers().get("Content-Encoding").is_none());

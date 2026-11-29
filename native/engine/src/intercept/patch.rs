@@ -434,18 +434,7 @@ pub fn check_refresh_patch(patch: &RequestPatch, kind: ProtocolKind) -> Result<(
 
 /// 当前请求的只读快照（插件上下文 `request`）。
 pub fn request_snapshot(url: &str, spec: &RequestSpec, meta: &RunMeta) -> RequestCtx {
-    let user_agent = spec
-        .extra_headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
-        .map(|(_, v)| v.clone())
-        .or_else(|| {
-            spec.site_user_agent_rules.as_ref()?;
-            let url = reqwest::Url::parse(url).ok()?;
-            let ua = spec.site_user_agent(&url)?;
-            std::str::from_utf8(ua.as_bytes()).ok().map(str::to_owned)
-        })
-        .unwrap_or_else(|| meta.user_agent.clone());
+    let user_agent = crate::http_request::snapshot_user_agent(spec, url, &meta.user_agent);
     RequestCtx {
         url: url.to_string(),
         method: spec.method.as_str().to_string(),

@@ -13,7 +13,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -37,6 +36,7 @@ import com.fluxdown.app.ui.label
 import com.fluxdown.app.ui.publicDownloadSaveDir
 import com.fluxdown.app.ui.rememberLocalDirectoryPicker
 import com.fluxdown.core.host.HostException
+import com.fluxdown.core.host.HostSession
 import com.fluxdown.core.protocol.ConnPolicySummary
 import com.fluxdown.core.protocol.HostMethod
 import com.fluxdown.core.protocol.SettingsForm
@@ -197,8 +197,9 @@ private val DlRows: List<DlRow> = listOf(
         visible = { f, _ -> SITE_REQUEST_HEADERS_KEY in f.host },
     ),
     DlRow(
-        "download.siteUserAgentRules", SITE_USER_AGENT_RULES_KEY, DlSection.Advanced,
+        SITE_USER_AGENT_RULES_ROW, SITE_USER_AGENT_RULES_KEY, DlSection.Advanced,
         R.string.siteUserAgentRules, R.string.siteUserAgentRulesDesc,
+        visible = { f, _ -> SITE_USER_AGENT_RULES_KEY in f.host },
     ),
 )
 
@@ -245,7 +246,6 @@ internal fun DownloadPage() {
     var picker by remember { mutableStateOf<PickerSpec?>(null) }
     var showNicHelp by remember { mutableStateOf(false) }
     var showRemotePicker by remember { mutableStateOf(false) }
-    var showSiteUserAgentRules by remember(hostRef) { mutableStateOf(false) }
     var uaForceCustom by rememberSaveable { mutableStateOf(false) }
     var retentionForceCustom by rememberSaveable { mutableStateOf(false) }
     var connCount by remember { mutableStateOf<Long?>(null) }
@@ -253,6 +253,8 @@ internal fun DownloadPage() {
     var connClearing by remember { mutableStateOf(false) }
 
     val ctx = rememberSettingsCtx { picker = it }
+    val siteUserAgentWire = ctx.form.host[SITE_USER_AGENT_RULES_KEY]
+    var siteUserAgentSession by remember(hostRef, siteUserAgentWire != null) { mutableStateOf<HostSession?>(null) }
     var siteHeaderTarget by remember(hostRef.id) { mutableStateOf<SiteHeaderTarget?>(null) }
     val gate = rememberFlowInGate()
     val animateSize = Modifier.animateContentSize(motion.of(motion.fluid))
@@ -452,15 +454,19 @@ internal fun DownloadPage() {
                                 if ("download.userAgent" in shown) {
                                     advancedRows(ctx, uaForceCustom) { uaForceCustom = it }
                                 }
-                                if ("download.siteUserAgentRules" in shown) {
+                                if (SITE_USER_AGENT_RULES_ROW in shown) {
                                     row {
-                                        SettingRowBox(ctx, "download.siteUserAgentRules", SITE_USER_AGENT_RULES_KEY) {
+                                        SettingRowBox(ctx, SITE_USER_AGENT_RULES_ROW, SITE_USER_AGENT_RULES_KEY) {
                                             FluxListRow(
                                                 title = str(R.string.siteUserAgentRules),
                                                 subtitle = str(R.string.siteUserAgentRulesDesc),
                                                 chevron = true,
                                                 enabled = !ctx.readOnly,
-                                                onClick = { showSiteUserAgentRules = true },
+                                                onClick = {
+                                                    if (container.host.value == hostRef) {
+                                                        siteUserAgentSession = container.session
+                                                    }
+                                                },
                                             )
                                         }
                                     }
@@ -479,13 +485,14 @@ internal fun DownloadPage() {
             }
         }
         PickerSheetHost(picker = picker, onDismiss = { picker = null })
-        if (ctx.form.has(SITE_USER_AGENT_RULES_KEY)) {
-            key(hostRef) {
+        if (siteUserAgentWire != null) {
+            siteUserAgentSession?.let { session ->
                 SiteUserAgentRulesSheet(
-                    ctx = ctx,
-                    visible = showSiteUserAgentRules,
+                    wire = siteUserAgentWire,
+                    session = session,
+                    readOnly = readOnly,
                     presets = UaPresets.map { SelectOption(it.ua, str(it.label)) },
-                    onDismiss = { showSiteUserAgentRules = false },
+                    onDismiss = { siteUserAgentSession = null },
                 )
             }
         }

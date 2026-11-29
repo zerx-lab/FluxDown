@@ -393,7 +393,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
                 && f.int(SettingsDownloadRow.defaultSegments.configKey, default: 0) == 0
         case .cdnMaxNodes:
             return f.has(configKey) && f.has(SettingsDownloadRow.cdnMulti.configKey) && f.bool(SettingsDownloadRow.cdnMulti.configKey)
-        case .siteRequestHeaders:
+        case .siteRequestHeaders, .siteUserAgentRules:
             return f.host[configKey] != nil
         default:
             return f.has(configKey)

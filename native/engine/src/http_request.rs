@@ -22,7 +22,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use reqwest::cookie::Jar;
-use reqwest::header::{COOKIE, HeaderValue, LOCATION, REFERER, SET_COOKIE, USER_AGENT};
+use reqwest::header::{COOKIE, HeaderMap, HeaderValue, LOCATION, REFERER, SET_COOKIE, USER_AGENT};
 use reqwest::{Client, ClientBuilder, Method, RequestBuilder, Response, StatusCode, Url};
 use tokio::time::Instant;
 
@@ -219,35 +219,19 @@ impl<'s> HttpRequest<'s> {
         } = *hop;
         let spec = self.spec;
         let mut req = client.request(method.clone(), url.clone());
-        let explicit_ua = spec.explicit_user_agent || spec.pins.user_agent;
-        let origin_ua = !spec.origin_headers.is_empty()
-            && crate::auth::site_key(url.as_str()).is_some_and(|site| {
-                spec.origin_headers.iter().any(|rule| {
-                    rule.origin == site
-                        && rule
-                            .headers
-                            .keys()
-                            .any(|name| name.eq_ignore_ascii_case("user-agent"))
-                })
-            });
-        let site_ua = spec.site_user_agent(url).filter(|_| {
-            !explicit_ua
-                && !origin_ua
-                && !self
-                    .headers
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
-        });
-        let defaults = spec
-            .site_request_headers
-            .as_ref()
-            .and_then(|rules| rules.headers_for(url));
+        let headers = HopHeaders::new(spec, url);
+        let request_ua = self
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"));
+        let user_agent = headers.user_agent(request_ua);
+        let defaults = headers.defaults;
 
         if let Some(defaults) = defaults {
             for (name, value) in defaults {
                 let key = name.as_str();
                 if name != REFERER
-                    && !(key == "user-agent" && (explicit_ua || origin_ua || site_ua.is_some()))
+                    && name != USER_AGENT
                     && (keeps_body || !is_body_header(key))
                     && !spec
                         .extra_headers
@@ -302,18 +286,21 @@ impl<'s> HttpRequest<'s> {
             }
         }
 
-        if let Some(ua) = site_ua {
-            req = req.header(USER_AGENT, ua.clone());
+        if let Some(ua) = user_agent {
+            req = req.header(USER_AGENT, ua.into_value());
         }
 
         let authorized = anchor.is_some_and(|a| credential_scope::authorization_applies(a, url));
         req = crate::downloader::apply_extra_headers_where(req, &spec.extra_headers, |name| {
-            !(name.eq_ignore_ascii_case("cookie")
-                || name.eq_ignore_ascii_case("referer")
-                || (!authorized && credential_scope::is_authorization_header(name))
-                || (!keeps_body && is_body_header(name)))
+            is_not_user_agent(name)
+                && !name.eq_ignore_ascii_case("cookie")
+                && !name.eq_ignore_ascii_case("referer")
+                && (authorized || !credential_scope::is_authorization_header(name))
+                && (keeps_body || !is_body_header(name))
         });
-        req = crate::downloader::apply_origin_headers(req, url.as_str(), &spec.origin_headers);
+        for origin in headers.origin_headers() {
+            req = crate::downloader::apply_extra_headers_where(req, origin, is_not_user_agent);
+        }
 
         if keeps_body
             && *method != Method::GET
@@ -344,6 +331,118 @@ struct Hop<'a> {
     /// 本链内服务器下发的 Cookie（下发方 URL, `name=value`）。
     learned: &'a [(Url, String)],
     deadline: Option<Instant>,
+}
+
+struct HopHeaders<'a> {
+    spec: &'a RequestSpec,
+    url: &'a Url,
+    origin: Option<String>,
+    defaults: Option<&'a HeaderMap>,
+}
+
+enum UserAgent<'a> {
+    Header(HeaderValue),
+    SiteRule(&'a HeaderValue),
+    SiteDefault(&'a HeaderValue),
+}
+
+impl UserAgent<'_> {
+    fn value(&self) -> &HeaderValue {
+        match self {
+            Self::Header(value) => value,
+            Self::SiteRule(value) | Self::SiteDefault(value) => value,
+        }
+    }
+
+    fn into_value(self) -> HeaderValue {
+        match self {
+            Self::Header(value) => value,
+            Self::SiteRule(value) | Self::SiteDefault(value) => value.clone(),
+        }
+    }
+}
+
+impl<'a> HopHeaders<'a> {
+    fn new(spec: &'a RequestSpec, url: &'a Url) -> Self {
+        Self {
+            spec,
+            url,
+            origin: if spec.origin_headers.is_empty() {
+                None
+            } else {
+                crate::auth::site_key_for_url(url)
+            },
+            defaults: spec
+                .site_request_headers
+                .as_ref()
+                .and_then(|rules| rules.headers_for(url)),
+        }
+    }
+
+    fn origin_headers(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &'a std::collections::HashMap<String, String>> {
+        let origin = self.origin.as_deref();
+        self.spec
+            .origin_headers
+            .iter()
+            .filter(move |rule| Some(rule.origin.as_str()) == origin)
+            .map(|rule| &rule.headers)
+    }
+
+    fn user_agent(&self, request_ua: bool) -> Option<UserAgent<'a>> {
+        // originHeaders replace captured headers, and later matching rules replace earlier ones.
+        let mut has_ua_header = false;
+        for headers in self.origin_headers().rev().chain([&self.spec.extra_headers]) {
+            let mut ua = None;
+            for (name, value) in headers {
+                if name.eq_ignore_ascii_case("user-agent") {
+                    has_ua_header = true;
+                    if let Ok(value) = HeaderValue::from_str(value) {
+                        ua = Some(value);
+                    }
+                }
+            }
+            if let Some(ua) = ua {
+                return Some(UserAgent::Header(ua));
+            }
+        }
+        if has_ua_header || request_ua || self.spec.explicit_user_agent || self.spec.pins.user_agent {
+            return None;
+        }
+        if let Some(ua) = self
+            .spec
+            .site_user_agent_rules
+            .as_ref()
+            .and_then(|rules| rules.for_url(self.url))
+        {
+            return Some(UserAgent::SiteRule(ua));
+        }
+        self.defaults?.get(USER_AGENT).map(UserAgent::SiteDefault)
+    }
+}
+
+// UA is installed separately so plugin snapshots and HTTP hops use the same precedence.
+fn is_not_user_agent(name: &str) -> bool {
+    !name.eq_ignore_ascii_case("user-agent")
+}
+
+pub(crate) fn snapshot_user_agent(spec: &RequestSpec, url: &str, client_ua: &str) -> String {
+    if let Ok(url) = Url::parse(url)
+        && let Some(ua) = HopHeaders::new(spec, &url).user_agent(false)
+        && let Ok(text) = std::str::from_utf8(ua.value().as_bytes())
+    {
+        return text.to_owned();
+    }
+    client_ua.to_owned()
+}
+
+pub(crate) fn used_site_user_agent(spec: &RequestSpec, url: &Url) -> bool {
+    spec.site_user_agent_rules.is_some()
+        && matches!(
+            HopHeaders::new(spec, url).user_agent(false),
+            Some(UserAgent::SiteRule(_))
+        )
 }
 
 /// 响应 `Set-Cookie` 的 `name=value` 部分（属性丢弃；作用范围由下发方 URL 按站点判定）。
@@ -636,6 +735,51 @@ mod tests {
         log.lock().unwrap().clone()
     }
 
+    #[test]
+    fn plugin_snapshot_matches_http_user_agent_precedence() {
+        let client = reqwest::Client::new();
+        let meta = crate::intercept::RunMeta {
+            user_agent: "Client-UA".into(),
+            ..Default::default()
+        };
+        let mut spec = RequestSpec {
+            site_user_agent_rules: crate::site_user_agent::Rules::parse(
+                r#"[{"domain":"example.test","includeSubdomains":false,"userAgent":"Site-UA"}]"#,
+            )
+            .unwrap(),
+            origin_headers: vec![crate::downloader::OriginHeaders {
+                origin: "https://example.test".into(),
+                headers: HashMap::from([("uSeR-aGeNt".into(), "Plugin-UA".into())]),
+            }],
+            ..RequestSpec::empty_get()
+        };
+        let check = |spec: &RequestSpec, url, expected| {
+            let actual = build_request(&client, url, reqwest::Method::GET, spec).first_hop();
+            assert_eq!(
+                actual
+                    .headers()
+                    .get(reqwest::header::USER_AGENT)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or(&meta.user_agent),
+                expected
+            );
+            let snapshot = crate::intercept::patch::request_snapshot(url, spec, &meta);
+            assert_eq!(snapshot.user_agent, expected);
+        };
+        check(&spec, "https://example.test/file", "Plugin-UA");
+        check(&spec, "http://example.test/file", "Site-UA");
+        spec.extra_headers
+            .insert("User-Agent".into(), "Captured-UA".into());
+        check(&spec, "https://example.test/file", "Plugin-UA");
+        check(&spec, "http://example.test/file", "Captured-UA");
+        spec.extra_headers.clear();
+        spec.explicit_user_agent = true;
+        check(&spec, "http://example.test/file", "Client-UA");
+        spec.explicit_user_agent = false;
+        spec.pins.user_agent = true;
+        check(&spec, "http://example.test/file", "Client-UA");
+    }
+
     #[tokio::test]
     async fn site_user_agent_matches_each_hop_and_preserves_explicit_ua() {
         fn route(seen: &Seen, port: u16) -> String {
@@ -739,7 +883,14 @@ mod tests {
 
     #[tokio::test]
     async fn site_user_agent_does_not_override_bot_challenge_retry() {
-        fn route(seen: &Seen, _: u16) -> String {
+        fn route(seen: &Seen, port: u16) -> String {
+            if seen.host == "source.ua.test" {
+                return redirect(
+                    "302 Found",
+                    &format!("http://challenge.ua.test:{port}/payload"),
+                    "",
+                );
+            }
             if seen.header("user-agent") == Some("Site-UA") {
                 return response("403 Forbidden", "cf-mitigated: challenge\r\n", "");
             }
@@ -750,8 +901,8 @@ mod tests {
             )
         }
         let (port, log) = serve(route).await;
-        let client = client(port, &["challenge.ua.test"]);
-        let url = format!("http://challenge.ua.test:{port}/payload");
+        let client = client(port, &["source.ua.test", "challenge.ua.test"]);
+        let url = format!("http://source.ua.test:{port}/payload");
         let spec = RequestSpec {
             site_user_agent_rules: crate::site_user_agent::Rules::parse(
                 r#"[{"domain":"challenge.ua.test","includeSubdomains":false,"userAgent":"Site-UA"}]"#,
@@ -759,18 +910,70 @@ mod tests {
             .unwrap(),
             ..RequestSpec::empty_get()
         };
-        let (info, _, _) = crate::downloader::resolve_file_info_held(&client, &url, &spec)
+        let (info, adapted, _) = crate::downloader::resolve_file_info_held(&client, &url, &spec)
             .await
             .unwrap();
         assert_eq!(info.total_bytes, 4);
         let seen = hops(&log);
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen[0].header("user-agent"), Some("Site-UA"));
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen[1].header("user-agent"), Some("Site-UA"));
         assert!(
-            seen[1]
+            seen[3]
                 .header("user-agent")
                 .is_some_and(|ua| ua.starts_with("FluxDown/"))
         );
+
+        let db = crate::db::Db::connect("sqlite::memory:").await.unwrap();
+        db.insert_task("t", &url, "f.bin", "", 1, 0, "", "", "", 1)
+            .await
+            .unwrap();
+        let (_, _, original_headers) = db.load_task_request_context("t").await.unwrap().unwrap();
+        let adapted = adapted.expect("held probe used the neutral UA");
+        crate::downloader::persist_adapted_spec(&db, "t", &adapted).await;
+        let (_, _, headers) = db.load_task_request_context("t").await.unwrap().unwrap();
+        assert_eq!(headers, original_headers);
+
+        let (_, adapted) =
+            crate::downloader::resolve_file_info_with_ua_fallback(&client, &url, &spec)
+                .await
+                .unwrap();
+        let adapted = adapted.expect("ranged probe used the neutral UA");
+        crate::downloader::persist_adapted_spec(&db, "t", &adapted).await;
+        let (_, _, headers) = db.load_task_request_context("t").await.unwrap().unwrap();
+        assert_eq!(headers, original_headers);
+
+        let run = crate::downloader::DownloadSpec::new(spec.clone());
+        let rejected = build_request(&client, &url, reqwest::Method::GET, &spec)
+            .send()
+            .await
+            .unwrap();
+        let neutral = run
+            .escape_bot_challenge(&spec, &rejected, &db, "t")
+            .await
+            .expect("data request requires a neutral retry");
+        let retried = build_request(&client, &url, reqwest::Method::GET, &neutral)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retried.status(), reqwest::StatusCode::OK);
+        let (_, _, headers) = db.load_task_request_context("t").await.unwrap().unwrap();
+        assert_eq!(headers, original_headers);
+
+        // The same UA string from captured headers still gets the normal persistent fallback.
+        let mut captured = spec;
+        captured
+            .extra_headers
+            .insert("User-Agent".into(), "Site-UA".into());
+        db.set_task_request_context("t", "", "", r#"{"User-Agent":"Site-UA"}"#)
+            .await
+            .unwrap();
+        let (_, adapted, _) = crate::downloader::resolve_file_info_held(&client, &url, &captured)
+            .await
+            .unwrap();
+        let adapted = adapted.expect("captured UA also retried with a neutral UA");
+        crate::downloader::persist_adapted_spec(&db, "t", &adapted).await;
+        let (_, _, headers) = db.load_task_request_context("t").await.unwrap().unwrap();
+        assert!(headers.contains(r#""User-Agent":"FluxDown/"#));
     }
 
     #[tokio::test]

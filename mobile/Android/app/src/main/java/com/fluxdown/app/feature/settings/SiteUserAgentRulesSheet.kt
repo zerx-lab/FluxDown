@@ -9,12 +9,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.fluxdown.app.R
 import com.fluxdown.app.i18n.str
+import com.fluxdown.core.host.HostErrorCode
+import com.fluxdown.core.host.HostException
+import com.fluxdown.core.host.HostSession
+import com.fluxdown.core.protocol.DaemonConfigPort
 import com.fluxdown.core.protocol.Json
 import com.fluxdown.core.protocol.JsonValue
 import com.fluxdown.core.protocol.arrayOrNull
@@ -34,23 +40,32 @@ import com.fluxdown.fluxui.controls.GlassSection
 import com.fluxdown.fluxui.controls.IconButtonSize
 import com.fluxdown.fluxui.controls.SelectOption
 import com.fluxdown.fluxui.icons.FluxIcons
+import com.fluxdown.fluxui.overlay.FluxBanner
+import com.fluxdown.fluxui.overlay.FluxBannerKind
 import com.fluxdown.fluxui.overlay.FluxPortal
 import com.fluxdown.fluxui.overlay.FluxSheet
 import com.fluxdown.fluxui.overlay.FluxSheetDetent
 import com.fluxdown.fluxui.overlay.FluxSheetFooter
 import com.fluxdown.fluxui.overlay.FluxSheetHeader
-import com.fluxdown.fluxui.theme.FluxText
-import com.fluxdown.fluxui.theme.FluxTheme
+import kotlinx.coroutines.launch
 
 internal const val SITE_USER_AGENT_RULES_KEY = "site_user_agent_rules"
+internal const val SITE_USER_AGENT_RULES_ROW = "download.siteUserAgentRules"
 private const val MAX_RULES = 200
 
-private data class SiteUaRule(
+internal data class SiteUaRule(
     val domain: String = "",
     val includeSubdomains: Boolean = false,
     val userAgent: String = "",
 ) {
     fun encode() = jsonObject("domain" to domain, "includeSubdomains" to includeSubdomains, "userAgent" to userAgent)
+}
+
+internal suspend fun replaceSiteUserAgentRules(port: DaemonConfigPort, baseWire: String, rules: List<SiteUaRule>) {
+    val config = port.fetchConfig()
+    if (config.values[SITE_USER_AGENT_RULES_KEY] != baseWire) throw HostException(HostErrorCode.Conflict)
+    // Positional changes cannot be replayed after a revision conflict.
+    port.patchConfig(config.revision, mapOf(SITE_USER_AGENT_RULES_KEY to JsonValue.Arr(rules.map(SiteUaRule::encode)).toJson()))
 }
 
 // Only decode the wire shape here. The host validates domains and header values.
@@ -67,21 +82,27 @@ private fun decodeRules(wire: String): List<SiteUaRule>? {
     }
 }
 
-private data class RuleEdit(val base: List<SiteUaRule>, val index: Int?, val draft: SiteUaRule)
+private data class RuleEdit(val baseWire: String, val base: List<SiteUaRule>, val index: Int?, val draft: SiteUaRule)
 
 @Composable
 internal fun SiteUserAgentRulesSheet(
-    ctx: SettingsCtx,
-    visible: Boolean,
+    wire: String,
+    session: HostSession,
+    readOnly: Boolean,
     presets: List<SelectOption<String>>,
     onDismiss: () -> Unit,
 ) {
-    val wire = ctx.form.string(SITE_USER_AGENT_RULES_KEY)
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val port = remember(session) { ContainerDaemonConfigPort { session } }
     val rules = remember(wire) { decodeRules(wire) }
     var edit by remember { mutableStateOf<RuleEdit?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var writeError by remember { mutableStateOf<String?>(null) }
     val current = edit
-    val canEdit = rules != null && !ctx.readOnly
-    val canSave = canEdit && current != null && current.base == rules
+    val canEdit = !busy && !readOnly
+    val stale = current != null && current.baseWire != wire
+    val canSave = canEdit && !stale
     val title = str(when {
         current == null -> R.string.siteUserAgentRules
         current.index == null -> R.string.siteUserAgentAdd
@@ -89,21 +110,46 @@ internal fun SiteUserAgentRulesSheet(
     })
 
     fun dismiss() {
-        if (current != null) edit = null else onDismiss()
+        if (busy) return
+        if (edit != null) {
+            edit = null
+            writeError = null
+        } else {
+            onDismiss()
+        }
     }
 
-    fun save(next: List<SiteUaRule>) {
-        ctx.editor.set(SITE_USER_AGENT_RULES_KEY, JsonValue.Arr(next.map(SiteUaRule::encode)).toJson())
-        edit = null
+    fun beginEdit(index: Int?) {
+        if (!canEdit || busy || edit != null || rules == null) return
+        writeError = null
+        edit = RuleEdit(wire, rules, index, index?.let { rules[it] } ?: SiteUaRule())
+    }
+
+    fun save(baseWire: String, base: List<SiteUaRule>, change: MutableList<SiteUaRule>.() -> Unit) {
+        if (!canEdit || busy) return
+        val next = base.toMutableList().apply(change)
+        busy = true
+        writeError = null
+        scope.launch {
+            try {
+                replaceSiteUserAgentRules(port, baseWire, next)
+                edit = null
+            } catch (e: HostException) {
+                writeError = daemonWriteErrorText(context, e)
+            } finally {
+                busy = false
+            }
+        }
     }
 
     FluxPortal {
         FluxSheet(
-            visible = visible,
+            visible = true,
             onDismissRequest = ::dismiss,
             detent = FluxSheetDetent.Full,
+            dismissible = !busy,
             title = title,
-            header = { FluxSheetHeader(title = title, onClose = ::dismiss) },
+            header = { FluxSheetHeader(title = title, onClose = if (busy) null else ::dismiss) },
             footer = if (current == null) null else {
                 {
                     FluxSheetFooter {
@@ -111,48 +157,53 @@ internal fun SiteUserAgentRulesSheet(
                             text = str(R.string.cancel),
                             onClick = ::dismiss,
                             variant = ButtonVariant.Secondary,
+                            enabled = !busy,
                             modifier = Modifier.weight(1f),
                         )
                         FluxButton(
                             text = str(R.string.proxyRuleSave),
                             onClick = {
-                                save(current.base.toMutableList().apply {
+                                save(current.baseWire, current.base) {
                                     if (current.index == null) add(current.draft) else set(current.index, current.draft)
-                                })
+                                }
                             },
                             enabled = canSave && current.draft.domain.isNotBlank() && current.draft.userAgent.isNotBlank(),
+                            loading = busy,
                             modifier = Modifier.weight(1f),
                         )
                     }
                 }
             },
         ) {
-            SettingFailure(ctx, SITE_USER_AGENT_RULES_KEY)
+            val error = if (stale) str(R.string.localServiceConflict) else writeError
+            error?.let { FluxBanner(it, kind = FluxBannerKind.Error, slim = true) }
             if (current == null) {
                 if (rules == null) {
-                    FluxText(str(R.string.siteUserAgentInvalid), color = FluxTheme.colors.coralText)
+                    FluxBanner(str(R.string.siteUserAgentInvalid), kind = FluxBannerKind.Error, slim = true)
                 } else {
                     RuleList(
                         rules = rules,
                         enabled = canEdit,
-                        onAdd = { edit = RuleEdit(rules, null, SiteUaRule()) },
-                        onEdit = { index -> edit = RuleEdit(rules, index, rules[index]) },
+                        onAdd = { beginEdit(null) },
+                        onEdit = ::beginEdit,
                         onMove = { index, to ->
-                            save(rules.toMutableList().apply { add(to, removeAt(index)) })
+                            if (edit == null) save(wire, rules) { add(to, removeAt(index)) }
                         },
                     )
                 }
             } else {
-                if (current.base != rules) {
-                    FluxText(str(R.string.localServiceConflict), color = FluxTheme.colors.coralText)
-                }
                 RuleFields(
                     draft = current.draft,
                     enabled = canSave,
                     presets = presets,
-                    onChange = { edit = current.copy(draft = it) },
+                    onChange = {
+                        if (!busy) {
+                            edit = edit?.copy(draft = it)
+                            writeError = null
+                        }
+                    },
                     onDelete = current.index?.let { index ->
-                        { save(current.base.toMutableList().apply { removeAt(index) }) }
+                        { save(current.baseWire, current.base) { removeAt(index) } }
                     },
                 )
             }
