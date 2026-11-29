@@ -190,6 +190,11 @@ private val DlRows: List<DlRow> = listOf(
     DlRow("download.autoRetryDelay", "auto_retry_delay_secs", DlSection.Retry, R.string.autoRetryDelay, R.string.autoRetryDelayDesc),
     DlRow("download.autoResumeOnStart", "auto_resume_on_start", DlSection.Retry, R.string.autoResumeOnStart, R.string.autoResumeOnStartDesc),
     DlRow("download.userAgent", "global_user_agent", DlSection.Advanced, R.string.userAgent, R.string.userAgentDesc),
+    DlRow(
+        SITE_REQUEST_HEADERS_ROW, SITE_REQUEST_HEADERS_KEY, DlSection.Advanced,
+        R.string.siteRequestHeadersTitle, R.string.siteRequestHeadersDesc,
+        visible = { f, _ -> SITE_REQUEST_HEADERS_KEY in f.host },
+    ),
 )
 
 private fun visibleDlRows(form: SettingsForm, isLocalHost: Boolean): List<DlRow> =
@@ -242,6 +247,7 @@ internal fun DownloadPage() {
     var connClearing by remember { mutableStateOf(false) }
 
     val ctx = rememberSettingsCtx { picker = it }
+    var siteHeaderTarget by remember(hostRef.id) { mutableStateOf<SiteHeaderTarget?>(null) }
     val gate = rememberFlowInGate()
     val animateSize = Modifier.animateContentSize(motion.of(motion.fluid))
     val readOnly = ctx.readOnly
@@ -436,7 +442,16 @@ internal fun DownloadPage() {
                                 onClearPolicy = onClearConnPolicy,
                             )
                             DlSection.Retry -> retryRows(ctx, shown)
-                            DlSection.Advanced -> advancedRows(ctx, shown, uaForceCustom) { uaForceCustom = it }
+                            DlSection.Advanced -> {
+                                advancedRows(ctx, shown, uaForceCustom) { uaForceCustom = it }
+                                if (SITE_REQUEST_HEADERS_ROW in shown) {
+                                    siteRequestHeadersRows(ctx) { rule ->
+                                        if (container.host.value.id == hostRef.id) {
+                                            siteHeaderTarget = SiteHeaderTarget(rule, container.session)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -444,6 +459,11 @@ internal fun DownloadPage() {
         }
         PickerSheetHost(picker = picker, onDismiss = { picker = null })
         NicHelpSheet(visible = showNicHelp, onDismiss = { showNicHelp = false })
+        if (SITE_REQUEST_HEADERS_ROW in shown) {
+            siteHeaderTarget?.let { target ->
+                FluxPortal { SiteHeaderSheet(target, readOnly, onDismiss = { siteHeaderTarget = null }) }
+            }
+        }
         RemoteDirectoryPickerSheet(
             visible = showRemotePicker,
             startPath = ctx.form.string("default_save_dir"),
@@ -639,8 +659,8 @@ private fun GlassSectionScope.behaviorRows(
     }
 }
 
-/** 已完成记录保留天数的预设（天；0 = 从不），与 PC / Web 一致；其余值落在「自定义」。 */
-private val RetentionPresets = listOf(0L, 1L, 7L, 30L)
+/** 已完成记录保留的预设（0 = 从不，-1 = 立即），与 PC / Web 一致；其余值落在「自定义」。 */
+private val RetentionPresets = listOf(0L, -1L, 1L, 7L, 30L)
 private const val RETENTION_CUSTOM = "custom"
 private const val RETENTION_CUSTOM_START = 14L
 private const val RETENTION_KEY = "completed_record_retention_days"
@@ -662,6 +682,7 @@ private fun GlassSectionScope.retentionRows(
             val title = str(R.string.completedRecordRetention)
             val options = listOf(
                 SelectOption("0", str(R.string.retentionNever)),
+                SelectOption("-1", str(R.string.retentionImmediate)),
                 SelectOption("1", str(R.string.retentionDay1)),
                 SelectOption("7", str(R.string.retentionDay7)),
                 SelectOption("30", str(R.string.retentionDay30)),

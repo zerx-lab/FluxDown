@@ -82,6 +82,8 @@ pub struct EmbeddedAgent {
     service: Arc<GatewayService>,
     /// 宿主自身下载（App 自更新）经它取 daemon 的统一出口方案。
     daemon: Arc<DaemonClient>,
+    /// App 自更新附带的会员凭据来源（本 agent 的 FluxCloud 账号）。
+    member: Arc<dyn crate::update::MemberTokenSource>,
     cancel: CancellationToken,
     tasks: Vec<(&'static str, JoinHandle<()>)>,
     /// 持有 `agent.lock` 直到关停。
@@ -118,7 +120,11 @@ pub async fn start_embedded(
     state.gateway.lan_active = false;
     let new_device = state.device_id.is_empty();
     if new_device {
-        state.device_id = uuid::Uuid::new_v4().to_string();
+        // 状态文件损坏被隔离时先找回旁路保存的身份，云端仍认得这台设备。
+        state.device_id = match store.load_device_id().await {
+            Some(saved) => saved,
+            None => uuid::Uuid::new_v4().to_string(),
+        };
     }
     finalize_device_identity(
         &mut state,
@@ -143,6 +149,7 @@ pub async fn start_embedded(
     let daemon = Arc::new(daemon);
 
     let availability = TrayAvailability::Unavailable(TrayUnavailableReason::NotBuilt);
+    crate::logging::seed_level_preference(&mut state, &engine_data_dir);
     let initial = AgentSnapshot {
         daemon_connected: false,
         session: state
@@ -161,8 +168,13 @@ pub async fn start_embedded(
     };
     let events = AgentEventHub::new(initial);
     let lifecycle = Arc::new(
-        Lifecycle::new(cancel.clone(), daemon.clone(), supervisor, engine_data_dir)
-            .with_shutdown_config(daemon_config.clone()),
+        Lifecycle::new(
+            cancel.clone(),
+            daemon.clone(),
+            supervisor,
+            engine_data_dir.clone(),
+        )
+        .with_shutdown_config(daemon_config.clone()),
     );
     let shell = ShellState::new(availability, daemon.clone(), events.clone());
     let power = Arc::new(PowerService::new(events.clone()));
@@ -281,7 +293,7 @@ pub async fn start_embedded(
         daemon.clone(),
         events.clone(),
         auth,
-        Arc::new(cloud_api),
+        Arc::new(cloud_api.clone()),
         sync,
         remote,
         notify,
@@ -302,6 +314,7 @@ pub async fn start_embedded(
     )
     // 与 headless 宿主相同的能力面：桌面平台集成与宿主诊断修复返回 Unsupported。
     .with_server_mode(true)
+    .with_logging_dir(engine_data_dir)
     // 只有同进程 App 能连到嵌入式网关：日志导出写入 App 自己给出的沙盒路径。
     .with_local_log_export();
     if let Some(link) = &link {
@@ -328,6 +341,7 @@ pub async fn start_embedded(
     let agent = EmbeddedAgent {
         service,
         daemon,
+        member: Arc::new(cloud_api),
         cancel,
         tasks,
         store,
@@ -364,6 +378,12 @@ impl EmbeddedAgent {
         self.daemon.clone()
     }
 
+    /// 原生 App 自更新的会员凭据来源：本 agent 登录的官方 FluxCloud 会员账号。
+    #[must_use]
+    pub fn member_tokens(&self) -> Arc<dyn crate::update::MemberTokenSource> {
+        Arc::clone(&self.member)
+    }
+
     /// 停止 agent 并等待全部后台任务结束。已有的 [`LocalConnection`] 的事件流以 `Closed`
     /// 结束；它们持有的服务引用随连接丢弃而释放，重新启动前必须先丢弃所有连接，否则
     /// 数据目录锁（`agent.lock`）会保持到最后一个连接释放。
@@ -371,11 +391,13 @@ impl EmbeddedAgent {
         let Self {
             service,
             daemon,
+            member,
             cancel,
             tasks,
             store,
         } = self;
         drop(daemon);
+        drop(member);
         cancel.cancel();
         for (task, handle) in tasks {
             match handle.await {

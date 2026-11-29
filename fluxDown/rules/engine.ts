@@ -179,7 +179,10 @@ export interface DomRuleEntry {
 /** page 阶段规则给内容脚本的提示。 */
 export interface PageHints {
   titles: { selector: string; attr?: string }[];
+  /** `float: "hide"`：这些容器内的媒体元素不显示浮钮。 */
   players: { selector: string }[];
+  /** `float: "inset"`：这些容器内的媒体元素，贴顶部的浮钮离元素顶部至少 `top` px。 */
+  insets: { selector: string; top: number }[];
 }
 
 /**
@@ -234,6 +237,10 @@ export interface CompiledRules {
   manifestsFromBody(url: string, pageUrl: string, json: unknown): unknown[];
   domRules(pageUrl: string): DomRuleEntry[];
   pageHints(pageUrl: string): PageHints;
+  /** page 阶段 hooks 规则：该页面不装 MAIN world 钩子。 */
+  hooksOff(pageUrl: string): boolean;
+  /** 全部生效 hooks 规则的 pageHost 模式（去重、按出现顺序）：后台据此生成钩子脚本的 excludeMatches。 */
+  hooklessHosts(): string[];
   /** request 阶段 headers 规则为该 URL 补充的请求头（名字小写；先命中的规则优先）。 */
   requestHeaders(url: string, pageUrl: string): Record<string, string>;
   /** normalize 阶段 mirror 规则声明的镜像域名组。 */
@@ -727,6 +734,7 @@ export function compileRules(input: CompileInput): CompiledRules {
   const pageRules = byKind("title", "player");
   const headerRules = byKind("headers");
   const mirrorRules = byKind("mirror");
+  const hookRules = byKind("hooks");
 
   // classifyResponse / explainResponse 只看参与求值的规则（classifyOnly 与未满足 requires 的不算）。
   const participates = (r: CRule): boolean =>
@@ -1021,14 +1029,26 @@ export function compileRules(input: CompileInput): CompiledRules {
 
     pageHints(pageUrl) {
       const c = makeCtx(pageUrl, pageUrl);
-      const hints: PageHints = { titles: [], players: [] };
+      const hints: PageHints = { titles: [], players: [], insets: [] };
       for (const r of pageRules) {
         if (!r.matches(c)) continue;
         const a = r.rule.action;
         if (a.kind === "title") hints.titles.push(a.attr ? { selector: a.selector, attr: a.attr } : { selector: a.selector });
+        else if (a.kind === "player" && a.float === "inset") hints.insets.push({ selector: a.selector, top: a.top });
         else if (a.kind === "player") hints.players.push({ selector: a.selector });
       }
       return hints;
+    },
+
+    hooksOff(pageUrl) {
+      const c = makeCtx(pageUrl, pageUrl);
+      return hookRules.some((r) => r.matches(c));
+    },
+
+    hooklessHosts() {
+      const out = new Set<string>();
+      for (const r of hookRules) for (const h of r.rule.match.pageHost ?? []) out.add(h);
+      return [...out];
     },
 
     requestHeaders(url, pageUrl) {

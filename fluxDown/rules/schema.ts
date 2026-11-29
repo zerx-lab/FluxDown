@@ -23,7 +23,7 @@ export const TIER_RANK: Record<RuleTier, number> = {
 /**
  * - response：响应分类 / 忽略；normalize：URL 归一（去参、扩展名、镜像域名）；track：音视频轨判定；
  * - body：API 响应 JSON 提取（emit 资源 / 声明清单）；dom：页面元素提取资源；
- * - page：页面级提示（播放元素标题、浮钮排除）；request：下载请求补充的请求头。
+ * - page：页面级提示（播放元素标题、浮钮排除、不装页面钩子）；request：下载请求补充的请求头。
  */
 export type RuleStage = "response" | "normalize" | "track" | "body" | "dom" | "page" | "request";
 
@@ -142,8 +142,19 @@ export type RuleAction =
   | { kind: "mirror"; hosts: string[] }
   /** 播放元素的标题来源：取离该元素最近的匹配节点（`attr` 缺省取文本）。用于候选名与下载文件名。 */
   | { kind: "title"; selector: string; attr?: string }
-  /** 匹配 `selector`（或位于其中）的媒体元素不显示浮钮（背景 / 广告 / 预览视频）。 */
+  /**
+   * 匹配 `selector`（或位于其中）的媒体元素的浮钮策略：`hide` 不显示浮钮（背景 / 广告 / 预览视频）；
+   * `inset` 让贴顶部的浮钮离元素顶部至少 `top` px（整数 1–200），避开播放器自带的顶部控件条
+   * （如迷你播放器的展开 / 关闭按钮），元素剩余高度放不下浮钮时隐藏。
+   */
   | { kind: "player"; selector: string; float: "hide" }
+  | { kind: "player"; selector: string; float: "inset"; top: number }
+  /**
+   * 不在这些页面装 MAIN world 钩子（fetch / XHR / MSE 包装）：页面播放器检测到原生方法被包装会故意
+   * 输出错误画面（如央视 h5e 解密）。只能用 `match.pageHost` 限定站点，不带 exclude；命中页面只靠
+   * webRequest 嗅探，没有 MSE 归因。
+   */
+  | { kind: "hooks"; mode: "off" }
   /**
    * 下载这些 URL 时补充的请求头。名字只允许 {@link ALLOWED_RULE_HEADERS}；规则必须用 `match.host`
    * 限定目标（只写 pageHost 会把头注入该页面发出的所有第三方请求）。plugin 层不可用。
@@ -185,7 +196,7 @@ export const STAGE_ACTIONS: Record<RuleStage, RuleAction["kind"][]> = {
   track: ["track"],
   body: ["extract", "manifest"],
   dom: ["dom"],
-  page: ["title", "player"],
+  page: ["title", "player", "hooks"],
   request: ["headers"],
 };
 

@@ -1,5 +1,7 @@
 import { afterAll, beforeEach, expect, mock, test } from "bun:test";
-import { DOWNLOAD_PASS_COOKIE, issueDownloadPass, verifyDownloadPass } from "../src/lib/download-pass";
+import {
+  DOWNLOAD_PASS_COOKIE, MEMBER_PASS_COOKIE, issueDownloadPass, issueMemberPass, verifyDownloadPass,
+} from "../src/lib/download-pass";
 
 const SECRET = "pass-secret";
 const IP = "114.114.114.114";
@@ -78,6 +80,10 @@ test("GET asks for the captcha only from mainland edge visitors without a valid 
     [{ cookie: `${DOWNLOAD_PASS_COOKIE}=${issueDownloadPass(SECRET, IP)}` }, false],
     [{ cookie: `${DOWNLOAD_PASS_COOKIE}=${issueDownloadPass(SECRET, "8.8.8.8")}` }, true],
     [{ country: "US" }, false],
+    // 会员通行证免验证码；验证码通行证的值换到会员 Cookie 名下不算（签名按用途区分）。
+    [{ cookie: `${MEMBER_PASS_COOKIE}=${issueMemberPass(SECRET, IP)}` }, false],
+    [{ cookie: `${MEMBER_PASS_COOKIE}=${issueMemberPass(SECRET, "8.8.8.8")}` }, true],
+    [{ cookie: `${MEMBER_PASS_COOKIE}=${issueDownloadPass(SECRET, IP)}` }, true],
     [{ edge: null }, false],
   ];
   for (const [options, required] of cases) {

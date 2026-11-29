@@ -101,6 +101,25 @@ impl FluxCore {
         .await
     }
 
+    /// Android diagnostic sink directory, or `None` before the sink is initialized.
+    /// This does not acquire the host lock or perform IO.
+    pub fn android_log_directory(&self, engine: bool) -> Option<String> {
+        #[cfg(target_os = "android")]
+        {
+            let directory = if engine {
+                fluxdown_daemon::active_android_log_dir()
+            } else {
+                fluxdown_agent::logging::active_android_log_dir()
+            };
+            directory.and_then(|path| path.to_str()).map(str::to_owned)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _engine = engine;
+            None
+        }
+    }
+
     /// `endpoint`：`http(s)://host:port` 或 `ws(s)://host:port`（规范化为 `ws(s)://…/rpc`）。
     /// 会完成连接、鉴权、握手与首个快照后才返回；密钥错误 / 主机不可达在此以错误返回。
     pub async fn open_remote(
@@ -125,19 +144,26 @@ impl FluxCore {
     }
 
     /// App 自更新器（进程内唯一；首次调用的 `config` 生效）。与主机会话无关；本机主机运行时
-    /// 更新下载走它的统一出口（全局代理），否则按系统默认网络。
+    /// 更新下载走它的统一出口（全局代理）并带上它登录的会员凭据，否则按系统默认网络、不带凭据。
     pub fn app_updater(&self, config: AppUpdateConfig) -> Result<Arc<AppUpdater>, FluxError> {
         let handle = self.handle()?.clone();
-        let local = Arc::clone(&self.local);
         Ok(Arc::clone(self.updater.get_or_init(|| {
-            // 主机启动 / 停止期间锁被占用：此刻视为没有本机出口。
+            // 主机启动 / 停止期间锁被占用：此刻视为没有本机出口与会员凭据。
+            let local = Arc::clone(&self.local);
             let egress = fluxdown_agent::egress::Egress::dynamic(move || {
                 local
                     .try_lock()
                     .ok()
                     .and_then(|host| host.as_ref().map(LocalHost::egress_source))
             });
-            Arc::new(AppUpdater::new(handle, config, egress))
+            let local = Arc::clone(&self.local);
+            let member = fluxdown_agent::update::MemberCredentials::dynamic(move || {
+                local
+                    .try_lock()
+                    .ok()
+                    .and_then(|host| host.as_ref().map(LocalHost::member_tokens))
+            });
+            Arc::new(AppUpdater::new(handle, config, egress, member))
         })))
     }
 

@@ -19,13 +19,20 @@ nonisolated enum SettingsRateUnit: String, CaseIterable, Identifiable, Sendable 
         }
     }
 
-    /// 单位符号（走 i18n，便于各语言按习惯书写）。
-    var label: String {
-        switch self {
-        case .kb: L("speedUnitKbps")
-        case .mb: L("speedUnitMbps")
-        case .gb: L("speedUnitGbps")
+    /// Display unit label follows the local appearance preference; the byte multiplier stays binary.
+    func unitLabel(iec: Bool) -> String {
+        switch (self, iec) {
+        case (.kb, false): "KB/s"
+        case (.mb, false): "MB/s"
+        case (.gb, false): "GB/s"
+        case (.kb, true): "KiB/s"
+        case (.mb, true): "MiB/s"
+        case (.gb, true): "GiB/s"
         }
+    }
+
+    func label(iec: Bool) -> String {
+        unitLabel(iec: iec)
     }
 
     /// `Stepper` 步长：KB = 64，MB / GB = 1（03-settings §2.3）。
@@ -257,7 +264,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
     case defaultSegments, autoMaxConnections, cdnMulti, cdnMaxNodes, multiNic, maxConcurrent
     case speedLimit, uploadLimit
     case autoRetryCount, autoRetryDelay, autoResumeOnStart
-    case userAgent
+    case userAgent, siteRequestHeaders
 
     var id: String { "download.\(rawValue)" }
 
@@ -269,7 +276,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .defaultSegments, .autoMaxConnections, .cdnMulti, .cdnMaxNodes, .multiNic, .maxConcurrent,
              .speedLimit, .uploadLimit: .connection
         case .autoRetryCount, .autoRetryDelay, .autoResumeOnStart: .retry
-        case .userAgent: .advanced
+        case .userAgent, .siteRequestHeaders: .advanced
         }
     }
 
@@ -300,6 +307,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .autoRetryDelay: "auto_retry_delay_secs"
         case .autoResumeOnStart: "auto_resume_on_start"
         case .userAgent: "global_user_agent"
+        case .siteRequestHeaders: "site_request_headers"
         }
     }
 
@@ -329,6 +337,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .autoRetryDelay: "autoRetryDelay"
         case .autoResumeOnStart: "autoResumeOnStart"
         case .userAgent: "userAgent"
+        case .siteRequestHeaders: "siteRequestHeadersTitle"
         }
     }
 
@@ -358,6 +367,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .autoRetryDelay: "autoRetryDelayDesc"
         case .autoResumeOnStart: "autoResumeOnStartDesc"
         case .userAgent: "userAgentDesc"
+        case .siteRequestHeaders: "siteRequestHeadersDesc"
         }
     }
 
@@ -380,6 +390,8 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
                 && f.int(SettingsDownloadRow.defaultSegments.configKey, default: 0) == 0
         case .cdnMaxNodes:
             return f.has(configKey) && f.has(SettingsDownloadRow.cdnMulti.configKey) && f.bool(SettingsDownloadRow.cdnMulti.configKey)
+        case .siteRequestHeaders:
+            return f.host[configKey] != nil
         default:
             return f.has(configKey)
         }
@@ -392,8 +404,8 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
 
 /// 已完成记录保留天数的下拉模式逻辑（镜像 GPUI `sections/retention.rs` 与 Web `retention.ts`）。
 nonisolated enum SettingsRetention {
-    /// 预设天数（0 = 从不），与下拉项一一对应。
-    static let presets = [0, 1, 7, 30]
+    /// 预设（0 = 从不，-1 = 立即），与下拉项一一对应；「立即」不放第一项，免得误触。
+    static let presets = [0, -1, 1, 7, 30]
     /// 切到「自定义」且没有可复用的自定义值时的起始天数（刻意不等于任何预设）。
     static let customStart = 14
     static let customID = "custom"

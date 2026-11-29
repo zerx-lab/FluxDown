@@ -88,6 +88,17 @@ struct PreferencesProtocolTests {
         ])
     }
 
+    @Test func siteRequestHeadersAreDeviceLocalDaemonText() throws {
+        let key = "site_request_headers"
+        let wire = #"[{"origin":"https://files.example.net","headers":{"X-Test":"one:  two"}}]"#
+        #expect(SettingsCatalog.defaultWire(key) == "")
+        #expect(SettingsCatalog.field(key)?.kind == .text)
+        #expect(!SettingsCatalog.isSynced(key))
+        let plan = try SettingsWritePlan.make([key: wire]).get()
+        #expect(plan.daemon == [key: wire])
+        #expect(plan.syncedPreferences.isEmpty && plan.localPreferences.isEmpty)
+    }
+
     @Test func preferenceKeysSplitBetweenSyncedAndLocal() throws {
         let plan = try SettingsWritePlan.make([
             "download.keep_awake": "true", "ui.show_activity_rss": "false",
@@ -102,6 +113,16 @@ struct PreferencesProtocolTests {
         #expect(plan.localPreferences == [
             "download.silent_skip_selection": .bool(true), "analytics_enabled": .bool(false),
         ])
+    }
+
+    @Test func logLevelWritesOnlyLocalPreferences() throws {
+        let key = "diagnostics.log_level"
+        for level in ["auto", "debug", "info", "warn", "error"] {
+            let plan = try SettingsWritePlan.make([key: level]).get()
+            #expect(plan.localPreferences == [key: .string(level)])
+            #expect(plan.daemon.isEmpty && plan.syncedPreferences.isEmpty)
+        }
+        #expect(rejected(key, "trace"))
     }
 
     @Test func mixedEditsSplitAcrossChannels() throws {

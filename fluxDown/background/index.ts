@@ -26,10 +26,12 @@ import {
 import { installLinkCapture } from "./link-capture";
 import { createContextMenus, installMenus } from "./menus";
 import { downloadPlayingMedia } from "./downloads";
+import { installManualTarget } from "./manual-target";
 import { installMessages } from "./messages";
 import { installPageScripts } from "./page-scripts";
 import { notify } from "./notify";
 import { installPorts } from "./ports";
+import { installPageHooksRegistration } from "./page-hooks-registration";
 import { installProbe } from "./probe";
 import { installRequestCache } from "./request-cache";
 import { installRulesStore, onEngineChanged } from "./rules-store";
@@ -84,6 +86,7 @@ export function startBackground(): void {
   installTabState();
   installProbe();
   installRulesStore();
+  installPageHooksRegistration();
   installSniff();
   installIntercept();
   installMenus();
@@ -92,6 +95,7 @@ export function startBackground(): void {
   installBrowserDownloadNotices();
   installCaptureTracker();
   installMessages();
+  installManualTarget();
   // 页面脚本管理器：onUserScriptMessage / onInstalled 等监听器必须在顶层同步注册。
   installPageScripts();
   installPorts();
