@@ -189,6 +189,8 @@ describe("page / request / mirror / manifest 规则", () => {
       { id: "local.ref", version: 1, tier: "local", stage: "request", match: { host: ["cdn.example.com"] }, action: { kind: "headers", set: { Referer: "https://v.example.com/" } } },
       { id: "local.mirror", version: 1, tier: "local", stage: "normalize", match: {}, action: { kind: "mirror", hosts: ["cdn.example.com", "bak.example.net"] } },
       { id: "local.api", version: 1, tier: "local", stage: "body", match: { url: ["*/api/play*"] }, action: { kind: "manifest", path: "data.streams" } },
+      { id: "local.hooks", version: 1, tier: "local", stage: "page", match: { pageHost: ["tv.example.com", "=exact.example.net"] }, action: { kind: "hooks", mode: "off" } },
+      { id: "local.hooks-bad", version: 1, tier: "local", stage: "page", match: { host: ["cdn.example.com"] }, action: { kind: "hooks", mode: "off" } },
     ])],
   });
 
@@ -213,6 +215,16 @@ describe("page / request / mirror / manifest 规则", () => {
       body.data.streams,
     ]);
     expect(engine.bodyWatchers("https://v.example.com/").some((w) => w.rule.id === "local.api")).toBe(true);
+  });
+
+  test("hooks 规则：按页面 host 判定，只接受 pageHost 限定的规则", () => {
+    expect(engine.hooksOff("https://live.tv.example.com/cctv13/")).toBe(true);
+    expect(engine.hooksOff("https://exact.example.net/")).toBe(true);
+    expect(engine.hooksOff("https://sub.exact.example.net/")).toBe(false);
+    expect(engine.hooksOff("https://v.example.com/")).toBe(false);
+    expect(engine.hooklessHosts()).toEqual(expect.arrayContaining(["tv.example.com", "=exact.example.net"]));
+    expect(engine.hooklessHosts()).not.toContain("cdn.example.com");
+    expect(engine.listRules().find((e) => e.rule.id === "local.hooks-bad")?.status).not.toBe("active");
   });
 });
 

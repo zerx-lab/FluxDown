@@ -170,6 +170,7 @@ export interface Ed2kServerSubRefreshResponse {
   okSources: number;
   totalSources: number;
   updatedAt: number;
+  /** 失败源的错误摘要：任一源失败即非空，含 `success = true` 的部分失败；全部成功为空。 */
   error: string;
 }
 
@@ -271,6 +272,7 @@ export const DAEMON_CONFIG_FIELDS: readonly DaemonConfigField[] = [
   bool('hash_after_download', 'false'),
   oneOf('hash_algorithm', 'sha256', HASH_ALGORITHMS),
   text('global_user_agent'),
+  text('site_request_headers'),
   text('site_user_agent_rules'),
   text('default_queue_id'),
   readOnly('domain_conn_caps'),

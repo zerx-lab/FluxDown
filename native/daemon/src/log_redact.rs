@@ -9,6 +9,7 @@ pub fn redact_snapshot(snapshot: &mut DaemonSnapshot) {
     for key in [
         "proxy_username",
         "proxy_password",
+        fluxdown_engine::site_request_headers::KEY,
         fluxdown_engine::site_user_agent::CONFIG_KEY,
     ] {
         if let Some(value) = snapshot.config.values.get_mut(key)

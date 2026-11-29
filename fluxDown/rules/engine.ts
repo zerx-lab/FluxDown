@@ -237,6 +237,10 @@ export interface CompiledRules {
   manifestsFromBody(url: string, pageUrl: string, json: unknown): unknown[];
   domRules(pageUrl: string): DomRuleEntry[];
   pageHints(pageUrl: string): PageHints;
+  /** page 阶段 hooks 规则：该页面不装 MAIN world 钩子。 */
+  hooksOff(pageUrl: string): boolean;
+  /** 全部生效 hooks 规则的 pageHost 模式（去重、按出现顺序）：后台据此生成钩子脚本的 excludeMatches。 */
+  hooklessHosts(): string[];
   /** request 阶段 headers 规则为该 URL 补充的请求头（名字小写；先命中的规则优先）。 */
   requestHeaders(url: string, pageUrl: string): Record<string, string>;
   /** normalize 阶段 mirror 规则声明的镜像域名组。 */
@@ -730,6 +734,7 @@ export function compileRules(input: CompileInput): CompiledRules {
   const pageRules = byKind("title", "player");
   const headerRules = byKind("headers");
   const mirrorRules = byKind("mirror");
+  const hookRules = byKind("hooks");
 
   // classifyResponse / explainResponse 只看参与求值的规则（classifyOnly 与未满足 requires 的不算）。
   const participates = (r: CRule): boolean =>
@@ -1033,6 +1038,17 @@ export function compileRules(input: CompileInput): CompiledRules {
         else if (a.kind === "player") hints.players.push({ selector: a.selector });
       }
       return hints;
+    },
+
+    hooksOff(pageUrl) {
+      const c = makeCtx(pageUrl, pageUrl);
+      return hookRules.some((r) => r.matches(c));
+    },
+
+    hooklessHosts() {
+      const out = new Set<string>();
+      for (const r of hookRules) for (const h of r.rule.match.pageHost ?? []) out.add(h);
+      return [...out];
     },
 
     requestHeaders(url, pageUrl) {

@@ -117,7 +117,7 @@ A rule's `stage` says when it runs, and it fixes which `action.kind` values you 
 | `track` | Separate audio and video tracks (Audio/video track) | `track` |
 | `body` | Read direct links out of an API's JSON response (Response body) | `extract`, `manifest` |
 | `dom` | Read links out of page elements (Page element) | `dom` |
-| `page` | Page-level hints (Page hints) | `title`, `player` |
+| `page` | Page-level hints (Page hints) | `title`, `player`, `hooks` |
 | `request` | Extra headers when downloading (Download request) | `headers` |
 
 ### `resource` — treat as a resource (stage `response`)
@@ -372,6 +372,23 @@ Applies to media elements that match `selector`, or sit inside a matching elemen
   "stage": "page",
   "match": { "pageHost": ["example.com"] },
   "action": { "kind": "player", "selector": ".mini-player", "float": "inset", "top": 52 }
+}
+```
+
+### `hooks` — don't hook the page (stage `page`)
+
+To see what a page plays, the extension wraps a few of the page's own functions (`fetch`, `XMLHttpRequest`, Media Source and a few buffer copy functions) before the page's scripts run. A few players check whether these functions are the browser's originals and deliberately play garbled video when they are not. `{ "kind": "hooks", "mode": "off" }` turns the wrapping off on matching pages. Requests on those pages are still sniffed from the network, but the floating button can no longer tell which media element a stream belongs to.
+
+The rule may only use `match.pageHost` (no other conditions, no `exclude`); a site entry also covers its subdomains, `=host` only that host. The change applies to pages loaded after the rule set updates. Older extension versions don't know `hooks` and skip the rule.
+
+```json
+{
+  "id": "official.cctv.no-hooks",
+  "version": 1,
+  "tier": "official",
+  "stage": "page",
+  "match": { "pageHost": ["cctv.com", "cntv.cn", "yangshipin.cn"] },
+  "action": { "kind": "hooks", "mode": "off" }
 }
 ```
 

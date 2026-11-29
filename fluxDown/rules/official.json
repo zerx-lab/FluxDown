@@ -1,9 +1,9 @@
 {
   "format": "fluxdown-sniff-pack",
   "packId": "official",
-  "sequence": 1795674313,
+  "sequence": 1795931191,
   "engine": 1,
-  "issuedAt": "2026-11-26T06:25:13.618Z",
+  "issuedAt": "2026-11-29T05:46:31.749Z",
   "rules": [
     {
       "id": "official.bilibili.track",
@@ -61,6 +61,24 @@
           "30251"
         ],
         "fallback": "video"
+      }
+    },
+    {
+      "id": "official.cctv.no-hooks",
+      "version": 1,
+      "tier": "official",
+      "title": "央视：不装页面钩子（h5e 解密检测到原生方法被包装会故意花屏）",
+      "stage": "page",
+      "match": {
+        "pageHost": [
+          "cctv.com",
+          "cntv.cn",
+          "yangshipin.cn"
+        ]
+      },
+      "action": {
+        "kind": "hooks",
+        "mode": "off"
       }
     },
     {

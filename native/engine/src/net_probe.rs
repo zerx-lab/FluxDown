@@ -221,7 +221,8 @@ impl DownloadManager {
         request: MeasureRequest,
     ) -> Result<impl Future<Output = MeasureReport> + Send + use<>, MeasureError> {
         let mut source = self.measure_source(&request).await?;
-        if source.task_user_agent.is_empty() {
+        source.spec.explicit_user_agent = !source.task_user_agent.trim().is_empty();
+        if !source.spec.explicit_user_agent {
             source.spec.site_user_agent_rules =
                 self.probe_site_user_agent_rules(source.task_id.as_deref());
         }

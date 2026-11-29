@@ -889,6 +889,8 @@ const en: Record<MessageKey, string> = {
   "rules.validate.id_prefix_mismatch": "The rule ID prefix does not match its tier",
   "rules.validate.manifest_path_invalid": "manifest.path must be a string",
   "rules.validate.match_invalid": "match is not an object",
+  "rules.validate.hooks_mode_invalid": "hooks.mode must be off",
+  "rules.validate.hooks_scope_invalid": "Hooks rules may only be scoped with match.pageHost and cannot use exclude",
   "rules.validate.match_missing": "Missing match",
   "rules.validate.mirror_hosts_invalid": "Invalid mirror.hosts (needs at least two hosts)",
   "rules.validate.mirror_out_of_scope": "Mirror host {param} is outside the rule's scope",

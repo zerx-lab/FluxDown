@@ -15,6 +15,7 @@ import { browser } from "wxt/browser";
 import type { ContentMessage, HooksInfo, ProbeReply, ProbeState } from "./protocol";
 import { getSession, markTabChanged, onTabChanged, registerSession, setSessionHooks, whenRestored } from "./tab-state";
 import { logWarn } from "@/utils/error-log";
+import { getEngine } from "./rules-store";
 
 /** 触发后等待的时间：给正常加载的 sensor 留出登记窗口，并合并同一 tab 的连续触发。 */
 const CHECK_DELAY_MS = 1_000;
@@ -80,12 +81,13 @@ async function ping(tabId: number): Promise<ProbeReply | null> {
 }
 
 /**
- * 补注入：先注入 MAIN 钩子（已有任何版本的钩子时它自己放弃安装），再注入 sensor，最后注入页内面板
- * （悬浮球，只在顶层帧；它失败不影响探测恢复）。Chrome 与 Firefox（MV3）同用 scripting.executeScript。
+ * 补注入：先注入 MAIN 钩子（已有任何版本的钩子时它自己放弃安装；hooks 规则让本页不装钩子时跳过），
+ * 再注入 sensor，最后注入页内面板（悬浮球，只在顶层帧；它失败不影响探测恢复）。Chrome 与 Firefox（MV3）
+ * 同用 scripting.executeScript。
  */
-async function inject(tabId: number): Promise<void> {
+async function inject(tabId: number, hooks: boolean): Promise<void> {
   const target = { tabId, allFrames: true };
-  await browser.scripting.executeScript({ target, files: [HOOKS_FILE], world: "MAIN", injectImmediately: true });
+  if (hooks) await browser.scripting.executeScript({ target, files: [HOOKS_FILE], world: "MAIN", injectImmediately: true });
   await browser.scripting.executeScript({ target, files: [SENSOR_FILE], injectImmediately: true });
   await browser.scripting
     .executeScript({ target: { tabId, frameIds: [0] }, files: [PANEL_FILE] })
@@ -133,7 +135,7 @@ export async function probeTab(tabId: number): Promise<void> {
     markTabChanged(tabId);
     let recovered = false;
     try {
-      await inject(tabId);
+      await inject(tabId, !getEngine().hooksOff(tab.url));
       recovered = await waitForSession(tabId);
     } catch (e) {
       logWarn("[FluxDown] probe reinjection failed:", e);

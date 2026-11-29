@@ -305,6 +305,13 @@ function checkRule(rule: SniffRuleV1, expectedTier: RuleTier): RuleProblem | nul
         return bad("page_scope_required", "page 规则必须限定 host 或 pageHost");
       break;
     }
+    case "hooks": {
+      if (a.mode !== "off") return bad("hooks_mode_invalid", "hooks.mode 只能是 off");
+      const keys = Object.keys(rule.match);
+      if (keys.length !== 1 || keys[0] !== "pageHost" || !hasHost(rule.match) || rule.exclude !== undefined)
+        return bad("hooks_scope_invalid", "hooks 规则只能用 match.pageHost 限定站点，且不得带 exclude");
+      break;
+    }
     case "headers": {
       if (rule.tier === "plugin") return bad("headers_plugin_forbidden", "plugin 规则不得改写请求头");
       if (!a.set || typeof a.set !== "object" || Array.isArray(a.set)) return bad("headers_set_missing", "headers.set 缺失");

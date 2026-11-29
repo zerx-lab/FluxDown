@@ -20,6 +20,15 @@ class SettingsCatalogTest {
     }
 
     @Test
+    fun siteRequestHeadersAreDeviceLocalDaemonText() {
+        val key = "site_request_headers"
+        val wire = """[{"origin":"https://files.example.net","headers":{"X-Test":"one:  two"}}]"""
+        assertEquals("", SettingsCatalog.defaultWire(key))
+        assertFalse(SettingsCatalog.isSynced(key))
+        assertEquals(wire, ok(key, wire))
+    }
+
+    @Test
     fun siteUserAgentRulesStayOnTheSelectedHost() {
         val key = "site_user_agent_rules"
         val rules = """[{"domain":"example.com","includeSubdomains":false,"userAgent":"Example UA"}]"""
