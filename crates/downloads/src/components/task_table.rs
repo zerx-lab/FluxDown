@@ -4852,7 +4852,10 @@ impl gpui::RenderOnce for GroupedDownloadTable {
         self.0.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             let heading = table_header_height(cx);
-            let task = delegate.prefs.density.row_height(active_theme(cx).density());
+            let task = delegate
+                .prefs
+                .density
+                .row_height(active_theme(cx).density());
             let mut widths = (0..delegate.columns_count(cx))
                 .map(|col| delegate.column(col, cx).width)
                 .collect::<Vec<_>>();
@@ -4908,7 +4911,11 @@ impl gpui::RenderOnce for GroupedDownloadTable {
                             .right_0()
                             .bottom_0()
                             .w(Scrollbar::width())
-                            .child(Scrollbar::vertical(&list).viewport_from_layout().max_fps(60)),
+                            .child(
+                                Scrollbar::vertical(&list)
+                                    .viewport_from_layout()
+                                    .max_fps(60),
+                            ),
                     )
                     .child(
                         div()
@@ -4972,24 +4979,22 @@ pub(crate) fn render_download_table(
         .on_mouse_up_out(MouseButton::Left, move |event, _, cx| {
             release_table_sweep(&sweep_release_outside, event, cx);
         })
-        .child(
-            div().absolute().inset_0().child(
-                if table_state.read(cx).delegate().prefs.group_by != ViewGroupBy::None {
-                    GroupedDownloadTable(table_state.clone()).into_any_element()
-                } else {
-                    let density = table_state.read(cx).delegate().prefs.density;
-                    DataTable::new(table_state)
-                        .with_size(Size::Size(density.row_height(active_theme(cx).density())))
-                        .header_row_height(table_header_height(cx))
-                        .stripe(false)
-                        .bordered(false)
-                        // 行选中高亮已表达焦点，不再给整个表格描边。
-                        .focus_ring(false)
-                        .scrollbar_visible(true, true)
-                        .into_any_element()
-                },
-            ),
-        )
+        .child(div().absolute().inset_0().child(
+            if table_state.read(cx).delegate().prefs.group_by != ViewGroupBy::None {
+                GroupedDownloadTable(table_state.clone()).into_any_element()
+            } else {
+                let density = table_state.read(cx).delegate().prefs.density;
+                DataTable::new(table_state)
+                    .with_size(Size::Size(density.row_height(active_theme(cx).density())))
+                    .header_row_height(table_header_height(cx))
+                    .stripe(false)
+                    .bordered(false)
+                    // 行选中高亮已表达焦点，不再给整个表格描边。
+                    .focus_ring(false)
+                    .scrollbar_visible(true, true)
+                    .into_any_element()
+            },
+        ))
         .on_prepaint(move |bounds, window, cx| {
             sweep_bounds.set(bounds);
             let width = f32::from(bounds.size.width);
@@ -5043,7 +5048,10 @@ fn grouped_visible_rows(delegate: &DownloadTableDelegate, cx: &App) -> std::ops:
         return start..start;
     }
     let heading = table_header_height(cx);
-    let task = delegate.prefs.density.row_height(active_theme(cx).density());
+    let task = delegate
+        .prefs
+        .density
+        .row_height(active_theme(cx).density());
     let mut top = -scroll.offset_in_item;
     let mut first = start;
     let mut end = start;
@@ -6305,7 +6313,8 @@ mod tests {
 
         if group_by == ViewGroupBy::None {
             win.update(|host, _, cx| {
-                host.table.update(cx, |table, cx| table.scroll_to_row(79, cx));
+                host.table
+                    .update(cx, |table, cx| table.scroll_to_row(79, cx));
             });
             win.draw();
             app.run_until_parked();
@@ -6852,7 +6861,9 @@ mod tests {
                     px(other_x),
                     bounds.bottom() - gpui_component::scroll::Scrollbar::width() - px(2.),
                 ),
-                delegate.row_key_at(viewport_end).expect("task below viewport"),
+                delegate
+                    .row_key_at(viewport_end)
+                    .expect("task below viewport"),
             )
         });
         long.simulate_mouse_move(start);
@@ -6890,7 +6901,10 @@ mod tests {
             } else {
                 super::grouped_visible_rows(delegate, cx).start
             };
-            assert!(first_visible > 0, "edge sweep must scroll the rendered list");
+            assert!(
+                first_visible > 0,
+                "edge sweep must scroll the rendered list"
+            );
         });
 
         // Force the restart into the same effect cycle as the old timer's deferred

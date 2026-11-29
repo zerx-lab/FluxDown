@@ -77,7 +77,8 @@ fn finish_resize(
     let Some(resize) = delegate.grouped_list.resize.take() else {
         return;
     };
-    if resize.active && cx.has_active_drag()
+    if resize.active
+        && cx.has_active_drag()
         && let Some(index) = shown_index(delegate, resize.kind)
     {
         // Fill the prefix expected by the same preference API as DataTable. Only the
@@ -108,7 +109,13 @@ fn drop_half(
         .top_0()
         .bottom_0()
         .w(gpui::relative(0.5))
-        .map(|half| if trailing { half.right_0() } else { half.left_0() })
+        .map(|half| {
+            if trailing {
+                half.right_0()
+            } else {
+                half.left_0()
+            }
+        })
         .drag_over::<HeaderColumnDrag>(move |style, drag, _, _| {
             if drag.table != entity || gap == drag.index || gap == drag.index + 1 {
                 return style;
@@ -120,22 +127,24 @@ fn drop_half(
                 style.border_l_2()
             }
         })
-        .on_drop(cx.listener(move |table, drag: &HeaderColumnDrag, window, cx| {
-            if drag.table != entity {
-                return;
-            }
-            let delegate = table.delegate_mut();
-            let Some(from) = shown_index(delegate, drag.kind) else {
-                return;
-            };
-            let to = if from < gap { gap - 1 } else { gap };
-            if from != to && delegate.shown_column(to).is_some() {
-                delegate.move_column(from, to, window, cx);
-                persist(delegate, cx);
-                table.refresh(cx);
-                cx.notify();
-            }
-        }))
+        .on_drop(
+            cx.listener(move |table, drag: &HeaderColumnDrag, window, cx| {
+                if drag.table != entity {
+                    return;
+                }
+                let delegate = table.delegate_mut();
+                let Some(from) = shown_index(delegate, drag.kind) else {
+                    return;
+                };
+                let to = if from < gap { gap - 1 } else { gap };
+                if from != to && delegate.shown_column(to).is_some() {
+                    delegate.move_column(from, to, window, cx);
+                    persist(delegate, cx);
+                    table.refresh(cx);
+                    cx.notify();
+                }
+            }),
+        )
 }
 
 pub(super) fn render_header(
@@ -159,8 +168,8 @@ pub(super) fn render_header(
         .h(table_header_height(cx))
         .flex_shrink_0()
         .bg(surface)
-        .on_drag_move(
-            cx.listener(move |table, event: &DragMoveEvent<HeaderResizeDrag>, _, cx| {
+        .on_drag_move(cx.listener(
+            move |table, event: &DragMoveEvent<HeaderResizeDrag>, _, cx| {
                 if event.drag(cx).0 == entity
                     && let Some(resize) = &mut table.delegate_mut().grouped_list.resize
                 {
@@ -170,8 +179,8 @@ pub(super) fn render_header(
                         cx.notify();
                     }
                 }
-            }),
-        )
+            },
+        ))
         .capture_any_mouse_up(cx.listener(finish_resize))
         .on_mouse_up_out(MouseButton::Left, cx.listener(finish_resize));
 

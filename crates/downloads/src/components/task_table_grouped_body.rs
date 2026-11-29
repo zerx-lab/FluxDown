@@ -40,30 +40,29 @@ pub(super) fn render_body(
 
     // Anchor the menu to the body, not a virtual row that may disappear on scroll.
     let entity = cx.entity();
-    body
-        .capture_any_mouse_down(cx.listener(|table, event: &MouseDownEvent, _, cx| {
-            if event.button == MouseButton::Right && table.right_clicked_row().is_some() {
-                table.set_right_clicked_row(None, cx);
-            }
-        }))
-        .context_menu(move |menu, window, cx| {
-            let Some(row_ix) = entity.read(cx).right_clicked_row() else {
-                return menu;
-            };
-            let trigger = entity.downgrade();
-            cx.subscribe_self(move |_, _: &gpui::DismissEvent, cx| {
-                let _ = trigger.update(cx, |table, cx| {
-                    if table.right_clicked_row() == Some(row_ix) {
-                        table.set_right_clicked_row(None, cx);
-                    }
-                });
-            })
-            .detach();
-            entity.update(cx, |table, cx| {
-                table.delegate_mut().context_menu(row_ix, menu, window, cx)
-            })
+    body.capture_any_mouse_down(cx.listener(|table, event: &MouseDownEvent, _, cx| {
+        if event.button == MouseButton::Right && table.right_clicked_row().is_some() {
+            table.set_right_clicked_row(None, cx);
+        }
+    }))
+    .context_menu(move |menu, window, cx| {
+        let Some(row_ix) = entity.read(cx).right_clicked_row() else {
+            return menu;
+        };
+        let trigger = entity.downgrade();
+        cx.subscribe_self(move |_, _: &gpui::DismissEvent, cx| {
+            let _ = trigger.update(cx, |table, cx| {
+                if table.right_clicked_row() == Some(row_ix) {
+                    table.set_right_clicked_row(None, cx);
+                }
+            });
         })
-        .into_any_element()
+        .detach();
+        entity.update(cx, |table, cx| {
+            table.delegate_mut().context_menu(row_ix, menu, window, cx)
+        })
+    })
+    .into_any_element()
 }
 
 fn render_row(
@@ -75,11 +74,17 @@ fn render_row(
 ) -> AnyElement {
     let right_clicked = table.right_clicked_row() == Some(row_ix);
     let delegate = table.delegate_mut();
-    let heading = matches!(delegate.visible.get(row_ix), Some(VisibleRow::GroupHeader { .. }));
+    let heading = matches!(
+        delegate.visible.get(row_ix),
+        Some(VisibleRow::GroupHeader { .. })
+    );
     let height = grouped_row_height(
         heading,
         table_header_height(cx),
-        delegate.prefs.density.row_height(active_theme(cx).density()),
+        delegate
+            .prefs
+            .density
+            .row_height(active_theme(cx).density()),
     );
     let row = delegate
         .render_tr(row_ix, window, cx)
