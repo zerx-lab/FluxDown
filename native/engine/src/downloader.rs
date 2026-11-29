@@ -5280,11 +5280,13 @@ async fn run_download_inner(
         //     产出含空洞的损坏文件。
         // 与 RangeNotSupported 回退路径一致地清理：删除 DB segment 行 + 删除预分配
         // 的临时文件，使 download_single 从 existing_len=0 的干净状态开始，无损坏风险。
-        if p.is_resume {
+        // Prepare 可能已关闭续传；非 GET 替换文件时仍须废弃旧分段。
+        let replaces_partial = !spec_ref.current().is_get_like();
+        if p.is_resume || (replaces_partial && p.db.has_segment_checkpoint(&p.task_id).await?) {
             let existing_segs = p.db.load_segments(&p.task_id).await?;
             if !existing_segs.is_empty() {
                 log_info!(
-                    "[download] task {} switching multi-segment → single-stream on resume; \
+                    "[download] task {} switching to single-stream; \
                      clearing {} stale segment(s) and pre-allocated temp file",
                     p.task_id,
                     existing_segs.len()

@@ -839,6 +839,14 @@ async fn prepare_rewrites_get_to_post_without_completing_from_the_old_file() {
             .await
             .unwrap();
         h.engine.db.update_task_progress(&id, size).await.unwrap();
+        let replaces_segments = case == "confirmed_known_size";
+        if replaces_segments {
+            h.engine
+                .db
+                .insert_segments(&id, &[(0, 0, size - 1)])
+                .await
+                .unwrap();
+        }
         install_prepare(
             &h,
             &format!(
@@ -875,6 +883,11 @@ async fn prepare_rewrites_get_to_post_without_completing_from_the_old_file() {
             before_headers,
             "{case}"
         );
+        if replaces_segments {
+            // The POST is waiting for headers: the old GET plan must already
+            // be gone before this response can overwrite its temporary file.
+            assert!(h.engine.db.load_segments(&id).await.unwrap().is_empty());
+        }
         release.send(()).unwrap();
 
         let row = h.finish(&id).await;

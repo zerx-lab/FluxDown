@@ -47,7 +47,9 @@ export class RequestRecordCache {
   }
 
   set(id: string, record: RequestRecord): void {
-    if (this.lostReplays.delete(id) || this.lostGets.delete(id)) {
+    const wasLost = this.lostReplays.delete(id) || this.lostGets.delete(id);
+    // 307/308 后浏览器可能重新提供完整正文；该快照可以取代丢失标记。
+    if (wasLost && (record.body === undefined || record.bodyUnavailable)) {
       this.rememberLoss(record);
       return;
     }
@@ -243,7 +245,7 @@ export function completeRequest(
   cache: RequestRecordCache, details: CompletedRequest, now: number,
 ): void {
   const { requestId, url, method } = details;
-  if (method !== "GET" && isNonDownloadNavigation(details)) {
+  if (isNonDownloadNavigation(details)) {
     const record = cache.get(requestId);
     if (!record || record.url !== networkRequestUrl(url) || record.method !== method) return;
     if (!record.consumed) {

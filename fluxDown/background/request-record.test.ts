@@ -154,6 +154,18 @@ describe("request record lifecycle", () => {
     expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM, finalUrlUnknown: true }, 4)).toBe(false);
   });
 
+  test("a newly captured redirect body replaces an evicted POST snapshot", () => {
+    const cache = postedForm();
+    fillCache(cache, "POST", MAX_REPLAY_REQUEST_RECORDS);
+    carryAcrossRedirect(cache, "post", FORM, CDN, 308, 3, "POST");
+    expect(matchDownloadRequest(cache, { url: CDN, firstUrl: FORM }, 3)).toBe(false);
+    const replacement = { kind: "formData" as const, fields: { token: ["new"] } };
+    recordCapturedRequest(cache, "post", CDN, "POST", replacement, 4);
+    expect(matchDownloadRequest(cache, { url: CDN, firstUrl: FORM }, 4)).toMatchObject({
+      requestId: "post", method: "POST", body: replacement,
+    });
+  });
+
   test("overflow of the bounded loss evidence still fails open to the browser", () => {
     const cache = postedForm();
     fillCache(cache, "POST", MAX_REPLAY_REQUEST_RECORDS + MAX_LOST_REQUEST_RECORDS);
@@ -180,6 +192,15 @@ describe("request record lifecycle", () => {
     expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, 4)).toMatchObject({
       requestId: "get", method: "GET",
     });
+  });
+
+  test("a completed ordinary GET navigation does not block a later POST download", () => {
+    const cache = new RequestRecordCache();
+    recordCapturedRequest(cache, "get", FORM, "GET", undefined, 1);
+    completeRequest(cache, { ...htmlCompletion, requestId: "get", method: "GET" }, REQUEST_RECORD_TTL_MS + 2);
+    recordCapturedRequest(cache, "post", FORM, "POST", BODY, REQUEST_RECORD_TTL_MS + 3);
+    expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, REQUEST_RECORD_TTL_MS + 3))
+      .toMatchObject({ requestId: "post", method: "POST", body: BODY });
   });
 
   test("a proven non-download completion also removes an evicted POST's loss evidence", () => {
