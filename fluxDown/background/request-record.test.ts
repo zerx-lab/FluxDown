@@ -1,6 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { carryAcrossRedirect, consumeRequestRecord, matchDownloadRequest, recordCapturedRequest } from "./request-record";
-import type { CapturedBody, RequestRecordCache } from "./request-record";
+import {
+  carryAcrossRedirect,
+  completeRequest,
+  consumeRequestRecord,
+  matchDownloadRequest,
+  MAX_GET_REQUEST_RECORDS,
+  MAX_LOST_REQUEST_RECORDS,
+  MAX_REPLAY_REQUEST_RECORDS,
+  observeRequestHop,
+  recordCapturedRequest,
+  REQUEST_RECORD_TTL_MS,
+  RequestRecordCache,
+} from "./request-record";
+import type { CapturedBody } from "./request-record";
 
 const FORM = "https://site.example/download";
 const CDN = "https://cdn.example/file.rar?token=1";
@@ -9,7 +21,7 @@ const SECOND_FORM = "https://site.example/download/alternate";
 const SECOND_BODY: CapturedBody = { kind: "formData", fields: { id: ["63"] } };
 
 function postedForm(): RequestRecordCache {
-  const cache: RequestRecordCache = new Map();
+  const cache = new RequestRecordCache();
   recordCapturedRequest(cache, "post", FORM, "POST", BODY, 1);
   return cache;
 }
@@ -88,10 +100,134 @@ describe("request record across redirects", () => {
   });
 
   test("an unavailable body does not become an empty POST after a retaining redirect", () => {
-    const cache: RequestRecordCache = new Map();
+    const cache = new RequestRecordCache();
     recordCapturedRequest(cache, "post", FORM, "POST", undefined, 1, true);
     carryAcrossRedirect(cache, "post", FORM, CDN, 307, 2);
     recordCapturedRequest(cache, "post", CDN, "POST", undefined, 3);
     expect(matchDownloadRequest(cache, { url: CDN, firstUrl: FORM }, 3)).toBe(false);
+  });
+});
+
+const htmlCompletion = {
+  requestId: "post",
+  url: FORM,
+  method: "POST",
+  type: "main_frame",
+  statusCode: 200,
+  responseHeaders: [{ name: "Content-Type", value: "Text/HTML; charset=UTF-8" }],
+};
+
+function fillCache(cache: RequestRecordCache, method: "GET" | "POST", count: number): void {
+  for (let i = 0; i < count; i++) {
+    recordCapturedRequest(cache, `${method}-${i}`, `https://other.example/${i}`, method,
+      method === "POST" ? BODY : undefined, 2);
+  }
+}
+
+describe("request record lifecycle", () => {
+  test("GET churn does not take the POST body out of the replay partition", () => {
+    const cache = postedForm();
+    fillCache(cache, "GET", 2 * MAX_GET_REQUEST_RECORDS);
+    expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, 2)).toMatchObject({
+      requestId: "post", method: "POST", body: BODY,
+    });
+  });
+
+  test("an evicted competing GET still prevents guessing that the item belongs to a POST", () => {
+    const cache = postedForm();
+    recordCapturedRequest(cache, "get", FORM, "GET", undefined, 1);
+    fillCache(cache, "GET", MAX_GET_REQUEST_RECORDS);
+    expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, 2)).toBe(false);
+    expect(matchDownloadRequest(cache, { url: FORM, requestId: "post", method: "POST" }, 2))
+      .toMatchObject({ body: BODY });
+  });
+
+  test("an evicted POST never becomes GET, even if a GET record survives", () => {
+    const cache = postedForm();
+    recordCapturedRequest(cache, "get", FORM, "GET", undefined, 1);
+    fillCache(cache, "POST", MAX_REPLAY_REQUEST_RECORDS);
+    expect(cache.get("post")).toMatchObject({ body: undefined, bodyUnavailable: true });
+    expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, 2)).toBe(false);
+    carryAcrossRedirect(cache, "post", FORM, CDN, 307, 3, "POST");
+    recordCapturedRequest(cache, "post", CDN, "POST", undefined, 4);
+    expect(matchDownloadRequest(cache, { url: CDN, firstUrl: FORM }, 4)).toBe(false);
+    expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM, finalUrlUnknown: true }, 4)).toBe(false);
+  });
+
+  test("overflow of the bounded loss evidence still fails open to the browser", () => {
+    const cache = postedForm();
+    fillCache(cache, "POST", MAX_REPLAY_REQUEST_RECORDS + MAX_LOST_REQUEST_RECORDS);
+    expect(cache.get("post")).toBeUndefined();
+    expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, 2)).toBe(false);
+    expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, 2 + REQUEST_RECORD_TTL_MS)).toBeUndefined();
+  });
+
+  test("a late download can still be unsafe after its replay bytes expire", () => {
+    const cache = postedForm();
+    const now = REQUEST_RECORD_TTL_MS + 2;
+    expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, now)).toBe(false);
+    expect(cache.get("post")?.body).toBeUndefined();
+    observeRequestHop(cache, "post", FORM, "POST", now + REQUEST_RECORD_TTL_MS);
+    expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, now + REQUEST_RECORD_TTL_MS)).toBe(false);
+  });
+
+  test("a completed ordinary POST navigation allows the real GET through", () => {
+    const cache = postedForm();
+    recordCapturedRequest(cache, "get", FORM, "GET", undefined, 2);
+    observeRequestHop(cache, "post", FORM, "POST", 3); // Headers do not yet prove completion.
+    expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, 3)).toBe(false);
+    completeRequest(cache, htmlCompletion, 4);
+    expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, 4)).toMatchObject({
+      requestId: "get", method: "GET",
+    });
+  });
+
+  test("a proven non-download completion also removes an evicted POST's loss evidence", () => {
+    const cache = postedForm();
+    fillCache(cache, "POST", MAX_REPLAY_REQUEST_RECORDS);
+    completeRequest(cache, { ...htmlCompletion, statusCode: 204, responseHeaders: [] }, 3);
+    expect(matchDownloadRequest(cache, { url: FORM }, 3)).toBeUndefined();
+  });
+
+  for (const [name, completion] of [
+    ["attachment even with HTML MIME", { responseHeaders: [
+      ...htmlCompletion.responseHeaders, { name: "Content-Disposition", value: "attachment" },
+    ] }],
+    ["binary response", { responseHeaders: [{ name: "Content-Type", value: "application/octet-stream" }] }],
+    ["unobservable headers", { responseHeaders: undefined }],
+    ["duplicate content types", { responseHeaders: [
+      ...htmlCompletion.responseHeaders, { name: "Content-Type", value: "application/octet-stream" },
+    ] }],
+    ["unknown disposition", { responseHeaders: [
+      ...htmlCompletion.responseHeaders, { name: "Content-Disposition", value: "x-custom" },
+    ] }],
+    ["non-navigation", { type: "other" }],
+    ["redirect response", { statusCode: 307 }],
+  ] as const) {
+    test(`completion does not retire a POST with ${name}`, () => {
+      const cache = postedForm();
+      completeRequest(cache, { ...htmlCompletion, ...completion }, 2);
+      expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, 2)).toMatchObject({ body: BODY });
+      recordCapturedRequest(cache, "get", FORM, "GET", undefined, 3);
+      expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, 3)).toBe(false);
+    });
+  }
+
+  test("completion from the wrong hop and an error on the active hop cannot rule out a download", () => {
+    const cache = postedForm();
+    carryAcrossRedirect(cache, "post", FORM, CDN, 308, 2);
+    completeRequest(cache, htmlCompletion, 3);
+    observeRequestHop(cache, "post", CDN, "POST", 4); // onErrorOccurred does not retire the record.
+    expect(matchDownloadRequest(cache, { url: CDN, firstUrl: FORM }, 4)).toMatchObject({ body: BODY });
+  });
+
+  test("observed POST at a later hop without a saved body remains unsafe for either browser", () => {
+    const cache = new RequestRecordCache();
+    carryAcrossRedirect(cache, "post", FORM, CDN, 308, 2, "POST");
+    recordCapturedRequest(cache, "post", CDN, "POST", undefined, 3);
+    expect(matchDownloadRequest(cache, { url: CDN, firstUrl: FORM }, 3)).toBe(false);
+    expect(matchDownloadRequest(cache, { url: CDN, requestId: "post", method: "POST" }, 3)).toBe(false);
+    observeRequestHop(cache, "orphan", SECOND_FORM, "POST", 3);
+    expect(matchDownloadRequest(cache, { url: SECOND_FORM, firstUrl: FORM }, 3)).toBe(false);
   });
 });

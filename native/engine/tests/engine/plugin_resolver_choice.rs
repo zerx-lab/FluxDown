@@ -1504,6 +1504,8 @@ async fn hls_http_fallback_keeps_the_probed_resolver_endpoint() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resolver_hls_fallback_resumes_its_original_http_partial() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use sha2::{Digest as _, Sha256};
     use tokio::io::{AsyncBufReadExt as _, BufReader};
 
@@ -1513,13 +1515,27 @@ async fn resolver_hls_fallback_resumes_its_original_http_partial() {
     let mut body = vec![b'b'; TOTAL];
     body[..PREFIX].fill(b'a');
     let body: Arc<[u8]> = body.into();
-    for (with_checksum, restart) in [(false, false), (true, false), (true, true)] {
+    for (with_checksum, restart, rewrite_hls_path) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
         let mut fx = Fixture::empty(Arc::new(NoopSelection)).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Requests::default());
         let recorded = Arc::clone(&requests);
         let payload = Arc::clone(&body);
+        let resume_started = Arc::new(AtomicBool::new(false));
+        let resuming = Arc::clone(&resume_started);
+        let resumed_target = if !with_checksum {
+            "/transfer.m3u8"
+        } else if rewrite_hls_path {
+            "/transfer.m3u8?token=http-explicit&http=1"
+        } else {
+            "/transfer.m3u8?token=resumed&http=1"
+        };
         fx.servers.spawn(async move {
             let mut plain_gets = 0;
             loop {
@@ -1543,7 +1559,17 @@ async fn resolver_hls_fallback_resumes_its_original_http_partial() {
                 recorded.0.lock().unwrap().push(request.clone());
                 let target = request.split_whitespace().nth(1).unwrap();
                 let stream = socket.get_mut();
-                if target != "/transfer.m3u8" {
+                let accepted = if resuming.load(Ordering::Relaxed) {
+                    target == resumed_target
+                } else if with_checksum {
+                    matches!(
+                        target,
+                        "/transfer.m3u8?token=initial" | "/transfer.m3u8?token=initial&http=1"
+                    )
+                } else {
+                    target == "/transfer.m3u8"
+                };
+                if !accepted {
                     let _ = stream
                         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         .await;
@@ -1581,6 +1607,7 @@ async fn resolver_hls_fallback_resumes_its_original_http_partial() {
                 }
             }
         });
+        let resolver_query = if with_checksum { "?token=resolver" } else { "" };
         fx.install(
             "partial@site",
             Resolver::on("*://*.origin.test/*"),
@@ -1589,13 +1616,65 @@ async fn resolver_hls_fallback_resumes_its_original_http_partial() {
                     url: "{origin}/logical.m3u8",
                     fileName: "resolver-suggestion.m3u8",
                     request: {{
-                        url: "{origin}/transfer.m3u8",
+                        url: "{origin}/transfer.m3u8{resolver_query}",
                         setHeaders: {{ "X-Resolver": "partial" }}
                     }}
                 }});"#
             ),
         )
         .await;
+        if with_checksum {
+            let src = fx.work.0.join("partial-prepare");
+            tokio::fs::create_dir(&src).await.unwrap();
+            tokio::fs::write(
+                src.join("manifest.json"),
+                r#"{
+                    "identity": "partial-prepare@site",
+                    "name": "Sign playlist endpoint",
+                    "version": "1.0.0",
+                    "permissions": ["intercept"],
+                    "interceptors": {
+                        "match": { "urls": ["http://127.0.0.1*"] },
+                        "entry": "intercept.js",
+                        "stages": ["prepare"],
+                        "onFailure": "fail"
+                    }
+                }"#,
+            )
+            .await
+            .unwrap();
+            tokio::fs::write(
+                src.join("intercept.js"),
+                format!(
+                    r#"globalThis.intercept = (ctx) => {{
+                        let url = ctx.request.url;
+                        if (ctx.task.protocol === "hls") {{
+                            const token = ctx.task.isResume ? "resumed" : "initial";
+                            url = url.replace(/\?.*$/, "?token=" + token);
+                            if (ctx.task.isResume && {rewrite_hls_path}) {{
+                                url = url.replace("/transfer.m3u8", "/probe-only.m3u8");
+                            }}
+                            return {{ url, setHeaders: {{ "X-HLS-Only": "probe" }} }};
+                        }}
+                        if (ctx.task.isResume && {rewrite_hls_path}) {{
+                            url = url.replace("?token=resolver", "?token=http-explicit");
+                        }}
+                        return {{
+                            url: url + "&http=1",
+                            setHeaders: {{ "X-HTTP-Only": "transfer" }}
+                        }};
+                    }};"#
+                ),
+            )
+            .await
+            .unwrap();
+            let pm = fx.engine.manager.plugin_manager().unwrap();
+            let plugin = pm.install_dev(&src).await.unwrap();
+            pm.grant_consent(&plugin, &["intercept".into()], &[])
+                .await
+                .unwrap();
+            pm.set_enabled(&plugin, true).await.unwrap();
+        }
         let checksum = if with_checksum {
             format!("sha256={:x}", Sha256::digest(&body))
         } else {
@@ -1638,6 +1717,7 @@ async fn resolver_hls_fallback_resumes_its_original_http_partial() {
             fx = fx.restart().await;
         }
         requests.0.lock().unwrap().clear();
+        resume_started.store(true, Ordering::Relaxed);
 
         fx.engine.manager.resume_task(&id).await;
         fx.drive(&id, true).await;
@@ -1657,7 +1737,7 @@ async fn resolver_hls_fallback_resumes_its_original_http_partial() {
                 .unwrap(),
             b"sibling"
         );
-        let resumed = requests.for_path("/transfer.m3u8");
+        let resumed = requests.0.lock().unwrap().clone();
         assert!(
             resumed
                 .iter()
@@ -1665,9 +1745,14 @@ async fn resolver_hls_fallback_resumes_its_original_http_partial() {
             "{resumed:?}"
         );
         assert!(
-            resumed
-                .iter()
-                .all(|req| req.contains("\r\nx-resolver: partial\r\n"))
+            resumed.iter().all(|req| {
+                req.split_whitespace().nth(1) == Some(resumed_target)
+                    && req.contains("\r\nx-resolver: partial\r\n")
+                    && (!with_checksum
+                        || (req.contains("\r\nx-http-only: transfer\r\n")
+                            && !req.contains("\r\nx-hls-only:")))
+            }),
+            "{resumed:?}"
         );
         assert_eq!(
             resumed

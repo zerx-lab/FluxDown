@@ -910,8 +910,13 @@ impl GatewayService {
                     method::DAEMON_TASK_CREATE
                         | method::DAEMON_GROUP_CREATE
                         | method::DAEMON_GROUP_RESOLVE_PREVIEW
-                ) && let Some(serde_json::Value::Object(params)) = &mut params
-                {
+                ) {
+                    let Some(serde_json::Value::Object(params)) = &mut params else {
+                        let mut error =
+                            RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false);
+                        error.field = Some("params".to_owned());
+                        return Err(error);
+                    };
                     params.remove("browserOriginalUrl");
                 }
                 self.daemon
@@ -4874,6 +4879,25 @@ mod tests {
         harness.finish().await;
         shutdown.cancel();
         cloud_server.await.expect("join cloud fixture");
+    }
+
+    #[tokio::test]
+    async fn browser_capture_daemon_methods_require_named_params() {
+        let harness = TestGateway::new_mode("browser_capture_named_params", false).await;
+        for method in [
+            fluxdown_protocol::method::DAEMON_TASK_CREATE,
+            fluxdown_protocol::method::DAEMON_GROUP_CREATE,
+            fluxdown_protocol::method::DAEMON_GROUP_RESOLVE_PREVIEW,
+        ] {
+            let response = harness.call(method, serde_json::json!([])).await;
+            let RpcResponse::Failure(failure) = response else {
+                panic!("{method} must reject positional parameters");
+            };
+            let error = failure.error.data.expect("argument error details");
+            assert_eq!(error.code, ApplicationErrorCode::InvalidArgument);
+            assert_eq!(error.field.as_deref(), Some("params"));
+        }
+        harness.finish().await;
     }
 
     /// `daemon.bt.guard.cloud.apply` 携带「agent 已验签」的云名单、`daemon.bt.guard.evidence.drain` 弹出

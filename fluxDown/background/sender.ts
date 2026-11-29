@@ -113,8 +113,8 @@ export async function openProtocolUrl(
 // 原下载已取消时，失败是否属于业务拒绝由这次投递的结果直接传给回退。
 const REJECT_NOTIFY_INTERVAL_MS = 30_000;
 let _lastRejectNotifyAt = 0;
-// 同一事务的重复下载项可能共享一次失败；不能因此重放两遍表单。
-const handledReplayFailures = new WeakSet<SendOutcome>();
+// 同一次投递的共享失败只允许触发一次浏览器回退。
+const handledFailures = new WeakSet<SendOutcome>();
 
 // ===== 自动拦截的短窗去重（#1048） =====
 // 一次点击在部分 Chromium 分支会产生两个 download item，按 id 互斥拦不住；
@@ -445,9 +445,9 @@ export async function fallbackAfterSendFailure(
   filename?: string,
   failure?: { channel?: DispatchTarget; outcome?: SendOutcome; request?: RequestRecord },
 ): Promise<void> {
-  if (failure?.outcome && failure.request && needsRequestReplay(failure.request)) {
-    if (handledReplayFailures.has(failure.outcome)) return;
-    handledReplayFailures.add(failure.outcome);
+  if (failure?.outcome) {
+    if (handledFailures.has(failure.outcome)) return;
+    handledFailures.add(failure.outcome);
   }
   const rejection = failure?.outcome?.rejection;
   // 显式通道（用户手动选「本机 / 远程」）：失败只通知，不探活、不熔断、不回退浏览器下载。

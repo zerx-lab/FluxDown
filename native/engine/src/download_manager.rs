@@ -2794,12 +2794,14 @@ fn same_transfer_endpoint(base: &str, probed: &str) -> bool {
         || reqwest::Url::parse(base)
             .ok()
             .zip(reqwest::Url::parse(probed).ok())
-            .is_some_and(|(base, probed)| {
-                base.origin() == probed.origin()
-                    && base.path() == probed.path()
-                    && base.username() == probed.username()
-                    && base.password() == probed.password()
-            })
+            .is_some_and(|(base, probed)| same_transfer_url_endpoint(&base, &probed))
+}
+
+fn same_transfer_url_endpoint(base: &reqwest::Url, candidate: &reqwest::Url) -> bool {
+    base.origin() == candidate.origin()
+        && base.path() == candidate.path()
+        && base.username() == candidate.username()
+        && base.password() == candidate.password()
 }
 
 #[derive(PartialEq, Eq)]
@@ -2819,7 +2821,7 @@ async fn prepare_request(
     hls_fallback: HlsFallback,
     fallback_name: Option<&mut String>,
 ) -> Result<bool, String> {
-    use crate::intercept::{InterceptStage, drive, wants};
+    use crate::intercept::{InterceptStage, ProtocolKind, drive, wants};
     // A new POST (including a Prepare method rewrite) must not inherit sizes
     // from a previous request. Restore a carried hint only if both sides of
     // the handoff are GET-like and Prepare did not supply an explicit size.
@@ -2842,7 +2844,7 @@ async fn prepare_request(
         let run_meta = params.run_meta.clone();
         let auto_max = params.auto_max_connections;
         let has_audio_track = params.audio_url.is_some();
-        let task_ctx = crate::intercept::ctx::task_ctx(params, kind);
+        let mut task_ctx = crate::intercept::ctx::task_ctx(params, kind);
         let notes = crate::intercept::ActivityNotes::of(params);
         let is_resume = params.is_resume;
         // The partial has already established that this is an HTTP transfer.
@@ -2850,11 +2852,10 @@ async fn prepare_request(
         // other fields and HTTP Prepare to the actual transaction. The final
         // HTTP body-origin check still runs before any request is sent.
         if hls_fallback == HlsFallback::ConfirmedPartial
-            && kind == crate::intercept::ProtocolKind::Http
+            && kind == ProtocolKind::Http
             && let Some((identity, patch)) = resolver_patch.as_deref_mut()
             && let Some(url) = patch.url.take_if(|url| {
-                crate::intercept::protocol_kind(url, has_audio_track)
-                    == crate::intercept::ProtocolKind::Hls
+                crate::intercept::protocol_kind(url, has_audio_track) == ProtocolKind::Hls
             })
         {
             let mut probe_spec = downloader::RequestSpec::empty_get();
@@ -2867,7 +2868,7 @@ async fn prepare_request(
                 hint_file_size: None,
                 range_verified: None,
                 is_resume,
-                kind: crate::intercept::ProtocolKind::Hls,
+                kind: ProtocolKind::Hls,
                 has_audio_track,
             };
             let patch = crate::intercept::RequestPatch {
@@ -2890,6 +2891,59 @@ async fn prepare_request(
         };
         if let Some((identity, patch)) = resolver_patch {
             drive::apply_resolver_patch(&notes, identity, patch, &mut target).await?;
+        }
+        if run_prepare
+            && hls_fallback == HlsFallback::ConfirmedPartial
+            && kind == ProtocolKind::Http
+            && crate::intercept::protocol_kind(target.url, has_audio_track) == ProtocolKind::Hls
+        {
+            // Re-run HLS signing without probing the playlist. Keep all HLS
+            // mutations detached except for a query on the same endpoint.
+            let mut url = target.url.clone();
+            let mut spec = target.spec.clone();
+            spec.method = reqwest::Method::GET;
+            spec.body = None;
+            spec.missing_browser_body = false;
+            let mut segments = target.segment_count.as_deref().copied().unwrap_or(0);
+            let mut cap = target.connection_cap.as_deref().copied().unwrap_or(0);
+            let mut hls_target = crate::intercept::RequestTarget {
+                url: &mut url,
+                spec: &mut spec,
+                file_name: None,
+                segment_count: Some(&mut segments),
+                connection_cap: Some(&mut cap),
+                hint_file_size: None,
+                range_verified: None,
+                is_resume,
+                kind: ProtocolKind::Hls,
+                has_audio_track,
+            };
+            task_ctx.protocol = ProtocolKind::Hls.as_str();
+            if drive::run_prepare(
+                interceptor.as_ref(),
+                &notes,
+                &cancel,
+                &task_ctx,
+                &run_meta,
+                auto_max,
+                &mut hls_target,
+            )
+            .await
+            .map_err(|abort| abort.to_string())?
+            .cancelled
+            {
+                return Ok(false);
+            }
+            task_ctx.protocol = kind.as_str();
+            if url != *target.url
+                && let (Ok(mut base), Ok(prepared)) =
+                    (reqwest::Url::parse(target.url), reqwest::Url::parse(&url))
+                && same_transfer_url_endpoint(&base, &prepared)
+                && base.query() != prepared.query()
+            {
+                base.set_query(prepared.query());
+                *target.url = base.into();
+            }
         }
         if run_prepare
             && drive::run_prepare(

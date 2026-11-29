@@ -177,6 +177,17 @@ describe("sendToFluxDown 自动拦截去重接线", () => {
     ]);
   });
 
+  test("共享一次 GET 投递失败的下载项仅回退一次", async () => {
+    dispatchSucceeds = false;
+    await Promise.all([1, 2].map(async (id) => {
+      const outcome = await intercept(undefined, id);
+      expect(outcome.success).toBe(false);
+      await fallbackAfterSendFailure(url, undefined, { outcome });
+    }));
+    expect(dispatched.map((entry) => entry.url)).toEqual([url]);
+    expect(restored.map((entry) => [entry.url, entry.method])).toEqual([[url, undefined]]);
+  });
+
   test("手动发送与带 channel 的发送不去重", async () => {
     await sendToFluxDown({ url });
     await sendToFluxDown({ url });
