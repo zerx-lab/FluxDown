@@ -490,6 +490,7 @@ async fn run_agent(
             data_dir: store.data_dir().to_path_buf(),
             target: update_target,
             egress: crate::egress::Egress::daemon(daemon.clone()),
+            member: crate::update::MemberCredentials::fixed(Arc::new(cloud_api.clone())),
             request_restart: {
                 let lifecycle = lifecycle.clone();
                 Box::new(move || lifecycle.request_restart())

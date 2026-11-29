@@ -164,6 +164,11 @@ impl LocalHost {
         self.agent.egress_source()
     }
 
+    /// App 自更新的会员凭据来源（本机 agent 登录的官方 FluxCloud 会员账号）。
+    pub(crate) fn member_tokens(&self) -> Arc<dyn fluxdown_agent::update::MemberTokenSource> {
+        self.agent.member_tokens()
+    }
+
     /// 会话驱动的取消令牌（本机会话取其子令牌）。
     pub(crate) fn session_token(&self) -> CancellationToken {
         self.sessions_cancel.child_token()

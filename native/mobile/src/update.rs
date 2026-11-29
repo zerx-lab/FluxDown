@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use fluxdown_agent::egress::Egress;
 use fluxdown_agent::update::{
-    DelegatedParts, InstallTarget, UpdateDelegate, UpdateError, UpdateService,
+    DelegatedParts, InstallTarget, MemberCredentials, UpdateDelegate, UpdateError, UpdateService,
 };
 use fluxdown_protocol::{
     ReleaseNoteDto, UpdateFailure, UpdateManualReason, UpdatePhase, UpdateStatusDto,
@@ -150,7 +150,12 @@ pub struct AppUpdater {
 }
 
 impl AppUpdater {
-    pub(crate) fn new(runtime: Handle, config: AppUpdateConfig, egress: Egress) -> Self {
+    pub(crate) fn new(
+        runtime: Handle,
+        config: AppUpdateConfig,
+        egress: Egress,
+        member: MemberCredentials,
+    ) -> Self {
         let (status_tx, mut status_rx) = watch::channel(UpdateStatusDto::default());
         let (install_tx, install_rx) = mpsc::channel(INSTALL_QUEUE);
         let delegate = Arc::new(Channels {
@@ -167,6 +172,7 @@ impl AppUpdater {
             delegate: delegate.clone(),
             user_agent_product: "fluxdown-android",
             egress,
+            member,
         }));
         // 首个 `next_signal` 立即给出当前状态。
         delegate
@@ -421,7 +427,12 @@ mod tests {
         let dir = temp_dir();
         let mut cfg = config(&dir, "1.0.0");
         cfg.manual_reason = Some(UpdateManualReasonDto::ManagedPackage);
-        let updater = AppUpdater::new(Handle::current(), cfg, Egress::system_default());
+        let updater = AppUpdater::new(
+            Handle::current(),
+            cfg,
+            Egress::system_default(),
+            MemberCredentials::none(),
+        );
         let Some(AppUpdateSignalDto::Status { status }) = updater.next_signal().await else {
             panic!("status signal expected");
         };
@@ -441,6 +452,7 @@ mod tests {
             Handle::current(),
             config(&dir, "0.1.0-dev+local"),
             Egress::system_default(),
+            MemberCredentials::none(),
         );
         // SemVer 可解析的开发版仍按版本比较；完全不可解析的版本才判为非官方构建。
         assert_eq!(updater.status().manual_reason, None);
@@ -448,6 +460,7 @@ mod tests {
             Handle::current(),
             config(&dir, "dev"),
             Egress::system_default(),
+            MemberCredentials::none(),
         );
         assert_eq!(
             dev.status().manual_reason,
@@ -464,6 +477,7 @@ mod tests {
             Handle::current(),
             config(&dir, "1.0.0"),
             Egress::system_default(),
+            MemberCredentials::none(),
         );
         let status = updater
             .report_install_failure(UpdateFailureDto::Install, "late".to_owned())

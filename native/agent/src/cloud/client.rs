@@ -786,6 +786,45 @@ impl CloudClient {
             })
     }
 
+    /// 会员下载凭据（见 `crate::update::member`）：只有连的是构建期注入的官方 FluxCloud、令牌由它签发、
+    /// 且缓存的账号资料里套餐能力 `downloadUnlimited` 为真时，才返回（必要时先刷新的）访问令牌。
+    /// 自建 / 运行期改指的云端令牌不外发给官网；资料过期最多让本次下载按非会员处理。
+    pub(crate) async fn member_download_token(&self) -> Option<String> {
+        let official = option_env!("FLUXCLOUD_BASE_URL")
+            .map(normalize_base_url)
+            .filter(|url| !url.is_empty())?;
+        if self.current_base_url() != official {
+            return None;
+        }
+        let epoch = self.request_epoch();
+        let member = self
+            .state
+            .lock()
+            .await
+            .credentials
+            .as_ref()
+            .filter(|credentials| credentials.issuer.is_empty() || credentials.issuer == official)
+            .and_then(|credentials| credentials.session.as_ref())
+            .and_then(|session| {
+                session
+                    .entitlements
+                    .0
+                    .get(crate::update::DOWNLOAD_UNLIMITED)
+            })
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        if !member {
+            return None;
+        }
+        match self.fresh_access_token(epoch).await {
+            Ok(token) => Some(token),
+            Err(error) => {
+                tracing::debug!(error = %error, "member download token unavailable");
+                None
+            }
+        }
+    }
+
     pub(crate) async fn authenticated_stream_epoch(
         &self,
         path: &str,

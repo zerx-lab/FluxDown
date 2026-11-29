@@ -39,6 +39,11 @@ impl CloudApi {
         }
     }
 
+    /// 更新包下载附带的会员访问令牌（见 [`super::CloudClient::member_download_token`]）。
+    pub(crate) async fn member_download_token(&self) -> Option<String> {
+        self.client.member_download_token().await
+    }
+
     pub async fn profile(&self) -> Result<Value, CloudError> {
         self.authed(Method::GET, "/api/v1/me", None::<&Value>).await
     }
