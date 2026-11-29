@@ -69,7 +69,9 @@ function RateComment({ lang, t, messageId, onRate, onClose }: CommentProps) {
       return;
     }
     // Safari 结束输入法组字的那次 Enter 报 `isComposing: false`，只能靠 keyCode 229 识别。
-    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    // keyCode 已弃用但仍是唯一可靠信号；经无弃用标注的视图读取，避免 ts(6385)。
+    const legacy: { readonly keyCode: number } = event.nativeEvent;
+    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || legacy.keyCode === 229) return;
     event.preventDefault();
     void submit();
   };
