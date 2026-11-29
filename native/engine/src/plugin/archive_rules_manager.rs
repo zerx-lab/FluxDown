@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 
 use super::super::{
     archive_rules::{MAX_PACK_BYTES, VerifiedArchiveRules},
-    bridge::GuardResolver,
+    bridge::{GuardResolver, guarded_proxy},
     manifest::PERMISSION_ARCHIVE,
     runtime::PluginError,
 };
@@ -732,21 +732,23 @@ impl PluginManager {
     }
 
     async fn fetch_archive_rule_update(&self, url: &str) -> Result<Vec<u8>, PluginError> {
-        let egress = crate::egress::Egress::new(self.db.clone());
-        let clients = egress
-            .routed(|builder| {
-                builder
-                    .timeout(std::time::Duration::from_secs(20))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .dns_resolver(Arc::new(GuardResolver))
-            })
+        // 不用 `Egress::routed`：那里的代理不经 [`guarded_proxy`]，`localhost` 代理会被
+        // GuardResolver 当成内网目标拦下。出口（含站点规则 / 系统代理）与 routed 同口径；
+        // 不走 `Egress::plan`，它经插件改写回到 PluginManager，异步类型成环无法证明 Send。
+        let global = crate::egress::Egress::new(self.db.clone())
+            .proxy()
             .await
             .map_err(|error| {
                 PluginError::Runtime(format!("archive rules egress failed: {error}"))
             })?;
-        let client = clients.client(url).await.map_err(|error| {
-            PluginError::Runtime(format!("archive rules client failed: {error}"))
-        })?;
+        let source = url.to_owned();
+        // System 模式要读系统代理设置（可能起子进程），放到阻塞线程池。
+        let proxy = tokio::task::spawn_blocking(move || {
+            crate::egress::proxy_endpoint_for(&global, &source)
+        })
+        .await
+        .map_err(|error| PluginError::Runtime(format!("archive rules egress failed: {error}")))?;
+        let client = archive_rule_client(proxy.as_ref())?;
         let mut response = client.get(url).send().await.map_err(|error| {
             PluginError::Runtime(format!("archive rules request failed: {error}"))
         })?;
@@ -771,10 +773,92 @@ impl PluginManager {
     }
 }
 
+/// 规则更新地址来自插件 manifest：装 [`GuardResolver`] 防 SSRF、不跟随重定向；代理经
+/// [`guarded_proxy`]，系统 / 手动代理写成 `localhost` 时仍可连上。
+fn archive_rule_client(
+    proxy: Option<&crate::egress::ProxyEndpoint>,
+) -> Result<reqwest::Client, PluginError> {
+    let default_proxy = crate::proxy_config::ProxyConfig::default();
+    let builder = crate::egress::client_builder(&default_proxy, "")
+        .map_err(|error| PluginError::Runtime(format!("archive rules client failed: {error}")))?
+        .timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(GuardResolver));
+    let builder = match proxy {
+        Some(endpoint) => builder.proxy(guarded_proxy(endpoint).map_err(|error| {
+            PluginError::Runtime(format!("archive rules proxy invalid: {error}"))
+        })?),
+        None => builder,
+    };
+    builder
+        .build()
+        .map_err(|error| PluginError::Runtime(format!("archive rules client failed: {error}")))
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| {
             duration.as_millis().min(u128::from(u64::MAX)) as u64
         })
+}
+
+#[cfg(test)]
+mod tests {
+    /// 回归：系统代理 `localhost:<port>` 时规则更新不得被 GuardResolver 拦在连代理这一步。
+    #[tokio::test]
+    async fn archive_rule_client_reaches_localhost_proxy() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let proxy = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await?;
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await?;
+            Ok::<_, std::io::Error>(head)
+        });
+        let endpoint = crate::egress::ProxyEndpoint {
+            url: format!("http://localhost:{port}"),
+            no_proxy: crate::proxy_config::proxy_bypass_list(""),
+        };
+        let client = super::archive_rule_client(Some(&endpoint))?;
+        let body = client
+            .get("http://rules.example.com/pack.json")
+            .send()
+            .await?
+            .text()
+            .await?;
+        assert_eq!(body, "ok");
+        let head = proxy.await??;
+        assert!(
+            head.starts_with("GET http://rules.example.com/pack.json"),
+            "{head}"
+        );
+        Ok(())
+    }
+
+    /// 守卫仍在：直连到只解析出环回的主机名必须被拦。
+    #[tokio::test]
+    async fn archive_rule_client_blocks_loopback_target() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let client = super::archive_rule_client(None)?;
+        let err = client
+            .get("http://localhost:9/pack.json")
+            .send()
+            .await
+            .expect_err("loopback target must be blocked");
+        let mut chain = Some(&err as &(dyn std::error::Error + 'static));
+        let mut blocked = false;
+        while let Some(error) = chain {
+            blocked |= error.to_string().contains("non-routable");
+            chain = error.source();
+        }
+        assert!(blocked, "{err:?}");
+        Ok(())
+    }
 }
