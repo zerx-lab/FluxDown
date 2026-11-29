@@ -778,6 +778,7 @@ async fn prepare_rewrites_get_to_post_without_completing_from_the_old_file() {
 
     let size = ZIP_BODY.len() as i64;
     let sized_patch = format!(", ephemeral: true, totalBytes: {size}");
+    let rejected_patch = format!(", ephemeral: true, totalBytes: {}", size + 1);
     for (case, hls, confirmed, hint_patch, before_headers) in [
         ("confirmed_no_hint", true, true, "", (5, size)),
         (
@@ -785,7 +786,7 @@ async fn prepare_rewrites_get_to_post_without_completing_from_the_old_file() {
             true,
             true,
             ", ephemeral: true",
-            (1, 0),
+            (1, size),
         ),
         (
             "confirmed_known_size",
@@ -798,7 +799,7 @@ async fn prepare_rewrites_get_to_post_without_completing_from_the_old_file() {
             "confirmed_rejected",
             true,
             true,
-            sized_patch.as_str(),
+            rejected_patch.as_str(),
             (1, size),
         ),
         (
@@ -904,6 +905,8 @@ async fn prepare_rewrites_get_to_post_without_completing_from_the_old_file() {
         let row = h.finish(&id).await;
         if rejected {
             assert_eq!(row.status, 4, "{case}: {}", row.error_message);
+            assert_eq!(row.total_bytes, size, "{case}: old GET checkpoint size");
+            assert_eq!(row.downloaded_bytes, size, "{case}: old GET progress");
             assert!(!h.engine.db.load_segments(&id).await.unwrap().is_empty());
             assert_eq!(
                 tokio::fs::read(&partial).await.unwrap(),

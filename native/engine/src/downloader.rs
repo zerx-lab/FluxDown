@@ -4536,22 +4536,6 @@ async fn run_download_inner(
     let mut held_response: Option<reqwest::Response> = None;
     let mut probed_decision = crate::intercept::drive::ProbedDecision::default();
     let info = if p.hint_file_size != 0 {
-        // fresh hint 任务：持久化 Range 验证状态。浏览器扩展 hint → 0（未验证，
-        // coordinator 首响应证实支持后置回 1；resume 据此延续「首连接 plain GET」
-        // 保守启动）；插件 rangeSupported 担保 → 1（resume 照常按已验证多段）。
-        // 写失败仅降级（resume 落回 probe 路径，即改动前行为），不阻断下载。
-        if !p.is_resume
-            && let Err(e) =
-                p.db.set_task_range_verified(&p.task_id, p.range_verified)
-                    .await
-        {
-            log_info!(
-                "[download] task {} 持久化 range_verified={} 失败：{:?}（resume 保守启动可能退化）",
-                p.task_id,
-                p.range_verified,
-                e
-            );
-        }
         let name = if p.file_name.is_empty() {
             // Hint mode skips the HEAD probe entirely, so we have no response
             // headers to extract the filename from.  Try the URL path first;
@@ -4785,11 +4769,29 @@ async fn run_download_inner(
     let _temp_file_guard = TempFileGuard::acquire(&temp_path, &p.task_id).await?;
     clean_http_restart_for_task(&save_dir, &p.task_id).await;
 
+    // Prepare may disable resume for a non-GET replacement without discarding
+    // the old partial. Keep its metadata until the replacement can be written.
+    let replacement_name = if !p.spec.is_get_like() && tokio::fs::try_exists(&temp_path).await? {
+        Some(actual_name.as_str())
+    } else {
+        None
+    };
+    if replacement_name.is_none()
+        && p.hint_file_size != 0
+        && !p.is_resume
+        && let Err(error) =
+            p.db.set_task_range_verified(&p.task_id, p.range_verified)
+                .await
+    {
+        tracing::warn!(task_id = %p.task_id, %error, "failed to persist Range verification");
+    }
+
     // 换源结算（见 `Db::settle_source_change`）：`change_task_url` 后首次续传按零容差
     // 比对新链接大小与旧总大小。不一致 = 换成了另一个文件——旧前缀若沿用会与新文件
     // 尾部静默拼接（CDN 漂移容差恰好覆盖「新版本只大几百 KB」），故清空分段并删掉
     // 旧临时文件，从头下载新文件。大小一致（如 CDN 签名过期换新链接）照常续传。
-    let source_replaced = p.is_resume
+    let source_replaced = replacement_name.is_none()
+        && p.is_resume
         && p.db
             .settle_source_change(&p.task_id, info.total_bytes)
             .await?;
@@ -4821,7 +4823,9 @@ async fn run_download_inner(
     //
     // For new downloads we still use the plain overwrite (update_task_file_info)
     // because there is no prior state to protect.
-    let mut effective_total_bytes = if p.is_resume {
+    let mut effective_total_bytes = if replacement_name.is_some() {
+        info.total_bytes
+    } else if p.is_resume {
         let (effective, updated) =
             p.db.update_task_file_info_resume(&p.task_id, &actual_name, info.total_bytes)
                 .await?;
@@ -4875,7 +4879,9 @@ async fn run_download_inner(
     //   • 续传：用【首次下载时存的原值】而非本次重新 probe 的值，与 Range 响应
     //     的 validator 做后验比对。这样即使两次会话间文件被同长度替换，也不会把
     //     旧前缀与新尾部静默拼接（BUG-HTTP-SINGLE-RESUME-SPLICE）。
-    let (resume_etag, resume_last_modified) = if p.is_resume {
+    let (resume_etag, resume_last_modified) = if replacement_name.is_some() {
+        (String::new(), String::new())
+    } else if p.is_resume {
         let (oe, olm) = p.db.get_task_validator(&p.task_id).await?;
         if oe.is_empty() && olm.is_empty() {
             // 旧任务（升级前创建、无存档）或首次下载时服务器未提供 validator →
@@ -5195,6 +5201,7 @@ async fn run_download_inner(
                     false,
                     false,
                     false,
+                    None,
                 )
                 .await?;
                 let len = tokio::fs::metadata(&staged.path).await?.len();
@@ -5258,6 +5265,7 @@ async fn run_download_inner(
                     &resume_etag,
                     &resume_last_modified,
                     false,
+                    None,
                 )
                 .await?;
                 Some(result)
@@ -5313,6 +5321,7 @@ async fn run_download_inner(
             &resume_etag,
             &resume_last_modified,
             p.is_resume,
+            replacement_name,
         )
         .await?;
         let transferred = file_len_or_zero(&temp_path)
@@ -5943,6 +5952,7 @@ async fn download_single(
     expected_etag: &str,
     expected_last_modified: &str,
     is_resume: bool,
+    replacement_name: Option<&str>,
 ) -> Result<SingleDownloadResult, DownloadError> {
     output::ensure_parent(dest).await?;
     let _temp_file_guard = TempFileGuard::acquire(dest, task_id).await?;
@@ -5975,6 +5985,7 @@ async fn download_single(
             is_resume,
             clean_boundary,
             true,
+            replacement_name,
         )
         .await?;
         if result.latched_last_modified.is_some() {
@@ -6182,6 +6193,7 @@ async fn download_single_once(
     clean_boundary: bool,
     // A staged full GET must not alter the validator or progress of the original file.
     persist_checkpoint: bool,
+    replacement_name: Option<&str>,
 ) -> Result<SingleDownloadResult, DownloadError> {
     let checkpoint = persist_checkpoint.then_some(db);
     let physical_existing_len = match tokio::fs::metadata(dest).await {
@@ -6581,25 +6593,6 @@ async fn download_single_once(
             .unwrap_or("")
             .to_string()
     });
-    if persist_checkpoint && let Some(lm) = &latched_last_modified {
-        let etag = resp
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if let Err(e) = db.set_task_validator(task_id, etag, lm).await {
-            log_warn!(
-                "[download-single] task {} failed to refresh stored validator: {}",
-                task_id,
-                e
-            );
-        }
-    }
-    // 实际 GET 响应的命名证据（hint 模式唯一能看到 Content-Disposition 的地方）；
-    // 先写者胜，续传轮次重复调用无害。
-    if persist_checkpoint {
-        record_response_naming(db, task_id, &resp).await;
-    }
 
     // Capture the response's own Content-Length before consuming the body.
     // For resumed downloads (206), this is the *remaining* length, not total.
@@ -6643,11 +6636,36 @@ async fn download_single_once(
             db.record_http_partial(task_id, output::file_name(dest)?)
                 .await?;
             raw_file.set_len(0).await?;
+            if let Some(name) = replacement_name {
+                db.update_task_file_info(task_id, name, total_bytes).await?;
+                if let Err(error) = db.set_task_range_verified(task_id, false).await {
+                    tracing::warn!(%task_id, %error, "failed to reset Range verification");
+                }
+            }
             raw_file
         } else {
             File::create(dest).await?
         };
         file = tokio::io::BufWriter::with_capacity(BUF_WRITER_CAPACITY, raw_file);
+    }
+    if persist_checkpoint && let Some(lm) = &latched_last_modified {
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if let Err(e) = db.set_task_validator(task_id, etag, lm).await {
+            log_warn!(
+                "[download-single] task {} failed to refresh stored validator: {}",
+                task_id,
+                e
+            );
+        }
+    }
+    // 实际 GET 响应的命名证据（hint 模式唯一能看到 Content-Disposition 的地方）；
+    // 先写者胜，续传轮次重复调用无害。
+    if persist_checkpoint {
+        record_response_naming(db, task_id, &resp).await;
     }
 
     // 注：旧版本会从实际下载响应的 Content-Disposition 中提取"更好的文件名"，
@@ -10388,6 +10406,7 @@ mod single_resume_tests {
             "",
             "",
             is_resume,
+            None,
         )
         .await
         .map(|_| ());
@@ -11397,7 +11416,7 @@ mod single_resume_tests {
         let attempt = || {
             download_single(
                 "second", &url, &dest, 17, false, &client, &db, &NoopSink, &tx, &cancel, &limiter,
-                &spec, "", "", false,
+                &spec, "", "", false, None,
             )
         };
         assert!(matches!(
@@ -11410,7 +11429,7 @@ mod single_resume_tests {
         paused.cancel();
         let paused_result = download_single(
             "second", &url, &dest, 17, false, &client, &db, &NoopSink, &tx, &paused, &limiter,
-            &spec, "", "", false,
+            &spec, "", "", false, None,
         )
         .await;
         assert!(matches!(paused_result, Err(DownloadError::Cancelled)));
@@ -11465,7 +11484,7 @@ mod single_resume_tests {
         let attempt = || {
             download_single(
                 "t1", &url, &dest, 17, false, &client, &db, &NoopSink, &tx, &cancel, &limiter,
-                &spec, "", "", false,
+                &spec, "", "", false, None,
             )
         };
 
