@@ -136,7 +136,7 @@ export function SiteUserAgentRulesRow() {
           modalLocked={busy}
           onOpenChange={(open) => { if (!open) closeEditor() }}
           title={t(editor.index === null ? 'siteUserAgentAdd' : 'siteUserAgentEdit')}
-          footer={<ConfirmFooter okLabel={t('proxyRuleSave')} okDisabled={disabled || !editor.draft.domain.trim() || !editor.draft.userAgent.trim()} loading={busy} onCancel={closeEditor} onOk={() => void save()} />}
+          footer={<ConfirmFooter okLabel={t('proxyRuleSave')} okDisabled={disabled || !editor.draft.domain.trim() || !/[^ \t]/.test(editor.draft.userAgent)} loading={busy} onCancel={closeEditor} onOk={() => void save()} />}
         >
           <div className="flex flex-col gap-4">
             <FormField label={t('siteUserAgentDomain')} htmlFor={domainId}>

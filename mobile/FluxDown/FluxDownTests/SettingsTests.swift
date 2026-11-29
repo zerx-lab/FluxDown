@@ -494,12 +494,12 @@ struct ConfigEditorTests {
         var draft = SiteUserAgentRule(domain: "https://example.com", userAgent: "App/1")
         transport.pendingErrors = [HostError(.invalidArgument)]
         await #expect(throws: HostError(.invalidArgument)) {
-            try await SiteUserAgentRule.replaceList([draft], replacing: "", on: transport)
+            try await SiteUserAgentRule.replaceList([draft], replacing: "", on: transport) { true }
         }
         #expect(transport.config[key] == "")
 
         draft.domain = "example.com"
-        try await SiteUserAgentRule.replaceList([draft], replacing: "", on: transport)
+        try await SiteUserAgentRule.replaceList([draft], replacing: "", on: transport) { true }
         let raw = try #require(transport.config[key])
         #expect(try SiteUserAgentRule.decodeList(raw) == [draft])
     }
@@ -510,12 +510,12 @@ struct ConfigEditorTests {
         let draft = SiteUserAgentRule(domain: "example.com", userAgent: "App/1")
         transport.pendingErrors = [HostError(.conflict)]
         await #expect(throws: HostError(.conflict)) {
-            try await SiteUserAgentRule.replaceList([draft], replacing: "", on: transport)
+            try await SiteUserAgentRule.replaceList([draft], replacing: "", on: transport) { true }
         }
         let other = #"[{"domain":"other.example","includeSubdomains":false,"userAgent":"Other/1"}]"#
         transport.config[key] = other
         await #expect(throws: HostError(.conflict)) {
-            try await SiteUserAgentRule.replaceList([draft], replacing: "", on: transport)
+            try await SiteUserAgentRule.replaceList([draft], replacing: "", on: transport) { true }
         }
         #expect(transport.config[key] == other)
         #expect(transport.patches.count == 1)

@@ -1029,6 +1029,31 @@ mod tests {
                 [Some("Site-UA"), Some(DEFAULT_BROWSER_UA), Some("Queue-UA")],
             );
         }
+
+        let url = format!("http://probe.ua.test:{port}/pinned.bin");
+        let mut pinned = spec;
+        pinned.referrer = format!("http://probe.ua.test:{port}/");
+        pinned.pins.referrer = true;
+        pinned.site_user_agent_rules = crate::site_user_agent::Rules::parse(
+            &serde_json::json!([{
+                "domain": "probe.ua.test",
+                "includeSubdomains": false,
+                "userAgent": DEFAULT_BROWSER_UA,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let (info, adapted, _) = resolve_file_info_held(&client, &url, &pinned).await.unwrap();
+        assert_eq!(info.total_bytes, 4);
+        assert!(adapted.unwrap().temporary_adapted_user_agent);
+        assert_eq!(
+            hops(&log)
+                .iter()
+                .filter(|hop| hop.path == "/pinned.bin")
+                .map(|hop| hop.header("user-agent"))
+                .collect::<Vec<_>>(),
+            [Some(DEFAULT_BROWSER_UA), Some("Queue-UA")],
+        );
     }
 
     #[tokio::test]
@@ -1062,7 +1087,7 @@ mod tests {
         let (port, log) = serve(route).await;
         let url = format!("http://source.ua.test:{port}/f.bin");
         let client = client(port, &["source.ua.test", "payload.ua.test"]);
-        for preprobed in [false, true] {
+        for (preprobed, resume) in [(false, false), (true, false), (false, true)] {
             log.lock().unwrap().clear();
             let mut params = params_with_interceptor(&url, crate::intercept::noop())
                 .await
@@ -1072,6 +1097,7 @@ mod tests {
             params.client = client.clone();
             params.save_dir = dir.to_string_lossy().into_owned();
             params.segment_count = 1;
+            params.is_resume = resume;
             params.spec.site_user_agent_rules = crate::site_user_agent::Rules::parse(
                 r#"[{"domain":"payload.ua.test","includeSubdomains":false,"userAgent":"Site-UA"}]"#,
             )
@@ -1085,7 +1111,7 @@ mod tests {
                     adapted,
                     held: None,
                 }));
-            } else {
+            } else if !resume {
                 params.hint_file_size = 4;
             }
             let db = params.db.clone();
@@ -1094,13 +1120,24 @@ mod tests {
             run_download(params).await;
 
             let task = db.load_task_by_id(&task_id).await?.unwrap();
-            assert_eq!(task.status, 3, "preprobed={preprobed}: {}", task.error_message);
+            assert_eq!(
+                task.status, 3,
+                "preprobed={preprobed}, resume={resume}: {}",
+                task.error_message
+            );
             assert_eq!(tokio::fs::read(dir.join("f.bin")).await?.as_slice(), b"data");
             assert_eq!(
                 db.load_task_request_context(&task_id).await?.unwrap(),
                 original_context,
             );
             let seen = hops(&log);
+            if resume {
+                assert!(seen.iter().any(|hop| {
+                    hop.host == "payload.ua.test"
+                        && hop.header("range") == Some("bytes=0-0")
+                        && hop.header("user-agent") == Some("Site-UA")
+                }));
+            }
             let data: Vec<_> = seen
                 .iter()
                 .filter(|hop| {
@@ -1109,7 +1146,7 @@ mod tests {
                         && hop.header("range").is_none()
                 })
                 .collect();
-            assert_eq!(data.len(), 2, "preprobed={preprobed}");
+            assert_eq!(data.len(), 2, "preprobed={preprobed}, resume={resume}");
             assert_eq!(data[0].header("user-agent"), Some("Site-UA"));
             assert!(
                 data[1]
