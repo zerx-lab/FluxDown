@@ -55,6 +55,7 @@ import com.fluxdown.fluxui.material.FluxGlassKind
 import com.fluxdown.fluxui.material.fluxAccentSurface
 import com.fluxdown.fluxui.material.fluxGlass
 import com.fluxdown.fluxui.material.fluxGlow
+import com.fluxdown.fluxui.theme.FluxRailWidth
 import com.fluxdown.fluxui.theme.FluxScaleGroup
 import com.fluxdown.fluxui.theme.FluxText
 import com.fluxdown.fluxui.theme.FluxTheme
@@ -97,7 +98,7 @@ fun FluxRail(
     val type = FluxTheme.type
     Column(
         modifier
-            .width(272.dp)
+            .width(FluxRailWidth)
             .fillMaxHeight()
             .fluxGlass(FluxGlass.G1, RectangleShape, FluxBlur.Regular, FluxGlassKind.Real, canvasMix = 0.40f)
             .windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Top + WindowInsetsSides.Bottom))

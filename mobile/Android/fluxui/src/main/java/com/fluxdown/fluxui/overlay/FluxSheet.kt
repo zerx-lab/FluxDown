@@ -79,7 +79,6 @@ import com.fluxdown.fluxui.material.LocalFluxBackdrop
 import com.fluxdown.fluxui.material.fluxGlass
 import com.fluxdown.fluxui.theme.FluxText
 import com.fluxdown.fluxui.theme.FluxTheme
-import com.fluxdown.fluxui.theme.FluxWindowClass
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -138,7 +137,6 @@ fun FluxSheet(
 ) {
     val motion = FluxTheme.motion
     val haptics = FluxTheme.haptics
-    val windowClass = FluxTheme.windowClass
     val colors = FluxTheme.colors
     val progress = rememberOverlayProgress()
     val scope = rememberCoroutineScope()
@@ -241,7 +239,8 @@ fun FluxSheet(
                     val imeB = ime.getBottom(this)
                     val m12 = 12.dp.toPx()
                     val margin = m12 * (1f - f)
-                    val sheetW = if (windowClass == FluxWindowClass.Compact) {
+                    // Sheet 只需自身的宽度，不受下载页增减栏位的断点影响。
+                    val sheetW = if (w < 600.dp.roundToPx()) {
                         w - 2 * margin
                     } else {
                         min(w.toFloat(), 520.dp.toPx() + (640.dp.toPx() - 520.dp.toPx()) * f)

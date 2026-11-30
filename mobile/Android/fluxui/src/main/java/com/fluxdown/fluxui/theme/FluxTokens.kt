@@ -121,5 +121,23 @@ enum class FluxGlassMode { Blur, Solid }
 @Immutable
 data class FluxPerf(val glassMode: FluxGlassMode)
 
-/** 窗口尺寸档（§13.1）：compact < 600dp ≤ medium < 840dp ≤ expanded。 */
-enum class FluxWindowClass { Compact, Medium, Expanded }
+internal val FluxRailWidth = 272.dp
+
+/** 只有在给主列表留足空间后，才加入详情栏或侧栏。 */
+enum class FluxWindowClass(val detailPaneWidth: Dp) {
+    Compact(0.dp),
+    Medium(344.dp),
+    Expanded(460.dp);
+
+    companion object {
+        private val listMinWidth = 360.dp
+        private val mediumMinWidth = listMinWidth + Medium.detailPaneWidth
+        private val expandedMinWidth = FluxRailWidth + listMinWidth + Expanded.detailPaneWidth
+
+        internal fun forWidth(width: Dp): FluxWindowClass = when {
+            width >= expandedMinWidth -> Expanded
+            width >= mediumMinWidth -> Medium
+            else -> Compact
+        }
+    }
+}
