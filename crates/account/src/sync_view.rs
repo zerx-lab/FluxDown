@@ -1,40 +1,37 @@
-//! 同步页「同步范围」：渲染 `agent.sync.scope` 范围树（组 → 项 → 成员）、待处理项与变更记录，
+//! 同步页「同步范围」：云功能卡片里的范围摘要行（打开范围编辑器）、待处理项与变更记录，
 //! 并承载全部同步写操作（范围开关、集合策略、补填 / 接受 / 忽略、覆盖 / 恢复、撤销）。
 //!
-//! 数据只来自 agent：范围树、待处理与变更记录都是按需拉取的快照，状态（含计数）变化时整体重拉；
-//! 视图自身只保存展开 / 搜索等界面状态。范围树、待处理、变更记录的渲染与各自动作分在子模块。
+//! 数据只来自 agent：范围树、待处理与变更记录都是按需拉取的快照，状态（含计数）变化时整体重拉。
+//! 范围树不在卡片里展开，只给一行按组汇总；逐组配置在编辑器对话框里（`editor`）。
 
+mod editor;
 mod history;
 mod pending;
-mod tree;
-
-use std::collections::HashSet;
 
 use fluxdown_protocol::{
     ApplicationErrorCode, RpcErrorData, SyncBulkParams, SyncHistoryEntryDto, SyncLocalOnlyParams,
     SyncPendingDto, SyncPrefer, SyncScopeDto, SyncStatusDto, method,
 };
 use fluxdown_ui_components::{
-    ButtonVariant, ControlExt as _, FluxIcon, IconControlExt as _, button, humanize_field,
+    ButtonVariant, FluxIcon, IconControlExt as _, button, humanize_field,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight,
-    IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Window, div,
-    prelude::FluentBuilder as _,
+    Anchor, AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight, IntoElement,
+    ParentElement, Render, SharedString, Styled, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::{Disableable as _, Icon, h_flex, v_flex};
 
 use crate::dialogs::sync as sync_dialogs;
 use crate::errors::{ErrorContext, error_text};
 use crate::host::AccountHost;
-use crate::sync_scope::{Badge, BadgeTone, fill_field_label_key, key_label};
+use crate::pages::cloud_features::{row_icon, row_text};
+use crate::sync_scope::{Badge, BadgeTone, fill_field_label_key, key_label, scope_summary};
 use crate::ui::{self, NoticeTone};
-use crate::{AccountCommand, PortFuture, t};
+use crate::{AccountCommand, PortFuture, t, t_with};
 
 /// 覆盖 / 恢复两个批量操作；都先 `dryRun` 给出清单，确认后才真正执行。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,14 +65,11 @@ enum MenuAction {
 
 pub struct SyncScopeView {
     host: Entity<AccountHost>,
-    search: Entity<InputState>,
     scope: Option<SyncScopeDto>,
     pending: Vec<SyncPendingDto>,
     history: Vec<SyncHistoryEntryDto>,
     pending_open: bool,
     history_open: bool,
-    /// 展开的分组（`group:<id>`）与集合（集合范围键）。
-    expanded: HashSet<String>,
     error: Option<SharedString>,
     /// 上次观察到的同步状态：变化时重拉范围树。
     last_status: SyncStatusDto,
@@ -84,7 +78,6 @@ pub struct SyncScopeView {
     load_gen: u64,
     /// 变更记录相对时间刷新循环的代次：新一轮或记录收起后，旧循环在下次醒来时退出。
     history_tick: u64,
-    _search_subscription: Subscription,
 }
 
 fn malformed() -> RpcErrorData {
@@ -92,14 +85,7 @@ fn malformed() -> RpcErrorData {
 }
 
 impl SyncScopeView {
-    pub fn new(host: Entity<AccountHost>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let placeholder = t(host.read(cx).translator().read(cx), "syncScopeSearch");
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder.to_string()));
-        let _search_subscription = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        });
+    pub fn new(host: Entity<AccountHost>, cx: &mut Context<Self>) -> Self {
         cx.observe(&host, |this: &mut Self, host, cx| {
             let (status, stale) = {
                 let controller = &host.read(cx).controller;
@@ -114,38 +100,22 @@ impl SyncScopeView {
             cx.notify();
         })
         .detach();
-        let translator = host.read(cx).translator().clone();
-        cx.observe_in(
-            &translator,
-            window,
-            |this: &mut Self, translator, window, cx| {
-                let placeholder = translator.read(cx).text("syncScopeSearch").to_owned();
-                this.search.update(cx, |input, cx| {
-                    input.set_placeholder(placeholder, window, cx)
-                });
-                cx.notify();
-            },
-        )
-        .detach();
         let (last_status, was_stale) = {
             let controller = &host.read(cx).controller;
             (controller.sync_status().clone(), controller.is_stale())
         };
         let mut this = Self {
             host,
-            search,
             scope: None,
             pending: Vec::new(),
             history: Vec::new(),
             pending_open: false,
             history_open: false,
-            expanded: HashSet::new(),
             error: None,
             last_status,
             was_stale,
             load_gen: 0,
             history_tick: 0,
-            _search_subscription,
         };
         this.reload(cx);
         this
@@ -383,6 +353,43 @@ impl SyncScopeView {
             MenuAction::History => self.toggle_history(cx),
         }
     }
+
+    /// 打开同步范围编辑器对话框。
+    fn open_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity();
+        // 编辑器构造时读本视图：推迟到本次 update 结束，否则重入读实体会 panic。
+        window.defer(cx, move |window, cx| editor::open(&view, window, cx));
+    }
+
+    /// 摘要行副标题：按组汇总「N/M 组同步 · 部分同步 · 仅本机」；范围树未到时给说明文案。
+    fn summary_text(&self, translator: &Translator) -> SharedString {
+        let Some(scope) = &self.scope else {
+            return t(translator, "syncScopeDesc");
+        };
+        let summary = scope_summary(&scope.groups);
+        let total = summary.on + summary.mixed + summary.off;
+        let mut parts = vec![t_with(
+            translator,
+            "syncScopeSummary",
+            &[
+                ("synced", summary.on.to_string().as_str()),
+                ("total", total.to_string().as_str()),
+            ],
+        )];
+        for (count, key) in [
+            (summary.mixed, "syncScopeSummaryMixed"),
+            (summary.off, "syncScopeSummaryLocal"),
+        ] {
+            if count > 0 {
+                parts.push(t_with(
+                    translator,
+                    key,
+                    &[("count", count.to_string().as_str())],
+                ));
+            }
+        }
+        SharedString::from(parts.join(" · "))
+    }
 }
 
 // ───────────────────────── 渲染 ─────────────────────────
@@ -542,7 +549,6 @@ impl Render for SyncScopeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let translator = self.host.read(cx).translator().read(cx).clone();
         let tokens = active_theme(cx).tokens().clone();
-        let extended = active_theme(cx).extended().clone();
         let (disabled, pending_generation, pending_count) = {
             let controller = &self.host.read(cx).controller;
             let status = controller.sync_status();
@@ -552,8 +558,6 @@ impl Render for SyncScopeView {
                 status.pending_count,
             )
         };
-        let query = self.search.read(cx).value().to_string();
-        let rows = self.tree(&translator, &query, disabled, cx);
         let banner = pending_generation.then(|| self.generation_banner(&translator, disabled, cx));
         let pending = (pending_count > 0)
             .then(|| self.pending_section(&translator, pending_count, disabled, cx));
@@ -561,6 +565,29 @@ impl Render for SyncScopeView {
             .history_open
             .then(|| self.history_section(&translator, disabled, cx));
         let more = self.more_menu(&translator, disabled, cx);
+        let summary = h_flex()
+            .w_full()
+            .items_center()
+            .gap(tokens.spacing.md)
+            .child(row_icon(&tokens, FluxIcon::SlidersHorizontal, cx))
+            .child(row_text(
+                &tokens,
+                t(&translator, "syncScopeEntryTitle"),
+                self.summary_text(&translator),
+            ))
+            .child(
+                button(
+                    "sync-scope-manage",
+                    t(&translator, "manage"),
+                    ButtonVariant::Secondary,
+                    cx,
+                )
+                .disabled(self.scope.is_none())
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.open_editor(window, cx);
+                })),
+            )
+            .child(more);
         v_flex()
             .w_full()
             .gap(tokens.spacing.sm)
@@ -570,37 +597,8 @@ impl Render for SyncScopeView {
             .when_some(self.error.clone(), |column, error| {
                 column.child(ui::notice(NoticeTone::Danger, error, cx))
             })
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_start()
-                    .gap(tokens.spacing.md)
-                    .child(
-                        ui::group_heading(
-                            t(&translator, "syncScopeTitle"),
-                            Some(t(&translator, "syncScopeDesc")),
-                            cx,
-                        )
-                        .flex_1()
-                        .min_w_0(),
-                    )
-                    .child(more),
-            )
+            .child(summary)
             .when_some(pending, |column, pending| column.child(pending))
             .when_some(history, |column, history| column.child(history))
-            .child(
-                div().w_full().flex_none().child(
-                    Input::new(&self.search)
-                        .control(cx)
-                        .w_full()
-                        .cleanable(true)
-                        .prefix(
-                            Icon::new(FluxIcon::Search)
-                                .size(extended.icon.md)
-                                .text_color(extended.colors.text_tertiary),
-                        ),
-                ),
-            )
-            .children(rows)
     }
 }

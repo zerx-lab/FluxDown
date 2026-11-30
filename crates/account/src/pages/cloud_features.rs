@@ -79,7 +79,11 @@ pub(crate) fn render(
 }
 
 /// 行首图标块：`density.control` 见方的中性底 + `icon.lg` 图标。
-fn row_icon(tokens: &SemanticThemeTokens, icon: impl IconNamed, cx: &App) -> impl IntoElement {
+pub(crate) fn row_icon(
+    tokens: &SemanticThemeTokens,
+    icon: impl IconNamed,
+    cx: &App,
+) -> impl IntoElement {
     div()
         .size(active_theme(cx).density().control)
         .flex_none()
@@ -96,7 +100,7 @@ fn row_icon(tokens: &SemanticThemeTokens, icon: impl IconNamed, cx: &App) -> imp
 }
 
 /// 行标题（sm MEDIUM）+ 说明（xs 二级文字）。
-fn row_text(
+pub(crate) fn row_text(
     tokens: &SemanticThemeTokens,
     title: SharedString,
     subtitle: SharedString,

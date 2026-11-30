@@ -133,6 +133,29 @@ export interface SyncBadge {
   labelKey: string
 }
 
+/** 分组三态 → 导航 / 详情头上的状态徽标（与 GPUI `toggle_badge` 一致）。 */
+export const GROUP_STATE_BADGES: Readonly<Record<SyncGroupToggle, SyncBadge>> = {
+  sync: { tone: 'accent', labelKey: 'syncScopeStateOn' },
+  mixed: { tone: 'warning', labelKey: 'syncScopeMixed' },
+  local: { tone: 'neutral', labelKey: 'syncStateLocal' },
+}
+
+export interface SyncScopeSummary {
+  sync: number
+  mixed: number
+  local: number
+}
+
+/** 范围树按组汇总的组数：全部同步 / 部分同步 / 仅本机；没有可切换项的组不计。 */
+export function scopeSummary(groups: readonly SyncScopeGroupDto[]): SyncScopeSummary {
+  const summary: SyncScopeSummary = { sync: 0, mixed: 0, local: 0 }
+  for (const group of groups) {
+    const state = groupToggleState(group.items)
+    if (state !== null) summary[state] += 1
+  }
+  return summary
+}
+
 const PENDING_REASON_KEYS: Readonly<Record<string, string>> = {
   credentials: 'syncPendingCredentials',
   consent: 'syncPendingConsent',

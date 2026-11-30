@@ -64,7 +64,7 @@ describe('同步范围：协议与文案对齐', () => {
     const zh = await Bun.file(new URL(`${ROOT}assets/i18n/zh.json`, import.meta.url)).json()
     const files = [
       'syncScope.ts',
-      'SyncScopeSection.tsx',
+      'SyncScopeDialog.tsx',
       'SyncPreferDialog.tsx',
       'SyncPendingDialog.tsx',
       'SyncBulkDialog.tsx',

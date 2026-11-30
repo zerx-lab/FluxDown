@@ -1,6 +1,6 @@
 // 云功能：配置同步（agent.sync.*，状态来自快照、范围树来自 `agent.sync.scope`）+ 多设备协同在线数。
 
-import { MoreHorizontal, Network, RefreshCw } from 'lucide-react'
+import { MoreHorizontal, Network, RefreshCw, SlidersHorizontal } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { useState } from 'react'
 import { useT } from '../../../../i18n'
@@ -15,8 +15,8 @@ import { SyncBulkDialog } from './SyncBulkDialog'
 import type { SyncBulkMode } from './SyncBulkDialog'
 import { SyncHistoryDialog } from './SyncHistoryDialog'
 import { SyncPendingDialog } from './SyncPendingDialog'
-import { SyncScopeSection } from './SyncScopeSection'
-import { hostDeviceName } from './syncScope'
+import { SyncScopeDialog } from './SyncScopeDialog'
+import { hostDeviceName, scopeSummary } from './syncScope'
 import { syncPhase } from './syncPhase'
 import { useSyncSubtitle } from './syncSubtitle'
 
@@ -55,6 +55,18 @@ export function CloudFeaturesCard({
   const [bulk, setBulk] = useState<SyncBulkMode | null>(null)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [pendingOpen, setPendingOpen] = useState(false)
+  const [scopeOpen, setScopeOpen] = useState(false)
+  const summary = scope.data === null ? null : scopeSummary(scope.data.groups)
+  const summaryText =
+    summary === null
+      ? t('syncScopeDesc')
+      : [
+          t('syncScopeSummary', { synced: summary.sync, total: summary.sync + summary.mixed + summary.local }),
+          summary.mixed > 0 ? t('syncScopeSummaryMixed', { count: summary.mixed }) : null,
+          summary.local > 0 ? t('syncScopeSummaryLocal', { count: summary.local }) : null,
+        ]
+          .filter((part): part is string => part !== null)
+          .join(' · ')
 
   const run = async (action: () => Promise<unknown>) => {
     try {
@@ -120,6 +132,20 @@ export function CloudFeaturesCard({
             </Button>
           </div>
         ) : null}
+        {active ? (
+          <div className="flex items-center gap-3 px-3 py-2">
+            <RowIcon icon={SlidersHorizontal} />
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <div className="text-sm font-medium text-foreground">{t('syncScopeEntryTitle')}</div>
+              <div className="truncate text-xs text-muted-foreground" title={summaryText}>
+                {summaryText}
+              </div>
+            </div>
+            <Button disabled={scope.data === null} onClick={() => setScopeOpen(true)}>
+              {t('manage')}
+            </Button>
+          </div>
+        ) : null}
         {active && pendingCount > 0 ? (
           <div className="flex items-center gap-3 px-3 py-2">
             <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -131,7 +157,6 @@ export function CloudFeaturesCard({
             </Button>
           </div>
         ) : null}
-        {active ? <SyncScopeSection scope={scope.data} disabled={disabled} /> : null}
         <div className="flex items-center gap-3 px-3 py-2">
           <RowIcon icon={Network} />
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -149,6 +174,7 @@ export function CloudFeaturesCard({
           ) : null}
         </div>
       </Card>
+      <SyncScopeDialog open={active && scopeOpen} scope={scope.data} disabled={disabled} onClose={() => setScopeOpen(false)} />
       <SyncPendingDialog open={pendingOpen} sync={sync} disabled={disabled} onClose={() => setPendingOpen(false)} />
       <SyncHistoryDialog open={historyOpen} sync={sync} disabled={disabled} onClose={() => setHistoryOpen(false)} />
       <SyncBulkDialog mode={bulk} onClose={() => setBulk(null)} />

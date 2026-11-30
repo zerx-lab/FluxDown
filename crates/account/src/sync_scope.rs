@@ -11,8 +11,8 @@ use fluxdown_protocol::sync_collections::{
     collection_scope_of,
 };
 use fluxdown_protocol::{
-    ErrorReason, SyncGroup, SyncPendingDto, SyncPendingKind, SyncScopeItemDto, SyncScopeItemState,
-    SyncStatusDto,
+    ErrorReason, SyncGroup, SyncPendingDto, SyncPendingKind, SyncScopeGroupDto, SyncScopeItemDto,
+    SyncScopeItemState, SyncStatusDto,
 };
 
 /// 协议分组 → 标题 i18n 键（顺序即协议顺序；新增分组必须在此登记，测试会拦截遗漏）。
@@ -348,6 +348,47 @@ pub(crate) fn keys_to_set(items: &[SyncScopeItemDto], synced: bool) -> Vec<Strin
 #[must_use]
 pub(crate) fn toggle_target(state: Toggle) -> bool {
     state != Toggle::On
+}
+
+/// 分组三态 → 导航 / 详情头上的状态徽标（与 Web `GROUP_STATE_BADGES` 一致）。
+#[must_use]
+pub(crate) fn toggle_badge(state: Toggle) -> Badge {
+    match state {
+        Toggle::On => Badge {
+            key: "syncScopeStateOn",
+            tone: BadgeTone::Info,
+        },
+        Toggle::Mixed => Badge {
+            key: "syncScopeMixed",
+            tone: BadgeTone::Warning,
+        },
+        Toggle::Off => Badge {
+            key: "syncStateLocal",
+            tone: BadgeTone::Neutral,
+        },
+    }
+}
+
+/// 范围树按组汇总的组数：全部同步 / 部分同步 / 仅本机；没有可切换项的组不计。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ScopeSummary {
+    pub on: usize,
+    pub mixed: usize,
+    pub off: usize,
+}
+
+#[must_use]
+pub(crate) fn scope_summary(groups: &[SyncScopeGroupDto]) -> ScopeSummary {
+    let mut summary = ScopeSummary::default();
+    for group in groups {
+        match toggle_state(&group.items) {
+            Some(Toggle::On) => summary.on += 1,
+            Some(Toggle::Mixed) => summary.mixed += 1,
+            Some(Toggle::Off) => summary.off += 1,
+            None => {}
+        }
+    }
+    summary
 }
 
 /// 按显示名过滤范围树：项名命中则整棵保留，否则只保留命中的后代。空查询原样返回。

@@ -102,7 +102,7 @@ impl AccountView {
                     this.commit_endpoint_input(value, window, cx);
                 }
             });
-        let sync_scope = cx.new(|cx| SyncScopeView::new(host.clone(), window, cx));
+        let sync_scope = cx.new(|cx| SyncScopeView::new(host.clone(), cx));
         let mut this = Self {
             translator,
             host,
