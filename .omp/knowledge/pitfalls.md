@@ -311,6 +311,10 @@
 - **本机主机是进程级单例，多个会话共享**：测试里两个场景必须串行（`@Suite(.serialized)`）；仅用于发 RPC 的会话要把 `signals` 流读干净，否则快照 / 事件在会话存活期间无限堆积 → `mobile/FluxDown/FluxKit/Tests/FluxBridgeTests/LocalHostSmokeTests.swift`、`mobile/FluxDown/FluxDown/Features/Devices/HostPairingFlow.swift`。
 - **build-core.sh 失败时旧的 xcframework / Swift 绑定原样留着，Xcode 报的是绑定陈旧（如 `Mapping.swift` 找不到新 DTO 字段 `urlPattern`），根因在 Rust 交叉编译**：先看 build-core.sh 的输出。`libc` 钉在 `native/engine/Cargo.toml`；CI `ios-core` 按两种 flavor 做 `aarch64-apple-ios` check，`cargo update` 抬版本会在合入前失败 → `native/engine/Cargo.toml`（libc 注释）、`.github/workflows/ci.yml::ios-core`。
 
+## FluxCloud（同级仓）
+
+- **Postgres `ON CONFLICT … DO UPDATE SET col = col + n` 的列名必须带表名，SQLite 单测测不出**：裸列名在 PG 与 `EXCLUDED` 歧义（`column reference "visits" is ambiguous`），SQLite 照常通过；合作链接来源统计上线后每次上报 500、计数恒为 0（且 500 前已占 30 分钟计数窗口，之后的访问只回落地页不计数，表象是「访问了数字不变」）。sea-query 写 `Expr::col((Entity, Column)).add(n)`，不写 `Expr::col(Column)`；新增或改动 upsert 自增必须跑对应 `postgres_*` 冒烟（`FLUXCLOUD_TEST_PG_URL=… cargo test -p fluxcloud-server postgres_ -- --ignored`）→ `FluxCloud/server/crates/server/src/site_traffic.rs::bump_daily`、回归 `postgres_traffic_concurrent_hits_are_counted_exactly`。线上排查：cloud 日志只写「数据库错误」，真实 SQL 错误看 PG 容器日志（`docker logs 1Panel-postgresql-UnJJ`）。
+
 ## 构建与发布
 
 另见 AGENTS.md §4：`profile.release` 不设 `panic="abort"`、headless Web UI 编译期内嵌、iOS 依赖 dualstack-sockets 补丁。
