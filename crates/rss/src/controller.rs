@@ -1,6 +1,6 @@
 //! RSS 订阅和条目的投影、异步加载防串源与动作端口。
 
-use crate::{PortFuture, RssPort};
+use crate::{PortFuture, RssPort, sync::SyncProjection};
 use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, DaemonEvent, DaemonSnapshot, PluginDto, QueueDto, RssItemDto,
     RssSourceDto, ServiceEvent, WsServerMsg, method,
@@ -38,6 +38,8 @@ pub struct RssController {
     pub(crate) read_busy: bool,
     pub(crate) delete_busy: bool,
     pub(crate) stale: bool,
+    /// 云同步在订阅上的呈现：已同步标记与待补填草稿。
+    pub(crate) sync: SyncProjection,
 }
 
 impl RssController {
@@ -60,11 +62,13 @@ impl RssController {
             read_busy: false,
             delete_busy: false,
             stale: true,
+            sync: SyncProjection::default(),
         }
     }
 
     pub fn replace_snapshot(&mut self, snapshot: &AgentSnapshot) {
         self.absorb_snapshot(&snapshot.daemon);
+        self.sync.set_status(&snapshot.sync);
         self.stale = !snapshot.daemon_connected;
     }
 
@@ -238,6 +242,10 @@ impl RssController {
                     }
                 }
                 changed
+            }
+            AgentEvent::SyncChanged(sync) => {
+                self.sync.set_status(sync);
+                true
             }
             _ => false,
         }

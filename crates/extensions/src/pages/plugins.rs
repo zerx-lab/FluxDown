@@ -7,7 +7,7 @@ use std::{
     time::Instant,
 };
 
-use fluxdown_protocol::{InstalledPlugin, MarketEntryDto, PluginDto, PrivatePluginListDto};
+use fluxdown_protocol::{InstalledPlugin, MarketEntryDto, PluginDto, PrivatePluginListDto, method};
 use fluxdown_ui_components::{
     BusyExt as _, BusyHold, ControlExt as _, FluxIcon, IconControlExt as _, card, form, form_field,
     input_with_action, tabular_numbers, toast, tooltip_view,
@@ -32,6 +32,7 @@ use gpui_component::{
 use super::{
     Frame,
     private_plugins::{expiry_date, parse_private_list},
+    sync_consent::{self, SyncConsentUi},
 };
 use crate::{
     ExtensionsTab, ExtensionsView, PluginViewSlot,
@@ -104,6 +105,8 @@ pub(crate) struct PluginsUi {
     pub awaiting_consent: HashMap<String, Option<ConfirmedSets>>,
     /// 市场安装在途时用户已确认的（权限，主机），按插件 id。
     pub market_confirmed: HashMap<String, ConfirmedSets>,
+    /// 其他设备同步来、等待本机授权的插件（置顶并提示）。
+    pub sync_consent: SyncConsentUi,
 }
 
 pub(crate) struct MarketUi {
@@ -156,6 +159,7 @@ impl ExtensionsView {
         self.ensure_market_loaded(window, cx);
         self.ensure_favorites_loaded(window, cx);
         self.ensure_private_loaded(window, cx);
+        self.ensure_sync_consent(cx);
         let search = self.ensure_market_search(window, cx);
         self.schedule_ready_consents(window, cx);
         let query = search.read(cx).value().to_string();
@@ -188,9 +192,12 @@ impl ExtensionsView {
             .iter()
             .map(|entry| (entry.plugin_id.as_str(), entry))
             .collect::<HashMap<_, _>>();
-        let installed = plugins
-            .iter()
-            .enumerate()
+        let sync_status = self.controller.sync_status();
+        let sync_waiting = self.plugins.sync_consent.waiting(sync_status);
+        let sync_waiting_count = sync_consent::waiting_count(plugins, sync_waiting);
+        let installed = sync_consent::display_order(plugins, sync_waiting)
+            .into_iter()
+            .map(|index| (index, &plugins[index]))
             .map(|(index, plugin)| {
                 // 私有商店安装的插件只对账私有目录（更新 / 撤回），公开目录对它不可见。
                 let id = plugin.identity.as_str();
@@ -260,6 +267,17 @@ impl ExtensionsView {
             })
             .children(self.render_install_area(frame, cx))
             .children(self.render_resolver_conflicts(frame, cx))
+            .when(sync_waiting_count > 0, |this| {
+                this.child(ui::status_line(
+                    FluxIcon::Cloud,
+                    frame.extended.colors.warning,
+                    translator.text_with(
+                        "syncConsentPendingHint",
+                        &[("count", &sync_waiting_count.to_string())],
+                    ),
+                    frame,
+                ))
+            })
             .child(if installed.is_empty() {
                 ui::empty_state(
                     FluxIcon::Package,
@@ -306,6 +324,35 @@ impl ExtensionsView {
                     )),
             )
             .child(self.render_market(&search, &query, &installed_by_id, frame, cx))
+    }
+
+    /// 同步状态变过之后重新拉取待处理项里「等待授权」的插件；渲染中只做判定与派发。
+    fn ensure_sync_consent(&mut self, cx: &mut Context<Self>) {
+        let status = self.controller.sync_status();
+        if !self
+            .plugins
+            .sync_consent
+            .needs_load(status, self.controller.is_stale())
+        {
+            return;
+        }
+        let status = status.clone();
+        self.plugins.sync_consent.begin_load();
+        let future = self
+            .controller
+            .port()
+            .call(method::AGENT_SYNC_PENDING, serde_json::json!({}));
+        cx.spawn(async move |this, cx| {
+            let result = future.await;
+            let Ok(()) = this.update(cx, |this, cx| {
+                this.plugins.sync_consent.absorb(status, result);
+                cx.notify();
+            }) else {
+                // 扩展视图已释放，结束回调，不再更新状态。
+                return;
+            };
+        })
+        .detach();
     }
 
     fn ensure_market_search(
@@ -1923,6 +1970,7 @@ impl ExtensionsView {
         };
         let mut detail = PluginDetail::from_plugin(plugin);
         detail.stale = self.controller.is_stale();
+        detail.sync_enabled = self.controller.sync_status().enabled;
         let translator = self.translator.read(cx).clone();
         let choices = plugin_choices(self.controller.plugins());
         let audit_translator = self.translator.clone();

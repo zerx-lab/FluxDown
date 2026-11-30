@@ -198,7 +198,7 @@ struct DownloadPage: View {
             }
             return .init(id: String(preset), label: L(key))
         } + [.init(id: SettingsRetention.customID, label: L("retentionCustom"))]
-        SettingsTrailingLayout(title: L(row.titleKey), detail: L(row.detailKey), synced: row.item.isSynced) {
+        SettingsTrailingLayout(title: L(row.titleKey), detail: L(row.detailKey), synced: row.item.isSynced, syncKeys: row.item.syncKeys) {
             Picker(L(row.titleKey), selection: Binding(
                 get: { effective },
                 set: { pickRetention($0, key: row.configKey, current: days) }
@@ -279,7 +279,7 @@ struct DownloadPage: View {
                 }
             }
         )) {
-            SettingsText(title: L(row.titleKey), detail: L(row.detailKey), synced: row.item.isSynced)
+            SettingsText(title: L(row.titleKey), detail: L(row.detailKey), synced: row.item.isSynced, syncKeys: row.item.syncKeys)
         }
         .tint(Color.fdToggleOn)
         .settingsRow(row.id, failureKey: row.configKey)
@@ -313,7 +313,7 @@ struct DownloadPage: View {
             let options: [ConfigPickerRow.Option] = [.init(id: uaDefault, label: L("userAgentPresetDefault"))]
                 + uaPresets.map { .init(id: $0.id, label: L($0.labelKey)) }
                 + [.init(id: uaCustom, label: L("userAgentPresetCustom"))]
-            SettingsTrailingLayout(title: L("userAgent"), detail: L("userAgentDesc"), synced: true) {
+            SettingsTrailingLayout(title: L("userAgent"), detail: L("userAgentDesc"), synced: true, syncKeys: SettingsCatalog.syncKeys(for: key)) {
                 Picker(L("userAgent"), selection: Binding(get: { effective }, set: { pickUA($0, key: key) })) {
                     ForEach(options) { Text($0.label).tag($0.id) }
                 }

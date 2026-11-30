@@ -489,7 +489,7 @@ private fun GlassSectionScope.saveRows(ctx: SettingsCtx, shown: Set<String>, onB
                 FluxFieldRow(
                     title = str(R.string.defaultSaveDir),
                     subtitle = str(R.string.defaultSaveDirDesc),
-                    cloud = ctx.synced("default_save_dir"),
+                    cloud = ctx.cloud("default_save_dir"),
                 ) {
                     if (ctx.isLocalHost) {
                         LocalSaveDirPicker(ctx)
@@ -693,7 +693,7 @@ private fun GlassSectionScope.retentionRows(
                 subtitle = str(R.string.completedRecordRetentionDesc),
                 value = options.firstOrNull { it.value == effective }?.label,
                 chevron = true,
-                cloud = ctx.synced(RETENTION_KEY),
+                cloud = ctx.cloud(RETENTION_KEY),
                 enabled = !ctx.readOnly,
                 onClick = {
                     ctx.openPicker(
@@ -855,7 +855,7 @@ private fun GlassSectionScope.advancedRows(
                 subtitle = str(R.string.userAgentDesc),
                 value = options.firstOrNull { it.value == effective }?.label,
                 chevron = true,
-                cloud = ctx.synced(key),
+                cloud = ctx.cloud(key),
                 enabled = !ctx.readOnly,
                 onClick = {
                     ctx.openPicker(
@@ -880,7 +880,7 @@ private fun GlassSectionScope.advancedRows(
     if (effective == UA_CUSTOM) {
         row {
             SettingRowBox(ctx, "download.userAgent.custom", key) {
-                FluxFieldRow(title = str(R.string.userAgentPresetCustom), cloud = ctx.synced(key)) {
+                FluxFieldRow(title = str(R.string.userAgentPresetCustom), cloud = ctx.cloud(key)) {
                     CommitTextField(
                         value = current,
                         onCommit = { ctx.editor.set(key, it.trim()) },

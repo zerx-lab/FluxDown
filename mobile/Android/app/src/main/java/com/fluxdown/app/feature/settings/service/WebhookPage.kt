@@ -29,6 +29,10 @@ import com.fluxdown.app.feature.settings.SettingsSearchContext
 import com.fluxdown.app.feature.settings.SettingsPageFrame
 import com.fluxdown.app.feature.settings.flowItem
 import com.fluxdown.app.feature.settings.rememberLastNonNull
+import com.fluxdown.app.feature.settings.account.SyncDraftsSection
+import com.fluxdown.app.feature.settings.account.SyncMemberBadge
+import com.fluxdown.app.feature.settings.account.SyncMemberTag
+import com.fluxdown.app.feature.settings.account.rememberSyncCollectionMarks
 import com.fluxdown.app.feature.settings.settingsFocus
 import com.fluxdown.app.i18n.str
 import com.fluxdown.app.nav.LocalNavigator
@@ -36,6 +40,7 @@ import com.fluxdown.app.shell.hostState
 import com.fluxdown.core.model.Queue
 import com.fluxdown.core.protocol.HostCapability
 import com.fluxdown.core.protocol.HostSection
+import com.fluxdown.core.protocol.SyncMemberKey
 import com.fluxdown.core.protocol.WebhookDelivery
 import com.fluxdown.core.protocol.WebhookEndpoint
 import com.fluxdown.core.protocol.WebhookEvent
@@ -93,6 +98,7 @@ private const val VISIBLE_DELIVERIES = 50
 private const val KEY_UNAVAILABLE = "unavailable"
 private const val KEY_BANNER = "banner"
 private const val KEY_ENDPOINTS = "endpoints"
+private const val KEY_DRAFTS = "sync-drafts"
 private const val KEY_LOG = "log"
 
 internal const val ID_ENDPOINTS = "webhook.endpoints"
@@ -121,6 +127,7 @@ internal fun WebhookPage() {
     val nav = LocalNavigator.current
     val overlays = LocalFluxOverlays.current
     val controller = rememberWebhookController()
+    val syncMarks = rememberSyncCollectionMarks(SyncMemberKey.WEBHOOK_ENDPOINTS_SCOPE)
     val hostState = hostState()
     val available by remember { derivedStateOf { hostState.value.has(HostCapability.daemonWebhooks) } }
     val readOnly by remember { derivedStateOf { hostState.value.isReadOnly } }
@@ -129,7 +136,8 @@ internal fun WebhookPage() {
     val queues by remember { derivedStateOf { hostState.value.queues } }
     val endpoints = remember(rawConfig) { WebhookEndpoint.parseList(rawConfig) }
     val log = remember(rawLog) { WebhookDelivery.parseList(com.fluxdown.core.protocol.Json.parseOrNull(rawLog)) }
-    val blank = isWebhookPageBlank(endpoints, log)
+    val hasDrafts = syncMarks.drafts.isNotEmpty()
+    val blank = isWebhookPageBlank(endpoints, log) && !hasDrafts
 
     var editor by remember { mutableStateOf<EditorTarget?>(null) }
     var detail by remember { mutableStateOf<WebhookDelivery?>(null) }
@@ -211,6 +219,11 @@ internal fun WebhookPage() {
             }
             return@SettingsPageFrame
         }
+        if (hasDrafts) {
+            flowItem(1, gate, KEY_DRAFTS) {
+                SyncDraftsSection(marks = syncMarks, icon = FluxIcons.Webhook)
+            }
+        }
         flowItem(1, gate, KEY_ENDPOINTS) {
             Box(Modifier.settingsFocus(ID_ENDPOINTS)) {
                 GlassSection(title = str(R.string.notifyGroupWebhook), footer = str(R.string.webhookSemantics)) {
@@ -224,6 +237,7 @@ internal fun WebhookPage() {
                             EndpointRow(
                                 endpoint = endpoint,
                                 latest = com.fluxdown.core.protocol.latestWebhookDelivery(log, endpoint.id),
+                                syncBadge = syncMarks.badge(endpoint.id),
                                 controller = controller,
                                 readOnly = readOnly,
                                 onEdit = { editor = EditorTarget(endpoint, isNew = false, nonce = System.nanoTime()) },
@@ -331,6 +345,7 @@ internal fun WebhookPage() {
         openPicker = { picker = it },
         onDismiss = { editor = null },
     )
+    syncMarks.Sheets()
     DeliveryDetailSheet(delivery = detail, onDismiss = { detail = null })
     // 选择器最后挂载：叠在编辑器之上。
     PickerSheetHost(picker = picker, onDismiss = { picker = null })
@@ -346,6 +361,7 @@ private fun EndpointRow(
     readOnly: Boolean,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    syncBadge: SyncMemberBadge?,
 ) {
     val context = LocalContext.current
     val overlays = LocalFluxOverlays.current
@@ -381,7 +397,10 @@ private fun EndpointRow(
                     "detail" to latest.error.ifEmpty { webhookHttpStatus(context, latest.statusCode) },
                 ) to c.coralText
             }
-            FluxText(healthText, style = type.sm, color = healthColor)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                FluxText(healthText, style = type.sm, color = healthColor, modifier = Modifier.weight(1f, fill = false))
+                if (syncBadge != null) SyncMemberTag(syncBadge)
+            }
             if (report != null) {
                 FluxText(report.text, style = type.sm, color = if (report.success) c.mintText else c.coralText)
             }

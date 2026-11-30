@@ -1077,6 +1077,9 @@ pub(crate) async fn finalize_device_identity(
     let before = state.account_uid.clone();
     state.adopt_session_account();
     changed |= state.account_uid != before;
+    // 旧 `local_only_keys` 迁入逐项同步选择，并按新目录重推 `local_only_keys` 投影。
+    changed |= !state.sync_choices_migrated;
+    state.refresh_sync_projection();
     if changed {
         store.save(state).await?;
     }

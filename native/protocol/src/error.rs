@@ -212,6 +212,12 @@ pub enum ErrorReason {
     CloudThemeNameTaken,
     /// 主题市场：配色与另一个已公开主题雷同（超过 80% 的颜色参数相同）。
     CloudThemeTooSimilar,
+    /// 云同步补填：请求头格式不正确（须为「名称: 值」行或字符串值的 JSON 对象）。
+    SyncInvalidHeaders,
+    /// 云同步补填：缺少必填的凭据，`field` 为缺少的字段名。
+    SyncCredentialRequired,
+    /// 云同步补填：本设备的下载服务不支持该类内容（版本过旧或功能未编入），无法创建。
+    SyncFeatureMissing,
     /// 对端发送了本端不认识的原因。
     #[serde(other)]
     Unknown,

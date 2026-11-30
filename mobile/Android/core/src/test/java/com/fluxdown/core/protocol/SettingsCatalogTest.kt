@@ -13,10 +13,72 @@ class SettingsCatalogTest {
 
     @Test
     fun syncCatalogMatchesRustSpecCount() {
-        // SYNC_SETTING_SPECS（native/protocol/src/settings.rs）：52 个 daemon 键（含 20 个 bt.guard.*）+ 30 个偏好键 + 1 个集合范围键 = 83
-        assertEquals(52, SettingsCatalog.daemonSyncNames.size)
-        assertEquals(30, SettingsCatalog.syncedPreferenceKeys.size)
+        // SYNC_SETTING_SPECS（native/protocol/src/settings.rs，目录代次 2）：92 个 daemon 键（含 20 个 bt.guard.*）+ 39 个偏好键
+        // + 1 个自定义主题范围键 + 4 个集合范围键（SyncMemberKey.scopes）= 136
+        assertEquals(92, SettingsCatalog.daemonSyncNames.size)
+        assertEquals(39, SettingsCatalog.syncedPreferenceKeys.size)
         assertEquals(SettingsCatalog.daemonSyncNames.size, SettingsCatalog.syncNameToDaemonKey.size)
+        assertEquals(
+            136,
+            SettingsCatalog.daemonSyncNames.size + SettingsCatalog.syncedPreferenceKeys.size + 1 + SyncMemberKey.scopes.size,
+        )
+    }
+
+    @Test
+    fun generationTagsSplitTheCatalog() {
+        assertEquals(52, SettingsCatalog.daemonSyncNamesGen1.size)
+        assertEquals(40, SettingsCatalog.daemonSyncNamesGen2.size)
+        assertEquals(SettingsCatalog.daemonSyncNames.keys, SettingsCatalog.daemonSyncNamesGen1.keys + SettingsCatalog.daemonSyncNamesGen2.keys)
+        assertTrue(SettingsCatalog.daemonSyncNamesGen1.keys.intersect(SettingsCatalog.daemonSyncNamesGen2.keys).isEmpty())
+        assertEquals(20, SettingsCatalog.daemonSyncNamesGen1.keys.count { it.startsWith("bt_guard_") })
+        assertFalse(SettingsCatalog.isGeneration2("download.max_concurrent_tasks"))
+        assertFalse(SettingsCatalog.isGeneration2("download.notify_on_complete"))
+        assertFalse(SettingsCatalog.isGeneration2("bt.guard.client_rules"))
+        assertTrue(SettingsCatalog.isGeneration2("proxy.rules"))
+        assertTrue(SettingsCatalog.isGeneration2("bt.upload_slots"))
+        assertTrue(SettingsCatalog.isGeneration2("desktop.notify_on_fail"))
+        assertTrue(SettingsCatalog.isGeneration2("download.user_agent_presets"))
+    }
+
+    @Test
+    fun generation1DaemonKeysRouteThroughPreferencesAndGeneration2KeysThroughDaemonConfig() {
+        val result = SettingsWritePlan.make(
+            mapOf(
+                "max_concurrent_tasks" to "8",
+                "proxy_mode" to "manual",
+                "proxy_port" to "8080",
+                "proxy_rules" to "[]",
+                "bt_upload_slots" to "4",
+                "bt_proxy_enabled" to "true",
+                "file_exists_behavior" to "ask",
+                "component_mirror_base" to "https://mirror.example/",
+                "proxy_password" to "secret",
+                "default_save_dir" to "/x",
+            ),
+        )
+        val plan = (result as SettingsWritePlan.Result.Ok).plan
+        // 第 1 代同步键走偏好通道；第 2 代键（旧主机不认）与目录外的键一起走 daemon.config.patch，值是 wire 字符串。
+        assertEquals(JsonValue.of(8L), plan.syncedPreferences["download.max_concurrent_tasks"])
+        assertEquals(setOf("max_concurrent_tasks"), plan.syncedDaemonKeys.values.toSet())
+        assertEquals(
+            mapOf(
+                "proxy_mode" to "manual",
+                "proxy_port" to "8080",
+                "proxy_rules" to "[]",
+                "bt_upload_slots" to "4",
+                "bt_proxy_enabled" to "true",
+                "file_exists_behavior" to "ask",
+                "component_mirror_base" to "https://mirror.example",
+                "proxy_password" to "secret",
+                "default_save_dir" to "/x",
+            ),
+            plan.daemon,
+        )
+        assertTrue(SettingsCatalog.isSynced("proxy_mode"))
+        assertTrue(SettingsCatalog.isSynced("desktop.notify_on_fail"))
+        assertFalse(SettingsCatalog.isSynced("proxy_password"))
+        assertTrue(SettingsCatalog.isSynced("proxy_rules"))
+        assertEquals("proxy.rules", SettingsCatalog.daemonSyncNames["proxy_rules"])
     }
 
     @Test
@@ -127,14 +189,14 @@ class SettingsCatalogTest {
             mapOf(
                 "max_concurrent_tasks" to "8",
                 "bt_seed_ratio_limit" to "1.5",
-                "proxy_mode" to "manual",
+                "default_save_dir" to "/x",
                 "download.keep_awake" to "true",
                 "download.silent_auto_category" to "true",
                 "download.silent_skip_selection" to "1",
             ),
         )
         val plan = (result as SettingsWritePlan.Result.Ok).plan
-        assertEquals(mapOf("proxy_mode" to "manual"), plan.daemon)
+        assertEquals(mapOf("default_save_dir" to "/x"), plan.daemon)
         assertEquals(JsonValue.of(8L), plan.syncedPreferences["download.max_concurrent_tasks"])
         assertEquals(JsonValue.of(1.5), plan.syncedPreferences["bt.seed_ratio_limit"])
         assertEquals(JsonValue.True, plan.syncedPreferences["download.keep_awake"])
@@ -176,5 +238,22 @@ class SettingsCatalogTest {
         assertEquals("3", SettingsCatalog.wireFromJson(JsonValue.Num("3")))
         assertEquals("1.5", SettingsCatalog.wireFromJson(JsonValue.Num("1.50")))
         assertEquals(null, SettingsCatalog.wireFromJson(JsonValue.Arr(emptyList())))
+    }
+}
+
+class SettingsCatalogSyncKeyTest {
+    @Test
+    fun syncKeyMapsDaemonAndPreferenceKeysAndSkipsTheRest() {
+        assertEquals("download.max_concurrent_tasks", SettingsCatalog.syncKey("max_concurrent_tasks"))
+        assertEquals("proxy.mode", SettingsCatalog.syncKey("proxy_mode"))
+        assertEquals("desktop.notify_on_fail", SettingsCatalog.syncKey("desktop.notify_on_fail"))
+        assertEquals("appearance.custom_themes.my-theme", SettingsCatalog.syncKey("appearance.custom_themes.my-theme"))
+        assertNull(SettingsCatalog.syncKey("proxy_password"))
+        assertNull(SettingsCatalog.syncKey(SettingsCatalog.customThemesScopeKey))
+        // 有同步键的 UI 键与 isSynced 一致。
+        for (key in SettingsCatalog.daemonSyncNames.keys + SettingsCatalog.syncedPreferenceKeys) {
+            assertTrue(key, SettingsCatalog.isSynced(key))
+            assertNotNull(key, SettingsCatalog.syncKey(key))
+        }
     }
 }

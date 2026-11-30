@@ -94,7 +94,7 @@ struct SettingsBtEd2kTests {
         #expect(BtSettingsRow.allCases.allSatisfy { $0.section.tab == $0.tab })
     }
 
-    @Test func newConnectionKeysAreDeviceLocalWithContractDefaults() {
+    @Test func connectionKeysHaveContractDefaultsAndGenerationTwoSyncScope() {
         let defaults: [String: String] = [
             "bt_enable_lsd": "true", "bt_utp_congestion": "ledbat", "bt_max_connections": "0",
             "bt_max_connections_per_torrent": "512", "bt_enable_webseed": "true",
@@ -102,10 +102,15 @@ struct SettingsBtEd2kTests {
             "bt_proxy_enabled": "false", "bt_proxy_source": "manual", "bt_proxy_peers": "true", "bt_i2p_enabled": "false",
             "bt_i2p_sam_host": "127.0.0.1", "bt_i2p_sam_port": "7656", "bt_i2p_mixed": "false",
         ]
+        // 第 2 代默认同步的连接项；其余（并发 / 代理 / I2P）默认本机专属，SAM 地址不进目录。
+        let syncedByDefault: Set<String> = [
+            "bt_enable_lsd", "bt_utp_congestion", "bt_enable_webseed", "bt_announce_all_tiers", "bt_announce_all_trackers",
+        ]
         for (key, value) in defaults {
             #expect(SettingsCatalog.defaultWire(key) == value, "\(key)")
-            #expect(!SettingsCatalog.isSynced(key), "\(key)")
+            #expect(SettingsCatalog.isSynced(key) == syncedByDefault.contains(key), "\(key)")
         }
+        #expect(SettingsCatalog.daemonSyncNames["bt_i2p_sam_host"] == nil && SettingsCatalog.daemonSyncNames["bt_i2p_sam_port"] == nil)
         #expect(BtSettingsRow.maxConnections.range == 0 ... 65_535)
         #expect(BtSettingsRow.maxConnectionsPerTorrent.range == 1 ... 4_096)
         #expect(BtSettingsRow.i2pSamPort.range == 1 ... 65_535)
@@ -133,7 +138,7 @@ struct SettingsBtEd2kTests {
         #expect(Set(ids).count == ids.count)
         #expect(BtSettingsRow.seedTimeLimit.item.isSynced)
         #expect(SettingsCatalog.field("bt_seed_time_limit_unit") != nil)
-        #expect(!SettingsCatalog.isSynced("bt_seed_time_limit_unit"))
+        #expect(SettingsCatalog.isSynced("bt_seed_time_limit_unit")) // 第 2 代：默认同步
     }
 
     @Test func searchTargetsMapToTheirTab() {

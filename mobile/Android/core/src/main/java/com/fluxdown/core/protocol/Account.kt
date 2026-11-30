@@ -600,6 +600,9 @@ object AccountRules {
         "remoteTaskGone" -> "errReasonRemoteTaskGone"
         "taskDeviceMismatch" -> "errReasonTaskDeviceMismatch"
         "saveDirUnavailable" -> "errReasonSaveDirUnavailable"
+        "syncInvalidHeaders" -> "errReasonSyncInvalidHeaders"
+        "syncCredentialRequired" -> "errReasonSyncCredentialRequired"
+        "syncFeatureMissing" -> "errReasonSyncFeatureMissing"
         else -> null
     }
 

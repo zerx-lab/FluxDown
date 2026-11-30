@@ -2260,6 +2260,36 @@ pub struct SettingFieldDto {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub localizations:
         std::collections::BTreeMap<String, crate::plugin_i18n::SettingLocalizationDto>,
+    /// 是否随云同步上云；manifest `"sync": false` 或 `password` / `folder` 控件为 `false`。
+    #[serde(default = "default_true")]
+    pub sync: bool,
+}
+
+/// `daemon.plugin.removals` 结果：用户 / 同步执行卸载留下的删除事实（identity → 卸载时刻 unix 毫秒）。
+/// 插件从列表消失但没有删除记录（目录丢失、被隔离）不算卸载，云同步据此只重装不推墓碑。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRemovalsDto {
+    pub removals: std::collections::BTreeMap<String, i64>,
+}
+
+/// `daemon.plugin.updateSettings` 宽松模式（`lenient: true`）的结果：合法键已写入，被拒的键逐条返回。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSettingsUpdateResultDto {
+    pub ok: bool,
+    #[serde(default)]
+    pub rejected: Vec<PluginSettingRejectionDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSettingRejectionDto {
+    pub key: String,
+    pub message: String,
 }
 
 /// plugin 层嗅探规则包（`daemon.plugin.sniffRules`）：`pack` 为 `null` 表示从未有过插件规则
@@ -2409,6 +2439,10 @@ pub struct PluginDto {
     /// （不受公开市场更新 / 撤回影响，由私有目录单独对账）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
+    /// 云同步用安装来源：`market` / `private` / `local` / `dev` / `legacy`（旧版安装、来源未知）。
+    /// 只有 `market` / `private`（以及市场索引有同 identity 的 `legacy`）可跨设备同步。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -2817,6 +2817,7 @@ mod tests {
                     dirty: true,
                     deleted: false,
                     edited_at_ms: None,
+                    last_device: None,
                 },
             );
             state

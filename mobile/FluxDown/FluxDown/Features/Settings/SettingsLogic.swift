@@ -153,6 +153,8 @@ nonisolated struct SettingsItem: Identifiable, Hashable {
     var detail: String? { detailKey.map { L($0) } }
     /// 该键参与云同步（标题后显示 ☁︎）。
     var isSynced: Bool { SettingsCatalog.isSynced(key) }
+    /// 该键在云同步目录里的键（设置行云标记点击切换用）；不在目录里为空。
+    var syncKeys: [String] { SettingsCatalog.syncKeys(for: key) }
 }
 
 /// 一次渲染内的配置视图：显示值 = 乐观值 ?? 主机值 ?? 目录默认（同 Android `Form` / Web `useDaemonValue`）。

@@ -52,11 +52,14 @@ pub mod runtime;
 pub mod semver;
 mod setting_localization;
 pub mod sniff_pack;
+#[cfg(test)]
+mod sync_state_tests;
 mod tool_path;
 pub use diagnostic::PluginFailureDiagnostic;
 pub use manager::routing;
 pub use manager::{
-    DisabledReason, LoadedPlugin, PluginInfo, PluginLoadStatus, PluginManager, SOURCE_PRIVATE,
+    DisabledReason, LoadedPlugin, PluginInfo, PluginLoadStatus, PluginManager, PluginOrigin,
+    REMOVAL_KEY_PREFIX, SOURCE_PRIVATE,
 };
 pub use manifest::{PluginManifest, SettingField, SettingType, SettingWidget, SubscriptionDecl};
 pub use market::{MarketClient, MarketEntry, MarketError, MarketIndex, install_private_package};

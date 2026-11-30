@@ -4,7 +4,7 @@ import { Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { useT } from '../../../../i18n'
 import { Button, Icon, Input } from '../../../../ui'
-import { SettingsRow, optionalText, setDaemon, useDaemonValue } from '../../kit'
+import { SettingsRow, optionalText, setDaemon, useDaemonValue, daemonSyncKey } from '../../kit'
 import { listEntries, listToStored } from './listFormat'
 import type { ListFormat } from './listFormat'
 
@@ -40,7 +40,7 @@ export function ListEditorRow({
   }
 
   return (
-    <SettingsRow title={title} description={optionalText(t, descKey)} vertical disabled={disabled}>
+    <SettingsRow title={title} description={optionalText(t, descKey)} vertical disabled={disabled} syncKey={daemonSyncKey(configKey)}>
       <div className="flex w-full flex-col gap-2">
         {entries.length > 0 ? (
           <ul className="flex flex-col divide-y divide-hairline rounded-md border border-hairline">

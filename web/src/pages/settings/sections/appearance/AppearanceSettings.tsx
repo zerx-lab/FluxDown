@@ -31,7 +31,7 @@ import type { AccentScheme, BuiltinThemeId, ThemePreference } from '../../../../
 import { Icon } from '../../../../ui'
 import { FontFamilyRow } from './FontFamilyRow'
 import { IconPackRow } from './IconPackRow'
-import { DropdownField, PrefDropdownRow, SettingsPage, SettingsRow, SettingsSection, setPref, usePrefString, useSettingsReadOnly } from '../../kit'
+import { DropdownField, PrefDropdownRow, SettingsPage, SettingsRow, SettingsSection, prefSyncKey, setPref, usePrefString, useSettingsReadOnly } from '../../kit'
 
 /** `UI_SCALE_PERCENTS`（crates/theme）。 */
 const UI_SCALE_PERCENTS = [80, 90, 100, 110, 120, 130, 150] as const
@@ -188,7 +188,7 @@ function LanguageRow() {
   const value = usePrefString(LOCALE_PREF_KEY, 'system')
   const options = [{ value: 'system', label: t('languageSystem') }, ...languages.map((language) => ({ value: language.code, label: language.name }))]
   return (
-    <SettingsRow title={t('language')} description={t('languageDesc')}>
+    <SettingsRow title={t('language')} description={t('languageDesc')} syncKey={prefSyncKey(LOCALE_PREF_KEY)}>
       <DropdownField value={value} options={options} aria-label={t('language')} onValueChange={(next) => setPref(LOCALE_PREF_KEY, next, { immediate: true })} />
     </SettingsRow>
   )
@@ -199,7 +199,7 @@ function UiScaleRow() {
   const { prefs } = useTheme()
   const options = UI_SCALE_PERCENTS.map((percent) => ({ value: String(percent), label: `${percent}%` }))
   return (
-    <SettingsRow title={t('uiScale')} description={t('uiScaleDesc')}>
+    <SettingsRow title={t('uiScale')} description={t('uiScaleDesc')} syncKey={prefSyncKey(UI_SCALE_KEY)}>
       <DropdownField
         value={String(prefs.uiScalePercent)}
         options={options}

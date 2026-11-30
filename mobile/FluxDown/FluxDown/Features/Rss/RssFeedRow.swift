@@ -9,6 +9,8 @@ struct RssFeedRow: View {
 
     let source: RssSource
     let refreshing: Bool
+    /// 云同步的「已同步」徽标（订阅在同步时由列表给出）。
+    var syncMark: SyncMemberMark?
 
     private var failed: Bool { source.failCount > 0 }
 
@@ -35,6 +37,9 @@ struct RssFeedRow: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 RssStatusLine(source: source, refreshing: refreshing)
+                if let syncMark {
+                    SyncMemberBadge(mark: syncMark)
+                }
                 if failed, !source.lastError.isEmpty {
                     Text(source.lastError)
                         .font(.caption.monospaced())
@@ -75,6 +80,7 @@ struct RssFeedRow: View {
         var parts = [title, host, RssFormat.statusText(status), RssFormat.detailText(of: source)]
         if failed, !source.lastError.isEmpty { parts.append(source.lastError) }
         if source.unreadCount > 0 { parts.append(L("mobileUnreadCount", ["n": source.unreadCount])) }
+        if syncMark != nil { parts.append(L("syncBadgeSynced")) }
         return parts.joined(separator: ", ")
     }
 }

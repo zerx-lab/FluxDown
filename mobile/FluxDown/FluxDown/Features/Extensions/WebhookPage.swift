@@ -16,11 +16,13 @@ struct WebhookPage: View {
 
 private struct WebhookContent: View {
     @Environment(HostStore.self) private var store
+    @Environment(AppContainer.self) private var container
     @State private var model: WebhookModel
     @State private var deliveries = SectionMemo<[WebhookDelivery]>(empty: [])
     @State private var editing: EditorTarget?
     @State private var deleteTarget: WebhookEndpoint?
     @State private var logFilter = ""
+    @State private var filling: SyncPendingDto?
 
     private nonisolated enum EditorTarget: Identifiable {
         case new
@@ -46,13 +48,26 @@ private struct WebhookContent: View {
         let endpoints = WebhookEndpoint.parseList(state.config[WebhookEndpoint.configKey])
         let log = deliveries.value(state.sections[HostSection.daemonWebhookDeliveries])
         let readOnly = state.isReadOnly
-        let blank = endpoints.isEmpty && log.isEmpty
+        let drafts = container.syncActivity().active
+            ? container.syncScope.credentialDrafts(scope: SyncCollections.webhookEndpoints) : []
+        let blank = endpoints.isEmpty && log.isEmpty && drafts.isEmpty
         SettingsPage(title: L("webhookNavTitle"), showsReadOnlyBanner: true) {
+            if !drafts.isEmpty {
+                Section {
+                    ForEach(drafts) { draft in
+                        SyncDraftRow(draft: draft, readOnly: readOnly) { filling = draft }
+                    }
+                } header: {
+                    Text(L("syncPendingCredentials"))
+                }
+            }
             if !blank {
                 endpointSection(endpoints, log: log, readOnly: readOnly)
                 logSection(endpoints, log: log, readOnly: readOnly)
             }
         }
+        .syncScopeFeed()
+        .syncDraftFillSheet($filling)
         .overlay {
             if blank {
                 EmptyStateView(L("webhookEmptyTitle"), message: L("webhookEmptyDesc"), systemImage: FluxSymbol.webhook) {
@@ -217,6 +232,14 @@ private struct WebhookEndpointRow: View {
 
     @Environment(AppContainer.self) private var container
 
+    /// 云同步的「已同步」徽标：集合在同步且主机列出了该端点。
+    private var syncMark: SyncMemberMark? {
+        guard container.syncActivity().active else { return nil }
+        return SyncScopeRules.memberMark(
+            container.syncScope.index.member(scope: SyncCollections.webhookEndpoints, id: endpoint.id)
+        )
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             Toggle(endpoint.name, isOn: Binding(get: { endpoint.enabled }, set: { onToggle($0) }))
@@ -232,6 +255,9 @@ private struct WebhookEndpointRow: View {
                         .lineLimit(2)
                         .truncationMode(.middle)
                     health
+                    if let syncMark {
+                        SyncMemberBadge(mark: syncMark)
+                    }
                     if let report {
                         Label(report.text, systemImage: report.success ? FluxSymbol.success : "xmark.octagon.fill")
                             .font(.footnote)

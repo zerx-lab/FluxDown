@@ -468,6 +468,9 @@ fn plan_key(key: &str, value: &Value) -> Result<Planned, KeyProblem> {
                 Ok(Planned::Preference(value.clone()))
             }
             SettingOwner::Excluded => Err(KeyProblem::invalid("this setting cannot be changed")),
+            SettingOwner::Collection => Err(KeyProblem::invalid(
+                "collection settings are managed in the app; they cannot be changed here",
+            )),
         },
         _ => Err(KeyProblem::invalid(
             "unknown setting; use a key returned by fd_get_settings",

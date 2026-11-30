@@ -141,9 +141,16 @@ struct LinkProtocolTests {
         #expect(full.dirtyKeys == ["ui.show_sidebar_rss"])
         #expect(full.lastSyncedAtUnixMs == 1_760_000_000_000)
         #expect(full.localOnlyKeys == ["appearance.theme_mode"])
+        #expect(full.pendingGeneration == nil)
         // 旧 agent 不下发的字段取默认。
         let legacy = try Self.decode(#"{"enabled":false,"revision":0,"dirtyKeys":[]}"#, as: SyncStatusDto.self)
         #expect(legacy == SyncStatusDto())
+        let pending = try Self.decode(
+            #"{"enabled":true,"revision":3,"dirtyKeys":[],"localOnlyKeys":["proxy.mode"],"pendingGeneration":2}"#,
+            as: SyncStatusDto.self
+        )
+        #expect(pending.pendingGeneration == 2)
+        #expect(pending.localOnlyKeys == ["proxy.mode"])
     }
 
     @Test func syncPhasePriority() {
@@ -178,9 +185,33 @@ struct LinkProtocolTests {
         #expect(appearance.toggleParams(from: .mixed).localOnly == false)
     }
 
+    @Test func scopeGroupStateIgnoresDefaultLocalDeviceKeys() throws {
+        let bt = try #require(SyncRules.groups.first { $0.id == .bt })
+        let proxy = try #require(SyncRules.groups.first { $0.id == .proxy })
+        let device = bt.deviceKeys
+        #expect(device.contains("bt.upload_slots") && device.contains("bt.i2p_mixed"))
+        #expect(!device.contains("bt.enabled"))
+        // 默认状态：设备相关项本机专属，其余同步 → 分组仍显示「同步」，不是「混合」。
+        #expect(bt.state(localOnlyKeys: device) == .sync)
+        #expect(bt.state(localOnlyKeys: device + ["bt.enable_dht"]) == .mixed)
+        let core = bt.keys.filter { !device.contains($0) }
+        #expect(bt.state(localOnlyKeys: core) == .mixed) // 主体全本机，设备项未全本机
+        #expect(bt.state(localOnlyKeys: bt.keys) == .local)
+        // 关闭整组 = 全部键；恢复同步只恢复主体成员，设备相关项保持本机专属。
+        #expect(bt.toggleParams(from: .sync) == SyncLocalOnlyParams(keys: bt.keys, localOnly: true))
+        #expect(bt.toggleParams(from: .local) == SyncLocalOnlyParams(keys: core, localOnly: false))
+        #expect(bt.toggleParams(from: .mixed) == SyncLocalOnlyParams(keys: core, localOnly: false))
+
+        // 代理组全是设备相关项：按全部成员判定，恢复同步发送全部键。
+        #expect(proxy.state(localOnlyKeys: proxy.keys) == .local)
+        #expect(proxy.state(localOnlyKeys: []) == .sync)
+        #expect(proxy.state(localOnlyKeys: ["proxy.mode"]) == .mixed)
+        #expect(proxy.toggleParams(from: .local) == SyncLocalOnlyParams(keys: proxy.keys, localOnly: false))
+    }
+
     @Test func syncGroupsPartitionTheFullCatalogWithoutOverlap() {
         let all = SyncRules.groups.flatMap(\.keys)
-        #expect(all.count == 80)
+        #expect(all.count == 129)
         #expect(all.contains("bt.piece_order"))
         #expect(all.contains("bt.first_last_pieces_first"))
         #expect(all.contains("bt.enabled"))
@@ -190,6 +221,63 @@ struct LinkProtocolTests {
         #expect(all.contains("bt.seed_max_active"))
         #expect(all.contains("bt.guard.cloud_enabled"))
         #expect(all.contains("bt.guard.client_rules"))
+    }
+
+    /// 镜像 `settings.rs::sync_group`：目录键 → 分组 wire id。
+    private static func rustGroupID(_ key: String) -> String {
+        if key == "download.notify_on_complete" || key == "desktop.notify_on_fail" || key.hasPrefix("desktop.sound.") {
+            return "notify"
+        }
+        if key == "custom_categories" { return "categories" }
+        if key.hasPrefix("bt.guard.") { return "btGuard" }
+        switch key.split(separator: ".", omittingEmptySubsequences: false).first.map(String.init) ?? "" {
+        case "appearance": return "appearance"
+        case "ui": return "ui"
+        case "download": return "download"
+        case "proxy": return "proxy"
+        case "bt": return "bt"
+        case "ed2k": return "ed2k"
+        default: return "general"
+        }
+    }
+
+    @Test func syncGroupsMatchTheCatalogAndRustGrouping() {
+        let catalog = Set(SettingsCatalog.daemonSyncNames.values)
+            .union(SettingsCatalog.syncedPreferenceKeys)
+            .union([SettingsCatalog.customThemesScopeKey])
+        let grouped = SyncRules.groups.flatMap { group in group.keys.map { ($0, group) } }
+        #expect(Set(grouped.map(\.0)) == catalog)
+        for (key, group) in grouped {
+            #expect(group.id.rawValue == Self.rustGroupID(key), "\(key)")
+        }
+        #expect(SyncRules.groups.map(\.id.rawValue) == [
+            "appearance", "general", "ui", "download", "notify", "proxy", "bt", "btGuard", "ed2k", "categories",
+        ])
+        #expect(SyncRules.groups.map(\.labelKey).contains("syncScopeNotify"))
+        #expect(SyncRules.groups.map(\.labelKey).contains("syncScopeProxy"))
+        #expect(SyncRules.groups.map(\.labelKey).contains("syncScopeBtGuard"))
+        // 第 2 代新项按 Rust 默认：设备相关项默认本机专属。
+        #expect(SettingsCatalog.defaultLocalSyncKeys.allSatisfy { SyncRules.groups.flatMap(\.keys).contains($0) })
+    }
+
+    @Test func legacyGroupsOnlyCarryGenerationOneKeys() {
+        let legacy = SyncRules.legacyGroups
+        let keys = legacy.flatMap(\.keys)
+        // 旧主机的目录没有第 2 代键：分组开关发出的 `setLocalOnly` 不能带它们。
+        #expect(keys.allSatisfy { !SettingsCatalog.generation2SyncKeys.contains($0) })
+        #expect(!keys.isEmpty)
+        // 第 1 代键一个不少：全部同步目录键 = 第 1 代键 + 第 2 代键。
+        let catalog = Set(SettingsCatalog.daemonSyncNames.values)
+            .union(SettingsCatalog.syncedPreferenceKeys)
+            .union([SettingsCatalog.customThemesScopeKey])
+        #expect(Set(keys) == catalog.subtracting(SettingsCatalog.generation2SyncKeys))
+        // 代理分组全是第 2 代键：旧主机不出现；通知分组只剩第 1 代的 `download.notify_on_complete`。
+        #expect(!legacy.map(\.id).contains(.proxy))
+        #expect(legacy.first { $0.id == .notify }?.keys == ["download.notify_on_complete"])
+        for group in legacy {
+            #expect(group.toggleParams(from: .sync).keys == group.keys)
+            #expect(group.deviceKeys.isEmpty)
+        }
     }
 
     @Test func relativeSyncTime() {

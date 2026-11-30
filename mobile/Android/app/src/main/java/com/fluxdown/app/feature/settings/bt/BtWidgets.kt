@@ -88,7 +88,7 @@ internal fun GlassSectionScope.linesRow(
     if (!ctx.form.has(cfgKey)) return
     row {
         SettingRowBox(ctx, rowId, cfgKey) {
-            FluxFieldRow(title = str(title), subtitle = desc?.let { str(it) }, cloud = ctx.synced(cfgKey)) {
+            FluxFieldRow(title = str(title), subtitle = desc?.let { str(it) }, cloud = ctx.cloud(cfgKey)) {
                 CommitTextField(
                     value = format.toEditor(ctx.form.string(cfgKey)),
                     onCommit = { text ->
@@ -117,7 +117,7 @@ internal fun GlassSectionScope.ratioRow(
         SettingRowBox(ctx, rowId, cfgKey) {
             val haptics = FluxTheme.haptics
             var tick by remember { mutableIntStateOf(0) }
-            FluxFieldRow(title = str(title), cloud = ctx.synced(cfgKey)) {
+            FluxFieldRow(title = str(title), cloud = ctx.cloud(cfgKey)) {
                 key(tick) {
                     CommitTextField(
                         value = BtRatio.text(ctx.form.double(cfgKey, 0.0)),
@@ -224,7 +224,7 @@ internal fun GlassSectionScope.durationRow(
                 }
             }
 
-            FluxFieldRow(title = name, cloud = ctx.synced(minutesKey)) {
+            FluxFieldRow(title = name, cloud = ctx.cloud(minutesKey)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     FluxField(
                         value = draft,

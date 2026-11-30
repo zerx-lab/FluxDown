@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { RpcError } from '../../../../lib/rpc'
 import type { ApplicationErrorCode, ErrorReason } from '../../../../lib/rpc'
-import { accountErrorKey, REASON_KEYS } from './errorText'
+import { accountErrorKey, fillErrorField, REASON_KEYS } from './errorText'
 
 // tsconfig 未引入 Bun 类型，仅声明测试用到的最小接口。
 declare const Bun: { file(path: URL): { text(): Promise<string> } }
@@ -21,6 +21,16 @@ describe('错误 → 文案键', () => {
 
   test('remoteTaskGone 映射到 errReasonRemoteTaskGone（notFound 码不再回退通用文案）', () => {
     expect(accountErrorKey(err('notFound', 'remoteTaskGone'))).toBe('errReasonRemoteTaskGone')
+  })
+
+  test('云同步补填原因映射到本地化键，并指向出错字段', () => {
+    expect(accountErrorKey(err('invalidArgument', 'syncInvalidHeaders'))).toBe('errReasonSyncInvalidHeaders')
+    expect(accountErrorKey(err('invalidArgument', 'syncCredentialRequired'))).toBe('errReasonSyncCredentialRequired')
+    expect(accountErrorKey(err('unsupported', 'syncFeatureMissing'))).toBe('errReasonSyncFeatureMissing')
+    expect(fillErrorField(err('invalidArgument', 'syncInvalidHeaders'))).toBe('headers')
+    const missing = new RpcError({ code: -32000, message: 'x', data: { code: 'invalidArgument', retryable: false, reason: 'syncCredentialRequired', field: 'cookies' } })
+    expect(fillErrorField(missing)).toBe('cookies')
+    expect(fillErrorField(err('invalidArgument'))).toBeNull()
   })
 
   test('无 reason 或 reason 未映射时按 code 回退，且不再猜测语义', () => {

@@ -354,6 +354,13 @@ async fn uninstall_config_failure_invalidates_removed_resolver_and_preserves_oth
         "uninstall must preserve the original cleanup failure: {error:?}"
     );
     assert!(!work.join("plugins").join(removed).exists());
+    // 目录已删、只有配置清理失败：卸载实际生效，删除记录保留（记录不在 `plugin.<id>.` 命名空间内）。
+    let removals = pm.removals().await.expect("read removal records");
+    assert!(
+        removals.contains_key(removed),
+        "a removed plugin must keep its removal record: {removals:?}"
+    );
+    assert!(!removals.contains_key(retained));
     assert_eq!(
         engine
             .db

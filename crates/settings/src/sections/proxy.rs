@@ -63,18 +63,21 @@ fn mode_section(ctx: &SectionContext, rule_count: usize) -> SettingsSection {
     ];
     let get = ctx.store();
     let set = ctx.store();
-    let control = Control::dropdown(
-        options,
-        move |cx: &App| SharedString::from(get.read(cx).daemon_str("proxy_mode")),
-        move |value: SharedString, cx: &mut App| {
-            set.update(cx, |store, cx| {
-                store.set_daemon("proxy_mode", value.to_string(), cx);
-                // 切到系统代理模式时立即重新检测（系统设置可能在两次切换之间变化）。
-                if value.as_ref() == "system" && !store.in_flight("systemProxy") {
-                    store.load_system_proxy(cx);
-                }
-            });
-        },
+    let control = ctx.synced(
+        "proxy_mode",
+        Control::dropdown(
+            options,
+            move |cx: &App| SharedString::from(get.read(cx).daemon_str("proxy_mode")),
+            move |value: SharedString, cx: &mut App| {
+                set.update(cx, |store, cx| {
+                    store.set_daemon("proxy_mode", value.to_string(), cx);
+                    // 切到系统代理模式时立即重新检测（系统设置可能在两次切换之间变化）。
+                    if value.as_ref() == "system" && !store.in_flight("systemProxy") {
+                        store.load_system_proxy(cx);
+                    }
+                });
+            },
+        ),
     );
     let mut section = SettingsSection::new()
         .title(ctx.t("proxySettings"))
@@ -177,7 +180,7 @@ fn manual_section(ctx: &SectionContext, active: bool, cx: &mut App) -> SettingsS
         ctx.item(
             "proxyPort",
             Some("proxyPortPlaceholder"),
-            proxy_port_control(ctx),
+            ctx.synced("proxy_port", proxy_port_control(ctx)),
         ),
         ctx.item(
             "proxyUsername",

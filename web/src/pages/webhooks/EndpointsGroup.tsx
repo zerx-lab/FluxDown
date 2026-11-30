@@ -11,6 +11,8 @@ import { EndpointRow } from './EndpointRow'
 import { ENDPOINTS_KEY, NO_DELIVERIES, parseEndpoints, removeEndpoint, selectDeliveries, setEndpointEnabled, testReport } from './endpoints'
 import type { EndpointSpec, TestReport } from './endpoints'
 import { WebhookGroup } from './WebhookGroup'
+import { WEBHOOK_ENDPOINTS_SCOPE } from '../../lib/syncMember'
+import { SyncDraftRows } from '../settings/sections/account/SyncMemberMark'
 import type { RunWrite } from './write'
 
 export function EndpointsGroup({ disabled, runWrite, onTryCloud }: { disabled: boolean; runWrite: RunWrite; onTryCloud: (() => void) | null }) {
@@ -89,6 +91,7 @@ export function EndpointsGroup({ disabled, runWrite, onTryCloud }: { disabled: b
             onDelete={() => void remove(endpoint)}
           />
         ))}
+        <SyncDraftRows scopeKey={WEBHOOK_ENDPOINTS_SCOPE} />
         <div className="flex w-full justify-end pt-2">
           <Button variant="primary" disabled={disabled} onClick={() => setEditing('new')}>
             {t('webhookAddEndpoint')}

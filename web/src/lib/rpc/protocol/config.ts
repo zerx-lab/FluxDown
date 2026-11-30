@@ -275,6 +275,7 @@ export const DAEMON_CONFIG_FIELDS: readonly DaemonConfigField[] = [
   text('site_request_headers'),
   text('default_queue_id'),
   readOnly('domain_conn_caps'),
+  readOnly('data_epoch'),
   // BT
   bool('bt_enabled', 'true'),
   bool('bt_enable_dht', 'true'),

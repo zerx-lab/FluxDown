@@ -31,4 +31,14 @@ final class ContainerDaemonConfigPort: DaemonConfigPort {
     func patchConfig(expectedRevision: UInt64, values: [String: String]) async throws(HostError) {
         try await session().patchConfig(expectedRevision: expectedRevision, values: values)
     }
+
+    func patchSyncedPreference(name: String, value: JSONValue) async throws(HostError) {
+        let params = PreferencesPatchParams(values: [name: value], sync: nil)
+        let _: PreferencesPatchResult = try await session().call(HostMethod.agentPreferencesPatch, params: params)
+    }
+
+    func usesLegacySyncCatalog() async -> Bool {
+        guard let container else { return false }
+        return await container.syncScope.isLegacyCatalog(host: container.host, api: container.agent)
+    }
 }

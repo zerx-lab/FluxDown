@@ -181,6 +181,9 @@ struct SettingsPage<Content: View>: View {
                 }
             }
             .task(id: focus.revision) { await focus.reveal(using: proxy, reduceMotion: reduceMotion) }
+            // 设置行云标记按范围树判定（旧主机 / 树未到达时按同步状态里的 `localOnlyKeys`）：任何页面都可能有同步行，
+            // 所以不依赖页脚图例；读取只在同步状态推送时发生。
+            .syncScopeFeed()
         }
     }
 }
@@ -214,16 +217,23 @@ struct SettingsSyncLegend: View {
 // MARK: - 行：文字块
 
 /// 标题（+ ☁︎）+ 说明（≤2 行 `.footnote` `.secondary`）。
+/// `syncKeys` 给出（行绑定的同步目录键）时，云标记随云同步状态实时显示并可点击切换；
+/// 未登录 / 同步未启用时回退静态 ☁︎（`synced` = 默认参与同步）。
 struct SettingsText: View {
     let title: String
     var detail: String?
     var synced = false
+    var syncKeys: [String] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Text(title)
-                if synced { SettingsSyncMark() }
+                if !syncKeys.isEmpty {
+                    SettingsRowSyncMark(syncKeys: syncKeys, defaultSynced: synced)
+                } else if synced {
+                    SettingsSyncMark()
+                }
             }
             if let detail, !detail.isEmpty {
                 Text(detail)
@@ -240,11 +250,12 @@ struct SettingsTrailingLayout<Trailing: View>: View {
     let title: String
     var detail: String?
     var synced = false
+    var syncKeys: [String] = []
     @ViewBuilder let trailing: Trailing
 
     var body: some View {
         LeadingTrailingRow {
-            SettingsText(title: title, detail: detail, synced: synced)
+            SettingsText(title: title, detail: detail, synced: synced, syncKeys: syncKeys)
         } trailing: {
             trailing
         }
@@ -298,7 +309,7 @@ struct ConfigToggleRow: View {
             get: { editor.form.bool(key) },
             set: { editor.set(key, SettingsConfigForm.wire($0)) }
         )) {
-            SettingsText(title: item.title, detail: item.detail, synced: item.isSynced)
+            SettingsText(title: item.title, detail: item.detail, synced: item.isSynced, syncKeys: item.syncKeys)
         }
         .tint(Color.fdToggleOn)
         .settingsRow(item.id, failureKey: key)
@@ -335,7 +346,7 @@ struct ConfigPickerRow: View {
         let key = item.key
         let current = editor.form.value(key) ?? fallback
         let shown = options.contains { $0.id == current } ? options : options + [Option(id: current, label: current)]
-        SettingsTrailingLayout(title: item.title, detail: item.detail, synced: item.isSynced) {
+        SettingsTrailingLayout(title: item.title, detail: item.detail, synced: item.isSynced, syncKeys: item.syncKeys) {
             Picker(item.title, selection: Binding(get: { current }, set: { editor.set(key, $0) })) {
                 ForEach(shown) { Text($0.label).tag($0.id) }
             }
@@ -358,7 +369,7 @@ struct ConfigSegmentedRow: View {
         let key = item.key
         let current = editor.form.value(key) ?? fallback
         VStack(alignment: .leading, spacing: 10) {
-            SettingsText(title: item.title, detail: item.detail, synced: item.isSynced)
+            SettingsText(title: item.title, detail: item.detail, synced: item.isSynced, syncKeys: item.syncKeys)
             Picker(item.title, selection: Binding(get: { current }, set: { editor.set(key, $0) })) {
                 ForEach(options) { Text($0.label).tag($0.id) }
             }
@@ -414,7 +425,7 @@ struct ConfigNumberRow: View {
     var body: some View {
         let title = item.title
         VStack(alignment: .leading, spacing: 6) {
-            SettingsTrailingLayout(title: title, detail: item.detail, synced: item.isSynced) {
+            SettingsTrailingLayout(title: title, detail: item.detail, synced: item.isSynced, syncKeys: item.syncKeys) {
                 HStack(spacing: 8) {
                     TextField(title, text: $draft)
                         .keyboardType(range.lowerBound < 0 ? .numbersAndPunctuation : .numberPad)
@@ -508,7 +519,7 @@ struct ConfigDecimalRow: View {
 
     var body: some View {
         let title = item.title
-        SettingsTrailingLayout(title: title, detail: item.detail, synced: item.isSynced) {
+        SettingsTrailingLayout(title: title, detail: item.detail, synced: item.isSynced, syncKeys: item.syncKeys) {
             HStack(spacing: 8) {
                 TextField(title, text: $draft)
                     .keyboardType(.decimalPad)
@@ -584,7 +595,7 @@ struct ConfigTextRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            SettingsText(title: title, detail: detail, synced: SettingsCatalog.isSynced(key))
+            SettingsText(title: title, detail: detail, synced: SettingsCatalog.isSynced(key), syncKeys: SettingsCatalog.syncKeys(for: key))
             HStack(spacing: 8) {
                 field
                 if isSecure {
@@ -676,7 +687,7 @@ struct ConfigLinesRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
-                SettingsText(title: item.title, detail: item.detail, synced: item.isSynced)
+                SettingsText(title: item.title, detail: item.detail, synced: item.isSynced, syncKeys: item.syncKeys)
                 Spacer(minLength: 8)
                 Text(L("mobileLinesCount", ["n": lineCount]))
                     .font(.caption)
@@ -788,7 +799,7 @@ struct SettingsRateLimitRow: View {
         let title = item.title
         let unlimited = L("mobileSpeedUnlimited")
         VStack(alignment: .leading, spacing: 10) {
-            SettingsText(title: title, detail: item.detail, synced: item.isSynced)
+            SettingsText(title: title, detail: item.detail, synced: item.isSynced, syncKeys: item.syncKeys)
             HStack(spacing: 8) {
                 TextField(title, text: $draft, prompt: Text(unlimited))
                     .keyboardType(.decimalPad)

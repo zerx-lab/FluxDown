@@ -20,6 +20,7 @@ import {
   useDaemonBool,
   useDaemonNumber,
   useDaemonValue,
+  daemonSyncKey,
 } from '../../kit'
 import { ListEditorRow, SubscriptionStatusRow } from '../subscription'
 import { portMappingSegments, portSegmentText } from './portStatus'
@@ -179,7 +180,7 @@ function ThenActionRow() {
   ]
   const title = t('btSeedThenAction')
   return (
-    <SettingsRow title={title}>
+    <SettingsRow title={title} syncKey={daemonSyncKey('bt_seed_then_action')}>
       <DropdownField value={value} options={options} aria-label={title} onValueChange={(next) => setDaemon('bt_seed_then_action', next)} />
     </SettingsRow>
   )
@@ -194,7 +195,7 @@ function DurationRow({ valueKey, unitKey, titleKey }: { valueKey: string; unitKe
   const field = daemonConfigField(valueKey)
   const unitOptions = (daemonConfigField(unitKey)?.options ?? []).map((option) => ({ value: option, label: t(`timeUnit${camel(option)}`) }))
   return (
-    <SettingsRow title={title}>
+    <SettingsRow title={title} syncKey={daemonSyncKey(valueKey)}>
       <div className="flex items-center gap-2 mobile:w-full">
         <NumberField
           value={value}
@@ -228,7 +229,7 @@ function SeedingTab() {
           <DaemonNumberRow configKey="bt_seed_post_ratio_limit" titleKey="btSeedPostRatioLimit" step={0.1} unit={t('btSeedRatioUnit')} />
           <DurationRow valueKey="bt_seed_time_limit_minutes" unitKey="bt_seed_time_limit_unit" titleKey="btSeedTimeLimit" />
           <DurationRow valueKey="bt_seed_inactive_time_limit_minutes" unitKey="bt_seed_inactive_time_limit_unit" titleKey="btSeedInactiveTimeLimit" />
-          <SettingsRow title={t('btSeedConditionsOperator')}>
+          <SettingsRow title={t('btSeedConditionsOperator')} syncKey={daemonSyncKey('bt_seed_limit_operator')}>
             <DropdownField
               value={operator}
               options={operatorOptions}

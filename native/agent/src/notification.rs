@@ -492,6 +492,7 @@ pub fn english_text(key: &str, count: Option<usize>) -> String {
         }
         "doctorTestNotificationTitle" => "FluxDown test notification",
         "doctorTestNotificationBody" => "If you can see this, download notifications work.",
+        "syncAutoInstallNotice" => "Installed {count} plugin(s) synced from {device}",
         other => other,
     };
     count.map_or_else(

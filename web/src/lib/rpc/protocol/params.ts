@@ -1,7 +1,7 @@
 // 各方法的 params / 非 DTO 结果类型（按 wire 名归类）。
 // daemon 端的 id 参数在服务端带别名（`id` / `taskId` / `queueId` / `groupId` 等价），这里统一用语义名。
 
-import type { PowerAction, PowerLowSpeedCondition, RemoteTaskDto } from './agent';
+import type { PowerAction, PowerLowSpeedCondition, RemoteTaskDto, SyncAcceptAction, SyncCollectionPolicyDto } from './agent';
 import type { JsonValue } from './common';
 import type { RpcErrorData } from './error';
 import type { ComponentKind, ComponentStatusDto } from './plugin';
@@ -286,6 +286,8 @@ export interface PluginUpdateSettingsParams {
   identity: string;
   /** 设置键 → 字符串值。 */
   entries: Record<string, string>;
+  /** true = 逐键校验、应用合法键并返回 `PluginSettingsUpdateResultDto`（云同步用）；缺省 = 全有或全无。 */
+  lenient?: boolean;
 }
 
 /** `daemon.plugin.install`：`blobId` 是先经 daemon blob 上传端点得到的一次性引用。 */
@@ -531,6 +533,42 @@ export interface RemoteCommandManyResult {
 export interface SyncLocalOnlyParams {
   keys: string[];
   localOnly: boolean;
+  /** 恢复同步时以哪一侧为准；缺省 = 云端。 */
+  prefer?: SyncPrefer;
+}
+
+/** 重新加入同步时以哪一侧为准（`SyncLocalOnlyParams.prefer`）。 */
+export type SyncPrefer = 'cloud' | 'local';
+
+/** `agent.sync.setCollectionPolicy`：`collection` 是集合范围键（`rss.sources` 等）。 */
+export interface SyncCollectionPolicyParams {
+  collection: string;
+  policy: SyncCollectionPolicyDto;
+}
+
+/** `agent.sync.dismissPending`。 */
+export interface SyncPendingIdParams {
+  id: string;
+}
+
+/**
+ * `agent.sync.acceptPending`：`values` = 补填的凭据字段；`action` 见 `SyncAcceptAction`
+ * （`bulkDelete` 取 `follow` / `keep` / `restore`，RSS `credentials` 可取 `urlHasNoCredentials`）。
+ */
+export interface SyncAcceptPendingParams {
+  id: string;
+  values?: Record<string, JsonValue>;
+  action?: SyncAcceptAction;
+}
+
+/** `agent.sync.overwriteCloud` / `restoreFromCloud`：`dryRun` 只返回变更清单。 */
+export interface SyncBulkParams {
+  dryRun: boolean;
+}
+
+/** `agent.sync.revert`。 */
+export interface SyncHistoryRevertParams {
+  id: string;
 }
 
 // ── agent.link ──

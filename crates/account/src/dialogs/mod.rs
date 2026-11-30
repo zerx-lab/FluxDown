@@ -12,3 +12,4 @@ pub(crate) mod password_reset;
 pub(crate) mod plan_purchase;
 pub(crate) mod profile;
 pub(crate) mod register;
+pub(crate) mod sync;

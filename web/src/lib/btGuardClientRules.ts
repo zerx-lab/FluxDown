@@ -177,7 +177,12 @@ export function appendedBanClient(list: readonly ClientRule[], client: string): 
   return upsertedClientRule(list, draft)
 }
 
-export const patchClientRules = createConfigListPatcher(CLIENT_RULES_KEY, parseClientRules, encodeClientRules)
+export const patchClientRules = createConfigListPatcher(
+  CLIENT_RULES_KEY,
+  parseClientRules,
+  encodeClientRules,
+  'bt.guard.client_rules',
+)
 
 /** 编辑保存：新增时 id 若已被并发占用则改用最新列表的空位；新增且已有同 field / op / value 时不写（首条命中，重复无效）。 */
 export const upsertClientRule = (draft: ClientRule, isNew: boolean) =>

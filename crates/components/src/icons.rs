@@ -61,6 +61,8 @@ flux_icons! {
     CirclePause => "circle-pause",
     CircleUser => "circle-user",
     Clock => "clock",
+    Cloud => "cloud",
+    CloudOff => "cloud-off",
     CloudUpload => "cloud-upload",
     ClipboardList => "clipboard-list",
     Code => "code",

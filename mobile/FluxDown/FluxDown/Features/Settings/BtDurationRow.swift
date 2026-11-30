@@ -29,7 +29,7 @@ struct BtDurationRow: View {
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
             : AnyLayout(HStackLayout(spacing: 8))
         VStack(alignment: .leading, spacing: 10) {
-            SettingsText(title: title, synced: item.isSynced)
+            SettingsText(title: title, synced: item.isSynced, syncKeys: item.syncKeys)
             layout {
                 TextField(title, text: $draft, prompt: Text(off))
                     .keyboardType(.decimalPad)

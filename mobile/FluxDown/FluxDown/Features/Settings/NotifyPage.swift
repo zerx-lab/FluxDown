@@ -222,7 +222,7 @@ struct NotifyPage: View {
                 if on { requestIfUndetermined() }
             }
         )) {
-            SettingsText(title: item.title, detail: item.detail, synced: item.isSynced)
+            SettingsText(title: item.title, detail: item.detail, synced: item.isSynced, syncKeys: item.syncKeys)
         }
         .tint(Color.fdToggleOn)
         .settingsRow(item.id, failureKey: item.key)

@@ -228,7 +228,7 @@ internal fun GlassSectionScope.categoryRows(
             FluxListRow(
                 title = str(R.string.customCategories),
                 subtitle = str(R.string.categoryPriorityNote),
-                cloud = ctx.synced(CustomCategoryDto.PREFERENCE_KEY),
+                cloud = ctx.cloud(CustomCategoryDto.PREFERENCE_KEY),
                 trailing = {
                     FluxButton(
                         text = str(if (reordering) R.string.mobileViewDone else R.string.mobileGeneralReorder),

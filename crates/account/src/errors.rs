@@ -120,6 +120,9 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         ErrorReason::TaskFileClearPending => "errReasonTaskFileClearPending",
         ErrorReason::BrowserRequestRequired => "taskErrorPostOnlyResume",
         ErrorReason::TaskRestartTimeout => "errReasonTaskRestartTimeout",
+        ErrorReason::SyncInvalidHeaders => "errReasonSyncInvalidHeaders",
+        ErrorReason::SyncCredentialRequired => "errReasonSyncCredentialRequired",
+        ErrorReason::SyncFeatureMissing => "errReasonSyncFeatureMissing",
         ErrorReason::PaymentDisabled
         | ErrorReason::PaymentGatewayFailed
         | ErrorReason::PlanNotPurchasable

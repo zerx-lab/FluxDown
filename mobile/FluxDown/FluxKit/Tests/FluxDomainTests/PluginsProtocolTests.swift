@@ -19,13 +19,13 @@ struct PluginsProtocolTests {
           "settings": [{
             "key": "quality", "title": "Quality", "description": "", "type": "string", "widget": "select",
             "options": [{"value": "hd", "label": "HD"}], "default": "hd", "required": false,
-            "min": null, "max": null, "pattern": null, "helperScript": null, "helperLabel": null
+            "min": null, "max": null, "pattern": null, "helperScript": null, "helperLabel": null, "sync": false
           }, {
             "key": "retries", "title": "Retries", "type": "number", "widget": "number", "min": 1, "max": 10
           }],
           "settingsValues": {"quality": "hd"},
           "permissions": ["ffmpeg"], "authSupported": true, "subscriptionProviderIds": ["p"],
-          "loadStatus": "Failed", "loadError": "boom", "source": "private",
+          "loadStatus": "Failed", "loadError": "boom", "source": "private", "origin": "market",
           "loadDetail": {"kind": "scriptCompileFailedAt", "line": 12, "column": 3}
         }, {
           "identity": "min", "name": "Min", "version": "0.0.1", "enabled": false, "devMode": true,
@@ -42,11 +42,15 @@ struct PluginsProtocolTests {
         #expect(plugins[0].settings[1].options.isEmpty)
         #expect(plugins[0].disabledReason == "CircuitBreaker")
         #expect(plugins[0].source == "private")
+        #expect(plugins[0].origin == "market")
+        // 设置项 `sync` 缺省为 true(旧主机不下发),显式 false 原样保留。
+        #expect(!plugins[0].settings[0].sync && plugins[0].settings[1].sync)
         // 缺省字段：loadStatus 默认 Loaded，其余集合为空。
         #expect(plugins[1].loadStatus == "Loaded" && !plugins[1].loadFailed)
         #expect(plugins[1].loadDetail == nil)
         #expect(plugins[1].permissions.isEmpty && !plugins[1].authSupported && plugins[1].description.isEmpty)
         #expect(plugins[1].source.isEmpty)
+        #expect(plugins[1].origin.isEmpty)
     }
 
     @Test func pluginLoadDetailToleratesOlderAndFutureDaemons() throws {

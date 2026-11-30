@@ -457,7 +457,7 @@ private fun ListenSection(ctx: SettingsCtx, portStatus: BtPortStatus?) {
             val endKey = BtSettingsRow.PortEnd.configKey
             row {
                 SettingRowBox(ctx, BtSettingsRow.PortEnd.id, endKey) {
-                    FluxFieldRow(title = str(R.string.btListenPortEnd), cloud = ctx.synced(endKey)) {
+                    FluxFieldRow(title = str(R.string.btListenPortEnd), cloud = ctx.cloud(endKey)) {
                         FluxNumberField(
                             value = end.toLong(),
                             onValueChange = { ctx.editor.set(endKey, it.toString()) },
@@ -803,7 +803,7 @@ private fun SeedLimitsSection(ctx: SettingsCtx) {
             val opKey = BtSettingsRow.SeedOperator.configKey
             row {
                 SettingRowBox(ctx, BtSettingsRow.SeedOperator.id, opKey) {
-                    FluxFieldRow(title = str(R.string.btSeedConditionsOperator), cloud = ctx.synced(opKey)) {
+                    FluxFieldRow(title = str(R.string.btSeedConditionsOperator), cloud = ctx.cloud(opKey)) {
                         FluxSegmented(
                             options = listOf(SegOption("or", orLabel), SegOption("and", andLabel)),
                             selected = ctx.form.string(opKey, SettingsCatalog.defaultWire(opKey)),

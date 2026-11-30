@@ -1,13 +1,15 @@
 // 插件子页：已安装插件管理（启用 / 设置 / 登录 / 卸载）+ 安装区（zip 上传 / 服务端开发目录，仅开发模式显示）+ 专属插件 + 插件市场。
 
 import { FolderOpen, Info, Package, RotateCw, ScrollText, Settings, Trash2 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useT } from '../../../../i18n'
 import { copyText } from '../../../../lib/copy'
 import { METHOD, call, rpc, uploadBlob, useDaemon } from '../../../../lib/rpc'
 import type { DaemonSnapshot, InstalledPlugin, PluginArchiveRulesDto, PluginDto } from '../../../../lib/rpc'
+import { useSyncPending } from '../../../../lib/syncData'
 import { Badge, Button, Card, ConfirmFooter, Dialog, EmptyState, FormField, Input, InputWithAction, Switch, confirmDialog, toast } from '../../../../ui'
 import { hasPluginSettings } from '../../../plugins/contributions'
+import { consentPending as syncConsentPending, pinPlugins } from '../account/syncScope'
 import { BlockTitle, ExtLink, IconButton, ListCard, ListRow } from './common'
 import { detailFromPlugin } from './detail'
 import type { PluginDetail } from './detail'
@@ -23,6 +25,7 @@ import { PluginDetailDialog } from './PluginDetailDialog'
 import { ResolverConflictCard } from './ResolverConflictCard'
 import { useSiteDefaults } from './useSiteDefaults'
 import { PluginSettingsDialog } from './PluginSettingsDialog'
+import { PluginSyncToggles } from './PluginSyncToggles'
 import { conflictNotice, hasPendingConsent, liveDialogPlugins, postInstallConsent } from './logic'
 import type { ConsentSet } from './logic'
 
@@ -46,6 +49,10 @@ type DetailTarget = { kind: 'installed'; identity: string } | { kind: 'market'; 
 export function PluginsTab({ stale, active, onGoToComponents }: { stale: boolean; active: boolean; onGoToComponents: () => void }) {
   const t = useT()
   const plugins = useDaemon(selectPlugins, EMPTY_PLUGINS)
+  // 来自云同步、等待本机授权的插件置顶并给一条提示(授权本身仍在本页完成)。
+  const { data: syncPending } = useSyncPending()
+  const syncConsent = useMemo(() => syncConsentPending(syncPending, plugins.map((item) => item.identity)), [syncPending, plugins])
+  const orderedPlugins = useMemo(() => pinPlugins(plugins, syncConsent.identities), [plugins, syncConsent])
   const [archiveStatus, setArchiveStatus] = useState<PluginArchiveRulesDto | null>(null)
   const [archiveBusy, setArchiveBusy] = useState(false)
   const [archiveMessage, setArchiveMessage] = useState<'success' | 'error' | null>(null)
@@ -368,11 +375,16 @@ export function PluginsTab({ stale, active, onGoToComponents }: { stale: boolean
         onChanged={siteDefaults.refresh}
       />
 
+      {syncConsent.count > 0 ? (
+        <div role="status" className="rounded-md border border-warning/30 bg-warning/8 px-3 py-2 text-sm text-warning">
+          {t('syncConsentPendingHint', { count: syncConsent.count })}
+        </div>
+      ) : null}
       {plugins.length === 0 ? (
         <EmptyState icon={Package} title={t('pluginsEmpty')} />
       ) : (
         <ListCard>
-          {plugins.map((plugin) => (
+          {orderedPlugins.map((plugin) => (
             <PluginRow
               key={plugin.identity}
               plugin={plugin}
@@ -426,6 +438,7 @@ export function PluginsTab({ stale, active, onGoToComponents }: { stale: boolean
         archiveBusy={archiveBusy}
         archiveMessage={archiveMessage}
         onArchiveRefresh={() => void refreshArchiveRules()}
+        syncSection={archivePlugin ? <PluginSyncToggles plugin={archivePlugin} /> : undefined}
       />
       {feedback ? <PluginFeedbackDialog plugin={feedback} onClose={() => setFeedback(null)} /> : null}
       <PluginSettingsDialog plugin={settingsPlugin} onClose={() => setSettingsIdentity(null)} />

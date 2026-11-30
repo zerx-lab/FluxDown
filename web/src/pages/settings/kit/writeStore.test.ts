@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { DAEMON_SYNC_KEYS, resolveDaemonOverlay, SYNCED_PREF_KEYS } from './writeStore'
+import { DAEMON_SYNC_KEYS, daemonSyncKey, prefSyncKey, resolveDaemonOverlay, SYNCED_PREF_KEYS } from './writeStore'
 
 // tsconfig 未引入 Bun 类型，仅声明测试用到的最小接口。
 declare const Bun: { file(path: URL): { text(): Promise<string> } }
@@ -11,9 +11,10 @@ async function readSyncSpecs(): Promise<{ prefs: Set<string>; daemon: Map<string
   const block = source.slice(start, source.indexOf('\n];', start))
   const prefs = new Set<string>()
   const daemon = new Map<string, string>()
-  for (const match of block.matchAll(/spec!\(\s*"([^"]+)"\s*,\s*(\w+)\s*(?:,\s*"([^"]+)"\s*)?,?\s*\)/g)) {
+  for (const match of block.matchAll(/spec2?!\(\s*"([^"]+)"\s*,\s*(\w+)\s*(?:,\s*"([^"]+)"\s*)?(?:,\s*(?:true|false)\s*)?,?\s*\)/g)) {
     const [, key, owner, storage] = match
-    if (key === undefined) continue
+    // 集合范围键(rss.sources 等)不是偏好:成员镜像见 `lib/syncMember.ts`。
+    if (key === undefined || owner === 'Collection') continue
     if (owner === 'Daemon' && storage !== undefined) daemon.set(storage, key)
     else prefs.add(key)
   }
@@ -45,5 +46,18 @@ describe('resolveDaemonOverlay', () => {
 
   test('快照被外部改成第三个值时覆盖作废', () => {
     expect(resolveDaemonOverlay('5', '1', '9')).toBeUndefined()
+  })
+})
+
+describe('设置行同步键', () => {
+  test('daemon 配置键映射到目录键,目录外为 undefined', () => {
+    expect(daemonSyncKey('proxy_mode')).toBe('proxy.mode')
+    expect(daemonSyncKey('proxy_password')).toBeUndefined()
+    expect(daemonSyncKey('no_such_key')).toBeUndefined()
+  })
+
+  test('偏好键本身就是目录键,目录外为 undefined', () => {
+    expect(prefSyncKey('general.locale')).toBe('general.locale')
+    expect(prefSyncKey('window.width')).toBeUndefined()
   })
 })

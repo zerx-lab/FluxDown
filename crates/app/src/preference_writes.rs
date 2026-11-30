@@ -110,7 +110,11 @@ impl PreferenceWrites {
 
 /// agent 把该键写进偏好表（而非只落 daemon 配置）。
 fn lands_in_preferences(key: &str) -> bool {
-    setting_spec(key).is_none_or(|spec| spec.owner != SettingOwner::Daemon)
+    setting_spec(key).is_none_or(|spec| match spec.owner {
+        SettingOwner::Agent | SettingOwner::Preferences | SettingOwner::Excluded => true,
+        // daemon 键落 daemon 配置；集合键由 agent 按成员同步，都不进偏好表。
+        SettingOwner::Daemon | SettingOwner::Collection => false,
+    })
 }
 
 #[cfg(test)]
@@ -249,5 +253,14 @@ mod tests {
             Some(&patch(json!({ THEME: null, "bt.enable_dht": false }))),
         );
         assert_eq!(deliver(&mut writes, 1, json!({ THEME: "dark" })), json!({}));
+    }
+
+    #[test]
+    fn collection_keys_never_land_in_preferences() {
+        for scope in fluxdown_protocol::sync_collections::COLLECTION_SCOPES {
+            assert!(!lands_in_preferences(scope), "{scope}");
+        }
+        assert!(lands_in_preferences(THEME));
+        assert!(!lands_in_preferences("bt.enable_dht"));
     }
 }

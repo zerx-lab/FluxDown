@@ -4489,6 +4489,10 @@ impl Db {
             ("ed2k_nodes_dat_count", "0"),
             ("ed2k_nodes_dat_updated_at", "0"),
         ]);
+        // 数据纪元：建库时生成一次（已存在则保留），换库 / 重置数据目录后自然不同；
+        // 云同步把观察基线绑定到它，纪元变化时按新设备合并、不推墓碑。
+        let data_epoch = uuid::Uuid::new_v4().simple().to_string();
+        defaults.push(("data_epoch", data_epoch.as_str()));
         // 同一事务写入，避免首次启动中断后只留下 BT 范围的一个边界。
         let mut transaction = self.pool.begin().await?;
         for (key, value) in &defaults {
@@ -10932,7 +10936,14 @@ mod tests {
         let reopened = Db::open(&dir).await.expect("reopen");
         reopened.init_default_config("/tmp").await.expect("restart");
         let after = reopened.get_all_config().await.expect("config");
-        for key in ["bt_port_start", "bt_port_end", "ed2k_listen_port"] {
+        // 端口与数据纪元都只在建库时生成，重启不得改变。
+        assert!(!config["data_epoch"].is_empty());
+        for key in [
+            "bt_port_start",
+            "bt_port_end",
+            "ed2k_listen_port",
+            "data_epoch",
+        ] {
             assert_eq!(config.get(key), after.get(key), "{key} changed on restart");
         }
         close_test_db(&reopened, dir).await;

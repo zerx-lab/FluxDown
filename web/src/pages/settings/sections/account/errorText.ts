@@ -58,6 +58,9 @@ export const REASON_KEYS: Partial<Record<ErrorReason, string>> = {
   referralAlreadyUsed: 'accountPlanErrorReferralAlreadyUsed',
   referralPlanExcluded: 'accountPlanErrorReferralPlanExcluded',
   referralCodeTaken: 'accountReferralCodeTaken',
+  syncInvalidHeaders: 'errReasonSyncInvalidHeaders',
+  syncCredentialRequired: 'errReasonSyncCredentialRequired',
+  syncFeatureMissing: 'errReasonSyncFeatureMissing',
 }
 
 function codeKey(error: RpcError): string {
@@ -90,4 +93,12 @@ export function accountErrorKey(error: unknown, context: AccountErrorContext = '
   if (context === 'pairing' && code === 'invalidArgument') return 'localPairingAddressInvalid'
   if ((context === 'login' || context === 'register') && code === 'invalidArgument') return 'accountErrorValidation'
   return codeKey(error)
+}
+
+/** 补填失败时应高亮的表单字段：缺必填凭据（`syncCredentialRequired`）→ `field`，请求头格式错误 → `headers`。 */
+export function fillErrorField(error: unknown): string | null {
+  if (!(error instanceof RpcError)) return null
+  if (error.reason === 'syncInvalidHeaders') return 'headers'
+  if (error.reason === 'syncCredentialRequired') return error.data?.field ?? null
+  return null
 }

@@ -3,7 +3,8 @@
 use std::{rc::Rc, sync::Arc};
 
 use fluxdown_protocol::{
-    MarketEntryDto, PluginArchiveRulesDto, PluginDto, PluginPageScriptDeclDto,
+    ApplicationErrorCode, MarketEntryDto, PluginArchiveRulesDto, PluginDto,
+    PluginPageScriptDeclDto, RpcErrorData, SyncLocalOnlyParams, SyncPrefer, SyncScopeDto, method,
 };
 use fluxdown_ui_components::{BusyExt as _, ControlExt as _, dialog_scroll_body, tabular_numbers};
 use fluxdown_ui_i18n::Translator;
@@ -14,10 +15,13 @@ use gpui::{
 };
 use gpui_component::{
     Disableable as _, WindowExt as _, button::Button, dialog::DialogFooter, h_flex, link::Link,
-    v_flex,
+    switch::Switch, v_flex,
 };
 
-use super::plugin_live::LivePlugins;
+use super::{
+    plugin_live::LivePlugins,
+    plugin_sync::{self, ChoosePrefer, PluginSync, SyncKind},
+};
 use crate::{pages::Frame, ui};
 
 /// 详情对话框的数据；调用侧从各自 DTO 拆字段。
@@ -33,6 +37,8 @@ pub struct PluginDetail {
     pub publish_time: String,
     pub min_app_version: String,
     pub settings_count: usize,
+    /// 有会随云同步上云的设置项（`sync` 为真）。
+    pub syncable_settings: bool,
     pub permissions: Vec<String>,
     pub yanked_label: Option<String>,
     /// `standard|elevated|full`；空串按 standard。
@@ -45,6 +51,8 @@ pub struct PluginDetail {
     feedback_load_status: &'static str,
     feedback_available: bool,
     pub stale: bool,
+    /// 云同步已开启（打开详情时的快照）；关闭时不显示同步开关。
+    pub sync_enabled: bool,
 }
 
 impl PluginDetail {
@@ -66,6 +74,7 @@ impl PluginDetail {
                 && !plugin.dev_mode
                 && !plugin.version.is_empty(),
             settings_count: plugin.settings.len(),
+            syncable_settings: plugin.settings.iter().any(|field| field.sync),
             permissions: plugin.permissions.clone(),
             risk: plugin.risk.clone(),
             network_hosts: plugin.network_hosts.clone(),
@@ -179,6 +188,11 @@ struct DetailBody {
     archive_rules_notice: Option<ArchiveRulesNotice>,
     archive_rules_loading: bool,
     copied: bool,
+    /// 已安装插件才提供云同步开关（市场条目没有安装成员）。
+    sync_installed: bool,
+    sync: PluginSync,
+    sync_busy: bool,
+    sync_error: Option<String>,
     closed: bool,
     _live: Option<Subscription>,
 }
@@ -235,6 +249,106 @@ impl DetailBody {
         })
         .detach();
     }
+
+    /// 拉取本插件在两个同步集合里的状态；未登录或同步未开启时没有成员，开关不显示。
+    fn load_sync(&mut self, cx: &mut Context<Self>) {
+        if !self.sync_installed {
+            return;
+        }
+        let Some(port) = self.port.clone() else {
+            return;
+        };
+        let identity = self.detail.identity.clone();
+        let syncable_settings = self.detail.syncable_settings;
+        let future = port.call(method::AGENT_SYNC_SCOPE, serde_json::json!({}));
+        cx.spawn(async move |this, cx| {
+            let scope = match future.await {
+                Ok(value) => serde_json::from_value::<SyncScopeDto>(value).ok(),
+                Err(_) => None,
+            };
+            let Ok(()) = this.update(cx, |this, cx| {
+                this.sync = scope
+                    .map(|scope| PluginSync::from_scope(&scope, &identity, syncable_settings))
+                    .unwrap_or_default();
+                cx.notify();
+            }) else {
+                return;
+            };
+        })
+        .detach();
+    }
+
+    /// 点击开关。关到开且本机原先不同步时，云端可能已有不同的值：先让用户选以哪一份为准。
+    fn on_sync_toggle(
+        &mut self,
+        kind: SyncKind,
+        on: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sync_busy {
+            return;
+        }
+        let was_synced = self.sync.row(kind).is_some_and(|row| row.synced);
+        if on == was_synced {
+            return;
+        }
+        if !on {
+            self.set_sync(kind, false, SyncPrefer::default(), cx);
+            return;
+        }
+        let body = cx.entity();
+        let choose: ChoosePrefer = Rc::new(move |prefer, _, cx| {
+            body.update(cx, |this, cx| this.set_sync(kind, true, prefer, cx));
+        });
+        plugin_sync::open_prefer(&self.translator, choose, window, cx);
+    }
+
+    fn set_sync(
+        &mut self,
+        kind: SyncKind,
+        synced: bool,
+        prefer: SyncPrefer,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(port) = self.port.clone() else {
+            return;
+        };
+        let params = match serde_json::to_value(SyncLocalOnlyParams {
+            keys: vec![kind.member_key(&self.detail.identity)],
+            local_only: !synced,
+            prefer,
+        }) {
+            Ok(params) => params,
+            Err(_) => {
+                let error = RpcErrorData::new(ApplicationErrorCode::Internal, false);
+                self.sync_error = Some(crate::error_text(&self.translator, &error));
+                cx.notify();
+                return;
+            }
+        };
+        self.sync_busy = true;
+        self.sync_error = None;
+        cx.notify();
+        let future = port.call(method::AGENT_SYNC_SET_LOCAL_ONLY, params);
+        cx.spawn(async move |this, cx| {
+            let result: Result<serde_json::Value, RpcErrorData> = future.await;
+            let Ok(()) = this.update(cx, |this, cx| {
+                this.sync_busy = false;
+                match result {
+                    Ok(_) => this.load_sync(cx),
+                    Err(error) => {
+                        this.sync_error =
+                            Some(crate::error_text(&this.translator, &error).to_string());
+                    }
+                }
+                cx.notify();
+            }) else {
+                return;
+            };
+        })
+        .detach();
+    }
 }
 
 impl Render for DetailBody {
@@ -254,6 +368,7 @@ pub fn open_plugin_detail(
     cx: &mut App,
 ) {
     let audit_label = SharedString::from(translator.text("pluginAuditOpenForPlugin").to_owned());
+    let installed = live.is_some() && port.is_some() && detail.sync_enabled;
     let has_archive_rules =
         detail.archive_rules && detail.enabled && !detail.stale && port.is_some();
     let body = cx.new(|_| DetailBody {
@@ -265,11 +380,18 @@ pub fn open_plugin_detail(
         archive_rules_notice: None,
         archive_rules_loading: false,
         copied: false,
+        sync_installed: installed,
+        sync: PluginSync::default(),
+        sync_busy: false,
+        sync_error: None,
         closed: false,
         _live: None,
     });
     if has_archive_rules {
         body.update(cx, |this, cx| this.load_archive_rules(false, cx));
+    }
+    if installed {
+        body.update(cx, |this, cx| this.load_sync(cx));
     }
     if let Some(live) = live {
         body.update(cx, |this, cx| {
@@ -616,6 +738,40 @@ fn render_detail(body: &DetailBody, cx: &mut Context<DetailBody>) -> impl IntoEl
                     this.load_archive_rules(true, cx);
                 })),
         );
+    }
+    if !body.sync.is_empty() {
+        content = content.child(section_title(text("cloudSyncTitle")));
+        for kind in SyncKind::ALL {
+            let Some(row) = body.sync.row(kind) else {
+                continue;
+            };
+            let disabled = row.blocked.is_some() || body.sync_busy || detail.stale;
+            content = content.child(
+                v_flex()
+                    .w_full()
+                    .gap(tokens.spacing.xxs)
+                    .child(
+                        h_flex()
+                            .gap(tokens.spacing.sm)
+                            .items_center()
+                            .child(
+                                Switch::new(("plugin-sync-switch", kind as usize))
+                                    .checked(row.synced)
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(
+                                        move |this, checked: &bool, window, cx| {
+                                            this.on_sync_toggle(kind, *checked, window, cx);
+                                        },
+                                    )),
+                            )
+                            .child(ui::body_text(text(kind.label_key()), frame)),
+                    )
+                    .children(row.blocked.map(|reason| ui::meta_text(text(reason), frame))),
+            );
+        }
+        if let Some(error) = &body.sync_error {
+            content = content.child(ui::body_text(error.clone(), frame));
+        }
     }
     content
         .child(section_title(text("pluginDetailUsage")))

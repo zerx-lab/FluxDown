@@ -28,6 +28,7 @@ pub mod settings;
 pub mod shell_open;
 pub mod shortcuts;
 pub mod sound;
+pub mod sync_collections;
 pub mod table_sync;
 pub mod task_activity;
 pub mod task_edit;
@@ -78,9 +79,13 @@ pub use agent::{
     PrivatePluginInstallRequest, PrivatePluginListDto, REMOTE_COMMAND_MANY_MAX, ReleaseNoteDto,
     RemoteCommandAction, RemoteCommandFailure, RemoteCommandManyParams, RemoteCommandManyResult,
     RemoteCommandParams, RemoteDispatchParams, RemoteDispatchResult, RemoteTaskDto,
-    RemoteTaskStatus, ShellStatusDto, SyncLocalOnlyParams, SyncStatusDto, TrayUnavailableReason,
-    UpdateCheckParams, UpdateFailure, UpdateInstallKind, UpdateManualReason, UpdatePhase,
-    UpdateStatusDto,
+    RemoteTaskStatus, ShellStatusDto, SyncAcceptPendingParams, SyncBulkChangeDto, SyncBulkParams,
+    SyncBulkPlanDto, SyncCollectionPolicyDto, SyncCollectionPolicyParams, SyncDeletes,
+    SyncHistoryEntryDto, SyncHistoryRevertParams, SyncIncoming, SyncLocalOnlyParams,
+    SyncPendingDto, SyncPendingIdParams, SyncPendingKind, SyncPrefer, SyncScopeDto,
+    SyncScopeGroupDto, SyncScopeItemDto, SyncScopeItemKind, SyncScopeItemState, SyncStatusDto,
+    TrayUnavailableReason, UpdateCheckParams, UpdateFailure, UpdateInstallKind, UpdateManualReason,
+    UpdatePhase, UpdateStatusDto,
 };
 pub use cloud_notify::{
     CLOUD_NOTIFY_EMAIL_MAX_ADDRESSES, CLOUD_NOTIFY_RECENT_DELIVERIES,
@@ -201,10 +206,10 @@ pub use rpc::{
 };
 pub use settings::{
     CUSTOM_THEMES_KEY, FILE_ICON_PACK_KEY, MAX_CUSTOM_THEME_ID_LEN, MAX_SYNC_VALUE_BYTES,
-    SYNC_SETTING_SPECS, SettingOwner, SettingSpec, SettingValueKind, custom_theme_fits_sync,
-    custom_theme_id, custom_theme_key, daemon_config_to_value, is_custom_theme_id,
-    is_icon_pack_ref, setting_spec, setting_value_kind, sync_scope_key, validate_value,
-    value_to_daemon_config,
+    SYNC_CATALOG_GENERATION, SYNC_SETTING_SPECS, SettingOwner, SettingSpec, SettingValueKind,
+    SyncGroup, custom_theme_fits_sync, custom_theme_id, custom_theme_key, daemon_config_to_value,
+    is_custom_theme_id, is_device_value, is_icon_pack_ref, setting_spec, setting_value_kind,
+    sync_group, sync_scope_key, validate_value, value_to_daemon_config,
 };
 pub use table_sync::{
     InvalidPageCursor, LoadedTables, TABLE_SYNC_BACKLOG_LIMIT, TASK_PAGE_DEFAULT_LIMIT,

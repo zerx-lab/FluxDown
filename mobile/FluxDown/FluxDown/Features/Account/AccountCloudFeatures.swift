@@ -2,8 +2,9 @@ import FluxDomain
 import FluxUI
 import SwiftUI
 
-/// S2.6 云功能：配置同步（开关 / 状态 / 立即同步 / 同步范围）+ 多设备协同（云连接状态、在线设备数、重连）。
-/// 数据全部来自 `agent.sync` / `agent.cloudConnection` / `agent.session` 分区与快照里的云设备，无本地副本。
+/// S2.6 云功能：配置同步（开关 / 状态 / 立即同步 / 同步范围树 / 待处理 / 覆盖与恢复 / 变更记录）+ 多设备协同（云连接状态、在线设备数、重连）。
+/// 数据全部来自 `agent.sync` / `agent.sync.*` / `agent.cloudConnection` / `agent.session` 分区与快照里的云设备，无本地副本；
+/// 旧主机没有 `agent.sync.scope` 时回退内置分组开关。
 struct AccountCloudFeatures: View {
     @Environment(AppContainer.self) private var container
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -14,18 +15,21 @@ struct AccountCloudFeatures: View {
     @State private var optimistic = OptimisticValues<String, Bool>()
     @State private var syncingNow = false
     @State private var reconnecting = false
+    @State private var confirmingNewContent = false
     @State private var errorText: String?
     @State private var successCount = 0
+    /// 范围树 / 待处理项与设置行云标记、订阅 / Webhook / 插件页共用一份。
+    private var model: SyncScopeModel { container.syncScope }
 
     private static let syncKey = "sync"
     private static func scopeKey(_ group: SyncGroup) -> String { "scope.\(group.id.rawValue)" }
 
-    /// 同步范围分组；store 构建不展示 P2P 两组（主机上的取值不受影响）。
+    /// 同步范围分组；store 构建不展示 P2P 三组（BT / BT 防吸血 / ED2K；主机上的取值不受影响）。
     private static var syncGroups: [SyncGroup] {
         #if FULL_FLAVOR
-        return SyncRules.groups
+        return SyncRules.legacyGroups
         #else
-        return SyncRules.groups.filter { $0.id != .bt && $0.id != .ed2k }
+        return SyncRules.legacyGroups.filter { $0.id != .bt && $0.id != .btGuard && $0.id != .ed2k }
         #endif
     }
 
@@ -48,11 +52,34 @@ struct AccountCloudFeatures: View {
             } footer: {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(L("accountCloudFeaturesDesc"))
+                    if !container.host.isLocal {
+                        // 控制远程主机时,同步页操作的是该主机的同步状态(不是本机)。
+                        Text(L("syncHostLabel", ["name": container.host.localizedName]))
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                    }
                     if let errorText { AccountErrorLabel(text: errorText) }
                 }
             }
             if active {
-                scopeSection(sync: sync, readOnly: readOnly)
+                if model.legacy {
+                    // 旧主机没有 `agent.sync.scope`：回退内置分组开关（设计 §2.8）。
+                    if sync.pendingGeneration != nil {
+                        newContentSection(readOnly: readOnly)
+                    }
+                    scopeSection(sync: sync, readOnly: readOnly)
+                } else if model.tree != nil {
+                    if !model.visiblePending.isEmpty {
+                        pendingSection(readOnly: readOnly)
+                    }
+                    if sync.pendingGeneration != nil {
+                        newContentSection(readOnly: readOnly)
+                    }
+                    scopeTreeSection(readOnly: readOnly)
+                    bulkSection(readOnly: readOnly)
+                } else if let loadError = model.loadErrorText {
+                    scopeLoadFailedSection(loadError, readOnly: readOnly)
+                }
             }
         }
         if state.has(HostCapability.agentRemoteTasks) {
@@ -101,6 +128,31 @@ struct AccountCloudFeatures: View {
         .sensoryFeedback(.success, trigger: successCount)
     }
 
+    /// 目录新增内容：确认前新项保持本机专属；确认后按各项默认范围加入同步，下方分组可再逐项调整。
+    private func newContentSection(readOnly: Bool) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(L("syncNewContentTitle")).font(.headline)
+                Text(L("syncNewContentDesc"))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button {
+                confirmNewContent()
+            } label: {
+                HStack(spacing: 8) {
+                    Text(L("syncNewContentConfirm"))
+                    Spacer(minLength: 8)
+                    if confirmingNewContent { ProgressView() }
+                }
+                .contentShape(.rect)
+            }
+            .disabled(readOnly || confirmingNewContent)
+            .sensoryFeedback(.success, trigger: successCount)
+        }
+    }
+
     private func scopeSection(sync: SyncStatusDto, readOnly: Bool) -> some View {
         Section {
             ForEach(Self.syncGroups) { group in
@@ -129,6 +181,137 @@ struct AccountCloudFeatures: View {
         }
         .onChange(of: sync.localOnlyKeys) {
             for group in Self.syncGroups { optimistic.settle(Self.scopeKey(group)) }
+        }
+    }
+
+    // MARK: 同步范围树（v2）
+
+    private func scopeTreeSection(readOnly: Bool) -> some View {
+        Section {
+            ForEach(model.groups) { group in
+                groupRow(group, readOnly: readOnly)
+            }
+        } header: {
+            Text(L("syncScopeTitle"))
+        } footer: {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L("syncScopeDesc"))
+                if let text = model.errorText { AccountErrorLabel(text: text) }
+            }
+        }
+    }
+
+    /// 分组行：整组开关 + 进入详情（逐项 / 集合策略 / 成员）。
+    private func groupRow(_ group: SyncScopeGroupDto, readOnly: Bool) -> some View {
+        let state = SyncScopeRules.groupState(group)
+        let toggle = SyncScopeRules.groupToggle(group)
+        let key = SyncScopeModel.groupKey(group)
+        let title = SyncScopeRules.groupTitle(group.id).resolved
+        let summary = SyncScopeRules.groupBadge(group)
+        return HStack(spacing: 8) {
+            Toggle(
+                isOn: Binding(
+                    get: { model.optimistic.value(key, actual: state == .sync) },
+                    set: { _ in model.preferRequest = model.request(toggle, key: key, api: container.agent) }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).lineLimit(2)
+                    if state == .mixed || summary != nil {
+                        HStack(spacing: 4) {
+                            if state == .mixed { StatusBadge(text: L("syncScopeMixed"), tone: .warning) }
+                            if let summary { StatusBadge(text: L(summary.labelKey), tone: summary.tone.badgeTone) }
+                        }
+                    }
+                }
+            }
+            .disabled(readOnly || toggle == nil || model.optimistic.isPending(key))
+            Button {
+                model.detailGroup = group.id
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .frame(minWidth: 28, minHeight: 44)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(title)
+        }
+    }
+
+    /// 待处理项入口（补填凭据 / 新增内容确认 / 批量删除确认 …）。
+    private func pendingSection(readOnly: Bool) -> some View {
+        Section {
+            Button {
+                model.open(.pending)
+            } label: {
+                HStack(spacing: 8) {
+                    Label {
+                        Text(L("syncPendingTitle"))
+                    } icon: {
+                        Image(systemName: FluxSymbol.warning).foregroundStyle(Color.fdStatusWarningText)
+                    }
+                    Spacer(minLength: 8)
+                    Text(model.visiblePending.count.formatted())
+                        .font(.footnote)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .disabled(readOnly)
+        }
+    }
+
+    /// 覆盖 / 恢复（先看清单再确认）与变更记录。
+    private func bulkSection(readOnly: Bool) -> some View {
+        Section {
+            ForEach([SyncBulkKind.overwrite, .restore], id: \.self) { kind in
+                Button {
+                    model.planBulk(kind, api: container.agent)
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(L(kind.titleKey))
+                        Spacer(minLength: 8)
+                        if model.planning == kind { ProgressView() }
+                    }
+                    .contentShape(.rect)
+                }
+                .disabled(readOnly || model.planning != nil)
+            }
+            Button {
+                model.open(.history)
+            } label: {
+                HStack(spacing: 8) {
+                    Text(L("syncHistory"))
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .disabled(readOnly)
+        }
+    }
+
+    /// 范围树读取失败（不是旧主机）：给出原因与重试，而不是静默空白。
+    private func scopeLoadFailedSection(_ text: String, readOnly: Bool) -> some View {
+        Section {
+            AccountErrorLabel(text: text)
+            Button(L("mobileRetry")) {
+                let api = container.agent
+                Task { await model.load(api: api) }
+            }
+            .disabled(readOnly)
         }
     }
 
@@ -235,6 +418,22 @@ struct AccountCloudFeatures: View {
         }
     }
 
+    private func confirmNewContent() {
+        guard !confirmingNewContent else { return }
+        confirmingNewContent = true
+        errorText = nil
+        let api = container.agent
+        Task {
+            defer { confirmingNewContent = false }
+            do throws(HostError) {
+                try await api.syncAckGeneration()
+                successCount += 1
+            } catch {
+                errorText = AccountText.error(error, context: .sync)
+            }
+        }
+    }
+
     private func toggleScope(_ group: SyncGroup, from state: SyncGroup.State) {
         let params = group.toggleParams(from: state)
         let api = container.agent
@@ -315,5 +514,33 @@ struct AccountCloudFeatures: View {
                 text: L("cloudSyncStatusSyncedAt", ["time": AccountText.syncAgo(ago)])
             )
         }
+    }
+}
+
+// MARK: - 同步页的弹出与导航
+
+extension View {
+    /// 同步页的 sheet / 分组详情导航 / 取向询问。必须挂在账户页的 Form（非惰性）层：
+    /// 挂在 Form 的某一行上，该行滚出屏幕后 SwiftUI 会丢掉这些修饰符。状态在 ``SyncScopeModel``。
+    func syncPagePresentations() -> some View {
+        modifier(SyncPagePresentations())
+    }
+}
+
+private struct SyncPagePresentations: ViewModifier {
+    @Environment(AppContainer.self) private var container
+
+    func body(content: Content) -> some View {
+        let model = container.syncScope
+        content
+            .sheet(item: Bindable(model).route) { route in
+                SyncRouteSheet(route: route, model: model)
+            }
+            .navigationDestination(item: Bindable(model).detailGroup) { id in
+                SyncScopeGroupPage(model: model, groupID: id)
+            }
+            .syncPreferDialog(Bindable(model).preferRequest) { request, prefer in
+                model.apply(request.toggle, prefer: prefer, optimisticKey: request.optimisticKey, api: container.agent)
+            }
     }
 }

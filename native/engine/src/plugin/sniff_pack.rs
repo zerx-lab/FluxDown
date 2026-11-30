@@ -312,6 +312,13 @@ mod tests {
         (db, dir)
     }
 
+    /// 先关连接池再删目录：Windows 上 sqlite 文件句柄未释放时 `remove_dir_all`
+    /// 会以 os error 32 失败。
+    async fn cleanup(db: &Db, dir: std::path::PathBuf) {
+        db.pool().close().await;
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
     fn info(identity: &str, dir: &Path, rules: Option<&str>) -> PluginInfo {
         PluginInfo {
             identity: identity.into(),
@@ -343,6 +350,7 @@ mod tests {
             package_revision: 0,
             package_dir: Some(dir.to_string_lossy().into_owned()),
             source: String::new(),
+            origin: String::new(),
         }
     }
 
@@ -363,7 +371,7 @@ mod tests {
         assert_eq!(result.sequence, 0);
         assert!(result.pack.is_none());
         assert!(db.get_config(SEQUENCE_KEY).await.unwrap().is_none());
-        std::fs::remove_dir_all(dir).expect("cleanup");
+        cleanup(&db, dir).await;
     }
 
     #[tokio::test]
@@ -423,7 +431,7 @@ mod tests {
         // 重新出现规则：继续递增。
         plugins[0].consent_pending.clear();
         assert_eq!(query(&plugins, &db).await.unwrap().sequence, 4);
-        std::fs::remove_dir_all(root).expect("cleanup");
+        cleanup(&db, root).await;
     }
 
     #[tokio::test]
@@ -436,8 +444,8 @@ mod tests {
         // 数据库重置 / 重装：序号从头计数，但 epoch 必须不同，扩展据此重置 plugin 层。
         let (fresh, fresh_dir) = open_db().await;
         assert_ne!(query(&[], &fresh).await.unwrap().epoch, first.epoch);
-        std::fs::remove_dir_all(dir).expect("cleanup");
-        std::fs::remove_dir_all(fresh_dir).expect("cleanup");
+        cleanup(&db, dir).await;
+        cleanup(&fresh, fresh_dir).await;
     }
 
     #[tokio::test]
@@ -456,7 +464,7 @@ mod tests {
 
         write_pack(&a, &["one"]);
         assert_eq!(query(&plugins, &db).await.unwrap().sequence, 1);
-        std::fs::remove_dir_all(root).expect("cleanup");
+        cleanup(&db, root).await;
     }
 
     #[tokio::test]
@@ -478,6 +486,6 @@ mod tests {
         let rules = result.pack.unwrap()["rules"].as_array().unwrap().clone();
         let ids: Vec<&str> = rules.iter().map(|r| r["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["plugin.a.acme.r", "plugin.b.acme.r"]);
-        std::fs::remove_dir_all(root).expect("cleanup");
+        cleanup(&db, root).await;
     }
 }
