@@ -575,7 +575,7 @@ function checkSetting(errors: string[], field: unknown, seen: Set<string>) {
   const where = `setting '${String(key)}'`;
   unknownKeys(errors, where, field, [
     "key", "title", "description", "type", "widget", "options", "default", "required",
-    "min", "max", "pattern", "helperScript", "helperLabel", "localizations",
+    "min", "max", "pattern", "helperScript", "helperLabel", "sync", "localizations",
   ]);
   checkSettingLocalizations(errors, field, where);
   if (!nonEmptyString(key)) errors.push("setting key 不可为空");
@@ -584,6 +584,9 @@ function checkSetting(errors: string[], field: unknown, seen: Set<string>) {
   if (typeof field.title !== "string") errors.push(`${where}: title 必填`);
   checkOptionalString(errors, `${where}: description`, field.description);
   checkOptionalBool(errors, `${where}: required`, field.required);
+  if (field.sync !== undefined && typeof field.sync !== "boolean") {
+    errors.push(`${where}: sync 须为布尔`);
+  }
   const type = field.type;
   if (type !== "string" && type !== "number" && type !== "boolean") {
     return void errors.push(`${where}: type 非法`);

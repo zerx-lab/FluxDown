@@ -4531,5 +4531,30 @@
   },
   "files": ["archive-rules.json"],
   "ok": false
+ },
+ {
+  "name": "setting sync flag accepts boolean",
+  "manifest": {
+   "identity": "a@b", "name": "N", "version": "1.0.0",
+   "settings": [{"key": "token", "title": "Token", "type": "string", "sync": false},
+                {"key": "quality", "title": "Quality", "type": "string", "sync": true}]
+  },
+  "files": [], "ok": true, "risk": "standard", "networkHosts": []
+ },
+ {
+  "name": "setting sync flag rejects nonboolean",
+  "manifest": {
+   "identity": "a@b", "name": "N", "version": "1.0.0",
+   "settings": [{"key": "token", "title": "Token", "type": "string", "sync": "no"}]
+  },
+  "files": [], "ok": false
+ },
+ {
+  "name": "setting sync flag rejects null",
+  "manifest": {
+   "identity": "a@b", "name": "N", "version": "1.0.0",
+   "settings": [{"key": "quality", "title": "Quality", "type": "string", "sync": null}]
+  },
+  "files": [], "ok": false
  }
 ]
