@@ -4418,6 +4418,9 @@ pub struct DownloadManager {
     /// 实验性）。任务级还需通过 §3.2 前置条件（https/无代理/Range 已验证/
     /// 域名未学习为单连接等）才会真正聚合。
     cdn_multi_enabled: bool,
+    /// CDN 加速网络（config `cdn_crowd_enabled`，默认开）：直连 HTTPS 任务的
+    /// 众包测速上报 + 云端推荐节点辅助聚合，见 [`crate::cdn::CdnTaskInput::crowd`]。
+    cdn_crowd_enabled: bool,
     /// 单任务最多钉定的 CDN 节点数（config `cdn_max_nodes`，0..=8；
     /// **0 = 自动**：按文件大小与并发连接数推导，默认值；SYS 兜底节点
     /// 不计入）。
@@ -4749,6 +4752,7 @@ impl DownloadManager {
             use_server_time: false,
             file_exists_behavior: FileExistsBehavior::Rename,
             cdn_multi_enabled: false,
+            cdn_crowd_enabled: true,
             multi_nic_enabled: false,
             cdn_max_nodes: 0, // 0 = 自动档
             queues: HashMap::new(),
@@ -6578,6 +6582,13 @@ impl DownloadManager {
     /// Update the Multi-CDN aggregation toggle (config `cdn_multi_enabled`).
     pub fn set_cdn_multi_enabled(&mut self, v: bool) {
         self.cdn_multi_enabled = v;
+    }
+
+    /// Update the CDN acceleration network toggle (config `cdn_crowd_enabled`).
+    /// 关闭时同时清空待上传样本。
+    pub fn set_cdn_crowd_enabled(&mut self, v: bool) {
+        self.cdn_crowd_enabled = v;
+        crate::cdn::set_crowd_enabled(v, &self.db);
     }
 
     /// Update the multi-NIC aggregation toggle (config `multi_nic_enabled`).
@@ -11504,10 +11515,10 @@ impl DownloadManager {
         user_agent: &str,
     ) -> crate::cdn::CdnTaskInput {
         use crate::proxy_config::ProxyMode;
+        let unproxied_tls = !ignore_tls_errors && task_proxy.mode == ProxyMode::None;
         crate::cdn::CdnTaskInput {
-            enabled: self.cdn_multi_enabled
-                && !ignore_tls_errors
-                && task_proxy.mode == ProxyMode::None,
+            enabled: self.cdn_multi_enabled && unproxied_tls,
+            crowd: self.cdn_crowd_enabled && unproxied_tls,
             max_nodes: self
                 .cdn_max_nodes
                 .clamp(0, crate::cdn::MAX_NODES_LIMIT as i32) as usize,

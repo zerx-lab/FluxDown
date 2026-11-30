@@ -197,6 +197,7 @@ internal object SettingsIndex {
         "download.fileExistsBehavior" to listOf(R.string.searchKeywordsFileExists),
         "download.fileMissingAction" to listOf(R.string.searchKeywordsFileMissing),
         "download.defaultSegments" to listOf(R.string.searchKeywordsThreads),
+        "download.cdnCrowd" to listOf(R.string.searchKeywordsCdnCrowd),
         "download.cdnMulti" to listOf(R.string.searchKeywordsCdnMulti),
         "download.multiNic" to listOf(R.string.searchKeywordsMultiNic),
         "download.maxConcurrent" to listOf(R.string.searchKeywordsConcurrent),

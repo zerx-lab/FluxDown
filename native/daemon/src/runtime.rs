@@ -776,6 +776,9 @@ fn apply_manager_settings(engine: &mut Engine, config: &HashMap<String, String>)
         .set_cdn_multi_enabled(bool_config(config, "cdn_multi_enabled", false));
     engine
         .manager
+        .set_cdn_crowd_enabled(bool_config(config, "cdn_crowd_enabled", true));
+    engine
+        .manager
         .set_cdn_max_nodes(i32_config(config, "cdn_max_nodes", 0).clamp(0, 8));
     engine
         .manager

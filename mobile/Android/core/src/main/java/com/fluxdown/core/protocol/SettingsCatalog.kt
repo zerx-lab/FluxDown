@@ -84,6 +84,7 @@ object SettingsCatalog {
         daemon("default_save_dir", text, ""),
         daemon("default_segments", int(0, 512), "0"),
         daemon("auto_max_connections", int(0, 128), "16"),
+        daemon("cdn_crowd_enabled", bool, "true"),
         daemon("cdn_multi_enabled", bool, "false"),
         daemon("cdn_max_nodes", int(0, 8), "0"),
         daemon("multi_nic_enabled", bool, "false"),

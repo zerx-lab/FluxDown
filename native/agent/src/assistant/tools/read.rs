@@ -472,6 +472,7 @@ fn global_proxy_json(config: &DaemonConfigSnapshot) -> Value {
             "peersThroughProxy": config_flag(config, "bt_proxy_peers"),
         },
         "multiNicEnabled": config_flag(config, "multi_nic_enabled"),
+        "cdnCrowdEnabled": config_flag(config, "cdn_crowd_enabled"),
         "cdnMultiEnabled": config_flag(config, "cdn_multi_enabled"),
     })
 }

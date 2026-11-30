@@ -263,7 +263,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
     case saveDir, rememberLastSaveDir
     case silentDownload, silentAutoCategory, silentSkipSelection, useServerTime, fileExistsBehavior
     case fileMissingAction, completedRecordRetention, idleFileScan, defaultQueue, dedupSameUrl
-    case defaultSegments, autoMaxConnections, cdnMulti, cdnMaxNodes, multiNic, maxConcurrent
+    case defaultSegments, autoMaxConnections, cdnCrowd, cdnMulti, cdnMaxNodes, multiNic, maxConcurrent
     case speedLimit, uploadLimit
     case autoRetryCount, autoRetryDelay, autoResumeOnStart
     case userAgent, siteRequestHeaders
@@ -275,7 +275,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .saveDir, .rememberLastSaveDir: .saveLocation
         case .silentDownload, .silentAutoCategory, .silentSkipSelection, .useServerTime, .fileExistsBehavior,
              .fileMissingAction, .completedRecordRetention, .idleFileScan, .defaultQueue, .dedupSameUrl: .behavior
-        case .defaultSegments, .autoMaxConnections, .cdnMulti, .cdnMaxNodes, .multiNic, .maxConcurrent,
+        case .defaultSegments, .autoMaxConnections, .cdnCrowd, .cdnMulti, .cdnMaxNodes, .multiNic, .maxConcurrent,
              .speedLimit, .uploadLimit: .connection
         case .autoRetryCount, .autoRetryDelay, .autoResumeOnStart: .retry
         case .userAgent, .siteRequestHeaders: .advanced
@@ -299,6 +299,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .dedupSameUrl: "dedup_same_url"
         case .defaultSegments: "default_segments"
         case .autoMaxConnections: "auto_max_connections"
+        case .cdnCrowd: "cdn_crowd_enabled"
         case .cdnMulti: "cdn_multi_enabled"
         case .cdnMaxNodes: "cdn_max_nodes"
         case .multiNic: "multi_nic_enabled"
@@ -329,6 +330,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .dedupSameUrl: "mobileDedupSameUrl"
         case .defaultSegments: "defaultThreads"
         case .autoMaxConnections: "autoMaxConnections"
+        case .cdnCrowd: "cdnCrowdEnabled"
         case .cdnMulti: "cdnMultiEnabled"
         case .cdnMaxNodes: "cdnMaxNodes"
         case .multiNic: "multiNicEnabled"
@@ -359,6 +361,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .dedupSameUrl: "mobileDedupSameUrlDesc"
         case .defaultSegments: "defaultThreadsDesc"
         case .autoMaxConnections: "autoMaxConnectionsDesc"
+        case .cdnCrowd: "cdnCrowdEnabledDesc"
         case .cdnMulti: "cdnMultiEnabledDesc"
         case .cdnMaxNodes: "cdnMaxNodesDesc"
         case .multiNic: "multiNicEnabledDesc"

@@ -144,8 +144,8 @@ struct PreferencesProtocolTests {
         let catalog = Set(SettingsCatalog.daemonSyncNames.values).union(SettingsCatalog.syncedPreferenceKeys)
         #expect(SettingsCatalog.defaultLocalSyncKeys.isSubset(of: catalog))
         #expect(SettingsCatalog.defaultLocalSyncKeys.count == 23)
-        // 凭据 / 站点请求头 / 端口 / SAM 地址 / 上报开关 / 多网卡 / 日志大小是硬排除，从不进目录。
-        for key in ["proxy_password", "site_request_headers", "bt_i2p_sam_host", "bt_i2p_sam_port", "bt_port_start", "bt_guard_report_enabled", "multi_nic_enabled", "log_max_size_mb"] {
+        // 凭据 / 站点请求头 / 端口 / SAM 地址 / 上报开关 / 多网卡 / CDN 加速网络 / 日志大小是硬排除，从不进目录。
+        for key in ["proxy_password", "site_request_headers", "bt_i2p_sam_host", "bt_i2p_sam_port", "bt_port_start", "bt_guard_report_enabled", "multi_nic_enabled", "cdn_crowd_enabled", "log_max_size_mb"] {
             #expect(SettingsCatalog.daemonSyncNames[key] == nil, "\(key)")
         }
     }

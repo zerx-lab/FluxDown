@@ -177,6 +177,7 @@ private val DlRows: List<DlRow> = listOf(
         R.string.autoMaxConnections, R.string.autoMaxConnectionsDesc,
         visible = { f, _ -> f.has("auto_max_connections") && f.has("default_segments") && f.int("default_segments", 0) == 0 },
     ),
+    DlRow("download.cdnCrowd", "cdn_crowd_enabled", DlSection.Connection, R.string.cdnCrowdEnabled, R.string.cdnCrowdEnabledDesc),
     DlRow("download.cdnMulti", "cdn_multi_enabled", DlSection.Connection, R.string.cdnMultiEnabled, R.string.cdnMultiEnabledDesc),
     DlRow(
         "download.cdnMaxNodes", "cdn_max_nodes", DlSection.Connection, R.string.cdnMaxNodes, R.string.cdnMaxNodesDesc,
@@ -739,6 +740,9 @@ private fun GlassSectionScope.connectionRows(
             ctx, "auto_max_connections", R.string.autoMaxConnections, R.string.autoMaxConnectionsDesc, 0..128, 16,
             id = "download.autoMaxConnections",
         )
+    }
+    if ("download.cdnCrowd" in shown) {
+        settingSwitch(ctx, "cdn_crowd_enabled", R.string.cdnCrowdEnabled, R.string.cdnCrowdEnabledDesc, id = "download.cdnCrowd")
     }
     if ("download.cdnMulti" in shown) {
         settingSwitch(

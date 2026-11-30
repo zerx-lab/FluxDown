@@ -88,8 +88,11 @@ struct HintEntry {
     ip: String,
 }
 
-/// 拉取某 host 的 hints（有序，最优在前）。禁用/失败/超时 → 空。
+/// 拉取某 host 的 hints（有序，最优在前）。禁用/CDN 加速网络关闭/失败/超时 → 空。
 pub(crate) async fn fetch_hints(host: &str) -> Vec<IpAddr> {
+    if !super::crowd_enabled() {
+        return Vec::new();
+    }
     let base = match hints_base().lock() {
         Ok(b) if !b.is_empty() => b.clone(),
         _ => return Vec::new(),

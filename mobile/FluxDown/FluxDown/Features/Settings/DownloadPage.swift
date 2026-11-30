@@ -243,6 +243,7 @@ struct DownloadPage: View {
             ConfigNumberRow(row: .autoMaxConnections, range: 0 ... 128, fallback: 16)
                 .transition(.opacity.combined(with: .move(edge: .top)))
         }
+        if SettingsDownloadRow.cdnCrowd.isVisible(in: ctx) { ConfigToggleRow(row: .cdnCrowd) }
         if SettingsDownloadRow.cdnMulti.isVisible(in: ctx) { cdnMultiRow }
         if SettingsDownloadRow.cdnMaxNodes.isVisible(in: ctx) {
             ConfigNumberRow(row: .cdnMaxNodes, range: 0 ... 8, fallback: 0, specials: [0: L("auto")])

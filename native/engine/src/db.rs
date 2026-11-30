@@ -4231,6 +4231,18 @@ impl Db {
         Ok(lease)
     }
 
+    /// CDN 加速网络关闭：抹掉待上传样本与未确认租约（值已为空时不写）。
+    pub async fn discard_cdn_reports(&self) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE config SET value = '' \
+             WHERE key IN ('cdn_pending_reports', 'cdn_report_lease') AND value <> ''",
+        )
+        .execute(&self.pool)
+        .await?;
+        self.cdn_lease_known_empty.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// Delete a config entry by key.
     pub async fn delete_config(&self, key: &str) -> Result<(), DbError> {
         sqlx::query("DELETE FROM config WHERE key = $1")
@@ -4379,6 +4391,8 @@ impl Db {
             // 多 CDN 节点并发下载（实验性）：默认关；节点上限 0=自动（按文件
             // 大小/并发推导），1..=8 手动。
             ("cdn_multi_enabled", "0"),
+            // CDN 加速网络（众包测速上报 + 云端推荐节点）：默认开，可在设置关闭。
+            ("cdn_crowd_enabled", "1"),
             ("cdn_max_nodes", "0"),
             ("multi_nic_enabled", "0"),
             ("max_concurrent_tasks", "5"),

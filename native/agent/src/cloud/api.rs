@@ -486,8 +486,10 @@ impl CloudApi {
             .await
     }
 
+    /// `GET /cdn/config`：公开端点（未登录也能拿到 hints base 与 resolver 清单）。
     pub async fn cdn_config(&self) -> Result<Value, CloudError> {
-        self.authed(Method::GET, "/api/v1/cdn/config", None::<&Value>)
+        self.client
+            .public(Method::GET, "/api/v1/cdn/config", None::<&Value>)
             .await
     }
 

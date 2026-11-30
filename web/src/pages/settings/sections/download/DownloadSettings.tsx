@@ -255,6 +255,7 @@ function ConnectionSection() {
         footer={(segments) => <ThreadsRiskCallout segments={segments} contentClassName="pb-3" />}
       />
       {autoSegments ? <DaemonNumberRow configKey="auto_max_connections" titleKey="autoMaxConnections" descKey="autoMaxConnectionsDesc" /> : null}
+      <DaemonSwitchRow configKey="cdn_crowd_enabled" titleKey="cdnCrowdEnabled" descKey="cdnCrowdEnabledDesc" />
       <DaemonSwitchRow configKey="cdn_multi_enabled" titleKey="cdnMultiEnabled" descKey="cdnMultiEnabledDesc" />
       {cdnMulti ? <AutoCountRow configKey="cdn_max_nodes" customDefault={2} titleKey="cdnMaxNodes" descKey="cdnMaxNodesDesc" /> : null}
       <MultiNicRow />
