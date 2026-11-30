@@ -15,6 +15,7 @@ mod dash_track_pair_server_time;
 mod delete_foreign_file_guard;
 mod egress_routing;
 mod example_plugins;
+mod fixture;
 mod fxplug_install;
 mod hls_live_recording;
 mod max_range_bytes;

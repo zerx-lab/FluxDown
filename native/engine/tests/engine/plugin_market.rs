@@ -320,7 +320,7 @@ async fn manual_proxy_routes_index_and_package_and_follows_latest_config() {
     drop(next);
     drop(client);
     drop(engine);
-    tokio::fs::remove_dir_all(&work).await.expect("cleanup");
+    crate::fixture::remove_fixture_dir(&work).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -376,7 +376,7 @@ async fn non_success_index_is_network_error_and_falls_back() {
     drop(fallback);
     drop(client);
     drop(engine);
-    tokio::fs::remove_dir_all(&work).await.expect("cleanup");
+    crate::fixture::remove_fixture_dir(&work).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -444,7 +444,7 @@ async fn none_proxy_ignores_environment() {
     assert!(request[0].starts_with("GET /index.json HTTP/1.1\r\n"));
     drop(client);
     drop(engine);
-    tokio::fs::remove_dir_all(&work).await.expect("cleanup");
+    crate::fixture::remove_fixture_dir(&work).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -467,5 +467,5 @@ async fn malformed_proxy_is_not_replaced_with_direct_client() {
     .expect("invalid proxy must fail construction");
     assert!(matches!(error, MarketError::Network(_)), "{error:?}");
     drop(engine);
-    tokio::fs::remove_dir_all(&work).await.expect("cleanup");
+    crate::fixture::remove_fixture_dir(&work).await;
 }
