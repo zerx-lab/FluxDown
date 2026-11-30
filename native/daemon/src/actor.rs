@@ -4968,9 +4968,10 @@ mod tests {
         drop(listener);
         drop(service);
         drop(db);
-        tokio::fs::remove_dir_all(dir)
-            .await
-            .expect("remove test dir");
+        // Windows may still hold engine files briefly after shutdown; cleanup is best-effort.
+        if let Err(error) = tokio::fs::remove_dir_all(dir).await {
+            eprintln!("actor redownload test directory removal failed: {error}");
+        }
 
         if worker_finishes {
             let RpcResponse::Success(response) = response else {
