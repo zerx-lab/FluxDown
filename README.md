@@ -77,7 +77,7 @@ A new-download batch exports the byte size declared by an eD2k file link, includ
 
 Resolved plugin lists export only checked files, including checked files hidden by the current search or filter. The name column contains each file's relative path. Where variant selection is available, an explicitly chosen variant with unknown size leaves the size blank, even if the default item size is known.
 
-**Privacy:** local downloads do not require a FluxCloud account. Cloud features are optional. Anonymous installation and daily-active statistics are controlled by `analytics_enabled` and can be disabled; they do not collect download/task information. This is not a zero-telemetry application.
+**Privacy:** local downloads do not require a FluxCloud account. Cloud features are optional. Anonymous installation and daily-active statistics are controlled by `analytics_enabled` and can be disabled; they do not collect download/task information. The CDN acceleration network (`cdn_crowd_enabled`, on by default) anonymously shares node speed measurements for direct HTTPS downloads (domain, CDN node IP, speed — never URL paths, file names or account details) and can be disabled in Settings → Download → Connection; see the [privacy policy](https://fluxdown.com/privacy/#cdn-network). This is not a zero-telemetry application.
 
 ## FluxDown vs. IDM
 
