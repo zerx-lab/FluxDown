@@ -800,6 +800,8 @@
   "accountReferralRuleItem": "Every {planName} purchase you refer earns you {percent}% back, and gives the buyer {discount} off",
   "accountReferralRedeemHint": "Rewards are paid out manually — contact {contact} to redeem",
   "accountReferralCodeCopy": "Copy",
+  "accountReferralLinkCopy": "Copy invite link",
+  "accountReferralLinkCopied": "Invite link copied",
   "accountReferralCodeCopied": "Referral code copied",
   "accountReferralCodeCreate": "Create code",
   "accountReferralCodeCreateTitle": "Create referral code",

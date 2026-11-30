@@ -800,6 +800,8 @@
   "accountReferralRuleItem": "每邀请一位购买 {planName} 返 {percent}%，买家立减 {discount}",
   "accountReferralRedeemHint": "返利需人工兑付，请联系 {contact}",
   "accountReferralCodeCopy": "复制",
+  "accountReferralLinkCopy": "复制推广链接",
+  "accountReferralLinkCopied": "推广链接已复制",
   "accountReferralCodeCopied": "推荐码已复制",
   "accountReferralCodeCreate": "创建邀请码",
   "accountReferralCodeCreateTitle": "创建邀请码",
