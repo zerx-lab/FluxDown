@@ -1,6 +1,6 @@
 /**
  * 插件市场数据契约(对应 zerx-lab/fluxdown-plugin-index 的 index.json)与纯函数。
- * 索引经同源代理 `/api/plugins/*` 拉取(服务端中转 raw.githubusercontent.com,大陆可达 + CDN 缓存)。
+ * 索引经同源代理 `/api/plugins/*` 拉取(服务端经 api.github.com contents API 中转,大陆可达 + CDN 缓存)。
  */
 import { PLUGIN_INDEX_REPO, githubUrl } from "@/lib/ecosystem";
 
