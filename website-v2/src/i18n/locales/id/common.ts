@@ -90,6 +90,7 @@ export default {
     apiDocs: "Referensi API",
     faq: "Pertanyaan Umum",
     codeSigning: "Penandatanganan Kode",
+    friendLinks: "Friends",
     securityAlert: "Pemberitahuan Keamanan",
     announcements: "Pengumuman",
     feedback: "Umpan Balik",
@@ -104,6 +105,18 @@ export default {
     status: "Semua sistem lokal",
     copyright: (year: number) => `© ${year} zerx-lab`,
     icp: "京ICP备2026039441号-3",
+  },
+  partners: {
+    eyebrow: "Friends of FluxDown",
+    title: "More good software we recommend",
+    guoheview: {
+      name: "GuoheView",
+      desc: "Fast, ad-free image viewer for Windows. Opens the first image in 0.1 s; supports RAW formats like ARW, CR3, NEF and DNG.",
+    },
+    hexhub: {
+      name: "HexHub",
+      desc: "All-in-one DevOps client: databases, SSH, SFTP, Docker and AI workflows across desktop and mobile.",
+    },
   },
   actions: {
     download: "Unduh",

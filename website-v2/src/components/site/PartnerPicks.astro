@@ -1,0 +1,122 @@
+---
+/**
+ * 友情推荐区:logo + 名称 + 一句话介绍的外链卡片,首页与下载页共用。
+ * `compact`:紧凑条带(无标题、介绍单行截断、eager 加载),用于下载页首屏下方,不把平台矩阵挤出首屏。
+ */
+import { ArrowUpRight } from "lucide-react";
+import { common } from "@/i18n/messages/common";
+import type { Lang } from "@/i18n/config";
+import { withBase } from "@/lib/base";
+import { PARTNERS } from "@/lib/partners";
+
+interface Props {
+  lang: Lang;
+  compact?: boolean;
+}
+const { lang, compact = false } = Astro.props;
+const t = common[lang].partners;
+---
+
+<section class:list={["frame", compact && "is-compact"]}>
+  {!compact && <div class="rule" />}
+  <nav class="flex flex-col" aria-label={t.eyebrow}>
+    {
+      compact ? (
+        <span class="eyebrow px-[clamp(24px,3.4vw,48px)] pt-5 pb-3">{t.eyebrow}</span>
+      ) : (
+        <div class="flex flex-col gap-2 px-[clamp(24px,3.4vw,48px)] pt-[clamp(24px,3.4vw,48px)] pb-5">
+          <span class="eyebrow">{t.eyebrow}</span>
+          <h2 class="text-[clamp(1.25rem,2.2vw,1.6rem)] font-semibold text-fg">{t.title}</h2>
+        </div>
+      )
+    }
+    <ul class="partners">
+      {
+        PARTNERS.map((p) => (
+          <li>
+            <a href={p.url} target="_blank" rel="noopener" class="partner-link">
+              <img
+                src={withBase(p.logo)}
+                alt=""
+                width="48"
+                height="48"
+                loading={compact ? "eager" : "lazy"}
+                decoding="async"
+                class="partner-logo"
+              />
+              <span class="flex min-w-0 flex-1 flex-col gap-1">
+                <span class="text-[15px] font-medium text-fg">{t[p.key].name}</span>
+                <span class="partner-desc text-[13px] leading-relaxed text-muted">{t[p.key].desc}</span>
+              </span>
+              <ArrowUpRight size={16} strokeWidth={1.75} className="partner-arrow" aria-hidden="true" />
+            </a>
+          </li>
+        ))
+      }
+    </ul>
+  </nav>
+</section>
+
+<style>
+  .partners {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    border-top: 1px solid var(--line);
+  }
+  @media (min-width: 900px) {
+    .partners {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .partners li + li {
+      border-left: 1px solid var(--line);
+    }
+  }
+  @media (max-width: 899px) {
+    .partners li + li {
+      border-top: 1px solid var(--line);
+    }
+  }
+  .partner-link {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 20px clamp(24px, 3.4vw, 48px);
+    transition: background-color 160ms;
+  }
+  .partner-link:hover {
+    background: var(--bg-sunken);
+  }
+  .partner-logo {
+    flex: none;
+    width: 48px;
+    height: 48px;
+    border-radius: 12px;
+    object-fit: contain;
+  }
+  .partner-link :global(.partner-arrow) {
+    flex: none;
+    color: var(--fg-subtle);
+    transition: transform 200ms var(--ease-out), color 160ms;
+  }
+  .partner-link:hover :global(.partner-arrow) {
+    color: var(--accent-ink);
+    transform: translate(2px, -2px);
+  }
+  .is-compact .partner-link {
+    padding-block: 12px;
+    gap: 12px;
+  }
+  .is-compact .partner-logo {
+    width: 36px;
+    height: 36px;
+    border-radius: 9px;
+  }
+  .is-compact .partner-desc {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .is-compact .partners {
+    border-bottom: 1px solid var(--line);
+  }
+</style>

@@ -90,6 +90,7 @@ export default {
     apiDocs: "API 參考",
     faq: "常見問題",
     codeSigning: "程式碼簽章",
+    friendLinks: "Friends",
     securityAlert: "安全公告",
     announcements: "公告",
     feedback: "回饋",
@@ -104,6 +105,18 @@ export default {
     status: "所有系統本地化",
     copyright: (year: number) => `© ${year} zerx-lab`,
     icp: "京ICP備2026039441號-3",
+  },
+  partners: {
+    eyebrow: "Friends of FluxDown",
+    title: "More good software we recommend",
+    guoheview: {
+      name: "GuoheView",
+      desc: "Fast, ad-free image viewer for Windows. Opens the first image in 0.1 s; supports RAW formats like ARW, CR3, NEF and DNG.",
+    },
+    hexhub: {
+      name: "HexHub",
+      desc: "All-in-one DevOps client: databases, SSH, SFTP, Docker and AI workflows across desktop and mobile.",
+    },
   },
   actions: {
     download: "下載",

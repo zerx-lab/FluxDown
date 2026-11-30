@@ -90,6 +90,7 @@ export default {
     apiDocs: "API Referansı",
     faq: "SSK",
     codeSigning: "Kod İmzalama",
+    friendLinks: "Friends",
     securityAlert: "Güvenlik Bildirimi",
     announcements: "Duyurular",
     feedback: "Geri bildirim",
@@ -104,6 +105,18 @@ export default {
     status: "Tüm sistemler yerel",
     copyright: (year: number) => `© ${year} zerx-lab`,
     icp: "京ICP备2026039441号-3",
+  },
+  partners: {
+    eyebrow: "Friends of FluxDown",
+    title: "More good software we recommend",
+    guoheview: {
+      name: "GuoheView",
+      desc: "Fast, ad-free image viewer for Windows. Opens the first image in 0.1 s; supports RAW formats like ARW, CR3, NEF and DNG.",
+    },
+    hexhub: {
+      name: "HexHub",
+      desc: "All-in-one DevOps client: databases, SSH, SFTP, Docker and AI workflows across desktop and mobile.",
+    },
   },
   actions: {
     download: "İndirme",
