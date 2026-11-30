@@ -23,6 +23,10 @@ const FETCH_TIMEOUT: Duration = Duration::from_millis(1500);
 /// host 级 hints 缓存 TTL（服务端聚合周期 30min，同级）。
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
+/// 拉取失败（限频 429 / 网络 / 超时）的负缓存 TTL：短到下一个任务很快能重试，
+/// 又能挡住同一 host 批量建任务时的连发请求。
+const FAILURE_TTL: Duration = Duration::from_secs(90);
+
 /// 云端 base origin（空 = 禁用）。
 static HINTS_BASE: OnceLock<StdMutex<String>> = OnceLock::new();
 
@@ -30,7 +34,7 @@ fn hints_base() -> &'static StdMutex<String> {
     HINTS_BASE.get_or_init(|| StdMutex::new(String::new()))
 }
 
-/// host → (拉取时刻, hint IP 有序清单) 缓存。
+/// host → (过期时刻, hint IP 有序清单) 缓存。
 type HintsCacheMap = std::collections::HashMap<String, (Instant, Vec<IpAddr>)>;
 
 static HINTS_CACHE: OnceLock<StdMutex<HintsCacheMap>> = OnceLock::new();
@@ -91,8 +95,8 @@ pub(crate) async fn fetch_hints(host: &str) -> Vec<IpAddr> {
         _ => return Vec::new(),
     };
     if let Ok(cache) = hints_cache().lock()
-        && let Some((at, ips)) = cache.get(host)
-        && at.elapsed() < CACHE_TTL
+        && let Some((expires, ips)) = cache.get(host)
+        && Instant::now() < *expires
     {
         return ips.clone();
     }
@@ -117,13 +121,14 @@ pub(crate) async fn fetch_hints(host: &str) -> Vec<IpAddr> {
                 .collect::<Vec<_>>(),
         )
     };
-    let ips = match tokio::time::timeout(FETCH_TIMEOUT, fut).await {
-        Ok(Some(ips)) => ips,
-        _ => Vec::new(),
+    let (ips, ttl) = match tokio::time::timeout(FETCH_TIMEOUT, fut).await {
+        Ok(Some(ips)) => (ips, CACHE_TTL),
+        _ => (Vec::new(), FAILURE_TTL),
     };
     if let Ok(mut cache) = hints_cache().lock() {
-        cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
-        cache.insert(host.to_string(), (Instant::now(), ips.clone()));
+        let now = Instant::now();
+        cache.retain(|_, (expires, _)| now < *expires);
+        cache.insert(host.to_string(), (now + ttl, ips.clone()));
     }
     if !ips.is_empty() {
         log_info!("[cdn-hints] host {} 拿到 {} 条云端 hints", host, ips.len());
