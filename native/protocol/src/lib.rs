@@ -9,6 +9,7 @@ pub mod assistant;
 pub mod browser_extension;
 pub mod capture_link;
 pub mod cloud_notify;
+pub mod cloud_theme;
 pub mod coalesce;
 pub mod daemon;
 pub mod daemon_config;
@@ -91,6 +92,10 @@ pub use cloud_notify::{
     CloudNotifyTelegramBindDto, CloudNotifyTelegramBindStatusDto,
     CloudNotifyTelegramBindStatusParams, CloudNotifyTestResult, CloudNotifyUsageDto, TaskNoticeDto,
     TaskNoticeTaskDto,
+};
+pub use cloud_theme::{
+    CloudThemeContentDto, CloudThemeDto, CloudThemeGetParams, CloudThemeListDto, CloudThemeMineDto,
+    CloudThemeReviewStatus, CloudThemeShareParams, CloudThemeSubmissionDto,
 };
 pub use daemon::{
     AddTaskWebSeedParams, BT_FILE_PRIORITY_HIGH, BT_FILE_PRIORITY_MAXIMUM, BT_FILE_PRIORITY_NORMAL,

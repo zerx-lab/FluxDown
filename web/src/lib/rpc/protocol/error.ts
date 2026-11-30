@@ -107,6 +107,11 @@ export type ErrorReason =
   | 'assistantQuotaExceeded'
   | 'assistantConfirmExpired'
   | 'assistantSessionLimit'
+  | 'cloudThemeInvalid'
+  | 'cloudThemeUnchanged'
+  | 'cloudThemePendingLimit'
+  | 'cloudThemeNameTaken'
+  | 'cloudThemeTooSimilar'
   | 'subscriptionConflict'
   | 'unknown';
 

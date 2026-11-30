@@ -261,6 +261,67 @@ impl CloudApi {
             .await
     }
 
+    /// `GET /themes`（公开）：主题市场已上架主题。
+    pub async fn cloud_themes(&self) -> Result<fluxdown_protocol::CloudThemeListDto, CloudError> {
+        self.client
+            .public::<Value, _>(Method::GET, "/api/v1/themes", None)
+            .await
+    }
+
+    /// `GET /themes/{id}`（公开）：已上架主题与其原文；未上架统一 404。
+    pub async fn cloud_theme(
+        &self,
+        theme_id: &str,
+    ) -> Result<fluxdown_protocol::CloudThemeContentDto, CloudError> {
+        self.client
+            .public::<Value, _>(
+                Method::GET,
+                &format!("/api/v1/themes/{}", encode(theme_id)),
+                None,
+            )
+            .await
+    }
+
+    /// `POST /themes`（账号鉴权）：分享主题文件，进入待审。
+    pub async fn share_cloud_theme(
+        &self,
+        request: &fluxdown_protocol::CloudThemeShareParams,
+    ) -> Result<fluxdown_protocol::CloudThemeSubmissionDto, CloudError> {
+        let body: ThemeSubmissionBody = self
+            .client
+            .authenticated_epoch(
+                Method::POST,
+                "/api/v1/themes",
+                Some(request),
+                self.request_epoch(),
+            )
+            .await?;
+        Ok(body.submission)
+    }
+
+    /// `GET /themes/mine`（账号鉴权）：本人的分享。未登录不发请求；已登录时请求失败（含 401）
+    /// 按错误返回，不静默降级。
+    pub async fn cloud_theme_mine(
+        &self,
+    ) -> Result<fluxdown_protocol::CloudThemeMineDto, CloudError> {
+        if self.client.current_user_id().await.is_none() {
+            return Ok(fluxdown_protocol::CloudThemeMineDto::default());
+        }
+        let body: ThemeMineBody = self
+            .client
+            .authenticated_epoch::<Value, _>(
+                Method::GET,
+                "/api/v1/themes/mine",
+                None,
+                self.request_epoch(),
+            )
+            .await?;
+        Ok(fluxdown_protocol::CloudThemeMineDto {
+            signed_in: true,
+            submissions: body.submissions,
+        })
+    }
+
     pub async fn create_order<P: Serialize>(&self, body: &P) -> Result<Value, CloudError> {
         self.authed(Method::POST, "/api/v1/orders", Some(body))
             .await
@@ -746,6 +807,18 @@ pub(crate) struct PrivateDownloadTicket {
     pub url: String,
     pub content_hash: String,
     pub bytes: u64,
+}
+
+/// `POST /themes` 响应。
+#[derive(serde::Deserialize)]
+struct ThemeSubmissionBody {
+    submission: fluxdown_protocol::CloudThemeSubmissionDto,
+}
+
+/// `GET /themes/mine` 响应。
+#[derive(serde::Deserialize)]
+struct ThemeMineBody {
+    submissions: Vec<fluxdown_protocol::CloudThemeSubmissionDto>,
 }
 
 /// `GET /plugins/favorites/counts` 响应。

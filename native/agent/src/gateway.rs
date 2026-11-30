@@ -506,6 +506,18 @@ impl GatewayService {
                     .await
                     .and_then(to_value)
             }
+            method::AGENT_CLOUD_THEME_LIST => cloud_value(self.cloud.cloud_themes().await),
+            method::AGENT_CLOUD_THEME_GET => {
+                let request =
+                    parse_params::<fluxdown_protocol::CloudThemeGetParams>(request.params)?;
+                cloud_value(self.cloud.cloud_theme(&request.theme_id).await)
+            }
+            method::AGENT_CLOUD_THEME_SHARE => {
+                let request =
+                    parse_params::<fluxdown_protocol::CloudThemeShareParams>(request.params)?;
+                cloud_value(self.cloud.share_cloud_theme(&request).await)
+            }
+            method::AGENT_CLOUD_THEME_MINE => cloud_value(self.cloud.cloud_theme_mine().await),
             method::AGENT_REFERRAL_SUMMARY => {
                 cloud_value(self.cloud.referral("/summary", Method::GET, None).await)
             }
@@ -2794,7 +2806,7 @@ fn lane_for(method_name: &str) -> Lane {
     ) {
         return Lane::Icon;
     }
-    const CLOUD_PREFIXES: [&str; 11] = [
+    const CLOUD_PREFIXES: [&str; 12] = [
         "agent.auth.",
         "agent.profile.",
         "agent.device.",
@@ -2803,6 +2815,7 @@ fn lane_for(method_name: &str) -> Lane {
         "agent.referral.",
         "agent.pluginFavorite.",
         "agent.privatePlugin.",
+        "agent.cloudTheme.",
         "agent.remote.",
         "agent.sync.",
         "agent.update.",
@@ -5164,6 +5177,10 @@ mod tests {
             fluxdown_protocol::method::AGENT_PLUGIN_FAVORITE_LIST,
             fluxdown_protocol::method::AGENT_PLUGIN_FAVORITE_SET,
             fluxdown_protocol::method::AGENT_PRIVATE_PLUGIN_LIST,
+            fluxdown_protocol::method::AGENT_CLOUD_THEME_LIST,
+            fluxdown_protocol::method::AGENT_CLOUD_THEME_GET,
+            fluxdown_protocol::method::AGENT_CLOUD_THEME_SHARE,
+            fluxdown_protocol::method::AGENT_CLOUD_THEME_MINE,
         ] {
             assert!(matches!(lane_for(name), Lane::Cloud), "{name}");
         }

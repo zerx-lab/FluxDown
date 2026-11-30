@@ -273,6 +273,10 @@ export const METHOD = {
   AGENT_PLUGIN_FAVORITE_SET: 'agent.pluginFavorite.set',
   AGENT_PRIVATE_PLUGIN_LIST: 'agent.privatePlugin.list',
   AGENT_PRIVATE_PLUGIN_INSTALL: 'agent.privatePlugin.install',
+  AGENT_CLOUD_THEME_LIST: 'agent.cloudTheme.list',
+  AGENT_CLOUD_THEME_GET: 'agent.cloudTheme.get',
+  AGENT_CLOUD_THEME_SHARE: 'agent.cloudTheme.share',
+  AGENT_CLOUD_THEME_MINE: 'agent.cloudTheme.mine',
 
   // 以下方法读写宿主机路径 / 桌面集成，按连接能力门控（多数 Web 不使用）。
   AGENT_PLATFORM_OPEN_TASK: 'agent.platform.openTask',

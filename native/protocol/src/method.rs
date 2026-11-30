@@ -388,6 +388,14 @@ pub const AGENT_PRIVATE_PLUGIN_LIST: &str = "agent.privatePlugin.list";
 /// `PrivatePluginInstallRequest` → `InstalledPlugin`：download 票据 → 拉包 → sha256 钉住 →
 /// daemon blob → `daemon.plugin.installPrivate`。
 pub const AGENT_PRIVATE_PLUGIN_INSTALL: &str = "agent.privatePlugin.install";
+/// FluxCloud 主题市场：已上架主题 → `CloudThemeListDto`（公开，免登录）。
+pub const AGENT_CLOUD_THEME_LIST: &str = "agent.cloudTheme.list";
+/// `CloudThemeGetParams` → `CloudThemeContentDto`：已上架主题与其原文（公开，免登录）。
+pub const AGENT_CLOUD_THEME_GET: &str = "agent.cloudTheme.get";
+/// `CloudThemeShareParams` → `CloudThemeSubmissionDto`：把主题文件分享到云端（需登录，进入待审）。
+pub const AGENT_CLOUD_THEME_SHARE: &str = "agent.cloudTheme.share";
+/// 本人的分享与审核状态 → `CloudThemeMineDto`（未登录不发云请求）。
+pub const AGENT_CLOUD_THEME_MINE: &str = "agent.cloudTheme.mine";
 
 /// 云端推送状态 → `CloudNotifyStateDto`（读本机缓存；过期时后台刷新并经 `CloudNotifyChanged` 推送）。
 pub const AGENT_CLOUD_NOTIFY_GET: &str = "agent.cloudNotify.get";
@@ -771,6 +779,10 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_PLUGIN_FAVORITE_SET,
     AGENT_PRIVATE_PLUGIN_LIST,
     AGENT_PRIVATE_PLUGIN_INSTALL,
+    AGENT_CLOUD_THEME_LIST,
+    AGENT_CLOUD_THEME_GET,
+    AGENT_CLOUD_THEME_SHARE,
+    AGENT_CLOUD_THEME_MINE,
     AGENT_CLOUD_NOTIFY_GET,
     AGENT_CLOUD_NOTIFY_REFRESH,
     AGENT_CLOUD_NOTIFY_SET_REPORTING,
