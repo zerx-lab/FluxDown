@@ -1580,6 +1580,12 @@ impl Db {
         Ok(closed)
     }
 
+    /// Close the shared connection pool and wait for its connections to close.
+    /// This also closes the pool for all clones of this handle.
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
     /// 供同 crate 的子系统模块（如 [`crate::speed_history`]）执行自有表的查询。
     pub(crate) fn pool(&self) -> &sqlx::AnyPool {
         &self.pool

@@ -418,7 +418,8 @@ async fn assert_live_delete(delete_files: bool, fail_plan: bool) {
     );
     manager.shutdown().await;
     drop(manager);
-    drop(db);
+    // Dropping the pool does not wait for SQLite to release its file handles.
+    db.close().await;
     tokio::fs::remove_dir_all(&work_dir)
         .await
         .expect("remove fixture");
