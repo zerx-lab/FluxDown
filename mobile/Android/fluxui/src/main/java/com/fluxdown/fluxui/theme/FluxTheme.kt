@@ -138,7 +138,6 @@ fun FluxTheme(
         CompositionLocalProvider(
             LocalFluxColors provides colors,
             LocalFluxType provides type,
-            LocalFluxShapes provides FluxShapes(),
             LocalFluxSpace provides space,
             LocalFluxMotion provides motion,
             LocalFluxHaptics provides haptics,
