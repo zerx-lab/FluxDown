@@ -77,11 +77,9 @@ describe("Cookie 解析", () => {
 });
 
 // 与其余路由测试共用同一进程的模块表：mock.module 首次注册后导出名集合即固定，须含全部 astro:env/server 导出。
-let token: string | undefined = "site-token";
 const envMock = () => ({
   GITHUB_TOKEN: "", GITHUB_REPO: "owner/repo", FLUXCLOUD_API_BASE: "http://cloud.test/", DOWNLOAD_PASS_SECRET: undefined,
   CN_CDN_DAILY_BUDGET_GB: 0,
-  FLUXCLOUD_SITE_STATS_TOKEN: token,
 });
 mock.module("astro:env/server", envMock);
 const { reportTrafficHit } = await import("../src/lib/traffic-report");
@@ -92,8 +90,6 @@ describe("reportTrafficHit", () => {
   let reply: () => Response | Promise<Response> = () => Response.json({ target: "/pricing", tracked: true });
 
   beforeEach(() => {
-    token = "site-token";
-    mock.module("astro:env/server", envMock);
     calls = [];
     reply = () => Response.json({ target: "/pricing", tracked: true });
     globalThis.fetch = (async (input, init) => {
@@ -103,21 +99,16 @@ describe("reportTrafficHit", () => {
   });
   afterAll(() => { globalThis.fetch = originalFetch; mock.restore(); });
 
-  test("带 X-Site-Token 调 FluxCloud 并解析 { target, tracked }", async () => {
+  test("调 FluxCloud（经 X-Forwarded-For 透传访客 IP）并解析 { target, tracked }", async () => {
     expect(await reportTrafficHit("partner-a", "visit", "1.2.3.4", 1500)).toEqual({ target: "/pricing", tracked: true });
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe("http://cloud.test/api/v1/site/traffic/hit");
     expect(calls[0].init.method).toBe("POST");
-    expect(new Headers(calls[0].init.headers).get("x-site-token")).toBe("site-token");
-    expect(JSON.parse(String(calls[0].init.body))).toEqual({ slug: "partner-a", kind: "visit", visitorIp: "1.2.3.4" });
+    expect(new Headers(calls[0].init.headers).get("x-forwarded-for")).toBe("1.2.3.4");
+    expect(JSON.parse(String(calls[0].init.body))).toEqual({ slug: "partner-a", kind: "visit" });
   });
 
-  test("未配置 token 或 slug 非法时不发请求", async () => {
-    token = undefined;
-    mock.module("astro:env/server", envMock);
-    expect(await reportTrafficHit("partner-a", "visit", "1.2.3.4", 1500)).toBeNull();
-    token = "site-token";
-    mock.module("astro:env/server", envMock);
+  test("slug 非法时不发请求", async () => {
     expect(await reportTrafficHit("Bad", "visit", "1.2.3.4", 1500)).toBeNull();
     expect(calls).toHaveLength(0);
   });

@@ -16,12 +16,10 @@ const COUNTRY: Record<string, string> = {
 const signatures: string[] = [];
 const PASS_SECRET = "pass-secret";
 let budgetGb = 0;
-let siteStatsToken: string | undefined;
 // 与 bt-guard-proxy.test.ts / download-pass.test.ts 共用同一进程的模块表：bun 的 mock.module 首次注册后导出名集合即固定，此处必须含全部 astro:env/server 导出。
 const envMock = () => ({
   GITHUB_TOKEN: "", GITHUB_REPO: "owner/repo", FLUXCLOUD_API_BASE: "http://cloud.test", DOWNLOAD_PASS_SECRET: PASS_SECRET,
   CN_CDN_DAILY_BUDGET_GB: budgetGb,
-  FLUXCLOUD_SITE_STATS_TOKEN: siteStatsToken,
 });
 /** FluxCloud `GET /api/v1/me` 认得的访问令牌 → 是否有套餐能力 downloadUnlimited。 */
 const CLOUD_TOKENS: Record<string, boolean> = { "member-access-token-01": true, "free-access-token-0001": false };
@@ -73,7 +71,6 @@ beforeEach(() => {
   cdnConfigured = true;
   mock.module("../src/lib/oss", ossMock);
   budgetGb = 0;
-  siteStatsToken = undefined;
   mock.module("astro:env/server", envMock);
   pan123Configured = false;
   pan123Link = "https://pan.example/app.zip";
@@ -571,27 +568,20 @@ const HIT_URL = "http://cloud.test/api/v1/site/traffic/hit";
 const BROWSER = "Mozilla/5.0 (Windows NT 10.0) Chrome/120";
 
 test("browser downloads with a valid fd_src report a download hit without blocking the 302", async () => {
-  siteStatsToken = "site-stats-token";
-  mock.module("astro:env/server", envMock);
   const response = await get("github", `v${sequence}`, "app.zip", "8.8.8.8", BROWSER, "a=1; fd_src=partner-a");
   expect(response.status).toBe(302);
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(requests.filter((url) => url === HIT_URL).length).toBe(1);
 });
 
-test("traffic attribution skips updaters, scripts, invalid slugs, missing token and failed downloads", async () => {
+test("traffic attribution skips updaters, scripts, invalid slugs and failed downloads", async () => {
   const hits = () => requests.filter((url) => url === HIT_URL).length;
-  siteStatsToken = "site-stats-token";
-  mock.module("astro:env/server", envMock);
   await get("github", `v${sequence}`, "app.zip", "8.8.8.8", "fluxdown-agent/0.6.6", "fd_src=partner-a");
   await get("github", `v${sequence}`, "app.zip", "8.8.8.8", "", "fd_src=partner-a");
   await get("github", `v${sequence}`, "app.zip", "8.8.8.8", "curl/8.0", "fd_src=partner-a");
   await get("github", `v${sequence}`, "app.zip", "8.8.8.8", BROWSER, "fd_src=Bad_Slug");
   await get("github", `v${sequence}`, "app.zip", "8.8.8.8", BROWSER, "");
   expect((await get("github", `v${sequence}`, "missing.zip", "8.8.8.8", BROWSER, "fd_src=partner-a")).status).toBe(404);
-  siteStatsToken = undefined;
-  mock.module("astro:env/server", envMock);
-  await get("github", `v${sequence}`, "app.zip", "8.8.8.8", BROWSER, "fd_src=partner-a");
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(hits()).toBe(0);
 });

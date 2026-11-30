@@ -1,7 +1,7 @@
 /**
  * 合作链接 `/go/<slug>`：302 到 FluxCloud 配置的落地页，并上报一次来源访问。
  *
- * - 非法 slug、未知来源、上游超时 / 不可用、未配置 `FLUXCLOUD_SITE_STATS_TOKEN` → 302 `/`、不设 Cookie。
+ * - 非法 slug、未知来源、上游超时 / 不可用 → 302 `/`、不设 Cookie。
  * - 来源已启用（`tracked`）时种 `fd_src` Cookie（30 天，最后一次来源覆盖），供下载与注册归因；已停用的来源只跳转。
  * - 爬虫 UA 与 HEAD 不上报、不设 Cookie，只回 `/`（落地页只能经上报接口取得，不为不计数的请求另开查询）。
  * - 响应一律 `no-store` + `noindex`：边缘（ESA）不得缓存，否则计数与 Cookie 都会丢。

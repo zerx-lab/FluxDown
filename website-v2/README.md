@@ -40,9 +40,9 @@ node dist/server/entry.mjs
 
 ## 合作链接来源统计
 
-- 合作站固定链接 `https://fluxdown.com/go/<slug>`（`src/pages/go/[slug].ts`，SSR）：302 到 FluxCloud 后台为该来源配置的落地路径，并经 `src/lib/traffic-report.ts` 向 FluxCloud `POST /api/v1/site/traffic/hit`（`X-Site-Token`）上报一次 visit；来源已启用时种 `fd_src` Cookie（30 天、HttpOnly、最后一次来源覆盖）。
+- 合作站固定链接 `https://fluxdown.com/go/<slug>`（`src/pages/go/[slug].ts`，SSR）：302 到 FluxCloud 后台为该来源配置的落地路径，并经 `src/lib/traffic-report.ts` 向 FluxCloud 公开端点 `POST /api/v1/site/traffic/hit`（无需密钥，访客 IP 经 `X-Forwarded-For` 透传，依赖 FluxCloud 的 `FLUXCLOUD_TRUSTED_PROXIES` 含本站出口）上报一次 visit；来源已启用时种 `fd_src` Cookie（30 天、HttpOnly、最后一次来源覆盖）。
 - 归因：`/api/download/<file>` 在浏览器（非更新器 UA）带合法 `fd_src` 且 302 成功后异步上报 download，不阻塞下载；账户 BFF 的 `register/verify`、`code/login` 把 Cookie 里的 slug 作为 `trafficSource` 带给 FluxCloud。规则（slug、落地路径、爬虫 UA）在 `src/lib/traffic-source.ts`。
-- 上报是 best-effort：未配置 `FLUXCLOUD_SITE_STATS_TOKEN`（须与 FluxCloud 同名 env 同值）、上游超时（1.5 秒）/ 不可用、非法或未知 slug 都只 302 `/`，不设 Cookie；爬虫 UA 与 HEAD 只跳 `/`、不计数。响应 `Cache-Control: no-store` + `X-Robots-Tag: noindex, nofollow`，`/go/` 在 `robots.txt` 里 Disallow。
+- 上报是 best-effort：上游超时（1.5 秒）/ 不可用、非法或未知 slug 都只 302 `/`，不设 Cookie；爬虫 UA 与 HEAD 只跳 `/`、不计数。响应 `Cache-Control: no-store` + `X-Robots-Tag: noindex, nofollow`，`/go/` 在 `robots.txt` 里 Disallow。
 - 回归：`bun test tests/traffic-source.test.ts`。
 
 ## 账户中心
