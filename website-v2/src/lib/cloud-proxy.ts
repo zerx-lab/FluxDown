@@ -100,6 +100,49 @@ export async function callUpstream(
   return { ok: true, body };
 }
 
+/**
+ * 条件 GET（公开缓存型端点）：转发访客的 `If-None-Match`，上游 304 原样回 `notModified`，
+ * 200 带回原文（供同源透传，不重新序列化）与上游 `ETag`。失败映射同 `callUpstream`。
+ */
+export async function callUpstreamConditional(
+  path: string,
+  ip: string,
+  ifNoneMatch: string | null,
+): Promise<
+  | { ok: true; notModified: true; etag: string | null }
+  | { ok: true; notModified: false; etag: string | null; text: string }
+  | ProxyFailure
+> {
+  const base = cloudBase();
+  if (!base) return failure(502, "not_configured");
+
+  let upstream: Response;
+  try {
+    upstream = await fetch(`${base}${path}`, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        "X-Forwarded-For": ip,
+        ...(ifNoneMatch ? { "If-None-Match": ifNoneMatch } : {}),
+      },
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    });
+  } catch {
+    return failure(502, "upstream_unreachable");
+  }
+
+  const etag = upstream.headers.get("etag");
+  if (upstream.status === 304) return { ok: true, notModified: true, etag };
+  if (!upstream.ok) return upstreamFailure(upstream, await jsonBody(upstream));
+  const text = await upstream.text().catch(() => "");
+  try {
+    JSON.parse(text);
+  } catch {
+    return failure(502, "upstream_invalid");
+  }
+  return { ok: true, notModified: false, etag, text };
+}
+
 /** 流式上游响应的期望形状：`sse` = 提问事件流，`image` = 提问图片（只认四种位图类型，排除 SVG 等可执行内容）。 */
 export type UpstreamStreamKind = "sse" | "image";
 

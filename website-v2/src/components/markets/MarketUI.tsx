@@ -68,12 +68,11 @@ export function GridFill({ count }: { count: number }) {
 }
 
 /** 与卡片网格同构的骨架屏,避免加载完成时布局跳动。 */
-export function SkeletonGrid({ media = false }: { media?: boolean }) {
+export function SkeletonGrid() {
   return (
     <div className="cells grid-cols-1 sm:grid-cols-2 lg:grid-cols-3" aria-hidden>
       {Array.from({ length: 6 }, (_, i) => (
         <div key={i} className="cell flex flex-col gap-4">
-          {media && <div className="aspect-[16/10] animate-pulse bg-inset" />}
           <div className="flex items-center gap-3">
             <div className="h-9 w-9 animate-pulse rounded-md bg-inset" />
             <div className="flex-1 space-y-2">

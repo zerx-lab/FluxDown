@@ -11,7 +11,6 @@ import {
   PLUGIN_INDEX_REPO,
   PLUGIN_SDK_NPM_URL,
   SNIFF_RULES_REPO,
-  THEMES_REPO,
   contributeGuidePath,
   githubUrl,
 } from "../../lib/ecosystem";
@@ -58,7 +57,6 @@ const columns: { title: string; links: FooterLink[] }[] = [
       { label: t.contribute, path: contributeGuidePath(lang, CONTRIBUTE_OVERVIEW) },
       { label: t.mainRepo, path: GITHUB_URL, external: true },
       { label: t.pluginIndex, path: githubUrl(PLUGIN_INDEX_REPO), external: true },
-      { label: t.themeRepo, path: githubUrl(THEMES_REPO), external: true },
       { label: t.sniffRules, path: githubUrl(SNIFF_RULES_REPO), external: true },
       { label: t.pluginSdk, path: PLUGIN_SDK_NPM_URL, external: true },
     ],

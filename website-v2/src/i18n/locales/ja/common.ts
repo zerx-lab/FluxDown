@@ -77,7 +77,6 @@ export default {
     openSource: "オープンソース",
     mainRepo: "FluxDown",
     pluginIndex: "プラグインインデックス",
-    themeRepo: "テーママーケット",
     sniffRules: "スニッフィングルール",
     pluginSdk: "プラグインSDK",
     contribute: "貢献方法",

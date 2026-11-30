@@ -77,7 +77,6 @@ export default {
     openSource: "Sumber Terbuka",
     mainRepo: "FluxDown",
     pluginIndex: "Daftar plugin",
-    themeRepo: "Pasar tema",
     sniffRules: "Aturan penyadapan",
     pluginSdk: "SDK Plugin",
     contribute: "Cara berkontribusi",

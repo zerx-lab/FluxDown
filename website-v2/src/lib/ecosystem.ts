@@ -12,8 +12,6 @@ export const githubUrl = (repo: string) => `https://github.com/${repo}`;
 export const MAIN_REPO = "zerx-lab/FluxDown";
 /** 插件市场索引(作者仓库登记表 + 生成的 index.json)。 */
 export const PLUGIN_INDEX_REPO = "zerx-lab/fluxdown-plugin-index";
-/** 主题市场(主题目录 + 生成的 index.json)。 */
-export const THEMES_REPO = "zerx-lab/fluxdown-themes";
 /** 浏览器扩展嗅探规则:官方规则 + 社区规则仓库登记表。 */
 export const SNIFF_RULES_REPO = "zerx-lab/fluxdown-sniff-rules";
 
@@ -26,15 +24,15 @@ export type ContributeId = "docs" | "translations" | "plugins" | "themes" | "sni
 export interface ContributeArea {
   id: ContributeId;
   icon: LucideIcon;
-  /** 贡献落地的 GitHub 仓库(owner/name) */
-  repo: string;
+  /** 贡献落地的 GitHub 仓库(owner/name);无则不展示仓库入口(主题在客户端分享、由 FluxCloud 审核) */
+  repo?: string;
   /** 文档中心内的贡献指南 slug(`/docs/<lang>/<slug>/`) */
   guide: string;
 }
 
 export const CONTRIBUTE_AREAS: readonly ContributeArea[] = [
   { id: "plugins", icon: Puzzle, repo: PLUGIN_INDEX_REPO, guide: "contributing/plugins" },
-  { id: "themes", icon: Palette, repo: THEMES_REPO, guide: "contributing/themes" },
+  { id: "themes", icon: Palette, guide: "contributing/themes" },
   { id: "sniffRules", icon: Radar, repo: SNIFF_RULES_REPO, guide: "contributing/sniff-rules" },
   { id: "translations", icon: Languages, repo: MAIN_REPO, guide: "contributing/translations" },
   { id: "docs", icon: BookOpenText, repo: MAIN_REPO, guide: "contributing/docs" },

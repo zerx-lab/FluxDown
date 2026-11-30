@@ -1,78 +1,53 @@
 ---
-title: Submitting Themes
-description: Design a theme, package it with screenshots and submit it to the FluxDown theme market through a pull request.
+title: Sharing Themes
+description: Design a theme, share it from the FluxDown desktop app, and publish it in the theme market after review.
 section: contributing
 order: 2
 ---
 
-The theme market is the public repository [zerx-lab/fluxdown-themes](https://github.com/zerx-lab/fluxdown-themes). Each theme is one directory; when a pull request is merged, CI regenerates the repository's `index.json` and the theme appears in the [theme market](/themes/) and in the app. The repository's [CONTRIBUTING.md](https://github.com/zerx-lab/fluxdown-themes/blob/main/CONTRIBUTING.md) is the authoritative spec — this page walks you through it.
+The [theme market](/themes/) is run by FluxCloud. You share a theme straight from the FluxDown desktop app; it is reviewed by a maintainer first and goes public once approved. Everyone can then install it in one click from the app, or download its JSON on the website. No GitHub account or pull request is involved.
 
 ## 1. Design the theme
 
-Open the [Theme Builder](/theme-builder/), pick a dark or light base preset and edit the tokens against the live preview. With the **Flutter** client selected, **Export** writes the theme format the market's variant files use (`schemaVersion: 2`). You can also tune a theme in the app under **Settings → Appearance** and export its JSON there.
+Open the [Theme Builder](/theme-builder/), switch to the **GPUI** client, pick a base preset and edit the tokens against the live preview. **Export** writes the theme file (`fluxdown.gpui-theme`, schema v2). You can also create and tune a custom theme directly in the app under **Settings → Appearance**.
 
-Make one variant (dark or light) or both. A theme can also carry a version for the GPUI client — the market shows it with a **GPUI** badge, and the builder's **GPUI** mode exports that format (`fluxdown.gpui-theme` v2). Check the repository's CONTRIBUTING.md for how to include it.
+Set the theme's metadata — the market shows it on the card:
 
-## 2. Lay out the directory
-
-Each theme lives in `themes/<theme-id>/`. **A pull request may change only one theme directory** (enforced by CI).
-
-| File | Required | Notes |
+| Field | Required | Limit |
 | --- | --- | --- |
-| `manifest.json` | Yes | Market metadata, see below |
-| `theme.dark.json` / `theme.light.json` | At least one | The exported theme files |
-| `screenshot-dark.png` / `screenshot-light.png` | One per variant | See [Screenshots](#3-take-screenshots) |
-| `README.md` | No | An introduction to your theme |
+| `meta.id` | Yes | Lowercase letters, digits and `_`, with segments joined by `-`; at most 64 bytes. Identifies the theme across revisions |
+| `meta.name` | Yes | At most 80 characters |
+| `meta.author` | No | At most 80 characters; defaults to your FluxCloud display name |
+| `meta.description` | No | At most 500 characters |
+| `meta.version` | No | At most 32 characters; bump it whenever you update the theme |
 
-`theme-id` rules:
+The file must be a JSON object with `"format": "fluxdown.gpui-theme"` and `"schemaVersion"` 2 or higher, and at most 64 KiB once JSON-escaped. The market renders its color palette from the file itself, so there are no screenshots to prepare.
 
-- kebab-case — lowercase letters, digits and hyphens (`^[a-z0-9]+(-[a-z0-9]+)*$`), 3–40 characters, unique in the repository.
-- Reserved for built-in themes: `default`, `default-dark`, `default-light`, `midnight-blue`, `nord`, `warm-light`, `graphite`, `graphite-light`.
+## 2. Share it from the app
 
-`manifest.json`:
+1. Sign in to your FluxCloud account in the desktop app.
+2. Open **Settings → Appearance → Cloud themes**.
+3. Choose your custom theme and share it.
 
-```json
-{
-  "manifestVersion": 1,
-  "id": "ocean-breeze",
-  "name": "Ocean Breeze",
-  "author": "your-github-username",
-  "version": "1.0.0",
-  "description": "A calm deep-sea palette.",
-  "tags": ["dark", "blue", "minimal"],
-  "variants": {
-    "dark": "theme.dark.json",
-    "light": "theme.light.json"
-  }
-}
-```
+The theme is submitted for review. It is not visible to anyone else until a maintainer approves it, and the same page lists your shares with their review status and any note from the reviewer.
 
-- `id` must match the directory name.
-- `version` is semver (`x.y.z`); bump it whenever you update the theme.
-- `author` should be your GitHub username — the market links to your profile.
-- `tags` are optional: 0–8 tags, each at most 20 characters.
-- `variants` needs at least one key (`dark` / `light`), each pointing to a theme file in the directory.
+Limits that keep the queue manageable:
 
-In each theme file, `appearance` must match its variant key (`"appearance": "dark"` in `theme.dark.json`). Colors are hex strings (`aarrggbb` or `rrggbb`, `#` optional). Missing colors fall back to the defaults for that brightness, but filling in every `colors` group is recommended. `metrics` is optional, and `segmentPalette` holds at most 32 colors. [`themes/ocean-breeze/`](https://github.com/zerx-lab/fluxdown-themes/tree/main/themes/ocean-breeze) is a minimal example.
+- You can have at most 5 revisions waiting for review at once.
+- You can share at most 20 times per hour.
+- Sharing a file identical to your currently published revision is rejected as unchanged.
 
-## 3. Take screenshots
+## 3. Review and publishing
 
-- **PNG**, named `screenshot-dark.png` / `screenshot-light.png`.
-- Landscape window ratio between 1.5 and 1.85 (16:10 or 16:9, e.g. 1280×800 or 1920×1080), 1200–4000 px wide.
-- At most **500 KB** each — [Squoosh](https://squoosh.app) compresses well.
-- Show the FluxDown main window with a few download tasks.
-- **No personal information** — real file names, URLs or user names. Downloading a few Linux ISOs makes good demo tasks.
-
-## 4. Open a pull request
-
-1. Fork the repository and add `themes/<theme-id>/` with your files.
-2. Optionally validate locally: `node scripts/validate.mjs`.
-3. Open a pull request and fill in the template.
-4. CI checks the manifest, id uniqueness, theme file format, screenshot size and dimensions, and that only one theme directory changed.
-5. A maintainer looks over the screenshots and merges. CI updates `index.json` and the theme is live.
+A maintainer checks the theme and approves or rejects it. Approved themes appear in the [theme market](/themes/) and in **Settings → Appearance → Cloud themes** for every user. A rejected share keeps the reviewer's note so you can fix it and share again.
 
 ## Updating a theme
 
-Edit your theme directory and bump `version` in `manifest.json`. Changes to someone else's theme need the original author's confirmation or a maintainer's decision.
+Share the edited file again with the **same `meta.id`**. It becomes a new revision that goes through review; the previously approved version stays public until the new one is approved. If a revision of the theme is still waiting for review, your new share replaces it instead of using another slot.
 
-Submitted themes are distributed under the repository's [license](https://github.com/zerx-lab/fluxdown-themes/blob/main/LICENSE).
+Maintainers can take a theme down from the market if it breaks the rules. You can still share it again after fixing it; the new revision is reviewed as usual.
+
+## Installing a theme
+
+- **In the app:** open **Settings → Appearance → Cloud themes** and install with one click.
+- **From the website:** download the JSON on the [theme market](/themes/) and import it under **Settings → Appearance**, or open it in the [Theme Builder](/theme-builder/) to adjust it first.

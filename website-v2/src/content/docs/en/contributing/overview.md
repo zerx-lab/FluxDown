@@ -10,7 +10,7 @@ FluxDown is developed in the open across a few public GitHub repositories. Each 
 | You want to share | Repository | How it gets in | Guide |
 | --- | --- | --- | --- |
 | A plugin (resolver, hook, view) | [zerx-lab/fluxdown-plugin-index](https://github.com/zerx-lab/fluxdown-plugin-index) | Register your own plugin repository once; every later GitHub Release is picked up automatically | [Publishing Plugins](/docs/en/contributing/plugins/) |
-| A theme | [zerx-lab/fluxdown-themes](https://github.com/zerx-lab/fluxdown-themes) | Pull request with the theme files and screenshots; CI validates, a maintainer reviews | [Submitting Themes](/docs/en/contributing/themes/) |
+| A theme | The [theme market](/themes/) (FluxCloud) | Share it from the desktop app; a maintainer reviews it and it goes public once approved | [Sharing Themes](/docs/en/contributing/themes/) |
 | A sniffing rule for the browser extension | [zerx-lab/fluxdown-sniff-rules](https://github.com/zerx-lab/fluxdown-sniff-rules) | Your own rule repository (registered once) or a one-off Issue form | [Contributing Sniffing Rules](/docs/en/contributing/sniff-rules/) |
 | A translation | [zerx-lab/FluxDown](https://github.com/zerx-lab/FluxDown) | Pull request against `main` | [Translating FluxDown](/docs/en/contributing/translations/) |
 | A docs fix or a code change | [zerx-lab/FluxDown](https://github.com/zerx-lab/FluxDown) | Pull request against `main` | [Contributing to the Docs](/docs/en/contributing/docs/) |

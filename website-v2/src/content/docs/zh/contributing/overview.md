@@ -3,7 +3,7 @@ title: 贡献方式总览
 description: 插件、主题、嗅探规则、翻译、文档与代码分别贡献到哪里、用哪个公开仓库。
 section: contributing
 order: 0
-sourceHash: "88aa49fb927e"
+sourceHash: "ed3ce1354f16"
 ---
 
 FluxDown 在几个公开 GitHub 仓库中公开开发。每类贡献都有各自的仓库和流程——找到与你想分享的内容对应的那一行即可。
@@ -11,7 +11,7 @@ FluxDown 在几个公开 GitHub 仓库中公开开发。每类贡献都有各自
 | 你想分享 | 仓库 | 如何收录 | 指南 |
 | --- | --- | --- | --- |
 | 插件（解析器、钩子、视图） | [zerx-lab/fluxdown-plugin-index](https://github.com/zerx-lab/fluxdown-plugin-index) | 登记一次你自己的插件仓库，之后每次 GitHub Release 自动收录 | [发布插件](/docs/zh/contributing/plugins/) |
-| 主题 | [zerx-lab/fluxdown-themes](https://github.com/zerx-lab/fluxdown-themes) | 提交包含主题文件与截图的 Pull Request，CI 校验、维护者审核 | [提交主题](/docs/zh/contributing/themes/) |
+| 主题 | [主题市场](/zh/themes/)（FluxCloud） | 在桌面客户端分享，维护者审核，通过后公开 | [分享主题](/docs/zh/contributing/themes/) |
 | 浏览器扩展的嗅探规则 | [zerx-lab/fluxdown-sniff-rules](https://github.com/zerx-lab/fluxdown-sniff-rules) | 维护自己的规则仓库（登记一次），或通过 Issue 表单一次性提交 | [贡献嗅探规则](/docs/zh/contributing/sniff-rules/) |
 | 翻译 | [zerx-lab/FluxDown](https://github.com/zerx-lab/FluxDown) | 向 `main` 分支提交 Pull Request | [参与 FluxDown 翻译](/docs/zh/contributing/translations/) |
 | 文档修订或代码改动 | [zerx-lab/FluxDown](https://github.com/zerx-lab/FluxDown) | 向 `main` 分支提交 Pull Request | [参与文档贡献](/docs/zh/contributing/docs/) |

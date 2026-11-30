@@ -77,7 +77,6 @@ export default {
     openSource: "Açık kaynak",
     mainRepo: "FluxDown",
     pluginIndex: "Eklenti dizini",
-    themeRepo: "Tema pazarı",
     sniffRules: "Koku alma kuralları",
     pluginSdk: "Eklenti SDK'sı",
     contribute: "Nasıl katkıda bulunulur",

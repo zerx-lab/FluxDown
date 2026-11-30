@@ -77,7 +77,6 @@ export default {
     openSource: "Mã nguồn mở",
     mainRepo: "FluxDown",
     pluginIndex: "Danh mục Plugin",
-    themeRepo: "Chợ chủ đề",
     sniffRules: "Quy tắc bắt gói tin",
     pluginSdk: "SDK Plugin",
     contribute: "Cách đóng góp",

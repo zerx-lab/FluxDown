@@ -77,7 +77,6 @@ export default {
     openSource: "Licencias de código abierto",
     mainRepo: "FluxDown",
     pluginIndex: "Índice de complementos",
-    themeRepo: "Mercado de temas",
     sniffRules: "Reglas de sniffing",
     pluginSdk: "SDK de complementos",
     contribute: "Cómo contribuir",
