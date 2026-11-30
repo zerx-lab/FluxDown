@@ -419,7 +419,21 @@ async fn assert_live_delete(delete_files: bool, fail_plan: bool) {
     manager.shutdown().await;
     drop(manager);
     drop(db);
-    tokio::fs::remove_dir_all(&work_dir)
-        .await
-        .expect("remove fixture");
+    remove_fixture_dir(&work_dir).await;
+}
+
+/// Windows 上 SQLite 连接池在 `drop` 后异步关闭，`tasks.db` 句柄可能短暂未释放
+/// （ERROR_SHARING_VIOLATION = 32），有限重试后仍失败才判错。
+async fn remove_fixture_dir(dir: &std::path::Path) {
+    let mut attempt = 0;
+    loop {
+        match tokio::fs::remove_dir_all(dir).await {
+            Ok(()) => return,
+            Err(e) if e.raw_os_error() == Some(32) && attempt < 50 => {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("remove fixture: {e:?}"),
+        }
+    }
 }
