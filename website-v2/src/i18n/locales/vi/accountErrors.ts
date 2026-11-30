@@ -14,6 +14,7 @@ export default {
   validation_error: "Vui lòng kiểm tra lại thông tin bạn đã nhập.",
   wrong_password: "Mật khẩu hiện tại không chính xác",
   device_limit: "Tài khoản này đã đạt đến giới hạn thiết bị",
+  referral_code_taken: "This referral code is already taken — try another",
   ai_unavailable: "The AI assistant is unavailable right now, please try again later",
   ai_disabled: "Your plan doesn't include the AI assistant",
   ai_quota_exceeded: "You've used all of today's questions — come back tomorrow",

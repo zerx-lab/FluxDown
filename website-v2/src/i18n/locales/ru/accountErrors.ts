@@ -14,6 +14,7 @@ export default {
   validation_error: "Проверьте введённые данные.",
   wrong_password: "Текущий пароль неверен",
   device_limit: "Этот аккаунт достиг лимита устройств",
+  referral_code_taken: "This referral code is already taken — try another",
   ai_unavailable: "The AI assistant is unavailable right now, please try again later",
   ai_disabled: "Your plan doesn't include the AI assistant",
   ai_quota_exceeded: "You've used all of today's questions — come back tomorrow",

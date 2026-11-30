@@ -19,7 +19,7 @@
 import { callUpstream, failureResponse, NOINDEX_ROBOTS, proxyNoContent } from "@/lib/cloud-proxy";
 import { isRecord, pick } from "@/lib/is-record";
 import { AI_ISSUE_KEYS, aiEventFilter } from "./ai-stream";
-import { jsonInit, mapped, ROW_ID_RE, text, validationError, type Body, type Route } from "./route-kit";
+import { intParam, jsonInit, mapped, ROW_ID_RE, text, validationError, type Body, type Route } from "./route-kit";
 import { callAuthed, callAuthedStream, hasSession, type AccountContext } from "./session";
 
 /** FluxCloud `limits.maxMessageChars` 的取值上限；实际上限由 FluxCloud 按设置再校验。 */
@@ -143,13 +143,6 @@ function detailOf(body: unknown): Body | null {
     out.questionsUsed = body.questionsUsed;
   }
   return out;
-}
-
-/** 非负整数查询参数；缺省 / 非法时用 `fallback`，超过 `max` 时截到 `max`。 */
-function intParam(query: URLSearchParams, key: string, fallback: number, max: number): number {
-  const raw = query.get(key);
-  const value = raw !== null && /^\d{1,9}$/.test(raw) ? Number(raw) : fallback;
-  return Math.min(value, max);
 }
 
 const sessionPath = (id: string, suffix = "") => `/api/v1/ai/sessions/${encodeURIComponent(id)}${suffix}`;

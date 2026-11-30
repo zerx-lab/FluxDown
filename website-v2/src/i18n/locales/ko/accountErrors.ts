@@ -14,6 +14,7 @@ export default {
   validation_error: "입력하신 내용을 확인해 주세요",
   wrong_password: "현재 비밀번호가 잘못되었습니다",
   device_limit: "이 계정은 기기 제한에 도달했습니다",
+  referral_code_taken: "This referral code is already taken — try another",
   ai_unavailable: "The AI assistant is unavailable right now, please try again later",
   ai_disabled: "Your plan doesn't include the AI assistant",
   ai_quota_exceeded: "You've used all of today's questions — come back tomorrow",

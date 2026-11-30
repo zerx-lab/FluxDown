@@ -13,6 +13,7 @@ import { isUnlimitedMember } from "@/lib/download-member";
 import { isRecord, pick } from "@/lib/is-record";
 import { trafficSourceField } from "@/lib/traffic-source";
 import { AI_ROUTES } from "./ai-routes";
+import { REFERRAL_ROUTES } from "./referral-routes";
 import {
   DEFAULT_MAX_BODY_BYTES, ROW_ID_RE, invalidUpstream, jsonInit, mapped, text, validationError, type Body, type Route,
 } from "./route-kit";
@@ -292,7 +293,7 @@ const ACCOUNT_ROUTES: Route[] = [
   },
 ];
 
-const ROUTES: Route[] = [...ACCOUNT_ROUTES, ...AI_ROUTES];
+const ROUTES: Route[] = [...ACCOUNT_ROUTES, ...REFERRAL_ROUTES, ...AI_ROUTES];
 
 /** CSRF 闸：自定义头（`simpleGet` 路由的 GET 免）+ `Sec-Fetch-Site`（浏览器给出时必须同源）。 */
 function crossSite(request: Request, route: Route): boolean {
