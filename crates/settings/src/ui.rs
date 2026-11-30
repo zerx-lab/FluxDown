@@ -223,6 +223,25 @@ pub(crate) fn row_loading_danger_button(
         .flex_shrink_0()
 }
 
+/// 状态小标签：描边 + 同色文字（caption 字号）。`color` 取语义色（成功 / 警示 / 危险 / 中性）。
+pub(crate) fn tone_chip(color: gpui::Hsla, label: impl Into<SharedString>, cx: &App) -> Div {
+    let theme = active_theme(cx);
+    let tokens = theme.tokens();
+    let extended = theme.extended();
+    div()
+        .flex_none()
+        .max_w_full()
+        .truncate()
+        .px(tokens.spacing.xs)
+        .rounded(tokens.radius.sm)
+        .border_1()
+        .border_color(color)
+        .text_color(color)
+        .text_size(extended.caption.size)
+        .line_height(extended.caption.line_height)
+        .child(label.into())
+}
+
 /// 空状态：FluxIcon 32px 三级文字色 + 标题 sm MEDIUM + 说明 xs，居中。
 pub(crate) fn empty_state(
     icon: impl Into<Icon>,

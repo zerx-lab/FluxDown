@@ -28,7 +28,8 @@ use gpui_component::{
     v_flex,
 };
 
-use super::SectionContext;
+use super::{SectionContext, cloud_theme_dialog, cloud_theme_share};
+use crate::push_view::WindowAction;
 use crate::store::SettingsStore;
 use crate::theme_library::{
     self, ImportError, ParsedImport, delete_theme, diagnostic_counts, export_document,
@@ -37,10 +38,17 @@ use crate::theme_library::{
 use crate::ui::{Control, SettingsPage, SettingsSection, meta_text, row_button};
 use fluxdown_ui_components::{ButtonVariant, ControlExt as _, FluxIcon, tooltip_view};
 
-/// 官方主题画廊地址。
-const THEME_GALLERY_URL: &str = "https://fluxdown.com/themes";
-
 pub(crate) const LOCALE_KEY: &str = "general.locale";
+
+/// 官网主题编辑器（GPUI 主题格式）；简体 / 繁体中文进对应语言页，其余进根路径由官网按浏览器语言跳转。
+fn theme_builder_url(locale: &str) -> String {
+    let prefix = match locale {
+        "zh" => "zh/",
+        "zh-TW" => "zh-tw/",
+        _ => "",
+    };
+    format!("https://fluxdown.com/{prefix}theme-builder/?client=gpui")
+}
 
 const THEME_CARD_WIDTH: f32 = 120.;
 const THEME_PREVIEW_HEIGHT: f32 = 52.;
@@ -164,6 +172,8 @@ fn theme_cards_field(ctx: &SectionContext) -> Control {
     let dark_label = ctx.t("themeDarkTheme");
     let light_label = ctx.t("themeLightTheme");
     let delete_label = ctx.t("delete");
+    let share_label = ctx.t("themeCloudShare");
+    let open_account = ctx.open_account.clone();
     let labels: Vec<(BuiltinThemeId, SharedString)> = BuiltinThemeId::ALL
         .into_iter()
         .map(|id| (id, ctx.t(id.label_key())))
@@ -203,7 +213,7 @@ fn theme_cards_field(ctx: &SectionContext) -> Control {
                     &extended,
                     card_width,
                     move |cx| select_theme(ThemeSelection::Builtin(id), &store, cx),
-                    None,
+                    CardActions::default(),
                 )
                 .into_any_element()
             });
@@ -216,6 +226,11 @@ fn theme_cards_field(ctx: &SectionContext) -> Control {
                     let delete_store = store.clone();
                     let delete_id = theme.id.clone();
                     let delete_translator = translator.clone();
+                    let share_store = store.clone();
+                    let share_id = theme.id.clone();
+                    let share_name = theme.name.clone();
+                    let share_translator = translator.clone();
+                    let share_open_account = open_account.clone();
                     theme_card(
                         ThemeCard {
                             element_id: SharedString::from(format!(
@@ -231,18 +246,34 @@ fn theme_cards_field(ctx: &SectionContext) -> Control {
                         &extended,
                         card_width,
                         move |cx| select_theme(selection.clone(), &select_store, cx),
-                        Some(CardDelete {
-                            label: delete_label.clone(),
-                            on_delete: Box::new(move |window, cx| {
-                                delete_custom_theme(
-                                    &delete_id,
-                                    &delete_store,
-                                    &delete_translator,
-                                    window,
-                                    cx,
-                                );
+                        CardActions {
+                            share: Some(CardAction {
+                                label: share_label.clone(),
+                                on_click: Box::new(move |window, cx| {
+                                    cloud_theme_share::start(
+                                        share_id.clone(),
+                                        share_name.clone(),
+                                        share_store.clone(),
+                                        share_translator.clone(),
+                                        share_open_account.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }),
                             }),
-                        }),
+                            delete: Some(CardAction {
+                                label: delete_label.clone(),
+                                on_click: Box::new(move |window, cx| {
+                                    delete_custom_theme(
+                                        &delete_id,
+                                        &delete_store,
+                                        &delete_translator,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            }),
+                        },
                     )
                     .into_any_element()
                 });
@@ -258,7 +289,13 @@ fn theme_cards_field(ctx: &SectionContext) -> Control {
                         .children(builtin_cards)
                         .children(custom_cards),
                 )
-                .child(theme_actions(&store, &translator, disabled, cx))
+                .child(theme_actions(
+                    &store,
+                    &translator,
+                    open_account.clone(),
+                    disabled,
+                    cx,
+                ))
                 .into_any_element()
         },
     )
@@ -322,9 +359,17 @@ struct ThemeCard {
 
 type WindowHandler = Box<dyn Fn(&mut Window, &mut App)>;
 
-struct CardDelete {
+/// 卡片右下角的一个图标操作（分享 / 删除）：提示文案 + 点击回调。
+struct CardAction {
     label: SharedString,
-    on_delete: WindowHandler,
+    on_click: WindowHandler,
+}
+
+/// 自定义主题卡片的操作；内置主题卡片没有任何操作（不可分享、不可删除）。
+#[derive(Default)]
+struct CardActions {
+    share: Option<CardAction>,
+    delete: Option<CardAction>,
 }
 
 fn theme_card(
@@ -334,7 +379,7 @@ fn theme_card(
     extended: &ExtendedTokens,
     width: gpui::Pixels,
     on_select: impl Fn(&mut App) + 'static,
-    delete: Option<CardDelete>,
+    actions: CardActions,
 ) -> impl gpui::IntoElement {
     let ThemeCard {
         element_id,
@@ -345,66 +390,30 @@ fn theme_card(
     let colors = tokens.colors;
     let row_hover = extended.colors.row_hover;
     let check_size = extended.icon.sm;
-    let bar = |width: gpui::DefiniteLength, color: Hsla| {
+    let preview_element = theme_preview(preview, tokens, px(THEME_PREVIEW_HEIGHT));
+    let action_button = |suffix: &str, icon: FluxIcon, hover: Hsla, action: CardAction| {
+        let CardAction { label, on_click } = action;
         div()
-            .w(width)
-            .h(px(THEME_PREVIEW_BAR_HEIGHT))
-            .rounded_full()
-            .bg(color)
-    };
-    let preview_element = h_flex()
-        .w_full()
-        .h(px(THEME_PREVIEW_HEIGHT))
-        .rounded(tokens.radius.md)
-        .border_1()
-        .border_color(preview.border)
-        .bg(preview.background)
-        .child(
-            v_flex()
-                .w(px(THEME_PREVIEW_SIDEBAR_WIDTH))
-                .h_full()
-                .items_center()
-                .justify_center()
-                .gap(px(THEME_PREVIEW_BAR_HEIGHT))
-                .rounded_l((tokens.radius.md - px(1.)).max(px(0.)))
-                .bg(preview.surface)
-                .child(bar(px(16.).into(), preview.primary))
-                .child(bar(px(16.).into(), preview.muted_foreground.opacity(0.35)))
-                .child(bar(px(16.).into(), preview.muted_foreground.opacity(0.35))),
-        )
-        .child(
-            v_flex()
-                .flex_1()
-                .h_full()
-                .p(tokens.spacing.xs)
-                .justify_center()
-                .gap(px(THEME_PREVIEW_BAR_HEIGHT))
-                .child(bar(gpui::relative(1.), preview.foreground.opacity(0.4)))
-                .child(bar(
-                    gpui::relative(1.),
-                    preview.muted_foreground.opacity(0.4),
-                ))
-                .child(bar(
-                    gpui::relative(0.6),
-                    preview.muted_foreground.opacity(0.4),
-                )),
-        );
-    let delete_button = delete.filter(|_| !disabled).map(|delete| {
-        let CardDelete { label, on_delete } = delete;
-        div()
-            .id(SharedString::from(format!("{element_id}-delete")))
+            .id(SharedString::from(format!("{element_id}-{suffix}")))
             .flex_shrink_0()
             .cursor_pointer()
             .rounded(tokens.radius.sm)
             .text_color(colors.muted_foreground)
-            .hover(move |style| style.text_color(colors.destructive))
+            .hover(move |style| style.text_color(hover))
             .tooltip(move |window, cx| tooltip_view(label.clone(), window, cx))
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
-                on_delete(window, cx);
+                on_click(window, cx);
             })
-            .child(Icon::new(FluxIcon::X).size(check_size))
-    });
+            .child(Icon::new(icon).size(check_size))
+    };
+    let CardActions { share, delete } = actions;
+    let share_button = share
+        .filter(|_| !disabled)
+        .map(|share| action_button("share", FluxIcon::CloudUpload, colors.foreground, share));
+    let delete_button = delete
+        .filter(|_| !disabled)
+        .map(|delete| action_button("delete", FluxIcon::X, colors.destructive, delete));
 
     div()
         .id(element_id)
@@ -448,17 +457,72 @@ fn theme_card(
                                     .text_color(colors.primary),
                             )
                         })
+                        .children(share_button)
                         .children(delete_button),
                 ),
         )
 }
 
-// ───────────────────────── 导入 / 导出 ─────────────────────────
+/// 主题的迷你界面预览（侧栏 + 内容区色条），按 `preview` 的配色绘制；宽度占满父元素。
+/// 外观页的主题卡片与云端主题市场共用。
+pub(super) fn theme_preview(
+    preview: ColorTokens,
+    tokens: &fluxdown_ui_theme::SemanticThemeTokens,
+    height: Pixels,
+) -> gpui::Div {
+    let bar = |width: gpui::DefiniteLength, color: Hsla| {
+        div()
+            .w(width)
+            .h(px(THEME_PREVIEW_BAR_HEIGHT))
+            .rounded_full()
+            .bg(color)
+    };
+    h_flex()
+        .w_full()
+        .h(height)
+        .rounded(tokens.radius.md)
+        .border_1()
+        .border_color(preview.border)
+        .bg(preview.background)
+        .child(
+            v_flex()
+                .w(px(THEME_PREVIEW_SIDEBAR_WIDTH))
+                .h_full()
+                .items_center()
+                .justify_center()
+                .gap(px(THEME_PREVIEW_BAR_HEIGHT))
+                .rounded_l((tokens.radius.md - px(1.)).max(px(0.)))
+                .bg(preview.surface)
+                .child(bar(px(16.).into(), preview.primary))
+                .child(bar(px(16.).into(), preview.muted_foreground.opacity(0.35)))
+                .child(bar(px(16.).into(), preview.muted_foreground.opacity(0.35))),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .h_full()
+                .p(tokens.spacing.xs)
+                .justify_center()
+                .gap(px(THEME_PREVIEW_BAR_HEIGHT))
+                .child(bar(gpui::relative(1.), preview.foreground.opacity(0.4)))
+                .child(bar(
+                    gpui::relative(1.),
+                    preview.muted_foreground.opacity(0.4),
+                ))
+                .child(bar(
+                    gpui::relative(0.6),
+                    preview.muted_foreground.opacity(0.4),
+                )),
+        )
+}
 
-/// 「导入」「导出 ▾（仅差异 / 完整主题）」「更多主题」。
+// ───────────────────────── 导入 / 导出 / 云端主题 ─────────────────────────
+
+/// 「导入」「导出 ▾（仅差异 / 完整主题）」「云端主题」「制作主题」（官网主题编辑器）。
 fn theme_actions(
     store: &Entity<SettingsStore>,
     translator: &Translator,
+    open_account: Option<WindowAction>,
     disabled: bool,
     cx: &App,
 ) -> impl gpui::IntoElement {
@@ -515,13 +579,36 @@ fn theme_actions(
         )
         .child(
             row_button(
-                "appearance-theme-more",
+                "appearance-theme-cloud",
                 translator.text("themeMore").to_owned(),
+                ButtonVariant::Secondary,
+                cx,
+            )
+            .disabled(disabled)
+            .on_click({
+                let store = store.clone();
+                let translator = translator.clone();
+                move |_, window, cx| {
+                    cloud_theme_dialog::open(
+                        store.clone(),
+                        translator.clone(),
+                        open_account.clone(),
+                        window,
+                        cx,
+                    )
+                }
+            }),
+        )
+        .child({
+            let url = theme_builder_url(translator.locale());
+            row_button(
+                "appearance-theme-builder",
+                translator.text("themeBuilder").to_owned(),
                 ButtonVariant::Link,
                 cx,
             )
-            .on_click(|_, _, cx| cx.open_url(THEME_GALLERY_URL)),
-        )
+            .on_click(move |_, _, cx| cx.open_url(&url))
+        })
 }
 
 /// 选择一个或多个主题文件（本格式 / v1 / Flutter FluxThemeJson），逐个解析后把原文原样写入

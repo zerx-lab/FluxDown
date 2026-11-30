@@ -21,6 +21,8 @@ pub(crate) mod category_dialog;
 pub(crate) mod cloud_channel_dialog;
 pub(crate) mod cloud_dialogs;
 pub(crate) mod cloud_push;
+mod cloud_theme_dialog;
+mod cloud_theme_share;
 pub(crate) mod doctor;
 pub(crate) mod download;
 pub(crate) mod ed2k;
@@ -49,6 +51,7 @@ use fluxdown_ui_i18n::Translator;
 use gpui::{AnyView, App, Entity, ParentElement as _, SharedString};
 use gpui_component::Icon;
 
+use crate::push_view::WindowAction;
 use crate::store::SettingsStore;
 use crate::ui::{Control, SettingsPage, SettingsRow, SettingsSection, SettingsTab, meta_text};
 
@@ -58,6 +61,8 @@ pub(crate) struct SectionContext<'a> {
     pub translator: &'a Translator,
     /// 打开独立更新窗口；搜索索引等无宿主场景为 `None`。
     pub open_update_prompt: Option<crate::version_button::VersionHostAction>,
+    /// 跳转到账户页（登录）；账户页未注入或搜索索引等无宿主场景为 `None`。
+    pub open_account: Option<WindowAction>,
 }
 
 impl SectionContext<'_> {

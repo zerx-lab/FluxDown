@@ -14,12 +14,13 @@ use std::{
 
 use fluxdown_protocol::{
     MAX_CUSTOM_THEME_ID_LEN, custom_theme_fits_sync, custom_theme_id, custom_theme_key,
+    is_custom_theme_id,
 };
 use fluxdown_ui_theme::{
     ACCENT_TOKEN_PATHS, BuiltinBase, BuiltinThemeId, ColorTokens, Diagnostic, DiagnosticKind,
-    ResolveOptions, ThemeDocument, ThemeMode, ThemeParseError, ThemeSelection, TokenLayer,
-    TokenValue, active_theme, color_hex, custom_theme, register_custom_theme, resolve,
-    resolve_with, unregister_custom_theme,
+    ExportMode, ResolveOptions, THEME_FORMAT, THEME_SCHEMA_VERSION, ThemeDocument, ThemeMeta,
+    ThemeMode, ThemeParseError, ThemeSelection, TokenLayer, TokenValue, active_theme, color_hex,
+    custom_theme, register_custom_theme, resolve, resolve_with, unregister_custom_theme,
 };
 use gpui::{App, Context, Global, Hsla, SharedString};
 use serde_json::Value;
@@ -46,7 +47,7 @@ impl ImportedTheme {
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .map_or_else(|| id.clone(), str::to_owned);
-        let preview = |mode| resolve(&document, mode).0.to_theme(1.).base.colors;
+        let preview = |mode| preview_colors(&document, mode);
         Self {
             preview_dark: preview(ThemeMode::Dark),
             preview_light: preview(ThemeMode::Light),
@@ -68,6 +69,11 @@ impl ImportedTheme {
     pub fn available_in(&self, mode: ThemeMode) -> bool {
         theme_available_in(&self.document, mode)
     }
+}
+
+/// 主题文件在 `mode` 下的预览色（纯文件解析，不含用户强调色，与内置卡片一致）。
+pub(crate) fn preview_colors(document: &ThemeDocument, mode: ThemeMode) -> ColorTokens {
+    resolve(document, mode).0.to_theme(1.).base.colors
 }
 
 /// 主题能否放进 `mode` 槽位，满足任一即可：
@@ -277,6 +283,93 @@ pub(crate) fn delete_theme(
     }
     store.set_pref(&key, Value::Null, cx);
     true
+}
+
+/// 库内原文与 `text` 逐字相同的主题 id（偏好视图，含未回执的本地编辑；墓碑与非字符串值不计）。
+/// 云端主题安装据此去重：同一原文不重复入库。
+pub(crate) fn installed_id(preferences: &BTreeMap<String, Value>, text: &str) -> Option<String> {
+    preferences.iter().find_map(|(key, value)| {
+        let id = custom_theme_id(key)?;
+        (value.as_str() == Some(text)).then_some(id)
+    })
+}
+
+/// 库内主题 `id` 的原文（偏好视图）。
+pub(crate) fn library_text<'a>(
+    preferences: &'a BTreeMap<String, Value>,
+    id: &str,
+) -> Option<&'a str> {
+    preferences.get(&custom_theme_key(id)?)?.as_str()
+}
+
+/// 分享前检查失败的原因。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ShareError {
+    /// 库内没有该主题的原文，或原文无法解析为主题文件。
+    Unreadable,
+    /// 整理后的文件超过同步值上限（云端按同口径拒绝）。
+    TooLarge,
+}
+
+impl ShareError {
+    /// 对应的 i18n 文案键。
+    pub(crate) fn i18n_key(&self) -> &'static str {
+        match self {
+            Self::Unreadable => "themeShareUnreadable",
+            Self::TooLarge => "themeImportTooLarge",
+        }
+    }
+}
+
+/// 把库内主题原文整理成可分享的 v2 主题文件。
+///
+/// 云端要求 `format` 为本格式、`schemaVersion >= 2`，`meta.id` 为规范 id、`meta.name` 非空。
+/// 已满足这些条件的 v2 文件原样返回（原文哈希不变，云端据此识别「内容未变化」）；否则
+/// `meta.id` 缺失或不规范时取库内 id、`meta.name` 缺失时取卡片展示名，旧格式（v1 / Flutter）
+/// 同时迁移，并按 v2 规范键序重新序列化（未知键保留）。
+pub(crate) fn prepare_share(
+    text: &str,
+    library_id: &str,
+    display_name: &str,
+) -> Result<String, ShareError> {
+    let (mut document, _) = ThemeDocument::parse(text).map_err(|_| ShareError::Unreadable)?;
+    let meta = document.meta.get_or_insert_with(ThemeMeta::default);
+    let mut adjusted = false;
+    if !meta.id.as_deref().is_some_and(is_custom_theme_id) {
+        meta.id = Some(library_id.to_owned());
+        adjusted = true;
+    }
+    if !meta
+        .name
+        .as_deref()
+        .is_some_and(|name| !name.trim().is_empty())
+    {
+        let name = display_name.trim();
+        meta.name = Some(if name.is_empty() { library_id } else { name }.to_owned());
+        adjusted = true;
+    }
+    let shared = if adjusted || !is_v2_source(text) {
+        document.to_json_pretty(ExportMode::Diff)
+    } else {
+        text.to_owned()
+    };
+    if custom_theme_fits_sync(&shared) {
+        Ok(shared)
+    } else {
+        Err(ShareError::TooLarge)
+    }
+}
+
+/// 原文本身已声明本格式且 `schemaVersion >= 2`（旧格式经 [`ThemeDocument::parse`] 迁移后
+/// 才满足，不能原样分享）。
+fn is_v2_source(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|value| {
+        value.get("format").and_then(Value::as_str) == Some(THEME_FORMAT)
+            && value
+                .get("schemaVersion")
+                .and_then(Value::as_u64)
+                .is_some_and(|version| version >= u64::from(THEME_SCHEMA_VERSION))
+    })
 }
 
 /// 第一个未被占用的 `(id, 偏好键)`；`taken` 按偏好键判定。
@@ -662,5 +755,105 @@ mod tests {
         document.meta = None;
         assert_eq!(export_file_name(&document), "fluxdown-theme.json");
         Ok(())
+    }
+
+    #[test]
+    fn installed_id_matches_only_identical_original_text() {
+        let ocean = r#"{"meta":{"name":"Ocean"}}"#;
+        let mut values = prefs(&[
+            ("ocean", Value::String(ocean.to_owned())),
+            ("nord-square", Value::Null),
+            ("rose", Value::String(format!("{ocean} "))),
+        ]);
+        // 非主题键即使值相同也不算。
+        values.insert("general.note".to_owned(), Value::String(ocean.to_owned()));
+        assert_eq!(installed_id(&values, ocean).as_deref(), Some("ocean"));
+        assert_eq!(
+            installed_id(&values, &format!("{ocean} ")).as_deref(),
+            Some("rose")
+        );
+        // 逐字比较：另一份原文、多一个空白都不算已安装。
+        assert_eq!(
+            installed_id(&values, r#"{"meta":{"name":"Ocean 2"}}"#),
+            None
+        );
+        assert_eq!(installed_id(&values, &format!("{ocean}  ")), None);
+        // 墓碑（已删除）不算已安装。
+        assert_eq!(installed_id(&prefs(&[("ocean", Value::Null)]), ocean), None);
+    }
+
+    #[test]
+    fn library_text_reads_the_stored_original() {
+        let values = prefs(&[("ocean", Value::from("{}")), ("gone", Value::Null)]);
+        assert_eq!(library_text(&values, "ocean"), Some("{}"));
+        assert_eq!(library_text(&values, "gone"), None);
+        assert_eq!(library_text(&values, "missing"), None);
+        assert_eq!(library_text(&values, "../etc"), None);
+    }
+
+    fn shared(text: &str, id: &str, name: &str) -> Result<Value, Box<dyn std::error::Error>> {
+        let text = prepare_share(text, id, name).map_err(|error| format!("{error:?}"))?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    #[test]
+    fn complete_v2_file_is_shared_verbatim() -> Result<(), Box<dyn std::error::Error>> {
+        // 原样返回：原文哈希不变，云端才能识别「内容未变化」。
+        let text = r##"{ "format": "fluxdown.gpui-theme", "schemaVersion": 2, "meta": { "id": "ocean", "name": "Ocean" }, "dark": { "colors": { "primary": "#0ea5e9" } } }"##;
+        let prepared =
+            prepare_share(text, "ocean-2", "Card").map_err(|error| format!("{error:?}"))?;
+        assert_eq!(prepared, text);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_identity_is_filled_from_the_library_entry() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let text = r##"{"format":"fluxdown.gpui-theme","schemaVersion":2,"dark":{"colors":{"primary":"#0ea5e9"}}}"##;
+        let value = shared(text, "ocean-2", "Ocean Card")?;
+        assert_eq!(value["format"], "fluxdown.gpui-theme");
+        assert_eq!(value["schemaVersion"], 2);
+        assert_eq!(value["meta"]["id"], "ocean-2");
+        assert_eq!(value["meta"]["name"], "Ocean Card");
+        assert!(value["dark"]["colors"]["primary"].is_string());
+        Ok(())
+    }
+
+    #[test]
+    fn non_canonical_id_is_replaced_and_blank_name_falls_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bad_id = r#"{"format":"fluxdown.gpui-theme","schemaVersion":2,"meta":{"id":"Ocean Blue!","name":"Ocean"}}"#;
+        let value = shared(bad_id, "ocean-blue", "Card")?;
+        assert_eq!(value["meta"]["id"], "ocean-blue");
+        assert_eq!(value["meta"]["name"], "Ocean");
+
+        let blank = r#"{"format":"fluxdown.gpui-theme","schemaVersion":2,"meta":{"id":"ocean","name":"  "}}"#;
+        assert_eq!(shared(blank, "ocean", "Card")?["meta"]["name"], "Card");
+        // 展示名也为空时退回库 id，名称永不为空。
+        assert_eq!(shared(blank, "ocean", "  ")?["meta"]["name"], "ocean");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_flutter_file_is_upgraded_for_sharing() -> Result<(), Box<dyn std::error::Error>> {
+        let flutter =
+            r#"{"name":"Ocean","appearance":"light","colors":{"accent":{"color":"FF0EA5E9"}}}"#;
+        let value = shared(flutter, "ocean", "Ocean")?;
+        assert_eq!(value["format"], "fluxdown.gpui-theme");
+        assert_eq!(value["schemaVersion"], 2);
+        assert_eq!(value["meta"]["id"], "ocean");
+        assert_eq!(value["meta"]["name"], "Ocean");
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_or_oversized_files_are_not_shared() {
+        assert_eq!(prepare_share("[1]", "a", "A"), Err(ShareError::Unreadable));
+        assert_eq!(prepare_share("{", "a", "A"), Err(ShareError::Unreadable));
+        let huge = format!(
+            r#"{{"format":"fluxdown.gpui-theme","schemaVersion":2,"meta":{{"id":"a","name":"A"}},"x-pad":"{}"}}"#,
+            "x".repeat(MAX_SYNC_VALUE_BYTES)
+        );
+        assert_eq!(prepare_share(&huge, "a", "A"), Err(ShareError::TooLarge));
     }
 }
