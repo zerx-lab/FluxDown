@@ -2,15 +2,18 @@
 
 use fluxdown_protocol::browser_extension::{BrowserExtensionEntryDto, BrowserKind};
 use fluxdown_protocol::{ReleaseNoteDto, UpdateInstallKind, UpdatePhase, method};
-use fluxdown_ui_components::{ButtonVariant, FluxIcon, button, loading_button};
+use fluxdown_ui_components::{
+    ButtonVariant, FluxIcon, button, icon_button, loading_button, tooltip_view,
+};
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    App, FontWeight, IntoElement as _, ParentElement, SharedString, Styled, div,
-    prelude::FluentBuilder as _, relative,
+    App, FontWeight, Image, ImageFormat, IntoElement as _, ParentElement, SharedString,
+    StatefulInteractiveElement as _, Styled, div, img, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::text::TextView;
-use gpui_component::{h_flex, v_flex};
+use gpui_component::{Icon, h_flex, v_flex};
 use serde_json::json;
+use std::sync::{Arc, LazyLock};
 
 use super::SectionContext;
 use crate::store::{BROWSER_EXTENSION_INSTALL, BROWSER_EXTENSION_LOAD};
@@ -22,24 +25,81 @@ const WEBSITE: &str = "https://fluxdown.com";
 const DONATE: &str = "https://fluxdown.com/sponsor";
 const DB_IP: &str = "https://db-ip.com";
 const FLAG_ICONS: &str = "https://github.com/lipis/flag-icons";
+/// 设备本地偏好：为真时关于页不显示「推荐软件」区块（用户点了关闭）。
+const HIDE_RECOMMENDED_PREF: &str = "ui.hide_about_recommended";
+
+/// 关于页「推荐软件」的一项。`os` 取 `std::env::consts::OS` 的值（`windows` / `macos` / `linux`），
+/// 只在列出的平台显示；当前平台没有任何一项时整块不显示。
+struct RecommendedApp {
+    id: &'static str,
+    name_key: &'static str,
+    desc_key: &'static str,
+    url: &'static str,
+    logo_png: &'static [u8],
+    os: &'static [&'static str],
+}
+
+const RECOMMENDED_APPS: &[RecommendedApp] = &[RecommendedApp {
+    id: "guohe-view",
+    name_key: "aboutGuoheViewName",
+    desc_key: "aboutGuoheViewDesc",
+    url: "https://pic.ghxi.com/",
+    // 取自果核看图官网 logo，缩放为 PNG 内嵌。
+    logo_png: include_bytes!("../../../../assets/partners/guohe_view.png"),
+    os: &["windows"],
+}];
+
+/// 与 [`RECOMMENDED_APPS`] 同序的图标，进程内只解码一次。
+static RECOMMENDED_LOGOS: LazyLock<Vec<Arc<Image>>> = LazyLock::new(|| {
+    RECOMMENDED_APPS
+        .iter()
+        .map(|app| Arc::new(Image::from_bytes(ImageFormat::Png, app.logo_png.to_vec())))
+        .collect()
+});
+
+/// `os` 平台上可见的推荐项下标（对应 [`RECOMMENDED_APPS`] / [`RECOMMENDED_LOGOS`]）。
+fn recommended_for(os: &str) -> Vec<usize> {
+    RECOMMENDED_APPS
+        .iter()
+        .enumerate()
+        .filter(|(_, app)| app.os.contains(&os))
+        .map(|(index, _)| index)
+        .collect()
+}
 /// 更新说明正文的行高（字号倍数）：多行列表项与中文长句比控件文字需要更宽松的行距。
 const RELEASE_NOTES_LINE_HEIGHT: f32 = 1.6;
 
 pub(crate) fn page(ctx: &SectionContext, cx: &mut App) -> SettingsPage {
+    let hidden = ctx
+        .store()
+        .read(cx)
+        .pref(HIDE_RECOMMENDED_PREF)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let recommended = if hidden {
+        Vec::new()
+    } else {
+        recommended_for(std::env::consts::OS)
+    };
     SettingsPage::new(
         "about",
         ctx.t("settingsCatAbout"),
         ctx.t("settingsCatAboutDesc"),
         FluxIcon::Info,
     )
-    .sections([
-        version_section(ctx),
-        update_section(ctx, cx),
-        logs_section(ctx, cx),
-        browser_extension_section(ctx, cx),
-        links_section(ctx),
-        open_source_section(ctx),
-    ])
+    .sections(
+        [
+            Some(version_section(ctx)),
+            Some(update_section(ctx, cx)),
+            Some(logs_section(ctx, cx)),
+            Some(browser_extension_section(ctx, cx)),
+            Some(links_section(ctx)),
+            (!recommended.is_empty()).then(|| recommended_section(ctx, &recommended)),
+            Some(open_source_section(ctx)),
+        ]
+        .into_iter()
+        .flatten(),
+    )
 }
 
 fn version_section(ctx: &SectionContext) -> SettingsSection {
@@ -667,6 +727,85 @@ fn browser_extension_row(
     row
 }
 
+/// 推荐软件：每项图标 + 名称 + 简介 + 官网按钮；标题行的关闭按钮写设备本地偏好后整块不再显示。
+/// `apps` 为当前平台可见项的下标，调用方保证非空。
+fn recommended_section(ctx: &SectionContext, apps: &[usize]) -> SettingsSection {
+    let visit = ctx.t("aboutRecommendVisit");
+    let hide = ctx.t("aboutRecommendHide");
+    let store = ctx.store();
+    let section = SettingsSection::new()
+        .title(ctx.t("aboutRecommendedApps"))
+        .action(move |cx: &mut App| {
+            let store = store.clone();
+            let icon_size = active_theme(cx).extended().icon.md;
+            let tip = hide.clone();
+            icon_button(
+                "about-recommend-hide",
+                hide.clone(),
+                Icon::new(FluxIcon::X).size(icon_size),
+                ButtonVariant::Ghost,
+                cx,
+            )
+            .tooltip(move |window, cx| tooltip_view(tip.clone(), window, cx))
+            .on_click(move |_, _, cx| {
+                store.update(cx, |store, cx| {
+                    store.set_pref_bool(HIDE_RECOMMENDED_PREF, true, cx)
+                });
+            })
+            .into_any_element()
+        });
+    apps.iter().fold(section, |section, &index| {
+        let (Some(app), Some(logo)) = (RECOMMENDED_APPS.get(index), RECOMMENDED_LOGOS.get(index))
+        else {
+            return section;
+        };
+        section.row(recommended_row(ctx, app, logo.clone(), visit.clone()))
+    })
+}
+
+fn recommended_row(
+    ctx: &SectionContext,
+    app: &'static RecommendedApp,
+    logo: Arc<Image>,
+    visit: SharedString,
+) -> SettingsRow {
+    let name = ctx.t(app.name_key);
+    let desc = ctx.t(app.desc_key);
+    let url = app.url;
+    SettingsRow::custom(move |_, _, _, cx: &mut App| {
+        let tokens = active_theme(cx).tokens();
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(tokens.spacing.md)
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap(tokens.spacing.md)
+                    .child(img(logo.clone()).w(px(32.)).h(px(28.)))
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .child(body_text(cx).child(name.clone()))
+                            .child(meta_text(cx).child(desc.clone())),
+                    ),
+            )
+            .child(
+                button(
+                    SharedString::from(format!("about-recommend-{}", app.id)),
+                    visit.clone(),
+                    ButtonVariant::Secondary,
+                    cx,
+                )
+                .on_click(move |_, _, cx| cx.open_url(url)),
+            )
+            .into_any_element()
+    })
+    .keywords(["aboutRecommendedApps".to_owned(), app.name_key.to_owned()])
+}
+
 /// 第三方数据 / 素材署名：对端国家来自 DB-IP lite（CC BY 4.0，要求署名并链接），旗帜为 flag-icons（MIT）。
 /// 两者都是专有名词署名行，按原文显示，不走翻译（`link_item` 对非目录键回落为键名本身）。
 fn open_source_section(ctx: &SectionContext) -> SettingsSection {
@@ -729,9 +868,20 @@ mod tests {
     use fluxdown_protocol::browser_extension::{BrowserExtensionEntryDto, BrowserKind};
 
     use super::{
-        ExtensionAction, browser_extension_action, browser_extension_state, localized_release_body,
-        release_date, strip_version_heading,
+        ExtensionAction, RECOMMENDED_APPS, browser_extension_action, browser_extension_state,
+        localized_release_body, recommended_for, release_date, strip_version_heading,
     };
+
+    #[test]
+    fn recommended_apps_follow_platform() {
+        let windows: Vec<&str> = recommended_for("windows")
+            .into_iter()
+            .map(|index| RECOMMENDED_APPS[index].id)
+            .collect();
+        assert_eq!(windows, ["guohe-view"]);
+        assert!(recommended_for("macos").is_empty());
+        assert!(recommended_for("linux").is_empty());
+    }
 
     #[test]
     fn browser_extension_install_button_only_offers_install_when_nothing_is_added() {

@@ -1466,6 +1466,9 @@ fn format_number(value: f64) -> String {
     }
 }
 
+/// 小节标题行右侧操作控件的渲染器。
+type SectionAction = Rc<dyn Fn(&mut App) -> AnyElement>;
+
 /// 一组设置：可选小节标题 + 一张卡片（行间发丝线）。
 #[derive(Clone)]
 pub(crate) struct SettingsSection {
@@ -1474,6 +1477,8 @@ pub(crate) struct SettingsSection {
     rows: Vec<SettingsRow>,
     /// 收起的行：无搜索词时不渲染，但进搜索索引；有搜索词时与普通行一样参与筛选并显示。
     collapsed: Vec<SettingsRow>,
+    /// 标题行右侧的操作控件（如关闭按钮）；只在有标题时渲染。
+    action: Option<SectionAction>,
 }
 
 impl SettingsSection {
@@ -1483,6 +1488,7 @@ impl SettingsSection {
             subtitle: None,
             rows: Vec::new(),
             collapsed: Vec::new(),
+            action: None,
         }
     }
 
@@ -1495,6 +1501,13 @@ impl SettingsSection {
     #[must_use]
     pub(crate) fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
         self.subtitle = Some(subtitle.into());
+        self
+    }
+
+    /// 标题行右侧的操作控件（见 [`Self::action`] 字段）。
+    #[must_use]
+    pub(crate) fn action(mut self, render: impl Fn(&mut App) -> AnyElement + 'static) -> Self {
+        self.action = Some(Rc::new(render));
         self
     }
 
@@ -1551,6 +1564,7 @@ impl SettingsSection {
             subtitle: self.subtitle.clone(),
             rows,
             collapsed: Vec::new(),
+            action: self.action.clone(),
         })
     }
 
@@ -1603,21 +1617,32 @@ impl SettingsSection {
             card = card.child(row.render(row_key, layout, window, cx));
         }
 
+        let action = self.action.as_ref().map(|render| render(cx));
         let heading = (self.title.is_some() || self.subtitle.is_some()).then(|| {
-            v_flex()
-                .px(tokens.spacing.xs)
-                .pb(tokens.spacing.sm)
-                .gap(tokens.spacing.xxs)
-                .children(
-                    self.title
-                        .clone()
-                        .map(|title| group_heading(cx).child(title)),
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(tokens.spacing.sm)
+                .pr(tokens.spacing.xs)
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .px(tokens.spacing.xs)
+                        .pb(tokens.spacing.sm)
+                        .gap(tokens.spacing.xxs)
+                        .children(
+                            self.title
+                                .clone()
+                                .map(|title| group_heading(cx).child(title)),
+                        )
+                        .children(
+                            self.subtitle
+                                .clone()
+                                .map(|subtitle| meta_text(cx).child(subtitle)),
+                        ),
                 )
-                .children(
-                    self.subtitle
-                        .clone()
-                        .map(|subtitle| meta_text(cx).child(subtitle)),
-                )
+                .children(action.map(|action| div().pb(tokens.spacing.sm).child(action)))
         });
 
         v_flex().w_full().children(heading).child(card)
