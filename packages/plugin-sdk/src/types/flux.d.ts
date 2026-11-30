@@ -31,6 +31,11 @@ export interface ImageLoadOptions {
 /** A per-session image resource reference (`flux-image:<uuid>`). */
 export interface FluxImages {
   load(options: ImageLoadOptions): Promise<string>;
+  /** Start a request without blocking view events. Feature-detect on older hosts. */
+  loadInBackground?(
+    options: ImageLoadOptions,
+    callback: (src: string | null, error: string | null) => void | Promise<void>,
+  ): void;
   /** Invalidate a reference after removing ALL uses, including prefetched state; identical images share it. */
   release(src: string): Promise<void>;
 }

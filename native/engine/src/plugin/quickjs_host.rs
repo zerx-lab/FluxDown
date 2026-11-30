@@ -286,6 +286,14 @@ fn encode(call: &HostCall) -> Result<(&'static str, String), PluginError> {
             serde_json::json!({ "hook": event.hook_fn_name(), "payload": event }),
         ),
         HostCall::Timer { id } => ("timer", serde_json::json!({ "id": id })),
+        HostCall::ImageReady {
+            session,
+            id,
+            result,
+        } => (
+            "imageReady",
+            serde_json::json!({ "session": session, "id": id, "result": result }),
+        ),
         HostCall::Settings { json } => {
             let settings: serde_json::Value = serde_json::from_str(json)
                 .map_err(|e| PluginError::InvalidOutput(format!("设置 JSON 非法: {e}")))?;
@@ -432,6 +440,22 @@ fn inject_host_bridge(
         )?
         .with_name("__flux_image_load")?;
         globals.set("__flux_image_load", f)?;
+    }
+    {
+        let ev = events.clone();
+        let pid = identity.to_owned();
+        let f = Function::new(
+            ctx.clone(),
+            move |session: String, id: u32, options_json: String| {
+                let result = serde_json::from_str(&options_json)
+                    .map_err(|error| {
+                        PluginError::InvalidOutput(format!("invalid image options: {error}"))
+                    })
+                    .and_then(|options| ev.image_load_background(&pid, session, id, options));
+                result.err().map(|error| plain_error(&error))
+            },
+        )?;
+        globals.set("__flux_image_load_background", f)?;
     }
     {
         let ev = events.clone();
@@ -854,6 +878,16 @@ const HOST_PRELUDE: &str = r#"
     locale: locale || '',
     images: Object.freeze({
       load: (options) => flux.images.load(Object.assign({}, options, { session })),
+      loadInBackground(options, callback) {
+        if (s.closing || !sessions.has(session)) throw new Error('view session is closed');
+        if (typeof callback !== 'function') throw new TypeError('image callback must be a function');
+        const callbacks = s.imageCallbacks ??= new Map();
+        if (callbacks.size >= 16) throw new Error('too many pending view images (max 16)');
+        const id = s.nextImageId = ((s.nextImageId || 0) + 1) >>> 0;
+        const error = __flux_image_load_background(session, id, JSON.stringify(options));
+        if (error) throw new Error(error);
+        callbacks.set(id, callback);
+      },
       release: (src) => flux.images.release({ session, src }),
     }),
     refresh() { __flux_view_refresh(session); },
@@ -959,6 +993,14 @@ const HOST_PRELUDE: &str = r#"
       if (t.interval) arm(a.id, t);
       else timers.delete(a.id);
       await t.fn();
+      return null;
+    },
+    async imageReady(a) {
+      const callbacks = sessions.get(a.session)?.imageCallbacks;
+      const callback = callbacks?.get(a.id);
+      if (!callback) return null;
+      callbacks.delete(a.id);
+      await callback(a.result.Ok ?? null, a.result.Err ?? null);
       return null;
     },
     async settings(a) {

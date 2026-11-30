@@ -314,6 +314,8 @@ flux.timers.setInterval(() => flux.logger.info("tick"), 60000);
 
 可移植视图回调中可用 `ctx.images.load(opts)`，请求会绑定到该视图会话。常驻 `main` 脚本也可调用 `flux.images.load({ session: ctx.session, ...opts })`，其中 `session` 使用视图上下文里的会话 ID。两者都返回 `Promise<string>`，内容为小写的 `flux-image:<uuid>` 资源引用。把它作为图片节点的 `src` 使用即可，和现有 PNG/JPEG/WebP data URI 一样；视图协议传递的仍只是短字符串，不会承载图片字节。原有 data URI 图片行为保持不变。
 
+可选封面建议先检查宿主是否提供 `ctx.images.loadInBackground`。它接受同样的选项和回调 `(src, error)`，其中一个参数是字符串，另一个是 `null`。下载和缩略图处理不占用插件事件队列；在回调中更新状态并调用 `ctx.refresh()`，不要在视图事件中等待该回调。队列满时提交会抛错，视图关闭后不再投递回调。
+
 宿主按净化后 PNG 的内容在同一会话内去重：即使 `cache: false` 或来源缓存过期，相同内容也复用同一个引用。禁用缓存仍会重新校验认证并请求源站；不同会话不共享引用。
 
 长时间打开的图集应在图片不再使用后调用 `await ctx.images.release(src)`，或 `await flux.images.release({ session: ctx.session, src })`。必须先移除**所有**用途，包括预加载状态和重复图片节点：相同内容共享同一引用，释放会令该会话中此引用的所有用途失效。重复释放已移除的引用无副作用，不能释放其他会话的资源。宿主不会根据可见性或最近 HTTP 读取时间自动淘汰图片。

@@ -668,6 +668,11 @@ pub enum HostCall {
     Timer {
         id: u32,
     },
+    ImageReady {
+        session: String,
+        id: u32,
+        result: Result<String, String>,
+    },
     /// 设置值变化：`json` 为类型化设置对象，宿主就地更新 `flux.settings`。
     Settings {
         json: String,
@@ -720,6 +725,14 @@ pub trait HostEvents: Send + Sync {
     fn timer(&self, identity: &str, id: u32, delay: Duration);
     /// 取消尚未触发的定时器。
     fn timer_clear(&self, identity: &str, id: u32);
+    /// Start a view image request without holding the plugin's serialized call queue.
+    fn image_load_background(
+        &self,
+        identity: &str,
+        session: String,
+        id: u32,
+        options: super::images::ImageLoadOptions,
+    ) -> Result<(), PluginError>;
     /// `flux.settings.update()`，默认实现明确拒绝未配置的宿主。
     async fn settings_update(
         &self,

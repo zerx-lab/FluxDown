@@ -201,7 +201,16 @@ flux.commands.register("noop", async () => {});
 flux.rpc.handle("sum", async (a) => a.x + a.y);
 "#;
 
-    struct NullBridge;
+    #[derive(Default)]
+    struct NullBridge {
+        image_gate: Option<Arc<ImageGate>>,
+    }
+
+    #[derive(Default)]
+    struct ImageGate {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
 
     #[async_trait::async_trait]
     impl PluginBridge for NullBridge {
@@ -218,6 +227,10 @@ flux.rpc.handle("sum", async (a) => a.x + a.y);
             _req: BridgeHttpRequest,
             _hosts: Vec<String>,
         ) -> Result<Vec<u8>, PluginError> {
+            if let Some(gate) = &self.image_gate {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            }
             use base64::Engine as _;
             Ok(base64::engine::general_purpose::STANDARD.decode(
                 "iVBORw0KGgoAAAANSUhEUgAAACAAAAAQCAIAAAD4YuoOAAAAHUlEQVR4nGMQaThAU8QwasGoBaMWjFowasFQsAAAZsSoH59Hy/YAAAAASUVORK5CYII="
@@ -269,6 +282,15 @@ flux.rpc.handle("sum", async (a) => a.x + a.y);
     }
 
     async fn fixture_with(manifest: Value, main_js: &str, files: &[(&str, &str)]) -> Fixture {
+        fixture_with_bridge(manifest, main_js, files, NullBridge::default()).await
+    }
+
+    async fn fixture_with_bridge(
+        manifest: Value,
+        main_js: &str,
+        files: &[(&str, &str)],
+        bridge: NullBridge,
+    ) -> Fixture {
         let base =
             std::env::temp_dir().join(format!("fluxdown-plugin-views-{}", uuid::Uuid::new_v4()));
         let root = base.join("plugins");
@@ -290,7 +312,7 @@ flux.rpc.handle("sum", async (a) => a.x + a.y);
         let manager = Arc::new(PluginManager::new(
             Arc::new(QuickJsScriptRuntime::new(1).unwrap()),
             Arc::new(fluxdown_engine::plugin::audit::AuditingBridge::new(
-                Arc::new(NullBridge),
+                Arc::new(bridge),
                 fluxdown_engine::plugin::audit::AuditLog::new(
                     db.clone(),
                     &tokio::runtime::Handle::current(),
@@ -465,6 +487,88 @@ flux.ui.view("counter", {
         .await
         .unwrap();
         assert_eq!(snapshot["tree"]["c"][0]["p"]["text"], "en:1");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_image_does_not_block_view_events() {
+        let gate = Arc::new(ImageGate::default());
+        let mut f = fixture_with_bridge(
+            json!({
+                "identity": ID, "name": "Images", "version": "1.0.0",
+                "main": { "entry": "main.js", "imageHosts": ["covers.example"] },
+                "contributes": {
+                    "views": [{ "id": "counter", "title": "Cover", "location": "activity" }]
+                },
+            }),
+            r#"
+flux.ui.view("counter", {
+  init(ctx) {
+    const state = { title: "first page", src: null };
+    ctx.images.loadInBackground({ url: "https://covers.example/slow.png" }, (src, error) => {
+      if (error) throw new Error(error);
+      state.src = src;
+      ctx.refresh();
+    });
+    return state;
+  },
+  render: (state) => flux.ui.h("stack", {},
+    flux.ui.h("text", { text: state.title }),
+    state.src && flux.ui.h("image", { src: state.src })),
+  event: (state) => { state.title = "second page"; },
+});
+"#,
+            &[],
+            NullBridge {
+                image_gate: Some(gate.clone()),
+            },
+        )
+        .await;
+        f.service
+            .plugin_manager()
+            .unwrap()
+            .grant_consent(ID, &[], &["covers.example".to_owned()])
+            .await
+            .unwrap();
+        let opened = call(
+            &f,
+            "daemon.plugin.view.open",
+            json!({ "identity": ID, "view": "counter" }),
+        )
+        .await
+        .unwrap();
+        let session = opened["session"].as_str().unwrap();
+        assert_eq!(opened["tree"]["c"][0]["p"]["text"], "first page");
+        tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
+            .await
+            .unwrap();
+        press(&f, session, "press").await;
+        assert_eq!(next_frame(&mut f).await.session, session);
+        let current = call(
+            &f,
+            "daemon.plugin.view.snapshot",
+            json!({ "session": session }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(current["tree"]["c"][0]["p"]["text"], "second page");
+        assert!(current["tree"]["c"][1].is_null());
+
+        gate.release.notify_one();
+        assert_eq!(next_frame(&mut f).await.session, session);
+        let current = call(
+            &f,
+            "daemon.plugin.view.snapshot",
+            json!({ "session": session }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(current["tree"]["c"][0]["p"]["text"], "second page");
+        let image = current["tree"]["c"][1]["p"]["src"].as_str().unwrap();
+        assert!(
+            f.service
+                .plugin_image(session, image.strip_prefix("flux-image:").unwrap())
+                .is_some()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
