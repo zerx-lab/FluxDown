@@ -56,11 +56,13 @@ jobs:
               - 'packages/plugin-sdk/types/**'
               - 'third_party/**'
               - '.github/scripts/verify_librqbit.py'
+              - 'examples/plugins/ytdlp/manifest.json'
               - '.github/workflows/ci.yml'
             web:
               - 'web/**'
               - 'crates/*/tests/fixtures/**'
               - 'native/protocol/src/settings.rs'
+              - 'native/protocol/src/sync_collections.rs'
               - 'assets/i18n/**'
               - 'website-v2/src/lib/gpui-theme/**'
               - 'assets/icon-packs/**'
@@ -89,6 +91,7 @@ jobs:
               - 'assets/i18n/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - 'examples/plugins/ytdlp/manifest.json'
               - '.github/workflows/ci.yml'
             ios:
               - 'native/**'
@@ -100,6 +103,7 @@ jobs:
               - 'Cargo.lock'
               - '.cargo/**'
               - 'mobile/FluxDown/scripts/build-core.sh'
+              - 'examples/plugins/ytdlp/manifest.json'
               - '.github/workflows/ci.yml'
             sdk:
               - 'packages/plugin-sdk/**'
@@ -120,6 +124,7 @@ jobs:
               - 'assets/**'
               - 'web/**'
               - 'website-v2/src/lib/gpui-theme/**'
+              - 'examples/plugins/ytdlp/manifest.json'
               - '.github/workflows/ci.yml'
 
   # 过滤器自检：上面的 filters 必须覆盖各门禁实际读取的路径（crate path 依赖闭包、include_*!、
