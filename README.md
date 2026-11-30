@@ -325,6 +325,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow.
 
+## Thanks
+
+<a href="https://www.ghxi.com"><img src="https://img.lovestu.com/uploads/2019/12/2020logo.png" alt="果核剥壳" height="40"></a>
+
+- Thanks to [果核剥壳 (ghxi.com)](https://www.ghxi.com) for listing FluxDown.
+- Recommended: [果核看图 (pic.ghxi.com)](https://pic.ghxi.com), an image viewer from the 果核 team.
+
 ## License
 
 Distributed under the [GNU Affero General Public License v3.0](LICENSE).
