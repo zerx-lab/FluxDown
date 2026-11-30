@@ -1230,8 +1230,11 @@ async fn unified_edit_bt_tree_is_atomic_on_conflict_database_failure_and_cancel(
     );
     tokio::fs::remove_dir_all(&destination).await.unwrap();
     let pool = sqlx::AnyPool::connect(&format!(
-        "sqlite://{}",
-        h.work.join("flux_down.db").display()
+        "sqlite:{}?mode=rw",
+        h.work
+            .join("flux_down.db")
+            .to_string_lossy()
+            .replace('\\', "/")
     ))
     .await
     .unwrap();

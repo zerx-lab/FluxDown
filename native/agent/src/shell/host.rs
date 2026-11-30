@@ -456,11 +456,11 @@ impl TrayUi {
                 return;
             };
             match (button, button_state) {
-                (MouseButton::Left, MouseButtonState::Up) => {
-                    if click_actions.send(TrayAction::ShowWindow).is_err() {
+                (MouseButton::Left, MouseButtonState::Up) => click_actions
+                    .send(TrayAction::ShowWindow)
+                    .unwrap_or_else(|_| {
                         tracing::trace!("agent runtime closed before tray click action");
-                    }
-                }
+                    }),
                 #[cfg(target_os = "macos")]
                 (MouseButton::Right, MouseButtonState::Down) => {
                     let proxy = click_proxy

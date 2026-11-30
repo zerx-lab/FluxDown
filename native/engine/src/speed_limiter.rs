@@ -424,7 +424,14 @@ mod tests {
     async fn throttle_waits_only_count_real_token_waits() {
         let limiter = SpeedLimiter::new(1_000_000);
         limiter.spawn_refill_task();
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // 等 refill 任务真的灌入令牌再断言：固定 sleep 只是「估计已经 tick 过」，
+        // 调度停顿（负载高、Windows 定时器 ~15.6ms 粒度）时测试与 tick 同批唤醒，
+        // 测试先被轮询，会撞上空桶而把一次真实等待计入。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while limiter.inner.tokens.load(Ordering::Acquire) < 1_000 {
+            assert!(Instant::now() < deadline, "refill 任务 10s 内未灌入令牌");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         let got = limiter.consume(1_000).await;
         assert_eq!(got, 1_000);
