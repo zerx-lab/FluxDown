@@ -11,6 +11,7 @@ import { failure, failureResponse, proxyJson, proxyNoContent, callUpstream } fro
 import { issueMemberPass } from "@/lib/download-pass";
 import { isUnlimitedMember } from "@/lib/download-member";
 import { isRecord, pick } from "@/lib/is-record";
+import { trafficSourceField } from "@/lib/traffic-source";
 import { AI_ROUTES } from "./ai-routes";
 import {
   DEFAULT_MAX_BODY_BYTES, ROW_ID_RE, invalidUpstream, jsonInit, mapped, text, validationError, type Body, type Route,
@@ -102,7 +103,7 @@ const ACCOUNT_ROUTES: Route[] = [
       const email = text(body, "email", 254);
       const code = text(body, "code", 16);
       if (!email || !code) return validationError();
-      const res = await publicPost(ctx, "/api/v1/auth/code/verify", { email, code, ...webDevice(ctx.cookies) });
+      const res = await publicPost(ctx, "/api/v1/auth/code/verify", { email, code, ...webDevice(ctx.cookies), ...trafficSourceField(ctx.cookies) });
       return res.ok ? signIn(ctx.cookies, res.body) : failureResponse(res);
     },
   },
@@ -130,7 +131,7 @@ const ACCOUNT_ROUTES: Route[] = [
       const email = text(body, "email", 254);
       const code = text(body, "code", 16);
       if (!email || !code) return validationError();
-      const res = await publicPost(ctx, "/api/v1/auth/register/verify", { email, code, ...webDevice(ctx.cookies) });
+      const res = await publicPost(ctx, "/api/v1/auth/register/verify", { email, code, ...webDevice(ctx.cookies), ...trafficSourceField(ctx.cookies) });
       return res.ok ? signIn(ctx.cookies, res.body) : failureResponse(res);
     },
   },

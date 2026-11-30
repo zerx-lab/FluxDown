@@ -8,6 +8,7 @@ process.env.BASE_URL = "/";
 mock.module("astro:env/server", () => ({
   GITHUB_TOKEN: "", GITHUB_REPO: "owner/repo", FLUXCLOUD_API_BASE: "http://cloud.test", DOWNLOAD_PASS_SECRET: undefined,
   CN_CDN_DAILY_BUDGET_GB: 0,
+  FLUXCLOUD_SITE_STATS_TOKEN: undefined,
 }));
 const { handleAccountRequest } = await import("../src/lib/account/routes");
 const { resetRefreshCache, ACCESS_COOKIE, REFRESH_COOKIE } = await import("../src/lib/account/session");

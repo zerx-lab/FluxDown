@@ -166,6 +166,12 @@ export const legal = defineMessages("legal", {
           body: 'If you have any questions about this Privacy Policy, please reach out to us through the <a href="{feedback}">Feedback page</a> on our website.',
           items: [],
         },
+        {
+          id: "partnerLinks",
+          title: "Partner Link Attribution",
+          body: "Some partner sites link to us through a fixed address of the form <code>fluxdown.com/go/&lt;partner&gt;</code>. Opening it stores a first-party cookie <code>fd_src</code> (the partner's short name only, 30 days, HttpOnly) in your browser, which lets us attribute a later download click or account sign-up on this website to that partner. We keep only daily aggregate counts per partner (visits, downloads, sign-ups). To count distinct visitors we store a salted one-way hash of your IP address and the day, deleted within 2 days; we never store your raw IP address for this purpose. The statistics are not linked to what you download, to your account profile, or to the FluxDown apps — installs and app usage are never attributed. Delete the cookie in your browser at any time to stop attribution.",
+          items: [],
+        },
       ],
     },
     terms: {
@@ -498,6 +504,12 @@ export const legal = defineMessages("legal", {
           id: "contact",
           title: "联系我们",
           body: '如果您对本隐私政策有任何疑问，请通过我们网站的<a href="{feedback}">反馈页面</a>与我们联系。',
+          items: [],
+        },
+        {
+          id: "partnerLinks",
+          title: "合作链接来源统计",
+          body: "部分合作站点通过形如 <code>fluxdown.com/go/&lt;合作站&gt;</code> 的固定链接指向我们。打开该链接会在您的浏览器中保存第一方 Cookie <code>fd_src</code>（仅含合作站简称，30 天，HttpOnly），用于把您之后在本网站上的下载点击或账户注册归因到该合作站。我们只保存按合作站、按日聚合的计数（访问、下载、注册）；为了统计不重复访客，会存储由 IP 地址与日期加盐单向计算出的哈希，2 天内删除，不会为此保存您的原始 IP 地址。这些统计不会与您下载的内容、账户资料或 FluxDown 应用关联——安装与应用使用情况从不做来源归因。您可随时在浏览器中删除该 Cookie 以停止归因。",
           items: [],
         },
       ],

@@ -8,6 +8,7 @@ process.env.BASE_URL = "/";
 mock.module("astro:env/server", () => ({
   GITHUB_TOKEN: "", GITHUB_REPO: "owner/repo", FLUXCLOUD_API_BASE: "http://cloud.test", DOWNLOAD_PASS_SECRET: undefined,
   CN_CDN_DAILY_BUDGET_GB: 0,
+  FLUXCLOUD_SITE_STATS_TOKEN: undefined,
 }));
 const { handleAccountRequest } = await import("../src/lib/account/routes");
 const { resetRefreshCache, ACCESS_COOKIE, DEVICE_COOKIE, REFRESH_COOKIE, SIGNED_IN_COOKIE } = await import(
@@ -130,6 +131,21 @@ test("login: server injects the web device, writes HttpOnly session cookies and 
   expect(jar.store.get(REFRESH_COOKIE)?.options).toMatchObject({ httpOnly: true, sameSite: "strict", path: "/api/account" });
   expect(jar.store.get(ACCESS_COOKIE)?.options?.maxAge).toBe(840);
   expect(jar.store.get(SIGNED_IN_COOKIE)?.options).toMatchObject({ httpOnly: false, path: "/" });
+});
+
+test("trafficSource: register/verify and code/login carry a valid fd_src slug and drop an invalid one", async () => {
+  reply = () => Response.json(AUTH(1));
+  for (const path of ["register/verify", "code/login"]) {
+    seen = [];
+    await call(path, { method: "POST", jar: new Jar({ fd_src: "partner-a" }), body: { email: "a@example.com", code: "123456" } });
+    expect((seen[0]?.body as Record<string, string>).trafficSource).toBe("partner-a");
+    seen = [];
+    await call(path, { method: "POST", jar: new Jar({ fd_src: "Bad Slug" }), body: { email: "a@example.com", code: "123456" } });
+    expect(seen[0]?.body).not.toHaveProperty("trafficSource");
+    seen = [];
+    await call(path, { method: "POST", body: { email: "a@example.com", code: "123456", trafficSource: "spoofed" } });
+    expect(seen[0]?.body).not.toHaveProperty("trafficSource");
+  }
 });
 
 test("login: a new browser gets the verify step and keeps the same device id for login/verify", async () => {

@@ -385,6 +385,13 @@ export default defineConfig({
         default: "http://127.0.0.1:8720",
         optional: true,
       }),
+      // 合作链接来源统计上报密钥（/go/<slug>、下载归因 → POST /api/v1/site/traffic/hit，X-Site-Token）。
+      // 须与 FluxCloud 的同名 env FLUXCLOUD_SITE_STATS_TOKEN 同值（≥32 字节随机串）；缺省则 /go 只跳转不上报。
+      FLUXCLOUD_SITE_STATS_TOKEN: envField.string({
+        context: "server",
+        access: "secret",
+        optional: true,
+      }),
     },
   },
 });
