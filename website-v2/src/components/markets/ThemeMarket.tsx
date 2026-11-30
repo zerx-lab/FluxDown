@@ -1,30 +1,26 @@
-/** 主题市场岛:拉取主题索引 → 搜索 → 卡片网格 + 截图大图。 */
-import { useCallback, useEffect, useMemo, useState } from "react";
+/** 主题市场岛：拉取云端主题列表 → 搜索 → 卡片网格。 */
+import { useEffect, useMemo, useState } from "react";
+import { Cloud } from "lucide-react";
 import { markets } from "@/i18n/messages/markets";
 import type { Lang } from "@/i18n/config";
-import { filterThemes, themeAssetUrl, type ThemeIndex } from "./theme-data";
-import { THEMES_REPO, githubUrl } from "@/lib/ecosystem";
+import { filterThemes, themeIndexUrl, type ThemeIndex } from "./theme-data";
 import { GridFill, SearchField, SkeletonGrid, StateMessage } from "./MarketUI";
 import { ThemeCard } from "./ThemeCard";
-import { ThemeLightbox, type LightboxState } from "./ThemeLightbox";
 
 export default function ThemeMarket({ lang }: { lang: Lang }) {
   const t = markets[lang];
   const [index, setIndex] = useState<ThemeIndex | null>(null);
   const [error, setError] = useState(false);
   const [query, setQuery] = useState("");
-  const [lightbox, setLightbox] = useState<LightboxState | null>(null);
 
   useEffect(() => {
-    fetch(themeAssetUrl("index.json"))
+    fetch(themeIndexUrl())
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
       .then((data: ThemeIndex) => setIndex(data))
       .catch(() => setError(true));
   }, []);
 
   const filtered = useMemo(() => filterThemes(index?.themes ?? [], query), [index, query]);
-  const navigate = useCallback((i: number) => setLightbox((s) => (s ? { ...s, index: i } : s)), []);
-  const close = useCallback(() => setLightbox(null), []);
   const loading = index === null && !error;
 
   return (
@@ -44,37 +40,24 @@ export default function ThemeMarket({ lang }: { lang: Lang }) {
         )}
       </div>
 
+      <p className="section-tight flex items-start gap-2 pb-6 text-[12.5px] leading-relaxed text-muted">
+        <Cloud size={14} className="mt-0.5 shrink-0 text-subtle" aria-hidden />
+        <span>{t.themes.cloudHint}</span>
+      </p>
+
       <div className="border-t border-line">
-        {loading && <SkeletonGrid media />}
-        {error && (
-          <StateMessage
-            tone="danger"
-            title={t.themes.loadError}
-            hint={t.common.retryHint}
-            link={{ href: githubUrl(THEMES_REPO), label: `github.com/${THEMES_REPO}` }}
-          />
-        )}
+        {loading && <SkeletonGrid />}
+        {error && <StateMessage tone="danger" title={t.themes.loadError} hint={t.themes.loadErrorHint} />}
         {index && filtered.length === 0 && <StateMessage title={t.themes.empty} />}
         {index && filtered.length > 0 && (
           <div className="cells grid-cols-1 sm:grid-cols-2 lg:grid-cols-3">
             {filtered.map((theme, i) => (
-              <ThemeCard
-                key={theme.id}
-                theme={theme}
-                index={i}
-                onPreview={(vi) => setLightbox({ theme, index: vi })}
-                t={t.themes}
-                lang={lang}
-              />
+              <ThemeCard key={theme.id} theme={theme} index={i} t={t.themes} lang={lang} />
             ))}
             <GridFill count={filtered.length} />
           </div>
         )}
       </div>
-
-      {lightbox && (
-        <ThemeLightbox state={lightbox} onClose={close} onNavigate={navigate} t={t.themes} closeLabel={t.common.close} />
-      )}
     </div>
   );
 }

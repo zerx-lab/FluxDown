@@ -1081,7 +1081,7 @@ impl CloudChannelDialog {
     }
 }
 
-fn parse<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, RpcErrorData> {
+pub(super) fn parse<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, RpcErrorData> {
     serde_json::from_value(value)
         .map_err(|_| RpcErrorData::new(fluxdown_protocol::ApplicationErrorCode::Internal, false))
 }

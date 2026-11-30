@@ -1,6 +1,7 @@
 import { createPrivateKey, sign, type KeyObject } from "node:crypto";
 
-const REGISTRY_URL = "https://raw.githubusercontent.com/zerx-lab/fluxdown-plugin-index/main/registry.json";
+// Contents API instead of raw.githubusercontent.com: the mainland origin gets its TLS connection reset there.
+const REGISTRY_URL = "https://api.github.com/repos/zerx-lab/fluxdown-plugin-index/contents/registry.json?ref=main";
 const GITHUB_API = "https://api.github.com";
 const MAX_REGISTRY_BYTES = 512 * 1024;
 const UPSTREAM_TIMEOUT_MS = 5000;
@@ -169,6 +170,7 @@ export function createPluginFeedback(appId?: string, privateKeyBase64?: string, 
       redirect: "error",
       cache: "no-store",
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      headers: { Accept: "application/vnd.github.raw", "X-GitHub-Api-Version": "2022-11-28" },
     });
     if (!registry.ok) {
       await registry.body?.cancel();

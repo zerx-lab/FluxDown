@@ -570,6 +570,7 @@ pub fn setting_field_to_dto(
     use fluxdown_engine::plugin::{SettingType, SettingWidget};
     use fluxdown_protocol::daemon::{SettingFieldDto, SettingOptionDto};
 
+    let sync = field.is_synced();
     let setting_type = match field.ty {
         SettingType::String => "string",
         SettingType::Number => "number",
@@ -622,6 +623,7 @@ pub fn setting_field_to_dto(
                 )
             })
             .collect(),
+        sync,
     }
 }
 
@@ -705,6 +707,7 @@ fn plugin_info_to_dto(
         package_dir: plugin.package_dir,
         package_revision: plugin.package_revision,
         source: plugin.source,
+        origin: plugin.origin,
     }
 }
 
@@ -919,5 +922,29 @@ mod tests {
             }
             assert!(client.windows(2).all(|w| w[0].order < w[1].order));
         }
+    }
+
+    /// 云同步只认 manifest 的 `sync` 与控件类型：`password` / `folder` 恒不同步，
+    /// 作者可对其余控件声明 `"sync": false`，缺省为同步。
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn setting_dto_sync_flag_follows_manifest_and_widget() -> Result<(), serde_json::Error> {
+        let sync_of = |extra: serde_json::Value| -> Result<bool, serde_json::Error> {
+            let mut field = serde_json::json!({"key": "k", "title": "K", "type": "string"});
+            if let (Some(base), Some(extra)) = (field.as_object_mut(), extra.as_object()) {
+                base.extend(extra.clone());
+            }
+            let field: fluxdown_engine::plugin::SettingField = serde_json::from_value(field)?;
+            Ok(super::setting_field_to_dto(field).sync)
+        };
+        assert!(sync_of(serde_json::json!({}))?);
+        assert!(sync_of(serde_json::json!({"widget": "textarea"}))?);
+        assert!(!sync_of(serde_json::json!({"sync": false}))?);
+        assert!(!sync_of(serde_json::json!({"widget": "password"}))?);
+        assert!(!sync_of(
+            serde_json::json!({"widget": "password", "sync": true})
+        )?);
+        assert!(!sync_of(serde_json::json!({"widget": "folder"}))?);
+        Ok(())
     }
 }

@@ -225,6 +225,7 @@ mod tests {
             package_dir: None,
             package_revision: 0,
             source: String::new(),
+            origin: String::new(),
         }
     }
 

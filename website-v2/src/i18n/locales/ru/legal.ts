@@ -166,6 +166,12 @@ export default {
         body: 'Если у вас есть вопросы по этой Политике конфиденциальности, пожалуйста, свяжитесь с нами через <a href="{feedback}">страницу обратной связи</a> на нашем сайте.',
         items: [],
       },
+      {
+        id: "partnerLinks",
+        title: "Partner Link Attribution",
+        body: "Some partner sites link to us through a fixed address of the form <code>fluxdown.com/go/&lt;partner&gt;</code>. Opening it stores a first-party cookie <code>fd_src</code> (the partner's short name only, 30 days, HttpOnly) in your browser, which lets us attribute a later download click or account sign-up on this website to that partner. We keep only daily aggregate counts per partner (visits, downloads, sign-ups). To count distinct visitors we store a salted one-way hash of your IP address and the day, deleted within 2 days; we never store your raw IP address for this purpose. The statistics are not linked to what you download, to your account profile, or to the FluxDown apps — installs and app usage are never attributed. Delete the cookie in your browser at any time to stop attribution.",
+        items: [],
+      },
     ],
   },
   terms: {

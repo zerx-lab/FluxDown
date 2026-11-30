@@ -165,6 +165,8 @@ pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result
             {
                 return Err(std::io::Error::last_os_error());
             }
+            // SAFETY: GetFileInformationByHandle returned non-zero, which per its contract
+            // means it wrote the whole BY_HANDLE_FILE_INFORMATION behind `info`.
             let info = unsafe { info.assume_init() };
             Ok((
                 info.dwVolumeSerialNumber,

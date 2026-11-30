@@ -1,64 +1,59 @@
 /**
- * GET /api/themes/:path — fluxdown-themes 仓库静态资源同源代理。
+ * GET /api/themes/:path — FluxCloud 云端主题同源代理（浏览器只连本站，服务端出口转发）。
  *
- * 主题市场页原先直连 raw.githubusercontent.com 加载 index.json / 截图 /
- * 主题 JSON，大陆访问极慢（LCP 实测 5s+）。改为经本站服务端中转：
- * 浏览器只连本站（省 DNS/TLS 且大陆可达），服务端出口拉 raw 并回传，
- * 配合 Cache-Control 让 CDN / 浏览器缓存吸收后续请求。
- *
- * 安全：白名单路径（仅 index.json 与 themes/ 下的 json/png/jpg/webp），
- * 拒绝路径穿越，不做开放代理。
+ * - `index.json` → FluxCloud `GET /api/v1/themes`：透传 `ETag` / `If-None-Match`（304 直通），缓存 60 秒。
+ * - `<id>.json`（id 仅 `[a-z0-9]{1,32}`）→ `GET /api/v1/themes/{id}`：响应体直接是主题文件原文
+ *   （`content` 字段）。同一 id 的内容随修订变化，调用方在 URL 带 `?rev=<revision>` 作缓存键；
+ *   `rev` 只参与缓存键，不转发上游。`rev` 与上游当前修订一致时缓存 1 天（短 SWR，下架后很快失效），
+ *   否则只缓存 5 分钟。
+ * - 其余路径 404。访客 IP 经 `X-Forwarded-For` 透传（上游按访客限频）；失败映射见 `cloud-proxy.ts`。
  */
 
 import type { APIRoute } from "astro";
+import { getClientIp } from "@/lib/client-ip";
+import { callUpstream, callUpstreamConditional, failureResponse, failure } from "@/lib/cloud-proxy";
+import { isRecord } from "@/lib/is-record";
 
 export const prerender = false;
 
-const RAW_BASE = "https://raw.githubusercontent.com/zerx-lab/fluxdown-themes/main";
+const THEME_FILE = /^([a-z0-9]{1,32})\.json$/;
 
-/** 仅允许 index.json 或 themes/<id>/<file>.(json|png|jpg|jpeg|webp) */
-const ALLOWED_PATH = /^(index\.json|themes\/[\w.-]+\/[\w.-]+\.(?:json|png|jpe?g|webp))$/;
-
-const CONTENT_TYPES: Record<string, string> = {
-  json: "application/json; charset=utf-8",
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  webp: "image/webp",
-};
-
-export const GET: APIRoute = async ({ params }) => {
+export const GET: APIRoute = async ({ params, request, clientAddress }) => {
   const path = params.path ?? "";
-  if (!ALLOWED_PATH.test(path)) {
-    return new Response("Not Found", { status: 404 });
-  }
+  const ip = getClientIp(request, clientAddress);
 
-  let upstream: Response;
-  try {
-    upstream = await fetch(`${RAW_BASE}/${path}`, {
-      signal: AbortSignal.timeout(15_000),
+  if (path === "index.json") {
+    const result = await callUpstreamConditional("/api/v1/themes", ip, request.headers.get("if-none-match"));
+    if (!result.ok) return failureResponse(result);
+    const headers: Record<string, string> = {
+      "Cache-Control": "public, max-age=60",
+      "X-Proxy-Source": "fluxcloud",
+    };
+    if (result.etag) headers.ETag = result.etag;
+    if (result.notModified) return new Response(null, { status: 304, headers });
+    return new Response(result.text, {
+      status: 200,
+      headers: { ...headers, "Content-Type": "application/json; charset=utf-8" },
     });
-  } catch {
-    return new Response("Upstream Unreachable", { status: 502 });
-  }
-  if (!upstream.ok) {
-    return new Response("Upstream Error", { status: upstream.status === 404 ? 404 : 502 });
   }
 
-  const ext = path.split(".").pop() ?? "";
-  // index.json 短缓存（新主题上架 5 分钟内可见）；截图/主题文件内容随版本号
-  // 变化、路径稳定，长缓存 + SWR 让 CDN 边缘直接命中。
-  const cacheControl =
-    path === "index.json"
-      ? "public, max-age=300, stale-while-revalidate=3600"
-      : "public, max-age=86400, stale-while-revalidate=604800";
+  const id = THEME_FILE.exec(path)?.[1];
+  if (!id) return new Response("Not Found", { status: 404 });
 
-  return new Response(upstream.body, {
+  const result = await callUpstream(`/api/v1/themes/${id}`, { method: "GET" }, ip);
+  if (!result.ok) return failureResponse(result);
+  const body = isRecord(result.body) ? result.body : undefined;
+  const content = body?.content;
+  if (typeof content !== "string") return failureResponse(failure(502, "upstream_invalid"));
+  const revision = isRecord(body?.theme) ? body.theme.revision : undefined;
+  const pinned = revision !== undefined && new URL(request.url).searchParams.get("rev") === String(revision);
+
+  return new Response(content, {
     status: 200,
     headers: {
-      "Content-Type": CONTENT_TYPES[ext] ?? "application/octet-stream",
-      "Cache-Control": cacheControl,
-      "X-Proxy-Source": "raw.githubusercontent.com",
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": pinned ? "public, max-age=86400, stale-while-revalidate=3600" : "public, max-age=300",
+      "X-Proxy-Source": "fluxcloud",
     },
   });
 };

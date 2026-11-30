@@ -2,7 +2,7 @@
 
 import { useState } from 'react'
 import { byteUnit, useFileSizeUnits } from '../../../../lib/fileSizeUnits'
-import { DropdownField, NumberField, SettingsRow, setDaemonNumber, useDaemonNumber } from '../../kit'
+import { DropdownField, NumberField, SettingsRow, daemonSyncKey, setDaemonNumber, useDaemonNumber } from '../../kit'
 import { RATE_UNITS, RATE_UNIT_FACTOR, RATE_UNIT_STEP, effectiveUnit, switchTarget, toBytes, toDisplay } from './rate'
 import type { RateUnit } from './rate'
 
@@ -17,7 +17,7 @@ export function RateLimitRow({ configKey, title, description }: { configKey: str
   const [chosen, setChosen] = useState<RateUnit | null>(null)
   const unit = effectiveUnit(bytes, chosen)
   return (
-    <SettingsRow title={title} description={description}>
+    <SettingsRow title={title} description={description} syncKey={daemonSyncKey(configKey)}>
       <div className="flex w-full items-center gap-2 desktop:w-auto">
         <NumberField
           key={unit}

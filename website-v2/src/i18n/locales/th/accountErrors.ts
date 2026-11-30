@@ -14,6 +14,7 @@ export default {
   validation_error: "โปรดตรวจสอบข้อมูลที่คุณกรอก",
   wrong_password: "รหัสผ่านปัจจุบันไม่ถูกต้อง",
   device_limit: "บัญชีนี้ใช้อุปกรณ์ครบตามจำนวนที่กำหนดแล้ว",
+  referral_code_taken: "This referral code is already taken — try another",
   ai_unavailable: "The AI assistant is unavailable right now, please try again later",
   ai_disabled: "Your plan doesn't include the AI assistant",
   ai_quota_exceeded: "You've used all of today's questions — come back tomorrow",

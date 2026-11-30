@@ -1,21 +1,23 @@
 //! 云功能分组：配置同步开关（真实读写 `agent.sync.*`）+ 多设备协同状态行
 //! （无独立开关，登录后自动可用，展示当前在线设备数）。
 
-use fluxdown_protocol::{CloudDevice, SyncLocalOnlyParams, SyncStatusDto};
+use fluxdown_protocol::{CloudDevice, SyncStatusDto};
 use fluxdown_ui_components::{
     ButtonVariant, FluxIcon, card, loading_button, tabular_numbers, tooltip_view,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::{SemanticThemeTokens, active_theme};
 use gpui::{
-    App, ClickEvent, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement as _, Styled, div, prelude::FluentBuilder as _,
+    App, ClickEvent, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement as _, Styled, div,
+    prelude::FluentBuilder as _,
 };
 use gpui_component::{Disableable as _, Icon, IconNamed, h_flex, switch::Switch, v_flex};
 
 use crate::errors::{ErrorContext, sync_reason_key};
 use crate::link::now_unix_ms;
-use crate::sync_scope::{SyncPhase, can_sync_now, relative_time, sync_groups, sync_phase};
+use crate::sync_scope::{SyncPhase, can_sync_now, relative_time, sync_phase};
+use crate::sync_view::SyncScopeView;
 use crate::view::AccountView;
 use crate::{AccountCommand, t, t_with, ui};
 
@@ -28,6 +30,7 @@ pub(crate) struct CloudFeaturesState {
     pub sync_now_busy: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render(
     translator: &Translator,
     tokens: &SemanticThemeTokens,
@@ -35,6 +38,7 @@ pub(crate) fn render(
     sync: &SyncStatusDto,
     devices: Option<&[CloudDevice]>,
     max_online: Option<u64>,
+    sync_view: &Entity<SyncScopeView>,
     cx: &mut Context<AccountView>,
 ) -> impl IntoElement {
     let CloudFeaturesState {
@@ -65,8 +69,7 @@ pub(crate) fn render(
                     cx,
                 ))
                 .when(logged_in && sync.enabled, |card| {
-                    card.child(ui::row_divider(cx))
-                        .child(scope_block(translator, tokens, sync, disabled, cx))
+                    card.child(ui::row_divider(cx)).child(sync_view.clone())
                 })
                 .child(ui::row_divider(cx))
                 .child(multi_device_row(
@@ -76,7 +79,11 @@ pub(crate) fn render(
 }
 
 /// 行首图标块：`density.control` 见方的中性底 + `icon.lg` 图标。
-fn row_icon(tokens: &SemanticThemeTokens, icon: impl IconNamed, cx: &App) -> impl IntoElement {
+pub(crate) fn row_icon(
+    tokens: &SemanticThemeTokens,
+    icon: impl IconNamed,
+    cx: &App,
+) -> impl IntoElement {
     div()
         .size(active_theme(cx).density().control)
         .flex_none()
@@ -93,7 +100,7 @@ fn row_icon(tokens: &SemanticThemeTokens, icon: impl IconNamed, cx: &App) -> imp
 }
 
 /// 行标题（sm MEDIUM）+ 说明（xs 二级文字）。
-fn row_text(
+pub(crate) fn row_text(
     tokens: &SemanticThemeTokens,
     title: SharedString,
     subtitle: SharedString,
@@ -219,92 +226,6 @@ fn config_sync_row(
                 .child(switch)
                 .into_any_element()
         })
-}
-
-/// 「在此设备同步的范围」：按键前缀分组的开关；关闭的组只留在本设备。
-fn scope_block(
-    translator: &Translator,
-    tokens: &SemanticThemeTokens,
-    sync: &SyncStatusDto,
-    disabled: bool,
-    cx: &mut Context<AccountView>,
-) -> impl IntoElement {
-    let groups = sync_groups(&sync.local_only_keys);
-    let rows: Vec<_> = groups
-        .iter()
-        .enumerate()
-        .map(|(index, state)| {
-            let group = state.group;
-            let mixed = state.is_partial().then(|| t(translator, "syncScopeMixed"));
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(tokens.spacing.md)
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_size(tokens.typography.sm.size)
-                                .line_height(tokens.typography.sm.line_height)
-                                .text_color(tokens.colors.foreground)
-                                .child(t(translator, group.label_key())),
-                        )
-                        .when_some(mixed, |column, mixed| {
-                            column.child(
-                                div()
-                                    .text_size(tokens.typography.xs.size)
-                                    .line_height(tokens.typography.xs.line_height)
-                                    .text_color(tokens.colors.muted_foreground)
-                                    .child(mixed),
-                            )
-                        }),
-                )
-                .child(
-                    Switch::new(("account-sync-scope", index))
-                        .checked(state.all_synced())
-                        .disabled(disabled)
-                        .on_click(cx.listener(move |view, checked: &bool, _, cx| {
-                            let local_only_keys =
-                                view.controller(cx).sync_status().local_only_keys.clone();
-                            let Some(state) = sync_groups(&local_only_keys)
-                                .into_iter()
-                                .find(|state| state.group == group)
-                            else {
-                                return;
-                            };
-                            // 打开 = 参与同步（取消本机专属）；关闭 = 仅本机。
-                            let make_local_only = !*checked;
-                            let keys = state.keys_to_change(&local_only_keys, make_local_only);
-                            if keys.is_empty() {
-                                return;
-                            }
-                            let params = serde_json::to_value(SyncLocalOnlyParams {
-                                keys,
-                                local_only: make_local_only,
-                            })
-                            .unwrap_or_default();
-                            let future = view.port(cx).execute(AccountCommand::Sync {
-                                method: fluxdown_protocol::method::AGENT_SYNC_SET_LOCAL_ONLY,
-                                params,
-                            });
-                            view.spawn_action(future, ErrorContext::Sync, cx);
-                        })),
-                )
-        })
-        .collect();
-    v_flex()
-        .w_full()
-        .gap(tokens.spacing.sm)
-        .px(tokens.spacing.md)
-        .py(tokens.spacing.sm)
-        .child(ui::group_heading(
-            t(translator, "syncScopeTitle"),
-            Some(t(translator, "syncScopeDesc")),
-            cx,
-        ))
-        .children(rows)
 }
 
 fn multi_device_row(

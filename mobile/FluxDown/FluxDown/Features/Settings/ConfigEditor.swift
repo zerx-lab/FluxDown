@@ -22,6 +22,13 @@ protocol ConfigTransport: AnyObject {
     func fetchConfigRevision() async -> UInt64?
     /// 出错反馈（toast；错误触感由 toast 宿主按语气触发）。
     func report(_ message: String)
+    /// 主机的同步目录是否停在第 1 代（不支持 `agent.sync.scope`）：第 2 代 daemon 键改走 `daemon.config.patch`。
+    func usesLegacySyncCatalog() async -> Bool
+}
+
+extension ConfigTransport {
+    /// 默认按新主机；生产实现探测 `agent.sync.scope`。
+    func usesLegacySyncCatalog() async -> Bool { false }
 }
 
 /// 设置的乐观写入器（Android `ConfigEditor` 的 SwiftUI 版，写路径镜像 Web `writeStore.ts` / GPUI `SettingsStore`）。
@@ -228,11 +235,20 @@ final class ConfigEditor {
         }
     }
 
+    /// 本批是否含第 2 代 daemon 同步键（只有它们的路由取决于主机的目录代次）。
+    private static func touchesGeneration2(_ keys: some Sequence<String>) -> Bool {
+        keys.contains { key in
+            SettingsCatalog.daemonSyncNames[key].map(SettingsCatalog.generation2SyncKeys.contains) ?? false
+        }
+    }
+
     private func commit(_ batch: Batch, host: String) async {
         defer { release(batch) }
+        // 第 2 代 daemon 同步键在旧主机上走 `daemon.config.patch`（需要先知道主机的目录代次）。
+        let legacy = Self.touchesGeneration2(batch.wires.keys) ? await transport.usesLegacySyncCatalog() : false
         guard transport.hostID == host else { return } // 期间切换了主机：丢弃
         var plan: SettingsWritePlan
-        switch SettingsWritePlan.make(batch.wires) {
+        switch SettingsWritePlan.make(batch.wires, legacySyncCatalog: legacy) {
         case let .success(made): plan = made
         case let .failure(error):
             reject(error)
@@ -428,6 +444,10 @@ final class ContainerConfigTransport: ConfigTransport {
     func fetchConfigRevision() async -> UInt64? {
         let snapshot: DaemonConfigSnapshotDto? = try? await container.session.call(HostMethod.daemonConfigGet)
         return snapshot?.revision
+    }
+
+    func usesLegacySyncCatalog() async -> Bool {
+        await container.syncScope.isLegacyCatalog(host: container.host, api: container.agent)
     }
 
     func report(_ message: String) {

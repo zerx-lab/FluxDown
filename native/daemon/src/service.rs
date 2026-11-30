@@ -1415,6 +1415,28 @@ impl DaemonService {
             method::DAEMON_PLUGIN_UPDATE_SETTINGS => {
                 let params = parse_params::<PluginSettingsParams>(params)?;
                 let entries = params.entries.into_iter().collect::<Vec<_>>();
+                if params.lenient {
+                    // 云同步应用插件配置：逐键校验，合法键写入，被拒的键逐条返回。
+                    let rejected = self
+                        .plugin_manager()?
+                        .update_settings_lenient(&params.identity, &entries)
+                        .await
+                        // 被拒的单键已在结果里；到这里的是插件缺失 / 写库失败等整体错误，
+                        // 不能报 InvalidArgument（agent 会当作旧 daemon 整批拒收而不再重试）。
+                        .map_err(|error| internal_error(format!("{error:#}")))?;
+                    return to_value(fluxdown_protocol::daemon::PluginSettingsUpdateResultDto {
+                        ok: true,
+                        rejected: rejected
+                            .into_iter()
+                            .map(|(key, message)| {
+                                fluxdown_protocol::daemon::PluginSettingRejectionDto {
+                                    key,
+                                    message,
+                                }
+                            })
+                            .collect(),
+                    });
+                }
                 self.plugin_manager()?
                     .update_settings(&params.identity, &entries)
                     .await
@@ -1425,6 +1447,15 @@ impl DaemonService {
                         other => invalid_argument("entries", &other.to_string()),
                     })?;
                 Ok(json!({ "ok": true }))
+            }
+            #[cfg(feature = "plugins")]
+            method::DAEMON_PLUGIN_REMOVALS => {
+                let removals = self
+                    .plugin_manager()?
+                    .removals()
+                    .await
+                    .map_err(|error| internal_error(format!("{error:#}")))?;
+                to_value(fluxdown_protocol::daemon::PluginRemovalsDto { removals })
             }
             #[cfg(feature = "plugins")]
             method::DAEMON_PLUGIN_INSTALL => {
@@ -1663,6 +1694,7 @@ impl DaemonService {
             | method::DAEMON_PLUGIN_INSTALL_DEV
             | method::DAEMON_PLUGIN_RELOAD_DEV
             | method::DAEMON_PLUGIN_UNINSTALL
+            | method::DAEMON_PLUGIN_REMOVALS
             | method::DAEMON_PLUGIN_MARKET_LIST
             | method::DAEMON_PLUGIN_MARKET_INSTALL
             | method::DAEMON_PLUGIN_IGNORE_RETRY
@@ -2815,6 +2847,8 @@ struct PluginEnabledParams {
 struct PluginSettingsParams {
     identity: String,
     entries: HashMap<String, String>,
+    #[serde(default)]
+    lenient: bool,
 }
 
 #[cfg(feature = "plugins")]

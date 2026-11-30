@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Lang } from "@/i18n/config";
 import { account } from "@/i18n/messages/account";
 import { accountApi, accountErrorText, accountHref, currentPath, type AccountResult } from "@/lib/account/client";
-import type { AccountDevice, AccountMe, AccountNotifyOverview, AccountOrder } from "@/lib/account/types";
+import type { AccountDevice, AccountMe, AccountNotifyOverview, AccountOrder, ReferralSummary } from "@/lib/account/types";
 import type { CloudPlan } from "@/components/pricing/types";
 import { withBase } from "@/lib/base";
 import type { DashboardCtx } from "./context";
@@ -11,6 +11,7 @@ import IdentityBar from "./IdentityBar";
 import MembershipSection from "./MembershipSection";
 import NotificationsSection from "./NotificationsSection";
 import OverviewSection from "./OverviewSection";
+import ReferralSection from "./ReferralSection";
 import { useResource, type Failure } from "./resource";
 import SectionNav from "./SectionNav";
 import SecuritySection from "./SecuritySection";
@@ -45,6 +46,7 @@ async function fetchDevices(): Promise<AccountResult<AccountDevice[]>> {
 
 const fetchOrders = () => accountApi<AccountOrder[]>("orders");
 const fetchNotify = () => accountApi<AccountNotifyOverview>("notifications");
+const fetchReferral = () => accountApi<ReferralSummary>("referral/summary");
 
 /** 账户中心:挂载即 `GET me`;401 跳登录,403 停用说明,其余失败可重试。 */
 export default function AccountDashboard({ lang }: { lang: Lang }) {
@@ -97,6 +99,7 @@ export default function AccountDashboard({ lang }: { lang: Lang }) {
   const notify = useResource(fetchNotify, guard);
   const orders = useResource(fetchOrders, guard);
   const plans = useResource(fetchPlans, guard);
+  const referral = useResource(fetchReferral, guard);
 
   // 切换分区后把焦点移到分区标题,读屏与键盘用户不丢位置(首次渲染不抢焦点)。
   const shown = useRef(section);
@@ -112,7 +115,7 @@ export default function AccountDashboard({ lang }: { lang: Lang }) {
     return <LoadErrorState lang={lang} message={accountErrorText(lang, phase.code)} onRetry={() => void loadMe()} />;
   }
 
-  const ctx: DashboardCtx = { lang, t, me: phase.me, setMe, refreshMe, guard, go, devices, notify, orders, plans };
+  const ctx: DashboardCtx = { lang, t, me: phase.me, setMe, refreshMe, guard, go, devices, notify, orders, plans, referral };
 
   return (
     <div>
@@ -122,6 +125,7 @@ export default function AccountDashboard({ lang }: { lang: Lang }) {
         <div className="min-w-0">
           {section === "overview" && <OverviewSection ctx={ctx} />}
           {section === "membership" && <MembershipSection ctx={ctx} />}
+          {section === "referral" && <ReferralSection ctx={ctx} />}
           {section === "devices" && <DevicesSection ctx={ctx} />}
           {section === "notifications" && <NotificationsSection ctx={ctx} />}
           {section === "security" && <SecuritySection ctx={ctx} />}

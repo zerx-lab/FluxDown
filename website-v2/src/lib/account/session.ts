@@ -6,12 +6,14 @@
  * - `fd_acct_dev` 本浏览器的 Web 会话 deviceId（随机 UUID，400 天）：FluxCloud 按它做新设备邮箱验证，
  *   `devicePlatform: "web"` 的会话不占 App 设备名额、不出现在 App 设备列表、不能被派发任务。
  * - `fd_signed_in=1` 非 HttpOnly 的登录态提示（Path `/`），只供静态页决定显示「登录」还是「账户」。
+ * - `fd_dl_member` 会员下载通行证（Path `/api/download`，见 `src/lib/download-pass.ts`）：核验会员后签发，退出登录时一并清掉。
  *
  * 刷新单飞：同一刷新令牌同时只发一次 `/auth/refresh`，结果再缓存 30 秒给晚到的并发请求，
  * 避免并发请求各自轮换、互相把对方的新令牌顶掉（单进程内；多副本部署时 FluxCloud 的轮换重放宽限兜底）。
  */
 import { createHash, randomUUID } from "node:crypto";
 import { withBase } from "@/lib/base";
+import { MEMBER_PASS_COOKIE, MEMBER_PASS_TTL_SEC } from "@/lib/download-pass";
 import { callUpstream, failure, openUpstreamStream, type ProxyFailure, type UpstreamStreamKind } from "@/lib/cloud-proxy";
 import { isRecord } from "@/lib/is-record";
 
@@ -67,6 +69,7 @@ type Attempt = { ok: true } | ProxyFailure;
 const secure = (): boolean => Boolean(import.meta.env.PROD);
 const tokenPath = (): string => withBase("/api/account");
 const hintPath = (): string => withBase("/");
+const downloadPath = (): string => withBase("/api/download");
 
 function tokenCookie(maxAge: number): CookieOptions {
   return { httpOnly: true, sameSite: "strict", secure: secure(), path: tokenPath(), maxAge };
@@ -90,11 +93,23 @@ export function writeSession(cookies: CookieJar, tokens: SessionTokens): void {
   cookies.set(SIGNED_IN_COOKIE, "1", { httpOnly: false, sameSite: "lax", secure: secure(), path: hintPath(), maxAge: REFRESH_TTL_S });
 }
 
-/** 清掉会话令牌与登录态提示；设备 Cookie 保留（同一浏览器再次登录沿用同一 Web 会话身份）。 */
+/** 写入会员下载通行证（值由 `issueMemberPass` 签发）。 */
+export function writeMemberPass(cookies: CookieJar, token: string): void {
+  cookies.set(MEMBER_PASS_COOKIE, token, {
+    httpOnly: true, sameSite: "lax", secure: secure(), path: downloadPath(), maxAge: MEMBER_PASS_TTL_SEC,
+  });
+}
+
+export function clearMemberPass(cookies: CookieJar): void {
+  cookies.delete(MEMBER_PASS_COOKIE, { path: downloadPath() });
+}
+
+/** 清掉会话令牌、登录态提示与会员下载通行证；设备 Cookie 保留（同一浏览器再次登录沿用同一 Web 会话身份）。 */
 export function clearSession(cookies: CookieJar): void {
   cookies.delete(REFRESH_COOKIE, { path: tokenPath() });
   cookies.delete(ACCESS_COOKIE, { path: tokenPath() });
   cookies.delete(SIGNED_IN_COOKIE, { path: hintPath() });
+  clearMemberPass(cookies);
 }
 
 export function hasSession(cookies: CookieJar): boolean {

@@ -127,6 +127,52 @@ struct AgentAPI: Sendable {
         try await session.callVoid(HostMethod.agentSyncSetLocalOnly, params: params)
     }
 
+    /// 确认同步目录新代次（「同步新增内容」）；agent 随后让第 2 代新项按默认范围参与同步，并回推最新状态。
+    func syncAckGeneration() async throws(HostError) {
+        let _: SyncStatusDto = try await session.call(HostMethod.agentSyncAckGeneration)
+    }
+
+    /// 同步范围树；旧主机没有该方法（`SyncScopeRules.isScopeUnavailable`）。
+    func syncScope() async throws(HostError) -> SyncScopeDto {
+        try await session.call(HostMethod.agentSyncScope)
+    }
+
+    func syncSetCollectionPolicy(_ params: SyncCollectionPolicyParams) async throws(HostError) {
+        let _: SyncStatusDto = try await session.call(HostMethod.agentSyncSetCollectionPolicy, params: params)
+    }
+
+    /// 单项解码失败只丢弃该项（`LossyArray`），不让整份待处理列表读取失败。
+    func syncPending() async throws(HostError) -> [SyncPendingDto] {
+        let list: LossyArray<SyncPendingDto> = try await session.call(HostMethod.agentSyncPending)
+        return list.elements
+    }
+
+    func syncAcceptPending(_ params: SyncAcceptPendingParams) async throws(HostError) {
+        let _: SyncStatusDto = try await session.call(HostMethod.agentSyncAcceptPending, params: params)
+    }
+
+    func syncDismissPending(id: String) async throws(HostError) {
+        let _: SyncStatusDto = try await session.call(HostMethod.agentSyncDismissPending, params: SyncPendingIdParams(id: id))
+    }
+
+    /// `dryRun == true` 只返回清单，不改任何数据。
+    func syncOverwriteCloud(dryRun: Bool) async throws(HostError) -> SyncBulkPlanDto {
+        try await session.call(HostMethod.agentSyncOverwriteCloud, params: SyncBulkParams(dryRun: dryRun))
+    }
+
+    func syncRestoreFromCloud(dryRun: Bool) async throws(HostError) -> SyncBulkPlanDto {
+        try await session.call(HostMethod.agentSyncRestoreFromCloud, params: SyncBulkParams(dryRun: dryRun))
+    }
+
+    func syncHistory() async throws(HostError) -> [SyncHistoryEntryDto] {
+        let list: LossyArray<SyncHistoryEntryDto> = try await session.call(HostMethod.agentSyncHistory)
+        return list.elements
+    }
+
+    func syncRevert(id: String) async throws(HostError) {
+        let _: SyncStatusDto = try await session.call(HostMethod.agentSyncRevert, params: SyncHistoryRevertParams(id: id))
+    }
+
     // MARK: 云端设备
 
     /// 同时刷新快照里的 `cloudDevices`。

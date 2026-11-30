@@ -178,9 +178,9 @@ class QwenMt:
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
                     payload = json.loads(response.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
-                body = exc.read().decode("utf-8", errors="replace")
-                detail = body[:300]
-                codes = error_codes(body)
+                error_body = exc.read().decode("utf-8", errors="replace")
+                detail = error_body[:300]
+                codes = error_codes(error_body)
                 if exc.code in (401, 403) or any(code in FATAL_ERROR_CODES for code in codes):
                     raise FatalApiError(f"qwen-mt 账号不可用 HTTP {exc.code}：{detail}") from exc
                 if exc.code == 429:

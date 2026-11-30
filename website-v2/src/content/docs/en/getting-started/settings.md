@@ -120,6 +120,7 @@ Five tabs: **General**, **Connection**, **Files**, **Advanced** and **Custom Cat
 |---|---|---|
 | **Thread Count** | **Auto** adapts the number of connections per task; **Custom** sets a per-task cap. | Auto |
 | **Auto Mode Thread Cap** | Upper bound the scheduler may use in Auto mode. Shown in Auto mode. | 16 |
+| **CDN Acceleration Network** | Anonymously share node speed measurements (domain, node IP, speed) and use faster nodes measured by other users to speed up HTTPS downloads. Never includes download paths, file names or account details. Direct HTTPS only; proxied downloads do not take part. See the [Privacy Policy](/privacy/#cdn-network). | On |
 | **Multi-CDN Concurrent Download (Experimental)** | Fetch the same file from several CDN node IPs. HTTPS direct links only; disabled while a proxy is active. | Off |
 | **Max CDN Nodes** | **Auto** or **Custom** (1-8 nodes). Shown when multi-CDN is on. | Auto |
 | **Multi-NIC Aggregated Download** | Download one file over several network adapters at once. | Off |

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { generateKeyPairSync, verify } from "node:crypto";
 import { createPluginFeedback, publicPluginIssue, readFeedbackJson } from "../src/lib/plugin-feedback";
 
-const REGISTRY = "https://raw.githubusercontent.com/zerx-lab/fluxdown-plugin-index/main/registry.json";
+const REGISTRY = "https://api.github.com/repos/zerx-lab/fluxdown-plugin-index/contents/registry.json?ref=main";
 const GITHUB = "https://api.github.com";
 const IDENTITY = "author@plugin";
 const FORMER_ID = "author@old";

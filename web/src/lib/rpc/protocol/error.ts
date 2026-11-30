@@ -107,7 +107,15 @@ export type ErrorReason =
   | 'assistantQuotaExceeded'
   | 'assistantConfirmExpired'
   | 'assistantSessionLimit'
+  | 'cloudThemeInvalid'
+  | 'cloudThemeUnchanged'
+  | 'cloudThemePendingLimit'
+  | 'cloudThemeNameTaken'
+  | 'cloudThemeTooSimilar'
   | 'subscriptionConflict'
+  | 'syncInvalidHeaders'
+  | 'syncCredentialRequired'
+  | 'syncFeatureMissing'
   | 'unknown';
 
 /** Safe plugin diagnostics mirrored from `fluxdown_protocol::PluginFailureDetail`. */

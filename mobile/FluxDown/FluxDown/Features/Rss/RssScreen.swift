@@ -113,6 +113,19 @@ private struct RssFeedsList: View {
     @Environment(AppContainer.self) private var container
     let rss: RssModel
     let mode: Mode
+    @State private var filling: SyncPendingDto?
+
+    /// 云同步：别的设备新增、本机待补填凭据的订阅草稿 / 订阅的「已同步」徽标（同步未生效时都为空）。
+    private var drafts: [SyncPendingDto] {
+        container.syncActivity().active ? container.syncScope.credentialDrafts(scope: SyncCollections.rssSources) : []
+    }
+
+    private func syncMark(for source: RssSource) -> SyncMemberMark? {
+        guard container.syncActivity().active else { return nil }
+        return SyncScopeRules.memberMark(
+            container.syncScope.index.member(scope: SyncCollections.rssSources, id: source.sourceId)
+        )
+    }
 
     var body: some View {
         @Bindable var rss = rss
@@ -130,7 +143,7 @@ private struct RssFeedsList: View {
             }
         }
         .listStyle(.insetGrouped)
-        .overlay { overlayState(sources: sources, visible: visible, connection: state.connection) }
+        .overlay { overlayState(sources: sources, visible: visible, connection: state.connection, hasDrafts: !drafts.isEmpty) }
         .refreshable { await rss.refreshAll(sources) }
         // 订阅属于主机：标题副行显示当前主机（与下载页同款标题菜单切换主机），不再单独占一个左上角胶囊。
         .rootNavigationTitle(L("rssSubscriptions"), subtitle: hostTitleSubtitle(container.host, status: state.connection.statusText))
@@ -138,6 +151,8 @@ private struct RssFeedsList: View {
         .modifier(OptionalSearch(enabled: sources.count >= RssModel.searchThreshold, text: $rss.query))
         .toolbar { toolbarContent(sources: sources, readOnly: readOnly) }
         .fluxAnimation(.smooth, value: visible.map(\.sourceId))
+        .syncScopeFeed()
+        .syncDraftFillSheet($filling)
     }
 
     // MARK: 内容
@@ -178,6 +193,16 @@ private struct RssFeedsList: View {
                 .listRowInsets(EdgeInsets())
             }
         }
+        let draftItems = self.drafts
+        if !draftItems.isEmpty {
+            Section {
+                ForEach(draftItems) { draft in
+                    SyncDraftRow(draft: draft, readOnly: readOnly) { filling = draft }
+                }
+            } header: {
+                Text(L("syncPendingCredentials"))
+            }
+        }
         if !sources.isEmpty {
             Section {
                 StatRow(cells: [
@@ -203,10 +228,10 @@ private struct RssFeedsList: View {
         Group {
             if mode == .stack {
                 NavigationLink(value: source.sourceId) {
-                    RssFeedRow(source: source, refreshing: refreshing)
+                    RssFeedRow(source: source, refreshing: refreshing, syncMark: syncMark(for: source))
                 }
             } else {
-                RssFeedRow(source: source, refreshing: refreshing)
+                RssFeedRow(source: source, refreshing: refreshing, syncMark: syncMark(for: source))
                     .tag(source.sourceId)
             }
         }
@@ -256,8 +281,11 @@ private struct RssFeedsList: View {
     // MARK: 空 / 加载
 
     @ViewBuilder
-    private func overlayState(sources: [RssSource], visible: [RssSource], connection: Connection) -> some View {
-        if sources.isEmpty {
+    private func overlayState(sources: [RssSource], visible: [RssSource], connection: Connection, hasDrafts: Bool) -> some View {
+        if sources.isEmpty, hasDrafts {
+            // 只有待补填的草稿：列表已有内容,不盖空状态。
+            EmptyView()
+        } else if sources.isEmpty {
             if connection == .connecting {
                 ProgressView().controlSize(.large)
             } else {

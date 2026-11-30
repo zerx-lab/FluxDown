@@ -61,6 +61,15 @@ export const SYNCED_PREF_KEYS: ReadonlySet<string> = new Set([
   'download.notify_on_complete',
   'download.silent_download',
   'download.keep_awake',
+  'download.user_agent_presets',
+  'desktop.shortcuts.app',
+  'desktop.shortcuts.global',
+  'desktop.notify_on_fail',
+  'desktop.sound.task_started',
+  'desktop.sound.task_completed',
+  'desktop.sound.task_failed',
+  'desktop.sound.queue_started',
+  'desktop.sound.queue_finished',
   'custom_categories',
 ])
 
@@ -118,6 +127,56 @@ export const DAEMON_SYNC_KEYS: Readonly<Record<string, string>> = {
   ed2k_server_list: 'ed2k.server_list',
   ed2k_server_sub_enabled: 'ed2k.server_sub_enabled',
   ed2k_server_sub_urls: 'ed2k.server_sub_urls',
+  file_exists_behavior: 'download.file_exists_behavior',
+  file_missing_action: 'download.file_missing_action',
+  dedup_same_url: 'download.dedup_same_url',
+  hash_after_download: 'download.hash_after_download',
+  hash_algorithm: 'download.hash_algorithm',
+  completed_record_retention_days: 'download.completed_record_retention_days',
+  upload_limit_bytes: 'download.upload_limit_bytes',
+  component_mirror_base: 'general.component_mirror_base',
+  bt_enable_lsd: 'bt.enable_lsd',
+  bt_enable_webseed: 'bt.enable_webseed',
+  bt_announce_all_tiers: 'bt.announce_all_tiers',
+  bt_announce_all_trackers: 'bt.announce_all_trackers',
+  bt_selection_auto_default: 'bt.selection_auto_default',
+  bt_seed_enabled: 'bt.seed_enabled',
+  bt_auto_reseed: 'bt.auto_reseed',
+  bt_mse_mode: 'bt.mse_mode',
+  bt_utp_congestion: 'bt.utp_congestion',
+  bt_seed_time_limit_unit: 'bt.seed_time_limit_unit',
+  bt_seed_inactive_time_limit_unit: 'bt.seed_inactive_time_limit_unit',
+  bt_upload_slots: 'bt.upload_slots',
+  bt_max_connections: 'bt.max_connections',
+  bt_max_connections_per_torrent: 'bt.max_connections_per_torrent',
+  bt_proxy_enabled: 'bt.proxy_enabled',
+  bt_proxy_peers: 'bt.proxy_peers',
+  bt_proxy_source: 'bt.proxy_source',
+  bt_i2p_enabled: 'bt.i2p_enabled',
+  bt_i2p_mixed: 'bt.i2p_mixed',
+  proxy_mode: 'proxy.mode',
+  proxy_type: 'proxy.type',
+  proxy_host: 'proxy.host',
+  proxy_port: 'proxy.port',
+  proxy_username: 'proxy.username',
+  proxy_no_list: 'proxy.no_list',
+  proxy_protocol_http: 'proxy.protocol_http',
+  proxy_protocol_ftp: 'proxy.protocol_ftp',
+  proxy_protocol_hls: 'proxy.protocol_hls',
+  proxy_protocol_dash: 'proxy.protocol_dash',
+  proxy_protocol_bt: 'proxy.protocol_bt',
+  proxy_protocol_ed2k: 'proxy.protocol_ed2k',
+  proxy_rules: 'proxy.rules',
+}
+
+/** daemon 配置键对应的同步目录键；目录外的键为 `undefined`（设置行据此决定是否显示云标记）。 */
+export function daemonSyncKey(configKey: string): string | undefined {
+  return DAEMON_SYNC_KEYS[configKey]
+}
+
+/** agent 偏好键对应的同步目录键（偏好键本身就是目录键）；目录外为 `undefined`。 */
+export function prefSyncKey(prefKey: string): string | undefined {
+  return SYNCED_PREF_KEYS.has(prefKey) ? prefKey : undefined
 }
 
 // ── 值规范化（镜像 normalize_daemon_config_value）──

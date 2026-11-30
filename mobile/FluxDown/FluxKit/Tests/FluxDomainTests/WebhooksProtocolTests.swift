@@ -78,6 +78,11 @@ struct WebhooksProtocolTests {
 
     /// 模拟主机：真实的 revision 校验；`cachedConfig` 可被固定成过期值（store 发布滞后）。
     private final class FakePort: DaemonConfigPort {
+        func patchSyncedPreference(name: String, value: JSONValue) async throws(HostError) {
+            Issue.record("webhook.endpoints is not in the sync catalog: \(name)")
+            throw HostError(.invalidArgument)
+        }
+
         var server = DaemonConfigSnapshotDto(revision: 5, values: [:])
         var cache: DaemonConfigSnapshotDto?
         /// 前 n 次 patch 无条件抛 conflict（并让别的客户端先写入 `concurrent`）。

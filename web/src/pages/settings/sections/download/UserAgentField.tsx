@@ -6,7 +6,7 @@ import { rpcErrorText } from '../../../../lib/rpcErrorText'
 import { editSiteUserAgentRules, parseSiteUserAgentRules, SITE_USER_AGENT_RULES_KEY } from '../../../../lib/siteUserAgentRules'
 import type { SiteUserAgentRule } from '../../../../lib/siteUserAgentRules'
 import { Badge, Button, ConfirmFooter, Dialog, FieldError, FormField, Icon, Input, Switch, toast } from '../../../../ui'
-import { optionalText, SettingsRow, setDaemon, useDaemonValue, useSettingsReadOnly } from '../../kit'
+import { daemonSyncKey, optionalText, SettingsRow, setDaemon, useDaemonValue, useSettingsReadOnly } from '../../kit'
 import { UserAgentPresetControl } from '../../../userAgent/UserAgentPresetControl'
 
 const UA_KEY = 'global_user_agent'
@@ -14,7 +14,7 @@ const UA_KEY = 'global_user_agent'
 export function UserAgentRow() {
   const t = useT()
   const current = useDaemonValue(UA_KEY)
-  return <SettingsRow title={t('userAgent')} description={optionalText(t, 'userAgentDesc')}>
+  return <SettingsRow title={t('userAgent')} description={optionalText(t, 'userAgentDesc')} syncKey={daemonSyncKey(UA_KEY)}>
     <UserAgentPresetControl value={current} onChange={(value) => setDaemon(UA_KEY, value)} allowSave={false} defaultLabelKey="userAgentPresetDefault" inputPlaceholderKey="userAgentPlaceholder" />
   </SettingsRow>
 }

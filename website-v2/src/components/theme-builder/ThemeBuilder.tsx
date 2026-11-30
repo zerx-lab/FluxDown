@@ -4,7 +4,7 @@
  * Flutter 目标持有 FluxThemeJson 状态，组合编辑器、客户端预览与右键 token 检视器；状态迁移
  * (改名 / 作者 / 预设切换 / 颜色 / 数值 / 导入 / 重置)与旧版逐一对应，导出统一走
  * `exportFluxThemeJson`，因此同样的操作序列导出的 JSON 字节级一致(含键顺序)。
- * GPUI 目标见 `gpui/GpuiThemeBuilder`（`?client=gpui` 直达，`&market=<path>` 从主题市场导入，只消费一次）。
+ * GPUI 目标见 `gpui/GpuiThemeBuilder`（`?client=gpui` 直达，`&cloudTheme=<id>` 从云端主题市场导入，只消费一次）。
  * 两个目标常驻挂载、仅切换显隐，来回切换不丢任何一侧的编辑。
  */
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type MouseEvent } from "react";

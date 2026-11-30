@@ -384,6 +384,11 @@ fn connection_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
         ));
     }
     section = section.row(ctx.item(
+        "cdnCrowdEnabled",
+        Some("cdnCrowdEnabledDesc"),
+        ctx.daemon_switch("cdn_crowd_enabled"),
+    ));
+    section = section.row(ctx.item(
         "cdnMultiEnabled",
         Some("cdnMultiEnabledDesc"),
         ctx.daemon_switch("cdn_multi_enabled"),

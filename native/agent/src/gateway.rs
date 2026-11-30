@@ -129,6 +129,13 @@ impl GatewayService {
         );
         let private_plugins =
             PrivatePluginService::new(Arc::clone(&cloud), Arc::clone(&daemon), Arc::clone(&blobs));
+        // 云同步的集合对账用:私有来源插件走与「安装私有插件」同一条路径;自动安装插件后发本机通知。
+        sync.attach_private_plugins(PrivatePluginService::new(
+            Arc::clone(&cloud),
+            Arc::clone(&daemon),
+            Arc::clone(&blobs),
+        ));
+        sync.attach_notifier(Arc::clone(&local.notifier));
         Self {
             daemon,
             events,
@@ -506,6 +513,18 @@ impl GatewayService {
                     .await
                     .and_then(to_value)
             }
+            method::AGENT_CLOUD_THEME_LIST => cloud_value(self.cloud.cloud_themes().await),
+            method::AGENT_CLOUD_THEME_GET => {
+                let request =
+                    parse_params::<fluxdown_protocol::CloudThemeGetParams>(request.params)?;
+                cloud_value(self.cloud.cloud_theme(&request.theme_id).await)
+            }
+            method::AGENT_CLOUD_THEME_SHARE => {
+                let request =
+                    parse_params::<fluxdown_protocol::CloudThemeShareParams>(request.params)?;
+                cloud_value(self.cloud.share_cloud_theme(&request).await)
+            }
+            method::AGENT_CLOUD_THEME_MINE => cloud_value(self.cloud.cloud_theme_mine().await),
             method::AGENT_REFERRAL_SUMMARY => {
                 cloud_value(self.cloud.referral("/summary", Method::GET, None).await)
             }
@@ -679,7 +698,68 @@ impl GatewayService {
                 let params =
                     parse_params::<fluxdown_protocol::SyncLocalOnlyParams>(request.params)?;
                 self.sync
-                    .set_local_only(&params.keys, params.local_only)
+                    .set_local_only(&params.keys, params.local_only, params.prefer)
+                    .await
+                    .map_err(sync_error_data)
+                    .and_then(to_value)
+            }
+            method::AGENT_SYNC_ACK_GENERATION => self
+                .sync
+                .ack_generation()
+                .await
+                .map_err(sync_error_data)
+                .and_then(to_value),
+            method::AGENT_SYNC_SCOPE => to_value(self.sync.scope().await),
+            method::AGENT_SYNC_SET_COLLECTION_POLICY => {
+                let params =
+                    parse_params::<fluxdown_protocol::SyncCollectionPolicyParams>(request.params)?;
+                self.sync
+                    .set_collection_policy(&params.collection, params.policy)
+                    .await
+                    .map_err(sync_error_data)
+                    .and_then(to_value)
+            }
+            method::AGENT_SYNC_PENDING => to_value(self.sync.pending().await),
+            method::AGENT_SYNC_ACCEPT_PENDING => {
+                let params =
+                    parse_params::<fluxdown_protocol::SyncAcceptPendingParams>(request.params)?;
+                self.sync
+                    .accept_pending(params)
+                    .await
+                    .map_err(sync_error_data)
+                    .and_then(to_value)
+            }
+            method::AGENT_SYNC_DISMISS_PENDING => {
+                let params =
+                    parse_params::<fluxdown_protocol::SyncPendingIdParams>(request.params)?;
+                self.sync
+                    .dismiss_pending(&params.id)
+                    .await
+                    .map_err(sync_error_data)
+                    .and_then(to_value)
+            }
+            method::AGENT_SYNC_OVERWRITE_CLOUD => {
+                let params = parse_params::<fluxdown_protocol::SyncBulkParams>(request.params)?;
+                self.sync
+                    .overwrite_cloud(params.dry_run)
+                    .await
+                    .map_err(sync_error_data)
+                    .and_then(to_value)
+            }
+            method::AGENT_SYNC_RESTORE_FROM_CLOUD => {
+                let params = parse_params::<fluxdown_protocol::SyncBulkParams>(request.params)?;
+                self.sync
+                    .restore_from_cloud(params.dry_run)
+                    .await
+                    .map_err(sync_error_data)
+                    .and_then(to_value)
+            }
+            method::AGENT_SYNC_HISTORY => to_value(self.sync.history().await),
+            method::AGENT_SYNC_REVERT => {
+                let params =
+                    parse_params::<fluxdown_protocol::SyncHistoryRevertParams>(request.params)?;
+                self.sync
+                    .revert(&params.id)
                     .await
                     .map_err(sync_error_data)
                     .and_then(to_value)
@@ -2095,12 +2175,22 @@ fn sync_error_data(error: crate::sync::SyncError) -> RpcErrorData {
             tracing::debug!(%message, "rejected synced preference value");
             RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
         }
+        SyncError::Rejected { reason, field } => RpcErrorData {
+            field,
+            reason: Some(reason),
+            ..RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
+        },
         SyncError::UnknownKey(key) => {
             tracing::debug!(%key, "rejected a key outside the sync catalog");
             invalid_field("keys")
         }
+        SyncError::NotFound(id) => {
+            tracing::debug!(%id, "sync item not found");
+            RpcErrorData::new(ApplicationErrorCode::NotFound, false)
+        }
         SyncError::Disabled => RpcErrorData::new(ApplicationErrorCode::Conflict, false),
         SyncError::AccountChanged => RpcErrorData::new(ApplicationErrorCode::Unavailable, true),
+        SyncError::DaemonNotReady => RpcErrorData::new(ApplicationErrorCode::Unavailable, true),
         SyncError::Protocol(message) => internal_error("config sync protocol", message),
         SyncError::State(error) => internal_error("agent state", error),
     }
@@ -2784,6 +2874,22 @@ fn lane_for(method_name: &str) -> Lane {
     ) {
         return Lane::DaemonSlow;
     }
+    // 取同步闸门的同步方法(立即同步 / 恢复 / 覆盖 / 撤销 / 处理待处理项 / 重新加入同步)会排在后台对账
+    // 之后,而对账可能在下载 / 安装插件(分钟级):与慢 daemon 调用同道并发下发,不堵住串行的 Cloud 通道
+    // (登录 / 设备 / 私有目录列表等)。
+    if matches!(
+        method_name,
+        method::AGENT_SYNC_NOW
+            | method::AGENT_SYNC_SET_LOCAL_ONLY
+            | method::AGENT_SYNC_ACK_GENERATION
+            | method::AGENT_SYNC_ACCEPT_PENDING
+            | method::AGENT_SYNC_DISMISS_PENDING
+            | method::AGENT_SYNC_OVERWRITE_CLOUD
+            | method::AGENT_SYNC_RESTORE_FROM_CLOUD
+            | method::AGENT_SYNC_REVERT
+    ) {
+        return Lane::DaemonSlow;
+    }
     if method_name == method::AGENT_CAPTURE_CREATE_GROUP {
         return Lane::Daemon;
     }
@@ -2794,7 +2900,7 @@ fn lane_for(method_name: &str) -> Lane {
     ) {
         return Lane::Icon;
     }
-    const CLOUD_PREFIXES: [&str; 11] = [
+    const CLOUD_PREFIXES: [&str; 12] = [
         "agent.auth.",
         "agent.profile.",
         "agent.device.",
@@ -2803,6 +2909,7 @@ fn lane_for(method_name: &str) -> Lane {
         "agent.referral.",
         "agent.pluginFavorite.",
         "agent.privatePlugin.",
+        "agent.cloudTheme.",
         "agent.remote.",
         "agent.sync.",
         "agent.update.",
@@ -5164,6 +5271,10 @@ mod tests {
             fluxdown_protocol::method::AGENT_PLUGIN_FAVORITE_LIST,
             fluxdown_protocol::method::AGENT_PLUGIN_FAVORITE_SET,
             fluxdown_protocol::method::AGENT_PRIVATE_PLUGIN_LIST,
+            fluxdown_protocol::method::AGENT_CLOUD_THEME_LIST,
+            fluxdown_protocol::method::AGENT_CLOUD_THEME_GET,
+            fluxdown_protocol::method::AGENT_CLOUD_THEME_SHARE,
+            fluxdown_protocol::method::AGENT_CLOUD_THEME_MINE,
         ] {
             assert!(matches!(lane_for(name), Lane::Cloud), "{name}");
         }
@@ -5172,6 +5283,30 @@ mod tests {
             lane_for(fluxdown_protocol::method::AGENT_PRIVATE_PLUGIN_INSTALL),
             Lane::DaemonSlow
         ));
+        // 取同步闸门的同步方法可能排在分钟级的集合对账之后:不占用串行的 Cloud 通道;只读 / 开关方法仍走 Cloud。
+        for name in [
+            fluxdown_protocol::method::AGENT_SYNC_NOW,
+            fluxdown_protocol::method::AGENT_SYNC_SET_LOCAL_ONLY,
+            fluxdown_protocol::method::AGENT_SYNC_ACK_GENERATION,
+            fluxdown_protocol::method::AGENT_SYNC_ACCEPT_PENDING,
+            fluxdown_protocol::method::AGENT_SYNC_DISMISS_PENDING,
+            fluxdown_protocol::method::AGENT_SYNC_OVERWRITE_CLOUD,
+            fluxdown_protocol::method::AGENT_SYNC_RESTORE_FROM_CLOUD,
+            fluxdown_protocol::method::AGENT_SYNC_REVERT,
+        ] {
+            assert!(matches!(lane_for(name), Lane::DaemonSlow), "{name}");
+        }
+        for name in [
+            fluxdown_protocol::method::AGENT_SYNC_GET,
+            fluxdown_protocol::method::AGENT_SYNC_ENABLE,
+            fluxdown_protocol::method::AGENT_SYNC_DISABLE,
+            fluxdown_protocol::method::AGENT_SYNC_SCOPE,
+            fluxdown_protocol::method::AGENT_SYNC_SET_COLLECTION_POLICY,
+            fluxdown_protocol::method::AGENT_SYNC_PENDING,
+            fluxdown_protocol::method::AGENT_SYNC_HISTORY,
+        ] {
+            assert!(matches!(lane_for(name), Lane::Cloud), "{name}");
+        }
         // 关联开关阻塞到用户在系统确认框作答，不堵住打开文件等本机操作。
         for name in [
             fluxdown_protocol::method::AGENT_PLATFORM_SET_FILE_ASSOCIATION,

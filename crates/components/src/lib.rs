@@ -5,6 +5,7 @@
 
 mod busy;
 mod callout;
+mod fill_dialog;
 mod icons;
 mod kit;
 mod motion;
@@ -16,6 +17,10 @@ mod tooltip;
 
 pub use busy::{BusyHold, MIN_BUSY_VISIBLE};
 pub use callout::{CalloutTone, RevealCallout};
+pub use fill_dialog::{
+    FillExtra, FillField, FillFuture, FillSpec, FillSubmit, humanize_field, is_secret_field,
+    open_fill_dialog,
+};
 pub use icons::{ComponentAssets, FluxIcon, category_icon};
 pub use kit::{
     BusyExt, ControlExt, DIALOG_PRIMARY_KEY_CONTEXT, DialogIntent, IconControlExt, caption_number,

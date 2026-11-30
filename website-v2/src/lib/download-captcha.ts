@@ -6,9 +6,12 @@
  * （非 `source=github`）链接时先跑无痕验证（可疑时自动换滑块），通过后 `POST /api/download/pass`
  * 换通行证 Cookie，再在本页跳转下载（异步回调里 window.open 会被拦截；附件下载不会离开本页）。
  * 验证码加载失败、用户关掉验证弹窗、换证失败都照常跳转：没有通行证时服务端回落 GitHub。
+ * 带登录态提示时先 `POST /api/account/download-pass` 续签会员通行证（会员免验证码、下载不受镜像流量限制），
+ * 再问是否需要验证；非会员 / 未登录 / 换证失败照常走验证码。
  *
  * 身份标与场景 ID 来自 ESA 控制台「AI 验证码 → 配置」规则 `download-pass`（公开值，会出现在页面里）。
  */
+import { accountApi, hasSignedInHint } from "@/lib/account/client";
 import { withBase } from "@/lib/base";
 
 const CAPTCHA_PREFIX = "esa-ssgyk4wq8p";
@@ -157,7 +160,10 @@ export function installDownloadCaptcha(lang: "zh" | "en"): void {
     { capture: true },
   );
 
-  void fetch(passUrl, { credentials: "same-origin", cache: "no-store" })
+  // 会员通行证先落地，`GET` 才会据它回答「不需要验证」。
+  const member = hasSignedInHint() ? accountApi("download-pass", { method: "POST" }) : Promise.resolve(null);
+  void member
+    .then(() => fetch(passUrl, { credentials: "same-origin", cache: "no-store" }))
     .then((response) => (response.ok ? (response.json() as Promise<{ required?: unknown }>) : null))
     .then((data) => {
       if (data?.required === true) load();

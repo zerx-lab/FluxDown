@@ -5,6 +5,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::time::SystemTime;
 
 /// 桌面入口 / 图标名（`packaging/linux/com.fluxdown.app.desktop` 的 `Icon=`）。
@@ -67,6 +68,9 @@ pub(super) fn apply_override(data_home: &Path, png: Option<&[u8]>) -> std::io::R
 }
 
 /// 把主题目录 mtime 推到现在：GTK 图标主题据此重新扫描。
+///
+/// 仅 Unix：Windows 的 `File::open` 打不开目录，而本模块只在 Linux 上有调用方。
+#[cfg(unix)]
 pub(super) fn touch_theme_dir(data_home: &Path) -> std::io::Result<()> {
     let dir = theme_dir(data_home);
     std::fs::create_dir_all(&dir)?;
@@ -86,24 +90,39 @@ mod tests {
         dir
     }
 
+    /// 平台自身的绝对路径（Windows 需要盘符，`/data` 不算绝对）。
+    fn abs(name: &str) -> PathBuf {
+        std::env::temp_dir().join(name)
+    }
+
     #[test]
     fn absolute_xdg_data_home_wins_over_home() {
         assert_eq!(
-            data_home(Some("/data".into()), Some("/home/me".into())),
-            Some(PathBuf::from("/data"))
+            data_home(
+                Some(abs("data").into_os_string()),
+                Some(abs("home-me").into_os_string())
+            ),
+            Some(abs("data"))
         );
     }
 
     #[test]
     fn missing_or_relative_xdg_data_home_falls_back_to_home() {
-        let expected = Some(PathBuf::from("/home/me/.local/share"));
-        assert_eq!(data_home(None, Some("/home/me".into())), expected);
+        let home = abs("home-me");
+        let expected = Some(home.join(".local/share"));
         assert_eq!(
-            data_home(Some("relative/dir".into()), Some("/home/me".into())),
+            data_home(None, Some(home.clone().into_os_string())),
             expected
         );
         assert_eq!(
-            data_home(Some("".into()), Some("/home/me".into())),
+            data_home(
+                Some("relative/dir".into()),
+                Some(home.clone().into_os_string())
+            ),
+            expected
+        );
+        assert_eq!(
+            data_home(Some("".into()), Some(home.into_os_string())),
             expected
         );
         assert_eq!(data_home(None, None), None);
@@ -147,6 +166,7 @@ mod tests {
         std::fs::remove_dir_all(&home).expect("cleanup");
     }
 
+    #[cfg(unix)]
     #[test]
     fn touching_the_theme_dir_advances_its_mtime() {
         let home = temp_dir("touch");

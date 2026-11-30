@@ -3,6 +3,7 @@ package com.fluxdown.app.feature.settings.account
 import android.content.Context
 import androidx.annotation.StringRes
 import com.fluxdown.app.AppContainer
+import com.fluxdown.app.i18n.str
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.host.HostSession
 import com.fluxdown.core.protocol.AccountErrorContext
@@ -25,7 +26,17 @@ import com.fluxdown.core.protocol.ResetPasswordParams
 import com.fluxdown.core.protocol.SendCodeParams
 import com.fluxdown.core.protocol.SendNewEmailCodeParams
 import com.fluxdown.core.protocol.SessionDeviceDto
+import com.fluxdown.core.protocol.SyncAcceptPendingParams
+import com.fluxdown.core.protocol.SyncBulkParams
+import com.fluxdown.core.protocol.SyncBulkPlan
+import com.fluxdown.core.protocol.SyncCollectionPolicyParams
+import com.fluxdown.core.protocol.SyncHistoryEntry
+import com.fluxdown.core.protocol.SyncHistoryRevertParams
 import com.fluxdown.core.protocol.SyncLocalOnlyParams
+import com.fluxdown.core.protocol.SyncPending
+import com.fluxdown.core.protocol.SyncPendingIdParams
+import com.fluxdown.core.protocol.SyncScope
+import com.fluxdown.core.protocol.SyncScopeRules
 import com.fluxdown.core.protocol.TtlResult
 import com.fluxdown.core.protocol.VerifyCodeParams
 import com.fluxdown.core.protocol.callJson
@@ -115,6 +126,37 @@ internal class AccountApi(private val session: HostSession) {
     suspend fun syncSetLocalOnly(params: SyncLocalOnlyParams) =
         session.callUnit(HostMethod.agentSyncSetLocalOnly, params.toJson())
 
+    /** 确认「同步新增内容」：当前目录代次的新项随后按各自默认范围参与同步。 */
+    suspend fun syncAckGeneration() = session.callUnit(HostMethod.agentSyncAckGeneration)
+
+    // ── 配置同步 v2（旧主机没有这些方法：`HostErrorCode.Unsupported`，见 [SyncScopeRules.isScopeUnavailable]） ──
+
+    /** 同步范围树（不含设置值）。 */
+    suspend fun syncScope(): SyncScope = SyncScope.fromJson(session.callJson(HostMethod.agentSyncScope))
+
+    suspend fun syncSetCollectionPolicy(params: SyncCollectionPolicyParams) =
+        session.callUnit(HostMethod.agentSyncSetCollectionPolicy, params.toJson())
+
+    suspend fun syncPending(): List<SyncPending> = SyncPending.listFromJson(session.callJson(HostMethod.agentSyncPending))
+
+    suspend fun syncAcceptPending(params: SyncAcceptPendingParams) =
+        session.callUnit(HostMethod.agentSyncAcceptPending, params.toJson())
+
+    suspend fun syncDismissPending(id: String) =
+        session.callUnit(HostMethod.agentSyncDismissPending, SyncPendingIdParams(id).toJson())
+
+    /** 以本机覆盖云端：[dryRun] 只返回将改 / 将删清单，确认后再以 `false` 执行。 */
+    suspend fun syncOverwriteCloud(dryRun: Boolean): SyncBulkPlan =
+        SyncBulkPlan.fromJson(session.callJson(HostMethod.agentSyncOverwriteCloud, SyncBulkParams(dryRun).toJson()))
+
+    /** 以云端恢复本机：[dryRun] 只返回将改 / 将删清单，确认后再以 `false` 执行。 */
+    suspend fun syncRestoreFromCloud(dryRun: Boolean): SyncBulkPlan =
+        SyncBulkPlan.fromJson(session.callJson(HostMethod.agentSyncRestoreFromCloud, SyncBulkParams(dryRun).toJson()))
+
+    suspend fun syncHistory(): List<SyncHistoryEntry> = SyncHistoryEntry.listFromJson(session.callJson(HostMethod.agentSyncHistory))
+
+    suspend fun syncRevert(id: String) = session.callUnit(HostMethod.agentSyncRevert, SyncHistoryRevertParams(id).toJson())
+
     // ── 云端设备 / 连接 ──
 
     /** 云端设备完整记录（含删除所需的云端行 id）；同时刷新快照里的云端设备名册。 */
@@ -139,7 +181,7 @@ internal class AccountEnv(private val container: AppContainer, private val conte
     fun error(e: HostException, scene: AccountErrorContext = AccountErrorContext.General): String =
         AccountText.error(context, e, scene)
 
-    fun text(@StringRes id: Int): String = context.getString(id)
+    fun text(@StringRes id: Int, vararg args: Pair<String, Any?>): String = context.str(id, *args)
 
     fun nowMs(): Long = System.currentTimeMillis()
 

@@ -501,6 +501,9 @@ impl ReferralView {
         let delete_label = self.text("delete", cx);
         let deleting = self.codes.deleting.as_deref() == Some(code.id.as_str());
         let copy_value = code.code.clone();
+        let link_value = code.code.clone();
+        let link_label = self.text("accountReferralLinkCopy", cx);
+        let link_tip = link_label.clone();
         let delete_id = code.id.clone();
         let copy_tip = copy_label.clone();
         let delete_tip = delete_label.clone();
@@ -545,6 +548,23 @@ impl ReferralView {
                         .on_click(cx.listener(
                             move |this, _: &ClickEvent, window, cx| {
                                 this.copy_code(&copy_value, window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        icon_button(
+                            SharedString::from(format!("referral-link-{}", code.id)),
+                            link_label,
+                            Icon::new(FluxIcon::Link)
+                                .size(extended.icon.md)
+                                .text_color(tokens.colors.muted_foreground),
+                            ButtonVariant::Ghost,
+                            cx,
+                        )
+                        .tooltip(move |window, cx| tooltip_view(link_tip.clone(), window, cx))
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, window, cx| {
+                                this.copy_link(&link_value, window, cx);
                             },
                         )),
                     )

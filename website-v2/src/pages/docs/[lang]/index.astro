@@ -159,17 +159,19 @@ const cmp = docsCompare[lang];
                   {c.guide}
                   <ArrowRight size={14} aria-hidden="true" />
                 </a>
-                <a
-                  href={githubUrl(area.repo)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="docs-contrib-repo"
-                  aria-label={`${c.repo}: ${area.repo}`}
-                >
-                  <BrandIcon name="github" size={13} />
-                  <span>{area.repo}</span>
-                  <ArrowUpRight size={12} aria-hidden="true" />
-                </a>
+                {area.repo && (
+                  <a
+                    href={githubUrl(area.repo)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="docs-contrib-repo"
+                    aria-label={`${c.repo}: ${area.repo}`}
+                  >
+                    <BrandIcon name="github" size={13} />
+                    <span>{area.repo}</span>
+                    <ArrowUpRight size={12} aria-hidden="true" />
+                  </a>
+                )}
                 {area.id === "plugins" && (
                   <a
                     href={PLUGIN_SDK_NPM_URL}

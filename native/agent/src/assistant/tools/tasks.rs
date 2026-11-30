@@ -1477,6 +1477,14 @@ mod tests {
     use super::test_support::MockRpc;
     use super::{ToolError, create_tasks_with, manage_tasks_with};
 
+    /// 平台自身的绝对目录（Windows 需要盘符，`/data/dl` 不算绝对）。
+    fn abs_dir(name: &str) -> String {
+        std::env::temp_dir()
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
     fn queue(id: &str, name: &str) -> Value {
         json!({
             "queueId": id, "name": name, "speedLimitKbps": 0, "maxConcurrent": 0,
@@ -1653,6 +1661,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_maps_options_cookie_and_headers() {
+        let save_dir = abs_dir("dl");
         let rpc = mock_rpc(vec![]);
         let result = create_tasks_with(
             &rpc,
@@ -1662,7 +1671,7 @@ mod tests {
                     { "url": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" },
                 ],
                 "options": {
-                    "saveDir": " /data/dl ",
+                    "saveDir": format!(" {save_dir} "),
                     "queue": "night",
                     "connections": 8,
                     "userAgent": "UA/1.0",
@@ -1685,7 +1694,7 @@ mod tests {
         assert_eq!(common["url"], json!(""));
         assert_eq!(common["fileName"], json!(""));
         assert_eq!(common["checksum"], json!(""));
-        assert_eq!(common["saveDir"], json!("/data/dl"));
+        assert_eq!(common["saveDir"], json!(save_dir));
         assert_eq!(
             common["queueId"],
             json!("q-night"),
@@ -1813,7 +1822,7 @@ mod tests {
                     "speedLimitKBps": 512,
                     "tags": [" work ", "movie"],
                     "category": "Video",
-                    "saveDir": "/data/dl",
+                    "saveDir": abs_dir("dl"),
                 },
             }),
         )
@@ -2282,17 +2291,18 @@ mod tests {
 
     #[tokio::test]
     async fn edit_save_dir_and_file_name_only_for_unfinished_tasks() {
+        let new_dir = abs_dir("new-dir");
         let rpc = mock_rpc(vec![task("done", "d", 3), task("run", "r", 1)]);
         let result = manage_tasks_with(
             &rpc,
-            json!({ "taskIds": ["done", "run"], "action": "edit", "edit": { "saveDir": "/new/dir" } }),
+            json!({ "taskIds": ["done", "run"], "action": "edit", "edit": { "saveDir": new_dir } }),
         )
         .await
         .unwrap_or_else(|error| panic!("{error}"));
         let edits = rpc.calls_of(method::DAEMON_TASK_EDIT);
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0]["taskId"], json!("run"));
-        assert_eq!(edits[0]["saveDir"], json!("/new/dir"));
+        assert_eq!(edits[0]["saveDir"], json!(new_dir));
         assert_eq!(result["skipped"][0]["taskId"], json!("done"));
     }
 

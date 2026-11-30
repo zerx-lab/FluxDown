@@ -37,6 +37,13 @@ export function text(body: Body, key: string, max: number, trim = true): string 
   return value !== "" && [...value].length <= max ? value : null;
 }
 
+/** 非负整数查询参数；缺省 / 非法时用 `fallback`，超过 `max` 时截到 `max`。 */
+export function intParam(query: URLSearchParams, key: string, fallback: number, max: number): number {
+  const raw = query.get(key);
+  const value = raw !== null && /^\d{1,9}$/.test(raw) ? Number(raw) : fallback;
+  return Math.min(value, max);
+}
+
 export const jsonInit = (method: string, payload?: Body) => ({
   method,
   headers: payload === undefined ? undefined : { "Content-Type": "application/json" },

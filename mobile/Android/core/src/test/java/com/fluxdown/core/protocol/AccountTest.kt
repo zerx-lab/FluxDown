@@ -289,6 +289,10 @@ class AccountTest {
         assertEquals("localPairingAddressInvalid", key(err(HostErrorCode.InvalidArgument), AccountErrorContext.Pairing))
         assertEquals("errReasonRemoteTaskGone", AccountRules.errorKeyForReason("remoteTaskGone"))
         assertEquals("errReasonRemoteTaskGone", key(err(HostErrorCode.NotFound, "remoteTaskGone"), general))
+        // 云同步补填被拒：按 reason 本地化（InvalidArgument 码不能盖过 reason），任何场景同一文案。
+        assertEquals("errReasonSyncInvalidHeaders", key(err(HostErrorCode.InvalidArgument, "syncInvalidHeaders"), AccountErrorContext.Sync))
+        assertEquals("errReasonSyncCredentialRequired", key(err(HostErrorCode.InvalidArgument, "syncCredentialRequired"), AccountErrorContext.Sync))
+        assertEquals("errReasonSyncFeatureMissing", key(err(HostErrorCode.InvalidArgument, "syncFeatureMissing"), general))
         assertEquals("localServiceDisconnected", key(err(HostErrorCode.Timeout), general))
         // 不可重试的 unavailable 不是「云端网络不通」。
         assertEquals("localServiceDisconnected", key(err(HostErrorCode.Unavailable), AccountErrorContext.Login))

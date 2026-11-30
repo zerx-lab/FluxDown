@@ -85,6 +85,7 @@ pub const DAEMON_CONFIG_FIELDS: &[DaemonConfigField] = &[
         DaemonConfigKind::Integer { min: 0, max: 128 },
         "16",
     ),
+    field("cdn_crowd_enabled", DaemonConfigKind::Bool, "true"),
     field("cdn_multi_enabled", DaemonConfigKind::Bool, "false"),
     field(
         "cdn_max_nodes",
@@ -159,6 +160,8 @@ pub const DAEMON_CONFIG_FIELDS: &[DaemonConfigField] = &[
     field("site_user_agent_rules", DaemonConfigKind::Text, ""),
     field("default_queue_id", DaemonConfigKind::Text, ""),
     field("domain_conn_caps", DaemonConfigKind::ReadOnly, ""),
+    // 数据纪元：建库时生成的随机 id，换库 / 重置数据目录后改变；云同步据此丢弃旧观察基线。
+    field("data_epoch", DaemonConfigKind::ReadOnly, ""),
     // ── BT ──
     field("bt_enabled", DaemonConfigKind::Bool, "true"),
     field("bt_enable_dht", DaemonConfigKind::Bool, "true"),

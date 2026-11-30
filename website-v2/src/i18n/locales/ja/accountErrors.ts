@@ -14,6 +14,7 @@ export default {
   validation_error: "入力内容をご確認ください",
   wrong_password: "現在のパスワードが正しくありません",
   device_limit: "このアカウントはデバイスの上限に達しています",
+  referral_code_taken: "This referral code is already taken — try another",
   ai_unavailable: "The AI assistant is unavailable right now, please try again later",
   ai_disabled: "Your plan doesn't include the AI assistant",
   ai_quota_exceeded: "You've used all of today's questions — come back tomorrow",

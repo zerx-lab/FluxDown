@@ -45,9 +45,11 @@ struct BtGuardProtocolTests {
         #expect(SettingsCatalog.isSynced("bt_guard_rule_lag"))
     }
 
-    @Test func guardSyncKeysAreInTheBtScopeGroup() throws {
-        let found = SyncRules.groups.first { $0.id == .bt }
+    @Test func guardSyncKeysAreInTheBtGuardScopeGroup() throws {
+        let found = SyncRules.groups.first { $0.id == .btGuard }
         let group = try #require(found)
+        #expect(group.labelKey == "syncScopeBtGuard")
+        #expect(!(SyncRules.groups.first { $0.id == .bt }?.keys.contains("bt.guard.enabled") ?? true))
         let expected = Self.syncedGuardKeys.map { "bt.guard." + $0 }
         #expect(expected.allSatisfy { group.keys.contains($0) })
         #expect(!group.keys.contains("bt.guard.report_enabled"))

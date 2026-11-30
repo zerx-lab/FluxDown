@@ -56,11 +56,13 @@ jobs:
               - 'packages/plugin-sdk/types/**'
               - 'third_party/**'
               - '.github/scripts/verify_librqbit.py'
+              - 'examples/plugins/ytdlp/manifest.json'
               - '.github/workflows/ci.yml'
             web:
               - 'web/**'
               - 'crates/*/tests/fixtures/**'
               - 'native/protocol/src/settings.rs'
+              - 'native/protocol/src/sync_collections.rs'
               - 'assets/i18n/**'
               - 'website-v2/src/lib/gpui-theme/**'
               - 'assets/icon-packs/**'
@@ -89,6 +91,7 @@ jobs:
               - 'assets/i18n/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - 'examples/plugins/ytdlp/manifest.json'
               - '.github/workflows/ci.yml'
             ios:
               - 'native/**'
@@ -100,6 +103,7 @@ jobs:
               - 'Cargo.lock'
               - '.cargo/**'
               - 'mobile/FluxDown/scripts/build-core.sh'
+              - 'examples/plugins/ytdlp/manifest.json'
               - '.github/workflows/ci.yml'
             sdk:
               - 'packages/plugin-sdk/**'
@@ -120,6 +124,7 @@ jobs:
               - 'assets/**'
               - 'web/**'
               - 'website-v2/src/lib/gpui-theme/**'
+              - 'examples/plugins/ytdlp/manifest.json'
               - '.github/workflows/ci.yml'
 
   # 过滤器自检：上面的 filters 必须覆盖各门禁实际读取的路径（crate path 依赖闭包、include_*!、
@@ -196,6 +201,37 @@ jobs:
         with:
           key: ci-windows-tls
       - run: cargo test --locked -p fluxdown_engine --test engine tls_client_hello
+
+  # Windows 专属代码（agent 托盘 / 更新 / nmh / 通知、daemon 私有目录 ACL、engine 组件探测 / MOTW 等）
+  # 在 ubuntu 的 clippy 与 nextest 里不参与编译，cfg(windows) 单测此前从未在 CI 运行。
+  # 这里按 Windows 发布包同一组 feature（daemon 默认开 plugins/components，agent 开 desktop）跑
+  # clippy -D warnings 与 nextest；GPUI 编译过重，不在此 job（release desktop check 已覆盖编译）。
+  windows-rust:
+    name: Windows Rust (clippy + test)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-windows-rust
+          cache-on-failure: true
+      - uses: taiki-e/install-action@nextest
+      - name: cargo clippy
+        run: >-
+          cargo clippy --locked --all-targets
+          -p fluxdown_engine -p fluxdown_daemon -p fluxdown_agent -p fluxdown_nmh
+          -p fluxdown_protocol -p fluxdown_logfile --features fluxdown_agent/desktop
+          -- -D warnings
+      - name: cargo nextest
+        run: >-
+          cargo nextest run --locked --no-tests=pass
+          -p fluxdown_engine -p fluxdown_daemon -p fluxdown_agent -p fluxdown_nmh
+          -p fluxdown_protocol -p fluxdown_logfile --features fluxdown_agent/desktop
 
   rust-test:
     name: Test (${{ matrix.name }})

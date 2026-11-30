@@ -17,6 +17,7 @@ mod rail;
 mod referral;
 mod rpc;
 mod sync_scope;
+mod sync_view;
 mod ui;
 mod verification;
 mod view;

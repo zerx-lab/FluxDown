@@ -95,6 +95,7 @@ fn pages_for(
         store,
         translator,
         open_update_prompt: None,
+        open_account: None,
     };
     let referral = if referral_visible {
         ReferralPage::Shown(None)

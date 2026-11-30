@@ -100,7 +100,8 @@ class BtSettingsTest {
         assertEquals(ids.size, ids.toSet().size)
         assertTrue(SettingsCatalog.isSynced(BtSettingsRow.SeedTimeLimit.configKey))
         assertNotNull(SettingsCatalog.field("bt_seed_time_limit_unit"))
-        assertFalse(SettingsCatalog.isSynced("bt_seed_time_limit_unit"))
+        // 第 2 代：单位键已进同步目录（默认同步）。
+        assertTrue(SettingsCatalog.isSynced("bt_seed_time_limit_unit"))
     }
 
     @Test fun searchTargetsMapToTheirTab() {
@@ -163,7 +164,7 @@ class BtSettingsTest {
         assertEquals(BtSettingsTab.Tracker, BtSettingsRow.tabForRowId("bt.announceAllTiers"))
     }
 
-    @Test fun newConnectionKeysMirrorDaemonConfigAndStayDeviceLocal() {
+    @Test fun newConnectionKeysMirrorDaemonConfigAndAreGeneration2CatalogEntries() {
         val expected = mapOf(
             "bt_enable_lsd" to "true",
             "bt_utp_congestion" to "ledbat",
@@ -183,7 +184,8 @@ class BtSettingsTest {
         for ((key, def) in expected) {
             assertEquals(key, def, SettingsCatalog.defaultWire(key))
             assertEquals(key, SettingField.Store.Daemon, SettingsCatalog.field(key)?.store)
-            assertFalse(key, SettingsCatalog.isSynced(key))
+            // I2P SAM 地址 / 端口是硬排除键（不进目录）；其余都是第 2 代目录项。
+            assertEquals(key, !key.startsWith("bt_i2p_sam_"), SettingsCatalog.isSynced(key))
         }
         assertEquals(SettingField.Kind.Integer(0, 65_535), SettingsCatalog.field("bt_max_connections")?.kind)
         assertEquals(SettingField.Kind.Integer(1, 4096), SettingsCatalog.field("bt_max_connections_per_torrent")?.kind)

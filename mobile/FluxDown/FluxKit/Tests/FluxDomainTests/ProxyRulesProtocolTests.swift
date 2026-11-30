@@ -99,13 +99,14 @@ struct ProxyRulesProtocolTests {
 
     // MARK: 读-改-写
 
+    /// `proxy_rules` 在同步目录里（`proxy.rules`，默认本机专属）：写入必须走 `agent.preferences.patch`，不再碰 `daemon.config.patch`。
     private final class FakePort: DaemonConfigPort {
         var server = DaemonConfigSnapshotDto(revision: 5, values: [:])
         var cache: DaemonConfigSnapshotDto?
-        var forcedConflicts = 0
-        var concurrent: [ProxyRule] = []
-        var patches: [(revision: UInt64, list: [ProxyRule])] = []
+        var preferencePatches: [(name: String, value: JSONValue, list: [ProxyRule])] = []
+        var configPatches = 0
         var fetches = 0
+        var legacy = false
 
         var cachedConfig: DaemonConfigSnapshotDto? { cache }
 
@@ -115,22 +116,19 @@ struct ProxyRulesProtocolTests {
         }
 
         func patchConfig(expectedRevision: UInt64, values: [String: String]) async throws(HostError) {
-            await Task.yield()
-            patches.append((expectedRevision, ProxyRule.parseList(values[ProxyRule.configKey])))
-            if forcedConflicts > 0 {
-                forcedConflicts -= 1
-                var current = ProxyRule.parseList(server.values[ProxyRule.configKey])
-                current.append(contentsOf: concurrent)
-                concurrent = []
-                server = DaemonConfigSnapshotDto(
-                    revision: server.revision + 1, values: [ProxyRule.configKey: try ProxyRule.encodeList(current)]
-                )
-                throw HostError(.conflict)
-            }
-            guard expectedRevision == server.revision else { throw HostError(.conflict) }
+            configPatches += 1
+            guard legacy else { throw HostError(.invalidArgument) }
             server = DaemonConfigSnapshotDto(revision: server.revision + 1, values: values)
-            // 真实宿主随后经快照 / 事件把写入回流到缓存。
-            cache = server
+        }
+
+        func usesLegacySyncCatalog() async -> Bool { legacy }
+
+        func patchSyncedPreference(name: String, value: JSONValue) async throws(HostError) {
+            await Task.yield()
+            let text = SettingsCatalog.wire(fromJSON: value)
+            preferencePatches.append((name, value, ProxyRule.parseList(text)))
+            // agent 代写 daemon 配置后，主机配置随之前进。
+            server = DaemonConfigSnapshotDto(revision: server.revision + 1, values: [ProxyRule.configKey: text ?? ""])
         }
 
         func seed(_ list: [ProxyRule]) throws {
@@ -150,10 +148,10 @@ struct ProxyRulesProtocolTests {
         try await writer.move(id: "a", by: -1)
         try await writer.move(id: "c", by: 1)
         try await writer.move(id: "missing", by: 1)
-        #expect(port.patches.isEmpty)
+        #expect(port.preferencePatches.isEmpty)
         try await writer.move(id: "a", by: 1)
         #expect(port.stored.map(\.id) == ["b", "a", "c"])
-        #expect(port.patches.count == 1)
+        #expect(port.preferencePatches.count == 1)
     }
 
     @Test func moveToOffsetFollowsOnMoveSemantics() async throws {
@@ -164,22 +162,50 @@ struct ProxyRulesProtocolTests {
         #expect(port.stored.map(\.id) == ["b", "c", "a"])
         try await writer.move(id: "a", toOffset: 0) // 拖到开头
         #expect(port.stored.map(\.id) == ["a", "b", "c"])
-        let before = port.patches.count
+        let before = port.preferencePatches.count
         try await writer.move(id: "b", toOffset: 2) // 原位（插入到 c 之前）→ 不写入
-        #expect(port.patches.count == before)
+        #expect(port.preferencePatches.count == before)
     }
 
-    @Test func conflictReplaysTheMoveOnTopOfTheLatestList() async throws {
+    @Test func writesGoThroughThePreferenceChannelUnderTheSyncKey() async throws {
         let port = FakePort()
         try port.seed(rules("a", "b"))
-        port.forcedConflicts = 1
-        port.concurrent = rules("other")
         let writer = ProxyRuleWriter(port: port)
         try await writer.move(id: "a", by: 1)
-        #expect(port.patches.count == 2)
-        #expect(port.patches[0].list.map(\.id) == ["b", "a"])
-        #expect(port.patches[1].revision == 6)
-        #expect(port.patches[1].list.map(\.id) == ["b", "a", "other"])
+        #expect(port.configPatches == 0)
+        let patch = try #require(port.preferencePatches.first)
+        #expect(patch.name == "proxy.rules")
+        guard case .string = patch.value else {
+            Issue.record("proxy.rules must be a JSON string")
+            return
+        }
+        #expect(patch.list.map(\.id) == ["b", "a"])
+    }
+
+    @Test func legacyHostWritesGoThroughDaemonConfigPatch() async throws {
+        // 旧主机的同步目录没有 `proxy.rules`：偏好通道只会把它存成本机偏好，必须直写 daemon 配置。
+        let port = FakePort()
+        port.legacy = true
+        try port.seed(rules("a", "b"))
+        let writer = ProxyRuleWriter(port: port)
+        try await writer.move(id: "a", by: 1)
+        #expect(port.preferencePatches.isEmpty)
+        #expect(port.configPatches == 1)
+        #expect(port.stored.map(\.id) == ["b", "a"])
+    }
+
+    @Test func staleCacheIsBypassedBecauseThePreferenceChannelHasNoRevisionCheck() async throws {
+        let port = FakePort()
+        try port.seed(rules("a", "b"))
+        let stale = port.cache
+        port.server = DaemonConfigSnapshotDto(
+            revision: 6, values: [ProxyRule.configKey: try ProxyRule.encodeList(rules("a", "b", "other"))]
+        )
+        port.cache = stale
+        let writer = ProxyRuleWriter(port: port)
+        try await writer.move(id: "a", by: 1)
+        #expect(port.fetches == 1)
+        #expect(port.preferencePatches[0].list.map(\.id) == ["b", "a", "other"])
         #expect(port.stored.map(\.id) == ["b", "a", "other"])
     }
 

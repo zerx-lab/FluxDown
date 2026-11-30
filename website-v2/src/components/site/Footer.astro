@@ -11,10 +11,10 @@ import {
   PLUGIN_INDEX_REPO,
   PLUGIN_SDK_NPM_URL,
   SNIFF_RULES_REPO,
-  THEMES_REPO,
   contributeGuidePath,
   githubUrl,
 } from "../../lib/ecosystem";
+import { PARTNERS } from "../../lib/partners";
 
 interface Props {
   lang: Lang;
@@ -58,7 +58,6 @@ const columns: { title: string; links: FooterLink[] }[] = [
       { label: t.contribute, path: contributeGuidePath(lang, CONTRIBUTE_OVERVIEW) },
       { label: t.mainRepo, path: GITHUB_URL, external: true },
       { label: t.pluginIndex, path: githubUrl(PLUGIN_INDEX_REPO), external: true },
-      { label: t.themeRepo, path: githubUrl(THEMES_REPO), external: true },
       { label: t.sniffRules, path: githubUrl(SNIFF_RULES_REPO), external: true },
       { label: t.pluginSdk, path: PLUGIN_SDK_NPM_URL, external: true },
     ],
@@ -82,12 +81,16 @@ const columns: { title: string; links: FooterLink[] }[] = [
       { label: t.codeSigning, path: "/code-signing" },
     ],
   },
+  {
+    title: t.friendLinks,
+    links: PARTNERS.map((p) => ({ label: common[lang].partners[p.key].name, path: p.url, external: true })),
+  },
 ];
 ---
 
 <footer class="site-footer frame">
   <div class="rule"></div>
-  <div class="grid grid-cols-2 gap-x-8 gap-y-10 px-[clamp(20px,4vw,56px)] pb-10 pt-16 sm:grid-cols-3 sm:gap-y-12 lg:grid-cols-[1.3fr_repeat(5,1fr)]">
+  <div class="grid grid-cols-2 gap-x-8 gap-y-10 px-[clamp(20px,4vw,56px)] pb-10 pt-16 sm:grid-cols-3 sm:gap-y-12 lg:grid-cols-[1.3fr_repeat(6,1fr)]">
     <div class="col-span-2 flex flex-col gap-5 sm:col-span-3 lg:col-span-1">
       <Logo size={26} />
       <p class="max-w-[30ch] text-[14px] leading-relaxed text-muted">{common[lang].brandTagline}</p>

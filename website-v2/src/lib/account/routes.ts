@@ -6,14 +6,19 @@
  * - CSRF：每个请求必须带 `X-Fluxdown-Account: 1`（跨站带自定义头必须过 CORS 预检，本站不应答预检），
  *   浏览器给出的 `Sec-Fetch-Site` 必须是 `same-origin`；会话 Cookie 另有 SameSite=Strict。
  */
+import { DOWNLOAD_PASS_SECRET } from "astro:env/server";
 import { failure, failureResponse, proxyJson, proxyNoContent, callUpstream } from "@/lib/cloud-proxy";
+import { issueMemberPass } from "@/lib/download-pass";
+import { isUnlimitedMember } from "@/lib/download-member";
 import { isRecord, pick } from "@/lib/is-record";
+import { trafficSourceField } from "@/lib/traffic-source";
 import { AI_ROUTES } from "./ai-routes";
+import { REFERRAL_ROUTES } from "./referral-routes";
 import {
   DEFAULT_MAX_BODY_BYTES, ROW_ID_RE, invalidUpstream, jsonInit, mapped, text, validationError, type Body, type Route,
 } from "./route-kit";
 import {
-  callAuthed, clearSession, parseTokens, webDevice, writeSession, REFRESH_COOKIE,
+  callAuthed, clearMemberPass, clearSession, parseTokens, webDevice, writeMemberPass, writeSession, REFRESH_COOKIE,
   type AccountContext, type CookieJar, type UpstreamResult,
 } from "./session";
 
@@ -99,7 +104,7 @@ const ACCOUNT_ROUTES: Route[] = [
       const email = text(body, "email", 254);
       const code = text(body, "code", 16);
       if (!email || !code) return validationError();
-      const res = await publicPost(ctx, "/api/v1/auth/code/verify", { email, code, ...webDevice(ctx.cookies) });
+      const res = await publicPost(ctx, "/api/v1/auth/code/verify", { email, code, ...webDevice(ctx.cookies), ...trafficSourceField(ctx.cookies) });
       return res.ok ? signIn(ctx.cookies, res.body) : failureResponse(res);
     },
   },
@@ -127,7 +132,7 @@ const ACCOUNT_ROUTES: Route[] = [
       const email = text(body, "email", 254);
       const code = text(body, "code", 16);
       if (!email || !code) return validationError();
-      const res = await publicPost(ctx, "/api/v1/auth/register/verify", { email, code, ...webDevice(ctx.cookies) });
+      const res = await publicPost(ctx, "/api/v1/auth/register/verify", { email, code, ...webDevice(ctx.cookies), ...trafficSourceField(ctx.cookies) });
       return res.ok ? signIn(ctx.cookies, res.body) : failureResponse(res);
     },
   },
@@ -270,9 +275,25 @@ const ACCOUNT_ROUTES: Route[] = [
       });
     },
   },
+  {
+    // 下载页打开时调用：会员（套餐能力 downloadUnlimited）拿 `/api/download` 的会员通行证，非会员清掉旧通行证。
+    method: "POST",
+    path: /^download-pass$/,
+    json: false,
+    async handle(ctx) {
+      const res = await callAuthed(ctx, "/api/v1/me", { method: "GET" });
+      if (!res.ok) return failureResponse(res);
+      if (DOWNLOAD_PASS_SECRET && isUnlimitedMember(res.body)) {
+        writeMemberPass(ctx.cookies, issueMemberPass(DOWNLOAD_PASS_SECRET, ctx.ip));
+        return proxyJson({ member: true });
+      }
+      clearMemberPass(ctx.cookies);
+      return proxyJson({ member: false });
+    },
+  },
 ];
 
-const ROUTES: Route[] = [...ACCOUNT_ROUTES, ...AI_ROUTES];
+const ROUTES: Route[] = [...ACCOUNT_ROUTES, ...REFERRAL_ROUTES, ...AI_ROUTES];
 
 /** CSRF 闸：自定义头（`simpleGet` 路由的 GET 免）+ `Sec-Fetch-Site`（浏览器给出时必须同源）。 */
 function crossSite(request: Request, route: Route): boolean {

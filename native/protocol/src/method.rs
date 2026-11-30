@@ -182,6 +182,8 @@ pub const DAEMON_PLUGIN_INSTALL_DEV: &str = "daemon.plugin.installDev";
 /// 重新加载 dev 插件（`{identity}`）：重读 manifest + 源码并校验，失败保留登记。
 pub const DAEMON_PLUGIN_RELOAD_DEV: &str = "daemon.plugin.reloadDev";
 pub const DAEMON_PLUGIN_UNINSTALL: &str = "daemon.plugin.uninstall";
+/// 无参 → `PluginRemovalsDto`：卸载留下的删除事实（云同步区分「用户卸载」与「本机缺失」）。
+pub const DAEMON_PLUGIN_REMOVALS: &str = "daemon.plugin.removals";
 pub const DAEMON_PLUGIN_MARKET_LIST: &str = "daemon.plugin.marketList";
 pub const DAEMON_PLUGIN_MARKET_INSTALL: &str = "daemon.plugin.marketInstall";
 /// 安装 FluxCloud 私有商店的包（`PluginInstallPrivateParams`）：agent 已校验 sha256 的 blob，
@@ -332,6 +334,26 @@ pub const AGENT_SYNC_DISABLE: &str = "agent.sync.disable";
 pub const AGENT_SYNC_NOW: &str = "agent.sync.now";
 /// `SyncLocalOnlyParams` → `SyncStatusDto`：把同步目录键设为本设备专属 / 恢复同步。
 pub const AGENT_SYNC_SET_LOCAL_ONLY: &str = "agent.sync.setLocalOnly";
+/// 无参 → `SyncStatusDto`：确认当前同步目录代次，新代次引入的项按目录默认值加入同步。
+pub const AGENT_SYNC_ACK_GENERATION: &str = "agent.sync.ackGeneration";
+/// 无参 → `SyncScopeDto`：同步范围树（组 → 项 → 成员），不含任何设置值。
+pub const AGENT_SYNC_SCOPE: &str = "agent.sync.scope";
+/// `SyncCollectionPolicyParams` → `SyncStatusDto`：集合的入站 / 删除策略。
+pub const AGENT_SYNC_SET_COLLECTION_POLICY: &str = "agent.sync.setCollectionPolicy";
+/// 无参 → `Vec<SyncPendingDto>`：待处理项（待补填凭据、等待授权、需要插件、批量删除待确认）。
+pub const AGENT_SYNC_PENDING: &str = "agent.sync.pending";
+/// `SyncAcceptPendingParams` → `SyncStatusDto`：处理一条待处理项（补填值 / 确认删除 / 保留）。
+pub const AGENT_SYNC_ACCEPT_PENDING: &str = "agent.sync.acceptPending";
+/// `SyncPendingIdParams` → `SyncStatusDto`：忽略一条待处理项（成员改为本机专属）。
+pub const AGENT_SYNC_DISMISS_PENDING: &str = "agent.sync.dismissPending";
+/// `SyncBulkParams` → `SyncBulkPlanDto`：以本机覆盖云端；`dryRun` 只返回清单。
+pub const AGENT_SYNC_OVERWRITE_CLOUD: &str = "agent.sync.overwriteCloud";
+/// `SyncBulkParams` → `SyncBulkPlanDto`：以云端恢复本机；`dryRun` 只返回清单。
+pub const AGENT_SYNC_RESTORE_FROM_CLOUD: &str = "agent.sync.restoreFromCloud";
+/// 无参 → `Vec<SyncHistoryEntryDto>`：最近应用到本机的云端变更（最多 100 条，不含值）。
+pub const AGENT_SYNC_HISTORY: &str = "agent.sync.history";
+/// `SyncHistoryRevertParams` → `SyncStatusDto`：撤销一条变更记录（恢复变更前的本机值并推送）。
+pub const AGENT_SYNC_REVERT: &str = "agent.sync.revert";
 /// FluxCloud 服务地址读取；正式构建 `editable=false`，地址恒为构建期固定值。
 pub const AGENT_CLOUD_ENDPOINT_GET: &str = "agent.cloud.endpointGet";
 /// 仅调试构建可用：覆盖/恢复 FluxCloud 服务地址，立即生效。
@@ -388,6 +410,14 @@ pub const AGENT_PRIVATE_PLUGIN_LIST: &str = "agent.privatePlugin.list";
 /// `PrivatePluginInstallRequest` → `InstalledPlugin`：download 票据 → 拉包 → sha256 钉住 →
 /// daemon blob → `daemon.plugin.installPrivate`。
 pub const AGENT_PRIVATE_PLUGIN_INSTALL: &str = "agent.privatePlugin.install";
+/// FluxCloud 主题市场：已上架主题 → `CloudThemeListDto`（公开，免登录）。
+pub const AGENT_CLOUD_THEME_LIST: &str = "agent.cloudTheme.list";
+/// `CloudThemeGetParams` → `CloudThemeContentDto`：已上架主题与其原文（公开，免登录）。
+pub const AGENT_CLOUD_THEME_GET: &str = "agent.cloudTheme.get";
+/// `CloudThemeShareParams` → `CloudThemeSubmissionDto`：把主题文件分享到云端（需登录，进入待审）。
+pub const AGENT_CLOUD_THEME_SHARE: &str = "agent.cloudTheme.share";
+/// 本人的分享与审核状态 → `CloudThemeMineDto`（未登录不发云请求）。
+pub const AGENT_CLOUD_THEME_MINE: &str = "agent.cloudTheme.mine";
 
 /// 云端推送状态 → `CloudNotifyStateDto`（读本机缓存；过期时后台刷新并经 `CloudNotifyChanged` 推送）。
 pub const AGENT_CLOUD_NOTIFY_GET: &str = "agent.cloudNotify.get";
@@ -644,6 +674,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_PLUGIN_INSTALL_DEV,
     DAEMON_PLUGIN_RELOAD_DEV,
     DAEMON_PLUGIN_UNINSTALL,
+    DAEMON_PLUGIN_REMOVALS,
     DAEMON_PLUGIN_MARKET_LIST,
     DAEMON_PLUGIN_MARKET_INSTALL,
     DAEMON_PLUGIN_INSTALL_PRIVATE,
@@ -739,6 +770,16 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_SYNC_DISABLE,
     AGENT_SYNC_NOW,
     AGENT_SYNC_SET_LOCAL_ONLY,
+    AGENT_SYNC_ACK_GENERATION,
+    AGENT_SYNC_SCOPE,
+    AGENT_SYNC_SET_COLLECTION_POLICY,
+    AGENT_SYNC_PENDING,
+    AGENT_SYNC_ACCEPT_PENDING,
+    AGENT_SYNC_DISMISS_PENDING,
+    AGENT_SYNC_OVERWRITE_CLOUD,
+    AGENT_SYNC_RESTORE_FROM_CLOUD,
+    AGENT_SYNC_HISTORY,
+    AGENT_SYNC_REVERT,
     AGENT_CLOUD_ENDPOINT_GET,
     AGENT_CLOUD_ENDPOINT_SET,
     AGENT_REMOTE_LIST,
@@ -771,6 +812,10 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_PLUGIN_FAVORITE_SET,
     AGENT_PRIVATE_PLUGIN_LIST,
     AGENT_PRIVATE_PLUGIN_INSTALL,
+    AGENT_CLOUD_THEME_LIST,
+    AGENT_CLOUD_THEME_GET,
+    AGENT_CLOUD_THEME_SHARE,
+    AGENT_CLOUD_THEME_MINE,
     AGENT_CLOUD_NOTIFY_GET,
     AGENT_CLOUD_NOTIFY_REFRESH,
     AGENT_CLOUD_NOTIFY_SET_REPORTING,

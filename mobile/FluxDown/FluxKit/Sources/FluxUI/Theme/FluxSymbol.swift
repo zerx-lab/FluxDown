@@ -88,6 +88,8 @@ public nonisolated enum FluxSymbol {
     /// FluxCloud（第三方云服务，不得用 `icloud*`）。
     public static let cloud = "cloud"
     public static let cloudFilled = "cloud.fill"
+    /// 云标记「仅本机」（该项不在此设备同步）。
+    public static let cloudOff = "cloud.slash"
     public static let lock = "lock"
     public static let key = "key"
 

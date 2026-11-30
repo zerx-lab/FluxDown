@@ -14,6 +14,7 @@ export default {
   validation_error: "請檢查您輸入的內容",
   wrong_password: "目前密碼錯誤",
   device_limit: "此帳號已達到裝置數量上限",
+  referral_code_taken: "This referral code is already taken — try another",
   ai_unavailable: "The AI assistant is unavailable right now, please try again later",
   ai_disabled: "Your plan doesn't include the AI assistant",
   ai_quota_exceeded: "You've used all of today's questions — come back tomorrow",

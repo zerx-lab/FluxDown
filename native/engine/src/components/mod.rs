@@ -14,6 +14,8 @@
 mod ffmpeg;
 #[cfg(feature = "components")]
 mod segmented;
+#[cfg(windows)]
+mod windows_path;
 mod ytdlp;
 
 pub use ffmpeg::*;
@@ -113,22 +115,25 @@ pub enum ComponentError {
 const FALLBACK_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
 #[cfg(all(unix, not(target_os = "macos")))]
 const FALLBACK_DIRS: &[&str] = &["/usr/local/bin"];
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 const FALLBACK_DIRS: &[&str] = &[];
 
-/// 扫描系统 PATH 寻找指定可执行文件（含 Windows 的 `.exe` 后缀由调用方带入）。
+/// 查找指定可执行文件（Windows 的 `.exe` 后缀由调用方带入）。
 ///
-/// PATH 扫描失败时，在类 Unix 平台回退探测 [`FALLBACK_DIRS`]（Homebrew 等
-/// 固定安装目录），不改变 PATH 内目录的优先级。
+/// 优先扫描进程继承的 PATH；Windows 未命中时读取最新的系统/用户 PATH，
+/// 类 Unix 未命中时才查找 Homebrew 等常用目录。
 pub fn find_in_path(binary_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH");
-    let path_dirs = path_var
-        .as_deref()
-        .map(std::env::split_paths)
-        .into_iter()
-        .flatten();
-    let fallback = FALLBACK_DIRS.iter().map(PathBuf::from);
-    find_in_dirs(path_dirs.chain(fallback), binary_name)
+    find_in_dirs(path_var.iter().flat_map(std::env::split_paths), binary_name)
+        .or_else(|| find_in_fallback_path(binary_name))
+}
+
+#[cfg(windows)]
+use windows_path::find as find_in_fallback_path;
+
+#[cfg(not(windows))]
+fn find_in_fallback_path(binary_name: &str) -> Option<PathBuf> {
+    find_in_dirs(FALLBACK_DIRS.iter().map(PathBuf::from), binary_name)
 }
 
 /// 按给定顺序在目录列表中查找第一个存在的 `dir/binary_name` 常规文件；

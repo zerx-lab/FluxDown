@@ -237,6 +237,7 @@ impl Render for PushView {
                     store: &self.store,
                     translator: &translator,
                     open_update_prompt: None,
+                    open_account: None,
                 };
                 // 云端关闭时没有可切换的目标，空态不显示「改用云端推送」。
                 let try_cloud: Option<WindowAction> = show_try_cloud(cloud_on).then(|| {

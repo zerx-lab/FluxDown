@@ -21,6 +21,8 @@ pub(crate) mod category_dialog;
 pub(crate) mod cloud_channel_dialog;
 pub(crate) mod cloud_dialogs;
 pub(crate) mod cloud_push;
+mod cloud_theme_dialog;
+mod cloud_theme_share;
 pub(crate) mod doctor;
 pub(crate) mod download;
 pub(crate) mod ed2k;
@@ -40,16 +42,19 @@ mod site_request_headers;
 mod site_user_agent_rules;
 mod sound;
 pub(crate) mod subscription;
+mod sync_mark;
 pub(crate) mod user_agent;
 mod user_agent_presets_dialog;
 pub(crate) mod webhook;
 pub(crate) mod webhook_dialog;
+mod webhook_sync;
 
 use fluxdown_protocol::{DaemonConfigKind, daemon_config_field};
 use fluxdown_ui_i18n::Translator;
 use gpui::{AnyView, App, Entity, ParentElement as _, SharedString};
 use gpui_component::Icon;
 
+use crate::push_view::WindowAction;
 use crate::store::SettingsStore;
 use crate::ui::{Control, SettingsPage, SettingsRow, SettingsSection, SettingsTab, meta_text};
 
@@ -59,6 +64,8 @@ pub(crate) struct SectionContext<'a> {
     pub translator: &'a Translator,
     /// 打开独立更新窗口；搜索索引等无宿主场景为 `None`。
     pub open_update_prompt: Option<crate::version_button::VersionHostAction>,
+    /// 跳转到账户页（登录）；账户页未注入或搜索索引等无宿主场景为 `None`。
+    pub open_account: Option<WindowAction>,
 }
 
 impl SectionContext<'_> {
@@ -77,11 +84,14 @@ impl SectionContext<'_> {
     pub(crate) fn daemon_switch(&self, key: &'static str) -> Control {
         let get = self.store();
         let set = self.store();
-        Control::switch(
-            move |cx: &App| get.read(cx).daemon_bool(key),
-            move |value, cx: &mut App| {
-                set.update(cx, |store, cx| store.set_daemon_bool(key, value, cx));
-            },
+        self.synced(
+            key,
+            Control::switch(
+                move |cx: &App| get.read(cx).daemon_bool(key),
+                move |value, cx: &mut App| {
+                    set.update(cx, |store, cx| store.set_daemon_bool(key, value, cx));
+                },
+            ),
         )
     }
 
@@ -97,26 +107,29 @@ impl SectionContext<'_> {
             Some(DaemonConfigKind::Float { min }) => (min, f64::MAX, true),
             _ => (f64::MIN, f64::MAX, false),
         };
-        Control::number(
-            min,
-            max,
-            step,
-            move |cx: &App| {
-                if float {
-                    get.read(cx).daemon_f64(key)
-                } else {
-                    get.read(cx).daemon_i64(key) as f64
-                }
-            },
-            move |value, cx: &mut App| {
-                set.update(cx, |store, cx| {
+        self.synced(
+            key,
+            Control::number(
+                min,
+                max,
+                step,
+                move |cx: &App| {
                     if float {
-                        store.set_daemon_f64(key, value, cx);
+                        get.read(cx).daemon_f64(key)
                     } else {
-                        store.set_daemon_i64(key, value.round() as i64, cx);
+                        get.read(cx).daemon_i64(key) as f64
                     }
-                });
-            },
+                },
+                move |value, cx: &mut App| {
+                    set.update(cx, |store, cx| {
+                        if float {
+                            store.set_daemon_f64(key, value, cx);
+                        } else {
+                            store.set_daemon_i64(key, value.round() as i64, cx);
+                        }
+                    });
+                },
+            ),
         )
     }
 
@@ -131,12 +144,15 @@ impl SectionContext<'_> {
     fn daemon_text_input(&self, key: &'static str, secret: bool) -> Control {
         let get = self.store();
         let set = self.store();
-        Control::text_input(
-            secret,
-            move |cx: &App| SharedString::from(get.read(cx).daemon_str(key)),
-            move |value: SharedString, cx: &mut App| {
-                set.update(cx, |store, cx| store.set_daemon(key, value.to_string(), cx));
-            },
+        self.synced(
+            key,
+            Control::text_input(
+                secret,
+                move |cx: &App| SharedString::from(get.read(cx).daemon_str(key)),
+                move |value: SharedString, cx: &mut App| {
+                    set.update(cx, |store, cx| store.set_daemon(key, value.to_string(), cx));
+                },
+            ),
         )
     }
 
@@ -148,12 +164,15 @@ impl SectionContext<'_> {
     ) -> Control {
         let get = self.store();
         let set = self.store();
-        Control::dropdown(
-            options,
-            move |cx: &App| SharedString::from(get.read(cx).daemon_str(key)),
-            move |value: SharedString, cx: &mut App| {
-                set.update(cx, |store, cx| store.set_daemon(key, value.to_string(), cx));
-            },
+        self.synced(
+            key,
+            Control::dropdown(
+                options,
+                move |cx: &App| SharedString::from(get.read(cx).daemon_str(key)),
+                move |value: SharedString, cx: &mut App| {
+                    set.update(cx, |store, cx| store.set_daemon(key, value.to_string(), cx));
+                },
+            ),
         )
     }
 
@@ -180,24 +199,30 @@ impl SectionContext<'_> {
     pub(crate) fn pref_switch(&self, key: &'static str, default: bool) -> Control {
         let get = self.store();
         let set = self.store();
-        Control::switch(
-            move |cx: &App| get.read(cx).pref_bool(key, default),
-            move |value, cx: &mut App| {
-                set.update(cx, |store, cx| store.set_pref_bool(key, value, cx));
-            },
+        self.synced(
+            key,
+            Control::switch(
+                move |cx: &App| get.read(cx).pref_bool(key, default),
+                move |value, cx: &mut App| {
+                    set.update(cx, |store, cx| store.set_pref_bool(key, value, cx));
+                },
+            ),
         )
     }
 
     pub(crate) fn pref_input(&self, key: &'static str, default: &'static str) -> Control {
         let get = self.store();
         let set = self.store();
-        Control::input(
-            move |cx: &App| SharedString::from(get.read(cx).pref_str(key, default)),
-            move |value: SharedString, cx: &mut App| {
-                set.update(cx, |store, cx| {
-                    store.set_pref_str(key, value.to_string(), cx)
-                });
-            },
+        self.synced(
+            key,
+            Control::input(
+                move |cx: &App| SharedString::from(get.read(cx).pref_str(key, default)),
+                move |value: SharedString, cx: &mut App| {
+                    set.update(cx, |store, cx| {
+                        store.set_pref_str(key, value.to_string(), cx)
+                    });
+                },
+            ),
         )
     }
 
@@ -209,14 +234,17 @@ impl SectionContext<'_> {
     ) -> Control {
         let get = self.store();
         let set = self.store();
-        Control::dropdown(
-            options,
-            move |cx: &App| SharedString::from(get.read(cx).pref_str(key, default)),
-            move |value: SharedString, cx: &mut App| {
-                set.update(cx, |store, cx| {
-                    store.set_pref_str(key, value.to_string(), cx)
-                });
-            },
+        self.synced(
+            key,
+            Control::dropdown(
+                options,
+                move |cx: &App| SharedString::from(get.read(cx).pref_str(key, default)),
+                move |value: SharedString, cx: &mut App| {
+                    set.update(cx, |store, cx| {
+                        store.set_pref_str(key, value.to_string(), cx)
+                    });
+                },
+            ),
         )
     }
 

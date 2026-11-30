@@ -78,7 +78,6 @@ export const common = defineMessages("common", {
       openSource: "Open Source",
       mainRepo: "FluxDown",
       pluginIndex: "Plugin index",
-      themeRepo: "Theme market",
       sniffRules: "Sniffing rules",
       pluginSdk: "Plugin SDK",
       contribute: "How to contribute",
@@ -92,6 +91,7 @@ export const common = defineMessages("common", {
       apiDocs: "API Reference",
       faq: "FAQ",
       codeSigning: "Code Signing",
+      friendLinks: "Friends",
       securityAlert: "Security Notice",
       announcements: "Announcements",
       feedback: "Feedback",
@@ -106,6 +106,18 @@ export const common = defineMessages("common", {
       status: "All systems local",
       copyright: (year: number) => `© ${year} zerx-lab`,
       icp: "京ICP备2026039441号-3",
+    },
+    partners: {
+      eyebrow: "Friends of FluxDown",
+      title: "More good software we recommend",
+      guoheview: {
+        name: "GuoheView",
+        desc: "Fast, ad-free image viewer for Windows. Opens the first image in 0.1 s; supports RAW formats like ARW, CR3, NEF and DNG.",
+      },
+      hexhub: {
+        name: "HexHub",
+        desc: "All-in-one DevOps client: databases, SSH, SFTP, Docker and AI workflows across desktop and mobile.",
+      },
     },
     actions: {
       download: "Download",
@@ -197,7 +209,6 @@ export const common = defineMessages("common", {
       openSource: "开源",
       mainRepo: "FluxDown",
       pluginIndex: "插件索引",
-      themeRepo: "主题市场",
       sniffRules: "嗅探规则",
       pluginSdk: "插件 SDK",
       contribute: "如何参与贡献",
@@ -211,6 +222,7 @@ export const common = defineMessages("common", {
       apiDocs: "API 参考",
       faq: "常见问题",
       codeSigning: "代码签名",
+      friendLinks: "友情链接",
       securityAlert: "安全公告",
       announcements: "公告",
       feedback: "反馈",
@@ -225,6 +237,18 @@ export const common = defineMessages("common", {
       status: "一切都在本地运行",
       copyright: (year: number) => `© ${year} zerx-lab`,
       icp: "京ICP备2026039441号-3",
+    },
+    partners: {
+      eyebrow: "友情推荐",
+      title: "我们推荐的好软件",
+      guoheview: {
+        name: "果核看图",
+        desc: "Windows 上的极速看图软件，0.1 秒打开首图，支持 ARW、CR3、NEF、DNG 等 RAW 格式，干净无广告。",
+      },
+      hexhub: {
+        name: "HexHub",
+        desc: "一体化开发运维客户端：数据库管理、SSH、SFTP、Docker 与 AI 工作流，桌面与移动六端通用。",
+      },
     },
     actions: {
       download: "下载",

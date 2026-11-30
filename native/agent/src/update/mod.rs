@@ -20,6 +20,7 @@
 mod automatic;
 mod download;
 pub(crate) mod install;
+mod member;
 mod release;
 pub mod restart;
 #[cfg(windows)]
@@ -41,6 +42,8 @@ use tokio_util::sync::CancellationToken;
 
 use self::download::{DownloadError, DownloadSpec, discard_partial, download_verified};
 pub use self::install::InstallTarget;
+pub(crate) use self::member::DOWNLOAD_UNLIMITED;
+pub use self::member::{MemberCredentials, MemberTokenSource};
 use self::release::{
     ChangelogResponse, ComponentRelease, Endpoint, RELEASE_PAGE_URL, RawRelease,
     checksum_file_names, find_checksum, normalize_channel,
@@ -68,6 +71,8 @@ pub struct UpdateParts {
     pub(crate) target: InstallTarget,
     /// 宿主自身下载的统一出口（daemon 的全局代理与插件改写）。
     pub egress: Egress,
+    /// 更新包请求附带的会员凭据（官方云端会员不受官网下载镜像流量限制）。
+    pub member: MemberCredentials,
     /// 安装成功后触发完全退出（带重启语义）。
     pub request_restart: Box<dyn Fn() + Send + Sync>,
 }
@@ -94,6 +99,8 @@ pub struct DelegatedParts {
     pub user_agent_product: &'static str,
     /// 宿主自身下载的统一出口；本机主机未运行时退回系统默认网络。
     pub egress: Egress,
+    /// 更新包请求附带的会员凭据；本机主机未运行时没有。
+    pub member: MemberCredentials,
 }
 
 /// 状态发布与安装执行的宿主差异。
@@ -172,6 +179,7 @@ pub struct UpdateService {
     target: InstallTarget,
     endpoint: Endpoint,
     egress: Egress,
+    member: MemberCredentials,
     api_http: EgressClient,
     download_http: EgressClient,
     core: Mutex<Core>,
@@ -230,6 +238,7 @@ impl UpdateService {
             data_dir,
             target: unsupported_target(),
             egress,
+            member: MemberCredentials::none(),
             request_restart: Box::new(|| {}),
         })
     }
@@ -256,6 +265,7 @@ impl UpdateService {
             endpoint,
             parts.user_agent_product,
             parts.egress,
+            parts.member,
         )
     }
 
@@ -271,9 +281,11 @@ impl UpdateService {
             endpoint,
             "fluxdown-agent",
             parts.egress,
+            parts.member,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         host: Host,
         data_dir: &Path,
@@ -282,6 +294,7 @@ impl UpdateService {
         endpoint: Endpoint,
         product: &str,
         egress: Egress,
+        member: MemberCredentials,
     ) -> Self {
         let user_agent = format!("{product}/{current_version}");
         let api_agent = user_agent.clone();
@@ -306,6 +319,7 @@ impl UpdateService {
             target,
             endpoint,
             egress,
+            member,
             api_http,
             download_http,
             core: Mutex::new(Core {
@@ -808,15 +822,23 @@ impl UpdateService {
         let plan = self.egress.plan(&url, true).await;
         let http = self.download_http.get(&plan.network).await?;
         let dir = self.version_dir(&candidate.version);
+        // 会员凭据只随官方站点的原地址发送，插件改写的来源不带。
+        let authorization = self.member.authorization().await;
         let mut last_error = None;
         for attempt in plan.attempts() {
             if last_error.is_some() {
                 // 换来源：不把上一来源的残片接到这一来源上。
                 discard_partial(&dir, &candidate.asset_name).await?;
             }
+            let headers = match &authorization {
+                Some(header) if attempt.plugin.is_none() && attempt.headers.is_empty() => {
+                    std::slice::from_ref(header)
+                }
+                _ => attempt.headers.as_slice(),
+            };
             let spec = DownloadSpec {
                 url: &attempt.url,
-                headers: &attempt.headers,
+                headers,
                 dir: &dir,
                 name: &candidate.asset_name,
                 size: candidate.size,
@@ -1278,6 +1300,7 @@ mod tests {
                 manual_reason,
             },
             egress: Egress::system_default(),
+            member: MemberCredentials::none(),
             request_restart: Box::new(|| {}),
         };
         Arc::new(UpdateService::with_version(
@@ -1317,15 +1340,19 @@ mod tests {
 
     /// 官网形状的移动端发布：`mobile.assets` 只有 arm64 分包，`SHA256SUMS-mobile.txt` 带其校验和。
     async fn mobile_site(version: &'static str) -> String {
-        mobile_site_live(Arc::new(Mutex::new(version))).await
+        mobile_site_live(Arc::new(Mutex::new(version)), Arc::default()).await
     }
 
     fn mobile_apk(version: &str) -> String {
         format!("FluxDown-{version}-android-arm64-v8a.apk")
     }
 
-    /// 同上，发布版本可在测试中途更换（模拟常驻期间出了新版）。
-    async fn mobile_site_live(version: Arc<Mutex<&'static str>>) -> String {
+    /// 同上，发布版本可在测试中途更换（模拟常驻期间出了新版）；`authorizations` 记下每次安装包请求的
+    /// `Authorization` 头（没带记空串）。
+    async fn mobile_site_live(
+        version: Arc<Mutex<&'static str>>,
+        authorizations: Arc<Mutex<Vec<String>>>,
+    ) -> String {
         use sha2::Digest;
         let digest = hex::encode(sha2::Sha256::digest(APK));
         let release_version = version.clone();
@@ -1358,9 +1385,18 @@ mod tests {
             .route(
                 "/api/download/{name}",
                 get(
-                    move |axum::extract::Path(name): axum::extract::Path<String>| {
+                    move |axum::extract::Path(name): axum::extract::Path<String>,
+                          headers: axum::http::HeaderMap| {
                         let apk = mobile_apk(*version.lock().unwrap());
                         let sums = format!("{digest}  {apk}\n");
+                        if name == apk {
+                            let authorization = headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|value| value.to_str().ok())
+                                .unwrap_or_default()
+                                .to_owned();
+                            authorizations.lock().unwrap().push(authorization);
+                        }
                         async move {
                             if name == "SHA256SUMS-mobile.txt" {
                                 Ok(sums.into_bytes())
@@ -1381,7 +1417,7 @@ mod tests {
     async fn ready_package_is_superseded_only_by_newer_release() {
         let dir = temp_dir();
         let version = Arc::new(Mutex::new("2.0.0"));
-        let base = mobile_site_live(version.clone()).await;
+        let base = mobile_site_live(version.clone(), Arc::default()).await;
         let (service, _delegate) = delegated(
             &dir,
             "1.0.0",
@@ -1452,6 +1488,7 @@ mod tests {
                 delegate: delegate.clone(),
                 user_agent_product: "fluxdown-test",
                 egress: Egress::system_default(),
+                member: MemberCredentials::none(),
             },
             endpoint,
         );
@@ -1556,7 +1593,7 @@ mod tests {
     }
 
     /// 插件给出的改写来源（如 GitHub 加速）内容不符：回退原地址，安装的仍是官方校验和对应的包；
-    /// 版本清单与校验和（非 `verifiedPayload`）不交给插件。
+    /// 版本清单与校验和（非 `verifiedPayload`）不交给插件。会员凭据只随官方原地址发送，插件来源拿不到。
     #[tokio::test]
     async fn tampered_plugin_route_falls_back_to_the_official_package() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1584,13 +1621,24 @@ mod tests {
             }
         }
 
+        struct Member;
+
+        #[async_trait::async_trait]
+        impl MemberTokenSource for Member {
+            async fn member_token(&self) -> Option<String> {
+                Some("member-token".to_owned())
+            }
+        }
+
         let dir = temp_dir();
-        let base = mobile_site("2.0.0").await;
+        let official_auth = Arc::new(Mutex::new(Vec::new()));
+        let base = mobile_site_live(Arc::new(Mutex::new("2.0.0")), official_auth.clone()).await;
         let mirror_hits = Arc::new(AtomicUsize::new(0));
         let hits = mirror_hits.clone();
         let mirror = serve(Router::new().route(
             "/pkg",
-            get(move || {
+            get(move |headers: axum::http::HeaderMap| {
+                assert!(!headers.contains_key(axum::http::header::AUTHORIZATION));
                 hits.fetch_add(1, Ordering::SeqCst);
                 async { b"tampered bytes".to_vec() }
             }),
@@ -1607,6 +1655,7 @@ mod tests {
                 delegate: delegate.clone(),
                 user_agent_product: "fluxdown-test",
                 egress: Egress::dynamic(move || Some(source.clone())),
+                member: MemberCredentials::fixed(Arc::new(Member)),
             },
             Endpoint::with_bases(&[&base], true, FALLBACK_STAGGER),
         ));
@@ -1620,6 +1669,7 @@ mod tests {
         let (package, _) = delegate.installs.lock().unwrap()[0].clone();
         assert_eq!(std::fs::read(package).unwrap(), APK);
         assert_eq!(mirror_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(*official_auth.lock().unwrap(), ["Bearer member-token"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

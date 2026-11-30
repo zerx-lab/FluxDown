@@ -510,6 +510,14 @@ public protocol DaemonConfigPort: AnyObject {
     func fetchConfig() async throws(HostError) -> DaemonConfigSnapshotDto
     /// `daemon.config.patch`：revision 不符抛 `.conflict`。
     func patchConfig(expectedRevision: UInt64, values: [String: String]) async throws(HostError)
+    /// `agent.preferences.patch`（同步键名 + JSON 值）：同步目录里的 daemon 键必须走这条通道（agent 才能标脏并推送）。
+    func patchSyncedPreference(name: String, value: JSONValue) async throws(HostError)
+    /// 主机的同步目录是否停在第 1 代（不支持 `agent.sync.scope`）：第 2 代同步键在它上面必须走 `daemon.config.patch`。
+    func usesLegacySyncCatalog() async -> Bool
+}
+
+public extension DaemonConfigPort {
+    func usesLegacySyncCatalog() async -> Bool { false }
 }
 
 /// 读-改-写 JSON 数组型配置键（AGENTS.md §5：写入始终基于最新配置重算，冲突时重读并重放）。
@@ -552,7 +560,14 @@ public final class DaemonConfigListWriter<Element> {
 
     private func perform(_ transform: @MainActor ([Element]) -> [Element]?) async -> Result<Void, HostError> {
         do throws(HostError) {
-            var config = port.cachedConfig
+            // 同步目录里的键走偏好通道：没有 revision 校验，每次都读最新配置再算，避免基于缓存回写。
+            // 第 2 代键在旧主机（目录停在第 1 代）上不在同步目录里：改走 `daemon.config.patch`。
+            var syncName = SettingsCatalog.daemonSyncNames[key]
+            if let name = syncName, SettingsCatalog.generation2SyncKeys.contains(name),
+               await port.usesLegacySyncCatalog() {
+                syncName = nil
+            }
+            var config = syncName == nil ? port.cachedConfig : nil
             var attempt = 0
             while true {
                 let current: DaemonConfigSnapshotDto
@@ -565,6 +580,10 @@ public final class DaemonConfigListWriter<Element> {
                     return .success(())
                 }
                 let encoded = try encode(next)
+                if let syncName {
+                    try await port.patchSyncedPreference(name: syncName, value: .string(encoded))
+                    return .success(())
+                }
                 do throws(HostError) {
                     try await port.patchConfig(expectedRevision: current.revision, values: [key: encoded])
                     return .success(())

@@ -5231,6 +5231,10 @@ fn spawn_worker(
                 cancel: seg_cancel.clone(),
             });
             let seg_started = Instant::now();
+            // CDN 加速网络：SYS 租约记录本次实际连接的对端（未开启采样时不分配）。
+            let sys_peer = nodes
+                .sys_sampling()
+                .then(|| StdMutex::new(None::<crate::cdn::node_pool::SysPeer>));
 
             let result = do_segment_with_retry(
                 &task_id,
@@ -5252,6 +5256,7 @@ fn spawn_worker(
                 ),
                 !lease.is_attributable(),
                 lease.client(),
+                sys_peer.as_ref(),
                 &seg_cancel,
                 &conn_sensitive,
                 &reconnect_hostile,
@@ -5297,7 +5302,19 @@ fn spawn_worker(
             // 健康度回报：成功为未实测的节点提供初值（≥256KB 段），失败降权/踢除。
             // 取消不回报（非节点信号）。归还（并发额度）由 lease Drop 承担。
             match &result {
-                Ok(_) => nodes.report(&lease, transferred, seg_started.elapsed(), Ok(())),
+                Ok(_) => {
+                    nodes.report(&lease, transferred, seg_started.elapsed(), Ok(()));
+                    if let Some(cell) = &sys_peer
+                        && let Ok(peer) = cell.lock()
+                    {
+                        nodes.record_sys_sample(
+                            &lease,
+                            peer.as_ref(),
+                            transferred,
+                            seg_started.elapsed(),
+                        );
+                    }
+                }
                 Err(DownloadError::Cancelled) => {}
                 Err(e) => nodes.report(&lease, 0, seg_started.elapsed(), Err(e)),
             }
@@ -5459,6 +5476,8 @@ async fn do_segment_with_retry(
     fast_release: bool,
     sys_lease: bool,
     client: &Client,
+    // SYS 租约的对端记录格（CDN 加速网络采样开启时为 Some）。
+    sys_peer: Option<&StdMutex<Option<crate::cdn::node_pool::SysPeer>>>,
     cancel: &CancellationToken,
     conn_sensitive: &AtomicBool,
     reconnect_hostile: &AtomicBool,
@@ -5500,6 +5519,7 @@ async fn do_segment_with_retry(
             no_range,
             sys_lease,
             client,
+            sys_peer,
             cancel,
             conn_sensitive,
             reconnect_hostile,
@@ -5728,6 +5748,7 @@ async fn do_segment(
     // 自身的问题，不得学习成任务级 conn_sensitive 或 24h 域名单连接缓存。
     sys_lease: bool,
     client: &Client,
+    sys_peer: Option<&StdMutex<Option<crate::cdn::node_pool::SysPeer>>>,
     cancel: &CancellationToken,
     conn_sensitive: &AtomicBool,
     reconnect_hostile: &AtomicBool,
@@ -5899,6 +5920,18 @@ async fn do_segment(
     };
     let resp = resp.error_for_status()?;
     spec.confirm(&used);
+    // 记录 SYS 租约实际连接的 HTTPS 对端（域名取跟随重定向后的最终 URL）。
+    if sys_lease
+        && let Some(cell) = sys_peer
+        && resp.url().scheme() == "https"
+        && let (Some(host), Some(addr)) = (resp.url().domain(), resp.remote_addr())
+        && let Ok(mut slot) = cell.lock()
+    {
+        *slot = Some(crate::cdn::node_pool::SysPeer {
+            host: host.to_owned(),
+            ip: addr.ip(),
+        });
+    }
     spec.persist_confirmed_ua(&used, db, task_id).await;
     if reuse_redirect && direct.is_none() && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         request_path.learn_redirect(url, resp.url().as_str());

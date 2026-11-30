@@ -8,6 +8,7 @@ import { PlanBadge, PlanRibbon } from "./PlanBadge";
 import { isCard, planBrief } from "./plans";
 import WebPurchase from "./WebPurchase";
 import type { CloudPlan } from "./types";
+import { readReferralLink } from "./referralLink";
 import { withBase } from "@/lib/base";
 
 interface Props {
@@ -30,10 +31,17 @@ const LG_GRID: Record<number, string> = { 2: "lg:grid-cols-2", 3: "lg:grid-cols-
 /**
  * Plan columns: the always-free desktop app first, then the live FluxCloud catalog.
  * Catalog failures degrade silently to static placeholder cards (price TBD), as before.
+ * Promo link `?ref=<CODE>&plan=<planCode>`: `ref` is stashed for the purchase dialog; `plan` auto-opens that
+ * plan's dialog once the catalog is ready (only if it is paid and purchasable).
  */
 export default function PricingPlans({ lang, downloadHref, sourceHref }: Props) {
   const t = pricing[lang].plans;
   const [catalog, setCatalog] = useState<Catalog>({ state: "loading" });
+  const [linkPlan, setLinkPlan] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLinkPlan(readReferralLink().plan);
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -58,7 +66,7 @@ export default function PricingPlans({ lang, downloadHref, sourceHref }: Props) 
   if (catalog.state === "loading") {
     cells.push(<SkeletonCell key="s1" label={t.loading} />, <SkeletonCell key="s2" label={t.loading} />);
   } else if (catalog.state === "ready") {
-    for (const plan of catalog.plans.filter((p) => !isCard(p))) cells.push(<CloudPlanCell key={plan.code} plan={plan} lang={lang} />);
+    for (const plan of catalog.plans.filter((p) => !isCard(p))) cells.push(<CloudPlanCell key={plan.code} plan={plan} lang={lang} autoOpen={plan.code === linkPlan} />);
   } else {
     cells.push(
       <PlanShell key="fb-free" tag={t.cloudTag} name={t.fallback.freeName} price={t.free} desc={t.fallback.freeDesc} />,
@@ -108,7 +116,7 @@ export default function PricingPlans({ lang, downloadHref, sourceHref }: Props) 
         <div className="fig mt-5">
           <div className="cells grid-cols-1 md:grid-cols-2 lg:grid-cols-3">
             {cards.map((plan) => (
-              <CloudPlanCell key={plan.code} plan={plan} lang={lang} />
+              <CloudPlanCell key={plan.code} plan={plan} lang={lang} autoOpen={plan.code === linkPlan} />
             ))}
           </div>
         </div>
@@ -144,7 +152,7 @@ function AppCell({ lang, downloadHref, sourceHref }: Props) {
   );
 }
 
-function CloudPlanCell({ plan, lang }: { plan: CloudPlan; lang: Lang }) {
+function CloudPlanCell({ plan, lang, autoOpen }: { plan: CloudPlan; lang: Lang; autoOpen?: boolean }) {
   const t = pricing[lang].plans;
   const c = plan.campaign;
   const stage = c ? c.stages[c.currentStageIndex] : null;
@@ -182,7 +190,7 @@ function CloudPlanCell({ plan, lang }: { plan: CloudPlan; lang: Lang }) {
         (plan.purchasable !== false ? (
           <>
             {/* USDT checkout hidden on the mainland-filed site (crypto payments are not allowed in mainland China); FluxCloud still supports it. */}
-            <WebPurchase plan={planBrief(plan)} lang={lang} />
+            <WebPurchase plan={planBrief(plan)} lang={lang} autoOpen={autoOpen} />
             <p className="mt-2.5 text-center text-xs text-subtle">{t.buyInApp}</p>
           </>
         ) : (

@@ -27,8 +27,10 @@ pub mod node_pool;
 pub mod resolver;
 pub mod telemetry;
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use reqwest::Client;
@@ -46,6 +48,24 @@ pub const MAX_NODES_LIMIT: usize = 8;
 /// TCP connect 预筛的单 IP 超时。
 const CONNECT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// CDN 加速网络（config `cdn_crowd_enabled`，默认开）：众包测速采样上报与云端
+/// hints 查询的进程级开关。与 config 默认值一致取 `true`；宿主启动时按配置改写。
+static CROWD_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// CDN 加速网络当前是否开启。
+pub fn crowd_enabled() -> bool {
+    CROWD_ENABLED.load(Ordering::Relaxed)
+}
+
+/// 切换 CDN 加速网络。由开变关时清空内存与已持久化的待上传样本（关闭即
+/// 撤回尚未上报的数据）。
+pub fn set_crowd_enabled(enabled: bool, db: &Db) {
+    let was = CROWD_ENABLED.swap(enabled, Ordering::Relaxed);
+    if was && !enabled {
+        telemetry::discard(db);
+    }
+}
+
 /// 任务级聚合输入——manager 在任务起飞时按全局设置与任务上下文折算。
 ///
 /// `enabled` 已折算三个 manager 侧条件：全局开关 && 任务/全局均无代理 &&
@@ -53,6 +73,10 @@ const CONNECT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone, Default)]
 pub struct CdnTaskInput {
     pub enabled: bool,
+    /// CDN 加速网络在本任务可用：开关开 && 无有效代理 && 未忽略 TLS 错误。
+    /// 为真时直连 SYS 路径的分段吞吐上报、拉取云端 hints；`enabled` 为假时
+    /// 若云端对该域名有推荐节点，则以「推荐节点 + SYS」辅助聚合。
+    pub crowd: bool,
     /// 钉定节点数上限（SYS 兜底节点不计入）。**0 = 自动**：按文件大小与
     /// 并发连接数在 [`finish_pool`] 里经 [`auto_max_nodes`] 推导。
     pub max_nodes: usize,
@@ -93,11 +117,13 @@ pub struct AggregationOutcome {
     /// connect 预筛存活的候选（按 hints 重排序、截断硬上限）。
     alive: Vec<IpAddr>,
     /// 每个候选 IP 的解析来源（`resolver::CandidateSet::origins`）。
-    origins: std::collections::HashMap<IpAddr, String>,
+    origins: HashMap<IpAddr, String>,
     /// 去重候选 IP 总数（预筛前）。
     candidates: usize,
     /// 预筛存活总数（截断前）。
     alive_total: usize,
+    /// 辅助模式下云端无可用推荐节点：静默退单节点池（不发事件）。
+    skipped: bool,
 }
 
 /// 后台候选聚合任务的句柄（与 probe 并行执行，不增加起飞延迟）。
@@ -120,7 +146,7 @@ fn aggregation_gates_open(
     input: &CdnTaskInput,
     range_verified: bool,
 ) -> Option<(String, u16)> {
-    if !input.enabled || !range_verified {
+    if !(input.enabled || input.crowd) || !range_verified {
         return None;
     }
     let parsed = reqwest::Url::parse(url).ok()?;
@@ -148,7 +174,13 @@ fn aggregation_gates_open(
 /// TCP connect 预筛：并发探测候选，保序返回存活者，并采遥测样本
 /// （连接耗时/死活，P2）。死 IP（连不通/超时）被剔除；本机无 v6 路由时
 /// AAAA 候选在此天然过滤。
-async fn probe_alive(host: &str, ips: Vec<IpAddr>, port: u16, db: &Db) -> Vec<IpAddr> {
+async fn probe_alive(
+    host: &str,
+    ips: Vec<IpAddr>,
+    origins: &HashMap<IpAddr, String>,
+    port: u16,
+    db: &Db,
+) -> Vec<IpAddr> {
     let futs = ips.into_iter().map(|ip| async move {
         let started = std::time::Instant::now();
         let connect = tokio::net::TcpStream::connect(SocketAddr::new(ip, port));
@@ -161,7 +193,8 @@ async fn probe_alive(host: &str, ips: Vec<IpAddr>, port: u16, db: &Db) -> Vec<Ip
     let results = futures_util::future::join_all(futs).await;
     let mut alive = Vec::new();
     for (ip, ok, connect_ms) in results {
-        telemetry::record_connect(host, ip, connect_ms, ok, db);
+        let origin = origins.get(&ip).map_or("", String::as_str);
+        telemetry::record_connect(host, ip, connect_ms, ok, origin, db);
         if ok {
             alive.push(ip);
         }
@@ -171,6 +204,12 @@ async fn probe_alive(host: &str, ips: Vec<IpAddr>, port: u16, db: &Db) -> Vec<Ip
 
 /// 任务起飞时发起候选聚合（解析 + hints 先验 + connect 预筛），与 meta
 /// probe 并行。静态门控不通过 → `None`（调用方最终走 [`NodePool::single`]）。
+///
+/// 两种模式：
+/// - **多 CDN**（`input.enabled`）：多来源解析全部候选，hints 只重排；
+/// - **辅助**（仅 `input.crowd`）：先查 hints，无推荐 → 不解析不探测、静默退
+///   单节点；有推荐 → 只取「本地解析出 ∩ 云端推荐」的节点（按推荐顺序），
+///   未被本地解析出的 hint IP 绝不引入。
 pub fn spawn_aggregation(
     url: &str,
     input: &CdnTaskInput,
@@ -185,26 +224,61 @@ pub fn spawn_aggregation(
     let task_id = task_id.to_string();
     let spawn_host = host.clone();
     let db = db.clone();
+    let multi = input.enabled;
+    let crowd = input.crowd;
     let handle = tokio::spawn(async move {
-        // 多来源解析与云端 hints（P2 排序先验）并发拉取。
-        let (set, hint_ips) = futures_util::join!(
-            resolver::resolve_candidates(&spawn_host, port),
-            hints::fetch_hints(&spawn_host)
-        );
-        if set.ips.len() < 2 {
-            return AggregationOutcome {
-                candidates: set.ips.len(),
-                ..Default::default()
-            };
-        }
-        // hints 只重排（热门节点优先被预筛/早期租约探索），绝不增删候选。
+        let (set, hint_ips) = if multi {
+            // 多来源解析与云端 hints（P2 排序先验）并发拉取。
+            futures_util::join!(resolver::resolve_candidates(&spawn_host, port), async {
+                if crowd {
+                    hints::fetch_hints(&spawn_host).await
+                } else {
+                    Vec::new()
+                }
+            })
+        } else {
+            let hint_ips = hints::fetch_hints(&spawn_host).await;
+            if hint_ips.is_empty() {
+                return AggregationOutcome {
+                    skipped: true,
+                    ..Default::default()
+                };
+            }
+            (
+                resolver::resolve_candidates(&spawn_host, port).await,
+                hint_ips,
+            )
+        };
         let candidates = set.ips.len();
-        let ordered = hints::order_by_hints(set.ips, &hint_ips);
-        let alive = probe_alive(&spawn_host, ordered, port, &db).await;
+        let ordered = if multi {
+            if candidates < 2 {
+                return AggregationOutcome {
+                    candidates,
+                    ..Default::default()
+                };
+            }
+            // hints 只重排（热门节点优先被预筛/早期租约探索），绝不增删候选。
+            hints::order_by_hints(set.ips, &hint_ips)
+        } else {
+            let recommended: Vec<IpAddr> = hint_ips
+                .into_iter()
+                .filter(|ip| set.ips.contains(ip))
+                .collect();
+            if recommended.is_empty() {
+                return AggregationOutcome {
+                    candidates,
+                    skipped: true,
+                    ..Default::default()
+                };
+            }
+            recommended
+        };
+        let alive = probe_alive(&spawn_host, ordered, &set.origins, port, &db).await;
         log_info!(
-            "[cdn] task {} host {} 候选预筛: {} 存活，取前 {}",
+            "[cdn] task {} host {} 候选预筛（{}）: {} 存活，取前 {}",
             task_id,
             spawn_host,
+            if multi { "多 CDN" } else { "云端推荐" },
             alive.len(),
             max_nodes
         );
@@ -214,6 +288,7 @@ pub fn spawn_aggregation(
             origins: set.origins,
             candidates,
             alive_total,
+            skipped: false,
         }
     });
     Some(PendingAggregation { handle, host })
@@ -223,14 +298,44 @@ pub fn spawn_aggregation(
 ///
 /// `total_bytes` / `segment_cap`：自动档（`input.max_nodes == 0`）的推导
 /// 输入（probe 后的有效总大小与本次多段并发上限）。
-/// 任何失败（任务 panic/中止、存活 <2）→ 单节点池（与现状等价）。
+/// 任何失败（任务 panic/中止、存活不足）→ 单节点池（与现状等价）。多 CDN
+/// 模式至少 2 个存活钉定节点；辅助模式 1 个（与 SYS 构成两条路径）。
+/// `input.crowd` 时池开启直连 SYS 分段采样（见 [`NodePool::record_sys_sample`]）。
 ///
 /// 事件（详情面板「日志」Tab）：聚合已发起（`pending` 非 None）时必有一条——
 /// 成功 → `kind="pool"`（节点清单 + 来源归因 + 健康度先验）；
 /// 失败 → `kind="fallback"`（候选/存活计数或聚合任务异常）。
-/// 未发起聚合（门控不通过/开关关闭）→ 零事件，日志不产生噪音。
+/// 未发起聚合（门控不通过/开关关闭）或辅助模式无推荐 → 零事件，日志不产生噪音。
 #[allow(clippy::too_many_arguments)]
 pub async fn finish_pool(
+    pending: Option<PendingAggregation>,
+    task_client: &Client,
+    input: &CdnTaskInput,
+    db: &Db,
+    task_id: &str,
+    total_bytes: i64,
+    segment_cap: i32,
+    sink: &Arc<dyn EventSink>,
+) -> Arc<NodePool> {
+    let pool = build_pool(
+        pending,
+        task_client,
+        input,
+        db,
+        task_id,
+        total_bytes,
+        segment_cap,
+        sink,
+    )
+    .await;
+    if input.crowd {
+        pool.enable_sys_sampling(db.clone());
+    }
+    pool
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_pool(
     pending: Option<PendingAggregation>,
     task_client: &Client,
     input: &CdnTaskInput,
@@ -263,6 +368,10 @@ pub async fn finish_pool(
             return NodePool::single(task_client.clone());
         }
     };
+    if outcome.skipped {
+        return NodePool::single(task_client.clone());
+    }
+    let min_alive = if input.enabled { 2 } else { 1 };
     // 有效节点上限：本地设置（0 = 自动阶梯）。云端不下发上限——节点数纯属本地设置。
     let auto = input.max_nodes == 0;
     let cap = if auto {
@@ -271,12 +380,13 @@ pub async fn finish_pool(
         input.max_nodes.min(MAX_NODES_LIMIT)
     };
     outcome.alive.truncate(cap.max(2));
-    if outcome.alive.len() < 2 {
+    if outcome.alive.len() < min_alive {
         log_info!(
-            "[cdn] task {} host {} 存活候选不足（{} < 2），退单节点池",
+            "[cdn] task {} host {} 存活候选不足（{} < {}），退单节点池",
             task_id,
             host,
-            outcome.alive.len()
+            outcome.alive.len(),
+            min_alive
         );
         sink.emit(fallback("few", outcome.candidates, outcome.alive_total));
         return NodePool::single(task_client.clone());
@@ -454,7 +564,14 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let alive_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let dead_ip = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
-        let survivors = probe_alive("probe.example", vec![dead_ip, alive_ip], port, &db).await;
+        let survivors = probe_alive(
+            "probe.example",
+            vec![dead_ip, alive_ip],
+            &std::collections::HashMap::new(),
+            port,
+            &db,
+        )
+        .await;
         assert_eq!(survivors, vec![alive_ip]);
 
         if let Err(error) = std::fs::remove_dir_all(&dir)

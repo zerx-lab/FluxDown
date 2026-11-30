@@ -5,7 +5,7 @@ import ThemeMarket from "@/components/markets/ThemeMarket";
 import HowTo from "@/components/markets/HowTo.astro";
 import { markets } from "@/i18n/messages/markets";
 import { langStaticPaths, resolveLang, href } from "@/i18n/routing";
-import { THEMES_REPO, contributeGuidePath, githubUrl } from "@/lib/ecosystem";
+import { contributeGuidePath } from "@/lib/ecosystem";
 import { ArrowRight, Palette } from "lucide-react";
 export const getStaticPaths = langStaticPaths;
 const lang = resolveLang(Astro.params.lang);
@@ -33,9 +33,6 @@ const guide = href(contributeGuidePath(lang, "contributing/themes"), lang);
     eyebrow={t.howTo.eyebrow}
     title={t.howTo.title}
     steps={[t.howTo.step1, t.howTo.step2, t.howTo.step3]}
-    links={[
-      { href: guide, label: t.howTo.guideLink },
-      { href: githubUrl(THEMES_REPO), label: THEMES_REPO, external: true, brand: "github" },
-    ]}
+    links={[{ href: guide, label: t.howTo.guideLink }]}
   />
 </Layout>

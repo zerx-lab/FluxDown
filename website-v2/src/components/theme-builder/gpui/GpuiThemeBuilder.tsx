@@ -20,7 +20,7 @@ import {
   type TokenLayer,
 } from "@/lib/gpui-theme/types";
 import { colorHex } from "@/lib/gpui-theme/value";
-import { themeAssetUrl } from "@/components/markets/theme-data";
+import { themeFileUrl } from "@/components/markets/theme-data";
 import { themeBuilder } from "@/i18n/messages/themeBuilder";
 import type { Lang } from "@/i18n/config";
 import { safeFileName } from "../tokens";
@@ -30,8 +30,8 @@ import { GpuiEditorPanel, type GpuiEditorActions } from "./GpuiEditorPanel";
 import { GpuiPreview } from "./GpuiPreview";
 import { SHAPE_PRESET_VALUES, displayValue } from "./model";
 
-/** 主题市场仓库内的 GPUI 主题路径（同 `/api/themes/*` 代理白名单的 json 子集）。 */
-const MARKET_PATH = /^themes\/[\w.-]+\/[\w.-]+\.json$/;
+/** 云端主题 id（同 `/api/themes/<id>.json` 代理白名单）。 */
+const CLOUD_THEME_ID = /^[a-z0-9]{1,32}$/;
 
 function initialDocument(name: string): ThemeDocument {
   return {
@@ -93,19 +93,23 @@ export function GpuiThemeBuilder({ lang, active }: { lang: Lang; active: boolean
     [g],
   );
 
-  // 主题市场『在编辑器中打开』：?client=gpui&market=themes/<id>/gpui.json。导入成功或失败后
-  // 从地址栏移除 market，只消费一次：刷新或分享当前地址不会再次覆盖用户编辑。
+  // 云端主题市场『在编辑器中打开』：?client=gpui&cloudTheme=<id>&rev=<修订>。导入成功或失败后
+  // 从地址栏移除 cloudTheme / rev，只消费一次：刷新或分享当前地址不会再次覆盖用户编辑。
   useEffect(() => {
-    const market = new URLSearchParams(window.location.search).get("market");
-    if (!market || !MARKET_PATH.test(market)) return;
+    const params = new URLSearchParams(window.location.search);
+    const cloudTheme = params.get("cloudTheme");
+    if (!cloudTheme || !CLOUD_THEME_ID.test(cloudTheme)) return;
+    const rev = Number(params.get("rev"));
+    const revision = Number.isSafeInteger(rev) && rev > 0 ? rev : undefined;
     const controller = new AbortController();
     const consume = () => {
       const url = new URL(window.location.href);
-      url.searchParams.delete("market");
+      url.searchParams.delete("cloudTheme");
+      url.searchParams.delete("rev");
       window.history.replaceState(window.history.state, "", url);
     };
     setStatus({ type: "success", text: g.marketLoading });
-    fetch(themeAssetUrl(market), { signal: controller.signal })
+    fetch(themeFileUrl(cloudTheme, revision), { signal: controller.signal })
       .then((response) => (response.ok ? response.text() : Promise.reject(new Error(String(response.status)))))
       .then((text) => {
         if (controller.signal.aborted) return;

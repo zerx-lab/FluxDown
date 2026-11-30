@@ -223,6 +223,25 @@ pub(crate) fn row_loading_danger_button(
         .flex_shrink_0()
 }
 
+/// 状态小标签：描边 + 同色文字（caption 字号）。`color` 取语义色（成功 / 警示 / 危险 / 中性）。
+pub(crate) fn tone_chip(color: gpui::Hsla, label: impl Into<SharedString>, cx: &App) -> Div {
+    let theme = active_theme(cx);
+    let tokens = theme.tokens();
+    let extended = theme.extended();
+    div()
+        .flex_none()
+        .max_w_full()
+        .truncate()
+        .px(tokens.spacing.xs)
+        .rounded(tokens.radius.sm)
+        .border_1()
+        .border_color(color)
+        .text_color(color)
+        .text_size(extended.caption.size)
+        .line_height(extended.caption.line_height)
+        .child(label.into())
+}
+
 /// 空状态：FluxIcon 32px 三级文字色 + 标题 sm MEDIUM + 说明 xs，居中。
 pub(crate) fn empty_state(
     icon: impl Into<Icon>,
@@ -253,6 +272,19 @@ pub(crate) const CONTENT_MAX_WIDTH: f32 = 760.;
 
 pub(crate) type Getter<T> = Rc<dyn Fn(&App) -> T>;
 pub(crate) type Setter<T> = Rc<dyn Fn(T, &mut App)>;
+/// 云同步标记的点击回调：参数是「当前是否同步中」。
+pub(crate) type SyncToggle = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+
+/// 行内云同步标记：`state` 返回 `None` = 不显示（未登录 / 未开启同步），`Some(true)` = 同步中。
+/// 点击时把「当前是否同步中」交给 `toggle`（由它决定直接切换，还是先问以哪一份为准）。
+#[derive(Clone)]
+pub(crate) struct SyncMark {
+    pub state: Getter<Option<bool>>,
+    pub toggle: SyncToggle,
+    pub on_hint: SharedString,
+    pub off_hint: SharedString,
+}
+
 /// 自定义渲染：`(disabled, key, window, cx)`。
 type Renderer = Rc<dyn Fn(bool, &SharedString, &mut Window, &mut App) -> AnyElement>;
 /// 字段渲染：`(disabled, key, width, window, cx)`；`width` = 所在 Tab 的统一字段宽度，
@@ -293,6 +325,11 @@ pub(crate) enum Control {
         tier: f32,
         render: FieldRenderer,
     },
+    /// 带行内云同步标记的控件：渲染与排版全部委托给 `inner`。
+    Synced {
+        mark: SyncMark,
+        inner: Box<Control>,
+    },
 }
 
 impl Control {
@@ -324,17 +361,36 @@ impl Control {
 
     /// 给数字控件加固定单位后缀；对非数字控件无效。
     #[must_use]
-    pub(crate) fn unit(mut self, label: impl Into<SharedString>) -> Self {
-        if let Self::Number { unit, .. } = &mut self {
-            *unit = Some(label.into());
+    pub(crate) fn unit(self, label: impl Into<SharedString>) -> Self {
+        match self {
+            Self::Number {
+                min,
+                max,
+                step,
+                get,
+                set,
+                ..
+            } => Self::Number {
+                min,
+                max,
+                step,
+                get,
+                set,
+                unit: Some(label.into()),
+            },
+            Self::Synced { mark, inner } => Self::Synced {
+                mark,
+                inner: Box::new(inner.unit(label)),
+            },
+            other => other,
         }
-        self
     }
 
     /// 固定单位文字（只有带单位的数字控件有）。
     fn unit_label(&self) -> Option<&SharedString> {
         match self {
             Self::Number { unit, .. } => unit.as_ref(),
+            Self::Synced { inner, .. } => inner.unit_label(),
             _ => None,
         }
     }
@@ -404,7 +460,24 @@ impl Control {
             Self::Input { .. } => Some(INPUT_WIDTH),
             Self::Dropdown { .. } => Some(DROPDOWN_MIN_WIDTH),
             Self::Field { tier, .. } => Some(*tier),
+            Self::Synced { inner, .. } => inner.field_tier(),
             Self::Switch { .. } | Self::Custom(_) => None,
+        }
+    }
+
+    /// 给控件挂上行内云同步标记。
+    #[must_use]
+    pub(crate) fn synced(self, mark: SyncMark) -> Self {
+        Self::Synced {
+            mark,
+            inner: Box::new(self),
+        }
+    }
+
+    fn sync_mark(&self) -> Option<&SyncMark> {
+        match self {
+            Self::Synced { mark, .. } => Some(mark),
+            _ => None,
         }
     }
 }
@@ -780,6 +853,11 @@ impl SettingsRow {
                     .child("?"),
             );
         }
+        if let Some(mark) = self.control.as_ref().and_then(Control::sync_mark)
+            && let Some(synced) = (mark.state)(cx)
+        {
+            title_row = title_row.child(sync_mark_button(&key, mark, synced, cx));
+        }
         let description_size = tokens.typography.xs.size;
         let label = v_flex()
             .relative()
@@ -897,6 +975,47 @@ fn text_overflows(
     line.width > available
 }
 
+/// 标题旁的云同步标记：同步中 = 强调色云，本机专属 = 弱化的斜线云；点击切换。
+fn sync_mark_button(
+    key: &SharedString,
+    mark: &SyncMark,
+    synced: bool,
+    cx: &App,
+) -> gpui::Stateful<Div> {
+    let theme = active_theme(cx);
+    let extended = theme.extended();
+    let foreground = theme.tokens().colors.foreground;
+    let hint = if synced {
+        mark.on_hint.clone()
+    } else {
+        mark.off_hint.clone()
+    };
+    let toggle = mark.toggle.clone();
+    div()
+        .id(ElementId::from(SharedString::from(format!("{key}-sync"))))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_color(if synced {
+            extended.colors.accent_text
+        } else {
+            extended.colors.text_tertiary
+        })
+        .hover(move |style| style.text_color(foreground))
+        .tooltip(move |window, cx| tooltip_view(hint.clone(), window, cx))
+        .on_click(move |_, window, cx| toggle(synced, window, cx))
+        .child(
+            Icon::new(if synced {
+                FluxIcon::Cloud
+            } else {
+                FluxIcon::CloudOff
+            })
+            .size(extended.icon.sm),
+        )
+}
+
 /// `layout`：横排行为所在 Tab 的字段排版；`None` = 竖排行，字段占满行宽。
 fn render_control(
     control: &Control,
@@ -911,6 +1030,7 @@ fn render_control(
     match control {
         Control::Custom(render) => render(disabled, key, window, cx),
         Control::Field { render, .. } => render(disabled, key, width, window, cx),
+        Control::Synced { inner, .. } => render_control(inner, disabled, key, layout, window, cx),
         Control::Switch { get, set } => {
             let checked = get(cx);
             let set = set.clone();
@@ -1346,6 +1466,9 @@ fn format_number(value: f64) -> String {
     }
 }
 
+/// 小节标题行右侧操作控件的渲染器。
+type SectionAction = Rc<dyn Fn(&mut App) -> AnyElement>;
+
 /// 一组设置：可选小节标题 + 一张卡片（行间发丝线）。
 #[derive(Clone)]
 pub(crate) struct SettingsSection {
@@ -1354,6 +1477,8 @@ pub(crate) struct SettingsSection {
     rows: Vec<SettingsRow>,
     /// 收起的行：无搜索词时不渲染，但进搜索索引；有搜索词时与普通行一样参与筛选并显示。
     collapsed: Vec<SettingsRow>,
+    /// 标题行右侧的操作控件（如关闭按钮）；只在有标题时渲染。
+    action: Option<SectionAction>,
 }
 
 impl SettingsSection {
@@ -1363,6 +1488,7 @@ impl SettingsSection {
             subtitle: None,
             rows: Vec::new(),
             collapsed: Vec::new(),
+            action: None,
         }
     }
 
@@ -1375,6 +1501,13 @@ impl SettingsSection {
     #[must_use]
     pub(crate) fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
         self.subtitle = Some(subtitle.into());
+        self
+    }
+
+    /// 标题行右侧的操作控件（见 [`Self::action`] 字段）。
+    #[must_use]
+    pub(crate) fn action(mut self, render: impl Fn(&mut App) -> AnyElement + 'static) -> Self {
+        self.action = Some(Rc::new(render));
         self
     }
 
@@ -1431,6 +1564,7 @@ impl SettingsSection {
             subtitle: self.subtitle.clone(),
             rows,
             collapsed: Vec::new(),
+            action: self.action.clone(),
         })
     }
 
@@ -1483,21 +1617,32 @@ impl SettingsSection {
             card = card.child(row.render(row_key, layout, window, cx));
         }
 
+        let action = self.action.as_ref().map(|render| render(cx));
         let heading = (self.title.is_some() || self.subtitle.is_some()).then(|| {
-            v_flex()
-                .px(tokens.spacing.xs)
-                .pb(tokens.spacing.sm)
-                .gap(tokens.spacing.xxs)
-                .children(
-                    self.title
-                        .clone()
-                        .map(|title| group_heading(cx).child(title)),
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(tokens.spacing.sm)
+                .pr(tokens.spacing.xs)
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .px(tokens.spacing.xs)
+                        .pb(tokens.spacing.sm)
+                        .gap(tokens.spacing.xxs)
+                        .children(
+                            self.title
+                                .clone()
+                                .map(|title| group_heading(cx).child(title)),
+                        )
+                        .children(
+                            self.subtitle
+                                .clone()
+                                .map(|subtitle| meta_text(cx).child(subtitle)),
+                        ),
                 )
-                .children(
-                    self.subtitle
-                        .clone()
-                        .map(|subtitle| meta_text(cx).child(subtitle)),
-                )
+                .children(action.map(|action| div().pb(tokens.spacing.sm).child(action)))
         });
 
         v_flex().w_full().children(heading).child(card)

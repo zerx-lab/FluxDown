@@ -21,6 +21,7 @@ use crate::model::bt_guard::{attribution_url, format_bytes};
 use crate::store::{BT_GUARD_STATE_LOAD, SettingsStore};
 use crate::ui::{
     Control, SettingsRow, SettingsSection, SettingsTab, body_text, meta_text, row_loading_button,
+    tone_chip,
 };
 
 const REPORT_KEY: &str = "bt_guard_report_enabled";
@@ -790,18 +791,7 @@ pub(crate) fn action_chip(action: &str, label: SharedString, cx: &App) -> Div {
         "allow" => extended.colors.success,
         _ => tokens.colors.muted_foreground,
     };
-    div()
-        .flex_none()
-        .max_w_full()
-        .truncate()
-        .px(tokens.spacing.xs)
-        .rounded(tokens.radius.sm)
-        .border_1()
-        .border_color(color)
-        .text_color(color)
-        .text_size(extended.caption.size)
-        .line_height(extended.caption.line_height)
-        .child(label)
+    tone_chip(color, label, cx)
 }
 
 #[cfg(test)]

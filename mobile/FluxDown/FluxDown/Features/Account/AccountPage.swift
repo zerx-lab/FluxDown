@@ -40,6 +40,7 @@ struct AccountPage: View {
                 deleteAccountSection(session: session, readOnly: readOnly)
             }
         }
+        .syncPagePresentations()
         .overlay {
             // 主机不支持账户能力（`agent.auth`）：整页不可用（设置首页本就隐藏入口，这里兜住从通知等处直达的情况）。
             if state.info != nil, !state.has(HostCapability.agentAuth) {

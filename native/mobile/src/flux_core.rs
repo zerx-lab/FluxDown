@@ -144,19 +144,26 @@ impl FluxCore {
     }
 
     /// App 自更新器（进程内唯一；首次调用的 `config` 生效）。与主机会话无关；本机主机运行时
-    /// 更新下载走它的统一出口（全局代理），否则按系统默认网络。
+    /// 更新下载走它的统一出口（全局代理）并带上它登录的会员凭据，否则按系统默认网络、不带凭据。
     pub fn app_updater(&self, config: AppUpdateConfig) -> Result<Arc<AppUpdater>, FluxError> {
         let handle = self.handle()?.clone();
-        let local = Arc::clone(&self.local);
         Ok(Arc::clone(self.updater.get_or_init(|| {
-            // 主机启动 / 停止期间锁被占用：此刻视为没有本机出口。
+            // 主机启动 / 停止期间锁被占用：此刻视为没有本机出口与会员凭据。
+            let local = Arc::clone(&self.local);
             let egress = fluxdown_agent::egress::Egress::dynamic(move || {
                 local
                     .try_lock()
                     .ok()
                     .and_then(|host| host.as_ref().map(LocalHost::egress_source))
             });
-            Arc::new(AppUpdater::new(handle, config, egress))
+            let local = Arc::clone(&self.local);
+            let member = fluxdown_agent::update::MemberCredentials::dynamic(move || {
+                local
+                    .try_lock()
+                    .ok()
+                    .and_then(|host| host.as_ref().map(LocalHost::member_tokens))
+            });
+            Arc::new(AppUpdater::new(handle, config, egress, member))
         })))
     }
 
