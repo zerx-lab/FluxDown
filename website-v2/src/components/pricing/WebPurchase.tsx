@@ -9,10 +9,14 @@ import type { PlanBrief } from "./types";
 import { withBase } from "@/lib/base";
 import { accountApi, accountHref, currentPath, hasSignedInHint } from "@/lib/account/client";
 import type { AccountMe } from "@/lib/account/types";
+import { normalizeCode, storedReferralCode } from "./referralLink";
 
 /**
  * Web purchase from a plan card: account lookup → confirm (optional referral code) → pay → poll until paid.
  * Signed in (account center `signedIn`, or a pricing-page visitor with a live session) → the account step is skipped.
+ * Promo link `/pricing/?ref=<CODE>[&plan=<planCode>]`: a valid `ref` is stashed in sessionStorage (`referralLink.ts`) and pre-fills
+ * the referral field when the dialog opens with it empty; reaching the confirm step then checks it once automatically.
+ * `autoOpen` (set by the pricing page for the `plan` of the link) opens the dialog once on mount.
  */
 
 export interface Identity {
@@ -53,6 +57,8 @@ interface Props {
   onPaid?: () => void;
   /** Overrides the trigger button label. */
   buttonLabel?: string;
+  /** Open the dialog once after mount (promo link `&plan=`). */
+  autoOpen?: boolean;
 }
 
 interface WebOrder {
@@ -114,9 +120,6 @@ const REFERRAL_REASON_KEYS: Record<string, keyof Errors> = {
   already_used: "referralAlreadyUsed",
 };
 
-/** Same normalization as FluxCloud `referral::normalize_code`. */
-const normalizeCode = (raw: string) => raw.trim().toUpperCase();
-
 const POLL_INTERVAL = 3000;
 const USDT_EXPIRED_POLL_MS = 30 * 60 * 1000;
 
@@ -140,7 +143,7 @@ function openCheckout(url: string) {
   window.open(url, "_blank", "noopener,noreferrer");
 }
 
-export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel }: Props) {
+export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel, autoOpen }: Props) {
   const t = pricing[lang].webbuy;
   const [open, setOpen] = useState(false);
   const [step, setStep] = useState<Step>("account");
@@ -158,6 +161,9 @@ export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel 
   const [probed, setProbed] = useState<SignedInAccount | null>(null);
   const [probing, setProbing] = useState(false);
   const probeSeq = useRef(0);
+  // A stored promo code was pre-filled: check it once when the confirm step is first reached (account is known by then).
+  const autoCheckReferral = useRef(false);
+  const autoOpened = useRef(false);
   const session = signedIn ?? probed;
 
   const reset = useCallback(() => {
@@ -179,6 +185,7 @@ export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel 
     reset();
     setAccount("");
     setReferralCode("");
+    autoCheckReferral.current = false;
     // The success view is the last thing a purchase shows: let the host refresh once it is dismissed.
     if (step === "success") onPaid?.();
   }, [reset, step, onPaid]);
@@ -191,6 +198,13 @@ export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel 
 
   function openDialog() {
     setOpen(true);
+    if (!referralCode.trim()) {
+      const stored = storedReferralCode();
+      if (stored) {
+        setReferralCode(stored);
+        autoCheckReferral.current = true;
+      }
+    }
     if (signedIn) {
       enter(signedIn);
       return;
@@ -296,6 +310,20 @@ export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel 
       setBusy(false);
     }
   }
+
+  useEffect(() => {
+    if (step !== "confirm" || !autoCheckReferral.current) return;
+    autoCheckReferral.current = false;
+    void checkReferral();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在进入确认步骤时触发一次，checkReferral 取当次渲染的最新状态
+  }, [step]);
+
+  useEffect(() => {
+    if (!autoOpen || autoOpened.current) return;
+    autoOpened.current = true;
+    openDialog();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在 autoOpen 变真时打开一次
+  }, [autoOpen]);
 
   // Poll every 3 s: paid → success; failed → back to confirm. WeChat `expired` → back to confirm;
   // USDT `expired` stays on the pay step (late deposits within grace may still be credited) and keeps polling for 30 min.
@@ -468,6 +496,7 @@ export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel 
                     // Any edit invalidates the previous check: the discount shown must match the code sent.
                     setReferralCode(e.target.value);
                     setReferralCheck(null);
+                    autoCheckReferral.current = false;
                     setReferralError(null);
                   }}
                   placeholder={t.referralPlaceholder}
