@@ -836,10 +836,14 @@ impl AssistantService {
     // ---------------------------------------------------------------- 后台循环
 
     /// 后台循环：响应账号会话变化（登出 / 切换 = 取消全部执行并清空状态）、回收已结束的任务、
-    /// 刷新入口可见性（启动即拉、账号变化后重拉、之后按周期）；关停时收回全部任务并断开与网关的循环引用。
+    /// 刷新入口可见性（启动即拉、账号变化后重拉、之后按周期）；账号资料重新读取或套餐变化（手动刷新账户、
+    /// 购买成功、云端通知、令牌轮换带回新权益）后立即重拉配置，让额度跟上套餐。
+    /// 关停时收回全部任务并断开与网关的循环引用。
     pub(crate) async fn run(self: Arc<Self>) {
         let mut session = self.cloud.session_changes();
         session.borrow_and_update();
+        let mut profile = self.cloud.profile_refreshes();
+        profile.borrow_and_update();
         let mut reap = tokio::time::interval(REAP_INTERVAL);
         let mut visibility_due = Instant::now();
         loop {
@@ -851,6 +855,13 @@ impl AssistantService {
                     }
                     session.borrow_and_update();
                     self.reset();
+                    visibility_due = Instant::now();
+                }
+                changed = profile.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    profile.borrow_and_update();
                     visibility_due = Instant::now();
                 }
                 () = tokio::time::sleep_until(visibility_due) => {

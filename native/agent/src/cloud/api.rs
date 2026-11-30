@@ -394,6 +394,11 @@ impl CloudApi {
         self.client.session_changes()
     }
 
+    /// 账号资料重新读取或经令牌轮换变化的代次（见 [`super::CloudClient::profile_refreshes`]）。
+    pub(crate) fn profile_refreshes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.client.profile_refreshes()
+    }
+
     pub async fn sync_events(&self, device_id: &str) -> Result<reqwest::Response, CloudError> {
         self.client
             .authenticated_stream_epoch(
@@ -630,6 +635,15 @@ impl CloudApi {
         let profile = serde_json::from_value::<fluxdown_protocol::CloudProfile>(value)
             .map_err(|error| CloudError::invalid_response(error.to_string()))?;
         self.client.persist_profile(epoch, profile).await
+    }
+
+    /// 重读 `GET /me` 并写回钉在 `epoch` 上的会话（套餐 / 权益变化时投影 `SessionChanged`）。
+    pub(crate) async fn refresh_profile(
+        &self,
+        epoch: super::client::RequestEpoch,
+    ) -> Result<(), CloudError> {
+        let value = self.at_epoch(epoch).profile().await?;
+        self.persist_profile(epoch, value).await.map(|_| ())
     }
 
     pub async fn clear_session(&self) -> Result<(), CloudError> {
