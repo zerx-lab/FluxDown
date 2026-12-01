@@ -8,6 +8,11 @@ declare module 'bun:test' {
     toBeTruthy(): void
     toBeFalsy(): void
     toHaveLength(expected: number): void
+    toBeCloseTo(expected: number, precision?: number): void
+    toBeLessThan(expected: number): void
+    toBeLessThanOrEqual(expected: number): void
+    toBeGreaterThan(expected: number): void
+    toBeGreaterThanOrEqual(expected: number): void
     toMatchObject(expected: unknown): void
     toThrow(expected?: unknown): void
     not: Matchers

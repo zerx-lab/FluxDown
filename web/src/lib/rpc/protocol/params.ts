@@ -407,6 +407,25 @@ export interface ChangeNicknameParams {
   nickname: string;
 }
 
+/** `agent.profile.setAvatar` 源图片解码后的字节上限（10 MiB）；agent 规范化为方形小图后再上传。 */
+export const AVATAR_SOURCE_MAX_BYTES = 10 * 1024 * 1024;
+
+/**
+ * 头像裁剪框，坐标系为按 EXIF 方向摆正后的源图（宽 W、高 H、短边 S）：
+ * `x = 左边像素 / W`，`y = 上边像素 / H`，`size = 边长像素 / S`；`x`、`y` ∈ [0, 1)，`size` ∈ (0, 1]。
+ */
+export interface AvatarCrop {
+  x: number;
+  y: number;
+  size: number;
+}
+
+/** `agent.profile.setAvatar` 参数：用户选择的原始图片（PNG / JPEG / WebP / GIF / BMP）的标准 base64；`crop` 缺省 = 居中最大正方形。 */
+export interface ProfileAvatarSetParams {
+  data: string;
+  crop?: AvatarCrop;
+}
+
 /** 已登录修改 / 设置密码：`currentPassword` 与 `code`（`sendPasswordCode` 发到绑定邮箱）二选一。 */
 export interface ChangePasswordParams {
   /** 至少 8 位。 */
