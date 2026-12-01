@@ -42,8 +42,8 @@ import { PackRejectedError, validatePack } from "./validate";
 export const BUILTIN_PACK = builtinJson as unknown as RulePack;
 
 /**
- * 官方包快照：规则仓 zerx-lab/fluxdown-sniff-rules 已发布的 `dist/official.json` 载荷，
- * 由 `bun scripts/sniff-rules/sync-repo.ts seed` 生成，勿手改。远程同步到更高 sequence 时被替换。
+ * 官方包快照：FluxCloud 发布的官方规则包载荷（`/api/v1/sniff-rules/official`），
+ * 由 `bun scripts/sniff-rules/sync-cloud.ts seed` 生成，勿手改。远程同步到更高 sequence 时被替换。
  */
 export const BUNDLED_OFFICIAL_PACK = officialJson as unknown as RulePack;
 
@@ -601,7 +601,7 @@ export function compileRules(input: CompileInput): CompiledRules {
     let found: "soft" | "hard" | null = null;
     for (const e of revocations?.entries ?? []) {
       if (e.ruleId !== rule.id) continue;
-      // 吊销条目来自签名文档，但仍按畸形输入防御：versions 缺失视为不命中。
+      // 吊销条目来自 agent 下发的文档，但仍按畸形输入防御：versions 缺失视为不命中。
       const max = e.versions === "*" ? Number.POSITIVE_INFINITY : e.versions?.max;
       if (typeof max !== "number" || !(rule.version <= max)) continue;
       if (e.action === "hard") return "hard";
