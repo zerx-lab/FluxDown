@@ -1,3 +1,4 @@
+import CoreFoundation
 import FluxDomain
 import Foundation
 
@@ -419,7 +420,20 @@ nonisolated struct SiteUserAgentRule: Codable, Equatable {
 
     static func decodeList(_ raw: String) throws -> [Self] {
         if raw.isEmpty { return [] }
-        return try ProtocolJSON.makeDecoder().decode([Self].self, from: Data(raw.utf8))
+        // Legacy hosts used the last value of a repeated key. Parse into dictionaries
+        // before building the typed rules so an edit writes those effective values.
+        guard let objects = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [[String: Any]] else {
+            throw CocoaError(.propertyListReadCorrupt)
+        }
+        return try objects.map { fields in
+            guard let domain = fields["domain"] as? String,
+                  let includeSubdomains = fields["includeSubdomains"] as? NSNumber,
+                  CFGetTypeID(includeSubdomains) == CFBooleanGetTypeID(),
+                  let userAgent = fields["userAgent"] as? String else {
+                throw CocoaError(.propertyListReadCorrupt)
+            }
+            return Self(domain: domain, includeSubdomains: includeSubdomains.boolValue, userAgent: userAgent)
+        }
     }
 
     static func encodeList(_ rules: [Self]) throws -> String {

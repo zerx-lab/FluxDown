@@ -385,6 +385,11 @@ pub fn apply_request_patch(
         }
     }
 
+    // An explicit plugin UA replaces any automatic run-local fallback.
+    if spec.pins.user_agent {
+        spec.temporary_adapted_user_agent = false;
+    }
+
     // 全部通过：一次性提交。
     *target.url = url;
     *target.spec = spec;
@@ -434,7 +439,8 @@ pub fn check_refresh_patch(patch: &RequestPatch, kind: ProtocolKind) -> Result<(
 
 /// 当前请求的只读快照（插件上下文 `request`）。
 pub fn request_snapshot(url: &str, spec: &RequestSpec, meta: &RunMeta) -> RequestCtx {
-    let user_agent = crate::http_request::snapshot_user_agent(spec, url, &meta.user_agent);
+    let client_ua = crate::downloader::client_user_agent(&meta.user_agent);
+    let user_agent = crate::http_request::snapshot_user_agent(spec, url, client_ua);
     RequestCtx {
         url: url.to_string(),
         method: spec.method.as_str().to_string(),

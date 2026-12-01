@@ -184,6 +184,8 @@ struct Source {
     url: Url,
     task_id: Option<String>,
     spec: RequestSpec,
+    /// Only UA selection uses the active worker's snapshot; credentials still come from the task.
+    active_ua: Option<Arc<RequestSpec>>,
     proxy_url: String,
     task_user_agent: String,
     queue_id: String,
@@ -221,11 +223,22 @@ impl DownloadManager {
         request: MeasureRequest,
     ) -> Result<impl Future<Output = MeasureReport> + Send + use<>, MeasureError> {
         let mut source = self.measure_source(&request).await?;
-        source.spec.explicit_user_agent = !source.task_user_agent.trim().is_empty();
-        if !source.spec.explicit_user_agent {
-            source.spec.site_user_agent_rules =
-                self.probe_site_user_agent_rules(source.task_id.as_deref());
-        }
+        let active_client_ua = if let Some((spec, ua)) = source
+            .task_id
+            .as_deref()
+            .and_then(|id| self.probe_active_identity(id))
+            .map(|identity| identity.current())
+        {
+            source.active_ua = Some(spec);
+            Some(ua)
+        } else {
+            source.spec.explicit_user_agent = !source.task_user_agent.trim().is_empty();
+            if !source.spec.explicit_user_agent {
+                source.spec.site_user_agent_rules =
+                    self.probe_site_user_agent_rules(source.task_id.as_deref());
+            }
+            None
+        };
         let specs = if request.routes.is_empty() {
             vec![RouteSpec::Current, RouteSpec::Direct]
         } else {
@@ -240,10 +253,13 @@ impl DownloadManager {
                 "at most {MAX_ROUTES} routes per measurement"
             )));
         }
-        let user_agent = self.probe_user_agent(&source.task_user_agent, &source.queue_id);
+        let user_agent = active_client_ua.map_or_else(
+            || self.probe_user_agent(&source.task_user_agent, &source.queue_id),
+            str::to_owned,
+        );
         let plans = specs
             .into_iter()
-            .map(|spec| self.plan_route(spec, &source))
+            .map(|spec| self.plan_route(spec, &source, active_client_ua))
             .collect::<Vec<_>>();
         let guard = MeasuringGuard::acquire()?;
         let limits = Limits {
@@ -300,6 +316,7 @@ impl DownloadManager {
                         extra_headers: headers,
                         ..RequestSpec::default()
                     },
+                    active_ua: None,
                     proxy_url: task.proxy_url.clone(),
                     task_user_agent: persisted_ua,
                     queue_id: task.queue_id.clone(),
@@ -313,6 +330,7 @@ impl DownloadManager {
                 url: parse_source_url(url)?,
                 task_id: None,
                 spec: RequestSpec::default(),
+                active_ua: None,
                 proxy_url: String::new(),
                 task_user_agent: String::new(),
                 queue_id: String::new(),
@@ -325,13 +343,13 @@ impl DownloadManager {
         }
     }
 
-    fn plan_route(&self, spec: RouteSpec, source: &Source) -> Plan {
+    fn plan_route(&self, spec: RouteSpec, source: &Source, active_client_ua: Option<&str>) -> Plan {
         let route = spec.name();
         match spec {
             RouteSpec::Current => match self.probe_egress(
                 source.url.as_str(),
                 &source.proxy_url,
-                &source.task_user_agent,
+                active_client_ua.unwrap_or(&source.task_user_agent),
                 &source.queue_id,
                 source.ignore_tls_errors,
             ) {
@@ -786,13 +804,18 @@ fn content_length(response: &reqwest::Response) -> Option<u64> {
 
 async fn open_range(
     prepared: &Prepared,
-    url: &str,
+    source: &Source,
     offset: u64,
 ) -> Result<reqwest::Response, String> {
-    let request =
-        crate::downloader::build_request(&prepared.client, url, Method::GET, &prepared.spec)
-            .header("Range", format!("bytes={offset}-"))
-            .header("Accept-Encoding", "identity");
+    let request = crate::downloader::build_request(
+        &prepared.client,
+        source.url.as_str(),
+        Method::GET,
+        &prepared.spec,
+    )
+    .with_user_agent_spec(source.active_ua.as_deref())
+    .header("Range", format!("bytes={offset}-"))
+    .header("Accept-Encoding", "identity");
     match tokio::time::timeout(FIRST_BYTE_TIMEOUT, request.send()).await {
         Ok(Ok(response)) => Ok(response),
         Ok(Err(error)) => Err(format!("{error:#}")),
@@ -801,9 +824,8 @@ async fn open_range(
 }
 
 async fn transfer(source: &Source, prepared: &Prepared, limits: Limits, report: &mut RouteReport) {
-    let url = source.url.as_str();
     let started = Instant::now();
-    let first = match open_range(prepared, url, 0).await {
+    let first = match open_range(prepared, source, 0).await {
         Ok(response) => response,
         Err(error) => {
             report.error = Some(error);
@@ -852,7 +874,7 @@ async fn transfer(source: &Source, prepared: &Prepared, limits: Limits, report: 
     for index in 1..connections {
         let offset = total_size / u64::from(connections) * u64::from(index);
         readers.push(futures_util::future::Either::Right(async move {
-            match open_range(prepared, url, offset).await {
+            match open_range(prepared, source, offset).await {
                 Ok(response) if response.status() == StatusCode::PARTIAL_CONTENT => {
                     read_body(response, shared_ref, deadline).await
                 }

@@ -255,6 +255,32 @@ struct SettingsRowVisibilityTests {
         #expect(throws: (any Error).self) { try SiteUserAgentRule.decodeList("{}") }
     }
 
+    @Test func unrelatedSiteUserAgentEditPreservesLegacyLastValues() async throws {
+        let raw = #"""
+            [{"domain":"old.example.com","includeSubdomains":false,"userAgent":"Old/1",
+              "domain":"effective.example.com","includeSubdomains":true,"user\u0041gent":"Effective/2"},
+             {"domain":"other.example.com","includeSubdomains":false,"userAgent":"Other/1"}]
+            """#
+        let effective = SiteUserAgentRule(domain: "effective.example.com", includeSubdomains: true, userAgent: "Effective/2")
+        var rules = try SiteUserAgentRule.decodeList(raw)
+        try #require(rules.count == 2)
+        #expect(rules[0] == effective)
+        rules[1].userAgent = "Other/2"
+
+        let key = SettingsDownloadRow.siteUserAgentRules.configKey
+        let port = FakeConfigTransport(config: [key: raw])
+        try await SiteUserAgentRule.replaceList(rules, replacing: raw, on: port) { true }
+        let wire = try #require(port.patches.first?.values[key])
+        #expect(wire ==
+            #"[{"domain":"effective.example.com","includeSubdomains":true,"userAgent":"Effective/2"},"# +
+            #"{"domain":"other.example.com","includeSubdomains":false,"userAgent":"Other/2"}]"#)
+    }
+
+    @Test func siteUserAgentRulesRejectANumericBoolean() {
+        let raw = #"[{"domain":"example.com","includeSubdomains":true,"includeSubdomains":1,"userAgent":"App/1"}]"#
+        #expect(throws: (any Error).self) { try SiteUserAgentRule.decodeList(raw) }
+    }
+
     @Test func siteUserAgentRulesRequireTheAdvertisedWireBytes() async throws {
         let key = SettingsDownloadRow.siteUserAgentRules.configKey
         let raw = #"[{"domain":"example.com","includeSubdomains":false,"userAgent":"Caf"# + "\u{e9}" + #""}]"#
@@ -364,6 +390,8 @@ final class FakeConfigTransport: ConfigTransport, DaemonConfigPort {
         isReadOnly ? nil : DaemonConfigSnapshotDto(revision: configRevision, values: config)
     }
 
+    func usesLegacySyncCatalog() async -> Bool { false }
+
     func fetchConfig() async throws(HostError) -> DaemonConfigSnapshotDto {
         guard let cachedConfig else { throw HostError(.unavailable) }
         onFetchConfig?()
@@ -379,6 +407,10 @@ final class FakeConfigTransport: ConfigTransport, DaemonConfigPort {
         }
         config.merge(values) { _, new in new }
         configRevision += 1
+    }
+
+    func patchSyncedPreference(name: String, value: JSONValue) async throws(HostError) {
+        _ = try await patchPreferences([name: value], sync: true)
     }
 
     /// 镜像 agent：同步的 daemon 键由 agent 代写 daemon（`mark_local` → `patch_daemon`）。

@@ -22,7 +22,9 @@ use crate::bt_seeding::{
 use crate::bt_seeding::{SEEDING_STATUS_ACTIVE, SEEDING_STATUS_QUEUED, SeedingStopReason};
 use crate::dash_downloader;
 use crate::db::{CreateBatchRecord, Db, DbError, NewTaskRow};
-use crate::downloader::{self, DownloadParams, ProgressUpdate, SegmentProgressInfo};
+use crate::downloader::{
+    self, ActiveRequestIdentity, DownloadParams, ProgressUpdate, SegmentProgressInfo,
+};
 use crate::events::{EngineEvent, EventSink};
 use crate::ftp_downloader;
 use crate::hls_downloader;
@@ -2001,7 +2003,10 @@ fn prelude_shares_downloader_probe(params: &DownloadParams) -> bool {
 /// 探测失败返回空结果并把错误存入 `params.preprobed`：序幕按 URL 兜底命名，下载器
 /// 直接上报该错误，不再重跑同一套重试阶梯。被取消时不设 `preprobed`。其余任务走
 /// `meta_prober`（裸 HEAD / FTP / magnet / ed2k）。
-async fn probe_start_meta(params: &mut DownloadParams) -> crate::meta_prober::ProbedMeta {
+async fn probe_start_meta(
+    params: &mut DownloadParams,
+    active_identity: Option<&ActiveRequestIdentity>,
+) -> crate::meta_prober::ProbedMeta {
     if !prelude_shares_downloader_probe(params) {
         return tokio::select! {
             _ = params.cancel_token.cancelled() => crate::meta_prober::ProbedMeta::default(),
@@ -2051,6 +2056,9 @@ async fn probe_start_meta(params: &mut DownloadParams) -> crate::meta_prober::Pr
                 "HTTP probe completed"
             );
             if let Some(adapted_spec) = &adapted {
+                if let Some(identity) = active_identity {
+                    identity.publish_spec(adapted_spec);
+                }
                 downloader::persist_adapted_spec(&params.db, &params.task_id, adapted_spec).await;
             }
             let meta = crate::meta_prober::ProbedMeta::from_file_info(&info);
@@ -2104,6 +2112,7 @@ async fn finalize_start_file_name(
     params: &mut DownloadParams,
     reserved: &Arc<Mutex<HashSet<std::path::PathBuf>>>,
     ctx: PreludeCtx,
+    active_identity: Option<&ActiveRequestIdentity>,
 ) -> StartPrelude {
     // Step 1: DB 复读；存储故障不能被当成「尚无名字」继续落盘。
     if params.file_name.is_empty() {
@@ -2129,7 +2138,7 @@ async fn finalize_start_file_name(
     // 下载器复用，整个启动只发一轮探测（见 [`probe_start_meta`]）。
     let mut probed_total: Option<i64> = None;
     if params.file_name.is_empty() && params.hint_file_size == 0 {
-        let probed = probe_start_meta(params).await;
+        let probed = probe_start_meta(params, active_identity).await;
         probed_total = Some(probed.total_bytes);
         if !probed.file_name.is_empty() {
             params.file_name = probed.file_name;
@@ -2161,7 +2170,7 @@ async fn finalize_start_file_name(
         // 不是请求链接的后缀；拿不到可信扩展名（无扩展名 CDN 对象 + octet-stream）时
         // 保持原名，完成期再按实际 GET 证据与文件头魔数补。必须在「文件已存在」判断与
         // dedup 之前完成，二者都按最终名工作。
-        let probed = probe_start_meta(params).await;
+        let probed = probe_start_meta(params, active_identity).await;
         probed_total = Some(probed.total_bytes);
         if let Some(name) =
             naming::complete_extension_from_name(&params.file_name, &probed.file_name)
@@ -2634,6 +2643,7 @@ const FILE_EXISTS_PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// 非 BT 下载 spawned task 的共享输入（start 与 resume 两条入口共用）。
 struct HttpFamilyRun {
     params: DownloadParams,
+    active_identity: Option<Arc<ActiveRequestIdentity>>,
     use_ftp: bool,
     hls_discard: Option<CancellationToken>,
     use_dash: bool,
@@ -2732,6 +2742,7 @@ async fn prepare_request(
     params: &mut DownloadParams,
     first_run: bool,
     resolver_patch: Option<(String, crate::intercept::RequestPatch)>,
+    active_identity: Option<&ActiveRequestIdentity>,
 ) -> Result<(), String> {
     use crate::intercept::{InterceptStage, drive, protocol_kind, wants};
     let run_prepare = wants(params.interceptor.as_ref(), InterceptStage::Prepare);
@@ -2759,9 +2770,12 @@ async fn prepare_request(
         };
         if let Some((identity, patch)) = &resolver_patch {
             drive::apply_resolver_patch(&notes, identity, patch, &mut target).await?;
+            if let Some(identity) = active_identity {
+                identity.publish_spec(target.spec);
+            }
         }
-        if run_prepare
-            && let Err(abort) = drive::run_prepare(
+        if run_prepare {
+            drive::run_prepare(
                 interceptor.as_ref(),
                 &notes,
                 &cancel,
@@ -2771,8 +2785,10 @@ async fn prepare_request(
                 &mut target,
             )
             .await
-        {
-            return Err(abort.to_string());
+            .map_err(|abort| abort.to_string())?;
+            if let Some(identity) = active_identity {
+                identity.publish_spec(target.spec);
+            }
         }
         params.sync_request_mirrors();
         // 续传声明 ephemeral 却未给大小：沿用库中已知大小，避免以「大小未知」续传。
@@ -2793,6 +2809,7 @@ async fn prepare_request(
 async fn run_http_family_task(run: HttpFamilyRun) {
     let HttpFamilyRun {
         params,
+        active_identity,
         use_ftp,
         hls_discard,
         use_dash,
@@ -2816,7 +2833,13 @@ async fn run_http_family_task(run: HttpFamilyRun) {
     // HTML saves replay the stored request, without resolver or Prepare patches.
     if !html_only
         && !use_ed2k
-        && let Err(message) = prepare_request(&mut params, prelude.is_some(), resolver_patch).await
+        && let Err(message) = prepare_request(
+            &mut params,
+            prelude.is_some(),
+            resolver_patch,
+            active_identity.as_deref(),
+        )
+        .await
     {
         persist_task_failure(&task_id, message, &panic_db, &panic_progress_tx).await;
         finish_worker_reservation(checksum_prelude.as_ref()).await;
@@ -2862,7 +2885,10 @@ async fn run_http_family_task(run: HttpFamilyRun) {
         );
     }
     let prelude = match prelude {
-        Some(ctx) => finalize_start_file_name(&mut params, &reserved_set, ctx).await,
+        Some(ctx) => {
+            finalize_start_file_name(&mut params, &reserved_set, ctx, active_identity.as_deref())
+                .await
+        }
         None => StartPrelude::Proceed(None),
     };
     match prelude {
@@ -2931,11 +2957,18 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                     .await
             } else if let Some(discard) = &hls_discard {
                 let hls_result =
-                    std::panic::AssertUnwindSafe(hls_downloader::run_hls_download(params, discard))
-                        .catch_unwind()
-                        .await;
+                    std::panic::AssertUnwindSafe(hls_downloader::run_hls_download_with_identity(
+                        params,
+                        discard,
+                        active_identity.as_ref(),
+                    ))
+                    .catch_unwind()
+                    .await;
                 match hls_result {
                     Ok(Some(mut fallback_params)) => {
+                        if let Some(identity) = active_identity.as_deref() {
+                            identity.publish_spec(&fallback_params.spec);
+                        }
                         match reserve_non_hls_file_name(&mut fallback_params, &reserved_set).await {
                             Ok(fallback_reservation) => {
                                 reservation = claim_worker_reservation(
@@ -2943,8 +2976,10 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                                     fallback_reservation,
                                     true,
                                 );
-                                std::panic::AssertUnwindSafe(downloader::run_download(
+                                std::panic::AssertUnwindSafe(downloader::run_download_mode(
                                     fallback_params,
+                                    false,
+                                    active_identity.as_ref(),
                                 ))
                                 .catch_unwind()
                                 .await
@@ -2965,9 +3000,12 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                     Err(panic_info) => Err(panic_info),
                 }
             } else if use_dash && !hls_http_fallback {
-                std::panic::AssertUnwindSafe(dash_downloader::run_dash_download(params))
-                    .catch_unwind()
-                    .await
+                std::panic::AssertUnwindSafe(dash_downloader::run_dash_download_with_identity(
+                    params,
+                    active_identity.as_ref(),
+                ))
+                .catch_unwind()
+                .await
             } else if use_ed2k {
                 #[cfg(feature = "ed2k")]
                 {
@@ -2989,9 +3027,13 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                     Ok(())
                 }
             } else {
-                std::panic::AssertUnwindSafe(downloader::run_download_mode(params, html_only))
-                    .catch_unwind()
-                    .await
+                std::panic::AssertUnwindSafe(downloader::run_download_mode(
+                    params,
+                    html_only,
+                    active_identity.as_ref(),
+                ))
+                .catch_unwind()
+                .await
             };
 
             if let Err(panic_info) = result {
@@ -3973,6 +4015,7 @@ struct ActiveTaskEntry {
     queue_id: String,
     /// Site UA defaults captured by this download generation.
     site_user_agent_rules: SiteUserAgentRules,
+    active_identity: Option<Arc<ActiveRequestIdentity>>,
 }
 /// A task that has been asked to pause but whose spawned downloader has not
 /// finished flushing its buffered bytes and final progress yet.
@@ -6281,6 +6324,7 @@ impl DownloadManager {
                 is_bt,
                 queue_id: queued.queue_id.clone(),
                 site_user_agent_rules: self.site_user_agent_rules.clone(),
+                active_identity: None,
             },
         );
         let site_user_agent_rules = self.site_user_agent_rules.clone();
@@ -6522,6 +6566,7 @@ impl DownloadManager {
                 is_bt,
                 queue_id: task.queue_id.clone(),
                 site_user_agent_rules: self.site_user_agent_rules.clone(),
+                active_identity: None,
             },
         );
         let site_user_agent_rules = self.site_user_agent_rules.clone();
@@ -12055,6 +12100,23 @@ impl DownloadManager {
             .clone()
     }
 
+    pub(crate) fn probe_active_identity(&self, task_id: &str) -> Option<&ActiveRequestIdentity> {
+        self.active_tasks.get(task_id)?.active_identity.as_deref()
+    }
+
+    fn track_active_identity(
+        &mut self,
+        params: &DownloadParams,
+    ) -> Option<Arc<ActiveRequestIdentity>> {
+        let entry = self.active_tasks.get_mut(&params.task_id)?;
+        let identity = Arc::new(ActiveRequestIdentity::new(
+            &params.run_meta.user_agent,
+            &params.spec,
+        ));
+        entry.active_identity = Some(Arc::clone(&identity));
+        Some(identity)
+    }
+
     /// hint 任务（不得发探测请求）的占位名：名字为空时按 URL（含预签名 URL 的
     /// `response-content-disposition`）推断并以推断名落库，供排队期间 UI 显示；HTTP
     /// 完成期按实际 GET 响应精修。无网络 I/O。
@@ -12451,6 +12513,7 @@ impl DownloadManager {
                 is_bt: use_bt,
                 queue_id: queue_id.clone(),
                 site_user_agent_rules: None,
+                active_identity: None,
             },
         );
         // Select speed limiter: queue-specific if the queue has a limit, global otherwise.
@@ -12837,6 +12900,11 @@ impl DownloadManager {
                 run_meta,
             };
 
+            let active_identity = if use_ftp || use_ed2k {
+                None
+            } else {
+                self.track_active_identity(&params)
+            };
             let reserved_set = Arc::clone(&self.reserved_temp_paths);
             let checksum_prelude = if params.checksum.is_empty() {
                 self.checksum_preludes.remove(&task_id);
@@ -12852,6 +12920,7 @@ impl DownloadManager {
             tokio::spawn(
                 run_http_family_task(HttpFamilyRun {
                     params,
+                    active_identity,
                     use_ftp,
                     hls_discard: hls_discard.clone(),
                     use_dash,
@@ -14178,6 +14247,7 @@ impl DownloadManager {
                 is_bt: use_bt,
                 queue_id: task.queue_id.clone(),
                 site_user_agent_rules: None,
+                active_identity: None,
             },
         );
         // Track queue membership and select the appropriate speed limiter.
@@ -14759,6 +14829,11 @@ impl DownloadManager {
                 run_meta,
             };
 
+            let active_identity = if use_ftp || use_ed2k {
+                None
+            } else {
+                self.track_active_identity(&params)
+            };
             let reserved_set = Arc::clone(&self.reserved_temp_paths);
             let checksum_prelude = if params.checksum.is_empty() {
                 None
@@ -14783,6 +14858,7 @@ impl DownloadManager {
             tokio::spawn(
                 run_http_family_task(HttpFamilyRun {
                     params,
+                    active_identity,
                     use_ftp,
                     hls_discard: hls_discard.clone(),
                     use_dash,
@@ -20192,6 +20268,7 @@ mod tests {
                 is_bt: false,
                 queue_id: String::new(),
                 site_user_agent_rules: None,
+                active_identity: None,
             },
         );
 
@@ -20342,6 +20419,7 @@ mod tests {
                     is_bt: false,
                     queue_id: String::new(),
                     site_user_agent_rules: None,
+                    active_identity: None,
                 },
             );
             mgr.on_task_done(&TaskDone {
@@ -20691,6 +20769,7 @@ mod tests {
                     is_bt: false,
                     queue_id: String::new(),
                     site_user_agent_rules: None,
+                    active_identity: None,
                 },
             );
             mgr.on_task_done(&TaskDone {
@@ -20986,6 +21065,7 @@ mod tests {
                 is_bt: false,
                 queue_id: String::new(),
                 site_user_agent_rules: None,
+                active_identity: None,
             },
         );
         mgr.on_task_done(&TaskDone {
@@ -21761,6 +21841,7 @@ mod tests {
                 is_bt: false,
                 queue_id: String::new(),
                 site_user_agent_rules: None,
+                active_identity: None,
             },
         );
 
@@ -23783,6 +23864,7 @@ mod tests {
             "pause-flush".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
+                active_identity: None,
                 hls_discard: None,
                 token,
                 generation: 41,
@@ -23864,6 +23946,7 @@ mod tests {
             "pause-race".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
+                active_identity: None,
                 hls_discard: None,
                 token: old_token,
                 generation: 51,
@@ -23897,6 +23980,7 @@ mod tests {
             "pause-race".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
+                active_identity: None,
                 hls_discard: None,
                 token: new_token,
                 generation: 52,
@@ -24373,6 +24457,7 @@ mod tests {
                 task_id.to_string(),
                 ActiveTaskEntry {
                     site_user_agent_rules: None,
+                    active_identity: None,
                     hls_discard: None,
                     token: CancellationToken::new(),
                     generation: 3,
@@ -24415,6 +24500,7 @@ mod tests {
             task_id.to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
+                active_identity: None,
                 hls_discard: None,
                 token: CancellationToken::new(),
                 generation: 1,
@@ -25133,6 +25219,7 @@ mod tests {
             id.to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
+                active_identity: None,
                 hls_discard: None,
                 token,
                 generation,
@@ -26112,6 +26199,7 @@ mod tests {
             "occupier".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
+                active_identity: None,
                 hls_discard: None,
                 token: CancellationToken::new(),
                 generation: 0,
@@ -26346,6 +26434,7 @@ mod tests {
                     is_bt: true,
                     queue_id: String::new(),
                     site_user_agent_rules: None,
+                    active_identity: None,
                 },
             );
             manager
@@ -26525,6 +26614,7 @@ mod tests {
             "occupier".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
+                active_identity: None,
                 hls_discard: None,
                 token: CancellationToken::new(),
                 generation: 0,
@@ -26598,6 +26688,7 @@ mod tests {
             "occupier".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
+                active_identity: None,
                 hls_discard: None,
                 token: CancellationToken::new(),
                 generation: 0,
@@ -26666,6 +26757,7 @@ mod tests {
             "occupier".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
+                active_identity: None,
                 hls_discard: None,
                 token: CancellationToken::new(),
                 generation: 0,
@@ -26888,6 +26980,7 @@ mod tests {
             "r1".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
+                active_identity: None,
                 hls_discard: None,
                 token: CancellationToken::new(),
                 generation: 0,
@@ -27058,6 +27151,7 @@ mod tests {
             "c1".to_string(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
+                active_identity: None,
                 hls_discard: None,
                 token: CancellationToken::new(),
                 generation: 0,
