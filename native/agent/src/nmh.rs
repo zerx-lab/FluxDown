@@ -747,7 +747,12 @@ fn sniff_cloud_failure(msg_id: u64, error: &crate::cloud::CloudError) -> PipeRes
             },
         }
     };
-    sniff_failure(msg_id, error.message.clone(), code, error.issues.clone())
+    sniff_failure(
+        msg_id,
+        error.message.clone(),
+        code,
+        error.issues.as_deref().cloned(),
+    )
 }
 
 /// daemon 的 plugin 层 epoch；空串（旧 daemon 无 epoch）视为缺失。

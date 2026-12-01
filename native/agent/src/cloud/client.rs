@@ -1368,7 +1368,10 @@ fn error_from_body(status: u16, retryable: bool, body: &[u8]) -> CloudError {
             code: parsed.code,
             retryable,
             unreachable: false,
-            issues: parsed.issues.filter(serde_json::Value::is_array),
+            issues: parsed
+                .issues
+                .filter(serde_json::Value::is_array)
+                .map(Box::new),
         },
         _ => {
             let text = String::from_utf8_lossy(body);
@@ -1476,7 +1479,7 @@ pub struct CloudError {
     /// 网络 / TLS / DNS / 超时：请求没能到达云端或响应没能读完。
     pub unreachable: bool,
     /// 云端错误体里的 `issues` 数组（如 `sniff_rule_check_failed` 的逐项原因）；agent 不解释内容。
-    pub issues: Option<serde_json::Value>,
+    pub issues: Option<Box<serde_json::Value>>,
 }
 
 impl CloudError {
