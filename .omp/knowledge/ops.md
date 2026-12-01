@@ -148,6 +148,12 @@ iOS job 跑在 `runs-on: xcode-27`（GitHub 的 Xcode 27 镜像）：工程是 X
 避免混淆——**已实现** vs **仅设计**：
 - **已实现**：多文件任务组（`multi-file-task-group-design.md`）、插件系统 + 去中心化市场（`fluxdown-plugin-marketplace-plan.md` 等）、GPUI 应用图标自定义（`app-icon-customization-design.md`，落点见 clients.md「应用图标」与 hosts-and-api.md `agent.platform.setAppIcon`）。
 - **部分实现（客户端 + agent）**：多设备协作 / FluxCloud 配置同步（`multi-device-collab-design.md`）——`native/agent` 的云同步 / 远程任务 / 设备元数据已落地，GPUI / Web / 原生移动端通过同一 agent 协议使用；LAN 设备互联 L1（配对 / mDNS / 直连下发）在 agent 实现（协议 crate `native/link`）；L2 跨网发现 / 打洞 / 中继与 E2E 仍在设计阶段（FluxCloud 无对应端点）。
+- **仅设计（2026-12-01）**：FluxCloud 离线下载云端后端（`offline-download-cloud-design.md`）。内容包括：
+  - 服务器池：范围可选「仅中国大陆」或「大陆 + 海外」；每区计费方式（按量 / 包月 / 混合）由管理员自由选择，不预选。规格、套餐、可用区、带宽、镜像、价格全部从阿里云 API 动态获取：ECS `DescribeAvailableResource` + `DescribeBandwidthLimitation` + `DescribePrice` + `RunInstances DryRun`；SWAS `ListPlans` / `DescribePrice`（SWAS 无库存接口，靠下单错误码标记售罄）。容量规划器只出建议，须管理员批准后执行。
+  - 一键安全网络编排（plan / apply / destroy，节点只出不进、零云凭据、三层防 SSRF）。
+  - 主 / 备交付域名（应用层签 URL 选域 + AliDNS 兜底切换）。
+  - 后台拓扑 / 节点 / OSS 视图。
+  - 产物统一落 cn-beijing `offline/c/{sha256}`。尚无代码。
 - **已实现（FluxCloud 嗅探规则管控，用户 2026-12-01 决定，取代归档的 GitHub 仓 `zerx-lab/fluxdown-sniff-rules`）**：
   - **存储与发布**：FluxCloud `server/crates/server/src/sniff_rules/` 统一管理官方 / 社区规则集（修订制，同主题市场）、吊销条目与三份规则文档（明文 JSON，经 HTTPS 下发），公开 `GET /api/v1/sniff-rules/{official,community,revocations}`（ETag / 304）。规则 id 永久保留，版本由服务端按内容变化递增；后台每小时续期剩余 < 14 天的社区包 / 吊销列表。官方规则由后台「从 GitHub 导入」一次性迁入（保留原版本），之后在后台编辑。
   - **分享与自动审核**：扩展本地规则 → NMH `sniff_rule_share` → agent → `POST /api/v1/sniff-rules/shares`（账号鉴权、每人待审 ≤ 5、每小时 ≤ 20 次）。FluxCloud 内嵌 QuickJS（`sniff_checker.rs`，每次调用新 Runtime、10 s / 256 MiB 上限、`url` crate 注入 `URL`）运行由扩展规则源码打包的 `assets/sniff-rules/checker.js`（`scripts/sniff-rules/cloud-checker.ts`，`sync-cloud.ts checker` 生成）：社区层 `validatePack` 全收、显式测试通过、每个 effect 样例被改变而 none 样例不变、每条规则都对某个样例或测试有效果（冗余 / 未覆盖即拒）、与已有规则语义不重复、不打破已上架规则集的测试、样例 URL 不含 userinfo 与疑似真实凭据参数、包体积 / 条数上限。不过直接拒（400 `sniff_rule_check_failed` + issues），通过进待审；批准 / 重新上架时重跑。effect 样例物化为快照测试，成为该规则集的回归测试。
