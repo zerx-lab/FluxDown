@@ -123,9 +123,10 @@ export default {
         title: "Análisis del sitio web",
         body: "The FluxDown browser extension communicates exclusively with the FluxDown desktop application via a local HTTP endpoint (<code>localhost:19527</code>). Specifically:",
         items: [
-          "All data transfer occurs locally on your machine between the browser extension and the desktop application. No data is sent to any external server.",
+          "All data transfer between the browser extension and the desktop application occurs locally on your machine. Apart from the rule sharing described below, no data is sent to any external server.",
           "The extension stores your preferences (auto-intercept toggle, file type filters, domain rules) in your browser's local storage (<code>chrome.storage.sync/local</code>). This data syncs only through your browser's built-in sync mechanism, if enabled.",
           "The extension does not access, read, or modify any web page content beyond intercepting download requests.",
+          "Sharing a sniffing rule is the only case in which data leaves your device because of the extension, and it happens only when you explicitly choose \"Share to community\" on a local rule. The extension then hands the rule, the title and description you entered, your sample URLs, and the tester cases and page URL you attached to the desktop application, which sends them to FluxCloud together with your signed-in FluxDown account so that the rule can be reviewed and, once approved, published in the community rule pack. Nothing is sent unless you share, and you can withdraw a share at any time from My Shares.",
         ],
       },
       {
