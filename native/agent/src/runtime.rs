@@ -445,7 +445,8 @@ async fn run_agent(
                 crate::egress::Egress::daemon(daemon.clone()),
                 // 每次拉取现取地址：调试构建改了 FluxCloud 端点后立即跟随。
                 Arc::new(move || sniff_base.endpoint().base_url),
-            )));
+            )))
+            .with_cloud(cloud_api.clone());
         let nmh_cancel = cancel.clone();
         let (endpoint_ready, endpoint_live) = tokio::sync::oneshot::channel();
         // 浏览器扩展靠 NMH 注册找到中继：端点开始监听后再按归属规则自愈，并存安装的中继

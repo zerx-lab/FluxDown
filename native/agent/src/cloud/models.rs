@@ -39,6 +39,9 @@ impl AuthResponse {
 pub(crate) struct CloudErrorBody {
     pub code: Option<String>,
     pub message: Option<String>,
+    /// `sniff_rule_check_failed` 等错误带的逐项原因；原样保留，agent 不解释内容。
+    #[serde(default)]
+    pub issues: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]

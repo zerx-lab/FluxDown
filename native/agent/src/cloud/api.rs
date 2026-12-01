@@ -6,6 +6,9 @@ use serde_json::Value;
 
 use super::{CloudClient, CloudError};
 
+/// 分享嗅探规则的请求总超时：略小于扩展侧等待的 60 s。
+const SNIFF_SHARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(55);
+
 #[derive(Clone)]
 pub struct CloudApi {
     client: CloudClient,
@@ -320,6 +323,57 @@ impl CloudApi {
             signed_in: true,
             submissions: body.submissions,
         })
+    }
+
+    /// `POST /sniff-rules/shares`（账号鉴权）：分享一个本地嗅探规则集；规则内容原样转发，
+    /// 由云端检查。检查不过时错误携带 `issues`（见 [`CloudError::issues`]）。
+    /// 云端检查器排队时一次分享可能超过共享客户端的 15 s 总超时，所以本请求单独给
+    /// [`SNIFF_SHARE_TIMEOUT`]（含 401 刷新后的重放），避免服务端已建修订而这里报「不可达」。
+    pub async fn share_sniff_rule(&self, request: &Value) -> Result<Value, CloudError> {
+        self.client
+            .authenticated_timeout_epoch(
+                Method::POST,
+                "/api/v1/sniff-rules/shares",
+                Some(request),
+                self.request_epoch(),
+                SNIFF_SHARE_TIMEOUT,
+            )
+            .await
+    }
+
+    /// `GET /sniff-rules/shares/mine`（账号鉴权）：本人的嗅探规则分享。`None` = 未登录，不发请求；
+    /// 已登录时请求失败（含 401）按错误返回，不静默降级。
+    pub async fn sniff_rule_shares(&self) -> Result<Option<Value>, CloudError> {
+        if self.client.current_user_id().await.is_none() {
+            return Ok(None);
+        }
+        self.authed(
+            Method::GET,
+            "/api/v1/sniff-rules/shares/mine",
+            None::<&Value>,
+        )
+        .await
+        .map(Some)
+    }
+
+    /// `POST /sniff-rules/shares/{id}/withdraw`（账号鉴权）：撤回自己的分享。
+    pub async fn withdraw_sniff_rule(&self, id: &str) -> Result<Value, CloudError> {
+        if !is_sniff_share_id(id) {
+            return Err(CloudError {
+                status: None,
+                code: Some("invalidArgument".to_owned()),
+                message: "invalid sniff rule share id".to_owned(),
+                retryable: false,
+                unreachable: false,
+                issues: None,
+            });
+        }
+        self.authed(
+            Method::POST,
+            &format!("/api/v1/sniff-rules/shares/{id}/withdraw"),
+            None::<&Value>,
+        )
+        .await
     }
 
     pub async fn create_order<P: Serialize>(&self, body: &P) -> Result<Value, CloudError> {
@@ -793,6 +847,14 @@ impl CloudApi {
             .authenticated_epoch(method, path, body, self.request_epoch())
             .await
     }
+}
+
+/// 嗅探规则分享 id：云端分配的 16 位 `[0-9a-z]`。
+fn is_sniff_share_id(id: &str) -> bool {
+    id.len() == 16
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte.is_ascii_lowercase())
 }
 
 /// `GET /private-plugins` 响应（`revision` 等未使用字段忽略）。

@@ -142,6 +142,7 @@ fn cloud_errors_map_to_application_codes_and_reasons() {
             message: "cloud text".to_owned(),
             retryable,
             unreachable: false,
+            issues: None,
         }
     }
     let cases = [
