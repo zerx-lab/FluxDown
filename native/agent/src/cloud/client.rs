@@ -73,6 +73,17 @@ const ROTATION_PERSIST_RETRY_DELAYS: [Duration; 3] = [
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RequestEpoch(u64);
 
+/// 发往 FluxCloud 的请求体；401 重放时按同一份内容重发。
+#[derive(Clone, Debug)]
+pub(crate) enum RequestBody {
+    Json(Value),
+    /// 原始字节（如头像图片）及其 `Content-Type`。
+    Bytes {
+        content_type: &'static str,
+        bytes: Vec<u8>,
+    },
+}
+
 #[derive(Clone)]
 pub struct CloudClient {
     default_base_url: String,
@@ -324,9 +335,21 @@ impl CloudClient {
             .map(serde_json::to_value)
             .transpose()
             .map_err(|error| CloudError::invalid(error.to_string()))?;
+        self.authenticated_body_epoch(method, path, body.map(RequestBody::Json), epoch)
+            .await
+    }
+
+    /// 同 [`Self::authenticated_epoch`]，请求体可以是 JSON 或原始字节。
+    pub(crate) async fn authenticated_body_epoch<R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<RequestBody>,
+        epoch: RequestEpoch,
+    ) -> Result<R, CloudError> {
         let attempted = self.fresh_access_token(epoch).await?;
         let response = self
-            .send_once(method.clone(), path, body.clone(), Some(&attempted))
+            .send_body_once(method.clone(), path, body.clone(), Some(&attempted))
             .await?;
         if response.status() != StatusCode::UNAUTHORIZED {
             let result = decode(response).await;
@@ -336,7 +359,7 @@ impl CloudClient {
         let replay_token = self.refreshed_access_token(&attempted, epoch).await?;
         drop(self.lock_epoch(epoch).await?);
         let replay = self
-            .send_once(method, path, body, Some(&replay_token))
+            .send_body_once(method, path, body, Some(&replay_token))
             .await?;
         let result = decode(replay).await;
         drop(self.lock_epoch(epoch).await?);
@@ -376,7 +399,7 @@ impl CloudClient {
         &self,
         auth: AuthResponse,
     ) -> Result<fluxdown_protocol::AgentSessionDto, CloudError> {
-        let session = auth.session();
+        let session = auth.session(&self.current_base_url());
         let switched = {
             let mut state = self.state.lock().await;
             self.session_generation
@@ -419,7 +442,7 @@ impl CloudClient {
         rotated_from: &str,
     ) -> Result<String, CloudError> {
         let access_token = auth.access_token.clone();
-        let session = auth.session();
+        let session = auth.session(&self.current_base_url());
         let changed = {
             let mut state = self.state.lock().await;
             let changed = match state.credentials.as_ref() {
@@ -485,6 +508,7 @@ impl CloudClient {
                 .ok_or_else(CloudError::unauthorized)?;
             let mut next = session.clone();
             next.user = profile.user;
+            super::avatar::resolve_user(&self.current_base_url(), &mut next.user);
             next.entitlements = profile.entitlements;
             next.current_plan = profile.current_plan;
             next.active_subscription = profile.active_subscription;
@@ -1079,6 +1103,17 @@ impl CloudClient {
         body: Option<Value>,
         bearer: Option<&str>,
     ) -> Result<reqwest::Response, CloudError> {
+        self.send_body_once(method, path, body.map(RequestBody::Json), bearer)
+            .await
+    }
+
+    async fn send_body_once(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<RequestBody>,
+        bearer: Option<&str>,
+    ) -> Result<reqwest::Response, CloudError> {
         let (device_id, device_name, platform) = self.device_identity().await;
         let client = self
             .http
@@ -1094,8 +1129,17 @@ impl CloudClient {
         if let Some(token) = bearer {
             request = request.bearer_auth(token);
         }
-        if let Some(body) = body {
-            request = request.json(&body);
+        match body {
+            Some(RequestBody::Json(body)) => request = request.json(&body),
+            Some(RequestBody::Bytes {
+                content_type,
+                bytes,
+            }) => {
+                request = request
+                    .header(reqwest::header::CONTENT_TYPE, content_type)
+                    .body(bytes);
+            }
+            None => {}
         }
         let sent_at = unix_ms();
         let response = request
@@ -1495,6 +1539,7 @@ impl CloudError {
             Some("referral_already_used") => Some(ErrorReason::ReferralAlreadyUsed),
             Some("referral_plan_excluded") => Some(ErrorReason::ReferralPlanExcluded),
             Some("referral_code_taken") => Some(ErrorReason::ReferralCodeTaken),
+            Some("storage_unavailable") => Some(ErrorReason::StorageUnavailable),
             Some("theme_invalid") => Some(ErrorReason::CloudThemeInvalid),
             Some("theme_unchanged") => Some(ErrorReason::CloudThemeUnchanged),
             Some("theme_pending_limit") => Some(ErrorReason::CloudThemePendingLimit),

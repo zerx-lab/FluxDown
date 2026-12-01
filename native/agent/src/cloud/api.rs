@@ -690,6 +690,25 @@ impl CloudApi {
             .await
     }
 
+    /// `PUT /me/avatar`：上传已规范化的头像（见 [`super::avatar::normalize`]），返回最新 `MeResponse`。
+    pub(crate) async fn upload_avatar(
+        &self,
+        avatar: super::avatar::Avatar,
+    ) -> Result<Value, CloudError> {
+        let body = super::client::RequestBody::Bytes {
+            content_type: avatar.content_type,
+            bytes: avatar.bytes,
+        };
+        self.client
+            .authenticated_body_epoch(
+                Method::PUT,
+                "/api/v1/me/avatar",
+                Some(body),
+                self.request_epoch(),
+            )
+            .await
+    }
+
     pub(crate) async fn persist_profile(
         &self,
         epoch: super::client::RequestEpoch,

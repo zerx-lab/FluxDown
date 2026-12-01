@@ -21,9 +21,12 @@ pub(crate) struct AuthResponse {
 }
 
 impl AuthResponse {
-    pub(crate) fn session(&self) -> AgentSessionDto {
+    /// 无令牌会话视图；头像地址按 `base_url`（当前 FluxCloud 服务地址）解析成绝对 URL。
+    pub(crate) fn session(&self, base_url: &str) -> AgentSessionDto {
+        let mut user = self.user.clone();
+        super::avatar::resolve_user(base_url, &mut user);
         AgentSessionDto {
-            user: self.user.clone(),
+            user,
             entitlements: self.entitlements.clone(),
             current_plan: self.current_plan.clone(),
             active_subscription: self.active_subscription.clone(),
