@@ -20,7 +20,7 @@ export const contribute = defineMessages("contribute", {
       },
       sniffRules: {
         title: "Sniffing rules",
-        desc: "Teach the browser extension a new site. Maintain your own rule repository or submit a one-off rule through an issue form.",
+        desc: "Teach the browser extension a new site. Share a tested local rule from the extension; it is checked automatically and goes public after review.",
       },
       translations: {
         title: "Translations",
@@ -52,7 +52,7 @@ export const contribute = defineMessages("contribute", {
       },
       sniffRules: {
         title: "嗅探规则",
-        desc: "让浏览器扩展认识新的网站。维护自己的规则仓库，或通过 Issue 表单一次性提交。",
+        desc: "让浏览器扩展认识新的网站。在扩展里分享调通的本地规则，自动检查、审核通过后公开。",
       },
       translations: {
         title: "翻译",

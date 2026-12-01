@@ -25,7 +25,7 @@ import {
   parseLocalRules,
   parseOverrides,
 } from "./local-rules";
-import { isRecord } from "./guards";
+import { isRecord } from "@/utils/guards";
 
 export const BACKUP_FORMAT = "fluxdown-extension-backup";
 export const BACKUP_VERSION = 1;

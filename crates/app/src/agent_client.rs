@@ -316,6 +316,23 @@ impl AgentClient {
         });
         Box::pin(async move { receive.await.map_err(|_| unavailable_error())? })
     }
+
+    /// 取回账户头像字节（FluxCloud 公开地址）；调用方丢弃 future 即取消请求。
+    pub(crate) fn avatar_image(&self, url: String) -> AgentFuture<Vec<u8>> {
+        let (mut send, receive) = oneshot::channel();
+        self.runtime.spawn(async move {
+            tokio::select! {
+                biased;
+                () = send.closed() => {}
+                result = fetch_avatar_image(&url) => {
+                    if send.send(result).is_err() {
+                        log::trace!("avatar image result receiver was dropped");
+                    }
+                }
+            }
+        });
+        Box::pin(async move { receive.await.map_err(|_| unavailable_error())? })
+    }
 }
 
 async fn fetch_rss_image(
@@ -327,6 +344,51 @@ async fn fetch_rss_image(
     let index = index.to_string();
     let query = [("sourceId", source_id), ("guid", guid), ("index", &index)];
     fetch_agent_png(config, "/api/web/rss-images", &query, 512 * 1024).await
+}
+
+/// 头像响应体上限；云端限制上传 ≤ 1 MiB，agent 另会缩到 ≤ 256px，这里留足余量。
+const AVATAR_IMAGE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// 取回 FluxCloud 头像：公开的内容寻址地址，不带任何凭据，不跟随重定向。
+async fn fetch_avatar_image(url: &str) -> Result<Vec<u8>, RpcErrorData> {
+    static CLIENT: LazyLock<Result<reqwest::Client, ()>> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|_| ())
+    });
+    let url = reqwest::Url::parse(url).map_err(|_| protocol_error())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(protocol_error());
+    }
+    let client = CLIENT.as_ref().map_err(|_| unavailable_error())?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| unavailable_error())?;
+    if !response.status().is_success()
+        || response
+            .content_length()
+            .is_some_and(|length| length > AVATAR_IMAGE_MAX_BYTES as u64)
+    {
+        return Err(protocol_error());
+    }
+    let mut body = Vec::with_capacity(
+        response
+            .content_length()
+            .map_or(16 * 1024, |length| length as usize),
+    );
+    let mut chunks = response.bytes_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|_| unavailable_error())?;
+        if body.len().saturating_add(chunk.len()) > AVATAR_IMAGE_MAX_BYTES {
+            return Err(protocol_error());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 async fn fetch_plugin_image(
@@ -470,6 +532,7 @@ async fn run_client(
     let mut no_bearer = NoBearerGrace::default();
     // 同一失败期只通知一次，成功连接后复位。
     let mut failure_reported = false;
+    let mut next_http_upgrade_launch = Instant::now();
     loop {
         submissions.set_ready(false);
         let rpc_url = match crate::agent_endpoint::discover_rpc_url(
@@ -507,6 +570,7 @@ async fn run_client(
             Ok((socket, snapshot, buffered)) => {
                 attempt = 0;
                 failure_reported = false;
+                next_http_upgrade_launch = Instant::now();
                 link_log.connected();
                 bootstrap.note_connected().await;
                 let cursor = (snapshot.epoch.clone(), snapshot.sequence);
@@ -654,8 +718,30 @@ async fn run_client(
                 }
                 return;
             }
-            Err(error @ ConnectError::Transient(_)) => {
+            Err(error @ (ConnectError::NotWebSocket(_) | ConnectError::Transient(_))) => {
                 link_log.failed(&error);
+                // 旧端点可能已被普通 HTTP 服务复用。只有自动发现能在本机 agent 拉起后
+                // 切换到它发布的新端口；显式 URL 仍由调用者负责。
+                if matches!(error, ConnectError::NotWebSocket(_)) && config.rpc_url.is_none() {
+                    let now = Instant::now();
+                    if now >= next_http_upgrade_launch {
+                        // Launch Services 的 open 很快就会返回，不能按握手重试频率反复拉起。
+                        next_http_upgrade_launch = now + HTTP_UPGRADE_LAUNCH_INTERVAL;
+                        if spawn_agent_if_needed(
+                            &bootstrap,
+                            &config,
+                            &rpc_url,
+                            false,
+                            &mut failure_reported,
+                            &events,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
                 if events.send(AgentClientEvent::Stale).await.is_err() {
                     return;
                 }
@@ -778,6 +864,8 @@ fn retry_delay(attempt: usize) -> Duration {
 /// 握手总超时：WS 升级、`system.hello`、`system.snapshot` 整体的上限。agent 已 bind 但尚未开始
 /// serve、或已挂死时，没有它桌面会永久停在「正在连接」。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// 已收到普通 HTTP 应答时，限制恢复性拉起的频率，不影响端点重读和握手重试。
+const HTTP_UPGRADE_LAUNCH_INTERVAL: Duration = Duration::from_secs(10);
 /// 真正建连的超时上限：连续超时时逐轮加倍，封顶于此。
 const CONNECT_TIMEOUT_MAX: Duration = Duration::from_secs(5);
 /// 无 bearer 但端口有人监听时，不拉起新 agent 的宽限：监听者可能是本用户 agent 的初始化期，
@@ -1448,9 +1536,21 @@ async fn call_on_socket(
 /// 401 不致命：每次连接都重读 bearer，读完仍被拒说明监听者不是本用户的 agent，交给重连循环
 /// 拉起本用户的 agent（它会回退到系统分配端口并重新发布端点）。
 fn classify_connect_error(error: tokio_tungstenite::tungstenite::Error) -> ConnectError {
+    use tokio_tungstenite::tungstenite::Error;
+    use tokio_tungstenite::tungstenite::error::ProtocolError;
+    use tokio_tungstenite::tungstenite::http::StatusCode;
+
     match &error {
-        tokio_tungstenite::tungstenite::Error::Http(response) if response.status() == 401 => {
+        Error::Http(response) if response.status() == StatusCode::UNAUTHORIZED => {
             ConnectError::Unauthorized
+        }
+        Error::Http(response)
+            if response.status().is_success() || response.status() == StatusCode::NOT_FOUND =>
+        {
+            ConnectError::NotWebSocket(format!("handshake: {error}"))
+        }
+        Error::Protocol(ProtocolError::WrongHttpVersion) => {
+            ConnectError::NotWebSocket(format!("handshake: {error}"))
         }
         _ => ConnectError::Transient(format!("handshake: {error}")),
     }
@@ -1466,6 +1566,8 @@ enum ConnectError {
     TimedOut(Duration),
     /// 握手被 401 拒绝：监听者不是本用户 / 本数据目录的 agent，或端点文件已陈旧。
     Unauthorized,
+    /// 监听者返回普通 HTTP 应答，未提供本机 WebSocket 服务。
+    NotWebSocket(String),
     /// 握手 / 传输失败，携带诊断原因。
     Transient(String),
     /// 对端协议版本不兼容：可尝试让旧 agent 退出后由 bootstrap 拉起同级新版本。
@@ -1490,7 +1592,7 @@ impl ConnectError {
                 "agent rejected the bearer token (listener is not this user's agent, or the endpoint is stale)"
                     .to_owned()
             }
-            Self::Transient(reason) => reason.clone(),
+            Self::NotWebSocket(reason) | Self::Transient(reason) => reason.clone(),
             Self::Incompatible => "incompatible protocol version".to_owned(),
             Self::Outdated(version) => format!("agent v{version} is older than this desktop"),
             Self::Fatal(error) => format!("fatal: {:?}", error.code),

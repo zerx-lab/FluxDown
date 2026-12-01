@@ -195,6 +195,8 @@ export default {
       expired: "Bestellung abgelaufen, bitte von vorne beginnen",
       failed: "Zahlung fehlgeschlagen, bitte von vorne beginnen",
       referralInvalid: "Empfehlungscode ist ungültig oder Empfehlungsrabatte sind nicht verfügbar",
+      referralSelfUse: "You can’t use your own referral code to buy a plan",
+      referralUseAnother: "You can’t use your own referral code to buy a plan. Enter a valid code from someone else.",
       referralDisabled: "Empfehlungsrabatte sind derzeit nicht verfügbar",
       referralAlreadyUsed: "Dieses Konto hat bereits einen Empfehlungscode verwendet – löschen Sie ihn, um zum regulären Preis fortzufahren",
       referralPlanExcluded: "Dieser Plan akzeptiert keine Empfehlungscodes – löschen Sie ihn, um fortzufahren",

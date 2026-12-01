@@ -23,6 +23,7 @@ export default {
   unauthorized: "Oturumunuz sona erdi, lütfen tekrar oturum açın",
   forbidden: "İstek engellendi, lütfen sayfayı yenileyin ve tekrar deneyin",
   bad_request: "İstek geçersiz, lütfen sayfayı yenileyin ve tekrar deneyin",
+  storage_unavailable: "Avatar uploads aren't available on this server yet",
   not_configured: "Hesap hizmeti bu sitede kullanılamıyor",
   upstream_unreachable: "Hesap hizmetine ulaşılamıyor, lütfen daha sonra tekrar deneyin",
   upstream_error: "Hesap hizmetinde hata oluştu, lütfen daha sonra tekrar deneyin",

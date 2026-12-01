@@ -1,7 +1,8 @@
 import { LogOut } from "lucide-react";
 import { PlanBadge } from "@/components/pricing/PlanBadge";
 import type { DashboardCtx } from "./context";
-import { firstGrapheme, formatOrdinal, textOrDash } from "./format";
+import Avatar from "./Avatar";
+import { formatOrdinal, textOrDash } from "./format";
 import { planLabel } from "./plan";
 import { Clip, ErrorLine, Spinner } from "./ui";
 import { useSignOut } from "./useSignOut";
@@ -17,12 +18,7 @@ export default function IdentityBar({ ctx }: { ctx: DashboardCtx }) {
     <header className="border-b border-line pb-8">
       <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex min-w-0 items-center gap-4">
-          <span
-            aria-hidden
-            className="grid size-14 shrink-0 place-items-center rounded-full bg-accent-soft text-xl font-semibold text-accent-ink"
-          >
-            {firstGrapheme(me.nickname)}
-          </span>
+          <Avatar url={me.avatarUrl} name={me.nickname} />
           <div className="min-w-0">
             <p className="text-xl font-semibold leading-tight tracking-tight">
               <Clip text={nickname} />

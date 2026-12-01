@@ -222,6 +222,8 @@ export const METHOD = {
   AGENT_PROFILE_CHECK_ORIGIN_ID: 'agent.profile.checkOriginId',
   AGENT_PROFILE_CHANGE_ORIGIN_ID: 'agent.profile.changeOriginId',
   AGENT_PROFILE_CHANGE_NICKNAME: 'agent.profile.changeNickname',
+  AGENT_PROFILE_SET_AVATAR: 'agent.profile.setAvatar',
+  AGENT_PROFILE_CLEAR_AVATAR: 'agent.profile.clearAvatar',
   AGENT_PROFILE_SEND_PASSWORD_CODE: 'agent.profile.sendPasswordCode',
   AGENT_PROFILE_CHANGE_PASSWORD: 'agent.profile.changePassword',
   AGENT_PROFILE_SEND_DELETE_CODE: 'agent.profile.sendDeleteCode',

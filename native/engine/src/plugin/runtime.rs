@@ -714,6 +714,8 @@ pub trait HostEvents: Send + Sync {
     fn toast(&self, identity: &str, level: &str, text: &str);
     /// `ctx.close()`：以 `requested` 原因结束调用方自己的会话。
     fn close_view(&self, identity: &str, session: &str) -> Result<(), PluginError>;
+    /// 回调开始执行前，确认会话仍属于调用方且未关闭。
+    fn is_view_session_active(&self, identity: &str, session: &str) -> bool;
     /// `ctx.navigate(target)`：校验目标后向客户端发出跳转请求。
     async fn navigate(
         &self,

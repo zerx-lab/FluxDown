@@ -7,7 +7,7 @@ import { I18N_TABLES_ID, i18nTablesSource } from './i18n-tables.ts'
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url))
 const i18nDir = fileURLToPath(new URL('../assets/i18n', import.meta.url))
-const AGENT = 'http://127.0.0.1:17800'
+const AGENT = process.env.FLUXDOWN_AGENT_URL ?? 'http://127.0.0.1:17800'
 
 /** `virtual:i18n-tables`：构建期列出 assets/i18n/*.json，新增语言无需改代码（dev 下新增文件需重启）。 */
 function i18nTables(): Plugin {

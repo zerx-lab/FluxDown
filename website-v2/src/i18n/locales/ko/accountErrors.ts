@@ -23,6 +23,7 @@ export default {
   unauthorized: "세션이 만료되었습니다. 다시 로그인해 주세요",
   forbidden: "요청이 차단되었습니다. 페이지를 새로 고침한 후 다시 시도해 주세요",
   bad_request: "요청이 유효하지 않습니다. 페이지를 새로 고침한 후 다시 시도해 주세요",
+  storage_unavailable: "Avatar uploads aren't available on this server yet",
   not_configured: "이 사이트에서는 계정 서비스를 이용할 수 없습니다",
   upstream_unreachable: "계정 서비스에 연결할 수 없습니다. 나중에 다시 시도해 주세요",
   upstream_error: "계정 서비스 오류가 발생했습니다. 나중에 다시 시도해 주세요",

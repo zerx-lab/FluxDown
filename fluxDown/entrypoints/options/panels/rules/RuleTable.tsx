@@ -228,7 +228,7 @@ export function RuleTable(props: RuleTableProps): JSX.Element {
         </div>
       </div>
       <p class="opt-row-desc">{t("rules.local.desc")}</p>
-      <p class="opt-row-desc">{t("rules.local.submitHint")}</p>
+      <p class="opt-row-desc">{t("rules.local.shareHint")}</p>
       {local.report}
 
       {filtered.length === 0 ? (
@@ -323,7 +323,7 @@ export function RuleTable(props: RuleTableProps): JSX.Element {
                       {canView ? <IconButton icon="eye" label={t("rules.table.viewRule")} onClick={() => openPreview(entry)} /> : null}
                       {localRule ? (
                         <>
-                          <IconButton icon="upload" label={t("rules.local.submit")} onClick={() => local.submit(localRule)} />
+                          <IconButton icon="upload" label={t("rules.local.share")} onClick={() => local.share(localRule)} />
                           <IconButton icon="edit" label={t("rules.local.edit")} onClick={() => local.edit(localRule)} />
                           <IconButton icon="trash" label={t("rules.local.remove")} onClick={() => local.remove(localRule)} />
                         </>

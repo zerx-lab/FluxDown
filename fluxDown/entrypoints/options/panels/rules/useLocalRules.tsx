@@ -1,10 +1,9 @@
 /**
- * 本地规则的增删改、导入导出与「提交到社区」。表格行动作并入主规则表（RuleTable），
+ * 本地规则的增删改、导入导出与「分享到社区」。表格行动作并入主规则表（RuleTable），
  * 这里只产出动作函数与需要渲染的工具栏 / 导入报告 / 对话框。
  */
 import type { JSX } from "preact";
 import { useRef, useState } from "preact/hooks";
-import { browser } from "wxt/browser";
 import type { RuleOverrides, SniffRuleV1 } from "@/rules/schema";
 import { MAX_RULES_PER_PACK } from "@/rules/validate";
 import { Button } from "@/ui/components/Button";
@@ -15,7 +14,6 @@ import {
   type RuleIssueRef,
   type RuleTestCase,
   buildLocalPack,
-  communitySubmission,
   mergeImported,
   parseLocalPack,
   planImport,
@@ -25,6 +23,8 @@ import { issueText } from "../../lib/rule-issue";
 import { ConfirmModal } from "../../parts";
 import { RuleEditorModal } from "./RuleEditorModal";
 import type { TesterBinding } from "./RuleTester";
+import { ShareRuleModal } from "./ShareRuleModal";
+import type { SharesState } from "./useMyShares";
 import { logError } from "@/utils/error-log";
 
 interface UseLocalRulesOptions {
@@ -33,10 +33,14 @@ interface UseLocalRulesOptions {
   onRulesChange: (next: SniffRuleV1[]) => void;
   onOverridesChange: (next: RuleOverrides) => void;
   binding: TesterBinding;
-  /** 测试台里附加的测试用例，随提交一起预填。 */
+  /** 测试台里附加的测试用例，随分享作为显式测试并预填样例。 */
   testCases: RuleTestCase[];
-  /** 最近一次在测试台测试的页面地址，作为提交的示例页面。 */
+  /** 最近一次在测试台测试的页面地址，预填分享的来源页面。 */
   testPage: string | undefined;
+  /** 「我的分享」探针结果：分享入口的可用性（远程模式 / 桌面端过旧 / 未登录）。 */
+  shareAccess: SharesState;
+  /** 分享成功后刷新「我的分享」。 */
+  onShared: () => void;
 }
 
 interface ImportReport {
@@ -57,7 +61,7 @@ export interface LocalRulesApi {
   rules: SniffRuleV1[];
   edit: (rule: SniffRuleV1) => void;
   remove: (rule: SniffRuleV1) => void;
-  submit: (rule: SniffRuleV1) => void;
+  share: (rule: SniffRuleV1) => void;
   /** 以任意规则为起点新建本地规则（官方 / 社区 / 内置 → 本地副本）。 */
   copyToLocal: (rule: SniffRuleV1) => void;
   toolbar: JSX.Element;
@@ -70,6 +74,7 @@ export function useLocalRules(opts: UseLocalRulesOptions): LocalRulesApi {
   const fileInput = useRef<HTMLInputElement>(null);
   const [editor, setEditor] = useState<EditorTarget>(null);
   const [removing, setRemoving] = useState<SniffRuleV1 | null>(null);
+  const [sharing, setSharing] = useState<SniffRuleV1 | null>(null);
   const [report, setReport] = useState<ImportReport | null>(null);
   const [pending, setPending] = useState<PendingImport | null>(null);
 
@@ -96,33 +101,6 @@ export function useLocalRules(opts: UseLocalRulesOptions): LocalRulesApi {
 
   const exportRules = () => {
     downloadJson(`fluxdown-local-rules-${new Date().toISOString().slice(0, 10)}.json`, buildLocalPack(opts.rules, Date.now()));
-  };
-
-  const submitRule = async (rule: SniffRuleV1) => {
-    const submission = communitySubmission(rule, { pageUrl: opts.testPage, tests: opts.testCases });
-    if (!submission.ok) {
-      showToast(
-        t("rules.local.submitInvalid", {
-          reason: issueText(t, { code: submission.code, param: submission.param, detail: submission.reason }),
-        }),
-        "error",
-      );
-      return;
-    }
-    if (!submission.prefilled) {
-      try {
-        await navigator.clipboard.writeText(submission.json);
-        showToast(t("rules.local.submitCopied"), "success");
-      } catch {
-        showToast(t("rules.local.submitCopyFailed"), "error");
-        return;
-      }
-    }
-    try {
-      await browser.tabs.create({ url: submission.url });
-    } catch (e) {
-      showToast(t("rules.local.submitOpenFailed", { error: e instanceof Error ? e.message : String(e) }), "error");
-    }
   };
 
   const commitImport = (accepted: SniffRuleV1[], rejected: RuleIssueRef[]) => {
@@ -213,7 +191,7 @@ export function useLocalRules(opts: UseLocalRulesOptions): LocalRulesApi {
   ) : null;
 
   const dialogs =
-    editor || removing || pending ? (
+    editor || removing || sharing || pending ? (
       <>
         {editor ? (
           <RuleEditorModal
@@ -233,6 +211,18 @@ export function useLocalRules(opts: UseLocalRulesOptions): LocalRulesApi {
             danger
             onCancel={() => setRemoving(null)}
             onConfirm={() => removeRule(removing)}
+          />
+        ) : null}
+        {sharing ? (
+          <ShareRuleModal
+            key={sharing.id}
+            rule={sharing}
+            allRules={opts.rules}
+            testCases={opts.testCases}
+            testPage={opts.testPage}
+            access={opts.shareAccess}
+            onShared={opts.onShared}
+            onClose={() => setSharing(null)}
           />
         ) : null}
         {pending ? (
@@ -266,7 +256,7 @@ export function useLocalRules(opts: UseLocalRulesOptions): LocalRulesApi {
     rules: opts.rules,
     edit: (rule) => setEditor({ rule }),
     remove: setRemoving,
-    submit: (rule) => void submitRule(rule),
+    share: setSharing,
     copyToLocal,
     toolbar,
     report: reportBox,

@@ -195,6 +195,8 @@ export default {
       expired: "Đơn hàng đã hết hạn, vui lòng bắt đầu lại",
       failed: "Thanh toán thất bại, vui lòng bắt đầu lại",
       referralInvalid: "Mã giới thiệu không hợp lệ, hoặc ưu đãi giới thiệu không khả dụng",
+      referralSelfUse: "You can’t use your own referral code to buy a plan",
+      referralUseAnother: "You can’t use your own referral code to buy a plan. Enter a valid code from someone else.",
       referralDisabled: "Ưu đãi giới thiệu hiện không khả dụng",
       referralAlreadyUsed: "Tài khoản này đã sử dụng mã giới thiệu — vui lòng xóa để tiếp tục với giá thông thường",
       referralPlanExcluded: "Gói này không chấp nhận mã giới thiệu — vui lòng xóa để tiếp tục",

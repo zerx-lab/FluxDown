@@ -66,6 +66,10 @@ pub struct CloudUser {
     /// 账号是否设置了登录密码；旧版云端不下发时为 `None`（视为未知）。
     #[serde(default)]
     pub has_password: Option<bool>,
+    /// 头像的绝对地址（agent 已按 FluxCloud 服务地址解析）；未设置头像或旧版云端为 `None`。
+    /// 地址按内容寻址，内容变化即换地址，可长期缓存；加载失败时回退首字母头像。
+    #[serde(default)]
+    pub avatar_url: Option<String>,
 }
 
 /// 前向兼容的套餐权益集合。未知字段必须原样保留。
@@ -1271,6 +1275,32 @@ pub struct CloudEndpointDto {
 pub struct CloudEndpointSetParams {
     #[serde(default)]
     pub base_url: String,
+}
+
+/// `agent.profile.setAvatar` 源图片解码后的字节上限；agent 规范化为方形小图后再上传。
+pub const AVATAR_SOURCE_MAX_BYTES: usize = 10 * 1024 * 1024;
+
+/// `agent.profile.setAvatar` 参数：用户选择的原始图片（PNG / JPEG / WebP / GIF / BMP），标准 base64。
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileAvatarSetParams {
+    pub data: String,
+    /// 用户选定的正方形裁剪区域；缺省 = 居中裁出最大正方形。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<AvatarCrop>,
+}
+
+/// 头像裁剪区域，坐标系是按 EXIF 方向摆正后的源图：`x = 左边 / 宽`、`y = 上边 / 高`、
+/// `size = 边长 / min(宽, 高)`。三者须为有限数，`x`、`y` ∈ [0, 1)，`size` ∈ (0, 1]；
+/// agent 换算成像素后把区域夹回图内（吸收客户端的舍入误差）。
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AvatarCrop {
+    pub x: f64,
+    pub y: f64,
+    pub size: f64,
 }
 
 /// agent 自有偏好设置及其原子版本。

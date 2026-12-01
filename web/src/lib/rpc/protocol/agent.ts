@@ -35,6 +35,8 @@ export interface CloudUser {
   membershipOrdinal: number | null;
   /** 是否已设置登录密码；旧版云端不下发时为 `null`（未知）。 */
   hasPassword: boolean | null;
+  /** 自定义头像的绝对 URL（agent 已按 FluxCloud 服务地址解析）；缺省 / `null` = 无头像。 */
+  avatarUrl?: string | null;
 }
 
 /** 套餐权益集合：前向兼容，未知键原样保留。 */

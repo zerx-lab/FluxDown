@@ -14,7 +14,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { withBase } from "@/lib/base";
 import { MEMBER_PASS_COOKIE, MEMBER_PASS_TTL_SEC } from "@/lib/download-pass";
-import { callUpstream, failure, openUpstreamStream, type ProxyFailure, type UpstreamStreamKind } from "@/lib/cloud-proxy";
+import {
+  callUpstream, failure, openUpstreamStream, type ProxyFailure, type UpstreamInit, type UpstreamStreamKind,
+} from "@/lib/cloud-proxy";
 import { isRecord } from "@/lib/is-record";
 
 export const REFRESH_COOKIE = "fd_acct_rt";
@@ -179,7 +181,7 @@ async function renew(ctx: AccountContext, refreshToken: string): Promise<{ ok: t
   return { ok: true, accessToken: out.tokens.accessToken };
 }
 
-function withBearer(init: { method: string; headers?: Record<string, string>; body?: string }, accessToken: string) {
+function withBearer<I extends { headers?: Record<string, string> }>(init: I, accessToken: string): I {
   return { ...init, headers: { ...init.headers, Authorization: `Bearer ${accessToken}` } };
 }
 
@@ -220,7 +222,7 @@ async function withAccessToken<T extends Attempt>(
 export function callAuthed(
   ctx: AccountContext,
   path: string,
-  init: { method: string; headers?: Record<string, string>; body?: string },
+  init: UpstreamInit,
   expectBody = true,
 ): Promise<UpstreamResult> {
   return withAccessToken(ctx, (accessToken) => callUpstream(path, withBearer(init, accessToken), ctx.ip, expectBody));

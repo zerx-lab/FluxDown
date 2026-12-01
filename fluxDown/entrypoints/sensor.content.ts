@@ -718,8 +718,8 @@ export default defineContentScript({
     });
 
     // ===== 启动序列 =====
-    // MAIN world 钩子由清单声明式注入（page-hooks.content.ts，document_start），先于页面脚本运行；
-    // 本脚本无需注入或等待它，配置下发后经 hooks 握手确认。
+    // MAIN world 钩子由后台按规则与站点配置动态注册（page-hooks-registration.ts，document_start），先于页面脚本运行；
+    // 本脚本无需注入或等待它，配置下发后经 hooks 握手确认（本站不需要钩子时没有钩子应答）。
     // 1. 浮钮
     float = createFloatButton({ ctx, tracker, pageUrl: () => matchPageUrl(top) });
 

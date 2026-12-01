@@ -16,6 +16,8 @@ globs:
   - '**/native/agent/src/nmh.rs'
   - '**/fluxDown/rules/**'
   - '**/fluxDown/background/{host,rule-sync,rules-store}.ts'
+  - '**/scripts/sniff-rules/**'
+  - '**/native/agent/src/sniff_rules/**'
   - '**/fluxDown/background/page-scripts/**'
   - '**/fluxDown/utils/nmh-dedicated.ts'
   - '**/website-v2/src/content/docs/*/plugins/**'
@@ -56,6 +58,6 @@ interruptMode: never
 
 → 扩展 `fluxDown/background/page-scripts/*`（注册模型：每插件 `worldId` = `fd.<identity 的 @ 换成 .>`、isolated 为「启动数据 + `page-script-runtime.js` + 源码」三段、main 无桥；令牌认证来源插件）与运行时 `background/page-scripts/runtime-core.ts` 的 `fluxdown` 桥 ↔ SDK `packages/plugin-sdk/types/page.d.ts` ↔ 官网 `plugins/page-scripts-guide.md`（en/zh）逐项一致，桥能力只加不改；`plugin_invoke` 必须走每插件专用 NMH 端口（`utils/nmh-dedicated.ts`；中继与 agent 连接都是一问一答串行）
 
-## 扩展规则校验 / 求值（`fluxDown/rules/{schema,validate,engine,glob,url}.ts` 与 `builtin.json`；社区规则产出地址 / mirror 站点范围约束）
+## 扩展规则校验 / 求值（`fluxDown/rules/{schema,validate,engine,glob,url}.ts` 与 `builtin.json`；社区规则产出地址 / mirror 站点范围约束）与云端审核检查器（`scripts/sniff-rules/cloud-checker.ts`）
 
-→ 规则仓 `zerx-lab/fluxdown-sniff-rules` 的 `vendor/fluxdown-sniff-rules.mjs`：`bun scripts/sniff-rules/sync-repo.ts vendor --repo <规则仓>` 重新打包并提交到规则仓（`--check` 校验漂移），规则仓 CI、登记仓库收录与作者自检（`author-check` 可复用工作流）才与扩展判定一致。站点专属规则只进规则仓 `rules/official/`；官方包发布后 `sync-repo.ts seed` 刷新扩展快照 `fluxDown/rules/official.json`（勿手改）。社区 id 命名空间（`community.<ns>.*`，扩展「提交到社区」固定 `community.misc.*`）↔ 规则仓 `scripts/{lib,submit}.mjs`
+→ FluxCloud 内嵌检查器 `server/crates/server/assets/sniff-rules/checker.js`：改动扩展规则源（含 `builtin.json` 与 `official.json` 快照，`seed` 之后同样要重跑）或检查器入口后 `bun scripts/sniff-rules/sync-cloud.ts checker --cloud <FluxCloud 仓库>` 重新生成并随 FluxCloud 发布（`--check` 校验漂移；FluxCloud 无 CI，交付前手动跑），否则云端自动审核与扩展判定不一致。检查器 op（`info` / `review` / `pack`）与检查码 ↔ FluxCloud `sniff_checker.rs`（QuickJS 宿主，注入 `URL`；无 DOM，选择器只做括号 / 引号配平检查，浏览器端 `validatePack` 仍可能剔除单条）/ `sniff_rules/` ↔ 扩展分享对话框按同一组 code 本地化。站点专属规则只进 FluxCloud 后台「嗅探规则 → 官方规则」；官方包发布后 `sync-cloud.ts seed` 刷新扩展快照 `fluxDown/rules/official.json`（勿手改）。社区 id `community.<作者命名空间>.<本地名>` 由 FluxCloud 分配。

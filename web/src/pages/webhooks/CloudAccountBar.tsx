@@ -8,6 +8,8 @@ import { useT } from '../../i18n'
 import { cn } from '../../lib/cn'
 import { rpc } from '../../lib/rpc'
 import type { AgentSessionDto, CloudNotifyOverviewDto, CloudNotifyStateDto } from '../../lib/rpc'
+import { avatarImageUrl } from '../../shell/accountAvatarState'
+import { AvatarFace } from '../../shell/AvatarFace'
 import { Button, Card, ConfirmFooter, Dialog, Icon, OptionGroup, OptionRow, ProgressBar, Switch, toast } from '../../ui'
 import { formatShortTime, privacyFieldKeys, quotaStatus } from './cloudLogic'
 import type { UsageMeter } from './cloudLogic'
@@ -186,12 +188,13 @@ export function CloudAccountBar({
     <Card className="flex w-full min-w-0 flex-col gap-4 p-4">
       <div className="flex w-full min-w-0 items-start gap-4 narrow:flex-col">
         <div className="flex min-w-0 flex-1 items-start gap-3">
-          <div
-            aria-hidden
-            className="flex size-10 shrink-0 items-center justify-center rounded-full bg-accent text-base font-semibold text-accent-text"
+          <AvatarFace
+            url={avatarImageUrl(session.user.avatarUrl)}
+            name={session.user.nickname.trim() || email}
+            className="size-10 shrink-0 bg-accent text-base font-semibold text-accent-text"
           >
             {(email.trim().charAt(0) || '?').toUpperCase()}
-          </div>
+          </AvatarFace>
           <div className="flex min-w-0 flex-1 flex-col gap-1">
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
               <span className="truncate text-sm font-semibold text-foreground">{email}</span>

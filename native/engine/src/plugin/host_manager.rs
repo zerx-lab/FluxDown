@@ -198,6 +198,12 @@ impl HostEvents for HostEventsImpl {
         }
     }
 
+    fn is_view_session_active(&self, identity: &str, session: &str) -> bool {
+        self.manager
+            .upgrade()
+            .is_some_and(|manager| manager.check_view_session(identity, session).is_ok())
+    }
+
     fn toast(&self, identity: &str, level: &str, text: &str) {
         if let Some(manager) = self.manager.upgrade() {
             manager.sink.emit(EngineEvent::PluginToast {

@@ -23,6 +23,7 @@ export default {
   unauthorized: "Ihre Sitzung ist abgelaufen, bitte melden Sie sich erneut an",
   forbidden: "Die Anfrage wurde blockiert, bitte laden Sie die Seite neu und versuchen Sie es erneut",
   bad_request: "Die Anfrage war ungültig, bitte laden Sie die Seite neu und versuchen Sie es erneut",
+  storage_unavailable: "Avatar uploads aren't available on this server yet",
   not_configured: "Der Kontodienst ist auf dieser Seite nicht verfügbar",
   upstream_unreachable: "Der Kontodienst ist nicht erreichbar, bitte versuchen Sie es später erneut",
   upstream_error: "Kontodienstfehler, bitte versuchen Sie es später erneut",

@@ -5,6 +5,8 @@
 //!   样式 outline / solid / medal / ribbon / plain；`badge_numbered` 时追加 `No.0001`。
 //! - Origin ID：强调色 12% 底 + 强调色等宽数字 + 复制图标；无 ID 灰色 `#—` 不可点。
 
+use std::sync::Arc;
+
 use fluxdown_protocol::{AgentSessionDto, CloudPlan};
 use fluxdown_ui_components::{
     ButtonVariant, FluxIcon, button, card, icon_button, tabular_numbers, tooltip_view,
@@ -12,14 +14,22 @@ use fluxdown_ui_components::{
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::{ExtendedTokens, SemanticThemeTokens, active_theme};
 use gpui::{
-    ClickEvent, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement as _, Styled, div, prelude::FluentBuilder as _, white,
+    ClickEvent, Context, FontWeight, Hsla, Image, InteractiveElement as _, IntoElement, ObjectFit,
+    ParentElement, SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, div,
+    img, prelude::FluentBuilder as _, white,
 };
 use gpui_component::{
-    Disableable as _, Icon, Sizable as _, h_flex, spinner::Spinner, switch::Switch, v_flex,
+    Disableable as _, Icon, Sizable as _,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    h_flex,
+    menu::{ContextMenuExt as _, PopupMenuItem},
+    spinner::Spinner,
+    switch::Switch,
+    v_flex,
 };
 
 use crate::assets::{CLOUD_ICON_PATH, CROWN_ICON_PATH, REFRESH_ICON_PATH};
+use crate::avatar;
 use crate::billing::format_local_date;
 use crate::profile_edit::{ProfileField, can_edit_origin_id};
 use crate::view::AccountView;
@@ -75,6 +85,157 @@ pub(crate) struct ProfileState {
     pub last_error: Option<SharedString>,
     /// 「推介有奖」入口开关当前值（设备本地偏好 `ui.show_settings_referral`）。
     pub show_referral: bool,
+    /// 已取回的网络头像；`None`（未设置 / 加载中 / 失败）时显示首字母。
+    pub avatar: Option<Arc<Image>>,
+    /// 头像上传 / 移除在途：入口置灰并显示菊花。
+    pub avatar_busy: bool,
+}
+
+/// 头像直径相对 `icon.lg` 的倍数（48）。
+const AVATAR_SCALE: f32 = 3.;
+/// 悬停遮罩的透明度。
+const AVATAR_SCRIM_ALPHA: f32 = 0.45;
+
+/// 头像内容：首字符用标题字号，无字符回退云图标（lg）。
+fn avatar_content(
+    initial: Option<&str>,
+    extended: &ExtendedTokens,
+    accent: Hsla,
+) -> gpui::AnyElement {
+    match initial {
+        Some(initial) => div()
+            .text_size(extended.title.size)
+            .line_height(extended.title.line_height)
+            .font_weight(extended.title.weight)
+            .text_color(accent)
+            .child(initial.to_owned())
+            .into_any_element(),
+        None => Icon::empty()
+            .path(CLOUD_ICON_PATH)
+            .size(extended.icon.lg)
+            .text_color(accent)
+            .into_any_element(),
+    }
+}
+
+/// 头像：有网络头像时显示 cover 裁切的圆形图片（加载中 / 失败回退首字母）。
+/// 悬停 / 聚焦显示遮罩，单击直接更换；已有头像时右键菜单提供「更换 / 移除」。
+#[allow(clippy::too_many_arguments)]
+fn avatar_block(
+    translator: &Translator,
+    tokens: &SemanticThemeTokens,
+    extended: &ExtendedTokens,
+    initial: Option<&str>,
+    image: Option<Arc<Image>>,
+    can_remove: bool,
+    disabled: bool,
+    busy: bool,
+    cx: &mut Context<AccountView>,
+) -> impl IntoElement {
+    let accent = tokens.colors.accent_foreground;
+    let ring = tokens.colors.ring;
+    let radius = tokens.radius.full;
+    let size = extended.icon.lg * AVATAR_SCALE;
+    let face = div()
+        .size(size)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(radius)
+        .bg(accent.opacity(TINT_ALPHA))
+        .map(|this| match image {
+            Some(image) => {
+                let fallback_initial = initial.map(str::to_owned);
+                let fallback_tokens = extended.clone();
+                this.overflow_hidden().child(
+                    img(image)
+                        .size_full()
+                        .rounded(radius)
+                        .object_fit(ObjectFit::Cover)
+                        .with_fallback(move || {
+                            avatar_content(fallback_initial.as_deref(), &fallback_tokens, accent)
+                        }),
+                )
+            }
+            None => this.child(avatar_content(initial, extended, accent)),
+        });
+    let scrim = gpui::black().opacity(AVATAR_SCRIM_ALPHA);
+    let tooltip = if can_remove {
+        t(translator, "accountAvatarChangeHint")
+    } else {
+        t(translator, "accountAvatarChange")
+    };
+    let icon: gpui::AnyElement = if busy {
+        Spinner::new()
+            .with_size(extended.icon.md)
+            .color(white())
+            .into_any_element()
+    } else {
+        Icon::new(FluxIcon::Image)
+            .size(extended.icon.md)
+            .text_color(white())
+            .into_any_element()
+    };
+    // 悬停、按下与聚焦都用同一层深色遮罩：ghost 变体的悬停底色会盖掉遮罩，图标看不清。
+    let edit = Button::new("account-avatar-edit")
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .color(scrim)
+                .hover(scrim)
+                .active(scrim)
+                .foreground(white()),
+        )
+        .child(icon)
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(size)
+        .h(size)
+        .rounded_full()
+        .opacity(if busy { 1. } else { 0. })
+        .group_hover("account-avatar", |style| style.opacity(1.))
+        .focus_visible(move |style| style.opacity(1.).border_color(ring))
+        .cursor(if disabled || busy {
+            gpui::CursorStyle::Arrow
+        } else {
+            gpui::CursorStyle::PointingHand
+        })
+        .disabled(disabled || busy)
+        .tooltip(tooltip)
+        .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+            view.change_avatar(window, cx);
+        }));
+    let block = div()
+        .id("account-avatar")
+        .group("account-avatar")
+        .relative()
+        .size(size)
+        .flex_none()
+        .child(face)
+        .child(edit);
+    if !can_remove || disabled || busy {
+        return block.into_any_element();
+    }
+    let view = cx.entity();
+    let change_label = t(translator, "accountAvatarChange");
+    let remove_label = t(translator, "accountAvatarRemove");
+    block
+        .context_menu(move |menu, _, _| {
+            let change_view = view.clone();
+            let remove_view = view.clone();
+            menu.item(
+                PopupMenuItem::new(change_label.clone()).on_click(move |_, window, cx| {
+                    change_view.update(cx, |this, cx| this.change_avatar(window, cx));
+                }),
+            )
+            .item(
+                PopupMenuItem::new(remove_label.clone()).on_click(move |_, window, cx| {
+                    remove_view.update(cx, |this, cx| this.remove_avatar(window, cx));
+                }),
+            )
+        })
+        .into_any_element()
 }
 
 pub(crate) fn render(
@@ -90,6 +251,8 @@ pub(crate) fn render(
         refreshing,
         last_error,
         show_referral,
+        avatar,
+        avatar_busy,
     } = state;
     let display_name = display_name(session);
     let initial = avatar_initial(&display_name);
@@ -98,7 +261,6 @@ pub(crate) fn render(
         .current_plan
         .as_ref()
         .and_then(|plan| plan_badge(tokens, &extended, plan, session.user.membership_ordinal));
-    let accent = tokens.colors.accent_foreground;
     let ring = tokens.colors.ring;
     let edit_size = extended.icon.lg * 1.5;
     let edit_gap = tokens.spacing.xs;
@@ -113,33 +275,17 @@ pub(crate) fn render(
         .w_full()
         .items_center()
         .gap(tokens.spacing.md)
-        .child(
-            // 头像：3×lg（48）圆底；首字符用标题字号，无字符回退云图标（lg）。
-            div()
-                .size(extended.icon.lg * 3.)
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(tokens.radius.full)
-                .bg(accent.opacity(TINT_ALPHA))
-                .map(|this| match &initial {
-                    Some(initial) => this.child(
-                        div()
-                            .text_size(extended.title.size)
-                            .line_height(extended.title.line_height)
-                            .font_weight(extended.title.weight)
-                            .text_color(accent)
-                            .child(initial.clone()),
-                    ),
-                    None => this.child(
-                        Icon::empty()
-                            .path(CLOUD_ICON_PATH)
-                            .size(extended.icon.lg)
-                            .text_color(accent),
-                    ),
-                }),
-        )
+        .child(avatar_block(
+            translator,
+            tokens,
+            &extended,
+            initial.as_deref(),
+            avatar,
+            avatar::can_remove(session),
+            disabled,
+            avatar_busy,
+            cx,
+        ))
         .child(
             v_flex()
                 .flex_1()

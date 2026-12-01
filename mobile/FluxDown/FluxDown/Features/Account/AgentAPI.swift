@@ -82,6 +82,19 @@ struct AgentAPI: Sendable {
         try await session.callVoid(HostMethod.agentProfileChangeNickname, params: ChangeNicknameParams(nickname: nickname))
     }
 
+    /// `data` = 图片字节（PNG/JPEG/WebP/GIF/BMP，≤ `AccountRules.avatarSourceMaxBytes`）；agent 解码后按 `crop`（nil = 居中最大正方形）
+    /// 裁方、缩放并重新编码。`crop` 的坐标系是按 EXIF 方向摆正后的 `data`。
+    func setAvatar(_ data: Data, crop: AvatarCrop?) async throws(HostError) {
+        try await session.callVoid(
+            HostMethod.agentProfileSetAvatar,
+            params: ProfileAvatarSetParams(data: data.base64EncodedString(), crop: crop)
+        )
+    }
+
+    func clearAvatar() async throws(HostError) {
+        try await session.callVoid(HostMethod.agentProfileClearAvatar)
+    }
+
     func sendPasswordCode() async throws(HostError) -> TtlResult {
         try await session.call(HostMethod.agentProfileSendPasswordCode)
     }

@@ -23,6 +23,7 @@ export default {
   unauthorized: "La tua sessione è scaduta, accedi di nuovo",
   forbidden: "La richiesta è stata bloccata, ricarica la pagina e riprova",
   bad_request: "La richiesta non era valida, ricarica la pagina e riprova",
+  storage_unavailable: "Avatar uploads aren't available on this server yet",
   not_configured: "Il servizio Account non è disponibile su questo sito",
   upstream_unreachable: "Il servizio Account è irraggiungibile, riprova più tardi",
   upstream_error: "Errore del servizio Account, riprova più tardi",

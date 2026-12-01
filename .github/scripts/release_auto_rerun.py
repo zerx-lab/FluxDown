@@ -26,6 +26,8 @@ TRANSIENT = re.compile(
     r"|HTTP (?:500|502|503|504)\b"
     r"|ECONNRESET|ETIMEDOUT|Connection reset by peer"
     r"|TLS handshake timeout|net/http: request canceled"
+    r"|The requested URL returned error: (?:5\d\d|6\d\d)"  # curl -f 拉取 GitHub release 资产（git-cliff 等）
+    r"|API Error: (?:500|502|503|504|529)"  # Claude API 服务端错误 / 过载（发布说明生成）
 )
 
 

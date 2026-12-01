@@ -467,6 +467,8 @@ impl GatewayService {
                 )
                 .await
             }
+            method::AGENT_PROFILE_SET_AVATAR => self.set_avatar(request.params).await,
+            method::AGENT_PROFILE_CLEAR_AVATAR => self.clear_avatar().await,
             method::AGENT_DEVICE_LIST => self.device_list().await,
             method::AGENT_REMOTE_RECONNECT => {
                 if !self.cloud.is_authenticated().await {
@@ -1037,7 +1039,61 @@ impl GatewayService {
                 .await
                 .map_err(cloud_error_data)?,
         );
+        // 原样透传的 `MeResponse` 里头像是云端相对路径：与会话投影一致地解析成绝对地址。
+        let mut value = value;
+        crate::cloud::resolve_avatar_value(&self.cloud.endpoint().base_url, &mut value);
         Ok(value)
+    }
+
+    /// `agent.profile.setAvatar`：解码并规范化用户图片（阻塞线程池），上传后写回会话。
+    async fn set_avatar(
+        &self,
+        params: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, RpcErrorData> {
+        let params = parse_params::<fluxdown_protocol::ProfileAvatarSetParams>(params)?;
+        let avatar = tokio::task::spawn_blocking(move || {
+            crate::cloud::decode_avatar_param(&params.data)
+                .and_then(|source| crate::cloud::normalize_avatar(&source, params.crop))
+        })
+        .await
+        .map_err(|error| internal_error("avatar normalize join", error))?
+        .map_err(|error| {
+            tracing::debug!(error = %error, "avatar image rejected");
+            match error {
+                crate::cloud::AvatarError::Crop => invalid_field("crop"),
+                _ => invalid_field("data"),
+            }
+        })?;
+        let epoch = self.cloud.request_epoch();
+        let value = self
+            .cloud
+            .at_epoch(epoch)
+            .upload_avatar(avatar)
+            .await
+            .map_err(cloud_error_data)?;
+        let session = self
+            .cloud
+            .persist_profile(epoch, value)
+            .await
+            .map_err(cloud_error_data)?;
+        to_value(session)
+    }
+
+    /// `agent.profile.clearAvatar`：删除云端头像后写回会话。
+    async fn clear_avatar(&self) -> Result<serde_json::Value, RpcErrorData> {
+        let epoch = self.cloud.request_epoch();
+        let value = self
+            .cloud
+            .at_epoch(epoch)
+            .profile_call::<serde_json::Value>(Method::DELETE, "/avatar", None)
+            .await
+            .map_err(cloud_error_data)?;
+        let session = self
+            .cloud
+            .persist_profile(epoch, value)
+            .await
+            .map_err(cloud_error_data)?;
+        to_value(session)
     }
 
     // Keep prepare, link update, persistence, commit and their rollbacks in one serialized
