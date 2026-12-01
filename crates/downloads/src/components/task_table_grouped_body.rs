@@ -28,10 +28,20 @@ pub(super) fn render_body(
             .into_any_element();
     }
 
+    let horizontal = delegate.grouped_list.horizontal.clone();
+    let content_width = widths.iter().copied().sum::<Pixels>();
     let rows = gpui::list(
         list.clone(),
         cx.processor(move |table, row_ix, window, cx| {
-            render_row(table, row_ix, &widths, window, cx)
+            render_row(
+                table,
+                row_ix,
+                &widths,
+                content_width,
+                &horizontal,
+                window,
+                cx,
+            )
         }),
     )
     .size_full();
@@ -72,6 +82,8 @@ fn render_row(
     table: &mut TableState<DownloadTableDelegate>,
     row_ix: usize,
     widths: &[Pixels],
+    content_width: Pixels,
+    horizontal: &gpui::ScrollHandle,
     window: &mut Window,
     cx: &mut Context<TableState<DownloadTableDelegate>>,
 ) -> AnyElement {
@@ -118,25 +130,38 @@ fn render_row(
             .aria_column_index(col_ix)
             .child(delegate.render_td(row_ix, col_ix, window, cx))
     });
-    let row = row.children(cells);
-    row.child(div().flex_1().min_w_0())
-        .child(delegate.render_last_empty_col(window, cx))
-        .when(right_clicked, |row| {
-            row.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .border_1()
-                    .border_color(active_theme(cx).tokens().colors.primary),
-            )
-        })
-        .when(has_menu, |row| {
-            row.on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |table, _: &MouseDownEvent, _, cx| {
-                    table.set_right_clicked_row(Some(row_ix), cx);
-                }),
-            )
-        })
-        .into_any_element()
+    // Only the data cells scroll; the action strip is a sibling at the
+    // right edge of the viewport-sized row.
+    row.child(
+        div()
+            .id("grouped-row-columns")
+            .size_full()
+            .min_w_0()
+            .overflow_x_scroll()
+            .track_scroll(horizontal)
+            .child(h_flex().h_full().w(content_width).children(cells)),
+    )
+    .child(
+        delegate
+            .render_last_empty_col(window, cx)
+            .into_any_element(),
+    )
+    .when(right_clicked, |row| {
+        row.child(
+            div()
+                .absolute()
+                .inset_0()
+                .border_1()
+                .border_color(active_theme(cx).tokens().colors.primary),
+        )
+    })
+    .when(has_menu, |row| {
+        row.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |table, _: &MouseDownEvent, _, cx| {
+                table.set_right_clicked_row(Some(row_ix), cx);
+            }),
+        )
+    })
+    .into_any_element()
 }

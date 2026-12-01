@@ -69,6 +69,10 @@ mod grouped_header;
 #[path = "task_table_directories.rs"]
 mod directories;
 
+#[cfg(test)]
+#[path = "task_table_narrow_test.rs"]
+mod narrow_tests;
+
 /// 固定左侧选择列的最小宽（含表格左侧留白）：平时显示文件类型图标，行悬停 / 已选中 /
 /// 存在任意选中时换成复选框。实际宽度随密度下的图标尺寸放宽，见
 /// [`DownloadTableDelegate::selection_column_width`]。
@@ -4885,24 +4889,28 @@ impl gpui::RenderOnce for GroupedDownloadTable {
                 .id("grouped-download-table")
                 .size_full()
                 .relative()
+                .flex()
+                .flex_col()
                 .role(gpui::Role::Table)
                 .aria_row_count(count + 1)
                 .aria_column_count(table.delegate().columns_count(cx))
                 .child(
                     div()
-                        .id("grouped-download-scroll")
-                        .size_full()
+                        .id("grouped-download-header-scroll")
+                        .w_full()
+                        .h(heading)
+                        .flex_shrink_0()
                         .overflow_x_scroll()
                         .track_scroll(&horizontal)
                         .child(
-                            v_flex()
+                            div()
                                 .h_full()
                                 .min_w(px(metrics.2))
                                 .w(content_width)
-                                .child(header)
-                                .child(body),
+                                .child(header),
                         ),
                 )
+                .child(body)
                 .when(!inspector && count > 0, |root| {
                     root.child(
                         div()

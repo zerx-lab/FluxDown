@@ -1,0 +1,114 @@
+use std::sync::Arc;
+
+use crate::{DownloadView, DownloadsPort, DownloadsResult, PortFuture};
+use fluxdown_ui_i18n::{I18nCatalog, I18nError};
+use gpui::{
+    AppContext as _, Bounds, Context, Entity, MouseButton, ParentElement as _, Render, Styled as _,
+    TestApp, Window, WindowBounds, WindowOptions, div, point, px, size,
+};
+
+use super::{
+    DownloadsCommand, ROW_ACTION_SIZE, TABLE_TRAILING_GUTTER, render_download_table,
+    table_header_height,
+};
+
+struct LocalPort;
+impl DownloadsPort for LocalPort {
+    fn execute(&self, _: DownloadsCommand) -> PortFuture<DownloadsResult> {
+        Box::pin(async { Ok(DownloadsResult::Unit) })
+    }
+}
+
+struct Host(Entity<DownloadView>);
+impl Render for Host {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        div().size_full().flex().child(render_download_table(
+            "narrow-grouped-table",
+            &self.0.read(cx).table_state,
+            cx,
+        ))
+    }
+}
+
+#[test]
+fn grouped_row_details_stay_clickable_at_the_narrow_viewport_edge() -> Result<(), I18nError> {
+    let catalog = I18nCatalog::load_embedded()?;
+    let task = serde_json::from_value(serde_json::json!({
+        "taskId":"narrow-task", "url":"https://example.invalid/file", "fileName":"file",
+        "saveDir":"/tmp", "status":3, "downloadedBytes":1, "totalBytes":1,
+        "errorMessage":"", "createdAt":"1", "proxyUrl":"", "queueId":"main", "checksum":""
+    }))
+    .expect("task fixture");
+    let mut snapshot = fluxdown_protocol::AgentSnapshot {
+        daemon_connected: true,
+        ..Default::default()
+    };
+    snapshot.daemon.tasks = vec![task];
+    snapshot.preferences.values.insert(
+        "desktop.downloads.view".into(),
+        serde_json::json!({"group_by":"status"}),
+    );
+    let mut app = TestApp::new();
+    app.update(|cx| {
+        gpui_component::init(cx);
+        fluxdown_ui_theme::init(cx);
+    });
+    for scroll in [true, false] {
+        let mut win = app.open_window_with_options(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(440.), px(260.)),
+                ))),
+                ..Default::default()
+            },
+            |window, cx| {
+                let translator = cx.new(|_| catalog.translator("en"));
+                Host(cx.new(|cx| {
+                    let mut view = DownloadView::new(translator, Arc::new(LocalPort), window, cx);
+                    view.replace_snapshot(&snapshot, cx);
+                    view
+                }))
+            },
+        );
+        let draw = |win: &mut gpui::TestAppWindow<Host>| {
+            for _ in 0..3 {
+                win.draw();
+                app.run_until_parked();
+            }
+        };
+        draw(&mut win);
+        let at = win.read(|host, cx| {
+            let delegate = host.0.read(cx).table_state.read(cx).delegate();
+            point(
+                px(delegate.viewport_width - TABLE_TRAILING_GUTTER - ROW_ACTION_SIZE / 2.),
+                table_header_height(cx) * 2. + px(18.),
+            )
+        });
+        if scroll {
+            win.simulate_scroll(point(px(100.), at.y), point(px(-90.), px(0.)));
+            draw(&mut win);
+        }
+        win.read(|host, cx| {
+            let delegate = host.0.read(cx).table_state.read(cx).delegate();
+            let handle = &delegate.grouped_list.horizontal;
+            assert!(handle.max_offset().x > px(90.));
+            assert_eq!(handle.offset().x < px(0.), scroll);
+        });
+        win.simulate_mouse_move(point(px(20.), px(10.)));
+        draw(&mut win);
+        win.simulate_mouse_move(at);
+        draw(&mut win);
+        win.simulate_click(at, MouseButton::Left);
+        draw(&mut win);
+        win.read(|host, cx| {
+            let view = host.0.read(cx);
+            assert!(
+                view.detail.is_some(),
+                "details button must be hit (scrolled: {scroll})"
+            );
+            assert_eq!(view.selected_local_task_ids(cx), ["narrow-task"]);
+        });
+    }
+    Ok(())
+}
