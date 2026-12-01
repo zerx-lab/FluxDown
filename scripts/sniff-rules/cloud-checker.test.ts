@@ -591,6 +591,69 @@ describe("effect / none 样例", () => {
     expect(official.ok).toBe(true);
   });
 
+  describe("rule_no_effect 指出遮蔽者", () => {
+    const action = { kind: "track", pattern: "media-(audio|video)-", group: 1, audio: ["audio"], fallback: "video", source: "filenameOrUrl" };
+    const trackRule = (id: string, match: Record<string, unknown>) => officialRule({ id, stage: "track", match, action } as RuleOver);
+    const byHost = trackRule("official.demo.track", { host: ["vod-cdn.com"] });
+    const byPage = trackRule("official.demo.track-page", { pageHost: ["demo-site.com"] });
+    const trackTest = (pageUrl: string) => ({
+      call: "trackKind",
+      args: [{ url: "https://v1.vod-cdn.com/x/media-audio-und/?a=1", mime: "video/mp4", pageUrl }],
+      expect: "audio",
+    });
+    const ON_SITE = trackTest("https://www.demo-site.com/v/1");
+    const noEffect = (out: ReviewOutput): Map<string, string> =>
+      new Map(out.warnings.filter((x) => x.code === "rule_no_effect").map((x) => [x.ruleId ?? "", x.message]));
+
+    test("两条规则重叠:互相指名,补上只有一条能命中的测试后它的警告消失", () => {
+      const onSite = noEffect(run({ mode: "official", rules: [byHost, byPage], tests: [ON_SITE] }));
+      expect([...onSite.keys()].sort()).toEqual(["official.demo.track", "official.demo.track-page"]);
+      expect(onSite.get("official.demo.track")).toContain("，official.demo.track-page 同样命中");
+      expect(onSite.get("official.demo.track-page")).toContain("，official.demo.track 同样命中");
+
+      const offSite = noEffect(run({ mode: "official", rules: [byHost, byPage], tests: [ON_SITE, trackTest("https://other-site.com/p")] }));
+      expect([...offSite.keys()]).toEqual(["official.demo.track-page"]);
+    });
+
+    test("三条规则同时命中:列出全部遮蔽者", () => {
+      const bySub = trackRule("official.demo.track-sub", { host: ["v1.vod-cdn.com"] });
+      const out = noEffect(run({ mode: "official", rules: [byHost, byPage, bySub], tests: [ON_SITE] }));
+      expect(out.size).toBe(3);
+      expect(out.get("official.demo.track")).toContain("，official.demo.track-page、official.demo.track-sub 同样命中");
+    });
+
+    test("出处不同但行为相同的 response 规则:两条都报,与 id 排序无关", () => {
+      const byCdn = officialRule({ id: "official.demo.a", match: { host: ["cdn.demo-site.com"], ext: ["xyz"] } });
+      const bySite = officialRule({ id: "official.demo.b", match: { pageHost: ["demo-site.com"], ext: ["xyz"] } });
+      const sample = { url: "https://cdn.demo-site.com/v/1.xyz", pageUrl: "https://demo-site.com/p", expect: "effect" };
+      const out = noEffect(run({ mode: "official", rules: [byCdn, bySite], samples: [sample] }));
+      expect([...out.keys()].sort()).toEqual(["official.demo.a", "official.demo.b"]);
+    });
+
+    test("被已上架规则集遮蔽:写明规则集", () => {
+      const old = trackRule("official.old.track", { host: ["vod-cdn.com"] });
+      const out = noEffect(run({ mode: "official", rules: [byPage], tests: [ON_SITE], sets: [existingSet("old", [old])] }));
+      expect(out.get("official.demo.track-page")).toContain("official.old.track（规则集「集合 old」）");
+    });
+
+    test("被内置规则遮蔽:写明内置", () => {
+      const mp4 = officialRule({ match: { host: ["cdn.demo-site.com"], ext: ["mp4"] } });
+      const classify = {
+        call: "classifyResponse",
+        args: [{ url: "https://cdn.demo-site.com/v/1.mp4", pageUrl: "", size: 0, attachment: false }],
+        expect: { decision: "resource", type: "video" },
+      };
+      const out = noEffect(run({ mode: "official", rules: [mp4], tests: [classify] }));
+      expect(out.get("official.demo.video")).toContain("builtin.ext.video（内置）");
+    });
+
+    test("规则没被任何样例 / 测试命中:提示补用例", () => {
+      const idle = officialRule({ id: "official.demo.idle", match: { host: ["idle-site.com"], ext: ["xyz"] } });
+      const out = noEffect(run({ mode: "official", rules: [officialRule(), idle], samples: [EFFECT] }));
+      expect(out.get("official.demo.idle")).toContain("没有一处结果因这条规则而不同");
+    });
+  });
+
   test("多条规则都被样例 / 测试覆盖时不报冗余", () => {
     const a = communityRule();
     const b = communityRule({

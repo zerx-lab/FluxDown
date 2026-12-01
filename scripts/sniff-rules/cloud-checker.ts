@@ -474,7 +474,13 @@ function sampleProblem(sample: unknown): { message: string; param?: string } | n
 
 // ===== 引擎装配 =====
 
-type Variant = { kind: "without" } | { kind: "with" } | { kind: "minus"; id: string };
+/** `only` = 只装这一条规则（不含内置包），`none` = 一条规则都不装：两者用来判断某条规则单独命中了哪些样例 / 测试。 */
+type Variant =
+  | { kind: "without" }
+  | { kind: "with" }
+  | { kind: "minus"; id: string }
+  | { kind: "only"; rule: SniffRuleV1 }
+  | { kind: "none" };
 
 /**
  * 按「builtin + official + community 三层、communityEnabled、固定时间、吊销生效」装配引擎，
@@ -506,7 +512,7 @@ class EngineFactory {
   }
 
   get(variant: Variant, sniffImages: boolean): CompiledRules {
-    const key = `${variant.kind === "minus" ? `minus:${variant.id}` : variant.kind}|${sniffImages}`;
+    const key = `${variant.kind === "minus" ? `minus:${variant.id}` : variant.kind === "only" ? `only:${variant.rule.tier}:${variant.rule.id}` : variant.kind}|${sniffImages}`;
     let engine = this.cache.get(key);
     if (engine === undefined) {
       engine = this.compile(variant, sniffImages);
@@ -515,31 +521,35 @@ class EngineFactory {
     return engine;
   }
 
-  private included(variant: Variant): SniffRuleV1[] {
+  private included(variant: { kind: "without" } | { kind: "with" } | { kind: "minus"; id: string }): SniffRuleV1[] {
     if (variant.kind === "without") return [];
     const rules = variant.kind === "with" ? this.candidate : this.candidate.filter((r) => r.id !== variant.id);
     return [...rules].sort(byId);
   }
 
   private compile(variant: Variant, sniffImages: boolean): CompiledRules {
-    const tiers = {
-      official: this.existing.official,
-      community: this.existing.community,
-    };
-    tiers[this.mode] = mergeById(tiers[this.mode], this.included(variant));
     const meta = { sequence: 1, issuedAt: new Date(0).toISOString() };
-    return compileRules({
-      packs: [
+    const packOf = (tier: RuleTier, rules: SniffRuleV1[]) =>
+      makePack(tier, rules, tier === "community" ? { ...meta, expiresAt: new Date(TEST_NOW + EXPIRY_MS).toISOString() } : meta);
+    let packs: { tier: RuleTier; pack: RulePack }[];
+    if (variant.kind === "none") {
+      packs = [];
+    } else if (variant.kind === "only") {
+      packs = [{ tier: variant.rule.tier, pack: packOf(variant.rule.tier, [variant.rule]) }];
+    } else {
+      const tiers = {
+        official: this.existing.official,
+        community: this.existing.community,
+      };
+      tiers[this.mode] = mergeById(tiers[this.mode], this.included(variant));
+      packs = [
         { tier: "builtin", pack: BUILTIN_PACK },
-        { tier: "official", pack: makePack("official", tiers.official, meta) },
-        {
-          tier: "community",
-          pack: makePack("community", tiers.community, {
-            ...meta,
-            expiresAt: new Date(TEST_NOW + EXPIRY_MS).toISOString(),
-          }),
-        },
-      ],
+        { tier: "official", pack: packOf("official", tiers.official) },
+        { tier: "community", pack: packOf("community", tiers.community) },
+      ];
+    }
+    return compileRules({
+      packs,
       overrides: {},
       revocations: this.revocations,
       options: { sniffImages, communityEnabled: true, now: TEST_NOW },
@@ -768,10 +778,6 @@ function sampleProbes(sample: Sample, rules: SniffRuleV1[]): Probe[] {
 function probeResult(engine: CompiledRules, probe: Probe): CallResult {
   const result = runCall(engine, probe.call, probe.args);
   return result.ok && probe.reduce !== undefined ? { ok: true, value: probe.reduce(result.value) } : result;
-}
-
-function probeFingerprint(engine: CompiledRules, probe: Probe): string {
-  return fingerprint(probeResult(engine, probe));
 }
 
 /** 引擎输出里的规则引用(RuleRef = { id, version, tier })。 */
@@ -1022,7 +1028,7 @@ export function review(rawInput: unknown): ReviewOutput {
           }),
         );
       }
-      return fingerprint(result);
+      return behaviorFingerprint(result);
     });
 
     // 样例：加入候选前后的行为对比
@@ -1035,7 +1041,7 @@ export function review(rawInput: unknown): ReviewOutput {
       for (const probe of probes) {
         const withResult = probeResult(withEngine(probe.sniffImages), probe);
         const withoutResult = probeResult(withoutEngine(probe.sniffImages), probe);
-        if (sample.expect === "effect") evidence.push({ probe, withPrint: fingerprint(withResult) });
+        if (sample.expect === "effect") evidence.push({ probe, withPrint: behaviorFingerprint(withResult) });
         if (behaviorFingerprint(withResult) !== behaviorFingerprint(withoutResult)) changed.push(probe);
       }
       if (sample.expect === "effect") {
@@ -1089,16 +1095,52 @@ export function review(rawInput: unknown): ReviewOutput {
       }
     }
 
-    // 冗余：去掉某条后，所有 effect 样例与显式测试的结果都不变
+    // 冗余：去掉某条后，所有 effect 样例与显式测试的行为都不变（只比行为、不比出处，否则同样命中的两条规则里
+    // 按 id 排在前面的那条会因为「出处变了」偶然通过）
     if (evidence.length + validTests.length > 0) {
+      const behaviorOf = (variant: Variant): string[] => [
+        ...evidence.map(({ probe }) => behaviorFingerprint(probeResult(engines.get(variant, probe.sniffImages), probe))),
+        ...validTests.map((t) => behaviorFingerprint(runCall(engines.get(variant, t.sniffImages), t.test.call, t.test.args))),
+      ];
+      const baseline = show([...evidence.map((e) => e.withPrint), ...testResults]);
+      // 同阶段、可能与候选重叠的全部规则：候选自身、已上架规则集、内置包；标签写明出处
+      const pool: { rule: SniffRuleV1; label: string }[] = [
+        ...rules.map((rule) => ({ rule, label: rule.id })),
+        ...existing.sets.flatMap((set) => set.rules.map((rule) => ({ rule, label: `${rule.id}（规则集「${set.title ?? set.setId}」）` }))),
+        ...BUILTIN_PACK.rules.map((rule) => ({ rule, label: `${rule.id}（内置）` })),
+      ];
+      let empty: string[] | undefined;
+      const hitsCache = new Map<SniffRuleV1, boolean[]>();
+      /** 单独装上这条规则时，哪些样例 / 测试的行为与一条规则都不装时不同。 */
+      const hitsOf = (rule: SniffRuleV1): boolean[] => {
+        let hits = hitsCache.get(rule);
+        if (hits === undefined) {
+          empty ??= behaviorOf({ kind: "none" });
+          const base = empty;
+          hits = behaviorOf({ kind: "only", rule }).map((print, i) => print !== base[i]);
+          hitsCache.set(rule, hits);
+        }
+        return hits;
+      };
       for (const rule of rules) {
         const variant: Variant = rules.length === 1 ? { kind: "without" } : { kind: "minus", id: rule.id };
-        const sameSamples = evidence.every(({ probe, withPrint }) => probeFingerprint(engines.get(variant, probe.sniffImages), probe) === withPrint);
-        if (!sameSamples) continue;
-        const sameTests = validTests.every((t, i) => fingerprint(runCall(engines.get(variant, t.sniffImages), t.test.call, t.test.args)) === testResults[i]);
-        if (sameTests) {
-          downgradable(issue("rule_no_effect", "去掉这条规则后，所有样例与测试的结果都不变：规则冗余，或样例 / 测试没有覆盖到它", { ruleId: rule.id }));
+        if (show(behaviorOf(variant)) !== baseline) continue;
+        const mine = hitsOf(rule);
+        let message: string;
+        if (!mine.some(Boolean)) {
+          message = "样例 / 测试里没有一处结果因这条规则而不同：请补一条它能命中的样例或测试，或删除这条规则";
+        } else {
+          // 遮蔽者：同阶段里单独装上也命中本规则所命中样例 / 测试的其它规则
+          const covers = pool
+            .filter(({ rule: other }) => other !== rule && other.stage === rule.stage)
+            .filter(({ rule: other }) => hitsOf(other).some((hit, i) => hit && mine[i]))
+            .map(({ label }) => label);
+          message =
+            covers.length > 0
+              ? `去掉这条规则后行为不变：命中它的样例 / 测试，${covers.join("、")} 同样命中。若本规则用于其它场景，请补一条只有它能命中的样例或测试；否则删除`
+              : "去掉这条规则后，所有样例与测试的结果都不变：规则冗余，或样例 / 测试没有覆盖到它";
         }
+        downgradable(issue("rule_no_effect", message, { ruleId: rule.id }));
       }
     }
   }
