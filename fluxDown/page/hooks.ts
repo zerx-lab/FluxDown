@@ -45,7 +45,8 @@ import {
   type SourceBufferBinding,
 } from "./bridge";
 import { wrapFetch } from "./fetch-hook";
-import { RecentResponses, hasAnyTag, mediaMagicMime, propagate, tag, tagsOf } from "./provenance";
+import { maskAsNative } from "./native-mask";
+import { RecentResponses, mediaMagicMime, propagate, tag, tagsOf } from "./provenance";
 
 /** 被包装的原函数（this 由调用点决定）。 */
 type Orig = (this: unknown, ...args: unknown[]) => unknown;
@@ -437,9 +438,10 @@ export function start(): void {
   }
 
   function tagResult(result: unknown, url: string, ct: string, byteLength: number, via: "fetch" | "xhr"): void {
-    if (!url) return;
+    // 来源标记只服务媒体归因（嗅探 / 视频浮钮）；本页两者都关时不打标，拷贝路径钩子也就不会装上
+    if (!url || !mediaEventsOn()) return;
     if (isTagWorthy(ct)) {
-      tag(result, url);
+      tagAndPropagate(result, url);
       if (isMediaResponse(url, ct)) recent.push(url, byteLength, Date.now());
       return;
     }
@@ -448,9 +450,18 @@ export function start(): void {
     if (!IMAGE_CT_RE.test(ct) || !(result instanceof ArrayBuffer || ArrayBuffer.isView(result))) return;
     const mime = mediaMagicMime(result);
     if (!mime) return;
-    tag(result, url);
+    tagAndPropagate(result, url);
     recent.push(url, byteLength, Date.now());
     notify(via, url, mime);
+  }
+
+  /** 拷贝路径传播钩子是否已装（首次打标时装，见 installPropagation）。 */
+  let propagationInstalled = false;
+
+  /** 打标，并在首次打标时装上拷贝路径的传播钩子。 */
+  function tagAndPropagate(target: unknown, url: string): void {
+    tag(target, url);
+    installPropagation();
   }
 
   function getMsInfo(ms: object): MsInfo {
@@ -584,16 +595,25 @@ export function start(): void {
 
   // ===== 安装钩子的小工具 =====
 
-  /** 替换原型方法；make 拿到原函数返回新函数。安装失败静默跳过。 */
+  /** 替换原型方法；make 拿到原函数返回新函数（伪装成原生，见 native-mask）。安装失败静默跳过。 */
   function wrapMethod(proto: object | undefined, key: string, make: (orig: Orig) => Impl): void {
     try {
       if (!proto) return;
       const orig = (proto as Record<string, unknown>)[key];
       if (typeof orig !== "function") return;
-      (proto as Record<string, unknown>)[key] = make(orig as Orig);
+      const fake = make(orig as Orig);
+      maskAsNative(fake, orig);
+      (proto as Record<string, unknown>)[key] = fake;
     } catch {
       /* 页面冻结了原型等情况：放弃该钩子 */
     }
+  }
+
+  /** 替换访问器属性（getter / setter）的描述符；新访问器伪装成原访问器。 */
+  function redefineAccessor(proto: object, key: string, d: PropertyDescriptor, next: Pick<PropertyDescriptor, "get" | "set">): void {
+    if (next.get) maskAsNative(next.get, d.get);
+    if (next.set) maskAsNative(next.set, d.set);
+    Object.defineProperty(proto, key, { ...d, ...next });
   }
 
   function wrapSetter(proto: object | undefined, key: string, after: (self: unknown, value: unknown) => void): void {
@@ -602,8 +622,7 @@ export function start(): void {
       const d = Object.getOwnPropertyDescriptor(proto, key);
       if (!d?.set || !d.configurable) return;
       const origSet = d.set;
-      Object.defineProperty(proto, key, {
-        ...d,
+      redefineAccessor(proto, key, d, {
         set(value: unknown) {
           origSet.call(this, value);
           try {
@@ -678,6 +697,7 @@ export function start(): void {
       },
       onResponse: onFetchResponse,
     });
+    maskAsNative(window.fetch, originalFetch);
   }
 
   /**
@@ -792,12 +812,11 @@ export function start(): void {
     const d = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, "response");
     if (d?.get && d.configurable) {
       const origGet = d.get;
-      Object.defineProperty(XMLHttpRequest.prototype, "response", {
-        ...d,
+      redefineAccessor(XMLHttpRequest.prototype, "response", d, {
         get(this: XMLHttpRequest) {
           const value: unknown = origGet.call(this);
           try {
-            tagXhrResponse(this, value);
+            if (mediaEventsOn()) tagXhrResponse(this, value);
           } catch {
             /* 归因失败不影响页面读取 */
           }
@@ -863,13 +882,14 @@ export function start(): void {
     }
   }
 
-  // ===== Response / Blob / Stream 来源传播 =====
+  // ===== Response / Stream 来源打标 =====
 
   for (const key of ["arrayBuffer", "bytes"]) {
     wrapMethod(Response.prototype, key, (orig) =>
       function (this: Response, ...args: unknown[]) {
         const p = orig.apply(this, args) as Promise<ArrayBuffer | Uint8Array>;
         try {
+          if (!mediaEventsOn()) return p;
           const url = this.url;
           if (!url || !(p instanceof Promise)) return p;
           const ct = this.headers.get("content-type") || "";
@@ -891,6 +911,7 @@ export function start(): void {
     function (this: Response, ...args: unknown[]) {
       const p = orig.apply(this, args) as Promise<Blob>;
       try {
+        if (!mediaEventsOn()) return p;
         const url = this.url;
         if (!url || !(p instanceof Promise)) return p;
         const ct = this.headers.get("content-type") || "";
@@ -905,35 +926,6 @@ export function start(): void {
       } catch {
         return p;
       }
-    });
-
-  wrapMethod(Blob.prototype, "arrayBuffer", (orig) =>
-    function (this: Blob, ...args: unknown[]) {
-      const p = orig.apply(this, args) as Promise<ArrayBuffer>;
-      try {
-        if (!hasAnyTag() || !tagsOf(this)) return p;
-        return p.then((buf) => {
-          try {
-            propagate(this, buf);
-          } catch {
-            /* ignore */
-          }
-          return buf;
-        });
-      } catch {
-        return p;
-      }
-    });
-
-  wrapMethod(Blob.prototype, "slice", (orig) =>
-    function (this: Blob, ...args: unknown[]) {
-      const out = orig.apply(this, args);
-      try {
-        if (hasAnyTag()) propagate(this, out);
-      } catch {
-        /* ignore */
-      }
-      return out;
     });
 
   wrapMethod(ReadableStream.prototype, "getReader", (orig) =>
@@ -969,7 +961,7 @@ export function start(): void {
                 src.media = true;
                 notify("fetch", src.url, mime);
               }
-              tag(res.value, src.url);
+              tagAndPropagate(res.value, src.url);
               if (!src.pushed && src.media) {
                 src.pushed = true;
                 recent.push(src.url, res.value.byteLength, Date.now());
@@ -985,40 +977,79 @@ export function start(): void {
       }
     });
 
-  // ===== 拷贝路径传播：slice / set =====
+  // ===== 拷贝路径传播：Blob / ArrayBuffer / TypedArray 的 slice、set =====
 
-  wrapMethod(ArrayBuffer.prototype, "slice", (orig) =>
-    function (this: ArrayBuffer, ...args: unknown[]) {
-      const out = orig.apply(this, args);
-      try {
-        if (hasAnyTag()) propagate(this, out);
-      } catch {
-        /* ignore */
-      }
-      return out;
-    });
+  /**
+   * 首次打标时才装：TypedArray `set` / `slice` 与 `ArrayBuffer.slice` 是解码、加解密、WASM 的热路径，
+   * 页面从没拿到过带来源的缓冲区时包装它们只有开销（#1318 旺旺网页版点开联系人后整页冻结）。
+   * 打标前不存在可传播的来源，晚装不丢证据。
+   */
+  function installPropagation(): void {
+    if (propagationInstalled) return;
+    propagationInstalled = true;
 
-  const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as object | undefined;
-  wrapMethod(typedArrayProto, "slice", (orig) =>
-    function (this: ArrayBufferView, ...args: unknown[]) {
-      const out = orig.apply(this, args);
-      try {
-        if (hasAnyTag()) propagate(this, out);
-      } catch {
-        /* ignore */
-      }
-      return out;
-    });
-  wrapMethod(typedArrayProto, "set", (orig) =>
-    function (this: ArrayBufferView, ...args: unknown[]) {
-      const r = orig.apply(this, args);
-      try {
-        if (hasAnyTag()) propagate(args[0], this);
-      } catch {
-        /* ignore */
-      }
-      return r;
-    });
+    wrapMethod(Blob.prototype, "arrayBuffer", (orig) =>
+      function (this: Blob, ...args: unknown[]) {
+        const p = orig.apply(this, args) as Promise<ArrayBuffer>;
+        try {
+          if (!tagsOf(this)) return p;
+          return p.then((buf) => {
+            try {
+              propagate(this, buf);
+            } catch {
+              /* ignore */
+            }
+            return buf;
+          });
+        } catch {
+          return p;
+        }
+      });
+
+    wrapMethod(Blob.prototype, "slice", (orig) =>
+      function (this: Blob, ...args: unknown[]) {
+        const out = orig.apply(this, args);
+        try {
+          propagate(this, out);
+        } catch {
+          /* ignore */
+        }
+        return out;
+      });
+
+    wrapMethod(ArrayBuffer.prototype, "slice", (orig) =>
+      function (this: ArrayBuffer, ...args: unknown[]) {
+        const out = orig.apply(this, args);
+        try {
+          propagate(this, out);
+        } catch {
+          /* ignore */
+        }
+        return out;
+      });
+
+    const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as object | undefined;
+    wrapMethod(typedArrayProto, "slice", (orig) =>
+      function (this: ArrayBufferView, ...args: unknown[]) {
+        const out = orig.apply(this, args);
+        try {
+          propagate(this, out);
+        } catch {
+          /* ignore */
+        }
+        return out;
+      });
+    wrapMethod(typedArrayProto, "set", (orig) =>
+      function (this: ArrayBufferView, ...args: unknown[]) {
+        const r = orig.apply(this, args);
+        try {
+          propagate(args[0], this);
+        } catch {
+          /* ignore */
+        }
+        return r;
+      });
+  }
 
   // ===== MSE：createObjectURL / 元素绑定 / SourceBuffer =====
 
@@ -1055,7 +1086,7 @@ export function start(): void {
     function (this: Element, ...args: unknown[]) {
       const r = orig.apply(this, args);
       try {
-        if (typeof args[0] === "string" && args[0].toLowerCase() === "src" && isMediaElement(this)) {
+        if (isMediaElement(this) && typeof args[0] === "string" && args[0].toLowerCase() === "src") {
           linkBySrc(this, String(args[1]));
         }
       } catch {

@@ -11,12 +11,6 @@
 const MAX_TAGS_PER_OBJECT = 16;
 
 const tags = new WeakMap<object, Set<string>>();
-let taggedAny = false;
-
-/** 是否曾打过任何标记；为 false 时调用方可直接跳过传播（热路径快速出口）。 */
-export function hasAnyTag(): boolean {
-  return taggedAny;
-}
 
 /** 标记载体：ArrayBuffer / Blob 本身，或视图对应的底层 buffer。 */
 function carrier(value: unknown): object | null {
@@ -40,7 +34,6 @@ export function tag(target: unknown, url: string): void {
     if (oldest !== undefined) set.delete(oldest);
   }
   set.add(url);
-  taggedAny = true;
 }
 
 /** 读取来源 URL；视图取其 `.buffer`（subarray 与原视图共享同一 buffer，标记自然相同）。 */
