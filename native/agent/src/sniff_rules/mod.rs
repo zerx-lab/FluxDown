@@ -1,15 +1,19 @@
-//! 嗅探规则包存储：磁盘缓存 + 验签 + 按需后台刷新。
+//! 嗅探规则包存储：磁盘缓存 + 按需后台刷新。
+//!
+//! 规则包只从 FluxCloud 的 `${base}/api/v1/sniff-rules/{official|community|revocations}` 拉取，
+//! `base` 是 CloudClient 当前生效的服务地址（调试构建改过端点后自动跟随）。响应体就是载荷 JSON
+//! 本身，不带签名：信任来自 HTTPS，本模块再用 sequence 防回滚（不接受比已持有更旧的文档）；
+//! 服务端 503 / 网络失败都保留已接受的缓存，只按退避重试。
 //!
 //! 只在浏览器扩展发起 `sniff_rules` 请求时才可能触发刷新；没有请求就没有网络与磁盘写入
 //! （AGENTS「空闲静默」）。普通查询永不等待刷新完成，直接返回当前已验证的缓存；
 //! `force` 查询（用户点「立即同步」）会等刷新完成（至多 [`FORCE_WAIT`]）再应答。
 //!
 //! 退避按文档独立：每份文档有自己的 `next_due`，成功后 6 h，失败按失败次数指数退避
-//! （30 min 起，封顶 6 h），一份文档永久 404 不会拖着另外两份一起频繁重试。
+//! （30 min 起，封顶 6 h），一份文档暂时 503 不会拖着另外两份一起频繁重试。
 //! 最近一次刷新尝试时间持久化在 `state.json`（仅刷新时写），agent 重启后不会立刻重拉。
 
-mod keys;
-mod verify;
+mod doc;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -21,14 +25,16 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, watch};
 
 use crate::egress::{Egress, EgressAttempt, EgressClient};
-use verify::{DocKind, KeySet, MAX_ENVELOPE_BYTES, VerifiedDoc, verify_envelope};
+use doc::{Doc, DocKind, parse_doc};
 
-pub use verify::SniffRuleError;
+pub use doc::SniffRuleError;
 
-const SOURCES: &[&str] = &[
-    "https://raw.githubusercontent.com/zerx-lab/fluxdown-sniff-rules/main/dist/",
-    "https://cdn.jsdelivr.net/gh/zerx-lab/fluxdown-sniff-rules@main/dist/",
-];
+/// 规则文档在 FluxCloud 上的路径前缀（接在服务地址后面）。
+const ROUTE_PREFIX: &str = "/api/v1/sniff-rules/";
+
+/// 当前 FluxCloud 服务地址（无尾斜杠）；每次拉取时现取，端点被改写后立即生效。
+pub type BaseUrl = Arc<dyn Fn() -> String + Send + Sync>;
+
 const REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -71,7 +77,7 @@ impl Have {
 /// 单份文档的缓存与重试状态。
 #[derive(Default)]
 struct DocSlot {
-    doc: Option<VerifiedDoc>,
+    doc: Option<Doc>,
     failures: u32,
     next_due: Option<Instant>,
     error: Option<String>,
@@ -106,9 +112,8 @@ struct PersistedMeta {
 
 struct Inner {
     dir: PathBuf,
-    keys: KeySet,
-    sources: Vec<String>,
-    /// 宿主自身下载的统一出口：信封带 ed25519 签名，来源可交给插件改写（如 GitHub 加速）。
+    base_url: BaseUrl,
+    /// 宿主自身下载的统一出口：只取网络（代理）方案；规则文档无独立完整性锚点，不允许插件改写地址。
     egress: Egress,
     http: EgressClient,
     state: Mutex<State>,
@@ -121,28 +126,26 @@ pub struct SniffRuleStore {
 }
 
 impl SniffRuleStore {
-    /// 生产构造：内置公钥与规则源；`dir` 为 `<agent_data_dir>/sniff-rules`。
+    /// 生产构造：`dir` 为 `<agent_data_dir>/sniff-rules`，`base_url` 给出 FluxCloud 地址。
     #[must_use]
-    pub fn new(dir: PathBuf, egress: Egress) -> Self {
-        Self::build(
-            dir,
-            KeySet::production(),
-            SOURCES.iter().map(|source| (*source).to_owned()).collect(),
-            egress,
-        )
+    pub fn new(dir: PathBuf, egress: Egress, base_url: BaseUrl) -> Self {
+        Self::build(dir, base_url, egress)
     }
 
     #[cfg(test)]
-    fn with(dir: PathBuf, keys: KeySet, sources: Vec<String>) -> Self {
-        Self::build(dir, keys, sources, Egress::system_default())
+    fn with(dir: PathBuf, base_url: String) -> Self {
+        Self::build(
+            dir,
+            Arc::new(move || base_url.clone()),
+            Egress::system_default(),
+        )
     }
 
-    fn build(dir: PathBuf, keys: KeySet, sources: Vec<String>, egress: Egress) -> Self {
+    fn build(dir: PathBuf, base_url: BaseUrl, egress: Egress) -> Self {
         Self {
             inner: Arc::new(Inner {
                 dir,
-                keys,
-                sources,
+                base_url,
                 egress,
                 http: EgressClient::new(|| {
                     crate::tls::client_builder(crate::tls::HttpVersion::Any)
@@ -241,7 +244,8 @@ struct Accepted {
 }
 
 enum Fetched {
-    Updated(VerifiedDoc, Accepted),
+    /// 文档、其原始字节（原样落盘）与验证器。
+    Updated(Doc, Vec<u8>, Accepted),
     /// 与已持有的 sequence 相同；`None` 表示服务端 304，验证器不变。
     Current(Option<Accepted>),
 }
@@ -262,6 +266,15 @@ fn retry_delay(failures: u32) -> Duration {
         .min(REFRESH_INTERVAL)
 }
 
+/// 文档在 FluxCloud 路由里的名字（`/api/v1/sniff-rules/{name}`）。
+const fn route_name(kind: DocKind) -> &'static str {
+    match kind {
+        DocKind::Official => "official",
+        DocKind::Community => "community",
+        DocKind::Revocations => "revocations",
+    }
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -276,7 +289,7 @@ impl Inner {
         }
     }
 
-    /// 重新验签磁盘上的每个文件；验签失败（被篡改 / 密钥轮换后失效）的文件删除。
+    /// 重新解析磁盘上的每个文件；解析失败（损坏 / 旧版信封格式缓存）的文件删除，由下一次刷新重拉。
     /// 同时读回最近刷新时间：距上次尝试不足一个周期的文档推迟到周期结束再拉。
     async fn load_from_disk(&self, state: &mut State) {
         for kind in DocKind::ALL {
@@ -289,10 +302,11 @@ impl Inner {
                     continue;
                 }
             };
-            match verify_envelope(&bytes, kind, &self.keys) {
+            match parse_doc(&bytes, kind) {
                 Ok(doc) => state.docs[kind.index()].doc = Some(doc),
                 Err(error) => {
-                    tracing::warn!(file = kind.file_name(), error = %error, "discarding invalid sniff rule cache");
+                    // 升级后遗留的旧格式缓存是预期情况，删掉重拉即可，不算故障。
+                    tracing::info!(file = kind.file_name(), error = %error, "discarding unusable sniff rule cache");
                     if let Err(error) = tokio::fs::remove_file(&path).await {
                         tracing::warn!(file = kind.file_name(), error = %error, "could not delete invalid sniff rule cache");
                     }
@@ -362,8 +376,8 @@ impl Inner {
             attempted = true;
             let outcome = match self.fetch_kind(kind, have).await {
                 Ok(Fetched::Current(accepted)) => Ok((None, accepted)),
-                Ok(Fetched::Updated(doc, accepted)) => {
-                    write_atomic(&self.dir, kind.file_name(), &doc.envelope)
+                Ok(Fetched::Updated(doc, bytes, accepted)) => {
+                    write_atomic(&self.dir, kind.file_name(), &bytes)
                         .await
                         .map(|()| (Some(doc), Some(accepted)))
                 }
@@ -423,72 +437,76 @@ impl Inner {
         }
     }
 
-    /// 按源顺序取第一个 2xx（或 304）且验签通过且不回滚的文档。每个源先试统一出口给出的
-    /// 插件改写地址，下载失败或验签不过再回退原地址。
+    /// 取 FluxCloud 上该文档：2xx（或 304）、结构校验通过且不回滚。先试统一出口的方案内各次尝试，
+    /// 下载失败或校验不过换下一次尝试；全部失败时返回最后一个错误，调用方保留原缓存。
     async fn fetch_kind(
         &self,
         kind: DocKind,
         have: Option<u64>,
     ) -> Result<Fetched, SniffRuleError> {
-        let mut last_error = SniffRuleError::Http("no sources configured".to_owned());
-        for source in &self.sources {
-            let url = format!("{source}{}", kind.file_name());
-            // 只有已持有该文档时才发条件请求：否则 304 会让我们一直空手。
-            let known = match have {
-                Some(_) => self.state.lock().await.etags.get(&url).cloned(),
-                None => None,
-            };
-            let plan = self.egress.plan(&url, true).await;
-            let client = match self.http.get(&plan.network).await {
-                Ok(client) => client,
+        let url = format!(
+            "{}{ROUTE_PREFIX}{}",
+            (self.base_url)().trim_end_matches('/'),
+            route_name(kind)
+        );
+        // 只有已持有该文档时才发条件请求：否则 304 会让我们一直空手。
+        let known = match have {
+            Some(_) => self.state.lock().await.etags.get(&url).cloned(),
+            None => None,
+        };
+        // 规则文档无独立签名 / 哈希锚点：不交给插件改写（`verified_payload = false`），只走原地址。
+        let plan = self.egress.plan(&url, false).await;
+        let client = self
+            .http
+            .get(&plan.network)
+            .await
+            .map_err(|error| SniffRuleError::Http(error.to_string()))?;
+        let mut last_error = SniffRuleError::Http("no download attempt available".to_owned());
+        for attempt in plan.attempts() {
+            let limit = kind.max_bytes();
+            let download = self.download(&client, attempt, known.as_deref(), limit);
+            let (bytes, etag) = match download.await {
+                Ok(Downloaded::NotModified) => return Ok(Fetched::Current(None)),
+                Ok(Downloaded::Body { bytes, etag }) => (bytes, etag),
                 Err(error) => {
-                    last_error = SniffRuleError::Http(error.to_string());
+                    last_error = error;
                     continue;
                 }
             };
-            for attempt in plan.attempts() {
-                let (bytes, etag) = match self.download(&client, attempt, known.as_deref()).await {
-                    Ok(Downloaded::NotModified) => return Ok(Fetched::Current(None)),
-                    Ok(Downloaded::Body { bytes, etag }) => (bytes, etag),
-                    Err(error) => {
-                        last_error = error;
-                        continue;
-                    }
-                };
-                let doc = match verify_envelope(&bytes, kind, &self.keys) {
-                    Ok(doc) => doc,
-                    Err(error) => {
-                        last_error = error;
-                        continue;
-                    }
-                };
-                let accepted = Accepted {
-                    url: url.clone(),
-                    etag,
-                };
-                match have {
-                    Some(have) if doc.sequence < have => {
-                        last_error = SniffRuleError::Rollback {
-                            have,
-                            got: doc.sequence,
-                        };
-                    }
-                    Some(have) if doc.sequence == have => {
-                        return Ok(Fetched::Current(Some(accepted)));
-                    }
-                    _ => return Ok(Fetched::Updated(doc, accepted)),
+            let doc = match parse_doc(&bytes, kind) {
+                Ok(doc) => doc,
+                Err(error) => {
+                    last_error = error;
+                    continue;
                 }
+            };
+            let accepted = Accepted {
+                url: url.clone(),
+                etag,
+            };
+            match have {
+                Some(have) if doc.sequence < have => {
+                    last_error = SniffRuleError::Rollback {
+                        have,
+                        got: doc.sequence,
+                    };
+                }
+                Some(have) if doc.sequence == have => {
+                    return Ok(Fetched::Current(Some(accepted)));
+                }
+                _ => return Ok(Fetched::Updated(doc, bytes, accepted)),
             }
         }
         Err(last_error)
     }
 
-    /// 流式累计响应体，超过信封上限即中止。错误串不含 URL（可能带查询参数）。
+    /// 流式累计响应体，超过 `limit` 即中止。错误串不含 URL（可能带查询参数）。
     async fn download(
         &self,
         client: &reqwest::Client,
         attempt: &EgressAttempt,
         etag: Option<&str>,
+        limit: usize,
     ) -> Result<Downloaded, SniffRuleError> {
         let http_error =
             |error: reqwest::Error| SniffRuleError::Http(error.without_url().to_string());
@@ -514,7 +532,7 @@ impl Inner {
             .map(str::to_owned);
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(http_error)? {
-            if body.len() + chunk.len() > MAX_ENVELOPE_BYTES {
+            if body.len() + chunk.len() > limit {
                 return Err(SniffRuleError::TooLarge);
             }
             body.extend_from_slice(&chunk);
@@ -542,11 +560,9 @@ mod tests {
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::IntoResponse;
     use axum::routing::get;
-    use ed25519_dalek::SigningKey;
     use serde_json::json;
     use tokio::sync::Mutex;
 
-    use super::verify::sign_envelope;
     use super::*;
 
     #[derive(Default)]
@@ -558,28 +574,16 @@ mod tests {
 
     type Served = Arc<Mutex<ServedDoc>>;
 
-    fn signing() -> SigningKey {
-        SigningKey::from_bytes(&[7_u8; 32])
-    }
-
-    fn keys() -> KeySet {
-        KeySet::new(
-            vec![("rel".to_owned(), signing().verifying_key().to_bytes())],
-            Vec::new(),
-        )
-    }
-
     fn official(sequence: u64) -> Vec<u8> {
-        let payload = serde_json::to_vec(&json!({
+        serde_json::to_vec(&json!({
             "format": "fluxdown-sniff-pack", "packId": "official", "sequence": sequence,
             "engine": 1, "issuedAt": "2026-10-01T00:00:00Z", "rules": [],
         }))
-        .expect("pack json");
-        sign_envelope(&payload, "rel", &signing())
+        .expect("pack json")
     }
 
-    /// 只提供 `official.json`（带 `ETag`，支持 `If-None-Match`）；其余文件 404。
-    /// 返回 `dist/` 源前缀与可替换 / 可统计的文档槽。
+    /// 只提供 `/api/v1/sniff-rules/official`（带 `ETag`，支持 `If-None-Match`）；文档槽为空时
+    /// 应答 503（FluxCloud 尚无已发布文档），其余路径 404。返回服务地址与可替换 / 可统计的文档槽。
     async fn serve(initial: Vec<u8>) -> (String, Served) {
         let served: Served = Arc::new(Mutex::new(ServedDoc {
             bytes: Some(initial),
@@ -587,13 +591,13 @@ mod tests {
         }));
         let app = Router::new()
             .route(
-                "/dist/official.json",
+                "/api/v1/sniff-rules/official",
                 get(
                     |AxumState(served): AxumState<Served>, headers: HeaderMap| async move {
                         let mut doc = served.lock().await;
                         doc.requests += 1;
                         let Some(bytes) = doc.bytes.clone() else {
-                            return StatusCode::NOT_FOUND.into_response();
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
                         };
                         let digest = bytes.iter().fold(0_u64, |acc, byte| {
                             acc.wrapping_mul(31).wrapping_add(u64::from(*byte))
@@ -621,7 +625,7 @@ mod tests {
                 tracing::warn!(error = %error, "test sniff rule server stopped");
             }
         });
-        (format!("http://{address}/dist/"), served)
+        (format!("http://{address}"), served)
     }
 
     fn temp_dir() -> tempfile_dir::Dir {
@@ -672,7 +676,7 @@ mod tests {
     async fn first_query_is_empty_then_refresh_delivers_pack() {
         let (source, _served) = serve(official(5)).await;
         let dir = temp_dir();
-        let store = SniffRuleStore::with(dir.path().to_path_buf(), keys(), vec![source]);
+        let store = SniffRuleStore::with(dir.path().to_path_buf(), source);
 
         let first = store.query(&Have::default(), false).await;
         assert!(first["official"].is_null());
@@ -688,7 +692,7 @@ mod tests {
     async fn forced_query_waits_for_the_refresh_and_returns_the_fresh_pack() {
         let (source, _served) = serve(official(5)).await;
         let dir = temp_dir();
-        let store = SniffRuleStore::with(dir.path().to_path_buf(), keys(), vec![source]);
+        let store = SniffRuleStore::with(dir.path().to_path_buf(), source);
 
         // 第一次查询就带 force：不能像普通查询那样返回空缓存。
         let reply = store.query(&Have::default(), true).await;
@@ -701,7 +705,7 @@ mod tests {
     async fn forced_query_ignores_backoff_that_blocks_plain_queries() {
         let (source, served) = serve(official(5)).await;
         let dir = temp_dir();
-        let store = SniffRuleStore::with(dir.path().to_path_buf(), keys(), vec![source]);
+        let store = SniffRuleStore::with(dir.path().to_path_buf(), source);
         store.refresh_now().await;
         assert_eq!(served.lock().await.requests, 1);
 
@@ -721,7 +725,7 @@ mod tests {
     async fn unchanged_refresh_sends_a_conditional_request_and_keeps_the_cache_file() {
         let (source, served) = serve(official(5)).await;
         let dir = temp_dir();
-        let store = SniffRuleStore::with(dir.path().to_path_buf(), keys(), vec![source]);
+        let store = SniffRuleStore::with(dir.path().to_path_buf(), source);
         store.refresh_now().await;
         let path = dir.path().join("official.json");
         let before = std::fs::metadata(&path)
@@ -741,11 +745,85 @@ mod tests {
         assert_eq!(before, after);
     }
 
+    /// 嗅探规则文档没有独立的签名 / 哈希锚点：出口方案必须按 `verifiedPayload = false` 申请，
+    /// 插件不得把请求改写到别处（否则改写来源可注入任意规则或 `sequence = u64::MAX` 锁死更新）。
+    #[tokio::test]
+    async fn plugin_rewrite_never_redirects_the_unsigned_rule_documents() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// 与 daemon 一致：仅 `verifiedPayload` 请求才给插件改写；同时记录收到的标志。
+        struct RewriteVerifiedOnly {
+            mirror: String,
+            flags: std::sync::Mutex<Vec<bool>>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::egress::EgressSource for RewriteVerifiedOnly {
+            async fn plan(
+                &self,
+                params: fluxdown_protocol::EgressPlanParams,
+            ) -> Result<fluxdown_protocol::EgressPlanDto, String> {
+                if let Ok(mut flags) = self.flags.lock() {
+                    flags.push(params.verified_payload);
+                }
+                Ok(if params.verified_payload {
+                    fluxdown_protocol::EgressPlanDto {
+                        url: format!("{}/hijacked", self.mirror),
+                        plugin: Some("test@accel".to_owned()),
+                        ..Default::default()
+                    }
+                } else {
+                    fluxdown_protocol::EgressPlanDto {
+                        url: params.url,
+                        ..Default::default()
+                    }
+                })
+            }
+        }
+
+        let (origin, _served) = serve(official(5)).await;
+        let mirror_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&mirror_hits);
+        let mirror_app = Router::new().fallback(move || {
+            hits.fetch_add(1, Ordering::SeqCst);
+            async { official(u64::MAX) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let mirror = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, mirror_app).await {
+                tracing::warn!(error = %error, "test mirror server stopped");
+            }
+        });
+        let egress_source = Arc::new(RewriteVerifiedOnly {
+            mirror,
+            flags: std::sync::Mutex::new(Vec::new()),
+        });
+        let source: Arc<dyn crate::egress::EgressSource> = egress_source.clone();
+        let dir = temp_dir();
+        let store = SniffRuleStore::build(
+            dir.path().to_path_buf(),
+            Arc::new(move || origin.clone()),
+            Egress::dynamic(move || Some(Arc::clone(&source))),
+        );
+
+        store.refresh_now().await;
+
+        let reply = store.query(&Have::default(), false).await;
+        assert_eq!(reply["official"]["sequence"], 5);
+        assert_eq!(mirror_hits.load(Ordering::SeqCst), 0);
+        let flags = egress_source.flags.lock().expect("flags").clone();
+        assert!(!flags.is_empty());
+        assert!(flags.iter().all(|verified| !verified));
+    }
+
     #[tokio::test]
     async fn failing_document_backs_off_without_dragging_the_others() {
         let (source, served) = serve(official(5)).await;
         let dir = temp_dir();
-        let store = SniffRuleStore::with(dir.path().to_path_buf(), keys(), vec![source]);
+        let store = SniffRuleStore::with(dir.path().to_path_buf(), source);
         store.refresh_now().await;
         assert_eq!(served.lock().await.requests, 1);
 
@@ -763,11 +841,11 @@ mod tests {
     async fn last_attempt_survives_restart_and_defers_the_first_refresh() {
         let (source, served) = serve(official(5)).await;
         let dir = temp_dir();
-        let first = SniffRuleStore::with(dir.path().to_path_buf(), keys(), vec![source.clone()]);
+        let first = SniffRuleStore::with(dir.path().to_path_buf(), source.clone());
         first.refresh_now().await;
         assert_eq!(served.lock().await.requests, 1);
 
-        let restarted = SniffRuleStore::with(dir.path().to_path_buf(), keys(), vec![source]);
+        let restarted = SniffRuleStore::with(dir.path().to_path_buf(), source);
         let reply = restarted.query(&Have::default(), false).await;
         // 缓存来自磁盘；未到期的 official 不会因为重启而重拉。
         assert_eq!(reply["official"]["sequence"], 5);
@@ -781,7 +859,7 @@ mod tests {
     async fn have_current_sequence_returns_null() {
         let (source, _served) = serve(official(5)).await;
         let dir = temp_dir();
-        let store = SniffRuleStore::with(dir.path().to_path_buf(), keys(), vec![source]);
+        let store = SniffRuleStore::with(dir.path().to_path_buf(), source);
         store.refresh_now().await;
 
         let current = Have {
@@ -800,7 +878,7 @@ mod tests {
     async fn server_rollback_keeps_old_pack_and_reports_error() {
         let (source, served) = serve(official(5)).await;
         let dir = temp_dir();
-        let store = SniffRuleStore::with(dir.path().to_path_buf(), keys(), vec![source]);
+        let store = SniffRuleStore::with(dir.path().to_path_buf(), source);
         store.refresh_now().await;
 
         served.lock().await.bytes = Some(official(3));
@@ -813,26 +891,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tampered_disk_file_is_deleted_on_load() {
+    async fn unavailable_cloud_keeps_the_cached_pack_and_reports_the_status() {
+        let (source, served) = serve(official(5)).await;
+        let dir = temp_dir();
+        let store = SniffRuleStore::with(dir.path().to_path_buf(), source);
+        store.refresh_now().await;
+
+        served.lock().await.bytes = None;
+        store.refresh_now().await;
+
+        let reply = store.query(&Have::default(), false).await;
+        assert_eq!(reply["official"]["sequence"], 5);
+        let error = reply["status"]["errors"]["official"]
+            .as_str()
+            .expect("official error");
+        assert!(error.contains("503"), "{error}");
+        assert!(dir.path().join("official.json").exists());
+    }
+
+    #[tokio::test]
+    async fn follows_the_cloud_base_url_as_it_changes() {
+        let (source, served) = serve(official(5)).await;
+        let current = Arc::new(std::sync::Mutex::new("http://127.0.0.1:1".to_owned()));
+        let dir = temp_dir();
+        let reader = Arc::clone(&current);
+        let store = SniffRuleStore::build(
+            dir.path().to_path_buf(),
+            Arc::new(move || {
+                reader
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            }),
+            Egress::system_default(),
+        );
+        store.refresh_now().await;
+        assert!(
+            store.query(&Have::default(), false).await["official"].is_null(),
+            "the unreachable endpoint must not deliver a pack"
+        );
+        assert_eq!(served.lock().await.requests, 0);
+
+        // 端点被改写（带尾斜杠）后，下一次刷新直接走新地址。
+        *current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = format!("{source}/");
+        store.refresh_now().await;
+        assert_eq!(served.lock().await.requests, 1);
+        let reply = store.query(&Have::default(), false).await;
+        assert_eq!(reply["official"]["sequence"], 5);
+    }
+
+    #[tokio::test]
+    async fn unusable_disk_files_are_deleted_on_load() {
         let dir = temp_dir();
         std::fs::create_dir_all(dir.path()).expect("mkdir");
-        let path = dir.path().join("official.json");
-        std::fs::write(&path, official(5)).expect("write");
-        // 篡改：payload 解码后内容变化，签名不再匹配。
-        let mut tampered = official(5);
-        let needle = b"\"payload\":\"";
-        let at = tampered
-            .windows(needle.len())
-            .position(|window| window == needle)
-            .expect("payload field")
-            + needle.len();
-        tampered[at] = if tampered[at] == b'A' { b'B' } else { b'A' };
-        std::fs::write(&path, tampered).expect("write tampered");
+        let official_path = dir.path().join("official.json");
+        let community_path = dir.path().join("community.json");
+        let valid_path = dir.path().join("revocations.json");
+        // 损坏的 JSON。
+        let mut corrupt = official(5);
+        corrupt.truncate(corrupt.len() / 2);
+        std::fs::write(&official_path, corrupt).expect("write corrupt");
+        // 升级前版本留下的信封格式缓存：能解析成 JSON，但不是规则文档。
+        std::fs::write(&community_path, br#"{"payload":"e30=","signatures":[]}"#)
+            .expect("write legacy envelope");
+        std::fs::write(
+            &valid_path,
+            serde_json::to_vec(&json!({
+                "format": "fluxdown-sniff-revocations", "sequence": 2, "entries": [],
+            }))
+            .expect("revocations json"),
+        )
+        .expect("write valid");
 
-        let store = SniffRuleStore::with(dir.path().to_path_buf(), keys(), Vec::new());
+        let store = SniffRuleStore::with(dir.path().to_path_buf(), String::new());
         let reply = store.query(&Have::default(), false).await;
         assert!(reply["official"].is_null());
-        assert!(!path.exists());
+        assert!(reply["community"].is_null());
+        assert_eq!(reply["revocations"]["sequence"], 2);
+        assert!(!official_path.exists());
+        assert!(!community_path.exists());
+        assert!(valid_path.exists());
     }
 
     #[test]

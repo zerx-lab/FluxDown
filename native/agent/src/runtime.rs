@@ -437,11 +437,14 @@ async fn run_agent(
     } else {
         // NMH 需要实时速度（扩展弹窗）：自持一个任务事件泵，与网关的泵互不依赖。
         let task_events = crate::task_events::TaskEventHub::spawn(&events);
+        let sniff_base = cloud_api.clone();
         let nmh = crate::nmh::NmhService::new(daemon.clone(), capture.clone())
             .with_task_events(task_events)
             .with_sniff_rules(Arc::new(crate::sniff_rules::SniffRuleStore::new(
                 store.data_dir().join("sniff-rules"),
                 crate::egress::Egress::daemon(daemon.clone()),
+                // 每次拉取现取地址：调试构建改了 FluxCloud 端点后立即跟随。
+                Arc::new(move || sniff_base.endpoint().base_url),
             )));
         let nmh_cancel = cancel.clone();
         let (endpoint_ready, endpoint_live) = tokio::sync::oneshot::channel();
