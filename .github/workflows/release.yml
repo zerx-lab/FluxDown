@@ -1890,7 +1890,8 @@ jobs:
           fi
           echo "component=${SCOPE}" >> "$GITHUB_OUTPUT"
 
-      # AI 撰写面向用户的双语 release notes（素材 = git-cliff + commit 正文 + 变更统计）
+      # AI 撰写面向用户的双语 release notes（素材 = git-cliff + commit 正文 + 变更统计，稳定版另加各 rc 说明），
+      # release_notes_check.py 校验不过即本 job 失败、不建草稿（不回退 git-cliff 原文）。
       # 实现见 .github/actions/release-notes/action.yml
       - name: Generate release notes
         if: github.event_name == 'push' || needs.changes.outputs.rehearsal != 'false'
