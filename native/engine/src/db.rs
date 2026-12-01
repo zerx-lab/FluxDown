@@ -40,6 +40,14 @@ pub enum DbError {
     HttpPartialSwapPending,
 }
 
+#[derive(Debug)]
+pub(crate) struct HttpPartialMetadata<'a> {
+    pub file_name: &'a str,
+    pub total_bytes: i64,
+    pub etag: &'a str,
+    pub last_modified: &'a str,
+}
+
 /// 原子配置补丁失败。
 #[derive(Error, Debug)]
 pub enum ConfigPatchError {
@@ -2258,14 +2266,18 @@ impl Db {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<Option<TaskInfo>, DbError> {
         let mut tx = self.begin_write().await?;
-        let row = sqlx::query(
-            "UPDATE tasks SET status = $1, error_message = $2 WHERE id = $3 RETURNING *",
-        )
-        .bind(status)
-        .bind(message)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
+        // 只返回 TaskInfo 的固定列；迁移新增的内部列不应改变 worker 快照的形状。
+        static UPDATE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "UPDATE tasks SET status = $1, error_message = $2 WHERE id = $3 RETURNING {TASK_COLUMNS}"
+            )
+        });
+        let row = sqlx::query(AssertSqlSafe(UPDATE.as_str()))
+            .bind(status)
+            .bind(message)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
         // 行锁保证此判定与暂停按序执行：加锁前已暂停则回滚；
         // 检查后才到达的暂停仍以暂停操作为准。
         if cancel.is_cancelled() {
@@ -3761,10 +3773,7 @@ impl Db {
         &self,
         task_id: &str,
         destination: &std::path::Path,
-        file_name: &str,
-        total_bytes: i64,
-        etag: &str,
-        last_modified: &str,
+        metadata: HttpPartialMetadata<'_>,
         checkpoint: Option<(&str, bool)>,
     ) -> Result<(), DbError> {
         let partial_name = crate::output::file_name(destination)
@@ -3791,10 +3800,10 @@ impl Db {
              WHERE id = $6",
         )
         .bind(partial_name)
-        .bind(file_name)
-        .bind(total_bytes)
-        .bind(etag)
-        .bind(last_modified)
+        .bind(metadata.file_name)
+        .bind(metadata.total_bytes)
+        .bind(metadata.etag)
+        .bind(metadata.last_modified)
         .bind(task_id)
         .bind(endpoint)
         .bind(non_get)

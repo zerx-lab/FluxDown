@@ -22255,9 +22255,19 @@ mod tests {
         std::fs::create_dir(&stage_dir).unwrap();
         let staged = stage_dir.join("download");
         std::fs::write(&staged, []).unwrap();
-        db.commit_http_partial_swap(id, &partial, name, 24, "", "", None)
-            .await
-            .unwrap();
+        db.commit_http_partial_swap(
+            id,
+            &partial,
+            crate::db::HttpPartialMetadata {
+                file_name: name,
+                total_bytes: 24,
+                etag: "",
+                last_modified: "",
+            },
+            None,
+        )
+        .await
+        .unwrap();
         (partial, staged)
     }
 
@@ -29937,7 +29947,7 @@ mod tests {
                 let (ready, started) = tokio::sync::oneshot::channel();
                 let blocker = tokio::task::spawn_blocking(move || {
                     ready.send(()).unwrap();
-                    let _ = blocked.recv();
+                    let _release_result = blocked.recv();
                 });
                 started.await.unwrap();
 

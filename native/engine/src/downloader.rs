@@ -12,7 +12,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::db::Db;
+use crate::db::{Db, HttpPartialMetadata};
 use crate::events::EventSink;
 use crate::file_hash::HashAlgorithm;
 use crate::logger::{log_info, log_warn};
@@ -4400,10 +4400,7 @@ async fn replace_http_partial(
     db: &Db,
     task_id: &str,
     dest: &Path,
-    name: &str,
-    total_bytes: i64,
-    etag: &str,
-    last_modified: &str,
+    metadata: HttpPartialMetadata<'_>,
     checkpoint: (&str, bool),
 ) -> Result<File, DownloadError> {
     if !tokio::fs::symlink_metadata(dest).await?.is_file() {
@@ -4426,15 +4423,7 @@ async fn replace_http_partial(
     };
     drop(file);
     if let Err(error) = db
-        .commit_http_partial_swap(
-            task_id,
-            dest,
-            name,
-            total_bytes,
-            etag,
-            last_modified,
-            Some(checkpoint),
-        )
+        .commit_http_partial_swap(task_id, dest, metadata, Some(checkpoint))
         .await
     {
         // 数据库断连返回错误前，事务可能已经提交。
@@ -6786,10 +6775,12 @@ async fn download_single_once(
                 db,
                 task_id,
                 dest,
-                name,
-                total_bytes,
-                etag,
-                latched_last_modified.as_deref().unwrap_or(""),
+                HttpPartialMetadata {
+                    file_name: name,
+                    total_bytes,
+                    etag,
+                    last_modified: latched_last_modified.as_deref().unwrap_or(""),
+                },
                 (url, used.is_get_like()),
             )
             .await?
@@ -6823,14 +6814,13 @@ async fn download_single_once(
     if replacement_name.is_none()
         && persist_checkpoint
         && let Some(lm) = &latched_last_modified
+        && let Err(e) = db.set_task_validator(task_id, etag, lm).await
     {
-        if let Err(e) = db.set_task_validator(task_id, etag, lm).await {
-            log_warn!(
-                "[download-single] task {} failed to refresh stored validator: {}",
-                task_id,
-                e
-            );
-        }
+        log_warn!(
+            "[download-single] task {} failed to refresh stored validator: {}",
+            task_id,
+            e
+        );
     }
     // 实际 GET 响应的命名证据（hint 模式唯一能看到 Content-Disposition 的地方）；
     // 先写者胜，续传轮次重复调用无害。
@@ -7205,7 +7195,7 @@ pub(crate) mod test_support {
         if let Some((entered, release)) = gate {
             // 关闭门闩也释放恢复流程，避免测试结束后留下后台任务。
             if entered.send(()).is_ok() {
-                let _ = release.await;
+                let _release_result = release.await;
             }
         }
     }
@@ -10510,7 +10500,7 @@ mod tests {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod single_resume_tests {
     use super::{DownloadError, RequestSpec, download_single};
-    use crate::db::Db;
+    use crate::db::{Db, HttpPartialMetadata};
     use crate::events::{EngineEvent, EventSink};
     use crate::speed_limiter::SpeedLimiter;
     use crate::temp_file_guard::TempFileGuard;
@@ -11860,9 +11850,19 @@ mod single_resume_tests {
             )
             .await
             .unwrap();
-            db.commit_http_partial_swap("t1", &dest, "f.bin", 3, "", "", None)
-                .await
-                .unwrap();
+            db.commit_http_partial_swap(
+                "t1",
+                &dest,
+                HttpPartialMetadata {
+                    file_name: "f.bin",
+                    total_bytes: 3,
+                    etag: "",
+                    last_modified: "",
+                },
+                None,
+            )
+            .await
+            .unwrap();
             if renamed {
                 std::fs::rename(&staged, &dest).unwrap();
             } else if missing {
@@ -12056,9 +12056,19 @@ mod single_resume_tests {
             if !missing {
                 std::fs::write(&staged, b"").unwrap();
             }
-            db.commit_http_partial_swap(&task_id, &dest, "f.bin", 3, "", "", None)
-                .await
-                .unwrap();
+            db.commit_http_partial_swap(
+                &task_id,
+                &dest,
+                HttpPartialMetadata {
+                    file_name: "f.bin",
+                    total_bytes: 3,
+                    etag: "",
+                    last_modified: "",
+                },
+                None,
+            )
+            .await
+            .unwrap();
             let (tx, mut rx) = tokio::sync::mpsc::channel(16);
             params.progress_tx = tx;
             let cancel = params.cancel_token.clone();
