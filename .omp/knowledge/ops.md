@@ -60,6 +60,8 @@
 
 **补写历史版本说明**：`.github/workflows/release-notes-backfill.yml`（手动，默认只预览，勾 `apply` 才写回）复用同一个 `release-notes` action，`.github/scripts/release_notes_backfill.py plan` 选出缺 `fluxdown:lang` 双语区块的已发布版本（或 `tags` 指定），基线规则同 `changes` job、标题日期取发布日期；逐个串行、rc 先于稳定版（稳定版以补好的 rc 说明作素材）；写回只替换说明、保留 `release:begin..end` 头部，原 body 存 artifact 90 天；不重发公告。
 
+**发布说明取舍**（用户 2026-12-01 决定，正文在 `release-notes` action 的 prompt）：模型固定 `--model sonnet`；写用户可感知变化与对接 / 部署变化（REST / aria2 / MCP、CLI、headless env、Docker / NAS / LuCI）；插件开发接口变化只进末尾「🧩 开发者」分组；不写只影响官网的改动、无明显体感的内部优化（重试限频、重组 / 渲染、日志内部）、发行渠道与合规说明（商店版裁剪、签名公证、安装器加固）。条目长度维持中文 ≤ 50 字 / 英文 ≤ 30 词。
+
 **CPU 基线**：x86_64 所有产物（桌面、server / NAS 套件、CLI、Docker）都用 rustc 默认基线 `x86-64`，`.cargo/config.toml` 不设 `target-cpu`，构建步骤也不设 `RUSTFLAGS`；aarch64 维持默认 armv8-a。曾把桌面提到 `x86-64-v2`，无 SSSE3 / SSE4.2 的 CPU（AMD Phenom II 等 K10、Core 2）启动即 `0xc000001d` 静默崩溃、日志只有会话头（#1020）；热点路径（哈希、memchr、TLS）已在运行时按 CPU 特性分派，不靠编译基线提速。
 
 **deb 预发布排序**：`scripts/package_gpui_linux.sh` 写入 control 的 `Version` 时把首个 `-` 换为 `~`，例如 `0.5.0-rc.2` → `0.5.0~rc.2`，使 rc 排在正式版之前；Release tag / 产物文件名仍保留 `-rc.N`，不能把 Debian revision 的 `-rc.N` 当成预发布。
