@@ -195,6 +195,8 @@ export default {
       expired: "Sipariş sona erdi, lütfen yeniden başlayın",
       failed: "Ödeme başarısız oldu, lütfen yeniden başlayın",
       referralInvalid: "Davet kodu geçersiz veya davet indirimleri kullanılamıyor",
+      referralSelfUse: "You can’t use your own referral code to buy a plan",
+      referralUseAnother: "You can’t use your own referral code to buy a plan. Enter a valid code from someone else.",
       referralDisabled: "Davet indirimleri şu anda kullanılamıyor",
       referralAlreadyUsed: "Bu hesap zaten bir tavsiye kodu kullandı — normal fiyattan yararlanmak için bu seçimi temizleyin",
       referralPlanExcluded: "Bu Plan tavsiye kodlarını kabul etmez — devam etmek için bu seçimi temizleyin",

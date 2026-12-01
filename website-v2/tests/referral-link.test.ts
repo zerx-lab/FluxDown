@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { isValidReferralCode, normalizeCode, parseReferralLink } from "../src/components/pricing/referralLink";
+import { rejectedReferralMessage } from "../src/components/pricing/rejectedReferralMessage";
 
 describe("parseReferralLink", () => {
   test("规范化推荐码并读取套餐", () => {
@@ -18,4 +19,14 @@ describe("parseReferralLink", () => {
     expect(isValidReferralCode(normalizeCode("a1b2"))).toBe(true);
     expect(isValidReferralCode("A".repeat(16))).toBe(true);
   });
+});
+
+test("本人推广链接与手填推荐码使用相同的归属判定", () => {
+  const ownCodes = [{ code: "OTHER123" }, { code: "BUYR1234" }];
+  const link = parseReferralLink("?ref=%20buyr1234%20");
+  expect(rejectedReferralMessage(link.code!, ownCodes)).toBe("referralSelfUse");
+  expect(rejectedReferralMessage(normalizeCode(" buYr1234 "), ownCodes)).toBe("referralSelfUse");
+  expect(rejectedReferralMessage("MISSING1", ownCodes)).toBe("referralInvalid");
+  expect(rejectedReferralMessage("BUYR1234", [])).toBe("referralInvalid");
+  expect(rejectedReferralMessage("BUYR1234")).toBe("referralUseAnother");
 });

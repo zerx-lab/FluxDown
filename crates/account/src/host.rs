@@ -9,8 +9,9 @@ use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, ErrorReason, LinkPairingRequestDto, ServiceEvent,
 };
 use fluxdown_ui_i18n::Translator;
-use gpui::{Context, Entity, EventEmitter, SharedString};
+use gpui::{Context, Entity, EventEmitter, Image, SharedString};
 
+use crate::avatar::{self, AvatarSlot, AvatarState};
 use crate::controller::AccountController;
 use crate::verification::SentCodes;
 use crate::{AccountCommand, AccountPort, PortFuture};
@@ -59,6 +60,8 @@ pub struct AccountHost {
     awaited_pairings: Vec<AwaitedPairing>,
     /// 正在「让其下线」的云设备 id：对应按钮转菊花并拒绝重入。
     disconnecting: HashSet<String>,
+    /// 当前会话头像地址的取回结果；渲染只读它，不在渲染期发请求。
+    avatar: Option<AvatarSlot>,
 }
 
 impl EventEmitter<AccountHostEvent> for AccountHost {}
@@ -78,6 +81,7 @@ impl AccountHost {
             show_referral: false,
             awaited_pairings: Vec::new(),
             disconnecting: HashSet::new(),
+            avatar: None,
         }
     }
 
@@ -135,6 +139,8 @@ impl AccountHost {
         cx.emit(AccountHostEvent::SnapshotReplaced);
         self.emit_transition(transition, cx);
         self.resolve_awaited_pairings(cx);
+        // 重连后的全量快照：此前加载失败的头像值得重试一次。
+        self.sync_avatar(true, cx);
         cx.notify();
     }
 
@@ -150,6 +156,7 @@ impl AccountHost {
         let changed = transition.changed;
         self.emit_transition(transition, cx);
         self.resolve_awaited_pairings(cx);
+        self.sync_avatar(false, cx);
         if changed {
             cx.notify();
         }
@@ -208,6 +215,74 @@ impl AccountHost {
         });
         for name in paired {
             cx.emit(AccountHostEvent::DevicePaired { name });
+        }
+    }
+
+    /// 按当前会话头像地址维护缓存槽位：地址变化（含登录 / 退出）立即换槽并发起取回；
+    /// `retry_failed` 为真时同地址的失败槽位也重试。
+    fn sync_avatar(&mut self, retry_failed: bool, cx: &mut Context<Self>) {
+        let current = self
+            .controller
+            .session()
+            .and_then(avatar::avatar_url)
+            .map(str::to_owned);
+        let Some(url) = current else {
+            if self.avatar.take().is_some() {
+                cx.notify();
+            }
+            return;
+        };
+        if let Some(slot) = &self.avatar
+            && slot.url == url
+            && !(retry_failed && matches!(slot.state, AvatarState::Failed))
+        {
+            return;
+        }
+        self.avatar = Some(AvatarSlot {
+            url: url.clone(),
+            state: AvatarState::Loading,
+        });
+        let future = self.controller.port().fetch_avatar(url.clone());
+        cx.spawn(async move |this, cx| {
+            let state = match future.await {
+                Ok(bytes) => match avatar::sniff_format(&bytes) {
+                    Some(format) => AvatarState::Ready(Arc::new(Image::from_bytes(format, bytes))),
+                    None => {
+                        log::warn!("avatar response is not a supported image");
+                        AvatarState::Failed
+                    }
+                },
+                Err(error) => {
+                    log::warn!("avatar fetch failed: {:?}", error.code);
+                    AvatarState::Failed
+                }
+            };
+            let Ok(()) = this.update(cx, |this, cx| {
+                // 期间头像地址已变（换头像 / 退出）：丢弃过期结果。
+                if let Some(slot) = this.avatar.as_mut()
+                    && slot.url == url
+                {
+                    slot.state = state;
+                    cx.notify();
+                }
+            }) else {
+                // 宿主实体已释放，结束回调。
+                return;
+            };
+        })
+        .detach();
+    }
+
+    /// 当前会话头像已取回的图片；加载中 / 失败 / 未设置为 `None`（调用方回退首字母）。
+    #[must_use]
+    pub(crate) fn avatar_image(&self) -> Option<Arc<Image>> {
+        let url = avatar::avatar_url(self.controller.session()?)?;
+        match &self.avatar {
+            Some(AvatarSlot {
+                url: loaded,
+                state: AvatarState::Ready(image),
+            }) if loaded == url => Some(image.clone()),
+            _ => None,
         }
     }
 

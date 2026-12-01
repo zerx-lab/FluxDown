@@ -12,10 +12,12 @@ import {
 } from "../../lib/local-rules";
 import { useLocalValue } from "../../lib/store";
 import { PanelShell } from "../../parts";
+import { MyShares } from "./MyShares";
 import { RuleTable } from "./RuleTable";
 import { RuleTester, type TesterBinding } from "./RuleTester";
 import { SyncCard } from "./SyncCard";
 import { useLocalRules } from "./useLocalRules";
+import { useMyShares } from "./useMyShares";
 import { useRulesData } from "./useRulesData";
 
 export function RulesPanel(): JSX.Element {
@@ -24,9 +26,10 @@ export function RulesPanel(): JSX.Element {
   const data = useRulesData();
   const [overrides, writeOverrides] = useLocalValue(RULE_OVERRIDES_KEY, parseOverrides);
   const [localRules, writeLocalRules] = useLocalValue(LOCAL_RULES_KEY, parseLocalRules);
-  // 测试台产出：最近测试的页面（作为提交的示例页面）与附加的测试用例，随「提交到社区」预填。
+  // 测试台产出：最近测试的页面（作为分享的来源页面）与附加的测试用例，随「分享到社区」预填并作为显式测试。
   const [testPage, setTestPage] = useState<string | undefined>(undefined);
   const [testCases, setTestCases] = useState<RuleTestCase[]>([]);
+  const shares = useMyShares();
 
   const binding = useMemo<TesterBinding>(
     () => ({
@@ -53,6 +56,8 @@ export function RulesPanel(): JSX.Element {
     binding,
     testCases,
     testPage,
+    shareAccess: shares.state,
+    onShared: shares.reload,
   });
 
   return (
@@ -69,6 +74,7 @@ export function RulesPanel(): JSX.Element {
         onOverridesChange={(next) => void writeOverrides(next)}
         local={local}
       />
+      <MyShares api={shares} />
       <RuleTester binding={binding} />
     </PanelShell>
   );

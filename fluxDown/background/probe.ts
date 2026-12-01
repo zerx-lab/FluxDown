@@ -81,7 +81,17 @@ async function ping(tabId: number): Promise<ProbeReply | null> {
 }
 
 /**
- * 补注入：先注入 MAIN 钩子（已有任何版本的钩子时它自己放弃安装；hooks 规则让本页不装钩子时跳过），
+ * 站点配置层面本页要不要 MAIN 钩子（由 installProbe 注入，见 page-hooks-registration 的 siteWantsHooks）；
+ * hooks 规则由本模块直接问规则引擎。
+ */
+let siteWantsHooks: (url: string) => boolean = () => true;
+
+function wantsHooks(url: string): boolean {
+  return !getEngine().hooksOff(url) && siteWantsHooks(url);
+}
+
+/**
+ * 补注入：先注入 MAIN 钩子（已有任何版本的钩子时它自己放弃安装；本页不需要钩子时跳过，见 wantsHooks），
  * 再注入 sensor，最后注入页内面板（悬浮球，只在顶层帧；它失败不影响探测恢复）。Chrome 与 Firefox（MV3）
  * 同用 scripting.executeScript。
  */
@@ -135,7 +145,7 @@ export async function probeTab(tabId: number): Promise<void> {
     markTabChanged(tabId);
     let recovered = false;
     try {
-      await inject(tabId, !getEngine().hooksOff(tab.url));
+      await inject(tabId, wantsHooks(tab.url));
       recovered = await waitForSession(tabId);
     } catch (e) {
       logWarn("[FluxDown] probe reinjection failed:", e);
@@ -161,7 +171,8 @@ function recoverActiveTabs(): void {
 }
 
 /** 同步注册触发点；由 startBackground 调用一次。 */
-export function installProbe(): void {
+export function installProbe(options: { siteWantsHooks?: (url: string) => boolean } = {}): void {
+  if (options.siteWantsHooks) siteWantsHooks = options.siteWantsHooks;
   // 扩展安装 / 更新 / 重载：已打开的页面里没有本版本的 sensor。
   browser.runtime.onInstalled.addListener(recoverActiveTabs);
   // Firefox MV3 的全站访问权限可被用户撤销后再授予：授予前补注入被拒、记为 unavailable 的页面

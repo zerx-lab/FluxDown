@@ -17,7 +17,24 @@ import { browser } from "wxt/browser";
 import type { CaptureState } from "./capture-logic";
 import { parsePageScriptSource, parsePageScriptsIndex } from "./page-scripts/model";
 import type { PageScriptSource, PageScriptsIndex } from "./page-scripts/model";
-import type { HostCapabilities, HostSyncStatus, ResolverInfo } from "./protocol";
+import type {
+  HostCapabilities,
+  HostSyncStatus,
+  ResolverInfo,
+  SniffShareDto,
+  SniffShareReply,
+  SniffShareRequest,
+  SniffShareResult,
+  SniffSharesList,
+} from "./protocol";
+import {
+  gateSniffShare,
+  interpretShareReply,
+  parseShareResult,
+  parseSharesList,
+  parseWithdrawResult,
+  type SniffShareAction,
+} from "./sniff-share";
 import { logWarn } from "@/utils/error-log";
 import { isAndroidPlatform } from "@/utils/platform";
 
@@ -269,4 +286,44 @@ export async function invokePlugin(
   );
   if (!reply.success) return { ok: false, message: reply.message ?? "plugin invoke failed" };
   return { ok: true, value: reply.data?.value };
+}
+
+/** 分享请求含 FluxCloud 端的自动检查（QuickJS 跑检查器，最长数十秒），应答比普通 NMH 请求慢得多。 */
+const SNIFF_SHARE_TIMEOUT_MS = 90_000;
+/** 列表 / 撤回只是一次 FluxCloud 往返（含桌面端排队与网络抖动余量）。 */
+const SNIFF_SHARE_QUERY_TIMEOUT_MS = 35_000;
+/**
+ * 分享相关请求都经联网的桌面端转发，耗时不可控：同样不得占用共享端口（会堵住下载 / capabilities，
+ * 超时还会让熔断器误判桌面端掉线），走自己的专用端口。
+ */
+const SNIFF_SHARE_LANE = "sniff-share";
+
+async function callSniffShare<T>(
+  action: SniffShareAction,
+  payload: object,
+  timeoutMs: number,
+  parse: (data: unknown) => T | null,
+): Promise<SniffShareReply<T>> {
+  const [remoteMode, android] = await Promise.all([effectiveRemoteMode(), isAndroidPlatform()]);
+  // 远程服务器模式 / Android 没有本机 NMH 通道，不必再探测桌面端能力。
+  const caps = android || remoteMode === "always" ? PROTOCOL_ONE_OFFLINE : await getCapabilities(true);
+  const blocked = gateSniffShare({ action, android, remoteMode, caps });
+  if (blocked) return blocked;
+  const reply = await invokePool.call(SNIFF_SHARE_LANE, action, payload, timeoutMs);
+  return interpretShareReply(reply, parse, isUnreachableFailure({ success: reply.success, message: reply.message }));
+}
+
+/** 把本地规则分享到 FluxCloud 社区规则（桌面端须已登录 FluxCloud）。 */
+export function shareSniffRule(request: SniffShareRequest): Promise<SniffShareReply<SniffShareResult>> {
+  return callSniffShare("sniff_rule_share", request, SNIFF_SHARE_TIMEOUT_MS, parseShareResult);
+}
+
+/** 我的分享；未登录时 `signedIn: false`（桌面端不联网）。 */
+export function listSniffShares(): Promise<SniffShareReply<SniffSharesList>> {
+  return callSniffShare("sniff_rule_shares", {}, SNIFF_SHARE_QUERY_TIMEOUT_MS, parseSharesList);
+}
+
+/** 撤回分享：待审 → 撤回；已上架 → 移出社区包。 */
+export function withdrawSniffShare(id: string): Promise<SniffShareReply<{ share: SniffShareDto }>> {
+  return callSniffShare("sniff_rule_withdraw", { id }, SNIFF_SHARE_QUERY_TIMEOUT_MS, parseWithdrawResult);
 }

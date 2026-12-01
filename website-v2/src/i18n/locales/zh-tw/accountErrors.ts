@@ -23,6 +23,7 @@ export default {
   unauthorized: "您的會話已過期，請重新登入",
   forbidden: "請求被阻擋，請重新載入頁面並再試一次",
   bad_request: "請求無效，請重新載入頁面並再試一次",
+  storage_unavailable: "Avatar uploads aren't available on this server yet",
   not_configured: "此網站不提供帳號服務",
   upstream_unreachable: "無法連線至帳號服務，請稍後再試",
   upstream_error: "帳號服務發生錯誤，請稍後再試",

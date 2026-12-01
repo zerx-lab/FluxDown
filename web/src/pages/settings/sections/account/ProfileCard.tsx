@@ -1,16 +1,23 @@
 // 已登录资料卡（GPUI profile.rs）：头像 + 昵称/套餐徽标 + Origin ID 胶囊 + 刷新 + 退出登录；
 // 昵称 / Origin ID 修改遵守云端权益与一次性约束，走 agent.profile.*。
 
-import { Check, Copy, Pencil, RefreshCw } from 'lucide-react'
+import { Check, Copy, ImagePlus, Pencil, RefreshCw, Trash2 } from 'lucide-react'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useT } from '../../../../i18n'
 import { copyText } from '../../../../lib/copy'
 import { rpc } from '../../../../lib/rpc'
-import type { AgentSessionDto } from '../../../../lib/rpc'
-import { Button, Card, CheckRow, ConfirmFooter, Dialog, FieldError, FieldHint, Form, FormField, Icon, Input, Switch, Tooltip, toast } from '../../../../ui'
+import type { AgentSessionDto, AvatarCrop } from '../../../../lib/rpc'
+import { AvatarFace } from '../../../../shell/AvatarFace'
+import { avatarImageUrl } from '../../../../shell/accountAvatarState'
+import type { MenuEntry } from '../../../../ui'
+import { Button, Card, CheckRow, ConfirmFooter, ContextMenuArea, Dialog, FieldError, FieldHint, Form, FormField, Icon, Input, Switch, Tooltip, toast } from '../../../../ui'
 import { setPref, usePrefBoolean } from '../../kit'
 import { SHOW_REFERRAL_PREF } from '../referral/pref'
 import { localDate } from './billing'
+import { AVATAR_ACCEPT, avatarErrorKey, avatarSizeAcceptable, bytesToBase64 } from './avatarUpload'
+import { AvatarCropDialog } from './AvatarCropDialog'
+import { loadAvatarPreview } from './avatarPreview'
+import type { AvatarPreview } from './avatarPreview'
 import { accountErrorKey } from './errorText'
 import { PlanBadge } from './PlanBadge'
 import { PlanDialog } from './PlanDialog'
@@ -149,6 +156,17 @@ export function ProfileCard({ session, disabled }: { session: AgentSessionDto; d
   const [errorKey, setErrorKey] = useState<string | null>(null)
   const [editing, setEditing] = useState<{ kind: 'nickname' | 'originId'; userId: string } | null>(null)
   const [planOpen, setPlanOpen] = useState(false)
+  const [avatarBusy, setAvatarBusy] = useState(false)
+  const [cropping, setCropping] = useState<{ file: File; preview: AvatarPreview } | null>(null)
+  useEffect(() => {
+    if (!cropping) return
+    const { url } = cropping.preview
+    return () => URL.revokeObjectURL(url)
+  }, [cropping])
+  useEffect(() => {
+    if (disabled) setCropping(null)
+  }, [disabled])
+  const avatarInput = useRef<HTMLInputElement>(null)
   const showReferral = usePrefBoolean(SHOW_REFERRAL_PREF, false)
   const originEditable = canEditOriginId(session)
   const activeEditing = !disabled && editing?.userId === session.user.id ? editing.kind : null
@@ -166,6 +184,7 @@ export function ProfileCard({ session, disabled }: { session: AgentSessionDto; d
   const name = displayName(session)
   const initial = [...name.trim()][0]?.toUpperCase()
   const originId = session.user.originId
+  const avatarUrl = avatarImageUrl(session.user.avatarUrl)
 
   const refresh = async () => {
     if (refreshing) return
@@ -183,6 +202,63 @@ export function ProfileCard({ session, disabled }: { session: AgentSessionDto; d
     }
   }
 
+  const reportAvatarError = (error: unknown) => {
+    const key = avatarErrorKey(error)
+    toast.key(key, 'error', key === 'accountAvatarFailed' ? { error: t(accountErrorKey(error)) } : undefined)
+  }
+
+  // 选图 → 体积预检 → 本地解码 → 打开裁剪对话框；确认后才上传，取消则什么都不发。
+  const changeAvatar = async (file: File) => {
+    if (avatarBusy) return
+    if (!avatarSizeAcceptable(file.size)) {
+      toast.key('accountAvatarInvalid', 'error')
+      return
+    }
+    setAvatarBusy(true)
+    try {
+      setCropping({ file, preview: await loadAvatarPreview(file) })
+    } catch {
+      toast.key('accountAvatarInvalid', 'error')
+    } finally {
+      setAvatarBusy(false)
+    }
+  }
+
+  const uploadAvatar = async (file: File, crop: AvatarCrop) => {
+    if (avatarBusy) return
+    setAvatarBusy(true)
+    toast.key('accountAvatarUploading', 'info')
+    try {
+      const data = bytesToBase64(new Uint8Array(await file.arrayBuffer()))
+      await rpc.agent.profile.setAvatar({ data, crop })
+      toast.key('accountAvatarUpdated', 'success')
+    } catch (error) {
+      reportAvatarError(error)
+    } finally {
+      setAvatarBusy(false)
+      setCropping(null)
+    }
+  }
+
+  const removeAvatar = async () => {
+    if (avatarBusy) return
+    setAvatarBusy(true)
+    try {
+      await rpc.agent.profile.clearAvatar()
+      toast.key('accountAvatarRemoved', 'success')
+    } catch (error) {
+      reportAvatarError(error)
+    } finally {
+      setAvatarBusy(false)
+    }
+  }
+
+  // 与 GPUI 一致：左键直接选图；已有头像时右键 / 长按才出「更换 / 移除」菜单。
+  const avatarEntries: MenuEntry[] = [
+    { type: 'item', key: 'change', label: t('accountAvatarChange'), icon: ImagePlus, onSelect: () => avatarInput.current?.click() },
+    { type: 'item', key: 'remove', label: t('accountAvatarRemove'), icon: Trash2, destructive: true, onSelect: () => void removeAvatar() },
+  ]
+
   const logout = async () => {
     setErrorKey(null)
     try {
@@ -195,9 +271,41 @@ export function ProfileCard({ session, disabled }: { session: AgentSessionDto; d
   return (
     <Card className="flex w-full flex-col gap-3 p-4">
       <div className="flex flex-wrap items-center gap-3">
-        <div className="flex size-12 shrink-0 items-center justify-center rounded-full bg-accent-text/12 text-title font-semibold text-accent-text">
-          {initial ?? '·'}
-        </div>
+        <input
+          ref={avatarInput}
+          type="file"
+          accept={AVATAR_ACCEPT}
+          className="hidden"
+          onChange={(event) => {
+            const file = event.target.files?.[0]
+            event.target.value = ''
+            if (file) void changeAvatar(file)
+          }}
+        />
+        <ContextMenuArea
+          title={t('accountAvatarChange')}
+          entries={avatarEntries}
+          disabled={avatarUrl === null || disabled || avatarBusy}
+          className="shrink-0"
+        >
+          <Tooltip content={t('accountAvatarChange')}>
+            <button
+              type="button"
+              className="group/avatar relative shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent-text disabled:opacity-60"
+              aria-label={t('accountAvatarChange')}
+              aria-busy={avatarBusy}
+              disabled={disabled || avatarBusy}
+              onClick={() => avatarInput.current?.click()}
+            >
+              <AvatarFace url={avatarUrl} name={name} className="size-12 bg-accent-text/12 text-title font-semibold text-accent-text">
+                {initial ?? '·'}
+              </AvatarFace>
+              <span className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-full bg-black/45 text-white opacity-0 transition-opacity group-hover/avatar:opacity-100 group-focus-visible/avatar:opacity-100 group-disabled/avatar:opacity-0">
+                <Icon icon={ImagePlus} />
+              </span>
+            </button>
+          </Tooltip>
+        </ContextMenuArea>
         <div className="flex min-w-0 flex-1 basis-48 flex-col items-start gap-1">
           <div className="flex max-w-full items-center gap-2">
             <div className="group/nickname flex min-w-0 items-center gap-0 hover:gap-0.5 focus-within:gap-0.5 coarse:gap-0.5">
@@ -270,6 +378,7 @@ export function ProfileCard({ session, disabled }: { session: AgentSessionDto; d
       {planOpen && !disabled ? <PlanDialog session={session} onClose={() => setPlanOpen(false)} /> : null}
       {activeEditing === 'nickname' ? <NicknameDialog key={session.user.id} current={session.user.nickname} onClose={() => setEditing(null)} /> : null}
       {activeEditing === 'originId' && session.entitlements.originIdEdit === true ? <OriginIdDialog key={session.user.id} session={session} onClose={() => setEditing(null)} /> : null}
+      {cropping && !disabled ? <AvatarCropDialog preview={cropping.preview} busy={avatarBusy} onCancel={() => setCropping(null)} onConfirm={(crop) => void uploadAvatar(cropping.file, crop)} /> : null}
     </Card>
   )
 }

@@ -9,6 +9,7 @@
 //! 失败以窗口通知呈现，成功结果经会话 / 同步事件回流到 [`AccountHost`] 再重渲染。
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use fluxdown_protocol::{CloudConnectionState, method};
 use fluxdown_ui_components::toast;
@@ -18,9 +19,10 @@ use fluxdown_ui_components::{
 };
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    Anchor, AnyElement, App, Context, Entity, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement as _,
-    Styled, WeakEntity, Window, div, prelude::FluentBuilder as _, white,
+    Anchor, AnyElement, App, Context, Entity, FontWeight, Hsla, Image, InteractiveElement as _,
+    IntoElement, ObjectFit, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, StyledImage as _, WeakEntity, Window, div, img,
+    prelude::FluentBuilder as _, white,
 };
 use gpui_component::{
     Disableable as _, Icon, WindowExt as _, h_flex, popover::Popover, switch::Switch, v_flex,
@@ -79,6 +81,8 @@ struct Identity {
     name: String,
     email: String,
     initial: Option<String>,
+    /// 已取回的网络头像；`None`（未设置 / 加载中 / 失败）时显示首字母。
+    image: Option<Arc<Image>>,
     /// 完整徽标文字（`badge` + 可选编号）与徽标色；套餐未配置徽标时为 `None`。
     badge: Option<(SharedString, Hsla)>,
 }
@@ -92,14 +96,31 @@ fn identity(host: &AccountHost, accent: Hsla) -> Option<Identity> {
     });
     Some(Identity {
         initial: avatar_initial(&name),
+        image: host.avatar_image(),
         email: session.user.email.clone(),
         name,
         badge,
     })
 }
 
+/// 头像里的首字母；无首字母回退人形图标。
+fn initial_content(initial: Option<&str>, diameter: Pixels) -> AnyElement {
+    match initial {
+        Some(initial) => initial.to_owned().into_any_element(),
+        None => Icon::new(FluxIcon::User)
+            .size(diameter * 0.6)
+            .into_any_element(),
+    }
+}
+
 /// 首字母头像；`badge_color` 存在时外加徽标色环与右上角皇冠角标。
-fn avatar(initial: Option<&str>, badge_color: Option<Hsla>, large: bool, cx: &App) -> AnyElement {
+fn avatar(
+    initial: Option<&str>,
+    image: Option<Arc<Image>>,
+    badge_color: Option<Hsla>,
+    large: bool,
+    cx: &App,
+) -> AnyElement {
     let theme = active_theme(cx);
     let tokens = theme.tokens();
     let extended = theme.extended();
@@ -109,20 +130,33 @@ fn avatar(initial: Option<&str>, badge_color: Option<Hsla>, large: bool, cx: &Ap
     } else {
         (extended.icon.lg * RAIL_AVATAR_SCALE, &extended.caption)
     };
+    let radius = tokens.radius.full;
     let face = div()
         .size(diameter)
         .flex()
         .items_center()
         .justify_center()
-        .rounded(tokens.radius.full)
+        .rounded(radius)
         .bg(accent.opacity(TINT_ALPHA))
         .text_color(accent)
         .text_size(text.size)
         .line_height(text.line_height)
         .font_weight(FontWeight::SEMIBOLD)
-        .map(|this| match initial {
-            Some(initial) => this.child(initial.to_owned()),
-            None => this.child(Icon::new(FluxIcon::User).size(diameter * 0.6)),
+        .map(|this| match image {
+            // 网络头像：cover 裁切成圆；解码失败回退首字母。
+            Some(image) => {
+                let fallback_initial = initial.map(str::to_owned);
+                this.overflow_hidden().child(
+                    img(image)
+                        .size_full()
+                        .rounded(radius)
+                        .object_fit(ObjectFit::Cover)
+                        .with_fallback(move || {
+                            initial_content(fallback_initial.as_deref(), diameter)
+                        }),
+                )
+            }
+            None => this.child(initial_content(initial, diameter)),
         });
     let Some(color) = badge_color else {
         return face.into_any_element();
@@ -356,6 +390,7 @@ fn render_card(
         .gap(tokens.spacing.md)
         .child(avatar(
             identity.initial.as_deref(),
+            identity.image.clone(),
             identity.badge.as_ref().map(|(_, color)| *color),
             true,
             cx,
@@ -542,6 +577,7 @@ impl Render for AccountRailButton {
                 .into_any_element(),
             Some(identity) => avatar(
                 identity.initial.as_deref(),
+                identity.image.clone(),
                 identity.badge.as_ref().map(|(_, color)| *color),
                 false,
                 cx,

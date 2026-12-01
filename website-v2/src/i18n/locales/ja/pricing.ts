@@ -195,6 +195,8 @@ export default {
       expired: "注文の期限が切れました。最初からやり直してください",
       failed: "決済に失敗しました。最初からやり直してください",
       referralInvalid: "紹介コードが無効であるか、紹介割引を利用できません",
+      referralSelfUse: "You can’t use your own referral code to buy a plan",
+      referralUseAnother: "You can’t use your own referral code to buy a plan. Enter a valid code from someone else.",
       referralDisabled: "紹介割引は現在利用できません",
       referralAlreadyUsed: "このアカウントはすでに紹介コードを使用しています — 通常価格で続行するには、クリアしてください",
       referralPlanExcluded: "このプランでは紹介コードは受け付けられません — 続行するにはクリアしてください",

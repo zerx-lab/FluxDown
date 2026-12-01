@@ -145,6 +145,7 @@ impl CloudError {
             message,
             retryable: false,
             unreachable: false,
+            issues: None,
         }
     }
 }

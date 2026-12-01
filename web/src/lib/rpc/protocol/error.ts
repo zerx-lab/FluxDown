@@ -116,6 +116,7 @@ export type ErrorReason =
   | 'syncInvalidHeaders'
   | 'syncCredentialRequired'
   | 'syncFeatureMissing'
+  | 'storageUnavailable'
   | 'unknown';
 
 /** Safe plugin diagnostics mirrored from `fluxdown_protocol::PluginFailureDetail`. */

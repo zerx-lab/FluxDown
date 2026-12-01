@@ -25,7 +25,7 @@ export const legal = defineMessages("legal", {
       },
       eyebrow: "Legal · Privacy",
       title: "Privacy <em>Policy</em>",
-      updated: "November 30, 2026",
+      updated: "December 1, 2026",
       intro:
         'FluxDown ("we", "our", or "the software") is committed to protecting your privacy. This Privacy Policy explains what information we collect, what we do not collect, and how your data is handled when you use the FluxDown desktop application, the FluxDown mobile apps for iOS and Android, the browser extension, the optional FluxDown account, and this website.',
       sections: [
@@ -123,9 +123,10 @@ export const legal = defineMessages("legal", {
           title: "Browser Extension",
           body: "The FluxDown browser extension communicates exclusively with the FluxDown desktop application via a local HTTP endpoint (<code>localhost:19527</code>). Specifically:",
           items: [
-            "All data transfer occurs locally on your machine between the browser extension and the desktop application. No data is sent to any external server.",
+            "All data transfer between the browser extension and the desktop application occurs locally on your machine. Apart from the rule sharing described below, no data is sent to any external server.",
             "The extension stores your preferences (auto-intercept toggle, file type filters, domain rules) in your browser's local storage (<code>chrome.storage.sync/local</code>). This data syncs only through your browser's built-in sync mechanism, if enabled.",
             "The extension does not access, read, or modify any web page content beyond intercepting download requests.",
+            "Sharing a sniffing rule is the only case in which data leaves your device because of the extension, and it happens only when you explicitly choose \"Share to community\" on a local rule. The extension then hands the rule, the title and description you entered, your sample URLs, and the tester cases and page URL you attached to the desktop application, which sends them to FluxCloud together with your signed-in FluxDown account so that the rule can be reviewed and, once approved, published in the community rule pack. Nothing is sent unless you share, and you can withdraw a share at any time from My Shares.",
           ],
         },
         {
@@ -379,7 +380,7 @@ export const legal = defineMessages("legal", {
       },
       eyebrow: "法律 · 隐私",
       title: "隐私<em>政策</em>",
-      updated: "2026 年 11 月 30 日",
+      updated: "2026 年 12 月 1 日",
       intro:
         "FluxDown（以下简称「我们」或「本软件」）致力于保护您的隐私。本隐私政策说明了当您使用 FluxDown 桌面应用、iOS 与 Android 移动应用、浏览器扩展、可选的 FluxDown 账户和本网站时，我们收集哪些信息、不收集哪些信息以及如何处理您的数据。",
       sections: [
@@ -477,9 +478,10 @@ export const legal = defineMessages("legal", {
           title: "浏览器扩展",
           body: "FluxDown 浏览器扩展仅通过本地 HTTP 端点（<code>localhost:19527</code>）与 FluxDown 桌面应用通信。具体而言：",
           items: [
-            "所有数据传输都在您的设备本地进行，发生在浏览器扩展和桌面应用之间。不会向任何外部服务器发送数据。",
+            "浏览器扩展与桌面应用之间的所有数据传输都在您的设备本地进行。除下文所述的规则分享外，不会向任何外部服务器发送数据。",
             "扩展将您的偏好设置（自动拦截开关、文件类型过滤器、域名规则）存储在浏览器的本地存储中（<code>chrome.storage.sync/local</code>）。这些数据仅通过浏览器自带的同步机制进行同步（如已启用）。",
             "扩展不会访问、读取或修改任何网页内容，仅拦截下载请求。",
+            "分享嗅探规则是扩展唯一会让数据离开您设备的情形，且仅在您对某条本地规则明确点击「分享到社区」时发生。此时扩展会把规则、您填写的标题和说明、样例地址，以及您附带的测试用例和页面地址交给桌面应用，由桌面应用连同您已登录的 FluxDown 账户一并发送到 FluxCloud，用于审核，并在通过后发布到社区规则包。未分享时不会发送任何内容，您可随时在「我的分享」中撤回。",
           ],
         },
         {

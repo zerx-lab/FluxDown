@@ -11,6 +11,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -113,14 +114,6 @@ fun FluxTheme(
     val motion = remember(reduceMotion) { FluxMotion(reduceMotion) }
     val haptics = remember(view) { FluxHaptics(view) }
     val perf = rememberFluxPerf(ctx)
-    val windowClass = when {
-        config.screenWidthDp < 600 -> FluxWindowClass.Compact
-        config.screenWidthDp < 840 -> FluxWindowClass.Medium
-        else -> FluxWindowClass.Expanded
-    }
-    val space = remember(windowClass) {
-        FluxSpace(screenMargin = if (windowClass == FluxWindowClass.Compact) 16.dp else 20.dp)
-    }
     val density = LocalDensity.current
 
     if (!view.isInEditMode) {
@@ -135,21 +128,29 @@ fun FluxTheme(
         }
     }
 
-    CompositionLocalProvider(
-        LocalFluxColors provides colors,
-        LocalFluxType provides type,
-        LocalFluxSpace provides space,
-        LocalFluxMotion provides motion,
-        LocalFluxHaptics provides haptics,
-        LocalFluxPerf provides perf,
-        LocalFluxWindowClass provides windowClass,
-        LocalFluxGlassMode provides perf.glassMode,
-        LocalDensity provides Density(density.density, fontScale = 1f),
-        LocalIndication provides FluxPressIndication,
-        LocalFluxContentColor provides colors.ink,
-        LocalFluxTextStyle provides type.body,
-        content = content,
-    )
+    BoxWithConstraints(propagateMinConstraints = true) {
+        // 多窗口调整时以 Compose 实际可用宽度为准，不依赖系统配置的舍入或更新时机。
+        val width = if (constraints.hasBoundedWidth) maxWidth else config.screenWidthDp.dp
+        val windowClass = FluxWindowClass.forWidth(width)
+        val space = remember(windowClass) {
+            FluxSpace(screenMargin = if (windowClass == FluxWindowClass.Compact) 16.dp else 20.dp)
+        }
+        CompositionLocalProvider(
+            LocalFluxColors provides colors,
+            LocalFluxType provides type,
+            LocalFluxSpace provides space,
+            LocalFluxMotion provides motion,
+            LocalFluxHaptics provides haptics,
+            LocalFluxPerf provides perf,
+            LocalFluxWindowClass provides windowClass,
+            LocalFluxGlassMode provides perf.glassMode,
+            LocalDensity provides Density(density.density, fontScale = 1f),
+            LocalIndication provides FluxPressIndication,
+            LocalFluxContentColor provides colors.ink,
+            LocalFluxTextStyle provides type.body,
+            content = content,
+        )
+    }
 }
 
 private val CJK = setOf("zh", "ja", "ko")

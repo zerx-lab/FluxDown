@@ -8,9 +8,8 @@ mock.module("wxt/browser", () => ({
   browser: { storage: { local, sync } },
 }));
 // wxt/browser 必须先 mock 再加载被测模块（与 i18n.test.ts 同一约定），故此处动态导入。
-const { DEFAULT_SITE_PROFILE, loadSiteProfiles, normalizeSiteKey, profileFor, saveSiteProfile } = await import(
-  "./site-profiles"
-);
+const { DEFAULT_SITE_PROFILE, hooklessProfileHosts, loadSiteProfiles, normalizeSiteKey, profileFor, saveSiteProfile } =
+  await import("./site-profiles");
 const { loadSettings } = await import("./settings");
 
 function profile(overrides: Partial<SiteProfile> = {}): SiteProfile {
@@ -92,6 +91,33 @@ describe("profileFor", () => {
 
   test("原型链属性名不会被当作已存在的 key", () => {
     expect(profileFor({}, "constructor").key).toBeNull();
+  });
+});
+
+describe("hooklessProfileHosts", () => {
+  const both = { sniff: true, floatButton: true };
+
+  test("嗅探与视频浮钮都关的站点含子域排除；只关其一仍装钩子", () => {
+    const profiles = {
+      "taobao.com": profile({ sniff: false, floatButton: false }),
+      "bilibili.com": profile({ sniff: false }),
+      "10.0.0.0/8": profile({ sniff: false, floatButton: false }),
+    };
+    expect(hooklessProfileHosts(profiles, both)).toEqual(["taobao.com"]);
+  });
+
+  test("全局关掉浮钮时只看站点嗅探开关", () => {
+    const profiles = { "bilibili.com": profile({ sniff: false }) };
+    expect(hooklessProfileHosts(profiles, { sniff: true, floatButton: false })).toEqual(["bilibili.com"]);
+  });
+
+  test("更具体的子域仍需钩子时父域只排除自身", () => {
+    const profiles = {
+      "example.com": profile({ sniff: false, floatButton: false }),
+      "video.example.com": profile(),
+      "off.video.example.com": profile({ sniff: false, floatButton: false }),
+    };
+    expect(hooklessProfileHosts(profiles, both)).toEqual(["=example.com", "off.video.example.com"]);
   });
 });
 

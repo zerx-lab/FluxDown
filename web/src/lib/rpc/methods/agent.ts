@@ -50,6 +50,7 @@ import type {
   ChangeEmailParams,
   ChangePasswordParams,
   ChangeNicknameParams,
+  ProfileAvatarSetParams,
   ChangeOriginIdParams,
   CheckOriginIdParams,
   CloudDevice,
@@ -188,6 +189,11 @@ const profile = {
     call<CloudProfile>(METHOD.AGENT_PROFILE_CHANGE_ORIGIN_ID, params),
   changeNickname: (params: ChangeNicknameParams) =>
     call<CloudProfile>(METHOD.AGENT_PROFILE_CHANGE_NICKNAME, params),
+  /** 上传自定义头像（agent 居中裁方并缩小后上传）；同时推送 `SessionChanged`。 */
+  setAvatar: (params: ProfileAvatarSetParams) =>
+    call<AgentSessionDto>(METHOD.AGENT_PROFILE_SET_AVATAR, params),
+  /** 移除自定义头像，回到首字母头像。 */
+  clearAvatar: () => call<AgentSessionDto>(METHOD.AGENT_PROFILE_CLEAR_AVATAR),
   /** 向当前绑定邮箱发送修改密码验证码。 */
   sendPasswordCode: () => call<TtlResult>(METHOD.AGENT_PROFILE_SEND_PASSWORD_CODE),
   /** 成功后其他设备会话失效，本设备保持登录并返回最新资料。 */

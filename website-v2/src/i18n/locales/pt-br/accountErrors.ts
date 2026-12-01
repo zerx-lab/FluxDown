@@ -23,6 +23,7 @@ export default {
   unauthorized: "Sua sessão expirou, por favor, entre novamente",
   forbidden: "A solicitação foi bloqueada, por favor, recarregue a página e tente novamente",
   bad_request: "A solicitação era inválida, por favor, recarregue a página e tente novamente",
+  storage_unavailable: "Avatar uploads aren't available on this server yet",
   not_configured: "O serviço de contas não está disponível neste site",
   upstream_unreachable: "O serviço de contas está inacessível, por favor, tente novamente mais tarde",
   upstream_error: "Erro no serviço de contas, por favor, tente novamente mais tarde",

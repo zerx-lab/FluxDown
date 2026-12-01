@@ -2630,6 +2630,7 @@ fn socket_error_end(event: &Value) -> Result<SseEnd, RemoteError> {
             },
             retryable: false,
             unreachable: false,
+            issues: None,
         })),
         "presence_connection_missing" => Ok(SseEnd::Resync),
         other => Err(RemoteError::Protocol(format!(

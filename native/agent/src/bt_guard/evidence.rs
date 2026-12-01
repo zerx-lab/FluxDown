@@ -212,6 +212,7 @@ mod tests {
             message: String::new(),
             retryable,
             unreachable,
+            issues: None,
         }
     }
 

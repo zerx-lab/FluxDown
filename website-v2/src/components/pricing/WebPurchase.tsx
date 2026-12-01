@@ -8,8 +8,9 @@ import { estimateUsdtMicros, formatMinor, formatUsdt } from "@/components/pay/mo
 import type { PlanBrief } from "./types";
 import { withBase } from "@/lib/base";
 import { accountApi, accountHref, currentPath, hasSignedInHint } from "@/lib/account/client";
-import type { AccountMe } from "@/lib/account/types";
+import type { AccountMe, ReferralCode, ReferralPage } from "@/lib/account/types";
 import { normalizeCode, storedReferralCode } from "./referralLink";
+import { rejectedReferralMessage } from "./rejectedReferralMessage";
 
 /**
  * Web purchase from a plan card: account lookup → confirm (optional referral code) → pay → poll until paid.
@@ -104,6 +105,7 @@ const ERROR_KEYS: Record<string, keyof Errors> = {
   gateway_error: "gateway",
   upstream_unreachable: "gateway",
   referral_code_invalid: "referralInvalid",
+  referral_self_use: "referralSelfUse",
   referral_already_used: "referralAlreadyUsed",
   referral_plan_excluded: "referralPlanExcluded",
   usdt_disabled: "usdtDisabled",
@@ -114,7 +116,7 @@ const ERROR_KEYS: Record<string, keyof Errors> = {
 
 /** Referral validate `reason` (valid=false) → message key. */
 const REFERRAL_REASON_KEYS: Record<string, keyof Errors> = {
-  not_found: "referralInvalid",
+  self_use: "referralSelfUse",
   feature_disabled: "referralDisabled",
   plan_excluded: "referralPlanExcluded",
   already_used: "referralAlreadyUsed",
@@ -252,6 +254,14 @@ export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel,
     }
   }
 
+  async function rejectedCodeMessage(code: string) {
+    // Guest checkout permits gifting to any account. Only consult codes for the signed-in buyer.
+    if (session?.account !== account) return t.err.referralUseAnother;
+    // One page covers all codes (REFERRAL_PAGE_SIZE > MAX_REFERRAL_CODES).
+    const result = await accountApi<ReferralPage<ReferralCode>>("referral/codes");
+    return t.err[rejectedReferralMessage(code, result.ok ? result.data.items : undefined)];
+  }
+
   async function checkReferral() {
     const code = normalizeCode(referralCode);
     if (!code || referralBusy) return;
@@ -270,7 +280,9 @@ export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel,
       }
       const body = (await res.json()) as Omit<ReferralCheck, "code">;
       if (!body.valid) {
-        setReferralError(t.err[REFERRAL_REASON_KEYS[body.reason ?? ""] ?? "referralInvalid"]);
+        setReferralError(body.reason === "not_found"
+          ? await rejectedCodeMessage(code)
+          : t.err[REFERRAL_REASON_KEYS[body.reason ?? ""] ?? "referralInvalid"]);
         return;
       }
       setReferralCheck({ ...body, code });
@@ -296,7 +308,10 @@ export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel,
         }),
       });
       if (!res.ok) {
-        setError(t.err[ERROR_KEYS[await errorCode(res)] ?? "network"]);
+        const reason = await errorCode(res);
+        setError(reason === "referral_code_invalid"
+          ? await rejectedCodeMessage(normalizeCode(referralCode))
+          : t.err[ERROR_KEYS[reason] ?? "network"]);
         return;
       }
       const created = (await res.json()) as WebOrder;

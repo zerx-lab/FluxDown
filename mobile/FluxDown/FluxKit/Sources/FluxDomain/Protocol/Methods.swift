@@ -217,6 +217,8 @@ public enum HostMethod {
     public static let agentProfileCheckOriginId = "agent.profile.checkOriginId"
     public static let agentProfileChangeOriginId = "agent.profile.changeOriginId"
     public static let agentProfileChangeNickname = "agent.profile.changeNickname"
+    public static let agentProfileSetAvatar = "agent.profile.setAvatar"
+    public static let agentProfileClearAvatar = "agent.profile.clearAvatar"
     public static let agentProfileSendPasswordCode = "agent.profile.sendPasswordCode"
     public static let agentProfileChangePassword = "agent.profile.changePassword"
     public static let agentProfileSendDeleteCode = "agent.profile.sendDeleteCode"

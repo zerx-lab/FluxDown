@@ -204,6 +204,8 @@ object HostMethod {
     const val agentProfileCheckOriginId = "agent.profile.checkOriginId"
     const val agentProfileChangeOriginId = "agent.profile.changeOriginId"
     const val agentProfileChangeNickname = "agent.profile.changeNickname"
+    const val agentProfileSetAvatar = "agent.profile.setAvatar"
+    const val agentProfileClearAvatar = "agent.profile.clearAvatar"
     const val agentProfileSendPasswordCode = "agent.profile.sendPasswordCode"
     const val agentProfileChangePassword = "agent.profile.changePassword"
     const val agentProfileSendDeleteCode = "agent.profile.sendDeleteCode"

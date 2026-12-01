@@ -28,7 +28,8 @@ fluxdown_ui_i18n = { version = "0.1.0", path = "../../crates/i18n", optional = t
 fs2 = "0.4.3"
 futures-util = "0.3.32"
 hex = "0.4"
-image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"], optional = true }
+# 账户头像规范化（cloud/avatar.rs，所有构建）与桌面应用图标（app_icon，desktop）共用。
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 mimalloc = "0.1.52"
 regex = "1"
 serde = { version = "1.0.219", features = ["derive"] }
@@ -109,7 +110,6 @@ objc2-user-notifications = { version = "0.3.2", default-features = false, featur
 desktop = [
     "dep:tao",
     "dep:tray-icon",
-    "dep:image",
     "dep:blake3",
     "dep:arboard",
     "dep:fluxdown_ui_i18n",

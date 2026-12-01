@@ -50,6 +50,7 @@ fn session() -> AgentSessionDto {
             origin_id_changed: false,
             membership_ordinal: Some(7),
             has_password: Some(true),
+            avatar_url: None,
         },
         entitlements: Entitlements::default(),
         current_plan: None,

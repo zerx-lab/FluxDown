@@ -23,6 +23,7 @@ export default {
   unauthorized: "セッションが期限切れになりました。再度サインインしてください",
   forbidden: "リクエストがブロックされました。ページを再読み込みして、もう一度お試しください",
   bad_request: "リクエストが無効です。ページを再読み込みして、もう一度お試しください",
+  storage_unavailable: "Avatar uploads aren't available on this server yet",
   not_configured: "このサイトではアカウントサービスを利用できません",
   upstream_unreachable: "アカウントサービスに接続できません。しばらくしてからもう一度お試しください",
   upstream_error: "アカウントサービスでエラーが発生しました。しばらくしてからもう一度お試しください",

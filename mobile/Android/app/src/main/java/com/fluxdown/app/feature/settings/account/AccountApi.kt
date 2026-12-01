@@ -8,6 +8,7 @@ import com.fluxdown.core.host.HostException
 import com.fluxdown.core.host.HostSession
 import com.fluxdown.core.protocol.AccountErrorContext
 import com.fluxdown.core.protocol.AgentLoginResult
+import com.fluxdown.core.protocol.AvatarCrop
 import com.fluxdown.core.protocol.ChangeEmailParams
 import com.fluxdown.core.protocol.ChangeNicknameParams
 import com.fluxdown.core.protocol.ChangeOriginIdParams
@@ -19,6 +20,7 @@ import com.fluxdown.core.protocol.HostMethod
 import com.fluxdown.core.protocol.LoginParams
 import com.fluxdown.core.protocol.LoginVerifyParams
 import com.fluxdown.core.protocol.OriginIdCheckResult
+import com.fluxdown.core.protocol.ProfileAvatarSetParams
 import com.fluxdown.core.protocol.RandomOriginIdResult
 import com.fluxdown.core.protocol.RegisterParams
 import com.fluxdown.core.protocol.RegisterVerifyParams
@@ -42,6 +44,9 @@ import com.fluxdown.core.protocol.VerifyCodeParams
 import com.fluxdown.core.protocol.callJson
 import com.fluxdown.core.protocol.callUnit
 import com.fluxdown.core.protocol.jsonObject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.Base64
 
 /**
  * 账户 / 同步 / 云连接的类型化 agent 调用：对 `HostSession` 通用通道的薄封装（同 iOS `AgentAPI`）。
@@ -101,6 +106,18 @@ internal class AccountApi(private val session: HostSession) {
 
     suspend fun changeNickname(nickname: String) =
         session.callUnit(HostMethod.agentProfileChangeNickname, ChangeNicknameParams(nickname).toJson())
+
+    /**
+     * 上传自定义头像：[bytes] = 用户所选原始图片（≤ `AVATAR_SOURCE_MAX_BYTES`），agent 负责解码 / 按 [crop] 裁方 / 缩放后上传；
+     * [crop] 为 null = 居中最大正方形。
+     */
+    suspend fun setAvatar(bytes: ByteArray, crop: AvatarCrop? = null) {
+        // 最大 10 MiB 的 base64 编码放到计算线程，不卡 UI。
+        val data = withContext(Dispatchers.Default) { Base64.getEncoder().encodeToString(bytes) }
+        session.callUnit(HostMethod.agentProfileSetAvatar, ProfileAvatarSetParams(data, crop).toJson())
+    }
+
+    suspend fun clearAvatar() = session.callUnit(HostMethod.agentProfileClearAvatar)
 
     suspend fun sendPasswordCode(): TtlResult = TtlResult.fromJson(session.callJson(HostMethod.agentProfileSendPasswordCode))
 

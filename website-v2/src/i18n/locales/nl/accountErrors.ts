@@ -23,6 +23,7 @@ export default {
   unauthorized: "Uw sessie is verlopen, meld u opnieuw aan",
   forbidden: "De aanvraag is geblokkeerd, vernieuw de pagina en probeer het opnieuw",
   bad_request: "De aanvraag was ongeldig, vernieuw de pagina en probeer het opnieuw",
+  storage_unavailable: "Avatar uploads aren't available on this server yet",
   not_configured: "Accountservice is niet beschikbaar op deze site",
   upstream_unreachable: "Accountservice is niet bereikbaar, probeer het later opnieuw",
   upstream_error: "Accountservicefout, probeer het later opnieuw",

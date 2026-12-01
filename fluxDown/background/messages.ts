@@ -39,9 +39,10 @@ import { CANCELLED_SELECTION } from "./manual-batches";
 import { createManualServerWriter } from "./manual-server-writes";
 import { chooseManualTarget } from "./manual-target";
 import { showBrowserDownload } from "./browser-downloads";
-import { getCapabilities } from "./host";
+import { getCapabilities, listSniffShares, shareSniffRule, withdrawSniffShare } from "./host";
 import { isInterceptActive, markPreempted } from "./intercept";
 import { rememberServiceWorkerScope } from "./sw-scopes";
+import { refusedShare } from "./sniff-share";
 import { isReplayableUrl, scopeBelongsTo } from "@/utils/download-source";
 import { ensureRemoteSettingsVerified, isLikelyDownloadClick } from "@/utils/settings";
 import type { PageConfig } from "@/page/bridge";
@@ -506,6 +507,22 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
       ignoredBy: response.decision === "ignore" ? response.rule : null,
       ...(own ? { draft: { status: own.status, detail: own.detail, code: own.code, param: own.param } } : {}),
     };
+  },
+
+  // 嗅探规则分享：只接受扩展页（选项页），网页上下文的内容脚本消息一律拒绝。
+  async sniffRuleShare(req, sender) {
+    if (!isExtensionPage(sender)) return refusedShare();
+    return shareSniffRule(req.request);
+  },
+
+  async sniffRuleShares(_req, sender) {
+    if (!isExtensionPage(sender)) return refusedShare();
+    return listSniffShares();
+  },
+
+  async sniffRuleWithdraw(req, sender) {
+    if (!isExtensionPage(sender)) return refusedShare();
+    return withdrawSniffShare(req.id);
   },
 
   async rulesSyncNow() {

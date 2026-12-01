@@ -31,4 +31,8 @@ impl AccountPort for AgentAccountPort {
         };
         client.call(method, Some(params))
     }
+
+    fn fetch_avatar(&self, url: String) -> PortFuture<Vec<u8>> {
+        self.client.avatar_image(url)
+    }
 }

@@ -50,7 +50,7 @@
 
 ## 1. 执行目录
 
-路径与命令以仓库根 `FluxDown/` 为基准。cwd 在上级目录时：路径前置 `FluxDown/`，命令带目录限定（bash `cwd`、`--manifest-path FluxDown/…`），git 一律 `git -C FluxDown …`；bash 的 cwd 不跨调用保持。同级仓库 FluxCloud / fluxdown-plugin-index / fluxdown-sniff-rules 经 `.omp/config.yml` 的 `workspace.additionalDirectories` 自动挂载，跨仓契约以对方仓源码为准。
+路径与命令以仓库根 `FluxDown/` 为基准。cwd 在上级目录时：路径前置 `FluxDown/`，命令带目录限定（bash `cwd`、`--manifest-path FluxDown/…`），git 一律 `git -C FluxDown …`；bash 的 cwd 不跨调用保持。同级仓库 FluxCloud / fluxdown-plugin-index 经 `.omp/config.yml` 的 `workspace.additionalDirectories` 自动挂载，跨仓契约以对方仓源码为准（嗅探规则仓 `fluxdown-sniff-rules` 已归档，规则改由 FluxCloud 管理）。
 
 ---
 
@@ -153,7 +153,7 @@ cd mobile/FluxDown && xcodebuild build -project FluxDown.xcodeproj -scheme FluxD
 |`rule://mirror-engine-logic`|RSS 过滤、Content-Disposition / 字符集、Webhook 事件与端点、线程数风险档、代理直连名单归一化（engine ↔ agent）、站点代理规则与路由标签、站点 User-Agent 规则（engine ↔ 四端）、防吸血名字规则宽松解析（engine ↔ GPUI / Web / FluxCloud）|
 |`rule://mirror-theme-shell`|主题 token 注册表、文件图标包、chrome 布局|
 |`rule://mirror-settings-account`|访问密钥策略（含 LuCI）、开机自启、应用更新 / 更新说明、云端推送、套餐购买|
-|`rule://mirror-plugins`|插件 manifest、视图协议、贡献点授权、市场排序、嗅探规则层、页面脚本、扩展规则（含外部仓）|
+|`rule://mirror-plugins`|插件 manifest、视图协议、贡献点授权、市场排序、嗅探规则层、页面脚本、扩展规则（含 FluxCloud 云端检查器）|
 |`rule://api-openapi-sync` · `rule://i18n-baseline-zh-en` · `rule://dual-client-parity`|`native/api` ↔ OpenAPI；UI 文案 en + zh 基线；Web 设置归属以 GPUI 为准|
 
 ---

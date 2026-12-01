@@ -195,6 +195,8 @@ export default {
       expired: "주문이 만료되었습니다. 처음부터 다시 시작해 주세요",
       failed: "결제에 실패했습니다. 처음부터 다시 시작해 주세요",
       referralInvalid: "추천 코드가 유효하지 않거나 추천 할인이 제공되지 않습니다",
+      referralSelfUse: "You can’t use your own referral code to buy a plan",
+      referralUseAnother: "You can’t use your own referral code to buy a plan. Enter a valid code from someone else.",
       referralDisabled: "현재 추천 할인이 제공되지 않습니다",
       referralAlreadyUsed: "이 계정은 이미 추천 코드를 사용했습니다 — 일반 가격으로 계속하려면 삭제해 주세요.",
       referralPlanExcluded: "이 요금제는 추천 코드를 지원하지 않습니다 — 계속하려면 삭제해 주세요.",

@@ -31,7 +31,7 @@ import { installMessages } from "./messages";
 import { installPageScripts } from "./page-scripts";
 import { notify } from "./notify";
 import { installPorts } from "./ports";
-import { installPageHooksRegistration } from "./page-hooks-registration";
+import { installPageHooksRegistration, siteWantsHooks } from "./page-hooks-registration";
 import { installProbe } from "./probe";
 import { installRequestCache } from "./request-cache";
 import { installRulesStore, onEngineChanged } from "./rules-store";
@@ -84,7 +84,7 @@ export function startBackground(): void {
   installRequestCache();
   installBypassKey();
   installTabState();
-  installProbe();
+  installProbe({ siteWantsHooks });
   installRulesStore();
   installPageHooksRegistration();
   installSniff();

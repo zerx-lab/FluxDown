@@ -23,6 +23,7 @@ export default {
   unauthorized: "เซสชันของคุณหมดอายุ กรุณาลงชื่อเข้าใช้ใหม่",
   forbidden: "คำขอถูกบล็อก กรุณารีเฟรชหน้าและลองใหม่อีกครั้ง",
   bad_request: "คำขอไม่ถูกต้อง กรุณารีเฟรชหน้าและลองใหม่อีกครั้ง",
+  storage_unavailable: "Avatar uploads aren't available on this server yet",
   not_configured: "บริการบัญชีไม่พร้อมใช้งานบนไซต์นี้",
   upstream_unreachable: "บริการบัญชีไม่สามารถเชื่อมต่อได้ กรุณาลองใหม่ภายหลัง",
   upstream_error: "เกิดข้อผิดพลาดในบริการบัญชี กรุณาลองใหม่ภายหลัง",

@@ -195,6 +195,8 @@ export default {
       expired: "El pedido ha caducado, por favor comienza de nuevo",
       failed: "El pago falló, por favor comienza de nuevo",
       referralInvalid: "El código de referencia es inválido o los descuentos por referencia no están disponibles",
+      referralSelfUse: "You can’t use your own referral code to buy a plan",
+      referralUseAnother: "You can’t use your own referral code to buy a plan. Enter a valid code from someone else.",
       referralDisabled: "Los descuentos por referencia no están disponibles en este momento",
       referralAlreadyUsed: "Esta cuenta ya ha utilizado un código de referencia; cárgalo para continuar al precio habitual",
       referralPlanExcluded: "Este plan no acepta códigos de referencia; cárgalo para continuar",
