@@ -44,7 +44,7 @@ export interface SendInput {
   mimeType?: string;
   /** 重定向前的 URL：仅用于回退查找 headers 缓存。 */
   originalUrl?: string;
-  /** Chromium's observed first URL, only for resolver matching. */
+  /** Chromium 观察到的首跳 URL，仅用于 resolver 匹配。 */
   browserOriginalUrl?: string;
   /** 浏览器拦截取消下载前取得的请求快照；它不会由投递地址重新推断。 */
   browserRequest?: RequestRecord;

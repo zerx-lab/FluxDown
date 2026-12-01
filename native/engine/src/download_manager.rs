@@ -1274,9 +1274,9 @@ async fn persisted_http_fallback(
             task.http_partial_name.strip_suffix(downloader::TEMP_EXT)
                 == Some(task.file_name.as_str())
         });
-    // Single streams register their partials, while segmented transfers have
-    // an HTTP segment plan. Checksum recovery also keeps its legacy name check
-    // for rows from before partial registration.
+    // 单流会登记残片，分段下载则保存 HTTP 分段计划。
+    // 校验和恢复还兼容尚未登记残片的旧记录，
+    // 按原有文件名规则判断。
     Ok(owns_http_partial
         || (!task.checksum.is_empty() && hls_downloader::is_hls_url(&task.file_name))
         || db.has_segment_checkpoint(&task.task_id).await?)
@@ -1604,7 +1604,7 @@ struct DeleteCleanup {
     file_permits: Arc<Semaphore>,
 }
 
-/// Remove task files, returning the HTTP checkpoint files to clean after deletion commits.
+/// 删除任务文件，返回须在删除提交后清理的 HTTP 检查点文件。
 async fn run_delete_cleanup(
     job: DeleteCleanup,
 ) -> Result<Option<DeferredHttpDelete>, downloader::DownloadError> {
@@ -1651,7 +1651,7 @@ async fn run_delete_cleanup(
 }
 
 async fn clean_deleted_http_files(db: &crate::db::Db, task_id: &str, cleanup: DeferredHttpDelete) {
-    // The journal may still need either file until the task deletion commits.
+    // 任务删除提交前，恢复日志可能仍需要这两个文件。
     let DeferredHttpDelete { save_dir, partial } = cleanup;
     if tokio::time::timeout(DELETE_FILE_CLEANUP_TIMEOUT, async {
         if let Some(path) = partial {
@@ -2003,8 +2003,8 @@ fn lock_reserved(
 }
 
 /// Reserve the actual HTTP path before releasing the abandoned HLS reservation.
-/// Only a fresh handoff needs a new name: a resumed HTTP partial already owns
-/// the name that was persisted by the HTTP downloader.
+/// 仅首次交接需要新文件名；恢复 HTTP 残片时，
+/// 沿用 HTTP 下载器已持久化并占用的名称。
 async fn reserve_non_hls_file_name(
     params: &mut DownloadParams,
     reserved: &Arc<Mutex<HashSet<PathBuf>>>,
@@ -2030,7 +2030,7 @@ async fn reserve_non_hls_file_name(
         params.file_name = deduped;
         Some(temp)
     } else {
-        // Match the downloader's basename normalization before reserving.
+        // 预订前采用与下载器一致的文件名归一化规则。
         let name = naming::sanitize_filename(&params.file_name);
         let path = download_temp_path(&params.save_dir, &name);
         if let Some(claim) = checksum_claim
@@ -2040,7 +2040,7 @@ async fn reserve_non_hls_file_name(
             } = &mut *claim.lock().unwrap_or_else(|error| error.into_inner())
             && reservation.path == path
         {
-            // A resume that reclassified after a source change already owns this path.
+            // 换源后重新分类的续传任务已经拥有此路径。
             *hls_http_fallback = true;
             None
         } else {
@@ -2892,9 +2892,9 @@ async fn prepare_request(
     fallback_name: Option<&mut String>,
 ) -> Result<bool, String> {
     use crate::intercept::{InterceptStage, ProtocolKind, drive, wants};
-    // A new POST (including a Prepare method rewrite) must not inherit sizes
-    // from a previous request. Restore a carried hint only if both sides of
-    // the handoff are GET-like and Prepare did not supply an explicit size.
+    // 新 POST（包括 Prepare 改写方法）不能继承上一个请求的大小。
+    // 只有交接两端均为 GET 类请求，且 Prepare 未显式提供大小时，
+    // 才恢复携带的大小提示。
     let prior_get_hint = if !matches!(hls_fallback, HlsFallback::None) {
         let hint = std::mem::take(&mut params.hint_file_size);
         if params.spec.is_get_like() {
@@ -2917,10 +2917,10 @@ async fn prepare_request(
         let mut task_ctx = crate::intercept::ctx::task_ctx(params, kind);
         let notes = crate::intercept::ActivityNotes::of(params);
         let is_resume = params.is_resume;
-        // The partial has already established that this is an HTTP transfer.
-        // Validate a playlist-shaped resolver endpoint as HLS, then apply the
-        // other fields and HTTP Prepare to the actual transaction. The final
-        // HTTP body-origin check still runs before any request is sent.
+        // 残片已证明这是一项 HTTP 传输。
+        // 按 HLS 校验形似播放列表的 resolver 端点，
+        // 再把其余字段和 HTTP Prepare 应用于实际事务。
+        // 发送任何请求前仍会检查 HTTP 请求体的来源约束。
         if matches!(hls_fallback, HlsFallback::ConfirmedPartial)
             && kind == ProtocolKind::Http
             && let Some((identity, patch)) = resolver_patch.as_deref_mut()
@@ -2968,8 +2968,8 @@ async fn prepare_request(
             && kind == ProtocolKind::Http
             && crate::intercept::protocol_kind(target.url, has_audio_track) == ProtocolKind::Hls
         {
-            // Re-run HLS signing without probing the playlist. Keep the HLS
-            // request detached from HTTP Prepare.
+            // 重新执行 HLS 签名，但不探测播放列表；
+            // HLS 请求改写与 HTTP Prepare 保持隔离。
             let mut url = target.url.clone();
             let mut spec = target.spec.clone();
             spec.method = reqwest::Method::GET;
@@ -3036,9 +3036,9 @@ async fn prepare_request(
         {
             return Ok(false);
         }
-        // HTTP Prepare sees the effective resolver/original URL, never an
-        // already signed URL. Only reuse HLS signing if HTTP left that
-        // endpoint and its query unchanged.
+        // HTTP Prepare 使用有效的 resolver 或原始 URL，而非已签名的 URL。
+        // 只有 HTTP 阶段没有改变端点及查询串时，
+        // 才复用 HLS 阶段的签名。
         if let Some((base, hls)) = hls_query
             && let Ok(mut http) = reqwest::Url::parse(target.url)
             && same_transfer_url_endpoint(&base, &http)
@@ -3072,8 +3072,8 @@ async fn prepare_request(
     Ok(!params.cancel_token.is_cancelled())
 }
 
-// Worker failures follow prior progress frames; the synchronous actor-side
-// refusal uses fail_resume directly because it has no worker or queued probe.
+// 工作线程的失败通知排在已有进度帧之后；actor 同步拒绝时没有线程
+// 或排队中的探测，直接使用 fail_resume。
 async fn prepared_for_transfer(
     params: &mut DownloadParams,
     first_run: bool,
@@ -3164,15 +3164,15 @@ async fn run_http_family_task(run: HttpFamilyRun) {
     } else {
         ProtocolKind::Http
     };
-    // DASH uses GET for both the manifest and tracks. Match resume, which
-    // doesn't load the captured transaction for DASH.
+    // DASH 清单和轨道均用 GET；与恢复路径保持一致，
+    // 不为 DASH 加载浏览器捕获的请求事务。
     if kind == ProtocolKind::Dash {
         params.spec.method = reqwest::Method::GET;
         params.spec.body = None;
         params.spec.missing_browser_body = false;
     }
-    // The playlist probe is GET-only. Keep the original transaction apart
-    // until the probe tells us whether the actual downloader is HTTP.
+    // 播放列表探测只用 GET，先独立保存原始事务，
+    // 由探测结果决定实际下载器是否为 HTTP。
     let hls_request = hls_discard.as_ref().map(|_| {
         (
             std::mem::take(&mut params.spec.method),
@@ -3180,8 +3180,8 @@ async fn run_http_family_task(run: HttpFamilyRun) {
             std::mem::take(&mut params.spec.missing_browser_body),
         )
     });
-    // HLS hooks prepare the probe, not the HTTP transaction. Save the
-    // unpatched inputs only when a plugin can actually change them.
+    // HLS 钩子准备的是探测请求，而非 HTTP 事务；
+    // 只有插件确实可能改写时才保存未改写的输入。
     let hls_inputs = (hls_request.is_some()
         && (resolver_patch.is_some()
             || crate::intercept::wants(
@@ -3348,9 +3348,9 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                         if let Some((url, spec, segments, cap, hint, range, client, proxy, auto)) =
                             hls_inputs
                         {
-                            // The HLS stage already validated the resolver URL.
-                            // Restore it before HTTP Prepare and keep the probe
-                            // URL separate for possible query reuse.
+                            // HLS 阶段已经校验过 resolver URL。
+                            // 在 HTTP Prepare 前恢复该 URL，另存探测 URL，
+                            // 仅供之后按规则复用查询串。
                             let effective = resolver_patch
                                 .as_mut()
                                 .and_then(|(_, patch)| patch.url.take())
@@ -3682,7 +3682,7 @@ fn due_schedule_actions<'a>(
 pub struct NewTaskSpec {
     /// 下载 URL（http/https/ftp/magnet/ed2k/…）。
     pub url: String,
-    /// Pre-redirect browser URL, used only to select and inform a resolver.
+    /// 浏览器重定向前的 URL，仅用于选择 resolver 及提供解析上下文。
     pub browser_original_url: Option<String>,
     /// 保存目录。
     pub save_dir: String,
@@ -14490,7 +14490,7 @@ impl DownloadManager {
             .is_some_and(|result| result.reset_browser_request);
         #[cfg(not(feature = "plugins"))]
         let reset_browser_request = false;
-        // Verify credential ownership against the stored URL, before applying resolver overrides.
+        // 应用 resolver 改写前，按持久化 URL 校验凭据归属。
         let (resume_cookies, resume_referrer, resume_extra_headers) = if reset_browser_request {
             (String::new(), String::new(), HashMap::new())
         } else {
@@ -14598,8 +14598,8 @@ impl DownloadManager {
 
         // resolver 的 extraHeaders / request 补丁在 run_http_family_task 起跑前应用；
         // 这里的 resume_extra_headers 只来自 DB 中的基础请求上下文。
-        // Read actual segment count from DB.  0 means "auto" — the downloader
-        // will dynamically calculate the optimal count.
+        // 从数据库读取实际分段数；0 表示自动，
+        // 由下载器动态计算合适的数量。
         let seg_count: i32 = self.db.get_task_segments(task_id).await.unwrap_or_default();
 
         // 域名单连接策略缓存覆盖（同 do_start_task）。
@@ -15082,9 +15082,9 @@ impl DownloadManager {
             #[cfg(feature = "plugins")]
             let range_verified = range_verified || plugin_range_supported;
 
-            // HTTP checkpoints describe the previous source, not the protocol of a new URL.
-            // A changed HLS-shaped URL must classify again; if it falls back to HTTP, the
-            // downloader probes the new size before settling whether the old bytes can be kept.
+            // HTTP 检查点描述旧下载源，不能决定新 URL 的协议。
+            // 换源后的 HLS 形状 URL 必须重新分类；若回退 HTTP，
+            // 下载器会先探测新大小，再决定是否保留旧字节。
             let source_changed = !use_ftp
                 && !use_ed2k
                 && (use_hls || !use_dash)
@@ -18656,10 +18656,10 @@ impl DownloadManager {
         if t.url == decoded_new {
             return Ok(());
         }
-        // A browser POST's body may no longer exist after restart, so explicitly changing
-        // the source must be able to settle the journal without launching the old worker.
-        // Once recovery starts, await the rename: timing out a filesystem
-        // future cannot stop a rename that has already reached the OS.
+        // 重启后浏览器 POST 的请求体可能已丢失；显式换源必须能够
+        // 在不启动旧工作线程的情况下完成恢复日志结算。
+        // 开始恢复后必须等待改名完成；文件系统 future 超时
+        // 无法停止已经提交给操作系统的改名操作。
         downloader::recover_http_partial_swap(&self.db, task_id)
             .await
             .map_err(|error| format!("http-partial-swap-pending: {error:#}"))?;
@@ -29332,7 +29332,7 @@ mod tests {
         let task = db.load_task_by_id(id).await.unwrap().unwrap();
         assert_eq!(task.error_message, downloader::POST_ONLY_RESUME_MESSAGE);
 
-        // An incomplete recovery must not publish the replacement URL.
+        // 恢复未完成时不能发布替换 URL。
         let new_url = "https://example.com/replacement.bin";
         std::fs::remove_file(&staged).unwrap();
         assert!(

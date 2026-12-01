@@ -149,7 +149,7 @@ pub struct MatchDecl {
     pub urls: Vec<String>,
 }
 
-/// Resolver-only matching options.
+/// 仅用于 resolver 的匹配选项。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResolverMatchDecl {

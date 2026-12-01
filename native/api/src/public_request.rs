@@ -5,8 +5,8 @@ use serde::de::value::{CowStrDeserializer, MapAccessDeserializer, SeqAccessDeser
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-/// Ignore the NMH-only resolver hint at the public HTTP boundary. Stream all
-/// other fields into the original DTO so it still validates them normally.
+/// 公开 HTTP 边界忽略 NMH 专用的 resolver 提示。
+/// 其余字段仍交给原 DTO，保持原有校验。
 pub(crate) struct PublicRequest<T>(pub T);
 
 pub(crate) trait ClearBrowserOriginalUrl {

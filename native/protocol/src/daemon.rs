@@ -309,7 +309,7 @@ pub struct DaemonCreateTaskParams {
     /// 主名不变；缺省 / 空串 = 无参照。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_hint: Option<String>,
-    /// Observed pre-redirect browser download URL, for resolver input only.
+    /// 浏览器观察到的重定向前下载 URL，仅用于 resolver 输入。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_original_url: Option<String>,
     /// 分类目录路由：调用方未替用户选定保存目录时（外部捕获）携带，引擎据此按初始名与
@@ -1900,7 +1900,7 @@ pub struct DownloadRequest {
     /// 空/缺省 = 普通单 URL 下载。
     #[serde(rename = "audioUrl", default)]
     pub audio_url: Option<String>,
-    /// Observed pre-redirect browser download URL, not a replay target.
+    /// 浏览器观察到的重定向前下载 URL，不作为请求重放目标。
     #[cfg_attr(feature = "openapi", schema(ignore))]
     #[serde(
         rename = "browserOriginalUrl",
@@ -2975,7 +2975,7 @@ pub struct CreateGroupRequest {
     /// 组成员清单（不可为空，见本类型文档）。
     #[serde(default)]
     pub items: Vec<GroupItemRequest>,
-    /// Optional browser redirect origin carried into selected members.
+    /// 可选的浏览器重定向来源，传递给选中的成员。
     #[cfg_attr(feature = "openapi", schema(ignore))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_original_url: Option<String>,
@@ -3009,7 +3009,7 @@ pub struct ResolvePreviewRequest {
     pub user_agent: String,
     #[serde(default)]
     pub extra_headers: HashMap<String, String>,
-    /// Optional browser redirect origin used for resolver matching.
+    /// 可选的浏览器重定向来源，仅用于 resolver 匹配。
     #[cfg_attr(feature = "openapi", schema(ignore))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_original_url: Option<String>,

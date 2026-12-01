@@ -689,9 +689,9 @@ pub struct RequestSpec {
     pub referrer: String,
     pub extra_headers: std::collections::HashMap<String, String>,
     pub body: Option<RequestBodyDecoded>,
-    /// Origin that received the captured body; an explicit replacement clears it.
+    /// 接收捕获请求体的源；显式替换请求体会清除此约束。
     pub captured_body_origin: Option<std::sync::Arc<reqwest::Url>>,
-    /// A persisted browser method whose in-memory transaction was lost on restart.
+    /// 已持久化的浏览器请求方法，但重启后内存事务已丢失。
     pub missing_browser_body: bool,
     /// 插件锁定的 UA / Referer：自适应改写（换 UA、补 Referer、质询脱困）跳过被锁字段。
     pub pins: RequestPins,
@@ -701,15 +701,15 @@ pub struct RequestSpec {
     /// `None` = 不限。与 `origin_headers` 同属插件按次运行叠加的改写，不落库。
     /// 读取请用 [`RequestSpec::range_window_cap`]。
     pub max_range_bytes: Option<i64>,
-    /// Restrict resolver-inherited headers to the effective primary origin.
-    /// Does not apply to explicitly scoped plugin headers.
+    /// 将 resolver 继承的请求头限制在有效主地址的源。
+    /// 不限制插件显式指定来源的请求头。
     pub browser_request_origin: Option<std::sync::Arc<reqwest::Url>>,
-    /// Origin of an explicit patch to `cookies`, independent of any Cookie header override.
+    /// 显式 cookies 改写的来源，与 Cookie 请求头覆盖的来源分开保存。
     pub patched_cookies_origin: Option<std::sync::Arc<reqwest::Url>>,
-    /// Origin of an explicit structured referrer, independent of a Referer header override.
+    /// 显式结构化 referrer 的来源，与 Referer 请求头覆盖的来源分开保存。
     pub patched_referrer_origin: Option<std::sync::Arc<reqwest::Url>>,
-    /// Origins of explicitly patched headers, keyed like `extra_headers`.
-    /// Kept separate from the inherited browser headers' origin.
+    /// 显式改写请求头的来源，键与 extra_headers 一致。
+    /// 与继承的浏览器请求头来源分开保存。
     pub patched_header_origins: std::collections::HashMap<String, std::sync::Arc<reqwest::Url>>,
     /// Host-local request header defaults, captured for this run. Never persisted on a task.
     pub site_request_headers:
@@ -4422,7 +4422,7 @@ async fn replace_http_partial(
         .commit_http_partial_swap(task_id, dest, name, total_bytes, etag, last_modified)
         .await
     {
-        // A disconnected database may have committed before returning an error.
+        // 数据库断连返回错误前，事务可能已经提交。
         if matches!(db.pending_http_partial_swap(task_id).await, Ok(None)) {
             clean_partial_swap_dir(task_id, &dir).await;
         }
@@ -4451,15 +4451,15 @@ async fn finish_http_partial_swap(
     dest: &Path,
 ) -> Result<(), DownloadError> {
     let (dir, staged) = http_partial_swap_paths(dest, task_id);
-    // Until the DB commit, the original file remains in place. After commit,
-    // a crash leaves either the staged file or the already swapped destination.
+    // 数据库提交前保持原文件不变；提交后若中断，
+    // 暂存文件或已换入的目标文件至少有一份可供恢复。
     match tokio::fs::symlink_metadata(&staged).await {
         Ok(metadata) if metadata.is_file() && metadata.len() == 0 => {
             tokio::fs::rename(staged, dest).await?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // No body bytes are written until the journal is cleared. A nonempty
-            // destination is not evidence of a completed swap.
+            // 恢复日志清除前不写入正文；目标文件非空
+            // 不能证明文件换入已经完成。
             let metadata = tokio::fs::symlink_metadata(dest).await?;
             if !metadata.is_file() || metadata.len() != 0 {
                 return Err(
@@ -4556,7 +4556,7 @@ async fn run_download_inner(
     range_restart: &mut Option<RangeRestart>,
 ) -> Result<(i64, Option<String>), DownloadError> {
     log_info!("[download] task {} starting", p.task_id);
-    // Recover in the task worker so an unavailable volume cannot stall engine startup.
+    // 在任务线程中恢复，避免不可用磁盘阻塞整个引擎启动。
     recover_http_partial_swap(&p.db, &p.task_id).await?;
     // 恢复任务进入 preparing 时保留已落库进度，避免 UI 在真正发出续传
     // Range 前短暂显示为 0。后续 status=1 继续复用同一基线，不重复查库。
@@ -4869,8 +4869,8 @@ async fn run_download_inner(
     let _temp_file_guard = TempFileGuard::acquire(&temp_path, &p.task_id).await?;
     clean_http_restart_for_task(&save_dir, &p.task_id).await;
 
-    // Prepare may disable resume for a non-GET replacement without discarding
-    // the old partial. Keep its metadata until the replacement can be written.
+    // Prepare 可能为非 GET 替换请求关闭续传，但保留旧残片；
+    // 替换内容可写入之前也必须保留旧元数据。
     let replacement_name = if !p.spec.is_get_like() && tokio::fs::try_exists(&temp_path).await? {
         Some(actual_name.as_str())
     } else {

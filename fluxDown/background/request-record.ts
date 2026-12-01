@@ -125,7 +125,7 @@ export class RequestRecordCache {
   }
 }
 
-/** A fragment belongs to the download URL but is not part of the HTTP request. */
+/** 片段属于下载 URL，但不属于 HTTP 请求。 */
 export function networkRequestUrl(url: string): string {
   const fragment = url.indexOf("#");
   return fragment < 0 ? url : url.slice(0, fragment);

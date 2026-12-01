@@ -211,7 +211,7 @@ async fn serve(mut stream: TcpStream, server: Arc<Server>) {
             response.extend_from_slice(ZIP_BODY);
             response
         } else {
-            // Safe to inspect as an HLS candidate, but not to save as the POST result.
+            // 可以安全探测为 HLS 候选，但不能将其保存为 POST 结果。
             let body = "signed-out response, not an HLS playlist";
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
@@ -595,7 +595,7 @@ async fn hls_misclassification_replays_post_only_while_body_is_available() {
         let mut spec = h.spec(Some("POST"), true);
         spec.url = format!("http://{}{MISLEADING_HLS_PATH}", h.addr);
         spec.file_name = "fallback.m3u8".into();
-        spec.hint_file_size = -1; // Do not start the paused task's background metadata probe.
+        spec.hint_file_size = -1; // 不要启动已暂停任务的后台元数据探测。
         let id = h.engine.manager.create_task(spec).await.unwrap();
         if reboot {
             h = h.restart_engine().await;
@@ -651,7 +651,7 @@ async fn seed_hls_http_gap(h: &mut Harness, checksum: bool) -> String {
 
     let prefix = HTTP_CHECKPOINT_PREFIX as i64;
     let size = prefix + ZIP_BODY.len() as i64;
-    // A previous HTTP transfer preallocated the file and finished the first segment.
+    // 此前 HTTP 传输已预分配文件，并完成第一个分段。
     let checkpoint = vec![b'x'; size as usize];
     let mut spec = NewTaskSpec {
         url: format!("http://{}{MISLEADING_HLS_PATH}", h.addr),
@@ -747,7 +747,7 @@ async fn changing_an_http_task_to_a_real_playlist_does_not_reuse_the_http_checkp
     let mut h = Harness::new("changed_http_to_hls").await;
     let spec = NewTaskSpec {
         url: format!("http://{}{MISLEADING_HLS_PATH}", h.addr),
-        // HLS and HTTP both use this partial path; the HLS run must replace its bytes.
+        // HLS 与 HTTP 共用此残片路径，HLS 下载必须替换原字节。
         file_name: "old.ts".into(),
         hint_file_size: -1,
         ..h.spec(None, true)
@@ -912,8 +912,8 @@ async fn hls_fallback_applies_http_prepare_to_the_original_post() {
             })
             .await
             .expect("the prepared POST reached the server");
-            // The server hasn't sent any headers yet. Only the ephemeral hint
-            // can initialize the download's size before that response.
+            // 服务端尚未发送响应头，此时只有 ephemeral 提示
+            // 能够初始化本次下载的大小。
             let started = h.engine.db.load_task_by_id(&id).await.unwrap().unwrap();
             assert_eq!(started.total_bytes, ZIP_BODY.len() as i64, "{case}");
             release.send(()).unwrap();
@@ -1005,8 +1005,8 @@ async fn prepare_rewrites_get_to_post_without_completing_from_the_old_file() {
         spec.file_name = name.into();
         spec.hint_file_size = -1;
         if confirmed {
-            // With the HLS-shaped file name, a persisted checksum task's
-            // partial identifies a previously confirmed HTTP fallback.
+            // 当文件名形似 HLS 且任务带持久化校验和时，
+            // 残片可证明此前已确认回退到 HTTP。
             spec.checksum = format!("sha256={:x}", Sha256::digest(ZIP_BODY));
         }
         let id = h.engine.manager.create_task(spec).await.unwrap();
@@ -1058,8 +1058,8 @@ async fn prepare_rewrites_get_to_post_without_completing_from_the_old_file() {
         })
         .await
         .unwrap_or_else(|_| panic!("{case}: the old full-size file must not skip the POST"));
-        // Probe mode is still waiting for response headers. Ephemeral mode
-        // has initialized the download without borrowing the old size.
+        // 探测模式仍在等待响应头；ephemeral 模式
+        // 已经初始化下载，但不沿用旧文件的大小。
         let started = h.engine.db.load_task_by_id(&id).await.unwrap().unwrap();
         assert_eq!(
             (started.status, started.total_bytes),

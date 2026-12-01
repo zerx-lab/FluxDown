@@ -174,15 +174,15 @@ pub struct ResolveResult {
     /// 请求改写补丁（与拦截器 `prepare` 返回值同形），每次运行都重新应用，
     /// 失败即任务失败。`extraHeaders` 作为整表替换并入同一补丁。
     pub request: Option<crate::intercept::RequestPatch>,
-    /// Host-only: the selected resolver matched the browser's first hop, not the final URL.
+    /// 仅宿主使用：选定 resolver 命中浏览器首跳，而非最终 URL。
     #[doc(hidden)]
     #[serde(skip)]
     pub matched_browser_original_url: bool,
-    /// Host-only: clear captured credentials before applying resolver overrides.
+    /// 仅宿主使用：应用 resolver 改写前清除捕获的凭据。
     #[doc(hidden)]
     #[serde(skip)]
     pub reset_browser_request: bool,
-    /// Host-only: scope unqualified headers to the effective primary origin.
+    /// 仅宿主使用：将未限定来源的请求头限制在有效主地址的源。
     #[doc(hidden)]
     #[serde(skip)]
     pub browser_request_origin: Option<Arc<reqwest::Url>>,

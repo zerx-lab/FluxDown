@@ -156,8 +156,8 @@ pub fn apply_request_patch(
         if parsed.host_str() != current.host_str() {
             return Err("url 只能在同一主机内改写（跨站改写请使用 resolver）".to_string());
         }
-        // A confirmed HTTP fallback can retain a playlist-looking path. A
-        // query refresh on that same endpoint cannot change its protocol.
+        // 已确认的 HTTP 回退可能仍保留播放列表形状的路径；
+        // 同一端点的查询串刷新不能改变已确认的协议。
         let same_endpoint = parsed.origin() == current.origin() && parsed.path() == current.path();
         if protocol_kind(next, target.has_audio_track) != kind
             && !(kind == ProtocolKind::Http && same_endpoint)
@@ -203,8 +203,8 @@ pub fn apply_request_patch(
         return Err(crate::downloader::RequestSpec::CAPTURED_BODY_ORIGIN_MISMATCH.to_owned());
     }
 
-    // Explicit headers belong to the URL after this patch's URL rewrite.
-    // Leave the browser origin (and everything still inherited from it) unchanged.
+    // 显式请求头归属于本次补丁改写后的 URL。
+    // 浏览器原始来源及其余继承字段的来源保持不变。
     let patched_origin = if spec.browser_request_origin.is_some()
         && (patch
             .cookies

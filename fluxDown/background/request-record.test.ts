@@ -189,7 +189,7 @@ describe("request record lifecycle", () => {
   test("a completed ordinary POST navigation allows the real GET through", () => {
     const cache = postedForm();
     recordCapturedRequest(cache, "get", FORM, "GET", undefined, 2);
-    observeRequestHop(cache, "post", FORM, "POST", 3); // Headers do not yet prove completion.
+    observeRequestHop(cache, "post", FORM, "POST", 3); // 收到响应头还不能证明请求已经完成。
     expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, 3)).toBe(false);
     completeRequest(cache, htmlCompletion, 4);
     expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, 4)).toMatchObject({
@@ -269,7 +269,7 @@ describe("request record lifecycle", () => {
     const cache = postedForm();
     carryAcrossRedirect(cache, "post", FORM, CDN, 308, 2);
     completeRequest(cache, htmlCompletion, 3);
-    observeRequestHop(cache, "post", CDN, "POST", 4); // onErrorOccurred does not retire the record.
+    observeRequestHop(cache, "post", CDN, "POST", 4); // onErrorOccurred 不会退役事务记录。
     expect(matchDownloadRequest(cache, { url: CDN, firstUrl: FORM }, 4)).toMatchObject({ body: BODY });
   });
 

@@ -1228,7 +1228,7 @@ fn decrypt_segment(
 ///   把文件名恢复为 URL 派生的原始扩展名，逐字节保存该文件本身。
 ///
 /// `discard` 只属于本次运行；与普通停止不同，取消它会阻止直播定稿。
-/// `browser_post` lets an unconfirmed playlist URL fall back when its root rejects GET with 405.
+/// browser_post 允许未确认的播放列表 URL 在根请求以 405 拒绝 GET 时回退。
 pub async fn run_hls_download(
     mut params: DownloadParams,
     discard: &CancellationToken,

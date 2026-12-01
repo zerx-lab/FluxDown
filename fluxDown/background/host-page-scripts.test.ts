@@ -31,7 +31,7 @@ mock.module("wxt/browser", () => ({
               port.sent.push(message);
               return;
             }
-            // Record the JSON that crosses the browser's Native Messaging boundary.
+            // 记录跨浏览器 Native Messaging 边界传出的 JSON。
             sharedCalls.push(JSON.parse(JSON.stringify(message)));
             for (const listener of messageListeners) listener({ msg_id: message.msg_id, ...sharedReply });
           },
@@ -49,7 +49,7 @@ mock.module("wxt/browser", () => ({
   },
 }));
 
-// Dynamic imports let Bun install the wxt/browser mock before the real transport is loaded.
+// 动态导入确保 Bun 先安装 wxt/browser 模拟，再加载真实传输模块。
 const host = await import("./host");
 const { nmhSendDownloadRequest, nmhSendBatchDownloadRequest } = await import("@/utils/native-messaging");
 

@@ -2199,8 +2199,9 @@ impl Db {
     ) -> Result<Option<String>, DbError> {
         sqlx::query_scalar("SELECT browser_original_url FROM tasks WHERE id = $1")
             .bind(task_id)
-            .fetch_one(&self.pool)
+            .fetch_optional(&self.pool)
             .await
+            .map(Option::flatten)
             .map_err(DbError::from)
     }
 
@@ -2225,8 +2226,8 @@ impl Db {
         &self,
         id: &str,
     ) -> Result<(Option<String>, bool), DbError> {
-        // Older rows only distinguished grouped entries from standalone tasks.
-        // Preserve that selection policy in the absence of explicit provenance.
+        // 旧记录只区分组成员和独立任务。
+        // 缺少显式来源时保留原有选择策略。
         let (original, multi): (Option<String>, i32) = sqlx::query_as(
             "SELECT browser_original_url, COALESCE(resolver_multi_only, CASE WHEN group_id <> '' THEN 1 ELSE 0 END) FROM tasks WHERE id = $1",
         )
@@ -2250,8 +2251,8 @@ impl Db {
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
-        // The row lock orders this decision with pause. If pause arrived before
-        // we obtained it, roll back; if it arrives after this check, pause wins.
+        // 行锁保证此判定与暂停按序执行：加锁前已暂停则回滚；
+        // 检查后才到达的暂停仍以暂停操作为准。
         if cancel.is_cancelled() {
             tx.rollback().await?;
             return Ok(None);
@@ -3693,7 +3694,7 @@ impl Db {
         Ok(())
     }
 
-    /// Persist the new checkpoint and the pending file swap in one transaction.
+    /// 在同一事务中持久化新检查点与待换入文件记录。
     pub(crate) async fn commit_http_partial_swap(
         &self,
         task_id: &str,
@@ -10991,6 +10992,13 @@ mod tests {
             Some(original)
         );
         assert_eq!(db.browser_original_url("direct").await.expect("read"), None);
+        db.delete_task("redirect").await.expect("delete");
+        assert_eq!(
+            db.browser_original_url("redirect")
+                .await
+                .expect("read deleted"),
+            None
+        );
         close_test_db(&db, dir).await;
     }
 

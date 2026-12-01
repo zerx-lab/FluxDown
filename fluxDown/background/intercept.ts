@@ -736,7 +736,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
             filename: cleanFilename,
             fileSize: itemInfo.fileSize,
             mimeType: itemInfo.mime,
-            // Keep the headers-cache fallback independent of the resolver hint.
+            // 请求头缓存回退独立于 resolver 首跳提示。
             originalUrl: downloadUrl !== url ? url : undefined,
             browserOriginalUrl: chromiumOriginalUrl(url, finalUrl),
             browserRequest,

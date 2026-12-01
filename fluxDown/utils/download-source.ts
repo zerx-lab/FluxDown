@@ -25,7 +25,7 @@ export function isReplayableUrl(url: string): boolean {
   }
 }
 
-/** Matching hint from a browser-observed HTTP(S) redirect; never a replay URL. */
+/** 浏览器观察到的 HTTP(S) 重定向匹配提示，不能作为重放地址。 */
 export function observedBrowserOriginalUrl(url: string, finalUrl?: string): string | undefined {
   if (!finalUrl || url === finalUrl) return undefined;
   try {
@@ -39,7 +39,7 @@ export function observedBrowserOriginalUrl(url: string, finalUrl?: string): stri
       return url;
     }
   } catch {
-    // An invalid URL cannot establish a browser redirect.
+    // 无效 URL 不能证明发生了浏览器重定向。
   }
   return undefined;
 }

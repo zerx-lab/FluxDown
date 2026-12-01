@@ -122,7 +122,7 @@ impl DownloadManager {
             self.abandon_task_edit(session).await;
             return Err("edit-conflict".into());
         }
-        // The writer may have journaled a swap while it was stopping.
+        // 写入线程可能在停止过程中登记了待换入记录。
         if (session.edit.original.file_name != session.edit.updated.file_name
             || session.edit.original.save_dir != session.edit.updated.save_dir)
             && let Err(error) = self.check_task_path_edit(&current).await

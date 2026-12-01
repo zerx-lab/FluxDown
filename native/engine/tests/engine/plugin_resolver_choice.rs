@@ -56,7 +56,7 @@ async fn serve_request(
     while !request.ends_with(b"\r\n\r\n") {
         let count = stream.read(&mut chunk).await?;
         if count == 0 {
-            return Ok(()); // A competing probe can be cancelled before sending headers.
+            return Ok(()); // 竞争中的探测可能在发送响应头前被取消。
         }
         request.extend_from_slice(&chunk[..count]);
     }
@@ -294,7 +294,7 @@ impl Fixture {
         let origin = format!("http://{}", listener.local_addr().expect("local address"));
         let requests = Arc::new(Requests::default());
         let recorded = requests.clone();
-        // Owned by the fixture: always aborted on drop, and joined during normal cleanup.
+        // 由夹具持有：析构时终止，正常清理时等待退出。
         self.servers.spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.expect("accept HTTP connection");
@@ -305,7 +305,7 @@ impl Fixture {
                 .await
                 .expect("serve local HTTP request")
                 {
-                    // The downloader may cancel a competing probe.
+                    // 下载器可能取消竞争中的探测。
                     assert!(
                         matches!(
                             error.kind(),
@@ -402,7 +402,7 @@ impl Fixture {
             .expect("create task")
     }
 
-    /// Process actor callbacks until the task finishes or a resolver outcome is applied.
+    /// 处理 actor 回调，直到任务结束或 resolver 结果已应用。
     async fn drive(&mut self, task_id: &str, expect_done: bool) {
         let result = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -687,7 +687,7 @@ async fn browser_original_url_survives_fission_resume_and_resolver_reselection()
                 throw new Error("incorrect redirect context");
             }}
             if (!ctx.resolverItem) {{
-                // Exceed the auto-start threshold so both members resume from storage.
+                // 超过自动启动阈值，让两个成员都从持久化状态恢复。
                 return {{ manifest: {{ name: "parts", items: [
                     {{ id: "part-a", name: "part-a.bin", size: 6 * 1024 ** 3 }},
                     {{ id: "part-b", name: "part-b.bin", size: 6 * 1024 ** 3 }}
@@ -785,7 +785,7 @@ async fn check_automatic_single_item_rebind(legacy: bool) {
     let id = fx.create("unresolved.bin", true).await;
     fx.drive(&id, false).await;
 
-    // Apply only the manifest outcome, then pause before the second-stage outcome can start HTTP.
+    // 仅应用清单结果，在第二阶段结果启动 HTTP 前暂停。
     fx.engine.manager.pause_task(&id).await;
     let row = fx.engine.db.load_task_by_id(&id).await.unwrap().unwrap();
     assert_eq!(row.status, 2);
@@ -1625,7 +1625,7 @@ async fn resolver_hls_fallback_resumes_its_original_http_partial() {
                     1 => stream.write_all(&payload).await.unwrap(),
                     2 => {
                         stream.write_all(&payload[..PREFIX]).await.unwrap();
-                        // Leave the ordinary HTTP response in flight until the worker pauses.
+                        // 让普通 HTTP 响应保持传输中，直到工作线程暂停。
                         assert!(stream.read_u8().await.is_err());
                     }
                     3 if !with_checksum => stream.write_all(&payload).await.unwrap(),
@@ -1801,7 +1801,7 @@ async fn browser_redirect_keeps_primary_credentials_without_sending_them_to_audi
             _ => (NOT_FOUND, b""),
         })
         .await;
-    // A zero-byte audio response exercises the data request without invoking a muxer.
+    // 空音频响应可覆盖数据请求，同时无需调用混流器。
     let (audio, audio_requests) = fx
         .server(|path| match path {
             "/audio.m4a" => (OK, b""),

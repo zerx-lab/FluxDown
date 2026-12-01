@@ -57,7 +57,7 @@ export type RequestBody =
 
 export interface DownloadRequest {
   url: string;
-  /** Desktop NMH resolver hint; never used to replay the request or sent to remote HTTP. */
+  /** 桌面 NMH 的 resolver 提示，不用于请求重放，也不发送给远程 HTTP。 */
   browserOriginalUrl?: string;
   filename?: string;
   referrer?: string;
@@ -107,7 +107,7 @@ export interface ApiResponse {
  */
 export interface BatchDownloadItem {
   url: string;
-  /** Desktop NMH resolver hint, as in DownloadRequest. */
+  /** 桌面 NMH 的 resolver 提示，语义同 DownloadRequest。 */
   browserOriginalUrl?: string;
   audioUrl?: string;
   filename?: string;
