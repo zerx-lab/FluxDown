@@ -195,6 +195,8 @@ export default {
       expired: "訂單已過期，請重新開始",
       failed: "付款失敗，請重新開始",
       referralInvalid: "推薦碼無效，或推薦折扣不可用",
+      referralSelfUse: "You can’t use your own referral code to buy a plan",
+      referralUseAnother: "You can’t use your own referral code to buy a plan. Enter a valid code from someone else.",
       referralDisabled: "推薦折扣目前不可用",
       referralAlreadyUsed: "該帳號已使用過邀請碼，請清除以繼續享受原價",
       referralPlanExcluded: "該方案不接受邀請碼，請清除以繼續",

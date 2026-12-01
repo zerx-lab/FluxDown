@@ -195,6 +195,8 @@ export default {
       expired: "Zamówienie wygasło, uruchom od nowa",
       failed: "Płatność nie powiodła się, uruchom od nowa",
       referralInvalid: "Kod referencyjny jest nieprawidłowy lub rabaty referencyjne są niedostępne",
+      referralSelfUse: "You can’t use your own referral code to buy a plan",
+      referralUseAnother: "You can’t use your own referral code to buy a plan. Enter a valid code from someone else.",
       referralDisabled: "Rabaty referencyjne są obecnie niedostępne",
       referralAlreadyUsed: "To konto już wykorzystało kod polecający — usuń go, aby kontynuować po regularnej cenie",
       referralPlanExcluded: "Ten plan nie akceptuje kodów polecających — usuń go, aby kontynuować",

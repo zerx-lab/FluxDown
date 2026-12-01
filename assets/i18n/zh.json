@@ -778,7 +778,7 @@
   "accountPlanErrorNotUpgrade": "已付金额不低于该套餐价格，无需差价购买",
   "accountPlanErrorTierNotHigher": "已拥有更高档位套餐，买断制仅支持购买价格更高的套餐",
   "accountPlanErrorReferralInvalid": "邀请码无效",
-  "accountPlanErrorReferralSelfUse": "不能使用自己的邀请码",
+  "accountPlanErrorReferralSelfUse": "禁止使用自己的推荐码购买套餐",
   "accountPlanErrorReferralNotFound": "邀请码不存在",
   "accountPlanErrorReferralAlreadyUsed": "你已使用过邀请码，每个账号仅可使用一次",
   "accountPlanErrorReferralPlanExcluded": "该套餐不参与推介返利，无法使用邀请码",

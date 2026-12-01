@@ -778,7 +778,7 @@
   "accountPlanErrorNotUpgrade": "Your paid amount already covers this plan's price — no upgrade needed",
   "accountPlanErrorTierNotHigher": "You already own a higher-tier plan — buyout plans only support purchasing a higher-priced tier",
   "accountPlanErrorReferralInvalid": "This referral code is invalid",
-  "accountPlanErrorReferralSelfUse": "You can't use your own referral code",
+  "accountPlanErrorReferralSelfUse": "You can’t use your own referral code to buy a plan",
   "accountPlanErrorReferralNotFound": "This referral code doesn't exist",
   "accountPlanErrorReferralAlreadyUsed": "You've already used a referral code — each account can only use one",
   "accountPlanErrorReferralPlanExcluded": "This plan doesn't accept referral codes",

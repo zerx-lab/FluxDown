@@ -195,6 +195,8 @@ export default {
       expired: "Pesanan telah kedaluwarsa, silakan mulai dari awal",
       failed: "Pembayaran gagal, silakan mulai dari awal",
       referralInvalid: "Kode rujukan tidak valid, atau diskon rujukan tidak tersedia",
+      referralSelfUse: "You can’t use your own referral code to buy a plan",
+      referralUseAnother: "You can’t use your own referral code to buy a plan. Enter a valid code from someone else.",
       referralDisabled: "Diskon rujukan saat ini tidak tersedia",
       referralAlreadyUsed: "Akun ini sudah menggunakan kode rujukan — hapus untuk melanjutkan dengan harga reguler",
       referralPlanExcluded: "Paket ini tidak menerima kode rujukan — hapus untuk melanjutkan",

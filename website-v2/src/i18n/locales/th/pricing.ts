@@ -195,6 +195,8 @@ export default {
       expired: "คำสั่งซื้อหมดอายุ โปรดเริ่มใหม่",
       failed: "การชำระเงินล้มเหลว โปรดเริ่มใหม่",
       referralInvalid: "รหัสแนะนำไม่ถูกต้อง หรือส่วนลดสำหรับผู้แนะนำไม่พร้อมใช้งาน",
+      referralSelfUse: "You can’t use your own referral code to buy a plan",
+      referralUseAnother: "You can’t use your own referral code to buy a plan. Enter a valid code from someone else.",
       referralDisabled: "ส่วนลดสำหรับผู้แนะนำไม่พร้อมใช้งานในขณะนี้",
       referralAlreadyUsed: "บัญชีนี้ได้ใช้รหัสแนะนำไปแล้ว — โปรดล้างรหัสนี้ออกเพื่อดำเนินการต่อด้วยราคาปกติ",
       referralPlanExcluded: "แผนนี้ไม่รองรับรหัสแนะนำ — โปรดล้างรหัสนี้ออกเพื่อดำเนินการต่อ",

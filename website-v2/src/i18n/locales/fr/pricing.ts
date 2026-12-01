@@ -195,6 +195,8 @@ export default {
       expired: "La commande a expiré, veuillez recommencer",
       failed: "Le paiement a échoué, veuillez recommencer",
       referralInvalid: "Le code de parrainage est invalide, ou les remises de parrainage ne sont pas disponibles",
+      referralSelfUse: "You can’t use your own referral code to buy a plan",
+      referralUseAnother: "You can’t use your own referral code to buy a plan. Enter a valid code from someone else.",
       referralDisabled: "Les remises de parrainage ne sont pas disponibles pour le moment",
       referralAlreadyUsed: "Ce compte a déjà utilisé un code de parrainage — effacez-le pour poursuivre au prix normal",
       referralPlanExcluded: "Ce forfait n'accepte pas les codes de parrainage — effacez-le pour poursuivre",

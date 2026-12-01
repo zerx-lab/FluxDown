@@ -195,6 +195,8 @@ export default {
       expired: "Ordine scaduto, avvia nuovamente",
       failed: "Pagamento non riuscito, avvia nuovamente",
       referralInvalid: "Il codice di referral non è valido o gli sconti di referral non sono disponibili",
+      referralSelfUse: "You can’t use your own referral code to buy a plan",
+      referralUseAnother: "You can’t use your own referral code to buy a plan. Enter a valid code from someone else.",
       referralDisabled: "Gli sconti di referral non sono attualmente disponibili",
       referralAlreadyUsed: "Questo Account ha già utilizzato un codice di referral — cancellalo per continuare al prezzo normale",
       referralPlanExcluded: "Questo piano non accetta codici di referral — cancellalo per continuare",

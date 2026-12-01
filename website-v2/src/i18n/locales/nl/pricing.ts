@@ -195,6 +195,8 @@ export default {
       expired: "Bestelling is verlopen, start opnieuw",
       failed: "Betaling is mislukt, start opnieuw",
       referralInvalid: "Verwijscode is ongeldig of verwijzingskortingen zijn niet beschikbaar",
+      referralSelfUse: "You can’t use your own referral code to buy a plan",
+      referralUseAnother: "You can’t use your own referral code to buy a plan. Enter a valid code from someone else.",
       referralDisabled: "Verwijzingskortingen zijn momenteel niet beschikbaar",
       referralAlreadyUsed: "Dit account heeft al een verwijzingscode gebruikt — wis deze om door te gaan tegen de reguliere prijs",
       referralPlanExcluded: "Dit abonnement accepteert geen verwijzingscodes — wis deze om door te gaan",
