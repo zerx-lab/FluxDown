@@ -196,6 +196,11 @@ fn avatar_block(
         .opacity(if busy { 1. } else { 0. })
         .group_hover("account-avatar", |style| style.opacity(1.))
         .focus_visible(move |style| style.opacity(1.).border_color(ring))
+        .cursor(if disabled || busy {
+            gpui::CursorStyle::Arrow
+        } else {
+            gpui::CursorStyle::PointingHand
+        })
         .disabled(disabled || busy)
         .tooltip(tooltip)
         .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {

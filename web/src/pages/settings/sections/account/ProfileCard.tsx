@@ -10,7 +10,7 @@ import type { AgentSessionDto, AvatarCrop } from '../../../../lib/rpc'
 import { AvatarFace } from '../../../../shell/AvatarFace'
 import { avatarImageUrl } from '../../../../shell/accountAvatarState'
 import type { MenuEntry } from '../../../../ui'
-import { ActionMenu, Button, Card, CheckRow, ConfirmFooter, Dialog, FieldError, FieldHint, Form, FormField, Icon, Input, Switch, Tooltip, toast } from '../../../../ui'
+import { Button, Card, CheckRow, ConfirmFooter, ContextMenuArea, Dialog, FieldError, FieldHint, Form, FormField, Icon, Input, Switch, Tooltip, toast } from '../../../../ui'
 import { setPref, usePrefBoolean } from '../../kit'
 import { SHOW_REFERRAL_PREF } from '../referral/pref'
 import { localDate } from './billing'
@@ -253,9 +253,10 @@ export function ProfileCard({ session, disabled }: { session: AgentSessionDto; d
     }
   }
 
+  // 与 GPUI 一致：左键直接选图；已有头像时右键 / 长按才出「更换 / 移除」菜单。
   const avatarEntries: MenuEntry[] = [
     { type: 'item', key: 'change', label: t('accountAvatarChange'), icon: ImagePlus, onSelect: () => avatarInput.current?.click() },
-    ...(avatarUrl !== null ? [{ type: 'item' as const, key: 'remove', label: t('accountAvatarRemove'), icon: Trash2, destructive: true, onSelect: () => void removeAvatar() }] : []),
+    { type: 'item', key: 'remove', label: t('accountAvatarRemove'), icon: Trash2, destructive: true, onSelect: () => void removeAvatar() },
   ]
 
   const logout = async () => {
@@ -281,24 +282,30 @@ export function ProfileCard({ session, disabled }: { session: AgentSessionDto; d
             if (file) void changeAvatar(file)
           }}
         />
-        <ActionMenu
+        <ContextMenuArea
           title={t('accountAvatarChange')}
-          align="start"
           entries={avatarEntries}
-          trigger={
+          disabled={avatarUrl === null || disabled || avatarBusy}
+          className="shrink-0"
+        >
+          <Tooltip content={t('accountAvatarChange')}>
             <button
               type="button"
-              className="shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent-text disabled:opacity-60"
+              className="group/avatar relative shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent-text disabled:opacity-60"
               aria-label={t('accountAvatarChange')}
               aria-busy={avatarBusy}
               disabled={disabled || avatarBusy}
+              onClick={() => avatarInput.current?.click()}
             >
               <AvatarFace url={avatarUrl} name={name} className="size-12 bg-accent-text/12 text-title font-semibold text-accent-text">
                 {initial ?? '·'}
               </AvatarFace>
+              <span className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-full bg-black/45 text-white opacity-0 transition-opacity group-hover/avatar:opacity-100 group-focus-visible/avatar:opacity-100 group-disabled/avatar:opacity-0">
+                <Icon icon={ImagePlus} />
+              </span>
             </button>
-          }
-        />
+          </Tooltip>
+        </ContextMenuArea>
         <div className="flex min-w-0 flex-1 basis-48 flex-col items-start gap-1">
           <div className="flex max-w-full items-center gap-2">
             <div className="group/nickname flex min-w-0 items-center gap-0 hover:gap-0.5 focus-within:gap-0.5 coarse:gap-0.5">

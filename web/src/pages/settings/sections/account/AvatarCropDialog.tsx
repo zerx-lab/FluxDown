@@ -14,23 +14,22 @@ export function AvatarCropDialog({ preview: image, busy, onCancel, onConfirm }: 
   const t = useT()
   const [crop, setCrop] = useState(() => initialCrop(image))
   const [viewport, setViewport] = useState(0)
-  const viewportRef = useRef<HTMLDivElement>(null)
+  // Radix Dialog 的 Portal 首帧不挂载子树，挂载时的 effect 拿不到节点；用回调 ref 存节点，节点出现后再测量 / 绑监听。
+  const [element, setElement] = useState<HTMLDivElement | null>(null)
   const drag = useRef<{ id: number; x: number; y: number } | null>(null)
   const zoom = cropZoom(crop)
 
   useLayoutEffect(() => {
-    const element = viewportRef.current
     if (!element) return
     const measure = () => setViewport(element.clientWidth)
     measure()
     const observer = new ResizeObserver(measure)
     observer.observe(element)
     return () => observer.disconnect()
-  }, [])
+  }, [element])
 
   // 滚轮事件在 React 里是被动监听，无法 preventDefault（会连带滚动对话框）；改用原生非被动监听。
   useEffect(() => {
-    const element = viewportRef.current
     if (!element || busy) return
     const onWheel = (event: WheelEvent) => {
       event.preventDefault()
@@ -40,7 +39,7 @@ export function AvatarCropDialog({ preview: image, busy, onCancel, onConfirm }: 
     }
     element.addEventListener('wheel', onWheel, { passive: false })
     return () => element.removeEventListener('wheel', onWheel)
-  }, [image, busy])
+  }, [element, image, busy])
 
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (busy || drag.current || (event.pointerType === 'mouse' && event.button !== 0)) return
@@ -73,7 +72,7 @@ export function AvatarCropDialog({ preview: image, busy, onCancel, onConfirm }: 
     >
       <div className="flex flex-col items-center gap-3">
         <div
-          ref={viewportRef}
+          ref={setElement}
           className="relative aspect-square w-full max-w-[300px] cursor-grab touch-none select-none overflow-hidden rounded-md bg-muted active:cursor-grabbing"
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
