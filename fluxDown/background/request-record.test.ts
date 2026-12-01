@@ -186,6 +186,21 @@ describe("request record lifecycle", () => {
     expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, now + REQUEST_RECORD_TTL_MS)).toBe(false);
   });
 
+  test("a late expired GET still prevents reusing a consumed POST download", () => {
+    const cache = new RequestRecordCache();
+    recordCapturedRequest(cache, "get", FORM, "GET", undefined, 1);
+    const now = REQUEST_RECORD_TTL_MS + 2;
+    cache.prune(now);
+    recordCapturedRequest(cache, "post", FORM, "POST", BODY, now);
+    consumeRequestRecord(cache, cache.get("post")!);
+    observeRequestHop(cache, "get", FORM, "GET", now + 1);
+    expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, now + 1)).toBe(false);
+    cache.delete("post");
+    expect(matchDownloadRequest(cache, { url: FORM, firstUrl: FORM }, now + 1)).toMatchObject({
+      requestId: "get", method: "GET", firstUrl: undefined,
+    });
+  });
+
   test("a completed ordinary POST navigation allows the real GET through", () => {
     const cache = postedForm();
     recordCapturedRequest(cache, "get", FORM, "GET", undefined, 2);

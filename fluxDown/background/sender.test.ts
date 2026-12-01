@@ -52,7 +52,7 @@ mock.module("./tasks", () => ({ maybeArmTaskPollForChannel: () => {} }));
 // 必须先 mock 再加载被测模块（与 host-page-scripts.test.ts 同一约定），故此处动态导入。
 const { captureAfterBrowserCancellation, fallbackAfterSendFailure, prepareBrowserDownloadRequest, prepareBrowserRequest, sendToFluxDown } = await import("./sender");
 const { requestHeaderCache, requestRecordCache } = await import("./request-cache");
-const { carryAcrossRedirect, recordCapturedRequest } = await import("./request-record");
+const { carryAcrossRedirect, observeRequestHop, recordCapturedRequest, REQUEST_RECORD_TTL_MS } = await import("./request-record");
 
 // 去重状态是模块级的（3s 窗口），每个用例用独立 URL 隔离。
 let seq = 0;
@@ -239,6 +239,17 @@ describe("sendToFluxDown 自动拦截去重接线", () => {
     await sendToFluxDown({ url, origin: "intercept", channel: "local" });
     expect(dispatched).toHaveLength(4);
   });
+});
+
+test("a late expired GET is left in the browser instead of reusing a consumed POST", async () => {
+  const now = Date.now();
+  recordCapturedRequest(requestRecordCache, "slow-get", url, "GET", undefined, now - REQUEST_RECORD_TTL_MS - 1);
+  requestRecordCache.prune(now);
+  post("post");
+  await intercept(url);
+  observeRequestHop(requestRecordCache, "slow-get", url, "GET", Date.now());
+  expect(prepareBrowserRequest({ url, firstUrl: url }, { chromiumDownload: true })).toBe(false);
+  expect(dispatched).toEqual([expect.objectContaining({ url, method: "POST", body: form("post") })]);
 });
 
 describe("Chrome 浏览器取消前绑定回放事务", () => {

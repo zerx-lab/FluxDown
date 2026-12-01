@@ -9,7 +9,7 @@
 //! 下载 client 因此一律 `redirect::Policy::none()`，由 [`HttpRequest::send`] 跟随：
 //! - 每一跳按 [`crate::credential_scope`] 对锚点重新判定 Cookie / Authorization /
 //!   Referer，按站点请求头（插件 `originHeaders`）按该跳 URL 重新匹配；没有原始
-//!   Referer 时以上一跳 URL 作 Referer（与浏览器一致）；
+//!   Referer 适用时，仅在同源跳转中以上一跳 URL 作 Referer；
 //! - 捕获的 Cookie 只与**本条跳转链内**服务器下发的同站 Cookie 按名合并（新值优先）；
 //!   jar 跨任务、跨刷新的旧值从不覆盖捕获值；
 //! - 方法与请求体按 Fetch 规范改写：301 / 302 的 POST 与 303 的非 HEAD 改为无体 GET，
@@ -311,14 +311,13 @@ impl<'s> HttpRequest<'s> {
             {
                 req = req.header(REFERER, value.clone());
             }
-        } else if let Some(previous) = previous {
-            // 无原始来源页时与浏览器 / 原 reqwest 一致：以上一跳 URL 作 Referer。
+        } else if let Some(previous) = previous
+            && credential_scope::same_origin(previous, url)
+        {
+            // 派生来源只发给同源目标，避免跨源泄漏签名路径或查询参数。
             let mut referer = previous.clone();
             referer.set_fragment(None);
-            if referer.set_username("").is_ok()
-                && referer.set_password(None).is_ok()
-                && credential_scope::referer_applies(referer.as_str(), url)
-            {
+            if referer.set_username("").is_ok() && referer.set_password(None).is_ok() {
                 req = req.header(REFERER, referer.as_str());
             }
         }
@@ -505,15 +504,17 @@ mod tests {
     type Log = Arc<Mutex<Vec<Seen>>>;
 
     /// 每个连接只处理一个请求（`Connection: close`）。`route` 返回完整的响应报文。
-    async fn serve(route: fn(&Seen, u16) -> String) -> (u16, Log) {
+    async fn serve(route: impl Fn(&Seen, u16) -> String + Send + Sync + 'static) -> (u16, Log) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let log: Log = Arc::default();
         let seen_log = Arc::clone(&log);
+        let route = Arc::new(route);
         tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let log = Arc::clone(&seen_log);
+                let route = Arc::clone(&route);
                 tokio::spawn(async move {
                     let mut raw = Vec::new();
                     let mut buf = [0u8; 4096];
@@ -634,10 +635,7 @@ mod tests {
             assert_eq!(hop.header("x-mode"), Some("default"));
         }
         assert_eq!(seen[2].host, "cdn.rules.test");
-        assert_eq!(
-            seen[2].header("referer"),
-            Some(format!("{origin}/redirect").as_str())
-        );
+        assert_eq!(seen[2].header("referer"), None);
         assert_eq!(seen[2].header("x-mode"), Some("cdn-default"));
         assert_eq!(
             seen[3].header("referer"),
@@ -646,6 +644,7 @@ mod tests {
         assert_eq!(seen[3].header("x-mode"), Some("explicit"));
         assert_eq!(seen[4].header("x-mode"), Some("explicit"));
         assert_eq!(seen[5].host, "cdn.rules.test");
+        assert_eq!(seen[5].header("referer"), None);
         assert_eq!(seen[5].header("x-mode"), Some("cdn-default"));
         Ok(())
     }
@@ -741,21 +740,19 @@ mod tests {
     async fn prepare_scopes_explicit_headers_to_the_new_port() {
         use crate::intercept::{ProtocolKind, RequestPatch, RequestTarget, apply_request_patch};
 
-        fn route(seen: &Seen, port: u16) -> String {
-            match seen.path.as_str() {
-                "/prepared" => redirect("307 Temporary Redirect", "/same-port", ""),
-                "/same-port" => redirect("303 See Other", "/without-body", ""),
-                "/without-body" => redirect(
-                    "302 Found",
-                    &format!("http://other.prepared.test:{port}/file"),
-                    "",
-                ),
-                _ => response("200 OK", "", ""),
-            }
-        }
-
-        let (port, log) = serve(route).await;
-        let client = client(port, &["main.prepared.test", "other.prepared.test"]);
+        let (target_port, target_log) = serve(|_, _| response("200 OK", "", "")).await;
+        let (port, log) = serve(move |seen, _| match seen.path.as_str() {
+            "/prepared?token=signed" => redirect("307 Temporary Redirect", "/same-port", ""),
+            "/same-port" => redirect("303 See Other", "/without-body?token=signed", ""),
+            "/without-body?token=signed" => redirect(
+                "302 Found",
+                &format!("http://main.prepared.test:{target_port}/file"),
+                "",
+            ),
+            _ => response("404 Not Found", "", ""),
+        })
+        .await;
+        let client = client(port, &["main.prepared.test"]);
         let mut url = "http://main.prepared.test:1/captured".to_owned();
         let mut spec = RequestSpec {
             browser_request_origin: Some(Arc::new(reqwest::Url::parse(&url).unwrap())),
@@ -791,7 +788,9 @@ mod tests {
             &mut url,
             &mut spec,
             RequestPatch {
-                url: Some(format!("http://main.prepared.test:{port}/prepared")),
+                url: Some(format!(
+                    "http://main.prepared.test:{port}/prepared?token=signed"
+                )),
                 cookies: Some("sid=prepared".to_owned()),
                 method: Some("POST".to_owned()),
                 body: Some(crate::downloader::CapturedRequestBody::Raw {
@@ -832,7 +831,7 @@ mod tests {
             .unwrap();
 
         let seen = hops(&log);
-        assert_eq!(seen.len(), 4);
+        assert_eq!(seen.len(), 3);
         for hop in &seen[..2] {
             assert_eq!(hop.method, "POST");
             assert_eq!(hop.body, "prepared");
@@ -841,7 +840,7 @@ mod tests {
         assert_eq!(seen[2].method, "GET");
         assert!(seen[2].body.is_empty());
         assert_eq!(seen[2].header("content-type"), None);
-        for hop in &seen[..3] {
+        for hop in &seen {
             assert_eq!(hop.header("x-stage"), Some("prepared"));
             assert_eq!(
                 hop.header("referer"),
@@ -851,17 +850,16 @@ mod tests {
             assert_eq!(hop.header("authorization"), Some("Bearer prepared"));
             assert_eq!(hop.header("cookie"), Some("sid=prepared"));
         }
-        let off_origin = &seen[3];
-        assert_eq!(off_origin.host, "other.prepared.test");
+        let target_seen = hops(&target_log);
+        assert_eq!(target_seen.len(), 1);
+        let off_origin = &target_seen[0];
+        assert_eq!(off_origin.path, "/file");
         for name in ["authorization", "cookie", "x-stage", "content-type"] {
             assert_eq!(off_origin.header(name), None, "{name}");
         }
         assert_ne!(off_origin.header("user-agent"), Some("Prepared-UA"));
-        assert_eq!(
-            off_origin.header("referer"),
-            Some(format!("http://main.prepared.test:{port}/without-body").as_str())
-        );
-        for hop in &seen {
+        assert_eq!(off_origin.header("referer"), None);
+        for hop in seen.iter().chain(&target_seen) {
             assert_eq!(hop.header("x-secret"), None);
             assert_eq!(hop.header("x-captured"), None);
         }
@@ -1169,13 +1167,13 @@ mod tests {
     }
 
     /// 跨请求、跨任务时捕获（或插件刷新）的 Cookie 优先：先前响应下发的同名旧值不得盖掉它；
-    /// 没有原始 Referer 时重定向后一跳以上一跳 URL 作 Referer。
+    /// 没有原始 Referer 时，同源跳转保留上一跳的路径和查询参数。
     #[tokio::test]
     async fn captured_cookies_win_across_requests_and_referer_falls_back() {
         fn route(seen: &Seen, _: u16) -> String {
             match seen.path.as_str() {
                 "/login" => response("200 OK", "Set-Cookie: sid=old; Path=/\r\n", ""),
-                "/dl" => redirect("302 Found", "/file", ""),
+                "/dl?token=signed" => redirect("302 Found", "/file", ""),
                 _ => response("200 OK", "", "ok"),
             }
         }
@@ -1199,13 +1197,14 @@ mod tests {
             cookies: "sid=fresh".to_string(),
             ..RequestSpec::empty_get()
         };
-        build_request(&client, &format!("{base}/dl"), reqwest::Method::GET, &fresh)
+        let signed_url = format!("{base}/dl?token=signed");
+        build_request(&client, &signed_url, reqwest::Method::GET, &fresh)
             .send()
             .await
             .unwrap();
         let seen = hops(&log);
         let file = &seen[2];
         assert_eq!(file.header("cookie"), Some("sid=fresh"));
-        assert_eq!(file.header("referer"), Some(format!("{base}/dl").as_str()));
+        assert_eq!(file.header("referer"), Some(signed_url.as_str()));
     }
 }

@@ -193,7 +193,7 @@ export function carryAcrossRedirect(
   });
 }
 
-/** 响应/结束事件可能在很晚才到达；缺失的非 GET 首跳从后续事件无法恢复。 */
+/** 晚到的 GET 仍须参与歧义判定；缺失的首跳和非 GET 请求体不能从后续事件恢复。 */
 export function observeRequestHop(
   cache: RequestRecordCache, requestId: string, url: string, method: string, now: number,
 ): void {
@@ -202,9 +202,10 @@ export function observeRequestHop(
   const record = cache.get(requestId);
   if (record?.url === url && record.method === method) {
     cache.set(requestId, { ...record, ts: now });
-  } else if (method !== "GET") {
+  } else {
     cache.set(requestId, {
-      requestId, firstUrl: record?.firstUrl, url, method, ts: now, bodyUnavailable: true, consumed: record?.consumed,
+      requestId, firstUrl: record?.firstUrl, url, method, ts: now,
+      bodyUnavailable: method !== "GET", consumed: record?.consumed,
     });
   }
 }

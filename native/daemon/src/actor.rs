@@ -524,6 +524,10 @@ pub enum MaintenanceEvent {
         outcome: Box<fluxdown_engine::download_manager::TaskEditOutcome>,
         ack: oneshot::Sender<Result<ActorResult, ActorError>>,
     },
+    TaskUrlChangeDone {
+        outcome: Box<fluxdown_engine::download_manager::TaskUrlChangeOutcome>,
+        ack: oneshot::Sender<Result<ActorResult, ActorError>>,
+    },
 }
 
 /// 一次 `daemon.task.moveStorage` 请求（等待下载循环退出期间在 actor 与定时重试之间往返）。
@@ -1316,6 +1320,33 @@ async fn dispatch_operation(
                 }
             });
         }
+        ActorOperation::ChangeTaskUrl { task_id, url } => {
+            match engine.manager.begin_task_url_change(&task_id, &url).await {
+                Ok(Some(job)) => {
+                    let maintenance_tx = maintenance_tx.clone();
+                    tokio::spawn(async move {
+                        match job.await {
+                            Ok(outcome) => {
+                                if maintenance_tx
+                                    .send(MaintenanceEvent::TaskUrlChangeDone {
+                                        outcome: Box::new(outcome),
+                                        ack,
+                                    })
+                                    .is_err()
+                                {
+                                    tracing::debug!("daemon actor closed before URL change commit");
+                                }
+                            }
+                            Err(error) => {
+                                task_edit::reply(ack, Err(ActorError::Operation(error.to_string())))
+                            }
+                        }
+                    });
+                }
+                Ok(None) => task_edit::reply(ack, Ok(ActorResult::Unit)),
+                Err(error) => task_edit::reply(ack, Err(ActorError::Operation(error))),
+            }
+        }
         ActorOperation::MoveTaskStorage { task_id, save_dir } => {
             // 非 BT 任务（HTTP / FTP / eD2K / HLS…）走统一编辑的搬移：同一套
             // 「停写入 → 复制发布 → 落库 → 删源」与中断恢复日志。
@@ -1827,11 +1858,6 @@ async fn execute_operation(
                 "file-clear-pending" => ActorError::TaskFileClearPending,
                 _ => ActorError::Operation(error),
             })?,
-        ActorOperation::ChangeTaskUrl { task_id, url } => engine
-            .manager
-            .change_task_url(&task_id, &url)
-            .await
-            .map_err(ActorError::Operation)?,
         ActorOperation::SetTaskSegments { task_id, segments } => {
             let updated = engine
                 .manager
@@ -2212,6 +2238,7 @@ async fn execute_operation(
         | ActorOperation::WebhookTest { .. }
         | ActorOperation::TestProxy { .. }
         | ActorOperation::MeasureRoutes { .. }
+        | ActorOperation::ChangeTaskUrl { .. }
         | ActorOperation::MoveTaskStorage { .. } => unreachable!("handled off actor"),
         ActorOperation::EditTask(_) => {
             return Err(ActorError::Operation(
@@ -2471,6 +2498,15 @@ async fn commit_maintenance(
                 .await
                 .map(|()| ActorResult::Unit)
                 .map_err(task_edit::edit_error);
+            task_edit::reply(ack, result);
+        }
+        MaintenanceEvent::TaskUrlChangeDone { outcome, ack } => {
+            let result = engine
+                .manager
+                .finish_task_url_change(*outcome)
+                .await
+                .map(|()| ActorResult::Unit)
+                .map_err(ActorError::Operation);
             task_edit::reply(ack, result);
         }
     }

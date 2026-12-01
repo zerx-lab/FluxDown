@@ -693,6 +693,8 @@ pub struct RequestSpec {
     pub captured_body_origin: Option<std::sync::Arc<reqwest::Url>>,
     /// 已持久化的浏览器请求方法，但重启后内存事务已丢失。
     pub missing_browser_body: bool,
+    /// 本次请求替换了旧事务，不能继承旧检查点的字节、大小或验证器。
+    pub discard_http_checkpoint: bool,
     /// 插件锁定的 UA / Referer：自适应改写（换 UA、补 Referer、质询脱困）跳过被锁字段。
     pub pins: RequestPins,
     /// 按站点附加的请求头（插件下发，不落库）。
@@ -4169,39 +4171,43 @@ pub(crate) async fn run_download_mode(mut params: DownloadParams, html_only: boo
                 transport_failure = ?crate::net_failure::classify_download_error(&e),
                 "HTTP transfer attempt failed"
             );
-            if let Err(db_error) = params
+            let failed = match params
                 .db
-                .update_task_status(&params.task_id, 4, &full_msg)
+                .record_worker_status(&params.task_id, 4, &full_msg, &params.cancel_token)
                 .await
             {
-                crate::logger::report_error(
-                    "http-download",
-                    "persist terminal error status",
-                    &db_error,
-                );
-            }
-
-            // Preserve actual progress from DB so the UI doesn't jump back to 0%.
-            let (dl, total) = match params.db.load_task_by_id(&params.task_id).await {
-                Ok(Some(t)) => {
-                    // checksum 失败 → 字节已全部下载，进度应显示 100%。
-                    // 其他错误 → 保留 DB 中实际已下载量，防止 UI 回跳至 0%。
-                    let dl = if is_checksum_fail {
-                        t.total_bytes
-                    } else {
-                        t.downloaded_bytes
-                    };
-                    (dl, t.total_bytes)
-                }
-                other => {
-                    log_info!(
-                        "[download] task {} warning: failed to read progress from DB: {:?}",
-                        task_id_log,
-                        other.err()
+                Ok(Some(task)) => Some(task),
+                Ok(None) => return,
+                Err(db_error) => {
+                    crate::logger::report_error(
+                        "http-download",
+                        "persist terminal error status",
+                        &db_error,
                     );
-                    (0, 0)
+                    if params.cancel_token.is_cancelled() {
+                        return;
+                    }
+                    params
+                        .db
+                        .load_task_by_id(&params.task_id)
+                        .await
+                        .ok()
+                        .flatten()
                 }
             };
+
+            // 使用状态仲裁时的快照；持久化失败仍上报下载错误，但不能覆盖暂停。
+            let (dl, total) = failed.map_or((0, 0), |task| {
+                let total = task.total_bytes;
+                (
+                    if is_checksum_fail {
+                        total
+                    } else {
+                        task.downloaded_bytes
+                    },
+                    total,
+                )
+            });
             if params
                 .progress_tx
                 .send(ProgressUpdate {
@@ -4398,6 +4404,7 @@ async fn replace_http_partial(
     total_bytes: i64,
     etag: &str,
     last_modified: &str,
+    checkpoint: (&str, bool),
 ) -> Result<File, DownloadError> {
     if !tokio::fs::symlink_metadata(dest).await?.is_file() {
         return Err(std::io::Error::other("HTTP checkpoint is not a regular file").into());
@@ -4419,7 +4426,15 @@ async fn replace_http_partial(
     };
     drop(file);
     if let Err(error) = db
-        .commit_http_partial_swap(task_id, dest, name, total_bytes, etag, last_modified)
+        .commit_http_partial_swap(
+            task_id,
+            dest,
+            name,
+            total_bytes,
+            etag,
+            last_modified,
+            Some(checkpoint),
+        )
         .await
     {
         // 数据库断连返回错误前，事务可能已经提交。
@@ -4481,6 +4496,8 @@ pub(crate) async fn recover_http_partial_swap(db: &Db, task_id: &str) -> Result<
     if let Some(dest) = db.pending_http_partial_swap(task_id).await? {
         let dest = Path::new(&dest);
         let _guard = TempFileGuard::acquire(dest, task_id).await?;
+        #[cfg(test)]
+        test_support::wait_http_swap_recovery(dest).await;
         finish_http_partial_swap(db, task_id, dest).await?;
     }
     Ok(())
@@ -4517,21 +4534,20 @@ fn http_restart_dir(save_dir: &Path, task_id: &str) -> PathBuf {
     save_dir.join(format!(".fluxdown-restart-{key}"))
 }
 
-pub(crate) async fn clean_http_restart_for_task(save_dir: &Path, task_id: &str) {
-    let dir = http_restart_dir(save_dir, task_id);
-    if let Err(error) = clean_http_restart_staging(&dir).await {
-        tracing::warn!(task_id, path = %dir.display(), %error, "clean HTTP staging directory");
-    }
+pub(crate) async fn clean_http_restart_for_task(
+    save_dir: &Path,
+    task_id: &str,
+) -> Result<(), DownloadError> {
+    clean_http_restart_staging(&http_restart_dir(save_dir, task_id))
+        .await
+        .map_err(DownloadError::from)
 }
 
 async fn clean_http_restart_staging(dir: &Path) -> std::io::Result<()> {
     match tokio::fs::symlink_metadata(dir).await {
         Ok(meta) if meta.is_dir() => {}
-        Ok(_) => {
-            return Err(std::io::Error::other(
-                "HTTP staging path is not a directory",
-            ));
-        }
+        // 未登记的非目录路径不是本任务暂存，不能删掉占位文件或符号链接。
+        Ok(_) => return Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     }
@@ -4570,7 +4586,13 @@ async fn run_download_inner(
     };
 
     // Transition to status=5 (preparing) — probing server, resolving file info
-    p.db.update_task_status(&p.task_id, 5, "").await?;
+    if p.db
+        .record_worker_status(&p.task_id, 5, "", &p.cancel_token)
+        .await?
+        .is_none()
+    {
+        return Err(DownloadError::Cancelled);
+    }
     if p.progress_tx
         .send(ProgressUpdate {
             task_id: p.task_id.clone(),
@@ -4867,15 +4889,21 @@ async fn run_download_inner(
     output::ensure_parent(&temp_path).await?;
     // Keep ownership through mode changes, stale-data cleanup, verification and final rename.
     let _temp_file_guard = TempFileGuard::acquire(&temp_path, &p.task_id).await?;
-    clean_http_restart_for_task(&save_dir, &p.task_id).await;
+    clean_http_restart_for_task(&save_dir, &p.task_id).await?;
 
     // Prepare 可能为非 GET 替换请求关闭续传，但保留旧残片；
     // 替换内容可写入之前也必须保留旧元数据。
-    let replacement_name = if !p.spec.is_get_like() && tokio::fs::try_exists(&temp_path).await? {
+    let replacement_name = if (!p.spec.is_get_like() || p.spec.discard_http_checkpoint)
+        && tokio::fs::try_exists(&temp_path).await?
+    {
         Some(actual_name.as_str())
     } else {
         None
     };
+    if replacement_name.is_none() {
+        p.db.set_http_checkpoint_endpoint(&p.task_id, &p.url, p.spec.is_get_like())
+            .await?;
+    }
     if replacement_name.is_none()
         && p.hint_file_size != 0
         && !p.is_resume
@@ -4925,6 +4953,10 @@ async fn run_download_inner(
     // because there is no prior state to protect.
     let mut effective_total_bytes = if replacement_name.is_some() {
         info.total_bytes
+    } else if p.spec.discard_http_checkpoint {
+        p.db.update_task_file_info(&p.task_id, &actual_name, info.total_bytes)
+            .await?;
+        info.total_bytes
     } else if p.is_resume {
         let (effective, updated) =
             p.db.update_task_file_info_resume(&p.task_id, &actual_name, info.total_bytes)
@@ -4957,7 +4989,11 @@ async fn run_download_inner(
     // advertise Accept-Ranges on the real GET (not HEAD).  If we have existing
     // segment rows in the DB the server clearly supported Range previously, so
     // trust that history and keep multi-segment mode.
-    let effective_supports_range = if p.is_resume && !info.supports_range {
+    let effective_supports_range = if p.is_resume
+        && !p.spec.discard_http_checkpoint
+        && replacement_name.is_none()
+        && !info.supports_range
+    {
         let existing_segs = p.db.load_segments(&p.task_id).await?;
         if !existing_segs.is_empty() {
             log_info!(
@@ -4979,7 +5015,9 @@ async fn run_download_inner(
     //   • 续传：用【首次下载时存的原值】而非本次重新 probe 的值，与 Range 响应
     //     的 validator 做后验比对。这样即使两次会话间文件被同长度替换，也不会把
     //     旧前缀与新尾部静默拼接（BUG-HTTP-SINGLE-RESUME-SPLICE）。
-    let (resume_etag, resume_last_modified) = if replacement_name.is_some() {
+    let (resume_etag, resume_last_modified) = if replacement_name.is_some()
+        || p.spec.discard_http_checkpoint
+    {
         (String::new(), String::new())
     } else if p.is_resume {
         let (oe, olm) = p.db.get_task_validator(&p.task_id).await?;
@@ -5014,7 +5052,13 @@ async fn run_download_inner(
         return Err(DownloadError::Cancelled);
     }
 
-    p.db.update_task_status(&p.task_id, 1, "").await?;
+    if p.db
+        .record_worker_status(&p.task_id, 1, "", &p.cancel_token)
+        .await?
+        .is_none()
+    {
+        return Err(DownloadError::Cancelled);
+    }
 
     // Immediately notify the host: status=1 with resolved file name & total size.
     // For resume tasks, send persisted downloaded bytes as baseline so speed
@@ -5062,11 +5106,12 @@ async fn run_download_inner(
     // reused below both for the "auto" segment-count reuse and to decide
     // whether a forced single-connection resume must still go through the
     // multi-segment coordinator instead of discarding existing progress.
-    let existing_segment_rows = if p.is_resume {
-        p.db.load_segments(&p.task_id).await?
-    } else {
-        Vec::new()
-    };
+    let existing_segment_rows =
+        if p.is_resume && !p.spec.discard_http_checkpoint && replacement_name.is_none() {
+            p.db.load_segments(&p.task_id).await?
+        } else {
+            Vec::new()
+        };
 
     // Dynamic segment calculation when user chose "auto" (segment_count <= 0).
     let mut segments = if requested_segments <= 0 {
@@ -5121,7 +5166,9 @@ async fn run_download_inner(
         && !html_only
         && effective_total_bytes > 1_048_576
         && (segments > 1 || resume_has_segments)
-        && p.spec.is_get_like();
+        && p.spec.is_get_like()
+        && replacement_name.is_none()
+        && !p.spec.discard_http_checkpoint;
     if !p.spec.is_get_like() {
         log_info!(
             "[download] task {} method={:?} → forcing single-stream (non-GET cannot use Range/multi-segment)",
@@ -5389,7 +5436,7 @@ async fn run_download_inner(
         // 与 RangeNotSupported 回退路径一致地清理：删除 DB segment 行 + 删除预分配
         // 的临时文件，使 download_single 从 existing_len=0 的干净状态开始，无损坏风险。
         // 非 GET 在响应通过检查、即将写入时才废弃原检查点。
-        if p.is_resume && spec_ref.current().is_get_like() {
+        if p.is_resume && spec_ref.current().is_get_like() && replacement_name.is_none() {
             let existing_segs = p.db.load_segments(&p.task_id).await?;
             if !existing_segs.is_empty() {
                 log_info!(
@@ -5569,6 +5616,11 @@ async fn run_download_inner(
             }
         }
     };
+    if effective_total_bytes <= 0 {
+        // 完成状态可先于进度帧被读取；未知长度也须先落库真实大小。
+        p.db.update_task_total_bytes(&p.task_id, actual_total)
+            .await?;
+    }
 
     // 注：旧版本会在此处读取 DB 中可能被 download_single / do_segment 更新过
     // 的"更好的文件名"（来自 GET 响应的 Content-Disposition），并再次 dedup
@@ -6067,6 +6119,7 @@ async fn download_single(
     let mut last_modified_baseline = expected_last_modified.to_string();
     // 最近一次从 0 服务的响应所锁存的 Last-Modified，随最终结果带回调用方。
     let mut latched_last_modified: Option<String> = None;
+    let mut replacement_name = replacement_name;
     loop {
         let mut result = download_single_once(
             task_id,
@@ -6088,6 +6141,7 @@ async fn download_single(
             replacement_name,
         )
         .await?;
+        replacement_name = None;
         if result.latched_last_modified.is_some() {
             latched_last_modified = result.latched_last_modified.take();
             if capped {
@@ -6313,6 +6367,7 @@ async fn download_single_once(
     if !spec.html_only
         && used.is_get_like()
         && is_resume
+        && replacement_name.is_none()
         && !clean_boundary
         && total_bytes > 0
         && physical_existing_len == total_bytes
@@ -6350,6 +6405,7 @@ async fn download_single_once(
         && supports_range
         && !use_held
         && physical_existing_len > 0
+        && (replacement_name.is_none() || clean_boundary)
         && (total_bytes == 0 || physical_existing_len < total_bytes);
     // 紧接着上一个有界窗口干净 EOF 的续传点无需回退到检查点：数据已完整落盘。
     // 只有连接中断留下的不确定尾部才向下对齐。
@@ -6734,6 +6790,7 @@ async fn download_single_once(
                 total_bytes,
                 etag,
                 latched_last_modified.as_deref().unwrap_or(""),
+                (url, used.is_get_like()),
             )
             .await?
         } else if let Some(db) = checkpoint {
@@ -6753,6 +6810,8 @@ async fn download_single_once(
                 .open(dest)
                 .await?;
             db.record_http_partial(task_id, output::file_name(dest)?)
+                .await?;
+            db.set_http_checkpoint_endpoint(task_id, url, used.is_get_like())
                 .await?;
             raw_file.set_len(0).await?;
             raw_file
@@ -7112,6 +7171,44 @@ pub(crate) mod test_support {
 
     use super::DownloadParams;
     use crate::intercept::{InterceptStage, InterceptorEntry, TaskInterceptor};
+
+    type HttpSwapGate = (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    );
+    static HTTP_SWAP_GATES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, HttpSwapGate>>,
+    > = std::sync::OnceLock::new();
+
+    pub(crate) fn hold_http_swap_recovery(
+        path: std::path::PathBuf,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        HTTP_SWAP_GATES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(path, (entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    pub(super) async fn wait_http_swap_recovery(path: &std::path::Path) {
+        let gate = HTTP_SWAP_GATES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(path);
+        if let Some((entered, release)) = gate {
+            // 关闭门闩也释放恢复流程，避免测试结束后留下后台任务。
+            if entered.send(()).is_ok() {
+                let _ = release.await;
+            }
+        }
+    }
 
     /// 构造最小 `DownloadParams`（内存库已插入同名任务，进度通道自动排空）。
     pub(crate) async fn params_with_interceptor(
@@ -11763,7 +11860,7 @@ mod single_resume_tests {
             )
             .await
             .unwrap();
-            db.commit_http_partial_swap("t1", &dest, "f.bin", 3, "", "")
+            db.commit_http_partial_swap("t1", &dest, "f.bin", 3, "", "", None)
                 .await
                 .unwrap();
             if renamed {
@@ -11934,5 +12031,67 @@ mod single_resume_tests {
         let (res, on_disk) = resume(1, &full, full.len() as i64, true).await;
         res.unwrap();
         assert_eq!(on_disk, full);
+    }
+
+    #[tokio::test]
+    async fn paused_http_swap_recovery_preserves_pause_on_success_and_failure() {
+        for missing in [false, true] {
+            let dir =
+                std::env::temp_dir().join(format!("fluxdown_paused_swap_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let mut params = super::test_support::params_with_interceptor(
+                "http://127.0.0.1:1/f.bin",
+                crate::intercept::noop(),
+            )
+            .await
+            .unwrap();
+            let db = params.db.clone();
+            let task_id = params.task_id.clone();
+            params.save_dir = dir.to_str().unwrap().to_owned();
+            params.is_resume = true;
+            let dest = dir.join("f.bin.fdownloading");
+            std::fs::write(&dest, b"old bytes").unwrap();
+            let (staging, staged) = super::http_partial_swap_paths(&dest, &task_id);
+            std::fs::create_dir(&staging).unwrap();
+            if !missing {
+                std::fs::write(&staged, b"").unwrap();
+            }
+            db.commit_http_partial_swap(&task_id, &dest, "f.bin", 3, "", "", None)
+                .await
+                .unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            params.progress_tx = tx;
+            let cancel = params.cancel_token.clone();
+            let (entered, release) = super::test_support::hold_http_swap_recovery(dest.clone());
+            let worker = tokio::spawn(super::run_download_mode(params, false));
+            // 已取得检查点文件租约、正要恢复磁盘内容时暂停，而非仅等待数据库查询。
+            entered.await.unwrap();
+            cancel.cancel();
+            db.update_task_status(&task_id, 2, "").await.unwrap();
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            let task = db.load_task_by_id(&task_id).await.unwrap().unwrap();
+            let pending = db.pending_http_partial_swap(&task_id).await.unwrap();
+            let contents = std::fs::read(&dest).unwrap();
+            let mut statuses = Vec::new();
+            while let Ok(update) = rx.try_recv() {
+                statuses.push(update.status);
+            }
+            db.pool().close().await;
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(task.status, 2);
+            assert!(task.error_message.is_empty());
+            assert!(
+                statuses.is_empty(),
+                "paused worker emitted statuses: {statuses:?}"
+            );
+            if missing {
+                assert!(pending.is_some());
+                assert_eq!(contents, b"old bytes");
+            } else {
+                assert!(pending.is_none());
+                assert!(contents.is_empty());
+            }
+        }
     }
 }

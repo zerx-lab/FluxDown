@@ -47,6 +47,7 @@ const HTML_PATH: &str = "/share";
 const DIRECT_HTML_PATH: &str = "/page.html";
 const HTML_BODY: &[u8] = b"<!doctype html><p>Shared file</p>";
 const CHECKSUM: &str = "sha256=0000000000000000000000000000000000000000000000000000000000000000";
+const CHUNKED_FALLBACK_BODY: &[u8] = b"new";
 
 /// Read the request line, complete body, and headers.
 async fn read_request(stream: &mut TcpStream) -> Option<(String, String, String, String)> {
@@ -175,6 +176,20 @@ async fn serve(mut stream: TcpStream, server: Arc<Server>) {
         response
     } else if path == PLAIN_PATH && method == "GET" {
         zip_response(ZIP_BODY)
+    } else if path == "/first.bin" && method == "GET" {
+        zip()
+    } else if matches!(path.as_str(), "/video.m3u8" | "/short.bin")
+        && matches!(method.as_str(), "GET" | "HEAD")
+    {
+        let mut response = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+            Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            .to_vec();
+        if method == "GET" {
+            response.extend_from_slice(format!("{:x}\r\n", CHUNKED_FALLBACK_BODY.len()).as_bytes());
+            response.extend_from_slice(CHUNKED_FALLBACK_BODY);
+            response.extend_from_slice(b"\r\n0\r\n\r\n");
+        }
+        response
     } else if matches!(
         path.as_str(),
         MISLEADING_HLS_PATH | RENEWED_HLS_FALLBACK_PATH
@@ -841,6 +856,214 @@ async fn install_prepare(h: &Harness, script: &str) {
         .await
         .unwrap();
     pm.set_enabled(&plugin, true).await.unwrap();
+}
+
+#[cfg(feature = "plugins")]
+async fn install_fixture_resolver(h: &Harness, identity: &str, result: serde_json::Value) {
+    let src = h.work_dir.join(identity);
+    tokio::fs::create_dir(&src).await.unwrap();
+    let manifest = serde_json::json!({
+        "identity": identity,
+        "name": "Fixture resolver",
+        "version": "1.0.0",
+        "resolvers": [{ "match": { "urls": ["https://original.invalid/*"] }, "entry": "resolve.js" }],
+    });
+    tokio::fs::write(src.join("manifest.json"), manifest.to_string())
+        .await
+        .unwrap();
+    tokio::fs::write(
+        src.join("resolve.js"),
+        format!("globalThis.resolve = () => ({result});"),
+    )
+    .await
+    .unwrap();
+    h.engine
+        .manager
+        .plugin_manager()
+        .unwrap()
+        .install_from_dir(&src)
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "plugins")]
+async fn resume_with_fixture_resolver(
+    h: &mut Harness,
+    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<
+        fluxdown_engine::download_manager::ResolveOutcome,
+    >,
+    task_id: &str,
+) {
+    h.engine.manager.resume_task(task_id).await;
+    let outcome = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("resolver deadline")
+        .expect("resolver outcome");
+    h.engine.manager.on_resolve_ready(outcome).await;
+}
+
+#[cfg(feature = "plugins")]
+#[tokio::test(flavor = "current_thread")]
+async fn changed_resolver_endpoint_classifies_real_hls_after_http_checkpoint() {
+    let mut h = Harness::new("resolver_http_to_hls").await;
+    let addr = h.addr;
+    install_fixture_resolver(
+        &h,
+        "http@fixture",
+        serde_json::json!({
+            "url": format!("http://{addr}/first.bin"),
+            "ephemeral": true,
+            "totalBytes": ZIP_BODY.len(),
+        }),
+    )
+    .await;
+    let id = h
+        .engine
+        .manager
+        .create_task(NewTaskSpec {
+            url: "https://original.invalid/link".into(),
+            file_name: "original.ts".into(),
+            segments: 1,
+            ..h.spec(None, true)
+        })
+        .await
+        .unwrap();
+    h.engine.manager.set_max_auto_retries(0);
+    h.server.truncate_next_zip.store(true, Ordering::SeqCst);
+    let mut resolver = h.engine.manager.take_resolve_rx().unwrap();
+    resume_with_fixture_resolver(&mut h, &mut resolver, &id).await;
+    let stopped = h.finish(&id).await;
+    assert_eq!(stopped.status, 4);
+    assert_eq!(h.requests(), ["GET /first.bin"]);
+    assert!(
+        h.work_dir
+            .join(format!("{}.fdownloading", stopped.file_name))
+            .is_file(),
+        "first resolver must leave a real HTTP checkpoint"
+    );
+
+    install_fixture_resolver(
+        &h,
+        "hls@fixture",
+        serde_json::json!({ "url": format!("http://{addr}/stream.m3u8") }),
+    )
+    .await;
+    h.engine
+        .db
+        .set_task_resolver(&id, "hls@fixture")
+        .await
+        .unwrap();
+    let mut h = h.restart_engine().await;
+    h.engine.manager.set_max_auto_retries(0);
+    let mut resolver = h.engine.manager.take_resolve_rx().unwrap();
+    h.clear_requests();
+    resume_with_fixture_resolver(&mut h, &mut resolver, &id).await;
+    let complete = h.finish(&id).await;
+    assert_eq!(complete.status, 3, "{}", complete.error_message);
+    assert_eq!(h.output(&complete).await, b"inithls video");
+    let requests = h.requests();
+    assert!(
+        requests.contains(&"GET /stream.m3u8".into()),
+        "{requests:?}"
+    );
+    assert!(requests.contains(&"GET /hls-video".into()), "{requests:?}");
+    h.cleanup().await;
+}
+
+#[cfg(feature = "plugins")]
+#[tokio::test(flavor = "current_thread")]
+async fn resolver_get_replaces_full_unpublished_post_checkpoint() {
+    use fluxdown_engine::downloader::TEMP_EXT;
+
+    let mut h = Harness::new("resolver_post_to_get").await;
+    let addr = h.addr;
+    install_fixture_resolver(
+        &h,
+        "bodyless@fixture",
+        serde_json::json!({
+            "url": format!("http://{addr}/short.bin"),
+            "request": { "method": "GET", "ephemeral": true },
+        }),
+    )
+    .await;
+    let spec = NewTaskSpec {
+        url: "https://original.invalid/link".into(),
+        segments: 1,
+        ..h.spec(Some("POST"), true)
+    };
+    let partial = h.work_dir.join(format!("{}{TEMP_EXT}", spec.file_name));
+    let id = h.engine.manager.create_task(spec).await.unwrap();
+    let size = ZIP_BODY.len() as i64;
+    tokio::fs::write(&partial, ZIP_BODY).await.unwrap();
+    h.engine
+        .db
+        .update_task_total_bytes(&id, size)
+        .await
+        .unwrap();
+    h.engine.db.update_task_progress(&id, size).await.unwrap();
+    let mut h = h.restart_engine().await;
+    h.engine.manager.set_max_auto_retries(0);
+    let mut resolver = h.engine.manager.take_resolve_rx().unwrap();
+    resume_with_fixture_resolver(&mut h, &mut resolver, &id).await;
+    let row = h.finish(&id).await;
+    assert_eq!(row.status, 3, "{}", row.error_message);
+    assert_eq!(h.requests(), ["GET /short.bin"]);
+    assert_eq!(h.output(&row).await, CHUNKED_FALLBACK_BODY);
+    assert!(!partial.exists());
+    h.cleanup().await;
+}
+
+#[cfg(feature = "plugins")]
+#[tokio::test(flavor = "current_thread")]
+async fn hls_fallback_prepare_new_endpoint_drops_old_size_hint() {
+    let mut h = Harness::new("hls_fallback_chunked").await;
+    install_prepare(
+        &h,
+        r#"globalThis.intercept = ctx => ctx.task.protocol === "http"
+            ? { url: ctx.request.url.replace("/video.m3u8", "/short.bin"), ephemeral: true }
+            : null;"#,
+    )
+    .await;
+    let spec = NewTaskSpec {
+        url: format!("http://{}/video.m3u8", h.addr),
+        file_name: "video.m3u8".into(),
+        hint_file_size: 1024,
+        segments: 1,
+        ..h.spec(None, false)
+    };
+    let id = h.engine.manager.create_task(spec).await.unwrap();
+    let row = h.finish(&id).await;
+    assert_eq!(row.status, 3, "{}", row.error_message);
+    assert_eq!(row.total_bytes, CHUNKED_FALLBACK_BODY.len() as i64);
+    assert_eq!(h.output(&row).await, CHUNKED_FALLBACK_BODY);
+    assert_eq!(h.requests(), ["GET /video.m3u8", "GET /short.bin"]);
+    h.cleanup().await;
+}
+
+#[cfg(feature = "plugins")]
+#[tokio::test(flavor = "current_thread")]
+async fn hls_fallback_prepare_reuses_its_own_same_name_reservation() {
+    let mut h = Harness::new("hls_fallback_same_reservation").await;
+    install_prepare(
+        &h,
+        r#"globalThis.intercept = ctx => ctx.task.protocol === "http"
+            ? { fileName: "video.ts" } : null;"#,
+    )
+    .await;
+    let spec = NewTaskSpec {
+        url: format!("http://{}/video.m3u8", h.addr),
+        file_name: "video.m3u8".into(),
+        hint_file_size: CHUNKED_FALLBACK_BODY.len() as i64,
+        segments: 1,
+        ..h.spec(None, false)
+    };
+    let id = h.engine.manager.create_task(spec).await.unwrap();
+    let row = h.finish(&id).await;
+    assert_eq!(row.status, 3, "{}", row.error_message);
+    assert_eq!(row.file_name, "video.ts");
+    assert_eq!(h.output(&row).await, CHUNKED_FALLBACK_BODY);
+    assert!(!h.work_dir.join("video (1).ts").exists());
+    h.cleanup().await;
 }
 
 #[cfg(feature = "plugins")]

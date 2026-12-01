@@ -36,6 +36,8 @@ pub enum DbError {
     InvalidConfig(String),
     #[error("invalid task activity query: {0}")]
     InvalidActivityQuery(&'static str),
+    #[error("http-partial-swap-pending")]
+    HttpPartialSwapPending,
 }
 
 /// 原子配置补丁失败。
@@ -205,6 +207,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     orig_last_modified TEXT NOT NULL DEFAULT '',
     audio_url TEXT NOT NULL DEFAULT '',
     http_partial_name TEXT NOT NULL DEFAULT '',
+    http_checkpoint_endpoint TEXT NOT NULL DEFAULT '',
+    http_checkpoint_non_get INTEGER NOT NULL DEFAULT -1,
     audio_partial_name TEXT NOT NULL DEFAULT '',
     audio_output_name TEXT NOT NULL DEFAULT '',
     file_missing INTEGER NOT NULL DEFAULT 0,
@@ -517,6 +521,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     orig_last_modified TEXT NOT NULL DEFAULT '',
     audio_url TEXT NOT NULL DEFAULT '',
     http_partial_name TEXT NOT NULL DEFAULT '',
+    http_checkpoint_endpoint TEXT NOT NULL DEFAULT '',
+    http_checkpoint_non_get INTEGER NOT NULL DEFAULT -1,
     audio_partial_name TEXT NOT NULL DEFAULT '',
     audio_output_name TEXT NOT NULL DEFAULT '',
     file_missing INTEGER NOT NULL DEFAULT 0,
@@ -1690,12 +1696,19 @@ impl Db {
             .await?;
         for column in [
             "http_partial_name",
+            "http_checkpoint_endpoint",
             "audio_partial_name",
             "audio_output_name",
         ] {
             self.add_column_if_missing("tasks", column, "TEXT NOT NULL DEFAULT ''")
                 .await?;
         }
+        self.add_column_if_missing(
+            "tasks",
+            "http_checkpoint_non_get",
+            "INTEGER NOT NULL DEFAULT -1",
+        )
+        .await?;
         // 任务请求上下文（cookies/referrer/extra_headers JSON）持久化：resume
         // 时恢复鉴权上下文。鉴权站点（cookie+token 双因子的 fnOS、带
         // Authorization 的私有服务）没有它们 resume 必然 4xx。
@@ -2237,16 +2250,18 @@ impl Db {
         Ok((original, multi != 0))
     }
 
-    pub(crate) async fn record_worker_failure(
+    pub(crate) async fn record_worker_status(
         &self,
         id: &str,
+        status: i32,
         message: &str,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<Option<TaskInfo>, DbError> {
         let mut tx = self.begin_write().await?;
         let row = sqlx::query(
-            "UPDATE tasks SET status = 4, error_message = $1 WHERE id = $2 RETURNING *",
+            "UPDATE tasks SET status = $1, error_message = $2 WHERE id = $3 RETURNING *",
         )
+        .bind(status)
         .bind(message)
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -2649,7 +2664,8 @@ impl Db {
                  src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0,
                  error_message = '', completed_at = '', file_hash = '', exists_decision = '',
                  orig_etag = '', orig_last_modified = '', range_verified = 1,
-                 http_partial_name = '', audio_partial_name = '', audio_output_name = ''
+                 http_partial_name = '', http_checkpoint_endpoint = '', http_checkpoint_non_get = -1,
+                 audio_partial_name = '', audio_output_name = ''
              WHERE id = $1 AND status = 3 AND file_missing IN (1, 2)",
         )
         .bind(id)
@@ -3694,6 +3710,52 @@ impl Db {
         Ok(())
     }
 
+    /// 不持久化签名查询串或 URL 中的凭据；查询串刷新不改变端点身份。
+    pub(crate) fn http_checkpoint_endpoint(url: &str) -> String {
+        use sha2::{Digest, Sha256};
+
+        let Ok(mut url) = reqwest::Url::parse(url) else {
+            return String::new();
+        };
+        url.set_query(None);
+        url.set_fragment(None);
+        hex::encode(Sha256::digest(url.as_str().as_bytes()))
+    }
+
+    pub(crate) async fn load_http_resume_request(
+        &self,
+        task_id: &str,
+    ) -> Result<(String, String, Option<bool>), DbError> {
+        let (request_method, endpoint, non_get): (String, String, i32) = sqlx::query_as(
+            "SELECT request_method, http_checkpoint_endpoint, http_checkpoint_non_get FROM tasks WHERE id = $1",
+        )
+        .bind(task_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((
+            request_method,
+            endpoint,
+            (non_get >= 0).then_some(non_get != 0),
+        ))
+    }
+
+    pub(crate) async fn set_http_checkpoint_endpoint(
+        &self,
+        task_id: &str,
+        url: &str,
+        is_get_like: bool,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE tasks SET http_checkpoint_endpoint = $1, http_checkpoint_non_get = $2 WHERE id = $3",
+        )
+        .bind(Self::http_checkpoint_endpoint(url))
+        .bind(i32::from(!is_get_like))
+        .bind(task_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// 在同一事务中持久化新检查点与待换入文件记录。
     pub(crate) async fn commit_http_partial_swap(
         &self,
@@ -3703,6 +3765,7 @@ impl Db {
         total_bytes: i64,
         etag: &str,
         last_modified: &str,
+        checkpoint: Option<(&str, bool)>,
     ) -> Result<(), DbError> {
         let partial_name = crate::output::file_name(destination)
             .map_err(|error| DbError::InvalidConfig(error.to_string()))?;
@@ -3714,10 +3777,17 @@ impl Db {
             .bind(task_id)
             .execute(&mut *tx)
             .await?;
+        let (endpoint, non_get) = checkpoint
+            .map(|(url, is_get_like)| {
+                (Self::http_checkpoint_endpoint(url), i32::from(!is_get_like))
+            })
+            .unzip();
         let updated = sqlx::query(
             "UPDATE tasks SET http_partial_name = $1, file_name = $2, total_bytes = $3,
                  orig_etag = $4, orig_last_modified = $5, range_verified = 0, source_changed = 0,
-                 downloaded_bytes = 0, src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0
+                 downloaded_bytes = 0, src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0,
+                 http_checkpoint_endpoint = COALESCE($7, http_checkpoint_endpoint),
+                 http_checkpoint_non_get = COALESCE($8, http_checkpoint_non_get)
              WHERE id = $6",
         )
         .bind(partial_name)
@@ -3726,6 +3796,8 @@ impl Db {
         .bind(etag)
         .bind(last_modified)
         .bind(task_id)
+        .bind(endpoint)
+        .bind(non_get)
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() == 0 {
@@ -5896,18 +5968,23 @@ impl Db {
         file_name: &str,
         total_bytes: i64,
         category_route: &str,
+        resolver_item: &str,
     ) -> Result<(), DbError> {
+        let mut tx = self.begin_write().await?;
+        self.guard_http_partial_path(&mut tx, id).await?;
         sqlx::query(
             "UPDATE tasks SET save_dir = $1, file_name = $2, total_bytes = $3, checksum = '', \
-             category_route = $4 WHERE id = $5",
+             category_route = $4, resolver_item = $5 WHERE id = $6",
         )
         .bind(save_dir)
         .bind(file_name)
         .bind(total_bytes)
         .bind(category_route)
+        .bind(resolver_item)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -5956,6 +6033,29 @@ impl Db {
         Ok(())
     }
 
+    /// 锁住母任务行后读取换入日志，与登记待换入文件的事务串行。
+    async fn guard_http_partial_path(
+        &self,
+        tx: &mut sqlx::Transaction<'static, Any>,
+        task_id: &str,
+    ) -> Result<(), DbError> {
+        if self.backend == Backend::Postgres {
+            sqlx::query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE")
+                .bind(task_id)
+                .fetch_one(&mut **tx)
+                .await?;
+        }
+        let pending: Option<String> =
+            sqlx::query_scalar("SELECT destination FROM http_partial_swaps WHERE task_id = $1")
+                .bind(task_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+        if pending.is_some() {
+            return Err(DbError::HttpPartialSwapPending);
+        }
+        Ok(())
+    }
+
     /// 多条目清单裂变为任务组（外部无 UI 入口的自动裂变多条目分支，D6）：
     /// 单事务内建组行 + 改写母任务 + 批量插入兄弟任务（复制母行的队列/代理/
     /// TLS 策略/分段数/resolver 插件绑定/请求上下文列），失败整体回滚
@@ -5963,6 +6063,8 @@ impl Db {
     /// 调用方据此按 status=4 兜底，见 `on_resolve_ready`）。
     pub async fn fission_into_group(&self, spec: &FissionSpec) -> Result<(), DbError> {
         let mut tx = self.begin_write().await?;
+        self.guard_http_partial_path(&mut tx, &spec.mother_task_id)
+            .await?;
         let row = sqlx::query(
             "SELECT url, proxy_url, queue_id, ignore_tls_errors, segments, resolver_plugin_id, \
              cookies, referrer, extra_headers, queue_order, browser_original_url FROM tasks WHERE id = $1",
@@ -6676,6 +6778,7 @@ impl Db {
         }
         let updated = sqlx::query(
             "UPDATE tasks SET url = $1, source_changed = 1, request_method = '', \
+             http_checkpoint_non_get = CASE WHEN http_checkpoint_non_get < 0 AND request_method <> '' THEN 1 ELSE http_checkpoint_non_get END, \
              cookies = CASE WHEN $3 = 1 THEN '' ELSE cookies END, \
              referrer = CASE WHEN $3 = 1 THEN '' ELSE referrer END, \
              extra_headers = CASE WHEN $3 = 1 THEN '' ELSE extra_headers END, \
@@ -7995,7 +8098,7 @@ mod tests {
         .await
         .expect("insert task");
 
-        db.rewrite_task_for_item("t1", "/tmp/group/sub", "item.mp4", 12345, "")
+        db.rewrite_task_for_item("t1", "/tmp/group/sub", "item.mp4", 12345, "", "item-1")
             .await
             .expect("rewrite");
 
@@ -8008,6 +8111,7 @@ mod tests {
         assert_eq!(task.file_name, "item.mp4");
         assert_eq!(task.total_bytes, 12345);
         assert_eq!(task.checksum, "");
+        assert_eq!(db.get_task_resolver_item("t1").await.unwrap(), "item-1");
         close_test_db(&db, dir).await;
     }
 

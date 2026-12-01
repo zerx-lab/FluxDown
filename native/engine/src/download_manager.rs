@@ -907,6 +907,14 @@ fn task_url_protocol(url: &str) -> Option<&'static str> {
     }
 }
 
+/// 后台换入的结果；任务编辑凭据持有至 actor 提交或放弃换源。
+pub struct TaskUrlChangeOutcome {
+    task: TaskInfo,
+    new_url: String,
+    guard: crate::task_jobs::TaskJobGuard,
+    result: Result<(), String>,
+}
+
 /// webhook 载荷的临时文件名：探测前任务还没有 `file_name` 时，从来源 URL 推断。
 /// http(s)/ftp 取路径末段，磁力取 `dn=`；其余协议（本地哨兵等）给不出可靠名字，
 /// 返回空串。ed2k 在建任务时已从链接解析出文件名，不会走到这里。
@@ -1574,6 +1582,7 @@ struct DeleteFiles {
     file_name: String,
     /// 任务确实使用过当前路径，且没有其他保留任务登记同名路径。
     owns_partial: bool,
+    /// 若存在换入日志，普通清理不得改动它指向的目标文件。
     pending_http_partial: Option<PathBuf>,
     checksum_claim: Option<ChecksumClaim>,
     is_bt: bool,
@@ -1590,6 +1599,7 @@ struct DeleteFiles {
 struct DeferredHttpDelete {
     save_dir: String,
     partial: Option<PathBuf>,
+    pending: Option<PathBuf>,
 }
 
 /// 一个被删任务的清理作业。
@@ -1604,7 +1614,7 @@ struct DeleteCleanup {
     file_permits: Arc<Semaphore>,
 }
 
-/// 删除任务文件，返回须在删除提交后清理的 HTTP 检查点文件。
+/// 清理普通产物，保留须在成功候选集合确定后再处理的 HTTP 文件。
 async fn run_delete_cleanup(
     job: DeleteCleanup,
 ) -> Result<Option<DeferredHttpDelete>, downloader::DownloadError> {
@@ -1628,7 +1638,7 @@ async fn run_delete_cleanup(
         )
         .await?;
     }
-    if files.mode == BatchDeleteMode::Records {
+    if files.mode == BatchDeleteMode::Records && files.pending_http_partial.is_none() {
         return Ok(None);
     }
     let _permit = file_permits.acquire().await.map_err(|error| {
@@ -1647,46 +1657,153 @@ async fn run_delete_cleanup(
     Ok((!files.is_bt).then_some(DeferredHttpDelete {
         save_dir: files.save_dir,
         partial,
+        pending: files.pending_http_partial,
     }))
 }
 
-async fn clean_deleted_http_files(db: &crate::db::Db, task_id: &str, cleanup: DeferredHttpDelete) {
-    // 任务删除提交前，恢复日志可能仍需要这两个文件。
-    let DeferredHttpDelete { save_dir, partial } = cleanup;
-    if tokio::time::timeout(DELETE_FILE_CLEANUP_TIMEOUT, async {
-        if let Some(path) = partial {
-            let result = async {
-                let _lease = crate::temp_file_guard::TempFileGuard::acquire(&path, task_id).await?;
-                let name = crate::output::file_name(&path)?;
-                if !file_name_claimed_by_others(db, &save_dir, name, &[]).await
-                    && !file_name_claimed_by_others(db, &save_dir, cleanup_base_name(name), &[])
-                        .await
-                {
-                    tokio::fs::remove_file(&path).await?;
-                }
-                Ok::<_, downloader::DownloadError>(())
-            }
-            .await;
-            match result {
-                Ok(()) => {}
-                Err(downloader::DownloadError::Io(error)) if path_is_absent(&error) => {}
-                Err(error) => crate::logger::report_warning(
-                    "download-manager",
-                    "remove deleted task's HTTP checkpoint",
-                    &error,
-                ),
+async fn clean_deleted_http_files(
+    db: &Db,
+    task_id: &str,
+    cleanup: DeferredHttpDelete,
+    excluded: &HashSet<String>,
+    cancel: &CancellationToken,
+) -> Result<(), downloader::DownloadError> {
+    let DeferredHttpDelete {
+        save_dir,
+        partial,
+        pending,
+    } = cleanup;
+    if cancel.is_cancelled() {
+        return Err(downloader::DownloadError::Cancelled);
+    }
+    if let Some(pending) = pending {
+        let name = crate::output::file_name(&pending)?;
+        let directory = pending
+            .parent()
+            .and_then(Path::to_str)
+            .ok_or_else(|| std::io::Error::other("invalid HTTP checkpoint directory"))?;
+        for name in [name, cleanup_base_name(name)] {
+            if db
+                .list_task_ids_by_file(directory, name)
+                .await?
+                .iter()
+                .any(|id| id != task_id && !excluded.contains(id))
+            {
+                return Err(
+                    std::io::Error::other("pending HTTP checkpoint has another owner").into(),
+                );
             }
         }
-        downloader::clean_http_restart_for_task(Path::new(&save_dir), task_id).await;
-    })
-    .await
-    .is_err()
-    {
-        tracing::warn!(
-            task_id,
-            save_dir,
-            "timed out cleaning deleted task's HTTP checkpoint files"
-        );
+        if partial.as_ref() != Some(&pending) {
+            return Err(
+                std::io::Error::other("pending HTTP checkpoint is not owned by this task").into(),
+            );
+        }
+        if cancel.is_cancelled() {
+            return Err(downloader::DownloadError::Cancelled);
+        }
+        let _lease = crate::temp_file_guard::TempFileGuard::acquire(&pending, task_id).await?;
+        if cancel.is_cancelled() {
+            return Err(downloader::DownloadError::Cancelled);
+        }
+        // 到此其它文件已清理完毕。先结算换入，再删除目标；若删除失败，
+        // 保留的任务要么还能恢复换入，要么已有完整的新检查点事实。
+        downloader::recover_http_partial_swap(db, task_id).await?;
+        // 超时只撤销后续清理，已发出的换入必须结算后再释放任务守卫。
+        if cancel.is_cancelled() {
+            return Err(downloader::DownloadError::Cancelled);
+        }
+        match tokio::fs::remove_file(&pending).await {
+            Ok(()) => {}
+            Err(error) if path_is_absent(&error) => {}
+            Err(error) => return Err(error.into()),
+        }
+        if cancel.is_cancelled() {
+            return Err(downloader::DownloadError::Cancelled);
+        }
+        downloader::clean_http_restart_for_task(Path::new(directory), task_id).await?;
+    } else {
+        if cancel.is_cancelled() {
+            return Err(downloader::DownloadError::Cancelled);
+        }
+        downloader::clean_http_restart_for_task(Path::new(&save_dir), task_id).await?;
+    }
+    Ok(())
+}
+
+type HttpDeleteResult = Result<(), downloader::DownloadError>;
+type HttpDeleteReceiver =
+    tokio::sync::oneshot::Receiver<(HttpDeleteResult, crate::task_jobs::TaskJobGuard)>;
+
+/// 接收超时不取消后台文件系统操作；守卫由后台持有至实际退出。
+async fn wait_http_delete_cleanup(
+    receiver: HttpDeleteReceiver,
+    cancel: CancellationToken,
+    deadline: tokio::time::Instant,
+) -> Result<crate::task_jobs::TaskJobGuard, downloader::DownloadError> {
+    match tokio::time::timeout_at(deadline, receiver).await {
+        Ok(Ok((Ok(()), guard))) => Ok(guard),
+        Ok(Ok((Err(error), _guard))) => Err(error),
+        Ok(Err(error)) => Err(downloader::DownloadError::Other(format!(
+            "HTTP checkpoint cleanup worker stopped: {error}"
+        ))),
+        Err(error) => {
+            cancel.cancel();
+            Err(downloader::DownloadError::Other(format!(
+                "HTTP checkpoint cleanup timed out: {error}"
+            )))
+        }
+    }
+}
+
+impl DownloadManager {
+    fn start_http_delete_cleanup(
+        &self,
+        task_id: String,
+        cleanup: DeferredHttpDelete,
+        excluded: Arc<HashSet<String>>,
+        file_permits: Arc<Semaphore>,
+    ) -> Result<(HttpDeleteReceiver, CancellationToken), downloader::DownloadError> {
+        let guard = self.edit_jobs.begin(&task_id).ok_or_else(|| {
+            downloader::DownloadError::Other("HTTP checkpoint cleanup is already running".into())
+        })?;
+        let cancel = guard.token();
+        let worker_cancel = cancel.clone();
+        let db = self.db.clone();
+        let done_tx = self.done_tx.clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let result = async {
+                let _permit = file_permits.acquire().await.map_err(|error| {
+                    downloader::DownloadError::Other(format!(
+                        "file cleanup semaphore closed: {error}"
+                    ))
+                })?;
+                clean_deleted_http_files(&db, &task_id, cleanup, &excluded, &worker_cancel).await
+            }
+            .await;
+            if let Err((result, guard)) = sender.send((result, guard)) {
+                if let Err(error) = result {
+                    crate::logger::report_warning(
+                        "download-manager",
+                        "finish deferred HTTP checkpoint cleanup",
+                        &error,
+                    );
+                }
+                drop(guard);
+                // 清理超时的任务仍保留。仅回流释放后的调度事实，不发布下载终态。
+                send_task_done(
+                    &done_tx,
+                    TaskDone {
+                        task_id,
+                        generation: 0,
+                        phase: TaskDonePhase::DeleteCleanupFinished,
+                    },
+                )
+                .await;
+            }
+        });
+        Ok((receiver, cancel))
     }
 }
 
@@ -2010,17 +2127,37 @@ async fn reserve_non_hls_file_name(
     reserved: &Arc<Mutex<HashSet<PathBuf>>>,
     prepared_name: Option<&str>,
     checksum_claim: Option<&ChecksumClaim>,
+    current_reservation: Option<&ReservedTempPath>,
 ) -> Result<Option<ReservedTempPath>, downloader::DownloadError> {
-    let temp = if let Some(prepared_name) = prepared_name {
-        let restored = if prepared_name.is_empty() {
+    let name = match prepared_name {
+        Some("") => {
             naming::extract_from_url(&params.url).unwrap_or_else(|| "download.m3u8".to_string())
+        }
+        Some(name) => naming::sanitize_filename(name),
+        None => naming::sanitize_filename(&params.file_name),
+    };
+    let path = download_temp_path(&params.save_dir, &name);
+    let already_reserved = current_reservation.is_some_and(|reservation| reservation.path == path)
+        || if let Some(claim) = checksum_claim
+            && let ChecksumPartial::Reserved {
+                reservation,
+                hls_http_fallback,
+            } = &mut *claim.lock().unwrap_or_else(|error| error.into_inner())
+            && reservation.path == path
+        {
+            *hls_http_fallback = true;
+            true
         } else {
-            naming::sanitize_filename(prepared_name)
+            false
         };
+    let temp = if already_reserved {
+        params.file_name = name;
+        None
+    } else if prepared_name.is_some() {
         let (deduped, temp) = reserve_deduped_name(
             reserved,
             Path::new(&params.save_dir),
-            &restored,
+            &name,
             &params.overwrite,
             false,
             false,
@@ -2030,24 +2167,9 @@ async fn reserve_non_hls_file_name(
         params.file_name = deduped;
         Some(temp)
     } else {
-        // 预订前采用与下载器一致的文件名归一化规则。
-        let name = naming::sanitize_filename(&params.file_name);
-        let path = download_temp_path(&params.save_dir, &name);
-        if let Some(claim) = checksum_claim
-            && let ChecksumPartial::Reserved {
-                reservation,
-                hls_http_fallback,
-            } = &mut *claim.lock().unwrap_or_else(|error| error.into_inner())
-            && reservation.path == path
-        {
-            // 换源后重新分类的续传任务已经拥有此路径。
-            *hls_http_fallback = true;
-            None
-        } else {
-            Some(ReservedTempPath::try_new(reserved, path).ok_or_else(|| {
-                downloader::DownloadError::Other(format!("download partial is reserved: {name}"))
-            })?)
-        }
+        Some(ReservedTempPath::try_new(reserved, path).ok_or_else(|| {
+            downloader::DownloadError::Other(format!("download partial is reserved: {name}"))
+        })?)
     };
     log_info!(
         "[download] task {} not an HLS playlist, falling back to plain HTTP download as {}",
@@ -2738,6 +2860,8 @@ async fn finalize_start_file_name(
 pub enum TaskDonePhase {
     /// spawned task 已结束（成功/失败/取消）：释放槽位并走完成收尾。
     Finished,
+    /// 删除清理超时后的后台文件操作已退出；任务记录仍保留。
+    DeleteCleanupFinished,
     /// 启动序幕要询问「文件已存在」：任务让出并发槽挂起（DB 状态保持 0），
     /// spawned task 仍在等待答复。宿主只需转交 [`DownloadManager::on_task_done`]。
     AwaitingDecision,
@@ -2892,12 +3016,17 @@ async fn prepare_request(
     fallback_name: Option<&mut String>,
 ) -> Result<bool, String> {
     use crate::intercept::{InterceptStage, ProtocolKind, drive, wants};
-    // 新 POST（包括 Prepare 改写方法）不能继承上一个请求的大小。
-    // 只有交接两端均为 GET 类请求，且 Prepare 未显式提供大小时，
-    // 才恢复携带的大小提示。
-    let prior_get_hint = if !matches!(hls_fallback, HlsFallback::None) {
+    // 仅同一端点的 GET 类请求可沿用 HLS 回退前的大小提示。
+    let fallback = !matches!(hls_fallback, HlsFallback::None);
+    let mut prior_get_endpoint = None;
+    let prior_get_hint = if fallback {
         let hint = std::mem::take(&mut params.hint_file_size);
         if params.spec.is_get_like() {
+            let url = resolver_patch
+                .as_deref()
+                .and_then(|(_, patch)| patch.url.as_deref())
+                .unwrap_or(&params.url);
+            prior_get_endpoint = reqwest::Url::parse(url).ok();
             hint
         } else {
             params.is_resume = false;
@@ -3048,17 +3177,33 @@ async fn prepare_request(
             *target.url = http.into();
         }
     }
-    if !matches!(hls_fallback, HlsFallback::None) {
+    let same_get_endpoint = !fallback
+        || (params.spec.is_get_like()
+            && prior_get_endpoint.as_ref().is_some_and(|old| {
+                reqwest::Url::parse(&params.url)
+                    .is_ok_and(|new| same_transfer_url_endpoint(old, &new))
+            }));
+    if fallback {
         if !params.spec.is_get_like() {
             params.is_resume = false;
-        } else if prior_get_hint != 0 && params.hint_file_size <= 0 {
+        } else if !same_get_endpoint {
+            params.spec.discard_http_checkpoint |= params.is_resume;
+            params.is_resume = false;
+        } else if !params.spec.discard_http_checkpoint
+            && prior_get_hint != 0
+            && params.hint_file_size <= 0
+        {
             params.hint_file_size = prior_get_hint;
         }
     }
     if patches_request {
         params.sync_request_mirrors();
         // 续传声明 ephemeral 却未给大小：沿用库中已知大小，避免以「大小未知」续传。
-        if params.is_resume && params.hint_file_size == -1 {
+        if params.is_resume
+            && same_get_endpoint
+            && !params.spec.discard_http_checkpoint
+            && params.hint_file_size == -1
+        {
             match params.db.load_task_by_id(&params.task_id).await {
                 Ok(Some(task)) if task.total_bytes > 0 => params.hint_file_size = task.total_bytes,
                 Ok(_) => {}
@@ -3101,7 +3246,7 @@ async fn prepared_for_transfer(
         };
     match params
         .db
-        .record_worker_failure(&params.task_id, &message, &params.cancel_token)
+        .record_worker_status(&params.task_id, 4, &message, &params.cancel_token)
         .await
     {
         Ok(Some(task)) => {
@@ -3408,6 +3553,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                             &reserved_set,
                             first_run.then_some(fallback_name.as_str()),
                             checksum_prelude.as_ref(),
+                            reservation.as_ref(),
                         )
                         .await
                         {
@@ -6328,36 +6474,17 @@ impl DownloadManager {
                     &item.name,
                     item.size.unwrap_or(0).max(0),
                     item_route,
+                    &resolver_item,
                 )
                 .await
             {
-                crate::logger::report_error("download-manager", "rewrite manifest task", &e);
-                self.drain_queue().await;
-                return;
-            }
-            if let Err(error) = self
-                .db
-                .set_task_resolver_item(&task_id, &resolver_item)
-                .await
-            {
-                crate::logger::report_error("download-manager", "persist task state", &error);
-                if let Err(rollback_error) = self
-                    .db
-                    .rewrite_task_for_item(
-                        &task_id,
-                        &task.save_dir,
-                        &task.file_name,
-                        task.total_bytes,
-                        &route_column,
-                    )
-                    .await
-                {
-                    crate::logger::report_error(
-                        "download-manager",
-                        "roll back manifest task rewrite",
-                        &rollback_error,
-                    );
-                }
+                fail_resume(
+                    &self.db,
+                    self.sink.as_ref(),
+                    &task_id,
+                    &format!("清单改写失败: {e}"),
+                )
+                .await;
                 self.drain_queue().await;
                 return;
             }
@@ -9334,6 +9461,11 @@ impl DownloadManager {
                 cursor += 1;
                 continue;
             }
+            // 文件换入或搬移仍在后台使用旧路径；等回流再启动这个任务。
+            if self.edit_jobs.is_running(&item.task_id) {
+                cursor += 1;
+                continue;
+            }
             // Queue-level concurrency check: keep (don't start) if the
             // target queue is full; it may be drained on a future call.
             if !self.has_queue_capacity(&item.queue_id) {
@@ -9460,6 +9592,11 @@ impl DownloadManager {
     /// `TaskDone` from an old spawn from accidentally removing a newer token.
     /// 收尾后兜底结束已离场优先任务的 Boost（见 `boost.rs`）。
     pub async fn on_task_done(&mut self, done: &TaskDone) {
+        if done.phase == TaskDonePhase::DeleteCleanupFinished {
+            self.drain_queue().await;
+            self.sync_queue_occupancy();
+            return;
+        }
         self.handle_task_done(done).await;
         self.reconcile_priority().await;
         // 完成帧刚发出：本任务先进宽限，各端快照看到 status=3 之后才删（见
@@ -9473,6 +9610,9 @@ impl DownloadManager {
         let task_id = done.task_id.as_str();
         let generation = done.generation;
         match done.phase {
+            TaskDonePhase::DeleteCleanupFinished => {
+                unreachable!("handled before download completion")
+            }
             #[cfg(all(feature = "bt", feature = "plugins"))]
             TaskDonePhase::BtArchiveWorkReady => {
                 self.commit_bt_archive_work(task_id).await;
@@ -14673,55 +14813,58 @@ impl DownloadManager {
         };
         let mut missing_browser_body = false;
         let mut replay = None;
-        if !use_bt
-            && !use_ed2k
-            && !use_ftp
-            && (use_hls || !use_dash)
-            && !reset_browser_request
-            && !bodyless_override
-        {
-            match self.db.load_task_request_method(task_id).await {
-                Ok(method) if !method.is_empty() => {
-                    replay = if replaces_body {
-                        Some(ReplayableRequest { method, body: None })
-                    } else if let Some(request) = self
-                        .replayable_requests
-                        .get(task_id)
-                        .filter(|request| request.method == method)
-                    {
-                        Some(request.clone())
-                    } else {
-                        if !use_hls
-                            && !crate::intercept::wants(
-                                interceptor.as_ref(),
-                                crate::intercept::InterceptStage::Prepare,
-                            )
-                        {
-                            fail_resume(
-                                &self.db,
-                                self.sink.as_ref(),
-                                task_id,
-                                downloader::POST_ONLY_RESUME_MESSAGE,
-                            )
-                            .await;
-                            return;
-                        }
-                        missing_browser_body = true;
-                        Some(ReplayableRequest { method, body: None })
-                    };
-                }
-                Ok(_) => {}
+        let http_family = !use_bt && !use_ed2k && !use_ftp && (use_hls || !use_dash);
+        let (request_method, checkpoint_endpoint, checkpoint_non_get) = if http_family {
+            match self.db.load_http_resume_request(task_id).await {
+                Ok(checkpoint) => checkpoint,
                 Err(error) => {
                     fail_resume(
                         &self.db,
                         self.sink.as_ref(),
                         task_id,
-                        &format!("load task request method: {error:#}"),
+                        &format!("load HTTP resume request: {error:#}"),
                     )
                     .await;
                     return;
                 }
             }
+        } else {
+            (String::new(), String::new(), None)
+        };
+        if !request_method.is_empty() && !reset_browser_request && !bodyless_override {
+            replay = if replaces_body {
+                Some(ReplayableRequest {
+                    method: request_method.clone(),
+                    body: None,
+                })
+            } else if let Some(request) = self
+                .replayable_requests
+                .get(task_id)
+                .filter(|request| request.method == request_method)
+            {
+                Some(request.clone())
+            } else {
+                if !use_hls
+                    && !crate::intercept::wants(
+                        interceptor.as_ref(),
+                        crate::intercept::InterceptStage::Prepare,
+                    )
+                {
+                    fail_resume(
+                        &self.db,
+                        self.sink.as_ref(),
+                        task_id,
+                        downloader::POST_ONLY_RESUME_MESSAGE,
+                    )
+                    .await;
+                    return;
+                }
+                missing_browser_body = true;
+                Some(ReplayableRequest {
+                    method: request_method.clone(),
+                    body: None,
+                })
+            };
         }
 
         // Insert placeholder entry (handle filled in after tokio::spawn).
@@ -15100,6 +15243,24 @@ impl DownloadManager {
                     }
                 };
 
+            let same_checkpoint_endpoint = use_hls && !source_changed && {
+                #[cfg(feature = "plugins")]
+                let effective_url = plugin_patch
+                    .as_ref()
+                    .and_then(|(_, patch)| patch.url.as_deref())
+                    .unwrap_or(&task.url);
+                #[cfg(not(feature = "plugins"))]
+                let effective_url = task.url.as_str();
+                let current = Db::http_checkpoint_endpoint(effective_url);
+                !current.is_empty()
+                    && if checkpoint_endpoint.is_empty() {
+                        // 旧检查点只可证明原任务端点，不能替新的解析地址分类。
+                        current == Db::http_checkpoint_endpoint(&source_url)
+                    } else {
+                        current == checkpoint_endpoint
+                    }
+            };
+
             let restart_missing = task.file_clear_state == FileClearState::RestartPending;
             let mut resume_reservation = None;
             let mut hls_http_fallback = false;
@@ -15118,7 +15279,7 @@ impl DownloadManager {
                     && checksum_partial_owned(claim, &path).await
                 {
                     resume_reservation = ReservedTempPath::try_new(&self.reserved_temp_paths, path);
-                    hls_http_fallback = !source_changed
+                    hls_http_fallback = same_checkpoint_endpoint
                         && matches!(
                             *claim.lock().unwrap_or_else(|error| error.into_inner()),
                             ChecksumPartial::Retained {
@@ -15141,7 +15302,7 @@ impl DownloadManager {
                 && !self.checksum_preludes.contains_key(task_id)
                 && is_safe_file_name(&task.file_name)
             {
-                if use_hls && !source_changed {
+                if same_checkpoint_endpoint {
                     match persisted_http_fallback(&self.db, &task).await {
                         Ok(confirmed) => hls_http_fallback = confirmed,
                         Err(error) => {
@@ -15182,9 +15343,11 @@ impl DownloadManager {
             //
             // 未知大小仅沿用未验证 hint 任务的免 probe 语义；FTP/HLS/DASH/ED2K
             // 使用各自下载器，不把 HTTP hint 契约扩散到协议专用路径。
+            let discard_http_checkpoint =
+                !html_only && !fresh && checkpoint_non_get.unwrap_or(!request_method.is_empty());
             let is_plain_http =
                 hls_http_fallback || (!use_ftp && !use_hls && !use_dash && !use_ed2k);
-            let resume_hint = if restart_missing || source_changed {
+            let resume_hint = if restart_missing || source_changed || discard_http_checkpoint {
                 0
             } else if is_plain_http && task.total_bytes > 0 {
                 task.total_bytes
@@ -15200,7 +15363,7 @@ impl DownloadManager {
             let resume_hint = if plugin_ephemeral {
                 if plugin_total_bytes > 0 {
                     plugin_total_bytes
-                } else if task.total_bytes > 0 {
+                } else if !discard_http_checkpoint && task.total_bytes > 0 {
                     task.total_bytes
                 } else {
                     -1
@@ -15254,9 +15417,10 @@ impl DownloadManager {
                 save_dir: task.save_dir,
                 file_name: task.file_name,
                 segment_count: seg_count,
-                // 重放的非 GET 事务从 0 重下（`is_resume: false` → 截断临时文件、不复用
-                // 上一次响应的大小与 validator），理由见 [`ReplayableRequest`]。
-                is_resume: !fresh && !restart_http_request,
+                // 旧非 GET 响应的大小与字节不属于替换后的 GET。
+                is_resume: !fresh
+                    && !restart_http_request
+                    && !(is_plain_http && discard_http_checkpoint),
                 db: self.db.clone(),
                 client: task_client,
                 progress_tx: self.progress_tx.clone(),
@@ -15285,6 +15449,7 @@ impl DownloadManager {
                     );
                     spec.bind_captured_body(&source_url);
                     spec.missing_browser_body = missing_browser_body;
+                    spec.discard_http_checkpoint = discard_http_checkpoint;
                     spec.egress = egress_router;
                     spec.browser_request_origin = browser_request_origin;
                     spec.site_request_headers = self.site_request_headers.clone();
@@ -15638,7 +15803,7 @@ impl DownloadManager {
             // 留下的成品，删除文件时必须跳过。
             let exclude = [task_id.to_owned()];
             let is_bt = is_bt_url(&t.url);
-            if cleanup_named_temps && !is_bt && !t.http_partial_name.is_empty() {
+            if !is_bt {
                 protected_partial = match self.db.pending_http_partial_swap(task_id).await {
                     Ok(path) => path.map(PathBuf::from),
                     Err(error) => {
@@ -15816,10 +15981,18 @@ impl DownloadManager {
                         deferred_http = Some(DeferredHttpDelete {
                             save_dir: files.save_dir,
                             partial,
+                            pending: protected_partial.clone(),
                         });
                     }
                     Err(error) => cleanup_error = Some(error),
                 }
+            } else if protected_partial.is_some() {
+                cleanup_error = Some(
+                    std::io::Error::other(
+                        "pending HTTP checkpoint cannot be deleted while its path is being cleared",
+                    )
+                    .into(),
+                );
             }
         }
 
@@ -15840,6 +16013,31 @@ impl DownloadManager {
             crate::logger::report_error("download-manager", "delete task artifacts", &error);
             if cleanup_error.is_none() {
                 cleanup_error = Some(error);
+            }
+        }
+        let mut http_cleanup_guard = None;
+        if cleanup_error.is_none()
+            && let Some(files) = deferred_http
+        {
+            let result = match self.start_http_delete_cleanup(
+                task_id.to_owned(),
+                files,
+                Arc::new(HashSet::new()),
+                Arc::new(Semaphore::new(1)),
+            ) {
+                Ok((receiver, cancel)) => {
+                    wait_http_delete_cleanup(
+                        receiver,
+                        cancel,
+                        tokio::time::Instant::now() + DELETE_FILE_CLEANUP_TIMEOUT,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(guard) => http_cleanup_guard = Some(guard),
+                Err(error) => cleanup_error = Some(error),
             }
         }
 
@@ -15864,9 +16062,7 @@ impl DownloadManager {
                 return Err(DeleteTaskError::Record(error.into()));
             }
         }
-        if let Some(files) = deferred_http {
-            clean_deleted_http_files(&self.db, task_id, files).await;
-        }
+        drop(http_cleanup_guard);
         self.checksum_preludes.remove(task_id);
         self.replayable_requests.remove(task_id);
         #[cfg(feature = "plugins")]
@@ -15972,6 +16168,16 @@ impl DownloadManager {
         &mut self,
         task_ids: &[String],
         mode: BatchDeleteMode,
+    ) -> Result<BatchDeleteOutcome, crate::db::DbError> {
+        self.delete_batch_with_cleanup_timeout(task_ids, mode, DELETE_FILE_CLEANUP_TIMEOUT)
+            .await
+    }
+
+    async fn delete_batch_with_cleanup_timeout(
+        &mut self,
+        task_ids: &[String],
+        mode: BatchDeleteMode,
+        cleanup_timeout: std::time::Duration,
     ) -> Result<BatchDeleteOutcome, crate::db::DbError> {
         // 数据搬移中的任务不删（文件正分散在新旧两处），按删除失败计。
         let moving = task_ids
@@ -16082,16 +16288,12 @@ impl DownloadManager {
         }
 
         let mut deleted = Vec::with_capacity(workers.len());
-        let mut deferred_http = Vec::new();
+        let mut http_cleanup = Vec::new();
         let mut files_in_use = false;
         for (task_id, worker) in workers {
             match worker.await {
-                Ok(Ok(files)) => {
-                    if let Some(files) = files {
-                        deferred_http.push((task_id, files));
-                    }
-                    deleted.push(task_id.clone());
-                }
+                Ok(Ok(Some(files))) => http_cleanup.push((task_id.clone(), files)),
+                Ok(Ok(None)) => deleted.push(task_id.clone()),
                 Ok(Err(error)) => {
                     crate::logger::report_error(
                         "download-manager",
@@ -16116,15 +16318,57 @@ impl DownloadManager {
             }
         }
 
+        let (pending_http, plain_http): (Vec<_>, Vec<_>) = http_cleanup
+            .into_iter()
+            .partition(|(_, files)| files.pending.is_some());
+        let mut cleanup_guards = Vec::new();
+        for candidates in [plain_http, pending_http] {
+            // 仅前一阶段已成功的成员才能放弃路径保护。待换入成员尚可能
+            // 失败，不能互相排除；只清残片的模式仍保护同批产物。
+            let excluded = Arc::new(if mode == BatchDeleteMode::Files {
+                deleted.iter().cloned().collect()
+            } else {
+                HashSet::new()
+            });
+            let deadline = tokio::time::Instant::now() + cleanup_timeout;
+            let mut http_workers = Vec::with_capacity(candidates.len());
+            for (task_id, files) in candidates {
+                let result = self.start_http_delete_cleanup(
+                    task_id.clone(),
+                    files,
+                    Arc::clone(&excluded),
+                    Arc::clone(&file_permits),
+                );
+                http_workers.push((task_id, result));
+            }
+            for (task_id, result) in http_workers {
+                let result = match result {
+                    Ok((receiver, cancel)) => {
+                        wait_http_delete_cleanup(receiver, cancel, deadline).await
+                    }
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(guard) => {
+                        cleanup_guards.push(guard);
+                        deleted.push(task_id);
+                    }
+                    Err(error) => {
+                        files_in_use |= is_file_in_use_error(&error);
+                        failed += 1;
+                        crate::logger::report_error(
+                            "download-manager",
+                            "clean HTTP checkpoint before batch deletion",
+                            &error,
+                        );
+                    }
+                }
+            }
+        }
+
         if !deleted.is_empty() {
             match self.db.delete_tasks_batch(&deleted).await {
                 Ok(sources) => {
-                    let db = &self.db;
-                    futures_util::stream::iter(deferred_http)
-                        .for_each_concurrent(DELETE_FILE_CONCURRENCY, |(task_id, files)| {
-                            clean_deleted_http_files(db, task_id, files)
-                        })
-                        .await;
                     for task_id in &deleted {
                         self.checksum_preludes.remove(task_id);
                         self.replayable_requests.remove(task_id);
@@ -16149,6 +16393,7 @@ impl DownloadManager {
                     return Err(error);
                 }
             }
+            drop(cleanup_guards);
             let deleted_set: HashSet<&str> = deleted.iter().map(String::as_str).collect();
             self.auto_paused_ids
                 .retain(|id| !deleted_set.contains(id.as_str()));
@@ -18616,6 +18861,19 @@ impl DownloadManager {
     ///   `Db::settle_source_change`；大小完全一致时沿用进度（内容是否相同无从判定）。
     ///   不主动切换任务状态——续传或重试由调用方另行触发。
     pub async fn change_task_url(&mut self, task_id: &str, new_url: &str) -> Result<(), String> {
+        if let Some(job) = self.begin_task_url_change(task_id, new_url).await? {
+            self.finish_task_url_change(job.await.map_err(|error| error.to_string())?)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// 如需文件换入，启动独占该任务的后台恢复；否则直接提交换源。
+    pub async fn begin_task_url_change(
+        &mut self,
+        task_id: &str,
+        new_url: &str,
+    ) -> Result<Option<JoinHandle<TaskUrlChangeOutcome>>, String> {
         if self.edit_jobs.is_running(task_id) {
             return Err("edit-busy".into());
         }
@@ -18654,15 +18912,79 @@ impl DownloadManager {
             return Err("protocol-mismatch".to_string());
         }
         if t.url == decoded_new {
-            return Ok(());
+            return Ok(None);
         }
-        // 重启后浏览器 POST 的请求体可能已丢失；显式换源必须能够
-        // 在不启动旧工作线程的情况下完成恢复日志结算。
-        // 开始恢复后必须等待改名完成；文件系统 future 超时
-        // 无法停止已经提交给操作系统的改名操作。
-        downloader::recover_http_partial_swap(&self.db, task_id)
+        if self
+            .db
+            .pending_http_partial_swap(task_id)
             .await
-            .map_err(|error| format!("http-partial-swap-pending: {error:#}"))?;
+            .map_err(|error| format!("db: {error:#}"))?
+            .is_none()
+        {
+            self.commit_task_url_change(t, decoded_new).await?;
+            return Ok(None);
+        }
+
+        // 浏览器请求体可能已丢失，不必启动下载即可结算旧换入。
+        // 独立任务持有凭据；即使调用者断开，也不丢弃已提交的文件改名。
+        let guard = self.edit_jobs.begin(task_id).ok_or("edit-busy")?;
+        let db = self.db.clone();
+        Ok(Some(tokio::spawn(async move {
+            let result = downloader::recover_http_partial_swap(&db, &t.task_id)
+                .await
+                .map_err(|error| format!("http-partial-swap-pending: {error:#}"));
+            TaskUrlChangeOutcome {
+                task: t,
+                new_url: decoded_new,
+                guard,
+                result,
+            }
+        })))
+    }
+
+    /// 恢复完成后在 actor 上提交换源，再释放该任务的编辑权。
+    pub async fn finish_task_url_change(
+        &mut self,
+        outcome: TaskUrlChangeOutcome,
+    ) -> Result<(), String> {
+        let TaskUrlChangeOutcome {
+            task,
+            new_url,
+            guard,
+            result,
+        } = outcome;
+        if guard.token().is_cancelled() {
+            drop(guard);
+            self.pause_task(&task.task_id).await;
+            return Err("edit-cancelled".into());
+        }
+        let result = match result {
+            Ok(()) => match self.db.load_task_by_id(&task.task_id).await {
+                Ok(Some(current))
+                    if current.url == task.url
+                        && current.status == task.status
+                        && current.error_message == task.error_message
+                        && current.file_name == task.file_name
+                        && current.save_dir == task.save_dir =>
+                {
+                    self.commit_task_url_change(current, new_url).await
+                }
+                Ok(_) => Err("edit-conflict".into()),
+                Err(error) => Err(format!("db: {error:#}")),
+            },
+            Err(error) => Err(error),
+        };
+        drop(guard);
+        self.drain_queue().await;
+        result
+    }
+
+    async fn commit_task_url_change(
+        &mut self,
+        t: TaskInfo,
+        decoded_new: String,
+    ) -> Result<(), String> {
+        let task_id = t.task_id.as_str();
         #[cfg(feature = "plugins")]
         let replacement_resolver = if let Some(bound) = self
             .db
@@ -21933,7 +22255,7 @@ mod tests {
         std::fs::create_dir(&stage_dir).unwrap();
         let staged = stage_dir.join("download");
         std::fs::write(&staged, []).unwrap();
-        db.commit_http_partial_swap(id, &partial, name, 24, "", "")
+        db.commit_http_partial_swap(id, &partial, name, 24, "", "", None)
             .await
             .unwrap();
         (partial, staged)
@@ -25510,6 +25832,189 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(dir).expect("remove deletion fixture");
+    }
+
+    #[tokio::test]
+    async fn blocked_http_swap_destination_makes_deletion_retryable() {
+        let dir = FiletrackTestDir::new("blocked_http_swap_destination");
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let mut manager = sched_manager(&db, 1);
+        for (id, batch) in [("single", false), ("batch", true)] {
+            let (partial, staged) = seed_pending_http_partial_swap(&db, id, &dir.0).await;
+            let original = dir.0.join("original.partial");
+            std::fs::rename(&partial, &original).unwrap();
+            std::fs::create_dir(&partial).unwrap();
+            std::fs::write(partial.join("other"), b"not owned by the task").unwrap();
+            if batch {
+                let outcome = manager
+                    .delete_tasks_batch(&[id.into()], false)
+                    .await
+                    .unwrap();
+                assert_eq!((outcome.deleted, outcome.failed), (0, 1));
+            } else {
+                assert!(matches!(
+                    manager.delete_task(id, false).await,
+                    Err(DeleteTaskError::Cleanup(_))
+                ));
+            }
+            assert!(db.load_task_by_id(id).await.unwrap().is_some());
+            assert_eq!(
+                db.pending_http_partial_swap(id).await.unwrap().as_deref(),
+                partial.to_str()
+            );
+            assert!(staged.is_file());
+            assert_eq!(
+                std::fs::read(partial.join("other")).unwrap(),
+                b"not owned by the task"
+            );
+            assert_eq!(std::fs::read(&original).unwrap(), b"original checkpoint");
+
+            std::fs::remove_dir_all(&partial).unwrap();
+            std::fs::rename(original, &partial).unwrap();
+            if batch {
+                let outcome = manager
+                    .delete_tasks_batch(&[id.into()], false)
+                    .await
+                    .unwrap();
+                assert_eq!((outcome.deleted, outcome.failed), (1, 0));
+            } else {
+                manager.delete_task(id, false).await.unwrap();
+            }
+            assert!(db.load_task_by_id(id).await.unwrap().is_none());
+            assert!(db.pending_http_partial_swap(id).await.unwrap().is_none());
+            assert!(!partial.exists());
+            assert!(!staged.parent().unwrap().exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_http_swap_cleanup_excludes_only_successful_owners() {
+        for blocked_owner in [false, true] {
+            let root = FiletrackTestDir::new("batch_swap_shared_owner");
+            let db = Db::connect("sqlite::memory:").await.unwrap();
+            let (partial, staged) = seed_pending_http_partial_swap(&db, "pending", &root.0).await;
+            let name = partial.file_name().unwrap().to_str().unwrap();
+            insert_task_at_status(&db, "owner", root.0.to_str().unwrap(), name, 3).await;
+            let blocked = root.0.join("blocked-owner-artifact");
+            if blocked_owner {
+                std::fs::create_dir(&blocked).unwrap();
+                std::fs::write(blocked.join("unrelated"), b"keep").unwrap();
+                db.add_task_artifact("owner", "blocked-owner-artifact")
+                    .await
+                    .unwrap();
+            }
+            let mut manager = sched_manager(&db, 1);
+            let selected = ["pending".to_owned(), "owner".to_owned()];
+            let outcome = manager.delete_tasks_batch(&selected, true).await.unwrap();
+            if blocked_owner {
+                assert_eq!((outcome.deleted, outcome.failed), (0, 2));
+                assert!(db.load_task_by_id("owner").await.unwrap().is_some());
+                assert!(db.load_task_by_id("pending").await.unwrap().is_some());
+                assert!(
+                    db.pending_http_partial_swap("pending")
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                assert_eq!(std::fs::read(&partial).unwrap(), b"original checkpoint");
+                assert!(staged.is_file());
+                assert_eq!(std::fs::read(blocked.join("unrelated")).unwrap(), b"keep");
+                std::fs::remove_dir_all(blocked).unwrap();
+                let outcome = manager.delete_tasks_batch(&selected, true).await.unwrap();
+                assert_eq!((outcome.deleted, outcome.failed), (2, 0));
+            } else {
+                assert_eq!((outcome.deleted, outcome.failed), (2, 0));
+            }
+            assert!(db.load_task_by_id("pending").await.unwrap().is_none());
+            assert!(db.load_task_by_id("owner").await.unwrap().is_none());
+            assert!(
+                db.pending_http_partial_swap("pending")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!partial.exists());
+            assert!(!staged.parent().unwrap().exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_http_swap_cleanup_timeout_keeps_task_guard_until_reflow() {
+        let root = FiletrackTestDir::new("batch_swap_cleanup_timeout");
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let (partial, staged) = seed_pending_http_partial_swap(&db, "pending", &root.0).await;
+        insert_task_at_status(&db, "deleted", root.0.to_str().unwrap(), "deleted.bin", 4).await;
+        insert_task_at_status(&db, "other", root.0.to_str().unwrap(), "other.bin", 4).await;
+        let mut manager = sched_manager(&db, 1);
+        let mut done = manager.take_done_rx().unwrap();
+        let (entered, release) = downloader::test_support::hold_http_swap_recovery(partial.clone());
+        let selected = ["pending".to_owned(), "deleted".to_owned()];
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                manager.delete_batch_with_cleanup_timeout(
+                    &selected,
+                    BatchDeleteMode::Files,
+                    Duration::from_secs(1),
+                ),
+                async { entered.await.expect("cleanup reached actual swap recovery") },
+            )
+        })
+        .await
+        .expect("blocked member cannot prevent bounded batch acknowledgement");
+        let outcome = outcome.unwrap();
+        assert_eq!((outcome.deleted, outcome.failed), (1, 1));
+        assert!(db.load_task_by_id("deleted").await.unwrap().is_none());
+        assert!(db.load_task_by_id("pending").await.unwrap().is_some());
+        assert!(
+            db.pending_http_partial_swap("pending")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(std::fs::read(&partial).unwrap(), b"original checkpoint");
+        assert!(staged.is_file());
+
+        assert!(manager.edit_jobs.is_running("pending"));
+        assert!(manager.delete_task("pending", true).await.is_err());
+        assert_eq!(
+            manager.rename_task("pending", "different.bin").await,
+            Err("edit-busy".into())
+        );
+        tokio::time::timeout(Duration::from_secs(3), manager.pause_task("other"))
+            .await
+            .expect("unrelated pause acknowledgement remains available");
+        assert_eq!(
+            db.load_task_by_id("other").await.unwrap().unwrap().status,
+            2
+        );
+
+        release.send(()).unwrap();
+        let late = tokio::time::timeout(Duration::from_secs(3), done.recv())
+            .await
+            .expect("background cleanup returns after I/O settles")
+            .unwrap();
+        assert_eq!(late.phase, TaskDonePhase::DeleteCleanupFinished);
+        manager.on_task_done(&late).await;
+        assert!(!manager.edit_jobs.is_running("pending"));
+        let retained = db.load_task_by_id("pending").await.unwrap().unwrap();
+        assert_eq!(retained.status, 4);
+        assert_eq!(retained.file_name, "original.bin");
+        assert!(
+            db.pending_http_partial_swap("pending")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(std::fs::metadata(&partial).unwrap().len(), 0);
+        assert!(!staged.exists());
+
+        let outcome = manager
+            .delete_tasks_batch(&["pending".into()], true)
+            .await
+            .unwrap();
+        assert_eq!((outcome.deleted, outcome.failed), (1, 0));
+        assert!(db.load_task_by_id("pending").await.unwrap().is_none());
+        assert!(!partial.exists());
     }
 
     #[tokio::test]
@@ -29315,6 +29820,62 @@ mod tests {
         assert!(!source.join("renamed.bin.fdownloading").exists());
     }
 
+    #[cfg(feature = "plugins")]
+    #[tokio::test]
+    async fn reopened_http_swap_blocks_single_and_multi_item_manifests() {
+        for len in [1, 2] {
+            let root = FiletrackTestDir::new("manifest_pending_http_swap");
+            let db = Db::open(&root.0).await.unwrap();
+            let id = "pending-http-swap-manifest";
+            let (partial, staged) = seed_pending_http_partial_swap(&db, id, &root.0).await;
+            db.pool().close().await;
+            drop(db);
+
+            let db = Db::open(&root.0).await.unwrap();
+            let mut manager = sched_manager(&db, 1);
+            let original = db.load_task_by_id(id).await.unwrap().unwrap();
+            assert_eq!(original.downloaded_bytes, 0);
+            manager
+                .apply_manifest_fission(
+                    original,
+                    "manifest@fixture".into(),
+                    crate::plugin::ResolveResult {
+                        manifest: Some(crate::plugin::ResolveManifest {
+                            items: (0..len)
+                                .map(|i| crate::plugin::ManifestItem {
+                                    id: format!("item-{i}"),
+                                    name: format!("item-{i}.bin"),
+                                    path: "elsewhere".into(),
+                                    ..Default::default()
+                                })
+                                .collect(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await;
+
+            let saved = db.load_task_by_id(id).await.unwrap().unwrap();
+            assert_eq!(saved.status, 4);
+            assert!(saved.error_message.contains("http-partial-swap-pending"));
+            assert_eq!(saved.save_dir, root.0.to_str().unwrap());
+            assert_eq!(saved.file_name, "original.bin");
+            assert_eq!(saved.total_bytes, 24);
+            assert!(saved.group_id.is_empty());
+            assert!(db.get_task_resolver_item(id).await.unwrap().is_empty());
+            assert!(db.load_all_groups().await.unwrap().is_empty());
+            assert_eq!(
+                db.pending_http_partial_swap(id).await.unwrap().as_deref(),
+                partial.to_str()
+            );
+            assert_eq!(std::fs::read(partial).unwrap(), b"original checkpoint");
+            assert!(staged.is_file());
+            drop(manager);
+            db.pool().close().await;
+        }
+    }
+
     #[tokio::test]
     async fn changing_source_recovers_pending_http_swap_without_the_old_post_body() {
         let root = FiletrackTestDir::new("source_pending_http_swap");
@@ -29355,6 +29916,71 @@ mod tests {
         assert!(db.load_task_request_method(id).await.unwrap().is_empty());
         assert!(db.pending_http_partial_swap(id).await.unwrap().is_none());
         assert_eq!(std::fs::metadata(&partial).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn blocked_url_swap_recovery_does_not_block_another_task() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let root = FiletrackTestDir::new("deferred_source_swap");
+                let db = Db::connect("sqlite::memory:").await.unwrap();
+                let id = "recovering";
+                let (partial, staged) = seed_pending_http_partial_swap(&db, id, &root.0).await;
+                insert_task_at_status(&db, "other", root.0.to_str().unwrap(), "other.bin", 4).await;
+                let mut manager = sched_manager(&db, 1);
+                let new_url = "https://example.com/new.bin";
+                let (release, blocked) = std::sync::mpsc::channel::<()>();
+                let (ready, started) = tokio::sync::oneshot::channel();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    ready.send(()).unwrap();
+                    let _ = blocked.recv();
+                });
+                started.await.unwrap();
+
+                let job = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    manager.begin_task_url_change(id, new_url),
+                )
+                .await
+                .expect("start returns while filesystem is blocked")
+                .unwrap()
+                .unwrap();
+                assert!(!job.is_finished());
+                assert_eq!(
+                    manager.change_task_url(id, new_url).await,
+                    Err("edit-busy".into())
+                );
+                assert!(manager.delete_task(id, false).await.is_err());
+                manager.resume_task(id).await;
+                tokio::time::timeout(Duration::from_secs(3), manager.pause_task("other"))
+                    .await
+                    .expect("unrelated pause must not wait for recovery");
+                assert_eq!(
+                    db.load_task_by_id("other").await.unwrap().unwrap().status,
+                    2
+                );
+                assert_eq!(
+                    db.load_task_by_id(id).await.unwrap().unwrap().url,
+                    "http://example.com/file.bin"
+                );
+                assert_eq!(std::fs::read(&partial).unwrap(), b"original checkpoint");
+
+                release.send(()).unwrap();
+                blocker.await.unwrap();
+                let outcome = tokio::time::timeout(Duration::from_secs(3), job)
+                    .await
+                    .expect("recovery settles after release")
+                    .unwrap();
+                manager.finish_task_url_change(outcome).await.unwrap();
+                assert_eq!(db.load_task_by_id(id).await.unwrap().unwrap().url, new_url);
+                assert!(db.pending_http_partial_swap(id).await.unwrap().is_none());
+                assert_eq!(std::fs::metadata(partial).unwrap().len(), 0);
+                assert!(!staged.exists());
+            });
     }
 
     #[tokio::test]
