@@ -18,9 +18,9 @@ Every rule belongs to one of five tiers. When several rules could apply, the tie
 | Tier | `tier` value | Where it comes from | Who can change it |
 | --- | --- | --- | --- |
 | Local | `local` | Rules you create on this device (Options → Sniffing Rules → Local Rules) | You — edit, import, export, delete |
-| Official | `official` | Maintained in the public [rules repository](https://github.com/zerx-lab/fluxdown-sniff-rules); a snapshot ships inside the extension | Maintainers; you can only switch a rule on or off |
+| Official | `official` | Maintained by the FluxDown team in the cloud; a snapshot ships inside the extension | Maintainers; you can only switch a rule on or off |
 | Plugin | `plugin` | Rules declared by installed FluxDown plugins, delivered through the desktop app | The plugin author; you can switch rules on or off |
-| Community | `community` | Contributed by authors through their own registered rule repositories (ids `community.<namespace>.<name>`) or the one-off `community.misc.*` submissions; see [Contributing](/docs/en/contributing/sniff-rules/) | The author, through their own repository or via review; you can only switch a rule on or off |
+| Community | `community` | Shared by users from the extension to FluxDown cloud and published after automatic checks and manual review (ids `community.<namespace>.<name>`); see [Contributing](/docs/en/contributing/sniff-rules/) | The author, by sharing again and passing review; you can only switch a rule on or off |
 | Built-in | `builtin` | Shipped inside the extension | Updated with the extension; you can only switch a rule on or off |
 
 **Priority: local > official > plugin > community > built-in.** Within one tier, a higher `priority` number goes first; rules with equal priority keep their order inside the pack. For rules that decide a single answer (such as "is this a resource or ignored?"), the **first rule that matches wins**.
@@ -28,7 +28,7 @@ Every rule belongs to one of five tiers. When several rules could apply, the tie
 How each tier stays up to date:
 
 - **Built-in** rules and an **official** snapshot are bundled with the extension. The official pack can be hot-updated through the desktop app: when the desktop app serves a pack with a higher `sequence` than the bundled snapshot, the newer one replaces it — no extension release needed.
-- **Community** rules need the desktop app: the desktop app fetches the pack from the rules repository (which picks up the registered repositories' Releases every hour), verifies its signature, and the extension syncs it from the desktop app (every 6 hours, or press **Sync now**). A community pack is valid for 30 days; if the pack has expired, or the revocation list is missing or expired, **the whole community pack pauses** (its rules show as *Expired*) until a fresh copy arrives.
+- **Community** rules need the desktop app: the desktop app fetches the pack from FluxDown cloud over HTTPS, and the extension syncs it from the desktop app (every 6 hours, or press **Sync now**). A community pack is valid for 30 days; if the pack has expired, or the revocation list is missing or expired, **the whole community pack pauses** (its rules show as *Expired*) until a fresh copy arrives.
 - The **Enable community rules** switch turns the entire community pack off at once.
 - A pack that needs a newer engine than your extension supports is skipped, and its rules show *Update extension*.
 
@@ -62,7 +62,7 @@ How each tier stays up to date:
 | `exclude` | no | A list of extra `match` objects. If **any** of them matches, the rule is treated as not matching. |
 | `action` | yes | What to do. Its `kind` must be allowed by the rule's `stage`. |
 
-Every rule in a pack must have a unique `id`. A rule that fails validation is dropped (the local editor and the rules repository both tell you why).
+Every rule in a pack must have a unique `id`. A rule that fails validation is dropped (the local editor and the automatic checks when sharing both tell you why).
 
 ## Match conditions
 
@@ -477,7 +477,7 @@ If a rule turns out to be harmful or broken, maintainers can publish a **revocat
 - **soft** — the rule is switched off and shows as *Revoked*, but you can press **Keep enabled** to turn it back on after you've read the reason. The confirmation belongs to the current revocation list, so it may have to be repeated when a new list is issued.
 - **hard** — the rule is switched off and shows as *Revoked (locked)*; it can't be turned back on.
 
-The revocation list itself is signed and expires; while it is missing or expired the community pack stays paused.
+The revocation list itself expires; while it is missing or expired the community pack stays paused.
 
 ## More examples
 
@@ -520,4 +520,4 @@ The revocation list itself is signed and expires; while it is missing or expired
 }
 ```
 
-The three official rules above (bilibili `track`, lanzou `extract`, douyin `title`) are complete, real examples; the full files live in the [rules repository](https://github.com/zerx-lab/fluxdown-sniff-rules/tree/main/rules/official). To try a rule, create it under **Local Rules**, then use the **Rule Tester**. When it works, share it — see [Contributing Sniffing Rules](/docs/en/contributing/sniff-rules/).
+The three official rules above (bilibili `track`, lanzou `extract`, douyin `title`) are complete, real examples; they are maintained by the FluxDown team in the cloud. To try a rule, create it under **Local Rules**, then use the **Rule Tester**. When it works, share it — see [Contributing Sniffing Rules](/docs/en/contributing/sniff-rules/).
