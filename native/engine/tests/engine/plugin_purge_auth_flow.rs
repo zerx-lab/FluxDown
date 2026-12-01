@@ -407,6 +407,7 @@ async fn uninstall_config_failure_invalidates_removed_resolver_and_preserves_oth
 
     fault_db.close().await;
     drop(pm);
+    engine.db.close().await;
     drop(engine);
     tokio::fs::remove_dir_all(&work)
         .await
@@ -450,6 +451,7 @@ async fn uninstall_removes_every_installed_copy_of_identity() {
     assert!(!work.join("plugins").join(identity).exists());
 
     drop(pm);
+    engine.db.close().await;
     drop(engine);
     tokio::fs::remove_dir_all(&work)
         .await
@@ -477,6 +479,7 @@ async fn uninstall_removes_copy_whose_directory_name_differs_from_identity() {
     assert!(!stray.exists());
 
     drop(pm);
+    engine.db.close().await;
     drop(engine);
     tokio::fs::remove_dir_all(&work)
         .await
