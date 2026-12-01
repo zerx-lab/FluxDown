@@ -74,9 +74,16 @@ async function jsonBody(upstream: Response): Promise<unknown> {
   }
 }
 
+/** 上游请求：JSON 用字符串正文，头像这类二进制用 `Uint8Array`。 */
+export interface UpstreamInit {
+  method: string;
+  headers?: Record<string, string>;
+  body?: string | Uint8Array<ArrayBuffer>;
+}
+
 export async function callUpstream(
   path: string,
-  init: { method: string; headers?: Record<string, string>; body?: string },
+  init: UpstreamInit,
   ip: string,
   expectBody = true,
 ): Promise<{ ok: true; body: unknown } | ProxyFailure> {

@@ -23,6 +23,7 @@ export default {
   unauthorized: "Phiên của bạn đã hết hạn, vui lòng đăng nhập lại",
   forbidden: "Yêu cầu đã bị chặn, vui lòng tải lại trang và thử lại",
   bad_request: "Yêu cầu không hợp lệ, vui lòng tải lại trang và thử lại",
+  storage_unavailable: "Avatar uploads aren't available on this server yet",
   not_configured: "Dịch vụ tài khoản không khả dụng trên trang web này",
   upstream_unreachable: "Dịch vụ tài khoản không thể truy cập, vui lòng thử lại sau",
   upstream_error: "Lỗi dịch vụ tài khoản, vui lòng thử lại sau",

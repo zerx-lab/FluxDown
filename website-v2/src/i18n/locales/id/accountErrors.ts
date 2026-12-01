@@ -23,6 +23,7 @@ export default {
   unauthorized: "Sesi Anda telah kedaluwarsa, silakan masuk lagi",
   forbidden: "Permintaan diblokir, silakan muat ulang halaman dan coba lagi",
   bad_request: "Permintaan tidak valid, silakan muat ulang halaman dan coba lagi",
+  storage_unavailable: "Avatar uploads aren't available on this server yet",
   not_configured: "Layanan akun tidak tersedia di situs ini",
   upstream_unreachable: "Layanan akun tidak dapat dihubungi, silakan coba lagi nanti",
   upstream_error: "Kesalahan layanan akun, silakan coba lagi nanti",

@@ -38,6 +38,8 @@ export interface AccountMe {
   id: string;
   email: string;
   nickname: string;
+  /** 头像图片的绝对地址（BFF 已按 FluxCloud 根地址解析）；null = 未设置。 */
+  avatarUrl: string | null;
   /** 当前套餐 code（`free` / `pro` / 自定义）。 */
   plan: string;
   status: "active" | "pending" | "disabled";
