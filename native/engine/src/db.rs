@@ -1465,6 +1465,14 @@ impl Db {
         Ok(db)
     }
 
+    /// 关闭连接池并等待所有连接释放（所有 clone 共享同一连接池）。
+    ///
+    /// 之后任何查询都会失败。用于需要立即释放数据库文件句柄的场景：Windows 上
+    /// 仅 `drop` 时连接异步关闭，紧接着删除数据目录会撞 `ERROR_SHARING_VIOLATION`。
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
     /// 获取本机文件租约；PostgreSQL 还会在 schema 初始化前获取全局 advisory lock。
     pub async fn connect_exclusive(
         url: &str,
@@ -6818,7 +6826,7 @@ mod tests {
     /// `remove_dir_all` 会静默失败——残留目录曾在 temp 累积 1400+ 个，且是
     /// 历史 flaky（陈旧库被继承）的根因，必须先 close 再删。
     async fn close_test_db(db: &Db, dir: std::path::PathBuf) {
-        db.pool.close().await;
+        db.close().await;
 
         if let Err(error) = std::fs::remove_dir_all(dir)
             && error.kind() != std::io::ErrorKind::NotFound

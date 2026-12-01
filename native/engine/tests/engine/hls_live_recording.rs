@@ -418,6 +418,9 @@ async fn assert_live_delete(delete_files: bool, fail_plan: bool) {
     );
     manager.shutdown().await;
     drop(manager);
+    db.close().await;
     drop(db);
-    crate::fixture::remove_fixture_dir(&work_dir).await;
+    tokio::fs::remove_dir_all(&work_dir)
+        .await
+        .expect("remove fixture");
 }
