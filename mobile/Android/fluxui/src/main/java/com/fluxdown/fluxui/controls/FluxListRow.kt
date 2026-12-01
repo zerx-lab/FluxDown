@@ -2,6 +2,7 @@ package com.fluxdown.fluxui.controls
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -19,6 +20,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.selection.triStateToggleable
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -28,8 +30,10 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.state.ToggleableState
@@ -46,7 +50,7 @@ import kotlin.math.roundToInt
 /**
  * 列表行（§12.17）：min 56 · padding 10×16 · gap 14。行首 32dp 图标盘（[icon] + [iconTone]，盘本身中性）或自定义 [leading]；
  * 标题 body 450（[danger] = coral）；副标题 sm inkMuted；尾部 = [value]（sm inkMuted，最多占 48% 宽，单行省略）+ [trailing] + [chevron]。
- * 按压 / 键盘焦点底 `glass2`，[selected] 底 `accentLo`，禁用 α .45。[cloud] 在标题后加云标（随账号同步，带无障碍说明）。
+ * 按压 / 键盘焦点底 `glass2`，[selected] 底 `accentLo`，禁用 α .45。[cloud] 在标题后加云标（见 [CloudMark]：随账号同步 / 仅本机，可点按切换）。
  * 无涟漪。整行合并语义（标题、副标题、值）。放进 [GlassSection] 的 `row { }` 使用；有图标盘时记得 `row(hasIcon = true)`。
  * [role] 默认 Button；单选 / 多选 / 开关行请用 [FluxRadioRow] / [FluxCheckboxRow] / [FluxSwitchRow]。
  */
@@ -61,7 +65,7 @@ fun FluxListRow(
     value: String? = null,
     trailing: (@Composable () -> Unit)? = null,
     chevron: Boolean = false,
-    cloud: Boolean = false,
+    cloud: CloudMark? = null,
     danger: Boolean = false,
     enabled: Boolean = true,
     selected: Boolean = false,
@@ -89,7 +93,7 @@ fun FluxSwitchRow(
     subtitle: String? = null,
     icon: ImageVector? = null,
     iconTone: Tone = Tone.Neutral,
-    cloud: Boolean = false,
+    cloud: CloudMark? = null,
     enabled: Boolean = true,
 ) {
     val haptics = FluxTheme.haptics
@@ -134,7 +138,7 @@ fun FluxRadioRow(
     )
     ListRowImpl(
         title, modifier, subtitle, icon, iconTone, null, value,
-        { FluxRadio(selected, null, Modifier.clearAndSetSemantics { }) }, false, false,
+        { FluxRadio(selected, null, Modifier.clearAndSetSemantics { }) }, false, null,
         titleColor = Color.Unspecified, enabled = enabled, selected = selected, source = source, gesture = gesture, mergeText = true,
     )
 }
@@ -164,7 +168,7 @@ fun FluxCheckboxRow(
     )
     ListRowImpl(
         title, modifier, subtitle, icon, iconTone, null, null,
-        { FluxCheckbox(state, null, Modifier.clearAndSetSemantics { }, round) }, false, false,
+        { FluxCheckbox(state, null, Modifier.clearAndSetSemantics { }, round) }, false, null,
         titleColor = Color.Unspecified, enabled = enabled, selected = false, source = source, gesture = gesture, mergeText = true,
     )
 }
@@ -186,7 +190,7 @@ fun FluxActionRow(
     val spinnerColor = FluxTheme.colors.inkMuted
     ListRowImpl(
         title, modifier, subtitle, icon, tone, null, null,
-        if (loading) { { InlineSpinner(18.dp, spinnerColor) } } else null, false, false,
+        if (loading) { { InlineSpinner(18.dp, spinnerColor) } } else null, false, null,
         titleColor = tone.content(), enabled = enabled, selected = false, source = source, gesture = gesture, mergeText = true,
     )
 }
@@ -207,11 +211,12 @@ fun FluxStepperRow(
     format: (Int) -> String = { it.toString() },
     editable: Boolean = false,
     enabled: Boolean = true,
-    cloud: Boolean = false,
+    cloud: CloudMark? = null,
 ) {
     val name = if (subtitle == null) title else "$title，$subtitle"
+    val cloudActions = cloud?.accessibilityActions().orEmpty()
     val stepper: @Composable (Modifier) -> Unit = { m ->
-        FluxStepper(value, onValueChange, range, m, step, format, name, editable = editable, enabled = enabled)
+        FluxStepper(value, onValueChange, range, m, step, format, name, editable = editable, enabled = enabled, extraActions = cloudActions)
     }
     if (FluxTheme.type.fontScale >= 1.5f) {
         Column(
@@ -239,7 +244,7 @@ fun FluxFieldRow(
     title: String,
     modifier: Modifier = Modifier,
     subtitle: String? = null,
-    cloud: Boolean = false,
+    cloud: CloudMark? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Column(
@@ -283,7 +288,7 @@ private fun rowClickable(
 private fun RowTitleBlock(
     title: String,
     subtitle: String?,
-    cloud: Boolean,
+    cloud: CloudMark?,
     titleColor: Color,
     modifier: Modifier,
 ) {
@@ -299,7 +304,7 @@ private fun RowTitleBlock(
                 color = if (titleColor == Color.Unspecified) c.ink else titleColor,
                 modifier = Modifier.weight(1f, fill = false),
             )
-            if (cloud) FluxIcon(FluxIcons.Cloud, "已云同步", Modifier.padding(start = 6.dp), 13.dp, c.inkFaint)
+            if (cloud != null) CloudMarkIcon(cloud)
         }
         if (subtitle != null) {
             FluxText(subtitle, style = subStyle, color = c.inkMuted, modifier = Modifier.padding(top = 2.dp))
@@ -318,7 +323,7 @@ private fun ListRowImpl(
     value: String?,
     trailing: (@Composable () -> Unit)?,
     chevron: Boolean,
-    cloud: Boolean,
+    cloud: CloudMark?,
     titleColor: Color,
     enabled: Boolean,
     selected: Boolean,
@@ -389,4 +394,54 @@ private fun Modifier.maxWidthFraction(fraction: Float): Modifier = layout { meas
     }
     val p = measurable.measure(constraints.copy(maxWidth = maxW))
     layout(p.width, p.height) { p.place(0, 0) }
+}
+
+/**
+ * 行标题后的云标：[synced] = 随账号同步（云），否则仅本机（斜线云）；[description] 同时是无障碍说明。
+ * [onToggle] 非空时可点按切换（热区 48 × 36dp，居中 13dp 图标；高度取行内容最小高度 36dp，不撑高行，
+ * Compose 的最小触控尺寸再把竖向补到 48dp；读屏用户走自定义动作，因为整行合并语义会吞掉子节点的点击）。
+ */
+@Immutable
+class CloudMark(val synced: Boolean, val description: String, val onToggle: (() -> Unit)? = null)
+
+/** 云标的读屏动作；步进行把标题块语义清掉，改把它挂在步进器节点上（[FluxStepper] 的 `extraActions`）。 */
+@Composable
+private fun CloudMark.accessibilityActions(): List<CustomAccessibilityAction> {
+    val toggle = onToggle ?: return emptyList()
+    val haptics = FluxTheme.haptics
+    val label = description
+    return listOf(
+        CustomAccessibilityAction(label) {
+            haptics.tick()
+            toggle()
+            true
+        },
+    )
+}
+
+@Composable
+private fun CloudMarkIcon(mark: CloudMark) {
+    val c = FluxTheme.colors
+    val icon = if (mark.synced) FluxIcons.Cloud else FluxIcons.CloudOff
+    val tint = if (mark.synced) c.inkMuted else c.inkFaint
+    val toggle = mark.onToggle
+    if (toggle == null) {
+        FluxIcon(icon, mark.description, Modifier.padding(start = 6.dp), 13.dp, tint)
+        return
+    }
+    val haptics = FluxTheme.haptics
+    val source = remember { MutableInteractionSource() }
+    val actions = mark.accessibilityActions()
+    Box(
+        Modifier
+            .size(width = 48.dp, height = 36.dp)
+            .clickable(interactionSource = source, indication = null, onClickLabel = mark.description, role = Role.Button) {
+                haptics.tick()
+                toggle()
+            }
+            .semantics { customActions = actions },
+        contentAlignment = Alignment.Center,
+    ) {
+        FluxIcon(icon, mark.description, size = 13.dp, tint = tint)
+    }
 }

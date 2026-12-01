@@ -6,6 +6,9 @@ use serde_json::Value;
 
 use super::{CloudClient, CloudError};
 
+/// 分享嗅探规则的请求总超时：略小于扩展侧等待的 60 s。
+const SNIFF_SHARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(55);
+
 #[derive(Clone)]
 pub struct CloudApi {
     client: CloudClient,
@@ -261,6 +264,118 @@ impl CloudApi {
             .await
     }
 
+    /// `GET /themes`（公开）：主题市场已上架主题。
+    pub async fn cloud_themes(&self) -> Result<fluxdown_protocol::CloudThemeListDto, CloudError> {
+        self.client
+            .public::<Value, _>(Method::GET, "/api/v1/themes", None)
+            .await
+    }
+
+    /// `GET /themes/{id}`（公开）：已上架主题与其原文；未上架统一 404。
+    pub async fn cloud_theme(
+        &self,
+        theme_id: &str,
+    ) -> Result<fluxdown_protocol::CloudThemeContentDto, CloudError> {
+        self.client
+            .public::<Value, _>(
+                Method::GET,
+                &format!("/api/v1/themes/{}", encode(theme_id)),
+                None,
+            )
+            .await
+    }
+
+    /// `POST /themes`（账号鉴权）：分享主题文件，进入待审。
+    pub async fn share_cloud_theme(
+        &self,
+        request: &fluxdown_protocol::CloudThemeShareParams,
+    ) -> Result<fluxdown_protocol::CloudThemeSubmissionDto, CloudError> {
+        let body: ThemeSubmissionBody = self
+            .client
+            .authenticated_epoch(
+                Method::POST,
+                "/api/v1/themes",
+                Some(request),
+                self.request_epoch(),
+            )
+            .await?;
+        Ok(body.submission)
+    }
+
+    /// `GET /themes/mine`（账号鉴权）：本人的分享。未登录不发请求；已登录时请求失败（含 401）
+    /// 按错误返回，不静默降级。
+    pub async fn cloud_theme_mine(
+        &self,
+    ) -> Result<fluxdown_protocol::CloudThemeMineDto, CloudError> {
+        if self.client.current_user_id().await.is_none() {
+            return Ok(fluxdown_protocol::CloudThemeMineDto::default());
+        }
+        let body: ThemeMineBody = self
+            .client
+            .authenticated_epoch::<Value, _>(
+                Method::GET,
+                "/api/v1/themes/mine",
+                None,
+                self.request_epoch(),
+            )
+            .await?;
+        Ok(fluxdown_protocol::CloudThemeMineDto {
+            signed_in: true,
+            submissions: body.submissions,
+        })
+    }
+
+    /// `POST /sniff-rules/shares`（账号鉴权）：分享一个本地嗅探规则集；规则内容原样转发，
+    /// 由云端检查。检查不过时错误携带 `issues`（见 [`CloudError::issues`]）。
+    /// 云端检查器排队时一次分享可能超过共享客户端的 15 s 总超时，所以本请求单独给
+    /// [`SNIFF_SHARE_TIMEOUT`]（含 401 刷新后的重放），避免服务端已建修订而这里报「不可达」。
+    pub async fn share_sniff_rule(&self, request: &Value) -> Result<Value, CloudError> {
+        self.client
+            .authenticated_timeout_epoch(
+                Method::POST,
+                "/api/v1/sniff-rules/shares",
+                Some(request),
+                self.request_epoch(),
+                SNIFF_SHARE_TIMEOUT,
+            )
+            .await
+    }
+
+    /// `GET /sniff-rules/shares/mine`（账号鉴权）：本人的嗅探规则分享。`None` = 未登录，不发请求；
+    /// 已登录时请求失败（含 401）按错误返回，不静默降级。
+    pub async fn sniff_rule_shares(&self) -> Result<Option<Value>, CloudError> {
+        if self.client.current_user_id().await.is_none() {
+            return Ok(None);
+        }
+        self.authed(
+            Method::GET,
+            "/api/v1/sniff-rules/shares/mine",
+            None::<&Value>,
+        )
+        .await
+        .map(Some)
+    }
+
+    /// `POST /sniff-rules/shares/{id}/withdraw`（账号鉴权）：撤回自己的分享。
+    pub async fn withdraw_sniff_rule(&self, id: &str) -> Result<Value, CloudError> {
+        if !is_sniff_share_id(id) {
+            return Err(CloudError {
+                status: None,
+                code: Some("invalidArgument".to_owned()),
+                message: "invalid sniff rule share id".to_owned(),
+                retryable: false,
+                unreachable: false,
+                issues: None,
+            });
+        }
+        self.authed(
+            Method::POST,
+            &format!("/api/v1/sniff-rules/shares/{id}/withdraw"),
+            None::<&Value>,
+        )
+        .await
+    }
+
     pub async fn create_order<P: Serialize>(&self, body: &P) -> Result<Value, CloudError> {
         self.authed(Method::POST, "/api/v1/orders", Some(body))
             .await
@@ -394,6 +509,11 @@ impl CloudApi {
         self.client.session_changes()
     }
 
+    /// 账号资料重新读取或经令牌轮换变化的代次（见 [`super::CloudClient::profile_refreshes`]）。
+    pub(crate) fn profile_refreshes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.client.profile_refreshes()
+    }
+
     pub async fn sync_events(&self, device_id: &str) -> Result<reqwest::Response, CloudError> {
         self.client
             .authenticated_stream_epoch(
@@ -420,8 +540,10 @@ impl CloudApi {
             .await
     }
 
+    /// `GET /cdn/config`：公开端点（未登录也能拿到 hints base 与 resolver 清单）。
     pub async fn cdn_config(&self) -> Result<Value, CloudError> {
-        self.authed(Method::GET, "/api/v1/cdn/config", None::<&Value>)
+        self.client
+            .public(Method::GET, "/api/v1/cdn/config", None::<&Value>)
             .await
     }
 
@@ -622,6 +744,25 @@ impl CloudApi {
             .await
     }
 
+    /// `PUT /me/avatar`：上传已规范化的头像（见 [`super::avatar::normalize`]），返回最新 `MeResponse`。
+    pub(crate) async fn upload_avatar(
+        &self,
+        avatar: super::avatar::Avatar,
+    ) -> Result<Value, CloudError> {
+        let body = super::client::RequestBody::Bytes {
+            content_type: avatar.content_type,
+            bytes: avatar.bytes,
+        };
+        self.client
+            .authenticated_body_epoch(
+                Method::PUT,
+                "/api/v1/me/avatar",
+                Some(body),
+                self.request_epoch(),
+            )
+            .await
+    }
+
     pub(crate) async fn persist_profile(
         &self,
         epoch: super::client::RequestEpoch,
@@ -630,6 +771,15 @@ impl CloudApi {
         let profile = serde_json::from_value::<fluxdown_protocol::CloudProfile>(value)
             .map_err(|error| CloudError::invalid_response(error.to_string()))?;
         self.client.persist_profile(epoch, profile).await
+    }
+
+    /// 重读 `GET /me` 并写回钉在 `epoch` 上的会话（套餐 / 权益变化时投影 `SessionChanged`）。
+    pub(crate) async fn refresh_profile(
+        &self,
+        epoch: super::client::RequestEpoch,
+    ) -> Result<(), CloudError> {
+        let value = self.at_epoch(epoch).profile().await?;
+        self.persist_profile(epoch, value).await.map(|_| ())
     }
 
     pub async fn clear_session(&self) -> Result<(), CloudError> {
@@ -699,6 +849,14 @@ impl CloudApi {
     }
 }
 
+/// 嗅探规则分享 id：云端分配的 16 位 `[0-9a-z]`。
+fn is_sniff_share_id(id: &str) -> bool {
+    id.len() == 16
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte.is_ascii_lowercase())
+}
+
 /// `GET /private-plugins` 响应（`revision` 等未使用字段忽略）。
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -732,6 +890,18 @@ pub(crate) struct PrivateDownloadTicket {
     pub url: String,
     pub content_hash: String,
     pub bytes: u64,
+}
+
+/// `POST /themes` 响应。
+#[derive(serde::Deserialize)]
+struct ThemeSubmissionBody {
+    submission: fluxdown_protocol::CloudThemeSubmissionDto,
+}
+
+/// `GET /themes/mine` 响应。
+#[derive(serde::Deserialize)]
+struct ThemeMineBody {
+    submissions: Vec<fluxdown_protocol::CloudThemeSubmissionDto>,
 }
 
 /// `GET /plugins/favorites/counts` 响应。

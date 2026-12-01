@@ -8,3 +8,4 @@ pub mod plugin_detail;
 mod plugin_feedback;
 pub mod plugin_live;
 pub mod plugin_settings;
+mod plugin_sync;

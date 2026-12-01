@@ -641,6 +641,17 @@ body {
   border-color: var(--fd-accent);
 }
 
+/* 分享对话框里的多行输入（说明 / 样例）：沿用 JSON 编辑框外观，高度比规则 JSON 小。 */
+.opt-json.opt-share-text {
+  min-height: 72px;
+  font-family: inherit;
+}
+
+.opt-json.opt-share-samples {
+  min-height: 140px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
 .opt-json-view {
   min-height: 0;
   max-height: 60vh;

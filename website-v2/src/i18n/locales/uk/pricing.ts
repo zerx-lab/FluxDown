@@ -195,6 +195,8 @@ export default {
       expired: "Замовлення завершилося, почніть знову",
       failed: "Платіж не пройшов, почніть знову",
       referralInvalid: "Реферальний код недійсний або реферальні знижки недоступні",
+      referralSelfUse: "You can’t use your own referral code to buy a plan",
+      referralUseAnother: "You can’t use your own referral code to buy a plan. Enter a valid code from someone else.",
       referralDisabled: "Реферальні знижки наразі недоступні",
       referralAlreadyUsed: "Цей обліковий запис вже скористався реферальним кодом — звільніть його, щоб продовжити за звичайною ціною",
       referralPlanExcluded: "Цей план не приймає реферальні коди — звільніть його, щоб продовжити",

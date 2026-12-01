@@ -1465,6 +1465,14 @@ impl Db {
         Ok(db)
     }
 
+    /// 关闭连接池并等待所有连接释放（所有 clone 共享同一连接池）。
+    ///
+    /// 之后任何查询都会失败。用于需要立即释放数据库文件句柄的场景：Windows 上
+    /// 仅 `drop` 时连接异步关闭，紧接着删除数据目录会撞 `ERROR_SHARING_VIOLATION`。
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
     /// 获取本机文件租约；PostgreSQL 还会在 schema 初始化前获取全局 advisory lock。
     pub async fn connect_exclusive(
         url: &str,
@@ -4231,6 +4239,18 @@ impl Db {
         Ok(lease)
     }
 
+    /// CDN 加速网络关闭：抹掉待上传样本与未确认租约（值已为空时不写）。
+    pub async fn discard_cdn_reports(&self) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE config SET value = '' \
+             WHERE key IN ('cdn_pending_reports', 'cdn_report_lease') AND value <> ''",
+        )
+        .execute(&self.pool)
+        .await?;
+        self.cdn_lease_known_empty.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// Delete a config entry by key.
     pub async fn delete_config(&self, key: &str) -> Result<(), DbError> {
         sqlx::query("DELETE FROM config WHERE key = $1")
@@ -4379,6 +4399,8 @@ impl Db {
             // 多 CDN 节点并发下载（实验性）：默认关；节点上限 0=自动（按文件
             // 大小/并发推导），1..=8 手动。
             ("cdn_multi_enabled", "0"),
+            // CDN 加速网络（众包测速上报 + 云端推荐节点）：默认开，可在设置关闭。
+            ("cdn_crowd_enabled", "1"),
             ("cdn_max_nodes", "0"),
             ("multi_nic_enabled", "0"),
             ("max_concurrent_tasks", "5"),
@@ -4489,6 +4511,10 @@ impl Db {
             ("ed2k_nodes_dat_count", "0"),
             ("ed2k_nodes_dat_updated_at", "0"),
         ]);
+        // 数据纪元：建库时生成一次（已存在则保留），换库 / 重置数据目录后自然不同；
+        // 云同步把观察基线绑定到它，纪元变化时按新设备合并、不推墓碑。
+        let data_epoch = uuid::Uuid::new_v4().simple().to_string();
+        defaults.push(("data_epoch", data_epoch.as_str()));
         // 同一事务写入，避免首次启动中断后只留下 BT 范围的一个边界。
         let mut transaction = self.pool.begin().await?;
         for (key, value) in &defaults {
@@ -6800,7 +6826,7 @@ mod tests {
     /// `remove_dir_all` 会静默失败——残留目录曾在 temp 累积 1400+ 个，且是
     /// 历史 flaky（陈旧库被继承）的根因，必须先 close 再删。
     async fn close_test_db(db: &Db, dir: std::path::PathBuf) {
-        db.pool.close().await;
+        db.close().await;
 
         if let Err(error) = std::fs::remove_dir_all(dir)
             && error.kind() != std::io::ErrorKind::NotFound
@@ -10932,7 +10958,14 @@ mod tests {
         let reopened = Db::open(&dir).await.expect("reopen");
         reopened.init_default_config("/tmp").await.expect("restart");
         let after = reopened.get_all_config().await.expect("config");
-        for key in ["bt_port_start", "bt_port_end", "ed2k_listen_port"] {
+        // 端口与数据纪元都只在建库时生成，重启不得改变。
+        assert!(!config["data_epoch"].is_empty());
+        for key in [
+            "bt_port_start",
+            "bt_port_end",
+            "ed2k_listen_port",
+            "data_epoch",
+        ] {
             assert_eq!(config.get(key), after.get(key), "{key} changed on restart");
         }
         close_test_db(&reopened, dir).await;

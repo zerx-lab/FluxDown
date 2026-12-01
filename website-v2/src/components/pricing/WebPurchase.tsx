@@ -8,11 +8,16 @@ import { estimateUsdtMicros, formatMinor, formatUsdt } from "@/components/pay/mo
 import type { PlanBrief } from "./types";
 import { withBase } from "@/lib/base";
 import { accountApi, accountHref, currentPath, hasSignedInHint } from "@/lib/account/client";
-import type { AccountMe } from "@/lib/account/types";
+import type { AccountMe, ReferralCode, ReferralPage } from "@/lib/account/types";
+import { normalizeCode, storedReferralCode } from "./referralLink";
+import { rejectedReferralMessage } from "./rejectedReferralMessage";
 
 /**
  * Web purchase from a plan card: account lookup → confirm (optional referral code) → pay → poll until paid.
  * Signed in (account center `signedIn`, or a pricing-page visitor with a live session) → the account step is skipped.
+ * Promo link `/pricing/?ref=<CODE>[&plan=<planCode>]`: a valid `ref` is stashed in sessionStorage (`referralLink.ts`) and pre-fills
+ * the referral field when the dialog opens with it empty; reaching the confirm step then checks it once automatically.
+ * `autoOpen` (set by the pricing page for the `plan` of the link) opens the dialog once on mount.
  */
 
 export interface Identity {
@@ -53,6 +58,8 @@ interface Props {
   onPaid?: () => void;
   /** Overrides the trigger button label. */
   buttonLabel?: string;
+  /** Open the dialog once after mount (promo link `&plan=`). */
+  autoOpen?: boolean;
 }
 
 interface WebOrder {
@@ -98,6 +105,7 @@ const ERROR_KEYS: Record<string, keyof Errors> = {
   gateway_error: "gateway",
   upstream_unreachable: "gateway",
   referral_code_invalid: "referralInvalid",
+  referral_self_use: "referralSelfUse",
   referral_already_used: "referralAlreadyUsed",
   referral_plan_excluded: "referralPlanExcluded",
   usdt_disabled: "usdtDisabled",
@@ -108,14 +116,11 @@ const ERROR_KEYS: Record<string, keyof Errors> = {
 
 /** Referral validate `reason` (valid=false) → message key. */
 const REFERRAL_REASON_KEYS: Record<string, keyof Errors> = {
-  not_found: "referralInvalid",
+  self_use: "referralSelfUse",
   feature_disabled: "referralDisabled",
   plan_excluded: "referralPlanExcluded",
   already_used: "referralAlreadyUsed",
 };
-
-/** Same normalization as FluxCloud `referral::normalize_code`. */
-const normalizeCode = (raw: string) => raw.trim().toUpperCase();
 
 const POLL_INTERVAL = 3000;
 const USDT_EXPIRED_POLL_MS = 30 * 60 * 1000;
@@ -140,7 +145,7 @@ function openCheckout(url: string) {
   window.open(url, "_blank", "noopener,noreferrer");
 }
 
-export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel }: Props) {
+export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel, autoOpen }: Props) {
   const t = pricing[lang].webbuy;
   const [open, setOpen] = useState(false);
   const [step, setStep] = useState<Step>("account");
@@ -158,6 +163,9 @@ export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel 
   const [probed, setProbed] = useState<SignedInAccount | null>(null);
   const [probing, setProbing] = useState(false);
   const probeSeq = useRef(0);
+  // A stored promo code was pre-filled: check it once when the confirm step is first reached (account is known by then).
+  const autoCheckReferral = useRef(false);
+  const autoOpened = useRef(false);
   const session = signedIn ?? probed;
 
   const reset = useCallback(() => {
@@ -179,6 +187,7 @@ export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel 
     reset();
     setAccount("");
     setReferralCode("");
+    autoCheckReferral.current = false;
     // The success view is the last thing a purchase shows: let the host refresh once it is dismissed.
     if (step === "success") onPaid?.();
   }, [reset, step, onPaid]);
@@ -191,6 +200,13 @@ export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel 
 
   function openDialog() {
     setOpen(true);
+    if (!referralCode.trim()) {
+      const stored = storedReferralCode();
+      if (stored) {
+        setReferralCode(stored);
+        autoCheckReferral.current = true;
+      }
+    }
     if (signedIn) {
       enter(signedIn);
       return;
@@ -238,6 +254,14 @@ export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel 
     }
   }
 
+  async function rejectedCodeMessage(code: string) {
+    // Guest checkout permits gifting to any account. Only consult codes for the signed-in buyer.
+    if (session?.account !== account) return t.err.referralUseAnother;
+    // One page covers all codes (REFERRAL_PAGE_SIZE > MAX_REFERRAL_CODES).
+    const result = await accountApi<ReferralPage<ReferralCode>>("referral/codes");
+    return t.err[rejectedReferralMessage(code, result.ok ? result.data.items : undefined)];
+  }
+
   async function checkReferral() {
     const code = normalizeCode(referralCode);
     if (!code || referralBusy) return;
@@ -256,7 +280,9 @@ export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel 
       }
       const body = (await res.json()) as Omit<ReferralCheck, "code">;
       if (!body.valid) {
-        setReferralError(t.err[REFERRAL_REASON_KEYS[body.reason ?? ""] ?? "referralInvalid"]);
+        setReferralError(body.reason === "not_found"
+          ? await rejectedCodeMessage(code)
+          : t.err[REFERRAL_REASON_KEYS[body.reason ?? ""] ?? "referralInvalid"]);
         return;
       }
       setReferralCheck({ ...body, code });
@@ -282,7 +308,10 @@ export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel 
         }),
       });
       if (!res.ok) {
-        setError(t.err[ERROR_KEYS[await errorCode(res)] ?? "network"]);
+        const reason = await errorCode(res);
+        setError(reason === "referral_code_invalid"
+          ? await rejectedCodeMessage(normalizeCode(referralCode))
+          : t.err[ERROR_KEYS[reason] ?? "network"]);
         return;
       }
       const created = (await res.json()) as WebOrder;
@@ -296,6 +325,20 @@ export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel 
       setBusy(false);
     }
   }
+
+  useEffect(() => {
+    if (step !== "confirm" || !autoCheckReferral.current) return;
+    autoCheckReferral.current = false;
+    void checkReferral();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在进入确认步骤时触发一次，checkReferral 取当次渲染的最新状态
+  }, [step]);
+
+  useEffect(() => {
+    if (!autoOpen || autoOpened.current) return;
+    autoOpened.current = true;
+    openDialog();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在 autoOpen 变真时打开一次
+  }, [autoOpen]);
 
   // Poll every 3 s: paid → success; failed → back to confirm. WeChat `expired` → back to confirm;
   // USDT `expired` stays on the pay step (late deposits within grace may still be credited) and keeps polling for 30 min.
@@ -468,6 +511,7 @@ export default function WebPurchase({ plan, lang, signedIn, onPaid, buttonLabel 
                     // Any edit invalidates the previous check: the discount shown must match the code sent.
                     setReferralCode(e.target.value);
                     setReferralCheck(null);
+                    autoCheckReferral.current = false;
                     setReferralError(null);
                   }}
                   placeholder={t.referralPlaceholder}

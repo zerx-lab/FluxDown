@@ -602,6 +602,10 @@ impl AiCloud {
         self.api.session_changes()
     }
 
+    pub(crate) fn profile_refreshes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.api.profile_refreshes()
+    }
+
     pub(crate) async fn is_authenticated(&self) -> bool {
         self.api.is_authenticated().await
     }

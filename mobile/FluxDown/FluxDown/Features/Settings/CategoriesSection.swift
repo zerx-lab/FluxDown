@@ -112,7 +112,8 @@ struct CategoriesSection: View {
             SettingsText(
                 title: L(CategoriesRow.titleKey),
                 detail: L(CategoriesRow.detailKey),
-                synced: true
+                synced: true,
+                syncKeys: SettingsCatalog.syncKeys(for: CustomCategoryDto.preferenceKey)
             )
             .settingsRow(CategoriesRow.id, failureKey: CustomCategoryDto.preferenceKey)
 

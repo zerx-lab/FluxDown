@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use fluxdown_protocol::{
-    ApplicationErrorCode, PluginDto, QueueDto, RpcErrorData, RssSourceDto, RssValidateRequest,
-    RssValidateResponse, method,
+    ApplicationErrorCode, ErrorReason, PluginDto, QueueDto, RpcErrorData, RssSourceDto,
+    RssValidateRequest, RssValidateResponse, method,
 };
 use fluxdown_ui_components::{
     BusyExt as _, ControlExt as _, FluxIcon, card, dialog_scroll_body, dialog_title, field_error,
@@ -1069,16 +1069,19 @@ fn same_request(a: &RssValidateRequest, b: &RssValidateRequest) -> bool {
         && a.proxy_url == b.proxy_url
 }
 
-fn rpc_error(translator: &Translator, error: &RpcErrorData) -> String {
+pub(super) fn rpc_error(translator: &Translator, error: &RpcErrorData) -> String {
     // agent 端口不透传服务端 message：按错误码给本地化文案，字段错误附带字段名。
-    let key = match error.code {
-        ApplicationErrorCode::Unavailable | ApplicationErrorCode::Timeout => {
+    let key = match (error.reason, error.code) {
+        (Some(ErrorReason::SyncInvalidHeaders), _) => "errReasonSyncInvalidHeaders",
+        (Some(ErrorReason::SyncCredentialRequired), _) => "errReasonSyncCredentialRequired",
+        (Some(ErrorReason::SyncFeatureMissing), _) => "errReasonSyncFeatureMissing",
+        (_, ApplicationErrorCode::Unavailable | ApplicationErrorCode::Timeout) => {
             "localServiceDisconnected"
         }
-        ApplicationErrorCode::InvalidArgument | ApplicationErrorCode::NotFound => {
+        (_, ApplicationErrorCode::InvalidArgument | ApplicationErrorCode::NotFound) => {
             "localServiceInvalidArgument"
         }
-        ApplicationErrorCode::Conflict => "localServiceConflict",
+        (_, ApplicationErrorCode::Conflict) => "localServiceConflict",
         _ => "localServiceActionFailed",
     };
     let text = translator.text(key);

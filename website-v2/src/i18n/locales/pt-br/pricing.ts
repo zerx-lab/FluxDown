@@ -195,6 +195,8 @@ export default {
       expired: "O pedido expirou, por favor, inicie novamente",
       failed: "O pagamento falhou, por favor, inicie novamente",
       referralInvalid: "O código de indicação é inválido ou os descontos de indicação estão indisponíveis",
+      referralSelfUse: "You can’t use your own referral code to buy a plan",
+      referralUseAnother: "You can’t use your own referral code to buy a plan. Enter a valid code from someone else.",
       referralDisabled: "Os descontos de indicação estão atualmente indisponíveis",
       referralAlreadyUsed: "Esta conta já utilizou um código de indicação — remova-o para continuar ao preço normal",
       referralPlanExcluded: "Este plano não aceita códigos de indicação — remova-o para continuar",

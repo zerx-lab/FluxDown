@@ -217,6 +217,8 @@ public enum HostMethod {
     public static let agentProfileCheckOriginId = "agent.profile.checkOriginId"
     public static let agentProfileChangeOriginId = "agent.profile.changeOriginId"
     public static let agentProfileChangeNickname = "agent.profile.changeNickname"
+    public static let agentProfileSetAvatar = "agent.profile.setAvatar"
+    public static let agentProfileClearAvatar = "agent.profile.clearAvatar"
     public static let agentProfileSendPasswordCode = "agent.profile.sendPasswordCode"
     public static let agentProfileChangePassword = "agent.profile.changePassword"
     public static let agentProfileSendDeleteCode = "agent.profile.sendDeleteCode"
@@ -236,8 +238,28 @@ public enum HostMethod {
     public static let agentSyncEnable = "agent.sync.enable"
     public static let agentSyncDisable = "agent.sync.disable"
     public static let agentSyncNow = "agent.sync.now"
-    /// `SyncLocalOnlyParams` → `SyncStatusDto`：把同步目录键设为本设备专属 / 恢复同步。
+    /// `SyncLocalOnlyParams` → `SyncStatusDto`：把同步目录键设为本设备专属 / 恢复同步（记为逐键显式选择）。
     public static let agentSyncSetLocalOnly = "agent.sync.setLocalOnly"
+    /// 无参 → `SyncStatusDto`：确认同步目录新代次（「同步新增内容」），第 2 代新项随后按默认范围同步。
+    public static let agentSyncAckGeneration = "agent.sync.ackGeneration"
+    /// 无参 → `SyncScopeDto`：同步范围树（组 → 项 → 成员），不含任何设置值。旧主机无此方法（`unsupported`），回退分组开关。
+    public static let agentSyncScope = "agent.sync.scope"
+    /// `SyncCollectionPolicyParams` → `SyncStatusDto`：集合的入站 / 删除策略。
+    public static let agentSyncSetCollectionPolicy = "agent.sync.setCollectionPolicy"
+    /// 无参 → `[SyncPendingDto]`：待处理项（待补填凭据、等待授权、需要插件、新增内容、批量删除待确认）。
+    public static let agentSyncPending = "agent.sync.pending"
+    /// `SyncAcceptPendingParams` → `SyncStatusDto`：处理一条待处理项（补填值 / 确认删除 / 保留）。
+    public static let agentSyncAcceptPending = "agent.sync.acceptPending"
+    /// `SyncPendingIdParams` → `SyncStatusDto`：忽略一条待处理项（成员改为本机专属）。
+    public static let agentSyncDismissPending = "agent.sync.dismissPending"
+    /// `SyncBulkParams` → `SyncBulkPlanDto`：以本机覆盖云端；`dryRun` 只返回清单。
+    public static let agentSyncOverwriteCloud = "agent.sync.overwriteCloud"
+    /// `SyncBulkParams` → `SyncBulkPlanDto`：以云端恢复本机；`dryRun` 只返回清单。
+    public static let agentSyncRestoreFromCloud = "agent.sync.restoreFromCloud"
+    /// 无参 → `[SyncHistoryEntryDto]`：最近应用到本机的云端变更（最多 100 条，不含值）。
+    public static let agentSyncHistory = "agent.sync.history"
+    /// `SyncHistoryRevertParams` → `SyncStatusDto`：撤销一条变更记录（恢复变更前的本机值并推送）。
+    public static let agentSyncRevert = "agent.sync.revert"
     /// FluxCloud 服务地址读取；正式构建 `editable=false`，地址恒为构建期固定值。
     public static let agentCloudEndpointGet = "agent.cloud.endpointGet"
     /// 仅调试构建可用：覆盖/恢复 FluxCloud 服务地址，立即生效。

@@ -9,6 +9,15 @@ enum AccountText {
         return L10n.shared.has(key) ? L(key) : ErrorText.describe(error)
     }
 
+    /// 头像上传 / 移除失败的提示文案（归类规则在 `AccountRules.avatarFailure`）。
+    static func avatarFailure(_ failure: HostError) -> String {
+        switch AccountRules.avatarFailure(failure) {
+        case .invalid: L("accountAvatarInvalid")
+        case .unavailable: L("accountAvatarUnavailable")
+        case .failed: L("accountAvatarFailed", ["error": error(failure)])
+        }
+    }
+
     /// 云端 ISO-8601 时间（`2025-01-02T03:04:05Z`）→ 本地短日期时间；无法解析返回 nil。
     static func dateTime(iso value: String) -> String? {
         guard let date = parseISO(value) else { return nil }

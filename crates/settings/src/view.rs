@@ -3,6 +3,7 @@
 //! 按分类与子 Tab 分区；宽视口使用双列分组卡片。
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use fluxdown_ui_components::toast;
@@ -23,6 +24,7 @@ use gpui_component::{
     v_flex,
 };
 
+use crate::push_view::WindowAction;
 use crate::search::SettingsTarget;
 use crate::sections::{
     self, SectionContext, about, api, appearance, bt, doctor, download, ed2k, general, notify,
@@ -224,10 +226,26 @@ impl SettingsView {
 
     fn pages(&self, cx: &mut Context<Self>) -> Vec<SettingsPage> {
         let translator = self.translator.read(cx).clone();
+        // 账户页由 app 注入；有账户页才能引导登录。
+        let open_account = self.slots.account.is_some().then(|| {
+            let view = cx.entity().downgrade();
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                let target = SettingsTarget {
+                    page: "account",
+                    tab: "",
+                    row: None,
+                };
+                let Ok(()) = view.update(cx, |this, cx| this.reveal(&target, window, cx)) else {
+                    // 设置视图已释放，结束回调，不再更新状态。
+                    return;
+                };
+            }) as WindowAction
+        });
         let ctx = SectionContext {
             store: &self.store,
             translator: &translator,
             open_update_prompt: self.slots.open_update_prompt.clone(),
+            open_account,
         };
         build_pages(
             &ctx,

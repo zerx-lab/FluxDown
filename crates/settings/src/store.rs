@@ -25,10 +25,12 @@ use serde_json::{Value, json};
 use crate::port::{PortFuture, SettingsPort};
 
 mod mutation;
+mod sync;
 
 mod cloud_notify;
 
 pub(crate) use cloud_notify::CloudDeliveryLog;
+pub(crate) use sync::catalog_key;
 
 /// 本地编辑到写回 RPC 的合并窗口。
 const FLUSH_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -95,9 +97,13 @@ pub(crate) fn rpc_error_text(
     translator: &fluxdown_ui_i18n::Translator,
     error: &RpcErrorData,
 ) -> String {
-    translator
-        .text(SettingsErrorKind::from_rpc(error).i18n_key())
-        .to_owned()
+    let key = match error.reason {
+        Some(ErrorReason::SyncInvalidHeaders) => "errReasonSyncInvalidHeaders",
+        Some(ErrorReason::SyncCredentialRequired) => "errReasonSyncCredentialRequired",
+        Some(ErrorReason::SyncFeatureMissing) => "errReasonSyncFeatureMissing",
+        _ => SettingsErrorKind::from_rpc(error).i18n_key(),
+    };
+    translator.text(key).to_owned()
 }
 
 /// 一次设置写回的可展示错误。
@@ -114,6 +120,8 @@ pub struct SettingsStore {
     gateway: GatewayStatusDto,
     shell: ShellStatusDto,
     preferences: AgentPreferencesDto,
+    /// 云同步范围树里的集合成员与待处理项（Webhook 页的同步来源与待补填草稿）。
+    sync_members: sync::SyncMembers,
     sync: SyncStatusDto,
     queues: Vec<QueueDto>,
     plugins: Vec<PluginDto>,
@@ -192,6 +200,7 @@ impl SettingsStore {
             shell: ShellStatusDto::default(),
             preferences: AgentPreferencesDto::default(),
             sync: SyncStatusDto::default(),
+            sync_members: sync::SyncMembers::default(),
             queues: Vec::new(),
             plugins: Vec::new(),
             components: Vec::new(),
@@ -798,6 +807,15 @@ impl SettingsStore {
         }
         let synced = preference_is_synced(key);
         if let Some(spec) = setting_spec(key) {
+            if spec.owner == SettingOwner::Collection {
+                // 集合键由 agent 按成员同步（`agent.sync.*`），不得经偏好或 daemon 配置写入。
+                self.set_error(
+                    SettingsErrorKind::InvalidArgument,
+                    "collection keys are written by the agent",
+                    cx,
+                );
+                return;
+            }
             if !value.is_null()
                 && let Err(error) = fluxdown_protocol::validate_value(spec.key, &value)
             {
@@ -1564,7 +1582,11 @@ impl SettingsStore {
 /// 偏好写入是否进入云同步：只有同步目录内（且未被排除）的键才上云；
 /// 窗口边界、侧栏设备区显隐等设备本地键一律 `sync:false`。
 fn preference_is_synced(key: &str) -> bool {
-    setting_spec(key).is_some_and(|spec| spec.owner != SettingOwner::Excluded)
+    setting_spec(key).is_some_and(|spec| match spec.owner {
+        SettingOwner::Daemon | SettingOwner::Agent | SettingOwner::Preferences => true,
+        // 集合键由 agent 按成员同步，不经偏好写入。
+        SettingOwner::Collection | SettingOwner::Excluded => false,
+    })
 }
 
 /// 解码 daemon 响应；形状不符返回 `None`（调用方据此显示错误，不得静默吞掉）。
@@ -1795,9 +1817,18 @@ mod tests {
         // 侧栏设备区显隐、窗口边界是设备本地偏好，不得随账号同步到其他设备。
         assert!(!preference_is_synced("ui.show_sidebar_devices"));
         assert!(!preference_is_synced("desktop.window.main"));
-        // 提示音偏好是设备本地键：每台设备的音频文件路径各不相同。
+        // 提示音偏好进同步目录（内置音效跨设备同步），但 `file:<绝对路径>` 值只对本设备有意义，
+        // 协议层的设备值判定负责不推送、不被云端值覆盖。
         for key in fluxdown_protocol::sound::SOUND_PREF_KEYS {
-            assert!(!preference_is_synced(key), "{key}");
+            assert!(preference_is_synced(key), "{key}");
+            let device_file = json!(format!(
+                "{}/tmp/ding.wav",
+                fluxdown_protocol::sound::SOUND_VALUE_FILE_PREFIX
+            ));
+            assert!(
+                fluxdown_protocol::is_device_value(key, &device_file),
+                "{key}"
+            );
         }
         assert!(!preference_is_synced(fluxdown_ui_theme::FONT_FAMILY_KEY));
         assert!(!preference_is_synced(
@@ -1809,6 +1840,9 @@ mod tests {
         assert!(preference_is_synced("appearance.theme_mode"));
         assert!(preference_is_synced("bt.enable_dht"));
         assert!(preference_is_synced("custom_categories"));
+        for scope in fluxdown_protocol::sync_collections::COLLECTION_SCOPES {
+            assert!(!preference_is_synced(scope), "{scope}");
+        }
     }
 
     #[test]

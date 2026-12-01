@@ -219,6 +219,13 @@ pub(crate) fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// 一次性 SHA-256。
+pub(crate) fn sha256(data: &[u8]) -> [u8; DIGEST_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finish()
+}
+
 /// 常量时间比较；长度不同直接判否（长度本身不是秘密）。
 pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {

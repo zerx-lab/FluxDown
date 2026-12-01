@@ -38,6 +38,9 @@ const SUPPORTED_ACTIONS: &[&str] = &[
     "capabilities",
     "capture_status",
     "sniff_rules",
+    "sniff_rule_share",
+    "sniff_rule_shares",
+    "sniff_rule_withdraw",
     "page_scripts",
     "page_script_source",
     "plugin_invoke",
@@ -75,6 +78,11 @@ struct TaskIdPayload {
 #[serde(rename_all = "camelCase")]
 struct CaptureStatusPayload {
     transaction_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SniffRuleWithdrawPayload {
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +147,17 @@ impl PipeResponse {
         }
     }
 
+    /// 失败应答带结构化 `data`（如嗅探规则分享的 `{ code, issues? }`）。
+    fn error_with_data(msg_id: u64, message: impl Into<String>, data: Value) -> Self {
+        Self {
+            success: false,
+            message: Some(message.into()),
+            msg_id,
+            tasks: None,
+            data: Some(data),
+        }
+    }
+
     fn tasks(msg_id: u64, tasks: Vec<TaskBrief>) -> Self {
         Self {
             success: true,
@@ -166,6 +185,7 @@ pub struct NmhService {
     capture: Arc<CaptureService>,
     task_events: Option<crate::task_events::TaskEventHub>,
     sniff_rules: Option<Arc<SniffRuleStore>>,
+    cloud: Option<crate::cloud::CloudApi>,
 }
 
 impl NmhService {
@@ -176,6 +196,7 @@ impl NmhService {
             capture,
             task_events: None,
             sniff_rules: None,
+            cloud: None,
         }
     }
 
@@ -190,6 +211,13 @@ impl NmhService {
     #[must_use]
     pub fn with_sniff_rules(mut self, store: Arc<SniffRuleStore>) -> Self {
         self.sniff_rules = Some(store);
+        self
+    }
+
+    /// 注入 FluxCloud 接口；未注入时 `sniff_rule_*` 分享动作按未知动作处理。
+    #[must_use]
+    pub fn with_cloud(mut self, cloud: crate::cloud::CloudApi) -> Self {
+        self.cloud = Some(cloud);
         self
     }
 
@@ -269,6 +297,12 @@ impl NmhService {
             }
             "plugin_invoke" => self.plugin_invoke(message.msg_id, message.payload).await,
             "sniff_rules" => self.sniff_rules(message.msg_id, message.payload).await,
+            "sniff_rule_share" => self.sniff_rule_share(message.msg_id, message.payload).await,
+            "sniff_rule_shares" => self.sniff_rule_shares(message.msg_id).await,
+            "sniff_rule_withdraw" => {
+                self.sniff_rule_withdraw(message.msg_id, message.payload)
+                    .await
+            }
             other => PipeResponse::error(message.msg_id, format!("unknown action: {other}")),
         }
     }
@@ -507,6 +541,83 @@ impl NmhService {
         PipeResponse::ok_data(msg_id, "ok", data)
     }
 
+    /// 嗅探规则分享动作共用：未注入云端接口按未知动作处理。
+    fn sniff_share_cloud(
+        &self,
+        msg_id: u64,
+        action: &str,
+    ) -> Result<&crate::cloud::CloudApi, PipeResponse> {
+        self.cloud
+            .as_ref()
+            .ok_or_else(|| PipeResponse::error(msg_id, format!("unknown action: {action}")))
+    }
+
+    /// `sniff_rule_share`：把扩展给的本地规则集原样转发给 FluxCloud 分享（须已登录）。
+    async fn sniff_rule_share(&self, msg_id: u64, payload: Value) -> PipeResponse {
+        let cloud = match self.sniff_share_cloud(msg_id, "sniff_rule_share") {
+            Ok(cloud) => cloud,
+            Err(response) => return response,
+        };
+        if cloud.current_user_id().await.is_none() {
+            return sniff_not_signed_in(msg_id);
+        }
+        match cloud.share_sniff_rule(&payload).await {
+            Ok(body) => PipeResponse::ok_data(msg_id, "ok", body),
+            Err(error) => sniff_cloud_failure(msg_id, &error),
+        }
+    }
+
+    /// `sniff_rule_shares`：本人的分享列表；未登录应答 `signedIn:false`，不联网。
+    async fn sniff_rule_shares(&self, msg_id: u64) -> PipeResponse {
+        let cloud = match self.sniff_share_cloud(msg_id, "sniff_rule_shares") {
+            Ok(cloud) => cloud,
+            Err(response) => return response,
+        };
+        match cloud.sniff_rule_shares().await {
+            Ok(None) => PipeResponse::ok_data(
+                msg_id,
+                "ok",
+                serde_json::json!({ "signedIn": false, "shares": [] }),
+            ),
+            Ok(Some(body)) => {
+                let shares = match body {
+                    Value::Object(mut object) => object
+                        .remove("shares")
+                        .filter(Value::is_array)
+                        .unwrap_or_else(|| serde_json::json!([])),
+                    _ => serde_json::json!([]),
+                };
+                PipeResponse::ok_data(
+                    msg_id,
+                    "ok",
+                    serde_json::json!({ "signedIn": true, "shares": shares }),
+                )
+            }
+            Err(error) => sniff_cloud_failure(msg_id, &error),
+        }
+    }
+
+    /// `sniff_rule_withdraw`：撤回自己的分享。
+    async fn sniff_rule_withdraw(&self, msg_id: u64, payload: Value) -> PipeResponse {
+        let cloud = match self.sniff_share_cloud(msg_id, "sniff_rule_withdraw") {
+            Ok(cloud) => cloud,
+            Err(response) => return response,
+        };
+        let request = match serde_json::from_value::<SniffRuleWithdrawPayload>(payload) {
+            Ok(request) => request,
+            Err(error) => {
+                return sniff_failure(msg_id, error.to_string(), "sniff_rule_invalid", None);
+            }
+        };
+        if cloud.current_user_id().await.is_none() {
+            return sniff_not_signed_in(msg_id);
+        }
+        match cloud.withdraw_sniff_rule(&request.id).await {
+            Ok(body) => PipeResponse::ok_data(msg_id, "ok", body),
+            Err(error) => sniff_cloud_failure(msg_id, &error),
+        }
+    }
+
     async fn task_list(&self, msg_id: u64) -> PipeResponse {
         // 大任务表不能一次取回：分页拉取，每页只留简报需要的行（未完成的全部 + 最近完成的
         // 若干），内存与任务总数无关。
@@ -594,6 +705,49 @@ impl NmhService {
             Err(error) => PipeResponse::error(msg_id, error.to_string()),
         }
     }
+}
+
+/// 嗅探规则分享的失败应答：`data.code` 是扩展可据此分支的稳定码，`data.issues` 原样带出云端检查报告。
+fn sniff_failure(
+    msg_id: u64,
+    message: impl Into<String>,
+    code: &str,
+    issues: Option<Value>,
+) -> PipeResponse {
+    let mut data = serde_json::json!({ "code": code });
+    if let (Some(issues), Some(object)) = (issues, data.as_object_mut()) {
+        object.insert("issues".to_owned(), issues);
+    }
+    PipeResponse::error_with_data(msg_id, message, data)
+}
+
+fn sniff_not_signed_in(msg_id: u64) -> PipeResponse {
+    sniff_failure(msg_id, "not signed in to FluxCloud", "not_signed_in", None)
+}
+
+/// FluxCloud 错误 → NMH 稳定码：网络类 `cloud_unreachable`、会话失效 `session_expired`，
+/// 账号 / 限频码与 `sniff_rule_*` / `sniff_rules_*` 原样透传，其余 `cloud_error`。
+fn sniff_cloud_failure(msg_id: u64, error: &crate::cloud::CloudError) -> PipeResponse {
+    let code = if error.unreachable {
+        "cloud_unreachable"
+    } else {
+        match error.code.as_deref() {
+            Some("unauthorized") => "session_expired",
+            Some("account_disabled") => "account_disabled",
+            Some("rate_limited") => "rate_limited",
+            // 本机拒绝的请求（如撤回 id 形状不对）：与云端的结构错误同码。
+            Some("invalidArgument") => "sniff_rule_invalid",
+            Some(code) if code.starts_with("sniff_rule_") || code.starts_with("sniff_rules_") => {
+                code
+            }
+            _ => match error.status {
+                Some(401) => "session_expired",
+                Some(429) => "rate_limited",
+                _ => "cloud_error",
+            },
+        }
+    };
+    sniff_failure(msg_id, error.message.clone(), code, error.issues.clone())
 }
 
 /// daemon 的 plugin 层 epoch；空串（旧 daemon 无 epoch）视为缺失。
@@ -3278,6 +3432,7 @@ mod tests {
         let service = service.with_sniff_rules(Arc::new(crate::sniff_rules::SniffRuleStore::new(
             dir.clone(),
             crate::egress::Egress::system_default(),
+            Arc::new(|| "http://127.0.0.1:1".to_owned()),
         )));
         let (mut client, server) = tokio::io::duplex(65536);
         tokio::spawn(handle_stream(server, service));
@@ -3380,5 +3535,297 @@ mod tests {
 
         let mut small = json!({"official": {"sequence": 1}, "community": null});
         assert!(defer_oversized_docs(&mut small).is_empty());
+    }
+
+    /// 本地起一个 FluxCloud 替身，返回它的服务地址。
+    async fn mock_cloud(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock cloud");
+        let address = listener.local_addr().expect("mock cloud address");
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                tracing::warn!(error = %error, "mock cloud stopped");
+            }
+        });
+        format!("http://{address}")
+    }
+
+    /// 指向 `base_url` 的 NMH 服务；`signed_in` 为真时带一份未过期的登录会话。
+    async fn sniff_share_service(
+        base_url: String,
+        signed_in: bool,
+    ) -> (NmhService, std::path::PathBuf) {
+        use crate::state::{AgentState, CloudCredentials, StateStore};
+
+        let dir = std::env::temp_dir().join(format!("fluxdown-nmh-share-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(StateStore::open(dir.clone()).await.expect("state store"));
+        let session = serde_json::from_value(json!({
+            "user": { "id": "u1", "email": "user@example.com" },
+            "device": { "id": "row1", "deviceId": "device1" }
+        }))
+        .expect("session dto");
+        let state = Arc::new(tokio::sync::Mutex::new(AgentState {
+            device_id: "device1".to_owned(),
+            credentials: signed_in.then(|| CloudCredentials {
+                access_token: "access".to_owned(),
+                refresh_token: "refresh".to_owned(),
+                expires_at_unix: i64::MAX,
+                session: Some(session),
+                issuer: String::new(),
+            }),
+            ..AgentState::default()
+        }));
+        let cloud = crate::cloud::CloudApi::new(
+            crate::cloud::CloudClient::new(base_url, state, store).expect("cloud client"),
+        );
+        let daemon = Arc::new(crate::daemon_client::DaemonClient::answering(|_| {
+            Ok(json!([]))
+        }));
+        let (service, _) = service_with(daemon);
+        (service.with_cloud(cloud), dir)
+    }
+
+    async fn ask(service: NmhService, request: serde_json::Value) -> serde_json::Value {
+        let (mut client, server) = tokio::io::duplex(65536);
+        tokio::spawn(handle_stream(server, service));
+        exchange(&mut client, request).await
+    }
+
+    async fn remove_test_dir(dir: &std::path::Path) {
+        if let Err(error) = tokio::fs::remove_dir_all(dir).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %dir.display(), %error, "nmh share test cleanup failed");
+        }
+    }
+
+    #[tokio::test]
+    async fn capabilities_lists_the_sniff_share_actions() {
+        let (service, _) = service_with(Arc::new(crate::daemon_client::DaemonClient::answering(
+            |_| Ok(json!([])),
+        )));
+        let reply = ask(service, json!({"action": "capabilities", "msg_id": 1})).await;
+        let actions = reply["data"]["actions"].as_array().expect("actions");
+        for action in [
+            "sniff_rule_share",
+            "sniff_rule_shares",
+            "sniff_rule_withdraw",
+        ] {
+            assert!(actions.contains(&json!(action)), "{action}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sniff_share_actions_report_not_signed_in_without_touching_the_network() {
+        // 端口 1 不会有人监听：若发了请求，应答码会是 cloud_unreachable 而不是 not_signed_in。
+        let (service, dir) = sniff_share_service("http://127.0.0.1:1".to_owned(), false).await;
+
+        let shares = ask(
+            service.clone(),
+            json!({"action": "sniff_rule_shares", "msg_id": 1}),
+        )
+        .await;
+        assert_eq!(shares["success"], true);
+        assert_eq!(shares["data"], json!({"signedIn": false, "shares": []}));
+
+        let share = ask(
+            service.clone(),
+            json!({"action": "sniff_rule_share", "msg_id": 2, "title": "t", "rules": []}),
+        )
+        .await;
+        assert_eq!(share["success"], false);
+        assert_eq!(share["data"]["code"], "not_signed_in");
+
+        let withdraw = ask(
+            service,
+            json!({"action": "sniff_rule_withdraw", "msg_id": 3, "id": "abcdefghij012345"}),
+        )
+        .await;
+        assert_eq!(withdraw["success"], false);
+        assert_eq!(withdraw["data"]["code"], "not_signed_in");
+        remove_test_dir(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn sniff_share_forwards_the_body_and_passes_check_issues_through() {
+        use axum::Json;
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+
+        let received = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/sniff-rules/shares",
+                post({
+                    let received = Arc::clone(&received);
+                    move |Json(body): Json<serde_json::Value>| {
+                        let received = Arc::clone(&received);
+                        async move {
+                            received.lock().await.push(body);
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "code": "sniff_rule_check_failed",
+                                    "message": "规则检查未通过",
+                                    "issues": [{"code": "sample_no_effect", "message": "样例没有效果"}],
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/sniff-rules/shares/mine",
+                get(|| async { Json(json!({"shares": [{"id": "abcdefghij012345"}]})) }),
+            )
+            .route(
+                "/api/v1/sniff-rules/shares/{id}/withdraw",
+                post(|| async {
+                    Json(json!({"share": {"id": "abcdefghij012345", "status": "withdrawn"}}))
+                }),
+            );
+        let (service, dir) = sniff_share_service(mock_cloud(app).await, true).await;
+
+        let share = ask(
+            service.clone(),
+            json!({
+                "action": "sniff_rule_share", "msg_id": 1,
+                "title": "t", "rules": [{"id": "local.a"}], "samples": [],
+            }),
+        )
+        .await;
+        assert_eq!(share["success"], false);
+        assert_eq!(share["message"], "规则检查未通过");
+        assert_eq!(share["data"]["code"], "sniff_rule_check_failed");
+        assert_eq!(
+            share["data"]["issues"],
+            json!([{"code": "sample_no_effect", "message": "样例没有效果"}])
+        );
+        assert_eq!(
+            received.lock().await.as_slice(),
+            [json!({"title": "t", "rules": [{"id": "local.a"}], "samples": []})],
+            "the share body is forwarded untouched"
+        );
+
+        let shares = ask(
+            service.clone(),
+            json!({"action": "sniff_rule_shares", "msg_id": 2}),
+        )
+        .await;
+        assert_eq!(shares["success"], true);
+        assert_eq!(shares["data"]["signedIn"], true);
+        assert_eq!(shares["data"]["shares"][0]["id"], "abcdefghij012345");
+
+        let withdrawn = ask(
+            service.clone(),
+            json!({"action": "sniff_rule_withdraw", "msg_id": 3, "id": "abcdefghij012345"}),
+        )
+        .await;
+        assert_eq!(withdrawn["success"], true);
+        assert_eq!(withdrawn["data"]["share"]["status"], "withdrawn");
+
+        // id 形状不对：不会拼进请求路径，也不会发请求。
+        let malformed = ask(
+            service.clone(),
+            json!({"action": "sniff_rule_withdraw", "msg_id": 4, "id": "../../me"}),
+        )
+        .await;
+        assert_eq!(malformed["success"], false);
+        assert_eq!(malformed["data"]["code"], "sniff_rule_invalid");
+        // 缺少 id：同样是请求结构问题，走契约失败形状。
+        let missing = ask(
+            service,
+            json!({"action": "sniff_rule_withdraw", "msg_id": 5}),
+        )
+        .await;
+        assert_eq!(missing["success"], false);
+        assert_eq!(missing["data"]["code"], "sniff_rule_invalid");
+        remove_test_dir(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn sniff_share_maps_unreachable_cloud_and_rejected_sessions() {
+        use axum::Json;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+
+        let (unreachable, dir_a) = sniff_share_service("http://127.0.0.1:1".to_owned(), true).await;
+        let reply = ask(
+            unreachable,
+            json!({"action": "sniff_rule_share", "msg_id": 1, "title": "t", "rules": []}),
+        )
+        .await;
+        assert_eq!(reply["success"], false);
+        assert_eq!(reply["data"]["code"], "cloud_unreachable");
+        assert!(reply["data"]["issues"].is_null());
+
+        let rejected = || async {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"code": "unauthorized", "message": "登录已失效"})),
+            )
+        };
+        let app = axum::Router::new()
+            .route("/api/v1/sniff-rules/shares", post(rejected))
+            .route("/api/v1/auth/refresh", post(rejected));
+        let (expired, dir_b) = sniff_share_service(mock_cloud(app).await, true).await;
+        let reply = ask(
+            expired,
+            json!({"action": "sniff_rule_share", "msg_id": 2, "title": "t", "rules": []}),
+        )
+        .await;
+        assert_eq!(reply["success"], false);
+        assert_eq!(reply["data"]["code"], "session_expired");
+        remove_test_dir(&dir_a).await;
+        remove_test_dir(&dir_b).await;
+    }
+
+    #[test]
+    fn cloud_error_codes_map_to_stable_nmh_codes() {
+        let error =
+            |status: Option<u16>, code: Option<&str>, unreachable: bool| crate::cloud::CloudError {
+                status,
+                code: code.map(str::to_owned),
+                message: "m".to_owned(),
+                retryable: false,
+                unreachable,
+                issues: None,
+            };
+        let code_of = |error: &crate::cloud::CloudError| {
+            let response = super::sniff_cloud_failure(1, error);
+            response.data.expect("failure data")["code"].clone()
+        };
+        assert_eq!(code_of(&error(None, None, true)), "cloud_unreachable");
+        assert_eq!(code_of(&error(Some(401), None, false)), "session_expired");
+        assert_eq!(
+            code_of(&error(Some(401), Some("unauthorized"), false)),
+            "session_expired"
+        );
+        assert_eq!(
+            code_of(&error(Some(403), Some("account_disabled"), false)),
+            "account_disabled"
+        );
+        assert_eq!(
+            code_of(&error(Some(429), Some("rate_limited"), false)),
+            "rate_limited"
+        );
+        assert_eq!(code_of(&error(Some(429), None, false)), "rate_limited");
+        assert_eq!(
+            code_of(&error(Some(409), Some("sniff_rule_unchanged"), false)),
+            "sniff_rule_unchanged"
+        );
+        assert_eq!(
+            code_of(&error(
+                Some(503),
+                Some("sniff_rules_checker_unavailable"),
+                false
+            )),
+            "sniff_rules_checker_unavailable"
+        );
+        assert_eq!(
+            code_of(&error(Some(500), Some("internal"), false)),
+            "cloud_error"
+        );
     }
 }

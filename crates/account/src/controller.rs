@@ -285,6 +285,10 @@ mod tests {
         fn execute(&self, _command: AccountCommand) -> PortFuture<serde_json::Value> {
             Box::pin(async { Ok(serde_json::Value::Null) })
         }
+
+        fn fetch_avatar(&self, _url: String) -> PortFuture<Vec<u8>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
     }
 
     fn device(id: &str, current: bool) -> CloudDevice {
@@ -318,6 +322,7 @@ mod tests {
                 origin_id_changed: false,
                 membership_ordinal: None,
                 has_password: Some(true),
+                avatar_url: None,
             },
             entitlements: Entitlements::default(),
             current_plan: None,

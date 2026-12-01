@@ -16,8 +16,10 @@ export { WIDTH_DROPDOWN, WIDTH_INPUT, WIDTH_INPUT_WIDE, WIDTH_NUMBER, camel, for
 export {
   SETTINGS_ERROR_KEYS,
   clearSettingsError,
+  daemonSyncKey,
   flushSettings,
   normalizeDaemonValue,
+  prefSyncKey,
   setDaemon,
   setDaemonBool,
   setDaemonNumber,

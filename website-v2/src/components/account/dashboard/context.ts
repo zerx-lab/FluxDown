@@ -1,10 +1,10 @@
 import type { Lang } from "@/i18n/config";
 import type { AccountMessages } from "@/i18n/messages/account";
 import type { CloudPlan } from "@/components/pricing/types";
-import type { AccountDevice, AccountMe, AccountNotifyOverview, AccountOrder } from "@/lib/account/types";
+import type { AccountDevice, AccountMe, AccountNotifyOverview, AccountOrder, ReferralSummary } from "@/lib/account/types";
 import type { Failure, Resource } from "./resource";
 
-export const SECTIONS = ["overview", "membership", "devices", "notifications", "security"] as const;
+export const SECTIONS = ["overview", "membership", "referral", "devices", "notifications", "security"] as const;
 export type Section = (typeof SECTIONS)[number];
 
 /** 各分区共用的上下文:身份数据、分区数据缓存与导航。 */
@@ -23,4 +23,5 @@ export interface DashboardCtx {
   notify: Resource<AccountNotifyOverview>;
   orders: Resource<AccountOrder[]>;
   plans: Resource<CloudPlan[]>;
+  referral: Resource<ReferralSummary>;
 }

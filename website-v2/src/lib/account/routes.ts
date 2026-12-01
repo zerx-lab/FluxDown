@@ -7,13 +7,17 @@
  *   浏览器给出的 `Sec-Fetch-Site` 必须是 `same-origin`；会话 Cookie 另有 SameSite=Strict。
  */
 import { DOWNLOAD_PASS_SECRET } from "astro:env/server";
-import { failure, failureResponse, proxyJson, proxyNoContent, callUpstream } from "@/lib/cloud-proxy";
+import { cloudBase, failure, failureResponse, proxyJson, proxyNoContent, callUpstream } from "@/lib/cloud-proxy";
 import { issueMemberPass } from "@/lib/download-pass";
 import { isUnlimitedMember } from "@/lib/download-member";
 import { isRecord, pick } from "@/lib/is-record";
+import { trafficSourceField } from "@/lib/traffic-source";
+import { AVATAR_UPLOAD_MAX_BYTES, AVATAR_UPLOAD_TYPES, resolveAvatarUrl } from "./avatar";
 import { AI_ROUTES } from "./ai-routes";
+import { REFERRAL_ROUTES } from "./referral-routes";
 import {
-  DEFAULT_MAX_BODY_BYTES, ROW_ID_RE, invalidUpstream, jsonInit, mapped, text, validationError, type Body, type Route,
+  DEFAULT_MAX_BODY_BYTES, ROW_ID_RE, invalidUpstream, jsonInit, mapped, text, validationError, type Body, type RawBody,
+  type Route,
 } from "./route-kit";
 import {
   callAuthed, clearMemberPass, clearSession, parseTokens, webDevice, writeMemberPass, writeSession, REFRESH_COOKIE,
@@ -24,7 +28,7 @@ import {
 export const ACCOUNT_REQUEST_HEADER = "x-fluxdown-account";
 
 const ME_KEYS = [
-  "id", "email", "nickname", "plan", "status", "originId", "originIdChanged", "membershipOrdinal", "hasPassword",
+  "id", "email", "nickname", "avatarUrl", "plan", "status", "originId", "originIdChanged", "membershipOrdinal", "hasPassword",
   "createdAt", "lastLoginAt", "entitlements", "currentPlan", "purchaseCreditMinor", "activeSubscription",
 ] as const;
 const DEVICE_KEYS = ["id", "name", "platform", "lastIp", "appVersion", "createdAt", "lastSeenAt", "isOnline"] as const;
@@ -46,7 +50,12 @@ function signIn(cookies: CookieJar, auth: unknown): Response {
 }
 
 const codeSent = (body: unknown) => (isRecord(body) && typeof body.ttlSeconds === "number" ? { ttlSeconds: body.ttlSeconds } : null);
-const meOf = (body: unknown) => pick(body, ME_KEYS);
+/** `avatarUrl` 在 FluxCloud 里是相对路径，这里按同一个 base 解析成浏览器可直接加载的绝对地址（无头像 / 无法解析为 null）。 */
+function meOf(body: unknown): Record<string, unknown> | null {
+  const me = pick(body, ME_KEYS);
+  if (me) me.avatarUrl = resolveAvatarUrl(cloudBase(), me.avatarUrl);
+  return me;
+}
 
 async function publicPost(ctx: AccountContext, path: string, payload: Body, expectBody = true): Promise<UpstreamResult> {
   return callUpstream(path, jsonInit("POST", payload), ctx.ip, expectBody);
@@ -102,7 +111,7 @@ const ACCOUNT_ROUTES: Route[] = [
       const email = text(body, "email", 254);
       const code = text(body, "code", 16);
       if (!email || !code) return validationError();
-      const res = await publicPost(ctx, "/api/v1/auth/code/verify", { email, code, ...webDevice(ctx.cookies) });
+      const res = await publicPost(ctx, "/api/v1/auth/code/verify", { email, code, ...webDevice(ctx.cookies), ...trafficSourceField(ctx.cookies) });
       return res.ok ? signIn(ctx.cookies, res.body) : failureResponse(res);
     },
   },
@@ -130,7 +139,7 @@ const ACCOUNT_ROUTES: Route[] = [
       const email = text(body, "email", 254);
       const code = text(body, "code", 16);
       if (!email || !code) return validationError();
-      const res = await publicPost(ctx, "/api/v1/auth/register/verify", { email, code, ...webDevice(ctx.cookies) });
+      const res = await publicPost(ctx, "/api/v1/auth/register/verify", { email, code, ...webDevice(ctx.cookies), ...trafficSourceField(ctx.cookies) });
       return res.ok ? signIn(ctx.cookies, res.body) : failureResponse(res);
     },
   },
@@ -191,6 +200,25 @@ const ACCOUNT_ROUTES: Route[] = [
       const nickname = text(body, "nickname", 64);
       if (!nickname) return validationError();
       return mapped(await callAuthed(ctx, "/api/v1/me/nickname", jsonInit("PUT", { nickname })), meOf);
+    },
+  },
+  {
+    method: "PUT",
+    path: /^me\/avatar$/,
+    json: false,
+    rawBody: { types: AVATAR_UPLOAD_TYPES, maxBytes: AVATAR_UPLOAD_MAX_BYTES },
+    async handle(ctx, _body, _params, _query, raw) {
+      if (!raw) return validationError();
+      const init = { method: "PUT", headers: { "Content-Type": raw.contentType }, body: raw.bytes };
+      return mapped(await callAuthed(ctx, "/api/v1/me/avatar", init), meOf);
+    },
+  },
+  {
+    method: "DELETE",
+    path: /^me\/avatar$/,
+    json: false,
+    async handle(ctx) {
+      return mapped(await callAuthed(ctx, "/api/v1/me/avatar", { method: "DELETE" }), meOf);
     },
   },
   {
@@ -291,7 +319,7 @@ const ACCOUNT_ROUTES: Route[] = [
   },
 ];
 
-const ROUTES: Route[] = [...ACCOUNT_ROUTES, ...AI_ROUTES];
+const ROUTES: Route[] = [...ACCOUNT_ROUTES, ...REFERRAL_ROUTES, ...AI_ROUTES];
 
 /** CSRF 闸：自定义头（`simpleGet` 路由的 GET 免）+ `Sec-Fetch-Site`（浏览器给出时必须同源）。 */
 function crossSite(request: Request, route: Route): boolean {
@@ -316,10 +344,19 @@ async function readJsonBody(request: Request, maxBytes: number): Promise<Body | 
   }
 }
 
+/** 按路由的 `rawBody` 读二进制正文：类型（忽略参数与大小写）须在白名单内，非空且不超过上限。 */
+async function readRawBody(request: Request, spec: NonNullable<Route["rawBody"]>): Promise<RawBody | null> {
+  const contentType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!spec.types.includes(contentType)) return null;
+  if (Number(request.headers.get("content-length") ?? 0) > spec.maxBytes) return null;
+  const bytes = new Uint8Array(await request.arrayBuffer());
+  return bytes.byteLength === 0 || bytes.byteLength > spec.maxBytes ? null : { contentType, bytes };
+}
+
 /**
  * 处理一次 `/api/account/<path>` 请求。
  * 404 `not_found` = 无此路径；405 `method_not_allowed`；403 `forbidden` = CSRF 闸；400 `bad_request` = 请求体不是
- * JSON 对象或超过路由的上限（缺省 16 KiB）。
+ * JSON 对象或超过路由的上限（缺省 16 KiB）；头像等 `rawBody` 路由为类型不在白名单 / 空正文 / 超过上限。
  */
 export async function handleAccountRequest(request: Request, path: string, cookies: CookieJar, ip: string): Promise<Response> {
   const candidates = ROUTES.filter((route) => route.path.test(path));
@@ -329,12 +366,16 @@ export async function handleAccountRequest(request: Request, path: string, cooki
   if (crossSite(request, route)) return failureResponse(failure(403, "forbidden"));
 
   let body: Body = {};
+  let raw: RawBody | null = null;
   if (route.json) {
     const parsed = await readJsonBody(request, route.maxBody ?? DEFAULT_MAX_BODY_BYTES);
     if (!parsed) return failureResponse(failure(400, "bad_request"));
     body = parsed;
+  } else if (route.rawBody) {
+    raw = await readRawBody(request, route.rawBody);
+    if (!raw) return failureResponse(failure(400, "bad_request"));
   }
   const params = route.path.exec(path)?.slice(1) ?? [];
   const query = new URL(request.url).searchParams;
-  return route.handle({ cookies, ip, signal: request.signal }, body, params, query);
+  return route.handle({ cookies, ip, signal: request.signal }, body, params, query, raw);
 }

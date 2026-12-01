@@ -9,6 +9,7 @@ import { browser } from "wxt/browser";
 import { cidrContains, formatCidr, looksLikeCidr, parseCidr, parseIp } from "./cidr";
 import type { Cidr } from "./cidr";
 import { normalizeDomain } from "./domain-exclusion";
+import type { FluxDownSettings } from "./settings";
 
 export const SITE_PROFILES_KEY = "fluxdown_site_profiles";
 
@@ -130,4 +131,40 @@ export function profileFor(
   if (best === null) return { key: null, profile: DEFAULT_SITE_PROFILE };
   const { updatedAt: _updatedAt, ...profile } = profiles[best];
   return { key: best, profile };
+}
+
+/** 全局设置里决定页面钩子有没有用的两项：资源嗅探与视频浮钮（PageConfig 的 sniff / floatButton）。 */
+export interface HookDemand {
+  sniff: boolean;
+  floatButton: boolean;
+}
+
+/** 全局设置对钩子的需求（与 PageConfig 的 sniff / floatButton 同源）。 */
+export function hookDemandOf(settings: Pick<FluxDownSettings, "resourceSniffing" | "showFloatingButton">): HookDemand {
+  return { sniff: settings.resourceSniffing, floatButton: settings.showFloatingButton };
+}
+
+/** 站点是否需要 MAIN world 页面钩子：钩子只服务嗅探与视频浮钮，两者在本站都关时不装。 */
+export function profileNeedsHooks(demand: HookDemand, profile: SiteProfileFields): boolean {
+  return (demand.sniff && profile.sniff) || (demand.floatButton && profile.floatButton);
+}
+
+/**
+ * 站点配置里不需要钩子的站点，写成 hooks 规则的 pageHost 形式（`example.com` 含子域，`=example.com` 仅本主机）。
+ * 有更具体的子域配置仍需钩子时父域只排除自身：match pattern 写不出「排除父域但保留某个子域」。
+ * CIDR 网段写不成 match pattern，跳过（这些站点照旧装钩子，只是 PageConfig 关掉嗅探）。
+ */
+export function hooklessProfileHosts(profiles: Record<string, SiteProfile>, demand: HookDemand): string[] {
+  const needs: [string, boolean][] = [];
+  for (const [key, profile] of Object.entries(profiles)) {
+    if (!key.includes("/")) needs.push([key, profileNeedsHooks(demand, profile)]);
+  }
+  const out: string[] = [];
+  for (const [key, need] of needs) {
+    if (need) continue;
+    const suffix = `.${key}`;
+    const childNeeds = needs.some(([other, n]) => n && other.endsWith(suffix));
+    out.push(childNeeds ? `=${key}` : key);
+  }
+  return out;
 }

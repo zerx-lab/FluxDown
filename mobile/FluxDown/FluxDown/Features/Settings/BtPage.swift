@@ -410,7 +410,7 @@ private struct BtMseModeRow: View {
             LabeledContent {
                 Text(L(current.titleKey))
             } label: {
-                SettingsText(title: item.title, synced: item.isSynced)
+                SettingsText(title: item.title, synced: item.isSynced, syncKeys: item.syncKeys)
             }
         }
         .settingsRow(item.id, failureKey: item.key)
@@ -465,7 +465,7 @@ private struct BtPieceOrderRow: View {
             LabeledContent {
                 Text(L(current.titleKey))
             } label: {
-                SettingsText(title: item.title, synced: item.isSynced)
+                SettingsText(title: item.title, synced: item.isSynced, syncKeys: item.syncKeys)
             }
         }
         .settingsRow(item.id, failureKey: item.key)

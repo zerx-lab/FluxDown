@@ -46,7 +46,8 @@ async function failureOf(res: Response): Promise<Failed> {
 }
 
 /**
- * 调用 `/api/account/<path>`。有 `body` 时以 JSON 发送；204 的 `data` 为 `undefined`。
+ * 调用 `/api/account/<path>`。有 `body` 时以 JSON 发送（`Blob` 例外：原样发送，`Content-Type` 取 `blob.type`，头像上传用）；
+ * 204 的 `data` 为 `undefined`。
  * 网络失败返回 `status: 0, code: "network"`；非 2xx 返回 BFF / FluxCloud 的 `code`。
  */
 export async function accountApi<T = undefined>(
@@ -54,12 +55,15 @@ export async function accountApi<T = undefined>(
   init: { method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE"; body?: unknown } = {},
 ): Promise<AccountResult<T>> {
   const method = init.method ?? (init.body === undefined ? "GET" : "POST");
+  const raw = init.body instanceof Blob ? init.body : null;
   let res: Response;
   try {
+    const headers = bffHeaders(init.body !== undefined && raw === null, "application/json");
+    if (raw) headers["Content-Type"] = raw.type;
     res = await fetch(withBase(`/api/account/${path}`), {
       method,
-      headers: bffHeaders(init.body !== undefined, "application/json"),
-      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      headers,
+      body: raw ?? (init.body === undefined ? undefined : JSON.stringify(init.body)),
       credentials: "same-origin",
     });
   } catch {

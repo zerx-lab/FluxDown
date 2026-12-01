@@ -50,6 +50,7 @@ import type {
   ChangeEmailParams,
   ChangePasswordParams,
   ChangeNicknameParams,
+  ProfileAvatarSetParams,
   ChangeOriginIdParams,
   CheckOriginIdParams,
   CloudDevice,
@@ -121,7 +122,16 @@ import type {
   ResetPasswordParams,
   SendCodeParams,
   SendNewEmailCodeParams,
+  SyncAcceptPendingParams,
+  SyncBulkParams,
+  SyncBulkPlanDto,
+  SyncCollectionPolicyParams,
+  SyncHistoryEntryDto,
+  SyncHistoryRevertParams,
   SyncLocalOnlyParams,
+  SyncPendingDto,
+  SyncPendingIdParams,
+  SyncScopeDto,
   SyncStatusDto,
   TtlResult,
   UpdateCheckParams,
@@ -137,6 +147,8 @@ const PAIR_FINISH_TIMEOUT_MS = 75_000;
  * 超时到达。
  */
 const DIAGNOSTICS_TIMEOUT_MS = 60_000;
+/** 覆盖 / 恢复要逐项读写本机配置与云端，留出比默认更长的时间。 */
+const SYNC_BULK_TIMEOUT_MS = 60_000;
 
 const session = {
   /** 当前会话；未登录为 null。 */
@@ -177,6 +189,11 @@ const profile = {
     call<CloudProfile>(METHOD.AGENT_PROFILE_CHANGE_ORIGIN_ID, params),
   changeNickname: (params: ChangeNicknameParams) =>
     call<CloudProfile>(METHOD.AGENT_PROFILE_CHANGE_NICKNAME, params),
+  /** 上传自定义头像（agent 居中裁方并缩小后上传）；同时推送 `SessionChanged`。 */
+  setAvatar: (params: ProfileAvatarSetParams) =>
+    call<AgentSessionDto>(METHOD.AGENT_PROFILE_SET_AVATAR, params),
+  /** 移除自定义头像，回到首字母头像。 */
+  clearAvatar: () => call<AgentSessionDto>(METHOD.AGENT_PROFILE_CLEAR_AVATAR),
   /** 向当前绑定邮箱发送修改密码验证码。 */
   sendPasswordCode: () => call<TtlResult>(METHOD.AGENT_PROFILE_SEND_PASSWORD_CODE),
   /** 成功后其他设备会话失效，本设备保持登录并返回最新资料。 */
@@ -215,6 +232,31 @@ const sync = {
   /** 把同步目录键设为本设备专属 / 恢复同步。 */
   setLocalOnly: (params: SyncLocalOnlyParams) =>
     call<SyncStatusDto>(METHOD.AGENT_SYNC_SET_LOCAL_ONLY, params),
+  /** 确认当前同步目录代次：新代次引入的项按目录默认值加入同步。 */
+  ackGeneration: () => call<SyncStatusDto>(METHOD.AGENT_SYNC_ACK_GENERATION),
+  /** 同步范围树（组 → 项 → 成员），不含任何设置值。 */
+  scope: () => call<SyncScopeDto>(METHOD.AGENT_SYNC_SCOPE),
+  /** 集合的入站 / 删除策略（设备本地）。 */
+  setCollectionPolicy: (params: SyncCollectionPolicyParams) =>
+    call<SyncStatusDto>(METHOD.AGENT_SYNC_SET_COLLECTION_POLICY, params),
+  /** 待处理项：待补填凭据、等待授权、需要插件、新成员待确认、批量删除待确认。 */
+  pending: () => call<SyncPendingDto[]>(METHOD.AGENT_SYNC_PENDING),
+  acceptPending: (params: SyncAcceptPendingParams) =>
+    call<SyncStatusDto>(METHOD.AGENT_SYNC_ACCEPT_PENDING, params),
+  /** 忽略一条待处理项（成员改为本机专属）。 */
+  dismissPending: (params: SyncPendingIdParams) =>
+    call<SyncStatusDto>(METHOD.AGENT_SYNC_DISMISS_PENDING, params),
+  /** 以本机覆盖云端；`dryRun` 只返回变更清单。 */
+  overwriteCloud: (params: SyncBulkParams) =>
+    call<SyncBulkPlanDto>(METHOD.AGENT_SYNC_OVERWRITE_CLOUD, params, { timeoutMs: SYNC_BULK_TIMEOUT_MS }),
+  /** 以云端恢复本机；`dryRun` 只返回变更清单。 */
+  restoreFromCloud: (params: SyncBulkParams) =>
+    call<SyncBulkPlanDto>(METHOD.AGENT_SYNC_RESTORE_FROM_CLOUD, params, { timeoutMs: SYNC_BULK_TIMEOUT_MS }),
+  /** 最近应用到本机的云端变更（最多 100 条，不含值）。 */
+  history: () => call<SyncHistoryEntryDto[]>(METHOD.AGENT_SYNC_HISTORY),
+  /** 撤销一条变更记录（恢复变更前的本机值并推送）。 */
+  revert: (params: SyncHistoryRevertParams) =>
+    call<SyncStatusDto>(METHOD.AGENT_SYNC_REVERT, params),
 };
 
 const link = {

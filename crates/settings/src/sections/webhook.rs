@@ -1,6 +1,7 @@
 //! Webhook：端点列表（daemon `webhook.endpoints` JSON）与投递记录。
 
 use fluxdown_protocol::method;
+use fluxdown_protocol::sync_collections::WEBHOOK_ENDPOINTS_SCOPE;
 use fluxdown_ui_components::{
     ButtonVariant, DialogIntent, FluxIcon, button, dialog_title, loading_button, tabular_numbers,
 };
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-use super::{SectionContext, webhook_dialog};
+use super::{SectionContext, webhook_dialog, webhook_sync};
 use crate::store::{SettingsStore, rpc_error_text};
 use crate::ui::{
     SettingsRow, SettingsSection, body_text, empty_state, meta_text, row_button, row_danger_button,
@@ -326,13 +327,18 @@ fn endpoints_item(
     let disabled_label = ctx.t("webhookHealthDisabled");
     SettingsRow::custom(move |disabled, _key, _window, cx: &mut App| {
         let disabled = disabled || !store.read(cx).daemon_connected();
+        // 同步来源徽标与待补填草稿：状态变化后在下次渲染时重新拉取。
+        if store.read(cx).sync_members_stale() {
+            store.update(cx, |store, cx| store.load_sync_members(cx));
+        }
         let theme = active_theme(cx);
         let tokens = theme.tokens();
         let extended = theme.extended().colors;
         let endpoints = read_endpoints(store.read(cx));
         let deliveries = store.read(cx).webhook_deliveries().to_vec();
+        let drafts = store.read(cx).sync_drafts(WEBHOOK_ENDPOINTS_SCOPE);
         let mut column = v_flex().w_full().gap(tokens.spacing.xxs);
-        if endpoints.is_empty() {
+        if endpoints.is_empty() && drafts.is_empty() {
             column = column.child(empty_state(
                 FluxIcon::Webhook,
                 empty_title.clone(),
@@ -451,7 +457,21 @@ fn endpoints_item(
                             .flex_1()
                             .min_w_0()
                             .gap(tokens.spacing.xxs)
-                            .child(body_text(cx).child(SharedString::from(endpoint.name.clone())))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(tokens.spacing.sm)
+                                    .child(
+                                        body_text(cx)
+                                            .child(SharedString::from(endpoint.name.clone())),
+                                    )
+                                    .children(webhook_sync::synced_badge(
+                                        store.read(cx),
+                                        &translator,
+                                        &endpoint.id,
+                                        cx,
+                                    )),
+                            )
                             .child(meta_text(cx).truncate().child(SharedString::from(format!(
                                 "{} · {}",
                                 endpoint.url, events
@@ -551,6 +571,15 @@ fn endpoints_item(
                         }),
                     ),
             );
+        }
+        for draft in &drafts {
+            column = column.child(webhook_sync::draft_row(
+                &store,
+                &translator,
+                draft,
+                disabled,
+                cx,
+            ));
         }
         let add_store = store.clone();
         let add_translator = translator.clone();

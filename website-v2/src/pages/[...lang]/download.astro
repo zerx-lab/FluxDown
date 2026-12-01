@@ -10,6 +10,7 @@ import ServerSection from "@/components/download/ServerSection.astro";
 import ToolsSection from "@/components/download/ToolsSection.astro";
 import ExtensionSection from "@/components/download/ExtensionSection.astro";
 import HelpSection from "@/components/download/HelpSection.astro";
+import PartnerPicks from "@/components/site/PartnerPicks.astro";
 import { download } from "@/i18n/messages/download";
 import { langStaticPaths, resolveLang, href } from "@/i18n/routing";
 import { GITHUB_URL } from "@/lib/site-nav";
@@ -33,6 +34,7 @@ const jsonLdNodes = [
 <Layout lang={lang} title={t.meta.title} description={t.meta.description} jsonLdNodes={jsonLdNodes}>
   <div data-dl-root data-lang={lang} data-changelog={href("/changelog", lang)} data-github={GITHUB_URL}>
     <DownloadHero lang={lang} />
+    <PartnerPicks lang={lang} compact />
     <DesktopMatrix lang={lang} />
     <ServerSection lang={lang} />
     <ToolsSection lang={lang} />

@@ -20,6 +20,7 @@ import {
   setDaemon,
   useDaemonBool,
   useDaemonValue,
+  daemonSyncKey,
 } from '../../kit'
 import { InfoLine } from './InfoLine'
 import { ProxyRulesGroup } from './ProxyRulesGroup'
@@ -60,7 +61,7 @@ function PortRow() {
   const t = useT()
   const value = useDaemonValue('proxy_port')
   return (
-    <SettingsRow title={t('proxyPort')} description={t('proxyPortPlaceholder')}>
+    <SettingsRow title={t('proxyPort')} description={t('proxyPortPlaceholder')} syncKey={daemonSyncKey('proxy_port')}>
       <TextField
         value={value}
         aria-label={t('proxyPort')}
@@ -179,7 +180,7 @@ function ManualSection({ active }: { active: boolean }) {
       )}
       {open ? (
         <>
-          <SettingsRow title={t('proxyType')}>
+          <SettingsRow title={t('proxyType')} syncKey={daemonSyncKey('proxy_type')}>
             <DropdownField value={type} options={TYPES} aria-label={t('proxyType')} onValueChange={(next) => setDaemon('proxy_type', next)} />
           </SettingsRow>
           <DaemonTextRow configKey="proxy_host" titleKey="proxyHost" descKey="proxyHostPlaceholder" />
@@ -235,7 +236,7 @@ function ProtocolProxyRow({ row: [key, titleKey, hintKey] }: { row: (typeof PROT
   const title = t(titleKey)
   const description = [hintKey ? t(hintKey) : '', displayEndpoint(value)].filter(Boolean).join(' · ')
   return (
-    <SettingsRow title={title} description={description} vertical>
+    <SettingsRow title={title} description={description} vertical syncKey={daemonSyncKey(key)}>
       <TextField
         type="password"
         commitOnBlur
@@ -257,7 +258,7 @@ export function ProxySettings() {
   return (
     <SettingsPage title={t('settingsCatProxy')} description={t('settingsCatProxyDesc')}>
       <SettingsSection title={t('proxySettings')} subtitle={t('proxyProtocolNote')}>
-        <SettingsRow title={t('proxySettings')} description={t('proxySettingsDesc')}>
+        <SettingsRow title={t('proxySettings')} description={t('proxySettingsDesc')} syncKey={daemonSyncKey('proxy_mode')}>
           <DropdownField
             value={current}
             aria-label={t('proxySettings')}

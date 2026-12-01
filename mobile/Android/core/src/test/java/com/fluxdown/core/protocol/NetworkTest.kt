@@ -132,15 +132,17 @@ class NetworkTest {
             BtProxyHint.SystemNote,
             BtProxyHint.of(form(server + ("bt_proxy_enabled" to "true") + ("bt_proxy_source" to "system"))),
         )
-        assertEquals(false, SettingsCatalog.isSynced("bt_proxy_peers"))
+        assertEquals(true, SettingsCatalog.isSynced("bt_proxy_peers"))
     }
 
     @Test
-    fun configRowsMapToProxyCatalogKeysThatAreNotSynced() {
+    fun configRowsMapToProxyCatalogKeysAndOnlyPasswordIsOutsideCatalog() {
+        // 第 2 代：代理键（含站点代理规则 proxy_rules）进同步目录；只有密码不在目录里。
+        val localOnly = setOf("proxy_password")
         for (row in NetworkRow.entries) {
             val key = row.configKey ?: continue
             assertEquals(key, SettingField.Store.Daemon, SettingsCatalog.field(key)?.store)
-            assertFalse(key, SettingsCatalog.isSynced(key))
+            assertEquals(key, key !in localOnly, SettingsCatalog.isSynced(key))
         }
         assertEquals("proxy_mode", NetworkRow.Mode.configKey)
         assertNull(NetworkRow.Test.configKey)

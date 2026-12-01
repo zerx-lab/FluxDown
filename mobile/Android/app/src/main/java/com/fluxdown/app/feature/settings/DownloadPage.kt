@@ -177,6 +177,7 @@ private val DlRows: List<DlRow> = listOf(
         R.string.autoMaxConnections, R.string.autoMaxConnectionsDesc,
         visible = { f, _ -> f.has("auto_max_connections") && f.has("default_segments") && f.int("default_segments", 0) == 0 },
     ),
+    DlRow("download.cdnCrowd", "cdn_crowd_enabled", DlSection.Connection, R.string.cdnCrowdEnabled, R.string.cdnCrowdEnabledDesc),
     DlRow("download.cdnMulti", "cdn_multi_enabled", DlSection.Connection, R.string.cdnMultiEnabled, R.string.cdnMultiEnabledDesc),
     DlRow(
         "download.cdnMaxNodes", "cdn_max_nodes", DlSection.Connection, R.string.cdnMaxNodes, R.string.cdnMaxNodesDesc,
@@ -489,7 +490,7 @@ private fun GlassSectionScope.saveRows(ctx: SettingsCtx, shown: Set<String>, onB
                 FluxFieldRow(
                     title = str(R.string.defaultSaveDir),
                     subtitle = str(R.string.defaultSaveDirDesc),
-                    cloud = ctx.synced("default_save_dir"),
+                    cloud = ctx.cloud("default_save_dir"),
                 ) {
                     if (ctx.isLocalHost) {
                         LocalSaveDirPicker(ctx)
@@ -693,7 +694,7 @@ private fun GlassSectionScope.retentionRows(
                 subtitle = str(R.string.completedRecordRetentionDesc),
                 value = options.firstOrNull { it.value == effective }?.label,
                 chevron = true,
-                cloud = ctx.synced(RETENTION_KEY),
+                cloud = ctx.cloud(RETENTION_KEY),
                 enabled = !ctx.readOnly,
                 onClick = {
                     ctx.openPicker(
@@ -739,6 +740,9 @@ private fun GlassSectionScope.connectionRows(
             ctx, "auto_max_connections", R.string.autoMaxConnections, R.string.autoMaxConnectionsDesc, 0..128, 16,
             id = "download.autoMaxConnections",
         )
+    }
+    if ("download.cdnCrowd" in shown) {
+        settingSwitch(ctx, "cdn_crowd_enabled", R.string.cdnCrowdEnabled, R.string.cdnCrowdEnabledDesc, id = "download.cdnCrowd")
     }
     if ("download.cdnMulti" in shown) {
         settingSwitch(
@@ -855,7 +859,7 @@ private fun GlassSectionScope.advancedRows(
                 subtitle = str(R.string.userAgentDesc),
                 value = options.firstOrNull { it.value == effective }?.label,
                 chevron = true,
-                cloud = ctx.synced(key),
+                cloud = ctx.cloud(key),
                 enabled = !ctx.readOnly,
                 onClick = {
                     ctx.openPicker(
@@ -880,7 +884,7 @@ private fun GlassSectionScope.advancedRows(
     if (effective == UA_CUSTOM) {
         row {
             SettingRowBox(ctx, "download.userAgent.custom", key) {
-                FluxFieldRow(title = str(R.string.userAgentPresetCustom), cloud = ctx.synced(key)) {
+                FluxFieldRow(title = str(R.string.userAgentPresetCustom), cloud = ctx.cloud(key)) {
                     CommitTextField(
                         value = current,
                         onCommit = { ctx.editor.set(key, it.trim()) },

@@ -66,6 +66,10 @@ pub struct CloudUser {
     /// 账号是否设置了登录密码；旧版云端不下发时为 `None`（视为未知）。
     #[serde(default)]
     pub has_password: Option<bool>,
+    /// 头像的绝对地址（agent 已按 FluxCloud 服务地址解析）；未设置头像或旧版云端为 `None`。
+    /// 地址按内容寻址，内容变化即换地址，可长期缓存；加载失败时回退首字母头像。
+    #[serde(default)]
+    pub avatar_url: Option<String>,
 }
 
 /// 前向兼容的套餐权益集合。未知字段必须原样保留。
@@ -827,6 +831,258 @@ pub struct SyncStatusDto {
     /// 本设备不参与云同步的同步目录键（设备本地，不上云）。
     #[serde(default)]
     pub local_only_keys: Vec<String>,
+    /// 有尚未确认的同步目录新代次时为该代次号：UI 提示「同步新增内容」并调用 `agent.sync.ackGeneration`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_generation: Option<u32>,
+    /// 待处理项数量（见 `agent.sync.pending`）；UI 在同步页显示计数入口。
+    #[serde(default)]
+    pub pending_count: u32,
+}
+
+/// `agent.sync.scope` 结果：按组列出同步项与集合成员。不含任何设置值（凭据 / 路径不经远端外流）。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncScopeDto {
+    pub groups: Vec<SyncScopeGroupDto>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncScopeGroupDto {
+    /// `SyncGroup::id`（`appearance` / `rss` / `plugins` …）。
+    pub id: String,
+    pub items: Vec<SyncScopeItemDto>,
+}
+
+/// 同步范围的一项：设置键、集合范围键，或集合成员。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncScopeItemDto {
+    /// 同步键（`setLocalOnly` 用它切换）。
+    pub key: String,
+    pub kind: SyncScopeItemKind,
+    /// 设置项 = 同步键本身（客户端按键查文案）；成员 = 显示名（订阅名 / 插件名）。
+    pub label: String,
+    pub synced: bool,
+    pub default_synced: bool,
+    /// 用户显式选择过（不同于目录默认值）。
+    pub overridden: bool,
+    pub state: SyncScopeItemState,
+    /// 状态原因稳定码，如 `credentials`、`consent`、`needsPlugin`、`localPackage`、`devMode`、
+    /// `featureMissing`、`needsAppUpdate`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// 值含不上云的凭据 / 设备字段。
+    #[serde(default)]
+    pub has_local_fields: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<SyncScopeItemDto>,
+    /// 集合的入站 / 删除策略；只在 `kind = Collection` 时有值（缺省 = 默认策略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<SyncCollectionPolicyDto>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum SyncScopeItemKind {
+    #[default]
+    Setting,
+    Collection,
+    Member,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum SyncScopeItemState {
+    /// 与云端一致。
+    #[default]
+    Synced,
+    /// 本机有待推送的编辑。
+    Dirty,
+    /// 不同步（本机专属）。
+    Local,
+    /// 等待用户处理（见 `reason`）。
+    Pending,
+    /// 此设备不支持（缺功能 / 需更新应用）。
+    Unsupported,
+    /// 此项无法同步（本机安装包、开发模式）。
+    Unsyncable,
+    /// 值超过同步上限，不推送。
+    TooLarge,
+}
+
+/// 集合的入站 / 删除策略（设备本地）。
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCollectionPolicyDto {
+    #[serde(default)]
+    pub incoming: SyncIncoming,
+    #[serde(default)]
+    pub deletes: SyncDeletes,
+    /// 仅 RSS：同步来的订阅在此设备自动下载（关闭后 `autoDownload` 在本机恒为 false 且不回推）。
+    #[serde(default = "default_true")]
+    pub rss_auto_download: bool,
+}
+
+impl Default for SyncCollectionPolicyDto {
+    fn default() -> Self {
+        Self {
+            incoming: SyncIncoming::default(),
+            deletes: SyncDeletes::default(),
+            rss_auto_download: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum SyncIncoming {
+    /// 云端新成员自动加入本机。
+    #[default]
+    Auto,
+    /// 云端新成员进入待处理，确认后加入。
+    Ask,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum SyncDeletes {
+    /// 其他设备删除后本机跟随删除。
+    #[default]
+    Follow,
+    /// 保留本机成员（改为本机专属）。
+    Keep,
+}
+
+/// `agent.sync.setCollectionPolicy` 参数。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCollectionPolicyParams {
+    /// 集合范围键（`rss.sources` / `webhooks.endpoints` / `plugins.installed` / `plugins.settings`）。
+    pub collection: String,
+    pub policy: SyncCollectionPolicyDto,
+}
+
+/// 待处理项。`fields` 只含共享字段（不含凭据），供「补填」表单预填。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPendingDto {
+    pub id: String,
+    pub kind: SyncPendingKind,
+    /// 相关同步键（成员键或集合范围键）。
+    pub key: String,
+    pub label: String,
+    /// 需要补填的字段名（`credentials` 时）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_fields: Vec<String>,
+    #[serde(default)]
+    pub fields: serde_json::Value,
+    /// 批量删除闸门：将被删除的成员显示名。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_device: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum SyncPendingKind {
+    /// 新成员缺凭据（订阅 Cookie / 地址 token、Webhook 地址 / 密钥），补填后创建。
+    Credentials,
+    /// 自动安装的插件等待权限授权。
+    Consent,
+    /// 订阅依赖本机没有的插件。
+    NeedsPlugin,
+    /// 云端新成员等待确认加入（入站策略 `ask`）。
+    Incoming,
+    /// 批量删除闸门：一次删除过多成员，等待确认。
+    BulkDelete,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPendingIdParams {
+    pub id: String,
+}
+
+/// `agent.sync.acceptPending` 参数：`values` = 补填的凭据字段；`BulkDelete` 时 `action` 取
+/// `follow`（跟随删除）/ `keep`（保留在本机）/ `restore`（撤销删除，重新推送）；RSS `Credentials` 时
+/// `action = "urlHasNoCredentials"` 表示「地址不含凭据」：直接用共享字段建订阅，此后该订阅地址正常上云。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAcceptPendingParams {
+    pub id: String,
+    #[serde(default)]
+    pub values: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncBulkParams {
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// 覆盖 / 恢复的变更清单（`dryRun`）或执行结果。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncBulkPlanDto {
+    pub changes: Vec<SyncBulkChangeDto>,
+    pub applied: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncBulkChangeDto {
+    pub key: String,
+    pub label: String,
+    /// `upload`（推送本机值）/ `apply`（写入云端值）/ `delete`（删除本机或云端成员）。
+    pub action: String,
+}
+
+/// 变更记录：应用到本机的一条云端变更（不含值）。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncHistoryEntryDto {
+    pub id: String,
+    pub key: String,
+    pub label: String,
+    /// `changed` / `added` / `removed`。
+    pub change: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    pub at_unix_ms: i64,
+    pub revertible: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncHistoryRevertParams {
+    pub id: String,
 }
 
 /// `agent.sync.setLocalOnly` 参数：把一组同步目录键设为本设备专属（不推送、不接收云端值）或恢复同步。
@@ -836,6 +1092,21 @@ pub struct SyncStatusDto {
 pub struct SyncLocalOnlyParams {
     pub keys: Vec<String>,
     pub local_only: bool,
+    /// 恢复同步（`local_only = false`）时以哪一侧为准；缺省 = 云端（旧客户端语义）。
+    #[serde(default)]
+    pub prefer: SyncPrefer,
+}
+
+/// 重新加入同步时的取向。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum SyncPrefer {
+    /// 丢弃本机值，按云端值落地（云端没有的键用本机值播种）。
+    #[default]
+    Cloud,
+    /// 本机值以当前时刻为编辑时间推送，覆盖云端。
+    Local,
 }
 
 /// 等待本机确认的入站局域网配对请求（对端已输入本机配对码）。
@@ -1004,6 +1275,32 @@ pub struct CloudEndpointDto {
 pub struct CloudEndpointSetParams {
     #[serde(default)]
     pub base_url: String,
+}
+
+/// `agent.profile.setAvatar` 源图片解码后的字节上限；agent 规范化为方形小图后再上传。
+pub const AVATAR_SOURCE_MAX_BYTES: usize = 10 * 1024 * 1024;
+
+/// `agent.profile.setAvatar` 参数：用户选择的原始图片（PNG / JPEG / WebP / GIF / BMP），标准 base64。
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileAvatarSetParams {
+    pub data: String,
+    /// 用户选定的正方形裁剪区域；缺省 = 居中裁出最大正方形。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<AvatarCrop>,
+}
+
+/// 头像裁剪区域，坐标系是按 EXIF 方向摆正后的源图：`x = 左边 / 宽`、`y = 上边 / 高`、
+/// `size = 边长 / min(宽, 高)`。三者须为有限数，`x`、`y` ∈ [0, 1)，`size` ∈ (0, 1]；
+/// agent 换算成像素后把区域夹回图内（吸收客户端的舍入误差）。
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AvatarCrop {
+    pub x: f64,
+    pub y: f64,
+    pub size: f64,
 }
 
 /// agent 自有偏好设置及其原子版本。

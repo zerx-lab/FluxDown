@@ -151,6 +151,7 @@ fn dns_server(ip: IpAddr) -> DnsServer {
 }
 
 /// 解析 `resolv.conf` 的 `nameserver` 行（去重、保持顺序）。
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 fn parse_resolv_conf(text: &str) -> Vec<IpAddr> {
     let mut servers: Vec<IpAddr> = Vec::new();
     for line in text.lines() {

@@ -147,6 +147,59 @@ struct AccountProtocolTests {
         #expect(AccountRules.newPasswordErrorKey(new: "longenough", confirm: "longenough", current: "other-pass") == nil)
     }
 
+    // MARK: 头像
+
+    @Test func avatarUrlDecodesAndDefaultsToNil() throws {
+        let withAvatar = try Self.decode(
+            #"{"id":"u","email":"a@b.co","avatarUrl":"https://cloud.fluxdown.com/api/v1/avatars/u/0123456789abcdef.png"}"#,
+            as: CloudUser.self
+        )
+        #expect(withAvatar.avatarUrl == "https://cloud.fluxdown.com/api/v1/avatars/u/0123456789abcdef.png")
+        #expect(AccountRules.avatarURL(withAvatar)?.host == "cloud.fluxdown.com")
+        let explicitNull = try Self.decode(#"{"id":"u","email":"a@b.co","avatarUrl":null}"#, as: CloudUser.self)
+        #expect(explicitNull.avatarUrl == nil)
+        let legacy = try Self.decode(#"{"id":"u","email":"a@b.co"}"#, as: CloudUser.self)
+        #expect(legacy.avatarUrl == nil)
+        #expect(AccountRules.avatarURL(legacy) == nil)
+        let session = try Self.decode(Self.sessionJSON, as: AgentSessionDto.self)
+        #expect(session.user.avatarUrl == nil)
+    }
+
+    @Test func avatarURLOnlyAcceptsHttpWithHost() {
+        func url(_ raw: String?) -> URL? { AccountRules.avatarURL(CloudUser(id: "u", email: "a@b.co", avatarUrl: raw)) }
+        #expect(url("  http://10.0.0.2:8080/a.png ")?.absoluteString == "http://10.0.0.2:8080/a.png")
+        #expect(url("HTTPS://cloud.example/a.jpg") != nil)
+        #expect(url("") == nil)
+        #expect(url("   ") == nil)
+        #expect(url("/api/v1/avatars/u/a.png") == nil)
+        #expect(url("file:///etc/passwd") == nil)
+        #expect(url("javascript:alert(1)") == nil)
+        #expect(url("https://") == nil)
+    }
+
+    @Test func avatarSourceLimitIsTenMiB() {
+        #expect(AccountRules.avatarSourceMaxBytes == 10_485_760)
+        #expect(!AccountRules.isAvatarSourceTooLarge(byteCount: 0))
+        #expect(!AccountRules.isAvatarSourceTooLarge(byteCount: 10 * 1024 * 1024))
+        #expect(AccountRules.isAvatarSourceTooLarge(byteCount: 10 * 1024 * 1024 + 1))
+    }
+
+    @Test func avatarFailuresClassifyByReasonThenCode() {
+        #expect(AccountRules.avatarFailure(HostError(.invalidArgument, message: "data")) == .invalid)
+        #expect(AccountRules.avatarFailure(HostError(.unavailable, reason: "storageUnavailable", retryable: true)) == .unavailable)
+        #expect(AccountRules.avatarFailure(HostError(.internal, reason: "storageUnavailable")) == .unavailable)
+        #expect(AccountRules.avatarFailure(HostError(.unavailable, reason: "rateLimited", retryable: true)) == .failed)
+        #expect(AccountRules.avatarFailure(HostError(.timeout)) == .failed)
+        #expect(AccountRules.avatarFailure(HostError(.unauthorized, reason: "sessionExpired")) == .failed)
+    }
+
+    @Test func avatarMethodsAndParamsMatchTheWire() throws {
+        #expect(HostMethod.agentProfileSetAvatar == "agent.profile.setAvatar")
+        #expect(HostMethod.agentProfileClearAvatar == "agent.profile.clearAvatar")
+        let encoded = try JSONEncoder().encode(ProfileAvatarSetParams(data: Data([1, 2, 3]).base64EncodedString()))
+        #expect(String(decoding: encoded, as: UTF8.self) == #"{"data":"AQID"}"#)
+    }
+
     // MARK: 验证码倒计时
 
     @Test func sentCodeRestoresRemainingAndCooldown() {
@@ -249,5 +302,131 @@ struct AccountProtocolTests {
         #expect(CloudPresence.labelKey(connected, localReady: false) == "localServiceDisconnected")
         #expect(CloudPresence.deviceKey(isOnline: true, presenceKnown: false) == "devicePresenceUnknown")
         #expect(CloudPresence.deviceKey(isOnline: false, presenceKnown: true) == "deviceOffline")
+    }
+}
+
+/// 头像裁剪几何（纯函数）：cover 初始居中、拖动夹取、缩放锚点与夹回、crop 换算（非方形横竖两种）、视口改变。
+struct AvatarCropGeometryTests {
+    private static func approx(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 1e-9 }
+
+    private static func geometry(width: Double, height: Double, viewport: Double = 100) throws -> AvatarCropGeometry {
+        try #require(AvatarCropGeometry(viewport: viewport, imageWidth: width, imageHeight: height))
+    }
+
+    @Test func rejectsNonPositiveOrNonFiniteDimensions() {
+        #expect(AvatarCropGeometry(viewport: 0, imageWidth: 10, imageHeight: 10) == nil)
+        #expect(AvatarCropGeometry(viewport: 100, imageWidth: 0, imageHeight: 10) == nil)
+        #expect(AvatarCropGeometry(viewport: 100, imageWidth: 10, imageHeight: -1) == nil)
+        #expect(AvatarCropGeometry(viewport: .nan, imageWidth: 10, imageHeight: 10) == nil)
+        #expect(AvatarCropGeometry(viewport: 100, imageWidth: .infinity, imageHeight: 10) == nil)
+    }
+
+    @Test func initialStateCoversViewportCentered() throws {
+        let square = try Self.geometry(width: 300, height: 300)
+        #expect(square.zoom == 1)
+        #expect(square.crop == AvatarCrop(x: 0, y: 0, size: 1))
+
+        let landscape = try Self.geometry(width: 400, height: 200)
+        #expect(Self.approx(landscape.displayedHeight, 100))
+        #expect(Self.approx(landscape.offsetX, -50))
+        #expect(landscape.offsetY == 0)
+        #expect(landscape.crop == AvatarCrop(x: 0.25, y: 0, size: 1))
+
+        let portrait = try Self.geometry(width: 200, height: 400)
+        #expect(Self.approx(portrait.offsetY, -50))
+        #expect(portrait.crop == AvatarCrop(x: 0, y: 0.25, size: 1))
+    }
+
+    @Test func dragIsClampedToImageEdges() throws {
+        var g = try Self.geometry(width: 400, height: 200)
+        g.setOffset(x: 500, y: 500)
+        #expect(g.offsetX == 0 && g.offsetY == 0)
+        #expect(g.crop == AvatarCrop(x: 0, y: 0, size: 1))
+        g.setOffset(x: -500, y: -500)
+        #expect(Self.approx(g.offsetX, -100) && g.offsetY == 0)
+        #expect(g.crop == AvatarCrop(x: 0.5, y: 0, size: 1))
+        g.setOffset(x: .nan, y: 3)
+        #expect(Self.approx(g.offsetX, -100))
+    }
+
+    @Test func fourTimesZoomHalvesTwiceAndKeepsCenter() throws {
+        var g = try Self.geometry(width: 400, height: 200)
+        g.setZoom(4)
+        #expect(g.crop.size == 0.25)
+        // 视口中心对应的图片点（中心）不动：框 50px 方形，左上 (175, 75)。
+        #expect(Self.approx(g.crop.x, 175.0 / 400))
+        #expect(Self.approx(g.crop.y, 75.0 / 200))
+
+        var tall = try Self.geometry(width: 200, height: 400)
+        tall.setZoom(4)
+        #expect(tall.crop.size == 0.25)
+        #expect(Self.approx(tall.crop.x, 75.0 / 200))
+        #expect(Self.approx(tall.crop.y, 175.0 / 400))
+    }
+
+    @Test func zoomIsClampedAndInvalidIgnored() throws {
+        var g = try Self.geometry(width: 300, height: 300)
+        g.setZoom(9)
+        #expect(g.zoom == 4)
+        g.setZoom(.nan)
+        #expect(g.zoom == 4)
+        g.setZoom(0.2)
+        #expect(g.zoom == 1)
+        #expect(g.crop == AvatarCrop(x: 0, y: 0, size: 1))
+    }
+
+    @Test func zoomingOutPullsOffsetsBackToCoverViewport() throws {
+        var g = try Self.geometry(width: 400, height: 200)
+        g.setZoom(4)
+        g.setOffset(x: -10_000, y: -10_000)
+        #expect(Self.approx(g.crop.x, 0.875) && Self.approx(g.crop.y, 0.75))
+        g.setZoom(1)
+        #expect(g.offsetX <= 0 && g.offsetY <= 0)
+        #expect(g.offsetX + g.displayedWidth >= g.viewport - 1e-9)
+        #expect(g.offsetY + g.displayedHeight >= g.viewport - 1e-9)
+        #expect(Self.approx(g.crop.x, 0.5) && g.crop.y == 0 && g.crop.size == 1)
+    }
+
+    @Test func cropStaysInsideWireRangeAtEveryCorner() throws {
+        for (w, h) in [(400.0, 200.0), (200.0, 400.0), (300.0, 300.0)] {
+            for zoom in [1.0, 1.7, 4.0] {
+                for (ox, oy) in [(1e6, 1e6), (-1e6, -1e6), (1e6, -1e6), (-1e6, 1e6)] {
+                    var g = try Self.geometry(width: w, height: h)
+                    g.setZoom(zoom)
+                    g.setOffset(x: ox, y: oy)
+                    let c = g.crop
+                    #expect(c.x >= 0 && c.x < 1 && c.y >= 0 && c.y < 1)
+                    #expect(c.size > 0 && c.size <= 1)
+                    #expect(c.x + c.size * g.shortSide / w <= 1 + 1e-9)
+                    #expect(c.y + c.size * g.shortSide / h <= 1 + 1e-9)
+                }
+            }
+        }
+    }
+
+    @Test func resizeKeepsTheCropRegion() throws {
+        var g = try Self.geometry(width: 300, height: 300)
+        g.setZoom(2)
+        g.setOffset(x: -30, y: -60)
+        let before = g.crop
+        #expect(Self.approx(before.x, 0.15) && Self.approx(before.y, 0.3) && before.size == 0.5)
+        g.resize(viewport: 200)
+        #expect(g.viewport == 200)
+        #expect(Self.approx(g.crop.x, before.x) && Self.approx(g.crop.y, before.y) && g.crop.size == before.size)
+        g.resize(viewport: 0)
+        #expect(g.viewport == 200)
+    }
+
+    @Test func setAvatarParamsOmitCropKeyWhenNilAndEncodeItOtherwise() throws {
+        let plain = try JSONEncoder().encode(ProfileAvatarSetParams(data: "AQID"))
+        #expect(String(decoding: plain, as: UTF8.self) == #"{"data":"AQID"}"#)
+
+        let crop = AvatarCrop(x: 0.25, y: 0, size: 0.5)
+        let encoded = try JSONEncoder().encode(ProfileAvatarSetParams(data: "AQID", crop: crop))
+        let object = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(object["data"] as? String == "AQID")
+        let wire = try #require(object["crop"] as? [String: Double])
+        #expect(wire == ["x": 0.25, "y": 0, "size": 0.5])
+        #expect(try JSONDecoder().decode(ProfileAvatarSetParams.self, from: encoded).crop == crop)
     }
 }

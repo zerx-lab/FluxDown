@@ -88,6 +88,7 @@ public enum SettingsCatalog {
         daemon("default_save_dir", .text, ""),
         daemon("default_segments", .integer(min: 0, max: 512), "0"),
         daemon("auto_max_connections", .integer(min: 0, max: 128), "16"),
+        daemon("cdn_crowd_enabled", .bool, "true"),
         daemon("cdn_multi_enabled", .bool, "false"),
         daemon("cdn_max_nodes", .integer(min: 0, max: 8), "0"),
         daemon("multi_nic_enabled", .bool, "false"),
@@ -109,6 +110,7 @@ public enum SettingsCatalog {
         daemon("site_request_headers", .text, ""),
         daemon("default_queue_id", .text, ""),
         daemon("domain_conn_caps", .readOnly, ""),
+        daemon("data_epoch", .readOnly, ""),
         // BT
         daemon("bt_enabled", .bool, "true"),
         daemon("bt_enable_dht", .bool, "true"),
@@ -252,8 +254,8 @@ public enum SettingsCatalog {
 
     // MARK: 云同步目录
 
-    /// 偏好 / agent 所有、参与云同步的键（`SYNC_SETTING_SPECS` 中 owner ≠ Daemon，不含集合范围键）。
-    public static let syncedPreferenceKeys: Set<String> = [
+    /// 第 1 代偏好 / agent 所有、参与云同步的键（`SYNC_SETTING_SPECS` 中 owner ≠ Daemon，不含集合范围键）。
+    private static let generation1PreferenceKeys: Set<String> = [
         "appearance.theme_mode", "appearance.dark_theme", "appearance.light_theme",
         "appearance.color_scheme", "appearance.custom_color",
         "general.locale", "general.update_channel", "general.auto_check_update",
@@ -267,11 +269,20 @@ public enum SettingsCatalog {
         "custom_categories",
     ]
 
+    /// 第 2 代偏好同步键。
+    private static let generation2PreferenceKeys: Set<String> = [
+        "download.user_agent_presets", "desktop.shortcuts.app", "desktop.shortcuts.global",
+        "desktop.notify_on_fail", "desktop.sound.task_started", "desktop.sound.task_completed",
+        "desktop.sound.task_failed", "desktop.sound.queue_started", "desktop.sound.queue_finished",
+    ]
+
+    public static let syncedPreferenceKeys: Set<String> = generation1PreferenceKeys.union(generation2PreferenceKeys)
+
     /// 自定义主题集合的范围键：只承载分组 / 本机专属开关，从不承载值（逐主题键 `appearance.custom_themes.<id>`）。
     public static let customThemesScopeKey = "appearance.custom_themes"
 
-    /// daemon 存储键 → 云同步键（`SYNC_SETTING_SPECS` 中 owner = Daemon，51 项）。
-    public static let daemonSyncNames: [String: String] = [
+    /// 第 1 代 daemon 存储键 → 云同步键。
+    private static let generation1DaemonSyncNames: [String: String] = [
         "max_concurrent_tasks": "download.max_concurrent_tasks",
         "default_segments": "download.default_segments",
         "auto_max_connections": "download.auto_max_connections",
@@ -326,6 +337,71 @@ public enum SettingsCatalog {
         "ed2k_server_sub_urls": "ed2k.server_sub_urls",
     ]
 
+    /// 第 2 代 daemon 同步键。
+    private static let generation2DaemonSyncNames: [String: String] = [
+        // 第 2 代（值类型按 daemon 配置目录：bool / 整数 / 枚举 / 文本；`proxy_port` 为文本）
+        "file_exists_behavior": "download.file_exists_behavior",
+        "file_missing_action": "download.file_missing_action",
+        "dedup_same_url": "download.dedup_same_url",
+        "hash_after_download": "download.hash_after_download",
+        "hash_algorithm": "download.hash_algorithm",
+        "completed_record_retention_days": "download.completed_record_retention_days",
+        "upload_limit_bytes": "download.upload_limit_bytes",
+        "component_mirror_base": "general.component_mirror_base",
+        "bt_enable_lsd": "bt.enable_lsd",
+        "bt_enable_webseed": "bt.enable_webseed",
+        "bt_announce_all_tiers": "bt.announce_all_tiers",
+        "bt_announce_all_trackers": "bt.announce_all_trackers",
+        "bt_selection_auto_default": "bt.selection_auto_default",
+        "bt_seed_enabled": "bt.seed_enabled",
+        "bt_auto_reseed": "bt.auto_reseed",
+        "bt_mse_mode": "bt.mse_mode",
+        "bt_utp_congestion": "bt.utp_congestion",
+        "bt_seed_time_limit_unit": "bt.seed_time_limit_unit",
+        "bt_seed_inactive_time_limit_unit": "bt.seed_inactive_time_limit_unit",
+        "bt_upload_slots": "bt.upload_slots",
+        "bt_max_connections": "bt.max_connections",
+        "bt_max_connections_per_torrent": "bt.max_connections_per_torrent",
+        "bt_proxy_enabled": "bt.proxy_enabled",
+        "bt_proxy_peers": "bt.proxy_peers",
+        "bt_proxy_source": "bt.proxy_source",
+        "bt_i2p_enabled": "bt.i2p_enabled",
+        "bt_i2p_mixed": "bt.i2p_mixed",
+        "proxy_mode": "proxy.mode",
+        "proxy_type": "proxy.type",
+        "proxy_host": "proxy.host",
+        "proxy_port": "proxy.port",
+        "proxy_username": "proxy.username",
+        "proxy_no_list": "proxy.no_list",
+        "proxy_protocol_http": "proxy.protocol_http",
+        "proxy_protocol_ftp": "proxy.protocol_ftp",
+        "proxy_protocol_hls": "proxy.protocol_hls",
+        "proxy_protocol_dash": "proxy.protocol_dash",
+        "proxy_protocol_bt": "proxy.protocol_bt",
+        "proxy_protocol_ed2k": "proxy.protocol_ed2k",
+        "proxy_rules": "proxy.rules",
+    ]
+
+    /// daemon 存储键 → 云同步键（`SYNC_SETTING_SPECS` 中 owner = Daemon，含第 2 代 40 项）。
+    public static let daemonSyncNames: [String: String] =
+        generation1DaemonSyncNames.merging(generation2DaemonSyncNames) { first, _ in first }
+
+    /// 第 2 代新增的同步目录键（daemon + 偏好）。旧主机（不支持 `agent.sync.scope`）的目录没有它们：
+    /// 分组回退只列第 1 代键，写入走 `daemon.config.patch`（旧主机 `agent.preferences.patch` 会把它们当本机偏好存走）。
+    public static let generation2SyncKeys: Set<String> =
+        Set(generation2DaemonSyncNames.values).union(generation2PreferenceKeys)
+
+    /// 默认本机专属的第 2 代同步键（`default_synced = false`：设备相关，用户可在同步范围里开启）。
+    /// 它们仍在同步目录里，写入必须走偏好通道；行标题的 ☁︎ 只标默认参与同步的键。
+    public static let defaultLocalSyncKeys: Set<String> = [
+        "desktop.shortcuts.app", "desktop.shortcuts.global",
+        "bt.upload_slots", "bt.max_connections", "bt.max_connections_per_torrent", "bt.proxy_enabled",
+        "bt.proxy_peers", "bt.proxy_source", "bt.i2p_enabled", "bt.i2p_mixed",
+        "proxy.mode", "proxy.type", "proxy.host", "proxy.port", "proxy.username", "proxy.no_list",
+        "proxy.protocol_http", "proxy.protocol_ftp", "proxy.protocol_hls", "proxy.protocol_dash",
+        "proxy.protocol_bt", "proxy.protocol_ed2k", "proxy.rules",
+    ]
+
     /// 同步键名 → daemon 存储键（反查）。
     public static let syncNameToDaemonKey: [String: String] = {
         var map: [String: String] = [:]
@@ -333,9 +409,16 @@ public enum SettingsCatalog {
         return map
     }()
 
-    /// 该键（daemon 存储键或偏好键）是否参与云同步（行标题后显示 ☁︎）。
+    /// 该键（daemon 存储键或偏好键）是否默认参与云同步（行标题后显示 ☁︎；默认本机专属项不标）。
     public static func isSynced(_ key: String) -> Bool {
-        daemonSyncNames[key] != nil || syncedPreferenceKeys.contains(key) || isCustomThemeKey(key)
+        if let name = daemonSyncNames[key] { return !defaultLocalSyncKeys.contains(name) }
+        return (syncedPreferenceKeys.contains(key) && !defaultLocalSyncKeys.contains(key)) || isCustomThemeKey(key)
+    }
+
+    /// 设置键（daemon 存储键或偏好键）对应的云同步目录键；不在同步目录里为空（设置行不显示云标记）。
+    public static func syncKeys(for key: String) -> [String] {
+        if let name = daemonSyncNames[key] { return [name] }
+        return isSyncedPreference(key) ? [key] : []
     }
 
     /// 偏好键是否在同步目录里（决定 `agent.preferences.patch` 的 `sync` 标志）。
@@ -484,7 +567,11 @@ public struct SettingsWritePlan: Sendable, Equatable {
 
     /// 把 UI 键值编辑（daemon 配置键 / 目录内偏好键，值为 wire 字符串）路由到各通道。
     /// 任一键非法则整批拒绝（与 `normalize_daemon_config_patch` 一致）。
-    public static func make(_ edits: [String: String]) -> Result<SettingsWritePlan, SettingsValidationError> {
+    /// `legacySyncCatalog`：主机同步目录停在第 1 代（不支持 `agent.sync.scope`）——第 2 代 daemon 键不在它的目录里，
+    /// 走偏好通道会被存成本机偏好而不写 daemon，所以改走 `daemon.config.patch`。
+    public static func make(
+        _ edits: [String: String], legacySyncCatalog: Bool = false
+    ) -> Result<SettingsWritePlan, SettingsValidationError> {
         var plan = SettingsWritePlan()
         for (key, value) in edits.sorted(by: { $0.key < $1.key }) {
             switch SettingsCatalog.normalize(key, value) {
@@ -496,7 +583,8 @@ public struct SettingsWritePlan: Sendable, Equatable {
                 }
                 switch field.store {
                 case .daemon:
-                    if let syncName = SettingsCatalog.daemonSyncNames[key] {
+                    if let syncName = SettingsCatalog.daemonSyncNames[key],
+                       !(legacySyncCatalog && SettingsCatalog.generation2SyncKeys.contains(syncName)) {
                         plan.syncedPreferences[syncName] = SettingsCatalog.json(forWire: wire, field: field)
                         plan.syncedDaemonKeys[syncName] = key
                     } else {

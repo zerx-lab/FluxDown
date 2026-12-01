@@ -4,24 +4,30 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use fluxdown_protocol::{CloudEndpointDto, method};
+use fluxdown_protocol::{
+    ApplicationErrorCode, AvatarCrop, CloudEndpointDto, ProfileAvatarSetParams, RpcErrorData,
+    method,
+};
 use fluxdown_ui_components::BusyHold;
 use fluxdown_ui_components::toast;
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    App, AppContext as _, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, Window, div, px,
+    App, AppContext as _, ClipboardItem, Context, Entity, IntoElement, ParentElement,
+    PathPromptOptions, Render, SharedString, Styled, Subscription, Window, div, px,
 };
 use gpui_component::WindowExt as _;
 use gpui_component::input::{InputEvent, InputState};
 
+use crate::avatar;
+use crate::avatar_crop::{self, CropSource};
 use crate::controller::AccountController;
 use crate::errors::{ErrorContext, error_text};
 use crate::host::{AccountHost, AccountHostEvent};
 use crate::link::now_unix_ms;
 use crate::pages;
 use crate::sync_scope::{SyncPhase, relative_time_changes_in, sync_phase};
+use crate::sync_view::SyncScopeView;
 use crate::{AccountCommand, AccountPort, PortFuture};
 
 /// 顶部居中卡片列的最大宽度。
@@ -58,8 +64,12 @@ pub struct AccountView {
     /// 「立即同步」在途。
     sync_now_busy: bool,
     sync_now_hold: BusyHold,
+    /// 同步页的范围树 / 待处理 / 变更记录视图。
+    sync_scope: Entity<SyncScopeView>,
     /// 「退出登录」在途：按钮置灰并拒绝重入。
     signing_out: bool,
+    /// 头像上传 / 移除在途：入口置灰并拒绝重入。
+    avatar_busy: bool,
     /// 上次观察到的登录态，用于在切换时清掉旧错误。
     had_session: bool,
     _endpoint_subscription: Subscription,
@@ -99,6 +109,7 @@ impl AccountView {
                     this.commit_endpoint_input(value, window, cx);
                 }
             });
+        let sync_scope = cx.new(|cx| SyncScopeView::new(host.clone(), cx));
         let mut this = Self {
             translator,
             host,
@@ -116,7 +127,9 @@ impl AccountView {
             linked_hold: BusyHold::default(),
             sync_now_busy: false,
             sync_now_hold: BusyHold::default(),
+            sync_scope,
             signing_out: false,
+            avatar_busy: false,
             had_session,
             _endpoint_subscription,
             _host_subscription,
@@ -190,6 +203,214 @@ impl AccountView {
         if !self.signing_out && !self.controller(cx).is_stale() {
             crate::dialogs::plan_purchase::open(&self.host, window, cx);
         }
+    }
+
+    /// 头像上传 / 移除是否可发起：无在途请求、未退出、连着本机服务且已登录。
+    fn avatar_available(&self, cx: &App) -> bool {
+        let controller = self.controller(cx);
+        !self.avatar_busy
+            && !self.signing_out
+            && !controller.is_stale()
+            && controller.session().is_some()
+    }
+
+    fn session_user_id(&self, cx: &App) -> Option<String> {
+        self.controller(cx)
+            .session()
+            .map(|session| session.user.id.clone())
+    }
+
+    /// 「更换头像」：系统文件选择器（只选文件）→ 后台读取、预检并解码出裁剪预览 → 裁剪对话框 →
+    /// 确认后 `agent.profile.setAvatar`。超过 [`fluxdown_protocol::AVATAR_SOURCE_MAX_BYTES`] 或
+    /// 无法解码在本地直接提示无效，不发请求；取消裁剪什么都不发。
+    pub(crate) fn change_avatar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.avatar_available(cx) {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        let executor = cx.background_executor().clone();
+        let user_id = self.session_user_id(cx);
+        self.avatar_busy = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match receiver.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                // 用户取消了选择。
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => {
+                    log::warn!("avatar picker failed: {error:#}");
+                    None
+                }
+                Err(error) => {
+                    log::warn!("avatar picker closed: {error}");
+                    None
+                }
+            };
+            let Some(path) = path else {
+                let Ok(()) = this.update(cx, |this, cx| {
+                    this.avatar_busy = false;
+                    cx.notify();
+                }) else {
+                    // 账户视图或窗口已释放，结束回调。
+                    return;
+                };
+                return;
+            };
+            // 读盘、解码与预览缩放可能是 10 MiB / 数千万像素量级，不能占用 UI 线程。
+            let source = match executor
+                .spawn(async move { avatar_crop::load(&path) })
+                .await
+            {
+                Ok(source) => source,
+                Err(error) => {
+                    let Ok(()) = this.update_in(cx, |this, window, cx| {
+                        this.finish_avatar(user_id, Err(error), "", window, cx);
+                    }) else {
+                        return;
+                    };
+                    return;
+                }
+            };
+            let Ok(()) = this.update_in(cx, |this, window, cx| {
+                this.open_avatar_crop(source, user_id, window, cx);
+            }) else {
+                return;
+            };
+        })
+        .detach();
+    }
+
+    /// 打开裁剪对话框。对话框是模态的，打开期间不占用 `avatar_busy`；确认后才进入上传。
+    /// 选图期间账号已切换或本机服务失联则放弃。
+    fn open_avatar_crop(
+        &mut self,
+        source: CropSource,
+        user_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.avatar_busy = false;
+        cx.notify();
+        if !self.avatar_available(cx) || self.session_user_id(cx) != user_id {
+            return;
+        }
+        let view = cx.entity().downgrade();
+        crate::dialogs::avatar_crop::open(
+            source,
+            &self.translator,
+            Box::new(move |data, crop, window, cx| {
+                let Ok(()) = view.update(cx, |this, cx| {
+                    this.upload_avatar(data, crop, user_id, window, cx);
+                }) else {
+                    // 账户视图已释放。
+                    return;
+                };
+            }),
+            window,
+            cx,
+        );
+    }
+
+    /// 裁剪确认后上传原图与取景区域；等待期间账号已切换则放弃。
+    fn upload_avatar(
+        &mut self,
+        data: String,
+        crop: AvatarCrop,
+        user_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.avatar_available(cx) || self.session_user_id(cx) != user_id {
+            return;
+        }
+        window.push_notification(
+            toast::info(crate::t(self.translator.read(cx), "accountAvatarUploading")),
+            cx,
+        );
+        let future: PortFuture<serde_json::Value> =
+            match serde_json::to_value(ProfileAvatarSetParams {
+                data,
+                crop: Some(crop),
+            }) {
+                Ok(params) => self.port(cx).execute(AccountCommand::Profile {
+                    method: method::AGENT_PROFILE_SET_AVATAR,
+                    params,
+                }),
+                Err(error) => {
+                    log::warn!("encode avatar params failed: {error}");
+                    Box::pin(async {
+                        Err(RpcErrorData::new(ApplicationErrorCode::Internal, false))
+                    })
+                }
+            };
+        self.avatar_busy = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = future.await;
+            let Ok(()) = this.update_in(cx, |this, window, cx| {
+                this.finish_avatar(user_id, result, "accountAvatarUpdated", window, cx);
+            }) else {
+                // 账户视图或窗口已释放，结束回调。
+                return;
+            };
+        })
+        .detach();
+    }
+
+    /// 「移除头像」：`agent.profile.clearAvatar`。
+    pub(crate) fn remove_avatar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.avatar_available(cx) {
+            return;
+        }
+        let future = self.port(cx).execute(AccountCommand::Profile {
+            method: method::AGENT_PROFILE_CLEAR_AVATAR,
+            params: serde_json::json!({}),
+        });
+        let user_id = self.session_user_id(cx);
+        self.avatar_busy = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = future.await;
+            let Ok(()) = this.update_in(cx, |this, window, cx| {
+                this.finish_avatar(user_id, result, "accountAvatarRemoved", window, cx);
+            }) else {
+                // 账户视图或窗口已释放，结束回调。
+                return;
+            };
+        })
+        .detach();
+    }
+
+    /// 头像操作收尾：成功 / 失败各给一条 toast；期间账号已切换则不再提示（新会话与它无关）。
+    /// 新头像本身经 agent 推送的会话事件回流到 [`AccountHost`] 再重渲染。
+    fn finish_avatar(
+        &mut self,
+        user_id: Option<String>,
+        result: Result<serde_json::Value, RpcErrorData>,
+        success_key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.avatar_busy = false;
+        let same_account = self
+            .controller(cx)
+            .session()
+            .map(|session| session.user.id.as_str())
+            == user_id.as_deref();
+        if same_account {
+            let translator = self.translator.read(cx);
+            let notification = match result {
+                Ok(_) => toast::success(crate::t(translator, success_key)),
+                Err(error) => toast::error(avatar::failure_text(translator, &error)),
+            };
+            window.push_notification(notification, cx);
+        }
+        cx.notify();
     }
 
     /// 「推介有奖」入口开关：交给 app 写设备本地偏好。
@@ -628,6 +849,8 @@ impl Render for AccountView {
                     refreshing: self.cloud_refreshing || self.cloud_hold.is_held(),
                     last_error,
                     show_referral: self.host.read(cx).show_referral(),
+                    avatar: self.host.read(cx).avatar_image(),
+                    avatar_busy: self.avatar_busy,
                 },
                 cx,
             )),
@@ -671,6 +894,7 @@ impl Render for AccountView {
                 && self.host.read(cx).controller.cloud_connected())
             .then_some(devices.as_slice()),
             self.host.read(cx).controller.max_online_devices(),
+            &self.sync_scope,
             cx,
         ));
         if let Some(endpoint) = server_address {

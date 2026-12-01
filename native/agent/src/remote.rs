@@ -1091,6 +1091,11 @@ impl RemoteTaskService {
                 if let Some(feed) = &self.notify_feed {
                     feed.changed();
                 }
+                // 云端在套餐 / 用户能力变化后也发这条（后台改套餐或覆盖、代理商开通 / 撤销）：
+                // 重读资料，让套餐徽标与权益（以及随之重拉的 AI 助手额度）不必等重启。
+                if let Err(error) = self.cloud.refresh_profile(epoch).await {
+                    tracing::warn!(error = %error, "account profile refresh after notify.changed failed");
+                }
             }
             "notify.delivery" => {
                 let items = event
@@ -2625,6 +2630,7 @@ fn socket_error_end(event: &Value) -> Result<SseEnd, RemoteError> {
             },
             retryable: false,
             unreachable: false,
+            issues: None,
         })),
         "presence_connection_missing" => Ok(SseEnd::Resync),
         other => Err(RemoteError::Protocol(format!(

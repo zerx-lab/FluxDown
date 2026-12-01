@@ -29,6 +29,25 @@ fn uniq() -> String {
     format!("{}-{}", std::process::id(), n)
 }
 
+/// 引擎 drop 后，后台任务与 sqlite 连接的句柄是异步释放的；Windows 上句柄未放开时
+/// 删除会以 os error 32 失败。限时重试，超时仍失败则带原始错误 panic。
+async fn remove_fixture(work: &std::path::Path) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match tokio::fs::remove_dir_all(work).await {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "cleanup fixture: {error}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
 async fn make_engine(work: &std::path::Path) -> Engine {
     let cfg = EngineConfig {
         max_concurrent: 4,
@@ -446,7 +465,5 @@ async fn unfinished_cleanup_keeps_outputs_and_rejects_active_and_completed_tasks
     }
     engine.manager.shutdown().await;
     drop(engine);
-    tokio::fs::remove_dir_all(&work)
-        .await
-        .expect("cleanup fixture");
+    remove_fixture(&work).await;
 }

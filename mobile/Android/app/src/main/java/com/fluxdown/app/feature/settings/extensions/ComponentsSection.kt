@@ -330,7 +330,7 @@ private fun ManualPathSection(kind: ComponentKind, title: String, key: String, c
             FluxFieldRow(
                 title = str(R.string.componentsManualPathLabel),
                 subtitle = str(R.string.componentsManualPathDesc, "name" to title),
-                cloud = ctx.synced(key),
+                cloud = ctx.cloud(key),
             ) {
                 CommitTextField(
                     value = ctx.form.string(key),

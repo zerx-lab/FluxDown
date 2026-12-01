@@ -8,6 +8,8 @@ pub enum SettingOwner {
     Agent,
     Preferences,
     Excluded,
+    /// 集合范围键（RSS / Webhook / 插件）：成员各自成键，由 agent 的集合同步处理，不经偏好 / daemon 配置。
+    Collection,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15,7 +17,15 @@ pub struct SettingSpec {
     pub key: &'static str,
     pub owner: SettingOwner,
     pub storage_key: &'static str,
+    /// 未经用户选择时是否同步；`false` = 设备相关，默认本机专属，用户可在同步范围里开启。
+    pub default_synced: bool,
+    /// 引入该项的目录代次（见 [`SYNC_CATALOG_GENERATION`]）。
+    pub since_generation: u32,
 }
+
+/// 同步目录代次。已开同步的设备在确认（`ack_generation`）新代次之前，新代次引入的项保持本机专属，
+/// 避免升级后多台设备立刻互相合并大量新内容。
+pub const SYNC_CATALOG_GENERATION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingValueKind {
@@ -31,6 +41,8 @@ macro_rules! spec {
             key: $key,
             owner: SettingOwner::$owner,
             storage_key: $key,
+            default_synced: true,
+            since_generation: 1,
         }
     };
     ($key:literal, $owner:ident, $storage:literal) => {
@@ -38,8 +50,112 @@ macro_rules! spec {
             key: $key,
             owner: SettingOwner::$owner,
             storage_key: $storage,
+            default_synced: true,
+            since_generation: 1,
         }
     };
+}
+
+/// 第 2 代目录项：`synced` = 默认是否同步。
+macro_rules! spec2 {
+    ($key:literal, $owner:ident, $synced:literal) => {
+        SettingSpec {
+            key: $key,
+            owner: SettingOwner::$owner,
+            storage_key: $key,
+            default_synced: $synced,
+            since_generation: 2,
+        }
+    };
+    ($key:literal, $owner:ident, $storage:literal, $synced:literal) => {
+        SettingSpec {
+            key: $key,
+            owner: SettingOwner::$owner,
+            storage_key: $storage,
+            default_synced: $synced,
+            since_generation: 2,
+        }
+    };
+}
+
+/// 同步范围页的分组；由键推导，四端只渲染 agent 下发的结果。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum SyncGroup {
+    Appearance,
+    General,
+    Ui,
+    Download,
+    Notify,
+    Proxy,
+    Bt,
+    BtGuard,
+    Ed2k,
+    Categories,
+    Rss,
+    Webhooks,
+    Plugins,
+}
+
+impl SyncGroup {
+    /// 稳定 wire id。
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Appearance => "appearance",
+            Self::General => "general",
+            Self::Ui => "ui",
+            Self::Download => "download",
+            Self::Notify => "notify",
+            Self::Proxy => "proxy",
+            Self::Bt => "bt",
+            Self::BtGuard => "btGuard",
+            Self::Ed2k => "ed2k",
+            Self::Categories => "categories",
+            Self::Rss => "rss",
+            Self::Webhooks => "webhooks",
+            Self::Plugins => "plugins",
+        }
+    }
+}
+
+/// 目录键所属分组；目录外键为 `None`。
+#[must_use]
+pub fn sync_group(key: &str) -> Option<SyncGroup> {
+    let spec = setting_spec(key)?;
+    let key = spec.key;
+    if key == "download.notify_on_complete"
+        || key == "desktop.notify_on_fail"
+        || key.starts_with("desktop.sound.")
+    {
+        return Some(SyncGroup::Notify);
+    }
+    if key == "custom_categories" {
+        return Some(SyncGroup::Categories);
+    }
+    if key.starts_with("bt.guard.") {
+        return Some(SyncGroup::BtGuard);
+    }
+    Some(match key.split('.').next().unwrap_or_default() {
+        "appearance" => SyncGroup::Appearance,
+        "ui" => SyncGroup::Ui,
+        "download" => SyncGroup::Download,
+        "proxy" => SyncGroup::Proxy,
+        "bt" => SyncGroup::Bt,
+        "ed2k" => SyncGroup::Ed2k,
+        "rss" => SyncGroup::Rss,
+        "webhooks" => SyncGroup::Webhooks,
+        "plugins" => SyncGroup::Plugins,
+        _ => SyncGroup::General,
+    })
+}
+
+/// 值是否只对本设备有意义（不推送、也不被云端值覆盖），如提示音的 `file:<绝对路径>`。
+#[must_use]
+pub fn is_device_value(key: &str, value: &Value) -> bool {
+    crate::sound::SOUND_PREF_KEYS.contains(&key)
+        && value
+            .as_str()
+            .is_some_and(|text| text.starts_with(crate::sound::SOUND_VALUE_FILE_PREFIX))
 }
 
 /// 自定义主题集合的同步范围键：进同步目录只为「在此设备同步的范围」分组与本机专属开关，
@@ -193,7 +309,176 @@ pub const SYNC_SETTING_SPECS: &[SettingSpec] = &[
     spec!("ed2k.server_sub_enabled", Daemon, "ed2k_server_sub_enabled"),
     spec!("ed2k.server_sub_urls", Daemon, "ed2k_server_sub_urls"),
     spec!("custom_categories", Preferences),
+    // ── 第 2 代 ──
+    spec2!(
+        "download.file_exists_behavior",
+        Daemon,
+        "file_exists_behavior",
+        true
+    ),
+    spec2!(
+        "download.file_missing_action",
+        Daemon,
+        "file_missing_action",
+        true
+    ),
+    spec2!("download.dedup_same_url", Daemon, "dedup_same_url", true),
+    spec2!(
+        "download.hash_after_download",
+        Daemon,
+        "hash_after_download",
+        true
+    ),
+    spec2!("download.hash_algorithm", Daemon, "hash_algorithm", true),
+    spec2!(
+        "download.completed_record_retention_days",
+        Daemon,
+        "completed_record_retention_days",
+        true
+    ),
+    spec2!(
+        "download.upload_limit_bytes",
+        Daemon,
+        "upload_limit_bytes",
+        true
+    ),
+    spec2!("download.user_agent_presets", Preferences, true),
+    spec2!(
+        "general.component_mirror_base",
+        Daemon,
+        "component_mirror_base",
+        true
+    ),
+    spec2!("desktop.shortcuts.app", Preferences, false),
+    spec2!("desktop.shortcuts.global", Preferences, false),
+    spec2!("desktop.notify_on_fail", Preferences, true),
+    spec2!("desktop.sound.task_started", Preferences, true),
+    spec2!("desktop.sound.task_completed", Preferences, true),
+    spec2!("desktop.sound.task_failed", Preferences, true),
+    spec2!("desktop.sound.queue_started", Preferences, true),
+    spec2!("desktop.sound.queue_finished", Preferences, true),
+    spec2!("bt.enable_lsd", Daemon, "bt_enable_lsd", true),
+    spec2!("bt.enable_webseed", Daemon, "bt_enable_webseed", true),
+    spec2!(
+        "bt.announce_all_tiers",
+        Daemon,
+        "bt_announce_all_tiers",
+        true
+    ),
+    spec2!(
+        "bt.announce_all_trackers",
+        Daemon,
+        "bt_announce_all_trackers",
+        true
+    ),
+    spec2!(
+        "bt.selection_auto_default",
+        Daemon,
+        "bt_selection_auto_default",
+        true
+    ),
+    spec2!("bt.seed_enabled", Daemon, "bt_seed_enabled", true),
+    spec2!("bt.auto_reseed", Daemon, "bt_auto_reseed", true),
+    spec2!("bt.mse_mode", Daemon, "bt_mse_mode", true),
+    spec2!("bt.utp_congestion", Daemon, "bt_utp_congestion", true),
+    spec2!(
+        "bt.seed_time_limit_unit",
+        Daemon,
+        "bt_seed_time_limit_unit",
+        true
+    ),
+    spec2!(
+        "bt.seed_inactive_time_limit_unit",
+        Daemon,
+        "bt_seed_inactive_time_limit_unit",
+        true
+    ),
+    spec2!("bt.upload_slots", Daemon, "bt_upload_slots", false),
+    spec2!("bt.max_connections", Daemon, "bt_max_connections", false),
+    spec2!(
+        "bt.max_connections_per_torrent",
+        Daemon,
+        "bt_max_connections_per_torrent",
+        false
+    ),
+    spec2!("bt.proxy_enabled", Daemon, "bt_proxy_enabled", false),
+    spec2!("bt.proxy_peers", Daemon, "bt_proxy_peers", false),
+    spec2!("bt.proxy_source", Daemon, "bt_proxy_source", false),
+    spec2!("bt.i2p_enabled", Daemon, "bt_i2p_enabled", false),
+    spec2!("bt.i2p_mixed", Daemon, "bt_i2p_mixed", false),
+    spec2!("proxy.mode", Daemon, "proxy_mode", false),
+    spec2!("proxy.type", Daemon, "proxy_type", false),
+    spec2!("proxy.host", Daemon, "proxy_host", false),
+    spec2!("proxy.port", Daemon, "proxy_port", false),
+    spec2!("proxy.username", Daemon, "proxy_username", false),
+    spec2!("proxy.no_list", Daemon, "proxy_no_list", false),
+    spec2!("proxy.protocol_http", Daemon, "proxy_protocol_http", false),
+    spec2!("proxy.protocol_ftp", Daemon, "proxy_protocol_ftp", false),
+    spec2!("proxy.protocol_hls", Daemon, "proxy_protocol_hls", false),
+    spec2!("proxy.protocol_dash", Daemon, "proxy_protocol_dash", false),
+    spec2!("proxy.protocol_bt", Daemon, "proxy_protocol_bt", false),
+    spec2!("proxy.protocol_ed2k", Daemon, "proxy_protocol_ed2k", false),
+    spec2!("proxy.rules", Daemon, "proxy_rules", false),
+    spec2!("rss.sources", Collection, true),
+    spec2!("webhooks.endpoints", Collection, true),
+    spec2!("plugins.installed", Collection, true),
+    spec2!("plugins.settings", Collection, true),
 ];
+
+/// 第 2 代 daemon 目录项的值域直接取 daemon 配置目录，不另维护一份范围表。
+fn gen2_daemon_kind(key: &str) -> Option<crate::daemon_config::DaemonConfigKind> {
+    let spec = SYNC_SETTING_SPECS
+        .iter()
+        .find(|spec| spec.key == key && spec.since_generation >= 2)?;
+    if spec.owner != SettingOwner::Daemon {
+        return None;
+    }
+    crate::daemon_config::daemon_config_field(spec.storage_key).map(|field| field.kind)
+}
+
+fn validate_gen2(key: &str, value: &Value) -> Option<Result<(), String>> {
+    use crate::daemon_config::DaemonConfigKind;
+    if let Some(kind) = gen2_daemon_kind(key) {
+        let wire = match (kind, value) {
+            (DaemonConfigKind::Bool, Value::Bool(flag)) => flag.to_string(),
+            (DaemonConfigKind::Integer { .. }, Value::Number(number)) if number.is_i64() => {
+                number.to_string()
+            }
+            (DaemonConfigKind::Float { .. }, Value::Number(number)) => number.to_string(),
+            (DaemonConfigKind::Enum(_) | DaemonConfigKind::Text, Value::String(text)) => {
+                text.clone()
+            }
+            _ => return Some(Err(format!("{key} has wrong value type"))),
+        };
+        let storage = setting_spec(key).map_or(key, |spec| spec.storage_key);
+        return Some(
+            crate::daemon_config::normalize_daemon_config_value(storage, &wire)
+                .map(|_| ())
+                .map_err(|error| format!("{error}")),
+        );
+    }
+    let result = match key {
+        "desktop.notify_on_fail" => value
+            .as_bool()
+            .map(|_| ())
+            .ok_or_else(|| format!("{key} must be boolean")),
+        "download.user_agent_presets" => value
+            .as_array()
+            .map(|_| ())
+            .ok_or_else(|| format!("{key} must be an array")),
+        "desktop.shortcuts.app" | "desktop.shortcuts.global" => value
+            .as_object()
+            .map(|_| ())
+            .ok_or_else(|| format!("{key} must be an object")),
+        key if crate::sound::SOUND_PREF_KEYS.contains(&key) => match value.as_str() {
+            Some(crate::sound::SOUND_VALUE_OFF | crate::sound::SOUND_VALUE_SYSTEM) => Ok(()),
+            Some(text) if text.starts_with(crate::sound::SOUND_VALUE_FILE_PREFIX) => Ok(()),
+            _ => Err(format!("{key} has unknown value")),
+        },
+        _ => return None,
+    };
+    Some(result)
+}
 
 /// 键的同步目录条目；自定义主题键（`appearance.custom_themes.<id>`）归入 [`CUSTOM_THEMES_KEY`]。
 #[must_use]
@@ -210,6 +495,8 @@ pub fn sync_scope_key(key: &str) -> &str {
         .is_some_and(|encoded| is_segmented(encoded, '.'))
     {
         CUSTOM_THEMES_KEY
+    } else if let Some(scope) = crate::sync_collections::collection_scope_of(key) {
+        scope
     } else {
         key
     }
@@ -280,11 +567,20 @@ pub fn setting_value_kind(key: &str) -> SettingValueKind {
 
 /// 校验同步目录键的值；自定义主题键以其范围键（`setting_spec(key).key`）校验。
 pub fn validate_value(key: &str, value: &Value) -> Result<(), String> {
+    if let Some(scope) = crate::sync_collections::collection_scope_of(key) {
+        return value
+            .as_object()
+            .map(|_| ())
+            .ok_or_else(|| format!("{scope} member must be an object"));
+    }
     if key == "custom_categories" {
         return validate_custom_categories(value);
     }
     if key == CUSTOM_THEMES_KEY {
         return validate_custom_theme(value);
+    }
+    if let Some(result) = validate_gen2(key, value) {
+        return result;
     }
     if boolean_key(key) {
         return value
@@ -459,7 +755,8 @@ fn boolean_key(key: &str) -> bool {
             | "ed2k.enable_kad"
             | "ed2k.enable_upnp"
             | "ed2k.server_sub_enabled"
-    )
+    ) || gen2_daemon_kind(key) == Some(crate::daemon_config::DaemonConfigKind::Bool)
+        || key == "desktop.notify_on_fail"
 }
 
 fn integer_key(key: &str) -> bool {
@@ -483,11 +780,18 @@ fn integer_key(key: &str) -> bool {
             | "bt.guard.ban_base_hours"
             | "bt.guard.ban_max_days"
             | "bt.guard.ipv6_prefix"
+    ) || matches!(
+        gen2_daemon_kind(key),
+        Some(crate::daemon_config::DaemonConfigKind::Integer { .. })
     )
 }
 
 fn float_key(key: &str) -> bool {
     matches!(key, "bt.seed_ratio_limit" | "bt.seed_post_ratio_limit")
+        || matches!(
+            gen2_daemon_kind(key),
+            Some(crate::daemon_config::DaemonConfigKind::Float { .. })
+        )
 }
 
 fn integer_range(key: &str) -> (i64, i64) {
@@ -518,21 +822,26 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        CUSTOM_THEMES_KEY, FILE_ICON_PACK_KEY, MAX_SYNC_VALUE_BYTES, SYNC_SETTING_SPECS,
-        SettingOwner, custom_theme_id, custom_theme_key, setting_spec, sync_scope_key,
-        validate_value,
+        CUSTOM_THEMES_KEY, FILE_ICON_PACK_KEY, MAX_SYNC_VALUE_BYTES, SYNC_CATALOG_GENERATION,
+        SYNC_SETTING_SPECS, SettingOwner, SyncGroup, custom_theme_id, custom_theme_key,
+        is_device_value, setting_spec, sync_group, sync_scope_key, validate_value,
     };
 
     #[test]
     fn catalog_has_exact_unique_flutter_count_and_namespaced_daemon_mapping() {
-        assert_eq!(SYNC_SETTING_SPECS.len(), 83);
+        let gen1 = SYNC_SETTING_SPECS
+            .iter()
+            .filter(|spec| spec.since_generation == 1)
+            .count();
+        assert_eq!(gen1, 83);
+        assert_eq!(SYNC_SETTING_SPECS.len(), 136);
         assert_eq!(
             SYNC_SETTING_SPECS
                 .iter()
                 .map(|spec| spec.key)
                 .collect::<HashSet<_>>()
                 .len(),
-            83
+            136
         );
         let spec = setting_spec("download.max_concurrent_tasks").expect("download spec");
         assert_eq!(spec.owner, SettingOwner::Daemon);
@@ -540,6 +849,50 @@ mod tests {
         assert!(setting_spec("ui.show_sidebar_status").is_some());
         // 侧栏「设备区」显隐是设备本地偏好，永不入目录。
         assert!(setting_spec("ui.show_sidebar_devices").is_none());
+    }
+
+    #[test]
+    fn generation_two_items_validate_through_the_daemon_catalog() {
+        assert!(
+            SYNC_SETTING_SPECS
+                .iter()
+                .all(|spec| spec.since_generation <= SYNC_CATALOG_GENERATION)
+        );
+        assert!(validate_value("download.file_exists_behavior", &json!("skip")).is_ok());
+        assert!(validate_value("download.file_exists_behavior", &json!("bogus")).is_err());
+        assert!(validate_value("bt.seed_enabled", &json!(true)).is_ok());
+        assert!(validate_value("bt.seed_enabled", &json!("true")).is_err());
+        assert!(validate_value("proxy.port", &json!("8080")).is_ok());
+        assert!(validate_value("proxy.port", &json!(8080)).is_err());
+        assert!(validate_value("desktop.sound.task_failed", &json!("system")).is_ok());
+        assert!(validate_value("desktop.sound.task_failed", &json!("loud")).is_err());
+        // 代理设置默认本机专属（用户 2026-11-30 决定）；代理密码与站点请求头永不进目录。
+        assert!(!setting_spec("proxy.mode").expect("proxy").default_synced);
+        assert!(setting_spec("proxy.password").is_none());
+        assert!(setting_spec("download.site_request_headers").is_none());
+    }
+
+    #[test]
+    fn groups_and_device_values() {
+        assert_eq!(
+            sync_group("desktop.sound.task_failed"),
+            Some(SyncGroup::Notify)
+        );
+        assert_eq!(
+            sync_group("download.notify_on_complete"),
+            Some(SyncGroup::Notify)
+        );
+        assert_eq!(sync_group("bt.guard.enabled"), Some(SyncGroup::BtGuard));
+        assert_eq!(sync_group("proxy.mode"), Some(SyncGroup::Proxy));
+        assert_eq!(sync_group("not.a.key"), None);
+        assert!(is_device_value(
+            "desktop.sound.task_failed",
+            &json!("file:/a.wav")
+        ));
+        assert!(!is_device_value(
+            "desktop.sound.task_failed",
+            &json!("system")
+        ));
     }
 
     #[test]
@@ -739,5 +1092,603 @@ mod bt_guard_tests {
     fn device_local_and_read_only_guard_keys_are_not_synced() {
         assert!(setting_spec("bt.guard.report_enabled").is_none());
         assert!(setting_spec("bt.guard.cloud_cache").is_none());
+    }
+}
+
+/// 同步目录只增不改：已发布客户端（尤其原生移动端，按自带目录把同步键写进 `agent.preferences.patch` /
+/// `agent.sync.setLocalOnly`）依赖这些键在以后所有主机上仍然存在、归属与存储键不变。
+/// 新增键直接追加到 [`SYNC_SETTING_SPECS`]；确需下线某键时，主机必须继续接受它（别名映射），不能从这里删除。
+#[cfg(test)]
+mod frozen_catalog_tests {
+    use super::{SYNC_SETTING_SPECS, SettingOwner};
+
+    const FROZEN: &[(&str, SettingOwner, &str)] = &[
+        (
+            "appearance.theme_mode",
+            SettingOwner::Preferences,
+            "appearance.theme_mode",
+        ),
+        (
+            "appearance.dark_theme",
+            SettingOwner::Preferences,
+            "appearance.dark_theme",
+        ),
+        (
+            "appearance.light_theme",
+            SettingOwner::Preferences,
+            "appearance.light_theme",
+        ),
+        (
+            "appearance.color_scheme",
+            SettingOwner::Preferences,
+            "appearance.color_scheme",
+        ),
+        (
+            "appearance.custom_color",
+            SettingOwner::Preferences,
+            "appearance.custom_color",
+        ),
+        (
+            "appearance.custom_themes",
+            SettingOwner::Preferences,
+            "appearance.custom_themes",
+        ),
+        (
+            "appearance.file_icon_pack",
+            SettingOwner::Preferences,
+            "appearance.file_icon_pack",
+        ),
+        (
+            "general.locale",
+            SettingOwner::Preferences,
+            "general.locale",
+        ),
+        (
+            "general.update_channel",
+            SettingOwner::Preferences,
+            "general.update_channel",
+        ),
+        (
+            "general.auto_check_update",
+            SettingOwner::Preferences,
+            "general.auto_check_update",
+        ),
+        (
+            "general.clipboard_watch",
+            SettingOwner::Preferences,
+            "general.clipboard_watch",
+        ),
+        (
+            "general.floating_ball_enabled",
+            SettingOwner::Preferences,
+            "general.floating_ball_enabled",
+        ),
+        (
+            "general.floating_ball_active_only",
+            SettingOwner::Preferences,
+            "general.floating_ball_active_only",
+        ),
+        (
+            "ui.show_sidebar_status",
+            SettingOwner::Preferences,
+            "ui.show_sidebar_status",
+        ),
+        (
+            "ui.show_sidebar_queues",
+            SettingOwner::Preferences,
+            "ui.show_sidebar_queues",
+        ),
+        (
+            "ui.show_sidebar_category",
+            SettingOwner::Preferences,
+            "ui.show_sidebar_category",
+        ),
+        (
+            "ui.show_sidebar_rss",
+            SettingOwner::Preferences,
+            "ui.show_sidebar_rss",
+        ),
+        (
+            "ui.show_activity_rss",
+            SettingOwner::Preferences,
+            "ui.show_activity_rss",
+        ),
+        (
+            "ui.show_activity_webhooks",
+            SettingOwner::Preferences,
+            "ui.show_activity_webhooks",
+        ),
+        (
+            "ui.show_activity_assistant",
+            SettingOwner::Preferences,
+            "ui.show_activity_assistant",
+        ),
+        (
+            "ui.show_activity_theme",
+            SettingOwner::Preferences,
+            "ui.show_activity_theme",
+        ),
+        (
+            "ui.show_activity_account",
+            SettingOwner::Preferences,
+            "ui.show_activity_account",
+        ),
+        (
+            "ui.show_titlebar_pause_all",
+            SettingOwner::Preferences,
+            "ui.show_titlebar_pause_all",
+        ),
+        (
+            "ui.show_titlebar_resume_all",
+            SettingOwner::Preferences,
+            "ui.show_titlebar_resume_all",
+        ),
+        (
+            "ui.show_titlebar_settings",
+            SettingOwner::Preferences,
+            "ui.show_titlebar_settings",
+        ),
+        (
+            "ui.show_titlebar_theme",
+            SettingOwner::Preferences,
+            "ui.show_titlebar_theme",
+        ),
+        (
+            "download.max_concurrent_tasks",
+            SettingOwner::Daemon,
+            "max_concurrent_tasks",
+        ),
+        (
+            "download.default_segments",
+            SettingOwner::Daemon,
+            "default_segments",
+        ),
+        (
+            "download.auto_max_connections",
+            SettingOwner::Daemon,
+            "auto_max_connections",
+        ),
+        (
+            "download.cdn_multi_enabled",
+            SettingOwner::Daemon,
+            "cdn_multi_enabled",
+        ),
+        (
+            "download.cdn_max_nodes",
+            SettingOwner::Daemon,
+            "cdn_max_nodes",
+        ),
+        (
+            "download.speed_limit_bytes",
+            SettingOwner::Daemon,
+            "speed_limit_bytes",
+        ),
+        (
+            "download.max_auto_retries",
+            SettingOwner::Daemon,
+            "max_auto_retries",
+        ),
+        (
+            "download.auto_retry_delay_secs",
+            SettingOwner::Daemon,
+            "auto_retry_delay_secs",
+        ),
+        (
+            "download.auto_resume_on_start",
+            SettingOwner::Daemon,
+            "auto_resume_on_start",
+        ),
+        (
+            "download.remember_last_save_dir",
+            SettingOwner::Preferences,
+            "download.remember_last_save_dir",
+        ),
+        (
+            "download.use_server_time",
+            SettingOwner::Daemon,
+            "use_server_time",
+        ),
+        (
+            "download.global_user_agent",
+            SettingOwner::Daemon,
+            "global_user_agent",
+        ),
+        (
+            "download.notify_on_complete",
+            SettingOwner::Agent,
+            "download.notify_on_complete",
+        ),
+        (
+            "download.silent_download",
+            SettingOwner::Agent,
+            "download.silent_download",
+        ),
+        (
+            "download.keep_awake",
+            SettingOwner::Agent,
+            "download.keep_awake",
+        ),
+        ("bt.enabled", SettingOwner::Daemon, "bt_enabled"),
+        ("bt.enable_dht", SettingOwner::Daemon, "bt_enable_dht"),
+        ("bt.enable_upnp", SettingOwner::Daemon, "bt_enable_upnp"),
+        ("bt.enable_utp", SettingOwner::Daemon, "bt_enable_utp"),
+        (
+            "bt.custom_trackers",
+            SettingOwner::Daemon,
+            "bt_custom_trackers",
+        ),
+        ("bt.piece_order", SettingOwner::Daemon, "bt_piece_order"),
+        (
+            "bt.first_last_pieces_first",
+            SettingOwner::Daemon,
+            "bt_first_last_pieces_first",
+        ),
+        (
+            "bt.tracker_sub_enabled",
+            SettingOwner::Daemon,
+            "bt_tracker_sub_enabled",
+        ),
+        (
+            "bt.tracker_sub_urls",
+            SettingOwner::Daemon,
+            "bt_tracker_sub_urls",
+        ),
+        (
+            "bt.seed_ratio_limit",
+            SettingOwner::Daemon,
+            "bt_seed_ratio_limit",
+        ),
+        (
+            "bt.seed_post_ratio_limit",
+            SettingOwner::Daemon,
+            "bt_seed_post_ratio_limit",
+        ),
+        (
+            "bt.seed_time_limit_minutes",
+            SettingOwner::Daemon,
+            "bt_seed_time_limit_minutes",
+        ),
+        (
+            "bt.seed_inactive_time_limit_minutes",
+            SettingOwner::Daemon,
+            "bt_seed_inactive_time_limit_minutes",
+        ),
+        (
+            "bt.seed_limit_operator",
+            SettingOwner::Daemon,
+            "bt_seed_limit_operator",
+        ),
+        (
+            "bt.seed_then_action",
+            SettingOwner::Daemon,
+            "bt_seed_then_action",
+        ),
+        (
+            "bt.seed_max_active",
+            SettingOwner::Daemon,
+            "bt_seed_max_active",
+        ),
+        ("bt.guard.enabled", SettingOwner::Daemon, "bt_guard_enabled"),
+        (
+            "bt.guard.rule_excessive",
+            SettingOwner::Daemon,
+            "bt_guard_rule_excessive",
+        ),
+        (
+            "bt.guard.rule_rerequest",
+            SettingOwner::Daemon,
+            "bt_guard_rule_rerequest",
+        ),
+        (
+            "bt.guard.rule_rewind",
+            SettingOwner::Daemon,
+            "bt_guard_rule_rewind",
+        ),
+        (
+            "bt.guard.rule_lag",
+            SettingOwner::Daemon,
+            "bt_guard_rule_lag",
+        ),
+        (
+            "bt.guard.rule_fingerprint",
+            SettingOwner::Daemon,
+            "bt_guard_rule_fingerprint",
+        ),
+        (
+            "bt.guard.cloud_mode",
+            SettingOwner::Daemon,
+            "bt_guard_cloud_mode",
+        ),
+        (
+            "bt.guard.excess_ratio_pct",
+            SettingOwner::Daemon,
+            "bt_guard_excess_ratio_pct",
+        ),
+        (
+            "bt.guard.min_torrent_mib",
+            SettingOwner::Daemon,
+            "bt_guard_min_torrent_mib",
+        ),
+        (
+            "bt.guard.rewind_tolerance_pct",
+            SettingOwner::Daemon,
+            "bt_guard_rewind_tolerance_pct",
+        ),
+        (
+            "bt.guard.throttle_kib",
+            SettingOwner::Daemon,
+            "bt_guard_throttle_kib",
+        ),
+        (
+            "bt.guard.ban_base_hours",
+            SettingOwner::Daemon,
+            "bt_guard_ban_base_hours",
+        ),
+        (
+            "bt.guard.ban_max_days",
+            SettingOwner::Daemon,
+            "bt_guard_ban_max_days",
+        ),
+        (
+            "bt.guard.downloading_max_action",
+            SettingOwner::Daemon,
+            "bt_guard_downloading_max_action",
+        ),
+        (
+            "bt.guard.skip_private",
+            SettingOwner::Daemon,
+            "bt_guard_skip_private",
+        ),
+        (
+            "bt.guard.skip_lan",
+            SettingOwner::Daemon,
+            "bt_guard_skip_lan",
+        ),
+        (
+            "bt.guard.ipv6_prefix",
+            SettingOwner::Daemon,
+            "bt_guard_ipv6_prefix",
+        ),
+        (
+            "bt.guard.filter_urls",
+            SettingOwner::Daemon,
+            "bt_guard_filter_urls",
+        ),
+        (
+            "bt.guard.client_rules",
+            SettingOwner::Daemon,
+            "bt_guard_client_rules",
+        ),
+        (
+            "bt.guard.cloud_enabled",
+            SettingOwner::Daemon,
+            "bt_guard_cloud_enabled",
+        ),
+        ("ed2k.enable_kad", SettingOwner::Daemon, "ed2k_enable_kad"),
+        ("ed2k.enable_upnp", SettingOwner::Daemon, "ed2k_enable_upnp"),
+        ("ed2k.server_list", SettingOwner::Daemon, "ed2k_server_list"),
+        (
+            "ed2k.server_sub_enabled",
+            SettingOwner::Daemon,
+            "ed2k_server_sub_enabled",
+        ),
+        (
+            "ed2k.server_sub_urls",
+            SettingOwner::Daemon,
+            "ed2k_server_sub_urls",
+        ),
+        (
+            "custom_categories",
+            SettingOwner::Preferences,
+            "custom_categories",
+        ),
+        (
+            "download.file_exists_behavior",
+            SettingOwner::Daemon,
+            "file_exists_behavior",
+        ),
+        (
+            "download.file_missing_action",
+            SettingOwner::Daemon,
+            "file_missing_action",
+        ),
+        (
+            "download.dedup_same_url",
+            SettingOwner::Daemon,
+            "dedup_same_url",
+        ),
+        (
+            "download.hash_after_download",
+            SettingOwner::Daemon,
+            "hash_after_download",
+        ),
+        (
+            "download.hash_algorithm",
+            SettingOwner::Daemon,
+            "hash_algorithm",
+        ),
+        (
+            "download.completed_record_retention_days",
+            SettingOwner::Daemon,
+            "completed_record_retention_days",
+        ),
+        (
+            "download.upload_limit_bytes",
+            SettingOwner::Daemon,
+            "upload_limit_bytes",
+        ),
+        (
+            "download.user_agent_presets",
+            SettingOwner::Preferences,
+            "download.user_agent_presets",
+        ),
+        (
+            "general.component_mirror_base",
+            SettingOwner::Daemon,
+            "component_mirror_base",
+        ),
+        (
+            "desktop.shortcuts.app",
+            SettingOwner::Preferences,
+            "desktop.shortcuts.app",
+        ),
+        (
+            "desktop.shortcuts.global",
+            SettingOwner::Preferences,
+            "desktop.shortcuts.global",
+        ),
+        (
+            "desktop.notify_on_fail",
+            SettingOwner::Preferences,
+            "desktop.notify_on_fail",
+        ),
+        (
+            "desktop.sound.task_started",
+            SettingOwner::Preferences,
+            "desktop.sound.task_started",
+        ),
+        (
+            "desktop.sound.task_completed",
+            SettingOwner::Preferences,
+            "desktop.sound.task_completed",
+        ),
+        (
+            "desktop.sound.task_failed",
+            SettingOwner::Preferences,
+            "desktop.sound.task_failed",
+        ),
+        (
+            "desktop.sound.queue_started",
+            SettingOwner::Preferences,
+            "desktop.sound.queue_started",
+        ),
+        (
+            "desktop.sound.queue_finished",
+            SettingOwner::Preferences,
+            "desktop.sound.queue_finished",
+        ),
+        ("bt.enable_lsd", SettingOwner::Daemon, "bt_enable_lsd"),
+        (
+            "bt.enable_webseed",
+            SettingOwner::Daemon,
+            "bt_enable_webseed",
+        ),
+        (
+            "bt.announce_all_tiers",
+            SettingOwner::Daemon,
+            "bt_announce_all_tiers",
+        ),
+        (
+            "bt.announce_all_trackers",
+            SettingOwner::Daemon,
+            "bt_announce_all_trackers",
+        ),
+        (
+            "bt.selection_auto_default",
+            SettingOwner::Daemon,
+            "bt_selection_auto_default",
+        ),
+        ("bt.seed_enabled", SettingOwner::Daemon, "bt_seed_enabled"),
+        ("bt.auto_reseed", SettingOwner::Daemon, "bt_auto_reseed"),
+        ("bt.mse_mode", SettingOwner::Daemon, "bt_mse_mode"),
+        (
+            "bt.utp_congestion",
+            SettingOwner::Daemon,
+            "bt_utp_congestion",
+        ),
+        (
+            "bt.seed_time_limit_unit",
+            SettingOwner::Daemon,
+            "bt_seed_time_limit_unit",
+        ),
+        (
+            "bt.seed_inactive_time_limit_unit",
+            SettingOwner::Daemon,
+            "bt_seed_inactive_time_limit_unit",
+        ),
+        ("bt.upload_slots", SettingOwner::Daemon, "bt_upload_slots"),
+        (
+            "bt.max_connections",
+            SettingOwner::Daemon,
+            "bt_max_connections",
+        ),
+        (
+            "bt.max_connections_per_torrent",
+            SettingOwner::Daemon,
+            "bt_max_connections_per_torrent",
+        ),
+        ("bt.proxy_enabled", SettingOwner::Daemon, "bt_proxy_enabled"),
+        ("bt.proxy_peers", SettingOwner::Daemon, "bt_proxy_peers"),
+        ("bt.proxy_source", SettingOwner::Daemon, "bt_proxy_source"),
+        ("bt.i2p_enabled", SettingOwner::Daemon, "bt_i2p_enabled"),
+        ("bt.i2p_mixed", SettingOwner::Daemon, "bt_i2p_mixed"),
+        ("proxy.mode", SettingOwner::Daemon, "proxy_mode"),
+        ("proxy.type", SettingOwner::Daemon, "proxy_type"),
+        ("proxy.host", SettingOwner::Daemon, "proxy_host"),
+        ("proxy.port", SettingOwner::Daemon, "proxy_port"),
+        ("proxy.username", SettingOwner::Daemon, "proxy_username"),
+        ("proxy.no_list", SettingOwner::Daemon, "proxy_no_list"),
+        (
+            "proxy.protocol_http",
+            SettingOwner::Daemon,
+            "proxy_protocol_http",
+        ),
+        (
+            "proxy.protocol_ftp",
+            SettingOwner::Daemon,
+            "proxy_protocol_ftp",
+        ),
+        (
+            "proxy.protocol_hls",
+            SettingOwner::Daemon,
+            "proxy_protocol_hls",
+        ),
+        (
+            "proxy.protocol_dash",
+            SettingOwner::Daemon,
+            "proxy_protocol_dash",
+        ),
+        (
+            "proxy.protocol_bt",
+            SettingOwner::Daemon,
+            "proxy_protocol_bt",
+        ),
+        (
+            "proxy.protocol_ed2k",
+            SettingOwner::Daemon,
+            "proxy_protocol_ed2k",
+        ),
+        ("proxy.rules", SettingOwner::Daemon, "proxy_rules"),
+        ("rss.sources", SettingOwner::Collection, "rss.sources"),
+        (
+            "webhooks.endpoints",
+            SettingOwner::Collection,
+            "webhooks.endpoints",
+        ),
+        (
+            "plugins.installed",
+            SettingOwner::Collection,
+            "plugins.installed",
+        ),
+        (
+            "plugins.settings",
+            SettingOwner::Collection,
+            "plugins.settings",
+        ),
+    ];
+
+    #[test]
+    fn released_sync_keys_are_never_removed_or_rerouted() {
+        for (key, owner, storage_key) in FROZEN {
+            let spec = SYNC_SETTING_SPECS
+                .iter()
+                .find(|spec| spec.key == *key)
+                .unwrap_or_else(|| panic!("released sync key `{key}` was removed"));
+            assert_eq!(spec.owner, *owner, "owner of `{key}` changed");
+            assert_eq!(
+                spec.storage_key, *storage_key,
+                "storage key of `{key}` changed"
+            );
+        }
     }
 }

@@ -437,12 +437,16 @@ async fn run_agent(
     } else {
         // NMH 需要实时速度（扩展弹窗）：自持一个任务事件泵，与网关的泵互不依赖。
         let task_events = crate::task_events::TaskEventHub::spawn(&events);
+        let sniff_base = cloud_api.clone();
         let nmh = crate::nmh::NmhService::new(daemon.clone(), capture.clone())
             .with_task_events(task_events)
             .with_sniff_rules(Arc::new(crate::sniff_rules::SniffRuleStore::new(
                 store.data_dir().join("sniff-rules"),
                 crate::egress::Egress::daemon(daemon.clone()),
-            )));
+                // 每次拉取现取地址：调试构建改了 FluxCloud 端点后立即跟随。
+                Arc::new(move || sniff_base.endpoint().base_url),
+            )))
+            .with_cloud(cloud_api.clone());
         let nmh_cancel = cancel.clone();
         let (endpoint_ready, endpoint_live) = tokio::sync::oneshot::channel();
         // 浏览器扩展靠 NMH 注册找到中继：端点开始监听后再按归属规则自愈，并存安装的中继
@@ -1077,6 +1081,9 @@ pub(crate) async fn finalize_device_identity(
     let before = state.account_uid.clone();
     state.adopt_session_account();
     changed |= state.account_uid != before;
+    // 旧 `local_only_keys` 迁入逐项同步选择，并按新目录重推 `local_only_keys` 投影。
+    changed |= !state.sync_choices_migrated;
+    state.refresh_sync_projection();
     if changed {
         store.save(state).await?;
     }

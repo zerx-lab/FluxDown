@@ -6,9 +6,11 @@
 //! 持有云端会话）：agent 周期（30min + 下载完成后延迟）读取该 key → `POST /api/v1/cdn/report` →
 //! 成功后写空值清空（宿主 apply-config 分支转调 [`clear`]）。
 //!
-//! 隐私边界（方案 §5.3）：只采 `(host, ip, connect_ms, throughput_bps, ok)`
-//! ——无 URL path/query/token/本机信息；`device_hash` 由服务端从鉴权设备
-//! 派生（客户端不发送）。采样常开，不提供用户开关。
+//! 隐私边界（方案 §5.3 + 2026-11-30 CDN 加速网络口径）：只采
+//! `(host, ip, connect_ms, throughput_bps, ok, origin)`——无 URL path/query/token/
+//! 本机信息；`origin` 只是 IP 的解析来源标签（`sys` / `doh:<端点>`）；`device_hash`
+//! 由服务端从鉴权设备派生（客户端不发送）。采样受 config `cdn_crowd_enabled`
+//! 门控（[`super::crowd_enabled`]），关闭时不采样、不出租约并清空待上传数据。
 //!
 //! 可靠性取舍：遥测是尽力而为——「agent 读取与清空之间新增的样本」会丢
 //! （不会重复），缓冲溢出丢最旧样本。任何失败都不影响下载功能。
@@ -43,6 +45,9 @@ pub struct CdnSample {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub throughput_bps: Option<u64>,
     pub ok: bool,
+    /// 节点 IP 的解析来源（`sys` / `doh:<端点>`）；旧缓冲反序列化缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 static PENDING: OnceLock<StdMutex<VecDeque<CdnSample>>> = OnceLock::new();
@@ -59,8 +64,11 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// 记录一条样本。超容量丢最旧；按去抖间隔持久化。
+/// 记录一条样本。超容量丢最旧；按去抖间隔持久化。CDN 加速网络关闭时丢弃。
 pub fn record(sample: CdnSample, db: &Db) {
+    if !super::crowd_enabled() {
+        return;
+    }
     if let Ok(mut buf) = pending().lock() {
         if buf.len() >= MAX_PENDING {
             buf.pop_front();
@@ -79,7 +87,14 @@ pub fn record(sample: CdnSample, db: &Db) {
 }
 
 /// connect 预筛观测点的便捷入口。
-pub(crate) fn record_connect(host: &str, ip: IpAddr, connect_ms: u32, ok: bool, db: &Db) {
+pub(crate) fn record_connect(
+    host: &str,
+    ip: IpAddr,
+    connect_ms: u32,
+    ok: bool,
+    origin: &str,
+    db: &Db,
+) {
     record(
         CdnSample {
             host: host.to_string(),
@@ -87,17 +102,20 @@ pub(crate) fn record_connect(host: &str, ip: IpAddr, connect_ms: u32, ok: bool, 
             connect_ms: Some(connect_ms),
             throughput_bps: None,
             ok,
+            origin: origin_label(origin),
         },
         db,
     );
 }
 
-/// 段完成观测点的便捷入口（仅钉定节点——SYS 无法归因具体 IP）。
+/// 段完成观测点的便捷入口：钉定节点（来源 = 解析器标签）与直连 SYS 路径
+/// （来源 `sys`，IP 取实际连接的对端地址）。
 pub(crate) fn record_segment(
     host: &str,
     ip: IpAddr,
     throughput_bps: Option<u64>,
     ok: bool,
+    origin: &str,
     db: &Db,
 ) {
     record(
@@ -107,9 +125,14 @@ pub(crate) fn record_segment(
             connect_ms: None,
             throughput_bps,
             ok,
+            origin: origin_label(origin),
         },
         db,
     );
+}
+
+fn origin_label(origin: &str) -> Option<String> {
+    (!origin.is_empty()).then(|| origin.to_string())
 }
 
 /// agent 上报完成（宿主收到 `cdn_pending_reports` 空值写入）→ 清空缓冲。
@@ -119,6 +142,19 @@ pub fn clear() {
         buf.clear();
     }
     log_info!("[cdn-telemetry] 待上传样本已上报清空");
+}
+
+/// CDN 加速网络被关闭：清空内存缓冲并抹掉已持久化的待上传样本与租约。
+pub(crate) fn discard(db: &Db) {
+    if let Ok(mut buf) = pending().lock() {
+        buf.clear();
+    }
+    let db = db.clone();
+    tokio::spawn(async move {
+        if let Err(e) = db.discard_cdn_reports().await {
+            log_info!("[cdn-telemetry] 清空待上传样本失败: {:#}", e);
+        }
+    });
 }
 
 /// 原子取走当前全部样本；取走后新样本进入新的缓冲。
@@ -212,6 +248,7 @@ mod tests {
             connect_ms: Some(n),
             throughput_bps: None,
             ok: true,
+            origin: None,
         }
     }
 
@@ -243,6 +280,7 @@ mod tests {
             connect_ms: None,
             throughput_bps: Some(1_000_000),
             ok: false,
+            origin: None,
         };
         let json = serde_json::to_string(&s).unwrap();
         assert!(!json.contains("connect_ms"), "None 字段不应出现在 JSON");

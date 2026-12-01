@@ -152,6 +152,12 @@ impl Notifier {
             return prepared.clone();
         }
         let prepared = prepare(&self.data_dir, state.icon.as_ref());
+        // A failed first attempt must not disable toasts for the rest of the agent session.
+        // Report the error for this toast and prepare the identity again on the next send.
+        #[cfg(windows)]
+        if prepared.identity.is_err() {
+            return prepared;
+        }
         state.prepared = Some((tag, prepared.clone()));
         prepared
     }
@@ -492,6 +498,7 @@ pub fn english_text(key: &str, count: Option<usize>) -> String {
         }
         "doctorTestNotificationTitle" => "FluxDown test notification",
         "doctorTestNotificationBody" => "If you can see this, download notifications work.",
+        "syncAutoInstallNotice" => "Installed {count} plugin(s) synced from {device}",
         other => other,
     };
     count.map_or_else(
@@ -579,6 +586,24 @@ mod tests {
         // 数据目录里的其它文件（令牌、状态）永远不动。
         assert!(!is_stale_icon_file("agent-state.json", &keep));
         assert!(!is_stale_icon_file("notification_actions.json", &keep));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_windows_identity_preparation_is_not_cached() -> std::io::Result<()> {
+        // A regular file cannot hold the notification icon, so preparation fails
+        // before it reaches the registry. This needs no test files or system changes.
+        let notifier = super::Notifier::new(std::env::current_exe()?);
+        assert!(notifier.prepared().identity.is_err());
+        assert!(
+            notifier
+                .icon_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .prepared
+                .is_none()
+        );
+        Ok(())
     }
 
     #[test]

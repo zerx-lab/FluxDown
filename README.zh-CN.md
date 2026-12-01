@@ -76,7 +76,7 @@ FluxCloud 远程任务的来源设备开启「包含下载地址」后，导出�
 
 插件清单仅导出已勾选的文件，包括被当前搜索或筛选隐藏的勾选项。名称列使用文件相对路径；支持选择规格时，大小按所选规格计算。
 
-**隐私说明：** 本地下载不需要 FluxCloud 账号，云功能按需使用。匿名安装和每日活跃统计受 `analytics_enabled` 设置控制，可关闭，不采集下载或任务信息；本项目并非零遥测应用。
+**隐私说明：** 本地下载不需要 FluxCloud 账号，云功能按需使用。匿名安装和每日活跃统计受 `analytics_enabled` 设置控制，可关闭，不采集下载或任务信息。CDN 加速网络（`cdn_crowd_enabled`，默认开启）会匿名共享直连 HTTPS 下载的节点测速数据（域名、CDN 节点 IP、速度，绝不含链接路径、文件名或账号信息），可在 设置 → 下载 → 连接 中关闭，详见[隐私政策](https://fluxdown.com/zh/privacy/#cdn-network)；本项目并非零遥测应用。
 
 ## FluxDown vs. IDM
 
@@ -323,6 +323,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 完整流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 感谢收录
+
+<a href="https://www.ghxi.com"><img src="https://img.lovestu.com/uploads/2019/12/2020logo.png" alt="果核剥壳" height="40"></a>
+
+- 感谢 [果核剥壳](https://www.ghxi.com) 收录 FluxDown。
+- 推荐 [果核看图](https://pic.ghxi.com)：果核出品的看图软件。
 
 ## 许可证
 

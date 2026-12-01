@@ -196,12 +196,30 @@ pub enum ErrorReason {
     ReferralPlanExcluded,
     /// 推介：自定义推荐码已被占用。
     ReferralCodeTaken,
+    /// 云端对象存储未启用 / 未配置（如头像上传）。
+    StorageUnavailable,
     /// AI 助手：本日提问次数已用完（套餐每日上限）。每分钟限频仍是 [`ErrorReason::RateLimited`]。
     AssistantQuotaExceeded,
     /// AI 助手：工具确认窗口已过期，该调用未执行。
     AssistantConfirmExpired,
     /// AI 助手：本会话提问次数已达套餐上限，须开始新对话。
     AssistantSessionLimit,
+    /// 主题市场：分享的文件不是有效的 GPUI 主题（格式、`meta.id` / `meta.name` 或大小不合规）。
+    CloudThemeInvalid,
+    /// 主题市场：分享内容与该主题已通过审核的修订相同。
+    CloudThemeUnchanged,
+    /// 主题市场：本人待审的分享已达上限，须等审核后再分享。
+    CloudThemePendingLimit,
+    /// 主题市场：名称与另一个已公开主题相同（忽略大小写与多余空白）。
+    CloudThemeNameTaken,
+    /// 主题市场：配色与另一个已公开主题雷同（超过 80% 的颜色参数相同）。
+    CloudThemeTooSimilar,
+    /// 云同步补填：请求头格式不正确（须为「名称: 值」行或字符串值的 JSON 对象）。
+    SyncInvalidHeaders,
+    /// 云同步补填：缺少必填的凭据，`field` 为缺少的字段名。
+    SyncCredentialRequired,
+    /// 云同步补填：本设备的下载服务不支持该类内容（版本过旧或功能未编入），无法创建。
+    SyncFeatureMissing,
     /// 对端发送了本端不认识的原因。
     #[serde(other)]
     Unknown,

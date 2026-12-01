@@ -8,7 +8,7 @@ import { Tabs } from "@/ui/components/Tabs";
 import { TagInput } from "@/ui/components/TagInput";
 import { TextInput } from "@/ui/components/TextInput";
 import { getLocale, useT } from "@/ui/i18n";
-import { isRecord } from "../../lib/guards";
+import { isRecord } from "@/utils/guards";
 import { sniffRulesDocsUrl } from "../../lib/local-rules";
 import {
   REQUEST_TYPE_OPTIONS,
@@ -44,7 +44,7 @@ interface RuleEditorModalProps {
 type EditorMode = "form" | "json";
 type EditorStage = RuleStage;
 
-function Field(props: { label: string; hint?: string; children?: ComponentChildren }): JSX.Element {
+export function Field(props: { label: string; hint?: string; children?: ComponentChildren }): JSX.Element {
   return (
     <div class="opt-field">
       <span class="opt-field-label">{props.label}</span>

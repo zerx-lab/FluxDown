@@ -254,6 +254,7 @@ export const DAEMON_CONFIG_FIELDS: readonly DaemonConfigField[] = [
   text('default_save_dir'),
   int('default_segments', '0', 0, 512),
   int('auto_max_connections', '16', 0, 128),
+  bool('cdn_crowd_enabled', 'true'),
   bool('cdn_multi_enabled', 'false'),
   int('cdn_max_nodes', '0', 0, 8),
   bool('multi_nic_enabled', 'false'),
@@ -275,6 +276,7 @@ export const DAEMON_CONFIG_FIELDS: readonly DaemonConfigField[] = [
   text('site_request_headers'),
   text('default_queue_id'),
   readOnly('domain_conn_caps'),
+  readOnly('data_epoch'),
   // BT
   bool('bt_enabled', 'true'),
   bool('bt_enable_dht', 'true'),

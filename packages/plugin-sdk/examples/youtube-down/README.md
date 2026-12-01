@@ -50,7 +50,7 @@ YouTube 同时灰度多个播放器构建。24 小时内缓存过的播放器直
 
 ## 浏览器扩展规则（`rules.json`）
 
-插件启用且已授权时，规则随 plugin 层同步到扩展（id 改写为 `plugin.fluxdown.youtube-down.*`）。plugin 层只经本机 NMH 下发：扩展以远程模式连接 NAS，或在 Android 上运行时收不到这些规则，所以前两条另有同义的官方规则（规则仓 `rules/official/youtube.json` 的 `official.youtube.{ignore-googlevideo,watch-page}`，随扩展官方包快照分发）：
+插件启用且已授权时，规则随 plugin 层同步到扩展（id 改写为 `plugin.fluxdown.youtube-down.*`）。plugin 层只经本机 NMH 下发：扩展以远程模式连接 NAS，或在 Android 上运行时收不到这些规则，所以前两条另有同义的官方规则（FluxCloud 官方规则集 `youtube`——管理后台「嗅探规则 → 官方规则」维护——的 `official.youtube.{ignore-googlevideo,watch-page}`；官方包发布后用 `bun scripts/sniff-rules/sync-cloud.ts seed` 刷新随扩展打包的快照）：
 
 |规则|作用|
 |---|---|

@@ -95,6 +95,7 @@ enum SettingsIndex {
         "download.fileExistsBehavior": ["searchKeywordsFileExists"],
         "download.fileMissingAction": ["searchKeywordsFileMissing"],
         "download.defaultSegments": ["searchKeywordsThreads"],
+        "download.cdnCrowd": ["searchKeywordsCdnCrowd"],
         "download.cdnMulti": ["searchKeywordsCdnMulti"],
         "download.multiNic": ["searchKeywordsMultiNic"],
         "download.maxConcurrent": ["searchKeywordsConcurrent"],

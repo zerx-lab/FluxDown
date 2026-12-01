@@ -1,6 +1,6 @@
 // 推介「我的推荐码」：列表（复制 / 删除）+ 创建；活动关闭或断线时不可创建 / 删除。
 
-import { Copy, Plus, Ticket, Trash2 } from 'lucide-react'
+import { Copy, Link2, Plus, Ticket, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { useT } from '../../../../i18n'
 import { copyText } from '../../../../lib/copy'
@@ -11,6 +11,7 @@ import { formatMinor, MAX_REFERRAL_CODES, REFERRAL_PAGE_SIZE } from '../account/
 import { accountErrorKey } from '../account/errorText'
 import { CreateCodeDialog } from './CreateCodeDialog'
 import { LoadFailed, LoadingBlock, NoticeCard, Pager } from './parts'
+import { referralLink } from './link'
 import { usePaged } from './usePaged'
 
 function CodeRow({ item, disabled, onDelete }: { item: CloudReferralCode; disabled: boolean; onDelete: (item: CloudReferralCode) => void }) {
@@ -35,6 +36,19 @@ function CodeRow({ item, disabled, onDelete }: { item: CloudReferralCode; disabl
             }}
           >
             <Icon icon={Copy} />
+          </Button>
+        </Tooltip>
+        <Tooltip content={t('accountReferralLinkCopy')}>
+          <Button
+            variant="ghost"
+            iconOnly
+            aria-label={t('accountReferralLinkCopy')}
+            onClick={() => {
+              copyText(referralLink(item.code))
+              toast.key('accountReferralLinkCopied', 'success')
+            }}
+          >
+            <Icon icon={Link2} />
           </Button>
         </Tooltip>
         <Tooltip content={t('delete')}>

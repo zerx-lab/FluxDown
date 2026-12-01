@@ -84,6 +84,7 @@ object SettingsCatalog {
         daemon("default_save_dir", text, ""),
         daemon("default_segments", int(0, 512), "0"),
         daemon("auto_max_connections", int(0, 128), "16"),
+        daemon("cdn_crowd_enabled", bool, "true"),
         daemon("cdn_multi_enabled", bool, "false"),
         daemon("cdn_max_nodes", int(0, 8), "0"),
         daemon("multi_nic_enabled", bool, "false"),
@@ -105,6 +106,7 @@ object SettingsCatalog {
         daemon("site_request_headers", text, ""),
         daemon("default_queue_id", text, ""),
         daemon("domain_conn_caps", readOnly, ""),
+        daemon("data_epoch", readOnly, ""),
         // BT
         daemon("bt_enabled", bool, "true"),
         daemon("bt_enable_dht", bool, "true"),
@@ -245,8 +247,8 @@ object SettingsCatalog {
 
     // ───────────────────────────── 云同步目录 ─────────────────────────────
 
-    /** 偏好 / agent 所有、参与云同步的键（`SYNC_SETTING_SPECS` 中 owner ≠ Daemon，不含集合范围键）。 */
-    val syncedPreferenceKeys: Set<String> = setOf(
+    /** 第 1 代偏好键（旧主机也认得）：`SYNC_SETTING_SPECS` 中 owner ≠ Daemon、目录代次 1，30 项，不含集合范围键。 */
+    private val syncedPreferenceKeysGen1: Set<String> = setOf(
         "appearance.theme_mode", "appearance.dark_theme", "appearance.light_theme",
         "appearance.color_scheme", "appearance.custom_color", "appearance.file_icon_pack",
         "general.locale", "general.update_channel", "general.auto_check_update",
@@ -260,11 +262,21 @@ object SettingsCatalog {
         "custom_categories",
     )
 
+    /** 第 2 代偏好键（9 项）。 */
+    private val syncedPreferenceKeysGen2: Set<String> = setOf(
+        "download.user_agent_presets", "desktop.shortcuts.app", "desktop.shortcuts.global", "desktop.notify_on_fail",
+        "desktop.sound.task_started", "desktop.sound.task_completed", "desktop.sound.task_failed",
+        "desktop.sound.queue_started", "desktop.sound.queue_finished",
+    )
+
+    /** 偏好 / agent 所有、参与云同步的键（`SYNC_SETTING_SPECS` 中 owner ≠ Daemon，不含集合范围键）。 */
+    val syncedPreferenceKeys: Set<String> = syncedPreferenceKeysGen1 + syncedPreferenceKeysGen2
+
     /** 自定义主题集合的范围键：只承载分组 / 本机专属开关，从不承载值（逐主题键 `appearance.custom_themes.<id>`）。 */
     const val customThemesScopeKey = "appearance.custom_themes"
 
-    /** daemon 存储键 → 云同步键（`SYNC_SETTING_SPECS` 中 owner = Daemon，51 项，含 19 个 `bt.guard.*`）。 */
-    val daemonSyncNames: Map<String, String> = mapOf(
+    /** 第 1 代 daemon 存储键 → 云同步键（`SYNC_SETTING_SPECS` 中 owner = Daemon、目录代次 1，52 项，含 20 个 `bt.guard.*`）。旧主机也认得这些键。 */
+    val daemonSyncNamesGen1: Map<String, String> = mapOf(
         "max_concurrent_tasks" to "download.max_concurrent_tasks",
         "default_segments" to "download.default_segments",
         "auto_max_connections" to "download.auto_max_connections",
@@ -319,8 +331,73 @@ object SettingsCatalog {
         "ed2k_server_sub_urls" to "ed2k.server_sub_urls",
     )
 
+    /**
+     * 第 2 代 daemon 存储键 → 云同步键（40 项；旧主机的目录里没有这些键）。
+     * 写入走 `daemon.config.patch`（旧主机把偏好通道里的未知键当本机偏好，不会写 daemon 配置）；新主机的 `sync/observe`
+     * 会把 daemon 配置的直接改动当作同步键的本机变更。
+     */
+    val daemonSyncNamesGen2: Map<String, String> = mapOf(
+        "file_exists_behavior" to "download.file_exists_behavior",
+        "file_missing_action" to "download.file_missing_action",
+        "dedup_same_url" to "download.dedup_same_url",
+        "hash_after_download" to "download.hash_after_download",
+        "hash_algorithm" to "download.hash_algorithm",
+        "completed_record_retention_days" to "download.completed_record_retention_days",
+        "upload_limit_bytes" to "download.upload_limit_bytes",
+        "component_mirror_base" to "general.component_mirror_base",
+        "bt_enable_lsd" to "bt.enable_lsd",
+        "bt_enable_webseed" to "bt.enable_webseed",
+        "bt_announce_all_tiers" to "bt.announce_all_tiers",
+        "bt_announce_all_trackers" to "bt.announce_all_trackers",
+        "bt_selection_auto_default" to "bt.selection_auto_default",
+        "bt_seed_enabled" to "bt.seed_enabled",
+        "bt_auto_reseed" to "bt.auto_reseed",
+        "bt_mse_mode" to "bt.mse_mode",
+        "bt_utp_congestion" to "bt.utp_congestion",
+        "bt_seed_time_limit_unit" to "bt.seed_time_limit_unit",
+        "bt_seed_inactive_time_limit_unit" to "bt.seed_inactive_time_limit_unit",
+        "bt_upload_slots" to "bt.upload_slots",
+        "bt_max_connections" to "bt.max_connections",
+        "bt_max_connections_per_torrent" to "bt.max_connections_per_torrent",
+        "bt_proxy_enabled" to "bt.proxy_enabled",
+        "bt_proxy_peers" to "bt.proxy_peers",
+        "bt_proxy_source" to "bt.proxy_source",
+        "bt_i2p_enabled" to "bt.i2p_enabled",
+        "bt_i2p_mixed" to "bt.i2p_mixed",
+        "proxy_mode" to "proxy.mode",
+        "proxy_type" to "proxy.type",
+        "proxy_host" to "proxy.host",
+        "proxy_port" to "proxy.port",
+        "proxy_username" to "proxy.username",
+        "proxy_no_list" to "proxy.no_list",
+        "proxy_protocol_http" to "proxy.protocol_http",
+        "proxy_protocol_ftp" to "proxy.protocol_ftp",
+        "proxy_protocol_hls" to "proxy.protocol_hls",
+        "proxy_protocol_dash" to "proxy.protocol_dash",
+        "proxy_protocol_bt" to "proxy.protocol_bt",
+        "proxy_protocol_ed2k" to "proxy.protocol_ed2k",
+        "proxy_rules" to "proxy.rules",
+    )
+
+    /** 全部 daemon 存储键 → 云同步键（[daemonSyncNamesGen1] + [daemonSyncNamesGen2]，共 92 项）。 */
+    val daemonSyncNames: Map<String, String> = daemonSyncNamesGen1 + daemonSyncNamesGen2
+
     /** 同步键名 → daemon 存储键（反查）。 */
     val syncNameToDaemonKey: Map<String, String> = daemonSyncNames.entries.associate { (k, v) -> v to k }
+
+    /** UI 键（daemon 存储键或偏好键）→ 同步目录键；不在同步目录里为 null（该行不显示云标）。 */
+    fun syncKey(key: String): String? = when {
+        key in daemonSyncNames -> daemonSyncNames[key]
+        key in syncedPreferenceKeys || isCustomThemeKey(key) -> key
+        else -> null
+    }
+
+    /** 同步键是否属于目录第 2 代（旧主机不认：不发 `setLocalOnly`，行上不显示云标）。 */
+    fun isGeneration2(syncKey: String): Boolean =
+        syncKey in generation2SyncKeys
+
+    private val generation2SyncKeys: Set<String> =
+        daemonSyncNamesGen2.values.toSet() + syncedPreferenceKeysGen2
 
     /** 该键（daemon 存储键或偏好键）是否参与云同步（行标题后显示 ☁︎）。 */
     fun isSynced(key: String): Boolean =
@@ -425,7 +502,7 @@ object SettingsCatalog {
 
 /** 一批 UI 键值编辑落到哪条 RPC（`agent.preferences.patch` 同步 / 本机，`daemon.config.patch`）。 */
 class SettingsWritePlan {
-    /** `daemon.config.patch.values`：不在同步目录的 daemon 键（已规范化 wire）。 */
+    /** `daemon.config.patch.values`：第 1 代同步目录之外的 daemon 键（含第 2 代同步键，已规范化 wire）。 */
     val daemon = LinkedHashMap<String, String>()
 
     /** `agent.preferences.patch {values}`（默认 sync）：同步键名 → JSON。含改走偏好通道的 daemon 键。 */
@@ -465,7 +542,7 @@ class SettingsWritePlan {
                     ?: return Result.Rejected(SettingsValidationError(key, "unknown config key: $key"))
                 when (field.store) {
                     SettingField.Store.Daemon -> {
-                        val syncName = SettingsCatalog.daemonSyncNames[key]
+                        val syncName = SettingsCatalog.daemonSyncNamesGen1[key]
                         if (syncName != null) {
                             plan.syncedPreferences[syncName] = SettingsCatalog.jsonForWire(wire, field)
                             plan.syncedDaemonKeys[syncName] = key

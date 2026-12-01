@@ -4,6 +4,8 @@
 //! 顶部居中的卡片列——未登录 hero / 已登录 profile、账号与安全、设备、云功能。
 
 mod assets;
+mod avatar;
+mod avatar_crop;
 mod billing;
 mod controller;
 mod device_list;
@@ -17,6 +19,7 @@ mod rail;
 mod referral;
 mod rpc;
 mod sync_scope;
+mod sync_view;
 mod ui;
 mod verification;
 mod view;
@@ -85,6 +88,9 @@ pub enum AccountCommand {
 
 pub trait AccountPort: Send + Sync {
     fn execute(&self, command: AccountCommand) -> PortFuture<serde_json::Value>;
+
+    /// 取回头像图片字节（公开、内容寻址的 FluxCloud 地址，无需鉴权）。
+    fn fetch_avatar(&self, url: String) -> PortFuture<Vec<u8>>;
 }
 
 /// 查表并转为可克隆的 `SharedString`；本 crate 内部统一走这层小转换。

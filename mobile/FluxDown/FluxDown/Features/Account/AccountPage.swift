@@ -1,5 +1,6 @@
 import FluxDomain
 import FluxUI
+import PhotosUI
 import SwiftUI
 import UIKit
 
@@ -18,6 +19,10 @@ struct AccountPage: View {
     @State private var errorText: String?
     @State private var refreshCount = 0
     @State private var copyCount = 0
+    @State private var pickedPhoto: PhotosPickerItem?
+    @State private var avatarBusy = false
+    @State private var avatarCount = 0
+    @State private var cropRequest: AvatarCropRequest?
 
     @ScaledMetric(relativeTo: .largeTitle) private var heroSize: CGFloat = 88
     @ScaledMetric(relativeTo: .title) private var avatarSize: CGFloat = 64
@@ -40,6 +45,7 @@ struct AccountPage: View {
                 deleteAccountSection(session: session, readOnly: readOnly)
             }
         }
+        .syncPagePresentations()
         .overlay {
             // 主机不支持账户能力（`agent.auth`）：整页不可用（设置首页本就隐藏入口，这里兜住从通知等处直达的情况）。
             if state.info != nil, !state.has(HostCapability.agentAuth) {
@@ -74,13 +80,23 @@ struct AccountPage: View {
             case let .deleteAccount(userId, email, hasPassword): DeleteAccountSheet(userId: userId, email: email, hasPassword: hasPassword)
             }
         }
+        .sheet(item: $cropRequest) { request in
+            AvatarCropSheet(request: request) { crop in uploadAvatar(request, crop: crop) }
+        }
         .onChange(of: session == nil) { _, loggedOut in
             // 会话没了（退出 / 被撤销）：依赖会话的编辑 sheet 随之关闭。
             if loggedOut, sheet?.requiresSession == true { sheet = nil }
+            if loggedOut { cropRequest = nil }
             errorText = nil
         }
         .sensoryFeedback(.success, trigger: refreshCount)
         .sensoryFeedback(.success, trigger: copyCount)
+        .sensoryFeedback(.success, trigger: avatarCount)
+        .onChange(of: pickedPhoto) { _, item in
+            guard let item else { return }
+            pickedPhoto = nil
+            changeAvatar(item)
+        }
     }
 
     // MARK: 未登录 Hero
@@ -157,6 +173,16 @@ struct AccountPage: View {
                 disclosureLabel(L("accountNicknameEditTitle"), symbol: FluxSymbol.edit)
             }
             .disabled(readOnly)
+            PhotosPicker(selection: $pickedPhoto, matching: .images, photoLibrary: .shared()) {
+                disclosureLabel(L("accountAvatarChange"), symbol: "photo")
+            }
+            .disabled(readOnly || avatarBusy)
+            if AccountRules.avatarURL(user) != nil {
+                Button(role: .destructive, action: removeAvatar) {
+                    Label(L("accountAvatarRemove"), systemImage: "trash")
+                }
+                .disabled(readOnly || avatarBusy)
+            }
             if AccountRules.canEditOriginId(session) {
                 Button {
                     sheet = .originId(current: user.originId)
@@ -174,17 +200,7 @@ struct AccountPage: View {
         let user = session.user
         let side = min(avatarSize, 112)
         return HStack(alignment: .center, spacing: 16) {
-            Text(AccountRules.avatarInitial(user) ?? "")
-                .font(.system(size: side * 0.42, weight: .semibold, design: .rounded))
-                .foregroundStyle(.tint)
-                .frame(width: side, height: side)
-                .background(Color.accentColor.opacity(0.12), in: .circle)
-                .overlay {
-                    if AccountRules.avatarInitial(user) == nil {
-                        Image(systemName: "person.fill").font(.system(size: side * 0.4)).foregroundStyle(.tint)
-                    }
-                }
-                .accessibilityHidden(true)
+            AccountAvatarView(user: user, side: side)
             VStack(alignment: .leading, spacing: 6) {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
@@ -279,7 +295,8 @@ struct AccountPage: View {
         }
     }
 
-    private func disclosureLabel(_ title: String, symbol: String) -> some View {
+    /// `nonisolated`：`PhotosPicker` 的 label 闭包不在主 actor 上执行。
+    nonisolated private func disclosureLabel(_ title: String, symbol: String) -> some View {
         HStack(spacing: 12) {
             Label(title, systemImage: symbol).foregroundStyle(.primary)
             Spacer(minLength: 8)
@@ -304,7 +321,7 @@ struct AccountPage: View {
         .contentShape(.rect)
     }
 
-    private var chevron: some View {
+    nonisolated private var chevron: some View {
         Image(systemName: "chevron.right")
             .font(.footnote.weight(.semibold))
             .foregroundStyle(.tertiary)
@@ -370,6 +387,72 @@ struct AccountPage: View {
                 container.toasts.show(text: text, tone: .error)
             }
         }
+    }
+
+    /// 选图 → 本地预检 / 归一化（HEIC → JPEG、缩放、摆正）→ 弹裁剪 sheet；上传在用户确认后（``uploadAvatar``），取消不发请求。
+    private func changeAvatar(_ item: PhotosPickerItem) {
+        guard !avatarBusy else { return }
+        avatarBusy = true
+        errorText = nil
+        Task {
+            defer { avatarBusy = false }
+            let picked: Data?
+            do {
+                picked = try await item.loadTransferable(type: Data.self)
+            } catch {
+                failAvatar(L("accountAvatarFailed", ["error": error.localizedDescription]))
+                return
+            }
+            // 超限直接提示；其余（含 HEIC）先缩放并转 JPEG / PNG，解码失败同样按「不支持的图片」处理。
+            guard let picked, !AccountRules.isAvatarSourceTooLarge(byteCount: picked.count),
+                  let prepared = await Task.detached(priority: .userInitiated, operation: { AvatarImagePreparer.prepare(picked) }).value,
+                  let request = AvatarCropRequest(data: prepared)
+            else {
+                failAvatar(L("accountAvatarInvalid"))
+                return
+            }
+            cropRequest = request
+        }
+    }
+
+    private func uploadAvatar(_ request: AvatarCropRequest, crop: AvatarCrop) {
+        guard !avatarBusy else { return }
+        avatarBusy = true
+        errorText = nil
+        container.toasts.show(text: L("accountAvatarUploading"), tone: .info)
+        let api = container.agent
+        Task {
+            defer { avatarBusy = false }
+            do throws(HostError) {
+                try await api.setAvatar(request.data, crop: crop)
+                avatarCount += 1
+                container.toasts.show(text: L("accountAvatarUpdated"), tone: .success)
+            } catch {
+                failAvatar(AccountText.avatarFailure(error))
+            }
+        }
+    }
+
+    private func removeAvatar() {
+        guard !avatarBusy else { return }
+        avatarBusy = true
+        errorText = nil
+        let api = container.agent
+        Task {
+            defer { avatarBusy = false }
+            do throws(HostError) {
+                try await api.clearAvatar()
+                avatarCount += 1
+                container.toasts.show(text: L("accountAvatarRemoved"), tone: .success)
+            } catch {
+                failAvatar(AccountText.avatarFailure(error))
+            }
+        }
+    }
+
+    private func failAvatar(_ text: String) {
+        errorText = text
+        container.toasts.show(text: text, tone: .error)
     }
 
     private func logout() {

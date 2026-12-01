@@ -1030,11 +1030,21 @@ impl Render for ShellView {
                             .children(status_bar),
                     ),
             );
-        h_flex()
+        let frame = h_flex()
             .size_full()
             .relative()
             .bg(colors.background)
-            .text_color(colors.foreground)
+            .text_color(colors.foreground);
+        // Windows 的自绘标题栏占用原生非客户区的上边线；其余三边仍由系统绘制。
+        let frame =
+            if cfg!(target_os = "windows") && !window.is_maximized() && !window.is_fullscreen() {
+                frame
+                    .border_t(px(1. / window.scale_factor()))
+                    .border_color(colors.border)
+            } else {
+                frame
+            };
+        frame
             .on_key_down(cx.listener(Self::on_edit_key_down))
             .child(main)
             .children(side_panel)

@@ -73,6 +73,17 @@ const ROTATION_PERSIST_RETRY_DELAYS: [Duration; 3] = [
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RequestEpoch(u64);
 
+/// 发往 FluxCloud 的请求体；401 重放时按同一份内容重发。
+#[derive(Clone, Debug)]
+pub(crate) enum RequestBody {
+    Json(Value),
+    /// 原始字节（如头像图片）及其 `Content-Type`。
+    Bytes {
+        content_type: &'static str,
+        bytes: Vec<u8>,
+    },
+}
+
 #[derive(Clone)]
 pub struct CloudClient {
     default_base_url: String,
@@ -85,6 +96,9 @@ pub struct CloudClient {
     store: Arc<StateStore>,
     refresh: Arc<Mutex<()>>,
     session_generation: watch::Sender<u64>,
+    /// 账号资料（套餐 / 权益 / 会员卡）重新读取或经令牌轮换发生变化的代次；AI 助手据此重拉额度。
+    /// 账号切换不推进它（那由 `session_generation` 表达）。
+    profile_refreshes: watch::Sender<u64>,
     /// 会话被清除（退出 / 刷新令牌被拒 / 远端撤销）时投影 `SessionChanged(None)`，
     /// 让 UI 与 agent 私有状态永不脱节。
     events: Option<AgentEventHub>,
@@ -115,6 +129,7 @@ impl CloudClient {
                 message: "account-scoped response belongs to an ended session".to_owned(),
                 retryable: false,
                 unreachable: false,
+                issues: None,
             });
         }
         Ok(state)
@@ -163,6 +178,7 @@ impl CloudClient {
             store,
             refresh: Arc::new(Mutex::new(())),
             session_generation: watch::channel(0).0,
+            profile_refreshes: watch::channel(0).0,
             events: None,
             clock_offset_ms: Arc::new(AtomicI64::new(0)),
         })
@@ -320,9 +336,63 @@ impl CloudClient {
             .map(serde_json::to_value)
             .transpose()
             .map_err(|error| CloudError::invalid(error.to_string()))?;
+        self.authenticated_body_epoch(method, path, body.map(RequestBody::Json), epoch)
+            .await
+    }
+
+    /// 同 [`Self::authenticated_epoch`]，请求体可以是 JSON 或原始字节。
+    pub(crate) async fn authenticated_body_epoch<R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<RequestBody>,
+        epoch: RequestEpoch,
+    ) -> Result<R, CloudError> {
+        self.authenticated_body_timeout_epoch(method, path, body, epoch, None)
+            .await
+    }
+
+    /// 同 [`Self::authenticated_epoch`]，但本次请求（含 401 刷新后的重放）用自己的总超时，
+    /// 取代共享客户端的默认值；供云端可能排队处理的慢请求使用。
+    pub(crate) async fn authenticated_timeout_epoch<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&P>,
+        epoch: RequestEpoch,
+        timeout: Duration,
+    ) -> Result<R, CloudError> {
+        let body = body
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|error| CloudError::invalid(error.to_string()))?;
+        self.authenticated_body_timeout_epoch(
+            method,
+            path,
+            body.map(RequestBody::Json),
+            epoch,
+            Some(timeout),
+        )
+        .await
+    }
+
+    async fn authenticated_body_timeout_epoch<R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<RequestBody>,
+        epoch: RequestEpoch,
+        timeout: Option<Duration>,
+    ) -> Result<R, CloudError> {
         let attempted = self.fresh_access_token(epoch).await?;
         let response = self
-            .send_once(method.clone(), path, body.clone(), Some(&attempted))
+            .send_body_once(
+                method.clone(),
+                path,
+                body.clone(),
+                Some(&attempted),
+                timeout,
+            )
             .await?;
         if response.status() != StatusCode::UNAUTHORIZED {
             let result = decode(response).await;
@@ -332,7 +402,7 @@ impl CloudClient {
         let replay_token = self.refreshed_access_token(&attempted, epoch).await?;
         drop(self.lock_epoch(epoch).await?);
         let replay = self
-            .send_once(method, path, body, Some(&replay_token))
+            .send_body_once(method, path, body, Some(&replay_token), timeout)
             .await?;
         let result = decode(replay).await;
         drop(self.lock_epoch(epoch).await?);
@@ -372,7 +442,7 @@ impl CloudClient {
         &self,
         auth: AuthResponse,
     ) -> Result<fluxdown_protocol::AgentSessionDto, CloudError> {
-        let session = auth.session();
+        let session = auth.session(&self.current_base_url());
         let switched = {
             let mut state = self.state.lock().await;
             self.session_generation
@@ -404,6 +474,9 @@ impl CloudClient {
     /// 刷新成功后落盘轮换出的令牌；只在凭证仍是被刷新的那一份时写入，
     /// 登出 / 撤销期间完成的刷新结果不得让会话复活。
     ///
+    /// 轮换响应带回云端实时解析的套餐 / 权益：与本地会话不同时投影 `SessionChanged` 并推进
+    /// [`Self::profile_refreshes`]，否则套餐变化（后台改套餐、官网购买、会员卡到期）要等重启才看得到。
+    ///
     /// 新令牌写进内存即可使用，旧令牌在云端已被轮换：落盘失败不让本次请求失败，而是重试并记录错误
     /// （见 [`Self::persist_rotation`]）。磁盘仍是旧令牌时，下次启动靠云端对上一代令牌的重放自愈。
     async fn persist_refreshed(
@@ -412,17 +485,23 @@ impl CloudClient {
         rotated_from: &str,
     ) -> Result<String, CloudError> {
         let access_token = auth.access_token.clone();
-        {
+        let session = auth.session(&self.current_base_url());
+        let changed = {
             let mut state = self.state.lock().await;
-            match state.credentials.as_ref() {
+            let changed = match state.credentials.as_ref() {
                 None => return Err(CloudError::unauthorized()),
                 // 期间已重新登录：沿用新凭证，丢弃过期副本的刷新结果。
                 Some(current) if current.refresh_token != rotated_from => {
                     return Ok(current.access_token.clone());
                 }
-                Some(_) => {}
+                Some(current) => current
+                    .session
+                    .as_ref()
+                    .is_none_or(|previous| !same_account_view(previous, &session)),
+            };
+            if changed && let Some(events) = &self.events {
+                events.publish(AgentEvent::SessionChanged(Box::new(Some(session.clone()))));
             }
-            let session = auth.session();
             state.credentials = Some(CloudCredentials {
                 access_token: auth.access_token,
                 refresh_token: auth.refresh_token,
@@ -430,6 +509,10 @@ impl CloudClient {
                 session: Some(session),
                 issuer: self.current_base_url(),
             });
+            changed
+        };
+        if changed {
+            self.bump_profile_refreshes();
         }
         self.persist_rotation().await;
         Ok(access_token)
@@ -452,34 +535,48 @@ impl CloudClient {
         }
     }
 
-    /// 资料修改成功后更新无令牌会话并原子持久化。
+    /// 资料重新读取（`GET /me`）或修改成功后写回无令牌会话：内容有变才投影 `SessionChanged` 并原子持久化；
+    /// 无论是否变化都推进 [`Self::profile_refreshes`]——用户点了「刷新」，账号维度的额度也要跟着重拉。
     pub(crate) async fn persist_profile(
         &self,
         epoch: RequestEpoch,
         profile: fluxdown_protocol::CloudProfile,
     ) -> Result<fluxdown_protocol::AgentSessionDto, CloudError> {
-        let updated = {
+        let (updated, changed) = {
             let mut state = self.lock_epoch(epoch).await?;
             let session = state
                 .credentials
                 .as_mut()
                 .and_then(|credentials| credentials.session.as_mut())
                 .ok_or_else(CloudError::unauthorized)?;
-            session.user = profile.user;
-            session.entitlements = profile.entitlements;
-            session.current_plan = profile.current_plan;
-            session.active_subscription = profile.active_subscription;
-            let updated = session.clone();
-            if let Some(events) = &self.events {
-                events.publish(AgentEvent::SessionChanged(Box::new(Some(updated.clone()))));
+            let mut next = session.clone();
+            next.user = profile.user;
+            super::avatar::resolve_user(&self.current_base_url(), &mut next.user);
+            next.entitlements = profile.entitlements;
+            next.current_plan = profile.current_plan;
+            next.active_subscription = profile.active_subscription;
+            let changed = next != *session;
+            if changed {
+                *session = next;
+                if let Some(events) = &self.events {
+                    events.publish(AgentEvent::SessionChanged(Box::new(Some(session.clone()))));
+                }
             }
-            updated
+            (session.clone(), changed)
         };
-        self.store
-            .persist(&self.state)
-            .await
-            .map_err(CloudError::from_state)?;
+        self.bump_profile_refreshes();
+        if changed {
+            self.store
+                .persist(&self.state)
+                .await
+                .map_err(CloudError::from_state)?;
+        }
         Ok(updated)
+    }
+
+    fn bump_profile_refreshes(&self) {
+        self.profile_refreshes
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     /// 当前登录账号 id；未登录为 `None`。
@@ -989,6 +1086,11 @@ impl CloudClient {
         self.session_generation.subscribe()
     }
 
+    /// 见 [`Self::profile_refreshes`] 字段说明。
+    pub(crate) fn profile_refreshes(&self) -> watch::Receiver<u64> {
+        self.profile_refreshes.subscribe()
+    }
+
     async fn send_stream_once<P: Serialize + ?Sized>(
         &self,
         method: Method,
@@ -1044,6 +1146,18 @@ impl CloudClient {
         body: Option<Value>,
         bearer: Option<&str>,
     ) -> Result<reqwest::Response, CloudError> {
+        self.send_body_once(method, path, body.map(RequestBody::Json), bearer, None)
+            .await
+    }
+
+    async fn send_body_once(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<RequestBody>,
+        bearer: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::Response, CloudError> {
         let (device_id, device_name, platform) = self.device_identity().await;
         let client = self
             .http
@@ -1056,11 +1170,23 @@ impl CloudClient {
             .header("X-FluxDown-Device-Name", device_name)
             .header("X-FluxDown-Platform", platform)
             .header("X-FluxDown-Version", fluxdown_protocol::APP_VERSION);
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
         if let Some(token) = bearer {
             request = request.bearer_auth(token);
         }
-        if let Some(body) = body {
-            request = request.json(&body);
+        match body {
+            Some(RequestBody::Json(body)) => request = request.json(&body),
+            Some(RequestBody::Bytes {
+                content_type,
+                bytes,
+            }) => {
+                request = request
+                    .header(reqwest::header::CONTENT_TYPE, content_type)
+                    .body(bytes);
+            }
+            None => {}
         }
         let sent_at = unix_ms();
         let response = request
@@ -1204,6 +1330,7 @@ fn websocket_unsupported(status: StatusCode, message: &str) -> CloudError {
         message: message.to_owned(),
         retryable: false,
         unreachable: false,
+        issues: None,
     }
 }
 
@@ -1241,6 +1368,7 @@ fn error_from_body(status: u16, retryable: bool, body: &[u8]) -> CloudError {
             code: parsed.code,
             retryable,
             unreachable: false,
+            issues: parsed.issues.filter(serde_json::Value::is_array),
         },
         _ => {
             let text = String::from_utf8_lossy(body);
@@ -1256,6 +1384,7 @@ fn error_from_body(status: u16, retryable: bool, body: &[u8]) -> CloudError {
                 },
                 retryable,
                 unreachable: false,
+                issues: None,
             }
         }
     }
@@ -1326,6 +1455,17 @@ fn now_unix() -> i64 {
         .map_or(0, |duration| duration.as_secs().min(i64::MAX as u64) as i64)
 }
 
+/// 两份会话在账号维度（资料 / 套餐 / 权益 / 会员卡）上是否一致；设备行的在线信息每次轮换都会变，不参与比较。
+fn same_account_view(
+    a: &fluxdown_protocol::AgentSessionDto,
+    b: &fluxdown_protocol::AgentSessionDto,
+) -> bool {
+    a.user == b.user
+        && a.entitlements == b.entitlements
+        && a.current_plan == b.current_plan
+        && a.active_subscription == b.active_subscription
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct CloudError {
@@ -1335,6 +1475,8 @@ pub struct CloudError {
     pub retryable: bool,
     /// 网络 / TLS / DNS / 超时：请求没能到达云端或响应没能读完。
     pub unreachable: bool,
+    /// 云端错误体里的 `issues` 数组（如 `sniff_rule_check_failed` 的逐项原因）；agent 不解释内容。
+    pub issues: Option<serde_json::Value>,
 }
 
 impl CloudError {
@@ -1355,6 +1497,7 @@ impl CloudError {
             message: "authentication required".to_owned(),
             retryable: false,
             unreachable: false,
+            issues: None,
         }
     }
 
@@ -1365,6 +1508,7 @@ impl CloudError {
             message: "FluxCloud endpoint is fixed in release builds".to_owned(),
             retryable: false,
             unreachable: false,
+            issues: None,
         }
     }
 
@@ -1376,6 +1520,7 @@ impl CloudError {
             message,
             retryable: true,
             unreachable: true,
+            issues: None,
         }
     }
 
@@ -1387,6 +1532,7 @@ impl CloudError {
             message,
             retryable: false,
             unreachable: false,
+            issues: None,
         }
     }
 
@@ -1401,6 +1547,7 @@ impl CloudError {
             message,
             retryable: false,
             unreachable: false,
+            issues: None,
         }
     }
 
@@ -1449,6 +1596,12 @@ impl CloudError {
             Some("referral_already_used") => Some(ErrorReason::ReferralAlreadyUsed),
             Some("referral_plan_excluded") => Some(ErrorReason::ReferralPlanExcluded),
             Some("referral_code_taken") => Some(ErrorReason::ReferralCodeTaken),
+            Some("storage_unavailable") => Some(ErrorReason::StorageUnavailable),
+            Some("theme_invalid") => Some(ErrorReason::CloudThemeInvalid),
+            Some("theme_unchanged") => Some(ErrorReason::CloudThemeUnchanged),
+            Some("theme_pending_limit") => Some(ErrorReason::CloudThemePendingLimit),
+            Some("theme_name_taken") => Some(ErrorReason::CloudThemeNameTaken),
+            Some("theme_too_similar") => Some(ErrorReason::CloudThemeTooSimilar),
             _ => None,
         };
         by_code.or(match self.status {
@@ -1476,7 +1629,8 @@ impl CloudError {
                 | ErrorReason::ReferralCodeInvalid
                 | ErrorReason::ReferralSelfUse
                 | ErrorReason::ReferralAlreadyUsed
-                | ErrorReason::ReferralPlanExcluded,
+                | ErrorReason::ReferralPlanExcluded
+                | ErrorReason::CloudThemeInvalid,
             ) => (ApplicationErrorCode::InvalidArgument, false),
             Some(ErrorReason::RateLimited) => (ApplicationErrorCode::Unavailable, true),
             Some(
@@ -1493,7 +1647,11 @@ impl CloudError {
                 | ErrorReason::PlanNotUpgrade
                 | ErrorReason::PlanTierNotHigher
                 | ErrorReason::SubscriptionConflict
-                | ErrorReason::ReferralCodeTaken,
+                | ErrorReason::ReferralCodeTaken
+                | ErrorReason::CloudThemeUnchanged
+                | ErrorReason::CloudThemePendingLimit
+                | ErrorReason::CloudThemeNameTaken
+                | ErrorReason::CloudThemeTooSimilar,
             ) => (ApplicationErrorCode::Conflict, false),
             Some(
                 ErrorReason::RegistrationClosed
@@ -2404,6 +2562,97 @@ mod tests {
         }
     }
 
+    /// 令牌轮换带回的套餐变化要投影给 UI 并推进资料刷新代次（此前只写进内存，重启才看得到）；
+    /// 账号维度没变的轮换（设备在线信息每次都变）不投影。资料重读内容没变不投影，但仍推进代次。
+    #[tokio::test]
+    async fn rotation_and_profile_reads_project_only_account_changes() {
+        let plan = Arc::new(std::sync::Mutex::new("free"));
+        let app = Router::new().route(
+            "/api/v1/auth/refresh",
+            post({
+                let plan = plan.clone();
+                move || {
+                    let plan = *plan.lock().expect("plan lock");
+                    async move {
+                        axum::Json(json!({
+                            "accessToken": "new-access",
+                            "refreshToken": "refresh",
+                            "expiresIn": 3600,
+                            "user": { "id": "u1", "email": "user@example.com", "plan": plan },
+                            "entitlements": {
+                                "aiDailyMessages": if plan == "pro" { 30 } else { 5 }
+                            },
+                            "device": {
+                                "id": "row1",
+                                "deviceId": "device1",
+                                "lastSeenAt": uuid::Uuid::new_v4().to_string()
+                            }
+                        }))
+                    }
+                }
+            }),
+        );
+        let (client, state, store, dir) = temp_client(
+            "rotation_projection",
+            serve_mock(app).await,
+            Some(credentials_of("u1", "refresh")),
+        )
+        .await;
+        let events =
+            crate::event_hub::AgentEventHub::new(fluxdown_protocol::AgentSnapshot::default());
+        let client = client.with_events(events.clone());
+        let (mut receiver, _) = events.subscribe_and_snapshot();
+        let mut refreshes = client.profile_refreshes();
+
+        client
+            .refresh_session(true)
+            .await
+            .expect("baseline rotation");
+        assert_eq!(recorded_session_events(&mut receiver), ["session:true"]);
+        assert!(refreshes.has_changed().expect("refreshes open"));
+        refreshes.borrow_and_update();
+
+        client.refresh_session(true).await.expect("steady rotation");
+        assert!(recorded_session_events(&mut receiver).is_empty());
+        assert!(!refreshes.has_changed().expect("refreshes open"));
+
+        *plan.lock().expect("plan lock") = "pro";
+        client
+            .refresh_session(true)
+            .await
+            .expect("upgrade rotation");
+        assert_eq!(recorded_session_events(&mut receiver), ["session:true"]);
+        assert!(refreshes.has_changed().expect("refreshes open"));
+        refreshes.borrow_and_update();
+        assert_eq!(
+            events.inspect(|snapshot| snapshot
+                .session
+                .as_ref()
+                .map(|session| session.user.plan.clone())),
+            Some("pro".to_owned())
+        );
+
+        let profile = serde_json::from_value::<fluxdown_protocol::CloudProfile>(json!({
+            "id": "u1",
+            "email": "user@example.com",
+            "plan": "pro",
+            "entitlements": { "aiDailyMessages": 30 }
+        }))
+        .expect("profile");
+        client
+            .persist_profile(client.request_epoch(), profile)
+            .await
+            .expect("unchanged profile");
+        assert!(recorded_session_events(&mut receiver).is_empty());
+        assert!(refreshes.has_changed().expect("refreshes open"));
+        drop(client);
+        drop(state);
+        drop(store);
+        if let Err(error) = tokio::fs::remove_dir_all(&dir).await {
+            tracing::warn!(path = %dir.display(), error = %error, "remove rotation projection test directory");
+        }
+    }
+
     async fn serve_mock(app: Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2413,6 +2662,49 @@ mod tests {
             axum::serve(listener, app).await.expect("serve mock cloud");
         });
         format!("http://{address}")
+    }
+
+    /// 单次请求的超时只作用于带它的调用：同一处理慢的端点，默认调用照常成功，
+    /// 带短超时的调用被判为网络类失败。
+    #[tokio::test]
+    async fn per_request_timeout_applies_only_to_the_call_that_sets_it() {
+        async fn slow_protected() -> Response {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            axum::Json(json!({ "ok": true })).into_response()
+        }
+        let base_url = serve_mock(
+            Router::new()
+                .route("/api/v1/slow", get(slow_protected))
+                .route("/api/v1/auth/refresh", post(slow_refresh)),
+        )
+        .await;
+        let (client, _state, _store, dir) = temp_client(
+            "per_request_timeout",
+            base_url,
+            Some(credentials_of("u1", "refresh")),
+        )
+        .await;
+
+        let limited = client
+            .authenticated_timeout_epoch::<Value, Value>(
+                reqwest::Method::GET,
+                "/api/v1/slow",
+                None,
+                client.request_epoch(),
+                std::time::Duration::from_millis(150),
+            )
+            .await;
+        let error = limited.expect_err("the short timeout must trip");
+        assert!(error.unreachable, "{error:?}");
+
+        let default: Value = client
+            .authenticated(reqwest::Method::GET, "/api/v1/slow", None::<&Value>)
+            .await
+            .expect("the default client timeout is unaffected");
+        assert_eq!(default["ok"], true);
+        if let Err(error) = tokio::fs::remove_dir_all(&dir).await {
+            tracing::warn!(path = %dir.display(), error = %error, "remove per-request timeout test directory");
+        }
     }
 
     async fn wait_for_refresh_token(
@@ -2670,6 +2962,7 @@ mod tests {
                     dirty: true,
                     deleted: false,
                     edited_at_ms: None,
+                    last_device: None,
                 },
             );
             state
@@ -2871,6 +3164,7 @@ mod tests {
             message: String::new(),
             retryable: status == 429,
             unreachable: false,
+            issues: None,
         };
         let cases = [
             (
@@ -2928,6 +3222,7 @@ mod tests {
             message: String::new(),
             retryable: false,
             unreachable: false,
+            issues: None,
         };
         let cases = [
             (
@@ -3000,6 +3295,36 @@ mod tests {
                 400,
                 "referral_code_taken",
                 ErrorReason::ReferralCodeTaken,
+                ApplicationErrorCode::Conflict,
+            ),
+            (
+                400,
+                "theme_invalid",
+                ErrorReason::CloudThemeInvalid,
+                ApplicationErrorCode::InvalidArgument,
+            ),
+            (
+                409,
+                "theme_unchanged",
+                ErrorReason::CloudThemeUnchanged,
+                ApplicationErrorCode::Conflict,
+            ),
+            (
+                409,
+                "theme_pending_limit",
+                ErrorReason::CloudThemePendingLimit,
+                ApplicationErrorCode::Conflict,
+            ),
+            (
+                409,
+                "theme_name_taken",
+                ErrorReason::CloudThemeNameTaken,
+                ApplicationErrorCode::Conflict,
+            ),
+            (
+                409,
+                "theme_too_similar",
+                ErrorReason::CloudThemeTooSimilar,
                 ApplicationErrorCode::Conflict,
             ),
         ];

@@ -776,6 +776,9 @@ fn apply_manager_settings(engine: &mut Engine, config: &HashMap<String, String>)
         .set_cdn_multi_enabled(bool_config(config, "cdn_multi_enabled", false));
     engine
         .manager
+        .set_cdn_crowd_enabled(bool_config(config, "cdn_crowd_enabled", true));
+    engine
+        .manager
         .set_cdn_max_nodes(i32_config(config, "cdn_max_nodes", 0).clamp(0, 8));
     engine
         .manager
@@ -1165,7 +1168,7 @@ mod tests {
 
     const TICK: Duration = Duration::from_millis(5);
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn lease_monitor_keeps_running_until_cancelled_while_the_lease_holds() {
         let (verify, calls) = scripted(Vec::new());
         let cancel = CancellationToken::new();
@@ -1197,7 +1200,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn transient_check_failures_recover_but_persistent_ones_are_fatal() {
         // 两次瞬时失败后恢复：不误杀。
         let (verify, calls) = scripted(vec![Err(transient()), Err(transient())]);

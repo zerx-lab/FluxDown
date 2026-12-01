@@ -3753,6 +3753,7 @@ dependencies = [
 name = "fluxdown_ui_account"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "fluxdown_protocol",
  "fluxdown_ui_components",
@@ -3760,6 +3761,7 @@ dependencies = [
  "fluxdown_ui_theme",
  "gpui-component",
  "gpui-fast",
+ "image",
  "log",
  "serde_json",
 ]

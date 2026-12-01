@@ -679,6 +679,7 @@ mod tests {
             helper_script: None,
             helper_label: None,
             localizations: BTreeMap::new(),
+            sync: true,
         }
     }
 

@@ -25,7 +25,7 @@ export const legal = defineMessages("legal", {
       },
       eyebrow: "Legal · Privacy",
       title: "Privacy <em>Policy</em>",
-      updated: "November 2026",
+      updated: "December 1, 2026",
       intro:
         'FluxDown ("we", "our", or "the software") is committed to protecting your privacy. This Privacy Policy explains what information we collect, what we do not collect, and how your data is handled when you use the FluxDown desktop application, the FluxDown mobile apps for iOS and Android, the browser extension, the optional FluxDown account, and this website.',
       sections: [
@@ -38,6 +38,7 @@ export const legal = defineMessages("legal", {
             "<strong>Feedback submissions:</strong> When you voluntarily submit feedback through our website, we collect the feedback type, title, description, and optionally your contact information. This data is stored as GitHub Issues in our repository.",
             "<strong>Email subscriptions:</strong> If you subscribe to platform availability notifications, we store your email address in a GitHub Issue. This is used solely to notify you when the requested platform becomes available.",
             "<strong>Anonymous usage counters (desktop and server):</strong> The desktop application and the headless server send two anonymous events: <code>app_installed</code> once and <code>app_active</code> at most once a day. They contain a random installation ID, the operating system, CPU architecture and app version — never URLs, file names or account data. You can turn them off with the Anonymous Usage Statistics switch in settings. The mobile apps do not send these events.",
+            "<strong>CDN acceleration network (on by default, desktop and server):</strong> anonymous speed measurements of the download servers' CDN nodes (server host name, node IP address, connection time, speed and whether it worked) and, when you start an HTTPS download, a request for recommended nodes for that host name. Never URLs, file names or account data; see CDN Acceleration Network below. You can turn it off in settings.",
           ],
         },
         {
@@ -50,7 +51,7 @@ export const legal = defineMessages("legal", {
             "<strong>Settings sync (optional):</strong> if you turn on sync, the settings groups you select are stored so they can be applied on your other devices. Download tasks and history are never synced.",
             "<strong>Links you send to your devices:</strong> when you choose to send a download to another of your devices, the link and its options are stored so that device can receive and run it.",
             "<strong>Cloud notifications (opt-in, desktop and server):</strong> if you enable them, task events (file name, size, status, error and queue name) are sent so we can deliver email or Telegram notifications. Download URLs and save folders are only included if you turn on those options separately. Events are kept for 7 days.",
-            "<strong>Download route quality:</strong> while signed in, the app reports connection measurements for download servers (server host name, IP address, connection time, throughput and success) so FluxDown can choose faster routes. These measurements never include URL paths, query strings, file names or tokens.",
+            "<strong>Download route quality:</strong> while signed in, the app reports connection measurements for download servers so FluxDown can choose faster routes. This is the report side of the CDN acceleration network; what it contains, how it is used and how to turn it off is described in the CDN Acceleration Network section below.",
             "<strong>Plans:</strong> if you buy an optional plan on the desktop app or the website, we keep the order record (plan, amount and status) with your account. The mobile apps do not offer purchases.",
             "<strong>Private extension grants and download records:</strong> if an administrator enables a private extension (an extension built for specific customers) for your account, we store the grant (the extension, its validity period and whether it was revoked) and a record of each download of that private extension's package (your account, the extension and version, and the time). Download records are deleted automatically after 365 days, and they do not include your IP address or device information. This data is used only to check that you are entitled to the extension, to safely withdraw a version that turns out to be malicious (the app receives the withdrawal list for extensions you were granted, including after a grant is revoked), and for access auditing. It does not involve your own downloads or download history.",
           ],
@@ -67,6 +68,19 @@ export const legal = defineMessages("legal", {
             "<strong>Retention:</strong> evidence is deleted after a 14-day window. A list entry is taken down automatically 14 days after the last new evidence for it.",
             "<strong>Third-party data:</strong> the block list also contains community data from BTN-Collected-Rules by PBH-BTN, licensed under CC BY 4.0 (" + ext("https://github.com/PBH-BTN/BTN-Collected-Rules", "source") + ").",
             "<strong>If you were listed:</strong> list entries are shown by IP address group only, never with personal data. You can check whether your current IP address is listed, see the reason and the expiry time, and file an appeal on the <a href=\"/bt-guard\">BT leech protection self-check page</a>. Approved appeals are removed and allow-listed.",
+          ],
+        },
+        {
+          id: "cdn-network",
+          title: "CDN Acceleration Network",
+          body: "To pick faster CDN nodes for HTTPS downloads, FluxDown can share anonymous speed measurements and use the ones measured by other users. <strong>It is on by default</strong> and can be turned off at any time (see Your control below). It applies to direct HTTPS downloads only; downloads that go through a proxy or that ignore TLS certificate errors do not take part. When it is on, we process:",
+          items: [
+            "<strong>What is collected:</strong> the domain name of the download server, the IP address of the CDN node the app actually connected to, the connection time, the transfer speed, whether the transfer succeeded, and whether that IP address was found through your system DNS or through a public DNS resolver. When measurements are uploaded, our server infers a province / network-operator level region from your network's outgoing IP address and then drops the link to that IP address: only the region group is kept.",
+            "<strong>What is not collected:</strong> the full download address (path, parameters and tokens), the file name, the save location and your account identity. A device is identified only by a one-way hash made on our server with a secret salt, used to prevent abuse.",
+            "<strong>Who can upload and look up:</strong> uploading measurements requires you to be signed in. Asking for recommended nodes sends the download's domain name to FluxDown (FluxCloud); this also works when you are not signed in.",
+            "<strong>What we share:</strong> only in aggregated form. A node is recommended to all users only when enough measurements for it came from several different devices; we never provide individual users' data.",
+            "<strong>Retention:</strong> raw measurements are kept for at most 30 days, and an aggregated result is deleted after 30 days without new data.",
+            "<strong>Your control:</strong> Settings → Download → Connection → CDN Acceleration Network. It is on by default. Turning it off immediately stops measuring, uploading and asking for recommended nodes, and clears measurements still waiting on your device. It is separate from the experimental multi-CDN switch.",
           ],
         },
         {
@@ -87,7 +101,7 @@ export const legal = defineMessages("legal", {
           title: "Information We Do NOT Collect",
           body: "FluxDown is designed with a local-first architecture. The FluxDown apps:",
           items: [
-            "Do NOT collect or store your download history on any remote server. Download tasks, file paths and progress are stored locally in a SQLite database on your device. Download links only leave your device when you explicitly send them to another of your devices, enable the notification options described above, or ask the AI assistant a question (see the AI Assistant section above).",
+            "Do NOT collect or store your download history on any remote server. Download tasks, file paths and progress are stored locally in a SQLite database on your device. Download links only leave your device when you explicitly send them to another of your devices, enable the notification options described above, or ask the AI assistant a question (see the AI Assistant section above). The CDN acceleration network sends only the server's domain name and node measurements, never the full link (see the CDN Acceleration Network section above).",
             "Do NOT include advertising, third-party trackers, or crash reporting.",
             "Do NOT require an account, login, or registration to download files.",
             "Do NOT sell or share your personal data with third parties for advertising or tracking.",
@@ -109,9 +123,10 @@ export const legal = defineMessages("legal", {
           title: "Browser Extension",
           body: "The FluxDown browser extension communicates exclusively with the FluxDown desktop application via a local HTTP endpoint (<code>localhost:19527</code>). Specifically:",
           items: [
-            "All data transfer occurs locally on your machine between the browser extension and the desktop application. No data is sent to any external server.",
+            "All data transfer between the browser extension and the desktop application occurs locally on your machine. Apart from the rule sharing described below, no data is sent to any external server.",
             "The extension stores your preferences (auto-intercept toggle, file type filters, domain rules) in your browser's local storage (<code>chrome.storage.sync/local</code>). This data syncs only through your browser's built-in sync mechanism, if enabled.",
             "The extension does not access, read, or modify any web page content beyond intercepting download requests.",
+            "Sharing a sniffing rule is the only case in which data leaves your device because of the extension, and it happens only when you explicitly choose \"Share to community\" on a local rule. The extension then hands the rule, the title and description you entered, your sample URLs, and the tester cases and page URL you attached to the desktop application, which sends them to FluxCloud together with your signed-in FluxDown account so that the rule can be reviewed and, once approved, published in the community rule pack. Nothing is sent unless you share, and you can withdraw a share at any time from My Shares.",
           ],
         },
         {
@@ -132,7 +147,7 @@ export const legal = defineMessages("legal", {
           body: "You stay in control of the data described above:",
           items: [
             "Sign out at any time, or remove individual devices from your account, in the app's account settings.",
-            "Turn settings sync, cloud notifications and the anonymous usage counters on or off in settings.",
+            "Turn settings sync, cloud notifications, the anonymous usage counters and the CDN acceleration network on or off in settings.",
             "Delete a single AI assistant conversation, or clear all of them, at any time, and choose not to ask the assistant anything; see the AI Assistant section above for how long data is kept.",
             'Delete your FluxDown account at any time in the app: Settings → Account → Delete Account (confirmed with your password or an email code). This permanently removes your account, signed-in devices, synced settings, sent links, notification settings and private extension grants, and deletes your private extension download records. Administrators\' operation logs of granting and revoking access are kept for security auditing but are no longer linked to your account. Order records are kept only where we are legally required to. Files you downloaded stay on your device. If you cannot access the app, contact us through the <a href="{feedback}">Feedback page</a> from your account email.',
           ],
@@ -164,6 +179,12 @@ export const legal = defineMessages("legal", {
           id: "contact",
           title: "Contact Us",
           body: 'If you have any questions about this Privacy Policy, please reach out to us through the <a href="{feedback}">Feedback page</a> on our website.',
+          items: [],
+        },
+        {
+          id: "partnerLinks",
+          title: "Partner Link Attribution",
+          body: "Some partner sites link to us through a fixed address of the form <code>fluxdown.com/go/&lt;partner&gt;</code>. Opening it stores a first-party cookie <code>fd_src</code> (the partner's short name only, 30 days, HttpOnly) in your browser, which lets us attribute a later download click or account sign-up on this website to that partner. We keep only daily aggregate counts per partner (visits, downloads, sign-ups). To count distinct visitors we store a salted one-way hash of your IP address and the day, deleted within 2 days; we never store your raw IP address for this purpose. The statistics are not linked to what you download, to your account profile, or to the FluxDown apps — installs and app usage are never attributed. Delete the cookie in your browser at any time to stop attribution.",
           items: [],
         },
       ],
@@ -359,7 +380,7 @@ export const legal = defineMessages("legal", {
       },
       eyebrow: "法律 · 隐私",
       title: "隐私<em>政策</em>",
-      updated: "2026 年 11 月",
+      updated: "2026 年 12 月 1 日",
       intro:
         "FluxDown（以下简称「我们」或「本软件」）致力于保护您的隐私。本隐私政策说明了当您使用 FluxDown 桌面应用、iOS 与 Android 移动应用、浏览器扩展、可选的 FluxDown 账户和本网站时，我们收集哪些信息、不收集哪些信息以及如何处理您的数据。",
       sections: [
@@ -372,6 +393,7 @@ export const legal = defineMessages("legal", {
             "<strong>反馈提交：</strong>当您通过网站自愿提交反馈时，我们收集反馈类型、标题、描述以及可选的联系方式。这些数据以 GitHub Issue 的形式存储在我们的代码仓库中。",
             "<strong>邮件订阅：</strong>如果您订阅了平台可用性通知，我们会将您的邮箱地址存储在 GitHub Issue 中，仅用于在所请求的平台可用时通知您。",
             "<strong>匿名使用计数（桌面端与服务器端）：</strong>桌面应用与无界面服务器会发送两个匿名事件：安装时一次 <code>app_installed</code>，每天至多一次 <code>app_active</code>。其中只包含随机安装 ID、操作系统、CPU 架构和应用版本，绝不包含链接、文件名或账户信息，可在设置中通过「匿名使用统计」开关关闭。移动应用不发送这些事件。",
+            "<strong>CDN 加速网络（默认开启，桌面端与服务器端）：</strong>下载服务器 CDN 节点的匿名测速数据（服务器域名、节点 IP、连接耗时、速度与是否成功），以及开始 HTTPS 下载时对该域名推荐节点的查询。绝不包含链接、文件名或账户信息，详见下文「CDN 加速网络」，可在设置中关闭。",
           ],
         },
         {
@@ -384,7 +406,7 @@ export const legal = defineMessages("legal", {
             "<strong>设置同步（可选）：</strong>开启同步后，保存您所选的设置分组，以便应用到您的其他设备。下载任务与历史永不同步。",
             "<strong>发送到您设备的链接：</strong>当您选择把下载发送到自己的另一台设备时，会保存该链接及其选项，以便那台设备接收并执行。",
             "<strong>云端推送（需主动开启，桌面端与服务器端）：</strong>开启后会发送任务事件（文件名、大小、状态、错误与队列名），用于投递邮件或 Telegram 通知。下载地址与保存目录只有在您分别开启对应选项时才会包含。事件保留 7 天。",
-            "<strong>下载线路质量：</strong>登录期间，应用会上报下载服务器的连接测量数据（服务器主机名、IP 地址、连接耗时、吞吐量与是否成功），用于为 FluxDown 选择更快的线路。其中绝不包含链接路径、查询参数、文件名或令牌。",
+            "<strong>下载线路质量：</strong>登录期间，应用会上报下载服务器的连接测量数据，用于为 FluxDown 选择更快的线路。这是 CDN 加速网络的上报部分；具体内容、用途与关闭方法见下文「CDN 加速网络」一节。",
             "<strong>套餐：</strong>如果您在桌面应用或网站上购买可选套餐，我们会在账户中保存订单记录（套餐、金额与状态）。移动应用不提供任何购买。",
             "<strong>私有扩展授权与下载记录：</strong>如果管理员为您的账户开通了某个私有扩展（面向特定客户定制的扩展），我们会保存授权记录（扩展、有效期、是否已撤销），以及每次下载该私有扩展安装包的记录（您的账户、扩展与版本、下载时间）。下载记录保留 365 天后自动删除；这些记录不包含您的 IP 地址或设备信息。这些数据只用于三件事：校验您是否有权获取该扩展；在某个版本被判定为恶意时安全撤回（应用会收到您曾获授权的扩展的撤回清单，授权被撤销后同样如此）；以及访问审计。该功能不涉及您自己的下载内容或下载历史。",
           ],
@@ -401,6 +423,19 @@ export const legal = defineMessages("legal", {
             "<strong>保存期限：</strong>证据在 14 天窗口后删除；名单条目在最近一次新证据后 14 天无新证据即自动下架。",
             "<strong>第三方数据：</strong>名单还包含来自 PBH-BTN 的 BTN-Collected-Rules 的社区数据，采用 CC BY 4.0 许可（" + ext("https://github.com/PBH-BTN/BTN-Collected-Rules", "来源") + "）。",
             "<strong>如果您被列入名单：</strong>名单条目只以 IP 地址组展示，不含任何个人信息。您可以在 <a href=\"/zh/bt-guard\">BT 防吸血自查页</a> 查询当前 IP 地址是否在名单中、查看原因与到期时间并提出申诉；申诉通过后条目会被移除并加入白名单。",
+          ],
+        },
+        {
+          id: "cdn-network",
+          title: "CDN 加速网络",
+          body: "为了给 HTTPS 下载选择更快的 CDN 节点，FluxDown 可以匿名共享测速数据，并使用其他用户测得的数据。<strong>该功能默认开启</strong>，可随时关闭（见下文「您的控制」）。它只适用于直连的 HTTPS 下载；经过代理或忽略 TLS 证书错误的下载不参与。开启时，我们会处理：",
+          items: [
+            "<strong>收集的内容：</strong>下载所用的服务器域名、应用实际连接的 CDN 节点 IP、连接耗时、传输速度、是否成功，以及该 IP 是由系统 DNS 还是公共 DNS 解析得到。上传时，我们的服务器会根据您网络的出口 IP 推断省份 / 运营商级别的地域，随后丢弃与该出口 IP 的关联，只保存地域分组。",
+            "<strong>不收集的内容：</strong>完整的下载地址（路径、参数、令牌）、文件名、保存位置与账户身份。设备只以服务器端加盐的单向散列标识，用于防止刷量。",
+            "<strong>谁可以上传与查询：</strong>上传测速数据需要登录；查询推荐节点时会把下载所用的域名发送给 FluxDown（FluxCloud），未登录也可使用。",
+            "<strong>我们如何共享：</strong>只以聚合形式共享。只有某个节点的足量样本来自多台不同设备时，才会向所有用户推荐；我们不提供任何个体用户的数据。",
+            "<strong>保存期限：</strong>原始测速数据最多保留 30 天；聚合结果在 30 天无新数据后删除。",
+            "<strong>您的控制：</strong>设置 → 下载 → 连接 → 「CDN 加速网络」。默认开启；关闭后立即停止测速、上报与推荐节点查询，并清空本机尚未上报的数据。它与实验性的多 CDN 开关相互独立。",
           ],
         },
         {
@@ -421,7 +456,7 @@ export const legal = defineMessages("legal", {
           title: "我们不收集的信息",
           body: "FluxDown 采用本地优先架构设计。FluxDown 各应用：",
           items: [
-            "不会在任何远程服务器上收集或保存您的下载历史。下载任务、文件路径与进度均存储在您设备上的本地 SQLite 数据库中。只有当您主动把链接发送到自己的其他设备、开启上文所述的推送选项，或主动向 AI 助手提问（见上文「AI 助手」一节）时，相关内容才会离开您的设备。",
+            "不会在任何远程服务器上收集或保存您的下载历史。下载任务、文件路径与进度均存储在您设备上的本地 SQLite 数据库中。只有当您主动把链接发送到自己的其他设备、开启上文所述的推送选项，或主动向 AI 助手提问（见上文「AI 助手」一节）时，相关内容才会离开您的设备。CDN 加速网络只发送服务器域名与节点测速数据，绝不发送完整链接（见上文「CDN 加速网络」一节）。",
             "不包含广告、第三方追踪器或崩溃报告。",
             "下载文件不需要任何形式的账户、登录或注册。",
             "不会出于广告或追踪目的向第三方出售或共享您的个人数据。",
@@ -443,9 +478,10 @@ export const legal = defineMessages("legal", {
           title: "浏览器扩展",
           body: "FluxDown 浏览器扩展仅通过本地 HTTP 端点（<code>localhost:19527</code>）与 FluxDown 桌面应用通信。具体而言：",
           items: [
-            "所有数据传输都在您的设备本地进行，发生在浏览器扩展和桌面应用之间。不会向任何外部服务器发送数据。",
+            "浏览器扩展与桌面应用之间的所有数据传输都在您的设备本地进行。除下文所述的规则分享外，不会向任何外部服务器发送数据。",
             "扩展将您的偏好设置（自动拦截开关、文件类型过滤器、域名规则）存储在浏览器的本地存储中（<code>chrome.storage.sync/local</code>）。这些数据仅通过浏览器自带的同步机制进行同步（如已启用）。",
             "扩展不会访问、读取或修改任何网页内容，仅拦截下载请求。",
+            "分享嗅探规则是扩展唯一会让数据离开您设备的情形，且仅在您对某条本地规则明确点击「分享到社区」时发生。此时扩展会把规则、您填写的标题和说明、样例地址，以及您附带的测试用例和页面地址交给桌面应用，由桌面应用连同您已登录的 FluxDown 账户一并发送到 FluxCloud，用于审核，并在通过后发布到社区规则包。未分享时不会发送任何内容，您可随时在「我的分享」中撤回。",
           ],
         },
         {
@@ -466,7 +502,7 @@ export const legal = defineMessages("legal", {
           body: "您可以随时掌控上述数据：",
           items: [
             "随时在应用的账户设置中退出登录，或从账户中移除单台设备。",
-            "在设置中开启或关闭设置同步、云端推送与匿名使用计数。",
+            "在设置中开启或关闭设置同步、云端推送、匿名使用计数与 CDN 加速网络。",
             "随时在 AI 助手中删除单个或清空全部对话，并可以选择不向助手提问；保留与清理规则见上文「AI 助手」一节。",
             '您可以随时在应用中删除 FluxDown 账户：设置 → 账户 → 删除账户（需验证密码或邮箱验证码）。删除后，账户、已登录设备、同步的设置、发送的链接、推送设置与私有扩展授权将被永久移除，您的私有扩展下载记录也会一并删除；管理员对授权与撤销的操作日志会保留用于安全审计，但不再与您的账户关联；仅在法律要求时保留订单记录。已下载的文件仍保留在您的设备上。如果无法使用应用，请用账户邮箱通过<a href="{feedback}">反馈页面</a>联系我们。',
           ],
@@ -498,6 +534,12 @@ export const legal = defineMessages("legal", {
           id: "contact",
           title: "联系我们",
           body: '如果您对本隐私政策有任何疑问，请通过我们网站的<a href="{feedback}">反馈页面</a>与我们联系。',
+          items: [],
+        },
+        {
+          id: "partnerLinks",
+          title: "合作链接来源统计",
+          body: "部分合作站点通过形如 <code>fluxdown.com/go/&lt;合作站&gt;</code> 的固定链接指向我们。打开该链接会在您的浏览器中保存第一方 Cookie <code>fd_src</code>（仅含合作站简称，30 天，HttpOnly），用于把您之后在本网站上的下载点击或账户注册归因到该合作站。我们只保存按合作站、按日聚合的计数（访问、下载、注册）；为了统计不重复访客，会存储由 IP 地址与日期加盐单向计算出的哈希，2 天内删除，不会为此保存您的原始 IP 地址。这些统计不会与您下载的内容、账户资料或 FluxDown 应用关联——安装与应用使用情况从不做来源归因。您可随时在浏览器中删除该 Cookie 以停止归因。",
           items: [],
         },
       ],

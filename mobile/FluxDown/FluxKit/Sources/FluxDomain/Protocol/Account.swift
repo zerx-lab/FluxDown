@@ -116,11 +116,13 @@ public struct CloudUser: Sendable, Hashable, Codable {
     public var membershipOrdinal: Int64?
     /// 旧版云端不下发 → nil（视为未知，按已设置处理）。
     public var hasPassword: Bool?
+    /// 头像绝对 URL；nil / 缺省 = 无头像（旧云端不下发）。
+    public var avatarUrl: String?
 
     public init(
         id: String, email: String, nickname: String = "", plan: String = "", status: CloudUserStatus = .active,
         createdAt: String = "", lastLoginAt: String? = nil, originId: Int64? = nil, originIdChanged: Bool = false,
-        membershipOrdinal: Int64? = nil, hasPassword: Bool? = nil
+        membershipOrdinal: Int64? = nil, hasPassword: Bool? = nil, avatarUrl: String? = nil
     ) {
         self.id = id
         self.email = email
@@ -133,6 +135,7 @@ public struct CloudUser: Sendable, Hashable, Codable {
         self.originIdChanged = originIdChanged
         self.membershipOrdinal = membershipOrdinal
         self.hasPassword = hasPassword
+        self.avatarUrl = avatarUrl
     }
 
     public init(from decoder: any Decoder) throws {
@@ -148,6 +151,7 @@ public struct CloudUser: Sendable, Hashable, Codable {
         originIdChanged = try c.decodeIfPresent(Bool.self, forKey: .originIdChanged) ?? false
         membershipOrdinal = try c.decodeIfPresent(Int64.self, forKey: .membershipOrdinal)
         hasPassword = try c.decodeIfPresent(Bool.self, forKey: .hasPassword)
+        avatarUrl = try c.decodeIfPresent(String.self, forKey: .avatarUrl)
     }
 }
 
@@ -374,6 +378,18 @@ public struct ChangeNicknameParams: Sendable, Hashable, Codable {
     public init(nickname: String) { self.nickname = nickname }
 }
 
+/// `agent.profile.setAvatar` 参数：`data` 为图片字节的标准 base64（解码前 ≤ ``AccountRules/avatarSourceMaxBytes``）；
+/// `crop` 为手动裁剪框（nil = 不编码该键 = 居中最大正方形）。
+public struct ProfileAvatarSetParams: Sendable, Hashable, Codable {
+    public var data: String
+    public var crop: AvatarCrop?
+
+    public init(data: String, crop: AvatarCrop? = nil) {
+        self.data = data
+        self.crop = crop
+    }
+}
+
 /// 删除账号：`currentPassword` 与 `code`（`sendDeleteCode` 发到绑定邮箱）二选一，nil 字段不编码。
 public struct DeleteAccountParams: Sendable, Hashable, Codable {
     public var currentPassword: String?
@@ -482,6 +498,42 @@ public enum AccountRules {
     /// 头像字符：显示名首个字符大写；空串 = nil。
     public static func avatarInitial(_ user: CloudUser) -> String? {
         trimmed(displayName(user)).first.map { String($0).uppercased() }
+    }
+
+    // MARK: 头像
+
+    /// 头像原图上限（解码前字节数；与 agent `AVATAR_SOURCE_MAX_BYTES` 一致）。
+    public static let avatarSourceMaxBytes = 10 * 1024 * 1024
+
+    /// 原图是否超过 ``avatarSourceMaxBytes``（超限在客户端直接提示，不发请求）。
+    public static func isAvatarSourceTooLarge(byteCount: Int) -> Bool {
+        byteCount > avatarSourceMaxBytes
+    }
+
+    /// 头像地址：agent 已解析为绝对 URL；仅接受 http(s)，空串 / 其它协议 / 无法解析 = nil（回退首字母头像）。
+    public static func avatarURL(_ user: CloudUser) -> URL? {
+        guard let raw = user.avatarUrl.map(trimmed), !raw.isEmpty,
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              url.host?.isEmpty == false
+        else { return nil }
+        return url
+    }
+
+    /// 头像上传 / 移除失败的归类（决定提示文案）。
+    public enum AvatarFailure: Sendable, Hashable {
+        /// 图片无法解码 / 过大（`invalidArgument`，`field = "data"`）。
+        case invalid
+        /// 云端对象存储未开（`reason = storageUnavailable`）。
+        case unavailable
+        /// 其它：文案带通用错误描述。
+        case failed
+    }
+
+    public static func avatarFailure(_ error: HostError) -> AvatarFailure {
+        if error.reason == "storageUnavailable" { return .unavailable }
+        if error.code == .invalidArgument { return .invalid }
+        return .failed
     }
 
     // MARK: Origin ID
@@ -614,6 +666,9 @@ public enum AccountRules {
         case "taskStateConflict": "errReasonTaskStateConflict"
         case "taskDeviceMismatch": "errReasonTaskDeviceMismatch"
         case "remoteTaskGone": "errReasonRemoteTaskGone"
+        case "syncInvalidHeaders": "errReasonSyncInvalidHeaders"
+        case "syncCredentialRequired": "errReasonSyncCredentialRequired"
+        case "syncFeatureMissing": "errReasonSyncFeatureMissing"
         case "saveDirUnavailable": "errReasonSaveDirUnavailable"
         case "taskFileClearPending": "errReasonTaskFileClearPending"
         case "browserRequestRequired": "taskErrorPostOnlyResume"

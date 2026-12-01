@@ -42,7 +42,7 @@ export interface RuleSyncDeps {
   later(run: () => void, delayMs: number): void;
 }
 
-/** 吊销条目的形状：来自签名文档，但扩展侧仍按畸形输入防御，避免一条坏条目让整个引擎编译失败。 */
+/** 吊销条目的形状：来自 agent 下发的规则文档，但扩展侧仍按畸形输入防御，避免一条坏条目让整个引擎编译失败。 */
 function isRevocationEntry(entry: unknown): boolean {
   if (!entry || typeof entry !== "object") return false;
   if (!("ruleId" in entry) || typeof entry.ruleId !== "string") return false;

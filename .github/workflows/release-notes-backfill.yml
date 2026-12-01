@@ -1,0 +1,109 @@
+# 为已发布版本补写 AI 中英双语发布说明。
+#
+# 背景：AI 改写曾因 CLAUDE_CODE_OAUTH_TOKEN 被吊销静默回退，v0.6.4 起多个版本（含全部 rc）发出去的是
+# git-cliff 原文，官网 / App 关于页只能显示英文流水账。现在 release.yml 生成失败即失败，不再回退；
+# 本 workflow 用同一个 .github/actions/release-notes（同一基线、同一 prompt 与校验）补写历史版本。
+#
+#   gh workflow run release-notes-backfill.yml --ref main                       # 预览：全部缺双语的版本
+#   gh workflow run release-notes-backfill.yml --ref main -f apply=true          # 写回 release
+#   gh workflow run release-notes-backfill.yml --ref main -f tags="v0.6.9" -f apply=true   # 指定版本（已有双语也重写）
+#
+# 逐个串行、版本升序且 rc 在稳定版之前：稳定版生成时读取已补好的 rc 双语说明作素材。
+# 写回只替换说明部分，安装说明头部（release:begin..end）原样保留；原 body 存为 artifact 便于回滚。
+# 不重发 Telegram / QQ 公告。
+name: Release Notes Backfill
+run-name: >-
+  补写发布说明${{ inputs.apply && '' || '（预览）' }} ${{ inputs.tags || '全部缺双语的版本' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: "空格分隔的版本 tag（如 v0.6.9 v0.6.10-rc.1）；留空 = 全部缺双语说明的已发布版本"
+        required: false
+        default: ""
+        type: string
+      apply:
+        description: "写回 release（不勾 = 只生成并在 Summary 预览）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: List releases to backfill
+        id: plan
+        env:
+          TAGS: ${{ inputs.tags }}
+        run: |
+          MATRIX=$(python3 .github/scripts/release_notes_backfill.py plan --tags "$TAGS")
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
+  notes:
+    name: Notes ${{ matrix.tag }}
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    # 与 release.yml 同 tag 的发布 / 补发运行互斥，避免同时改写同一个 release body
+    concurrency:
+      group: release-${{ matrix.tag }}
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Generate release notes
+        id: notes
+        uses: ./.github/actions/release-notes
+        with:
+          component: ${{ matrix.component }}
+          fallback-title: Release ${{ matrix.tag }}
+          tag: ${{ matrix.tag }}
+          since: ${{ matrix.since }}
+          date: ${{ matrix.date }}
+          claude-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+
+      - name: Preview
+        run: |
+          {
+            echo "## ${{ matrix.tag }}${{ inputs.apply && '' || '（预览，未写回）' }}"
+            echo
+            cat RELEASE_NOTES.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Write back to release
+        if: inputs.apply
+        run: |
+          python3 .github/scripts/release_notes_backfill.py apply \
+            --tag "${{ matrix.tag }}" --notes RELEASE_NOTES.md --backup backup
+
+      - name: Keep original body
+        if: inputs.apply
+        uses: actions/upload-artifact@v4
+        with:
+          name: original-body-${{ matrix.tag }}
+          path: backup/${{ matrix.tag }}.md
+          retention-days: 90
+          if-no-files-found: error

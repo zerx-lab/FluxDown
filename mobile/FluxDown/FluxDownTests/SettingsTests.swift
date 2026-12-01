@@ -219,7 +219,7 @@ struct SettingsRowVisibilityTests {
         let row = SettingsDownloadRow.completedRecordRetention
         #expect(row.group == .behavior)
         #expect(row.configKey == "completed_record_retention_days")
-        #expect(!row.item.isSynced)
+        #expect(row.item.isSynced) // 第 2 代：默认同步
         #expect(row.isVisible(in: context(["completed_record_retention_days": "7"])))
         #expect(!row.isVisible(in: context([:])))
     }
@@ -235,7 +235,7 @@ struct SettingsRowVisibilityTests {
     @Test func syncMarkerFollowsTheCatalog() {
         #expect(SettingsDownloadRow.maxConcurrent.item.isSynced)
         #expect(SettingsDownloadRow.rememberLastSaveDir.item.isSynced)
-        #expect(!SettingsDownloadRow.uploadLimit.item.isSynced)
+        #expect(SettingsDownloadRow.uploadLimit.item.isSynced) // 第 2 代：默认同步
         #expect(!SettingsDownloadRow.silentAutoCategory.item.isSynced)
         #expect(!SettingsDownloadRow.silentSkipSelection.item.isSynced)
         #expect(!SettingsDownloadRow.saveDir.item.isSynced)
@@ -334,20 +334,20 @@ struct ConfigEditorTests {
     // MARK: daemon.config.patch（非同步键）
 
     @Test func debouncesRapidEditsIntoOnePatch() async {
-        let transport = FakeConfigTransport(config: ["upload_limit_bytes": "0"])
+        let transport = FakeConfigTransport(config: ["log_max_size_mb": "10"])
         let editor = makeEditor(transport)
-        editor.set("upload_limit_bytes", "1")
-        editor.set("upload_limit_bytes", "2")
-        editor.set("upload_limit_bytes", "3")
-        #expect(editor.form.value("upload_limit_bytes") == "3") // 乐观值立即可见
+        editor.set("log_max_size_mb", "11")
+        editor.set("log_max_size_mb", "12")
+        editor.set("log_max_size_mb", "13")
+        #expect(editor.form.value("log_max_size_mb") == "13") // 乐观值立即可见
         #expect(transport.patches.isEmpty)
         await editor.settle()
         #expect(transport.patches.count == 1)
-        #expect(transport.patches.first?.values == ["upload_limit_bytes": "3"])
+        #expect(transport.patches.first?.values == ["log_max_size_mb": "13"])
         #expect(transport.patches.first?.revision == 1)
         #expect(transport.prefPatches.isEmpty)
         #expect(editor.optimistic.isEmpty)
-        #expect(transport.config["upload_limit_bytes"] == "3")
+        #expect(transport.config["log_max_size_mb"] == "13")
     }
 
     @Test func ignoresNoOpEdits() async {
@@ -484,13 +484,13 @@ struct ConfigEditorTests {
     }
 
     @Test func setNowSplitsAcrossChannelsInOneAction() async {
-        let transport = FakeConfigTransport(config: ["cdn_multi_enabled": "false", "proxy_mode": "system"])
+        let transport = FakeConfigTransport(config: ["cdn_multi_enabled": "false", "idle_file_scan": "false"])
         let editor = makeEditor(transport)
-        editor.setNow(["cdn_multi_enabled": "true", "proxy_mode": "none"])
+        editor.setNow(["cdn_multi_enabled": "true", "idle_file_scan": "true"])
         await editor.settle()
-        #expect(transport.patches.count == 1 && transport.patches[0].values == ["proxy_mode": "none"])
+        #expect(transport.patches.count == 1 && transport.patches[0].values == ["idle_file_scan": "true"])
         #expect(transport.prefPatches.count == 1 && transport.prefPatches[0].values == ["download.cdn_multi_enabled": .bool(true)])
-        #expect(transport.config["proxy_mode"] == "none")
+        #expect(transport.config["idle_file_scan"] == "true")
         #expect(transport.config["cdn_multi_enabled"] == "true")
     }
 

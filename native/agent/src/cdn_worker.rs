@@ -17,6 +17,8 @@ use crate::daemon_client::DaemonClient;
 use crate::event_hub::AgentEventHub;
 
 const CONFIG_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
+/// 拉取 `/cdn/config` 失败（限频 / 网络）后的重试间隔，成功后回到 12h 周期。
+const CONFIG_RETRY: Duration = Duration::from_secs(5 * 60);
 const REPORT_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const REPORT_BATCH_GAP: Duration = Duration::from_millis(1_200);
 const COMPLETION_DELAY: Duration = Duration::from_secs(10);
@@ -49,6 +51,7 @@ impl CdnWorker {
                 _ = config_tick.tick() => {
                     if let Err(error) = self.refresh_config().await {
                         trace_cloud_error("CDN config refresh", &error);
+                        config_tick.reset_after(CONFIG_RETRY);
                     }
                 }
                 _ = report_tick.tick() => {

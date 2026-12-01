@@ -408,11 +408,21 @@ impl ReferralView {
     // ───────────────────────── 动作 ─────────────────────────
 
     pub(crate) fn copy_code(&self, code: &str, window: &mut Window, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(code.to_owned()));
-        window.push_notification(
-            toast::success(self.text("accountReferralCodeCopied", cx)),
+        self.copy_text(code, "accountReferralCodeCopied", window, cx);
+    }
+
+    pub(crate) fn copy_link(&self, code: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.copy_text(
+            &referral_link(code),
+            "accountReferralLinkCopied",
+            window,
             cx,
         );
+    }
+
+    fn copy_text(&self, value: &str, toast_key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
+        window.push_notification(toast::success(self.text(toast_key, cx)), cx);
     }
 
     pub(crate) fn open_create_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -447,4 +457,38 @@ pub(crate) fn codes_full(codes: &CloudReferralCodesResult) -> bool {
 /// 总页数（至少 1）。
 pub(crate) fn page_count(total: i64) -> u32 {
     billing::page_count(total, PAGE_SIZE)
+}
+
+/// 推广链接：官网定价页自动带上推荐码；非 `[A-Za-z0-9]` 字符做百分号编码。
+pub(crate) fn referral_link(code: &str) -> String {
+    let mut link = String::from("https://fluxdown.com/pricing/?ref=");
+    for byte in code.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            link.push(char::from(byte));
+        } else {
+            link.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    link
+}
+
+#[cfg(test)]
+mod tests {
+    use super::referral_link;
+
+    #[test]
+    fn referral_link_plain_code() {
+        assert_eq!(
+            referral_link("AB12CD"),
+            "https://fluxdown.com/pricing/?ref=AB12CD"
+        );
+    }
+
+    #[test]
+    fn referral_link_encodes_unsafe_chars() {
+        assert_eq!(
+            referral_link("a b&=中"),
+            "https://fluxdown.com/pricing/?ref=a%20b%26%3D%E4%B8%AD"
+        );
+    }
 }

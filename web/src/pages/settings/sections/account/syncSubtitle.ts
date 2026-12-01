@@ -3,7 +3,7 @@
 import { useT } from '../../../../i18n'
 import type { SyncStatusDto } from '../../../../lib/rpc'
 import { REASON_KEYS } from './errorText'
-import { syncPhase } from './syncGroups'
+import { syncPhase } from './syncPhase'
 
 export function useSyncSubtitle(loggedIn: boolean, sync: SyncStatusDto): string {
   const t = useT()

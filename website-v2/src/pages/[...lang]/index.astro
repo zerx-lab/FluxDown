@@ -1,7 +1,7 @@
 ---
 /**
  * 首页(/ 与 /zh/)。各分区组件位于 src/components/home/,叙事顺序:
- * 首屏(GPUI 实时复刻)→ 一览 → 引擎 → 协议 → 原生架构 → 浏览器捕获 → 全平台 → 扩展 → 隐私 → 下载。
+ * 首屏(GPUI 实时复刻)→ 一览 → 引擎 → 协议 → 原生架构 → 浏览器捕获 → 全平台 → 扩展 → 隐私 → 友情推荐 → 下载。
  */
 import Layout from "@/layouts/Layout.astro";
 import Hero from "@/components/home/Hero.astro";
@@ -14,6 +14,7 @@ import Everywhere from "@/components/home/Everywhere.astro";
 import Extend from "@/components/home/Extend.astro";
 import Privacy from "@/components/home/Privacy.astro";
 import FinalCta from "@/components/home/FinalCta.astro";
+import PartnerPicks from "@/components/site/PartnerPicks.astro";
 import FilmModal from "@/components/home/FilmModal.astro";
 import { langStaticPaths, resolveLang } from "@/i18n/routing";
 import { home } from "@/i18n/messages/home";
@@ -33,6 +34,7 @@ const t = home[lang];
   <Everywhere lang={lang} />
   <Extend lang={lang} />
   <Privacy lang={lang} />
+  <PartnerPicks lang={lang} />
   <FinalCta lang={lang} />
   <FilmModal lang={lang} />
 </Layout>

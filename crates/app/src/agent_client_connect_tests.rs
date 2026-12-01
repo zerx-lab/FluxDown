@@ -230,6 +230,80 @@ async fn unauthorized_listener_keeps_the_connect_loop_retrying() {
     assert!(stale >= 1, "the session must be told the link is stale");
 }
 
+/// 旧本机端点已被普通 HTTP 服务复用时，握手失败必须经过启动监督器，不能只重试旧端口。
+#[tokio::test]
+#[allow(
+    clippy::result_large_err,
+    reason = "tungstenite's handshake callback fixes the Err type to http::Response"
+)]
+async fn non_websocket_listener_only_attempts_startup_with_discovery() {
+    for (label, version, explicit) in [
+        ("http10-auto", http::Version::HTTP_10, false),
+        ("http11-auto", http::Version::HTTP_11, false),
+        ("http11-explicit", http::Version::HTTP_11, true),
+    ] {
+        let fixture = Fixture::new(label);
+        let (listener, url) = bind().await;
+        std::fs::write(
+            fixture
+                .0
+                .join(fluxdown_protocol::local_service::GATEWAY_ENDPOINT_FILE),
+            serde_json::json!({ "rpcUrl": &url }).to_string(),
+        )
+        .expect("publish stale endpoint");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept client");
+            let rejected =
+                tokio_tungstenite::accept_hdr_async(stream, |_: &Request, _: Response| {
+                    Err(http::Response::builder()
+                        .version(version)
+                        .status(http::StatusCode::NOT_FOUND)
+                        .body(None)
+                        .expect("build ordinary HTTP response"))
+                })
+                .await;
+            assert!(rejected.is_err(), "the fixture is not a WebSocket server");
+            listener
+        });
+
+        let bootstrap = Arc::new(ServiceBootstrap::new());
+        bootstrap
+            .record_launch_failure_for_test("fluxdown-agent", "permission denied")
+            .await;
+        let (_commands_tx, commands_rx) = mpsc::channel(1);
+        let (events_tx, mut events_rx) = mpsc::channel(8);
+        let mut config = fixture.config(&url);
+        if !explicit {
+            config.rpc_url = None;
+        }
+        let client = tokio::spawn(run_client(
+            config,
+            bootstrap,
+            commands_rx,
+            events_tx,
+            Arc::new(crate::downloads_port::SubmissionGate::default()),
+        ));
+        let first_event = tokio::time::timeout(Duration::from_secs(2), events_rx.recv()).await;
+        client.abort();
+        assert!(
+            client
+                .await
+                .expect_err("client was cancelled")
+                .is_cancelled()
+        );
+        let _listener = server.await.expect("HTTP fixture completed");
+        assert!(matches!(
+            (explicit, first_event),
+            (
+                false,
+                Ok(Some(AgentClientEvent::ServiceFailed(
+                    ServiceFailure::Launch { .. }
+                )))
+            ) | (true, Ok(Some(AgentClientEvent::Stale)))
+        ));
+    }
+}
+
 /// 同一失败期只通知一次：暂停拉起期间的重复尝试不再重复发事件。
 #[tokio::test]
 async fn blocked_launch_is_reported_once_per_failure_period() {

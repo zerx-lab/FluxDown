@@ -113,6 +113,128 @@ pub fn proxy_display_endpoint(url: &str) -> String {
     }
 }
 
+/// 站点代理规则的同步键（同步目录键，daemon 存储键为 [`PROXY_RULES_KEY`]）。
+pub const PROXY_RULES_SYNC_KEY: &str = "proxy.rules";
+
+/// 拆出代理地址的 userinfo：返回 `(去掉 userinfo 的地址, userinfo)`；没有 userinfo 时为 `None`。
+///
+/// 与引擎 `check_proxy_url` 同口径：按整段的最后一个 `@` 切分（密码里可含未编码的 `/` `?` `#`），
+/// 引擎不接受主机后带路径，所以 `@` 之后就是 `host:port`。
+fn split_userinfo(proxy: &str) -> Option<(String, &str)> {
+    let (scheme, rest) = proxy.split_once("://")?;
+    let (userinfo, host) = rest.rsplit_once('@')?;
+    Some((format!("{scheme}://{host}"), userinfo))
+}
+
+/// 规则的 `id` 与 `proxy` 字段。
+fn rule_id_and_proxy(rule: &Value) -> Option<(&str, &str)> {
+    let object = rule.as_object()?;
+    Some((object.get("id")?.as_str()?, object.get("proxy")?.as_str()?))
+}
+
+/// 本机规则值 → 同步线上值：剥离每条规则 `proxy` 地址里的账号密码，其余字段原样透传。
+///
+/// 空串原样返回；不是 JSON 数组时报错（无法判定是否含凭据，不上云）。
+///
+/// ```
+/// use fluxdown_protocol::proxy_rules::proxy_rules_to_wire;
+/// let wire = proxy_rules_to_wire(r#"[{"id":"a","proxy":"socks5://u:p@h:1080"}]"#).unwrap();
+/// assert_eq!(wire, r#"[{"id":"a","proxy":"socks5://h:1080"}]"#);
+/// ```
+pub fn proxy_rules_to_wire(raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let Value::Array(mut rules) =
+        serde_json::from_str::<Value>(raw).map_err(|error| error.to_string())?
+    else {
+        return Err("proxy rules must be a JSON array".to_owned());
+    };
+    for rule in &mut rules {
+        let Some(proxy) = rule.get_mut("proxy") else {
+            continue;
+        };
+        if let Some((stripped, _)) = proxy.as_str().and_then(split_userinfo) {
+            *proxy = Value::String(stripped);
+        }
+    }
+    serde_json::to_string(&rules).map_err(|error| error.to_string())
+}
+
+/// 云端线上值合并进本机：本机同 `id` 规则的地址去掉账号密码后与云端地址相同时，回填其账号密码。
+///
+/// 云端值不是 JSON 数组时报错；本机值无法解析时视为没有可回填的账号密码。
+///
+/// ```
+/// use fluxdown_protocol::proxy_rules::merge_proxy_rules_from_wire;
+/// let merged = merge_proxy_rules_from_wire(
+///     r#"[{"id":"a","proxy":"socks5://h:1080"}]"#,
+///     r#"[{"id":"a","proxy":"socks5://u:p@h:1080"}]"#,
+/// )
+/// .unwrap();
+/// assert_eq!(merged, r#"[{"id":"a","proxy":"socks5://u:p@h:1080"}]"#);
+/// ```
+pub fn merge_proxy_rules_from_wire(remote: &str, local: &str) -> Result<String, String> {
+    if remote.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let Value::Array(mut rules) =
+        serde_json::from_str::<Value>(remote).map_err(|error| error.to_string())?
+    else {
+        return Err("proxy rules must be a JSON array".to_owned());
+    };
+    let local_rules = match serde_json::from_str::<Value>(local) {
+        Ok(Value::Array(rules)) => rules,
+        _ => Vec::new(),
+    };
+    for rule in &mut rules {
+        let Some((id, proxy)) = rule_id_and_proxy(rule) else {
+            continue;
+        };
+        if split_userinfo(proxy).is_some() {
+            continue;
+        }
+        let restored = local_rules.iter().find_map(|local_rule| {
+            let (local_id, local_proxy) = rule_id_and_proxy(local_rule)?;
+            let (stripped, _) = split_userinfo(local_proxy)?;
+            (local_id == id && stripped == proxy).then(|| local_proxy.to_owned())
+        });
+        if let (Some(restored), Some(object)) = (restored, rule.as_object_mut()) {
+            object.insert("proxy".to_owned(), Value::String(restored));
+        }
+    }
+    serde_json::to_string(&rules).map_err(|error| error.to_string())
+}
+
+/// 单个代理 / 镜像地址 → 同步线上值：剥离 userinfo（账号密码不上云），无 userinfo 时原样返回。
+///
+/// ```
+/// use fluxdown_protocol::proxy_rules::url_to_wire;
+/// assert_eq!(url_to_wire("socks5://u:p@h:1080"), "socks5://h:1080");
+/// assert_eq!(url_to_wire("http://h:8080"), "http://h:8080");
+/// ```
+#[must_use]
+pub fn url_to_wire(raw: &str) -> String {
+    split_userinfo(raw).map_or_else(|| raw.to_owned(), |(stripped, _)| stripped)
+}
+
+/// 云端单地址合并进本机：本机地址去掉 userinfo 后与云端相同时，保留本机（带账号密码）的值。
+///
+/// ```
+/// use fluxdown_protocol::proxy_rules::merge_url_from_wire;
+/// assert_eq!(merge_url_from_wire("socks5://h:1", "socks5://u:p@h:1"), "socks5://u:p@h:1");
+/// assert_eq!(merge_url_from_wire("socks5://g:1", "socks5://u:p@h:1"), "socks5://g:1");
+/// ```
+#[must_use]
+pub fn merge_url_from_wire(remote: &str, local: &str) -> String {
+    if split_userinfo(remote).is_none()
+        && split_userinfo(local).is_some_and(|(stripped, _)| stripped == remote)
+    {
+        return local.to_owned();
+    }
+    remote.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +310,47 @@ mod tests {
             "http://h.example:8080"
         );
         assert_eq!(proxy_display_endpoint("u@h:1"), "h:1");
+    }
+
+    #[test]
+    fn sync_wire_strips_userinfo_and_keeps_other_fields() {
+        let local = r#"[{"id":"a","name":"A","action":"custom","proxy":"http://user:p%40ss@proxy.lan:8080/x"},{"id":"b","action":"direct"}]"#;
+        let wire = proxy_rules_to_wire(local).unwrap();
+        assert!(!wire.contains("user"));
+        assert!(wire.contains(r#""proxy":"http://proxy.lan:8080/x""#));
+        assert!(wire.contains(r#""id":"b""#));
+        assert!(proxy_rules_to_wire("not json").is_err());
+        assert_eq!(proxy_rules_to_wire(" ").unwrap(), "");
+    }
+
+    #[test]
+    fn sync_wire_strips_userinfo_whose_password_has_raw_delimiters() {
+        // 引擎按最后一个 `@` 切分，接受密码里未编码的 `/`、`?`、`#`；这类账号密码同样不能上云。
+        let local = r#"[{"id":"a","action":"custom","proxy":"socks5://u:pa/ss?#x@h:1080"}]"#;
+        let wire = proxy_rules_to_wire(local).unwrap();
+        assert!(!wire.contains("pa/ss"));
+        assert!(wire.contains(r#""proxy":"socks5://h:1080""#));
+        let merged = merge_proxy_rules_from_wire(&wire, local).unwrap();
+        assert!(merged.contains("socks5://u:pa/ss?#x@h:1080"));
+    }
+
+    #[test]
+    fn sync_merge_restores_userinfo_only_for_same_id_and_endpoint() {
+        let local = r#"[{"id":"a","proxy":"socks5://u:p@h:1080"},{"id":"b","proxy":"socks5://u2:p2@h:1080"}]"#;
+        let remote = r#"[{"id":"a","proxy":"socks5://h:1080"},{"id":"b","proxy":"socks5://other:1080"},{"id":"c","proxy":"socks5://h:1080"}]"#;
+        let merged: Value =
+            serde_json::from_str(&merge_proxy_rules_from_wire(remote, local).unwrap()).unwrap();
+        assert_eq!(merged[0]["proxy"], "socks5://u:p@h:1080");
+        assert_eq!(
+            merged[1]["proxy"], "socks5://other:1080",
+            "endpoint changed"
+        );
+        assert_eq!(
+            merged[2]["proxy"], "socks5://h:1080",
+            "no local rule with id c"
+        );
+        let kept =
+            merge_proxy_rules_from_wire(r#"[{"id":"a","proxy":"socks5://x:y@h:1"}]"#, "").unwrap();
+        assert!(kept.contains("x:y@h"));
     }
 }

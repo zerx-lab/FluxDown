@@ -195,6 +195,8 @@ export default {
       expired: "Заказ истёк, начните заново",
       failed: "Платеж не прошёл, начните заново",
       referralInvalid: "Реферальный код недействителен или реферальные скидки недоступны",
+      referralSelfUse: "You can’t use your own referral code to buy a plan",
+      referralUseAnother: "You can’t use your own referral code to buy a plan. Enter a valid code from someone else.",
       referralDisabled: "Реферальные скидки в настоящее время недоступны",
       referralAlreadyUsed: "Этот аккаунт уже использовал реферальный код — сбросьте его, чтобы продолжить по обычной цене",
       referralPlanExcluded: "Этот тариф не принимает реферальные коды — сбросьте его, чтобы продолжить",

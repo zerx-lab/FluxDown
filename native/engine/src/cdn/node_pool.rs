@@ -38,7 +38,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use reqwest::Client;
@@ -217,7 +217,18 @@ pub struct NodePool {
     next_lease_id: AtomicU64,
     /// 剩余 SYS 传输失败改道次数（见 [`Self::try_sys_transport_fallback`]）。
     sys_fallback_budget: AtomicU32,
+    /// CDN 加速网络在本任务可用时设置：直连 SYS 分段样本的落盘句柄
+    /// （见 [`Self::record_sys_sample`]）。
+    sys_sample_db: OnceLock<Db>,
     inner: StdMutex<PoolInner>,
+}
+
+/// SYS 租约本次请求实际连接的对端（直连时即 CDN 节点）：worker 在拿到成功
+/// 响应后写入，段结束时经 [`NodePool::record_sys_sample`] 上报。
+pub struct SysPeer {
+    /// 响应最终 URL 的域名（跟随重定向后的真实下载主机）。
+    pub host: String,
+    pub ip: IpAddr,
 }
 
 /// 一次租借请求。
@@ -333,6 +344,7 @@ impl NodePool {
             explore: AtomicBool::new(false),
             next_lease_id: AtomicU64::new(1),
             sys_fallback_budget: AtomicU32::new(SYS_FALLBACK_BUDGET),
+            sys_sample_db: OnceLock::new(),
             inner: StdMutex::new(PoolInner {
                 slots,
                 no_aggregate_recorded: false,
@@ -357,6 +369,47 @@ impl NodePool {
             None,
             vec![NodeSlot::new(None, RoutePath::Direct, Some(client), None)],
         )
+    }
+
+    /// 开启直连 SYS 分段采样（CDN 加速网络）。调用方保证任务无代理、未忽略
+    /// TLS 错误；SYS 槽位后续被改成代理路径时 [`Self::record_sys_sample`] 按租约
+    /// 路径自行排除。
+    pub fn enable_sys_sampling(&self, db: Db) {
+        if self.sys_sample_db.set(db).is_err() {
+            log_info!(
+                "[cdn-pool] task {} SYS 采样已开启，忽略重复设置",
+                self.task_id
+            );
+        }
+    }
+
+    /// 是否需要 worker 采集 SYS 租约的对端地址。
+    pub fn sys_sampling(&self) -> bool {
+        self.sys_sample_db.get().is_some()
+    }
+
+    /// 直连 SYS 租约的成功段吞吐样本（来源 `sys`）。仅 SYS 槽位、直连路径、
+    /// 段 ≥ [`MIN_SAMPLE_BYTES`]；代理 / 网卡链路的对端不是 CDN 节点，绝不上报。
+    pub fn record_sys_sample(
+        &self,
+        lease: &NodeLease,
+        peer: Option<&SysPeer>,
+        bytes: u64,
+        elapsed: Duration,
+    ) {
+        let (Some(db), Some(peer)) = (self.sys_sample_db.get(), peer) else {
+            return;
+        };
+        if lease.node_id != 0
+            || lease.route != RoutePath::Direct
+            || lease.link.is_some()
+            || bytes < MIN_SAMPLE_BYTES
+            || elapsed.is_zero()
+        {
+            return;
+        }
+        let rate = bytes as f64 / elapsed.as_secs_f64();
+        super::telemetry::record_segment(&peer.host, peer.ip, Some(rate as u64), true, "sys", db);
     }
 
     /// SYS 槽位（node[0]）的任务 client：完成后内容审计等不属于任何分段租约的
@@ -935,6 +988,7 @@ impl NodePool {
                                 ip,
                                 Some(rate as u64),
                                 true,
+                                &slot.origin,
                                 db,
                             );
                         }
@@ -953,7 +1007,14 @@ impl NodePool {
                         // 跨任务健康度按降权后的 score 落盘（下个任务先验排序靠后）。
                         super::health::record_ewma(&self.host, ip, slot.score(), db);
                         // P2 遥测：节点失败样本。
-                        super::telemetry::record_segment(&self.host, ip, None, false, db);
+                        super::telemetry::record_segment(
+                            &self.host,
+                            ip,
+                            None,
+                            false,
+                            &slot.origin,
+                            db,
+                        );
                     }
                     if should_kick {
                         slot.kicked = true;

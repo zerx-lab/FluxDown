@@ -38,6 +38,8 @@ export interface AccountMe {
   id: string;
   email: string;
   nickname: string;
+  /** 头像图片的绝对地址（BFF 已按 FluxCloud 根地址解析）；null = 未设置。 */
+  avatarUrl: string | null;
   /** 当前套餐 code（`free` / `pro` / 自定义）。 */
   plan: string;
   status: "active" | "pending" | "disabled";
@@ -153,6 +155,73 @@ export type AccountLoginResult = { status: "ok" } | { status: "verify"; ttlSecon
 /** 发码类接口的结果。 */
 export interface AccountCodeSent {
   ttlSeconds: number;
+}
+
+// ───────────── 推介有奖（`/api/account/referral/*`，FluxCloud `/api/v1/referral/*`，裁剪见 `referral-routes.ts`） ─────────────
+
+/** 推介列表每页条数（BFF 固定传给 FluxCloud 的 `pageSize`）。 */
+export const REFERRAL_PAGE_SIZE = 20;
+/** 每人最多推荐码数，与 FluxCloud `referral::MAX_CODES_PER_USER` 同值（超出时上游拒绝创建）。 */
+export const MAX_REFERRAL_CODES = 10;
+
+/** 单条推介规则：参与推介的在售付费套餐（金额均为 CNY 分）。 */
+export interface ReferralRule {
+  planCode: string;
+  planName: string;
+  priceMinor: number;
+  /** 买家使用推荐码立减。 */
+  discountMinor: number;
+  /** 推荐人返利比例（按本人生效值）。 */
+  rewardPercent: number;
+}
+
+/** `GET /api/account/referral/summary`：活动开关、说明、本人累计统计（CNY 分）与规则。 */
+export interface ReferralSummary {
+  /** 活动总开关；关闭时不能新建推荐码，已有记录仍可查看。 */
+  enabled: boolean;
+  /** 后台编辑的多行说明，可为空串。 */
+  description: string;
+  /** false = 本账号不参与返利（内部账号）。 */
+  rewardEnabled: boolean;
+  /** 兑付联系方式，可为空串。 */
+  contact: string;
+  invitedCount: number;
+  pendingRewardMinor: number;
+  paidRewardMinor: number;
+  totalRewardMinor: number;
+  rules: ReferralRule[];
+}
+
+/** 本人名下的推荐码及其统计。 */
+export interface ReferralCode {
+  id: string;
+  code: string;
+  /** 用该码成交的已支付订单数。 */
+  paidOrderCount: number;
+  /** 该码累计返利（CNY 分，含待兑付与已兑付）。 */
+  rewardMinor: number;
+  createdAt: string;
+}
+
+/** 本人作为推荐人的一条返利记录；买家标签由 FluxCloud 脱敏。 */
+export interface ReferralRecord {
+  id: string;
+  buyerLabel: string;
+  orderAmountMinor: number;
+  rewardMinor: number;
+  rewardPercent: number;
+  /** `pending` 待兑付 / `paid` 已兑付 / `revoked` 已撤销。 */
+  status: string;
+  createdAt: string;
+  paidAt: string | null;
+  /** 该订单使用的推荐码快照；无则 null。 */
+  referralCode: string | null;
+}
+
+/** 推介分页列表（`GET referral/codes`、`GET referral/records`）。 */
+export interface ReferralPage<T> {
+  total: number;
+  items: T[];
 }
 
 // ───────────── AI 助手（`/api/account/ai/*`，FluxCloud `/api/v1/ai/*`，裁剪见 `ai-routes.ts`） ─────────────

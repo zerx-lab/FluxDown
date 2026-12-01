@@ -2,7 +2,7 @@
  * 规则存储与编译：合并 builtin、本地规则、官方 / 社区包（`fluxdown_rule_packs`）与
  * 覆盖（overrides），编译为 CompiledRules。任一来源变化时重编译并广播 PageConfig 失效。
  *
- * 远程包只经桌面端 agent 下发（agent 负责验签与吊销）；扩展侧再做一次 validatePack。
+ * 远程包只经桌面端 agent 下发（agent 负责拉取与防回滚）；扩展侧再做一次 validatePack。
  * 官方包随扩展附带快照（BUNDLED_OFFICIAL_PACK），远程同步到更高 sequence 后以远程为准。
  *
  * 同步的纯逻辑（应答应用、单飞互斥、结论归类）在 rule-sync.ts；本模块只做存储 / 定时 / 编译的接线。

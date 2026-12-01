@@ -204,6 +204,8 @@ object HostMethod {
     const val agentProfileCheckOriginId = "agent.profile.checkOriginId"
     const val agentProfileChangeOriginId = "agent.profile.changeOriginId"
     const val agentProfileChangeNickname = "agent.profile.changeNickname"
+    const val agentProfileSetAvatar = "agent.profile.setAvatar"
+    const val agentProfileClearAvatar = "agent.profile.clearAvatar"
     const val agentProfileSendPasswordCode = "agent.profile.sendPasswordCode"
     const val agentProfileChangePassword = "agent.profile.changePassword"
     const val agentProfileSendDeleteCode = "agent.profile.sendDeleteCode"
@@ -225,6 +227,26 @@ object HostMethod {
     const val agentSyncNow = "agent.sync.now"
     /** `SyncLocalOnlyParams` → `SyncStatusDto`：把同步目录键设为本设备专属 / 恢复同步。 */
     const val agentSyncSetLocalOnly = "agent.sync.setLocalOnly"
+    /** 无参 → `SyncStatusDto`：确认当前同步目录代次；第 2 代新项随后按各自默认范围参与同步。 */
+    const val agentSyncAckGeneration = "agent.sync.ackGeneration"
+    /** 无参 → `SyncScopeDto`：同步范围树（组 → 项 → 成员），不含设置值。旧主机没有此方法（`Unsupported`）→ 回退内置分组表。 */
+    const val agentSyncScope = "agent.sync.scope"
+    /** `SyncCollectionPolicyParams` → `SyncStatusDto`：集合的入站 / 删除策略。 */
+    const val agentSyncSetCollectionPolicy = "agent.sync.setCollectionPolicy"
+    /** 无参 → `Vec<SyncPendingDto>`：待处理项（待补填凭据、等待授权、需要插件、新增成员、批量删除待确认）。 */
+    const val agentSyncPending = "agent.sync.pending"
+    /** `SyncAcceptPendingParams` → `SyncStatusDto`：处理一条待处理项（补填值 / 确认 / 批量删除动作）。 */
+    const val agentSyncAcceptPending = "agent.sync.acceptPending"
+    /** `SyncPendingIdParams` → `SyncStatusDto`：忽略一条待处理项（成员改为本机专属）。 */
+    const val agentSyncDismissPending = "agent.sync.dismissPending"
+    /** `SyncBulkParams` → `SyncBulkPlanDto`：以本机覆盖云端；`dryRun` 只返回清单。 */
+    const val agentSyncOverwriteCloud = "agent.sync.overwriteCloud"
+    /** `SyncBulkParams` → `SyncBulkPlanDto`：以云端恢复本机；`dryRun` 只返回清单。 */
+    const val agentSyncRestoreFromCloud = "agent.sync.restoreFromCloud"
+    /** 无参 → `Vec<SyncHistoryEntryDto>`：最近应用到本机的云端变更（最多 100 条，不含值）。 */
+    const val agentSyncHistory = "agent.sync.history"
+    /** `SyncHistoryRevertParams` → `SyncStatusDto`：撤销一条变更记录。 */
+    const val agentSyncRevert = "agent.sync.revert"
     /** FluxCloud 服务地址读取；正式构建 `editable=false`，地址恒为构建期固定值。 */
     const val agentCloudEndpointGet = "agent.cloud.endpointGet"
     /** 仅调试构建可用：覆盖/恢复 FluxCloud 服务地址，立即生效。 */

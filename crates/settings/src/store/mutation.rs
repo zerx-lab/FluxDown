@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 use fluxdown_protocol::{
-    ApplicationErrorCode, DaemonConfigPatch, DaemonConfigSnapshot, RpcErrorData, method,
+    ApplicationErrorCode, DaemonConfigPatch, DaemonConfigSnapshot, RpcErrorData,
+    SYNC_SETTING_SPECS, SettingOwner, method,
 };
 use gpui::{Context, SharedString};
 use serde_json::{Value, json};
@@ -177,6 +178,26 @@ async fn run_mutation(
                 error: None,
             };
         };
+        // 同步目录内的 daemon 键（如 `proxy_rules` ↔ `proxy.rules`）必须经 agent 偏好写入，
+        // 才会标脏并上云；直接 `daemon.config.patch` 只改本机。
+        if let Some(spec) = SYNC_SETTING_SPECS
+            .iter()
+            .find(|spec| spec.owner == SettingOwner::Daemon && spec.storage_key == key)
+        {
+            let value = super::daemon_string_to_json(spec.key, &next);
+            let params = json!({ "values": { spec.key: value } });
+            let refetched = match port.call(method::AGENT_PREFERENCES_PATCH, params).await {
+                Ok(_) => port.call(method::DAEMON_CONFIG_GET, json!({})).await,
+                Err(error) => return failed(Some(snapshot), error),
+            };
+            return match refetched.and_then(decode_snapshot) {
+                Ok(latest) => MutationOutcome {
+                    latest: Some(latest),
+                    error: None,
+                },
+                Err(error) => failed(None, error),
+            };
+        }
         let patch = DaemonConfigPatch {
             expected_revision: snapshot.revision,
             values: BTreeMap::from([(key.to_owned(), next)]),

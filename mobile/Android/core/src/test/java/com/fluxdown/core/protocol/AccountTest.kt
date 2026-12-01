@@ -289,6 +289,10 @@ class AccountTest {
         assertEquals("localPairingAddressInvalid", key(err(HostErrorCode.InvalidArgument), AccountErrorContext.Pairing))
         assertEquals("errReasonRemoteTaskGone", AccountRules.errorKeyForReason("remoteTaskGone"))
         assertEquals("errReasonRemoteTaskGone", key(err(HostErrorCode.NotFound, "remoteTaskGone"), general))
+        // 云同步补填被拒：按 reason 本地化（InvalidArgument 码不能盖过 reason），任何场景同一文案。
+        assertEquals("errReasonSyncInvalidHeaders", key(err(HostErrorCode.InvalidArgument, "syncInvalidHeaders"), AccountErrorContext.Sync))
+        assertEquals("errReasonSyncCredentialRequired", key(err(HostErrorCode.InvalidArgument, "syncCredentialRequired"), AccountErrorContext.Sync))
+        assertEquals("errReasonSyncFeatureMissing", key(err(HostErrorCode.InvalidArgument, "syncFeatureMissing"), general))
         assertEquals("localServiceDisconnected", key(err(HostErrorCode.Timeout), general))
         // 不可重试的 unavailable 不是「云端网络不通」。
         assertEquals("localServiceDisconnected", key(err(HostErrorCode.Unavailable), AccountErrorContext.Login))
@@ -361,5 +365,60 @@ class AccountTest {
         assertEquals("cloudConnectionReconnecting", CloudPresence.labelKey(CloudConnectionDto(CloudConnectionState.Reconnecting), localReady = true))
         assertEquals("devicePresenceUnknown", CloudPresence.deviceKey(isOnline = true, presenceKnown = false))
         assertEquals("deviceOffline", CloudPresence.deviceKey(isOnline = false, presenceKnown = true))
+    }
+
+    // ── 头像 ──
+
+    @Test
+    fun userAvatarUrlDecodesPresentAbsentNullAndBlank() {
+        val present = requireNotNull(
+            CloudUser.fromJson(Json.parse("""{"id":"u","email":"a@b.co","avatarUrl":"https://cloud.fluxdown.com/api/v1/avatars/u/0123456789abcdef.png"}""")),
+        )
+        assertEquals("https://cloud.fluxdown.com/api/v1/avatars/u/0123456789abcdef.png", present.avatarUrl)
+        assertNull(requireNotNull(CloudUser.fromJson(Json.parse("""{"id":"u","email":"a@b.co"}"""))).avatarUrl)
+        assertNull(requireNotNull(CloudUser.fromJson(Json.parse("""{"id":"u","email":"a@b.co","avatarUrl":null}"""))).avatarUrl)
+        assertNull(requireNotNull(CloudUser.fromJson(Json.parse("""{"id":"u","email":"a@b.co","avatarUrl":"  "}"""))).avatarUrl)
+        assertNull(session().user.avatarUrl)
+    }
+
+    @Test
+    fun avatarSetParamsWireShape() {
+        assertEquals(Json.parse("""{"data":"AAEC"}"""), ProfileAvatarSetParams("AAEC").toJson())
+        // 缺省 crop 不输出键（agent 居中取最大正方形）。
+        assertNull(ProfileAvatarSetParams("AAEC").toJson()["crop"])
+        assertEquals(
+            Json.parse("""{"data":"AAEC","crop":{"x":0.25,"y":0.125,"size":0.5}}"""),
+            ProfileAvatarSetParams("AAEC", AvatarCrop(0.25, 0.125, 0.5)).toJson(),
+        )
+    }
+
+    @Test
+    fun avatarFailureClassification() {
+        assertEquals(AccountRules.AvatarFailure.Unavailable, AccountRules.avatarFailure(err(HostErrorCode.Unavailable, reason = "storageUnavailable")))
+        assertEquals(AccountRules.AvatarFailure.Invalid, AccountRules.avatarFailure(err(HostErrorCode.InvalidArgument)))
+        // 带 reason 的 invalidArgument 是别的业务错误，不能误报「图片不受支持」。
+        assertEquals(AccountRules.AvatarFailure.Other, AccountRules.avatarFailure(err(HostErrorCode.InvalidArgument, reason = "rateLimited")))
+        assertEquals(AccountRules.AvatarFailure.Other, AccountRules.avatarFailure(err(HostErrorCode.Unavailable, retryable = true)))
+        assertEquals(AccountRules.AvatarFailure.Other, AccountRules.avatarFailure(err(HostErrorCode.Unauthorized, reason = "sessionExpired")))
+    }
+
+    @Test
+    fun avatarSourceLimitIsInclusiveTenMiB() {
+        assertEquals(10_485_760, AVATAR_SOURCE_MAX_BYTES)
+        assertFalse(AccountRules.isAvatarSourceTooLarge(10_485_760L))
+        assertTrue(AccountRules.isAvatarSourceTooLarge(10_485_761L))
+        assertFalse(AccountRules.isAvatarSourceTooLarge(-1L))
+    }
+
+    @Test
+    fun avatarSampleSizeKeepsLongestSideWithinTarget() {
+        assertEquals(1, AccountRules.avatarSampleSize(256, 200))
+        assertEquals(2, AccountRules.avatarSampleSize(257, 10))
+        assertEquals(2, AccountRules.avatarSampleSize(512, 512))
+        assertEquals(4, AccountRules.avatarSampleSize(1024, 300))
+        assertEquals(16, AccountRules.avatarSampleSize(4000, 3000))
+        assertEquals(1, AccountRules.avatarSampleSize(0, 0))
+        assertEquals(1, AccountRules.avatarSampleSize(-5, 100))
+        assertEquals(4, AccountRules.avatarSampleSize(1000, 1000, targetPx = 256))
     }
 }

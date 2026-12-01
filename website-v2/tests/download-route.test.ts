@@ -563,3 +563,25 @@ test("404 remains authoritative and cold API outages cannot produce signatures",
   expect((await get("oss")).status).toBe(503);
   expect(signatures).toEqual([]);
 });
+
+const HIT_URL = "http://cloud.test/api/v1/site/traffic/hit";
+const BROWSER = "Mozilla/5.0 (Windows NT 10.0) Chrome/120";
+
+test("browser downloads with a valid fd_src report a download hit without blocking the 302", async () => {
+  const response = await get("github", `v${sequence}`, "app.zip", "8.8.8.8", BROWSER, "a=1; fd_src=partner-a");
+  expect(response.status).toBe(302);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(requests.filter((url) => url === HIT_URL).length).toBe(1);
+});
+
+test("traffic attribution skips updaters, scripts, invalid slugs and failed downloads", async () => {
+  const hits = () => requests.filter((url) => url === HIT_URL).length;
+  await get("github", `v${sequence}`, "app.zip", "8.8.8.8", "fluxdown-agent/0.6.6", "fd_src=partner-a");
+  await get("github", `v${sequence}`, "app.zip", "8.8.8.8", "", "fd_src=partner-a");
+  await get("github", `v${sequence}`, "app.zip", "8.8.8.8", "curl/8.0", "fd_src=partner-a");
+  await get("github", `v${sequence}`, "app.zip", "8.8.8.8", BROWSER, "fd_src=Bad_Slug");
+  await get("github", `v${sequence}`, "app.zip", "8.8.8.8", BROWSER, "");
+  expect((await get("github", `v${sequence}`, "missing.zip", "8.8.8.8", BROWSER, "fd_src=partner-a")).status).toBe(404);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(hits()).toBe(0);
+});

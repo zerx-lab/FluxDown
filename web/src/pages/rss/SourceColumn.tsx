@@ -5,6 +5,8 @@ import { useT } from '../../i18n'
 import { cn } from '../../lib/cn'
 import type { RssSourceDto } from '../../lib/rpc'
 import { Button, Icon, Tooltip } from '../../ui'
+import { SyncDraftRows, SyncedBadge } from '../settings/sections/account/SyncMemberMark'
+import { RSS_SOURCES_SCOPE } from '../../lib/syncMember'
 import { sourceDisplayName } from './filter'
 import { sourceStatusLine } from './format'
 
@@ -36,8 +38,11 @@ function SourceRow({
     >
       <Icon icon={Rss} className={cn(unhealthy ? 'text-destructive' : selected ? 'text-nav-selected-icon' : 'text-muted-foreground')} />
       <span className="flex min-w-0 flex-1 flex-col">
-        <span className={cn('truncate text-sm', selected ? 'font-medium text-nav-selected-foreground' : 'text-muted-foreground mobile:text-foreground')}>
-          {sourceDisplayName(source)}
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className={cn('truncate text-sm', selected ? 'font-medium text-nav-selected-foreground' : 'text-muted-foreground mobile:text-foreground')}>
+            {sourceDisplayName(source)}
+          </span>
+          <SyncedBadge scopeKey={RSS_SOURCES_SCOPE} id={source.sourceId} />
         </span>
         <span className={cn('truncate text-xs tabular', unhealthy ? 'text-destructive' : 'text-text-tertiary')}>
           {sourceStatusLine(t, source, refreshing, now)}
@@ -95,6 +100,7 @@ export function SourceColumn({
             onSelect={() => onSelect(source.sourceId)}
           />
         ))}
+        <SyncDraftRows scopeKey={RSS_SOURCES_SCOPE} />
       </div>
     </div>
   )

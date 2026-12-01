@@ -291,6 +291,8 @@ fun SwipeReveal(
                     }
                 }
             },
+        // 动作盘与可移动前景共用行高；紧凑任务内容小于最小动作高度时也保持垂直居中。
+        propagateMinConstraints = true,
     ) {
         val revealed by remember { derivedStateOf { offset.floatValue != 0f } }
         if (enabled && revealed) {
@@ -305,7 +307,10 @@ fun SwipeReveal(
                 },
             )
         }
-        Box(Modifier.absoluteOffset { IntOffset(offset.floatValue.roundToInt(), 0) }.clipToBounds()) {
+        Box(
+            Modifier.absoluteOffset { IntOffset(offset.floatValue.roundToInt(), 0) }.clipToBounds(),
+            contentAlignment = Alignment.CenterStart,
+        ) {
             content()
             if (isOpen.value) {
                 Box(

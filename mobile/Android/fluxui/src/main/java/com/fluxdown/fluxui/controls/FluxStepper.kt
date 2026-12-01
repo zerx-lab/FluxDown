@@ -71,7 +71,7 @@ import kotlinx.coroutines.launch
  *
  * 浮点（如分享率 0.1 步长）：用放大后的整数承载，并通过 [format] 显示（例如 `value = 15` → "1.5"）。
  * [editable] = true 时点击数值变成数字输入（失焦 / 完成键提交，钳制到 [range]；[parse] 把输入还原成整数）。
- * [label] 为无障碍名称；语义含 stateDescription 与 增加 / 减少 自定义动作。
+ * [label] 为无障碍名称；语义含 stateDescription 与 增加 / 减少 自定义动作（外加 [extraActions]）。
  */
 @Composable
 fun FluxStepper(
@@ -85,6 +85,8 @@ fun FluxStepper(
     editable: Boolean = false,
     parse: (String) -> Int? = { it.trim().toIntOrNull() },
     enabled: Boolean = true,
+    /** 附加的无障碍自定义动作（如行上的云同步标记：步进行把标题块的语义清掉，标记只能经这里被读屏触达）。 */
+    extraActions: List<CustomAccessibilityAction> = emptyList(),
 ) {
     val c = FluxTheme.colors
     val t = FluxTheme.type
@@ -128,7 +130,7 @@ fun FluxStepper(
                 customActions = listOf(
                     CustomAccessibilityAction("增加") { if (canInc) stepBy(1, false) else false },
                     CustomAccessibilityAction("减少") { if (canDec) stepBy(-1, false) else false },
-                )
+                ) + extraActions
             },
         verticalAlignment = Alignment.CenterVertically,
     ) {

@@ -115,7 +115,7 @@ export function moved(list: readonly ProxyRule[], id: string, delta: -1 | 1): Pr
   return next
 }
 
-export const patchProxyRules = createConfigListPatcher(PROXY_RULES_KEY, parseProxyRules, encodeProxyRules)
+export const patchProxyRules = createConfigListPatcher(PROXY_RULES_KEY, parseProxyRules, encodeProxyRules, 'proxy.rules')
 
 export const upsertRule = (draft: ProxyRule) => patchProxyRules((list) => upserted(list, draft))
 

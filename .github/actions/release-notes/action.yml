@@ -1,23 +1,25 @@
 # 生成面向用户的双语 release notes（release.yml 的 prepare-release job 使用）
 #
-# 流水线：git-cliff 出「原始素材」→ 采集 commit 正文 + 变更文件统计作为上下文
-#        → Claude 改写为面向用户的双语发布说明 → 校验标记，失败回退 cliff 原文。
+# 流水线：素材（git-cliff 聚合 + commit 正文 / 变更统计；稳定版另加各 rc 已发布说明）
+#        → Claude 撰写面向用户的双语说明 → .github/scripts/release_notes_check.py 严格校验
+#        → 不通过把问题回喂 Claude 修正，最多 3 轮 → 仍不通过本步失败。
 #
-# 与旧实现的差别：旧 prompt 要求「条目一一对应」，AI 只能当翻译机，产出仍是
-# commit 流水账。这里把 cliff 输出降级为素材之一，允许合并/删减/重述条目。
+# 不回退 git-cliff 原文：原文是 commit 流水账。曾因 OAuth token 被吊销连续多个版本静默回退，
+# 草稿自动转正后直接发给了用户。现在失败即让 prepare-release 失败——不建草稿，upload-* 与转正
+# 全部跳过；修好原因（如更新 CLAUDE_CODE_OAUTH_TOKEN）后在运行页 Re-run failed jobs，下游随之
+# 重跑。演练同样失败，打 tag 前就能暴露。
 #
-# 输出格式必须保持官网 ChangelogSection.tsx 的解析契约：
-#   <!-- fluxdown:lang:zh --> / <!-- fluxdown:lang:en --> 两个区块，
-#   区块内只用 "## 标题" / "### 分组" / "- 条目" 三级结构。
+# 输出格式契约（官网 release-body.ts、GPUI 关于页 about.rs、Telegram / QQ 公告共同解析）由
+# release_notes_check.py 定义并强制；prompt 里的分组表与其 GROUPS 同改。
 name: Generate release notes
-description: git-cliff 采集素材 + Claude 改写为面向用户的中英双语发布说明
+description: 采集变更素材，由 Claude 撰写并经脚本校验的面向用户中英双语发布说明（失败即失败，不回退）
 
 inputs:
   component:
     description: 组件名（写进 prompt，帮助 AI 判断该讲什么，如 "桌面客户端" / "浏览器扩展"）
     required: true
   fallback-title:
-    description: 区间内无符合规范 commit 时的兜底 body
+    description: 区间内没有任何需要说明的 commit（git-cliff 输出为空）时的 body
     required: true
   paths:
     description: 路径过滤（空格分隔的 glob，如 'native/cli/** native/api/**'）；留空 = 全仓
@@ -33,6 +35,10 @@ inputs:
     default: ""
   end-ref:
     description: 区间终点（留空 = tag）。release.yml 演练传源码提交 SHA：演练 tag 只存在于 runner 本地，git-cliff 的 GitHub 元数据查询按区间终点请求远端，本地 tag 会 404
+    required: false
+    default: ""
+  date:
+    description: 版本标题日期 YYYY-MM-DD（留空 = 今天 UTC）。补写已发布版本时传其发布日期
     required: false
     default: ""
   claude-token:
@@ -77,12 +83,12 @@ runs:
       with:
         args: ${{ env.CLIFF_ARGS }}
       env:
-        OUTPUT: RELEASE_NOTES.md
+        OUTPUT: CLIFF_NOTES.md
         GITHUB_REPO: ${{ github.repository }}
 
-    # ── 素材 2：commit 正文 + 变更文件统计 ──
+    # ── 素材 2：变更文件统计 + commit 正文；稳定版另加各 rc 已发布说明 ──
     # 只有 subject 的话 AI 缺料，只能把 commit 换个说法；正文和变更面才能支撑
-    # 「这个版本用户实际感知到什么」的判断。
+    # 「这个版本用户实际感知到什么」的判断。docs/test/ci/style/chore 对用户无感知，不进素材。
     - name: Collect commit context
       shell: bash
       run: |
@@ -90,82 +96,153 @@ runs:
         [ -n "$TAG" ] || TAG="${GITHUB_REF#refs/tags/}"
         SINCE="${{ inputs.since }}"
         RANGE="${SINCE:+${SINCE}..}${TAG}"
+        NOISE='^(docs|test|ci|style|chore)(\(|!|:)'
         echo "Context range: ${RANGE}"
 
         set -f  # 同上：** 交给 git pathspec 解释，不能被 shell 先展开
         PATHSPEC=(${{ inputs.paths }})
-        # 不用 `... | head -c`：composite 的 shell: bash 带 -eo pipefail，
-        # 素材超限时 head 提前关闭管道会让 git 收到 SIGPIPE，整步判失败。
-        # 先落盘再原地截断，规避管道。
+        # 统计限宽限条：不设限时数百个提交的 --stat 能占满素材上限
         {
-          echo "# Commits (${RANGE})"
+          echo "# Changed files (${RANGE})"
           echo
-          git log --no-merges --date=short \
+          git diff --stat=160 --stat-count=200 "$RANGE" -- "${PATHSPEC[@]}"
+          echo
+          echo "# Commits (${RANGE}, newest first, docs/test/ci/style/chore excluded)"
+          echo
+          git log --no-merges -E --invert-grep --grep="$NOISE" \
             --format='## %s%n%b%n' "$RANGE" -- "${PATHSPEC[@]}"
-          echo
-          echo "# Changed files"
-          echo
-          git diff --stat "$RANGE" -- "${PATHSPEC[@]}"
         } > COMMIT_CONTEXT.md
-        truncate -s '<120000' COMMIT_CONTEXT.md
+        # 不用 `... | head -c`：composite 的 shell: bash 带 -eo pipefail，
+        # 素材超限时 head 提前关闭管道会让 git 收到 SIGPIPE，整步判失败。先落盘再原地截断。
+        LIMIT=200000
+        if [ "$(wc -c < COMMIT_CONTEXT.md)" -gt "$LIMIT" ]; then
+          echo "::warning::commit 素材超过 ${LIMIT} 字节，已截掉最早的提交"
+          truncate -s "$LIMIT" COMMIT_CONTEXT.md
+        fi
+        echo "── Commit context ($(wc -c < COMMIT_CONTEXT.md) bytes, 前 40 行) ──"
+        head -n 40 COMMIT_CONTEXT.md
 
-        echo "── Commit context ($(wc -c < COMMIT_CONTEXT.md) bytes, 前 80 行) ──"
-        head -n 80 COMMIT_CONTEXT.md
+        # 稳定版：各 rc 已发布的双语说明是现成的用户视角素材；最后一个 rc 之后的提交单列。
+        # 没有双语标记的 rc（历史 git-cliff 原文）不作素材。
+        case "$TAG" in
+          *-*) exit 0 ;;
+        esac
+        LAST_RC=""
+        for rc in $(git tag -l "${TAG}-rc.*" --sort=v:refname); do
+          LAST_RC="$rc"
+          if ! gh release view "$rc" --json body -q .body > RC_BODY.md; then
+            echo "::warning::读取 ${rc} 的发布说明失败，不作素材"
+            continue
+          fi
+          NOTES=$(sed -n '/<!-- fluxdown:lang:zh -->/,$p' RC_BODY.md)
+          if [ -z "$NOTES" ]; then
+            echo "${rc}: 无双语说明，不作素材"
+            continue
+          fi
+          { echo "# ${rc} 已发布说明"; echo; printf '%s\n\n' "$NOTES"; } >> RC_NOTES.md
+        done
+        rm -f RC_BODY.md
+        if [ -n "$LAST_RC" ]; then
+          {
+            echo "# ${LAST_RC} 之后的新提交（rc 说明未覆盖）"
+            echo
+            git log --no-merges -E --invert-grep --grep="$NOISE" \
+              --format='## %s%n%b%n' "${LAST_RC}..${TAG}" -- "${PATHSPEC[@]}"
+          } >> RC_NOTES.md
+          echo "── RC notes ($(wc -c < RC_NOTES.md) bytes) ──"
+        fi
 
-    # 兜底：区间内没有符合规范的 commit 时不进 AI，直接用固定标题
-    - name: Finalize baseline notes
-      id: finalize
+    # 区间内没有任何需要说明的 commit：不进 AI，直接用固定 body
+    - name: Check material
+      id: material
       shell: bash
       run: |
-        HAS_NOTES=true
-        if [ ! -s RELEASE_NOTES.md ]; then
+        if [ -s CLIFF_NOTES.md ]; then
+          echo "has_notes=true" >> "$GITHUB_OUTPUT"
+          echo "── git-cliff raw ──"
+          cat CLIFF_NOTES.md
+        else
           echo "${{ inputs.fallback-title }}" > RELEASE_NOTES.md
-          HAS_NOTES=false
+          echo "has_notes=false" >> "$GITHUB_OUTPUT"
         fi
-        cp RELEASE_NOTES.md RELEASE_NOTES.orig.md
-        echo "has_notes=$HAS_NOTES" >> "$GITHUB_OUTPUT"
-        echo "── git-cliff raw ──"
-        cat RELEASE_NOTES.md
 
-    # ── AI 改写 ──
+    # ── AI 撰写 + 校验 ──
     # 直接调 Claude Code CLI 而非 claude-code-action：后者事件白名单不含 push，
     # tag 推送触发会立刻报 "Unsupported event type: push"。
-    # 注意：composite step 不支持 continue-on-error（元数据 schema 里没这个键，
-    # 写了会在 workflow 解析期直接报错），所以容错靠脚本内的 `|| ...` 兜住。
-    - name: Rewrite release notes with Claude
-      if: steps.finalize.outputs.has_notes == 'true'
+    - name: Write release notes with Claude
+      if: steps.material.outputs.has_notes == 'true'
       shell: bash
       env:
         CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude-token }}
         COMPONENT: ${{ inputs.component }}
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_DATE: ${{ inputs.date }}
       run: |
-        if ! npm install -g @anthropic-ai/claude-code; then
-          echo "::warning::claude-code CLI install failed — keeping git-cliff output"
-          exit 0
+        fail() {
+          echo "::error::$1"
+          {
+            echo "## ❌ 发布说明生成失败"
+            echo
+            echo "$1"
+            echo
+            echo "本次未写入任何发布说明。修好原因后在本运行页点 **Re-run failed jobs**。"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+        }
+
+        [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || fail "secret CLAUDE_CODE_OAUTH_TOKEN 为空（claude setup-token 生成后写入仓库 secrets）"
+        TAG="${INPUT_TAG:-${GITHUB_REF#refs/tags/}}"
+        VERSION="${TAG#v}"
+        DATE="${INPUT_DATE:-$(date -u +%F)}"
+        CHECK="${GITHUB_ACTION_PATH}/../../scripts/release_notes_check.py"
+
+        for i in 1 2 3; do
+          if npm install -g @anthropic-ai/claude-code; then break; fi
+          [ "$i" -lt 3 ] || fail "claude-code CLI 安装失败（npm install 3 次均失败）"
+          sleep 10
+        done
+
+        RC_MATERIAL=""
+        if [ -s RC_NOTES.md ]; then
+          RC_MATERIAL='- RC_NOTES.md：本稳定版各预览版（rc）已发布的说明（主要素材），以及最后一个 rc 之后的新提交。稳定版面向从上一个稳定版升级的用户：合并各 rc 条目并去重，同一功能在多个 rc 里迭代只写最终形态，rc 期间引入又修掉的问题不写'
         fi
 
         PROMPT=$(cat <<'EOF'
-        你是 FluxDown（多协议下载器）的发布说明作者。本次发布的组件是：__COMPONENT__
+        你是 FluxDown（多协议下载管理器）的发布说明作者。风格参照 Claude Code / Codex 的更新日志：短、具体、只讲用户能感知的变化。
+        本次发布：__VERSION__（__DATE__）；包含组件：__COMPONENT__
 
-        输入素材（都在当前目录，只读）：
-        - RELEASE_NOTES.md：git-cliff 按 Conventional Commits 聚合的原始条目（流水账，仅作线索）
-        - COMMIT_CONTEXT.md：本区间的 commit 正文与变更文件统计
-        必要时可用 Read 打开仓库里被改动的源码/文档确认改动实质。
+        素材（都在当前目录，只读）：
+        - CLIFF_NOTES.md：git-cliff 按 commit 类型聚合的标题（流水账，只作线索）
+        - COMMIT_CONTEXT.md：变更文件统计 + commit 标题与正文（已排除 docs/test/ci/style/chore）；文件较长时用 Read 的 offset/limit 分段读完
+        __RC_MATERIAL__
+        必要时用 Read / Grep 查看仓库源码与界面文案（assets/i18n/zh.json、assets/i18n/en.json），确认改动实质与界面上的实际叫法。
 
-        任务：撰写一份**面向最终用户**的发布说明，覆盖写回 RELEASE_NOTES.md。
+        任务：撰写面向最终用户的发布说明，写入 RELEASE_NOTES.md（不存在就新建；已存在就在其基础上修正）。只改这一个文件。
 
-        写作要求：
-        - 讲「用户能感知到什么」，不是「改了哪个函数/文件」。每条从使用者视角描述行为变化、修好的问题、新增的能力
-        - 合并同一功能的多个 commit 为一条；纯内部重构、CI、依赖升级、格式化、测试改动一律不写（除非带来可感知的性能/体积/稳定性变化，那就写结果而非过程）
-        - 不出现 commit hash、分支名、commit 类型前缀（feat:/fix:）、*(scope)* 标记
-        - 只写素材支持的事实，绝不臆造功能；拿不准的宁可略去
-        - 条目数量以信息密度为准，宁少勿凑数；重要的排前面
-        - 若本版本有破坏性变更或需要用户手动操作（改配置、重新登录、数据迁移），必须单列 "### ⚠️ 注意事项" 分组置顶说明
+        取舍（读者是使用 FluxDown 的人：桌面 / 移动端用户、自建 headless 服务器与 NAS 的用户、经 API 对接的集成方、插件作者）：
+        - 写：新能力、行为变化、修好的问题、明显可感知的性能 / 稳定性提升（写结果，如「大批量建任务更快」）
+        - 写：对接与部署变化——REST / aria2 / MCP 接口、CLI 参数、headless 环境变量、Docker / NAS / OpenWrt LuCI 的变化，按性质放进新功能 / 改进 / 问题修复
+        - 写，但只放进最后的「开发者」分组：插件开发接口变化（manifest 字段、插件设置声明、视图协议、贡献点等），只有插件作者关心
+        - 不写：
+          · 只影响官网（website-v2/、官网下载页 / 定价页 / 推荐区 / 统计）而客户端无变化的改动
+          · 没有明显体感的内部改动：重试 / 限频策略、渲染或重组优化、日志与诊断内部改进、缓存、连接池等
+          · 发行渠道与合规类说明：商店版功能裁剪、签名 / 公证、安装器内部加固
+          · 重构、测试、CI、构建与打包脚本、依赖升级、文档、翻译工具、仓库内部规范（.omp/）
+          · 本区间内引入又修掉的问题（用户从未遇到过）
+        - 同一功能的多个 commit 合并为一条；只写素材支持的事实，绝不臆造；拿不准就略去
+        - 重要的排前面；宁少勿凑数
 
-        输出文件格式（严格遵守；无代码块围栏、无任何额外说明文字）：
+        条目写法：
+        - 一条一句话：中文不超过 50 字，英文不超过 30 个词
+        - 中文以动词或功能名开头（「新增…」「修复…」「…支持…」）；英文用 Added / Fixed / Improved 等动词开头
+        - 点名用户找得到的入口（设置项、菜单、页面），用界面上的实际叫法
+        - 只涉及某个平台时加前缀，如「Windows：」「Android：」「Web 控制台：」/ "Windows: "
+        - 不写实现细节（函数、模块、协议字段、内部参数与数值）、commit hash、commit 类型前缀、*(scope)* 标记、PR 号
+
+        输出格式（严格遵守，脚本逐行校验，不通过会退回重写；无代码块围栏、无任何额外文字）：
 
         <!-- fluxdown:lang:zh -->
-        ## <版本标题> - <YYYY-MM-DD>
+        ## __VERSION__ - __DATE__
 
         ### 🚀 新功能
         - ...
@@ -174,7 +251,7 @@ runs:
         - ...
 
         <!-- fluxdown:lang:en -->
-        ## <version title> - <YYYY-MM-DD>
+        ## __VERSION__ - __DATE__
 
         ### 🚀 Features
         - ...
@@ -182,32 +259,58 @@ runs:
         ### 🐛 Bug Fixes
         - ...
 
-        格式硬约束（官网 changelog 页按此解析，违反会渲染错乱）：
-        - 两个语言区块内容一一对应，只有语言不同
-        - 区块内只允许 "## " 标题、"### " 分组、"- " 条目三种行首；不用嵌套列表、表格、引用块
-        - 分组按需选用（新功能 / 问题修复 / 性能优化 / 注意事项 等），没有内容的分组不要出现
-        - 版本号与日期取自 RELEASE_NOTES.md 原有的 "## [x.y.z] - 日期" 行
-        - 专有名词与代码标识（HLS、DASH、aria2、BitTorrent、UniFFI、Content-Disposition、`--flag` 等）中英文区块均原样保留
-        - 只修改 RELEASE_NOTES.md，不改动任何其他文件
+        格式硬约束：
+        - 两个区块的版本标题行一字不差地写成 "## __VERSION__ - __DATE__"
+        - 分组只能从下列五个中选，按下列顺序排列，没有内容的分组不出现：
+          "### ⚠️ 注意事项" / "### ⚠️ Important"：破坏性变更或需要用户手动操作（改配置、重新登录、数据迁移）
+          "### 🚀 新功能" / "### 🚀 Features"
+          "### ✨ 改进" / "### ✨ Improvements"：已有功能更好用、更快、更稳
+          "### 🐛 问题修复" / "### 🐛 Bug Fixes"
+          "### 🧩 开发者" / "### 🧩 Developers"：只放插件开发接口变化
+        - 中英文区块分组一一对应、每组条目数相同、条目内容一一对应，只有语言不同
+        - 区块内只允许 "### " 分组行、"- " 条目行与空行；不用嵌套列表、表格、引用、代码块
+        - 英文区块不得出现中文字符或全角标点；专有名词与代码标识（HLS、aria2、BitTorrent、`--flag` 等）两种语言都原样保留
         EOF
         )
-        PROMPT="${PROMPT//__COMPONENT__/$COMPONENT}"
+        # 赋值不加外层引号、替换串加引号：bash 5.2 起 patsub_replacement 默认开启，未加引号的替换串里
+        # & 会被替换成匹配文本；外层也加引号时 bash < 5.2 会把内层引号原样留下
+        PROMPT=${PROMPT//__RC_MATERIAL__/"$RC_MATERIAL"}
+        PROMPT=${PROMPT//__COMPONENT__/"$COMPONENT"}
+        PROMPT=${PROMPT//__VERSION__/"$VERSION"}
+        PROMPT=${PROMPT//__DATE__/"$DATE"}
 
-        claude -p "$PROMPT" --allowedTools "Read,Write,Edit,Glob,Grep" \
-          || echo "::warning::Claude rewrite failed — next step falls back to git-cliff output"
+        FEEDBACK=""
+        for attempt in 1 2 3; do
+          echo "::group::Claude 撰写（第 ${attempt} 轮）"
+          # 固定 Sonnet：不随订阅默认模型（Opus / 额度降级）漂移，归纳与格式遵循足够且更快
+          if claude -p "${PROMPT}${FEEDBACK}" --model sonnet --allowedTools "Read,Write,Edit,Glob,Grep"; then
+            STATUS=0
+          else
+            STATUS=$?
+          fi
+          echo "::endgroup::"
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::warning::Claude 第 ${attempt} 轮退出码 ${STATUS}"
+            sleep 15
+            continue
+          fi
+          if python3 "$CHECK" RELEASE_NOTES.md --version "$VERSION" --date "$DATE" > CHECK.txt; then
+            echo "AI-authored bilingual notes passed validation (attempt ${attempt})"
+            rm -f CHECK.txt
+            exit 0
+          fi
+          echo "::warning::第 ${attempt} 轮发布说明未通过校验"
+          cat CHECK.txt
+          FEEDBACK="$(printf '\n\n上一轮写出的 RELEASE_NOTES.md 未通过格式校验，问题如下。在该文件基础上逐条修正，其余要求不变：\n%s' "$(cat CHECK.txt)")"
+        done
+        if [ -s CHECK.txt ]; then
+          fail "3 轮生成均未通过格式校验，最后一轮问题：$(tr '\n' ' ' < CHECK.txt)"
+        fi
+        fail "Claude 3 轮均执行失败（认证失效、额度或服务不可用，详见本步日志）"
 
-    # 校验：缺少双语标记说明 AI 跑偏或失败，回退 cliff 原文
-    - name: Validate notes
-      if: steps.finalize.outputs.has_notes == 'true'
+    - name: Show release notes
       shell: bash
       run: |
-        if grep -q '<!-- fluxdown:lang:zh -->' RELEASE_NOTES.md \
-          && grep -q '<!-- fluxdown:lang:en -->' RELEASE_NOTES.md; then
-          echo "AI-authored bilingual notes OK"
-        else
-          echo "::warning::Rewritten notes missing language markers — falling back to git-cliff output"
-          cp RELEASE_NOTES.orig.md RELEASE_NOTES.md
-        fi
-        rm -f RELEASE_NOTES.orig.md COMMIT_CONTEXT.md
+        rm -f CLIFF_NOTES.md COMMIT_CONTEXT.md RC_NOTES.md CHECK.txt
         echo "── Final release notes ──"
         cat RELEASE_NOTES.md

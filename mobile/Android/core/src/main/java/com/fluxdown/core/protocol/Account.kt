@@ -132,6 +132,8 @@ data class CloudUser(
     val membershipOrdinal: Long? = null,
     /** 旧版云端不下发 → null（视为未知，按已设置处理）。 */
     val hasPassword: Boolean? = null,
+    /** 自定义头像的绝对 URL（agent 已按云端服务地址解析）；null / 缺省 = 无头像，回退首字母。 */
+    val avatarUrl: String? = null,
 ) {
     companion object {
         /** `id` / `email` 缺失视为非法（null）；其余字段缺省宽松。 */
@@ -150,6 +152,7 @@ data class CloudUser(
                 originIdChanged = v.bool("originIdChanged"),
                 membershipOrdinal = v.longOrNull("membershipOrdinal"),
                 hasPassword = v["hasPassword"].boolOrNull,
+                avatarUrl = v.strOrNull("avatarUrl")?.takeIf { it.isNotBlank() },
             )
         }
     }
@@ -355,6 +358,25 @@ data class ChangeOriginIdParams(
     fun toJson(): JsonValue = jsonObject("originId" to originId)
 }
 
+/** 头像位图解码的长边上限（agent 上传的图 ≤ 256px，这里再兜一层）。 */
+const val AVATAR_DECODE_MAX_PX: Int = 256
+
+/** `agent.profile.setAvatar` 源图片解码前的字节上限（同 `fluxdown_protocol::AVATAR_SOURCE_MAX_BYTES`）。 */
+const val AVATAR_SOURCE_MAX_BYTES: Int = 10 * 1024 * 1024
+
+/**
+ * 头像裁剪框（镜像 `fluxdown_protocol::AvatarCrop`），坐标系 = 按 EXIF 摆正后的源图（宽 W、高 H、短边 S）：
+ * [x] = 左边像素 / W，[y] = 上边像素 / H，[size] = 边长像素 / S。合法：x、y ∈ [0, 1)，size ∈ (0, 1]。
+ */
+data class AvatarCrop(val x: Double, val y: Double, val size: Double) {
+    fun toJson(): JsonValue = jsonObject("x" to x, "y" to y, "size" to size)
+}
+
+/** `agent.profile.setAvatar` 参数：[data] = 原始图片字节的标准 base64（无换行）；[crop] 缺省 = 居中最大正方形（不输出 `crop` 键）。 */
+data class ProfileAvatarSetParams(val data: String, val crop: AvatarCrop? = null) {
+    fun toJson(): JsonValue = jsonObjectOmitNulls("data" to data, "crop" to crop?.toJson())
+}
+
 data class ChangeNicknameParams(
     /** 1–32 字符（服务端 trim 后校验）。 */
     val nickname: String,
@@ -484,6 +506,33 @@ object AccountRules {
         return name.substring(0, if (end == BreakIterator.DONE) name.length else end).uppercase(Locale.ROOT)
     }
 
+    // ── 头像 ──
+
+    /** 头像更换 / 移除失败的归类，决定提示文案（`accountAvatarInvalid` / `accountAvatarUnavailable` / `accountAvatarFailed`）。 */
+    enum class AvatarFailure { Invalid, Unavailable, Other }
+
+    /**
+     * 头像操作失败 → 归类。`storageUnavailable`（云端对象存储未开）→ [AvatarFailure.Unavailable]；
+     * 无 reason 的 `invalidArgument`（图片不可解码 / 过大 / base64 非法，`field = "data"`，桥接层不带 field）→ [AvatarFailure.Invalid]。
+     */
+    fun avatarFailure(error: HostException): AvatarFailure = when {
+        error.reason == "storageUnavailable" -> AvatarFailure.Unavailable
+        error.reason == null && error.code == HostErrorCode.InvalidArgument -> AvatarFailure.Invalid
+        else -> AvatarFailure.Other
+    }
+
+    /** 源图片字节数是否超过 [AVATAR_SOURCE_MAX_BYTES]；未知大小（< 0）按未超限，由读取阶段的上限再兜底。 */
+    fun isAvatarSourceTooLarge(sizeBytes: Long): Boolean = sizeBytes > AVATAR_SOURCE_MAX_BYTES
+
+    /** 头像位图解码的 `inSampleSize`：最小的 2 的幂，使长边缩小后 ≤ [targetPx]；尺寸非法返回 1。 */
+    fun avatarSampleSize(width: Int, height: Int, targetPx: Int = AVATAR_DECODE_MAX_PX): Int {
+        val longest = max(width, height)
+        if (longest <= 0 || targetPx <= 0) return 1
+        var sample = 1
+        while (longest / sample > targetPx) sample = sample shl 1
+        return sample
+    }
+
     // ── Origin ID ──
 
     /** Origin ID 一次性修改：权益 `originIdEdit == true` 且尚未改过。 */
@@ -600,6 +649,9 @@ object AccountRules {
         "remoteTaskGone" -> "errReasonRemoteTaskGone"
         "taskDeviceMismatch" -> "errReasonTaskDeviceMismatch"
         "saveDirUnavailable" -> "errReasonSaveDirUnavailable"
+        "syncInvalidHeaders" -> "errReasonSyncInvalidHeaders"
+        "syncCredentialRequired" -> "errReasonSyncCredentialRequired"
+        "syncFeatureMissing" -> "errReasonSyncFeatureMissing"
         else -> null
     }
 

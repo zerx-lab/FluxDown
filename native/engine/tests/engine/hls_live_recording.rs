@@ -418,6 +418,7 @@ async fn assert_live_delete(delete_files: bool, fail_plan: bool) {
     );
     manager.shutdown().await;
     drop(manager);
+    db.close().await;
     drop(db);
     tokio::fs::remove_dir_all(&work_dir)
         .await

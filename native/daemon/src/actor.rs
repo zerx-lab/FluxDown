@@ -3173,6 +3173,10 @@ fn now_unix_secs() -> i64 {
 }
 
 async fn cdn_reports_peek(engine: &mut Engine) -> Result<ActorResult, ActorError> {
+    // CDN 加速网络关闭：不出租约（关闭时已清空待上传数据）。
+    if !fluxdown_engine::cdn::crowd_enabled() {
+        return Ok(ActorResult::CdnLease(None));
+    }
     if let Some(raw) = engine
         .db
         .peek_cdn_report_lease()
@@ -3563,6 +3567,12 @@ async fn apply_live_config<'a>(
             .and_then(|value| value.parse::<i32>().ok())
     {
         engine.manager.set_auto_max_connections(value);
+    }
+    if keys.contains(&"cdn_crowd_enabled") {
+        engine.manager.set_cdn_crowd_enabled(
+            all.get("cdn_crowd_enabled")
+                .is_none_or(|value| matches!(value.as_str(), "true" | "1")),
+        );
     }
     if keys.contains(&"cdn_multi_enabled") {
         engine.manager.set_cdn_multi_enabled(
@@ -4968,9 +4978,10 @@ mod tests {
         drop(listener);
         drop(service);
         drop(db);
-        tokio::fs::remove_dir_all(dir)
-            .await
-            .expect("remove test dir");
+        // Windows may still hold engine files briefly after shutdown; cleanup is best-effort.
+        if let Err(error) = tokio::fs::remove_dir_all(dir).await {
+            eprintln!("actor redownload test directory removal failed: {error}");
+        }
 
         if worker_finishes {
             let RpcResponse::Success(response) = response else {

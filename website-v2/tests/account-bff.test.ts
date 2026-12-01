@@ -85,7 +85,7 @@ function call(
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  return handleAccountRequest(request, path, jar, "203.0.113.7");
+  return handleAccountRequest(request, path.split("?")[0] ?? path, jar, "203.0.113.7");
 }
 
 const signedIn = () => new Jar({ [ACCESS_COOKIE]: "at-0", [REFRESH_COOKIE]: "rt-0", [SIGNED_IN_COOKIE]: "1" });
@@ -130,6 +130,21 @@ test("login: server injects the web device, writes HttpOnly session cookies and 
   expect(jar.store.get(REFRESH_COOKIE)?.options).toMatchObject({ httpOnly: true, sameSite: "strict", path: "/api/account" });
   expect(jar.store.get(ACCESS_COOKIE)?.options?.maxAge).toBe(840);
   expect(jar.store.get(SIGNED_IN_COOKIE)?.options).toMatchObject({ httpOnly: false, path: "/" });
+});
+
+test("trafficSource: register/verify and code/login carry a valid fd_src slug and drop an invalid one", async () => {
+  reply = () => Response.json(AUTH(1));
+  for (const path of ["register/verify", "code/login"]) {
+    seen = [];
+    await call(path, { method: "POST", jar: new Jar({ fd_src: "partner-a" }), body: { email: "a@example.com", code: "123456" } });
+    expect((seen[0]?.body as Record<string, string>).trafficSource).toBe("partner-a");
+    seen = [];
+    await call(path, { method: "POST", jar: new Jar({ fd_src: "Bad Slug" }), body: { email: "a@example.com", code: "123456" } });
+    expect(seen[0]?.body).not.toHaveProperty("trafficSource");
+    seen = [];
+    await call(path, { method: "POST", body: { email: "a@example.com", code: "123456", trafficSource: "spoofed" } });
+    expect(seen[0]?.body).not.toHaveProperty("trafficSource");
+  }
 });
 
 test("login: a new browser gets the verify step and keeps the same device id for login/verify", async () => {
@@ -241,4 +256,31 @@ test("devices: list is trimmed and the row id is validated before deletion", asy
   const bad = await call("devices/..%2Fme", { method: "DELETE", jar: signedIn() });
   expect(bad.status).toBe(400);
   expect(seen).toHaveLength(1);
+});
+
+test("referral: lists send a fixed page size, forward the buyer search and trim rows", async () => {
+  reply = (seenCall) =>
+    seenCall.url.includes("/records")
+      ? Response.json({ total: 1, items: [{ id: "r1", buyerLabel: "A***", rewardMinor: 500, status: "paid", buyerUserId: "u9" }] })
+      : Response.json({ total: 1, items: [{ id: "c1", code: "ABCD", paidOrderCount: 2, ownerUserId: "u1" }] });
+  const codes = await call("referral/codes", { jar: signedIn() });
+  expect(await codes.json()).toEqual({ total: 1, items: [{ id: "c1", code: "ABCD", paidOrderCount: 2 }] });
+  expect(seen[0]?.url).toBe("http://cloud.test/api/v1/referral/codes?page=1&pageSize=20");
+
+  const records = await call("referral/records?page=3&pageSize=100&q=%20ann%20", { jar: signedIn() });
+  expect(await records.json()).toEqual({ total: 1, items: [{ id: "r1", buyerLabel: "A***", rewardMinor: 500, status: "paid" }] });
+  expect(seen[1]?.url).toBe("http://cloud.test/api/v1/referral/records?page=3&pageSize=20&search=ann");
+});
+
+test("referral: new codes are normalized, blank means random and malformed codes never reach upstream", async () => {
+  reply = () => Response.json({ id: "c1", code: "AB12", paidOrderCount: 0, rewardMinor: 0, createdAt: "2026-11-30T00:00:00Z" });
+  await call("referral/codes", { method: "POST", jar: signedIn(), body: { code: " ab12 " } });
+  await call("referral/codes", { method: "POST", jar: signedIn(), body: { code: "  " } });
+  expect(seen.map((c) => c.body)).toEqual([{ code: "AB12" }, {}]);
+
+  for (const code of ["AB1", "AB-12", "ABCDEFGHIJKLMNOPQ", 1234]) {
+    expect((await call("referral/codes", { method: "POST", jar: signedIn(), body: { code } })).status).toBe(400);
+  }
+  expect((await call("referral/codes/..%2Fsummary", { method: "DELETE", jar: signedIn() })).status).toBe(400);
+  expect(seen).toHaveLength(2);
 });

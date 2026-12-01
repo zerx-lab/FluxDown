@@ -36,6 +36,8 @@ export interface SettingFieldDto {
   helperLabel: string | null;
   /** Optional client-localized manifest presentation text; never changes setting values. */
   localizations?: Record<string, SettingLocalizationDto>;
+  /** 是否随云同步上云；manifest `"sync": false` 或 `password` / `folder` 控件为 false；旧 daemon 缺省 = true。 */
+  sync?: boolean;
 }
 
 export type PluginRisk = "standard" | "elevated" | "full";
@@ -216,6 +218,30 @@ export interface PluginDto {
   packageRevision?: number;
   /** 安装来源：空 / 缺省 = 公开市场 / 本机包 / 旧版安装；`private` = FluxCloud 私有商店。 */
   source?: string;
+  /**
+   * 云同步用安装来源：`market` / `private` / `local` / `dev` / `legacy`（旧版安装、来源未知）。
+   * 只有 `market` / `private`（以及市场索引有同 identity 的 `legacy`）可跨设备同步；旧 daemon 缺省。
+   */
+  origin?: PluginOrigin;
+}
+
+/** `PluginDto.origin`。 */
+export type PluginOrigin = 'market' | 'private' | 'local' | 'dev' | 'legacy';
+
+/** `daemon.plugin.removals`：用户 / 同步执行卸载留下的删除事实（identity → 卸载时刻 unix 毫秒）。 */
+export interface PluginRemovalsDto {
+  removals: Record<string, number>;
+}
+
+export interface PluginSettingRejectionDto {
+  key: string;
+  message: string;
+}
+
+/** `daemon.plugin.updateSettings` 宽松模式（`lenient: true`）的结果：合法键已写入，被拒的键逐条返回。 */
+export interface PluginSettingsUpdateResultDto {
+  ok: boolean;
+  rejected: PluginSettingRejectionDto[];
 }
 
 /** 插件平台登录请求。 */

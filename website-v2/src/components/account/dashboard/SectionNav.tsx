@@ -1,5 +1,5 @@
 import { useEffect, useRef, type CSSProperties } from "react";
-import { Bell, Crown, Laptop, LayoutDashboard, ShieldCheck, type LucideIcon } from "lucide-react";
+import { Bell, Crown, Gift, Laptop, LayoutDashboard, ShieldCheck, type LucideIcon } from "lucide-react";
 import type { AccountMessages } from "@/i18n/messages/account";
 import { SECTIONS, type Section } from "./context";
 import { sectionLink } from "./useSection";
@@ -7,6 +7,7 @@ import { sectionLink } from "./useSection";
 const ICONS: Record<Section, LucideIcon> = {
   overview: LayoutDashboard,
   membership: Crown,
+  referral: Gift,
   devices: Laptop,
   notifications: Bell,
   security: ShieldCheck,
