@@ -7,8 +7,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use fluxdown_protocol::{LinkProbeResult, LinkProbeVerdict, PendingCaptureDto};
-use fluxdown_ui_components::field_hint;
-use gpui::{App, Context, Div, SharedString, Task, Window};
+use gpui::{App, Context, SharedString, Task, Window};
 
 use super::NewDownloadView;
 use crate::{
@@ -306,17 +305,16 @@ impl NewDownloadView {
         self.sync_duplicate_hint(window, cx);
     }
 
-    /// 链接输入区下方的一行状态：探测中 / 已识别（文件名 + 大小，0 = 未知）/ 无法获取。
-    pub(super) fn render_probe_status(&self, cx: &App) -> Option<Div> {
-        let text = match &self.probe.status {
-            ProbeStatus::Idle => return None,
-            ProbeStatus::Probing => self.strings.probe_checking.clone(),
-            ProbeStatus::Found(info) => self
-                .strings
-                .format_probe_found(&info.file_name, info.total_bytes),
-            ProbeStatus::Unavailable => self.strings.probe_unavailable.clone(),
-        };
-        Some(field_hint(text, cx))
+    /// 文件卡片的说明行：探测中（带转圈）/ 大小（0 = 未知）/ 无法获取；无探测时为 `None`。
+    pub(super) fn probe_caption(&self) -> Option<(SharedString, bool)> {
+        match &self.probe.status {
+            ProbeStatus::Idle => None,
+            ProbeStatus::Probing => Some((self.strings.probe_checking.clone(), true)),
+            ProbeStatus::Found(info) => {
+                Some((self.strings.format_probe_size(info.total_bytes), false))
+            }
+            ProbeStatus::Unavailable => Some((self.strings.probe_unavailable.clone(), false)),
+        }
     }
 }
 

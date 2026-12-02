@@ -667,7 +667,7 @@ pub(crate) fn parse_timestamp_secs(value: &str) -> i64 {
 }
 
 /// 小写扩展名：最后一个 `.` 之后的部分；为空或含 `/`（点在目录名里）时视为没有扩展名。
-fn file_extension(name: &str) -> SharedString {
+pub(crate) fn file_extension(name: &str) -> SharedString {
     name.rsplit_once('.')
         .map(|(_, extension)| extension.to_ascii_lowercase())
         .filter(|extension| !extension.is_empty() && !extension.contains('/'))
