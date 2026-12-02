@@ -6,7 +6,8 @@
 //!
 //! 每个粒子系在自己的落点上（欠阻尼弹簧）：指针掠过时受径向斥力与指针速度拖拽而偏离，
 //! 近处粒子被照亮、尘埃染上主色，离开后带着余振回位。下载中有沿已点亮弧流动的光脉冲，
-//! 进度头向后甩出火花；进度走满时一道光沿整环扫过一次。
+//! 进度头向后甩出火花；观察中进度走满（下载完成）时一道光沿整环扫过一次，打开详情时的入场
+//! 填充不扫光。
 //!
 //! gpui-fast Retained Mode：动画帧只重建本视图，宿主详情页不观察它（见 `pitfalls.md`
 //! 状态层条）。进度追平、指针离开、余振衰减且任务不在下载时停止请求帧；系统「减弱动态效果」
@@ -276,6 +277,9 @@ struct RingSim {
     spark_debt: f32,
     /// 满环扫光已进行的时长。
     shimmer: Option<f32>,
+    /// 本次散布后目标进度由未满变为满（观察中完成）：显示进度追满时扫光一次。
+    /// 打开详情时已完成的任务只播入场填充，不再多扫一圈。
+    shimmer_armed: bool,
     animating: bool,
 }
 
@@ -292,6 +296,7 @@ impl RingSim {
             pointer: None,
             spark_debt: 0.,
             shimmer: None,
+            shimmer_armed: false,
             animating: false,
         }
     }
@@ -303,7 +308,14 @@ impl RingSim {
             self.sparks.clear();
             self.spark_debt = 0.;
             self.shimmer = None;
+            self.shimmer_armed = false;
             self.shown = if reduce_motion { input.progress } else { 0. };
+        } else if self
+            .input
+            .as_ref()
+            .is_some_and(|old| old.progress < FULL && input.progress >= FULL)
+        {
+            self.shimmer_armed = true;
         }
         self.input = Some(input);
         self.animating = !reduce_motion;
@@ -430,8 +442,9 @@ impl RingSim {
         if (input.progress - self.shown).abs() < PROGRESS_SNAP {
             self.shown = input.progress;
         }
-        if before < FULL && self.shown >= FULL {
+        if self.shimmer_armed && before < FULL && self.shown >= FULL {
             self.shimmer = Some(0.);
+            self.shimmer_armed = false;
         }
         self.shimmer = self
             .shimmer
@@ -737,6 +750,7 @@ fn mix(from: Hsla, to: Hsla, t: f32) -> Hsla {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn color(h: f32) -> Hsla {
         Hsla {
@@ -745,6 +759,52 @@ mod tests {
             l: 0.5,
             a: 1.,
         }
+    }
+
+    fn settle_frames(sim: &mut RingSim, input: &RingInput) -> bool {
+        let geometry = Geometry {
+            cx: 70.,
+            cy: 70.,
+            radius: 70.,
+            scale: 1.,
+        };
+        let start = Instant::now();
+        let mut shimmered = false;
+        for frame in 1..=600u32 {
+            sim.step(
+                input,
+                geometry,
+                start + Duration::from_millis(u64::from(frame) * 16),
+            );
+            shimmered |= sim.shimmer.is_some();
+        }
+        shimmered
+    }
+
+    fn input(progress: f32) -> RingInput {
+        RingInput {
+            seed: 7,
+            progress,
+            active: false,
+            slices: Vec::new(),
+            dust: color(0.9),
+        }
+    }
+
+    #[test]
+    fn shimmer_only_when_completing_while_observed() {
+        // 打开已完成任务：入场填充到满，不扫光。
+        let mut sim = RingSim::new();
+        sim.apply(input(1.), false);
+        assert!(!settle_frames(&mut sim, &input(1.)));
+        assert_eq!(sim.shown, 1.);
+
+        // 观察中由未满走到满：扫光一次。
+        let mut sim = RingSim::new();
+        sim.apply(input(0.5), false);
+        assert!(!settle_frames(&mut sim, &input(0.5)));
+        sim.apply(input(1.), false);
+        assert!(settle_frames(&mut sim, &input(1.)));
     }
 
     #[test]
