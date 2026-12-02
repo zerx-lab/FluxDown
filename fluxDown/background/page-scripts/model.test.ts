@@ -69,7 +69,6 @@ describe("parsePageScriptsIndex", () => {
 
 describe("availability", () => {
   const ok: AvailabilityEnv = {
-    userAgent: "Mozilla/5.0 Chrome/140.0.0.0 Safari/537.36",
     hasPermission: async () => true,
     userScripts: () => ({ getScripts: async () => [], getWorldConfigurations: () => [] }),
   };
@@ -83,8 +82,14 @@ describe("availability", () => {
     expect(await probeAvailability(ok)).toBe("ok");
   });
 
-  test("Chrome older than 133 is unsupported (no per-world worldId)", async () => {
-    expect(await probeAvailability({ ...ok, userAgent: "Chrome/132.0.0.0" })).toBe("browser-unsupported");
+  test("developer mode may block access to the API getter itself", async () => {
+    const env = {
+      ...ok,
+      userScripts() {
+        throw new Error("Developer mode disabled");
+      },
+    };
+    expect(await probeAvailability(env)).toBe("switch-off");
   });
 
   test("optional permission not granted", async () => {
@@ -107,13 +112,6 @@ describe("availability", () => {
 
   test("an API without getWorldConfigurations cannot isolate plugins", async () => {
     expect(await probeAvailability({ ...ok, userScripts: () => ({ getScripts: async () => [] }) })).toBe("browser-unsupported");
-  });
-
-  test("Firefox: permission is the only gate", async () => {
-    expect(await probeAvailability({ ...ok, userAgent: "Mozilla/5.0 Firefox/140.0" })).toBe("ok");
-    expect(await probeAvailability({ ...ok, userAgent: "Mozilla/5.0 Firefox/140.0", hasPermission: async () => false })).toBe(
-      "permission-missing",
-    );
   });
 });
 

@@ -10,14 +10,11 @@ export function chromeMajorVersion(userAgent: string): number | null {
   return match ? Number(match[1]) : null;
 }
 
-/** per-world worldId 的最低 Chrome 版本（契约：Chrome ≥133；Firefox ≥136 由 strict_min_version 140 保证）。 */
-export const MIN_CHROME_FOR_WORLD_ID = 133;
 /** Chrome 138 起 userScripts 用扩展详情页的「允许用户脚本」开关，之前是开发者模式。 */
 export const CHROME_USER_SCRIPTS_TOGGLE_VERSION = 138;
 
 /** 可注入的探测环境（测试用）。 */
 export interface AvailabilityEnv {
-  userAgent: string;
   hasPermission(): Promise<boolean>;
   /** `browser.userScripts`；Chrome 138+ 开关未开时为 undefined。 */
   userScripts(): UserScriptsProbe | undefined;
@@ -29,26 +26,20 @@ export interface UserScriptsProbe {
 }
 
 export async function probeAvailability(env: AvailabilityEnv): Promise<PageScriptsAvailability> {
-  const chrome = chromeMajorVersion(env.userAgent);
-  if (chrome !== null && chrome < MIN_CHROME_FOR_WORLD_ID) return "browser-unsupported";
   if (!(await env.hasPermission())) return "permission-missing";
-  const api = env.userScripts();
-  if (!api) return "switch-off";
   try {
+    const api = env.userScripts();
+    if (!api) return "switch-off";
     await api.getScripts();
+    // Chromium 衍生浏览器报告的版本不一定对应实际提供的隔离接口。
+    return typeof api.getWorldConfigurations === "function" ? "ok" : "browser-unsupported";
   } catch {
     // Chrome <138 开发者模式未开、138+ 开关未开时调用会抛错。
     return "switch-off";
   }
-  // Chrome 133+ / Firefox 136+ 才有 per-world API；缺失即无法按插件隔离。
-  if (typeof api.getWorldConfigurations !== "function") return "browser-unsupported";
-  return "ok";
 }
 
 export const browserAvailabilityEnv: AvailabilityEnv = {
-  get userAgent() {
-    return navigator.userAgent;
-  },
   hasPermission: async () => {
     try {
       return await browser.permissions.contains({ permissions: ["userScripts"] });
