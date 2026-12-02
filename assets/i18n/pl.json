@@ -483,7 +483,7 @@
   "taskErrorPostOnlyResume": "To zadanie zostało rozpoczęte przez żądanie POST w przeglądarce i nie może być wznawiane ani powtarzane. Uruchom je ponownie w przeglądarce (tylko POST).",
   "configuredThreads": "Liczba wątków",
   "activeSegments": "Aktywne segmenty",
-  "renameOptional": "Zmień nazwę (opcjonalnie, automatyczne wykrywanie, jeśli pole jest puste)",
+  "renameOptional": "Zmień nazwę",
   "autoDetectFilename": "Automatyczne wykrycie nazwy pliku",
   "filenameOptional": "Nazwa pliku (automatyczne wykrycie, jeśli pusta)",
   "fromBrowserExtension": "Żądanie pobrania z rozszerzenia przeglądarki",

@@ -439,7 +439,7 @@
   "taskErrorPostOnlyResume": "Bu görev bir tarayıcı POST isteğiyle başlatıldı ve sürdürülemez veya yeniden denenemez. Tarayıcıdan yeniden başlatın (yalnızca POST).",
   "configuredThreads": "İş parçacığı sayısı",
   "activeSegments": "Etkin parçalar",
-  "renameOptional": "Yeniden adlandır (isteğe bağlı, boşsa otomatik algılanır)",
+  "renameOptional": "Yeniden adlandır",
   "autoDetectFilename": "Dosya adını otomatik algıla",
   "filenameOptional": "Dosya adı (boşsa otomatik algılanır)",
   "fromBrowserExtension": "Tarayıcı uzantısından indirme isteği",

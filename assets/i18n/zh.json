@@ -486,7 +486,7 @@
   "taskErrorPostOnlyResume": "该任务需由浏览器重新发起（仅支持 POST），无法继续或重试。",
   "configuredThreads": "线程数",
   "activeSegments": "活跃分段",
-  "renameOptional": "重命名（可选，留空自动识别）",
+  "renameOptional": "重命名",
   "autoDetectFilename": "自动识别文件名",
   "filenameOptional": "文件名（留空自动识别）",
   "fromBrowserExtension": "来自浏览器扩展的下载请求",

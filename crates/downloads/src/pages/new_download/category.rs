@@ -122,20 +122,20 @@ impl NewDownloadView {
         cx.notify();
     }
 
-    /// 按当前输入预测分类目录：文件名取重命名框（批量时隐藏，不取），否则第一条链接已识别的
-    /// 文件名（`out=` / 捕获名），否则空串（交给 URL 末段回退）；URL 取第一条。
+    /// 预测分类目录时优先使用文件名输入框，再取探测名或链接的 `out=` / 捕获名。
+    /// 批量只看第一条链接；无文件名时由路由按 URL 末段回退。
     fn predict_category_dir(&self, cx: &App) -> Option<String> {
         let route = self.context.category_route.as_ref()?;
         let first = self.entries.first();
-        let rename = if self.is_batch() {
-            String::new()
+        let batch = self.is_batch();
+        let value = (!batch).then(|| self.rename.read(cx).value());
+        let rename = value.as_deref().unwrap_or_default().trim();
+        let name = if !rename.is_empty() {
+            rename
+        } else if !batch {
+            self.probe.file_name(&self.entries)
         } else {
-            self.rename.read(cx).value().trim().to_owned()
-        };
-        let name = if rename.is_empty() {
             first.map_or("", |entry| entry.file_name.as_str())
-        } else {
-            rename.as_str()
         };
         let url = first.map_or("", |entry| entry.url.as_str());
         predict_save_dir(route, name, url).map(str::to_owned)

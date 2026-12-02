@@ -146,7 +146,7 @@ Paste one URL per line (HTTP, FTP, magnet). The top-right counter shows how many
 | **Seed local files** | Create a torrent from files you already have and seed it. |
 | **Import TXT file** | Reads URLs from a text file into the box. |
 | **Save Directory** | Left dropdown: **Auto** (picks a category folder by file type), **No category**, or a specific category. Then the folder path and **Browse**, which lists folders on the **server**, not on your computer. Recent folders are remembered if enabled under **Settings -> Download**. |
-| **Rename** | Single URL only; leave empty to detect the name. |
+| **Rename** | For a single URL, edit the detected filename directly. Clear the field to use automatic naming again. |
 | **Threads** | **Auto**, 4, 8, 16, 32, 64, or **Custom**. |
 
 `Ctrl+Enter` (`Cmd+Enter`) submits the dialog.

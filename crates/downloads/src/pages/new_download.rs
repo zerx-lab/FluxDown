@@ -14,7 +14,7 @@ mod url_rule;
 use duplicate::DuplicateHint;
 use fluxdown_ui_components::toast;
 use hints::HintAutofill;
-use probe::LinkProbe;
+use probe::{LinkProbe, RenameEdit};
 
 use std::{
     cell::Cell,
@@ -24,7 +24,6 @@ use std::{
     time::Duration,
 };
 
-use super::download_name::DownloadName;
 use crate::{
     components::{
         selection_bar::{batch_link_info_text, save_task_info, task_info_header},
@@ -67,9 +66,8 @@ use fluxdown_protocol::{
     AgentSnapshot, CloudDevice, LinkDeviceInfo, PendingCaptureDto, QueueDto, SiteAuthCredentialDto,
 };
 use fluxdown_ui_components::{
-    ControlExt as _, FluxIcon, IconControlExt as _, check_row, field_error, field_hint,
-    field_label, form, form_field, form_gap, form_row, input_with_action, option_group, option_row,
-    tooltip_view,
+    ControlExt as _, FluxIcon, IconControlExt as _, field_error, field_hint, field_label, form,
+    form_field, form_gap, form_row, input_with_action, option_group, option_row, tooltip_view,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
@@ -342,7 +340,7 @@ pub struct NewDownloadView {
     threads: ThreadChoice,
     custom_threads: Entity<InputState>,
     rename: Entity<InputState>,
-    download_name: DownloadName,
+    rename_edit: RenameEdit,
     advanced_open: bool,
     http_user: Entity<InputState>,
     http_password: Entity<InputState>,
@@ -464,7 +462,7 @@ impl NewDownloadView {
         let mut this = Self {
             threads: ThreadChoice::from_segments(context.segments),
             rename,
-            download_name: DownloadName::default(),
+            rename_edit: RenameEdit::Automatic(SharedString::default()),
             http_user: Self::input(strings.http_auth_user.clone(), window, cx),
             referrer: Self::input(strings.referrer_placeholder.clone(), window, cx),
             referrer_filled: None,
@@ -472,7 +470,7 @@ impl NewDownloadView {
             custom_proxy: Self::input(strings.proxy_placeholder.clone(), window, cx),
             user_agent: Self::input(strings.user_agent_desc.clone(), window, cx),
             checksum: Self::input(strings.checksum_placeholder.clone(), window, cx),
-            probe: LinkProbe::new(strings.rename_placeholder.clone()),
+            probe: LinkProbe::new(),
             duplicate_hint: DuplicateHint::new(duplicate_scope),
             strings,
             translator: translator.clone(),
@@ -562,7 +560,6 @@ impl NewDownloadView {
             &self.save_dir,
             &self.remote_save_dir,
             &self.custom_threads,
-            &self.rename,
             &self.referrer,
         ] {
             cx.subscribe_in(
@@ -590,15 +587,15 @@ impl NewDownloadView {
             },
         )
         .detach();
-        // 重命名框是自动分类的预测输入之一；探测预填走 `set_value`（不发 Change），由探测同步处理。
+        // Programmatic suggestions use `set_value`, which does not emit Change.
         cx.subscribe_in(
             &self.rename,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::Change = event {
-                    this.sync_category(window, cx);
-                    this.sync_duplicate_hint(window, cx);
-                }
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.rename_changed(window, cx),
+                InputEvent::Blur => this.rename_blurred(window, cx),
+                InputEvent::PressEnter { shift: false, .. } => this.submit(false, None, window, cx),
+                _ => {}
             },
         )
         .detach();
@@ -633,14 +630,11 @@ impl NewDownloadView {
 
     /// 按当前语言重设全部输入框占位（打开表单时语言可能尚未从偏好恢复）。
     fn refresh_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 占位随探测结果：探测名只作提示，语言切换时不能把它重置回默认文案。
-        let rename_placeholder = self.rename_placeholder();
-        self.probe.set_placeholder(rename_placeholder.clone());
         let strings = &self.strings;
         let inputs = [
             (&self.save_dir, &strings.save_dir_placeholder),
             (&self.custom_threads, &strings.threads_custom_hint),
-            (&self.rename, &rename_placeholder),
+            (&self.rename, &strings.rename_placeholder),
             (&self.http_user, &strings.http_auth_user),
             (&self.http_password, &strings.http_auth_password),
             (&self.custom_proxy, &strings.proxy_placeholder),
@@ -2233,34 +2227,9 @@ impl NewDownloadView {
         if self.is_batch() {
             return None;
         }
-        let this = cx.weak_entity();
-        let auto = check_row(
-            "new-download-auto-name",
-            self.download_name.is_auto(),
-            self.strings.name_auto.clone(),
-            move |checked, window, cx| {
-                let Ok(()) = this.update(cx, |this, cx| {
-                    this.set_auto_name(checked, window, cx);
-                }) else {
-                    return;
-                };
-            },
-            cx,
-        )
-        .flex_none();
         Some(form_field(
             self.strings.rename.clone(),
-            h_flex()
-                .w_full()
-                .gap(active_theme(cx).tokens().spacing.sm)
-                .child(
-                    Input::new(&self.rename)
-                        .control(cx)
-                        .flex_1()
-                        .min_w_0()
-                        .disabled(self.download_name.is_auto()),
-                )
-                .child(auto),
+            Input::new(&self.rename).control(cx).w_full().min_w_0(),
             None,
             cx,
         ))

@@ -486,7 +486,7 @@
   "taskErrorPostOnlyResume": "This task was started by a browser POST request and can't be resumed or retried. Start it again from the browser (POST only).",
   "configuredThreads": "Thread count",
   "activeSegments": "Active segments",
-  "renameOptional": "Rename (optional, auto-detect if empty)",
+  "renameOptional": "Rename",
   "autoDetectFilename": "Auto-detect filename",
   "filenameOptional": "Filename (auto-detect if empty)",
   "fromBrowserExtension": "Download request from browser extension",
