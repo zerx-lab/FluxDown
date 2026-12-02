@@ -1,4 +1,5 @@
 // 来源构成计算（纯函数）。镜像 crates/downloads/src/model/source_composition.rs，两端算法必须保持一致。
+// 只列有字节的来源：没用上的路径（含被加速完全覆盖的源站）不出现在图例里。
 
 import type { TaskProtocol } from './task'
 
@@ -45,14 +46,16 @@ export function composeSources(protocol: TaskProtocol, downloadedRaw: number, by
   }
   const scaledAccel = cdn + proxy + nic
   const origin = downloaded - scaledAccel
-  const http = protocol === 'http'
-  const slices: SourceSlice[] = [{ kind: 'origin', bytes: origin, fraction: origin / downloaded }]
-  const push = (kind: SourceKind, b: number) => {
-    if (http || b > 0) slices.push({ kind, bytes: b, fraction: b / downloaded })
-  }
-  push('cdn', cdn)
-  push('proxy', proxy)
-  push('nic', nic)
+  const slices: SourceSlice[] = (
+    [
+      ['origin', origin],
+      ['cdn', cdn],
+      ['proxy', proxy],
+      ['nic', nic],
+    ] as const
+  )
+    .filter(([, b]) => b > 0)
+    .map(([kind, b]) => ({ kind, bytes: b, fraction: b / downloaded }))
   return { empty: false, downloaded, slices, acceleratedShare: scaledAccel / downloaded, p2p: false }
 }
 

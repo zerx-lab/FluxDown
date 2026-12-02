@@ -161,7 +161,7 @@ internal fun GeneralTab(modelOf: () -> DetailModel?) {
     )
 }
 
-/** 来源构成：源站 = 已下载 − (CDN + 代理 + 多网卡)；BT / eD2K 全部来自 P2P。 */
+/** 来源构成：源站 = 已下载 − (CDN + 代理 + 多网卡)；BT / eD2K 全部来自 P2P；只列有字节的来源。 */
 @Composable
 private fun SourcesCard(task: Task, modifier: Modifier) {
     val c = FluxTheme.colors
@@ -177,7 +177,7 @@ private fun SourcesCard(task: Task, modifier: Modifier) {
             Triple(str(R.string.sourceCdn), c.mint, src.cdn),
             Triple(str(R.string.sourceProxy), c.amber, src.proxy),
             Triple(str(R.string.sourceNic), c.violet, src.nic),
-        )
+        ).filter { it.third > 0 }
     }
     val slices = rows.map { DonutSlice(it.third.toFloat(), it.second, it.first) }
     val accelShare = if (downloaded > 0) (src.total.toDouble() / downloaded).coerceIn(0.0, 1.0) else 0.0
