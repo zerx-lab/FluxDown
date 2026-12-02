@@ -43,6 +43,7 @@ export function PanelApp(props: { host: HTMLElement }): JSX.Element | null {
   const [dragLeft, setDragLeft] = useState<number | null>(null);
   const dotRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const [selectionSlot, setSelectionSlot] = useState<HTMLSpanElement | null>(null);
   const drag = useRef({ active: false, moved: 0, startX: 0, startY: 0, startLeft: 0, startTop: 0, didDrag: false });
 
   // PageConfig：自己拉取并跟随 pageConfigChanged（不在内容脚本里加载完整 settings）
@@ -218,6 +219,7 @@ export function PanelApp(props: { host: HTMLElement }): JSX.Element | null {
           <Icon name="logo" size={16} class="logo" />
           <span class="title">FluxDown</span>
           <span class="resource-count">{count > 0 ? `${count} ${t("panel.resources")}` : ""}</span>
+          <span ref={setSelectionSlot} />
           <IconButton
             icon="trash"
             label={t("panel.clearResourcesTitle")}
@@ -227,7 +229,9 @@ export function PanelApp(props: { host: HTMLElement }): JSX.Element | null {
           <IconButton icon="eyeOff" label={t("panel.hideDot")} size={14} onClick={hideDot} />
           <IconButton icon="close" label={t("panel.collapse")} size={14} onClick={() => setOpen(false)} />
         </div>
-        <div class="panel-body">{open ? <ResourceList view={view} density="compact" showSearch={false} /> : null}</div>
+        <div class="panel-body">
+          {open ? <ResourceList view={view} density="compact" showSearch={false} selectionSlot={selectionSlot} /> : null}
+        </div>
       </div>
       <ToastHost />
     </>
