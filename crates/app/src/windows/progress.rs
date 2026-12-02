@@ -3,7 +3,7 @@
 //! 开关时机由 [`crate::progress_windows`] 与 [`crate::completion_windows`] 决定。
 //!
 //! - macOS：自动进度面板不激活应用，但允许点按激活；完成窗口保持非激活。
-//! - Windows：仅完成窗口使用 `WindowKind::PopUp`（`WS_EX_TOPMOST`）。
+//! - Windows：自动进度窗首次显示时升到普通窗口前面，键盘焦点留给当前应用。
 //! - Linux X11：PopUp 是不能拖动的 override-redirect 窗口；保持普通窗口，完成时请求注意。
 
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
@@ -101,7 +101,7 @@ fn open_window(
     options.is_minimizable = true;
     WindowRegistry::restore_bounds(RememberedWindow::Progress, &mut options, min_size, cx);
     options.focus = false;
-    if cfg!(target_os = "macos") && completed.is_none() {
+    if cfg!(any(target_os = "macos", windows)) && completed.is_none() {
         options.kind = WindowKind::Floating;
     } else if completed.is_some() && cfg!(any(target_os = "macos", target_os = "windows")) {
         options.kind = WindowKind::PopUp;

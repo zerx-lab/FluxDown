@@ -478,6 +478,9 @@ fn open_with(cx: &mut App, context: NewDownloadContext, captures: Vec<PendingCap
         .is_some_and(|snapshot| snapshot.daemon_connected);
     let title = translator.read(cx).text(keys::NEW_DOWNLOAD).to_owned();
     let mut options = auxiliary_window_options(title);
+    if cfg!(windows) {
+        options.kind = gpui::WindowKind::Floating;
+    }
     options.display_id = WindowRegistry::main_display_id(cx);
     options.window_min_size = Some(NEW_DOWNLOAD_WINDOW_MIN_SIZE);
     options.is_resizable = true;
