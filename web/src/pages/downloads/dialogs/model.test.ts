@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, entryToText, parseEntries, parseManualInput } from './model'
+import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, downloadFileName, entryToText, parseEntries, parseManualInput } from './model'
 import type { DraftOptions } from './model'
 
 describe('captureEntry', () => {
@@ -62,6 +62,33 @@ describe('buildRequests referrer', () => {
     ]
     expect(buildRequests(entries, options).map((request) => request.referrer)).toEqual(['https://site.example/video/1', 'https://site.example/video/1'])
     expect(buildRequests(entries, { ...options, referrer: '' })[0].referrer).toBe('')
+  })
+})
+
+describe('downloadFileName', () => {
+  const url = 'https://example.com/old%20name.zip?token=1'
+  const { entries } = parseManualInput(url)
+  const probe = { url, fileName: '下载  📦.tar.gz' }
+
+  test('shows a decoded URL name until the current link has a response name', () => {
+    expect(downloadFileName(entries, null, '', { ...probe, url: 'https://old.example/' })).toEqual({
+      value: 'old name.zip', override: '',
+    })
+    expect(downloadFileName(entries, null, '', probe)).toEqual({ value: '下载  📦.tar.gz', override: '' })
+  })
+
+  test('keeps a custom name through late probe results and restores the suggestion after a clear', () => {
+    const draft = '  مرحبا.7z.001  '
+    expect(downloadFileName(entries, draft, '', probe)).toEqual({ value: draft, override: draft.trim() })
+    expect(downloadFileName(entries, '', '', probe)).toEqual({ value: '', override: '' })
+    expect(downloadFileName(entries, null, '', probe)).toEqual({ value: probe.fileName, override: '' })
+  })
+
+  test('suggests a capture name without overriding an explicit out= name', () => {
+    const name = '无扩展名'
+    expect(downloadFileName(entries, null, name, probe)).toEqual({ value: name, override: '' })
+    const output = parseManualInput(`${url}\n  out=explicit.zip`).entries
+    expect(downloadFileName(output, null, name, probe)).toEqual({ value: 'explicit.zip', override: '' })
   })
 })
 
@@ -208,6 +235,7 @@ describe('manual HTTP filename ranges', () => {
     expect(buildRequests(entries, options).map((item) => [item.url, item.fileName, item.checksum])).toEqual([
       ['https://a/01.zip', '', ''], ['https://a/02.zip', '', ''], ['https://a/plain.zip', 'dir/plain.zip', 'md5=aa'],
     ])
+    expect(downloadFileName(entries, options.rename, '', null).override).toBe('')
     const batch = buildBatch(entries, options)
     expect(batch.common.fileName).toBe('')
     expect(batch.common.checksum).toBe('')
@@ -216,6 +244,8 @@ describe('manual HTTP filename ranges', () => {
     const singleton = parseManualInput('https://a/[001-001].zip\n  out=one.zip\n  checksum=md5=one')
     expect(singleton.entries).toEqual([{ url: 'https://a/001.zip', fileName: 'one.zip', checksum: 'md5=one' }])
     expect(buildRequests(singleton.entries, options)[0].fileName).toBe('form.zip')
+    const { override } = downloadFileName(singleton.entries, null, '', null)
+    expect(buildRequests(singleton.entries, { ...options, rename: override })[0].fileName).toBe('one.zip')
     expect(buildRequests(singleton.entries, options)[0].checksum).toBe('md5=form')
   })
 })

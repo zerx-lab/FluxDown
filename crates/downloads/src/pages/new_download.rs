@@ -4,17 +4,20 @@
 //! 提交时经 `agent.capture.resolve` 确认，Cookie / 请求头 / 请求体等上下文由 agent 合并；
 //! 未确认的捕获在窗口关闭时一并忽略。
 
+mod advanced;
 mod category;
 mod duplicate;
+mod file_card;
 mod hints;
 mod preview;
 mod probe;
 mod url_rule;
+mod window_fit;
 
 use duplicate::DuplicateHint;
 use fluxdown_ui_components::toast;
 use hints::HintAutofill;
-use probe::LinkProbe;
+use probe::{LinkProbe, RenameEdit};
 
 use std::{
     cell::Cell,
@@ -24,12 +27,8 @@ use std::{
     time::Duration,
 };
 
-use super::download_name::DownloadName;
 use crate::{
-    components::{
-        selection_bar::{batch_link_info_text, save_task_info, task_info_header},
-        threads_risk::threads_risk_callout,
-    },
+    components::selection_bar::{batch_link_info_text, save_task_info, task_info_header},
     controller::{
         CATEGORY_SAVE_DIR_HISTORY_PREF, DownloadsCommand, DownloadsPort, DownloadsResult,
         LAST_CATEGORY_MODE_PREF, LAST_DOWNLOAD_TARGET_PREF, LAST_SAVE_DIR_PREF,
@@ -41,12 +40,12 @@ use crate::{
         devices::{DeviceEntry, DeviceKind, DispatchTarget, other_devices, resolve_target},
         dispatch::{RemoteDirCheck, check_remote_save_dir},
         new_download::{
-            BuiltRequests, DEFAULT_HASH_ALGORITHM, DraftOptions, HASH_ALGORITHMS, MAX_THREADS,
-            ProxyChoice, SubfolderError, THREAD_PRESETS, ThreadChoice, UA_PRESET_CUSTOM,
-            UA_PRESET_DEFAULT, UA_PRESETS, UrlEntry, append_entries, build_requests, capture_entry,
-            captured_referrer, check_subfolder, checksum_spec, compose_request, custom_segments,
-            detect_ua_preset, manual_proxy_url, parse_entries, parse_manual_input,
-            retain_literal_urls, suggested_subfolder, ua_preset_keys, ua_preset_value,
+            BuiltRequests, DEFAULT_HASH_ALGORITHM, DraftOptions, MAX_THREADS, ProxyChoice,
+            SubfolderError, ThreadChoice, UA_PRESET_CUSTOM, UA_PRESET_DEFAULT, UrlEntry,
+            append_entries, build_requests, capture_entry, captured_referrer, check_subfolder,
+            checksum_spec, compose_request, custom_segments, detect_ua_preset, manual_proxy_url,
+            parse_entries, parse_manual_input, retain_literal_urls, suggested_subfolder,
+            ua_preset_value,
         },
         save_dir_category::{
             CategoryMode, NewDownloadCategory, category_mode_preference, category_options,
@@ -67,14 +66,13 @@ use fluxdown_protocol::{
     AgentSnapshot, CloudDevice, LinkDeviceInfo, PendingCaptureDto, QueueDto, SiteAuthCredentialDto,
 };
 use fluxdown_ui_components::{
-    ControlExt as _, FluxIcon, IconControlExt as _, check_row, field_error, field_hint,
-    field_label, form, form_field, form_gap, form_row, input_with_action, option_group, option_row,
-    tooltip_view,
+    ControlExt as _, FluxIcon, IconControlExt as _, field_error, field_hint, field_label, form,
+    form_field, input_with_action, option_row, tooltip_view,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, Entity, FontWeight,
+    Anchor, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, Entity,
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
     Render, SharedString, StatefulInteractiveElement as _, Styled, Window, canvas, deferred, div,
     prelude::FluentBuilder as _, px,
@@ -90,12 +88,8 @@ use gpui_component::{
     v_flex,
 };
 
-/// 线程数选「自定义」时下拉收窄到的定宽（只需容纳「自定义」），右侧输入框吃满剩余宽度。
-const CUSTOM_THREADS_DROPDOWN_WIDTH: f32 = 104.;
-/// 预设下拉（UA、校验算法）定宽，右侧输入框吃满剩余宽度。
-const PRESET_DROPDOWN_WIDTH: f32 = 140.;
-/// 请求头名称列宽。
-const HEADER_NAME_WIDTH: f32 = 168.;
+/// 页脚「下载到」触发器最大宽度（超长设备名省略）。
+const TARGET_PICKER_MAX_WIDTH: f32 = 220.;
 /// 链接停止变化多久后才查询站点凭据（逐键输入时不逐字符发 RPC）。
 const SITE_AUTH_LOOKUP_DEBOUNCE: Duration = Duration::from_millis(250);
 /// 保存目录历史下拉的最大高度（超出滚动）。
@@ -342,7 +336,7 @@ pub struct NewDownloadView {
     threads: ThreadChoice,
     custom_threads: Entity<InputState>,
     rename: Entity<InputState>,
-    download_name: DownloadName,
+    rename_edit: RenameEdit,
     advanced_open: bool,
     http_user: Entity<InputState>,
     http_password: Entity<InputState>,
@@ -377,6 +371,8 @@ pub struct NewDownloadView {
     save_dir_menu_open: bool,
     /// 保存目录组合框上一帧的窗口坐标，用于判定外部点击是否落在输入框上。
     save_dir_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// 窗口高度贴合表单内容的探针状态。
+    height_fit: Rc<window_fit::HeightFit>,
     /// 保存目录的分类模式（默认自动）。
     category_mode: CategoryMode,
     /// Whether the user explicitly changed the category mode in this form.
@@ -464,7 +460,7 @@ impl NewDownloadView {
         let mut this = Self {
             threads: ThreadChoice::from_segments(context.segments),
             rename,
-            download_name: DownloadName::default(),
+            rename_edit: RenameEdit::Automatic(SharedString::default()),
             http_user: Self::input(strings.http_auth_user.clone(), window, cx),
             referrer: Self::input(strings.referrer_placeholder.clone(), window, cx),
             referrer_filled: None,
@@ -472,7 +468,7 @@ impl NewDownloadView {
             custom_proxy: Self::input(strings.proxy_placeholder.clone(), window, cx),
             user_agent: Self::input(strings.user_agent_desc.clone(), window, cx),
             checksum: Self::input(strings.checksum_placeholder.clone(), window, cx),
-            probe: LinkProbe::new(strings.rename_placeholder.clone()),
+            probe: LinkProbe::new(),
             duplicate_hint: DuplicateHint::new(duplicate_scope),
             strings,
             translator: translator.clone(),
@@ -508,6 +504,7 @@ impl NewDownloadView {
             remote_save_dir,
             save_dir_menu_open: false,
             save_dir_bounds: Rc::default(),
+            height_fit: Rc::default(),
             category_mode,
             category_mode_touched: false,
             category_written_dir: None,
@@ -562,7 +559,6 @@ impl NewDownloadView {
             &self.save_dir,
             &self.remote_save_dir,
             &self.custom_threads,
-            &self.rename,
             &self.referrer,
         ] {
             cx.subscribe_in(
@@ -590,15 +586,15 @@ impl NewDownloadView {
             },
         )
         .detach();
-        // 重命名框是自动分类的预测输入之一；探测预填走 `set_value`（不发 Change），由探测同步处理。
+        // Programmatic suggestions use `set_value`, which does not emit Change.
         cx.subscribe_in(
             &self.rename,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::Change = event {
-                    this.sync_category(window, cx);
-                    this.sync_duplicate_hint(window, cx);
-                }
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.rename_changed(window, cx),
+                InputEvent::Blur => this.rename_blurred(window, cx),
+                InputEvent::PressEnter { shift: false, .. } => this.submit(false, None, window, cx),
+                _ => {}
             },
         )
         .detach();
@@ -633,14 +629,11 @@ impl NewDownloadView {
 
     /// 按当前语言重设全部输入框占位（打开表单时语言可能尚未从偏好恢复）。
     fn refresh_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 占位随探测结果：探测名只作提示，语言切换时不能把它重置回默认文案。
-        let rename_placeholder = self.rename_placeholder();
-        self.probe.set_placeholder(rename_placeholder.clone());
         let strings = &self.strings;
         let inputs = [
             (&self.save_dir, &strings.save_dir_placeholder),
             (&self.custom_threads, &strings.threads_custom_hint),
-            (&self.rename, &rename_placeholder),
+            (&self.rename, &strings.rename_placeholder),
             (&self.http_user, &strings.http_auth_user),
             (&self.http_password, &strings.http_auth_password),
             (&self.custom_proxy, &strings.proxy_placeholder),
@@ -790,7 +783,7 @@ impl NewDownloadView {
     /// 「来源页」框只有这一份回填记录：aria2c 命令带 `--referer` / `Referer` 头时用命令的值，
     /// 否则单条捕获链接取捕获的来源页（规则同 aria2c 头部回填：只在框为空 / 仍是上次带入值时
     /// 写，用户填过的绝不覆盖；两者都没有时清掉带入值，批量各捕获由 agent 沿用自己的来源页）。
-    /// 带入的值在折叠的「高级」里，展开让用户看得到发出去的内容。
+    /// 带入后「高级选项」保持折叠：折叠行摘要会列出「来源页」，用户仍看得到发出去的内容。
     fn sync_referrer(
         &mut self,
         command_referrer: &str,
@@ -814,7 +807,6 @@ impl NewDownloadView {
                 self.referrer
                     .update(cx, |input, cx| input.set_value(value.clone(), window, cx));
                 self.referrer_filled = Some(value);
-                self.advanced_open = true;
             }
             FieldFill::Clear => {
                 self.referrer
@@ -1724,9 +1716,7 @@ impl NewDownloadView {
             .find(|(value, _, _)| *value == current)
             .map(|(_, label, _)| label.clone())
             .unwrap_or_default();
-        let this = cx.weak_entity();
-        let on_pick = Rc::new(on_pick);
-        Button::new(id)
+        let button = Button::new(id)
             .outline()
             .control(cx)
             .label(label)
@@ -1734,7 +1724,21 @@ impl NewDownloadView {
             .map(|button| match width {
                 Some(width) => button.flex_none().w(width),
                 None => button.w_full(),
-            })
+            });
+        Self::pick_menu(button, current, options, on_pick, cx)
+    }
+
+    /// 给触发按钮挂单选菜单：当前项打勾，禁用项置灰；选择后经弱引用回写表单。
+    fn pick_menu<T: Clone + PartialEq + 'static>(
+        button: Button,
+        current: T,
+        options: Vec<(T, SharedString, bool)>,
+        on_pick: impl Fn(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let this = cx.weak_entity();
+        let on_pick = Rc::new(on_pick);
+        button
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
                 options.iter().fold(menu, |menu, (value, label, disabled)| {
                     let checked = *value == current;
@@ -1840,36 +1844,107 @@ impl NewDownloadView {
         .into_any_element()
     }
 
-    /// 窗口标题栏已显示「新建下载」，这里只保留一行说明，避免标题重复。
-    fn render_header(&self, cx: &App) -> Div {
-        let tokens = active_theme(cx).tokens();
-        div()
-            .flex_none()
-            .px(tokens.spacing.lg)
-            .pt(tokens.spacing.md)
-            .pb(tokens.spacing.sm)
-            .child(field_hint(self.strings.subtitle.clone(), cx))
-    }
-
-    /// 链接：标签行右侧显示已识别条数；多行输入下方是种子 / 文本导入入口。
+    /// 链接：标签行左侧是批量条数与格式说明（悬停查看），右侧是种子 / 文本导入（批量时另有
+    /// 导出）；输入框下方只在需要时出现范围预览、错误、批量重复提示与捕获说明。
     fn render_urls(&self, cx: &mut Context<Self>) -> Div {
-        let spacing = active_theme(cx).tokens().spacing;
+        let theme = active_theme(cx);
+        let tokens = theme.tokens().clone();
+        let extended = theme.extended().clone();
+        let spacing = tokens.spacing;
         let count = self.entries.len();
         let has_text = !self.urls.read(cx).value().trim().is_empty();
+        let help = SharedString::from(format!(
+            "{}\n{}",
+            self.strings.subtitle, self.strings.url_range_hint
+        ));
+        let title = h_flex()
+            .items_center()
+            .gap(spacing.xs)
+            .child(field_label(self.strings.url_label.clone(), cx))
+            .child(
+                div()
+                    .id("new-download-url-help")
+                    .child(
+                        Icon::new(FluxIcon::Info)
+                            .size(extended.icon.sm)
+                            .text_color(extended.colors.text_tertiary),
+                    )
+                    .tooltip(move |window, cx| tooltip_view(help.clone(), window, cx)),
+            )
+            .when(count > 1, |title| {
+                title.child(
+                    div()
+                        .px(spacing.xs + spacing.xxs)
+                        .rounded_full()
+                        .bg(tokens.colors.muted)
+                        .text_size(tokens.typography.xs.size)
+                        .line_height(tokens.typography.xs.line_height)
+                        .text_color(tokens.colors.muted_foreground)
+                        .child(self.strings.format_url_count(count)),
+                )
+            });
+        let export_label = self
+            .translator
+            .read(cx)
+            .text("exportTaskInfoTxt")
+            .to_owned();
+        let actions = h_flex()
+            .items_center()
+            .gap(spacing.xxs)
+            .child(
+                Button::new("new-download-open-torrent")
+                    .ghost()
+                    .icon(FluxIcon::Magnet)
+                    .label(self.strings.open_torrent.clone())
+                    .control(cx)
+                    .disabled(self.picking || self.is_remote() || self.ranges.limit_exceeded)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.pick_torrent_files(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("new-download-import-txt")
+                    .ghost()
+                    .icon(FluxIcon::FileText)
+                    .label(self.strings.import_txt.clone())
+                    .control(cx)
+                    .disabled(self.picking)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.import_txt_files(window, cx);
+                    })),
+            )
+            .when(count > 1, |actions| {
+                actions.child(
+                    Button::new("new-download-export-info")
+                        .ghost()
+                        .icon(FluxIcon::FileText)
+                        .control_icon(cx)
+                        .tooltip(export_label)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            let failed = this
+                                .translator
+                                .read(cx)
+                                .text("taskInfoExportFailed")
+                                .to_owned();
+                            let header = task_info_header(this.translator.read(cx));
+                            let text = batch_link_info_text(header, &this.entries);
+                            save_task_info(text, failed, window, cx);
+                        })),
+                )
+            });
         v_flex()
             .w_full()
             .gap(spacing.xs + spacing.xxs)
             .child(
                 h_flex()
+                    .w_full()
                     .justify_between()
                     .items_center()
-                    .child(field_label(self.strings.url_label.clone(), cx))
-                    .when(count > 0, |this| {
-                        this.child(field_hint(self.strings.format_url_count(count), cx))
-                    }),
+                    .gap(spacing.sm)
+                    .child(title)
+                    .child(actions),
             )
             .child(Self::textarea(&self.urls, px(72.), 3., cx))
-            .child(field_hint(self.strings.url_range_hint.clone(), cx))
             .when(self.ranges.limit_exceeded, |this| {
                 this.child(field_error(self.strings.url_range_limit.clone(), cx))
             })
@@ -1899,43 +1974,19 @@ impl NewDownloadView {
                 has_text && count == 0 && !self.ranges.limit_exceeded,
                 |this| this.child(field_error(self.strings.no_valid_url.clone(), cx)),
             )
-            .children(self.render_probe_status(cx))
-            .children(self.render_duplicate_hint(cx))
+            // 单条链接的重复提示在文件卡片里。
+            .children(
+                (count > 1)
+                    .then(|| self.render_duplicate_hint(cx))
+                    .flatten(),
+            )
             .when(!self.captures.is_empty() && !self.is_remote(), |this| {
                 this.child(field_hint(self.strings.capture_context_hint.clone(), cx))
             })
-            .child(
-                h_flex()
-                    .gap(spacing.sm)
-                    .child(
-                        Button::new("new-download-open-torrent")
-                            .ghost()
-                            .icon(FluxIcon::FolderOpen)
-                            .label(self.strings.open_torrent.clone())
-                            .control(cx)
-                            .disabled(
-                                self.picking || self.is_remote() || self.ranges.limit_exceeded,
-                            )
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.pick_torrent_files(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("new-download-import-txt")
-                            .ghost()
-                            .icon(FluxIcon::FileText)
-                            .label(self.strings.import_txt.clone())
-                            .control(cx)
-                            .disabled(self.picking)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.import_txt_files(window, cx);
-                            })),
-                    ),
-            )
     }
 
-    /// 「下载到」目标选择：本机 / 云设备 / 已配对设备；没有其他设备时不显示。
-    fn render_target(&self, cx: &mut Context<Self>) -> Option<Div> {
+    /// 「下载到」目标选择（页脚左侧）：本机 / 云设备 / 已配对设备；没有其他设备时不显示。
+    fn render_target_picker(&self, cx: &mut Context<Self>) -> Option<Div> {
         if self.context.targets.is_empty() {
             return None;
         }
@@ -1950,40 +2001,56 @@ impl NewDownloadView {
                 .iter()
                 .map(|entry| (entry.target(), self.target_label(entry), false)),
         );
-        let dropdown = self.dropdown(
-            "new-download-target",
-            None,
-            self.target.clone(),
-            options,
-            |this, target, window, cx| this.set_target(target, window, cx),
-            cx,
-        );
-        let hint = match self.target_entry() {
-            None => self.strings.download_to_hint.clone(),
-            Some(entry) => {
-                let offline = match (entry.online, entry.kind) {
-                    (Some(true), _) => None,
-                    (Some(false), DeviceKind::Cloud) => Some(&self.strings.target_offline_hint),
-                    (Some(false), DeviceKind::Paired) => {
-                        Some(&self.strings.target_paired_offline_hint)
-                    }
-                    (None, _) => Some(&self.strings.device_presence_unknown),
-                };
-                match offline {
-                    Some(offline) => SharedString::from(format!(
-                        "{offline} {}",
-                        self.strings.remote_options_hint
-                    )),
-                    None => self.strings.remote_options_hint.clone(),
-                }
-            }
+        let (icon, label) = match self.target_entry() {
+            None => (FluxIcon::HardDrive, self.strings.this_device.clone()),
+            Some(entry) => (
+                match entry.kind {
+                    DeviceKind::Cloud => FluxIcon::Cloud,
+                    DeviceKind::Paired => FluxIcon::Network,
+                },
+                SharedString::from(entry.label.clone()),
+            ),
         };
-        Some(form_field(
-            self.strings.download_to.clone(),
-            dropdown,
-            Some(hint),
-            cx,
-        ))
+        let button = Button::new("new-download-target")
+            .ghost()
+            .icon(icon)
+            .label(label)
+            .control(cx)
+            .dropdown_caret(true)
+            .min_w_0()
+            .max_w(px(TARGET_PICKER_MAX_WIDTH))
+            .tooltip(self.strings.download_to_hint.clone());
+        let gap = active_theme(cx).tokens().spacing.xs;
+        Some(
+            h_flex()
+                .min_w_0()
+                .items_center()
+                .gap(gap)
+                .child(field_hint(self.strings.download_to.clone(), cx).flex_none())
+                .child(Self::pick_menu(
+                    button,
+                    self.target.clone(),
+                    options,
+                    |this, target, window, cx| this.set_target(target, window, cx),
+                    cx,
+                )),
+        )
+    }
+
+    /// 远端目标说明：离线 / 在线未知时先提示，再说明只发送链接、文件名与保存目录。
+    fn remote_target_hint(&self, entry: &DeviceEntry) -> SharedString {
+        let offline = match (entry.online, entry.kind) {
+            (Some(true), _) => None,
+            (Some(false), DeviceKind::Cloud) => Some(&self.strings.target_offline_hint),
+            (Some(false), DeviceKind::Paired) => Some(&self.strings.target_paired_offline_hint),
+            (None, _) => Some(&self.strings.device_presence_unknown),
+        };
+        match offline {
+            Some(offline) => {
+                SharedString::from(format!("{offline} {}", self.strings.remote_options_hint))
+            }
+            None => self.strings.remote_options_hint.clone(),
+        }
     }
 
     fn subfolder_target(&self, cx: &App) -> Option<String> {
@@ -2005,44 +2072,43 @@ impl NewDownloadView {
         )
     }
 
+    /// 保存目录：分类下拉 + 路径组合框 + 浏览（纯图标）；远端目标只有路径输入与目标说明。
     fn render_save_dir(&self, cx: &mut Context<Self>) -> Div {
+        let browse = Button::new("new-download-browse")
+            .outline()
+            .icon(FluxIcon::FolderOpen)
+            .control_icon(cx)
+            .tooltip(self.strings.browse.clone());
         if let Some(entry) = self.target_entry() {
             let invalid = self.remote_dir_check(entry, cx) == RemoteDirCheck::Invalid;
             let field = form_field(
                 self.strings.save_dir.clone(),
                 input_with_action(
                     Input::new(&self.remote_save_dir).control(cx).w_full(),
-                    Button::new("new-download-browse")
-                        .outline()
-                        .icon(FluxIcon::FolderOpen)
-                        .label(self.strings.browse.clone())
-                        .control(cx)
-                        .disabled(true),
+                    browse.disabled(true),
                     cx,
                 ),
                 (!invalid).then(|| self.strings.remote_dir_hint.clone()),
                 cx,
             );
-            return field.when(invalid, |this| {
-                this.child(field_error(
-                    self.strings.path_invalid_text(entry.path_style),
-                    cx,
-                ))
-            });
+            return field
+                .when(invalid, |this| {
+                    this.child(field_error(
+                        self.strings.path_invalid_text(entry.path_style),
+                        cx,
+                    ))
+                })
+                .child(field_hint(self.remote_target_hint(entry), cx));
         }
         form_field(
             self.strings.save_dir.clone(),
             input_with_action(
                 self.render_save_dir_input(cx),
-                Button::new("new-download-browse")
-                    .outline()
-                    .icon(FluxIcon::FolderOpen)
-                    .label(self.strings.browse.clone())
-                    .control(cx)
-                    .disabled(self.picking)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                browse.disabled(self.picking).on_click(cx.listener(
+                    |this, _: &ClickEvent, window, cx| {
                         this.pick_save_dir(window, cx);
-                    })),
+                    },
+                )),
                 cx,
             ),
             None,
@@ -2181,450 +2247,16 @@ impl NewDownloadView {
             .into_any_element()
     }
 
-    /// 线程数：下拉铺满字段；选「自定义」时下拉收窄定宽，右侧数字输入吃满剩余宽度。
-    fn render_threads(&self, cx: &mut Context<Self>) -> Div {
-        let spacing = active_theme(cx).tokens().spacing;
-        let mut options = vec![(ThreadChoice::Auto, self.strings.threads_auto.clone(), false)];
-        options.extend(THREAD_PRESETS.iter().map(|value| {
-            (
-                ThreadChoice::Preset(*value),
-                self.threads_label(ThreadChoice::Preset(*value)),
-                false,
-            )
-        }));
-        options.push((
-            ThreadChoice::Custom,
-            self.strings.threads_custom.clone(),
-            false,
-        ));
-        let dropdown = self.dropdown(
-            "new-download-threads",
-            None,
-            self.threads,
-            options,
-            |this, choice, window, cx| this.set_threads(choice, window, cx),
-            cx,
-        );
-        let custom = self.threads == ThreadChoice::Custom;
-        let dropdown_slot = if custom {
-            div()
-                .flex_none()
-                .w(active_theme(cx).text_extent(CUSTOM_THREADS_DROPDOWN_WIDTH))
-        } else {
-            div().flex_1().min_w_0()
-        };
-        let control = h_flex()
-            .w_full()
-            .gap(spacing.sm)
-            .child(dropdown_slot.child(dropdown))
-            .when(custom, |this| {
-                this.child(
-                    Input::new(&self.custom_threads)
-                        .control(cx)
-                        .flex_1()
-                        .min_w_0(),
-                )
-            });
-        form_field(self.strings.threads.clone(), control, None, cx)
-    }
-
-    /// 文件名：独占一行（与保存目录同宽）；批量时隐藏。
-    fn render_rename(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.is_batch() {
-            return None;
-        }
-        let this = cx.weak_entity();
-        let auto = check_row(
-            "new-download-auto-name",
-            self.download_name.is_auto(),
-            self.strings.name_auto.clone(),
-            move |checked, window, cx| {
-                let Ok(()) = this.update(cx, |this, cx| {
-                    this.set_auto_name(checked, window, cx);
-                }) else {
-                    return;
-                };
-            },
-            cx,
-        )
-        .flex_none();
-        Some(form_field(
-            self.strings.rename.clone(),
-            h_flex()
-                .w_full()
-                .gap(active_theme(cx).tokens().spacing.sm)
-                .child(
-                    Input::new(&self.rename)
-                        .control(cx)
-                        .flex_1()
-                        .min_w_0()
-                        .disabled(self.download_name.is_auto()),
-                )
-                .child(auto),
-            None,
-            cx,
-        ))
-    }
-
-    /// 线程数独占一行；全磁力 / 下发时隐藏（分段数只对本机下载有意义）。线程数过高时下方展开风险提示。
-    fn render_threads_row(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.all_magnet() || self.is_remote() {
-            return None;
-        }
-        let risk = threads_risk_callout(
-            "new-download-threads-risk",
-            i64::from(self.segments(cx)),
-            self.translator.read(cx),
-        );
-        Some(v_flex().w_full().child(self.render_threads(cx)).child(risk))
-    }
-
-    fn render_http_auth(&self, cx: &mut Context<Self>) -> Div {
-        form_field(
-            self.strings.http_auth.clone(),
-            form_row(
-                [
-                    Input::new(&self.http_user)
-                        .control(cx)
-                        .w_full()
-                        .into_any_element(),
-                    Input::new(&self.http_password)
-                        .control(cx)
-                        .mask_toggle()
-                        .w_full()
-                        .into_any_element(),
-                ],
-                cx,
-            ),
-            Some(if self.uses_browser_auth() {
-                self.strings.capture_auth_hint.clone()
-            } else {
-                self.strings.http_auth_desc.clone()
-            }),
-            cx,
-        )
-    }
-
-    fn render_proxy(&self, cx: &mut Context<Self>) -> Div {
-        let spacing = active_theme(cx).tokens().spacing;
-        let manual = self.context.manual_proxy_url.clone();
-        let options = ProxyChoice::ALL
-            .into_iter()
-            .map(|choice| {
-                let (label, disabled) = match choice {
-                    ProxyChoice::GlobalManual if manual.is_empty() => (
-                        SharedString::from(format!(
-                            "{}（{}）",
-                            self.proxy_label(choice),
-                            self.strings.proxy_not_configured
-                        )),
-                        true,
-                    ),
-                    ProxyChoice::GlobalManual => (
-                        SharedString::from(format!("{} · {manual}", self.proxy_label(choice))),
-                        false,
-                    ),
-                    _ => (self.proxy_label(choice), false),
-                };
-                (choice, label, disabled)
-            })
-            .collect();
-        let dropdown = self.dropdown(
-            "new-download-proxy",
-            None,
-            self.proxy_choice,
-            options,
-            |this, choice, _, cx| {
-                this.proxy_choice = choice;
-                cx.notify();
-            },
-            cx,
-        );
-        let control = v_flex()
-            .w_full()
-            .gap(spacing.sm)
-            .child(dropdown)
-            .when(self.proxy_choice == ProxyChoice::Custom, |this| {
-                this.child(Input::new(&self.custom_proxy).control(cx).w_full())
-            });
-        form_field(
-            self.strings.proxy.clone(),
-            control,
-            Some(self.strings.proxy_desc.clone()),
-            cx,
-        )
-    }
-
-    /// 预设下拉 + 同行输入框（UA、校验和）：下拉定宽，输入框吃满剩余宽度。
-    fn preset_with_input(preset: AnyElement, input: &Entity<InputState>, cx: &App) -> Div {
-        let spacing = active_theme(cx).tokens().spacing;
-        h_flex().w_full().gap(spacing.sm).child(preset).child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(Input::new(input).control(cx).w_full()),
-        )
-    }
-
-    fn render_user_agent(&self, cx: &mut Context<Self>) -> Div {
-        let mut options: Vec<(String, SharedString, bool)> = ua_preset_keys()
-            .map(|key| (key.to_owned(), self.ua_label(key), false))
-            .collect();
-        options.extend(
-            self.context
-                .user_agent_presets
-                .iter()
-                .enumerate()
-                .map(|(index, preset)| {
-                    (format!("saved:{index}"), preset.name.clone().into(), false)
-                }),
-        );
-        let preset = self.dropdown(
-            "new-download-ua-preset",
-            Some(active_theme(cx).text_extent(PRESET_DROPDOWN_WIDTH)),
-            self.ua_preset.clone(),
-            options,
-            |this, key, window, cx| this.set_ua_preset(key, window, cx),
-            cx,
-        );
-        let value = self.user_agent.read(cx).value().trim().to_owned();
-        let known = UA_PRESETS.iter().any(|(_, builtin)| *builtin == value)
-            || self
-                .context
-                .user_agent_presets
-                .iter()
-                .any(|preset| preset.value == value);
-        let control = h_flex().w_full().gap(active_theme(cx).tokens().spacing.sm)
-            .child(preset)
-            .child(div().flex_1().min_w_0().child(Input::new(&self.user_agent).control(cx).w_full()))
-            .when(!value.is_empty() && !known, |row| {
-                let presets = self.context.user_agent_presets.clone();
-                let translator = self.translator.read(cx).clone();
-                let port = self.port.clone();
-                let this = cx.weak_entity();
-                let user_agent = self.user_agent.clone();
-                row.child(Button::new("new-download-save-ua-preset").label(translator.text("userAgentSavePreset")).control(cx)
-                    .on_click(move |_, window, cx| {
-                        let weak = this.clone();
-                        let input = user_agent.clone();
-                        let on_saved = Rc::new(move |preset: fluxdown_protocol::user_agent_presets::UserAgentPreset, window: &mut Window, cx: &mut App| {
-                            let value = preset.value.clone();
-                            let Ok(()) = weak.update(cx, |this, cx| {
-                                let index = this.context.user_agent_presets.iter()
-                                    .position(|saved| saved.value == preset.value)
-                                    .unwrap_or_else(|| {
-                                        this.context.user_agent_presets.push(preset);
-                                        this.context.user_agent_presets.len() - 1
-                                    });
-                                this.ua_preset = format!("saved:{index}");
-                                cx.notify();
-                            }) else { return; };
-                            input.update(cx, |input, cx| input.set_value(value, window, cx));
-                        });
-                        crate::pages::user_agent_presets::open_save_dialog(
-                            value.clone(), presets.clone(), translator.clone(), port.clone(), on_saved, window, cx,
-                        );
-                    }))
-            });
-        form_field(
-            self.strings.user_agent.clone(),
-            control,
-            Some(self.strings.user_agent_desc.clone()),
-            cx,
-        )
-    }
-
-    fn render_cookie(&self, cx: &mut Context<Self>) -> Div {
-        form_field(
-            self.strings.cookie.clone(),
-            Self::textarea(&self.cookie, px(72.), 3., cx),
-            Some(self.strings.cookie_desc.clone()),
-            cx,
-        )
-    }
-
-    fn render_referrer(&self, cx: &mut Context<Self>) -> Div {
-        form_field(
-            self.strings.referrer.clone(),
-            Input::new(&self.referrer).control(cx).w_full(),
-            Some(self.strings.referrer_desc.clone()),
-            cx,
-        )
-    }
-
-    fn render_checksum(&self, cx: &mut Context<Self>) -> Div {
-        let options = HASH_ALGORITHMS
-            .iter()
-            .map(|algorithm| (*algorithm, SharedString::from(*algorithm), false))
-            .collect();
-        let preset = self.dropdown(
-            "new-download-hash-algorithm",
-            Some(active_theme(cx).text_extent(PRESET_DROPDOWN_WIDTH)),
-            self.hash_algorithm,
-            options,
-            |this, algorithm, _, cx| {
-                this.hash_algorithm = algorithm;
-                cx.notify();
-            },
-            cx,
-        );
-        form_field(
-            self.strings.checksum.clone(),
-            Self::preset_with_input(preset, &self.checksum, cx),
-            Some(self.strings.checksum_desc.clone()),
-            cx,
-        )
-    }
-
-    /// 自定义请求头：每行「名称 | 值 | 删除」，末尾「添加请求头」。
-    fn render_headers(&self, cx: &mut Context<Self>) -> Div {
-        let spacing = active_theme(cx).tokens().spacing;
-        let mut rows = v_flex().w_full().gap(spacing.sm);
-        for row in &self.headers {
-            let row_id = row.id;
-            rows = rows.child(
-                h_flex()
-                    .w_full()
-                    .gap(spacing.sm)
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(active_theme(cx).text_extent(HEADER_NAME_WIDTH))
-                            .child(Input::new(&row.key).control(cx).w_full()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&row.value).control(cx).w_full()),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "new-download-header-remove-{row_id}"
-                        )))
-                        .ghost()
-                        .icon(FluxIcon::X)
-                        .control_icon(cx)
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| {
-                                this.headers.retain(|row| row.id != row_id);
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            );
-        }
-        rows = rows.child(
-            h_flex().child(
-                Button::new("new-download-header-add")
-                    .outline()
-                    .icon(FluxIcon::Plus)
-                    .label(self.strings.add_header.clone())
-                    .control(cx)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.add_header_row(window, cx);
-                    })),
-            ),
-        );
-        form_field(
-            self.strings.headers.clone(),
-            rows,
-            Some(self.strings.headers_desc.clone()),
-            cx,
-        )
-    }
-
-    /// 「高级」折叠区：标题行可点击展开；展开后字段同样走 `form_field`，开关进 `option_group`。
-    fn render_advanced(&self, cx: &mut Context<Self>) -> Div {
-        let theme = active_theme(cx);
-        let tokens = theme.tokens().clone();
-        let extended = theme.extended().clone();
-        let open = self.advanced_open;
-        let disclosure = h_flex()
-            .id("new-download-advanced-toggle")
-            .w_full()
-            .gap(tokens.spacing.xs)
-            .items_center()
-            .cursor_pointer()
-            .child(
-                Icon::new(if open {
-                    FluxIcon::ChevronDown
-                } else {
-                    FluxIcon::ChevronRight
-                })
-                .size(extended.icon.md)
-                .text_color(extended.colors.text_tertiary),
-            )
-            .child(
-                div()
-                    .text_size(tokens.typography.sm.size)
-                    .line_height(tokens.typography.sm.line_height)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(tokens.colors.foreground)
-                    .child(self.strings.advanced.clone()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .h(extended.stroke.thin)
-                    .ml(tokens.spacing.sm)
-                    .bg(extended.colors.hairline),
-            )
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.advanced_open = !this.advanced_open;
-                cx.notify();
-            }));
-        let section = v_flex().w_full().gap(form_gap(cx)).child(disclosure);
-        if !open {
-            return section;
-        }
-        let show_auth = !self.is_batch() && !self.all_magnet();
-        let mut options = Vec::with_capacity(2);
-        if show_auth {
-            options.push(self.toggle(
-                "new-download-save-site-auth",
-                self.strings.http_auth_save.clone(),
-                None,
-                self.save_site_auth,
-                |this, checked| this.save_site_auth = checked,
-                cx,
-            ));
-        }
-        options.push(self.toggle(
-            "new-download-ignore-tls",
-            self.strings.ignore_tls.clone(),
-            Some(self.strings.ignore_tls_desc.clone()),
-            self.ignore_tls_errors,
-            |this, checked| this.ignore_tls_errors = checked,
-            cx,
-        ));
-        let mut fields = form(cx);
-        if show_auth {
-            fields = fields.child(self.render_http_auth(cx));
-        }
-        section.child(
-            fields
-                .child(self.render_proxy(cx))
-                .child(self.render_user_agent(cx))
-                .child(self.render_cookie(cx))
-                .child(self.render_referrer(cx))
-                .child(self.render_checksum(cx))
-                .child(self.render_headers(cx))
-                .child(option_group(options, cx)),
-        )
-    }
-
-    fn render_form(&self, cx: &mut Context<Self>) -> Div {
+    /// 常用项在前（链接 → 文件 → 保存目录），其余收进默认折叠的「高级选项」。
+    fn render_form(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let tokens = active_theme(cx).tokens().clone();
         form(cx)
             .px(tokens.spacing.lg)
-            .pt(tokens.spacing.xs)
+            .pt(tokens.spacing.md)
             .pb(tokens.spacing.lg)
             .child(self.render_urls(cx))
-            .children(self.render_target(cx))
+            .children(self.render_file_card(window, cx))
             .child(self.render_save_dir(cx))
-            .children(self.render_rename(cx))
-            .children(self.render_threads_row(cx))
             .children((!self.is_remote()).then(|| self.render_advanced(cx)))
     }
 
@@ -2642,34 +2274,17 @@ impl NewDownloadView {
             .flex_none()
             .px(tokens.spacing.lg)
             .py(tokens.spacing.md)
-            .justify_end()
+            .items_center()
             .gap(tokens.spacing.sm)
             .bg(theme.extended().colors.chrome)
             .border_t(theme.extended().stroke.thin)
             .border_color(theme.extended().colors.hairline)
-            .when(self.entries.len() > 1, |footer| {
-                footer.child(
-                    Button::new("new-download-export-info")
-                        .outline()
-                        .label(
-                            self.translator
-                                .read(cx)
-                                .text("exportTaskInfoTxt")
-                                .to_owned(),
-                        )
-                        .control(cx)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            let failed = this
-                                .translator
-                                .read(cx)
-                                .text("taskInfoExportFailed")
-                                .to_owned();
-                            let header = task_info_header(this.translator.read(cx));
-                            let text = batch_link_info_text(header, &this.entries);
-                            save_task_info(text, failed, window, cx);
-                        })),
-                )
-            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .children(self.render_target_picker(cx)),
+            )
             .child(
                 Button::new("new-download-cancel")
                     .outline()
@@ -2728,7 +2343,7 @@ impl NewDownloadView {
 }
 
 impl Render for NewDownloadView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = active_theme(cx).tokens().clone();
         if let Some(manifest) = &self.manifest {
             return div().size_full().child(manifest.clone()).into_any_element();
@@ -2740,12 +2355,23 @@ impl Render for NewDownloadView {
             .size_full()
             // 表单区用 surface（白），与设置窗口内容区一致。
             .bg(tokens.colors.surface)
-            .child(self.render_header(cx))
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(self.render_form(cx).overflow_y_scrollbar()),
+                    .child(self.height_fit.scroll_probe())
+                    // 滚动元素自身被设为 `min_h_full`（撑满槽位），探针必须量内层表单的
+                    // 自然高度，否则永远等于槽位高度、窗口不会收缩。
+                    .child(
+                        div()
+                            .child(
+                                self.render_form(window, cx)
+                                    .relative()
+                                    .child(self.height_fit.form_probe()),
+                            )
+                            .overflow_y_scrollbar(),
+                    ),
             )
             .child(self.render_footer(cx))
             .into_any_element()

@@ -85,7 +85,8 @@ final class AdvancedState {
 final class NewDownloadForm {
     var urlText: String
     var saveDir: String
-    var rename = ""
+    // nil displays the suggestion. An empty draft stays editable until the field loses focus.
+    private var renameDraft: String?
     var queueId: String
     var threadMode: ThreadMode
     var presetThreads: Int
@@ -134,6 +135,23 @@ final class NewDownloadForm {
         }
     }
 
+    var manualFilename: String? {
+        guard let name = renameDraft?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
+        return name
+    }
+
+    func filenameText(for entry: UrlEntry) -> String {
+        renameDraft ?? inferName(entry)
+    }
+
+    func editFilename(_ text: String, for entry: UrlEntry) {
+        if text != filenameText(for: entry) { renameDraft = text }
+    }
+
+    func finishFilenameEditing() {
+        if manualFilename == nil { renameDraft = nil }
+    }
+
     var entries: [UrlEntry] { parseEntries(urlText).dedupe() }
 
     var segments: Int {
@@ -149,13 +167,13 @@ final class NewDownloadForm {
     /// 分类预测的输入签名（第一条链接的文件名 + 链接）；变化时重新预测并按「自动」规则跟随目录。
     var categoryPredictionKey: String {
         guard let first = entries.first else { return "" }
-        return SaveDirCategoryState.predictionName(rename: rename, entryFileName: first.fileName) + "\n" + first.url
+        return SaveDirCategoryState.predictionName(rename: renameDraft ?? "", entryFileName: first.fileName) + "\n" + first.url
     }
 
     /// 预测第一条链接命中的分类目录（Rust `route_save_dir`，与建任务时同一套匹配）。
     private func predictCategoryDir(session: any HostSession) -> String? {
         guard let first = entries.first else { return nil }
-        let name = SaveDirCategoryState.predictionName(rename: rename, entryFileName: first.fileName)
+        let name = SaveDirCategoryState.predictionName(rename: renameDraft ?? "", entryFileName: first.fileName)
         return session.categorySaveDir(fileName: name, url: first.url)
     }
 
@@ -191,7 +209,7 @@ final class NewDownloadForm {
     /// 有未提交内容：关闭前需要确认。
     var isDirty: Bool {
         !urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !rename.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || manualFilename != nil
             || saveDir != initialSaveDir
             || queueId != initialQueueId
             || targetId != nil
@@ -209,9 +227,9 @@ final class NewDownloadForm {
     /// 只带链接 / 文件名，线程、队列与高级选项只对当前主机有意义，不随下发。
     func dispatchItems() -> [DispatchItem] {
         let list = entries
-        let renamed = rename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let renamed = list.count == 1 ? manualFilename : nil
         return list.map { entry in
-            let name = list.count == 1 && !renamed.isEmpty ? renamed : entry.fileName
+            let name = renamed ?? entry.fileName
             return DispatchItem(entry: entry, fileName: name.isEmpty ? nil : name)
         }
     }
@@ -243,12 +261,12 @@ final class NewDownloadForm {
         let headers = adv.headerMap()
         let panelChecksum = single ? checksumSpec(algorithm: adv.checksumAlgo, hash: adv.checksumHex) : ""
         let authOk = single && Self.isHttpLike(list[0].url)
-        let renamed = rename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let renamed = single ? manualFilename : nil
         let threadsOk = Self.threadsApplicable(list)
         return list.map { e in
             CreateTaskRequest(
                 url: e.url,
-                fileName: single && !renamed.isEmpty ? renamed : e.fileName,
+                fileName: renamed ?? e.fileName,
                 saveDir: saveDir.trimmingCharacters(in: .whitespacesAndNewlines),
                 segments: threadsOk ? Int32(segments) : 0,
                 queueId: queue,

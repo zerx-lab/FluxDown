@@ -2,8 +2,8 @@
 //! 标题随进度与导航刷新，可调整大小、可最小化；共用设备本地的尺寸、位置与显示器记忆。
 //! 开关时机由 [`crate::progress_windows`] 与 [`crate::completion_windows`] 决定。
 //!
-//! - macOS：自动进度面板不激活应用，但允许点按激活；完成窗口保持非激活。
-//! - Windows：仅完成窗口使用 `WindowKind::PopUp`（`WS_EX_TOPMOST`）。
+//! - macOS：面板首次显示时前置，不激活应用；之后参与普通窗口排序。
+//! - Windows：自动进度窗首次显示时升到普通窗口前面，键盘焦点留给当前应用。
 //! - Linux X11：PopUp 是不能拖动的 override-redirect 窗口；保持普通窗口，完成时请求注意。
 
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
@@ -33,33 +33,7 @@ const HANDOFF_CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
 pub(crate) fn open_automatic(cx: &mut App, task_id: String) {
     let key = WindowKey::Progress(task_id.clone());
     if !WindowRegistry::is_open(cx, &key) {
-        #[cfg(target_os = "macos")]
-        let prior_windows = objc2::MainThreadMarker::new().map(|main| {
-            let app = objc2_app_kit::NSApplication::sharedApplication(main);
-            let windows = app.windows();
-            (app, windows)
-        });
-        let progress = open_window(cx, key, task_id, None);
-        #[cfg(target_os = "macos")]
-        if progress.is_some()
-            && let Some((app, before)) = prior_windows
-        {
-            let after = app.windows();
-            let mut added = after
-                .iter()
-                .filter(|window| !before.iter().any(|old| std::ptr::eq(&*old, &**window)));
-            // Synchronous creation should add exactly one window. If that is
-            // ambiguous, don't change the ordering of an unrelated window.
-            if let Some(window) = added.next()
-                && added.next().is_none()
-                && let Ok(panel) = window.downcast::<objc2_app_kit::NSPanel>()
-            {
-                panel.setBecomesKeyOnlyIfNeeded(false);
-                panel.setHidesOnDeactivate(false);
-                panel.orderFrontRegardless();
-            }
-        }
-        drop(progress);
+        drop(open_window(cx, key, task_id, None));
     }
 }
 
@@ -101,7 +75,7 @@ fn open_window(
     options.is_minimizable = true;
     WindowRegistry::restore_bounds(RememberedWindow::Progress, &mut options, min_size, cx);
     options.focus = false;
-    if cfg!(target_os = "macos") && completed.is_none() {
+    if cfg!(any(target_os = "macos", windows)) && completed.is_none() {
         options.kind = WindowKind::Floating;
     } else if completed.is_some() && cfg!(any(target_os = "macos", target_os = "windows")) {
         options.kind = WindowKind::PopUp;
@@ -109,6 +83,12 @@ fn open_window(
 
     let mut opened_view = None;
     let completion = key == WindowKey::Completion;
+    #[cfg(target_os = "macos")]
+    let prior_windows = objc2::MainThreadMarker::new().map(|main| {
+        let app = objc2_app_kit::NSApplication::sharedApplication(main);
+        let windows = app.windows();
+        (app, windows)
+    });
     let opened = WindowRegistry::open_or_focus(cx, key.clone(), options, |window, cx| {
         let port = Arc::new(AgentDownloadsPort::new(client.clone()));
         let view = cx.new(|cx| {
@@ -169,6 +149,27 @@ fn open_window(
         opened_view = Some(view);
         root
     });
+    #[cfg(target_os = "macos")]
+    if opened_view.is_some()
+        && let Some((app, before)) = prior_windows
+    {
+        let after = app.windows();
+        let mut added = after
+            .iter()
+            .filter(|window| !before.iter().any(|old| std::ptr::eq(&*old, &**window)));
+        // Only change the newly created panel, never an unrelated window.
+        if let Some(window) = added.next()
+            && added.next().is_none()
+            && let Ok(panel) = window.downcast::<objc2_app_kit::NSPanel>()
+        {
+            if !completion {
+                panel.setBecomesKeyOnlyIfNeeded(false);
+            }
+            panel.setHidesOnDeactivate(false);
+            panel.setLevel(objc2_app_kit::NSNormalWindowLevel);
+            panel.orderFrontRegardless();
+        }
+    }
     if cfg!(any(target_os = "linux", target_os = "freebsd"))
         && completion
         && let Some(handle) = opened

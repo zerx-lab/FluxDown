@@ -5,6 +5,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.fluxdown.core.capture.ExternalDownload
@@ -199,13 +200,9 @@ internal class NewDownloadState(
      */
     fun dispatchItems(): List<DispatchItem> {
         val list = entries
-        val renamed = rename.trim()
+        val renamed = if (list.size == 1) rename.trim() else ""
         return list.map { e ->
-            val name = when {
-                list.size == 1 && renamed.isNotEmpty() -> renamed
-                e.fileName.isNotEmpty() -> e.fileName
-                else -> external[e.url]?.fileName.orEmpty()
-            }
+            val name = renamed.ifEmpty { entryFileName(e) }
             DispatchItem(e, name.ifEmpty { null })
         }
     }
@@ -247,8 +244,15 @@ internal class NewDownloadState(
      * 首条（[primaryUrl]）预填进面板，随面板提交；之后追加的链接沿用各自的
      * Cookie / 来源页 / 请求头，面板对应项不覆盖它们。
      */
-    private val external = HashMap<String, ExternalDownload>()
+    private val external = mutableStateMapOf<String, ExternalDownload>()
     private var primaryUrl: String? = null
+
+    private fun entryFileName(entry: UrlEntry): String =
+        entry.fileName.ifEmpty { external[entry.url]?.fileName.orEmpty() }
+    private val automaticFileName by derivedStateOf {
+        entries.singleOrNull()?.let { entry -> entryFileName(entry).ifEmpty { entry.batchExportName() } }.orEmpty()
+    }
+    val displayedFileName: String get() = rename.ifBlank { automaticFileName }
 
     /** 分类选择器可选项：可见、非「全部」、已配置目录的分类（按 position）；空列表仍提供自动 / 不分类。 */
     val categoryOptions: List<CustomCategoryDto> =
@@ -278,7 +282,7 @@ internal class NewDownloadState(
     fun predictedDir(): String? {
         val first = entries.firstOrNull()
         val renamed = if (entries.size <= 1) rename.trim() else ""
-        val name = renamed.ifEmpty { first?.let { it.fileName.ifEmpty { external[it.url]?.fileName.orEmpty() } }.orEmpty() }
+        val name = renamed.ifEmpty { first?.let(::entryFileName).orEmpty() }
         return CategoryRules.saveDirFor(categoryOptions, name, first?.url.orEmpty())?.trim()?.takeIf { it.isNotEmpty() }
     }
 
@@ -393,6 +397,7 @@ internal class NewDownloadState(
     ): List<CreateTaskRequest> {
         val list = entries
         val single = list.size == 1
+        val renamed = if (single) rename.trim() else ""
         val adv = advanced
         val proxy = adv.proxyChoice.wire(manualProxy, adv.proxyCustom)
         val headers = adv.headerMap()
@@ -404,11 +409,7 @@ internal class NewDownloadState(
             val userAgent = adv.userAgent.trim()
             CreateTaskRequest(
                 url = e.url,
-                fileName = when {
-                    single && rename.isNotBlank() -> rename.trim()
-                    e.fileName.isNotEmpty() -> e.fileName
-                    else -> external[e.url]?.fileName.orEmpty()
-                },
+                fileName = renamed.ifEmpty { entryFileName(e) },
                 saveDir = resolvedSaveDir,
                 segments = if (threadsApplicable) segments else 0,
                 queueId = queue,

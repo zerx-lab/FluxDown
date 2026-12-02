@@ -743,16 +743,7 @@ private fun NewDownloadContent(
             }),
         )
 
-        // 重命名（仅单条）
-        if (form.single) {
-            FluxField(
-                value = form.rename,
-                onValueChange = { form.rename = it },
-                label = str(R.string.renameTask),
-                placeholder = str(R.string.autoDetectFilename),
-                enabled = !busy,
-            )
-        }
+        if (form.single) DownloadFileNameField(form, enabled = !busy)
 
         // 线程数
         if (form.threadsApplicable) {
@@ -1015,15 +1006,7 @@ private fun RemoteDestination(form: NewDownloadState, target: DispatchTarget, en
         ),
         enabled = enabled,
     )
-    if (form.single) {
-        FluxField(
-            value = form.rename,
-            onValueChange = { form.rename = it },
-            label = str(R.string.renameTask),
-            placeholder = str(R.string.autoDetectFilename),
-            enabled = enabled,
-        )
-    }
+    if (form.single) DownloadFileNameField(form, enabled)
     val progress = form.dispatchProgress
     val failure = form.dispatchFailure
     when {
@@ -1034,6 +1017,27 @@ private fun RemoteDestination(form: NewDownloadState, target: DispatchTarget, en
         )
         failure != null -> FluxBanner(text = failure, kind = FluxBannerKind.Error, slim = true)
     }
+}
+
+@Composable
+private fun DownloadFileNameField(form: NewDownloadState, enabled: Boolean) {
+    // Let the user clear the field before typing a replacement. Blank already submits in auto mode.
+    var blankDraft by remember(form) { mutableStateOf<String?>(null) }
+    FluxField(
+        value = blankDraft ?: form.displayedFileName,
+        onValueChange = {
+            blankDraft = it.takeIf(String::isBlank)
+            form.rename = it
+        },
+        label = str(R.string.colFileName),
+        placeholder = str(R.string.autoDetectFilename),
+        keyboardOptions = KeyboardOptions(
+            capitalization = KeyboardCapitalization.None,
+            autoCorrectEnabled = false,
+        ),
+        enabled = enabled,
+        onFocusChange = { if (!it) blankDraft = null },
+    )
 }
 
 private fun threadItem(label: String, checked: Boolean, onClick: () -> Unit) =

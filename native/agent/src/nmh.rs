@@ -541,22 +541,10 @@ impl NmhService {
         PipeResponse::ok_data(msg_id, "ok", data)
     }
 
-    /// 嗅探规则分享动作共用：未注入云端接口按未知动作处理。
-    fn sniff_share_cloud(
-        &self,
-        msg_id: u64,
-        action: &str,
-    ) -> Result<&crate::cloud::CloudApi, PipeResponse> {
-        self.cloud
-            .as_ref()
-            .ok_or_else(|| PipeResponse::error(msg_id, format!("unknown action: {action}")))
-    }
-
     /// `sniff_rule_share`：把扩展给的本地规则集原样转发给 FluxCloud 分享（须已登录）。
     async fn sniff_rule_share(&self, msg_id: u64, payload: Value) -> PipeResponse {
-        let cloud = match self.sniff_share_cloud(msg_id, "sniff_rule_share") {
-            Ok(cloud) => cloud,
-            Err(response) => return response,
+        let Some(cloud) = &self.cloud else {
+            return PipeResponse::error(msg_id, "unknown action: sniff_rule_share");
         };
         if cloud.current_user_id().await.is_none() {
             return sniff_not_signed_in(msg_id);
@@ -569,9 +557,8 @@ impl NmhService {
 
     /// `sniff_rule_shares`：本人的分享列表；未登录应答 `signedIn:false`，不联网。
     async fn sniff_rule_shares(&self, msg_id: u64) -> PipeResponse {
-        let cloud = match self.sniff_share_cloud(msg_id, "sniff_rule_shares") {
-            Ok(cloud) => cloud,
-            Err(response) => return response,
+        let Some(cloud) = &self.cloud else {
+            return PipeResponse::error(msg_id, "unknown action: sniff_rule_shares");
         };
         match cloud.sniff_rule_shares().await {
             Ok(None) => PipeResponse::ok_data(
@@ -599,9 +586,8 @@ impl NmhService {
 
     /// `sniff_rule_withdraw`：撤回自己的分享。
     async fn sniff_rule_withdraw(&self, msg_id: u64, payload: Value) -> PipeResponse {
-        let cloud = match self.sniff_share_cloud(msg_id, "sniff_rule_withdraw") {
-            Ok(cloud) => cloud,
-            Err(response) => return response,
+        let Some(cloud) = &self.cloud else {
+            return PipeResponse::error(msg_id, "unknown action: sniff_rule_withdraw");
         };
         let request = match serde_json::from_value::<SniffRuleWithdrawPayload>(payload) {
             Ok(request) => request,
@@ -747,7 +733,12 @@ fn sniff_cloud_failure(msg_id: u64, error: &crate::cloud::CloudError) -> PipeRes
             },
         }
     };
-    sniff_failure(msg_id, error.message.clone(), code, error.issues.clone())
+    sniff_failure(
+        msg_id,
+        error.message.clone(),
+        code,
+        error.issues.as_deref().cloned(),
+    )
 }
 
 /// daemon 的 plugin 层 epoch；空串（旧 daemon 无 epoch）视为缺失。
