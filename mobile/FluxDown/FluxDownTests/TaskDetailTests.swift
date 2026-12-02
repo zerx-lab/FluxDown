@@ -66,10 +66,10 @@ struct TaskDetailTests {
         #expect(c.accelPercentText == "35%")
     }
 
-    @Test func originNeverNegative() {
+    @Test func fullyAcceleratedHidesOrigin() {
         let t = task(downloaded: 100, accel: SourceBytes(cdn: 300))
         let c = TaskSourceComposition(task: t)
-        #expect(c.rows.first == .init(kind: .origin, bytes: 0))
+        #expect(c.rows == [.init(kind: .cdn, bytes: 300)])
         #expect(c.accelShare == 1)
     }
 
@@ -81,11 +81,11 @@ struct TaskDetailTests {
         #expect(ed2k.isP2P)
     }
 
-    @Test func nonHttpListsOnlyAcceleratedRows() {
+    @Test func listsOnlyRowsWithBytes() {
         let ftp = TaskSourceComposition(task: task(url: "ftp://h/a", downloaded: 100, accel: SourceBytes(proxy: 40)))
         #expect(ftp.rows.map(\.kind) == [.origin, .proxy])
         let http = TaskSourceComposition(task: task(downloaded: 100))
-        #expect(http.rows.map(\.kind) == [.origin, .cdn, .proxy, .nic])
+        #expect(http.rows.map(\.kind) == [.origin])
     }
 
     @Test func percentText() {

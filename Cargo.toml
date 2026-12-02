@@ -6,7 +6,7 @@
 [workspace]
 resolver = "3"
 members = ["native/*", "crates/*", "scripts/desktop-dev"]
-exclude = ["third_party/reqwest"]
+exclude = ["third_party/reqwest", "third_party/gpui-fast-windows"]
 
 [workspace.package]
 edition = "2024"
@@ -70,6 +70,8 @@ librqbit-utp = { git = "https://github.com/zerx-lab/librqbit-utp", rev = "f6d509
 librqbit-dualstack-sockets = { path = "third_party/librqbit-dualstack-sockets" }
 # TLS 1.2 CBC 的连接级兼容：保留 reqwest 的 DNS/代理/连接池，仅下载 client 显式开启。
 reqwest = { path = "third_party/reqwest" }
+# Floating windows rise once on Windows without retaining the topmost style.
+gpui-fast-windows = { path = "third_party/gpui-fast-windows" }
 
 [profile.dev]
 codegen-units = 16

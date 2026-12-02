@@ -34,6 +34,7 @@ class NewDownloadStateRangeTest {
 
     @Test fun singletonRangeKeepsFormOverrides() {
         val form = form("https://example.com/[001-001].zip")
+        assertEquals("001.zip", form.displayedFileName)
         form.rename = "single.zip"
         val digest = "ab".repeat(32)
         form.advanced.checksumHex = digest

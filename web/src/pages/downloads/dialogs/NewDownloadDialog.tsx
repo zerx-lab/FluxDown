@@ -27,7 +27,7 @@ import { ManifestSelectDialog } from './ManifestSelectDialog'
 import type { ManifestBaseOptions } from './ManifestSelectDialog'
 import { DEFAULT_HASH_ALGORITHM, HASH_ALGORITHMS, MAX_THREADS, PROXY_CHOICES, THREAD_PRESETS } from './model'
 import type { DraftOptions, ProxyChoice, ThreadChoice, UrlDraft, UrlEntry } from './model'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, checksumSpec, customSegments, entryToText, isHttpUrl, isMagnetUrl, manualProxyUrl, parseEntries, parseManualInput, proxyWire, threadChoiceFromSegments } from './model'
+import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, checksumSpec, customSegments, downloadFileName, entryToText, isHttpUrl, isMagnetUrl, manualProxyUrl, parseEntries, parseManualInput, proxyWire, threadChoiceFromSegments } from './model'
 import { applyHints, emptyHints, emptyTracking, hintsEqual, planFieldFill } from './aria2c'
 import type { FillTracking, RequestHints } from './aria2c'
 import { IMPORT_CHUNK_SIZE, importNotice, runImport } from './importRunner'
@@ -56,7 +56,7 @@ import { queueLabel } from './utils'
 /** resolvePreview 探测超时（对齐桌面端 90s）：超时 / 异常 / 空清单 / error 均静默回退直接建任务。 */
 const RESOLVE_PREVIEW_TIMEOUT_MS = 90_000
 const SITE_AUTH_LOOKUP_DEBOUNCE_MS = 250
-const DUPLICATE_FILE_CHECK_DEBOUNCE_MS = 250
+const DOWNLOAD_LOOKUP_DEBOUNCE_MS = 250
 /** 失败原因最多渲染的行数（超出的只显示计数，避免上万行 DOM）。 */
 const MAX_FAILURE_ROWS = 50
 
@@ -125,7 +125,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const [saveDir, setSaveDir] = useState(context.saveDir)
   const [threads, setThreads] = useState<ThreadChoice>(() => threadChoiceFromSegments(context.segments))
   const [customThreads, setCustomThreads] = useState(context.segments > 0 ? String(context.segments) : '')
-  const [rename, setRename] = useState('')
+  const [renameDraft, setRenameDraft] = useState<string | null>(null)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [httpUser, setHttpUser] = useState('')
   const [httpPassword, setHttpPassword] = useState('')
@@ -207,6 +207,27 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const remoteDirCheck = target ? checkRemoteSaveDir(remoteSaveDir, target.pathStyle) : 'ok'
   const canSubmit = !busy && !parsed.rangeLimitExceeded && count > 0 && (target ? remoteDirCheck === 'ok' : saveDir.trim() !== '')
 
+  const firstEntry = entries[0]
+  const captureFileName = firstEntry ? captures.find((capture) => capture.url === firstEntry.url)?.fileName.trim() ?? '' : ''
+  const explicitFileName = firstEntry?.fileName.trim() || captureFileName
+  const probeUrl = localReady && !target && count === 1 && !explicitFileName && isHttpUrl(firstEntry.url) ? firstEntry.url : ''
+  const [fileProbe, setFileProbe] = useState<{ url: string; fileName: string } | null>(null)
+  useEffect(() => {
+    if (!probeUrl) return
+    let cancelled = false
+    const timer = setTimeout(() => {
+      void rpc.daemon.link.probe({ url: probeUrl }).then((probe) => {
+        if (!cancelled) setFileProbe({ url: probeUrl, fileName: probe.verdict === 'resource' ? probe.fileName.trim() : '' })
+      }).catch(() => undefined)
+    }, DOWNLOAD_LOOKUP_DEBOUNCE_MS)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [probeUrl])
+  const activeProbe = fileProbe?.url === probeUrl ? fileProbe : null
+  const { value: fileNameValue, override: rename } = downloadFileName(entries, renameDraft, captureFileName, activeProbe)
+
   // Task matches take precedence, using the complete host table rather than the visible download rows.
   const tasksLoading = useTasksLoading()
   const duplicateUrl = localReady && !target && !tasksLoading ? entries[0]?.url : undefined
@@ -216,32 +237,26 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     return task ? task.fileName || duplicateUrl : null
   }, null)
   const defaultDownloadDir = config.default_save_dir
-  const duplicateFileName = (count === 1 ? rename.trim() : '') || entries[0]?.fileName.trim() ||
-    captures.find((capture) => capture.url === duplicateUrl)?.fileName.trim() || ''
+  const recognizedFileName = rename || explicitFileName || activeProbe?.fileName || ''
   const fileCheck = useMemo(
-    () => duplicateUrl && duplicateTaskName === null && (duplicateFileName !== '' || (count === 1 && isHttpUrl(duplicateUrl)))
-      ? { url: duplicateUrl, fileName: duplicateFileName, defaultDownloadDir }
+    () => duplicateUrl && duplicateTaskName === null && recognizedFileName !== ''
+      ? { url: duplicateUrl, fileName: recognizedFileName, defaultDownloadDir }
       : null,
-    [duplicateUrl, duplicateTaskName, duplicateFileName, defaultDownloadDir, count],
+    [duplicateUrl, duplicateTaskName, recognizedFileName, defaultDownloadDir],
   )
   const [fileMatch, setFileMatch] = useState<{ check: NonNullable<typeof fileCheck>; name: string } | null>(null)
   useEffect(() => {
     if (fileCheck === null) return
     let cancelled = false
     const check = async () => {
-      let name = fileCheck.fileName
-      if (name === '') {
-        const probe = await rpc.daemon.link.probe({ url: fileCheck.url })
-        if (cancelled || probe.verdict !== 'resource') return
-        name = probe.fileName
-      }
-      if (name !== '' && await rpc.daemon.fs.defaultFileExists({ fileName: name }) && !cancelled) {
+      const name = fileCheck.fileName
+      if (await rpc.daemon.fs.defaultFileExists({ fileName: name }) && !cancelled) {
         setFileMatch({ check: fileCheck, name })
       }
     }
     const timer = setTimeout(() => {
       void check().catch(() => undefined)
-    }, DUPLICATE_FILE_CHECK_DEBOUNCE_MS)
+    }, DOWNLOAD_LOOKUP_DEBOUNCE_MS)
     return () => {
       cancelled = true
       clearTimeout(timer)
@@ -268,7 +283,6 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   /** 用户直接编辑/浏览选择后明确优先于自动路由，包括目录恰为默认或分类目录。 */
   const saveDirManuallyChosen = useRef(false)
   const categoryShown = !target
-  const predictedName = rename.trim() !== '' ? rename.trim() : (entries[0]?.fileName ?? '')
   const predictedUrl = entries[0]?.url ?? ''
   useEffect(() => {
     if (!categoryShown || categoryModeInitialized.current) return
@@ -284,7 +298,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- restoration only runs once when local picker becomes visible
   }, [categoryShown])
-  const predictedDir = categoryRoute ? routeSaveDir(categoryRoute, predictedName, predictedUrl) : null
+  const predictedDir = categoryRoute ? routeSaveDir(categoryRoute, recognizedFileName, predictedUrl) : null
   useEffect(() => {
     if (!categoryShown || categoryMode.kind !== 'auto') return
     const next = autoFollowDir(saveDir, context.saveDir, lastWrittenDir.current, predictedDir, saveDirManuallyChosen.current)
@@ -477,7 +491,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     ignoreTlsErrors: ignoreTls,
     headers: headerMap(),
     startPaused: later,
-    rename: rename.trim(),
+    rename,
     httpUser: httpUser.trim(),
     httpPassword,
     saveSiteAuth,
@@ -509,7 +523,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const retryEntries = (retained: readonly UrlEntry[]) => {
     if (batch) {
       // A batch shrinking to one failed entry must not revive unused single-file overrides.
-      setRename('')
+      setRenameDraft(null)
       setChecksum('')
     }
     setUrlDraft({
@@ -524,14 +538,13 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     setFailureOverflow(0)
     setFailures([])
     setPhase('submitting')
-    const renamed = entries.length === 1 ? rename.trim() : ''
     const route = dispatchRoute(remote)
     const controller = new AbortController()
     remoteAbort.current = controller
     setCancelling(false)
     setProgress({ total: entries.length, done: 0, failed: 0, retry: null })
     const summary = await dispatchSequentially(entries, (entry) => {
-      const input = { url: entry.url, fileName: renamed !== '' ? renamed : entry.fileName }
+      const input = { url: entry.url, fileName: rename || entry.fileName }
       return route.via === 'cloud'
         ? rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir))
         : rpc.agent.link.dispatch(linkDispatchParams(route.fingerprint, input, remoteSaveDir))
@@ -1069,7 +1082,22 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
           {/* 文件名：独占一行（与保存目录同宽），批量隐藏 */}
           {!batch ? (
             <FormField label={t('renameOptional')} htmlFor="new-download-rename">
-              <Input id="new-download-rename" value={rename} placeholder={t('autoDetectFilename')} spellCheck={false} onChange={(event) => setRename(event.target.value)} />
+              <Input
+                id="new-download-rename"
+                name="fileName"
+                value={fileNameValue}
+                placeholder={t('autoDetectFilename')}
+                dir="auto"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                onChange={(event) => setRenameDraft(event.target.value)}
+                onBlur={(event) => {
+                  // Keep the field blank while the user replaces its contents.
+                  if (event.currentTarget.value.trim() === '') setRenameDraft(null)
+                }}
+              />
             </FormField>
           ) : null}
 

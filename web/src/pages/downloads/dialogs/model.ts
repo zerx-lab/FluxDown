@@ -56,11 +56,10 @@ export function batchExportRow(entry: UrlEntry) {
   // The engine's eD2k ceiling is below Number.MAX_SAFE_INTEGER.
   const knownSize = size <= 0x40_0000_0000 &&
     (size !== 0 || fields?.[2]?.toLowerCase() === '31d6cfe0d16ae931b73c59d7e0c089c0')
-  return { name: batchEntryName(entry), url: entry.url, originUrl: '', sizeBytes: knownSize ? size : null }
+  return { name: entry.fileName || linkEntryName(entry.url), url: entry.url, originUrl: '', sizeBytes: knownSize ? size : null }
 }
 
-function batchEntryName({ fileName, url }: UrlEntry): string {
-  if (fileName !== '') return fileName
+function linkEntryName(url: string): string {
   if (/^magnet:\?/i.test(url)) {
     const raw = url.slice(8).split('#', 1)[0]?.split('&').find((part) => part.startsWith('dn='))?.slice(3)
     return decodedMetadataName(raw)
@@ -76,6 +75,20 @@ function decodedMetadataName(raw: string | undefined): string {
   if (raw === undefined) return ''
   const name = safeDecode(raw) ?? raw
   return rustTrim(name) === '' ? '' : name
+}
+
+/** The displayed suggestion and the explicit request override have separate lifetimes. */
+export function downloadFileName(
+  entries: readonly UrlEntry[],
+  draft: string | null,
+  captureName: string,
+  probe: { url: string; fileName: string } | null,
+): { value: string; override: string } {
+  if (entries.length !== 1) return { value: draft ?? '', override: '' }
+  if (draft !== null) return { value: draft, override: draft.trim() }
+  const entry = entries[0]
+  const suggestion = entry.fileName || captureName || (probe?.url === entry.url ? probe.fileName : '') || linkEntryName(entry.url)
+  return { value: suggestion, override: '' }
 }
 
 const LEADING_URL = /^(?:https?|ftp):\/\/\S+/i

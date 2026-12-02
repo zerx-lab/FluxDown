@@ -1,14 +1,13 @@
 //! 链接预探测（#402）：链接框里恰好一条 http(s) 链接时，文本稳定后经 `daemon.link.probe`
 //! （daemon 只发一次 HEAD，不消耗一次性令牌）提前显示文件名与大小。
 //!
-//! 自动模式和未修改的输入框显示当前探测名，但不把它作为覆盖名提交。手动草稿在切回自动时
-//! 暂存，下次关闭自动时恢复。失败 / 超时 / 非下载资源一律只显示中性提示，不阻断提交。
+//! 未修改的文件名输入框显示当前探测名，但不把它作为覆盖名提交。
+//! 失败 / 超时 / 非下载资源一律只显示中性提示，不阻断提交。
 
 use std::{collections::HashMap, time::Duration};
 
 use fluxdown_protocol::{LinkProbeResult, LinkProbeVerdict, PendingCaptureDto};
-use fluxdown_ui_components::field_hint;
-use gpui::{App, Context, Div, SharedString, Task, Window};
+use gpui::{App, Context, SharedString, Task, Window};
 
 use super::NewDownloadView;
 use crate::{
@@ -95,6 +94,12 @@ fn status_from(result: &LinkProbeResult) -> ProbeStatus {
     }
 }
 
+pub(super) enum RenameEdit {
+    Automatic(SharedString),
+    Cleared,
+    Custom,
+}
+
 /// 预探测状态。`generation` 每次目标变化递增，过期的异步结果据此丢弃。
 pub(super) struct LinkProbe {
     generation: u64,
@@ -105,24 +110,17 @@ pub(super) struct LinkProbe {
     cache: HashMap<String, ProbeStatus>,
     /// 防抖 + 请求任务与超时任务；替换 / 清空即取消。
     tasks: Vec<Task<()>>,
-    /// 「文件名」输入框当前生效的占位提示。
-    placeholder: SharedString,
 }
 
 impl LinkProbe {
-    pub(super) fn new(placeholder: SharedString) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             generation: 0,
             target: None,
             status: ProbeStatus::Idle,
             cache: HashMap::new(),
             tasks: Vec::new(),
-            placeholder,
         }
-    }
-
-    pub(super) fn set_placeholder(&mut self, placeholder: SharedString) {
-        self.placeholder = placeholder;
     }
 
     /// 作废进行中的探测并切到新状态。
@@ -263,64 +261,60 @@ impl NewDownloadView {
         cx.notify();
     }
 
-    /// 「文件名」输入框的占位：有探测名时显示探测名（用户清空预填值后仍能看到自动识别结果），
-    /// 否则回到默认的「自动识别文件名」。
-    pub(super) fn rename_placeholder(&self) -> SharedString {
-        let detected = self.download_name.detected();
-        if detected.is_empty() {
-            self.strings.rename_placeholder.clone()
-        } else {
-            detected.clone()
-        }
-    }
-
-    /// 提交用的文件名：仍是未改动的预填探测名时视为空（交给引擎定名，与不预填时行为一致）。
+    /// Only an explicit single-download edit overrides the entry name or engine naming.
     pub(super) fn rename_value(&self, cx: &App) -> String {
-        self.download_name
-            .override_name(self.rename.read(cx))
-            .unwrap_or_default()
-    }
-
-    pub(super) fn set_auto_name(
-        &mut self,
-        auto: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.download_name.set_auto(auto, &self.rename, window, cx);
-        self.sync_category(window, cx);
-        cx.notify();
-        self.sync_duplicate_hint(window, cx);
-    }
-
-    /// 探测结果变化后同步「文件名」输入框：占位提示 + 预填可编辑的探测名。
-    pub(super) fn sync_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let detected = self.probe.file_name(&self.entries);
-        self.download_name
-            .set_detected(detected, &self.rename, window, cx);
-        let placeholder = self.rename_placeholder();
-        if placeholder != self.probe.placeholder {
-            self.probe.set_placeholder(placeholder.clone());
-            self.rename.update(cx, |input, cx| {
-                input.set_placeholder(placeholder, window, cx)
-            });
+        if self.entries.len() != 1 || !matches!(self.rename_edit, RenameEdit::Custom) {
+            return String::new();
         }
-        // 预填 / 清空探测名会改变自动分类的预测输入。
+        self.rename.read(cx).value().trim().to_owned()
+    }
+
+    pub(super) fn rename_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.rename.read(cx).value();
+        let text = value.trim();
+        if text.is_empty() {
+            // Leave the field empty while the user is typing a replacement.
+            self.rename_edit = RenameEdit::Cleared;
+        } else if !matches!(&self.rename_edit, RenameEdit::Automatic(name) if text == name.trim()) {
+            self.rename_edit = RenameEdit::Custom;
+        }
+        self.sync_category(window, cx);
+        self.sync_duplicate_hint(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn rename_blurred(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.rename_edit, RenameEdit::Cleared) {
+            self.rename_edit = RenameEdit::Automatic(SharedString::default());
+            self.sync_rename(window, cx);
+        }
+    }
+
+    /// Refresh the editable suggestion without overwriting manual input.
+    pub(super) fn sync_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let RenameEdit::Automatic(previous) = &mut self.rename_edit {
+            let detected = self.probe.file_name(&self.entries);
+            if detected != previous.as_str() {
+                *previous = SharedString::from(detected);
+                self.rename.update(cx, |input, cx| {
+                    input.set_value(previous.clone(), window, cx)
+                });
+            }
+        }
         self.sync_category(window, cx);
         self.sync_duplicate_hint(window, cx);
     }
 
-    /// 链接输入区下方的一行状态：探测中 / 已识别（文件名 + 大小，0 = 未知）/ 无法获取。
-    pub(super) fn render_probe_status(&self, cx: &App) -> Option<Div> {
-        let text = match &self.probe.status {
-            ProbeStatus::Idle => return None,
-            ProbeStatus::Probing => self.strings.probe_checking.clone(),
-            ProbeStatus::Found(info) => self
-                .strings
-                .format_probe_found(&info.file_name, info.total_bytes),
-            ProbeStatus::Unavailable => self.strings.probe_unavailable.clone(),
-        };
-        Some(field_hint(text, cx))
+    /// 文件卡片的说明行：探测中（带转圈）/ 大小（0 = 未知）/ 无法获取；无探测时为 `None`。
+    pub(super) fn probe_caption(&self) -> Option<(SharedString, bool)> {
+        match &self.probe.status {
+            ProbeStatus::Idle => None,
+            ProbeStatus::Probing => Some((self.strings.probe_checking.clone(), true)),
+            ProbeStatus::Found(info) => {
+                Some((self.strings.format_probe_size(info.total_bytes), false))
+            }
+            ProbeStatus::Unavailable => Some((self.strings.probe_unavailable.clone(), false)),
+        }
     }
 }
 
@@ -333,7 +327,8 @@ mod tests {
         PendingCaptureDto, RpcErrorData,
     };
     use fluxdown_ui_i18n::I18nCatalog;
-    use gpui::{App, AppContext as _, Context, TestApp, Window};
+    use gpui::{App, AppContext as _, Context, TestApp, TestAppWindow, Window};
+    use gpui_component::input::InputEvent;
 
     use super::{NewDownloadView, ProbeInfo, ProbePlan, ProbeStatus, probe_plan, status_from};
     use crate::{
@@ -399,9 +394,7 @@ mod tests {
         );
     }
 
-    fn with_download_view(
-        check: impl FnOnce(&mut NewDownloadView, &mut Window, &mut Context<NewDownloadView>),
-    ) {
+    fn with_download_view(check: impl FnOnce(&mut TestAppWindow<NewDownloadView>)) {
         let mut app = TestApp::new();
         let translator = app.update(|cx| {
             gpui_component::init(cx);
@@ -420,37 +413,21 @@ mod tests {
                 cx,
             )
         });
-        win.update(check);
+        check(&mut win);
     }
 
     #[test]
     fn probe_preserves_a_manual_draft_matching_the_detected_name() {
-        with_download_view(|view, window, cx| {
-            view.entries = vec![entry(URL)];
-            view.set_auto_name(false, window, cx);
-            view.rename
-                .update(cx, |input, cx| input.set_value("Report.pdf", window, cx));
-            apply_probe(view, "Report.pdf", window, cx);
-            assert_name(view, cx, "Report.pdf", "Report.pdf");
-            view.set_auto_name(true, window, cx);
-            assert_name(view, cx, "Report.pdf", "");
-            view.set_auto_name(false, window, cx);
-            assert_name(view, cx, "Report.pdf", "Report.pdf");
-
-            view.entries = vec![entry("https://example.com/other.zip")];
-            view.probe.cache.insert(
-                "https://example.com/other.zip".to_owned(),
-                ProbeStatus::Unavailable,
-            );
-            view.sync_probe(window, cx);
-            assert_name(view, cx, "Report.pdf", "Report.pdf");
-
-            view.set_auto_name(true, window, cx);
-            view.entries = vec![entry(URL)];
-            apply_probe(view, "Detected.zip", window, cx);
-            assert_name(view, cx, "Detected.zip", "");
-            view.set_auto_name(false, window, cx);
-            assert_name(view, cx, "Report.pdf", "Report.pdf");
+        with_download_view(|win| {
+            const DRAFT: &str = "报告  版本.7z.001";
+            win.update(|view, _, _| view.entries = vec![entry(URL)]);
+            edit_name(win, DRAFT);
+            win.update(|view, window, cx| {
+                apply_probe(view, DRAFT, window, cx);
+                assert_name(view, cx, DRAFT, DRAFT);
+                apply_probe(view, "Server.zip", window, cx);
+                assert_name(view, cx, DRAFT, DRAFT);
+            });
         });
     }
 
@@ -459,65 +436,105 @@ mod tests {
         const NAME: &str = "Detected.zip";
         const PADDED: &str = "  Detected.zip  ";
 
-        with_download_view(|view, window, cx| {
-            view.entries = vec![entry(URL)];
-            apply_probe(view, NAME, window, cx);
-            view.set_auto_name(false, window, cx);
-            assert_name(view, cx, NAME, "");
-
-            view.rename
-                .update(cx, |input, cx| input.set_value(PADDED, window, cx));
-            view.urls.update(cx, |input, cx| {
-                input.set_value(format!("{URL}\n\n"), window, cx)
+        with_download_view(|win| {
+            win.update(|view, window, cx| {
+                view.entries = vec![entry(URL)];
+                apply_probe(view, NAME, window, cx);
+                assert_name(view, cx, NAME, "");
             });
-            view.refresh_entries(window, cx);
-            assert_name(view, cx, PADDED, "");
+            edit_name(win, PADDED);
+            win.update(|view, window, cx| {
+                view.urls.update(cx, |input, cx| {
+                    input.set_value(format!("{URL}\n\n"), window, cx)
+                });
+                view.refresh_entries(window, cx);
+                assert_name(view, cx, PADDED, "");
+            });
         });
     }
 
     #[test]
-    fn probe_refills_a_blank_manual_name_and_preserves_a_custom_draft() {
-        const DRAFT: &str = " My file.zip ";
+    fn clearing_a_custom_name_restores_automatic_naming() {
+        const DRAFT: &str = "  My  file.zip  ";
+        const SUGGESTION: &str = "وثيقة.pdf";
 
-        with_download_view(|view, window, cx| {
-            view.context.category_route = Some(CategoryRouteDto {
-                rules: vec![CategoryRuleDto {
-                    match_mode: "extension".to_owned(),
-                    extensions: vec!["pdf".to_owned()],
-                    save_dir: "/downloads/documents".to_owned(),
+        with_download_view(|win| {
+            win.update(|view, window, cx| {
+                view.context.category_route = Some(CategoryRouteDto {
+                    rules: vec![CategoryRuleDto {
+                        match_mode: "extension".to_owned(),
+                        extensions: vec!["pdf".to_owned()],
+                        save_dir: "/downloads/documents".to_owned(),
+                        ..Default::default()
+                    }],
+                    other_dir: "/downloads/other".to_owned(),
                     ..Default::default()
-                }],
-                other_dir: "/downloads/other".to_owned(),
-                ..Default::default()
+                });
+                view.entries = vec![entry(URL)];
+                apply_probe(view, "Detected.zip", window, cx);
+                assert_name(view, cx, "Detected.zip", "");
             });
-            view.entries = vec![entry(URL)];
-            apply_probe(view, "Detected.zip", window, cx);
-            assert_name(view, cx, "Detected.zip", "");
+            edit_name(win, DRAFT);
+            win.update(|view, window, cx| {
+                apply_probe(view, "Server.pdf", window, cx);
+                assert_name(view, cx, DRAFT, "My  file.zip");
+                assert_eq!(&*view.save_dir.read(cx).value(), "/downloads/other");
+            });
 
-            view.set_auto_name(false, window, cx);
-            assert_name(view, cx, "Detected.zip", "");
-            view.rename
-                .update(cx, |input, cx| input.set_value(DRAFT, window, cx));
-            assert_name(view, cx, DRAFT, "My file.zip");
-
-            view.set_auto_name(true, window, cx);
-            assert_name(view, cx, "Detected.zip", "");
-            apply_probe(view, "Latest.zip", window, cx);
-            assert_name(view, cx, "Latest.zip", "");
-
-            view.set_auto_name(false, window, cx);
-            assert_name(view, cx, DRAFT, "My file.zip");
-            apply_probe(view, "New.pdf", window, cx);
-            assert_name(view, cx, DRAFT, "My file.zip");
-            assert_eq!(&*view.save_dir.read(cx).value(), "/downloads/other");
-
-            for blank in ["", " \t "] {
-                view.rename
-                    .update(cx, |input, cx| input.set_value(blank, window, cx));
-                apply_probe(view, "Updated.pdf", window, cx);
-                assert_name(view, cx, "Updated.pdf", "");
+            edit_name(win, "");
+            win.update(|view, window, cx| {
+                apply_probe(view, SUGGESTION, window, cx);
+                assert_name(view, cx, "", "");
                 assert_eq!(&*view.save_dir.read(cx).value(), "/downloads/documents");
-            }
+            });
+            edit_name(win, DRAFT);
+            win.update(|view, _, cx| assert_name(view, cx, DRAFT, "My  file.zip"));
+
+            edit_name(win, "  ");
+            win.update(|view, _, cx| {
+                assert_name(view, cx, "  ", "");
+                view.rename.update(cx, |_, cx| cx.emit(InputEvent::Blur));
+            });
+            win.update(|view, _, cx| assert_name(view, cx, SUGGESTION, ""));
+        });
+    }
+
+    #[test]
+    fn per_entry_names_survive_a_single_to_batch_transition() {
+        const ENTRY_NAME: &str = "表示名.tar.gz";
+        with_download_view(|win| {
+            win.update(|view, window, cx| {
+                view.entries = vec![UrlEntry {
+                    file_name: ENTRY_NAME.to_owned(),
+                    ..entry(URL)
+                }];
+                apply_probe(view, "Server.zip", window, cx);
+                assert_name(view, cx, ENTRY_NAME, ENTRY_NAME);
+            });
+            edit_name(win, "Single override.zip");
+            win.update(|view, window, cx| {
+                assert_name(view, cx, "Single override.zip", "Single override.zip");
+                view.entries.push(UrlEntry {
+                    file_name: "Second.zip".to_owned(),
+                    ..entry("https://example.com/second")
+                });
+                view.sync_probe(window, cx);
+                let built = build_requests(&view.entries, &view.draft_options(false, None, cx));
+                let names: Vec<_> = built
+                    .items
+                    .iter()
+                    .map(|item| item.file_name.as_str())
+                    .collect();
+                assert_eq!(names, [ENTRY_NAME, "Second.zip"]);
+            });
+        });
+    }
+
+    fn edit_name(win: &mut TestAppWindow<NewDownloadView>, text: &str) {
+        win.update(|view, window, cx| {
+            view.rename.update(cx, |input, cx| {
+                input.replace_all(text.to_owned(), window, cx)
+            });
         });
     }
 

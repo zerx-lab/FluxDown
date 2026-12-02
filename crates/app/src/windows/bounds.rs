@@ -57,7 +57,6 @@ pub enum RememberedWindow {
     Main,
     Settings,
     Progress,
-    NewDownload,
     QueueManager,
     TaskDetail,
     GroupDetail,
@@ -70,7 +69,6 @@ impl RememberedWindow {
             Self::Main => "desktop.window.main",
             Self::Settings => "desktop.window.settings",
             Self::Progress => "desktop.window.progress",
-            Self::NewDownload => "desktop.window.new_download",
             Self::QueueManager => "desktop.window.queue_manager",
             Self::TaskDetail => "desktop.window.task_detail",
             Self::GroupDetail => "desktop.window.group_detail",
@@ -200,6 +198,31 @@ impl WindowRegistry {
                 fallback_display,
                 Bounds::centered(fallback_display, size, cx),
             )
+        }
+    }
+
+    /// 在主窗口所在显示器（无主窗口时为主显示器）的可见区域正中放置 `size`，不跟随主窗口位置。
+    ///
+    /// X11 把所有输出报成一整块虚拟桌面，其正中可能跨在输出交界或落在已断电的外接屏上，
+    /// 此时退回 [`Self::place_following_main`]（以主窗口中心为锚，主窗口必在可见输出上）。
+    pub fn place_centered_on_display(
+        size: Size<Pixels>,
+        min_size: Option<Size<Pixels>>,
+        cx: &mut App,
+    ) -> (Option<DisplayId>, Bounds<Pixels>) {
+        let display_id = Self::main_display_id(cx);
+        if cx.compositor_name() == X11_COMPOSITOR {
+            return Self::place_following_main(size, display_id, cx);
+        }
+        match display_id
+            .and_then(|id| cx.find_display(id))
+            .or_else(|| cx.primary_display())
+        {
+            Some(display) => (
+                Some(display.id()),
+                centered_in_area(size, display.visible_bounds(), min_size),
+            ),
+            None => (display_id, Bounds::centered(display_id, size, cx)),
         }
     }
 
@@ -1046,7 +1069,7 @@ mod tests {
             &frame_value(resized, true, &StoredDisplay::Legacy)
         ));
         assert!(is_restorable(
-            RememberedWindow::NewDownload,
+            RememberedWindow::QueueManager,
             &size_value(resized.size)
         ));
     }
@@ -1322,7 +1345,7 @@ mod tests {
         let mut saved = None;
         for (w, h) in [(680., 570.), (720., 600.), (760., 650.)] {
             saved = guard.admit(
-                RememberedWindow::NewDownload,
+                RememberedWindow::QueueManager,
                 size_value(size(px(w), px(h))),
                 20.,
                 settled,
@@ -1337,7 +1360,7 @@ mod tests {
         let mut guard = InflationGuard::new(Some(size(px(640.), px(530.))), opened);
         let step = |guard: &mut InflationGuard, w: f32, h: f32| {
             guard.admit(
-                RememberedWindow::NewDownload,
+                RememberedWindow::QueueManager,
                 size_value(size(px(w), px(h))),
                 20.,
                 opened,
@@ -1354,7 +1377,7 @@ mod tests {
         assert_eq!(
             guard
                 .admit(
-                    RememberedWindow::NewDownload,
+                    RememberedWindow::QueueManager,
                     size_value(size(px(680.), px(570.))),
                     0.,
                     opened,
@@ -1375,7 +1398,7 @@ mod tests {
         let mut saved = start;
         for &next in steps {
             if let Some(value) = guard.admit(
-                RememberedWindow::NewDownload,
+                RememberedWindow::QueueManager,
                 size_value(next),
                 inset,
                 opened,

@@ -483,7 +483,7 @@
   "taskErrorPostOnlyResume": "このタスクはブラウザーの POST リクエストで開始されたため、再開や再試行はできません。ブラウザーから再度開始してください（POST のみ）。",
   "configuredThreads": "スレッド数",
   "activeSegments": "アクティブなセグメント",
-  "renameOptional": "名前を変更（省略可、空欄の場合は自動検出）",
+  "renameOptional": "名前を変更",
   "autoDetectFilename": "ファイル名を自動検出",
   "filenameOptional": "ファイル名（空欄の場合、自動検出）",
   "fromBrowserExtension": "ブラウザー拡張機能からのダウンロードリクエスト",

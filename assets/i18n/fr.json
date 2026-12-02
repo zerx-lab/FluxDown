@@ -483,7 +483,7 @@
   "taskErrorPostOnlyResume": "Cette tâche a été démarrée par une requête POST du navigateur et ne peut être ni reprise ni réessayée. Relancez-la depuis le navigateur (POST uniquement).",
   "configuredThreads": "Nombre de threads",
   "activeSegments": "Segments actifs",
-  "renameOptional": "Renommer (facultatif, détection automatique si vide)",
+  "renameOptional": "Renommer",
   "autoDetectFilename": "Détection automatique du nom de fichier",
   "filenameOptional": "Nom de fichier (détection automatique si vide)",
   "fromBrowserExtension": "Demande de téléchargement depuis l'extension du navigateur",

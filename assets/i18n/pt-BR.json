@@ -483,7 +483,7 @@
   "taskErrorPostOnlyResume": "Esta tarefa foi iniciada por uma solicitação POST do navegador e não pode ser retomada nem repetida. Inicie-a novamente no navegador (somente POST).",
   "configuredThreads": "Número de threads",
   "activeSegments": "Segmentos ativos",
-  "renameOptional": "Renomear (opcional, detecta automaticamente se estiver em branco)",
+  "renameOptional": "Renomear",
   "autoDetectFilename": "Auto-detectar nome do arquivo",
   "filenameOptional": "Nome do arquivo (auto-detectar se estiver em branco)",
   "fromBrowserExtension": "Solicitação de download da extensão do navegador",

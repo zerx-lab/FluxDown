@@ -45,7 +45,7 @@ use gpui::{
 use gpui_component::{
     Disableable as _, Icon, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    chart::{AreaChart, PieChart},
+    chart::AreaChart,
     h_flex,
     input::{InputState, NumberInput},
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -60,6 +60,7 @@ use files::BtFilesLive;
 use crate::{
     UserStartIntent,
     components::{
+        particle_ring::{ParticleRing, RingInput, RingSlice, seed_for},
         segment_progress::render_segment_progress,
         task_table::{
             ShareLink, progress_bar_color, progress_track_color, task_menu_facts_for,
@@ -236,6 +237,8 @@ pub struct TaskDetailView {
     file_hash_auto: Option<String>,
     /// 打开即计算正在停留期（尚未发起请求）：行内照样显示「计算中」。
     file_hash_pending: bool,
+    /// 常规页「来源构成」的粒子进度环；独立小视图，动画帧只重建它自己。
+    source_ring: Entity<ParticleRing>,
 }
 
 impl EventEmitter<TaskDetailEvent> for TaskDetailView {}
@@ -373,6 +376,7 @@ impl TaskDetailView {
             file_hash_copied: 0,
             file_hash_auto: None,
             file_hash_pending: false,
+            source_ring: cx.new(|_| ParticleRing::new()),
         };
         this.sync_file_hash(cx);
         Self::spawn_speed_ticker(cx);
@@ -1918,7 +1922,7 @@ impl TaskDetailView {
             .into_any_element()
     }
 
-    /// 常规页的「来源构成」区块：环形图 + 图例 + 一行摘要；尚无已下载字节时不渲染。
+    /// 常规页的「来源构成」区块：粒子进度环 + 图例 + 一行摘要；尚无已下载字节时不渲染。
     fn render_sources_section(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = active_theme(cx);
         let tokens = theme.tokens().clone();
@@ -1926,6 +1930,13 @@ impl TaskDetailView {
         let row = self.store.get(&RowKey::Local(self.task_id.clone()))?;
         let protocol = row.protocol;
         let downloaded = row.downloaded_bytes;
+        // 总大小未知时没有进度可言：整环按来源构成点亮。
+        let progress = if row.size_bytes == 0 {
+            1.
+        } else {
+            row.progress
+        };
+        let active = row.state == TaskState::Downloading;
         drop(row);
         let bytes = self
             .runtime
@@ -1958,29 +1969,28 @@ impl TaskDetailView {
                 SourceKind::Nic => nic_color,
             }
         };
-        let arcs: Vec<(Hsla, f32)> = composition
-            .slices
-            .iter()
-            .filter(|slice| slice.bytes > 0)
-            .map(|slice| (color_of(slice.kind), slice.bytes as f32))
-            .collect();
-        // 单切片（100%）不留分隔缝，否则整环出现一道缺口。
-        let pad_angle = if arcs.len() > 1 { 0.02 } else { 0. };
-        // 环形图随文字缩放：中心的「已下载」与字节数需要装得下内圈（默认倍率 1，尺寸不变）。
-        let donut_scale = f32::from(active_theme(cx).text_extent(1.));
+        let input = RingInput {
+            seed: seed_for(&self.task_id),
+            progress,
+            active,
+            slices: composition
+                .slices
+                .iter()
+                .map(|slice| RingSlice {
+                    color: color_of(slice.kind),
+                    share: composition.fraction(slice.bytes) as f32,
+                })
+                .collect(),
+            dust: tokens.colors.muted_foreground,
+        };
+        self.source_ring
+            .update(cx, |ring, cx| ring.set_input(input, cx));
+        // 进度环随文字缩放：中心的「已下载」与字节数需要装得下内圈（默认倍率 1，尺寸不变）。
         let donut = div()
             .relative()
             .flex_none()
             .size(active_theme(cx).text_extent(140.))
-            .child(
-                PieChart::new(arcs)
-                    .value(|arc: &(Hsla, f32)| arc.1)
-                    .color(|arc: &(Hsla, f32)| arc.0)
-                    .outer_radius(66. * donut_scale)
-                    .inner_radius(46. * donut_scale)
-                    .pad_angle(pad_angle)
-                    .interactive(false),
-            )
+            .child(self.source_ring.clone())
             .child(
                 v_flex()
                     .absolute()
