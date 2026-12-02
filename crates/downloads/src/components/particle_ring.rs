@@ -4,14 +4,18 @@
 //! 分段交界处的粒子按各自的色偏错落混杂，而不是一刀切。未点亮部分是低透明度的尘埃。
 //! 粒子大小 / 景深 / 闪烁节奏各不相同，少量亮星带光晕；布局种子取自任务 id，每个任务一套散布。
 //!
+//! 环的中线会蛇形拐弯：下载中或指针悬停时，两道反向的径向波沿环游动；环本身是一根闭合的
+//! 弹性弦（分段弹簧 + 张力），指针掠过时把附近一段沿径向拨弯，弯折顺着环向两侧传开、衰减。
+//! 中线偏移经软限幅，向内不压到中心文字。
+//!
 //! 每个粒子系在自己的落点上（欠阻尼弹簧）：指针掠过时受径向斥力与指针速度拖拽而偏离，
 //! 近处粒子被照亮、尘埃染上主色，离开后带着余振回位。下载中有沿已点亮弧流动的光脉冲，
 //! 进度头向后甩出火花；观察中进度走满（下载完成）时一道光沿整环扫过一次，打开详情时的入场
 //! 填充不扫光。
 //!
 //! gpui-fast Retained Mode：动画帧只重建本视图，宿主详情页不观察它（见 `pitfalls.md`
-//! 状态层条）。进度追平、指针离开、余振衰减且任务不在下载时停止请求帧；系统「减弱动态效果」
-//! 时直接画静止终态。
+//! 状态层条）。进度追平、指针离开、弯折与游动平息、余振衰减且任务不在下载时停止请求帧；
+//! 系统「减弱动态效果」时直接画静止终态。
 
 use std::{
     cell::RefCell,
@@ -36,6 +40,29 @@ const REFERENCE_RADIUS: f32 = 70.;
 /// 环带中线 / 半厚度占半径的比例（与原环形图外径 66、内径 46 同一观感，中心文字装得下）。
 const MID_RADIUS: f32 = 0.8;
 const HALF_THICKNESS: f32 = 0.135;
+/// 少数粒子散逸到环带外的车道倍率。
+const STRAY_LANE: f32 = 1.3;
+/// 粒子沿径向呼吸的幅度（基准 px）。
+const BREATH: f32 = 0.9;
+/// 中线径向偏移的软上限（占半径）：向内留足中心文字，向外不出视图。
+const BEND_INWARD: f32 = 0.045;
+const BEND_OUTWARD: f32 = 0.04;
+/// 弹性弦的分段数与动力学：张力让弯折沿环传播（约 0.3 圈/s），回复力与阻尼让它平息。
+const BEND_SEGMENTS: usize = 72;
+const BEND_TENSION: f32 = 400.;
+const BEND_K: f32 = 40.;
+const BEND_DAMPING: f32 = 3.;
+/// 指针拨弯的作用半径（基准 px）、正对时的推力与沿指针径向速度的拖拽（占半径）。
+const BEND_REACH: f32 = 34.;
+const BEND_PUSH: f32 = 9.;
+const BEND_DRAG: f32 = 0.6;
+const BEND_REST: f32 = 1e-3;
+/// 游动波幅（占半径）：下载中 / 指针悬停时的目标，及缓动速率与相速度（rad/s）。
+const FLOW_ACTIVE: f32 = 0.028;
+const FLOW_HOVER: f32 = 0.018;
+const FLOW_EASE_RATE: f32 = 2.;
+const FLOW_SPEED: f32 = 1.6;
+const FLOW_REST: f32 = 1e-3;
 /// 显示进度追赶真实进度的指数速率（1/s）。
 const PROGRESS_EASE_RATE: f32 = 2.2;
 /// 显示进度与目标之差小于此值即落位。
@@ -203,13 +230,126 @@ struct Particle {
 }
 
 impl Particle {
-    /// 落点（含呼吸与轻摆）。
-    fn home(&self, geometry: Geometry, clock: f32) -> (f32, f32) {
-        let breath = 0.9 * (self.freq * clock + self.phase).sin();
+    /// 落点（含呼吸、轻摆与中线拐弯）。
+    fn home(&self, geometry: Geometry, clock: f32, centerline: &Centerline) -> (f32, f32) {
+        let breath = BREATH * (self.freq * clock + self.phase).sin();
         let sway = 0.0035 * (0.7 * self.freq * clock + 2. * self.phase).sin();
-        let radial =
-            geometry.radius * (MID_RADIUS + self.lane * HALF_THICKNESS) + breath * geometry.scale;
-        geometry.at(self.angle + sway, radial)
+        let angle = self.angle + sway;
+        let radial = geometry.radius
+            * (MID_RADIUS + centerline.offset(angle) + self.lane * HALF_THICKNESS)
+            + breath * geometry.scale;
+        geometry.at(angle, radial)
+    }
+}
+
+/// 环的中线：游动波 + 弹性弦弯折，给出任一位置的径向偏移（占半径）。
+struct Centerline {
+    /// 各分段的径向弯折及其速度（预分配，长度 [`BEND_SEGMENTS`]）。
+    bend: Vec<f32>,
+    bend_velocity: Vec<f32>,
+    /// 游动波幅与相位。
+    flow: f32,
+    flow_phase: f32,
+}
+
+impl Centerline {
+    fn new() -> Self {
+        Self {
+            bend: vec![0.; BEND_SEGMENTS],
+            bend_velocity: vec![0.; BEND_SEGMENTS],
+            flow: 0.,
+            flow_phase: 0.,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.bend.fill(0.);
+        self.bend_velocity.fill(0.);
+        self.flow = 0.;
+        self.flow_phase = 0.;
+    }
+
+    /// 环上位置 `angle`（整环比例）的中线偏移，经软限幅。
+    fn offset(&self, angle: f32) -> f32 {
+        let turn = angle * TAU;
+        let wave = if self.flow > 0. {
+            self.flow
+                * ((3. * turn - self.flow_phase).sin()
+                    + 0.45 * (5. * turn + 0.6 * self.flow_phase + 1.1).sin())
+                / 1.45
+        } else {
+            0.
+        };
+        let at = angle.rem_euclid(1.) * BEND_SEGMENTS as f32;
+        let index = (at as usize).min(BEND_SEGMENTS - 1);
+        let next = (index + 1) % BEND_SEGMENTS;
+        let bend = lerp(self.bend[index], self.bend[next], at - index as f32);
+        soft_limit(wave + bend)
+    }
+
+    /// 推进一步；返回中线是否仍在运动。
+    fn step(
+        &mut self,
+        geometry: Geometry,
+        pointer: Option<&Pointer>,
+        active: bool,
+        dt: f32,
+    ) -> bool {
+        let target = if active { FLOW_ACTIVE } else { 0. } + pointer.map_or(0., |_| FLOW_HOVER);
+        self.flow += (target - self.flow) * (1. - (-FLOW_EASE_RATE * dt).exp());
+        if target == 0. && self.flow < FLOW_REST {
+            self.flow = 0.;
+        }
+        if self.flow > 0. {
+            self.flow_phase = (self.flow_phase + FLOW_SPEED * dt).rem_euclid(TAU);
+        }
+
+        let reach = BEND_REACH * geometry.scale;
+        // 先按上一状态算加速度写进速度（半隐式欧拉），再统一积分位置。
+        for index in 0..BEND_SEGMENTS {
+            let previous = self.bend[(index + BEND_SEGMENTS - 1) % BEND_SEGMENTS];
+            let next = self.bend[(index + 1) % BEND_SEGMENTS];
+            let here = self.bend[index];
+            let mut accel = BEND_TENSION * (previous + next - 2. * here)
+                - BEND_K * here
+                - BEND_DAMPING * self.bend_velocity[index];
+            if let Some(pointer) = pointer {
+                let angle = index as f32 / BEND_SEGMENTS as f32;
+                let theta = angle * TAU - FRAC_PI_2;
+                let (rx, ry) = (theta.cos(), theta.sin());
+                let radial = geometry.radius * (MID_RADIUS + here);
+                let (x, y) = (geometry.cx + radial * rx, geometry.cy + radial * ry);
+                let (dx, dy) = (x - pointer.x, y - pointer.y);
+                let distance = dx.hypot(dy);
+                if distance < reach {
+                    let falloff = (1. - distance / reach).powi(2);
+                    // 沿径向避开指针：指针在环内侧就往外弯，在外侧就往内弯。
+                    let away = (dx * rx + dy * ry).signum();
+                    let sweep = (pointer.vx * rx + pointer.vy * ry) / geometry.radius;
+                    accel += falloff * (BEND_PUSH * away + BEND_DRAG * sweep);
+                }
+            }
+            self.bend_velocity[index] += accel * dt;
+        }
+        let mut restless = self.flow > 0.;
+        for (bend, velocity) in self.bend.iter_mut().zip(&self.bend_velocity) {
+            *bend += velocity * dt;
+            restless |= bend.abs() > BEND_REST || velocity.abs() > BEND_REST * 10.;
+        }
+        if !restless {
+            self.bend.fill(0.);
+            self.bend_velocity.fill(0.);
+        }
+        restless
+    }
+}
+
+/// 软限幅：小偏移原样通过，大偏移平滑逼近 [-BEND_INWARD, BEND_OUTWARD]。
+fn soft_limit(offset: f32) -> f32 {
+    if offset >= 0. {
+        BEND_OUTWARD * (offset / BEND_OUTWARD).tanh()
+    } else {
+        BEND_INWARD * (offset / BEND_INWARD).tanh()
     }
 }
 
@@ -267,6 +407,7 @@ struct RingSim {
     input: Option<RingInput>,
     particles: Vec<Particle>,
     sparks: Vec<Spark>,
+    centerline: Centerline,
     rng: Rng,
     /// 当前显示的点亮比例。
     shown: f32,
@@ -289,6 +430,7 @@ impl RingSim {
             input: None,
             particles: Vec::with_capacity(PARTICLE_COUNT),
             sparks: Vec::with_capacity(SPARK_CAPACITY),
+            centerline: Centerline::new(),
             rng: Rng(0),
             shown: 0.,
             clock: 0.,
@@ -305,6 +447,7 @@ impl RingSim {
         if self.input.as_ref().is_none_or(|old| old.seed != input.seed) {
             self.rng = Rng(input.seed);
             self.scatter(!reduce_motion);
+            self.centerline.reset();
             self.sparks.clear();
             self.spark_debt = 0.;
             self.shimmer = None;
@@ -330,7 +473,7 @@ impl RingSim {
             let angle = (index as f32 + rng.unit()) / PARTICLE_COUNT as f32;
             let mut lane = rng.unit() + rng.unit() - 1.;
             if rng.unit() < 0.06 {
-                lane *= 1.6;
+                lane *= STRAY_LANE;
             }
             let roll = rng.unit();
             let sparkle = roll > 0.965;
@@ -365,7 +508,6 @@ impl RingSim {
             });
         }
     }
-
     fn pointer_moved(&mut self, position: Point<Pixels>, now: Instant) {
         let (x, y) = (f32::from(position.x), f32::from(position.y));
         let (vx, vy) = match &self.pointer {
@@ -415,7 +557,7 @@ impl RingSim {
         self.input = Some(input);
     }
 
-    /// 减弱动态效果：直接落到终态。
+    /// 减弱动态效果：直接落到终态（正圆，不拐弯）。
     fn settle(&mut self, progress: f32) {
         self.shown = progress;
         for particle in &mut self.particles {
@@ -423,6 +565,7 @@ impl RingSim {
             particle.velocity = (0., 0.);
             particle.glow = 0.;
         }
+        self.centerline.reset();
         self.sparks.clear();
         self.shimmer = None;
         self.pointer = None;
@@ -469,12 +612,13 @@ impl RingSim {
             pointer.vy *= decay;
         }
         let pointer = self.pointer.as_ref();
+        let bending = self.centerline.step(geometry, pointer, input.active, dt);
         let reach = POINTER_REACH * geometry.scale;
         let glow_reach = POINTER_GLOW_REACH * geometry.scale;
         let glow_blend = 1. - (-12. * dt).exp();
         let mut restless = false;
         for particle in &mut self.particles {
-            let (hx, hy) = particle.home(geometry, self.clock);
+            let (hx, hy) = particle.home(geometry, self.clock, &self.centerline);
             let (x, y) = (hx + particle.offset.0, hy + particle.offset.1);
             let mut ax = -SPRING_K * particle.offset.0 - SPRING_DAMPING * particle.velocity.0;
             let mut ay = -SPRING_K * particle.offset.1 - SPRING_DAMPING * particle.velocity.1;
@@ -533,6 +677,7 @@ impl RingSim {
 
         self.animating = self.shown != input.progress
             || self.pointer.is_some()
+            || bending
             || restless
             || sparks_alive
             || self.shimmer.is_some()
@@ -540,15 +685,21 @@ impl RingSim {
         self.last_frame = self.animating.then_some(now);
     }
 
+    /// 进度头在拐弯后的中线上的位置（车道 `lane`）。
+    fn head(&self, geometry: Geometry, lane: f32) -> (f32, f32) {
+        let radial = geometry.radius
+            * (MID_RADIUS + self.centerline.offset(self.shown) + lane * HALF_THICKNESS);
+        geometry.at(self.shown, radial)
+    }
+
     /// 从进度头甩出一粒火花：向后（逆进度方向）飘散，略偏外侧。
     fn emit_spark(&mut self, geometry: Geometry, color: Hsla) {
-        let rng = &mut self.rng;
-        let lane = rng.range(-0.7, 0.7);
-        let radial = geometry.radius * (MID_RADIUS + lane * HALF_THICKNESS);
-        let (x, y) = geometry.at(self.shown, radial);
+        let lane = self.rng.range(-0.7, 0.7);
+        let (x, y) = self.head(geometry, lane);
         let theta = self.shown * TAU - FRAC_PI_2;
         let (tx, ty) = (-theta.sin(), theta.cos());
         let (rx, ry) = (theta.cos(), theta.sin());
+        let rng = &mut self.rng;
         let back = rng.range(8., 26.) * geometry.scale;
         let out = rng.range(-10., 16.) * geometry.scale;
         let spark = Spark {
@@ -585,7 +736,7 @@ impl RingSim {
                 if (lit >= 0.5) != lit_pass {
                     continue;
                 }
-                let (hx, hy) = particle.home(geometry, clock);
+                let (hx, hy) = particle.home(geometry, clock, &self.centerline);
                 let (x, y) = (hx + particle.offset.0, hy + particle.offset.1);
                 let twinkle = if particle.sparkle {
                     0.55 + 0.45 * (particle.freq * 2.6 * clock + particle.phase * 3.).sin()
@@ -639,7 +790,7 @@ impl RingSim {
         }
 
         if shown > 0. && shown < FULL {
-            let (x, y) = geometry.at(shown, geometry.radius * MID_RADIUS);
+            let (x, y) = self.head(geometry, 0.);
             let color = slice_color(&input.slices, 0.9999, input.dust);
             let radius = 1.6 * geometry.scale;
             let strength = if input.active { 0.6 } else { 0.35 };
@@ -834,5 +985,70 @@ mod tests {
         // 份额浮点和略小于 1 时，末端仍归最后一段而不是尘埃色。
         assert_eq!(slice_color(&slices, 1.0, dust), color(0.4));
         assert_eq!(slice_color(&[], 0.5, dust), dust);
+    }
+
+    fn geometry() -> Geometry {
+        Geometry {
+            cx: 70.,
+            cy: 70.,
+            radius: REFERENCE_RADIUS,
+            scale: 1.,
+        }
+    }
+
+    #[test]
+    fn bend_travels_along_ring_then_settles_at_max_step() {
+        let mut line = Centerline::new();
+        line.bend[0] = 0.05;
+        let mut reached_far = false;
+        let mut settled_at = None;
+        for frame in 0..600 {
+            let moving = line.step(geometry(), None, false, MAX_STEP);
+            reached_far |= line.bend[BEND_SEGMENTS / 8].abs() > 1e-3;
+            assert!(
+                line.bend.iter().all(|bend| bend.abs() <= 0.05),
+                "unstable at frame {frame}"
+            );
+            if !moving {
+                settled_at = Some(frame);
+                break;
+            }
+        }
+        assert!(reached_far, "bend never propagated along the ring");
+        assert!(settled_at.is_some(), "bend never came to rest");
+        assert_eq!(line.offset(0.), 0.);
+    }
+
+    #[test]
+    fn pointer_bends_nearby_arc_away_from_itself() {
+        let mut line = Centerline::new();
+        let g = geometry();
+        // 指针停在 3 点钟方向、环中线内侧：那一段往外弯，对侧几乎不动。
+        let pointer = Pointer {
+            x: g.cx + g.radius * (MID_RADIUS - 0.1),
+            y: g.cy,
+            vx: 0.,
+            vy: 0.,
+            at: Instant::now(),
+        };
+        for _ in 0..30 {
+            line.step(g, Some(&pointer), false, 1. / 60.);
+        }
+        line.flow = 0.;
+        assert!(line.offset(0.25) > 0.02, "{}", line.offset(0.25));
+        assert!(line.offset(0.75).abs() < 0.005, "{}", line.offset(0.75));
+    }
+
+    #[test]
+    fn centerline_offset_never_reaches_center_label() {
+        assert!(soft_limit(-10.) >= -BEND_INWARD);
+        assert!(soft_limit(10.) <= BEND_OUTWARD);
+        // 中心两行文字（「已下载」+ 最长约 9 字符的字节数）约 68 × 40 px，角点距中心约 39.4 px。
+        let innermost =
+            REFERENCE_RADIUS * (MID_RADIUS - BEND_INWARD - STRAY_LANE * HALF_THICKNESS) - BREATH;
+        assert!(innermost >= 34_f32.hypot(20.), "{innermost}");
+        let outermost =
+            REFERENCE_RADIUS * (MID_RADIUS + BEND_OUTWARD + STRAY_LANE * HALF_THICKNESS) + BREATH;
+        assert!(outermost <= REFERENCE_RADIUS * 1.03, "{outermost}");
     }
 }
