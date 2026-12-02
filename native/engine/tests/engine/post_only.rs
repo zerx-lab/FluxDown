@@ -269,7 +269,7 @@ async fn serve(mut stream: TcpStream, server: Arc<Server>) {
     {
         let gate = server.prepared_zip_response_gate.lock().unwrap().take();
         if let Some(gate) = gate {
-            let _ = gate.await;
+            let _release_result = gate.await;
         }
     }
     let _ignored = stream.write_all(&response).await;

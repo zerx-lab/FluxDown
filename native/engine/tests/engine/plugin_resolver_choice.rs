@@ -1596,7 +1596,7 @@ async fn resolver_hls_fallback_resumes_its_original_http_partial() {
                     target == "/transfer.m3u8"
                 };
                 if !accepted {
-                    let _ = stream
+                    let _write_result = stream
                         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         .await;
                     continue;
@@ -1610,7 +1610,7 @@ async fn resolver_hls_fallback_resumes_its_original_http_partial() {
                         "HTTP/1.1 206 Partial Content\r\nContent-Length: {size}\r\nContent-Range: bytes {start}-{end}/{TOTAL}\r\nConnection: close\r\n\r\n"
                     );
                     if stream.write_all(headers.as_bytes()).await.is_ok() {
-                        let _ = stream.write_all(&payload[start..=end]).await;
+                        let _write_result = stream.write_all(&payload[start..=end]).await;
                     }
                     continue;
                 }
