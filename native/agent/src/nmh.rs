@@ -543,7 +543,7 @@ impl NmhService {
 
     /// `sniff_rule_share`：把扩展给的本地规则集原样转发给 FluxCloud 分享（须已登录）。
     async fn sniff_rule_share(&self, msg_id: u64, payload: Value) -> PipeResponse {
-        let Some(cloud) = self.cloud.as_ref() else {
+        let Some(cloud) = &self.cloud else {
             return PipeResponse::error(msg_id, "unknown action: sniff_rule_share");
         };
         if cloud.current_user_id().await.is_none() {
@@ -557,7 +557,7 @@ impl NmhService {
 
     /// `sniff_rule_shares`：本人的分享列表；未登录应答 `signedIn:false`，不联网。
     async fn sniff_rule_shares(&self, msg_id: u64) -> PipeResponse {
-        let Some(cloud) = self.cloud.as_ref() else {
+        let Some(cloud) = &self.cloud else {
             return PipeResponse::error(msg_id, "unknown action: sniff_rule_shares");
         };
         match cloud.sniff_rule_shares().await {
@@ -586,7 +586,7 @@ impl NmhService {
 
     /// `sniff_rule_withdraw`：撤回自己的分享。
     async fn sniff_rule_withdraw(&self, msg_id: u64, payload: Value) -> PipeResponse {
-        let Some(cloud) = self.cloud.as_ref() else {
+        let Some(cloud) = &self.cloud else {
             return PipeResponse::error(msg_id, "unknown action: sniff_rule_withdraw");
         };
         let request = match serde_json::from_value::<SniffRuleWithdrawPayload>(payload) {
