@@ -37,8 +37,13 @@ use crate::wire::{
     LeaseResponse, NodeDirective, SpotNoticeRequest, TaskMode, UpgradeOffer,
 };
 
-/// 当前运行的版本（发布构建要把 crate 版本设为登记在 `offline_worker_releases` 的版本）。
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 当前运行的版本，须与 `offline_worker_releases` 登记的版本一致。发布构建由 FluxCloud 的
+/// `scripts/offline-worker-release.sh` 经 `FLUXDOWN_WORKER_VERSION` 注入（形如 `0.1.0.3+f<指纹>`，
+/// 第四段随源码指纹变化递增），本地构建回退 crate 版本。
+pub const CURRENT_VERSION: &str = match option_env!("FLUXDOWN_WORKER_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 const MAX_LEASE_FREE: u32 = 64;
 const UPGRADE_RETRY: Duration = Duration::from_secs(300);
