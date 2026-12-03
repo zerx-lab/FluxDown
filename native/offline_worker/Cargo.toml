@@ -1,0 +1,40 @@
+[package]
+name = "fluxdown_offline_worker"
+version = "0.1.0"
+edition = "2024"
+description = "FluxCloud 离线下载节点 worker：复用 fluxdown_engine 取源，边下边传到对象存储"
+
+[lints]
+workspace = true
+
+[lib]
+name = "fluxdown_offline_worker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fluxdown-offline-worker"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
+fluxdown_engine = { version = "0.1.0", path = "../engine", default-features = false, features = ["bt"] }
+futures-util = "0.3"
+hex = "0.4"
+ipnet = "2"
+mimalloc = "0.1.52"
+rand = "0.9"
+# 与 engine 同一组 TLS feature（rustls + 系统根 + 内置 WebPKI 根）；`socks` 供探测请求经本机 SOCKS5 出口。
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls-native-roots", "rustls-tls-webpki-roots", "socks"] }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.45.0", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "net", "io-util", "signal"] }
+tokio-util = "0.7"
+tracing = "0.1"
+url = "2"
+
+[dev-dependencies]
+axum = "0.8.9"
+tempfile = "3"

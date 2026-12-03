@@ -248,7 +248,7 @@ jobs:
           - name: engine-plugins
             packages: "-p fluxdown_engine --features plugins,components"
           - name: core
-            packages: "-p fluxdown_api -p fluxdown_protocol -p fluxdown_daemon -p fluxdown_engine_protocol -p fluxdown_link -p fluxdown_logfile -p fluxdown_cli"
+            packages: "-p fluxdown_api -p fluxdown_protocol -p fluxdown_daemon -p fluxdown_engine_protocol -p fluxdown_link -p fluxdown_logfile -p fluxdown_cli -p fluxdown_offline_worker"
           - name: agent
             packages: "-p fluxdown_agent"
           - name: mobile

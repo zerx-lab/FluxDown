@@ -3741,6 +3741,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "fluxdown_offline_worker"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "fluxdown_engine",
+ "futures-util",
+ "hex 0.4.3",
+ "ipnet",
+ "mimalloc",
+ "rand 0.9.5",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "fluxdown_protocol"
 version = "0.1.0"
 dependencies = [

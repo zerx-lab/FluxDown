@@ -1,0 +1,540 @@
+//! worker 主循环：join（仅首次）-> 心跳 / lease / 抢占通知 / 自升级。
+//!
+//! 退出语义（systemd 单元用 `Restart=always`）：
+//! - 收到停止信号：取消全部任务（租约自然过期后任务回队列），返回 [`Exit::Shutdown`]。
+//! - 自升级成功：返回 [`Exit::Upgraded`]，进程以 0 退出，由 systemd 拉起新版本。
+//! - 服务端判定节点无效（401）/ join 被拒 / `terminate`：停止一切请求与任务，**不退出进程**，
+//!   阻塞到收到停止信号为止（[`Exit::Parked`]）——退出只会被 `Restart=always` 拉起来再被拒一次。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use ipnet::IpNet;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+use crate::api::{ApiError, NodeClient};
+use crate::config::{
+    ConfigError, NodeState, StateDirs, WorkerConfig, load_node_state, load_or_create_key,
+    save_node_state,
+};
+use crate::engine_host::{EngineHost, HostError, HostOptions};
+use crate::fetch::{DISK_RESERVE, TaskEnv, run_fetch};
+use crate::metadata::{Metadata, MetadataError};
+use crate::probe::run_probe;
+use crate::sign::pubkey_b64;
+use crate::socks::SocksEgress;
+use crate::ssrf::{Policy, PolicyError};
+use crate::sysinfo::{NetCounters, disk_free};
+use crate::upgrade::{UpgradeError, parse_release_pubkey, upgrade_to};
+use crate::uploader::{MAX_CONCURRENT_PUTS, Uploader, put_client};
+use crate::wire::{
+    HeartbeatRequest, HeartbeatResponse, JoinRequest, JoinResponse, LeaseRequest, LeaseResponse,
+    NodeDirective, SpotNoticeRequest, TaskMode, UpgradeOffer,
+};
+
+/// 当前运行的版本（发布构建要把 crate 版本设为登记在 `offline_worker_releases` 的版本）。
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const MAX_LEASE_FREE: u32 = 64;
+const UPGRADE_RETRY: Duration = Duration::from_secs(300);
+const DRAIN_GRACE: Duration = Duration::from_secs(30);
+
+#[derive(Debug, thiserror::Error)]
+pub enum WorkerError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Policy(#[from] PolicyError),
+    #[error(transparent)]
+    Metadata(#[from] MetadataError),
+    #[error(transparent)]
+    Host(#[from] HostError),
+    #[error(transparent)]
+    Api(#[from] ApiError),
+    #[error(transparent)]
+    Upgrade(#[from] UpgradeError),
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    Shutdown,
+    Upgraded,
+    /// 被服务端拒绝 / 终止后一直停着，直到收到停止信号。
+    Parked,
+}
+
+/// 运行参数。
+pub struct WorkerOptions {
+    pub config: WorkerConfig,
+    pub dirs: StateDirs,
+    /// 自升级时被替换的可执行文件。
+    pub exe_path: PathBuf,
+    pub version: String,
+    /// 仅供测试注入：对「用户来源」例外放行的网段。二进制入口恒为空。
+    pub source_allow: Vec<IpNet>,
+    pub lease_poll: Duration,
+    pub shutdown: CancellationToken,
+}
+
+impl WorkerOptions {
+    #[must_use]
+    pub fn new(
+        config: WorkerConfig,
+        dirs: StateDirs,
+        exe_path: PathBuf,
+        shutdown: CancellationToken,
+    ) -> Self {
+        Self {
+            config,
+            dirs,
+            exe_path,
+            version: CURRENT_VERSION.to_owned(),
+            source_allow: Vec::new(),
+            lease_poll: Duration::from_secs(3),
+            shutdown,
+        }
+    }
+}
+
+/// 与 FluxCloud `Arch` 同一套名字（`x86_64` / `arm64`），用于挑选对应架构的发布包。
+fn arch_name() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+struct ActiveGuard(Arc<AtomicU32>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+enum LoopEnd {
+    Shutdown,
+    Parked,
+    Upgraded,
+}
+
+/// join 被拒：令牌无效 / 已用过 / 过期，重试没有意义。
+enum JoinOutcome {
+    Joined(Box<NodeState>),
+    Rejected(String),
+    Shutdown,
+}
+
+/// 运行 worker 直到退出条件满足。
+///
+/// # Errors
+/// 启动阶段失败（目录、配置、策略、引擎、元数据服务）。运行期的网络错误不会终止进程。
+pub async fn run(options: WorkerOptions) -> Result<Exit, WorkerError> {
+    let WorkerOptions {
+        config,
+        dirs,
+        exe_path,
+        version,
+        source_allow,
+        lease_poll,
+        shutdown,
+    } = options;
+    std::fs::create_dir_all(&dirs.root)?;
+    dirs.reset_work_dirs()?;
+    let key = load_or_create_key(&dirs.key_path())?;
+    let release_key = parse_release_pubkey(&config.release_pubkey)?;
+
+    let node = match load_node_state(&dirs.node_path())? {
+        Some(state) => state,
+        None => match join_node(&config, &dirs, &key, &version, &source_allow, &shutdown).await? {
+            JoinOutcome::Joined(state) => *state,
+            JoinOutcome::Rejected(reason) => {
+                tracing::error!(%reason, "join rejected; parking until stopped");
+                shutdown.cancelled().await;
+                return Ok(Exit::Parked);
+            }
+            JoinOutcome::Shutdown => return Ok(Exit::Shutdown),
+        },
+    };
+
+    // join 响应里的 profile 为准；config.json 里的只用于 join 之前。
+    let policy = Arc::new(Policy::new(
+        &node.profile.deny_extra,
+        &node.profile.allow_platform,
+        source_allow,
+    )?);
+    let tasks_cancel = shutdown.child_token();
+    let socks = Arc::new(SocksEgress::start(Arc::clone(&policy), shutdown.clone()).await?);
+    let slots = config.slot_count().clamp(1, MAX_LEASE_FREE);
+    let host = EngineHost::start(HostOptions {
+        engine_dir: dirs.engine_dir(),
+        tasks_dir: dirs.tasks_dir(),
+        max_concurrent: usize::try_from(slots).unwrap_or(1),
+        proxy_url: socks.proxy_url(),
+        policy: Arc::clone(&policy),
+    })
+    .await?;
+    let client = Arc::new(NodeClient::new(
+        &node.api_hosts,
+        Arc::clone(&policy),
+        Some((node.node_id.clone(), key)),
+    )?);
+    let metadata = Metadata::new(node.profile.clone())?;
+    let uploader = Uploader {
+        client: Arc::clone(&client),
+        http: put_client(&policy)?,
+        policy: Arc::clone(&policy),
+        permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PUTS)),
+        cancel: tasks_cancel.clone(),
+    };
+    let env = TaskEnv {
+        client: Arc::clone(&client),
+        host: Arc::clone(&host),
+        uploader,
+        socks,
+        cancel: tasks_cancel.clone(),
+    };
+
+    let mut state = Loop {
+        env,
+        client,
+        metadata,
+        node,
+        version,
+        exe_path,
+        release_key,
+        policy,
+        slots,
+        lease_poll,
+        tasks_dir: dirs.tasks_dir(),
+        active: Arc::new(AtomicU32::new(0)),
+        tasks: JoinSet::new(),
+        draining: false,
+        spot_reported: false,
+        upgrade: None,
+        upgrade_not_before: Instant::now(),
+        net: NetCounters::start(),
+    };
+    let end = state.run_loop(&shutdown).await;
+
+    tasks_cancel.cancel();
+    if tokio::time::timeout(DRAIN_GRACE, async {
+        while state.tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        tracing::warn!("tasks did not stop in time, aborting");
+        state.tasks.abort_all();
+    }
+    host.shutdown().await;
+    match end {
+        LoopEnd::Shutdown => Ok(Exit::Shutdown),
+        LoopEnd::Upgraded => Ok(Exit::Upgraded),
+        LoopEnd::Parked => {
+            shutdown.cancelled().await;
+            Ok(Exit::Parked)
+        }
+    }
+}
+
+async fn join_node(
+    config: &WorkerConfig,
+    dirs: &StateDirs,
+    key: &ed25519_dalek::SigningKey,
+    version: &str,
+    source_allow: &[IpNet],
+    shutdown: &CancellationToken,
+) -> Result<JoinOutcome, WorkerError> {
+    let policy = Arc::new(Policy::new(
+        &config.profile.deny_extra,
+        &config.profile.allow_platform,
+        source_allow.to_vec(),
+    )?);
+    let metadata = Metadata::new(config.profile.clone())?;
+    let instance_id = tokio::select! {
+        id = metadata.instance_id() => id?,
+        () = shutdown.cancelled() => return Ok(JoinOutcome::Shutdown),
+    };
+    let client = NodeClient::new(&config.api_hosts, policy, None)?;
+    let pubkey = pubkey_b64(key);
+    let mut delay = Duration::from_secs(5);
+    loop {
+        let request = JoinRequest {
+            token: &config.join_token,
+            instance_id: &instance_id,
+            pubkey: &pubkey,
+            arch: arch_name(),
+            worker_version: version,
+        };
+        match client.post::<_, JoinResponse>("join", &request).await {
+            Ok(response) => {
+                let api_hosts = if response.api_hosts.is_empty() {
+                    config.api_hosts.clone()
+                } else {
+                    response.api_hosts
+                };
+                let state = NodeState {
+                    node_id: response.node_id,
+                    api_hosts,
+                    heartbeat_secs: response.heartbeat_secs,
+                    profile: response.profile,
+                };
+                save_node_state(&dirs.node_path(), &state)?;
+                tracing::info!(node = %state.node_id, "joined");
+                return Ok(JoinOutcome::Joined(Box::new(state)));
+            }
+            Err(
+                error @ (ApiError::Unauthorized
+                | ApiError::Validation(_)
+                | ApiError::Rejected { .. }
+                | ApiError::Blocked(_)
+                | ApiError::Decode(_)),
+            ) => return Ok(JoinOutcome::Rejected(error.to_string())),
+            Err(error) => {
+                tracing::warn!(%error, ?delay, "join failed, retrying");
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    () = shutdown.cancelled() => return Ok(JoinOutcome::Shutdown),
+                }
+                delay = (delay * 2).min(Duration::from_secs(60));
+            }
+        }
+    }
+}
+
+struct Loop {
+    env: TaskEnv,
+    client: Arc<NodeClient>,
+    metadata: Arc<Metadata>,
+    node: NodeState,
+    version: String,
+    exe_path: PathBuf,
+    release_key: ed25519_dalek::VerifyingKey,
+    policy: Arc<Policy>,
+    slots: u32,
+    lease_poll: Duration,
+    tasks_dir: PathBuf,
+    active: Arc<AtomicU32>,
+    tasks: JoinSet<()>,
+    /// 服务端要求排空，或抢占实例已被通知回收：不再 lease 新任务。
+    draining: bool,
+    spot_reported: bool,
+    upgrade: Option<UpgradeOffer>,
+    upgrade_not_before: Instant,
+    net: NetCounters,
+}
+
+impl Loop {
+    async fn run_loop(&mut self, shutdown: &CancellationToken) -> LoopEnd {
+        let heartbeat_every = Duration::from_secs(u64::from(self.node.heartbeat_secs.clamp(2, 60)));
+        let mut heartbeat = tokio::time::interval(heartbeat_every);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut lease = tokio::time::interval(self.lease_poll);
+        lease.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut spot = self.node.profile.spot_notice.as_ref().map(|notice| {
+            let mut interval =
+                tokio::time::interval(Duration::from_secs(u64::from(notice.interval_secs.max(1))));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval
+        });
+        // 先心跳一次再 lease：服务端若已要求排空 / 终止，一个任务都不该领。
+        if let Some(end) = self.heartbeat().await {
+            return end;
+        }
+        heartbeat.reset();
+        loop {
+            let poll_spot = !self.spot_reported;
+            tokio::select! {
+                () = shutdown.cancelled() => return LoopEnd::Shutdown,
+                _ = heartbeat.tick() => {
+                    if let Some(end) = self.heartbeat().await {
+                        return end;
+                    }
+                }
+                _ = lease.tick() => {
+                    if let Some(end) = self.lease().await {
+                        return end;
+                    }
+                }
+                () = async {
+                    match spot.as_mut() {
+                        Some(interval) if poll_spot => { interval.tick().await; }
+                        _ => std::future::pending::<()>().await,
+                    }
+                } => self.check_spot().await,
+                Some(joined) = self.tasks.join_next(), if !self.tasks.is_empty() => {
+                    if let Err(error) = joined {
+                        tracing::error!(%error, "task runner panicked");
+                    }
+                }
+            }
+            if let Some(end) = self.maybe_upgrade().await {
+                return end;
+            }
+        }
+    }
+
+    fn active_count(&self) -> u32 {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    async fn heartbeat(&mut self) -> Option<LoopEnd> {
+        let (rx_bytes, tx_bytes) = self.net.since_start();
+        let request = HeartbeatRequest {
+            active_tasks: self.active_count(),
+            slots: self.slots,
+            rx_bytes,
+            tx_bytes,
+            disk_free_bytes: disk_free(&self.tasks_dir).await,
+            worker_version: &self.version,
+        };
+        let response: HeartbeatResponse = match self.client.post("heartbeat", &request).await {
+            Ok(response) => response,
+            Err(ApiError::Unauthorized) => {
+                tracing::error!("heartbeat unauthorized; node is no longer valid");
+                return Some(LoopEnd::Parked);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "heartbeat failed");
+                return None;
+            }
+        };
+        match response.state {
+            NodeDirective::Ready => {
+                if !self.spot_reported {
+                    self.draining = false;
+                }
+            }
+            NodeDirective::Draining => self.draining = true,
+            NodeDirective::Terminate => {
+                tracing::warn!("terminate directive received; stopping all work");
+                return Some(LoopEnd::Parked);
+            }
+        }
+        match response.upgrade {
+            Some(offer) if offer.version != self.version => {
+                if self.upgrade.as_ref() != Some(&offer) {
+                    tracing::info!(version = %offer.version, "upgrade offered, waiting for idle");
+                }
+                self.upgrade = Some(offer);
+            }
+            _ => self.upgrade = None,
+        }
+        None
+    }
+
+    async fn lease(&mut self) -> Option<LoopEnd> {
+        if self.draining || self.upgrade.is_some() {
+            return None;
+        }
+        let free = self
+            .slots
+            .saturating_sub(self.active_count())
+            .min(MAX_LEASE_FREE);
+        if free == 0 {
+            return None;
+        }
+        if disk_free(&self.tasks_dir).await < DISK_RESERVE {
+            tracing::debug!("not enough free disk to lease new tasks");
+            return None;
+        }
+        let response: LeaseResponse = match self.client.post("lease", &LeaseRequest { free }).await
+        {
+            Ok(response) => response,
+            Err(ApiError::Unauthorized) => return Some(LoopEnd::Parked),
+            Err(ApiError::RateLimited(wait)) => {
+                tracing::debug!(?wait, "lease rate limited");
+                tokio::time::sleep(wait).await;
+                return None;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "lease failed");
+                return None;
+            }
+        };
+        for task in response.tasks {
+            tracing::info!(task = %task.task_id, epoch = task.lease_epoch, mode = ?task.mode, "task leased");
+            self.active.fetch_add(1, Ordering::SeqCst);
+            let guard = ActiveGuard(Arc::clone(&self.active));
+            let env = self.env.clone();
+            self.tasks.spawn(async move {
+                let _guard = guard;
+                match task.mode {
+                    TaskMode::Fetch => run_fetch(env, task).await,
+                    TaskMode::Probe => run_probe(env, task).await,
+                }
+            });
+        }
+        None
+    }
+
+    async fn check_spot(&mut self) {
+        let Some(notice) = self.node.profile.spot_notice.clone() else {
+            return;
+        };
+        match self.metadata.spot_termination(&notice).await {
+            Ok(Some(time)) => {
+                tracing::warn!(%time, "spot termination notice");
+                self.draining = true;
+                let request = SpotNoticeRequest {
+                    termination_time: &time,
+                };
+                match self
+                    .client
+                    .post_retry::<_, crate::wire::Empty>("spot-notice", &request, 5)
+                    .await
+                {
+                    Ok(_) => self.spot_reported = true,
+                    Err(error) => tracing::warn!(%error, "spot notice report failed, will retry"),
+                }
+            }
+            Ok(None) => {}
+            Err(error) => tracing::debug!(%error, "spot notice poll failed"),
+        }
+    }
+
+    /// 空闲时执行服务端下发的升级：下载、验签、原子替换，成功后退出让 systemd 拉起新版本。
+    async fn maybe_upgrade(&mut self) -> Option<LoopEnd> {
+        let offer = self.upgrade.clone()?;
+        if self.active_count() > 0 || Instant::now() < self.upgrade_not_before {
+            return None;
+        }
+        tracing::info!(version = %offer.version, "upgrading");
+        let client = match crate::api::control_client(&self.policy, Duration::from_secs(600)) {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!(%error, "upgrade client failed");
+                self.upgrade_not_before = Instant::now() + UPGRADE_RETRY;
+                return None;
+            }
+        };
+        match upgrade_to(
+            &client,
+            &self.policy,
+            &self.release_key,
+            &offer,
+            &self.exe_path,
+        )
+        .await
+        {
+            Ok(()) => {
+                tracing::info!(version = %offer.version, "upgrade installed, exiting for restart");
+                Some(LoopEnd::Upgraded)
+            }
+            Err(error) => {
+                tracing::error!(%error, "upgrade failed, keeping current version");
+                self.upgrade_not_before = Instant::now() + UPGRADE_RETRY;
+                None
+            }
+        }
+    }
+}
