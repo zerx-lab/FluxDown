@@ -5,19 +5,22 @@
 
 use std::{rc::Rc, sync::Arc};
 
-use fluxdown_protocol::{MAX_TASK_SEGMENTS, RpcErrorData};
+use fluxdown_protocol::{MAX_TASK_SEGMENTS, RpcErrorData, daemon::BrowserSource};
 use fluxdown_ui_components::toast;
 use fluxdown_ui_components::{
     ControlExt as _, DialogIntent, dialog_footer, dialog_title, field_error, field_hint, form,
-    form_field,
+    form_field, tooltip_view,
 };
 use fluxdown_ui_i18n::Translator;
 use gpui::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement, Render, SharedString,
-    Styled, Subscription, Window, prelude::FluentBuilder as _, px,
+    App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     WindowExt as _,
+    button::Button,
+    h_flex,
     input::{Input, InputEvent, InputState},
 };
 
@@ -27,7 +30,7 @@ use crate::{
         task_table::{TaskMenuFacts, task_menu_facts_for, url_has_prefix},
         threads_risk::{parse_segments_input, threads_risk_callout},
     },
-    controller::{DownloadsCommand, DownloadsPort},
+    controller::{DownloadsCommand, DownloadsPort, DownloadsResult},
     model::{RowKey, TaskState, TaskStore},
     pages::downloads::DownloadView,
     strings::{DownloadStrings, change_url_error_text, error_text, set_segments_error_text},
@@ -136,6 +139,72 @@ fn url_kind(url: &str) -> Option<UrlKind> {
     }
 }
 
+/// The captured address is used only on an explicit Open or Copy. Show just its
+/// origin: even the path can contain a signed token.
+struct RecoverySource {
+    url: SharedString,
+    origin: SharedString,
+    first_request: bool,
+}
+
+impl RecoverySource {
+    fn from_browser(source: &BrowserSource) -> Option<Self> {
+        for (url, first_request) in [
+            (source.page_url.as_deref(), false),
+            (source.first_url.as_deref(), true),
+        ] {
+            if let Some(url) = url
+                && let Some(origin) = browser_source_origin(url)
+            {
+                return Some(Self {
+                    url: url.to_owned().into(),
+                    origin: origin.to_owned().into(),
+                    first_request,
+                });
+            }
+        }
+        None
+    }
+}
+
+fn browser_source_origin(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || url.contains(|c: char| c == '\\' || c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let port = if let Some(ipv6) = authority.strip_prefix('[') {
+        let (host, suffix) = ipv6.split_once(']')?;
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        suffix
+            .strip_prefix(':')
+            .or(suffix.is_empty().then_some(""))?
+    } else {
+        let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+        {
+            return None;
+        }
+        port
+    };
+    if (!port.is_empty() || authority.ends_with(':')) && port.parse::<u16>().is_err() {
+        return None;
+    }
+    url.get(..scheme.len() + "://".len() + authority.len())
+}
+
+enum SourceLookup {
+    NotApplicable,
+    Loading,
+    Unavailable,
+    Found(RecoverySource),
+}
+
 /// 更换链接的客户端预校验失败原因（与引擎稳定错误码一一对应）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UrlError {
@@ -185,13 +254,14 @@ enum UrlCheck {
     Invalid,
 }
 
-/// 「更换链接」对话框内容：URL 输入框 + 内联校验错误。
+/// 「更换链接」对话框内容：浏览器来源、粘贴新链接与内联校验。
 struct UrlForm {
     translator: Entity<Translator>,
     input: Entity<InputState>,
     error: Option<SharedString>,
     label: SharedString,
     current_url: String,
+    source: SourceLookup,
     /// 输入变化即清错误。
     _watch: Subscription,
 }
@@ -205,9 +275,7 @@ impl UrlForm {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(current_url.clone())
-                .placeholder(strings.change_url_placeholder.clone())
+            InputState::new(window, cx).placeholder(strings.change_url_placeholder.clone())
         });
         let watch = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -215,12 +283,18 @@ impl UrlForm {
                 cx.notify();
             }
         });
+        let source = if url_kind(&current_url) == Some(UrlKind::Http) {
+            SourceLookup::Loading
+        } else {
+            SourceLookup::NotApplicable
+        };
         Self {
             translator,
             input,
             error: None,
             label: strings.change_url_label.clone(),
             current_url,
+            source,
             _watch: watch,
         }
     }
@@ -237,21 +311,131 @@ impl UrlForm {
             }
         }
     }
+
+    fn lookup_source(&self, target: &TaskEditTarget, cx: &mut Context<Self>) {
+        if !matches!(self.source, SourceLookup::Loading) {
+            return;
+        }
+        let load = target.port.execute(DownloadsCommand::TaskEditInfo {
+            task_id: target.key.task_id().to_owned(),
+        });
+        cx.spawn(async move |form, cx| {
+            let source = match load.await {
+                Ok(DownloadsResult::TaskEditInfo(snapshot)) => snapshot
+                    .browser_source
+                    .as_ref()
+                    .and_then(RecoverySource::from_browser),
+                Ok(_) | Err(_) => None,
+            };
+            // Closing the dialog before the lookup completes is normal.
+            if let Err(error) = form.update(cx, |form, cx| {
+                form.source = source.map_or(SourceLookup::Unavailable, SourceLookup::Found);
+                cx.notify();
+            }) && form.upgrade().is_some()
+            {
+                eprintln!("could not display browser source: {error:#}");
+            }
+        })
+        .detach();
+    }
 }
 
 impl Render for UrlForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.translator.read(cx);
+        let progress = t.text(if matches!(self.source, SourceLookup::NotApplicable) {
+            "webChangeUrlRestartHint"
+        } else {
+            "webChangeUrlProgressHint"
+        });
         form(cx)
+            .when(
+                !matches!(self.source, SourceLookup::NotApplicable),
+                |form| form.child(render_browser_source(&self.source, t, cx)),
+            )
             .child(form_field(
                 self.label.clone(),
                 Input::new(&self.input).control(cx).w_full(),
-                None,
+                Some(t.text("webChangeUrlPasteHint").into()),
                 cx,
             ))
             .when_some(self.error.clone(), |this, error| {
                 this.child(field_error(error, cx))
             })
+            .child(field_hint(progress.to_owned(), cx))
     }
+}
+
+fn render_browser_source(source: &SourceLookup, t: &Translator, cx: &App) -> impl IntoElement {
+    let status = match source {
+        SourceLookup::Loading => Some("webChangeUrlSourceLoading"),
+        SourceLookup::Unavailable => Some("webChangeUrlNoSource"),
+        _ => None,
+    };
+    let found = match source {
+        SourceLookup::Found(source) => Some(source),
+        _ => None,
+    };
+    form(cx)
+        .when_some(status, |form, key| {
+            form.child(field_hint(t.text(key).to_owned(), cx))
+        })
+        .when_some(found, |form, source| {
+            let (label, hint, open, copy, copied) = if source.first_request {
+                (
+                    "webChangeUrlFirstRequest",
+                    "webChangeUrlFirstRequestHint",
+                    "webChangeUrlOpenFirstRequest",
+                    "webChangeUrlCopyFirstRequest",
+                    "webChangeUrlFirstRequestCopied",
+                )
+            } else {
+                (
+                    "webChangeUrlBrowserPage",
+                    "webChangeUrlBrowserPageHint",
+                    "detailOpenSourcePage",
+                    "detailCopySourcePage",
+                    "detailSourcePageCopied",
+                )
+            };
+            let open_url = source.url.clone();
+            let copy_url = source.url.clone();
+            let copied: SharedString = t.text(copied).into();
+            let origin = source.origin.clone();
+            let actions = h_flex()
+                .gap(px(8.))
+                .child(
+                    Button::new("change-url-open-source")
+                        .outline()
+                        .control(cx)
+                        .label(t.text(open).to_owned())
+                        .on_click(move |_, _, cx| cx.open_url(&open_url)),
+                )
+                .child(
+                    Button::new("change-url-copy-source")
+                        .outline()
+                        .control(cx)
+                        .label(t.text(copy).to_owned())
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_url.to_string()));
+                            window.push_notification(toast::success(copied.clone()), cx);
+                        }),
+                );
+            form.child(form_field(
+                t.text(label).to_owned(),
+                div()
+                    .id("change-url-source-origin")
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_middle()
+                    .child(source.origin.clone())
+                    .tooltip(move |window, cx| tooltip_view(origin.clone(), window, cx)),
+                Some(t.text(hint).into()),
+                cx,
+            ))
+            .child(actions)
+        })
 }
 
 /// 打开编辑对话框所需的上下文：下载页（右键 / 应用菜单）、停靠详情面板与独立详情窗口共用。
@@ -272,7 +456,7 @@ impl TaskEditTarget {
     }
 }
 
-/// 「更换链接」：URL 输入框预填当前地址，确认后下发 `ChangeUrl`。任务不满足条件时无操作。
+/// 「更换链接」：从浏览器来源取回新地址，或直接粘贴。任务不满足条件时无操作。
 pub(crate) fn open_change_url_dialog(target: TaskEditTarget, window: &mut Window, cx: &mut App) {
     if !target.allows(TaskMenuFacts::can_change_url) {
         return;
@@ -287,6 +471,7 @@ pub(crate) fn open_change_url_dialog(target: TaskEditTarget, window: &mut Window
     let strings = target.strings.clone();
     let form_entity = cx.new(|cx| UrlForm::new(&strings, translator, current_url, window, cx));
     let dialog_form = form_entity.clone();
+    form_entity.update(cx, |form, cx| form.lookup_source(&target, cx));
     let target = Rc::new(target);
     window.open_dialog(cx, move |dialog, _, cx| {
         let content_form = dialog_form.clone();
@@ -509,7 +694,10 @@ impl DownloadView {
 
 #[cfg(test)]
 mod tests {
-    use super::{UrlError, parse_task_segments, validate_new_url};
+    use super::{
+        RecoverySource, UrlError, browser_source_origin, parse_task_segments, validate_new_url,
+    };
+    use fluxdown_protocol::daemon::BrowserSource;
 
     #[test]
     fn segments_input_accepts_zero_to_max_and_rejects_the_rest() {
@@ -520,6 +708,52 @@ mod tests {
         for input in ["", "  ", "abc", "-1", "513", "99999999999", "1.5"] {
             assert_eq!(parse_task_segments(input), None, "{input:?}");
         }
+    }
+
+    #[test]
+    fn recovery_prefers_browser_page_and_only_displays_the_origin() {
+        let page = "https://xn--bcher-kva.example:8443/secret-path?token=abc#private";
+        let source = BrowserSource {
+            page_url: Some(page.to_owned()),
+            first_url: Some("https://cdn.example/file".to_owned()),
+        };
+        let selected = RecoverySource::from_browser(&source).expect("valid browser page");
+        assert!(!selected.first_request);
+        assert_eq!(selected.url.as_ref(), page);
+        assert_eq!(
+            selected.origin.as_ref(),
+            "https://xn--bcher-kva.example:8443"
+        );
+    }
+
+    #[test]
+    fn invalid_browser_sources_are_never_actionable() {
+        for invalid in [
+            "",
+            "javascript:alert(1)",
+            "https:///host",
+            "https://user:password@private.example/",
+            "https://@private.example/",
+            "https://private.example\\@other.example",
+            "https://[invalid]/",
+            "https://private.example:70000/",
+        ] {
+            assert_eq!(browser_source_origin(invalid), None);
+            let source = BrowserSource {
+                page_url: Some(invalid.to_owned()),
+                first_url: Some("http://[::1]:8080/file?signature=my-token".to_owned()),
+            };
+            let selected = RecoverySource::from_browser(&source).expect("valid first request");
+            assert!(selected.first_request);
+            assert_eq!(selected.origin.as_ref(), "http://[::1]:8080");
+        }
+        assert!(
+            RecoverySource::from_browser(&BrowserSource {
+                page_url: None,
+                first_url: Some("file:///private/source".to_owned()),
+            })
+            .is_none()
+        );
     }
 
     #[test]

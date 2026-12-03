@@ -24,12 +24,46 @@ import {
   superSeedingAllOn,
   superSeedingTargets,
   taskLimitsParams,
+  taskRecoverySource,
 } from './taskEdit'
 import type { TaskState, TaskSource } from './task'
 
 function facts(state: TaskState, over: { source?: TaskSource; url?: string; protocol?: 'http' | 'bt' | 'ed2k' | 'ftp' | 'hls' } = {}) {
   return { source: over.source ?? 'local', state, url: over.url ?? 'https://example.com/a.bin', protocol: over.protocol ?? 'http' } as const
 }
+
+describe('browser recovery source', () => {
+  test('prefers the browser page and keeps URL credentials out of its display', () => {
+    const pageUrl = 'https://xn--bcher-kva.example:8443/secret-path?token=abc#private'
+    expect(taskRecoverySource({ pageUrl, firstUrl: 'https://cdn.example/file' })).toEqual({
+      url: pageUrl,
+      origin: 'https://xn--bcher-kva.example:8443',
+      firstRequest: false,
+    })
+  })
+
+  test('falls back only to a safe first request, and handles legacy snapshots', () => {
+    const firstUrl = 'http://[::1]:8080/file?signature=my-token'
+    for (const pageUrl of [
+      '',
+      'javascript:alert(1)',
+      'https:///host',
+      'https://user:password@private.example/',
+      'https://@private.example/',
+      'https://private.example\\@other.example',
+      'https://[invalid]/',
+      'https://private.example:70000/',
+    ]) {
+      expect(taskRecoverySource({ pageUrl, firstUrl })).toEqual({
+        url: firstUrl,
+        origin: 'http://[::1]:8080',
+        firstRequest: true,
+      })
+    }
+    expect(taskRecoverySource({ firstUrl: 'file:///private/source' })).toBeNull()
+    expect(taskRecoverySource()).toBeNull()
+  })
+})
 
 describe('重命名可用性', () => {
   const named = (state: TaskState, over: { source?: TaskSource; url?: string; preparing?: boolean } = {}) => ({

@@ -20,6 +20,7 @@ pub mod rpc;
 pub mod runtime;
 pub mod selection;
 pub mod service;
+mod torrent_import;
 
 use fluxdown_protocol::{ServiceHello, ServiceRole};
 

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { fileHashDisplay, fileHashMatchesChecksum, hashAlgorithmLabel } from './fileHash'
+import { expectedHashLength, fileHashDisplay, fileHashMatchesChecksum, hashAlgorithmLabel, isExpectedHash } from './fileHash'
 
 const HEX = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
 const HEX_UPPER = '0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF'
@@ -32,6 +32,16 @@ describe('fileHashMatchesChecksum', () => {
     expect(fileHashMatchesChecksum(`sha1=${MD5}`, `SHA-1=sha-1:${MD5}`)).toBe(true)
     expect(fileHashMatchesChecksum(`sha256=${HEX}`, 'sha256=sha256:')).toBe(null)
   })
+})
+
+test('post-download input accepts bare hex of exactly the chosen length', () => {
+  expect(isExpectedHash('sha256', `  ${HEX_UPPER}\t`)).toBe(true)
+  expect(isExpectedHash('sha512', SHA512)).toBe(true)
+  expect(isExpectedHash('sha1', 'a'.repeat(expectedHashLength('sha1') - 1))).toBe(false)
+  expect(isExpectedHash('md5', HEX)).toBe(false)
+  expect(isExpectedHash('md5', '０'.repeat(32))).toBe(false)
+  expect(isExpectedHash('sha256', `sha256:${HEX}`)).toBe(false)
+  expect(isExpectedHash('sha256', `${HEX.slice(0, -2)} a`)).toBe(false)
 })
 
 describe('fileHashDisplay', () => {

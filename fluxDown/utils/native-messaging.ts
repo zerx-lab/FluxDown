@@ -22,6 +22,7 @@
 
 import { browser } from "wxt/browser";
 import { recordConnectionDiagnostic } from "./connection-diagnostics";
+import type { DownloadNameHints } from "./download-name-hints";
 import type { NmhPortLike } from "./nmh-dedicated";
 import { createSharedChannel } from "./nmh-shared";
 
@@ -55,9 +56,18 @@ export type RequestBody =
   | { kind: "formData"; fields: Record<string, string[]> }
   | { kind: "raw"; bytesB64: string; contentType?: string };
 
+/** Provenance from the browser's download flow; not HTTP referrer or replay inputs. */
+export interface BrowserDownloadSource {
+  pageUrl?: string;
+  firstUrl?: string;
+}
+
 export interface DownloadRequest {
   url: string;
   filename?: string;
+  /** Optional alternatives collected from the same browser interaction; never override filename. */
+  nameHints?: DownloadNameHints;
+  browserSource?: BrowserDownloadSource;
   referrer?: string;
   cookies?: string;
   headers?: Record<string, string>;
@@ -98,15 +108,21 @@ export interface ApiResponse {
   data?: unknown;
 }
 
+/** The desktop agent owns quiet receipts; avoid a second browser notification. */
+export function hasQuietCaptureReceipt(data: unknown): boolean {
+  return data !== null && typeof data === "object" && "quiet" in data && data.quiet === true;
+}
+
 /**
- * 批量下载条目——nmhSendBatchDownloadRequest 的入参形状，字段名与单条
- * DownloadRequest 完全一致，经 toBatchWireItem 精简后随 batch_download
+ * 批量下载条目——nmhSendBatchDownloadRequest 的入参形状，沿用单条字段名，
+ * 不承载单次浏览器点击的 nameHints；经 toBatchWireItem 精简后随 batch_download
  * action 一次性发出（含 method/body：与单条协议同构，App 侧按 URL 缓存恢复）。
  */
 export interface BatchDownloadItem {
   url: string;
   audioUrl?: string;
   filename?: string;
+  browserSource?: BrowserDownloadSource;
   referrer?: string;
   cookies?: string;
   headers?: Record<string, string>;
@@ -274,6 +290,7 @@ function toBatchWireItem(item: BatchDownloadItem): Record<string, any> {
   const wire: Record<string, any> = { url: item.url };
   if (item.audioUrl) wire.audioUrl = item.audioUrl;
   if (item.filename) wire.filename = item.filename;
+  if (item.browserSource) wire.browserSource = item.browserSource;
   const referrer = sanitizeReferrer(item.referrer);
   if (referrer) wire.referrer = referrer;
   if (item.cookies) wire.cookies = item.cookies;
@@ -337,6 +354,7 @@ async function nmhSendBatchDownloadLegacy(
         url: item.url,
         audioUrl: item.audioUrl,
         filename: item.filename || "",
+        browserSource: item.browserSource,
         referrer: item.referrer || "",
         cookies: item.cookies,
         headers: item.headers,
@@ -408,6 +426,7 @@ export async function nmhSendBatchDownloadRequest(
   const chunks = chunkBatchWireItems(items.map(toBatchWireItem));
 
   let sentChunks = 0;
+  let quiet = true;
   const transactionIds: string[] = [];
   for (const chunk of chunks) {
     const result = await sendWithRetry("batch_download", { items: chunk });
@@ -418,6 +437,7 @@ export async function nmhSendBatchDownloadRequest(
         return {
           success: false,
           message: `partial batch: ${sentChunks}/${chunks.length} chunks sent, then: ${result.message}`,
+          data: quiet && hasQuietCaptureReceipt(result.data) ? { quiet: true } : undefined,
         };
       }
       if (result.message?.includes("unknown action")) {
@@ -427,6 +447,7 @@ export async function nmhSendBatchDownloadRequest(
     }
     sentChunks += 1;
     const data = result.data;
+    quiet &&= hasQuietCaptureReceipt(data);
     if (data && typeof data === "object" && "transactionIds" in data && Array.isArray(data.transactionIds)) {
       for (const id of data.transactionIds) if (typeof id === "string") transactionIds.push(id);
     }
@@ -435,7 +456,7 @@ export async function nmhSendBatchDownloadRequest(
   return {
     success: true,
     message: `${items.length} items sent`,
-    data: transactionIds.length > 0 ? { transactionIds } : undefined,
+    data: quiet ? { quiet: true } : transactionIds.length > 0 ? { transactionIds } : undefined,
   };
 }
 

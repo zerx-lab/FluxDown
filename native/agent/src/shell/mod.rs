@@ -12,6 +12,7 @@
 #[cfg(feature = "desktop")]
 pub mod host;
 mod prompt_launch;
+pub(crate) mod quiet_batches;
 mod show_window;
 #[cfg(feature = "desktop")]
 mod tray_model;
@@ -55,6 +56,7 @@ pub enum TrayAvailability {
 pub enum TrayAction {
     ShowWindow,
     ShowSettings,
+    ShowFailedDownloads,
     /// 全局快捷键「新建下载」：拉起桌面程序并要求打开新建下载窗口。
     NewDownload,
     PauseAll,
@@ -83,6 +85,8 @@ pub(crate) enum DownloadDot {
 pub struct TrayModel {
     pub visible: bool,
     pub show_window: String,
+    pub downloads_status: String,
+    pub failed_downloads: String,
     pub settings: String,
     pub pause_all: String,
     pub resume_all: String,
@@ -217,6 +221,7 @@ pub struct ShellState {
     daemon: Arc<DaemonClient>,
     events: AgentEventHub,
     changed: Arc<Notify>,
+    quiet_batches: Option<Arc<quiet_batches::QuietBatches>>,
     /// 「最后一个官方 UI 已断开」的代数，每次断开 +1；应用图标服务记录待办时的代数，等更大的代数再重试
     /// （不用 `Notify`：它会在无人等待时存下许可，让之后才出现的待办立刻误重试）。
     ui_left: tokio::sync::watch::Sender<u64>,
@@ -242,8 +247,21 @@ impl ShellState {
             daemon,
             events,
             changed: Arc::new(Notify::new()),
+            quiet_batches: (cfg!(feature = "desktop") && has_desktop_session(availability))
+                .then(|| Arc::new(quiet_batches::QuietBatches::default())),
             ui_left: tokio::sync::watch::channel(0).0,
         })
+    }
+
+    /// Record only actual intake; accepted counts new tasks, not completed downloads.
+    pub(crate) fn record_quiet_batch(&self, requested: usize, accepted: usize) {
+        if let Some(receipts) = &self.quiet_batches {
+            receipts.record(requested, accepted);
+        }
+    }
+
+    pub(crate) fn quiet_batches(&self) -> Option<Arc<quiet_batches::QuietBatches>> {
+        self.quiet_batches.clone()
     }
 
     #[must_use]
@@ -565,7 +583,7 @@ pub async fn run_controller(
     }
     #[cfg(feature = "desktop")]
     {
-        tray.update(&events);
+        tray.update(&events, state.quiet_batches.as_deref());
         hotkeys.sync(&events);
     }
 
@@ -611,7 +629,7 @@ pub async fn run_controller(
         }
         #[cfg(feature = "desktop")]
         {
-            tray.update(&events);
+            tray.update(&events, state.quiet_batches.as_deref());
             hotkeys.sync(&events);
         }
     }
@@ -681,6 +699,11 @@ async fn handle_action(
                 tracing::warn!(error = %error, "could not launch desktop settings");
             }
         }
+        TrayAction::ShowFailedDownloads => {
+            if let Err(error) = crate::platform::launch_desktop(&["--failed-downloads"]) {
+                tracing::warn!(%error, "could not show failed downloads");
+            }
+        }
         TrayAction::NewDownload => {
             if let Err(error) = crate::platform::launch_desktop(&["--new-download"]) {
                 tracing::warn!(error = %error, "could not launch desktop new-download window");
@@ -692,8 +715,16 @@ async fn handle_action(
         TrayAction::Quit | TrayAction::SessionEnd => lifecycle.request_quit(),
         TrayAction::Restart => restart_agent(lifecycle),
         TrayAction::OpenUrls(urls) => {
-            submit_opened_urls(gateway, urls).await;
-            if !state.resident() && state.ui_clients() == 0 {
+            let batch = submit_opened_urls(gateway, urls).await;
+            let quiet = batch
+                && state.events.inspect(|snapshot| {
+                    preference_bool(
+                        &snapshot.preferences,
+                        crate::capture::SILENT_DOWNLOAD_PREF,
+                        false,
+                    )
+                });
+            if !quiet && !state.resident() && state.ui_clients() == 0 {
                 state.show_window();
             }
         }
@@ -726,43 +757,54 @@ fn restart_agent(lifecycle: &Arc<Lifecycle>) {
 /// 关联（[`OpenAssociation`]），已被用户关闭的关联由网关拦截。
 ///
 /// [`OpenAssociation`]: fluxdown_protocol::capture_link::OpenAssociation
-async fn submit_opened_urls(gateway: &crate::gateway::GatewayService, urls: Vec<String>) {
+async fn submit_opened_urls(gateway: &crate::gateway::GatewayService, urls: Vec<String>) -> bool {
+    let mut items = urls
+        .into_iter()
+        .filter_map(opened_capture_item)
+        .collect::<Vec<_>>();
+    let batch = items.len() > 1;
+    let (method_name, params) = if batch {
+        (
+            method::AGENT_CAPTURE_SUBMIT,
+            serde_json::json!({ "silent": true, "items": items }),
+        )
+    } else if let Some(mut item) = items.pop() {
+        let method_name = if item.get("path").is_some() {
+            method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE
+        } else {
+            method::AGENT_CAPTURE_SUBMIT
+        };
+        item["silent"] = Value::Bool(true);
+        (method_name, item)
+    } else {
+        return false;
+    };
+    if let Err(error) = gateway.dispatch_local(method_name, params).await {
+        tracing::warn!(code = ?error.code, "could not submit opened links");
+    }
+    batch
+}
+
+fn opened_capture_item(url: String) -> Option<Value> {
     use fluxdown_protocol::capture_link::{
         OpenAssociation, deep_link_file_name, is_capture_url, normalize_capture_url,
         torrent_file_path,
     };
-    for url in urls {
-        let result = if let Some(path) = torrent_file_path(&url) {
-            gateway
-                .dispatch_local(
-                    method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE,
-                    serde_json::json!({
-                        "path": path.display().to_string(),
-                        "silent": true,
-                        "association": OpenAssociation::Torrent,
-                    }),
-                )
-                .await
-        } else if is_capture_url(&url) {
-            gateway
-                .dispatch_local(
-                    method::AGENT_CAPTURE_SUBMIT,
-                    serde_json::json!({
-                        "request": {
-                            "url": normalize_capture_url(&url),
-                            "filename": deep_link_file_name(&url).unwrap_or_default(),
-                        },
-                        "silent": true,
-                        "association": OpenAssociation::of_url(&url),
-                    }),
-                )
-                .await
-        } else {
-            continue;
-        };
-        if let Err(error) = result {
-            tracing::warn!(code = ?error.code, "could not submit opened link");
-        }
+    if let Some(path) = torrent_file_path(&url) {
+        Some(serde_json::json!({
+            "path": path.display().to_string(),
+            "association": OpenAssociation::Torrent,
+        }))
+    } else if is_capture_url(&url) {
+        Some(serde_json::json!({
+            "request": {
+                "url": normalize_capture_url(&url),
+                "filename": deep_link_file_name(&url).unwrap_or_default(),
+            },
+            "association": OpenAssociation::of_url(&url),
+        }))
+    } else {
+        None
     }
 }
 

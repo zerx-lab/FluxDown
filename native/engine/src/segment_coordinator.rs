@@ -1786,6 +1786,9 @@ pub async fn run_coordinated_download(
             .unwrap_or(total_bytes); // unreachable, defensive only
 
         if db_total != total_bytes {
+            if spec.verifies_replacement() {
+                return Err(DownloadError::UnverifiedSource);
+            }
             log_info!(
                 "[coordinator] task {} total_bytes probe={} vs db_segments={}",
                 task_id,
@@ -1871,6 +1874,9 @@ pub async fn run_coordinated_download(
     };
 
     if let Err(msg) = validate_coverage(&segments, effective_total_bytes) {
+        if spec.verifies_replacement() {
+            return Err(DownloadError::UnverifiedSource);
+        }
         log_info!(
             "[coordinator] task {} segment coverage invalid: {}. Resetting all segments.",
             task_id,
@@ -1925,6 +1931,11 @@ pub async fn run_coordinated_download(
         } else {
             written_high_water(&segments)
         };
+        if spec.verifies_replacement()
+            && (file_len < required_len || file_len > effective_total_bytes)
+        {
+            return Err(DownloadError::UnverifiedSource);
+        }
         // 与 required_len 比较（而非更弱的 db_downloaded）：预分配后合规
         // 续传文件长度恒 >= effective_total_bytes，低于即为外部截断/删除。
         if db_downloaded > 0
@@ -1964,9 +1975,11 @@ pub async fn run_coordinated_download(
     // 平台策略（fallocate / SetFileInformationByHandle / set_len 回退）见
     // preallocate_file_len——就地扩容（TrueSizeLarger）复用同一助手延长文件。
     // GrowOnWrite 布局跳过：文件随写入增长（见 file_layout 模块文档）。
-    truncate_stale_tail(dest, effective_total_bytes as u64).await?;
-    if file_layout.preallocates() {
-        preallocate_file_len(dest, effective_total_bytes as u64, &temp_file_guard).await?;
+    if !spec.verifies_replacement() {
+        truncate_stale_tail(dest, effective_total_bytes as u64).await?;
+        if file_layout.preallocates() {
+            preallocate_file_len(dest, effective_total_bytes as u64, &temp_file_guard).await?;
+        }
     }
     let split_window = file_layout.split_window();
 
@@ -2558,6 +2571,12 @@ pub async fn run_coordinated_download(
                     }
 
                     Some(WorkerEvent::Failed { worker_id, seg_index, error }) => {
+                        if matches!(error, DownloadError::ReusedFile { .. }) {
+                            worker_cancel.cancel();
+                            worker_assign_txs.clear();
+                            final_error = Some(error);
+                            break;
+                        }
                         // 段失败即其响应流已断；若正是开放式首段则解除跟踪
                         //（重派 assignment 均为闭区间，不再具备开放式语义）。
                         if open_ended_streaming == Some(seg_index) {
@@ -5573,6 +5592,8 @@ async fn do_segment_with_retry(
                 attempts = 0;
             }
             Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+            Err(e @ DownloadError::UnverifiedSource) => return Err(e),
+            Err(e @ DownloadError::ReusedFile { .. }) => return Err(e),
             // 文件版本变化：重试必然拿到同样的 200（validator 永不再匹配），且旧数据
             // 已作废。立即返回，让 coordinator 走 Path B → run_download_inner 清空临时
             // 文件 + 重下新版本；绝不当瞬时错误退避重试（那会空烧退避并误入串行降级
@@ -5808,7 +5829,7 @@ async fn do_segment(
     // 收到 403 后再重试纯 Range 已无法恢复。版本一致性由 206 响应的
     // ETag/Last-Modified 后验校验保证。有 cap 的源拒绝无 Range / 开放式 Range，
     // 首连接也必须带有界 Range。
-    let plain_first = no_range && actual_start == 0 && !windowed;
+    let plain_first = no_range && actual_start == 0 && !windowed && !spec.verifies_replacement();
     // 多段下载始终用 GET——上游 resolve_file_info 已确保 spec.is_get_like()。
     let range = if open_ended && !windowed {
         format!("bytes={actual_start}-")
@@ -5918,6 +5939,17 @@ async fn do_segment(
             }
         }
     };
+    let total = planned_total.load(Ordering::Relaxed);
+    let upper_bound = if open_ended && !windowed {
+        total - 1
+    } else {
+        request_end
+    };
+    spec.confirm_replacement_range(
+        &resp,
+        (!plain_first).then_some((actual_start, upper_bound)),
+        total,
+    )?;
     let resp = resp.error_for_status()?;
     spec.confirm(&used);
     // 记录 SYS 租约实际连接的 HTTPS 对端（域名取跟随重定向后的最终 URL）。
@@ -5933,6 +5965,15 @@ async fn do_segment(
         });
     }
     spec.persist_confirmed_ua(&used, db, task_id).await;
+    if sys_lease
+        && scope.owns_task_total
+        && actual_start == 0
+        && (resp.status() == reqwest::StatusCode::OK
+            || crate::downloader::parse_content_range_start(resp.headers()) == Some(0))
+        && let Some(reuse) = &spec.reuse
+    {
+        reuse.check_response(db, task_id, cancel, &resp).await?;
+    }
     if reuse_redirect && direct.is_none() && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         request_path.learn_redirect(url, resp.url().as_str());
     }
@@ -6325,6 +6366,10 @@ async fn do_segment(
             "segment {seg_idx}: server returned unsupported Content-Encoding '{unknown}' on a \
              Range response; cannot assemble byte ranges. Please retry in single-stream mode."
         )));
+    }
+
+    if scope.owns_task_total {
+        spec.record_data_response(db, task_id, &resp, false).await?;
     }
 
     // 注：旧版本会在 segment 0 响应中提取 Content-Disposition 的"更好文件名"

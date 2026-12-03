@@ -308,6 +308,8 @@ impl DaemonService {
                 }))
             }
             method::DAEMON_TASK_CREATE => self.create_task(params).await,
+            method::DAEMON_TASK_PREFLIGHT_CREATE => self.preflight_create(params).await,
+            method::DAEMON_TASK_CREATE_FROM_TORRENT => self.create_from_torrent(params).await,
             method::DAEMON_TASK_SEED_LOCAL => self.seed_local(params).await,
             method::DAEMON_TASK_BT_STATUS => {
                 let params = parse_params::<fluxdown_protocol::DaemonBtStatusParams>(params)?;
@@ -623,6 +625,7 @@ impl DaemonService {
                     .execute(ActorOperation::HashTask {
                         task_id: params.task_id,
                         algorithm,
+                        expected_hex: params.expected_hex,
                     })
                     .await
                 {
@@ -2069,6 +2072,89 @@ impl DaemonService {
         }
     }
 
+    async fn preflight_create(&self, params: Option<Value>) -> Result<Value, RpcErrorObject> {
+        self.demo_forbid("download preflight")?;
+        let params = parse_params::<fluxdown_protocol::TaskCreatePreflightParams>(params)?;
+        let save_dir = if params.file_name.trim().is_empty() {
+            params.save_dir
+        } else {
+            crate::actor::resolve_save_dir(&self.db, params.save_dir)
+                .await
+                .map_err(|error| internal_error(format!("{error:#}")))?
+        };
+        let (active_duplicate, file_conflict) =
+            fluxdown_engine::download_manager::preflight_create(
+                &self.db,
+                &params.url,
+                &save_dir,
+                &params.file_name,
+            )
+            .await
+            .map_err(|error| internal_error(format!("{error:#}")))?;
+        to_value(fluxdown_protocol::TaskCreatePreflightResult {
+            active_duplicate,
+            file_conflict,
+        })
+    }
+
+    async fn create_from_torrent(&self, params: Option<Value>) -> Result<Value, RpcErrorObject> {
+        self.demo_forbid("torrent attachments")?;
+        let params = parse_params::<fluxdown_protocol::DaemonCreateFromTorrentParams>(params)?;
+        let task = self.task(&params.task_id).ok_or_else(not_found)?;
+        let bytes = crate::torrent_import::read_completed_torrent(&task).await?;
+        if !self.task(&params.task_id).is_some_and(|current| {
+            current.status == 3
+                && !current.file_missing
+                && current.file_name == task.file_name
+                && current.save_dir == task.save_dir
+        }) {
+            return Err(RpcErrorObject::application(
+                "the source torrent task changed while reading its artifact",
+                RpcErrorData::new(ApplicationErrorCode::Conflict, false),
+            ));
+        }
+        let request = fluxdown_protocol::CreateTaskRequest {
+            url: format!("torrent-file://{}", task.file_name),
+            file_name: String::new(),
+            save_dir: task.save_dir,
+            queue_id: task.queue_id,
+            segments: 0,
+            cookies: String::new(),
+            referrer: String::new(),
+            proxy_url: String::new(),
+            user_agent: String::new(),
+            checksum: String::new(),
+            ignore_tls_errors: false,
+            headers: None,
+            torrent_b64: None,
+            method: None,
+            body: None,
+            audio_url: None,
+            start_paused: false,
+            http_user: String::new(),
+            http_password: String::new(),
+            save_site_auth: false,
+        };
+        match self
+            .actor
+            .execute(ActorOperation::CreateTask {
+                request: Box::new(request),
+                torrent_file_bytes: bytes,
+                hint_file_size: 0,
+                name_hint: String::new(),
+                name_is_hint: false,
+                browser_source: None,
+                unattended: false,
+                category_route: None,
+            })
+            .await
+        {
+            Ok(ActorResult::Created(task_id)) => Ok(json!({ "taskId": task_id })),
+            Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+            Err(error) => Err(actor_error(error)),
+        }
+    }
+
     async fn create_task(&self, params: Option<Value>) -> Result<Value, RpcErrorObject> {
         let params = parse_params::<DaemonCreateTaskParams>(params)?;
         self.demo_guard(&params.request.url)?;
@@ -2105,6 +2191,8 @@ impl DaemonService {
                 torrent_file_bytes: bytes,
                 hint_file_size: params.hint_file_size.filter(|size| *size > 0).unwrap_or(0),
                 name_hint: params.name_hint.unwrap_or_default(),
+                name_is_hint: params.name_is_hint,
+                browser_source: params.browser_source,
                 unattended: params.unattended,
                 category_route: params.category_route,
             })
@@ -2117,7 +2205,10 @@ impl DaemonService {
                         .await
                         .map_err(|error| internal_error(format!("{error:#}")))?;
                 }
-                to_value(json!({ "taskId": task_id }))
+                to_value(json!({ "taskId": task_id, "created": true }))
+            }
+            Ok(ActorResult::ExistingTask(task_id)) => {
+                to_value(json!({ "taskId": task_id, "created": false }))
             }
             Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
             Err(error) => Err(actor_error(error)),

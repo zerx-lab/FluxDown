@@ -16,6 +16,18 @@ export const HASH_ALGORITHM_LABELS = LABELS
 
 const ALGORITHMS = new Set<string>(HASH_ALGORITHMS)
 
+const HEX_LENGTH: Record<HashAlgorithm, number> = { md5: 32, sha1: 40, sha256: 64, sha512: 128 }
+
+export function expectedHashLength(algorithm: HashAlgorithm): number {
+  return HEX_LENGTH[algorithm]
+}
+
+/** Preflight only: the host validates the same format and always reads the file. */
+export function isExpectedHash(algorithm: HashAlgorithm, hex: string): boolean {
+  const trimmed = hex.trim()
+  return trimmed.length === expectedHashLength(algorithm) && /^[0-9a-f]+$/i.test(trimmed)
+}
+
 /** 已知算法给出规范名；其余把输入原样大写（不归一化）。 */
 export function hashAlgorithmLabel(algo: string): string {
   return LABELS[algo] ?? algo.toUpperCase()

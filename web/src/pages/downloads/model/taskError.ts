@@ -10,6 +10,9 @@ export const UNEXPECTED_HTML_PREFIX = 'server returned HTML page (Content-Type: 
 /** 镜像 `native/engine/src/downloader.rs` 的 `HTML_RESPONSE_CHANGED_MESSAGE`。 */
 export const HTML_RESPONSE_CHANGED_MESSAGE = 'the server did not return a complete HTML page; nothing was saved'
 
+/** Mirrors `fluxdown_protocol::daemon::UNVERIFIED_SOURCE_ERROR`. */
+const UNVERIFIED_SOURCE_ERROR = 'download address changed; the existing partial file was kept because the new source could not be verified'
+
 /** 引擎稳定错误消息 → i18n key：意外 HTML 按前缀匹配，其余按 trim 后的完整消息匹配。 */
 export function taskErrorKey(message: string): string | null {
   const text = message.trim()
@@ -21,6 +24,8 @@ export function taskErrorKey(message: string): string | null {
       return 'taskErrorPostOnlyResume'
     case HTML_RESPONSE_CHANGED_MESSAGE:
       return 'taskErrorHtmlChanged'
+    case UNVERIFIED_SOURCE_ERROR:
+      return 'taskErrorUnverifiedSource'
     default:
       return null
   }

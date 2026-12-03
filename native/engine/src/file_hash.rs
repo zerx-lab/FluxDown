@@ -62,11 +62,20 @@ impl HashAlgorithm {
     }
 }
 
+/// 已记录的实际摘要及本次核对的结论（只计算时无结论）。
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileHashResult {
+    pub file_hash: String,
+    pub matches: Option<bool>,
+}
+
 /// 哈希无法开始或中途终止。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FileHashError {
     #[error("task not found")]
     NotFound,
+    #[error("expected hash must contain exactly {0} hexadecimal digits")]
+    InvalidExpectedHash(usize),
     #[error("only completed tasks whose download is a single existing file can be hashed")]
     NotEligible,
     #[error("a hash is already being computed for this task")]
@@ -85,6 +94,10 @@ pub struct FileHashOutcome {
     pub(crate) task_id: String,
     /// 计算开始时任务的 `completed_at`（写回代际）。
     pub(crate) completed_at: String,
+    pub(crate) save_dir: String,
+    pub(crate) file_name: String,
+    pub(crate) expected_hash: Option<String>,
+    pub(crate) guard: crate::task_jobs::TaskJobGuard,
     /// 成功时为 `algo=hex`。
     pub(crate) result: Result<String, FileHashError>,
 }
@@ -115,33 +128,50 @@ pub(crate) fn hash_open_file(
     algorithm: HashAlgorithm,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<(String, std::fs::File), FileHashError> {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(FileHashError::NotEligible);
+    let before = std::fs::metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            FileHashError::NotEligible
+        } else {
+            hash_io_error("stat", path, error)
         }
-        // Windows 打开目录即失败：按目录产物处理，而不是报读盘错误。
-        Err(_) if path.is_dir() => return Err(FileHashError::NotEligible),
-        Err(error) => {
-            return Err(FileHashError::Failed(format!(
-                "open {}: {error}",
-                path.display()
-            )));
-        }
-    };
-    let meta = file
-        .metadata()
-        .map_err(|error| FileHashError::Failed(format!("stat {}: {error}", path.display())))?;
-    if !meta.is_file() {
+    })?;
+    if !before.is_file() {
         return Err(FileHashError::NotEligible);
     }
-    let digest = match algorithm {
+    let file = std::fs::File::open(path).map_err(|error| hash_io_error("open", path, error))?;
+    let opened = file
+        .metadata()
+        .map_err(|error| hash_io_error("stat", path, error))?;
+    if !same_file_version(&before, &opened) {
+        return Err(FileHashError::Stale);
+    }
+    let hash = match algorithm {
         HashAlgorithm::Md5 => digest_reader::<md5::Md5>(&file, &is_cancelled),
         HashAlgorithm::Sha1 => digest_reader::<sha1::Sha1>(&file, &is_cancelled),
         HashAlgorithm::Sha256 => digest_reader::<sha2::Sha256>(&file, &is_cancelled),
         HashAlgorithm::Sha512 => digest_reader::<sha2::Sha512>(&file, &is_cancelled),
     }?;
-    Ok((digest, file))
+    let current = std::fs::metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            FileHashError::Stale
+        } else {
+            hash_io_error("stat", path, error)
+        }
+    })?;
+    if !same_file_version(&opened, &current) {
+        return Err(FileHashError::Stale);
+    }
+    let current_file = std::fs::File::open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            FileHashError::Stale
+        } else {
+            hash_io_error("open", path, error)
+        }
+    })?;
+    if !same_file(&file, &current_file).map_err(|error| hash_io_error("identify", path, error))? {
+        return Err(FileHashError::Stale);
+    }
+    Ok((hash, file))
 }
 
 pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result<bool> {
@@ -165,8 +195,7 @@ pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result
             {
                 return Err(std::io::Error::last_os_error());
             }
-            // SAFETY: GetFileInformationByHandle returned non-zero, which per its contract
-            // means it wrote the whole BY_HANDLE_FILE_INFORMATION behind `info`.
+            // SAFETY: success means the API initialized the complete output.
             let info = unsafe { info.assume_init() };
             Ok((
                 info.dwVolumeSerialNumber,
@@ -180,6 +209,46 @@ pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result
     {
         let _ = (a, b);
         Ok(false)
+    }
+}
+
+fn hash_io_error(operation: &str, path: &Path, error: std::io::Error) -> FileHashError {
+    FileHashError::Failed(format!("{operation} {}: {error}", path.display()))
+}
+
+pub(crate) fn same_file_version(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        a.is_file()
+            && b.is_file()
+            && (
+                a.dev(),
+                a.ino(),
+                a.len(),
+                a.mtime(),
+                a.mtime_nsec(),
+                a.ctime(),
+                a.ctime_nsec(),
+            ) == (
+                b.dev(),
+                b.ino(),
+                b.len(),
+                b.mtime(),
+                b.mtime_nsec(),
+                b.ctime(),
+                b.ctime_nsec(),
+            )
+    }
+    #[cfg(not(unix))]
+    {
+        a.is_file()
+            && b.is_file()
+            && a.len() == b.len()
+            && a.modified()
+                .is_ok_and(|time| b.modified().is_ok_and(|other| other == time))
+            && a.created()
+                .is_ok_and(|time| b.created().is_ok_and(|other| other == time))
     }
 }
 

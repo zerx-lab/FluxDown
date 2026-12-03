@@ -79,6 +79,14 @@ pub enum DownloadError {
     /// 时钟/格式差异，不触发本变体，改为记录一条警告后继续。
     #[error("file changed on server during download (validator mismatch, server returned {0})")]
     VersionChanged(String),
+    #[error("{}", crate::http_resume::UNVERIFIED_SOURCE_ERROR)]
+    UnverifiedSource,
+    #[error("download reused a SHA-256-verified local file")]
+    ReusedFile {
+        size: i64,
+        name: String,
+        after_transfer: bool,
+    },
     /// 服务器对 `Range: bytes=X-Y` 请求回了 `206 Partial Content`，但响应的
     /// `Content-Range` 起点与我们请求的偏移【不一致】（或整体缺失且请求非从 0
     /// 起）——典型于劣质 CDN（如 123 盘免费下载节点）在签名 URL 失效/超配额时，
@@ -316,6 +324,8 @@ pub struct FileInfo {
     /// Used together with `etag` for file-identity verification across segments.
     /// Empty when the server did not provide Last-Modified.
     pub last_modified: String,
+    /// Full, unencoded HTTP representation digest, if supplied by the server.
+    pub sha256: Option<String>,
     /// `true` when the server's probe response included a `Content-Encoding`
     /// other than `identity` (e.g. gzip, br, deflate).  Because reqwest is
     /// built WITHOUT gzip/brotli/deflate Cargo features, the compressed bytes
@@ -1848,6 +1858,9 @@ pub struct DownloadSpec {
     html_only: bool,
     expects_html: bool,
     accepts_html_attachment: bool,
+    replacement_checkpoint: Option<(String, i64)>,
+    observed_identity: tokio::sync::Mutex<Option<String>>,
+    pub(crate) reuse: Option<crate::download_manager::content_reuse::ReuseSession>,
 }
 
 #[derive(Debug)]
@@ -1895,7 +1908,70 @@ impl DownloadSpec {
             html_only: false,
             expects_html: false,
             accepts_html_attachment: false,
+            replacement_checkpoint: None,
+            observed_identity: tokio::sync::Mutex::new(None),
+            reuse: None,
         }
+    }
+
+    pub(crate) fn verifies_replacement(&self) -> bool {
+        self.replacement_checkpoint.is_some()
+    }
+
+    pub(crate) fn confirm_replacement_range(
+        &self,
+        response: &reqwest::Response,
+        requested: Option<(i64, i64)>,
+        total: i64,
+    ) -> Result<(), DownloadError> {
+        if self.verifies_replacement() && response.status().is_server_error() {
+            response.error_for_status_ref()?;
+        }
+        if let Some((identity, _)) = &self.replacement_checkpoint
+            && !requested.is_some_and(|(start, end)| {
+                crate::http_resume::confirms_range(
+                    identity,
+                    response.url(),
+                    response.status(),
+                    response.headers(),
+                    start,
+                    end,
+                    total,
+                )
+            })
+        {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn record_data_response(
+        &self,
+        db: &Db,
+        task_id: &str,
+        response: &reqwest::Response,
+        starts_from_zero: bool,
+    ) -> Result<(), DownloadError> {
+        if self.verifies_replacement() {
+            return Ok(());
+        }
+        let identity = crate::http_resume::response_identity(response.url(), response.headers());
+        let key = identity.as_deref().unwrap_or("!");
+        let mut observed = self.observed_identity.lock().await;
+        if !starts_from_zero
+            && observed
+                .as_deref()
+                .is_some_and(|old| old == key || old == "!")
+        {
+            return Ok(());
+        }
+        db.record_http_resume_identity(task_id, key, starts_from_zero)
+            .await?;
+        *observed = Some(match identity {
+            Some(identity) if starts_from_zero || observed.is_none() => identity,
+            _ => "!".to_owned(),
+        });
+        Ok(())
     }
 
     /// 标记本次下载跳过了探测（与 `hint_file_size != 0` 同一条件）。
@@ -2557,6 +2633,15 @@ async fn resolve_file_info_once(
         _ => None,
     };
 
+    let head_sha256 = head_result
+        .as_ref()
+        .and_then(|result| result.as_ref().ok())
+        .and_then(|r| {
+            crate::download_manager::content_reuse::response_sha256(r.status(), r.headers(), true)
+        });
+    let get_sha256 = get_result.as_ref().ok().and_then(|r| {
+        crate::download_manager::content_reuse::response_sha256(r.status(), r.headers(), false)
+    });
     // Extract HEAD response (if successful)
     let mut head_status_desc = String::new();
     let head_data = match head_result {
@@ -2693,6 +2778,22 @@ async fn resolve_file_info_once(
             );
         }
     }
+    // HEAD must describe the same representation as the ranged GET.
+    let same_target = match (&head_data, &get_data) {
+        (Some((head, head_url)), Some((get, get_url, _, _))) => {
+            head_url == get_url
+                && head.get(reqwest::header::ETAG).is_some_and(|tag| {
+                    !tag.as_bytes().starts_with(b"W/")
+                        && get.get(reqwest::header::ETAG) == Some(tag)
+                })
+        }
+        _ => true,
+    };
+    let sha256 = match (head_sha256.filter(|_| same_target), get_sha256) {
+        (Some(head), Some(get)) if head != get => None,
+        (Some(digest), _) | (_, Some(digest)) => Some(digest),
+        (None, None) => None,
+    };
 
     // --- Phase 3: Parse metadata from merged headers ------------------------
     // A 206 response from GET proves range support even without Accept-Ranges header.
@@ -2846,6 +2947,7 @@ async fn resolve_file_info_once(
         etag,
         last_modified,
         content_encoding_compressed,
+        sha256,
     })
 }
 
@@ -2933,6 +3035,8 @@ async fn resolve_file_info_plain_get_fallback(
 
     let final_url = resp.url().clone();
     let headers = resp.headers().clone();
+    let sha256 =
+        crate::download_manager::content_reuse::response_sha256(resp.status(), &headers, false);
     // 只读响应头，立即 drop response——绝不读取 body，避免消耗一次性 token
     // 或对配额受限的连接造成额外压力。真正的下载阶段会重新发起独立请求。
     drop(resp);
@@ -2996,6 +3100,7 @@ async fn resolve_file_info_plain_get_fallback(
         etag,
         last_modified,
         content_encoding_compressed,
+        sha256,
     })
 }
 
@@ -3105,6 +3210,11 @@ async fn resolve_file_info_held_once(
             etag: header_text(reqwest::header::ETAG),
             last_modified: header_text(reqwest::header::LAST_MODIFIED),
             content_encoding_compressed,
+            sha256: crate::download_manager::content_reuse::response_sha256(
+                resp.status(),
+                resp.headers(),
+                false,
+            ),
         }
     };
     Ok((info, resp))
@@ -3876,16 +3986,18 @@ pub(crate) async fn claim_rename(src: &Path, dst: &Path) -> std::io::Result<()> 
 /// 目录被持续抢占,报错并保留 `src`。
 /// 调用方须在返回名与 `name` 不同时同步任务的 file_name。
 pub(crate) async fn claim_final_name(
+    db: &Db,
     src: &Path,
     save_dir: &Path,
     name: &str,
     overwrite: &crate::file_exists::OverwritePolicy,
     avoid: &std::collections::HashSet<String>,
 ) -> Result<String, DownloadError> {
-    claim_output_name(src, save_dir, name, overwrite, avoid, false).await
+    claim_output_name(db, src, save_dir, name, overwrite, avoid, false).await
 }
 
 pub(crate) async fn claim_output_name(
+    db: &Db,
     src: &Path,
     save_dir: &Path,
     name: &str,
@@ -3925,7 +4037,11 @@ pub(crate) async fn claim_output_name(
                         .await
                         .map(|m| m.is_dir())
                         .unwrap_or(false);
-                    if !is_dir && tokio::fs::remove_file(&dst).await.is_ok() {
+                    if !is_dir
+                        && crate::download_manager::content_reuse::remove_unlinked_file(db, &dst)
+                            .await
+                            .is_ok()
+                    {
                         continue;
                     }
                 }
@@ -4056,11 +4172,20 @@ pub async fn run_download(params: DownloadParams) {
     run_download_mode(params, false).await;
 }
 
-pub(crate) async fn run_download_mode(mut params: DownloadParams, html_only: bool) {
+pub(crate) async fn run_download_mode(params: DownloadParams, html_only: bool) {
+    run_http_download(params, html_only, None).await;
+}
+
+pub(crate) async fn run_http_download(
+    mut params: DownloadParams,
+    html_only: bool,
+    reuse: Option<crate::download_manager::content_reuse::ReuseSession>,
+) {
     let task_id_log = params.task_id.clone();
     let preprobed = params.preprobed.take();
     let mut range_restart = None;
-    let download = run_download_inner(&mut params, preprobed, html_only, &mut range_restart).await;
+    let download =
+        run_download_inner(&mut params, preprobed, html_only, &mut range_restart, reuse).await;
     let download = if let Some(staged) = range_restart.take() {
         if let Err(error) = clean_http_restart_staging(&staged.dir).await {
             crate::logger::report_warning("http-download", "clean staging directory", &error);
@@ -4091,6 +4216,15 @@ pub(crate) async fn run_download_mode(mut params: DownloadParams, html_only: boo
                 }
                 Err(e) => Err(e),
             }
+        }
+        Err(DownloadError::ReusedFile {
+            size,
+            name,
+            after_transfer,
+        }) => {
+            crate::download_manager::publish_adopted_progress(&params, size, name, after_transfer)
+                .await;
+            return;
         }
         Err(error) => Err(error),
     };
@@ -4416,6 +4550,13 @@ async fn clean_http_restart_staging(dir: &Path) -> std::io::Result<()> {
     }
 }
 
+// This is only called with the staging lease held, after any writers have joined.
+async fn discard_reused_stage(db: &Db, task_id: &str, path: &Path) {
+    if let Err(error) = discard_segment_data(db, task_id, path).await {
+        tracing::warn!(task_id, %error, "could not clean staged download after SHA-256 reuse");
+    }
+}
+
 /// 返回 `(actual_total, finalize_renamed)`:`finalize_renamed` 仅当 finalize
 /// 阶段因目标名被占用而改名时为 `Some(新名)`,调用方须经完成信号上报
 /// (progress_reporter 对非空 file_name 锁存,空串 = 不变)。
@@ -4424,17 +4565,45 @@ async fn run_download_inner(
     preprobed: Option<Result<PreprobedInfo, DownloadError>>,
     html_only: bool,
     range_restart: &mut Option<RangeRestart>,
+    reuse: Option<crate::download_manager::content_reuse::ReuseSession>,
 ) -> Result<(i64, Option<String>), DownloadError> {
     log_info!("[download] task {} starting", p.task_id);
     // 恢复任务进入 preparing 时保留已落库进度，避免 UI 在真正发出续传
     // Range 前短暂显示为 0。后续 status=1 继续复用同一基线，不重复查库。
-    let (resume_downloaded, resume_total) = if p.is_resume {
-        p.db.load_task_by_id(&p.task_id)
-            .await?
-            .map(|task| (task.downloaded_bytes.max(0), task.total_bytes.max(0)))
-            .unwrap_or((0, 0))
+    let existing_segment_rows = if p.is_resume {
+        p.db.load_segments(&p.task_id).await?
     } else {
-        (0, 0)
+        Vec::new()
+    };
+    let (resume_downloaded, resume_total, source_changed, resume_identity) = if p.is_resume {
+        let task = p.db.load_task_by_id(&p.task_id).await?;
+        let (downloaded, total) = task.as_ref().map_or((0, 0), |task| {
+            (task.downloaded_bytes.max(0), task.total_bytes.max(0))
+        });
+        let durable_bytes =
+            downloaded > 0 || existing_segment_rows.iter().any(|s| s.downloaded_bytes > 0);
+        let changed = p.db.task_source_changed(&p.task_id).await?;
+        if changed && !durable_bytes {
+            p.db.clear_empty_http_source_change(&p.task_id).await?;
+        }
+        let identity = if durable_bytes && changed {
+            let identity = p.db.http_resume_identity(&p.task_id).await?;
+            if identity.len() != 64 || total <= 0 || !p.spec.is_get_like() {
+                return Err(DownloadError::UnverifiedSource);
+            }
+            Some(identity)
+        } else {
+            None
+        };
+        (downloaded, total, changed, identity)
+    } else {
+        (0, 0, false, None)
+    };
+    let verify_replacement = resume_identity.is_some();
+    let file_size_hint = if verify_replacement {
+        resume_total
+    } else {
+        p.hint_file_size
     };
 
     // Transition to status=5 (preparing) — probing server, resolving file info
@@ -4461,7 +4630,7 @@ async fn run_download_inner(
     // 竞速；胜出路径就地接管 client / 代理配置 / 路由上下文，后续多 CDN
     // 聚合与数据连接都用接管后的值。
     let preprobed = match preprobed {
-        None if auto_race_probe_applies(p) => {
+        None if !verify_replacement && auto_race_probe_applies(p) => {
             let kind = if held_probe_applies(p) {
                 ProbeKind::Held
             } else {
@@ -4485,8 +4654,11 @@ async fn run_download_inner(
     // 多 CDN 候选聚合（解析 + connect 预筛）与下方 probe 并行发起，不增加
     // 起飞延迟；静态门控（开关/https/Range 已验证/单连接域名/熔断标记）
     // 不通过时为 None。结果在多段分支收割；单流分支主动中止。
-    let cdn_pending =
-        crate::cdn::spawn_aggregation(&p.url, &p.cdn, p.range_verified, &p.task_id, &p.db);
+    let cdn_pending = if verify_replacement {
+        None
+    } else {
+        crate::cdn::spawn_aggregation(&p.url, &p.cdn, p.range_verified, &p.task_id, &p.db)
+    };
 
     // When the browser extension provides a file size hint, skip the probe
     // phase (HEAD + GET Range:0-0) entirely.  One-time CDN URLs (e.g.
@@ -4503,7 +4675,7 @@ async fn run_download_inner(
     // 单请求探测保留的首响应（见 [`resolve_file_info_held`]），稍后交给 `DownloadSpec`。
     let mut held_response: Option<reqwest::Response> = None;
     let mut probed_decision = crate::intercept::drive::ProbedDecision::default();
-    let info = if p.hint_file_size != 0 {
+    let info = if file_size_hint != 0 {
         // fresh hint 任务：持久化 Range 验证状态。浏览器扩展 hint → 0（未验证，
         // coordinator 首响应证实支持后置回 1；resume 据此延续「首连接 plain GET」
         // 保守启动）；插件 rangeSupported 担保 → 1（resume 照常按已验证多段）。
@@ -4534,8 +4706,8 @@ async fn run_download_inner(
         };
         // When hint is -1 (unknown size), use 0 as total_bytes so the
         // downloader treats it as unknown-length and reads until EOF.
-        let effective_size = if p.hint_file_size > 0 {
-            p.hint_file_size
+        let effective_size = if file_size_hint > 0 {
+            file_size_hint
         } else {
             0
         };
@@ -4544,7 +4716,7 @@ async fn run_download_inner(
             p.task_id,
             name,
             effective_size,
-            p.hint_file_size
+            file_size_hint
         );
         FileInfo {
             html_attachment: false,
@@ -4558,10 +4730,11 @@ async fn run_download_inner(
             // supports_range=true，download_single 也会发普通 GET，不会额外消耗
             // 一次性 URL。非 GET 继续强制单流且禁止 Range，避免 POST 续传拼接。
             // 插件声明 `maxRangeBytes` 的源只接受有界 Range：单流也必须带 Range 窗口，视为支持。
-            supports_range: p.hint_file_size > 0
-                && (p.segment_count != 1
-                    || p.range_verified
-                    || p.spec.range_window_cap().is_some())
+            supports_range: (verify_replacement
+                || (file_size_hint > 0
+                    && (p.segment_count != 1
+                        || p.range_verified
+                        || p.spec.range_window_cap().is_some())))
                 && p.spec.is_get_like(),
             content_type: String::new(),
             // Hint mode skips the probe, so no ETag/Last-Modified available.
@@ -4569,6 +4742,7 @@ async fn run_download_inner(
             last_modified: String::new(),
             // Hint mode skips the probe — no Content-Encoding info.
             content_encoding_compressed: false,
+            sha256: None,
         }
     } else {
         let (info, held) = if let Some(preprobed) = preprobed {
@@ -4691,6 +4865,8 @@ async fn run_download_inner(
             filename_looks_like_html(&p.file_name)
         };
     }
+    spec.replacement_checkpoint = resume_identity.map(|identity| (identity, resume_downloaded));
+    spec.reuse = reuse;
     let spec_ref = std::sync::Arc::new(spec);
 
     // A hinted filename is not response evidence; hinted downloads are checked when data arrives.
@@ -4713,6 +4889,11 @@ async fn run_download_inner(
     // 防止已取消的任务仍然在磁盘上创建临时文件。
     if p.cancel_token.is_cancelled() {
         return Err(DownloadError::Cancelled);
+    }
+    if let Some(reuse) = &spec_ref.reuse {
+        reuse
+            .check_probe(&p.db, &p.task_id, &p.cancel_token, &info)
+            .await?;
     }
 
     // info.file_name 来自 probe，已经过 sanitize_filename；用户/API 显式提供的
@@ -4753,27 +4934,9 @@ async fn run_download_inner(
     let _temp_file_guard = TempFileGuard::acquire(&temp_path, &p.task_id).await?;
     clean_http_restart_for_task(&save_dir, &p.task_id).await;
 
-    // 换源结算（见 `Db::settle_source_change`）：`change_task_url` 后首次续传按零容差
-    // 比对新链接大小与旧总大小。不一致 = 换成了另一个文件——旧前缀若沿用会与新文件
-    // 尾部静默拼接（CDN 漂移容差恰好覆盖「新版本只大几百 KB」），故清空分段并删掉
-    // 旧临时文件，从头下载新文件。大小一致（如 CDN 签名过期换新链接）照常续传。
-    let source_replaced = p.is_resume
-        && p.db
-            .settle_source_change(&p.task_id, info.total_bytes)
-            .await?;
-    if source_replaced {
-        log_info!(
-            "[download] task {} 换源后大小与原文件不一致（新={}），丢弃已下进度从头下载",
-            p.task_id,
-            info.total_bytes
-        );
-        match tokio::fs::remove_file(&temp_path).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+    if source_changed && !verify_replacement && file_len_or_zero(&temp_path).await > 0 {
+        return Err(DownloadError::UnverifiedSource);
     }
-
     // For resume tasks we must NOT blindly overwrite total_bytes with the
     // freshly-probed value.  CDN servers frequently return a slightly different
     // Content-Length on each request (transfer-encoding overhead, dynamic header
@@ -4843,7 +5006,9 @@ async fn run_download_inner(
     //   • 续传：用【首次下载时存的原值】而非本次重新 probe 的值，与 Range 响应
     //     的 validator 做后验比对。这样即使两次会话间文件被同长度替换，也不会把
     //     旧前缀与新尾部静默拼接（BUG-HTTP-SINGLE-RESUME-SPLICE）。
-    let (resume_etag, resume_last_modified) = if p.is_resume {
+    let (resume_etag, resume_last_modified) = if verify_replacement {
+        (String::new(), String::new())
+    } else if p.is_resume {
         let (oe, olm) = p.db.get_task_validator(&p.task_id).await?;
         if oe.is_empty() && olm.is_empty() {
             // 旧任务（升级前创建、无存档）或首次下载时服务器未提供 validator →
@@ -4881,11 +5046,7 @@ async fn run_download_inner(
     // Immediately notify the host: status=1 with resolved file name & total size.
     // For resume tasks, send persisted downloaded bytes as baseline so speed
     // smoothing doesn't treat resumed bytes as a fresh in-interval delta.
-    let initial_downloaded = if source_replaced {
-        0
-    } else {
-        resume_downloaded
-    };
+    let initial_downloaded = resume_downloaded;
     if p.progress_tx
         .send(ProgressUpdate {
             task_id: p.task_id.clone(),
@@ -4917,18 +5078,8 @@ async fn run_download_inner(
     // 按 SUPPORTED 起步、正常多段规划，保留 CDN 漂移容差。
     // 单 GET 探测路径同属「Range 未验证」：总大小来自 Content-Length（可能是压缩 /
     // 动态长度），Range 能力待首响应裁决，同样以 plain GET 单流起飞再升级。
-    let size_is_estimate =
-        (p.hint_file_size > 0 && !p.range_verified) || spec_ref.has_held_response();
-
-    // On resume, load any segment rows left over from a previous run once —
-    // reused below both for the "auto" segment-count reuse and to decide
-    // whether a forced single-connection resume must still go through the
-    // multi-segment coordinator instead of discarding existing progress.
-    let existing_segment_rows = if p.is_resume {
-        p.db.load_segments(&p.task_id).await?
-    } else {
-        Vec::new()
-    };
+    let size_is_estimate = !verify_replacement
+        && ((file_size_hint > 0 && !p.range_verified) || spec_ref.has_held_response());
 
     // Dynamic segment calculation when user chose "auto" (segment_count <= 0).
     let mut segments = if requested_segments <= 0 {
@@ -4979,11 +5130,15 @@ async fn run_download_inner(
     //     in HTTP standards and most servers will silently return 200 OK with
     //     full body, corrupting the assembled output. Force single-stream
     //     for non-GET to make uupdump-style form-POST downloads safe.
-    let use_segments = effective_supports_range
-        && !html_only
-        && effective_total_bytes > 1_048_576
-        && (segments > 1 || resume_has_segments)
-        && p.spec.is_get_like();
+    let use_segments = if verify_replacement {
+        resume_has_segments
+    } else {
+        effective_supports_range
+            && !html_only
+            && effective_total_bytes > 1_048_576
+            && (segments > 1 || resume_has_segments)
+            && p.spec.is_get_like()
+    };
     if !p.spec.is_get_like() {
         log_info!(
             "[download] task {} method={:?} → forcing single-stream (non-GET cannot use Range/multi-segment)",
@@ -5110,6 +5265,13 @@ async fn run_download_inner(
                 }
                 None
             }
+            Err(error @ DownloadError::ReusedFile { .. }) => {
+                discard_reused_stage(&p.db, &p.task_id, &temp_path).await;
+                return Err(error);
+            }
+            Err(DownloadError::RangeResumeRejected { .. }) if verify_replacement => {
+                return Err(DownloadError::UnverifiedSource);
+            }
             Err(DownloadError::RangeResumeRejected { total_bytes })
                 if spec_ref.current().range_window_cap().is_none() =>
             {
@@ -5180,6 +5342,9 @@ async fn run_download_inner(
                 | DownloadError::VersionChanged(_)
                 | DownloadError::RangeMisaligned(_)),
             ) => {
+                if verify_replacement {
+                    return Err(DownloadError::UnverifiedSource);
+                }
                 // 多段尝试中止，回退单流。三种触发：
                 //   • RangeNotSupported：服务器无视 Range（返回 200 全量），或对任何
                 //     带 Range 的请求直接回 4xx 且全程未服务过一个字节（coordinator
@@ -5440,6 +5605,7 @@ async fn run_download_inner(
     // 拿到 Content-Disposition。downloader 内部不再二次改名。
 
     // Checksum verification — runs after size integrity check, before rename.
+    let mut verified_hash = None;
     if !p.checksum.is_empty() {
         log_info!(
             "[download] task {} verifying checksum: {}",
@@ -5474,6 +5640,59 @@ async fn run_download_inner(
                 p.task_id,
                 error
             );
+        }
+        verified_hash = Some(verified);
+    }
+
+    if range_restart.is_none()
+        && let Some(reuse) = &spec_ref.reuse
+    {
+        let digest = match verified_hash
+            .as_deref()
+            .and_then(|hash| hash.strip_prefix("sha256="))
+        {
+            Some(digest) => Some(std::borrow::Cow::Borrowed(digest)),
+            None => match reuse.hash_staged(temp_path, &p.cancel_token).await {
+                Ok(digest) => Some(std::borrow::Cow::Owned(digest)),
+                Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+                Err(error) => {
+                    tracing::warn!(task_id = %p.task_id, %error, "could not hash staged HTTP download for reuse");
+                    None
+                }
+            },
+        };
+        if let Some(digest) = digest {
+            if let Some((size, name)) = reuse
+                .try_reuse(
+                    &p.db,
+                    &p.task_id,
+                    &p.cancel_token,
+                    &digest,
+                    u64::try_from(actual_total).ok(),
+                )
+                .await?
+            {
+                discard_reused_stage(&p.db, &p.task_id, temp_path).await;
+                return Err(DownloadError::ReusedFile {
+                    size,
+                    name,
+                    after_transfer: true,
+                });
+            }
+            if reuse.record_sha256
+                && verified_hash.is_none()
+                && let Err(error) =
+                    p.db.set_task_file_hash(
+                        &p.task_id,
+                        &crate::file_hash::hash_spec(HashAlgorithm::Sha256, &digest),
+                    )
+                    .await
+            {
+                tracing::warn!(task_id = %p.task_id, %error, "could not record staged SHA-256");
+            }
+        }
+        if p.cancel_token.is_cancelled() {
+            return Err(DownloadError::Cancelled);
         }
     }
 
@@ -5586,7 +5805,11 @@ async fn run_download_inner(
                         .map(|m| m.is_dir())
                         .unwrap_or(false);
                     if !is_dir {
-                        match tokio::fs::remove_file(&dst).await {
+                        match crate::download_manager::content_reuse::remove_unlinked_file(
+                            &p.db, &dst,
+                        )
+                        .await
+                        {
                             Ok(()) => {
                                 log_info!(
                                     "[download] task {} overwriting existing file '{}' (file_exists_behavior=overwrite)",
@@ -6164,6 +6387,11 @@ async fn download_single_once(
 
     // 续传时临时文件已写满（收尾阶段被中断/失败）：无需任何网络请求，直接交给
     // 调用方的完整性检查与收尾，避免把数 GB 整文件从 0 重下。
+    if spec.verifies_replacement()
+        && (physical_existing_len <= 0 || physical_existing_len >= total_bytes)
+    {
+        return Err(DownloadError::UnverifiedSource);
+    }
     if !spec.html_only
         && is_resume
         && !clean_boundary
@@ -6206,7 +6434,16 @@ async fn download_single_once(
         && (total_bytes == 0 || physical_existing_len < total_bytes);
     // 紧接着上一个有界窗口干净 EOF 的续传点无需回退到检查点：数据已完整落盘。
     // 只有连接中断留下的不确定尾部才向下对齐。
-    let existing_len = if want_resume && !clean_boundary {
+    let existing_len = if let Some((_, durable_offset)) = spec.replacement_checkpoint.as_ref()
+        && !clean_boundary
+    {
+        // This offset was checkpointed after sync_data. Do not round it back to
+        // zero or trust any physical tail left beyond the durable checkpoint.
+        if !want_resume || *durable_offset <= 0 || *durable_offset > physical_existing_len {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        *durable_offset
+    } else if want_resume && !clean_boundary {
         physical_existing_len - physical_existing_len.rem_euclid(SINGLE_RESUME_ALIGNMENT_BYTES)
     } else {
         physical_existing_len
@@ -6286,6 +6523,16 @@ async fn download_single_once(
     if resp.status().is_success() {
         spec.persist_confirmed_ua(&used, db, task_id).await;
     }
+    spec.confirm_replacement_range(
+        &resp,
+        ranged.then_some((
+            request_start,
+            request_start
+                .saturating_add(window - 1)
+                .min(total_bytes - 1),
+        )),
+        total_bytes,
+    )?;
     // BUG-HTTP-416-RETRY-EXHAUST：续传 Range 偏移越界时服务器回 416（临时文件
     // 被外部截断、或服务器文件在两次探测间缩小）。error_for_status() 会把它
     // 变成不可恢复的错误直接终止任务；416 语义明确——重试同一 Range 必然拿到
@@ -6519,6 +6766,9 @@ async fn download_single_once(
         && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
         && encoding.is_none()
         && !is_range_response_misaligned(parse_content_range_start(resp.headers()), existing_len);
+    if spec.verifies_replacement() && !actual_resume {
+        return Err(DownloadError::UnverifiedSource);
+    }
     // 有界窗口模式下，从 0 起的 206 窗口（全新下载首窗，或文件被替换 / 416 后重下的首窗）
     // 同样要让外层循环接着发下一个窗口。上方 capped 校验已保证此类 206 带 Content-Range
     // 且起点为 0、未压缩。
@@ -6526,6 +6776,16 @@ async fn download_single_once(
         && !actual_resume
         && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
         && encoding.is_none();
+    if persist_checkpoint
+        && !actual_resume
+        && let Some(reuse) = &spec.reuse
+        && let Err(error) = reuse.check_response(db, task_id, cancel_token, &resp).await
+    {
+        if matches!(error, DownloadError::ReusedFile { .. }) {
+            discard_reused_stage(db, task_id, dest).await;
+        }
+        return Err(error);
+    }
     if want_resume && !actual_resume {
         log_info!(
             "[download-single] task {} server returned {} (encoding={:?}) instead of a plain \
@@ -6614,6 +6874,10 @@ async fn download_single_once(
     // downloader 内部不再变更文件名，避免与 manager 的 reserved_temp_paths
     // 协调断裂导致并发下载冲突（参见 PR #296 自我冲突回归 bug）。
 
+    if persist_checkpoint {
+        spec.record_data_response(db, task_id, &resp, !actual_resume)
+            .await?;
+    }
     // A filename can trigger the safety net, but cannot establish the replay's format.
     let mut html_prefix = if spec.html_only && html_mime(response_content_type(&resp)).is_none() {
         Some(([0u8; 512], 0usize))
@@ -9918,7 +10182,11 @@ mod tests {
             .await
             .expect("test filesystem operation succeeds");
 
+        let db = crate::db::Db::connect("sqlite::memory:")
+            .await
+            .expect("database");
         let chosen = super::claim_final_name(
+            &db,
             &src,
             &dir,
             "a.ts",
@@ -9967,7 +10235,11 @@ mod tests {
             .await
             .expect("test filesystem operation succeeds");
 
+        let db = crate::db::Db::connect("sqlite::memory:")
+            .await
+            .expect("database");
         let chosen = super::claim_final_name(
+            &db,
             &src,
             &dir,
             "a.ts",
@@ -10007,7 +10279,10 @@ mod tests {
         tokio::fs::write(&src, b"incoming")
             .await
             .expect("test filesystem operation succeeds");
-        let chosen = super::claim_final_name(&src, &dir, "a.ts", &asked, &avoid).await;
+        let db = crate::db::Db::connect("sqlite::memory:")
+            .await
+            .expect("database");
+        let chosen = super::claim_final_name(&db, &src, &dir, "a.ts", &asked, &avoid).await;
         assert_eq!(chosen.ok().as_deref(), Some("a.ts"));
         assert_eq!(
             tokio::fs::read(dir.join("a.ts")).await.unwrap_or_default(),
@@ -10022,7 +10297,7 @@ mod tests {
         tokio::fs::write(&src2, b"incoming2")
             .await
             .expect("test filesystem operation succeeds");
-        let chosen = super::claim_final_name(&src2, &dir, "b.ts", &asked, &avoid).await;
+        let chosen = super::claim_final_name(&db, &src2, &dir, "b.ts", &asked, &avoid).await;
         assert_eq!(chosen.ok().as_deref(), Some("b (1).ts"));
         assert_eq!(
             tokio::fs::read(dir.join("b.ts")).await.unwrap_or_default(),
@@ -10056,7 +10331,11 @@ mod tests {
             .expect("test filesystem operation succeeds");
         let avoid: std::collections::HashSet<String> = ["a.ts".to_string()].into();
 
+        let db = crate::db::Db::connect("sqlite::memory:")
+            .await
+            .expect("database");
         let chosen = super::claim_final_name(
+            &db,
             &src,
             &dir,
             "a.ts",

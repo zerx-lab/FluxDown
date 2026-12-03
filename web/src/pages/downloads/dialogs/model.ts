@@ -3,8 +3,10 @@
 
 import { emptyHints, joinContinuations, parseCommand, rustTrim, startsWithLink } from './aria2c'
 import type { ParsedInput, RequestHints } from './aria2c'
-import type { CreateTaskItem, CreateTaskRequest } from '../../../lib/rpc'
+import type { CaptureResolveParams, CategoryRouteDto, CreateTaskItem, CreateTaskRequest, DaemonPreflightCreateParams, DaemonPreflightCreateResult, PendingCaptureDto } from '../../../lib/rpc'
 import { MAX_TASK_SEGMENTS } from '../../../lib/threadsRisk'
+import { routeBaseDir, routeSaveDir } from '../../../lib/categoryRoute'
+import { LOCAL_TARGET } from './target'
 
 /** 一条解析出的下载条目（aria2 风格：URL + 可选 `out=` / `checksum=` 选项行）。 */
 export interface UrlEntry {
@@ -89,6 +91,63 @@ export function downloadFileName(
   const entry = entries[0]
   const suggestion = entry.fileName || captureName || (probe?.url === entry.url ? probe.fileName : '') || linkEntryName(entry.url)
   return { value: suggestion, override: '' }
+}
+
+/** A suffix must come from the original download, never from an edited name. */
+function safeExtension(fileName: string): string {
+  const base = fileName.slice(Math.max(fileName.lastIndexOf('/'), fileName.lastIndexOf('\\')) + 1)
+  const match = /\.[a-zA-Z0-9]{1,10}$/.exec(base)
+  return match && match.index > 0 ? match[0] : ''
+}
+
+type NameSuggestion = { label: 'downloadNameFromLinkText' | 'downloadNameFromPageTitle'; fileName: string; extension: string }
+
+export function captureNameSuggestions(capture: Pick<PendingCaptureDto, 'fileName' | 'url' | 'nameHints'> | undefined): NameSuggestion[] {
+  if (!capture?.nameHints) return []
+  const segment = urlFileSegment(capture.url)
+  const originalExtension = safeExtension(capture.fileName) || (segment ? safeExtension(safeDecode(segment) ?? segment) : '')
+  const suggestions: NameSuggestion[] = []
+  const candidates = [
+    ['downloadNameFromLinkText', capture.nameHints.linkText],
+    ['downloadNameFromPageTitle', capture.nameHints.pageTitle],
+  ] as const
+  for (const [label, candidate] of candidates) {
+    if (!candidate) continue
+    const stem = rustTrim(candidate.replace(/\p{Cc}/gu, '')).replace(/[/\\:*?"<>|]/g, '_')
+    if (rustTrim(stem.replaceAll('.', '')) === '') continue
+    const fileName = originalExtension && !asciiLower(stem).endsWith(asciiLower(originalExtension)) ? stem + originalExtension : stem
+    if (suggestions.some((suggestion) => suggestion.fileName === fileName)) continue
+    suggestions.push({ label, fileName, extension: originalExtension ? fileName.slice(-originalExtension.length) : safeExtension(fileName) })
+  }
+  return suggestions
+}
+
+/** Advisory lookups are only available on the server the web UI controls. */
+export function draftPreflight({
+  visible, target, url, fileName, saveDir, offeredDir, route,
+}: {
+  visible: boolean
+  target: string
+  url: string
+  fileName: string
+  saveDir: string
+  offeredDir: string
+  route: CategoryRouteDto | null
+}): DaemonPreflightCreateParams | null {
+  if (!visible || target !== LOCAL_TARGET || !(isHttpUrl(url) || asciiLower(url.slice(0, 6)) === 'ftp://')) return null
+  const destination = route ? (routeSaveDir(route, fileName, url) ?? routeBaseDir(route, saveDir, offeredDir)) : saveDir.trim()
+  return { url, fileName, saveDir: destination }
+}
+
+export async function checkDraftPreflight(
+  params: DaemonPreflightCreateParams,
+  check: (params: DaemonPreflightCreateParams) => Promise<DaemonPreflightCreateResult>,
+  signal: AbortSignal,
+  publish: (result: DaemonPreflightCreateResult) => void,
+): Promise<void> {
+  // An older host may not implement the advisory RPC.
+  const result = await check(params).catch(() => null)
+  if (result && !signal.aborted) publish(result)
 }
 
 const LEADING_URL = /^(?:https?|ftp):\/\/\S+/i
@@ -435,6 +494,16 @@ export function buildRequests(entries: readonly UrlEntry[], options: DraftOption
     httpPassword: single ? options.httpPassword : '',
     saveSiteAuth: single && options.saveSiteAuth,
   }))
+}
+
+/** `rename` is the trimmed manual override, not the displayed or prefilled name. */
+export function captureConfirmation(
+  transactionId: string,
+  request: CreateTaskRequest,
+  rename: string,
+  disableCategoryRoute: boolean,
+): CaptureResolveParams {
+  return { transactionId, accepted: true, fileNameExplicit: rename !== '', disableCategoryRoute, request }
 }
 
 /**

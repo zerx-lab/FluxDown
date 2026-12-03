@@ -174,6 +174,12 @@ impl Notifier {
         self.send(title, body, None, false)
     }
 
+    pub(crate) fn show_passive(&self, title: &str, body: &str) {
+        if let Err(error) = self.send(title, body, None, true) {
+            tracing::warn!(%error, "could not show quiet download notification");
+        }
+    }
+
     pub(crate) fn show_completion(
         &self,
         title: &str,
@@ -484,6 +490,9 @@ pub fn english_text(key: &str, count: Option<usize>) -> String {
         "openFile" => "Open File",
         "openFolder" => "Open Folder",
         "rssAutoDownloadedToast" => "RSS added {count} download(s)",
+        "quietBatchTitle" => "Silent Downloads",
+        "quietBatchAdded" => "Added: {count}",
+        "quietBatchNotAdded" => "Not added: {count}",
         "batchDownloadCompleted" => "{count} Downloads Complete",
         "andMoreFiles" => "and {count} more",
         "duplicateTorrentDoneTitle" => "Torrent Already Downloaded",

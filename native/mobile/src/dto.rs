@@ -35,6 +35,7 @@ pub struct TaskDto {
     pub group_id: String,
     pub rss_source_id: String,
     pub file_missing: bool,
+    pub is_directory: bool,
     pub auto_route: String,
     pub source_cdn: i64,
     pub source_proxy: i64,
@@ -53,6 +54,8 @@ pub struct TaskDto {
     pub seed_upload_limit_bps: i64,
     /// 超级做种（`daemon.task.setSuperSeeding`）。
     pub bt_super_seeding: bool,
+    /// 自动按内容去重复用现有文件；任务仍为已完成。
+    pub duplicate_download: bool,
 }
 
 impl From<&proto::TaskDto> for TaskDto {
@@ -73,6 +76,7 @@ impl From<&proto::TaskDto> for TaskDto {
             group_id: task.group_id.clone(),
             rss_source_id: task.rss_source_id.clone(),
             file_missing: task.file_missing,
+            is_directory: task.is_directory,
             auto_route: task.auto_route.clone(),
             source_cdn: task.source_bytes.cdn_bytes,
             source_proxy: task.source_bytes.proxy_bytes,
@@ -86,6 +90,7 @@ impl From<&proto::TaskDto> for TaskDto {
             bt_download_limit_bps: task.bt_download_limit_bps,
             seed_upload_limit_bps: task.seed_upload_limit_bps,
             bt_super_seeding: task.bt_super_seeding,
+            duplicate_download: task.duplicate_download,
         }
     }
 }
@@ -1034,6 +1039,18 @@ mod tests {
             (dto.source_cdn, dto.source_proxy, dto.source_nic),
             (1, 2, 3)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn task_dto_keeps_duplicate_download_completed() -> Result<(), serde_json::Error> {
+        let duplicate = task_json(json!({ "status": 3, "duplicateDownload": true }))?;
+        let dto = TaskDto::from(&duplicate);
+        assert_eq!(dto.status, 3);
+        assert!(dto.duplicate_download);
+
+        let older_host = task_json(json!({ "status": 3 }))?;
+        assert!(!TaskDto::from(&older_host).duplicate_download);
         Ok(())
     }
 

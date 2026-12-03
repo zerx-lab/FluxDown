@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { sourcePageUrl } from './task'
+import { buildLocalView, sourcePageUrl } from './task'
+import { normalizeTask } from '../../../lib/rpc/normalize'
 
 describe('sourcePageUrl（与 GPUI source_page_url 同组用例）', () => {
   test('只放行有 host 的 http(s) 来源页', () => {
@@ -21,4 +22,13 @@ describe('sourcePageUrl（与 GPUI source_page_url 同组用例）', () => {
       expect(sourcePageUrl({ referrer: blocked })).toBeNull()
     }
   })
+})
+
+test('task glyph kind uses real directory evidence, not BT protocol or a missing suffix', () => {
+  const base = { taskId: 't', url: 'https://example.test/Film.torrent', fileName: 'README', saveDir: '/downloads', status: 3, downloadedBytes: 0, totalBytes: 0, createdAt: '1' }
+  const view = (patch: Parameters<typeof normalizeTask>[0]) => buildLocalView(normalizeTask(patch), null, false, null, undefined, true)
+  expect(view(base).kind).toBe('other')
+  expect(view({ ...base, url: 'magnet:?xt=x' }).kind).toBe('other')
+  expect(view({ ...base, fileName: 'Film.mkv', isDirectory: true }).kind).toBe('directory')
+  expect(view({ ...base, fileName: 'Film.mkv', isDirectory: false }).kind).toBe('video')
 })

@@ -22,6 +22,9 @@ public enum HostMethod {
     /// 任务整个生命周期的持久化速度曲线与统计（`{taskId}` → `TaskSpeedHistory?`，`null` = 无记录）。
     public static let daemonTaskSpeedHistory = "daemon.task.speedHistory"
     public static let daemonTaskCreate = "daemon.task.create"
+    /// 从当前主机已下载的普通 `.torrent` 产物交互建 BT 任务（`TaskIdParams` → `CreatedTask`）。
+    public static let daemonTaskCreateFromTorrent = "daemon.task.createFromTorrent"
+    public static let daemonTaskPreflightCreate = "daemon.task.preflightCreate"
     public static let daemonTaskPause = "daemon.task.pause"
     public static let daemonTaskResume = "daemon.task.resume"
     public static let daemonTaskRename = "daemon.task.rename"

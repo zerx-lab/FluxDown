@@ -27,6 +27,9 @@ pub const DAEMON_TASK_SPEED_HISTORY: &str = "daemon.task.speedHistory";
 pub const DAEMON_TASK_CREATE: &str = "daemon.task.create";
 /// Replay a failed HTML response as a new task (`{taskId}` → `CreatedTask`).
 pub const DAEMON_TASK_SAVE_HTML: &str = "daemon.task.saveHtml";
+pub const DAEMON_TASK_PREFLIGHT_CREATE: &str = "daemon.task.preflightCreate";
+/// Create an interactive BT task from a completed `.torrent` task (`{taskId}` → `{taskId}`).
+pub const DAEMON_TASK_CREATE_FROM_TORRENT: &str = "daemon.task.createFromTorrent";
 pub const DAEMON_TASK_PAUSE: &str = "daemon.task.pause";
 pub const DAEMON_TASK_RESUME: &str = "daemon.task.resume";
 pub const DAEMON_TASK_RENAME: &str = "daemon.task.rename";
@@ -584,6 +587,8 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_TASK_ACTIVITY,
     DAEMON_TASK_SPEED_HISTORY,
     DAEMON_TASK_CREATE,
+    DAEMON_TASK_PREFLIGHT_CREATE,
+    DAEMON_TASK_CREATE_FROM_TORRENT,
     DAEMON_TASK_CREATE_MANY,
     DAEMON_TASK_SAVE_HTML,
     DAEMON_TASK_PAUSE,
@@ -928,6 +933,8 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_TASK_CLEAR_FILE,
     DAEMON_TASK_RESTART_FILE,
     DAEMON_TASK_EDIT,
+    DAEMON_TASK_PREFLIGHT_CREATE,
+    DAEMON_TASK_CREATE_FROM_TORRENT,
     DAEMON_EGRESS_PLAN,
     DAEMON_NET_INTERFACES,
     DAEMON_NET_MEASURE_ROUTES,

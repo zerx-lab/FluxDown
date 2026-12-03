@@ -33,7 +33,10 @@ import type {
   DaemonCreateTasksParams,
   DaemonCreateTasksResult,
   DaemonCreateTaskParams,
+  DaemonCreateFromTorrentParams,
   DaemonDiagnosticsDescribe,
+  DaemonPreflightCreateParams,
+  DaemonPreflightCreateResult,
   DaemonRuntimeStatsDto,
   Ed2kServerSubRefreshResponse,
   FsDefaultFileExistsParams,
@@ -172,6 +175,10 @@ const task = {
   btStatus: (params: TaskIdParams) => call<BtStatusDto>(METHOD.DAEMON_TASK_BT_STATUS, params),
   ed2kStatus: (params: TaskIdParams) => call<Ed2kStatusDto>(METHOD.DAEMON_TASK_ED2K_STATUS, params),
   create: (params: DaemonCreateTaskParams) => call<CreatedTask>(METHOD.DAEMON_TASK_CREATE, params),
+  preflightCreate: (params: DaemonPreflightCreateParams) =>
+    call<DaemonPreflightCreateResult>(METHOD.DAEMON_TASK_PREFLIGHT_CREATE, params),
+  createFromTorrent: (params: DaemonCreateFromTorrentParams) =>
+    call<CreatedTask>(METHOD.DAEMON_TASK_CREATE_FROM_TORRENT, params),
   /** 批量建任务：一块（≤512 条）共享同一份选项，整块一个事务，按 `batchId` 幂等。 */
   createMany: (params: DaemonCreateTasksParams) =>
     call<DaemonCreateTasksResult>(METHOD.DAEMON_TASK_CREATE_MANY, params),
@@ -221,11 +228,9 @@ const task = {
   /** BT 完整性校验：耗时与数据量成正比，使用 6 小时超时。 */
   verify: (params: TaskIdParams) =>
     call<TaskVerifyResult>(METHOD.DAEMON_TASK_VERIFY, params, { timeoutMs: SLOW_DISK_TIMEOUT_MS }),
-  /** 已完成任务的文件哈希：读整个文件，耗时与文件大小成正比。 */
-  hash: (taskId: string, algorithm: string) => {
-    const params: DaemonTaskHashParams = { taskId, algorithm }
-    return call<TaskHashResult>(METHOD.DAEMON_TASK_HASH, params, { timeoutMs: SLOW_DISK_TIMEOUT_MS })
-  },
+  /** 已完成任务的文件哈希；提供期望值时始终重新读整个文件核对。 */
+  hash: (params: DaemonTaskHashParams) =>
+    call<TaskHashResult>(METHOD.DAEMON_TASK_HASH, params, { timeoutMs: SLOW_DISK_TIMEOUT_MS }),
   /** 批量操作：一次请求、整批只推一次任务快照（逐条调用会撞上 agent 的通道上限）。 */
   pauseMany: (taskIds: string[]) => {
     const params: TaskIdsParams = { taskIds };

@@ -1,0 +1,101 @@
+{
+  "files": [
+    { "index": 17, "path": "Pack/Zeta.MKV", "size": 900 },
+    { "index": 42, "path": "Pack/Subs/zh  中文.SRT", "size": 30 },
+    { "index": 2, "path": "Pack/alpha.mp4", "size": 100 },
+    { "index": 9, "path": "Pack/Subs/en.ass", "size": 20 },
+    { "index": 63, "path": "Pack/cover.PNG", "size": 10 },
+    { "index": 5, "path": "Extras/sound.FLAC", "size": 200 },
+    { "index": 88, "path": "README", "size": 0 }
+  ],
+  "cases": [
+    {
+      "name": "original keeps sibling insertion order with directories first",
+      "selected": [17, 42, 5],
+      "expectedMatching": [17, 42, 2, 9, 63, 5, 88],
+      "expectedVisible": [42, 9, 17, 2, 63, 5, 88],
+      "expectedCount": 3, "expectedSize": 1130
+    },
+    {
+      "name": "name ascending never replaces sparse torrent indices",
+      "sort": { "column": "name", "direction": "ascending" },
+      "selected": [17, 42],
+      "expectedMatching": [17, 42, 2, 9, 63, 5, 88],
+      "expectedVisible": [5, 9, 42, 2, 63, 17, 88],
+      "expectedCount": 2, "expectedSize": 930
+    },
+    {
+      "name": "name descending sorts siblings not flattened paths",
+      "sort": { "column": "name", "direction": "descending" },
+      "selected": [2, 9],
+      "expectedMatching": [17, 42, 2, 9, 63, 5, 88],
+      "expectedVisible": [42, 9, 17, 63, 2, 5, 88],
+      "expectedCount": 2, "expectedSize": 120
+    },
+    {
+      "name": "size ascending aggregates directory bytes",
+      "sort": { "column": "size", "direction": "ascending" },
+      "selected": [63, 5],
+      "expectedMatching": [17, 42, 2, 9, 63, 5, 88],
+      "expectedVisible": [5, 9, 42, 63, 2, 17, 88],
+      "expectedCount": 2, "expectedSize": 210
+    },
+    {
+      "name": "size descending preserves directory priority",
+      "sort": { "column": "size", "direction": "descending" },
+      "selected": [17],
+      "expectedMatching": [17, 42, 2, 9, 63, 5, 88],
+      "expectedVisible": [42, 9, 17, 2, 63, 5, 88],
+      "expectedCount": 1, "expectedSize": 900
+    },
+    {
+      "name": "subtitle filter preserves hidden video selection totals",
+      "category": "subtitle", "selected": [17, 42],
+      "expectedMatching": [42, 9], "expectedVisible": [42, 9],
+      "expectedCount": 2, "expectedSize": 930
+    },
+    {
+      "name": "video category and uppercase extension intersect",
+      "category": "video", "extension": "MKV", "selected": [17, 42],
+      "expectedMatching": [17], "expectedVisible": [17],
+      "expectedCount": 2, "expectedSize": 930
+    },
+    {
+      "name": "path search includes ancestor names",
+      "query": "PACK", "selected": [17, 42, 5],
+      "expectedMatching": [17, 42, 2, 9, 63], "expectedVisible": [42, 9, 17, 2, 63],
+      "expectedCount": 3, "expectedSize": 1130
+    },
+    {
+      "name": "unicode and consecutive spaces stay intact",
+      "query": "zh  中文", "selected": [17, 42],
+      "expectedMatching": [42], "expectedVisible": [42],
+      "expectedCount": 2, "expectedSize": 930
+    },
+    {
+      "name": "collapse changes rows not matching or selected totals",
+      "collapsed": ["Pack"], "selected": [17, 42, 2, 9, 63, 5, 88],
+      "expectedMatching": [17, 42, 2, 9, 63, 5, 88], "expectedVisible": [5, 88],
+      "expectedCount": 7, "expectedSize": 1260
+    },
+    {
+      "name": "filter opens matching branches without changing the saved collapse",
+      "query": "subs", "collapsed": ["Pack/Subs"], "selected": [17, 42],
+      "expectedMatching": [42, 9], "expectedVisible": [42, 9],
+      "expectedCount": 2, "expectedSize": 930
+    },
+    {
+      "name": "no matches retains all selected stats",
+      "query": "not-in-this-torrent", "selected": [17, 42],
+      "expectedMatching": [], "expectedVisible": [],
+      "expectedCount": 2, "expectedSize": 930
+    },
+    {
+      "name": "empty selection is represented as empty not all",
+      "selected": [],
+      "expectedMatching": [17, 42, 2, 9, 63, 5, 88],
+      "expectedVisible": [42, 9, 17, 2, 63, 5, 88],
+      "expectedCount": 0, "expectedSize": 0
+    }
+  ]
+}

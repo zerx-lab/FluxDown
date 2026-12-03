@@ -426,6 +426,25 @@ fn current_selection(handle: &BtHandle) -> Option<Vec<i32>> {
     )
 }
 
+// Piece counters can include unselected file boundaries; task sizes follow live file priorities.
+fn selected_total_bytes(handle: &BtHandle, fallback: i64) -> i64 {
+    let priorities = handle.file_priorities();
+    if priorities.is_empty() {
+        return fallback;
+    }
+    handle
+        .with_metadata(|meta| {
+            priorities
+                .iter()
+                .zip(&meta.file_infos)
+                .filter(|(priority, info)| **priority > 0 && !info.attrs.padding)
+                .fold(0_i64, |total, (_, info)| {
+                    total.saturating_add(i64::try_from(info.len).unwrap_or(i64::MAX))
+                })
+        })
+        .unwrap_or(fallback)
+}
+
 /// 完成收尾用的文件计划：`selection` 里的非 padding 文件（相对路径 + 长度）、种子的
 /// 非 padding 文件总数、是否多文件种子。元数据不可用时为空计划。
 fn completion_plan(handle: &BtHandle, selection: &[i32]) -> (Vec<CompletionFileSpec>, usize, bool) {
@@ -3350,6 +3369,17 @@ struct CompletionMove {
     expected_len: u64,
 }
 
+fn torrent_wire_path(path: &Path) -> String {
+    let mut result = String::new();
+    for component in path.iter() {
+        if !result.is_empty() {
+            result.push('/');
+        }
+        result.push_str(&component.to_string_lossy());
+    }
+    result
+}
+
 struct CompletionLayout {
     moves: Vec<CompletionMove>,
     top_level_name: String,
@@ -5941,7 +5971,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                     })
                     .map(|(idx, fi)| BtFileEntry {
                         index: idx as i32,
-                        path: fi.relative_filename.to_string_lossy().into_owned(),
+                        path: torrent_wire_path(&fi.relative_filename),
                         size: fi.len as i64,
                     })
                     .collect::<Vec<_>>()
@@ -6379,26 +6409,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
         is_multi_file_torrent
     );
 
-    // Recompute total_bytes based on selected files only for accurate progress display.
-    let total_bytes = {
-        let selected_total: i64 = handle
-            .with_metadata(|meta| {
-                // 用 true_selection(从 DB 载入的真实选择)而非 selected_indices
-                // (Path R 同会话续传时被置为全量占位 0..file_count),否则部分选择
-                // 续传会把 total_bytes 误算成所有文件之和,导致进度百分比与 DB 元数据错误。
-                true_selection
-                    .iter()
-                    .filter_map(|&i| meta.file_infos.get(i as usize))
-                    .map(|fi| fi.len as i64)
-                    .sum()
-            })
-            .unwrap_or(total_bytes);
-        if selected_total > 0 && selected_total <= total_bytes {
-            selected_total
-        } else {
-            total_bytes
-        }
-    };
+    let total_bytes = selected_total_bytes(&handle, total_bytes);
 
     db.update_task_file_info(&task_id, &resolved_name, total_bytes)
         .await?;
@@ -6508,11 +6519,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             }
         }
         let checked_progress = stats.progress_bytes as i64;
-        let total = if stats.total_bytes > 0 {
-            stats.total_bytes as i64
-        } else {
-            total_bytes
-        };
+        let total = selected_total_bytes(&handle, total_bytes);
 
         // Use fetched_bytes (actual bytes received from network, including
         // partial pieces) to expose early BT activity before pieces are fully
@@ -6589,11 +6596,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             };
             let _local_work = crate::transfer_activity::LocalWorkGuard::new(sink.clone());
             let stats = handle.stats();
-            let total = if stats.total_bytes > 0 {
-                stats.total_bytes as i64
-            } else {
-                total_bytes
-            };
+            let total = selected_total_bytes(&handle, total_bytes);
             let progress = compute_bt_display_progress(
                 stats.progress_bytes as i64,
                 stats.progress_bytes as i64,
@@ -7026,6 +7029,26 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                 })
                                 .collect()
                         };
+                        let _publication = if overwrite_dsts.is_empty() {
+                            None
+                        } else {
+                            let guard = db.lock_reuse_publication().await;
+                            for dst in &overwrite_dsts {
+                                if crate::download_manager::content_reuse::is_linked_path(
+                                    &db,
+                                    dst,
+                                    &[],
+                                )
+                                .await
+                                {
+                                    return Err(DownloadError::Other(format!(
+                                        "cannot overwrite a file referenced by a completed download: {}",
+                                        dst.display()
+                                    )));
+                                }
+                            }
+                            Some(guard)
+                        };
                         let tid_for_move = task_id.clone();
                         let move_result = tokio::task::spawn_blocking(move || {
                             let mut succeeded = 0usize;
@@ -7190,6 +7213,9 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                 }
                 return Err(DownloadError::Other(msg));
             }
+            let completed_path = Path::new(&save_dir).join(&completed_name);
+            let is_directory = tokio::fs::metadata(&completed_path).await?.is_dir();
+            db.update_task_directory(&task_id, is_directory).await?;
 
             // 全部移动成功:此刻文件确已落到 save_dir,才写 STATUS_COMPLETED 并
             // 发完成信号——file_name 指向真实存在的磁盘名。
@@ -7337,6 +7363,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             };
             db.update_task_status(&task_id, STATUS_COMPLETED, "")
                 .await?;
+            publish_bt_location(&db, sink.as_ref(), &task_id).await;
             // The completed row is durable; a leftover retry sentinel is now harmless.
             if let Err(error) = db
                 .delete_config(&format!("bt_completion_top_{task_id}"))
@@ -7698,6 +7725,16 @@ pub fn probe_torrent_meta(probe_id: String, torrent_bytes: Vec<u8>) -> TorrentMe
 mod tests {
     use super::compute_bt_display_progress;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn torrent_wire_path_preserves_components_with_portable_separators() {
+        let path = std::path::Path::new("第二章").join("课程  02 🎬.mkv");
+        assert_eq!(super::torrent_wire_path(&path), "第二章/课程  02 🎬.mkv");
+        assert_eq!(
+            super::torrent_wire_path(std::path::Path::new("README")),
+            "README"
+        );
+    }
 
     fn completion_files(paths: &[&str]) -> Vec<super::CompletionFileSpec> {
         paths
@@ -8673,6 +8710,22 @@ mod tests {
                     .clone()
                     .expect("observed handle");
                 assert_eq!(handle.only_files(), Some(vec![0]));
+                let file_size = i64::try_from(FILE_LEN).expect("fixture file size");
+                assert_eq!(
+                    super::super::selected_total_bytes(&handle, 0),
+                    file_size,
+                    "task size must exclude the unselected file"
+                );
+                shared_bt
+                    .session
+                    .set_file_priorities(&handle, &[(1, 1)])
+                    .await
+                    .expect("select the second file");
+                assert_eq!(
+                    super::super::selected_total_bytes(&handle, 0),
+                    file_size * 2,
+                    "live file selection changes must update the task size"
+                );
                 shared_bt
                     .delete_task("selection-task", false)
                     .await

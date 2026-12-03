@@ -1,10 +1,13 @@
 import { CircleAlert, CircleCheck } from 'lucide-react'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useT } from '../../../i18n'
-import { fileHashDisplay, fileHashMatchesChecksum, hashAlgorithmLabel } from '../../../lib/fileHash'
+import {
+  expectedHashLength, fileHashDisplay, fileHashMatchesChecksum, hashAlgorithmLabel, isExpectedHash,
+} from '../../../lib/fileHash'
 import { HASH_ALGORITHMS } from '../../../lib/rpc'
-import { Button, Icon, Select, Tooltip } from '../../../ui'
+import { Button, Icon, Input, Select, Tooltip } from '../../../ui'
 import { computeTaskFileHash } from '../model/actions'
+import type { TaskFileHashReply } from '../model/actions'
 import type { DownloadTaskView } from '../model/task'
 import { CopyButton } from './CopyButton'
 import { DetailRow } from './DetailRow'
@@ -13,8 +16,13 @@ type HashAlgorithm = (typeof HASH_ALGORITHMS)[number]
 
 const HASH_OPTIONS = HASH_ALGORITHMS.map((algo) => ({ value: algo, label: hashAlgorithmLabel(algo) }))
 
+type Verification = {
+  operation: object
+  feedback?: TaskFileHashReply
+}
+
 // 在途任务集合放在模块级：关闭详情 / 切换任务再回来，按钮仍反映该任务的请求是否在途。
-let hashing: ReadonlySet<string> = new Set()
+const hashing = new Map<string, object>()
 const listeners = new Set<() => void>()
 
 function subscribe(listener: () => void): () => void {
@@ -22,21 +30,19 @@ function subscribe(listener: () => void): () => void {
   return () => listeners.delete(listener)
 }
 
-function setHashing(taskId: string, active: boolean): void {
-  if (hashing.has(taskId) === active) return
-  const next = new Set(hashing)
-  if (active) next.add(taskId)
-  else next.delete(taskId)
-  hashing = next
+function setHashing(taskId: string, operation?: object): void {
+  if (hashing.get(taskId) === operation) return
+  if (operation) hashing.set(taskId, operation)
+  else hashing.delete(taskId)
   for (const listener of listeners) listener()
 }
 
 /** 已记入在途集合的任务发起计算，结束后撤掉标记。 */
-async function finishHash(view: DownloadTaskView, algorithm: HashAlgorithm, notify: boolean): Promise<void> {
+async function finishHash(view: DownloadTaskView, algorithm: HashAlgorithm, notify: boolean, expectedHex?: string) {
   try {
-    await computeTaskFileHash(view, algorithm, notify)
+    return await computeTaskFileHash(view, algorithm, { notify, expectedHex })
   } finally {
-    setHashing(view.taskId, false)
+    setHashing(view.taskId)
   }
 }
 
@@ -48,37 +54,51 @@ const AUTO_HASH_DELAY_MS = 600
 
 /**
  * 常规页「文件哈希」行，与 GPUI 同一布局：标签位是算法下拉（即摘要的标签），值位是
- * `摘要（中间省略，悬浮看全文）[✓/✕] [复制]`。尚无任何记录的任务打开后短暂停留即自动计算
- * （失败不提示，回落为「计算」按钮）；切到尚无记录的算法同样即时计算。
- * 调用方只对已完成的本地任务渲染；哈希只来自任务行（daemon 写回后先发布 TaskChanged 再回执）。
+ * `摘要（中间省略，悬浮看全文）[✓/✕] [复制]`；下一行可粘贴期望值并要求主机重新读盘核对。
+ * 已计算的摘要及历史核对取任务行；本次核对只接受本次 RPC 的明确结果。
  */
 export function FileHashRow({ view }: { view: DownloadTaskView }) {
   const t = useT()
-  const inflight = useSyncExternalStore(subscribe, () => hashing, () => hashing)
+  const computing = useSyncExternalStore(subscribe, () => hashing.has(view.taskId), () => false)
   const recorded = view.fileHash || ''
-  const computing = inflight.has(view.taskId)
-  const [picked, setPicked] = useState<{ taskId: string; forHash: string; algo: HashAlgorithm } | null>(null)
+  const [picked, setPicked] = useState<{ forHash: string; algo: HashAlgorithm } | null>(null)
+  const [draft, setDraft] = useState('')
+  const [verification, setVerification] = useState<Verification | null>(null)
+  const expectedHex = draft.trim()
   const parsed = recorded === '' ? null : fileHashDisplay(recorded)
   const recordedAlgo = parsed?.algo ?? null
-  const algorithm = picked && picked.taskId === view.taskId && picked.forHash === recorded ? picked.algo : (recordedAlgo ?? 'sha256')
+  const algorithm = picked && (expectedHex !== '' || picked.forHash === recorded) ? picked.algo : (recordedAlgo ?? 'sha256')
+  const valid = isExpectedHash(algorithm, expectedHex)
   const digest = parsed && recordedAlgo === algorithm ? parsed.hex : null
-  const match = digest === null ? null : fileHashMatchesChecksum(recorded, view.dto?.checksum ?? '')
+  const checksum = view.dto?.checksum ?? ''
+  const match = digest === null || expectedHex !== '' || view.fileMissing ? null : fileHashMatchesChecksum(recorded, checksum)
+  const feedback = verification?.feedback
+  const checkedMatch = !computing && !view.fileMissing && feedback && 'result' in feedback
+    ? (feedback.result.matches ?? null) : null
+
+  // A new read supersedes any earlier verdict for this task, including in another detail view.
+  useEffect(() => subscribe(() => {
+    const operation = hashing.get(view.taskId)
+    if (operation) {
+      setVerification((previous) => previous?.operation === operation ? previous : null)
+    }
+  }), [view.taskId])
 
   async function compute(algo: HashAlgorithm, notify = true) {
     if (hashing.has(view.taskId)) return
-    setHashing(view.taskId, true)
+    setHashing(view.taskId, {})
     await finishHash(view, algo, notify)
   }
 
   // 打开即计算：每个任务只发起一次（切到别的任务再回来重新计时），失败后不反复重试。
   // 停留期就把任务记入在途集合，行内直接显示「计算中」，不先闪一下「计算」按钮。
   const autoTried = useRef<string | null>(null)
-  const autoEligible = recorded === '' && !view.fileMissing
+  const autoEligible = recorded === '' && !view.fileMissing && expectedHex === ''
   useEffect(() => {
     const taskId = view.taskId
     if (!autoEligible || autoTried.current === taskId || hashing.has(taskId)) return
     autoTried.current = taskId
-    setHashing(taskId, true)
+    setHashing(taskId, {})
     let fired = false
     const timer = setTimeout(() => {
       fired = true
@@ -88,7 +108,7 @@ export function FileHashRow({ view }: { view: DownloadTaskView }) {
       if (fired) return
       // 尚未发起就被撤销（离开 / 关闭 / StrictMode 重挂）：撤掉在途标记，下次重新计时。
       clearTimeout(timer)
-      setHashing(taskId, false)
+      setHashing(taskId)
       if (autoTried.current === taskId) autoTried.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 只按任务与资格重排；算法变化走 pick 即时计算
@@ -96,11 +116,28 @@ export function FileHashRow({ view }: { view: DownloadTaskView }) {
 
   function pick(next: HashAlgorithm) {
     if (next === algorithm) return
-    setPicked({ taskId: view.taskId, forHash: recorded, algo: next })
-    if (next !== recordedAlgo && !view.fileMissing) void compute(next)
+    setPicked({ forHash: recorded, algo: next })
+    setVerification(null)
+    if (expectedHex === '' && next !== recordedAlgo && !view.fileMissing) void compute(next)
+  }
+
+  function editExpected(next: string) {
+    if (expectedHex === '' && next.trim() !== '') setPicked({ forHash: recorded, algo: algorithm })
+    setDraft(next)
+    setVerification(null)
+  }
+
+  async function verify() {
+    if (!valid || view.fileMissing || hashing.has(view.taskId)) return
+    const operation = {}
+    setVerification({ operation })
+    setHashing(view.taskId, operation)
+    const feedback = await finishHash(view, algorithm, false, expectedHex)
+    setVerification((previous) => previous?.operation === operation ? { operation, feedback } : previous)
   }
 
   let value
+  const historical = match ? 'fileHashRecordedMatch' : 'fileHashRecordedMismatch'
   if (computing) {
     value = <span className="text-muted-foreground">{t('fileHashComputing')}</span>
   } else if (digest !== null) {
@@ -113,8 +150,8 @@ export function FileHashRow({ view }: { view: DownloadTaskView }) {
           <span className="shrink-0 whitespace-nowrap">{tail}</span>
         </span>
         {match !== null ? (
-          <Tooltip content={t(match ? 'fileHashMatch' : 'fileHashMismatch')}>
-            <span className="inline-flex shrink-0" aria-label={t(match ? 'fileHashMatch' : 'fileHashMismatch')}>
+          <Tooltip content={t(historical)}>
+            <span className="inline-flex shrink-0" aria-label={t(historical)}>
               <Icon icon={match ? CircleCheck : CircleAlert} className={match ? 'text-success' : 'text-destructive'} />
             </span>
           </Tooltip>
@@ -145,8 +182,41 @@ export function FileHashRow({ view }: { view: DownloadTaskView }) {
   )
 
   return (
-    <DetailRow label={label}>
-      <div className="flex min-w-0 items-center gap-2">{value}</div>
-    </DetailRow>
+    <>
+      <DetailRow label={label}>
+        <div className="flex min-w-0 items-center gap-2">{value}</div>
+      </DetailRow>
+      <DetailRow label={t('fileHashExpected')}>
+        <form className="flex flex-col gap-1" onSubmit={(event) => { event.preventDefault(); void verify() }}>
+          <div className="flex min-w-0 items-center gap-2">
+            <Input
+              aria-label={t('fileHashExpected')}
+              autoComplete="off"
+              spellCheck={false}
+              className="min-w-0 flex-1 font-mono"
+              value={draft}
+              onChange={(event) => editExpected(event.target.value)}
+              disabled={view.fileMissing}
+            />
+            <Button type="submit" variant="outline" disabled={!valid || computing || view.fileMissing}>
+              {t('fileHashVerify')}
+            </Button>
+          </div>
+          <div className="text-xs" role="status">
+            {view.fileMissing ? (
+              <span className="text-destructive">{t('fileHashVerificationUnavailable')}</span>
+            ) : expectedHex !== '' && !valid ? (
+              <span className="text-muted-foreground">{t('fileHashExpectedInvalid', { length: String(expectedHashLength(algorithm)) })}</span>
+            ) : !computing && feedback && 'error' in feedback ? (
+              <span className="text-destructive">{feedback.error}</span>
+            ) : checkedMatch !== null ? (
+              <span className={checkedMatch ? 'text-success' : 'text-destructive'}>
+                {t(checkedMatch ? 'fileHashMatch' : 'fileHashMismatch')}
+              </span>
+            ) : null}
+          </div>
+        </form>
+      </DetailRow>
+    </>
   )
 }

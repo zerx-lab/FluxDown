@@ -309,11 +309,41 @@ pub struct DaemonCreateTaskParams {
     /// 主名不变；缺省 / 空串 = 无参照。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_hint: Option<String>,
+    /// The request name came from browser detection, not an explicit form edit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub name_is_hint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_source: Option<BrowserSource>,
     /// 分类目录路由：调用方未替用户选定保存目录时（外部捕获）携带，引擎据此按初始名与
     /// 下载完成时的最终文件名把产物放进命中分类的目录；`request.saveDir` 为路由未命中时
     /// 的基准目录（空 = daemon 默认）。缺省 = 保存目录即最终目录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category_route: Option<crate::agent::CategoryRouteDto>,
+}
+
+/// Draft-only checks for an ordinary single-link download on the target host.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCreatePreflightParams {
+    pub url: String,
+    pub file_name: String,
+    pub save_dir: String,
+}
+
+/// Advisory only: the create/write paths still make their own conflict decisions.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCreatePreflightResult {
+    pub active_duplicate: bool,
+    /// `None` means the path was not known or could not be checked.
+    pub file_conflict: Option<bool>,
+}
+
+/// Create an interactive BT task from a completed `.torrent` artifact on this host.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DaemonCreateFromTorrentParams {
+    pub task_id: String,
 }
 
 /// `daemon.task.seedLocal` 参数：把 daemon 主机磁盘上已有的文件 / 文件夹登记为已完成并开始做种。
@@ -373,6 +403,9 @@ pub struct DaemonTaskHashParams {
     pub task_id: String,
     /// 摘要算法：[`crate::HASH_ALGORITHMS`] 之一（也接受 `sha-256` 等带连字符写法）。
     pub algorithm: String,
+    /// 核对时提供算法对应的十六进制摘要；省略则仅计算。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_hex: Option<String>,
 }
 
 /// `daemon.task.hash` 结果。
@@ -382,6 +415,27 @@ pub struct DaemonTaskHashParams {
 pub struct TaskHashResult {
     /// 记入任务的哈希，格式同 [`TaskDto::file_hash`]。
     pub file_hash: String,
+    /// 仅在提供期望摘要时返回；不匹配不是 RPC 错误。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matches: Option<bool>,
+}
+
+/// `POST /api/v1/tasks/{id}/verify` 及 MCP `download_verify` 的摘要参数。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyTaskHashRequest {
+    pub algorithm: String,
+    pub expected_hex: String,
+}
+
+/// 下载产物的实际摘要及与期望值比较的结果。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyTaskHashResponse {
+    pub file_hash: String,
+    pub matches: bool,
 }
 
 /// `daemon.task.seedLocal` 结果。`duplicate = true` 表示同一个种子（info hash）已被另一任务
@@ -1847,6 +1901,20 @@ pub enum RequestBody {
     },
 }
 
+/// Browser-observed navigation, independent from the transmitted HTTP Referer.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", default)]
+pub struct BrowserSource {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_url: Option<String>,
+}
+
+/// The host rejected a new download source without modifying the partial file.
+pub const UNVERIFIED_SOURCE_ERROR: &str = "download address changed; the existing partial file was kept because the new source could not be verified";
+
 /// 外部下载请求载荷（浏览器扩展 / 油猴脚本 / aria2 兼容层）。
 ///
 /// 由宿主的「外部下载」通道消费：缓存请求事务 → 弹出快速下载确认框 →
@@ -1861,6 +1929,15 @@ pub struct DownloadRequest {
     pub url: String,
     #[serde(default)]
     pub filename: String,
+    /// Optional names observed by the browser. Never substitutes for `filename`.
+    #[serde(rename = "nameHints", default, skip_serializing_if = "Option::is_none")]
+    pub name_hints: Option<CaptureNameHints>,
+    #[serde(
+        rename = "browserSource",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub browser_source: Option<BrowserSource>,
     /// 保存目录（aria2 `dir` 选项 / 接管请求 `saveDir` 字段）。
     /// 空 = 由宿主按分类匹配 / 默认目录决定。
     #[serde(rename = "saveDir")]
@@ -1897,6 +1974,17 @@ pub struct DownloadRequest {
     /// 空/缺省 = 普通单 URL 下载。
     #[serde(rename = "audioUrl", default)]
     pub audio_url: Option<String>,
+}
+
+/// Display-only naming candidates for the download confirmation form.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureNameHints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_text: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1938,6 +2026,12 @@ pub struct TaskDto {
     /// 文件跟踪：completed 任务的目标文件是否已丢失（被删除/移动）。默认 false。
     #[serde(default, skip_serializing_if = "is_false")]
     pub file_missing: bool,
+    /// The completed primary artifact is a directory; never inferred from its name.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_directory: bool,
+    /// Completed by associating this record with a verified existing file.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub duplicate_download: bool,
     /// 任务结束时间，Unix 秒级时间戳（空 = 尚未完成）。
     /// 记录下载真正完成（status→3）的时刻，不含插件 hook 后处理耗时。
     #[serde(default, skip_serializing_if = "String::is_empty")]

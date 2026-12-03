@@ -4,7 +4,7 @@ import Foundation
 /// 详情页的本地化文案映射（键与 Android `TaskDetailFormat.kt` / `TaskDetailTabs.kt` 一致；`L("字面量")` 便于 check-i18n 扫描）。
 enum TaskDetailText {
     /// 状态词（英雄头与字段表共用）。
-    static func statusWord(_ visual: TaskDetailVisual, queuePosition: Int) -> String {
+    static func statusWord(_ visual: TaskDetailVisual, queuePosition: Int, duplicateDownload: Bool) -> String {
         switch visual {
         case .downloading: L("statusDownloading")
         case .queued: L("subtitleQueued", ["pos": queuePosition])
@@ -13,8 +13,8 @@ enum TaskDetailText {
         case .verifying: L("statusVerifying")
         case .paused: L("statusPaused")
         case .failed: L("statusError")
-        case .completed: L("statusCompleted")
-        case .missing: L("statusFileMissing")
+        case .completed: duplicateDownload ? L("statusDuplicateDownload") : L("statusCompleted")
+        case .missing: duplicateDownload ? L("statusFileMissing") + " · " + L("statusDuplicateDownload") : L("statusFileMissing")
         case .seeding: L("statusSeeding")
         }
     }

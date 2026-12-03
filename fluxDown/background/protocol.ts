@@ -14,6 +14,7 @@ import type {
 import type { RulePack, RevocationDoc, SniffRuleV1 } from "@/rules/schema";
 import type { RulesListItem } from "./rule-view";
 import type { DashManifest } from "@/utils/dash-manifest";
+import type { DownloadNameHints } from "@/utils/download-name-hints";
 import type { HlsPlaylistInfo } from "@/utils/hls-playlist";
 import type { MediaCandidate } from "@/utils/media-candidates";
 import type { ManualServerChange } from "@/utils/manual-servers";
@@ -349,6 +350,8 @@ export interface MessageMap {
   bypassClick: { req: { href?: string }; res: { ok: boolean } };
   /** sensor 上报一次真实链接按下（响应头到达前）；像下载时 background 预热 NMH。见 messages.linkPress。 */
   linkPress: { req: { href: string; download: boolean }; res: { ok: boolean } };
+  /** sensor 上报真实的普通 HTTP 链接点击，仅供同一下载的备选文件名。 */
+  downloadLinkClick: { req: { href: string } & DownloadNameHints; res: { ok: boolean } };
   /** 页面探测降级时由 UI 触发：刷新该 tab（内容脚本内的面板没有 tabs API）。 */
   reloadTab: { req: { tabId?: number }; res: { ok: boolean } };
   contextTarget: { req: { elementKey: string | null }; res: { ok: boolean } };

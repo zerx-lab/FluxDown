@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test'
 import type { DownloadTaskView } from '../model/task'
 import { buildTaskMenu } from './menus'
 
-const view = { key: 'l:t1', source: 'local', taskId: 't1', state: 'completed', protocol: 'http', fileMissing: false, kind: 'other', url: 'https://e.com/a.zip', originUrl: '' } as unknown as DownloadTaskView
+const view = { key: 'l:t1', source: 'local', taskId: 't1', name: 'a.zip', state: 'completed', protocol: 'http', fileMissing: false, isDirectory: false, kind: 'other', url: 'https://e.com/a.zip', originUrl: '' } as unknown as DownloadTaskView
 const t = (key: string) => key
 
 describe('buildTaskMenu plugin commands', () => {
@@ -168,5 +168,22 @@ describe('buildTaskMenu seeding labels', () => {
     expect(label([seeding], 'pause')).toMatchObject({ label: 'btSeedStopSeeding' })
     expect(label([seeding, stopped, plainDone], 'pause')).toMatchObject({ label: 'btSeedStopSeeding' })
     expect(label([seeding, downloading], 'pause')).toMatchObject({ label: 'pause' })
+  })
+})
+
+describe('downloaded torrent action', () => {
+  const torrent = { ...view, name: 'Film.TORRENT', isDirectory: false }
+  const keys = (views: DownloadTaskView[]) => buildTaskMenu({
+    t, views, queues: [], queueName: (id: string) => id, showDetail: () => undefined,
+  }).map((entry) => entry.key)
+
+  test('only a single completed ordinary torrent product can start interactive creation', () => {
+    expect(keys([torrent]).includes('create-from-torrent')).toBe(true)
+    for (const patch of [
+      { source: 'remote' as const }, { state: 'downloading' as const },
+      { fileMissing: true }, { isDirectory: true }, { protocol: 'bt' as const },
+      { name: 'Film.torrent.zip' }, { name: 'README' },
+    ]) expect(keys([{ ...torrent, ...patch }]).includes('create-from-torrent')).toBe(false)
+    expect(keys([torrent, { ...torrent, taskId: 'second' }]).includes('create-from-torrent')).toBe(false)
   })
 })

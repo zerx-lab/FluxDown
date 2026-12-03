@@ -23,6 +23,10 @@ class TaskErrorMessageTest {
             "taskErrorHtmlChanged",
             TaskErrorMessage.match("the server did not return a complete HTML page; nothing was saved")?.i18nKey,
         )
+        assertEquals(
+            "taskErrorUnverifiedSource",
+            TaskErrorMessage.match("download address changed; the existing partial file was kept because the new source could not be verified")?.i18nKey,
+        )
     }
 
     @Test

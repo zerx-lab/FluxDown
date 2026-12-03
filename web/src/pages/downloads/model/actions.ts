@@ -15,7 +15,7 @@ import {
   rpc,
   rpcStore,
 } from '../../../lib/rpc'
-import type { CreateTaskRequest, RemoteCommandParams } from '../../../lib/rpc'
+import type { CreateTaskRequest, RemoteCommandParams, TaskHashResult } from '../../../lib/rpc'
 import { confirmDialog, toast } from '../../../ui'
 import { toastRpcError } from '../../../lib/rpcToast'
 import { rpcErrorKind, rpcErrorText } from '../../../lib/rpcErrorText'
@@ -345,6 +345,17 @@ export function canCopyUrls(views: readonly DownloadTaskView[]): boolean {
 export const canShareTorrent = (views: readonly DownloadTaskView[]): boolean =>
   views.length === 1 && views.every((view) => view.source === 'local' && view.protocol === 'bt')
 
+/** Ordinary completed .torrent products are read by the daemon, never by the browser. */
+export const canCreateFromTorrent = (view: DownloadTaskView): boolean =>
+  view.source === 'local' && view.state === 'completed' && !view.fileMissing &&
+  !view.isDirectory && view.protocol !== 'bt' && view.name.toLowerCase().endsWith('.torrent')
+
+/** PendingSelections brings the new task into the existing SelectionHost flow. */
+export function createFromTorrent(view: DownloadTaskView): Promise<boolean> {
+  if (!canCreateFromTorrent(view)) return Promise.resolve(false)
+  return guarded(() => rpc.daemon.task.createFromTorrent({ taskId: view.taskId }))
+}
+
 export async function copyMagnet(view: DownloadTaskView): Promise<void> {
   try {
     const share = await rpc.daemon.task.torrentShare({ taskId: view.taskId, includeTorrent: false })
@@ -494,23 +505,34 @@ export async function verifyTaskIntegrity(view: DownloadTaskView): Promise<void>
   }
 }
 
-/**
- * 计算已完成任务的文件哈希。成功不提示（行随 TaskChanged 更新）；失败按冲突原因提示，
- * `notify = false`（详情打开即算）不提示，行内回落为「计算」按钮。
- */
-export async function computeTaskFileHash(view: DownloadTaskView, algorithm: string, notify = true): Promise<void> {
+export type TaskFileHashReply = { result: TaskHashResult } | { error: string }
+
+/** 手动计算使用通知，核对失败由发起核对的输入行显示原因。 */
+export async function computeTaskFileHash(
+  view: DownloadTaskView,
+  algorithm: string,
+  { expectedHex, notify = true }: { expectedHex?: string; notify?: boolean } = {},
+): Promise<TaskFileHashReply> {
   const name = view.name
   try {
-    await rpc.daemon.task.hash(view.taskId, algorithm)
-  } catch (error) {
-    if (!notify) return
-    if (error instanceof RpcError && error.is('conflict') && error.reason === 'taskStateConflict') {
-      toast.error(t('fileHashChanged', { name }))
-    } else if (error instanceof RpcError && error.is('conflict') && !error.reason) {
-      toast.warning(t('fileHashBusy', { name }))
-    } else {
-      toast.error(t('fileHashFailed', { name, error: rpcErrorText(error, t) }))
+    const result = await rpc.daemon.task.hash({ taskId: view.taskId, algorithm, expectedHex })
+    if (expectedHex !== undefined && typeof result.matches !== 'boolean') {
+      return { error: t('fileHashVerificationUnavailable') }
     }
+    return { result }
+  } catch (error) {
+    const conflict = error instanceof RpcError && error.is('conflict')
+    const busy = conflict && !error.reason
+    const message = conflict && error.reason === 'taskStateConflict'
+      ? t('fileHashChanged', { name })
+      : busy
+        ? t('fileHashBusy', { name })
+        : t('fileHashFailed', { name, error: rpcErrorText(error, t) })
+    if (notify && expectedHex === undefined) {
+      if (busy) toast.warning(message)
+      else toast.error(message)
+    }
+    return { error: message }
   }
 }
 

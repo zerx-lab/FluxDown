@@ -1,10 +1,16 @@
 import { describe, expect, test } from 'bun:test'
 import type { DownloadTaskView } from '../model/task'
-import { cardMeta, fileCellMeta, relaxedMeta } from './text'
+import { cardMeta, fileCellMeta, relaxedMeta, taskStateLabel } from './text'
 
 const t = (key: string) => key
 const view = (patch: Partial<DownloadTaskView>) =>
   ({ state: 'completed', kind: 'video', sizeBytes: 0, downloadedBytes: 0, speed: null, url: '', referrer: '', site: '', ...patch }) as DownloadTaskView
+
+test('the detail status distinguishes reused downloads without overriding active states', () => {
+  expect(taskStateLabel(t, view({ source: 'local', duplicateDownload: true }))).toBe('statusDuplicateDownload')
+  expect(taskStateLabel(t, view({ source: 'local', state: 'paused', duplicateDownload: true }))).toBe('statusPaused')
+  expect(taskStateLabel(t, view({ source: 'local', seedingStatus: 1 }))).toBe('statusSeeding')
+})
 
 describe('relaxedMeta（宽松密度副标题）', () => {
   test('已完成：大小 · 类别 · 站点，未知字段省略', () => {

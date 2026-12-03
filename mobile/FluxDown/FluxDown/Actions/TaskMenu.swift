@@ -12,7 +12,6 @@ struct TaskMenuItems: View {
     /// 列表多选入口（详情页不传）。
     var onSelect: (() -> Void)?
 
-    @Environment(AppContainer.self) private var container
     @Environment(TaskActions.self) private var actions
     @Environment(\.confirmTaskDelete) private var confirmDelete
 
@@ -23,6 +22,11 @@ struct TaskMenuItems: View {
                 Button(L("openFile"), systemImage: FluxSymbol.openFile) { actions.open(task) }
                 Button(L("mobileShowInFiles"), systemImage: FluxSymbol.folder) { actions.showInFiles(task) }
             }
+            #if FULL_FLAVOR
+            if actions.canCreateFromTorrent(task) {
+                Button(L("createFromTorrentAction"), systemImage: FluxSymbol.bitTorrent) { actions.createFromTorrent(task) }
+            }
+            #endif
             if status == .paused || status == .failed || task.presentsResumeSeeding {
                 Button(L("resume"), systemImage: FluxSymbol.resume) { actions.resume([task.taskId]) }
             }

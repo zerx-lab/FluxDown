@@ -27,7 +27,17 @@ pub(crate) struct SubmissionGate {
     pub(crate) interruption: tokio::sync::watch::Sender<Option<String>>,
     /// 系统打开 / 拖入的链接或种子文件被 agent 拒绝（分享链接解析失败、不支持等）：
     /// 界面据此提示用户，而不是静默什么都不发生。每次发送都会唤醒订阅者。
-    pub(crate) capture_failure: tokio::sync::watch::Sender<Option<fluxdown_protocol::RpcErrorData>>,
+    pub(crate) capture_failure: tokio::sync::watch::Sender<Option<CaptureSubmissionFailure>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureSubmissionFailure {
+    Single,
+    BatchRejected(usize),
+    /// A chunk went unacknowledged; only report the confirmed rejections from other chunks.
+    BatchUnknown {
+        rejected: usize,
+    },
 }
 
 #[derive(Clone, Copy, Default)]
@@ -167,6 +177,7 @@ fn is_non_idempotent_submission(command: &DownloadsCommand) -> bool {
         DownloadsCommand::Create(_)
             | DownloadsCommand::CreateGroup { .. }
             | DownloadsCommand::SubmitTorrentFile { .. }
+            | DownloadsCommand::CreateFromTorrent { .. }
             | DownloadsCommand::SeedLocal(_)
             | DownloadsCommand::Redownload(..)
     ) || matches!(command, DownloadsCommand::CaptureResolve(params) if params.accepted)
@@ -421,11 +432,19 @@ impl AgentDownloadsPort {
                         .await?;
                     return Ok(DownloadsResult::TaskVerify(result));
                 }
-                DownloadsCommand::HashTask { task_id, algorithm } => {
+                DownloadsCommand::HashTask {
+                    task_id,
+                    algorithm,
+                    expected_hex,
+                } => {
                     let result = client
                         .call(
                             method::DAEMON_TASK_HASH,
-                            Some(json!({ "taskId": task_id, "algorithm": algorithm })),
+                            Some(serialize(fluxdown_protocol::DaemonTaskHashParams {
+                                task_id,
+                                algorithm,
+                                expected_hex,
+                            })?),
                         )
                         .await?;
                     return Ok(DownloadsResult::TaskHash(result));
@@ -456,6 +475,10 @@ impl AgentDownloadsPort {
                         },
                     ));
                 }
+                DownloadsCommand::CreateFromTorrent { task_id } => (
+                    method::DAEMON_TASK_CREATE_FROM_TORRENT,
+                    json!({ "taskId": task_id }),
+                ),
                 DownloadsCommand::SeedLocal(params) => {
                     (method::DAEMON_TASK_SEED_LOCAL, serialize(*params)?)
                 }
@@ -524,6 +547,8 @@ impl AgentDownloadsPort {
                             unattended: false,
                             hint_file_size: None,
                             name_hint: None,
+                            name_is_hint: false,
+                            browser_source: None,
                             category_route: None,
                         })?,
                     )
@@ -680,6 +705,12 @@ impl AgentDownloadsPort {
                     method::DAEMON_FS_DEFAULT_FILE_EXISTS,
                     json!({ "fileName": file_name }),
                 ),
+                DownloadsCommand::PreflightCreate(params) => {
+                    let result = client
+                        .call(method::DAEMON_TASK_PREFLIGHT_CREATE, Some(params))
+                        .await?;
+                    return Ok(DownloadsResult::CreatePreflight(result));
+                }
                 DownloadsCommand::RemoteDispatch(params) => {
                     (method::AGENT_REMOTE_DISPATCH, serialize(params)?)
                 }

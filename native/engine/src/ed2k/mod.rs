@@ -681,8 +681,15 @@ async fn run_ed2k_download_inner(params: &DownloadParams) -> Result<(i64, String
             .into_iter()
             .map(|n| n.to_lowercase())
             .collect();
-        let final_name =
-            finalize_rename(&temp_path, save_dir, &file_name, &params.overwrite, &avoid).await?;
+        let final_name = finalize_rename(
+            &params.db,
+            &temp_path,
+            save_dir,
+            &file_name,
+            &params.overwrite,
+            &avoid,
+        )
+        .await?;
         persist_final_name(params, &task_id, &file_name, &final_name, 0).await?;
         return Ok((0, final_name));
     }
@@ -1352,9 +1359,15 @@ async fn run_ed2k_download_inner(params: &DownloadParams) -> Result<(i64, String
                 .into_iter()
                 .map(|n| n.to_lowercase())
                 .collect();
-            let final_name =
-                finalize_rename(&temp_path, save_dir, &file_name, &params.overwrite, &avoid)
-                    .await?;
+            let final_name = finalize_rename(
+                &params.db,
+                &temp_path,
+                save_dir,
+                &file_name,
+                &params.overwrite,
+                &avoid,
+            )
+            .await?;
             persist_final_name(params, &task_id, &file_name, &final_name, total).await?;
             Ok((total, final_name))
         }
@@ -1629,6 +1642,7 @@ pub async fn finalize_and_verify(
 /// overwrite 模式只对原名删除旧文件后重试一次，其余重新 dedup 换名（避开
 /// 兄弟任务已预订的 `avoid`）。
 async fn finalize_rename(
+    db: &crate::db::Db,
     temp: &Path,
     save_dir: &Path,
     name: &str,
@@ -1641,7 +1655,7 @@ async fn finalize_rename(
         .await
         .map_err(DownloadError::Io)?;
     file.sync_all().await.map_err(DownloadError::Io)?;
-    crate::downloader::claim_final_name(temp, save_dir, name, overwrite, avoid).await
+    crate::downloader::claim_final_name(db, temp, save_dir, name, overwrite, avoid).await
 }
 
 /// 确定本任务使用的文件名：manager 传入的名字（已 dedup / 用户自定义 / 已预订临时路径）
@@ -1798,7 +1812,11 @@ mod tests {
             .await
             .unwrap_or_else(|error| panic!("test fixture write failed: {error}"));
 
+        let db = crate::db::Db::connect("sqlite::memory:")
+            .await
+            .expect("database");
         let Ok(chosen) = super::finalize_rename(
+            &db,
             &temp,
             &dir,
             "movie.iso",
@@ -1827,6 +1845,7 @@ mod tests {
             .await
             .unwrap_or_else(|error| panic!("test fixture write failed: {error}"));
         let Ok(chosen2) = super::finalize_rename(
+            &db,
             &temp2,
             &dir,
             "movie.iso",

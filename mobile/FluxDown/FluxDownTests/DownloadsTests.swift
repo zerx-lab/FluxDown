@@ -715,6 +715,30 @@ struct DownloadsSortTests {
         #expect(ids(derive(state, order: ViewOrder(groupBy: .none, sortKey: .created, ascending: true))) == ["small", "big", "unknown", "tie"])
     }
 
+    @Test func completionTimeReordersTheSameTaskAndKeepsUndatedRowsLast() {
+        var state = makeState([
+            makeTask("restarted", .downloading, created: 40, completedAt: 99),
+            makeTask("undated", .completed, created: 30),
+            makeTask("older", .completed, created: 20, completedAt: 10),
+            makeTask("tie-b", .completed, created: 10, completedAt: 30),
+            makeTask("tie-a", .completed, created: 10, completedAt: 30),
+        ])
+        var deriver = DownloadsDeriver()
+        func run(ascending: Bool = false) -> [String] {
+            ids(deriver.derive(
+                DeriveInput(state: state, order: ViewOrder(groupBy: .none, sortKey: .completedAt, ascending: ascending),
+                            filter: DownloadsFilter(), collapsed: []),
+                nowMs: 1000, interactionMs: 0
+            ))
+        }
+        #expect(run() == ["tie-a", "tie-b", "older", "restarted", "undated"])
+        #expect(run(ascending: true) == ["older", "tie-a", "tie-b", "restarted", "undated"])
+        state.tasks[0] = makeTask("restarted", .completed, created: 40, completedAt: 50)
+        #expect(run() == ["restarted", "tie-a", "tie-b", "older", "undated"])
+        state.tasks[0] = makeTask("restarted", .downloading, created: 40)
+        #expect(run() == ["tie-a", "tie-b", "older", "restarted", "undated"])
+    }
+
     @Test func statusKeyUsesSmartTier() {
         let state = makeState([makeTask("p", .paused), makeTask("d", .downloading), makeTask("f", .failed)])
         let asc = derive(state, order: ViewOrder(groupBy: .none, sortKey: .status, ascending: true))
@@ -899,6 +923,23 @@ struct DownloadsGroupingTests {
         #expect(sections[1].doneOfTotal == DoneOfTotal(done: 1, total: 2))
         #expect(sections[2].title == .key("ungroupedTasks"))
         #expect(Set(sections[2].rows.map(\.id)) == ["d", "e"])
+    }
+
+    @Test func completionTimeGroupsUseTheNewestMatchingMemberOnly() {
+        let state = makeState([
+            makeTask("match-old", .completed, completedAt: 10, group: "g1"),
+            makeTask("hidden-new", .completed, completedAt: 30, group: "g1"),
+            makeTask("match-mid", .completed, completedAt: 20, group: "g2"),
+            makeTask("match-unknown", .downloading, completedAt: 99, group: "g3"),
+        ], groups: ["g1", "g2", "g3"].map {
+            DownloadGroup(groupId: $0, name: $0, sourceUrl: "", saveDir: "", createdAt: 0)
+        })
+        let desc = ViewOrder(groupBy: .group, sortKey: .completedAt, ascending: false)
+        let asc = ViewOrder(groupBy: .group, sortKey: .completedAt, ascending: true)
+        #expect(derive(state, order: desc).list.sections.map(\.id) == ["group:g1", "group:g2", "group:g3"])
+        #expect(derive(state, order: asc).list.sections.map(\.id) == ["group:g2", "group:g1", "group:g3"])
+        #expect(derive(state, order: desc, filter: DownloadsFilter(query: "match")).list.sections.map(\.id)
+            == ["group:g2", "group:g1", "group:g3"])
     }
 
     @Test func collapsedGroupKeepsCountButDropsRowsAndVisibleIds() {
@@ -1148,6 +1189,19 @@ struct DownloadsRowTextTests {
         #expect(try line(makeTask("a", .completed, missing: true)) == StatusLine(text: "statusFileMissing", tone: .warning))
         #expect(try line(makeTask("a", .failed, error: "\n  connection reset \nsecond line")) == StatusLine(text: "statusError · connection reset", tone: .failure))
         #expect(try line(makeTask("a", .failed)) == StatusLine(text: "statusError", tone: .failure))
+    }
+
+    @Test func duplicateDownloadRemainsCompletedAndPreservesMissingFileWarning() throws {
+        var duplicate = makeTask("a", .completed, downloaded: 10, total: 10, completedAt: 100)
+        duplicate.duplicateDownload = true
+        let completed = try item(duplicate)
+        #expect(completed.ring == .open)
+        #expect(echo.status(completed, fields: allFields) == StatusLine(text: "statusDuplicateDownload", tone: .secondary))
+
+        duplicate.fileMissing = true
+        let missing = try item(duplicate)
+        #expect(missing.ring == .redownload)
+        #expect(echo.status(missing, fields: allFields) == StatusLine(text: "statusFileMissing · statusDuplicateDownload", tone: .warning))
     }
 
     #if FULL_FLAVOR

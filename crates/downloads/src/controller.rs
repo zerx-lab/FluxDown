@@ -177,17 +177,22 @@ pub enum DownloadsCommand {
     VerifyTask {
         task_id: String,
     },
-    /// 已完成任务的文件哈希（`daemon.task.hash`，慢方法）：结果为
-    /// [`DownloadsResult::TaskHash`]；同一任务计算在途时为 `conflict`。
+    /// 已完成任务的文件哈希（`daemon.task.hash`，慢方法）。提供期望值时由主机读盘核对。
+    /// 结果为 [`DownloadsResult::TaskHash`]；同一任务计算在途时为 `conflict`。
     HashTask {
         task_id: String,
         algorithm: String,
+        expected_hex: Option<String>,
     },
     /// BT 任务的分享材料（`daemon.task.torrentShare`）：结果为
     /// [`DownloadsResult::TorrentShare`]。
     TorrentShare {
         task_id: String,
         include_torrent: bool,
+    },
+    /// Create a BT task from a completed torrent artifact on the service host.
+    CreateFromTorrent {
+        task_id: String,
     },
     /// BT 任务文件表（`daemon.task.btFiles`），详情「文件」页签轮询；结果为
     /// [`DownloadsResult::BtFiles`]。
@@ -324,6 +329,8 @@ pub enum DownloadsCommand {
     DefaultFileExists {
         file_name: String,
     },
+    /// Advisory duplicate URL and destination checks for the single-link download draft.
+    PreflightCreate(fluxdown_protocol::TaskCreatePreflightParams),
     /// 经 FluxCloud 把链接下发到账号内另一台设备（`agent.remote.dispatch`）。
     RemoteDispatch(RemoteDispatchParams),
     /// 下发到局域网已配对设备（`agent.link.dispatch`）。
@@ -413,13 +420,15 @@ pub enum DownloadsResult {
     BtGuardEvidence(BtGuardEvidence),
     /// Rare, metadata-heavy payload stays boxed so every command result remains small.
     Preview(Box<fluxdown_protocol::ResolvePreviewResponse>),
+    /// Read-only advisory result for [`DownloadsCommand::PreflightCreate`].
+    CreatePreflight(fluxdown_protocol::TaskCreatePreflightResult),
     /// `FileIcon` 的 PNG 字节。
     FileIcon(Vec<u8>),
     /// `CreateMany` 的逐条结果（与请求条目同序）。
     CreateMany(fluxdown_protocol::DaemonCreateTasksResult),
     /// `VerifyTask` 的校验报告。
     TaskVerify(fluxdown_protocol::TaskVerifyResult),
-    /// `HashTask` 写入的文件哈希（`algo=hex`）。
+    /// `HashTask` 写入的文件哈希（`algo=hex`）及可选的主机核对结果。
     TaskHash(fluxdown_protocol::TaskHashResult),
     /// `TorrentShare` 的磁力链接与（按需）已解码的 `.torrent` 字节。
     TorrentShare(TorrentShare),

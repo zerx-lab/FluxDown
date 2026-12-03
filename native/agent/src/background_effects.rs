@@ -22,9 +22,9 @@ use crate::notification::{
 };
 
 /// 完成通知防抖：最后一次完成后静默这么久才合并发一条。
-const NOTIFY_DEBOUNCE: Duration = Duration::from_millis(800);
+pub(crate) const NOTIFY_DEBOUNCE: Duration = Duration::from_millis(800);
 /// 持续密集完成时的最长合并等待。
-const NOTIFY_MAX_WAIT: Duration = Duration::from_secs(3);
+pub(crate) const NOTIFY_MAX_WAIT: Duration = Duration::from_secs(3);
 
 pub struct BackgroundEffects {
     events: AgentEventHub,
@@ -34,6 +34,7 @@ pub struct BackgroundEffects {
     completion_sound_owned: bool,
     /// 下载失败通知的来源（桌面宿主）；`None` = 不发失败通知。
     failures: Option<FailureReceiver>,
+    quiet_batches: Option<Arc<crate::shell::quiet_batches::QuietBatches>>,
     #[cfg(feature = "desktop")]
     translator: Option<fluxdown_ui_i18n::Translator>,
 }
@@ -68,6 +69,7 @@ impl BackgroundEffects {
             action_text: NoticeText,
             completion_sound_owned: false,
             failures: None,
+            quiet_batches: None,
             #[cfg(feature = "desktop")]
             translator: match fluxdown_ui_i18n::I18nCatalog::load_embedded() {
                 Ok(catalog) => Some(catalog.translator(&fluxdown_ui_i18n::system_locale())),
@@ -94,9 +96,18 @@ impl BackgroundEffects {
         self
     }
 
+    pub(crate) fn with_quiet_batches(
+        mut self,
+        receipts: Option<Arc<crate::shell::quiet_batches::QuietBatches>>,
+    ) -> Self {
+        self.quiet_batches = receipts;
+        self
+    }
+
     pub async fn run(mut self, cancel: CancellationToken) {
         let (mut receiver, snapshot) = self.events.subscribe_and_snapshot();
         let mut failures = self.failures.take();
+        let quiet_batches = self.quiet_batches.take();
         let mut awake = AwakeState::default();
         let mut pending = PendingCompletions::default();
         let mut failed = PendingFailures::default();
@@ -128,6 +139,7 @@ impl BackgroundEffects {
                 _ = cancel.cancelled() => return,
                 () = flush => self.flush(&mut pending),
                 () = failure_flush => self.flush_failures(&mut failed),
+                batch = recv_quiet_batch(quiet_batches.as_deref()) => self.notify_quiet_batch(batch),
                 next = recv_failure(&mut failures) => match next {
                     Some(task) => failed.push(task, Instant::now()),
                     None => failures = None,
@@ -277,6 +289,34 @@ impl BackgroundEffects {
         duplicate_torrent_text(name, completed, english_named_text)
     }
 
+    fn notify_quiet_batch(&mut self, batch: crate::shell::quiet_batches::QuietBatch) {
+        let (batch, locale) = self.events.inspect(|snapshot| {
+            (
+                batch.for_notification(notify_on_complete(snapshot), notify_on_failure(snapshot)),
+                locale_preference(snapshot),
+            )
+        });
+        let Some(batch) = batch else {
+            return;
+        };
+        #[cfg(feature = "desktop")]
+        if let Some(translator) = self.translator.as_mut() {
+            translator.set_locale(&locale.unwrap_or_else(fluxdown_ui_i18n::system_locale));
+            let title = translator.text("quietBatchTitle").to_owned();
+            let body = batch
+                .label(|key, count| translator.text_with(key, &[("count", &count.to_string())]));
+            let notifier = Arc::clone(&self.notifier);
+            tokio::task::spawn_blocking(move || notifier.show_passive(&title, &body));
+            return;
+        }
+        #[cfg(not(feature = "desktop"))]
+        let _ = locale;
+        let title = english_text("quietBatchTitle", None);
+        let body = batch.label(|key, count| english_text(key, Some(count)));
+        let notifier = Arc::clone(&self.notifier);
+        tokio::task::spawn_blocking(move || notifier.show_passive(&title, &body));
+    }
+
     /// 把防抖中的完成合并成一条系统通知发出（发送阻塞，放进 blocking 线程）。
     fn flush(&mut self, pending: &mut PendingCompletions) {
         let batch = std::mem::take(pending);
@@ -423,6 +463,15 @@ fn english_named_text(key: &str, name: Option<&str>) -> String {
     match name {
         Some(name) => text.replace("{name}", name),
         None => text,
+    }
+}
+
+async fn recv_quiet_batch(
+    receipts: Option<&crate::shell::quiet_batches::QuietBatches>,
+) -> crate::shell::quiet_batches::QuietBatch {
+    match receipts {
+        Some(receipts) => receipts.next().await,
+        None => std::future::pending().await,
     }
 }
 

@@ -110,6 +110,23 @@ class MappingTest {
     }
 
     @Test
+    fun taskDtoPreservesActualDirectoryFact() {
+        assertFalse(task(status = 3, seeding = 0).toCore().isDirectory)
+        val directory = task(status = 3, seeding = 0, isDirectory = true).toCore()
+        assertTrue(directory.isDirectory)
+        assertFalse(directory.copy(fileName = "folder.TORRENT").canCreateFromTorrent)
+        assertTrue(directory.copy(fileName = "seed.TORRENT", isDirectory = false).canCreateFromTorrent)
+    }
+
+    @Test
+    fun taskDtoKeepsDuplicateDownloadCompleted() {
+        val duplicate = task(status = 3, seeding = 0, duplicateDownload = true).toCore()
+        assertEquals(TaskStatus.Completed, duplicate.status)
+        assertTrue(duplicate.duplicateDownload)
+        assertFalse(task(status = 3, seeding = 0).toCore().duplicateDownload)
+    }
+
+    @Test
     fun unsignedFieldsConvertToLong() {
         val runtime = TaskRuntimeDto("t", ULong.MAX_VALUE.shr(1), 3u, null, 10, emptyList(), null).toCore()
         assertEquals(Long.MAX_VALUE, runtime.sampleSequence)
@@ -394,13 +411,17 @@ class MappingTest {
         btDownloadLimitBps: Long = 0,
         seedUploadLimitBps: Long = 0,
         btSuperSeeding: Boolean = false,
+        isDirectory: Boolean = false,
+        duplicateDownload: Boolean = false,
     ) = TaskDto(
         taskId = "t1", url = "https://example.com/a.bin", originUrl = "", fileName = "a.bin", saveDir = "/data",
         status = status, downloadedBytes = 5, totalBytes = 10, errorMessage = "", createdAt = 1_700_000_000,
         completedAt = 0, queueId = "main", groupId = "", rssSourceId = "", fileMissing = false, autoRoute = "",
+        isDirectory = isDirectory,
         sourceCdn = 1, sourceProxy = 2, sourceNic = 3, uploadedBytes = 0, seedingStatus = seeding,
         seedingMessage = "", seedingTimeSecs = 0,
         btSequential = btSequential, btFirstLastPiecesFirst = btFirstLastPiecesFirst,
         btDownloadLimitBps = btDownloadLimitBps, seedUploadLimitBps = seedUploadLimitBps, btSuperSeeding = btSuperSeeding,
+        duplicateDownload = duplicateDownload,
     )
 }

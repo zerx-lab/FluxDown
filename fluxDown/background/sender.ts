@@ -6,7 +6,7 @@ import type { Browser } from "wxt/browser";
 import { profileFor } from "@/utils/site-profiles";
 import { sendBatchDownloadRequest, sendDownloadRequest, warmupNativeHost, isUnreachableFailure } from "@/utils/download-dispatch";
 import type { DispatchTarget } from "@/utils/download-dispatch";
-import type { DownloadRequest } from "@/utils/native-messaging";
+import { hasQuietCaptureReceipt, type DownloadRequest } from "@/utils/native-messaging";
 import { extractCleanFilename } from "@/utils/filename";
 import { t } from "@/utils/i18n";
 import { allowBypass, claimAppDownNotice, markAppDown, markAppUp, probeAppReachable } from "./breaker";
@@ -40,6 +40,8 @@ export interface SendInput {
   url: string;
   referrer?: string;
   filename?: string;
+  nameHints?: DownloadRequest["nameHints"];
+  browserSource?: DownloadRequest["browserSource"];
   fileSize?: number;
   mimeType?: string;
   /** 重定向前的 URL：用于回退查找 headers / 请求事务缓存。 */
@@ -213,6 +215,8 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   const request: DownloadRequest = {
     url,
     filename: filename || "",
+    ...(input.origin === "intercept" && input.nameHints ? { nameHints: input.nameHints } : {}),
+    ...(input.origin === "intercept" && input.browserSource ? { browserSource: input.browserSource } : {}),
     referrer: referrer || "",
     cookies: cookieString,
     headers: Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
@@ -227,7 +231,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   rejectedSends.delete(url);
   failedPostRecords.delete(url);
   const response = await sendDownloadRequest(request, channel);
-  const notifyOk = await shouldNotifyChannel(response.channel);
+  const notifyOk = !hasQuietCaptureReceipt(response.data) && (await shouldNotifyChannel(response.channel));
 
   if (response.success) {
     // 发送成功 → 本机 App 在线，立即解除可用性熔断；远程成功不代表本机在线。

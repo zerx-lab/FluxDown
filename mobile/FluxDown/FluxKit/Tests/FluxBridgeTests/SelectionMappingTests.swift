@@ -82,8 +82,15 @@ struct SelectionMappingTests {
         let request = dto.domain
         #expect(request.kind == .bt([BtFile(index: 0, path: "a.bin", size: 12)], saveDir: "/data"))
         #expect(request.defaultChoice == .bt(indices: [0], saveDir: nil, customName: nil))
-        let relocate = SelectionOutcome.bt(indices: [0, 2], saveDir: "/new", customName: nil)
-        #expect(relocate.dto.domain == relocate)
+        let hostPath = #"D:\下载  2024\深层\剧集  中文"#
+        let relocate = SelectionOutcome.bt(indices: [17, 42], saveDir: hostPath, customName: nil)
+        guard case let .bt(indices, directory, customName) = relocate.dto else {
+            Issue.record("expected BT outcome")
+            return
+        }
+        #expect(indices == [17, 42])
+        #expect(directory == hostPath)
+        #expect(customName == nil)
         let keep = SelectionOutcome.bt(indices: [1], saveDir: nil, customName: nil)
         #expect(keep.dto.domain == keep)
     }

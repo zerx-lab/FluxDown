@@ -6,8 +6,12 @@
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { logWarn } from "@/utils/error-log";
+import { browserDownloadSource } from "./browser-download-source";
+import { downloadNameHints } from "./download-name-hints";
 import { carryAcrossRedirect, recordCapturedRequest } from "./request-record";
+import { peekCachedSettings } from "./settings-cache";
 import type { CapturedBody, RequestRecordCache } from "./request-record";
+import { getTabPageUrl } from "./tab-state";
 
 // 请求头缓存（Cookie / Authorization）；兼作「该 URL 确有网络请求」的证据（见 sawNetworkRequest）。
 export const requestHeaderCache = new Map<
@@ -16,6 +20,8 @@ export const requestHeaderCache = new Map<
 >();
 
 export const requestRecordCache: RequestRecordCache = new Map();
+let observesRedirects = false;
+
 // ArrayBuffer → base64 字符串（chrome.webRequest 抓到的 raw body 是 ArrayBuffer）。
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -80,6 +86,17 @@ function captureBody(
 function onBeforeRequestHandler(
   details: Browser.webRequest.OnBeforeRequestDetails,
 ): Browser.webRequest.BlockingResponse | undefined {
+  if (peekCachedSettings()?.enabled !== false) browserDownloadSource.beginRequest(details, getTabPageUrl(details.tabId));
+  if (observesRedirects && details.type === "main_frame" && details.method === "GET" && details.tabId >= 0) {
+    const { originUrl, documentUrl, initiator } = details as typeof details & {
+      originUrl?: string;
+      documentUrl?: string;
+      initiator?: string;
+    };
+    downloadNameHints.beginNavigation(
+      details.requestId, details.tabId, details.url, getTabPageUrl(details.tabId), originUrl || documentUrl, initiator,
+    );
+  }
   if (!shouldCaptureRequest(details)) {
     // 无 body 的 GET 是该 URL 的最新真实事务——清除同 URL 的陈旧非 GET
     // 记录（如先前的 CORS 预检 OPTIONS 或已过期的 form POST），确保
@@ -94,6 +111,11 @@ function onBeforeRequestHandler(
 }
 
 function onBeforeRedirectHandler(details: Browser.webRequest.OnBeforeRedirectDetails): void {
+  if (peekCachedSettings()?.enabled !== false) browserDownloadSource.observeRedirect(details, details.redirectUrl);
+  if (details.type === "other") return;
+  if (details.type === "main_frame" && details.tabId >= 0) {
+    downloadNameHints.observeRedirect(details.requestId);
+  }
   carryAcrossRedirect(
     requestRecordCache,
     details.url,
@@ -243,16 +265,34 @@ export function installRequestCache(): void {
   }
 
   try {
+    // Download requests outside of navigations need provenance, not body capture.
+    browser.webRequest.onBeforeRequest.addListener(
+      (details) => {
+        if (details.method !== "OPTIONS" && peekCachedSettings()?.enabled !== false) {
+          browserDownloadSource.beginRequest(details, getTabPageUrl(details.tabId));
+        }
+        return undefined;
+      },
+      { urls: ["<all_urls>"], types: ["other"] },
+    );
+  } catch (e) {
+    logWarn("[FluxDown] Failed to register download source listener:", e);
+  }
+
+  try {
     browser.webRequest.onBeforeRedirect.addListener(onBeforeRedirectHandler, {
       urls: ["<all_urls>"],
-      types: ["main_frame", "sub_frame"],
+      types: ["main_frame", "sub_frame", "other"],
     });
+    observesRedirects = true;
   } catch (e) {
     logWarn("[FluxDown] Failed to register onBeforeRedirect listener:", e);
   }
 
   // requestRecordCache 周期清理（与 requestHeaderCache 同步策略）
   setInterval(() => {
+    downloadNameHints.pruneExpired();
+    browserDownloadSource.pruneExpired();
     const now = Date.now();
     for (const [k, rec] of requestRecordCache) {
       if (now - rec.ts > 60_000) {

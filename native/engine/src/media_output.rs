@@ -987,6 +987,7 @@ pub(crate) async fn adopt_product(
             .map_err(DownloadError::Io)
     } else {
         crate::downloader::claim_final_name(
+            &p.db,
             &product.path,
             save_dir,
             &product.file_name,

@@ -663,11 +663,18 @@ export interface CategoryRuleDto {
 
 // ── 外部捕获 ──
 
+/** Captured display text; only a user selection makes it a filename. */
+export interface DownloadNameHints {
+  linkText?: string;
+  pageTitle?: string;
+}
+
 /** 等待官方 UI 确认的外部捕获（不含 cookie/header 原文，仅摘要）。 */
 export interface PendingCaptureDto {
   transactionId: string;
   url: string;
   fileName: string;
+  nameHints?: DownloadNameHints;
   createdAtUnixMs: number;
   /** 捕获方声明的文件大小（字节，0 = 未知）。 */
   fileSize: number;

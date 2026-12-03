@@ -1,11 +1,11 @@
-// 文件图标包（镜像 crates/icon_pack）：`fluxdown.icon-pack` v1 容错解析、SVG 安全校验、包内匹配。
+// 文件图标包（镜像 crates/icon_pack）：`fluxdown.icon-pack` v2（兼容 v1）容错解析、SVG 安全校验、包内匹配。
 // 两端共用用例 crates/icon_pack/tests/fixtures/cases.json（pack.test.ts）。
 
 import kindTable from '@icon-packs/kinds.json'
 
-export type FileKind = 'application' | 'diskImage' | 'mobile' | 'video' | 'audio' | 'document' | 'image' | 'archive' | 'other'
+export type FileKind = 'directory' | 'application' | 'diskImage' | 'mobile' | 'video' | 'audio' | 'document' | 'image' | 'archive' | 'other'
 
-export const FILE_KINDS: readonly FileKind[] = ['application', 'diskImage', 'mobile', 'video', 'audio', 'document', 'image', 'archive', 'other']
+export const FILE_KINDS: readonly FileKind[] = ['directory', 'application', 'diskImage', 'mobile', 'video', 'audio', 'document', 'image', 'archive', 'other']
 
 const KIND_BY_EXTENSION: Record<string, FileKind> = Object.fromEntries(
   Object.entries(kindTable as Record<string, string[]>).flatMap(([kind, extensions]) => extensions.map((extension) => [extension, kind as FileKind])),
@@ -21,7 +21,7 @@ export function fileKindOf(name: string): FileKind {
 }
 
 export const ICON_PACK_FORMAT = 'fluxdown.icon-pack'
-export const ICON_PACK_SCHEMA_VERSION = 1
+export const ICON_PACK_SCHEMA_VERSION = 2
 export const MAX_SVG_BYTES = 64 * 1024
 export const MAX_ICONS = 1024
 const MAX_NAME_LEN = 64
@@ -78,7 +78,8 @@ export function iconVariant(icon: PackIcon, dark: boolean): IconSvg {
 export function matchedIcon(pack: IconPack, lowerName: string, kind: FileKind): [string, PackIcon] | undefined {
   const base = lowerName.split(/[/\\]/).pop() ?? lowerName
   let name: string | undefined
-  if (base !== '') {
+  // A directory named e.g. Movie.mkv must not resolve as a video file.
+  if (kind !== 'directory' && base !== '') {
     name = pack.fileNames.get(base)
     for (let index = base.indexOf('.'); name === undefined && index >= 0; index = base.indexOf('.', index + 1)) {
       name = pack.fileExtensions.get(base.slice(index + 1))

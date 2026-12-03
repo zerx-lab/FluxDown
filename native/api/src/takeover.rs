@@ -43,6 +43,8 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<DownloadRequest, String> {
         return Ok(DownloadRequest {
             url: joined,
             filename: String::new(),
+            name_hints: None,
+            browser_source: None,
             save_dir: str_field(&v, "saveDir"),
             referrer: str_field(&v, "referrer"),
             cookies: str_field(&v, "cookies"),
@@ -95,6 +97,8 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<DownloadRequest, String> {
         return Ok(DownloadRequest {
             url: joined,
             filename: String::new(),
+            name_hints: None,
+            browser_source: None,
             save_dir,
             referrer,
             cookies,

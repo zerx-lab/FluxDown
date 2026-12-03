@@ -6,6 +6,7 @@
 
 mod advanced;
 mod category;
+mod draft_feedback;
 mod duplicate;
 mod file_card;
 mod hints;
@@ -14,6 +15,7 @@ mod probe;
 mod url_rule;
 mod window_fit;
 
+use draft_feedback::DraftPreflight;
 use duplicate::DuplicateHint;
 use fluxdown_ui_components::toast;
 use hints::HintAutofill;
@@ -318,7 +320,7 @@ pub struct NewDownloadView {
     strings: NewDownloadStrings,
     translator: Entity<Translator>,
     preview_gate: crate::model::preview::PreviewGate,
-    preview_request: Option<(fluxdown_protocol::CreateTaskRequest, Option<String>)>,
+    preview_request: Option<preview::PendingPreview>,
     manifest: Option<Entity<crate::pages::manifest::ManifestView>>,
     context: NewDownloadContext,
     port: Arc<dyn DownloadsPort>,
@@ -346,6 +348,7 @@ pub struct NewDownloadView {
     /// 链接预探测（#402）：文件名 / 大小提示，并把探测名预填进「文件名」输入框供编辑。
     probe: LinkProbe,
     duplicate_hint: DuplicateHint,
+    preflight: DraftPreflight,
     proxy_choice: ProxyChoice,
     custom_proxy: Entity<InputState>,
     ignore_tls_errors: bool,
@@ -470,6 +473,7 @@ impl NewDownloadView {
             checksum: Self::input(strings.checksum_placeholder.clone(), window, cx),
             probe: LinkProbe::new(),
             duplicate_hint: DuplicateHint::new(duplicate_scope),
+            preflight: DraftPreflight::default(),
             strings,
             translator: translator.clone(),
             preview_gate: crate::model::preview::PreviewGate::default(),
@@ -577,11 +581,12 @@ impl NewDownloadView {
         cx.subscribe_in(
             &self.save_dir,
             window,
-            |this, _, event: &InputEvent, _, cx| {
+            |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::Change = event {
                     this.category_dir_manually_edited = true;
                     this.use_subfolder = false;
                     cx.notify();
+                    this.sync_preflight(window, cx);
                 }
             },
         )
@@ -995,6 +1000,7 @@ impl NewDownloadView {
         self.target = target;
         self.refresh_remote_placeholder(window, cx);
         self.sync_duplicate_hint(window, cx);
+        self.sync_preflight(window, cx);
         cx.notify();
     }
 
@@ -1024,6 +1030,7 @@ impl NewDownloadView {
             self.sync_duplicate_hint(window, cx);
         }
         self.refresh_remote_placeholder(window, cx);
+        self.sync_preflight(window, cx);
         cx.notify();
     }
 
@@ -1250,11 +1257,12 @@ impl NewDownloadView {
             return;
         }
         let options = self.draft_options(later, queue_override, cx);
-        let built = build_requests(&self.entries, &options);
+        let mut built = build_requests(&self.entries, &options);
+        built.omit_automatic_capture_name(&self.captures);
         if let [item] = built.items.as_slice() {
             let request = built.request_for(item);
             if crate::model::preview::previewable(&request) {
-                self.start_preview(request, window, cx);
+                self.start_preview(request, built.file_name_explicit, window, cx);
                 return;
             }
         }
@@ -1310,12 +1318,21 @@ impl NewDownloadView {
                 .zip(built.items.first())
                 .is_some_and(|(entry, item)| {
                     let rename = self.rename_value(cx);
-                    let name = if rename.is_empty() {
-                        entry.file_name.as_str()
-                    } else {
+                    let file_name_explicit = !rename.is_empty();
+                    let name = if file_name_explicit {
                         rename.as_str()
+                    } else if crate::model::new_download::is_automatic_capture_name(
+                        &self.captures,
+                        &entry.url,
+                        &entry.file_name,
+                    ) {
+                        ""
+                    } else {
+                        entry.file_name.as_str()
                     };
-                    entry.url == item.url && item.file_name == name
+                    entry.url == item.url
+                        && item.file_name == name
+                        && built.file_name_explicit == file_name_explicit
                 });
         if !self.can_submit(cx)
             || !same_item
@@ -1356,7 +1373,11 @@ impl NewDownloadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let BuiltRequests { common, items } = built;
+        let BuiltRequests {
+            common,
+            items,
+            file_name_explicit,
+        } = built;
         let mut tasks = Vec::with_capacity(items.len());
         let mut captures = Vec::new();
         for item in items {
@@ -1367,6 +1388,7 @@ impl NewDownloadView {
             {
                 Some(index) => captures.push(CapturedTask {
                     transaction_id: self.captures.remove(index).transaction_id,
+                    file_name_explicit,
                     request: compose_request(&common, item),
                 }),
                 None => tasks.push(item),
@@ -1589,6 +1611,7 @@ impl NewDownloadView {
                     this.category_dir_manually_edited = true;
                     this.save_dir
                         .update(cx, |input, cx| input.set_value(path, window, cx));
+                    this.sync_preflight(window, cx);
                 }
                 cx.notify();
             }) else {
@@ -2121,18 +2144,23 @@ impl NewDownloadView {
                 .text("useSuggestedSubfolder")
                 .to_owned();
             field
-                .child(self.toggle(
-                    "new-download-use-suggested-subfolder",
-                    title.into(),
+                .child(option_row(
+                    title,
                     None,
-                    self.use_subfolder,
-                    |this, enabled| this.use_subfolder = enabled,
+                    Switch::new("new-download-use-suggested-subfolder")
+                        .checked(self.use_subfolder)
+                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                            this.use_subfolder = *checked;
+                            this.sync_preflight(window, cx);
+                            cx.notify();
+                        })),
                     cx,
                 ))
                 .when(self.use_subfolder, |field| {
                     field.child(field_hint(dir, cx).min_w_0().text_ellipsis_middle())
                 })
         })
+        .children(self.render_file_conflict_warning(cx))
     }
 
     /// 下拉候选（偏好关闭时为空）：先列当前分类记住的目录，再列全局历史，排除当前输入。
@@ -2208,6 +2236,7 @@ impl NewDownloadView {
                                 this.category_dir_manually_edited = true;
                                 this.save_dir
                                     .update(cx, |input, cx| input.set_value(value, window, cx));
+                                this.sync_preflight(window, cx);
                                 this.save_dir_menu_open = false;
                                 cx.notify();
                             }))

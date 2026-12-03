@@ -30,8 +30,9 @@ fun Category?.fileCategory(): FileCategory = when (this?.builtinType) {
     else -> FileCategory.Other
 }
 
-/** 图块图标：分类图标；BT 且分类为 other 时用 magnet。自定义分类按其 icon 名映射。 */
-fun Category?.tileIcon(task: Task): ImageVector = tileIcon(bt = task.protocol == TaskProtocol.Bt)
+/** Only the engine's actual directory fact selects a folder icon. */
+fun Category?.tileIcon(task: Task): ImageVector =
+    if (task.isDirectory) FluxIcons.Folder else tileIcon(bt = task.protocol == TaskProtocol.Bt)
 
 fun Category?.tileIcon(bt: Boolean): ImageVector {
     if (this != null && builtinType == null) {

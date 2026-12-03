@@ -23,10 +23,17 @@ use crate::{
 
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(90);
 
+pub(super) struct PendingPreview {
+    request: CreateTaskRequest,
+    transaction_id: Option<String>,
+    file_name_explicit: bool,
+}
+
 impl NewDownloadView {
     pub(super) fn start_preview(
         &mut self,
         request: CreateTaskRequest,
+        file_name_explicit: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -40,7 +47,11 @@ impl NewDownloadView {
             request: Box::new(request.clone()),
             transaction_id: transaction_id.clone(),
         });
-        self.preview_request = Some((request, transaction_id));
+        self.preview_request = Some(PendingPreview {
+            request,
+            transaction_id,
+            file_name_explicit,
+        });
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = future.await;
@@ -78,7 +89,12 @@ impl NewDownloadView {
         if !self.preview_gate.finish(generation) {
             return;
         }
-        let Some((request, transaction_id)) = self.preview_request.take() else {
+        let Some(PendingPreview {
+            request,
+            transaction_id,
+            file_name_explicit,
+        }) = self.preview_request.take()
+        else {
             return;
         };
         let manifest = match result {
@@ -108,7 +124,11 @@ impl NewDownloadView {
         };
         match manifest {
             Some(manifest) => self.show_manifest(manifest, request, transaction_id, window, cx),
-            None => self.submit_requests(BuiltRequests::from_single(request), window, cx),
+            None => self.submit_requests(
+                BuiltRequests::from_single(request, file_name_explicit),
+                window,
+                cx,
+            ),
         }
     }
 

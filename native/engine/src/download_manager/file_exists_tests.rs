@@ -1370,7 +1370,7 @@ async fn batch_delete_uses_the_name_claimed_when_the_worker_exits() {
     );
     assert!(
         fx.db
-            .reset_missing_task_for_restart(&id)
+            .reset_missing_task_for_restart(&id, false)
             .await
             .expect("queue restart")
     );

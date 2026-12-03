@@ -20,6 +20,8 @@ pub struct LaunchOptions {
     pub settings: bool,
     /// 直接打开新建下载窗口（agent 全局快捷键「新建下载」拉起；已有主实例时转交它处理）。
     pub new_download: bool,
+    /// 打开下载页的「失败」过滤器（托盘「失败下载」）。
+    pub failed_downloads: bool,
     /// 仅唤起已有 UI；绝不新建 UI 或启动本机后台服务。
     pub activate_existing: bool,
     /// 需要交给 agent 的外部链接。
@@ -47,6 +49,7 @@ impl LaunchOptions {
                 "--capture" => options.capture_only = true,
                 "--settings" => options.settings = true,
                 "--new-download" => options.new_download = true,
+                "--failed-downloads" => options.failed_downloads = true,
                 "--activate-existing" => options.activate_existing = true,
                 "--after-update" => options.after_update = true,
                 "--relaunch" => options.relaunch = true,
@@ -72,6 +75,7 @@ impl LaunchOptions {
             && !self.capture_only
             && !self.settings
             && !self.new_download
+            && !self.failed_downloads
             && !self.activate_existing
             && self.urls.is_empty()
             && self.torrent_files.is_empty()
@@ -199,6 +203,12 @@ mod tests {
         assert!(options.relaunch);
         assert!(!options.after_update, "relaunch must not claim an update");
         assert!(options.is_plain(), "relaunch stays a plain launch");
+        let options = LaunchOptions::from_args(["--failed-downloads"].map(str::to_owned));
+        assert!(options.failed_downloads);
+        assert!(
+            !options.is_plain(),
+            "explicit Failed navigation cannot minimize to tray"
+        );
         let file = std::env::temp_dir().join(format!("fluxdown-{}.torrent", std::process::id()));
         std::fs::write(&file, b"d8:announce0:e").expect("write");
         let options = LaunchOptions::from_args([file.display().to_string()]);

@@ -37,6 +37,7 @@ import { compileBundled, createClassifier } from "@/rules/engine";
 import { createFloatButton, type FloatButtonController } from "@/ui/features/FloatButton";
 import { createDownloadNotice } from "@/ui/features/DownloadNotice";
 import { normalizeDashManifest, parseDashManifestText } from "@/utils/dash-manifest";
+import { MAX_DOWNLOAD_HINT_URL_LENGTH, normalizeDownloadNameHints } from "@/utils/download-name-hints";
 import { isHttpUrl } from "@/utils/media-sniff";
 import { isMediaFragment } from "@/utils/media-candidates";
 import { installErrorCapture } from "@/utils/error-log";
@@ -651,6 +652,23 @@ export default defineContentScript({
       swallow(sendAction({ action: "linkPress", href, download: link.hasAttribute("download") }));
     }
 
+    function onDownloadLinkClick(e: MouseEvent): void {
+      if (config?.captureDownloadNameHints !== true || !e.isTrusted || e.defaultPrevented ||
+          e.button !== 0 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const link = e.composedPath().find((node): node is HTMLAnchorElement =>
+        node instanceof HTMLAnchorElement && node.hasAttribute("href"),
+      );
+      if (!link) return;
+      // New browsing contexts don't reliably expose the source tab in download events.
+      const target = (link.target || document.querySelector<HTMLBaseElement>("base[target]")?.target)?.toLowerCase();
+      if (target && target !== "_self") return;
+      const href = link.href;
+      if (href.length > MAX_DOWNLOAD_HINT_URL_LENGTH ||
+          (!href.startsWith("http:") && !href.startsWith("https:"))) return;
+      const hints = normalizeDownloadNameHints(link.innerText, document.title);
+      swallow(sendAction({ action: "downloadLinkClick", href, ...hints }));
+    }
+
     function onVisibility(): void {
       if (document.visibilityState === "hidden") reportBypassKey(false);
     }
@@ -659,6 +677,7 @@ export default defineContentScript({
     window.addEventListener("keyup", onBypassKey, true);
     window.addEventListener("pointerdown", onBypassPointer, true);
     window.addEventListener("pointerdown", onLinkPress, true);
+    window.addEventListener("click", onDownloadLinkClick, true);
     window.addEventListener("blur", onBypassRelease);
     document.addEventListener("visibilitychange", onVisibility);
 
@@ -705,6 +724,7 @@ export default defineContentScript({
       window.removeEventListener("keyup", onBypassKey, true);
       window.removeEventListener("pointerdown", onBypassPointer, true);
       window.removeEventListener("pointerdown", onLinkPress, true);
+      window.removeEventListener("click", onDownloadLinkClick, true);
       window.removeEventListener("blur", onBypassRelease);
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pageshow", onPageShow);

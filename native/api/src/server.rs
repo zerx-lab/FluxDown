@@ -44,6 +44,7 @@ use fluxdown_protocol::daemon::{
     LinkPairConfirmRequest, LinkPairFinishRequest, LinkPairFinishResponse, LinkPairHelloRequest,
     LinkPairRevealRequest, LinkProbeRequest, ResolvePreviewRequest, RssItemActionRequest,
     RssSourceDto, RssValidateRequest, SiteAuthCredentialDto, SiteAuthEntryDto, SiteAuthSaveRequest,
+    VerifyTaskHashRequest, VerifyTaskHashResponse,
 };
 
 /// 请求体大小上限：4 MB（足够容纳批量 URL 列表）。
@@ -404,6 +405,7 @@ fn register_core(state: AppState) -> Router<AppState> {
             .route(routes::API_TASK_CONTINUE, put(api_continue_task))
             .route(routes::API_TASK_RENAME, post(api_rename_task))
             .route(routes::API_TASK_URL, put(api_change_task_url))
+            .route(routes::API_TASK_VERIFY, post(api_verify_task_hash))
             .route(routes::API_QUEUES, get(api_list_queues))
             .route(
                 routes::API_SITE_AUTH,
@@ -1872,6 +1874,53 @@ pub(crate) async fn api_change_task_url(
         }
     };
     ack(state.host.change_task_url(&id, &req.url).await)
+}
+
+/// 核对下载完成后的文件哈希
+///
+/// 重新读取已完成任务的单个磁盘文件，保存期望摘要与实际摘要，即使二者不匹配。
+/// 这不是 BitTorrent 分片校验。
+///
+/// `algorithm` 支持 `md5`、`sha1`、`sha256` 和 `sha512`。
+/// `expectedHex` 是对应长度的裸十六进制摘要，不区分大小写，忽略前后空白。
+#[utoipa::path(post, path = "/api/v1/tasks/{id}/verify", tag = "management",
+    params(("id" = String, Path, description = "任务 ID（UUID）")),
+    request_body = VerifyTaskHashRequest,
+    responses(
+        (status = 200, description = "已完成核对，matches 表示是否匹配", body = VerifyTaskHashResponse),
+        (status = 400, description = "载荷或摘要非法，或任务没有可核对的已完成单个文件", body = fluxdown_protocol::daemon::ResultMessage),
+        (status = 401, description = "token 无效", body = fluxdown_protocol::daemon::ResultMessage),
+        (status = 403, description = "服务端未配置 token", body = fluxdown_protocol::daemon::ResultMessage),
+        (status = 404, description = "任务不存在", body = fluxdown_protocol::daemon::ResultMessage),
+        (status = 409, description = "正在计算哈希，或核对期间任务或文件发生变化", body = fluxdown_protocol::daemon::ResultMessage),
+        (status = 500, description = "核对失败，或后端未提供核对结果", body = fluxdown_protocol::daemon::ResultMessage),
+        (status = 503, description = "下载服务暂不可用", body = fluxdown_protocol::daemon::ResultMessage),
+    ),
+    security(("bearerAuth" = []), ("tokenHeader" = []))
+)]
+pub(crate) async fn api_verify_task_hash(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = guard(&state, &headers) {
+        return *resp;
+    }
+    let req: VerifyTaskHashRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return result_response(
+                StatusCode::BAD_REQUEST,
+                false,
+                &format!("invalid payload: {e}"),
+            );
+        }
+    };
+    match state.host.verify_task_hash(&id, req).await {
+        Ok(result) => Json(result).into_response(),
+        Err(e) => e.into_response(),
+    }
 }
 
 /// 暂停全部任务

@@ -109,6 +109,19 @@ curl -X POST http://<host>:17800/jsonrpc \
 
 `CreateTaskRequest` accepts `url` (required), and optional `fileName`, `saveDir`, `segments`, `cookies`, `referrer`, `proxyUrl`, `userAgent`, `queueId`, `checksum` (`algo=hexhash`), and `headers` — all camelCase in the JSON body. A supplied `fileName` is sanitized (path separators and `..` stripped) so the download always stays inside its save directory. The full schema is in the OpenAPI document below.
 
+## Verify a completed download
+
+`POST /api/v1/tasks/{id}/verify` reads the completed task's single file from disk and compares it against a digest you provide. Use the management API token and send both `algorithm` (`md5`, `sha1`, `sha256`, or `sha512`) and `expectedHex`. Supply only the hexadecimal digest, without an algorithm prefix: 32, 40, 64, or 128 characters respectively. Letter case and surrounding whitespace are ignored.
+
+```bash
+curl -X POST "http://<host>:17800/api/v1/tasks/<task-id>/verify" \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -d '{"algorithm":"sha256","expectedHex":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}'
+```
+
+The expected and actual digests are saved to the task after comparison. A completed check returns HTTP 200 with `{ "fileHash": "algo=hex", "matches": true }` or `matches: false` if they differ. HTTP 400 means invalid input or no eligible completed file, 404 means an unknown task, and 409 means a check is already running or the task or file changed during the check. This is not BitTorrent piece verification or the `checksum` supplied when creating a download.
+
 ## MCP (Model Context Protocol)
 
 FluxDown speaks [MCP](https://modelcontextprotocol.io) over HTTP, so AI clients (Claude Desktop, Cursor, Cline, and any MCP-capable agent) can drive downloads in natural language. It's a single endpoint, `POST /mcp`, protected by the same token as the management API.
@@ -129,9 +142,10 @@ A client calls `tools/list` to discover these at runtime (each ships a full JSON
 | `download_pause_all` | Pause all active tasks (pending / downloading / preparing). | none |
 | `download_resume_all` | Resume all paused tasks. | none |
 | `download_remove` | Delete a task, optionally removing the file on disk. | `taskId` (required); optional `deleteFiles` (bool) |
+| `download_verify` | Compare a completed file with an expected digest; returns `fileHash` and `matches` as described above. A mismatch is not a tool error. | `taskId`, `algorithm`, `expectedHex` (all required) |
 | `queue_list` | List all named queues and their config. | none |
 
-All nine map straight onto the management API's host capabilities, so an MCP client and a REST client see exactly the same tasks and queues.
+These tools use the same download host as the management API, so MCP and REST clients see the same tasks and queues.
 
 ### Connecting a client
 

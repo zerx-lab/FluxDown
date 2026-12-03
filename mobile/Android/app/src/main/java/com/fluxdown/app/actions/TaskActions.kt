@@ -21,6 +21,7 @@ import com.fluxdown.app.i18n.str
 import com.fluxdown.app.nav.AppNavigator
 import com.fluxdown.app.nav.SheetRoute
 import com.fluxdown.app.shell.LocalAppearance
+import com.fluxdown.app.ui.openFolder
 import com.fluxdown.core.host.HostErrorCode
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.host.HostSession
@@ -54,9 +55,10 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 internal enum class LocalFileAvailability {
-    Pending, RegularFile, Unavailable;
+    Pending, RegularFile, Directory, Unavailable;
 
-    val canTryOpen: Boolean get() = this != Unavailable
+    val canTryOpen: Boolean get() = this == Pending || this == RegularFile
+    val canOpen: Boolean get() = this == RegularFile || this == Directory
 }
 
 internal fun Task.initialLocalFileAvailability(localHost: Boolean): LocalFileAvailability =
@@ -66,21 +68,22 @@ internal fun Task.initialLocalFileAvailability(localHost: Boolean): LocalFileAva
         LocalFileAvailability.Unavailable
     }
 
-/** 普通文件才能交给系统查看器；多文件 BT 的顶层路径可能是目录。 */
-internal fun Task.openableLocalFile(localHost: Boolean): File? =
-    if (initialLocalFileAvailability(localHost).canTryOpen) {
-        File(saveDir, fileName).takeIf { it.isFile }
-    } else {
-        null
-    }
+/** Match the host's artifact type; an unexpected directory still falls back to task details. */
+internal fun Task.openableLocalFile(localHost: Boolean): File? {
+    if (initialLocalFileAvailability(localHost) == LocalFileAvailability.Unavailable) return null
+    return File(saveDir, fileName).takeIf { if (isDirectory) it.isDirectory else it.isFile }
+}
 
-internal fun Task.probeLocalFileAvailability(localHost: Boolean): LocalFileAvailability =
-    if (openableLocalFile(localHost) != null) LocalFileAvailability.RegularFile else LocalFileAvailability.Unavailable
+internal fun Task.probeLocalFileAvailability(localHost: Boolean): LocalFileAvailability = when {
+    openableLocalFile(localHost) == null -> LocalFileAvailability.Unavailable
+    isDirectory -> LocalFileAvailability.Directory
+    else -> LocalFileAvailability.RegularFile
+}
 
 @Composable
 internal fun rememberLocalFileAvailability(task: Task, localHost: Boolean): State<LocalFileAvailability> {
     val initial = task.initialLocalFileAvailability(localHost)
-    val result = remember(task.taskId, task.saveDir, task.fileName, initial) { mutableStateOf(initial) }
+    val result = remember(task.taskId, task.saveDir, task.fileName, task.isDirectory, initial) { mutableStateOf(initial) }
     if (initial == LocalFileAvailability.Pending) {
         LaunchedEffect(result) {
             result.value = withContext(Dispatchers.IO) { task.probeLocalFileAvailability(localHost) }
@@ -93,9 +96,12 @@ internal suspend fun dispatchLocalFile(
     task: Task,
     isCurrent: () -> Boolean,
     onUnavailable: () -> Unit,
+    allowDirectory: Boolean = false,
     onOpen: (File) -> Unit,
 ) {
-    val file = withContext(Dispatchers.IO) { task.openableLocalFile(localHost = true) }
+    val file = if (task.isDirectory && !allowDirectory) null else withContext(Dispatchers.IO) {
+        task.openableLocalFile(localHost = true)
+    }
     if (!isCurrent()) return
     if (file == null) onUnavailable() else onOpen(file)
 }
@@ -110,7 +116,7 @@ internal suspend fun showProbingTaskMenu(
 ) {
     val items = mutableStateOf<List<FluxMenuItem>>(listOf(open.copy(visible = false)) + rest)
     show(items)
-    dispatchLocalFile(task, isCurrent, onUnavailable = {}) {
+    dispatchLocalFile(task, isCurrent, onUnavailable = {}, allowDirectory = true) {
         items.value = listOf(open) + rest
     }
 }
@@ -138,7 +144,7 @@ class TaskActions(
         onSelect: (() -> Unit)? = null,
     ) {
         if (file != LocalFileAvailability.Pending || !isLocalHost()) {
-            overlays.showMenu(anchor, menuItems(task, boosted, file == LocalFileAvailability.RegularFile, onSelect))
+            overlays.showMenu(anchor, menuItems(task, boosted, file.canOpen, onSelect))
             return
         }
         val open = openMenuAction(task)
@@ -150,7 +156,7 @@ class TaskActions(
     }
 
     private fun openMenuAction(task: Task) =
-        FluxMenuItem.Action(s(R.string.openFile), { open(task) }, FluxIcons.ExternalLink)
+        FluxMenuItem.Action(s(if (task.isDirectory) R.string.openFolder else R.string.openFile), { open(task) }, FluxIcons.ExternalLink)
 
     private fun s(id: Int, vararg args: Pair<String, Any?>) = context.str(id, *args)
 
@@ -287,6 +293,18 @@ class TaskActions(
         )
     }
 
+    private fun canCreateFromTorrent(task: Task): Boolean =
+        task.canCreateFromTorrent && store.state.value.config["bt_enabled"] != "false"
+
+    /** The connected host owns the artifact, including when that host is a remote PC/NAS. */
+    fun createFromTorrent(task: Task) {
+        if (!canCreateFromTorrent(task)) return
+        val owner = session()
+        run {
+            owner.callUnit(HostMethod.daemonTaskCreateFromTorrent, jsonObject("taskId" to task.taskId))
+        }
+    }
+
     fun rename(task: Task) {
         if (!guard()) return
         overlays.showDialog(
@@ -371,7 +389,15 @@ class TaskActions(
                     haptics.reject()
                     overlays.toast(s(R.string.mobileFileNotFound), FluxToastKind.Warn, FluxIcons.FileWarning)
                 }
-            }, onOpen = ::viewLocalFile)
+            }, allowDirectory = onUnavailable == null) { file ->
+                if (task.isDirectory) {
+                    if (!context.openFolder(file.path)) {
+                        overlays.toast(s(R.string.mobileNoAppToOpen), FluxToastKind.Warn)
+                    }
+                } else {
+                    viewLocalFile(file)
+                }
+            }
         }
     }
 
@@ -443,6 +469,7 @@ class TaskActions(
             if (items.isNotEmpty() && size > beforeEdit) add(FluxMenuItem.Divider)
             addAll(items)
         }
+        if (canCreateFromTorrent(task)) add(FluxMenuItem.Action(s(R.string.createFromTorrentAction), { createFromTorrent(task) }, FluxIcons.Magnet))
         if (canRedownload(task)) add(FluxMenuItem.Action(s(R.string.redownloadTask), { confirmRedownload(task) }, FluxIcons.RotateCw))
         add(FluxMenuItem.Action(s(R.string.copyUrl), { copyLink(task) }, FluxIcons.Copy))
         add(FluxMenuItem.Action(s(R.string.mobileShareLink), { shareLink(task) }, FluxIcons.Share2))

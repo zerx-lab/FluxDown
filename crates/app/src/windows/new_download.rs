@@ -105,20 +105,43 @@ fn install_capture_failure_notices(cx: &mut App) {
         .capture_failure
         .subscribe();
     cx.spawn(async move |cx| {
-        let mut pending = failures.borrow_and_update().clone();
+        let mut pending = *failures.borrow_and_update();
         loop {
-            if pending.take().is_some() {
+            if let Some(failure) = pending.take() {
                 cx.update(|cx| {
-                    crate::windows::main::reveal(cx);
-                    let Some(main) = WindowRegistry::handle(cx, &WindowKey::Main) else {
-                        return;
+                    use crate::downloads_port::CaptureSubmissionFailure;
+
+                    let target = if matches!(failure, CaptureSubmissionFailure::Single) {
+                        crate::windows::main::reveal(cx);
+                        WindowRegistry::handle(cx, &WindowKey::Main)
+                    } else {
+                        WindowRegistry::handle(cx, &WindowKey::NewDownload)
+                            .or_else(|| WindowRegistry::handle(cx, &WindowKey::Main))
+                            .or_else(|| {
+                                crate::windows::main::reveal(cx);
+                                WindowRegistry::handle(cx, &WindowKey::Main)
+                            })
                     };
-                    let message = Desktop::global(cx)
-                        .translator
-                        .read(cx)
-                        .text("localServiceActionFailed")
-                        .to_owned();
-                    if let Err(error) = main.update(cx, |_, window, cx| {
+                    let Some(target) = target else { return };
+                    let translator = Desktop::global(cx).translator.read(cx);
+                    let not_added = |count: usize| {
+                        translator.text_with("quietBatchNotAdded", &[("count", &count.to_string())])
+                    };
+                    let message = match failure {
+                        CaptureSubmissionFailure::Single => {
+                            translator.text("localServiceActionFailed").to_owned()
+                        }
+                        CaptureSubmissionFailure::BatchRejected(count) => not_added(count),
+                        CaptureSubmissionFailure::BatchUnknown { rejected } => {
+                            let unknown = translator.text("captureBatchResultUnknown");
+                            if rejected == 0 {
+                                unknown.to_owned()
+                            } else {
+                                format!("{}\n{unknown}", not_added(rejected))
+                            }
+                        }
+                    };
+                    if let Err(error) = target.update(cx, |_, window, cx| {
                         window.push_notification(toast::error(message), cx);
                     }) {
                         log::error!("could not display capture failure: {error:#}");
@@ -129,7 +152,7 @@ fn install_capture_failure_notices(cx: &mut App) {
                 log::debug!("capture failure notification channel closed");
                 break;
             }
-            pending = failures.borrow_and_update().clone();
+            pending = *failures.borrow_and_update();
         }
     })
     .detach();
@@ -566,6 +589,7 @@ fn ignore_captures(captures: Vec<PendingCaptureDto>, port: &AgentDownloadsPort, 
                 transaction_id: capture.transaction_id,
                 accepted: false,
                 disable_category_route: true,
+                file_name_explicit: false,
                 request: None,
             },
         )));

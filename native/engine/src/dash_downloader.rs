@@ -488,6 +488,7 @@ async fn finish_output(
         dest.to_path_buf()
     } else {
         let chosen = match crate::downloader::claim_final_name(
+            &p.db,
             &src,
             save_dir,
             &desired,
@@ -1191,7 +1192,7 @@ async fn finalize_track_rename(
     if role == DashTrack::Audio {
         let name = output::file_name(dest)?;
         if p.is_resume && p.db.audio_output_name(&p.task_id).await? == name {
-            match tokio::fs::remove_file(dest).await {
+            match crate::download_manager::content_reuse::remove_unlinked_file(&p.db, dest).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
@@ -1214,6 +1215,7 @@ async fn finalize_track_rename(
             .map(|names| names.into_iter().map(|n| n.to_lowercase()).collect())
             .unwrap_or_default();
     let chosen = crate::downloader::claim_output_name(
+        &p.db,
         temp,
         save_dir,
         name,

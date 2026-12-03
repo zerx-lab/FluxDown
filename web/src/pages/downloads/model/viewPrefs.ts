@@ -10,12 +10,12 @@ export const HIDE_TASK_SOURCE_PREF = 'ui.hide_task_source'
 
 export type ViewDensity = 'comfortable' | 'compact' | 'relaxed'
 export type ViewGroupBy = 'none' | 'status' | 'date' | 'type' | 'queue' | 'site' | 'directory' | 'content'
-export type ViewSortKey = 'smart' | 'created' | 'name' | 'size' | 'progress' | 'speed' | 'status'
+export type ViewSortKey = 'smart' | 'created' | 'completed_at' | 'name' | 'size' | 'progress' | 'speed' | 'status'
 export type SortDir = 'asc' | 'desc'
 export type DetailPlacement = 'bottom' | 'right'
 
 export const GROUP_BY_OPTIONS: readonly ViewGroupBy[] = ['none', 'status', 'date', 'type', 'queue', 'site', 'directory', 'content']
-export const SORT_KEY_OPTIONS: readonly ViewSortKey[] = ['smart', 'created', 'name', 'size', 'progress', 'speed', 'status']
+export const SORT_KEY_OPTIONS: readonly ViewSortKey[] = ['smart', 'created', 'completed_at', 'name', 'size', 'progress', 'speed', 'status']
 
 export type ColumnKind =
   | 'file_name'
@@ -360,6 +360,12 @@ export function compareViews(prefs: Pick<ViewPrefs, 'sort_key' | 'sort_dir'>, le
     case 'created':
       order = left.createdAtSecs - right.createdAtSecs
       break
+    case 'completed_at': {
+      const missing = Number(left.completedAtSecs === 0) - Number(right.completedAtSecs === 0)
+      if (missing !== 0) return missing
+      order = left.completedAtSecs - right.completedAtSecs
+      break
+    }
     case 'name':
       order = compareNames(left, right)
       break

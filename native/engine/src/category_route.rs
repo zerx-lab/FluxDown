@@ -532,6 +532,7 @@ pub(crate) async fn relocate_completed(p: &DownloadParams) -> Option<(String, i6
         _ => crate::file_exists::OverwritePolicy::Never,
     };
     let chosen = match move_into(
+        &p.db,
         &src,
         target_dir,
         &row.file_name,
@@ -562,6 +563,7 @@ pub(crate) async fn relocate_completed(p: &DownloadParams) -> Option<(String, i6
         let never = crate::file_exists::OverwritePolicy::Never;
         let uncancellable = CancellationToken::new();
         let restore = move_into(
+            &p.db,
             &moved,
             Path::new(&row.save_dir),
             &row.file_name,
@@ -821,6 +823,7 @@ pub(crate) async fn same_dir(a: &str, b: &str) -> bool {
 /// 返回实际文件名。同卷 rename；跨卷先复制为 `dir` 内的临时文件（保留修改时间，可被
 /// 暂停 / 删除打断）再占名，成功后删除源。
 async fn move_into(
+    db: &crate::db::Db,
     src: &Path,
     dir: &Path,
     name: &str,
@@ -829,7 +832,7 @@ async fn move_into(
 ) -> Result<String, DownloadError> {
     crate::output::ensure_parent(&dir.join(name)).await?;
     let avoid = std::collections::HashSet::new();
-    match claim_final_name(src, dir, name, overwrite, &avoid).await {
+    match claim_final_name(db, src, dir, name, overwrite, &avoid).await {
         Err(DownloadError::Io(error)) if error.kind() == std::io::ErrorKind::CrossesDevices => {}
         result => return result,
     }
@@ -838,7 +841,7 @@ async fn move_into(
         remove_staging(&staging).await;
         return Err(error);
     }
-    let chosen = match claim_final_name(&staging, dir, name, overwrite, &avoid).await {
+    let chosen = match claim_final_name(db, &staging, dir, name, overwrite, &avoid).await {
         Ok(chosen) => chosen,
         Err(error) => {
             remove_staging(&staging).await;
@@ -1342,7 +1345,10 @@ mod tests {
         let never = crate::file_exists::OverwritePolicy::Never;
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let chosen = super::move_into(&source, &target_dir, "a.jpg", &never, &cancel)
+        let db = crate::db::Db::connect("sqlite::memory:")
+            .await
+            .expect("database");
+        let chosen = super::move_into(&db, &source, &target_dir, "a.jpg", &never, &cancel)
             .await
             .expect("move");
         assert_eq!(chosen, "a (1).jpg");

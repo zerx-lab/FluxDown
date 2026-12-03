@@ -128,6 +128,8 @@ impl LinkTaskCreator for DaemonTaskCreator {
                     unattended: true,
                     hint_file_size: None,
                     name_hint: None,
+                    name_is_hint: false,
+                    browser_source: None,
                     category_route,
                 }),
             )

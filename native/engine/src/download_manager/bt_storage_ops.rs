@@ -410,6 +410,7 @@ impl DownloadManager {
                 journal.to
             );
             return Ok(BtMoveStart::Started(move_job(
+                self.db.clone(),
                 task_id.to_owned(),
                 journal,
                 resume_after,
@@ -454,6 +455,13 @@ impl DownloadManager {
 
         // 下载循环已退出：此刻的条目才是最终要搬的，再查一遍后建目标目录。
         let names = self.bt_move_names(&task).await?;
+        for name in &names {
+            if super::content_reuse::is_linked_path(&self.db, &from.join(name), &[]).await {
+                return Err(BtTaskOpError::StateConflict(
+                    "a completed download references these files".into(),
+                ));
+            }
+        }
         self.check_bt_move_target(&from, &to_path, &names).await?;
         bt_downloader::ensure_save_dir(&to_path)
             .await
@@ -503,6 +511,7 @@ impl DownloadManager {
             journal.to
         );
         Ok(BtMoveStart::Started(move_job(
+            self.db.clone(),
             task_id.to_owned(),
             journal,
             resume_after,
@@ -751,14 +760,7 @@ impl DownloadManager {
                 self.drop_move_journal(&key).await;
                 continue;
             };
-            let from = PathBuf::from(&journal.from);
-            let to = PathBuf::from(&journal.to);
-            let names = journal.names.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                bt_move::move_entries(&from, &to, &names, true)
-            })
-            .await
-            .unwrap_or_else(|error| Err(MoveError::Split(format!("move worker failed: {error}"))));
+            let result = move_unshared_entries(&self.db, &journal, true).await;
             match result {
                 Ok(moved) => {
                     if let Err(error) = self
@@ -809,6 +811,7 @@ pub(super) fn session_renames(
 }
 
 fn move_job(
+    db: crate::db::Db,
     task_id: String,
     journal: MoveJournal,
     resume_after: bool,
@@ -816,16 +819,7 @@ fn move_job(
     resume: bool,
 ) -> BtMoveJob {
     Box::pin(async move {
-        let from = PathBuf::from(&journal.from);
-        let to = PathBuf::from(&journal.to);
-        let names = journal.names.clone();
-        let result =
-            tokio::task::spawn_blocking(move || bt_move::move_entries(&from, &to, &names, resume))
-                .await
-                // 工作线程中途崩溃：不知道挪到了哪一步，按分散处理、保留日志。
-                .unwrap_or_else(|error| {
-                    Err(MoveError::Split(format!("move worker failed: {error}")))
-                });
+        let result = move_unshared_entries(&db, &journal, resume).await;
         BtMoveOutcome {
             task_id,
             journal,
@@ -834,6 +828,28 @@ fn move_job(
             guard,
         }
     })
+}
+
+async fn move_unshared_entries(
+    db: &crate::db::Db,
+    journal: &MoveJournal,
+    resume: bool,
+) -> Result<usize, MoveError> {
+    let from = PathBuf::from(&journal.from);
+    let _publication = db.lock_reuse_publication().await;
+    for name in &journal.names {
+        if super::content_reuse::is_linked_path(db, &from.join(name), &[]).await {
+            return Err(MoveError::Split(format!(
+                "a completed download references {}",
+                from.join(name).display()
+            )));
+        }
+    }
+    let to = PathBuf::from(&journal.to);
+    let names = journal.names.clone();
+    tokio::task::spawn_blocking(move || bt_move::move_entries(&from, &to, &names, resume))
+        .await
+        .unwrap_or_else(|error| Err(MoveError::Split(format!("move worker failed: {error}"))))
 }
 
 /// 目标目录不能落在要搬的条目里面（按规范化路径比较，挡住符号链接 / 大小写别名），也不能是
