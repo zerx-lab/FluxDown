@@ -576,6 +576,14 @@ static LOOPBACK_BYPASS_DISABLED: std::sync::atomic::AtomicBool =
 /// 见 [`LOOPBACK_BYPASS_DISABLED`]。
 #[doc(hidden)]
 pub fn disable_loopback_bypass_for_tests() {
+    force_loopback_through_proxy();
+}
+
+/// 专用出口宿主（离线下载节点 worker）：把环回目标也交给代理处理。
+///
+/// worker 的代理是本机连接期校验出口，用户来源指向 `localhost` / `127.0.0.0/8` / `::1`
+/// 时若直连就绕过了它。进程级、不可撤销；桌面 / 服务端 / CLI 宿主不得调用，默认行为不变。
+pub fn force_loopback_through_proxy() {
     LOOPBACK_BYPASS_DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
