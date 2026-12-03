@@ -3,6 +3,7 @@
 //! 所有规则先作用在副本上，全部通过后一次性提交；任一规则失败目标保持原样。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::Deserialize;
 
@@ -93,6 +94,12 @@ fn remove_header_ci(headers: &mut HashMap<String, String>, name: &str) {
     headers.retain(|k, _| !k.eq_ignore_ascii_case(name));
 }
 
+fn remove_extra_header(spec: &mut RequestSpec, name: &str) {
+    remove_header_ci(&mut spec.extra_headers, name);
+    spec.patched_header_origins
+        .retain(|key, _| !key.eq_ignore_ascii_case(name));
+}
+
 fn validate_header(name: &str, value: &str) -> Result<(), String> {
     let parsed = reqwest::header::HeaderName::from_bytes(name.as_bytes())
         .map_err(|_| format!("请求头 '{name}' 非法"))?;
@@ -129,6 +136,7 @@ pub fn apply_request_patch(
     // 1. resolver extraHeaders：整表替换。
     if let Some(headers) = &patch.replace_headers {
         spec.extra_headers = headers.clone();
+        spec.patched_header_origins.clear();
         if headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
             spec.pins.user_agent = true;
         }
@@ -144,13 +152,16 @@ pub fn apply_request_patch(
             return Err("url 超过 8 KiB".to_string());
         }
         let parsed = reqwest::Url::parse(next).map_err(|_| "url 非法".to_string())?;
-        let current_host = reqwest::Url::parse(&url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string));
-        if parsed.host_str().map(str::to_string) != current_host {
+        let current = reqwest::Url::parse(&url).map_err(|_| "当前 url 非法".to_string())?;
+        if parsed.host_str() != current.host_str() {
             return Err("url 只能在同一主机内改写（跨站改写请使用 resolver）".to_string());
         }
-        if protocol_kind(next, target.has_audio_track) != kind {
+        // 已确认的 HTTP 回退可能仍保留播放列表形状的路径；
+        // 同一端点的查询串刷新不能改变已确认的协议。
+        let same_endpoint = parsed.origin() == current.origin() && parsed.path() == current.path();
+        if protocol_kind(next, target.has_audio_track) != kind
+            && !(kind == ProtocolKind::Http && same_endpoint)
+        {
             return Err("url 不能改变下载协议类别".to_string());
         }
         url = next.clone();
@@ -184,8 +195,35 @@ pub fn apply_request_patch(
         } else {
             None
         };
+        spec.captured_body_origin = None;
+        spec.missing_browser_body = false;
         out.mark("请求体");
     }
+    if (patch.url.is_some() || patch.method.is_some()) && !spec.can_send_body_to(&url) {
+        return Err(crate::downloader::RequestSpec::CAPTURED_BODY_ORIGIN_MISMATCH.to_owned());
+    }
+
+    // 显式请求头归属于本次补丁改写后的 URL。
+    // 浏览器原始来源及其余继承字段的来源保持不变。
+    let patched_origin = if spec.browser_request_origin.is_some()
+        && (patch
+            .cookies
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty())
+            || patch
+                .referrer
+                .as_ref()
+                .is_some_and(|value| !value.is_empty())
+            || patch.user_agent.is_some()
+            || patch
+                .set_headers
+                .as_ref()
+                .is_some_and(|headers| !headers.is_empty()))
+    {
+        reqwest::Url::parse(&url).ok().map(Arc::new)
+    } else {
+        None
+    };
 
     // 5. cookies。
     if let Some(cookies) = &patch.cookies {
@@ -193,7 +231,11 @@ pub fn apply_request_patch(
             return Err(FTP_HEADER_REJECT.to_string());
         }
         spec.cookies = cookies.clone();
-        remove_header_ci(&mut spec.extra_headers, "cookie");
+        spec.patched_cookies_origin = patched_origin
+            .as_ref()
+            .filter(|_| !cookies.trim().is_empty())
+            .cloned();
+        remove_extra_header(&mut spec, "cookie");
         out.mark("Cookie");
     }
 
@@ -206,7 +248,11 @@ pub fn apply_request_patch(
             return Err("referrer 必须是 http(s) 链接".to_string());
         }
         spec.referrer = referrer.clone();
-        remove_header_ci(&mut spec.extra_headers, "referer");
+        spec.patched_referrer_origin = patched_origin
+            .as_ref()
+            .filter(|_| !referrer.is_empty())
+            .cloned();
+        remove_extra_header(&mut spec, "referer");
         spec.pins.referrer = true;
         out.mark("Referer");
     }
@@ -222,9 +268,13 @@ pub fn apply_request_patch(
         {
             return Err("userAgent 非法".to_string());
         }
-        remove_header_ci(&mut spec.extra_headers, "user-agent");
+        remove_extra_header(&mut spec, "user-agent");
         spec.extra_headers
             .insert("User-Agent".to_string(), ua.clone());
+        if let Some(origin) = &patched_origin {
+            spec.patched_header_origins
+                .insert("User-Agent".to_owned(), Arc::clone(origin));
+        }
         spec.pins.user_agent = true;
         out.mark("User-Agent");
     }
@@ -235,11 +285,13 @@ pub fn apply_request_patch(
             return Err(FTP_HEADER_REJECT.to_string());
         }
         for name in names {
-            remove_header_ci(&mut spec.extra_headers, name);
+            remove_extra_header(&mut spec, name);
             if name.eq_ignore_ascii_case("cookie") {
                 spec.cookies.clear();
+                spec.patched_cookies_origin = None;
             } else if name.eq_ignore_ascii_case("referer") {
                 spec.referrer.clear();
+                spec.patched_referrer_origin = None;
                 spec.pins.referrer = true;
             } else if name.eq_ignore_ascii_case("user-agent") {
                 spec.pins.user_agent = true;
@@ -257,8 +309,12 @@ pub fn apply_request_patch(
             validate_header(name, value)?;
         }
         for (name, value) in headers {
-            remove_header_ci(&mut spec.extra_headers, name);
+            remove_extra_header(&mut spec, name);
             spec.extra_headers.insert(name.clone(), value.clone());
+            if let Some(origin) = &patched_origin {
+                spec.patched_header_origins
+                    .insert(name.clone(), Arc::clone(origin));
+            }
             if name.eq_ignore_ascii_case("user-agent") {
                 spec.pins.user_agent = true;
             } else if name.eq_ignore_ascii_case("referer") {

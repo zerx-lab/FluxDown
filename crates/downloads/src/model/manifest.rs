@@ -456,6 +456,7 @@ impl ManifestSelection {
         }
         Some(CreateGroupRequest {
             source_url: base.url.clone(),
+            browser_original_url: None,
             group_name: group_name.trim().to_owned(),
             save_dir: save_dir.trim().to_owned(),
             queue_id: queue_id.to_owned(),

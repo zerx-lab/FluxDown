@@ -36,6 +36,16 @@ pub enum DbError {
     InvalidConfig(String),
     #[error("invalid task activity query: {0}")]
     InvalidActivityQuery(&'static str),
+    #[error("http-partial-swap-pending")]
+    HttpPartialSwapPending,
+}
+
+#[derive(Debug)]
+pub(crate) struct HttpPartialMetadata<'a> {
+    pub file_name: &'a str,
+    pub total_bytes: i64,
+    pub etag: &'a str,
+    pub last_modified: &'a str,
 }
 
 /// 原子配置补丁失败。
@@ -185,6 +195,8 @@ const SQLITE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     url TEXT NOT NULL,
+    browser_original_url TEXT,
+    resolver_multi_only INTEGER,
     file_name TEXT NOT NULL,
     save_dir TEXT NOT NULL,
     status INTEGER NOT NULL DEFAULT 0,
@@ -203,6 +215,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     orig_last_modified TEXT NOT NULL DEFAULT '',
     audio_url TEXT NOT NULL DEFAULT '',
     http_partial_name TEXT NOT NULL DEFAULT '',
+    http_checkpoint_endpoint TEXT NOT NULL DEFAULT '',
+    http_checkpoint_non_get INTEGER NOT NULL DEFAULT -1,
     audio_partial_name TEXT NOT NULL DEFAULT '',
     audio_output_name TEXT NOT NULL DEFAULT '',
     file_missing INTEGER NOT NULL DEFAULT 0,
@@ -290,6 +304,11 @@ CREATE TABLE IF NOT EXISTS task_artifacts (
     task_id TEXT NOT NULL,
     file_name TEXT NOT NULL,
     PRIMARY KEY (task_id, file_name),
+    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS http_partial_swaps (
+    task_id TEXT PRIMARY KEY,
+    destination TEXT NOT NULL,
     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS task_groups (
@@ -490,6 +509,8 @@ const POSTGRES_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     url TEXT NOT NULL,
+    browser_original_url TEXT,
+    resolver_multi_only INTEGER,
     file_name TEXT NOT NULL,
     save_dir TEXT NOT NULL,
     status INTEGER NOT NULL DEFAULT 0,
@@ -508,6 +529,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     orig_last_modified TEXT NOT NULL DEFAULT '',
     audio_url TEXT NOT NULL DEFAULT '',
     http_partial_name TEXT NOT NULL DEFAULT '',
+    http_checkpoint_endpoint TEXT NOT NULL DEFAULT '',
+    http_checkpoint_non_get INTEGER NOT NULL DEFAULT -1,
     audio_partial_name TEXT NOT NULL DEFAULT '',
     audio_output_name TEXT NOT NULL DEFAULT '',
     file_missing INTEGER NOT NULL DEFAULT 0,
@@ -595,6 +618,11 @@ CREATE TABLE IF NOT EXISTS task_artifacts (
     task_id TEXT NOT NULL,
     file_name TEXT NOT NULL,
     PRIMARY KEY (task_id, file_name),
+    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS http_partial_swaps (
+    task_id TEXT PRIMARY KEY,
+    destination TEXT NOT NULL,
     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS task_groups (
@@ -998,6 +1026,8 @@ pub struct NewTaskRow<'a> {
     /// 请求头 JSON；空串 = 无。
     pub extra_headers_json: &'a str,
     pub origin_url: &'a str,
+    pub browser_original_url: Option<&'a str>,
+    pub(crate) resolver_multi_only: bool,
     pub audio_url: &'a str,
     pub resolver_plugin_id: &'a str,
     /// 多个插件同时匹配且站点无默认插件：首次起跑时询问用户（`resolver_choice_pending`）。
@@ -1682,12 +1712,19 @@ impl Db {
             .await?;
         for column in [
             "http_partial_name",
+            "http_checkpoint_endpoint",
             "audio_partial_name",
             "audio_output_name",
         ] {
             self.add_column_if_missing("tasks", column, "TEXT NOT NULL DEFAULT ''")
                 .await?;
         }
+        self.add_column_if_missing(
+            "tasks",
+            "http_checkpoint_non_get",
+            "INTEGER NOT NULL DEFAULT -1",
+        )
+        .await?;
         // 任务请求上下文（cookies/referrer/extra_headers JSON）持久化：resume
         // 时恢复鉴权上下文。鉴权站点（cookie+token 双因子的 fnOS、带
         // Authorization 的私有服务）没有它们 resume 必然 4xx。
@@ -1771,6 +1808,10 @@ impl Db {
         // 右键「复制下载链接」拿到的是 `torrent-file://local` 这种噪音;
         // 有真实来源(RSS enclosure 直链)时写这里。空 = 回退 `url`。
         self.add_column_if_missing("tasks", "origin_url", "TEXT NOT NULL DEFAULT ''")
+            .await?;
+        self.add_column_if_missing("tasks", "browser_original_url", "TEXT")
+            .await?;
+        self.add_column_if_missing("tasks", "resolver_multi_only", "INTEGER")
             .await?;
         // ProxyMode::Auto 的任务级最终链路（可追溯性）：wire 标签见
         // `auto_proxy::route`（direct / direct:sampled / direct:pinned /
@@ -2084,9 +2125,9 @@ impl Db {
                  created_at, proxy_url, queue_id, checksum, ignore_tls_errors, queue_order, cookies, referrer, \
                  extra_headers, origin_url, audio_url, resolver_plugin_id, group_id, resolver_item, unattended, \
                  bt_selected_files, resolver_choice_pending, category_route, request_method, \
-                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties) \
+                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties, browser_original_url, resolver_multi_only) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, \
-                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31)",
+                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33)",
             )
             .bind(row.id)
             .bind(row.url)
@@ -2119,6 +2160,8 @@ impl Db {
             .bind(i32::from(row.bt_first_last_pieces_first))
             .bind(i32::from(row.html_only))
             .bind(row.edit_properties.unwrap_or("{}"))
+            .bind(row.browser_original_url)
+            .bind(i32::from(row.resolver_multi_only))
             .execute(&mut *tx)
             .await?;
             if let Some(profile) = row.inline_credentials {
@@ -2176,6 +2219,82 @@ impl Db {
         }
         tx.commit().await?;
         Ok(tasks)
+    }
+
+    #[cfg(any(feature = "plugins", test))]
+    pub(crate) async fn browser_original_url(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        sqlx::query_scalar("SELECT browser_original_url FROM tasks WHERE id = $1")
+            .bind(task_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map(Option::flatten)
+            .map_err(DbError::from)
+    }
+
+    /// None 表示没有首跳元数据；空串表示有首跳，但没有已绑定的清单选择。
+    #[cfg(feature = "plugins")]
+    pub(crate) async fn captured_selected_resolver(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        sqlx::query_scalar(
+            "SELECT CASE WHEN resolver_item <> '' THEN resolver_plugin_id ELSE '' END \
+             FROM tasks WHERE id = $1 AND browser_original_url IS NOT NULL",
+        )
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(DbError::from)
+    }
+
+    #[cfg(feature = "plugins")]
+    pub(crate) async fn resolver_rebind_context(
+        &self,
+        id: &str,
+    ) -> Result<(Option<String>, bool), DbError> {
+        // 旧记录只区分组成员和独立任务。
+        // 缺少显式来源时保留原有选择策略。
+        let (original, multi): (Option<String>, i32) = sqlx::query_as(
+            "SELECT browser_original_url, COALESCE(resolver_multi_only, CASE WHEN group_id <> '' THEN 1 ELSE 0 END) FROM tasks WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((original, multi != 0))
+    }
+
+    pub(crate) async fn record_worker_status(
+        &self,
+        id: &str,
+        status: i32,
+        message: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Option<TaskInfo>, DbError> {
+        let mut tx = self.begin_write().await?;
+        // 只返回 TaskInfo 的固定列；迁移新增的内部列不应改变 worker 快照的形状。
+        static UPDATE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "UPDATE tasks SET status = $1, error_message = $2 WHERE id = $3 RETURNING {TASK_COLUMNS}"
+            )
+        });
+        let row = sqlx::query(AssertSqlSafe(UPDATE.as_str()))
+            .bind(status)
+            .bind(message)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        // 行锁保证此判定与暂停按序执行：加锁前已暂停则回滚；
+        // 检查后才到达的暂停仍以暂停操作为准。
+        if cancel.is_cancelled() {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let task = row.as_ref().map(task_from_row).transpose()?;
+        tx.commit().await?;
+        Ok(task)
     }
 
     /// 持久化任务的浏览器请求上下文（cookies / referrer / extra_headers JSON），
@@ -2565,7 +2684,8 @@ impl Db {
                  src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0,
                  error_message = '', completed_at = '', file_hash = '', exists_decision = '',
                  orig_etag = '', orig_last_modified = '', range_verified = 1,
-                 http_partial_name = '', audio_partial_name = '', audio_output_name = ''
+                 http_partial_name = '', http_checkpoint_endpoint = '', http_checkpoint_non_get = -1,
+                 audio_partial_name = '', audio_output_name = ''
              WHERE id = $1 AND status = 3 AND file_missing IN (1, 2)",
         )
         .bind(id)
@@ -3607,6 +3727,135 @@ impl Db {
         .bind(task)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// 不持久化签名查询串或 URL 中的凭据；查询串刷新不改变端点身份。
+    pub(crate) fn http_checkpoint_endpoint(url: &str) -> String {
+        use sha2::{Digest, Sha256};
+
+        let Ok(mut url) = reqwest::Url::parse(url) else {
+            return String::new();
+        };
+        url.set_query(None);
+        url.set_fragment(None);
+        hex::encode(Sha256::digest(url.as_str().as_bytes()))
+    }
+
+    pub(crate) async fn load_http_resume_request(
+        &self,
+        task_id: &str,
+    ) -> Result<(String, String, Option<bool>), DbError> {
+        let (request_method, endpoint, non_get): (String, String, i32) = sqlx::query_as(
+            "SELECT request_method, http_checkpoint_endpoint, http_checkpoint_non_get FROM tasks WHERE id = $1",
+        )
+        .bind(task_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((
+            request_method,
+            endpoint,
+            (non_get >= 0).then_some(non_get != 0),
+        ))
+    }
+
+    pub(crate) async fn set_http_checkpoint_endpoint(
+        &self,
+        task_id: &str,
+        url: &str,
+        is_get_like: bool,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE tasks SET http_checkpoint_endpoint = $1, http_checkpoint_non_get = $2 WHERE id = $3",
+        )
+        .bind(Self::http_checkpoint_endpoint(url))
+        .bind(i32::from(!is_get_like))
+        .bind(task_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 在同一事务中持久化新检查点与待换入文件记录。
+    pub(crate) async fn commit_http_partial_swap(
+        &self,
+        task_id: &str,
+        destination: &std::path::Path,
+        metadata: HttpPartialMetadata<'_>,
+        checkpoint: Option<(&str, bool)>,
+    ) -> Result<(), DbError> {
+        let partial_name = crate::output::file_name(destination)
+            .map_err(|error| DbError::InvalidConfig(error.to_string()))?;
+        let destination = destination.to_str().ok_or_else(|| {
+            DbError::InvalidConfig("HTTP checkpoint path is not UTF-8".to_string())
+        })?;
+        let mut tx = self.begin_write().await?;
+        sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
+            .bind(task_id)
+            .execute(&mut *tx)
+            .await?;
+        let (endpoint, non_get) = checkpoint
+            .map(|(url, is_get_like)| {
+                (Self::http_checkpoint_endpoint(url), i32::from(!is_get_like))
+            })
+            .unzip();
+        let updated = sqlx::query(
+            "UPDATE tasks SET http_partial_name = $1, file_name = $2, total_bytes = $3,
+                 orig_etag = $4, orig_last_modified = $5, range_verified = 0, source_changed = 0,
+                 downloaded_bytes = 0, src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0,
+                 http_checkpoint_endpoint = COALESCE($7, http_checkpoint_endpoint),
+                 http_checkpoint_non_get = COALESCE($8, http_checkpoint_non_get)
+             WHERE id = $6",
+        )
+        .bind(partial_name)
+        .bind(metadata.file_name)
+        .bind(metadata.total_bytes)
+        .bind(metadata.etag)
+        .bind(metadata.last_modified)
+        .bind(task_id)
+        .bind(endpoint)
+        .bind(non_get)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
+        sqlx::query("INSERT INTO http_partial_swaps (task_id, destination) VALUES ($1, $2)")
+            .bind(task_id)
+            .bind(destination)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn pending_http_partial_swaps(
+        &self,
+    ) -> Result<Vec<(String, String)>, DbError> {
+        Ok(
+            sqlx::query_as("SELECT task_id, destination FROM http_partial_swaps")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    pub(crate) async fn pending_http_partial_swap(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        Ok(
+            sqlx::query_scalar("SELECT destination FROM http_partial_swaps WHERE task_id = $1")
+                .bind(task_id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    pub(crate) async fn clear_http_partial_swap(&self, task_id: &str) -> Result<(), DbError> {
+        sqlx::query("DELETE FROM http_partial_swaps WHERE task_id = $1")
+            .bind(task_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -5754,18 +6003,23 @@ impl Db {
         file_name: &str,
         total_bytes: i64,
         category_route: &str,
+        resolver_item: &str,
     ) -> Result<(), DbError> {
+        let mut tx = self.begin_write().await?;
+        self.guard_http_partial_path(&mut tx, id).await?;
         sqlx::query(
             "UPDATE tasks SET save_dir = $1, file_name = $2, total_bytes = $3, checksum = '', \
-             category_route = $4 WHERE id = $5",
+             category_route = $4, resolver_item = $5 WHERE id = $6",
         )
         .bind(save_dir)
         .bind(file_name)
         .bind(total_bytes)
         .bind(category_route)
+        .bind(resolver_item)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -5814,6 +6068,29 @@ impl Db {
         Ok(())
     }
 
+    /// 锁住母任务行后读取换入日志，与登记待换入文件的事务串行。
+    async fn guard_http_partial_path(
+        &self,
+        tx: &mut sqlx::Transaction<'static, Any>,
+        task_id: &str,
+    ) -> Result<(), DbError> {
+        if self.backend == Backend::Postgres {
+            sqlx::query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE")
+                .bind(task_id)
+                .fetch_one(&mut **tx)
+                .await?;
+        }
+        let pending: Option<String> =
+            sqlx::query_scalar("SELECT destination FROM http_partial_swaps WHERE task_id = $1")
+                .bind(task_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+        if pending.is_some() {
+            return Err(DbError::HttpPartialSwapPending);
+        }
+        Ok(())
+    }
+
     /// 多条目清单裂变为任务组（外部无 UI 入口的自动裂变多条目分支，D6）：
     /// 单事务内建组行 + 改写母任务 + 批量插入兄弟任务（复制母行的队列/代理/
     /// TLS 策略/分段数/resolver 插件绑定/请求上下文列），失败整体回滚
@@ -5821,9 +6098,11 @@ impl Db {
     /// 调用方据此按 status=4 兜底，见 `on_resolve_ready`）。
     pub async fn fission_into_group(&self, spec: &FissionSpec) -> Result<(), DbError> {
         let mut tx = self.begin_write().await?;
+        self.guard_http_partial_path(&mut tx, &spec.mother_task_id)
+            .await?;
         let row = sqlx::query(
             "SELECT url, proxy_url, queue_id, ignore_tls_errors, segments, resolver_plugin_id, \
-             cookies, referrer, extra_headers, queue_order FROM tasks WHERE id = $1",
+             cookies, referrer, extra_headers, queue_order, browser_original_url FROM tasks WHERE id = $1",
         )
         .bind(&spec.mother_task_id)
         .fetch_one(&mut *tx)
@@ -5837,6 +6116,7 @@ impl Db {
         let cookies: String = row.try_get("cookies").unwrap_or_default();
         let referrer: String = row.try_get("referrer").unwrap_or_default();
         let extra_headers: String = row.try_get("extra_headers").unwrap_or_default();
+        let browser_original_url: Option<String> = row.try_get("browser_original_url")?;
         let base_order: i32 = row.try_get("queue_order").unwrap_or(0);
 
         let now = chrono_now();
@@ -5854,7 +6134,7 @@ impl Db {
 
         // 母任务成为组成员：组以基准目录为根、成员保持组内结构，不再按分类路由。
         sqlx::query(
-            "UPDATE tasks SET group_id = $1, resolver_item = $2, file_name = $3, save_dir = $4, \
+            "UPDATE tasks SET group_id = $1, resolver_item = $2, resolver_multi_only = 1, file_name = $3, save_dir = $4, \
              total_bytes = $5, checksum = '', status = $6, category_route = '' WHERE id = $7",
         )
         .bind(&spec.group_id)
@@ -5872,8 +6152,8 @@ impl Db {
             sqlx::query(
                 "INSERT INTO tasks (id, url, file_name, save_dir, status, segments, total_bytes, \
                  created_at, proxy_url, queue_id, checksum, ignore_tls_errors, queue_order, \
-                 group_id, resolver_item, resolver_plugin_id, cookies, referrer, extra_headers) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '', $11, $12, $13, $14, $15, $16, $17, $18)",
+                 group_id, resolver_item, resolver_plugin_id, cookies, referrer, extra_headers, browser_original_url, resolver_multi_only) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '', $11, $12, $13, $14, $15, $16, $17, $18, $19, 1)",
             )
             .bind(&sib.id)
             .bind(&url)
@@ -5893,6 +6173,7 @@ impl Db {
             .bind(&cookies)
             .bind(&referrer)
             .bind(&extra_headers)
+            .bind(&browser_original_url)
             .execute(&mut *tx)
             .await?;
         }
@@ -6493,14 +6774,68 @@ impl Db {
     /// 分段/进度行（`task_segments` 按 `task_id` 索引，与 `url` 无关）。续传时由
     /// [`Self::settle_source_change`] 决定已下进度能否沿用。用户换上的是普通链接：同时
     /// 清掉浏览器接管时记录的非 GET 方法（`request_method`），新地址按 GET 续传。
-    pub async fn update_task_url(&self, task_id: &str, url: &str) -> Result<(), DbError> {
-        sqlx::query(
-            "UPDATE tasks SET url = $1, source_changed = 1, request_method = '' WHERE id = $2",
+    /// 清除旧首跳；只有新地址仍由原解析器处理时才保留该解析器选中的条目。
+    pub async fn update_task_url(
+        &self,
+        task_id: &str,
+        previous_url: &str,
+        url: &str,
+        replacement_resolver: Option<(&str, bool)>,
+    ) -> Result<(), DbError> {
+        let changes_origin = !reqwest::Url::parse(previous_url)
+            .ok()
+            .zip(reqwest::Url::parse(url).ok())
+            .is_some_and(|(old, new)| crate::credential_scope::same_origin(&old, &new));
+        let mut tx = self.begin_write().await?;
+        let mut edit_properties = None;
+        if changes_origin {
+            let raw: String = sqlx::query_scalar("SELECT edit_properties FROM tasks WHERE id = $1")
+                .bind(task_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            let mut properties: crate::task_edit::TaskProperties = serde_json::from_str(&raw)
+                .map_err(|error| DbError::InvalidConfig(format!("task properties: {error}")))?;
+            if !properties.credential_ref.is_empty() || !properties.auth_ref.is_empty() {
+                if let Some(key) =
+                    crate::task_edit::private_profile_key(task_id, &properties.credential_ref)
+                {
+                    sqlx::query("DELETE FROM config WHERE key = $1")
+                        .bind(key)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                properties.credential_ref.clear();
+                properties.auth_ref.clear();
+                edit_properties = Some(serde_json::to_string(&properties).map_err(|error| {
+                    DbError::InvalidConfig(format!("task properties: {error}"))
+                })?);
+            }
+        }
+        let updated = sqlx::query(
+            "UPDATE tasks SET url = $1, source_changed = 1, request_method = '', \
+             http_checkpoint_non_get = CASE WHEN http_checkpoint_non_get < 0 AND request_method <> '' THEN 1 ELSE http_checkpoint_non_get END, \
+             cookies = CASE WHEN $3 = 1 THEN '' ELSE cookies END, \
+             referrer = CASE WHEN $3 = 1 THEN '' ELSE referrer END, \
+             extra_headers = CASE WHEN $3 = 1 THEN '' ELSE extra_headers END, \
+             resolver_plugin_id = CASE WHEN browser_original_url IS NULL THEN resolver_plugin_id ELSE COALESCE($4, '') END, \
+             resolver_item = CASE WHEN browser_original_url IS NULL OR resolver_plugin_id = NULLIF($4, '') THEN resolver_item ELSE '' END, \
+             resolver_choice_pending = CASE WHEN browser_original_url IS NULL THEN resolver_choice_pending ELSE $5 END, \
+             edit_properties = COALESCE($6, edit_properties), browser_original_url = NULL \
+             WHERE id = $2 AND url = $7",
         )
         .bind(url)
         .bind(task_id)
-        .execute(&self.pool)
+        .bind(i32::from(changes_origin))
+        .bind(replacement_resolver.map(|(identity, _)| identity))
+        .bind(i32::from(replacement_resolver.is_some_and(|(_, pending)| pending)))
+        .bind(edit_properties)
+        .bind(previous_url)
+        .execute(&mut *tx)
         .await?;
+        if updated.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -6904,12 +7239,15 @@ mod tests {
                 .await
                 .expect("segments");
         }
-        db.update_task_url("swapped", "http://example.com/other.bin")
-            .await
-            .expect("swap url");
-        db.update_task_url("same", "http://cdn.example.com/file.bin?sig=new")
-            .await
-            .expect("refresh url");
+        for (id, url) in [
+            ("swapped", "http://example.com/other.bin"),
+            ("same", "http://cdn.example.com/file.bin?sig=new"),
+        ] {
+            let previous_url = db.load_task_by_id(id).await.unwrap().unwrap().url;
+            db.update_task_url(id, &previous_url, url, None)
+                .await
+                .expect("swap url");
+        }
 
         // 新文件只大 1 KB：在 CDN 漂移容差内，换源后仍必须判为另一个文件。
         assert!(
@@ -7795,7 +8133,7 @@ mod tests {
         .await
         .expect("insert task");
 
-        db.rewrite_task_for_item("t1", "/tmp/group/sub", "item.mp4", 12345, "")
+        db.rewrite_task_for_item("t1", "/tmp/group/sub", "item.mp4", 12345, "", "item-1")
             .await
             .expect("rewrite");
 
@@ -7808,6 +8146,7 @@ mod tests {
         assert_eq!(task.file_name, "item.mp4");
         assert_eq!(task.total_bytes, 12345);
         assert_eq!(task.checksum, "");
+        assert_eq!(db.get_task_resolver_item("t1").await.unwrap(), "item-1");
         close_test_db(&db, dir).await;
     }
 
@@ -10768,6 +11107,38 @@ mod tests {
             queue_id,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn browser_original_url_is_stored_separately_from_download_url() {
+        let (db, dir) = open_test_db().await;
+        let mut row = new_row("redirect", "q");
+        let original = "https://origin.test/download?id=9";
+        row.browser_original_url = Some(original);
+        let tasks = db
+            .insert_new_tasks(&[row, new_row("direct", "q")], None)
+            .await
+            .expect("insert");
+        assert_eq!(tasks[0].url, "http://example.test/a.bin");
+        assert!(tasks[0].origin_url.is_empty());
+        db.pool.close().await;
+        let db = Db::open(&dir).await.expect("reopen");
+        assert_eq!(
+            db.browser_original_url("redirect")
+                .await
+                .expect("read")
+                .as_deref(),
+            Some(original)
+        );
+        assert_eq!(db.browser_original_url("direct").await.expect("read"), None);
+        db.delete_task("redirect").await.expect("delete");
+        assert_eq!(
+            db.browser_original_url("redirect")
+                .await
+                .expect("read deleted"),
+            None
+        );
+        close_test_db(&db, dir).await;
     }
 
     #[tokio::test]

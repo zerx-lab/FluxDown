@@ -9,7 +9,7 @@
 //! 下载 client 因此一律 `redirect::Policy::none()`，由 [`HttpRequest::send`] 跟随：
 //! - 每一跳按 [`crate::credential_scope`] 对锚点重新判定 Cookie / Authorization /
 //!   Referer，按站点请求头（插件 `originHeaders`）按该跳 URL 重新匹配；没有原始
-//!   Referer 时以上一跳 URL 作 Referer（与浏览器一致）；
+//!   Referer 适用时，仅在同源跳转中以上一跳 URL 作 Referer；
 //! - 捕获的 Cookie 只与**本条跳转链内**服务器下发的同站 Cookie 按名合并（新值优先）；
 //!   jar 跨任务、跨刷新的旧值从不覆盖捕获值；
 //! - 方法与请求体按 Fetch 规范改写：301 / 302 的 POST 与 303 的非 HEAD 改为无体 GET，
@@ -141,7 +141,7 @@ impl<'s> HttpRequest<'s> {
                 None => None,
             };
             let client = routed.as_ref().unwrap_or(&self.client);
-            let resp = self.hop(client, &hop).send().await?;
+            let resp = self.hop(client, &hop)?.send().await?;
             let status = resp.status();
             if !is_redirect(status) {
                 return Ok(resp);
@@ -202,12 +202,13 @@ impl<'s> HttpRequest<'s> {
                 deadline: None,
             },
         )
+        .unwrap()
         .build()
         .unwrap()
     }
 
     /// 构造一跳。
-    fn hop(&self, client: &Client, hop: &Hop<'_>) -> RequestBuilder {
+    fn hop(&self, client: &Client, hop: &Hop<'_>) -> Result<RequestBuilder, DownloadError> {
         let Hop {
             url,
             method,
@@ -218,6 +219,23 @@ impl<'s> HttpRequest<'s> {
             deadline,
         } = *hop;
         let spec = self.spec;
+        let browser_origin = spec.browser_request_origin.as_deref();
+        let request_headers_apply =
+            browser_origin.is_none_or(|origin| credential_scope::same_origin(origin, url));
+        let anchor = browser_origin.or(anchor);
+        let authorized = anchor.is_some_and(|a| credential_scope::authorization_applies(a, url));
+        let sends_extra_header = |name: &str| {
+            !(name.eq_ignore_ascii_case("cookie")
+                || name.eq_ignore_ascii_case("referer")
+                || (!keeps_body && is_body_header(name)))
+                && match spec.patched_header_origins.get(name) {
+                    Some(origin) => credential_scope::same_origin(origin, url),
+                    None => {
+                        request_headers_apply
+                            && (authorized || !credential_scope::is_authorization_header(name))
+                    }
+                }
+        };
         let mut req = client.request(method.clone(), url.clone());
         let defaults = spec
             .site_request_headers
@@ -230,10 +248,11 @@ impl<'s> HttpRequest<'s> {
                 if name != REFERER
                     && !(spec.explicit_user_agent && key == "user-agent")
                     && (keeps_body || !is_body_header(key))
-                    && !spec
-                        .extra_headers
-                        .keys()
-                        .any(|k| k.eq_ignore_ascii_case(key))
+                    && !spec.extra_headers.iter().any(|(name, value)| {
+                        name.eq_ignore_ascii_case(key)
+                            && sends_extra_header(name)
+                            && reqwest::header::HeaderValue::from_str(value).is_ok()
+                    })
                     && !self
                         .headers
                         .iter()
@@ -244,8 +263,19 @@ impl<'s> HttpRequest<'s> {
             }
         }
 
-        let captured = header_value(spec, "cookie").unwrap_or(&spec.cookies).trim();
-        if !captured.is_empty() && anchor.is_some_and(|a| credential_scope::cookies_apply(a, url)) {
+        let (captured, patched_cookie_origin) = match extra_header(spec, "cookie") {
+            Some((name, value)) => (value, spec.patched_header_origins.get(name)),
+            None => (&*spec.cookies, spec.patched_cookies_origin.as_ref()),
+        };
+        let captured = captured.trim();
+        let cookie_applies = match patched_cookie_origin {
+            Some(origin) => credential_scope::same_origin(origin, url),
+            None => {
+                request_headers_apply
+                    && anchor.is_some_and(|a| credential_scope::cookies_apply(a, url))
+            }
+        };
+        if !captured.is_empty() && cookie_applies {
             // 手动 Cookie 头会让 reqwest 跳过 jar：并入本链内下发、作用于本跳的 Cookie。
             let fresh = learned
                 .iter()
@@ -259,7 +289,17 @@ impl<'s> HttpRequest<'s> {
             );
         }
 
-        let referer = header_value(spec, "referer").unwrap_or(&spec.referrer);
+        let (referer, patched_referrer_origin) = match extra_header(spec, "referer") {
+            Some((name, value)) => (value, spec.patched_header_origins.get(name)),
+            None => (&*spec.referrer, spec.patched_referrer_origin.as_ref()),
+        };
+        let referer = if patched_referrer_origin.map_or(request_headers_apply, |origin| {
+            credential_scope::same_origin(origin, url)
+        }) {
+            referer
+        } else {
+            ""
+        };
         if crate::downloader::is_valid_referrer(referer) {
             if credential_scope::referer_applies(referer, url) {
                 req = req.header(REFERER, referer.trim());
@@ -271,25 +311,24 @@ impl<'s> HttpRequest<'s> {
             {
                 req = req.header(REFERER, value.clone());
             }
-        } else if let Some(previous) = previous {
-            // 无原始来源页时与浏览器 / 原 reqwest 一致：以上一跳 URL 作 Referer。
+        } else if let Some(previous) = previous
+            && credential_scope::same_origin(previous, url)
+        {
+            // 派生来源只发给同源目标，避免跨源泄漏签名路径或查询参数。
             let mut referer = previous.clone();
             referer.set_fragment(None);
-            if referer.set_username("").is_ok()
-                && referer.set_password(None).is_ok()
-                && credential_scope::referer_applies(referer.as_str(), url)
-            {
+            if referer.set_username("").is_ok() && referer.set_password(None).is_ok() {
                 req = req.header(REFERER, referer.as_str());
             }
         }
 
-        let authorized = anchor.is_some_and(|a| credential_scope::authorization_applies(a, url));
-        req = crate::downloader::apply_extra_headers_where(req, &spec.extra_headers, |name| {
-            !(name.eq_ignore_ascii_case("cookie")
-                || name.eq_ignore_ascii_case("referer")
-                || (!authorized && credential_scope::is_authorization_header(name))
-                || (!keeps_body && is_body_header(name)))
-        });
+        if request_headers_apply || !spec.patched_header_origins.is_empty() {
+            req = crate::downloader::apply_extra_headers_where(
+                req,
+                &spec.extra_headers,
+                sends_extra_header,
+            );
+        }
         req = crate::downloader::apply_origin_headers(req, url.as_str(), &spec.origin_headers);
 
         if keeps_body
@@ -297,6 +336,15 @@ impl<'s> HttpRequest<'s> {
             && *method != Method::HEAD
             && let Some(body) = &spec.body
         {
+            if spec
+                .captured_body_origin
+                .as_ref()
+                .is_some_and(|origin| !credential_scope::same_origin(origin, url))
+            {
+                return Err(DownloadError::Other(
+                    RequestSpec::CAPTURED_BODY_ORIGIN_MISMATCH.to_owned(),
+                ));
+            }
             req = attach_body(req, body);
         }
         for (name, value) in &self.headers {
@@ -305,7 +353,7 @@ impl<'s> HttpRequest<'s> {
         if let Some(deadline) = deadline {
             req = req.timeout(deadline.saturating_duration_since(Instant::now()));
         }
-        req
+        Ok(req)
     }
 }
 
@@ -338,12 +386,12 @@ fn set_cookie_pairs(resp: &Response) -> impl Iterator<Item = String> + '_ {
         .map(str::to_owned)
 }
 
-/// `extra_headers` 里名为 `name`（不分大小写）的值：扩展捕获的同名头覆盖 spec 字段。
-fn header_value<'a>(spec: &'a RequestSpec, name: &str) -> Option<&'a str> {
+/// `extra_headers` 里的非空同名头（不分大小写）覆盖 spec 字段。
+fn extra_header<'a>(spec: &'a RequestSpec, name: &str) -> Option<(&'a str, &'a str)> {
     spec.extra_headers
         .iter()
         .find(|(key, value)| key.eq_ignore_ascii_case(name) && !value.trim().is_empty())
-        .map(|(_, value)| value.as_str())
+        .map(|(key, value)| (key.as_str(), value.as_str()))
 }
 
 /// 改为无体 GET 后不再适用的请求体描述头（Fetch 规范 request-body-header name）。
@@ -434,8 +482,8 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{MAX_REDIRECTS, configure_download_client};
-    use crate::downloader::{RequestBodyDecoded, RequestSpec, build_request};
+    use super::{Hop, MAX_REDIRECTS, configure_download_client};
+    use crate::downloader::{DownloadError, RequestBodyDecoded, RequestSpec, build_request};
 
     /// 服务端看到的一次请求（头名小写）。
     #[derive(Clone, Debug)]
@@ -456,15 +504,17 @@ mod tests {
     type Log = Arc<Mutex<Vec<Seen>>>;
 
     /// 每个连接只处理一个请求（`Connection: close`）。`route` 返回完整的响应报文。
-    async fn serve(route: fn(&Seen, u16) -> String) -> (u16, Log) {
+    async fn serve(route: impl Fn(&Seen, u16) -> String + Send + Sync + 'static) -> (u16, Log) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let log: Log = Arc::default();
         let seen_log = Arc::clone(&log);
+        let route = Arc::new(route);
         tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let log = Arc::clone(&seen_log);
+                let route = Arc::clone(&route);
                 tokio::spawn(async move {
                     let mut raw = Vec::new();
                     let mut buf = [0u8; 4096];
@@ -529,10 +579,16 @@ mod tests {
         let (port, log) = serve(route).await;
         let client = client(port, &["files.rules.test", "cdn.rules.test"]);
         let origin = format!("http://files.rules.test:{port}");
-        let raw = serde_json::json!([{
-            "origin": origin,
-            "headers": {"Referer": "http://source.rules.test/page", "X-Mode": "default"}
-        }]);
+        let raw = serde_json::json!([
+            {
+                "origin": origin,
+                "headers": {"Referer": "http://source.rules.test/page", "X-Mode": "default"}
+            },
+            {
+                "origin": format!("http://cdn.rules.test:{port}"),
+                "headers": {"X-Mode": "cdn-default"}
+            }
+        ]);
         let rules =
             Arc::new(SiteRequestHeaders::parse(&raw.to_string()).map_err(anyhow::Error::msg)?);
         let mut spec = RequestSpec {
@@ -562,6 +618,16 @@ mod tests {
         .send()
         .await?
         .error_for_status()?;
+        spec.browser_request_origin = Some(Arc::new(reqwest::Url::parse(&origin)?));
+        build_request(
+            &client,
+            &format!("{origin}/redirect"),
+            reqwest::Method::GET,
+            &spec,
+        )
+        .send()
+        .await?
+        .error_for_status()?;
 
         let seen = hops(&log);
         for hop in &seen[..2] {
@@ -569,16 +635,17 @@ mod tests {
             assert_eq!(hop.header("x-mode"), Some("default"));
         }
         assert_eq!(seen[2].host, "cdn.rules.test");
-        assert_eq!(
-            seen[2].header("referer"),
-            Some(format!("{origin}/redirect").as_str())
-        );
-        assert_eq!(seen[2].header("x-mode"), None);
+        assert_eq!(seen[2].header("referer"), None);
+        assert_eq!(seen[2].header("x-mode"), Some("cdn-default"));
         assert_eq!(
             seen[3].header("referer"),
             Some("http://source.rules.test/explicit")
         );
         assert_eq!(seen[3].header("x-mode"), Some("explicit"));
+        assert_eq!(seen[4].header("x-mode"), Some("explicit"));
+        assert_eq!(seen[5].host, "cdn.rules.test");
+        assert_eq!(seen[5].header("referer"), None);
+        assert_eq!(seen[5].header("x-mode"), Some("cdn-default"));
         Ok(())
     }
 
@@ -669,6 +736,313 @@ mod tests {
         assert_eq!(evil.header("authorization"), None);
     }
 
+    #[tokio::test]
+    async fn prepare_scopes_explicit_headers_to_the_new_port() {
+        use crate::intercept::{ProtocolKind, RequestPatch, RequestTarget, apply_request_patch};
+
+        let (target_port, target_log) = serve(|_, _| response("200 OK", "", "")).await;
+        let (port, log) = serve(move |seen, _| match seen.path.as_str() {
+            "/prepared?token=signed" => redirect("307 Temporary Redirect", "/same-port", ""),
+            "/same-port" => redirect("303 See Other", "/without-body?token=signed", ""),
+            "/without-body?token=signed" => redirect(
+                "302 Found",
+                &format!("http://main.prepared.test:{target_port}/file"),
+                "",
+            ),
+            _ => response("404 Not Found", "", ""),
+        })
+        .await;
+        let client = client(port, &["main.prepared.test"]);
+        let mut url = "http://main.prepared.test:1/captured".to_owned();
+        let mut spec = RequestSpec {
+            browser_request_origin: Some(Arc::new(reqwest::Url::parse(&url).unwrap())),
+            cookies: "sid=captured".to_owned(),
+            referrer: "http://captured.prepared.test/page".to_owned(),
+            extra_headers: [
+                ("Authorization".to_owned(), "Bearer captured".to_owned()),
+                ("X-Secret".to_owned(), "captured".to_owned()),
+                ("X-Captured".to_owned(), "inherited".to_owned()),
+            ]
+            .into(),
+            ..RequestSpec::empty_get()
+        };
+        let apply = |url: &mut String, spec: &mut RequestSpec, patch: RequestPatch| {
+            apply_request_patch(
+                &mut RequestTarget {
+                    url,
+                    spec,
+                    file_name: None,
+                    segment_count: None,
+                    connection_cap: None,
+                    hint_file_size: None,
+                    range_verified: None,
+                    is_resume: false,
+                    kind: ProtocolKind::Http,
+                    has_audio_track: false,
+                },
+                &patch,
+            )
+            .unwrap();
+        };
+        apply(
+            &mut url,
+            &mut spec,
+            RequestPatch {
+                url: Some(format!(
+                    "http://main.prepared.test:{port}/prepared?token=signed"
+                )),
+                cookies: Some("sid=prepared".to_owned()),
+                method: Some("POST".to_owned()),
+                body: Some(crate::downloader::CapturedRequestBody::Raw {
+                    bytes_b64: "cHJlcGFyZWQ=".to_owned(),
+                    content_type: None,
+                }),
+                referrer: Some("http://source.prepared.test/explicit".to_owned()),
+                user_agent: Some("Prepared-UA".to_owned()),
+                set_headers: Some(
+                    [
+                        ("authorization".to_owned(), "Bearer prepared".to_owned()),
+                        ("X-Stage".to_owned(), "prepared".to_owned()),
+                        (
+                            "Content-Type".to_owned(),
+                            "application/octet-stream".to_owned(),
+                        ),
+                    ]
+                    .into(),
+                ),
+                ..RequestPatch::default()
+            },
+        );
+        let original = build_request(
+            &client,
+            "http://main.prepared.test:1/captured",
+            reqwest::Method::GET,
+            &spec,
+        )
+        .first_hop();
+        assert_eq!(original.headers()["x-captured"], "inherited");
+        assert!(!original.headers().contains_key("x-stage"));
+
+        build_request(&client, &url, spec.method.clone(), &spec)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let seen = hops(&log);
+        assert_eq!(seen.len(), 3);
+        for hop in &seen[..2] {
+            assert_eq!(hop.method, "POST");
+            assert_eq!(hop.body, "prepared");
+            assert_eq!(hop.header("content-type"), Some("application/octet-stream"));
+        }
+        assert_eq!(seen[2].method, "GET");
+        assert!(seen[2].body.is_empty());
+        assert_eq!(seen[2].header("content-type"), None);
+        for hop in &seen {
+            assert_eq!(hop.header("x-stage"), Some("prepared"));
+            assert_eq!(
+                hop.header("referer"),
+                Some("http://source.prepared.test/explicit")
+            );
+            assert_eq!(hop.header("user-agent"), Some("Prepared-UA"));
+            assert_eq!(hop.header("authorization"), Some("Bearer prepared"));
+            assert_eq!(hop.header("cookie"), Some("sid=prepared"));
+        }
+        let target_seen = hops(&target_log);
+        assert_eq!(target_seen.len(), 1);
+        let off_origin = &target_seen[0];
+        assert_eq!(off_origin.path, "/file");
+        for name in ["authorization", "cookie", "x-stage", "content-type"] {
+            assert_eq!(off_origin.header(name), None, "{name}");
+        }
+        assert_ne!(off_origin.header("user-agent"), Some("Prepared-UA"));
+        assert_eq!(off_origin.header("referer"), None);
+        for hop in seen.iter().chain(&target_seen) {
+            assert_eq!(hop.header("x-secret"), None);
+            assert_eq!(hop.header("x-captured"), None);
+        }
+
+        let prepared_url = url.clone();
+        let assert_referer = |spec: &RequestSpec, url: &str, expected: Option<&str>| {
+            let req = build_request(&client, url, reqwest::Method::GET, spec).first_hop();
+            assert_eq!(
+                req.headers()
+                    .get("referer")
+                    .map(|value| value.to_str().unwrap()),
+                expected,
+                "{url}",
+            );
+        };
+        apply(
+            &mut url,
+            &mut spec,
+            RequestPatch {
+                url: Some("http://main.prepared.test:2/updated".to_owned()),
+                set_headers: Some(
+                    [(
+                        "rEfErEr".to_owned(),
+                        "http://source.prepared.test/override".to_owned(),
+                    )]
+                    .into(),
+                ),
+                ..RequestPatch::default()
+            },
+        );
+        assert_referer(&spec, &url, Some("http://source.prepared.test/override"));
+        assert_referer(&spec, &prepared_url, None);
+        apply(
+            &mut url,
+            &mut spec,
+            RequestPatch {
+                set_headers: Some([("Referer".to_owned(), String::new())].into()),
+                ..RequestPatch::default()
+            },
+        );
+        assert_referer(&spec, &url, None);
+        assert_referer(
+            &spec,
+            &prepared_url,
+            Some("http://source.prepared.test/explicit"),
+        );
+    }
+
+    #[test]
+    fn cookie_patch_precedence_and_clear_preserve_origin_scope() {
+        use crate::intercept::{ProtocolKind, RequestPatch, RequestTarget, apply_request_patch};
+
+        let captured = "http://patch-cookie.test:8001/captured";
+        let prepared = "http://patch-cookie.test:8002/prepared";
+        let refreshed = "http://patch-cookie.test:8003/refreshed";
+        let mut url = captured.to_owned();
+        let mut file_name = "old.bin".to_owned();
+        let mut spec = RequestSpec {
+            browser_request_origin: Some(Arc::new(reqwest::Url::parse(captured).unwrap())),
+            cookies: "sid=captured".to_owned(),
+            extra_headers: [("COOKIE".to_owned(), "sid=captured-header".to_owned())].into(),
+            ..RequestSpec::empty_get()
+        };
+        let client = reqwest::Client::new();
+        let assert_cookie = |spec: &RequestSpec, url: &str, expected: Option<&str>| {
+            let request = build_request(&client, url, reqwest::Method::GET, spec).first_hop();
+            assert_eq!(
+                request.headers().get("cookie").map(|v| v.to_str().unwrap()),
+                expected,
+                "{url}",
+            );
+        };
+        let apply = |url: &mut String,
+                     spec: &mut RequestSpec,
+                     file_name: Option<&mut String>,
+                     patch: RequestPatch| {
+            apply_request_patch(
+                &mut RequestTarget {
+                    url,
+                    spec,
+                    file_name,
+                    segment_count: None,
+                    connection_cap: None,
+                    hint_file_size: None,
+                    range_verified: None,
+                    is_resume: false,
+                    kind: ProtocolKind::Http,
+                    has_audio_track: false,
+                },
+                &patch,
+            )
+            .unwrap()
+        };
+        assert_cookie(&spec, captured, Some("sid=captured-header"));
+        apply(
+            &mut url,
+            &mut spec,
+            Some(&mut file_name),
+            RequestPatch {
+                url: Some(prepared.to_owned()),
+                file_name: Some("new.bin".to_owned()),
+                ..RequestPatch::default()
+            },
+        );
+        assert_eq!(file_name, "new.bin");
+        assert_cookie(&spec, &url, None);
+        assert_cookie(&spec, captured, Some("sid=captured-header"));
+
+        apply(
+            &mut url,
+            &mut spec,
+            None,
+            RequestPatch {
+                cookies: Some("sid=field".to_owned()),
+                remove_headers: Some(vec!["cOoKiE".to_owned()]),
+                set_headers: Some([("CoOkIe".to_owned(), "sid=prepared".to_owned())].into()),
+                ..RequestPatch::default()
+            },
+        );
+        assert_cookie(&spec, prepared, Some("sid=prepared"));
+        assert_cookie(&spec, captured, None);
+
+        apply(
+            &mut url,
+            &mut spec,
+            None,
+            RequestPatch {
+                url: Some(refreshed.to_owned()),
+                set_headers: Some([("cookie".to_owned(), "sid=refreshed".to_owned())].into()),
+                ..RequestPatch::default()
+            },
+        );
+        assert_cookie(&spec, &url, Some("sid=refreshed"));
+        assert_cookie(&spec, prepared, None);
+
+        apply(
+            &mut url,
+            &mut spec,
+            Some(&mut file_name),
+            RequestPatch {
+                file_name: Some("renamed.bin".to_owned()),
+                ..RequestPatch::default()
+            },
+        );
+        assert_eq!(file_name, "renamed.bin");
+        assert_cookie(&spec, &url, Some("sid=refreshed"));
+        assert_cookie(&spec, prepared, None);
+
+        apply(
+            &mut url,
+            &mut spec,
+            None,
+            RequestPatch {
+                remove_headers: Some(vec!["cOoKiE".to_owned()]),
+                ..RequestPatch::default()
+            },
+        );
+        assert_cookie(&spec, &url, None);
+
+        apply(
+            &mut url,
+            &mut spec,
+            None,
+            RequestPatch {
+                cookies: Some("sid=field".to_owned()),
+                ..RequestPatch::default()
+            },
+        );
+        assert_cookie(&spec, &url, Some("sid=field"));
+
+        apply(
+            &mut url,
+            &mut spec,
+            None,
+            RequestPatch {
+                cookies: Some(String::new()),
+                ..RequestPatch::default()
+            },
+        );
+        assert_cookie(&spec, &url, None);
+        assert_cookie(&spec, captured, None);
+    }
+
     /// 302 里 `Set-Cookie` 下发的值要和捕获的 Cookie 一起发往下一跳（同名以新值为准）。
     #[tokio::test]
     async fn cookies_set_during_redirect_merge_with_captured() {
@@ -731,6 +1105,41 @@ mod tests {
         assert_eq!(after_307.body, "k=v");
     }
 
+    #[tokio::test]
+    async fn captured_body_cannot_be_attached_to_a_different_origin() {
+        let client = reqwest::Client::new();
+        let capture = "https://form.method.test/submit";
+        let mut spec = RequestSpec {
+            method: reqwest::Method::POST,
+            body: Some(RequestBodyDecoded::Urlencoded("k=v".to_owned())),
+            ..RequestSpec::empty_get()
+        };
+        spec.bind_captured_body(capture);
+        let request = build_request(&client, capture, reqwest::Method::POST, &spec);
+        let url = reqwest::Url::parse("https://form.method.test:8443/file").unwrap();
+        let hop = Hop {
+            url: &url,
+            method: &reqwest::Method::POST,
+            keeps_body: true,
+            anchor: None,
+            previous: None,
+            learned: &[],
+            deadline: None,
+        };
+        assert!(matches!(
+            request.hop(&client, &hop),
+            Err(DownloadError::Other(message))
+                if message == RequestSpec::CAPTURED_BODY_ORIGIN_MISMATCH
+        ));
+        let get = Hop {
+            method: &reqwest::Method::GET,
+            keeps_body: false,
+            ..hop
+        };
+        let get = request.hop(&client, &get).unwrap().build().unwrap();
+        assert!(get.body().is_none());
+    }
+
     /// 重定向环在上限处、跳往非 http(s) 地址时都报错，绝不把 3xx 交给调用方当成数据响应。
     #[tokio::test]
     async fn unfollowable_redirects_are_errors() {
@@ -758,13 +1167,13 @@ mod tests {
     }
 
     /// 跨请求、跨任务时捕获（或插件刷新）的 Cookie 优先：先前响应下发的同名旧值不得盖掉它；
-    /// 没有原始 Referer 时重定向后一跳以上一跳 URL 作 Referer。
+    /// 没有原始 Referer 时，同源跳转保留上一跳的路径和查询参数。
     #[tokio::test]
     async fn captured_cookies_win_across_requests_and_referer_falls_back() {
         fn route(seen: &Seen, _: u16) -> String {
             match seen.path.as_str() {
                 "/login" => response("200 OK", "Set-Cookie: sid=old; Path=/\r\n", ""),
-                "/dl" => redirect("302 Found", "/file", ""),
+                "/dl?token=signed" => redirect("302 Found", "/file", ""),
                 _ => response("200 OK", "", "ok"),
             }
         }
@@ -788,13 +1197,14 @@ mod tests {
             cookies: "sid=fresh".to_string(),
             ..RequestSpec::empty_get()
         };
-        build_request(&client, &format!("{base}/dl"), reqwest::Method::GET, &fresh)
+        let signed_url = format!("{base}/dl?token=signed");
+        build_request(&client, &signed_url, reqwest::Method::GET, &fresh)
             .send()
             .await
             .unwrap();
         let seen = hops(&log);
         let file = &seen[2];
         assert_eq!(file.header("cookie"), Some("sid=fresh"));
-        assert_eq!(file.header("referer"), Some(format!("{base}/dl").as_str()));
+        assert_eq!(file.header("referer"), Some(signed_url.as_str()));
     }
 }

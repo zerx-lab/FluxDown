@@ -1,13 +1,20 @@
 /**
  * 第一层：webRequest 缓存。
  * - 请求头（Cookie / Authorization 等）按 URL 缓存 60 s，供发送时携带认证信息；
- * - 导航请求的 method + body（form-POST 触发的下载）按 URL 缓存，供一比一回放。
+ * - 导航请求按 requestId 保留各跳，供浏览器下载关联和回放。
  */
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { logWarn } from "@/utils/error-log";
-import { carryAcrossRedirect, recordCapturedRequest } from "./request-record";
-import type { CapturedBody, RequestRecordCache } from "./request-record";
+import {
+  carryAcrossRedirect,
+  completeRequest,
+  networkRequestUrl,
+  observeRequestHop,
+  recordCapturedRequest,
+  RequestRecordCache,
+} from "./request-record";
+import type { CapturedBody, RequestAuth } from "./request-record";
 
 // 请求头缓存（Cookie / Authorization）；兼作「该 URL 确有网络请求」的证据（见 sawNetworkRequest）。
 export const requestHeaderCache = new Map<
@@ -15,7 +22,7 @@ export const requestHeaderCache = new Map<
   { cookies: string; headers: Record<string, string>; ts: number; navigationPreload: boolean }
 >();
 
-export const requestRecordCache: RequestRecordCache = new Map();
+export const requestRecordCache = new RequestRecordCache();
 // ArrayBuffer → base64 字符串（chrome.webRequest 抓到的 raw body 是 ArrayBuffer）。
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -29,78 +36,87 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
-// 仅当 method 非 GET 或带有 body 时才有捕获价值——单纯的 GET 请求与现有
-// URL 重发逻辑等价，缓存它会无谓占用内存。
-//
-// OPTIONS 必须排除：跨域下载 API（飞书云盘等）的浏览器 CORS 预检会先对
-// 同一 URL 发一个 OPTIONS，紧随其后的真实 GET 因"无捕获价值"不会写缓存，
-// 于是 OPTIONS 记录留存下来被 lookupRequestRecord 命中，App 端一比一回放
-// OPTIONS → 服务器返回 404/HTML，且非 GET 请求被引擎强制单线程下载。
-// 预检请求本身永远不可能触发下载，捕获它只有害处。
-function shouldCaptureRequest(
-  details: Browser.webRequest.OnBeforeRequestDetails,
-): boolean {
-  if (details.method === "OPTIONS") return false;
-  if (details.method !== "GET" && details.method !== "HEAD") return true;
-  if (details.requestBody && (details.requestBody.formData || details.requestBody.raw)) {
-    return true;
-  }
-  return false;
-}
-
-// 表单 POST 体通常只有几 KB；超过此上限的 raw 体不缓存。
-const MAX_CAPTURED_RAW_BODY_BYTES = 1024 * 1024;
+// 表单 POST 体通常只有几 KB；原始体和解析后的表单使用同一个存储预算。
+const MAX_CAPTURED_BODY_BYTES = 1024 * 1024;
 
 function captureBody(
   details: Browser.webRequest.OnBeforeRequestDetails,
-): CapturedBody | undefined {
+): CapturedBody | undefined | false {
   const body = details.requestBody;
   if (!body) return undefined;
-  if (body.formData && Object.keys(body.formData).length > 0) {
-    const fields: Record<string, string[]> = {};
-    for (const [name, values] of Object.entries(body.formData)) {
-      fields[name] = values.filter((v): v is string => typeof v === "string");
+  if (body.error) return false;
+  if (body.formData) {
+    const fields: Record<string, string[]> = Object.create(null);
+    let remaining = MAX_CAPTURED_BODY_BYTES;
+    for (const name in body.formData) {
+      if (!Object.prototype.hasOwnProperty.call(body.formData, name)) continue;
+      // 除了字符串本身，也为每个字段及值计入固定开销。
+      remaining -= 2 * name.length + 32;
+      if (remaining < 0) return false;
+      const values: string[] = [];
+      const entries = body.formData[name];
+      if (!entries) return false;
+      for (const value of entries) {
+        if (typeof value !== "string") continue;
+        remaining -= 2 * value.length + 16;
+        if (remaining < 0) return false;
+        values.push(value);
+      }
+      fields[name] = values;
     }
-    return { kind: "formData", fields };
+    if (remaining !== MAX_CAPTURED_BODY_BYTES) return { kind: "formData", fields };
   }
   if (body.raw && body.raw.length > 0) {
-    // 只取首块 raw bytes——多块拼接对常见 form-urlencoded / JSON POST 不必要
-    const part = body.raw[0];
-    if (part?.bytes && part.bytes.byteLength <= MAX_CAPTURED_RAW_BODY_BYTES) {
-      return {
-        kind: "raw",
-        bytesB64: arrayBufferToBase64(part.bytes),
-        // chrome.webRequest 不直接暴露 Content-Type，留给后续 header 配对
-      };
+    let size = 0;
+    for (const part of body.raw) {
+      if (!part.bytes) return false; // 浏览器只给出了磁盘文件路径，不能无损回放
+      size += part.bytes.byteLength;
+      if (size > MAX_CAPTURED_BODY_BYTES) return false;
     }
+    if (body.raw.length === 1) {
+      return { kind: "raw", bytesB64: arrayBufferToBase64(body.raw[0].bytes!) };
+    }
+    const combined = new Uint8Array(size);
+    let offset = 0;
+    for (const part of body.raw) {
+      combined.set(new Uint8Array(part.bytes!), offset);
+      offset += part.bytes!.byteLength;
+    }
+    return { kind: "raw", bytesB64: arrayBufferToBase64(combined.buffer) };
   }
   return undefined;
 }
 
-function onBeforeRequestHandler(
-  details: Browser.webRequest.OnBeforeRequestDetails,
-): Browser.webRequest.BlockingResponse | undefined {
-  if (!shouldCaptureRequest(details)) {
-    // 无 body 的 GET 是该 URL 的最新真实事务——清除同 URL 的陈旧非 GET
-    // 记录（如先前的 CORS 预检 OPTIONS 或已过期的 form POST），确保
-    // lookupRequestRecord 不会把旧事务误配给这次 GET 触发的下载。
-    if (details.method === "GET" && requestRecordCache.has(details.url)) {
-      requestRecordCache.delete(details.url);
-    }
-    return undefined;
-  }
-  recordCapturedRequest(requestRecordCache, details.url, details.method, captureBody(details), Date.now());
+function onBeforeRequestHandler(details: Browser.webRequest.OnBeforeRequestDetails): undefined {
+  // OPTIONS 是 CORS 预检，不会生成下载项或参与事务匹配。
+  if (details.method === "OPTIONS") return undefined;
+  // 也记录 GET，区分同一终点上的真实 GET 和 POST。other 只记录元数据：
+  // 它可能是浏览器直接下载，也可能是无需捕获请求体的普通资源。
+  const body = captureBody(details);
+  const bodyUnavailable = body === false ||
+    (details.type === "other" && details.method !== "GET" && details.method !== "HEAD");
+  recordCapturedRequest(
+    requestRecordCache, details.requestId, details.url, details.method, body || undefined,
+    Date.now(), bodyUnavailable,
+  );
   return undefined;
 }
 
 function onBeforeRedirectHandler(details: Browser.webRequest.OnBeforeRedirectDetails): void {
   carryAcrossRedirect(
     requestRecordCache,
+    details.requestId,
     details.url,
     details.redirectUrl,
     details.statusCode,
     Date.now(),
+    details.method,
   );
+}
+
+function onRequestHopObserved(details: { requestId: string; url: string; method: string }): undefined {
+  observeRequestHop(requestRecordCache, details.requestId, details.url, details.method, Date.now());
+  return undefined;
 }
 
 function onSendHeadersHandler(
@@ -121,7 +137,13 @@ function onSendHeadersHandler(
       }
     }
   }
-  requestHeaderCache.set(details.url, { cookies, headers, ts: Date.now(), navigationPreload });
+  const ts = Date.now();
+  const auth = { cookies, headers, ts, navigationPreload };
+  requestHeaderCache.set(details.url, auth);
+  const record = requestRecordCache.get(details.requestId);
+  if (!navigationPreload && record?.url === networkRequestUrl(details.url) && record.method === details.method) {
+    requestRecordCache.set(details.requestId, { ...record, auth, ts });
+  }
 }
 
 /**
@@ -181,11 +203,17 @@ export function extractAuthFromCache(
     (fallbackUrl && fallbackUrl !== url
       ? requestHeaderCache.get(fallbackUrl)
       : undefined);
-  if (!cached) return { cookies: undefined, headers: undefined };
+  return extractRequestAuth(cached);
+}
 
-  const cookies = cached.cookies || undefined;
+export function extractRequestAuth(auth?: RequestAuth): {
+  cookies: string | undefined;
+  headers: Record<string, string> | undefined;
+} {
+  if (!auth) return { cookies: undefined, headers: undefined };
+  const cookies = auth.cookies || undefined;
   const filtered: Record<string, string> = {};
-  for (const [name, value] of Object.entries(cached.headers)) {
+  for (const [name, value] of Object.entries(auth.headers)) {
     if (!SKIP_HEADERS.has(name.toLowerCase())) {
       filtered[name] = value;
     }
@@ -200,9 +228,13 @@ export function installRequestCache(): void {
     // 只有导航（表单 POST 触发下载）才可能产生下载项；XHR/fetch 的请求体
     // （上传分块、埋点）捕获后永远用不上，却要做 O(body) 的复制与 base64。
     browser.webRequest.onBeforeRequest.addListener(
-      onBeforeRequestHandler as any,
+      onBeforeRequestHandler,
       { urls: ["<all_urls>"], types: ["main_frame", "sub_frame"] },
-      ["requestBody"] as any,
+      ["requestBody"],
+    );
+    browser.webRequest.onBeforeRequest.addListener(
+      (details) => onBeforeRequestHandler(details),
+      { urls: ["<all_urls>"], types: ["other"] },
     );
     console.log(
       "[FluxDown] webRequest.onBeforeRequest listener registered (with requestBody)",
@@ -214,33 +246,30 @@ export function installRequestCache(): void {
     );
   }
 
+  const requestRecordFilter: Browser.webRequest.RequestFilter = {
+    urls: ["<all_urls>"],
+    types: ["main_frame", "sub_frame", "other"],
+  };
   try {
-    browser.webRequest.onBeforeRedirect.addListener(onBeforeRedirectHandler, {
-      urls: ["<all_urls>"],
-      types: ["main_frame", "sub_frame"],
-    });
+    browser.webRequest.onBeforeRedirect.addListener(onBeforeRedirectHandler, requestRecordFilter);
   } catch (e) {
     logWarn("[FluxDown] Failed to register onBeforeRedirect listener:", e);
   }
 
-  // requestRecordCache 周期清理（与 requestHeaderCache 同步策略）
-  setInterval(() => {
-    const now = Date.now();
-    for (const [k, rec] of requestRecordCache) {
-      if (now - rec.ts > 60_000) {
-        requestRecordCache.delete(k);
-      }
-    }
-    if (requestRecordCache.size > 500) {
-      const excess = requestRecordCache.size - 400;
-      let deleted = 0;
-      for (const k of requestRecordCache.keys()) {
-        if (deleted >= excess) break;
-        requestRecordCache.delete(k);
-        deleted++;
-      }
-    }
-  }, 30_000);
+  try {
+    browser.webRequest.onCompleted.addListener(
+      (details) => completeRequest(requestRecordCache, details, Date.now()),
+      requestRecordFilter,
+      ["responseHeaders"],
+    );
+    // 下载的交接、取消等也可能发出错误事件，不能据此排除该请求。
+    browser.webRequest.onHeadersReceived.addListener(onRequestHopObserved, requestRecordFilter);
+    browser.webRequest.onErrorOccurred.addListener(onRequestHopObserved, requestRecordFilter);
+  } catch (e) {
+    logWarn("[FluxDown] Failed to register request lifecycle listeners:", e);
+  }
+
+  setInterval(() => requestRecordCache.prune(Date.now()), 30_000);
 
   // 只缓存可能产生下载 / 嗅探资源的请求类型：图片、脚本、样式、字体等占页面请求的绝大多数，
   // 带 extraHeaders 的监听会让浏览器为每个命中的请求多走一次请求头回调，且下载从不经由这些类型。

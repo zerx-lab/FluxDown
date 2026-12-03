@@ -309,6 +309,9 @@ pub struct DaemonCreateTaskParams {
     /// 主名不变；缺省 / 空串 = 无参照。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_hint: Option<String>,
+    /// 浏览器观察到的重定向前下载 URL，仅用于 resolver 输入。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_original_url: Option<String>,
     /// 分类目录路由：调用方未替用户选定保存目录时（外部捕获）携带，引擎据此按初始名与
     /// 下载完成时的最终文件名把产物放进命中分类的目录；`request.saveDir` 为路由未命中时
     /// 的基准目录（空 = daemon 默认）。缺省 = 保存目录即最终目录。
@@ -1897,6 +1900,14 @@ pub struct DownloadRequest {
     /// 空/缺省 = 普通单 URL 下载。
     #[serde(rename = "audioUrl", default)]
     pub audio_url: Option<String>,
+    /// 浏览器观察到的重定向前下载 URL，不作为请求重放目标。
+    #[cfg_attr(feature = "openapi", schema(ignore))]
+    #[serde(
+        rename = "browserOriginalUrl",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub browser_original_url: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2998,6 +3009,10 @@ pub struct CreateGroupRequest {
     /// 组成员清单（不可为空，见本类型文档）。
     #[serde(default)]
     pub items: Vec<GroupItemRequest>,
+    /// 可选的浏览器重定向来源，传递给选中的成员。
+    #[cfg_attr(feature = "openapi", schema(ignore))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_original_url: Option<String>,
 }
 
 /// 创建任务组响应（`POST /api/v1/groups`）。只有一个条目时不建组，直接建普通任务：
@@ -3028,6 +3043,10 @@ pub struct ResolvePreviewRequest {
     pub user_agent: String,
     #[serde(default)]
     pub extra_headers: HashMap<String, String>,
+    /// 可选的浏览器重定向来源，仅用于 resolver 匹配。
+    #[cfg_attr(feature = "openapi", schema(ignore))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_original_url: Option<String>,
 }
 
 /// [`ResolvePreviewRequest`] 的结果。`items` 为空且 `error` 为空 = 插件未

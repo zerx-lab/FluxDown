@@ -94,8 +94,10 @@ pub(crate) fn secret_header(name: &str) -> bool {
     })
 }
 
-fn inline_ref(task: &TaskInfo) -> Option<String> {
-    (!task.properties.credential_ref.is_empty()).then(|| task.properties.credential_ref.clone())
+pub(crate) fn private_profile_key(task_id: &str, reference: &str) -> Option<String> {
+    let (plugin, site) = reference.split_once("::")?;
+    (plugin.strip_prefix("task-")?.strip_suffix("@fluxdown")? == task_id)
+        .then(|| format!("plugin.{plugin}.auth.{site}"))
 }
 
 /// Load the task's own request settings, without expanding another credential reference.
@@ -113,10 +115,22 @@ pub(crate) async fn stored_context(
         serde_json::from_str(&raw)
             .map_err(|_| DbError::InvalidConfig("invalid stored task request headers".into()))?
     };
-    if let Some(reference) = inline_ref(task) {
-        let profile = auth::load(db, &reference)
+    let reference = &task.properties.credential_ref;
+    if !reference.is_empty() {
+        let profile = auth::load(db, reference)
             .await?
             .ok_or_else(|| DbError::InvalidConfig("task credential record is missing".into()))?;
+        if private_profile_key(&task.task_id, reference).is_none()
+            || reference.split_once("::")
+                != Some((profile.plugin_id.as_str(), profile.site.as_str()))
+            || profile.auth_ref != *reference
+            || auth::site_key(&task.url).as_deref() != Some(profile.site.as_str())
+            || !profile.is_valid_at(auth::now_unix())
+        {
+            return Err(DbError::InvalidConfig(
+                "task credential record is expired or belongs to a different task or origin".into(),
+            ));
+        }
         cookies = profile.cookies.clone();
         profile.apply_to_headers(&mut headers);
     }

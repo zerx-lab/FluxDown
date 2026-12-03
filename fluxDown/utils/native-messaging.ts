@@ -57,6 +57,8 @@ export type RequestBody =
 
 export interface DownloadRequest {
   url: string;
+  /** 桌面 NMH 的 resolver 提示，不用于请求重放，也不发送给远程 HTTP。 */
+  browserOriginalUrl?: string;
   filename?: string;
   referrer?: string;
   cookies?: string;
@@ -105,6 +107,8 @@ export interface ApiResponse {
  */
 export interface BatchDownloadItem {
   url: string;
+  /** 桌面 NMH 的 resolver 提示，语义同 DownloadRequest。 */
+  browserOriginalUrl?: string;
   audioUrl?: string;
   filename?: string;
   referrer?: string;
@@ -272,6 +276,7 @@ const BATCH_CHUNK_ITEMS_LIMIT = 1000;
  */
 function toBatchWireItem(item: BatchDownloadItem): Record<string, any> {
   const wire: Record<string, any> = { url: item.url };
+  if (item.browserOriginalUrl) wire.browserOriginalUrl = item.browserOriginalUrl;
   if (item.audioUrl) wire.audioUrl = item.audioUrl;
   if (item.filename) wire.filename = item.filename;
   const referrer = sanitizeReferrer(item.referrer);
@@ -335,6 +340,7 @@ async function nmhSendBatchDownloadLegacy(
     items.map((item) =>
       nmhSendDownloadRequest({
         url: item.url,
+        browserOriginalUrl: item.browserOriginalUrl,
         audioUrl: item.audioUrl,
         filename: item.filename || "",
         referrer: item.referrer || "",

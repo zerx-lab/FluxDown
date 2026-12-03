@@ -985,8 +985,24 @@ impl GatewayService {
                 .and_then(to_value),
             method::AGENT_UPDATE_CANCEL => to_value(self.update.cancel()),
             name if name.starts_with("daemon.") => {
+                let mut params = request.params;
+                // 通用 RPC 客户端不能声明浏览器观测结果；NMH 捕获服务直接调用 daemon。
+                if matches!(
+                    name,
+                    method::DAEMON_TASK_CREATE
+                        | method::DAEMON_GROUP_CREATE
+                        | method::DAEMON_GROUP_RESOLVE_PREVIEW
+                ) {
+                    let Some(serde_json::Value::Object(params)) = &mut params else {
+                        let mut error =
+                            RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false);
+                        error.field = Some("params".to_owned());
+                        return Err(error);
+                    };
+                    params.remove("browserOriginalUrl");
+                }
                 self.daemon
-                    .call::<serde_json::Value, serde_json::Value>(name, request.params)
+                    .call::<serde_json::Value, serde_json::Value>(name, params)
                     .await
             }
             _ => Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false)),
@@ -1539,11 +1555,14 @@ impl GatewayService {
             .get("request")
             .cloned()
             .unwrap_or_else(|| params.clone());
-        let request = serde_json::from_value::<fluxdown_protocol::DownloadRequest>(request_value)
-            .map_err(|error| {
+        let mut request = serde_json::from_value::<fluxdown_protocol::DownloadRequest>(
+            request_value,
+        )
+        .map_err(|error| {
             tracing::debug!(error = %error, "rejected capture request");
             RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
         })?;
+        request.browser_original_url = None;
         // 本机调用方：`silent=true` 是系统打开的链接（桌面 / 外壳交来），按「免打扰下载」偏好
         // 直接建任务或排入确认队列（`SystemOpen`）；否则（剪贴板监听）恒请用户确认。外部接管走
         // HTTP / NMH，由 `CaptureOrigin::External` 分流。
@@ -1651,6 +1670,7 @@ impl GatewayService {
             method: None,
             body: None,
             audio_url: None,
+            browser_original_url: None,
         };
         let options = crate::capture::TorrentCreateOptions {
             unattended: params.silent,
@@ -5022,6 +5042,25 @@ mod tests {
         harness.finish().await;
         shutdown.cancel();
         cloud_server.await.expect("join cloud fixture");
+    }
+
+    #[tokio::test]
+    async fn browser_capture_daemon_methods_require_named_params() {
+        let harness = TestGateway::new_mode("browser_capture_named_params", false).await;
+        for method in [
+            fluxdown_protocol::method::DAEMON_TASK_CREATE,
+            fluxdown_protocol::method::DAEMON_GROUP_CREATE,
+            fluxdown_protocol::method::DAEMON_GROUP_RESOLVE_PREVIEW,
+        ] {
+            let response = harness.call(method, serde_json::json!([])).await;
+            let RpcResponse::Failure(failure) = response else {
+                panic!("{method} must reject positional parameters");
+            };
+            let error = failure.error.data.expect("argument error details");
+            assert_eq!(error.code, ApplicationErrorCode::InvalidArgument);
+            assert_eq!(error.field.as_deref(), Some("params"));
+        }
+        harness.finish().await;
     }
 
     /// `daemon.bt.guard.cloud.apply` 携带「agent 已验签」的云名单、`daemon.bt.guard.evidence.drain` 弹出

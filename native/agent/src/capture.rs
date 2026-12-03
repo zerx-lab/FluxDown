@@ -433,23 +433,23 @@ impl CaptureService {
             .ok_or(CaptureError::NotFound)?
             .request
             .clone();
-        let request = merge_confirmed_request(captured, confirmed).request;
-        if !supports_manifest(&request) {
+        let spec = merge_confirmed_request(captured, confirmed);
+        if !supports_manifest(&spec.request) {
             return Ok(ResolvePreviewResponse {
                 name: String::new(),
-                source_url: request.url,
+                source_url: spec.request.url,
                 error: String::new(),
                 plugin_id: String::new(),
                 items: Vec::new(),
                 archive_metadata: None,
             });
         }
-        let source_url = request.url.clone();
+        let source_url = spec.request.url.clone();
         let mut preview: ResolvePreviewResponse = self
             .daemon
             .call(
                 fluxdown_protocol::method::DAEMON_GROUP_RESOLVE_PREVIEW,
-                Some(into_preview_request(request)),
+                Some(into_preview_request(spec)),
             )
             .await
             .map_err(CaptureError::Daemon)?;
@@ -620,6 +620,7 @@ impl CaptureService {
                     unattended,
                     hint_file_size: spec.hint_file_size,
                     name_hint: spec.name_hint,
+                    browser_original_url: spec.browser_original_url,
                     category_route: spec.category_route,
                 }),
             )
@@ -689,6 +690,7 @@ fn split_batch(request: DownloadRequest) -> Vec<DownloadRequest> {
             method: None,
             body: None,
             audio_url: None,
+            browser_original_url: None,
         })
         .collect()
 }
@@ -700,6 +702,7 @@ struct CaptureCreate {
     hint_file_size: Option<i64>,
     /// 表单改了名时，浏览器定下的原始名：用户名缺扩展名时引擎借它的扩展名补全。
     name_hint: Option<String>,
+    browser_original_url: Option<String>,
     /// 由 [`CategoryPlan::apply`] 设置；`None` = 保存目录即最终目录。
     category_route: Option<CategoryRouteDto>,
 }
@@ -732,6 +735,7 @@ fn captured_create_request(request: DownloadRequest) -> CaptureCreate {
         },
         hint_file_size,
         name_hint: None,
+        browser_original_url: request.browser_original_url,
         category_route: None,
     }
 }
@@ -757,6 +761,7 @@ fn merge_confirmed_request(
     let CaptureCreate {
         request: base,
         hint_file_size,
+        browser_original_url,
         ..
     } = captured_create_request(captured);
     confirmed.url = base.url;
@@ -790,6 +795,7 @@ fn merge_confirmed_request(
         request: confirmed,
         hint_file_size,
         name_hint,
+        browser_original_url,
         category_route: None,
     }
 }
@@ -803,11 +809,17 @@ fn supports_manifest(request: &CreateTaskRequest) -> bool {
         && request.audio_url.is_none()
 }
 
-fn into_preview_request(mut request: CreateTaskRequest) -> ResolvePreviewRequest {
+fn into_preview_request(spec: CaptureCreate) -> ResolvePreviewRequest {
+    let CaptureCreate {
+        mut request,
+        browser_original_url,
+        ..
+    } = spec;
     let mut extra_headers = request.headers.take().unwrap_or_default();
     inject_http_auth(&mut extra_headers, &request);
     ResolvePreviewRequest {
         url: request.url,
+        browser_original_url,
         cookies: request.cookies,
         referrer: request.referrer,
         user_agent: request.user_agent,
@@ -821,11 +833,16 @@ fn merge_group_request(
     mut request: CreateGroupRequest,
     context: &CreateTaskRequest,
 ) -> Result<CreateGroupRequest, CaptureError> {
-    let base = captured_create_request(captured).request;
+    let CaptureCreate {
+        request: base,
+        browser_original_url,
+        ..
+    } = captured_create_request(captured);
     if !supports_manifest(&base) {
         return Err(CaptureError::InvalidGroup);
     }
     request.source_url = base.url;
+    request.browser_original_url = browser_original_url;
     fill_if_blank(&mut request.cookies, base.cookies);
     let referrer_edited = referrer_edited(&request.referrer, &base.referrer);
     fill_if_blank(&mut request.referrer, base.referrer);
@@ -1388,6 +1405,7 @@ mod tests {
                 raw: "k=v".to_owned(),
             }),
             audio_url: Some("https://example.com/a.m4a".to_owned()),
+            browser_original_url: None,
         }
     }
 
@@ -1448,9 +1466,17 @@ mod tests {
             "userAgent": "Form/2",
             "headers": { "authorization": "Bearer form", "accept": "form/type" },
         }));
-        let preview =
-            into_preview_request(merge_confirmed_request(get_capture(), context.clone()).request);
+        let first = "https://origin.example/download";
+        let captured_get = DownloadRequest {
+            browser_original_url: Some(first.to_owned()),
+            ..get_capture()
+        };
+        let preview = into_preview_request(merge_confirmed_request(
+            captured_get.clone(),
+            context.clone(),
+        ));
         assert_eq!(preview.url, captured().url);
+        assert_eq!(preview.browser_original_url.as_deref(), Some(first));
         assert_eq!(preview.cookies, "sid=1");
         assert_eq!(preview.referrer, captured().referrer);
         assert_eq!(preview.user_agent, "Form/2");
@@ -1463,14 +1489,16 @@ mod tests {
         assert!(!preview.extra_headers.contains_key("User-Agent"));
 
         let mut selected = group();
+        selected.browser_original_url = Some("https://changed.example/other".to_owned());
         selected
             .extra_headers
             .insert("authorization".to_owned(), "Bearer selected".to_owned());
         selected
             .extra_headers
             .insert("accept".to_owned(), "selected/type".to_owned());
-        let merged = merge_group_request(get_capture(), selected, &context).expect("merge group");
+        let merged = merge_group_request(captured_get, selected, &context).expect("merge group");
         assert_eq!(merged.source_url, captured().url);
+        assert_eq!(merged.browser_original_url.as_deref(), Some(first));
         assert_eq!(merged.save_dir, "/selected");
         assert_eq!(merged.queue_id, "selected-queue");
         assert_eq!(merged.segments, 3);

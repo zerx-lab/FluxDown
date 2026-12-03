@@ -7,9 +7,7 @@
  *   fluxdown_server（headless 下载服务，与桌面 App 并列的第二条投递通道）
  *
  * 设计决策：
- *   - payload 直接复用 native-messaging.ts 的 DownloadRequest / BatchDownloadItem
- *     类型（import type）——与 NMH wire 契约完全一致，服务端按同一套字段解析，
- *     本文件不重新定义、不做字段转换。
+ *   - payload 复用 native-messaging.ts 的下载类型，但不会向远端发送仅供桌面解析器匹配的首跳 URL。
  *   - 返回值统一整形为与 NMH 同形的 ApiResponse，失败时 message 用稳定前缀
  *     区分"鉴权失败"（remote_auth_failed）与"网络不可达"（remote_unreachable /
  *     remote_not_configured），供 dispatch 层的路由判定与 popup 的错误文案复用。
@@ -133,7 +131,8 @@ export async function remoteSendDownloadRequest(
   req: DownloadRequest,
   cfg: RemoteServerConfig,
 ): Promise<ApiResponse> {
-  return postJson(`${cfg.remoteUrl}/download`, cfg, req, DOWNLOAD_TIMEOUT_MS);
+  const { browserOriginalUrl: _localOnly, ...payload } = req;
+  return postJson(`${cfg.remoteUrl}/download`, cfg, payload, DOWNLOAD_TIMEOUT_MS);
 }
 
 /** 批量投递下载请求：POST {remoteUrl}/download/batch，body 为 {items:[...]} */
@@ -144,7 +143,7 @@ export async function remoteSendBatchDownloadRequest(
   return postJson(
     `${cfg.remoteUrl}/download/batch`,
     cfg,
-    { items },
+    { items: items.map(({ browserOriginalUrl: _localOnly, ...payload }) => payload) },
     DOWNLOAD_TIMEOUT_MS,
   );
 }

@@ -761,6 +761,8 @@ async fn download_with_client_header_submits_without_token() {
     let server = TestServer::start(MockHost::new(), |_| {}).await;
     let body = json!({
         "url": "https://example.com/f.zip",
+        "browserOriginalUrl": {"ignored": [false, null]},
+        "unknownPublicField": true,
         "filename": "f.zip",
         "cookies": "a=b",
     })
@@ -782,6 +784,7 @@ async fn download_with_client_header_submits_without_token() {
     assert_eq!(submitted[0].url, "https://example.com/f.zip");
     assert_eq!(submitted[0].filename, "f.zip");
     assert_eq!(submitted[0].cookies, "a=b");
+    assert!(submitted[0].browser_original_url.is_none());
 }
 
 #[tokio::test]
@@ -808,6 +811,7 @@ async fn download_batch_joins_urls_and_submits() {
     let server = TestServer::start(MockHost::new(), |_| {}).await;
     let body = json!({
         "urls": ["https://a/1.zip", "https://b/2.zip"],
+        "browserOriginalUrl": ["ignored"],
         "referrer": "https://p/",
     })
     .to_string();
@@ -824,6 +828,7 @@ async fn download_batch_joins_urls_and_submits() {
     assert_eq!(submitted.len(), 1);
     assert_eq!(submitted[0].url, "https://a/1.zip\nhttps://b/2.zip");
     assert_eq!(submitted[0].referrer, "https://p/");
+    assert!(submitted[0].browser_original_url.is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -1825,6 +1830,7 @@ async fn create_group_returns_group_id_and_forwards_items() {
     .await;
     let body = json!({
         "sourceUrl": "https://example.com/share",
+        "browserOriginalUrl": false,
         "groupName": "合集",
         "items": [
             {"resolverItem": "a", "fileName": "a.mp4"},
@@ -1846,6 +1852,7 @@ async fn create_group_returns_group_id_and_forwards_items() {
     assert_eq!(created.len(), 1);
     assert_eq!(created[0].group_name, "合集");
     assert_eq!(created[0].items.len(), 2);
+    assert!(created[0].browser_original_url.is_none());
 }
 
 #[tokio::test]
@@ -1933,6 +1940,33 @@ async fn group_action_on_unknown_id_returns_404() {
         ))
         .await;
     assert_eq!(resp.status, 404);
+}
+
+#[tokio::test]
+async fn resolve_preview_does_not_forward_browser_original_url() {
+    let server = TestServer::start(MockHost::new(), |c| {
+        c.token.set("T");
+        c.management_enabled = true;
+    })
+    .await;
+    let url = "https://example.com/share";
+    let body = json!({
+        "url": url,
+        "browserOriginalUrl": 123,
+    })
+    .to_string();
+    let resp = server
+        .send(&request(
+            "POST",
+            routes::API_RESOLVE_PREVIEW,
+            &[("X-FluxDown-Token", "T")],
+            &body,
+        ))
+        .await;
+    assert_eq!(resp.status, 200);
+    let requests = server.host.resolve_preview_requests();
+    assert_eq!(requests[0].url, url);
+    assert!(requests[0].browser_original_url.is_none());
 }
 
 #[tokio::test]

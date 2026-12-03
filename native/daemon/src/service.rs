@@ -747,6 +747,7 @@ impl DaemonService {
                         .actor
                         .execute(ActorOperation::ResolvePreview {
                             url: request.url,
+                            browser_original_url: request.browser_original_url,
                             cookies: request.cookies,
                             referrer: request.referrer,
                             user_agent: request.user_agent,
@@ -2105,6 +2106,7 @@ impl DaemonService {
                 torrent_file_bytes: bytes,
                 hint_file_size: params.hint_file_size.filter(|size| *size > 0).unwrap_or(0),
                 name_hint: params.name_hint.unwrap_or_default(),
+                browser_original_url: params.browser_original_url,
                 unattended: params.unattended,
                 category_route: params.category_route,
             })
@@ -2400,6 +2402,7 @@ impl DaemonService {
         };
         CreateGroupSpec {
             source_url: request.source_url,
+            browser_original_url: request.browser_original_url,
             group_name: request.group_name,
             base_save_dir,
             queue_id: request.queue_id,
