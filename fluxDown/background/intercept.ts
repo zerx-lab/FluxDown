@@ -149,6 +149,7 @@ export function resolveResponseDispositionFilename(
 
 const downloadItemCache = new Map<number, Browser.downloads.DownloadItem>();
 // primary / fallback：该层已接管；released：主拦截已按完整信息放行，兜底层不再重判。
+// 投递失败也保留已取消下载的认领：浏览器回退会创建新 ID，另一层不能重新接管旧 ID。
 const handledDownloads = new Map<number, "primary" | "fallback" | "released">();
 // 预抢占 URL 表：URL → {expiry: 过期时间戳, ruleId: DNR 规则 ID}
 // 当 AJAX 拦截器在浏览器发起 CDN GET 之前检测到一次性下载 URL 时填入。
@@ -541,7 +542,6 @@ async function executeFallbackIntercept(
       "[FluxDown] executeFallbackIntercept: send failed, checking app status before fallback:",
       url,
     );
-    handledDownloads.delete(downloadId);
     await fallbackAfterSendFailure(url, cleanFilename);
   }
 }
@@ -673,7 +673,6 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         })
       ).success;
       if (!sendOk) {
-        handledDownloads.delete(downloadItem.id);
         await fallbackAfterSendFailure(downloadUrl, cleanFilename, false, manual?.channel).catch(
           (error) =>
             logError(
@@ -688,7 +687,6 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         error,
       );
       if (cancellationSucceeded) {
-        handledDownloads.delete(downloadItem.id);
         await fallbackAfterSendFailure(downloadUrl, cleanFilename, false, manual?.channel).catch(
           (fallbackError) =>
             logError(
