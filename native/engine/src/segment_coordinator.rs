@@ -55,6 +55,7 @@ use crate::downloader::{
     is_range_not_satisfiable, is_server_rejection,
 };
 use crate::events::{EngineEvent, EventSink};
+use crate::http_request::RequestTrace;
 use crate::logger::{log_info, log_warn};
 use crate::model::SourceBytes;
 use crate::output;
@@ -5855,9 +5856,10 @@ async fn do_segment(
             req = req.header("Range", &range);
         }
         let sent_at = Instant::now();
+        let mut trace = RequestTrace::default();
         let sent = tokio::select! {
             _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
-            r = tokio::time::timeout(header_timeout, req.send()) => r,
+            r = tokio::time::timeout(header_timeout, req.send_tracked(&mut trace)) => r,
         };
         // 直连终点失败（传输错误、头超时或非 206）：终点可能已过期、一次性或按请求
         // 分配（过期终点常回 200 全量 / HTML 错误页）。本任务内放弃复用并立即改发
@@ -5895,7 +5897,10 @@ async fn do_segment(
             }
         };
         request_path.record_setup(sent_at.elapsed());
-        match spec.escape_bot_challenge(&used, &resp, db, task_id).await {
+        match spec
+            .escape_bot_challenge(&used, &resp, &trace, db, task_id)
+            .await
+        {
             Some(_) if ua_resends >= MAX_UA_RESENDS => break resp,
             Some(neutral) => {
                 ua_resends += 1;

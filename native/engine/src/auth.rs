@@ -120,17 +120,19 @@ pub fn default_auth_ref(plugin_id: &str, url: &str) -> Option<String> {
 /// 站点注入凭据，必须用 `flux.auth.save({site:"http://host"})` 显式声明
 /// http（而不是让宿主替它悄悄补 scheme）。
 pub fn site_key(url: &str) -> Option<String> {
-    let parsed = reqwest::Url::parse(url).ok()?;
-    let scheme = parsed.scheme();
+    site_key_for_url(&reqwest::Url::parse(url).ok()?)
+}
+
+pub(crate) fn site_key_for_url(url: &reqwest::Url) -> Option<String> {
+    let scheme = url.scheme();
     if !matches!(scheme, "http" | "https") {
         return None;
     }
-    let host = parsed.host_str()?;
-    let host_port = match parsed.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_string(),
-    };
-    Some(format!("{scheme}://{host_port}"))
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
 }
 
 /// 规范化 UI/插件输入的站点：接受完整 URL（含 scheme）或裸 `host[:port]`。

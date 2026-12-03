@@ -85,6 +85,7 @@ const DENIED_KEYS: &[(&str, &str)] = &[
     ("domain_conn_caps", REASON_LEARNED),
     ("custom_categories", REASON_COLLECTION),
     ("site_request_headers", REASON_RULES),
+    ("site_user_agent_rules", REASON_RULES),
     ("appearance.custom_themes", REASON_COLLECTION),
 ];
 
@@ -827,6 +828,7 @@ mod tests {
             "component_mirror_base",
             "proxy_rules",
             "site_request_headers",
+            "site_user_agent_rules",
             "plugin.dev_mode",
             "agent.cloud_notify.telegram",
             "site_auth.example.com",

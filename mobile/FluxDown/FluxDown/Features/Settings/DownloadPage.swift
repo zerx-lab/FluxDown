@@ -79,6 +79,12 @@ struct DownloadPage: View {
                 SiteRequestHeadersSection(raw: ctx.form.value(SettingsDownloadRow.siteRequestHeaders.configKey))
                     .disabled(readOnly)
             }
+            if SettingsDownloadRow.siteUserAgentRules.isVisible(in: ctx) {
+                SiteUserAgentRulesRows(
+                    presets: uaPresets.map { .init(id: $0.ua, label: L($0.labelKey)) }
+                )
+                .id(ObjectIdentifier(container.session))
+            }
             CategoriesSection(editing: $categoryTarget, readOnly: readOnly)
         }
         .fluxAnimation(.smooth, value: ctx.form)
