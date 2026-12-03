@@ -187,8 +187,8 @@ impl Render for ParticleRing {
     }
 }
 
-/// SplitMix64：确定性伪随机，同一种子得到同一散布。
-struct Rng(u64);
+/// SplitMix64：确定性伪随机，同一种子得到同一散布（删除灰飞的尘埃散布也用它）。
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
     fn next_u64(&mut self) -> u64 {
@@ -200,11 +200,11 @@ impl Rng {
     }
 
     /// [0, 1) 均匀分布。
-    fn unit(&mut self) -> f32 {
+    pub(crate) fn unit(&mut self) -> f32 {
         (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
     }
 
-    fn range(&mut self, low: f32, high: f32) -> f32 {
+    pub(crate) fn range(&mut self, low: f32, high: f32) -> f32 {
         low + (high - low) * self.unit()
     }
 }

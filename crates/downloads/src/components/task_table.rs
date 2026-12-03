@@ -64,6 +64,10 @@ use groups::GroupRow;
 #[path = "task_table_directories.rs"]
 mod directories;
 
+#[path = "task_table_dissolve.rs"]
+mod dissolve;
+pub(crate) use dissolve::install_delete_dissolve;
+
 /// 固定左侧选择列的最小宽（含表格左侧留白）：平时显示文件类型图标，行悬停 / 已选中 /
 /// 存在任意选中时换成复选框。实际宽度随密度下的图标尺寸放宽，见
 /// [`DownloadTableDelegate::selection_column_width`]。
@@ -1087,6 +1091,8 @@ pub(crate) struct DownloadTableDelegate {
     suppress_sweep_click: bool,
     /// 已提交删除、尚未从列表消失的本地任务 id：行渲染时变淡，且不可再被选中 / 批量操作。
     pending_delete: HashSet<String>,
+    /// 删除灰飞效果（仅下载页表格开启，见 [`install_delete_dissolve`]）。
+    dissolve: Option<dissolve::Dissolve>,
     filter: TableFilter,
     query: String,
     prefs: ViewPrefs,
@@ -1174,6 +1180,7 @@ impl DownloadTableDelegate {
             press_on_file_handle: false,
             suppress_sweep_click: false,
             pending_delete: HashSet::new(),
+            dissolve: None,
             filter: TableFilter::Download(DownloadFilter::ALL),
             query: String::new(),
             prefs: ViewPrefs::default(),
@@ -1560,6 +1567,7 @@ impl DownloadTableDelegate {
             return true;
         }
         // 即使全表结构变化，只要屏幕上的划选目标未变，就保留会话和滚动计时器。
+        let old_len = self.visible.len();
         let previous = can_compare_rows.then(|| {
             (
                 std::mem::take(&mut self.visible),
@@ -1567,6 +1575,7 @@ impl DownloadTableDelegate {
             )
         });
         self.visible = self.compute_visible(content_only, now);
+        self.settle_dissolve(old_len, dirty, now);
         if let Some((rows, groups)) = previous
             && self.same_sweep_layout(&rows, &groups, &changed_slots)
         {
@@ -2609,10 +2618,12 @@ impl DownloadTableDelegate {
     /// 已在另一批删除中的任务不会被重复提交。
     pub(crate) fn begin_delete(&mut self, task_ids: Vec<String>) -> Vec<String> {
         self.clear_selection();
-        task_ids
+        let fresh: Vec<String> = task_ids
             .into_iter()
             .filter(|id| self.pending_delete.insert(id.clone()))
-            .collect()
+            .collect();
+        self.watch_deletions(&fresh);
+        fresh
     }
 
     /// 一批删除结束（成功 / 失败 / 取消）：释放登记，仍在列表里的行恢复正常。
@@ -3943,6 +3954,104 @@ impl DownloadTableDelegate {
         })
         .external_drag_payload(|dragged: &DraggedTasks, _, cx| dragged.external_payload(cx))
     }
+
+    /// 一行的内容；补位偏移由 [`TableDelegate::render_tr`] 统一叠加。
+    fn render_tr_body(
+        &mut self,
+        row_ix: usize,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        self.trailing_actions = None;
+        let theme = active_theme(cx);
+        let row_height = self.prefs.density.row_height(theme.density());
+        let id = match self.visible.get(row_ix) {
+            Some(VisibleRow::Task(id) | VisibleRow::Member { id, .. }) => *id,
+            Some(VisibleRow::Group(group)) => {
+                let group = *group;
+                self.trailing_actions = Some(groups::Entity::Group(group));
+                return self.render_group_tr(row_ix, group, cx);
+            }
+            Some(VisibleRow::GroupDir { .. }) => return self.render_group_dir_tr(row_ix, cx),
+            Some(VisibleRow::GroupHeader {
+                key,
+                label,
+                count,
+                collapsed,
+            }) => {
+                let header = self.render_group_header(row_ix, key, label, *count, *collapsed, cx);
+                return div()
+                    .id(("download-group-row", row_ix))
+                    .relative()
+                    .h(row_height)
+                    .child(div().absolute().inset_0().child(header));
+            }
+            None => return div().id(("download-group-row", row_ix)).h(row_height),
+        };
+        let Some(key) = self.store.row(id).map(|row| row.key.clone()) else {
+            return div().id(("download-task-row", row_ix)).h(row_height);
+        };
+        let selected = self.selected_tasks.contains(&key);
+        let pending = self.is_pending_delete(&key);
+        let (accent, radius) = (
+            theme.tokens().colors.accent,
+            theme.components().task_row_radius,
+        );
+        // 双击：已完成打开文件，其余打开详情。独立于选择监听注册（普通闭包，不占用表格
+        // 实体），这样 DownloadView 处理时可以自由读写表格状态。
+        let activate = self.host.clone().filter(|_| !pending).map(|host| {
+            let key = key.clone();
+            move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let modifiers = event.modifiers();
+                if event.click_count() != 2 || modifiers.secondary(cx) || modifiers.shift {
+                    return;
+                }
+                let key = key.clone();
+
+                let Ok(()) = host.update(cx, |view, cx| view.activate_row(key, window, cx)) else {
+                    // 视图已释放，结束这次回调而不再更新状态。
+                    return;
+                };
+            }
+        });
+        self.trailing_actions = Some(groups::Entity::Task(id));
+
+        let row = div()
+            .id(("download-task-row", row_ix))
+            .h(row_height)
+            .group(ROW_GROUP)
+            .relative()
+            .when(pending, |this| this.opacity(PENDING_DELETE_OPACITY))
+            // 覆盖 DataTable 自带的满宽悬浮底色，两种状态共用内缩背景。
+            .child(div().absolute().inset_0().bg(theme.tokens().colors.surface))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(SELECTED_INSET_X))
+                    .right(px(SELECTED_INSET_X))
+                    .rounded(radius)
+                    .when(selected, |this| this.bg(accent))
+                    .when(!selected, |this| {
+                        this.group_hover(ROW_GROUP, |style| {
+                            style.bg(theme.extended().colors.row_hover)
+                        })
+                    }),
+            )
+            .on_click(cx.listener(move |table, event: &ClickEvent, _, cx| {
+                if table.delegate_mut().take_sweep_suppress(cx) {
+                    return;
+                }
+                table.delegate_mut().select_task(
+                    key.clone(),
+                    SelectModifiers::from_event(event.modifiers(), cx),
+                );
+                cx.notify();
+            }))
+            .when_some(activate, |this, activate| this.on_click(activate));
+        Self::arm_row_sweep(row, row_ix, true, cx)
+    }
 }
 
 impl TableDelegate for DownloadTableDelegate {
@@ -4179,103 +4288,30 @@ impl TableDelegate for DownloadTableDelegate {
             .into_any_element()
     }
 
+    /// 每次表格渲染恰调用一次：顺带推进删除灰飞的逐帧补位（见 `task_table_dissolve.rs`）。
+    fn render_header(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        self.dissolve_frame(window, cx);
+        div().id("header")
+    }
+
     /// 行高按密度覆盖 DataTable 的统一尺寸（DataTable 用 `refine_style` 合并本样式，
-    /// 高度以这里为准）；分组头行与任务行等高（uniform_list 要求）。
+    /// 高度以这里为准）；分组头行与任务行等高（uniform_list 要求）。删除留下的空档未收拢
+    /// 时，下方各行按相对定位下移（见 `task_table_dissolve.rs`）。
     fn render_tr(
         &mut self,
         row_ix: usize,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
-        self.trailing_actions = None;
-        let theme = active_theme(cx);
-        let row_height = self.prefs.density.row_height(theme.density());
-        let id = match self.visible.get(row_ix) {
-            Some(VisibleRow::Task(id) | VisibleRow::Member { id, .. }) => *id,
-            Some(VisibleRow::Group(group)) => {
-                let group = *group;
-                self.trailing_actions = Some(groups::Entity::Group(group));
-                return self.render_group_tr(row_ix, group, cx);
-            }
-            Some(VisibleRow::GroupDir { .. }) => return self.render_group_dir_tr(row_ix, cx),
-            Some(VisibleRow::GroupHeader {
-                key,
-                label,
-                count,
-                collapsed,
-            }) => {
-                let header = self.render_group_header(row_ix, key, label, *count, *collapsed, cx);
-                return div()
-                    .id(("download-group-row", row_ix))
-                    .relative()
-                    .h(row_height)
-                    .child(div().absolute().inset_0().child(header));
-            }
-            None => return div().id(("download-group-row", row_ix)).h(row_height),
-        };
-        let Some(key) = self.store.row(id).map(|row| row.key.clone()) else {
-            return div().id(("download-task-row", row_ix)).h(row_height);
-        };
-        let selected = self.selected_tasks.contains(&key);
-        let pending = self.is_pending_delete(&key);
-        let (accent, radius) = (
-            theme.tokens().colors.accent,
-            theme.components().task_row_radius,
-        );
-        // 双击：已完成打开文件，其余打开详情。独立于选择监听注册（普通闭包，不占用表格
-        // 实体），这样 DownloadView 处理时可以自由读写表格状态。
-        let activate = self.host.clone().filter(|_| !pending).map(|host| {
-            let key = key.clone();
-            move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
-                let modifiers = event.modifiers();
-                if event.click_count() != 2 || modifiers.secondary(cx) || modifiers.shift {
-                    return;
-                }
-                let key = key.clone();
-
-                let Ok(()) = host.update(cx, |view, cx| view.activate_row(key, window, cx)) else {
-                    // 视图已释放，结束这次回调而不再更新状态。
-                    return;
-                };
-            }
-        });
-        self.trailing_actions = Some(groups::Entity::Task(id));
-
-        let row = div()
-            .id(("download-task-row", row_ix))
-            .h(row_height)
-            .group(ROW_GROUP)
-            .relative()
-            .when(pending, |this| this.opacity(PENDING_DELETE_OPACITY))
-            // 覆盖 DataTable 自带的满宽悬浮底色，两种状态共用内缩背景。
-            .child(div().absolute().inset_0().bg(theme.tokens().colors.surface))
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(SELECTED_INSET_X))
-                    .right(px(SELECTED_INSET_X))
-                    .rounded(radius)
-                    .when(selected, |this| this.bg(accent))
-                    .when(!selected, |this| {
-                        this.group_hover(ROW_GROUP, |style| {
-                            style.bg(theme.extended().colors.row_hover)
-                        })
-                    }),
-            )
-            .on_click(cx.listener(move |table, event: &ClickEvent, _, cx| {
-                if table.delegate_mut().take_sweep_suppress(cx) {
-                    return;
-                }
-                table.delegate_mut().select_task(
-                    key.clone(),
-                    SelectModifiers::from_event(event.modifiers(), cx),
-                );
-                cx.notify();
-            }))
-            .when_some(activate, |this, activate| this.on_click(activate));
-        Self::arm_row_sweep(row, row_ix, true, cx)
+        let row = self.render_tr_body(row_ix, window, cx);
+        match self.dissolve_shift(row_ix) {
+            Some(shift) => row.relative().top(px(shift)),
+            None => row,
+        }
     }
 
     fn render_td(
@@ -4886,6 +4922,8 @@ pub(crate) fn render_download_table(
                     .scrollbar_visible(true, true),
             ),
         )
+        // 删除灰飞的尘埃浮层（下载页表格才有），画在表格之上。
+        .children(table_state.read(cx).delegate().dissolve_overlay())
         .on_prepaint(move |bounds, window, cx| {
             sweep_bounds.set(bounds);
             let width = f32::from(bounds.size.width);
@@ -5336,6 +5374,22 @@ impl DownloadView {
         let (deletions, commands) = split_local_deletes(commands, MIN_BATCH_DELETE);
         for request in deletions {
             self.start_deletion(request, cx);
+        }
+        // 单任务 / 小批量删除不经分块路径：同样登记，删除落定时播放灰飞效果。
+        let deleted: Vec<String> = commands
+            .iter()
+            .flat_map(|command| match command {
+                DownloadsCommand::Delete { task_id, .. } => std::slice::from_ref(task_id),
+                DownloadsCommand::DeleteMany { task_ids, .. } => task_ids.as_slice(),
+                _ => &[],
+            })
+            .cloned()
+            .collect();
+        if !deleted.is_empty() {
+            self.table_state
+                .read(cx)
+                .delegate()
+                .watch_deletions(&deleted);
         }
         let interactive_start = match commands.as_slice() {
             [DownloadsCommand::Resume { task_id }] => Some((task_id.clone(), false)),
@@ -6393,6 +6447,108 @@ mod tests {
         delegate.refresh_view();
         assert!(!delegate.sweep_to(4));
         assert_eq!(delegate.selected_keys(), expected);
+        Ok(())
+    }
+
+    /// 删除落定后行位先空着：下方的行停在原位，空档收拢后才补上来。
+    #[test]
+    fn deleted_row_leaves_a_gap_until_the_rows_below_close_it() -> Result<(), I18nError> {
+        use super::install_delete_dissolve;
+        use fluxdown_ui_theme::active_theme;
+        use gpui::{
+            AppContext as _, Context, Entity, IntoElement, MouseButton, ParentElement as _, Pixels,
+            Point, Render, Styled as _, TestApp, Window, div, point, px,
+        };
+        use gpui_component::table::TableState;
+
+        struct Host {
+            table: Entity<TableState<DownloadTableDelegate>>,
+        }
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().flex().child(render_download_table(
+                    "dissolve-test-table",
+                    &self.table,
+                    cx,
+                ))
+            }
+        }
+
+        let delegate = delegate(&[3, 3, 3, 3])?;
+        let keys = delegate.visible_task_keys();
+        let mut app = TestApp::new();
+        app.update(|cx| {
+            gpui_component::init(cx);
+            fluxdown_ui_theme::init(cx);
+        });
+        let mut win = app.open_window(move |window, cx| {
+            let table = cx.new(|cx| {
+                TableState::new(delegate, window, cx)
+                    .row_selectable(false)
+                    .col_selectable(false)
+            });
+            install_delete_dissolve(&table, cx);
+            Host { table }
+        });
+        for _ in 0..3 {
+            win.draw();
+            app.run_until_parked();
+        }
+        let (header, row, name_x) = win.read(|host, cx| {
+            let delegate = host.table.read(cx).delegate();
+            (
+                f32::from(table_header_height(cx)),
+                f32::from(
+                    delegate
+                        .prefs
+                        .density
+                        .row_height(active_theme(cx).density()),
+                ),
+                delegate.selection_column_width() + 24.,
+            )
+        });
+        let at = |row_ix: usize| -> Point<Pixels> {
+            point(px(name_x), px(header + row * (row_ix as f32 + 0.5)))
+        };
+        let click = |win: &mut gpui::TestAppWindow<Host>, row_ix: usize| {
+            win.simulate_mouse_move(at(row_ix));
+            win.simulate_click(at(row_ix), MouseButton::Left);
+            win.read(|host, cx| host.table.read(cx).delegate().selected_keys())
+        };
+        let restart = |win: &mut gpui::TestAppWindow<Host>, start: Instant| {
+            win.update(|host, _, cx| {
+                host.table.update(cx, |table, cx| {
+                    let dissolve = table.delegate().dissolve.as_ref().expect("dissolve");
+                    dissolve.fx.restart_for_test(start);
+                    cx.notify();
+                });
+            });
+            win.draw();
+            app.run_until_parked();
+        };
+
+        let deleted = keys[1].task_id().to_owned();
+        win.update(|host, _, cx| {
+            host.table.update(cx, |table, cx| {
+                let delegate = table.delegate_mut();
+                delegate.begin_delete(vec![deleted.clone()]);
+                let ix = delegate.store.find_local(&deleted).expect("deleted row");
+                delegate.store.swap_remove_local(ix);
+                delegate.refresh_view();
+                cx.notify();
+            });
+        });
+        // 定格在刚落定：被删行下方那一行仍在原第 3 行的位置。
+        restart(&mut win, Instant::now() + Duration::from_secs(3600));
+        assert_eq!(click(&mut win, 2), [keys[2].clone()]);
+
+        // 空档收拢完：同一位置换成再下一行。
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .expect("past instant");
+        restart(&mut win, past);
+        assert_eq!(click(&mut win, 2), [keys[3].clone()]);
         Ok(())
     }
 
