@@ -257,6 +257,11 @@ fn files_sections(ctx: &SectionContext) -> [SettingsSection; 2] {
                 ctx.daemon_switch("use_server_time"),
             ))
             .row(ctx.item(
+                "mediaOutputContainer",
+                Some("mediaOutputContainerDesc"),
+                ctx.daemon_enum_dropdown("media_output_container", "mediaOutputContainer"),
+            ))
+            .row(ctx.item(
                 "hashAfterDownload",
                 Some("hashAfterDownloadDesc"),
                 ctx.daemon_switch("hash_after_download"),

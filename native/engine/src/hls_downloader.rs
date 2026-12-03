@@ -46,12 +46,10 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, OnceCell, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::dash_downloader::{
-    build_audio_path, effective_ffmpeg, ffmpeg_copy_to_mp4, ffmpeg_usable,
-};
+use crate::dash_downloader::{build_audio_path, effective_ffmpeg, ffmpeg_usable};
 use crate::downloader::{
     DB_SAVE_INTERVAL_SECS, DownloadError, DownloadParams, DownloadSpec, ProgressUpdate,
-    RequestSpec, TEMP_EXT, claim_final_name, claim_output_name, dedup_output_name,
+    RequestSpec, TEMP_EXT, claim_final_name, claim_output_name,
 };
 use crate::events::EventSink;
 use crate::intercept::ctx::{
@@ -63,6 +61,7 @@ use crate::intercept::{
     ActivityNotes, InterceptStage, ProtocolKind, Refresher, TaskInterceptor, cap_connections, wants,
 };
 use crate::logger::{log_info, log_warn};
+use crate::media_output::sibling_avoid;
 use crate::model::HlsQualityOption;
 use crate::naming::{extract_from_url, sanitize_filename};
 use crate::output;
@@ -1967,8 +1966,8 @@ async fn run_hls_download_with_ffmpeg(
 
     // 文件名沿用 DownloadManager 预订的 `.ts`(dedup / 兄弟任务协调都按它做),
     // fMP4/CMAF 播放列表(存在 EXT-X-MAP)也不例外——其输出是分片 MP4 而非
-    // MPEG-TS,但改扩展名统一放到完成后的 finalize(见 `remux_ts_to_mp4` 的
-    // is_fmp4 分支:跳过 TS→MP4 转换,走同一套占名协议直接改名 `.mp4`)。#682
+    // MPEG-TS,但改扩展名统一放到完成后的 finalize(见 `convert_single`:源嗅探为 MP4
+    // 时跳过转封装,走同一套占名协议按输出方案改名)。#682
     let auto_name = if p.file_name.is_empty() {
         let url_name = extract_from_url(&p.url).unwrap_or_else(|| "download.ts".to_string());
         force_ts_extension(&url_name)
@@ -2816,6 +2815,8 @@ async fn finalize_recording_inner(
     input: FinalizeInput,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<i64, DownloadError> {
+    use crate::media_output::{OutputPlan, SourceFormat, StageInput, StageOutcome};
+
     let FinalizeInput {
         temp_path,
         dest_path,
@@ -2835,52 +2836,79 @@ async fn finalize_recording_inner(
     let total_written = downloaded_bytes + audio_bytes;
     p.db.update_task_progress(&p.task_id, total_written).await?;
 
-    // 独立音轨:两份 temp 直接 ffmpeg 流复制成 mp4,产物取代 .ts 输出。mux 过程中
-    // 暂停/取消时 temp 与两个续传检查点原样保留,恢复后只需重做 mux。
+    // fMP4/CMAF(#682):`.ts` 临时文件里装的已是分片 MP4;经典 HLS 认不出时按 TS 处理
+    // (如 packed audio,转封装失败会原样保留 `.ts`)。
+    let source = if is_fmp4 {
+        SourceFormat::Mp4
+    } else {
+        match SourceFormat::sniff(&temp_path).await {
+            SourceFormat::Unknown => SourceFormat::Ts,
+            sniffed => sniffed,
+        }
+    };
+    let global = OutputPlan::load(&p.db).await;
+    let avoid = sibling_avoid(p).await;
+
+    // 插件 remux 阶段:暂停/取消时 temp 与续传检查点原样保留。
+    let plan = match crate::media_output::plugin_stage(
+        p,
+        StageInput {
+            protocol: crate::intercept::ProtocolKind::Hls,
+            save_dir: &save_dir,
+            video: &temp_path,
+            audio: audio_temp_path.as_deref(),
+            source,
+            file_name: &actual_name,
+            total_bytes: total_written,
+            ffmpeg_available: ffmpeg.is_some(),
+        },
+        &global,
+        cancel,
+    )
+    .await?
+    {
+        StageOutcome::Plan(plan) => plan,
+        StageOutcome::Product(product) => {
+            let (path, size) =
+                crate::media_output::adopt_product(p, &save_dir, product, None, &avoid).await?;
+            discard_recording_temps(p, &temp_path, audio_temp_path.as_deref(), &resume_seg_key)
+                .await;
+            send_output_frame(p, &path, size).await;
+            return Ok(size);
+        }
+    };
+
+    // 独立音轨:两份 temp 按输出方案直接 ffmpeg 封装,产物取代 .ts 输出。封装过程中
+    // 暂停/取消时 temp 与两个续传检查点原样保留,恢复后只需重做封装。
     let mut separate_audio = None;
     if let Some(audio_temp) = audio_temp_path.as_deref()
         && let Some(ffmpeg_bin) = ffmpeg.as_deref()
     {
+        let steps = crate::media_output::plan_steps(&plan, &global, source, true, true);
         match mux_video_audio(
             p,
-            &temp_path,
-            audio_temp,
-            &actual_name,
-            total_written,
-            ffmpeg_bin,
-            &resume_seg_key,
+            MuxPair {
+                video_temp: &temp_path,
+                audio_temp,
+                actual_name: &actual_name,
+                expected_bytes: total_written,
+                ffmpeg: ffmpeg_bin,
+                steps: &steps,
+                video_resume_key: &resume_seg_key,
+                avoid: &avoid,
+            },
             cancel,
         )
         .await
         {
-            Ok((mp4_path, mp4_size)) => {
+            Ok((muxed_path, muxed_size)) => {
                 log_info!(
                     "[hls-download] task {} video+audio muxed into {}",
                     p.task_id,
-                    mp4_path.display()
+                    muxed_path.display()
                 );
-                let mp4_file_name = mp4_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("output.mp4")
-                    .to_string();
-                if p.progress_tx
-                    .send(ProgressUpdate {
-                        task_id: p.task_id.clone(),
-                        downloaded_bytes: mp4_size,
-                        total_bytes: mp4_size,
-                        status: 1,
-                        error_message: String::new(),
-                        file_name: mp4_file_name,
-                        segment_details: None,
-                        ..Default::default()
-                    })
-                    .await
-                    .is_err()
-                {
-                    tracing::debug!("download progress receiver closed");
-                }
-                return Ok(mp4_size);
+                send_output_frame(p, &muxed_path, muxed_size).await;
+                return Ok(muxed_size);
             }
             Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
             Err(error) => separate_audio = Some((audio_temp, error)),
@@ -2894,7 +2922,6 @@ async fn finalize_recording_inner(
 
     // 完成期占名:与 HTTP/ED2K 相同的 create_new 不覆盖语义。原名被占用时
     // dedup 换名(overwrite 策略只对原名删除旧文件),并把最终文件名写回 DB。
-    let avoid = sibling_avoid(p).await;
     let chosen = claim_output_name(
         &temp_path,
         &save_dir,
@@ -2956,26 +2983,27 @@ async fn finalize_recording_inner(
         dest_path.display()
     );
 
-    // 非 fMP4:TS→MP4 转换(ffmpeg 可用时流复制,否则内存转换);fMP4/CMAF(#682):
-    // 内容已是分片 MP4,只走占名协议把 `.ts` 改名成 `.mp4`。两者失败都保留 `.ts`
-    // 并按原名完成。
-    if let Some(mp4_path) = remux_ts_to_mp4(
+    // 单轨按输出方案转封装(默认 TS→MP4:ffmpeg 流复制,否则流式重封装;fMP4 只改名)。
+    // 失败或取消都保留 `.ts` 并按原名完成。
+    let steps = crate::media_output::plan_steps(&plan, &global, source, false, ffmpeg.is_some());
+    if let Some(converted) = convert_single(
+        p,
         &dest_path,
-        &p.task_id,
-        &p.overwrite,
-        is_fmp4,
+        &steps,
         ffmpeg.as_deref(),
         cancel,
         separate_audio.is_some(),
+        &avoid,
     )
     .await
     {
-        let mp4_file_name = mp4_path
+        let out_name = converted
+            .path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("output.mp4")
+            .unwrap_or_default()
             .to_string();
-        let mp4_size = tokio::fs::metadata(&mp4_path)
+        let out_size = tokio::fs::metadata(&converted.path)
             .await
             .ok()
             .and_then(|m| i64::try_from(m.len()).ok())
@@ -2983,48 +3011,41 @@ async fn finalize_recording_inner(
 
         match p
             .db
-            .update_task_file_info(&p.task_id, &mp4_file_name, mp4_size)
+            .update_task_file_info(&p.task_id, &out_name, out_size)
             .await
         {
             Ok(_) => {
-                if let Err(error) = tokio::fs::remove_file(&dest_path).await
+                if !converted.moved_source
+                    && let Err(error) = tokio::fs::remove_file(&dest_path).await
                     && error.kind() != std::io::ErrorKind::NotFound
                 {
                     crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
                 }
-                if p.progress_tx
-                    .send(ProgressUpdate {
-                        task_id: p.task_id.clone(),
-                        downloaded_bytes: mp4_size,
-                        total_bytes: mp4_size,
-                        // 这里只更新最终文件名；外层持久化完成状态后才发终帧。
-                        status: 1,
-                        error_message: String::new(),
-                        file_name: mp4_file_name,
-                        segment_details: None,
-                        ..Default::default()
-                    })
-                    .await
-                    .is_err()
-                {
-                    tracing::debug!("download progress receiver closed");
-                }
+                // 这里只更新最终文件名；外层持久化完成状态后才发终帧。
+                send_output_frame(p, &converted.path, out_size).await;
                 if let Some((audio_temp, error)) = separate_audio {
-                    retain_separate_audio(p, audio_temp, &mp4_path, &avoid, error).await?;
+                    retain_separate_audio(p, audio_temp, &converted.path, &avoid, error).await?;
                 }
-                return Ok(mp4_size);
+                return Ok(out_size);
             }
             Err(e) => {
                 log_info!(
-                    "[hls] task {} DB update failed after remux: {}, removing orphan mp4 at {}",
+                    "[hls] task {} DB update failed after remux: {}, reverting {}",
                     p.task_id,
                     e,
-                    mp4_path.display()
+                    converted.path.display()
                 );
-                // DB update failed: the task record still points to the .ts file name.
-                // delete_task uses the DB file_name to locate files, so the .mp4
-                // would never be cleaned up. Remove it now to prevent a disk leak.
-                if let Err(error) = tokio::fs::remove_file(&mp4_path).await
+                // 任务记录仍指向 .ts:delete_task 按 DB 文件名清理,转封装产物会成为孤儿。
+                // 原样改名的产物改回原名,新产物直接移除。
+                if converted.moved_source {
+                    if let Err(error) = tokio::fs::rename(&converted.path, &dest_path).await {
+                        crate::logger::report_warning(
+                            "hls-download",
+                            "restore_output_name",
+                            &error,
+                        );
+                    }
+                } else if let Err(error) = tokio::fs::remove_file(&converted.path).await
                     && error.kind() != std::io::ErrorKind::NotFound
                 {
                     crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
@@ -3037,6 +3058,58 @@ async fn finalize_recording_inner(
         retain_separate_audio(p, audio_temp, &dest_path, &avoid, error).await?;
     }
     Ok(downloaded_bytes)
+}
+
+/// 收尾改名后的文件名帧(状态仍为下载中;外层持久化完成状态后才发终帧)。
+async fn send_output_frame(p: &DownloadParams, path: &Path, size: i64) {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
+    if p.progress_tx
+        .send(ProgressUpdate {
+            task_id: p.task_id.clone(),
+            downloaded_bytes: size,
+            total_bytes: size,
+            status: 1,
+            error_message: String::new(),
+            file_name,
+            segment_details: None,
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    {
+        tracing::debug!("download progress receiver closed");
+    }
+}
+
+/// 成品已定稿:删除视频 / 音轨 temp 与两个续传检查点。
+async fn discard_recording_temps(
+    p: &DownloadParams,
+    video_temp: &Path,
+    audio_temp: Option<&Path>,
+    video_resume_key: &str,
+) {
+    if let Err(error) = tokio::fs::remove_file(video_temp).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
+    }
+    if let Some(audio_temp) = audio_temp
+        && let Err(error) = output::remove_muxed_audio(&p.db, &p.task_id, audio_temp, true).await
+    {
+        crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
+    }
+    if let Err(error) = p.db.delete_config(video_resume_key).await {
+        crate::logger::report_warning("hls-download", "remove_mux_checkpoint", &error);
+    }
+    if audio_temp.is_some()
+        && let Err(error) = p.db.delete_config(&audio_resume_key(&p.task_id)).await
+    {
+        crate::logger::report_warning("hls-download", "remove_audio_checkpoint", &error);
+    }
 }
 
 async fn retain_separate_audio(
@@ -3085,255 +3158,109 @@ async fn retain_separate_audio(
 }
 
 // ---------------------------------------------------------------------------
-// TS → MP4 remux (best-effort)
+// 单轨转封装(best-effort)
 // ---------------------------------------------------------------------------
 
-/// remux 需要 dest 卷至少还有 `file_len`(mp4 产物 ≈ ts 体积,仅重封装
-/// 无转码)+ 安全余量——remux 期间 `.ts` 与 `.mp4` 并存,峰值 ≈ 2x。
-/// `avail=None`(网络盘/权限/超时,无法探测)按放行处理:预检是优化,
-/// 安全网是下方既有的写失败清理路径。
-fn remux_space_ok(avail: Option<u64>, file_len: u64) -> bool {
-    match avail {
-        Some(a) => a >= file_len.saturating_add(crate::disk_space::PRECHECK_MARGIN),
-        None => true,
-    }
+/// [`convert_single`] 的产物。
+struct Converted {
+    /// 最终文件。
+    path: PathBuf,
+    /// 产物就是原文件改名(原样定稿换扩展名,如 fMP4 的 `.ts` → `.mp4`)。
+    moved_source: bool,
 }
 
-/// `overwrite` 允许替换 `<stem>.mp4` 时:同名 `.mp4` 已作为普通最终文件存在
-/// 不触发编号改名——保留原名,占名遇 AlreadyExists 时删除旧文件后重试一次;
-/// 目录/删除失败仍走既有失败路径(保留 .ts)。
-///
-/// `is_fmp4`(#682):播放列表带 EXT-X-MAP,`.ts` 里装的已经是分片 MP4
-/// (ftyp+moov+[moof+mdat]*),不做 TS→MP4 转换,跳过空间预检,只按同一
-/// 套 dedup + 原子占名协议把文件改名为 `.mp4`;失败同样保留 `.ts`。
-///
-/// `ffmpeg = Some`:TS→MP4 优先走 ffmpeg 流复制(`-c copy`);取消时保留 `.ts`。
-/// ffmpeg 不可用或执行失败时走 [`crate::ts_remux`] 流式重封装:两遍顺序读 TS,
-/// 内存只与单帧大小相关,不随文件体积增长,因此不设体积上限。
-async fn remux_ts_to_mp4(
-    ts_path: &std::path::Path,
-    task_id: &str,
-    overwrite: &crate::file_exists::OverwritePolicy,
-    is_fmp4: bool,
-    ffmpeg: Option<&std::path::Path>,
+/// 把已定稿的单轨 `src` 按 `steps` 转封装 / 改扩展名,按占名协议落到 `<stem>.<ext>`。
+/// 无需改动、取消或失败时返回 `None`(保留 `src` 按原名完成)。转封装产物不删除 `src`,
+/// 由调用方在落库后清理。
+async fn convert_single(
+    p: &DownloadParams,
+    src: &Path,
+    steps: &[crate::media_output::Step],
+    ffmpeg: Option<&Path>,
     cancel: &tokio_util::sync::CancellationToken,
     companion_audio: bool,
-) -> Option<PathBuf> {
-    let ext = ts_path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    if !ext.eq_ignore_ascii_case("ts") {
-        return None;
-    }
-
-    let file_len = match tokio::fs::metadata(ts_path).await {
-        Ok(m) => m.len(),
-        Err(_) => return None,
-    };
-
-    let parent = ts_path.parent()?;
-
-    // ENOSPC 预检:空间不足时跳过 remux,走既有"保留 .ts"降级路径。
-    // fMP4 只改名,不占额外空间,跳过。
-    let avail = if is_fmp4 {
-        None
-    } else {
-        crate::disk_space::available_space_checked(parent.to_path_buf()).await
-    };
-    if !is_fmp4 && !remux_space_ok(avail, file_len) {
-        log_info!(
-            "[hls] task {} skipping TS→MP4 remux: insufficient disk space (avail={:?}, need {}+margin), keeping .ts",
-            task_id,
-            avail,
-            file_len
-        );
-        return None;
-    }
-    let stem = ts_path.file_stem().and_then(|s| s.to_str())?;
-    let desired_name = format!("{}.mp4", stem);
-    let allow_overwrite = overwrite.permits(&desired_name);
-    let avoid = std::collections::HashSet::new();
-    let mut unique_name =
-        dedup_output_name(parent, &desired_name, None, &avoid, overwrite, false).await;
-    // For the original stem the audio temp belongs to this recording. A different
-    // stem must also be free of audio outputs and temps from other recordings.
-    if companion_audio && unique_name != desired_name {
-        unique_name = dedup_output_name(parent, &desired_name, None, &avoid, overwrite, true).await;
-    }
-    let mp4_path = parent.join(&unique_name);
-
-    let ts_owned = ts_path.to_owned();
-    let mp4_owned = mp4_path.clone();
-    let mp4_tmp = mp4_path.with_extension("mp4.tmp");
-    let mp4_tmp_inner = mp4_tmp.clone();
-
-    let mut ffmpeg_done = false;
-    if !is_fmp4 && let Some(ffmpeg_bin) = ffmpeg {
-        match ffmpeg_copy_to_mp4(ts_path, None, &mp4_tmp, file_len, cancel, ffmpeg_bin).await {
-            Ok(()) => ffmpeg_done = true,
-            Err(DownloadError::Cancelled) => return None,
-            Err(e) => {
-                log_info!(
-                    "[hls] task {} ffmpeg remux failed: {}, falling back to streaming remux",
-                    task_id,
-                    e
-                );
+    avoid: &std::collections::HashSet<String>,
+) -> Option<Converted> {
+    let parent = src.parent()?;
+    let stem = src.file_stem().and_then(|s| s.to_str())?;
+    let current_ext = src.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let expected_bytes = tokio::fs::metadata(src).await.ok()?.len();
+    let produced = crate::media_output::produce(
+        &crate::media_output::MuxInputs {
+            task_id: &p.task_id,
+            video: src,
+            audio: None,
+            work_dir: parent,
+            stem,
+            ffmpeg,
+            expected_bytes,
+            cancel,
+        },
+        steps,
+    )
+    .await;
+    let (from, ext) = match produced {
+        Ok((produced, fallback)) => {
+            if let Some(message) = fallback {
+                crate::media_output::record_warning(p, message).await;
+            }
+            match produced {
+                crate::media_output::Produced::Keep { ext: Some(ext) }
+                    if !ext.eq_ignore_ascii_case(current_ext) =>
+                {
+                    (src.to_path_buf(), ext.to_string())
+                }
+                crate::media_output::Produced::Keep { .. } => return None,
+                crate::media_output::Produced::File { path, ext } => (path, ext),
             }
         }
-    }
-    if !is_fmp4 && ffmpeg.is_none() {
-        log_info!(
-            "[hls] task {} ffmpeg unavailable, using streaming remux",
-            task_id
-        );
-    }
-    let cancel_inner = cancel.clone();
-    match tokio::task::spawn_blocking(
-        move || -> Result<Option<crate::ts_remux::Mp4Summary>, std::io::Error> {
-            // fMP4:待改名的源就是 .ts 本身;否则转换产物先落 tmp。
-            let mut summary = None;
-            let src = if is_fmp4 {
-                ts_owned.clone()
-            } else if ffmpeg_done {
-                mp4_tmp_inner.clone()
-            } else {
-                summary = Some(crate::ts_remux::remux_file(
-                    &ts_owned,
-                    &mp4_tmp_inner,
-                    &cancel_inner,
-                )?);
-                mp4_tmp_inner.clone()
-            };
-            // 原子占名(同 `downloader::claim_rename` 协议,此处在阻塞线程内走
-            // 同步 API):create_new 独占创建占位——dedup 与落盘之间若有并发
-            // 写者(同名 HTTP/BT 任务完成)抢得该名,后到者得 AlreadyExists,
-            // 决不覆盖;rename 覆盖的是自己的占位。失败清理占位与 tmp。
-            if let Err(e) = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&mp4_owned)
-                .map(drop)
-            {
-                // overwrite 模式:dedup 对已存在的普通 mp4 保留了原名,占名必然
-                // AlreadyExists——删除旧文件后重试占名一次(覆盖旧文件)。目标是
-                // 目录、删除失败或二次抢占时维持既有失败路径(保留 .ts)。
-                let overwrote = allow_overwrite
-                    && unique_name == desired_name
-                    && e.kind() == std::io::ErrorKind::AlreadyExists
-                    && mp4_owned.is_file()
-                    && std::fs::remove_file(&mp4_owned).is_ok()
-                    && std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&mp4_owned)
-                        .map(drop)
-                        .is_ok();
-                if !overwrote {
-                    if !is_fmp4
-                        && let Err(error) = std::fs::remove_file(&mp4_tmp_inner)
-                        && error.kind() != std::io::ErrorKind::NotFound
-                    {
-                        crate::logger::report_warning(
-                            "hls-download",
-                            "remove_temporary_file",
-                            &error,
-                        );
-                    }
-                    return Err(e);
-                }
-                log_info!(
-                    "[hls] overwrote existing '{}' (file_exists_behavior=overwrite)",
-                    mp4_owned.display()
-                );
-            }
-            if let Err(e) = std::fs::rename(&src, &mp4_owned) {
-                // 只清自己的占位与 tmp,fMP4 的源 .ts 是下载数据本身,绝不删。
-                if let Err(error) = std::fs::remove_file(&mp4_owned)
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
-                }
-                if !is_fmp4
-                    && let Err(error) = std::fs::remove_file(&mp4_tmp_inner)
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
-                }
-                return Err(e);
-            }
-            Ok(summary)
-        },
+        Err(DownloadError::Cancelled) => {
+            tracing::debug!(task_id = %p.task_id, "HLS remux cancelled; keeping original output");
+            return None;
+        }
+        Err(error) => {
+            log_info!(
+                "[hls] task {} output conversion failed: {}, keeping original output",
+                p.task_id,
+                error
+            );
+            return None;
+        }
+    };
+    let moved_source = from == src;
+    let desired = format!("{stem}.{ext}");
+    match claim_output_name(
+        &from,
+        parent,
+        &desired,
+        &p.overwrite,
+        avoid,
+        companion_audio,
     )
     .await
     {
-        Ok(Ok(summary)) => {
-            if is_fmp4 {
-                log_info!("[hls] task {} fMP4 output renamed .ts -> .mp4", task_id);
-            } else if let Some(summary) = summary {
-                log_streaming_remux(task_id, &summary);
-            } else {
-                log_info!("[hls] task {} remuxed TS -> MP4 (ffmpeg)", task_id);
-            }
-            Some(mp4_path)
+        Ok(chosen) => {
+            log_info!("[hls] task {} output finalized as '{}'", p.task_id, chosen);
+            Some(Converted {
+                path: parent.join(chosen),
+                moved_source,
+            })
         }
-        Ok(Err(e)) => {
-            if cancel.is_cancelled() {
-                tracing::debug!(task_id, "HLS remux cancelled; keeping .ts");
-            } else {
-                log_info!(
-                    "[hls] task {} MP4 remux failed: {}, keeping .ts",
-                    task_id,
-                    e
-                );
-            }
-            if let Err(error) = tokio::fs::remove_file(&mp4_tmp).await
+        Err(error) => {
+            log_info!(
+                "[hls] task {} failed to claim '{}': {}, keeping original output",
+                p.task_id,
+                desired,
+                error
+            );
+            if !moved_source
+                && let Err(error) = tokio::fs::remove_file(&from).await
                 && error.kind() != std::io::ErrorKind::NotFound
             {
                 crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
             }
             None
         }
-        Err(e) => {
-            if e.is_cancelled() {
-                tracing::debug!(task_id, "HLS remux worker cancelled; keeping .ts");
-            } else {
-                crate::logger::report_error("hls-download", "join_remux_worker", &e);
-            }
-            if let Err(error) = tokio::fs::remove_file(&mp4_tmp).await
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
-            }
-            None
-        }
-    }
-}
-
-/// 流式重封装后两条轨结束时刻允许的偏差;超过即记警告(音画不同步的早期信号)。
-const REMUX_TRACK_SKEW_WARN_MS: u64 = 100;
-
-fn log_streaming_remux(task_id: &str, summary: &crate::ts_remux::Mp4Summary) {
-    let Some(audio) = summary.audio else {
-        log_info!(
-            "[hls] task {} remuxed TS -> MP4 (streaming): video {} ms, no audio",
-            task_id,
-            summary.video_ms
-        );
-        return;
-    };
-    log_info!(
-        "[hls] task {} remuxed TS -> MP4 (streaming): video {} ms, audio {} ms AAC {} Hz {} ch",
-        task_id,
-        summary.video_ms,
-        audio.end_ms,
-        audio.sample_rate,
-        audio.channels
-    );
-    if summary.video_ms.abs_diff(audio.end_ms) > REMUX_TRACK_SKEW_WARN_MS {
-        log_warn!(
-            "[hls] task {} streaming remux track durations differ: video {} ms vs audio {} ms",
-            task_id,
-            summary.video_ms,
-            audio.end_ms
-        );
     }
 }
 
@@ -3370,14 +3297,6 @@ fn write_failure(e: std::io::Error) -> DownloadError {
     } else {
         DownloadError::Io(e)
     }
-}
-
-/// 同目录其它未完成任务已登记的文件名(小写),占名换名时避开它们。
-async fn sibling_avoid(p: &DownloadParams) -> std::collections::HashSet<String> {
-    p.db.list_active_sibling_file_names(&p.save_dir, &p.task_id)
-        .await
-        .map(|names| names.into_iter().map(|n| n.to_lowercase()).collect())
-        .unwrap_or_default()
 }
 
 /// 从 `first_idx` 起为每个尚未落盘的段生成下载任务。各段的绝对序号取自
@@ -4013,84 +3932,94 @@ async fn run_audio_track(
     }
 }
 
-/// 把视频与音轨的 temp 文件用 ffmpeg 流复制封装成 mp4,占名落盘后清理两份 temp 与
-/// 续传检查点,返回 `(mp4 路径, mp4 字节数)`。
+/// [`mux_video_audio`] 的输入。
+struct MuxPair<'a> {
+    video_temp: &'a Path,
+    audio_temp: &'a Path,
+    actual_name: &'a str,
+    expected_bytes: i64,
+    ffmpeg: &'a Path,
+    steps: &'a [crate::media_output::Step],
+    video_resume_key: &'a str,
+    avoid: &'a std::collections::HashSet<String>,
+}
+
+/// 把视频与音轨的 temp 文件按输出方案用 ffmpeg 封装,占名落盘后清理两份 temp 与
+/// 续传检查点,返回 `(产物路径, 产物字节数)`。
 ///
-/// 产物先写 `<name>.mp4.fdownloading`,再按 [`claim_final_name`] 的不覆盖语义占名。
+/// 产物先写临时名,再按 [`claim_final_name`] 的不覆盖语义占名为 `<stem>.<ext>`。
 /// 失败或取消时两份 temp 原样保留,由调用方回退(仅视频)或续传。
-#[allow(clippy::too_many_arguments)]
 async fn mux_video_audio(
     p: &DownloadParams,
-    video_temp: &Path,
-    audio_temp: &Path,
-    actual_name: &str,
-    expected_bytes: i64,
-    ffmpeg: &Path,
-    video_resume_key: &str,
+    pair: MuxPair<'_>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(PathBuf, i64), DownloadError> {
     let save_dir = Path::new(&p.save_dir);
-    let stem = Path::new(actual_name)
+    let stem = Path::new(pair.actual_name)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
-    let desired = format!("{stem}.mp4");
-    let mux_tmp = save_dir.join(format!("{desired}{TEMP_EXT}"));
-    ffmpeg_copy_to_mp4(
-        video_temp,
-        Some(audio_temp),
-        &mux_tmp,
-        expected_bytes.max(0) as u64,
-        cancel,
-        ffmpeg,
+    let (produced, fallback) = crate::media_output::produce(
+        &crate::media_output::MuxInputs {
+            task_id: &p.task_id,
+            video: pair.video_temp,
+            audio: Some(pair.audio_temp),
+            work_dir: save_dir,
+            stem,
+            ffmpeg: Some(pair.ffmpeg),
+            expected_bytes: u64::try_from(pair.expected_bytes).unwrap_or(0),
+            cancel,
+        },
+        pair.steps,
     )
     .await?;
-
-    let avoid = sibling_avoid(p).await;
-    let chosen = match claim_final_name(&mux_tmp, save_dir, &desired, &p.overwrite, &avoid).await {
-        Ok(name) => name,
-        Err(e) => {
-            if let Err(error) = tokio::fs::remove_file(&mux_tmp).await
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
-            }
-            return Err(e);
-        }
+    let crate::media_output::Produced::File { path: mux_tmp, ext } = produced else {
+        return Err(DownloadError::Other(
+            "audio+video output produced no merged file".to_string(),
+        ));
     };
-    let mp4_path = save_dir.join(&chosen);
-    let mp4_size = tokio::fs::metadata(&mp4_path)
+    if let Some(message) = fallback {
+        crate::media_output::record_warning(p, message).await;
+    }
+    let desired = format!("{stem}.{ext}");
+    let chosen =
+        match claim_final_name(&mux_tmp, save_dir, &desired, &p.overwrite, pair.avoid).await {
+            Ok(name) => name,
+            Err(e) => {
+                if let Err(error) = tokio::fs::remove_file(&mux_tmp).await
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
+                }
+                return Err(e);
+            }
+        };
+    let muxed_path = save_dir.join(&chosen);
+    let muxed_size = tokio::fs::metadata(&muxed_path)
         .await
         .ok()
         .and_then(|m| i64::try_from(m.len()).ok())
-        .unwrap_or(expected_bytes);
+        .unwrap_or(pair.expected_bytes);
     if let Err(e) =
-        p.db.update_task_file_info(&p.task_id, &chosen, mp4_size)
+        p.db.update_task_file_info(&p.task_id, &chosen, muxed_size)
             .await
     {
-        // 任务记录仍指向 .ts,删除任务时不会清理这份 mp4:立即移除,temp 保留供重试。
-        if let Err(error) = tokio::fs::remove_file(&mp4_path).await
+        // 任务记录仍指向 .ts,删除任务时不会清理这份产物:立即移除,temp 保留供重试。
+        if let Err(error) = tokio::fs::remove_file(&muxed_path).await
             && error.kind() != std::io::ErrorKind::NotFound
         {
             crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
         }
         return Err(DownloadError::Db(e));
     }
-    if let Err(error) = tokio::fs::remove_file(video_temp).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
-    }
-    if let Err(error) = output::remove_muxed_audio(&p.db, &p.task_id, audio_temp, true).await {
-        crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
-    }
-    if let Err(error) = p.db.delete_config(video_resume_key).await {
-        crate::logger::report_warning("hls-download", "remove_mux_checkpoint", &error);
-    }
-    if let Err(error) = p.db.delete_config(&audio_resume_key(&p.task_id)).await {
-        crate::logger::report_warning("hls-download", "remove_audio_checkpoint", &error);
-    }
-    Ok((mp4_path, mp4_size))
+    discard_recording_temps(
+        p,
+        pair.video_temp,
+        Some(pair.audio_temp),
+        pair.video_resume_key,
+    )
+    .await;
+    Ok((muxed_path, muxed_size))
 }
 
 // ---------------------------------------------------------------------------
@@ -5761,7 +5690,7 @@ mod tests {
     use super::{
         DEFAULT_HLS_CONCURRENCY, DownloadError, HlsKeyMethod, M3u8Content, MAX_HLS_CONCURRENCY,
         compute_default_iv, decrypt_segment, hls_concurrency, is_hls_url, parse_iv_hex,
-        parse_m3u8_bytes, parse_resume_checkpoint, remux_space_ok, resolve_uri, should_write_init,
+        parse_m3u8_bytes, parse_resume_checkpoint, resolve_uri, should_write_init,
     };
     use aes::Aes128;
     use cbc::cipher::block_padding::{NoPadding, Pkcs7};
@@ -5883,24 +5812,6 @@ mod tests {
             .encrypt_padded_b2b_mut::<Pkcs7>(plaintext, &mut buf)
             .ok()?;
         Some(ct.to_vec())
-    }
-
-    // ---------------------------------------------------------------------
-    // remux_space_ok — ENOSPC 预检阈值(remux 期间 .ts 与 .mp4 并存 ≈ 2x)。
-    // ---------------------------------------------------------------------
-
-    #[test]
-    fn remux_space_ok_thresholds() {
-        const MARGIN: u64 = crate::disk_space::PRECHECK_MARGIN;
-        let file_len = 100 * 1024 * 1024u64;
-        // 无法探测(网络盘/超时)→ 乐观放行。
-        assert!(remux_space_ok(None, file_len));
-        // 恰好够(file_len + margin)→ 放行。
-        assert!(remux_space_ok(Some(file_len + MARGIN), file_len));
-        // 差 1 字节 → 拒绝。
-        assert!(!remux_space_ok(Some(file_len + MARGIN - 1), file_len));
-        // 溢出安全:file_len 接近 u64::MAX 时 saturating_add 不回绕。
-        assert!(!remux_space_ok(Some(u64::MAX - 1), u64::MAX));
     }
 
     /// No-padding encrypt (input must be block-aligned), returning ciphertext.
@@ -6968,6 +6879,47 @@ v360.m3u8\n\
             .unwrap_or_default()
     }
 
+    /// 按默认 MP4 方案转封装单轨 TS,返回产物临时文件。
+    async fn produce_mp4(
+        ts: &std::path::Path,
+        ffmpeg: Option<&std::path::Path>,
+    ) -> std::path::PathBuf {
+        use crate::media_output::{MuxInputs, OutputPlan, Produced, SourceFormat};
+        let plan = OutputPlan::global("mp4");
+        let steps = crate::media_output::plan_steps(
+            &plan,
+            &plan,
+            SourceFormat::Ts,
+            false,
+            ffmpeg.is_some(),
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let expected_bytes = std::fs::metadata(ts).expect("ts metadata").len();
+        let (produced, fallback) = crate::media_output::produce(
+            &MuxInputs {
+                task_id: "t",
+                video: ts,
+                audio: None,
+                work_dir: ts.parent().expect("ts parent"),
+                stem: "clip",
+                ffmpeg,
+                expected_bytes,
+                cancel: &cancel,
+            },
+            &steps,
+        )
+        .await
+        .expect("produce output");
+        assert_eq!(fallback, None, "MP4 目标不应回退到其它容器");
+        match produced {
+            Produced::File { path, ext } => {
+                assert_eq!(ext, "mp4");
+                path
+            }
+            other => panic!("TS must be remuxed into a new MP4, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn remux_streams_ts_into_mp4_when_ffmpeg_is_available() {
         let dir = scratch_dir("remux_ffmpeg");
@@ -6976,22 +6928,8 @@ v360.m3u8\n\
             std::fs::remove_dir_all(&dir).expect("remove HLS fixture directory");
             return;
         };
-        let cancel = tokio_util::sync::CancellationToken::new();
 
-        let mp4 = super::remux_ts_to_mp4(
-            &ts,
-            "t",
-            &crate::file_exists::OverwritePolicy::Never,
-            false,
-            Some(ffmpeg.as_path()),
-            &cancel,
-            false,
-        )
-        .await;
-
-        let Some(mp4) = mp4 else {
-            panic!("ffmpeg remux must produce an mp4");
-        };
+        let mp4 = produce_mp4(&ts, Some(ffmpeg.as_path())).await;
         let Ok(bytes) = std::fs::read(&mp4) else {
             panic!("read mp4");
         };
@@ -7038,25 +6976,8 @@ v360.m3u8\n\
             std::fs::remove_dir_all(&dir).expect("remove HLS fixture directory");
             return;
         }
-        let cancel = tokio_util::sync::CancellationToken::new();
-
-        let mp4 = super::remux_ts_to_mp4(
-            &ts,
-            "t",
-            &crate::file_exists::OverwritePolicy::Never,
-            false,
-            None,
-            &cancel,
-            false,
-        )
-        .await;
-
-        let Some(mp4) = mp4 else {
-            panic!("streaming remux must produce an mp4");
-        };
-        assert_eq!(mp4.file_name().and_then(|n| n.to_str()), Some("clip.mp4"));
+        let mp4 = produce_mp4(&ts, None).await;
         assert!(ts.exists(), "remux 不删除源 .ts,由调用方在落库后清理");
-        assert!(!dir.join("clip.mp4.tmp").exists());
         let probe = probe_streams(&ffmpeg, &mp4);
         assert!(
             probe.contains("Video: h264") && probe.contains("Audio: aac"),
@@ -7080,7 +7001,7 @@ v360.m3u8\n\
         let out = dir.join("merged.mp4.fdownloading");
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let result = crate::dash_downloader::ffmpeg_copy_to_mp4(
+        let result = crate::media_output::copy_to_mp4(
             &video,
             Some(audio.as_path()),
             &out,

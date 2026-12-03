@@ -191,6 +191,8 @@ export const FILE_EXISTS_BEHAVIORS = ['rename', 'overwrite', 'skip', 'ask'] as c
 export const FILE_MISSING_ACTIONS = ['keep', 'delete'] as const;
 /** 文件哈希算法（`hash_algorithm`、`daemon.task.hash`、任务 `fileHash` 的 `algo`）。 */
 export const HASH_ALGORITHMS = ['md5', 'sha1', 'sha256', 'sha512'] as const;
+/** 流媒体（HLS / DASH）输出容器（`media_output_container`）。 */
+export const MEDIA_OUTPUT_CONTAINERS = ['auto', 'mp4', 'mkv', 'original'] as const;
 export const BT_SEED_LIMIT_OPERATORS = ['or', 'and'] as const;
 export const BT_SEED_THEN_ACTIONS = ['stop', 'delete', 'delete_files'] as const;
 export const BT_MSE_MODES = ['disabled', 'enabled', 'forced'] as const;
@@ -272,6 +274,7 @@ export const DAEMON_CONFIG_FIELDS: readonly DaemonConfigField[] = [
   bool('idle_file_scan', 'false'),
   bool('hash_after_download', 'false'),
   oneOf('hash_algorithm', 'sha256', HASH_ALGORITHMS),
+  oneOf('media_output_container', 'mp4', MEDIA_OUTPUT_CONTAINERS),
   text('global_user_agent'),
   text('site_request_headers'),
   text('default_queue_id'),

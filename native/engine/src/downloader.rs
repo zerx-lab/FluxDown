@@ -7010,6 +7010,7 @@ pub(crate) mod test_support {
                     identity: "r@p".to_string(),
                     stages: vec![InterceptStage::Refresh],
                     fail_task: false,
+                    ffmpeg_permitted: false,
                 }],
                 calls: AtomicUsize::new(0),
                 delay,

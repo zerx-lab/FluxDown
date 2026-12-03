@@ -3,7 +3,7 @@ title: 插件 API 参考
 description: 全部入口函数、flux.* 接口、JavaScript 运行环境、运行时限制，以及插件会遇到的错误信息。
 section: plugins
 order: 11
-sourceHash: "531db1d063e1"
+sourceHash: "94b74ce4549a"
 ---
 
 本页列出插件脚本能看到的一切：FluxDown 会调用的入口函数、注入的 `flux` 对象、JavaScript 运行环境、运行时限制，以及开发中会遇到的错误信息。这是一份参考手册；分步教程请看[你的第一个插件](/docs/zh/plugins/your-first-plugin/)、[TypeScript 项目](/docs/zh/plugins/typescript-project/)、[事件钩子指南](/docs/zh/plugins/hooks-guide/)、[账号登录指南](/docs/zh/plugins/auth-guide/)、[订阅源指南](/docs/zh/plugins/subscription-guide/)、[可移植界面指南](/docs/zh/plugins/ui-guide/)和[桌面原生界面指南](/docs/zh/plugins/desktop-ui-guide/)。
@@ -199,7 +199,7 @@ GPUI 新建下载窗口在创建任务前，会对单个本地 GET 链接做预�
 
 ### `intercept(ctx)`
 
-任务拦截器入口，仅当清单声明了 `interceptors.entry`（且 `permissions` 含 `"intercept"`）时才会被调用。同一个全局函数处理所有已订阅的阶段，按 `ctx.stage` 分派（`prepare`、`probed`、`refresh`、`selectVariant`、`selectPeriod`、`segments`、`liveSegments`、`finalize`、`failed`）。返回 `null` / `undefined` 表示不做改动。上下文、返回值与 `RequestPatch` 规则见[拦截器指南](/docs/zh/plugins/interceptors-guide/)；TypeScript 中使用 `fluxdown-plugin-sdk/runtime` 的 `defineInterceptors`。调用与 resolve 共用并发池和熔断；声明了 `ffmpeg` 或 `ytdlp` 权限的插件在 `finalize` 阶段的调用使用更长的后处理预算。
+任务拦截器入口，仅当清单声明了 `interceptors.entry`（且 `permissions` 含 `"intercept"`）时才会被调用。同一个全局函数处理所有已订阅的阶段，按 `ctx.stage` 分派（`prepare`、`probed`、`refresh`、`selectVariant`、`selectPeriod`、`segments`、`liveSegments`、`remux`、`finalize`、`failed`）。返回 `null` / `undefined` 表示不做改动。上下文、返回值与 `RequestPatch` 规则见[拦截器指南](/docs/zh/plugins/interceptors-guide/)；TypeScript 中使用 `fluxdown-plugin-sdk/runtime` 的 `defineInterceptors`。调用与 resolve 共用并发池和熔断；声明了 `ffmpeg` 或 `ytdlp` 权限的插件在 `remux` 与 `finalize` 阶段的调用使用更长的后处理预算。`remux` 中 `flux.ffmpeg` / `flux.ffprobe` 与 `flux.task.recordArtifact` 同样可用，牢笼根为 `ctx.saveDir`。
 
 ### `authenticate(ctx)`
 

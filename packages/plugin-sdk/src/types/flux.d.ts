@@ -598,6 +598,7 @@ export type InterceptStage =
   | "selectPeriod"
   | "segments"
   | "liveSegments"
+  | "remux"
   | "finalize"
   | "failed";
 
@@ -697,6 +698,54 @@ export interface InterceptPeriod {
   hasAudio: boolean;
 }
 
+/** Container of the downloaded video file, sniffed from its header. */
+export type RemuxSourceFormat = "ts" | "mp4" | "webm" | "mkv" | "unknown";
+
+/**
+ * Output plan of the `remux` stage: the global "Video Stream Output Format" setting, plus the
+ * declarative overrides of the plugins that ran before.
+ */
+export interface OutputPlan {
+  /** `"auto"` / `"mp4"` / `"mkv"` / `"original"`, or an explicit extension such as `"webm"`, `"mov"`, `"m4a"`, `"mp3"`. */
+  container: string;
+  /** ffmpeg muxer (`-f`) of an explicit extension; `null` = the engine infers it from the extension. */
+  format: string | null;
+  /** Custom ffmpeg output arguments; `null` = the engine's default stream copy. */
+  ffmpegArgs: string[] | null;
+}
+
+/**
+ * `remux` stage (HLS / DASH only): all media bytes are on disk, the engine has not merged or
+ * remuxed yet. `flux.ffmpeg` / `flux.ffprobe` (with the `ffmpeg` permission) and
+ * `flux.task.recordArtifact` work here with `saveDir` as their working directory, so every
+ * path argument must be relative to it.
+ */
+export interface RemuxContext {
+  stage: "remux";
+  task: InterceptTask;
+  /** Absolute; working directory (jail root) of `flux.ffmpeg` / `flux.ffprobe` in this stage. */
+  saveDir: string;
+  /** Relative to `saveDir`: the video (or only) track file. */
+  video: string;
+  /** Relative to `saveDir`: the separate audio track file, or `null`. */
+  audio: string | null;
+  /** Real container of `video`, sniffed from its header. */
+  sourceFormat: RemuxSourceFormat;
+  /** Final file name before the engine changes the container (HLS e.g. `movie.ts`, DASH e.g. `movie.mp4`). */
+  fileName: string;
+  /** Bytes on disk of video + audio. */
+  totalBytes: number;
+  /** Whether the host ffmpeg is available to the engine itself. */
+  ffmpegAvailable: boolean;
+  /**
+   * Relative to `saveDir`: an empty directory created before the call and removed after the
+   * stage ends (success, failure or cancel). Write intermediates and the product here.
+   */
+  scratchDir: string;
+  /** Current plan: the global setting plus the declarative overrides of earlier plugins. */
+  output: OutputPlan;
+}
+
 export type InterceptContext =
   | { stage: "prepare"; task: InterceptTask; request: InterceptRequest; connections: InterceptConnections }
   | {
@@ -746,6 +795,7 @@ export type InterceptContext =
       representationId: string | null;
       segments: SegmentItem[];
     }
+  | RemuxContext
   | {
       stage: "finalize";
       task: InterceptTask;
@@ -819,6 +869,33 @@ export interface SegmentsResult {
   /** Replace segment URIs (e.g. per-segment signed addresses); relative values resolve against `playlistUrl`. */
   rewrite?: { id: number; uri: string }[];
 }
+/** `remux` result; omitted fields are ignored, `null` / `undefined` changes nothing. */
+export interface RemuxResult {
+  /** Fail the task with this message. */
+  fail?: string;
+  /**
+   * Relative to `saveDir`: a finished file the plugin produced (a regular file inside
+   * `saveDir`, not a symlink escape, not `video` / `audio`). The engine claims the final name
+   * without overwriting, renames it, and deletes the `video` / `audio` inputs. The first
+   * plugin returning `output` wins; later plugins are not called.
+   */
+  output?: string;
+  /**
+   * Only with `output`: final file name (no path separators, `..` or control characters).
+   * Default: the stem of `ctx.fileName` plus the extension of `output`.
+   */
+  fileName?: string;
+  /** Declarative: overrides `OutputPlan.container`. */
+  container?: string;
+  /** Declarative: ffmpeg muxer name; required when `container` is an extension the engine does not know. */
+  format?: string;
+  /**
+   * Declarative: replaces the engine's default `-map … -c copy`. The engine runs
+   * `ffmpeg -y -i <video> [-i <audio>] <ffmpegArgs> -f <format> <temp output>` in `saveDir`
+   * with the `flux.ffmpeg` argument rules (at most 512 entries). Needs the `ffmpeg` permission.
+   */
+  ffmpegArgs?: string[];
+}
 export interface FinalizeResult {
   fail?: string;
   replaceWith?: string;
@@ -837,6 +914,7 @@ export interface InterceptHandlers {
   selectPeriod?(ctx: InterceptCtx<"selectPeriod">): Awaitable<SelectResult | null | undefined>;
   segments?(ctx: InterceptCtx<"segments">): Awaitable<SegmentsResult | null | undefined>;
   liveSegments?(ctx: InterceptCtx<"liveSegments">): Awaitable<SegmentsResult | null | undefined>;
+  remux?(ctx: InterceptCtx<"remux">): Awaitable<RemuxResult | null | undefined>;
   finalize?(ctx: InterceptCtx<"finalize">): Awaitable<FinalizeResult | null | undefined>;
   failed?(ctx: InterceptCtx<"failed">): Awaitable<FailedResult | null | undefined>;
 }

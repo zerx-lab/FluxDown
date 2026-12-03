@@ -51,6 +51,7 @@ object SettingsCatalog {
     val fileExistsBehaviors = listOf("rename", "overwrite", "skip", "ask")
     val fileMissingActions = listOf("keep", "delete")
     val hashAlgorithms = listOf("md5", "sha1", "sha256", "sha512")
+    val mediaOutputContainers = listOf("auto", "mp4", "mkv", "original")
     val btSeedTimeUnits = listOf("minutes", "hours", "days")
     val btSeedLimitOperators = listOf("or", "and")
     val btGuardModes = listOf("off", "observe", "enforce")
@@ -102,6 +103,7 @@ object SettingsCatalog {
         daemon("idle_file_scan", bool, "false"),
         daemon("hash_after_download", bool, "false"),
         daemon("hash_algorithm", choice(hashAlgorithms), "sha256"),
+        daemon("media_output_container", choice(mediaOutputContainers), "mp4"),
         daemon("global_user_agent", text, ""),
         daemon("site_request_headers", text, ""),
         daemon("default_queue_id", text, ""),
