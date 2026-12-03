@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod config;
+pub mod domain_probe;
 pub mod engine_host;
 pub mod fetch;
 pub mod fileio;

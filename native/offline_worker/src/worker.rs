@@ -21,6 +21,7 @@ use crate::config::{
     ConfigError, NodeState, StateDirs, WorkerConfig, load_node_state, load_or_create_key,
     save_node_state,
 };
+use crate::domain_probe;
 use crate::engine_host::{EngineHost, HostError, HostOptions};
 use crate::fetch::{DISK_RESERVE, TaskEnv, run_fetch};
 use crate::metadata::{Metadata, MetadataError};
@@ -29,11 +30,11 @@ use crate::sign::pubkey_b64;
 use crate::socks::SocksEgress;
 use crate::ssrf::{Policy, PolicyError};
 use crate::sysinfo::{NetCounters, disk_free};
-use crate::upgrade::{UpgradeError, parse_release_pubkey, upgrade_to};
+use crate::upgrade::{UpgradeError, file_sha256_hex, parse_release_pubkey, upgrade_to};
 use crate::uploader::{MAX_CONCURRENT_PUTS, Uploader, put_client};
 use crate::wire::{
-    HeartbeatRequest, HeartbeatResponse, JoinRequest, JoinResponse, LeaseRequest, LeaseResponse,
-    NodeDirective, SpotNoticeRequest, TaskMode, UpgradeOffer,
+    DomainProbeTask, HeartbeatRequest, HeartbeatResponse, JoinRequest, JoinResponse, LeaseRequest,
+    LeaseResponse, NodeDirective, SpotNoticeRequest, TaskMode, UpgradeOffer,
 };
 
 /// 当前运行的版本（发布构建要把 crate 版本设为登记在 `offline_worker_releases` 的版本）。
@@ -203,20 +204,25 @@ pub async fn run(options: WorkerOptions) -> Result<Exit, WorkerError> {
         cancel: tasks_cancel.clone(),
     };
 
+    let binary_sha = running_binary_sha(&exe_path).await;
     let mut state = Loop {
         env,
         client,
         metadata,
         node,
+        node_path: dirs.node_path(),
         version,
         exe_path,
+        binary_sha,
         release_key,
+        probe_http: crate::api::control_client(&policy, domain_probe::PROBE_TIMEOUT)?,
         policy,
         slots,
         lease_poll,
         tasks_dir: dirs.tasks_dir(),
         active: Arc::new(AtomicU32::new(0)),
         tasks: JoinSet::new(),
+        probe_job: None,
         draining: false,
         spot_reported: false,
         upgrade: None,
@@ -224,6 +230,9 @@ pub async fn run(options: WorkerOptions) -> Result<Exit, WorkerError> {
         net: NetCounters::start(),
     };
     let end = state.run_loop(&shutdown).await;
+    if let Some(job) = state.probe_job.take() {
+        job.abort();
+    }
 
     tasks_cancel.cancel();
     if tokio::time::timeout(DRAIN_GRACE, async {
@@ -316,15 +325,23 @@ struct Loop {
     client: Arc<NodeClient>,
     metadata: Arc<Metadata>,
     node: NodeState,
+    /// `node.json` 的位置：心跳带回新的 apiHosts 时整体改写。
+    node_path: PathBuf,
     version: String,
     exe_path: PathBuf,
+    /// 正在运行的可执行文件的 sha256（小写十六进制）；读不出来时为 `None`。
+    binary_sha: Option<String>,
     release_key: ed25519_dalek::VerifyingKey,
+    /// 交付域名探测用的 HTTP 客户端（与上传同一套控制流量校验）。
+    probe_http: reqwest::Client,
     policy: Arc<Policy>,
     slots: u32,
     lease_poll: Duration,
     tasks_dir: PathBuf,
     active: Arc<AtomicU32>,
     tasks: JoinSet<()>,
+    /// 正在跑的交付域名探测；上一轮没结束时不叠加新一轮。
+    probe_job: Option<tokio::task::JoinHandle<()>>,
     /// 服务端要求排空，或抢占实例已被通知回收：不再 lease 新任务。
     draining: bool,
     spot_reported: bool,
@@ -396,6 +413,7 @@ impl Loop {
             tx_bytes,
             disk_free_bytes: disk_free(&self.tasks_dir).await,
             worker_version: &self.version,
+            binary_sha256: self.binary_sha.as_deref(),
         };
         let response: HeartbeatResponse = match self.client.post("heartbeat", &request).await {
             Ok(response) => response,
@@ -408,6 +426,7 @@ impl Loop {
                 return None;
             }
         };
+        self.adopt_api_hosts(&response.api_hosts);
         match response.state {
             NodeDirective::Ready => {
                 if !self.spot_reported {
@@ -421,6 +440,12 @@ impl Loop {
             }
         }
         match response.upgrade {
+            // 目标发布包的 sha256 与正在运行的二进制相同：已经是它了（登记版本号与二进制内版本号
+            // 不一致时服务端会反复下发），重装只会无限重启，不接受。
+            Some(offer) if self.is_running_binary(&offer.sha256) => {
+                tracing::warn!(version = %offer.version, "upgrade offer matches the running binary, ignoring");
+                self.upgrade = None;
+            }
             Some(offer) if offer.version != self.version => {
                 if self.upgrade.as_ref() != Some(&offer) {
                     tracing::info!(version = %offer.version, "upgrade offered, waiting for idle");
@@ -429,7 +454,47 @@ impl Loop {
             }
             _ => self.upgrade = None,
         }
+        self.start_domain_probes(response.domain_probes);
         None
+    }
+
+    /// 心跳带回的 apiHosts 非空且与本地不同：内存与 `node.json` 一并整体替换。
+    fn adopt_api_hosts(&mut self, hosts: &[String]) {
+        if !self.client.replace_hosts(hosts) {
+            return;
+        }
+        self.node.api_hosts = self.client.host_list();
+        if let Err(error) = save_node_state(&self.node_path, &self.node) {
+            tracing::warn!(%error, "persist replaced apiHosts failed; kept in memory only");
+        }
+    }
+
+    fn is_running_binary(&self, sha256: &str) -> bool {
+        self.binary_sha
+            .as_deref()
+            .is_some_and(|running| running.eq_ignore_ascii_case(sha256.trim()))
+    }
+
+    /// 服务端要这个节点代为探测交付域名：后台跑，上一轮没结束就跳过这一轮。
+    fn start_domain_probes(&mut self, tasks: Vec<DomainProbeTask>) {
+        if tasks.is_empty()
+            || self
+                .probe_job
+                .as_ref()
+                .is_some_and(|job| !job.is_finished())
+        {
+            return;
+        }
+        let client = Arc::clone(&self.client);
+        let http = self.probe_http.clone();
+        let policy = Arc::clone(&self.policy);
+        let cancel = self.env.cancel.clone();
+        self.probe_job = Some(tokio::spawn(async move {
+            tokio::select! {
+                () = domain_probe::run(&client, &http, &policy, tasks) => {}
+                () = cancel.cancelled() => {}
+            }
+        }));
     }
 
     async fn lease(&mut self) -> Option<LoopEnd> {
@@ -535,6 +600,22 @@ impl Loop {
                 self.upgrade_not_before = Instant::now() + UPGRADE_RETRY;
                 None
             }
+        }
+    }
+}
+
+/// 读出正在运行的可执行文件的 sha256；读不出来（权限 / 被替换）只记日志，心跳里缺省该字段。
+async fn running_binary_sha(path: &std::path::Path) -> Option<String> {
+    let path = path.to_path_buf();
+    match tokio::task::spawn_blocking(move || file_sha256_hex(&path)).await {
+        Ok(Ok(sha)) => Some(sha),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "hash running binary failed");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "hash running binary task failed");
+            None
         }
     }
 }

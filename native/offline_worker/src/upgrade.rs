@@ -73,6 +73,17 @@ pub fn verify_release(
         .map_err(|error| UpgradeError::Signature(error.to_string()))
 }
 
+/// 流式计算文件的 sha256（小写十六进制）。阻塞 IO：异步调用方放进 `spawn_blocking`。
+///
+/// # Errors
+/// 文件打不开或读取失败。
+pub fn file_sha256_hex(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
 /// 把已校验的字节原子替换到 `target`（暂存文件与目标同目录，保证 rename 不跨文件系统）。
 ///
 /// # Errors
@@ -184,6 +195,19 @@ mod tests {
         let key = SigningKey::from_bytes(&[3u8; 32]);
         let sig = STANDARD.encode(key.sign(bytes).to_bytes());
         (key.verifying_key(), hex::encode(Sha256::digest(bytes)), sig)
+    }
+
+    #[test]
+    fn file_digest_matches_in_memory_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bin");
+        let content = vec![0x5au8; 3 * 1024 * 1024 + 17];
+        std::fs::write(&path, &content).unwrap();
+        assert_eq!(
+            file_sha256_hex(&path).unwrap(),
+            hex::encode(Sha256::digest(&content))
+        );
+        assert!(file_sha256_hex(&dir.path().join("missing")).is_err());
     }
 
     #[test]

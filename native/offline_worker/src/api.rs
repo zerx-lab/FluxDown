@@ -2,11 +2,13 @@
 //!
 //! - 除 `join` 外所有请求都带 `x-fc-*` 签名头（见 [`crate::sign`]）。
 //! - `apiHosts` 按顺序尝试（主 -> 备）：当前 host 上连续失败 3 次就切下一个；成功清零。
-//! - 失败按契约 §2.2 归类：`unauthorized` / `lease_lost` / `validation` / `rate_limited` 不重试，
-//!   5xx 与网络错误按指数退避重试。
+//! - 失败按契约 §2.2 归类：`unauthorized`（401，非时钟偏差）/ `lease_lost` / `validation`(422) /
+//!   其它 4xx 不重试；`rate_limited`(429)、5xx、网络错误按指数退避重试。
+//! - 401 `node_clock_skew`：用响应 `Date` 头校正本机时钟偏移后立即重发一次，不当作节点失效。
 
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
@@ -24,9 +26,12 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
-    /// 401：节点被服务端判为无效，重新 join 不可行。
+    /// 401（非时钟偏差）：节点被服务端判为无效，重新 join 不可行。
     #[error("节点未授权（unauthorized）")]
     Unauthorized,
+    /// 401 `node_clock_skew`：本机时钟与服务端相差超过验签窗口；已按响应 `Date` 头校时，重试即可。
+    #[error("节点时钟与服务端偏差过大（node_clock_skew）")]
+    ClockSkew,
     /// 409 `lease_lost`：租约被收回 / epoch 不符。
     #[error("租约已丢失（lease_lost）")]
     LeaseLost,
@@ -59,12 +64,12 @@ pub enum ApiError {
 }
 
 impl ApiError {
-    /// 重试可能成功（5xx / 网络错误 / 限流）。
+    /// 重试可能成功（5xx / 网络错误 / 限流 / 时钟偏差）。
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
-            Self::Server { .. } | Self::Transport(_) | Self::RateLimited(_)
+            Self::Server { .. } | Self::Transport(_) | Self::RateLimited(_) | Self::ClockSkew
         )
     }
 
@@ -97,6 +102,20 @@ impl Hosts {
             self.failures = 0;
             tracing::warn!(host = self.base(), "switching to next apiHost");
         }
+    }
+
+    /// 用新的 host 列表整体替换；列表为空或与当前相同则不动。
+    ///
+    /// 当前正在用的 host 仍在新列表里就继续用它，否则回到列表首位。返回是否发生了替换。
+    fn replace(&mut self, bases: Vec<String>) -> bool {
+        if bases.is_empty() || bases == self.bases {
+            return false;
+        }
+        let current = self.base().to_owned();
+        self.current = bases.iter().position(|base| *base == current).unwrap_or(0);
+        self.failures = 0;
+        self.bases = bases;
+        true
     }
 }
 
@@ -138,6 +157,8 @@ pub struct NodeClient {
     hosts: StdMutex<Hosts>,
     /// `None` = 未签名（仅 join）。
     signer: Option<(String, SigningKey)>,
+    /// 服务端时间 - 本机时间（秒）；签名时间戳 = 本机时间 + 该偏移。
+    clock_offset: AtomicI64,
 }
 
 impl NodeClient {
@@ -166,6 +187,7 @@ impl NodeClient {
                 failures: 0,
             }),
             signer,
+            clock_offset: AtomicI64::new(0),
         })
     }
 
@@ -183,7 +205,43 @@ impl NodeClient {
         self.with_hosts(|hosts| hosts.base().to_owned())
     }
 
-    /// 一次请求，不重试。
+    /// 当前全部 apiHosts（规范化后的 base URL，顺序即优先级）。
+    #[must_use]
+    pub fn host_list(&self) -> Vec<String> {
+        self.with_hosts(|hosts| hosts.bases.clone())
+    }
+
+    /// 心跳带回新的 apiHosts 时整体替换（规范化后为空或与当前相同则不动）；返回是否发生了替换。
+    pub fn replace_hosts(&self, hosts: &[String]) -> bool {
+        let bases: Vec<String> = hosts
+            .iter()
+            .filter_map(|host| normalize_host(host))
+            .collect();
+        let replaced = self.with_hosts(|current| current.replace(bases));
+        if replaced {
+            tracing::info!(hosts = ?self.host_list(), "apiHosts replaced");
+        }
+        replaced
+    }
+
+    /// 校正后的当前 Unix 秒（签名时间戳用）。
+    fn signing_now(&self) -> i64 {
+        sign::unix_now().saturating_add(self.clock_offset.load(Ordering::Relaxed))
+    }
+
+    /// 用服务端响应的 `Date` 头校正时钟偏移；头缺失或无法解析时不动。
+    fn sync_clock(&self, date_header: Option<i64>) {
+        if let Some(server_now) = date_header {
+            let offset = server_now.saturating_sub(sign::unix_now());
+            self.clock_offset.store(offset, Ordering::Relaxed);
+            tracing::warn!(
+                offset_secs = offset,
+                "node clock re-synced from server Date"
+            );
+        }
+    }
+
+    /// 一次请求；遇到 401 `node_clock_skew` 时按响应 `Date` 头校时并立即重发一次，其余错误不重试。
     ///
     /// # Errors
     /// 见 [`ApiError`]。
@@ -192,8 +250,19 @@ impl NodeClient {
         endpoint: &str,
         body: &B,
     ) -> Result<R, ApiError> {
-        let path = format!("{NODE_API_PREFIX}{endpoint}");
         let raw = serde_json::to_vec(body).map_err(|error| ApiError::Decode(error.to_string()))?;
+        match self.post_once(endpoint, &raw).await {
+            Err(ApiError::ClockSkew) => self.post_once(endpoint, &raw).await,
+            other => other,
+        }
+    }
+
+    async fn post_once<R: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        raw: &[u8],
+    ) -> Result<R, ApiError> {
+        let path = format!("{NODE_API_PREFIX}{endpoint}");
         let base = self.with_hosts(|hosts| hosts.base().to_owned());
         let url = url::Url::parse(&format!("{base}{path}"))
             .map_err(|error| ApiError::Blocked(format!("apiHost 无效: {error}")))?;
@@ -211,9 +280,9 @@ impl NodeClient {
                 node_id,
                 "POST",
                 &path,
-                sign::unix_now(),
+                self.signing_now(),
                 &sign::new_nonce(),
-                &raw,
+                raw,
             );
             request = request
                 .header(sign::HEADER_NODE, headers.node)
@@ -221,7 +290,7 @@ impl NodeClient {
                 .header(sign::HEADER_NONCE, headers.nonce)
                 .header(sign::HEADER_SIG, headers.signature);
         }
-        let response = match request.body(raw).send().await {
+        let response = match request.body(raw.to_vec()).send().await {
             Ok(response) => response,
             Err(error) => {
                 self.with_hosts(Hosts::record_failure);
@@ -229,6 +298,11 @@ impl NodeClient {
             }
         };
         let status = response.status();
+        let date_header = response
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(sign::parse_http_date);
         let retry_after = response
             .headers()
             .get(reqwest::header::RETRY_AFTER)
@@ -252,6 +326,9 @@ impl NodeClient {
         }
         let (code, message) = parse_error_body(&bytes);
         let error = classify(status.as_u16(), code, message, retry_after);
+        if matches!(error, ApiError::ClockSkew) {
+            self.sync_clock(date_header);
+        }
         if matches!(error, ApiError::Server { .. }) {
             self.with_hosts(Hosts::record_failure);
         } else {
@@ -312,6 +389,7 @@ fn parse_error_body(bytes: &[u8]) -> (String, String) {
 
 fn classify(status: u16, code: String, message: String, retry_after: Duration) -> ApiError {
     match (status, code.as_str()) {
+        (401, "node_clock_skew") => ApiError::ClockSkew,
         (401, _) => ApiError::Unauthorized,
         (409, "lease_lost") => ApiError::LeaseLost,
         (422, _) => ApiError::Validation(message),
@@ -364,6 +442,10 @@ mod tests {
         assert!(matches!(
             classify(401, String::new(), String::new(), after),
             ApiError::Unauthorized
+        ));
+        assert!(matches!(
+            classify(401, "node_clock_skew".into(), String::new(), after),
+            ApiError::ClockSkew
         ));
         assert!(matches!(
             classify(409, "lease_lost".into(), String::new(), after),
@@ -504,6 +586,121 @@ mod tests {
         assert!(matches!(error, ApiError::LeaseLost));
         // 明确的业务拒绝不算 host 故障。
         assert_eq!(client.with_hosts(|hosts| hosts.failures), 0);
+    }
+
+    /// 假服务端的“当前时间”：2033-05-18 03:33:20 UTC，远在本机时钟之后。
+    const SERVER_NOW: i64 = 2_000_000_000;
+    const SERVER_DATE: &str = "Wed, 18 May 2033 03:33:20 GMT";
+
+    #[tokio::test]
+    async fn clock_skew_resyncs_from_date_header_and_retries_once() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let app = Router::new()
+            .route(
+                "/api/v1/offline-node/heartbeat",
+                post(
+                    |State(calls): State<Arc<AtomicU32>>, headers: HeaderMap| async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let ts: i64 = headers
+                            .get(sign::HEADER_TS)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
+                        if (ts - SERVER_NOW).abs() > 60 {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                [(reqwest::header::DATE, SERVER_DATE)],
+                                axum::Json(json!({"code": "node_clock_skew", "message": "skew"})),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            [(reqwest::header::DATE, SERVER_DATE)],
+                            axum::Json(json!({"ok": true})),
+                        )
+                    },
+                ),
+            )
+            .with_state(calls.clone());
+        let base = spawn(app).await;
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let client =
+            NodeClient::new(&[base], loopback_policy(), Some(("node-1".to_owned(), key))).unwrap();
+
+        let reply: Value = client.post("heartbeat", &json!({})).await.unwrap();
+        assert_eq!(reply, json!({"ok": true}));
+        // 第一次被判时钟偏差，校时后立即重发成功。
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 偏移已记住：后续请求一次成功。
+        let _: Value = client.post("heartbeat", &json!({})).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        // 时钟偏差不是 host 故障，也不是节点失效。
+        assert_eq!(client.with_hosts(|hosts| hosts.failures), 0);
+    }
+
+    #[tokio::test]
+    async fn persistent_clock_skew_is_retryable_not_unauthorized() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let app = Router::new()
+            .route(
+                "/api/v1/offline-node/heartbeat",
+                post(|State(calls): State<Arc<AtomicU32>>| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        axum::Json(json!({"code": "node_clock_skew", "message": "skew"})),
+                    )
+                }),
+            )
+            .with_state(calls.clone());
+        let base = spawn(app).await;
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let client =
+            NodeClient::new(&[base], loopback_policy(), Some(("node-1".to_owned(), key))).unwrap();
+        let error = client
+            .post::<_, Value>("heartbeat", &json!({}))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ApiError::ClockSkew));
+        assert!(error.is_retryable());
+        assert!(!error.is_task_gone());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn replace_hosts_swaps_atomically_and_ignores_noops() {
+        let client = NodeClient::new(
+            &[
+                "https://a.example".to_owned(),
+                "https://b.example".to_owned(),
+            ],
+            loopback_policy(),
+            None,
+        )
+        .unwrap();
+        assert!(!client.replace_hosts(&["a.example".to_owned(), "b.example".to_owned()]));
+        assert!(!client.replace_hosts(&[]));
+        assert!(!client.replace_hosts(&["  ".to_owned()]));
+        assert_eq!(
+            client.host_list(),
+            vec!["https://a.example", "https://b.example"]
+        );
+
+        // 切到备用后，新列表仍含它就继续用它。
+        for _ in 0..FAILURES_BEFORE_SWITCH {
+            client.with_hosts(Hosts::record_failure);
+        }
+        assert_eq!(client.current_host(), "https://b.example");
+        assert!(client.replace_hosts(&["https://c.example".to_owned(), "b.example".to_owned()]));
+        assert_eq!(
+            client.host_list(),
+            vec!["https://c.example", "https://b.example"]
+        );
+        assert_eq!(client.current_host(), "https://b.example");
+        // 当前 host 不在新列表里：回到首位。
+        assert!(client.replace_hosts(&["https://d.example".to_owned()]));
+        assert_eq!(client.current_host(), "https://d.example");
     }
 
     #[tokio::test]

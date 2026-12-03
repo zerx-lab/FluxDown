@@ -1,34 +1,51 @@
-//! 分片映射：文件字节区间 <-> 16 MiB 对齐的 part number，以及「哪些分片的字节已经全部落盘」。
+//! 分片映射：文件字节区间 <-> 与服务端同口径的 part number，以及「哪些分片的字节已经全部落盘」。
 //!
-//! 与 FluxCloud `cloud::model::{OFFLINE_PART_BYTES, part_number_of, part_count}` 同口径：
-//! part number 从 1 起，第 `n` 片覆盖 `[(n-1)*16MiB, min(n*16MiB, size))`；空文件也有 1 个（空）分片。
+//! 分片大小按文件定（[`part_bytes`]，与 FluxCloud `part_bytes` 同一个公式；租约里的 `partBytes` 优先）：
+//! part number 从 1 起，第 `n` 片覆盖 `[(n-1)*part_bytes, min(n*part_bytes, size))`。
+//! 空文件没有分片：worker 不为它签名、不上传，服务端在收尾时直接落定。
 //!
 //! 引擎对 HTTP 是多段并发写、对 BT 是乱序校验落片，所以「已落盘」用区间集合表达，
 //! 分片只要被区间集合完整覆盖就能上传，与到达顺序无关。
 
 use std::collections::BTreeMap;
 
-/// 分片大小（与服务端 `OFFLINE_PART_BYTES` 一致）。
-pub const PART_BYTES: u64 = 16 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
 
-/// 文件分片数（空文件按 1 片）。
+/// 分片大小下限。
+pub const MIN_PART_BYTES: u64 = 16 * MIB;
+/// 对象存储单个 multipart 最多允许的分片数。
+pub const MAX_PARTS: u64 = 10_000;
+
+/// 文件的分片大小：`max(16 MiB, round_up(ceil(size / 10000), 1 MiB))`，保证分片数不超过 10 000。
 #[must_use]
-pub fn part_count(size: u64) -> u32 {
-    u32::try_from(size.div_ceil(PART_BYTES).max(1)).unwrap_or(u32::MAX)
+pub fn part_bytes(size: u64) -> u64 {
+    let per_part = size.div_ceil(MAX_PARTS);
+    per_part
+        .div_ceil(MIB)
+        .saturating_mul(MIB)
+        .max(MIN_PART_BYTES)
 }
 
-/// 偏移所在的分片号（从 1 起）。
+/// 租约给出的分片大小；缺省 / 不合理（小于 1 MiB）时按公式算。
 #[must_use]
-pub fn part_number_of(offset: u64) -> u32 {
-    u32::try_from(offset / PART_BYTES + 1).unwrap_or(u32::MAX)
+pub fn effective_part_bytes(leased: Option<u64>, size: u64) -> u64 {
+    leased
+        .filter(|value| *value >= MIB)
+        .unwrap_or_else(|| part_bytes(size))
+}
+
+/// 文件分片数（空文件为 0）。
+#[must_use]
+pub fn part_count(size: u64, part_bytes: u64) -> u32 {
+    u32::try_from(size.div_ceil(part_bytes.max(1))).unwrap_or(u32::MAX)
 }
 
 /// 分片 `number` 在文件里的半开区间 `[start, end)`。
 #[must_use]
-pub fn part_range(number: u32, size: u64) -> (u64, u64) {
-    let start = u64::from(number.saturating_sub(1)).saturating_mul(PART_BYTES);
+pub fn part_range(number: u32, size: u64, part_bytes: u64) -> (u64, u64) {
+    let start = u64::from(number.saturating_sub(1)).saturating_mul(part_bytes);
     let start = start.min(size);
-    let end = start.saturating_add(PART_BYTES).min(size);
+    let end = start.saturating_add(part_bytes).min(size);
     (start, end)
 }
 
@@ -96,18 +113,19 @@ impl Coverage {
     }
 }
 
-/// 现在可以上传的分片：被覆盖完整、尚未上传、也不在传输中，升序。
+/// 现在可以上传的分片：被覆盖完整、尚未上传、也不在传输中，升序。空文件没有分片。
 #[must_use]
 pub fn ready_parts(
     coverage: &Coverage,
     size: u64,
+    part_bytes: u64,
     is_done: impl Fn(u32) -> bool,
     is_inflight: impl Fn(u32) -> bool,
 ) -> Vec<u32> {
-    (1..=part_count(size))
+    (1..=part_count(size, part_bytes))
         .filter(|number| !is_done(*number) && !is_inflight(*number))
         .filter(|number| {
-            let (start, end) = part_range(*number, size);
+            let (start, end) = part_range(*number, size, part_bytes);
             coverage.covers(start, end)
         })
         .collect()
@@ -165,17 +183,42 @@ mod tests {
     const MIB: u64 = 1024 * 1024;
 
     #[test]
-    fn part_mapping_is_16mib_aligned_and_one_based() {
-        assert_eq!(part_number_of(0), 1);
-        assert_eq!(part_number_of(PART_BYTES - 1), 1);
-        assert_eq!(part_number_of(PART_BYTES), 2);
-        assert_eq!(part_count(0), 1);
-        assert_eq!(part_count(1), 1);
-        assert_eq!(part_count(PART_BYTES), 1);
-        assert_eq!(part_count(PART_BYTES + 1), 2);
-        assert_eq!(part_range(1, 40 * MIB), (0, 16 * MIB));
-        assert_eq!(part_range(3, 40 * MIB), (32 * MIB, 40 * MIB));
-        assert_eq!(part_range(1, 0), (0, 0));
+    fn part_mapping_is_one_based_and_aligned_to_the_part_size() {
+        let p = MIN_PART_BYTES;
+        assert_eq!(part_count(0, p), 0, "空文件没有分片");
+        assert_eq!(part_count(1, p), 1);
+        assert_eq!(part_count(p, p), 1);
+        assert_eq!(part_count(p + 1, p), 2);
+        assert_eq!(part_range(1, 40 * MIB, p), (0, 16 * MIB));
+        assert_eq!(part_range(3, 40 * MIB, p), (32 * MIB, 40 * MIB));
+        assert_eq!(part_range(1, 0, p), (0, 0));
+        assert_eq!(part_range(2, 40 * MIB, 32 * MIB), (32 * MIB, 40 * MIB));
+    }
+
+    #[test]
+    fn part_size_follows_the_shared_formula_and_never_exceeds_10000_parts() {
+        assert_eq!(part_bytes(0), 16 * MIB);
+        assert_eq!(part_bytes(1), 16 * MIB);
+        // 156.25 GiB 恰好 10 000 个 16 MiB 分片：公式仍给 16 MiB。
+        assert_eq!(part_bytes(10_000 * 16 * MIB), 16 * MIB);
+        // 再多 1 字节就必须放大到 17 MiB（向上取整到 MiB）。
+        assert_eq!(part_bytes(10_000 * 16 * MIB + 1), 17 * MIB);
+        // 1 TiB：ceil(1 TiB / 10000) = 109 951 163 字节 -> 105 MiB。
+        let tib = 1024 * 1024 * MIB;
+        assert_eq!(part_bytes(tib), 105 * MIB);
+        for size in [1, 16 * MIB, tib, 5 * tib, u64::MAX / 2] {
+            let p = part_bytes(size);
+            assert_eq!(p % MIB, 0);
+            assert!(u64::from(part_count(size, p)) <= MAX_PARTS, "size={size}");
+        }
+    }
+
+    #[test]
+    fn leased_part_size_wins_but_nonsense_falls_back_to_the_formula() {
+        assert_eq!(effective_part_bytes(Some(32 * MIB), 5 * MIB), 32 * MIB);
+        assert_eq!(effective_part_bytes(None, 5 * MIB), 16 * MIB);
+        assert_eq!(effective_part_bytes(Some(0), 5 * MIB), 16 * MIB);
+        assert_eq!(effective_part_bytes(Some(1), 5 * MIB), 16 * MIB);
     }
 
     #[test]
@@ -199,8 +242,9 @@ mod tests {
         // 40 MiB 文件分三段并发：最后一段先完成，中间段只写了一半。
         let size = 40 * MIB;
         let mut coverage = Coverage::new();
-        let ready =
-            |cov: &Coverage, done: &[u32]| ready_parts(cov, size, |n| done.contains(&n), |_| false);
+        let ready = |cov: &Coverage, done: &[u32]| {
+            ready_parts(cov, size, MIN_PART_BYTES, |n| done.contains(&n), |_| false)
+        };
 
         coverage.add(32 * MIB, 40 * MIB);
         assert_eq!(ready(&coverage, &[]), vec![3]);
@@ -221,14 +265,14 @@ mod tests {
     fn inflight_and_done_parts_are_not_offered_again() {
         let mut coverage = Coverage::new();
         coverage.add(0, 32 * MIB);
-        let offered = ready_parts(&coverage, 32 * MIB, |n| n == 1, |n| n == 2);
+        let offered = ready_parts(&coverage, 32 * MIB, MIN_PART_BYTES, |n| n == 1, |n| n == 2);
         assert!(offered.is_empty());
     }
 
     #[test]
-    fn empty_file_has_one_ready_empty_part() {
+    fn empty_file_has_nothing_to_upload() {
         let coverage = Coverage::new();
-        assert_eq!(ready_parts(&coverage, 0, |_| false, |_| false), vec![1]);
+        assert!(ready_parts(&coverage, 0, MIN_PART_BYTES, |_| false, |_| false).is_empty());
     }
 
     #[test]
@@ -255,11 +299,11 @@ mod tests {
         assert!(!coverage[0].covers(0, 16 * MIB));
         // 末片 `[16, 20) MiB` 先到手：第 2 分片不必等第 1 分片就能上传（乱序上传）。
         assert_eq!(
-            ready_parts(&coverage[0], 20 * MIB, |_| false, |_| false),
+            ready_parts(&coverage[0], 20 * MIB, MIN_PART_BYTES, |_| false, |_| false),
             vec![2]
         );
         assert_eq!(
-            ready_parts(&coverage[1], 12 * MIB, |_| false, |_| false),
+            ready_parts(&coverage[1], 12 * MIB, MIN_PART_BYTES, |_| false, |_| false),
             vec![1]
         );
 
@@ -269,7 +313,7 @@ mod tests {
         }
         let coverage = file_coverage_from_pieces(piece, &files, &have);
         assert_eq!(
-            ready_parts(&coverage[0], 20 * MIB, |_| false, |_| false),
+            ready_parts(&coverage[0], 20 * MIB, MIN_PART_BYTES, |_| false, |_| false),
             vec![1, 2]
         );
     }

@@ -94,6 +94,56 @@ pub fn pubkey_b64(key: &SigningKey) -> String {
     STANDARD.encode(key.verifying_key().to_bytes())
 }
 
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// 解析 HTTP `Date` 头（IMF-fixdate，如 `Sun, 06 Nov 1994 08:49:37 GMT`）为 Unix 秒。
+///
+/// 节点时钟偏差超过窗口时，服务端回 401 `node_clock_skew`；worker 用响应的 `Date` 头校时后重试。
+#[must_use]
+pub fn parse_http_date(text: &str) -> Option<i64> {
+    let mut parts = text.split_ascii_whitespace();
+    if !parts.next()?.ends_with(',') {
+        return None;
+    }
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month_name = parts.next()?;
+    let month = MONTHS
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(month_name))?;
+    let month = i64::try_from(month).ok()? + 1;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let clock = parts.next()?;
+    if !parts.next()?.eq_ignore_ascii_case("GMT") || parts.next().is_some() {
+        return None;
+    }
+    let mut fields = clock.split(':');
+    let hour: i64 = fields.next()?.parse().ok()?;
+    let minute: i64 = fields.next()?.parse().ok()?;
+    let second: i64 = fields.next()?.parse().ok()?;
+    if fields.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+/// 公历日期 -> 距 1970-01-01 的天数（Howard Hinnant 的 `days_from_civil`）。
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let month_from_march = (month + 9) % 12;
+    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::{Signature, VerifyingKey};
@@ -118,6 +168,25 @@ mod tests {
         assert!(
             text.ends_with("\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         );
+    }
+
+    #[test]
+    fn http_date_parses_imf_fixdate() {
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        // 闰日与世纪年：2000-02-29 12:00:00 UTC = 951 825 600。
+        assert_eq!(
+            parse_http_date("Tue, 29 Feb 2000 12:00:00 GMT"),
+            Some(951_825_600)
+        );
+        assert_eq!(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 PST"), None);
+        assert_eq!(parse_http_date("Sun, 06 Xyz 1994 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 25:49:37 GMT"), None);
+        assert_eq!(parse_http_date(""), None);
     }
 
     /// 固定向量：key = 32 字节 7，POST，heartbeat，ts 1700000000，nonce abcdefghijklmnop，body `{}`。

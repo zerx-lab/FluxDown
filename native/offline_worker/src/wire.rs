@@ -75,6 +75,10 @@ pub struct HeartbeatRequest<'a> {
     pub tx_bytes: u64,
     pub disk_free_bytes: u64,
     pub worker_version: &'a str,
+    /// 正在运行的可执行文件的 sha256（小写十六进制）；服务端据此判断节点是否已经是目标发布包，
+    /// 登记版本号与二进制内版本号不一致时不会反复下发同一个升级。读不出来时缺省。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_sha256: Option<&'a str>,
 }
 
 /// 服务端对节点的状态指令。
@@ -106,6 +110,42 @@ pub struct HeartbeatResponse {
     pub state: NodeDirective,
     #[serde(default)]
     pub upgrade: Option<UpgradeOffer>,
+    /// 全部 node_api 域名（健康的在前，down 的在最后）；非空且与本地不同就整体替换。
+    #[serde(default)]
+    pub api_hosts: Vec<String>,
+    /// 服务端要这个节点代为探测的交付域名。
+    #[serde(default)]
+    pub domain_probes: Vec<DomainProbeTask>,
+}
+
+/// 交付域名探测任务：对 `url` 发一次 `Range: bytes=0-(expect_bytes-1)` 的 GET。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainProbeTask {
+    pub domain_id: String,
+    pub url: String,
+    pub expect_bytes: u64,
+}
+
+/// 单个域名的探测结果。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainProbeResult {
+    pub domain_id: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttfb_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mbps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DomainProbeResultRequest<'a> {
+    pub results: &'a [DomainProbeResult],
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -155,6 +195,12 @@ pub struct LeasedFile {
     pub upload_id: Option<String>,
     #[serde(default)]
     pub done_parts: Vec<u32>,
+    /// 该文件已经在服务端落定：不下载、不上传、也不进 `complete`。
+    #[serde(default)]
+    pub done: bool,
+    /// 服务端为该文件定的分片大小；缺省时按 [`crate::parts::part_bytes`] 计算。
+    #[serde(default)]
+    pub part_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -185,11 +231,18 @@ pub struct FileEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PartEntry {
     pub idx: u32,
     pub number: u32,
     pub etag: String,
     pub size: u64,
+    /// 成功那次 PUT 的实际耗时（毫秒），服务端据此算上传吞吐。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// 该分片在成功之前失败的 PUT 次数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failures: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -318,5 +371,77 @@ mod tests {
             serde_json::from_str(r#"{"state":"draining","upgrade":null}"#).unwrap();
         assert_eq!(resp.state, NodeDirective::Draining);
         assert!(resp.upgrade.is_none());
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_response_carries_api_hosts_and_domain_probes() {
+        let raw = r#"{"state":"ready","upgrade":null,"apiHosts":["a.example","b.example"],
+            "domainProbes":[{"domainId":"d1","url":"https://cdn.example/x","expectBytes":1048576}]}"#;
+        let resp: HeartbeatResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(resp.api_hosts, vec!["a.example", "b.example"]);
+        assert_eq!(
+            resp.domain_probes,
+            vec![DomainProbeTask {
+                domain_id: "d1".to_owned(),
+                url: "https://cdn.example/x".to_owned(),
+                expect_bytes: 1_048_576,
+            }]
+        );
+        let bare: HeartbeatResponse = serde_json::from_str(r#"{"state":"ready"}"#).unwrap();
+        assert!(bare.api_hosts.is_empty() && bare.domain_probes.is_empty());
+    }
+
+    #[test]
+    fn leased_file_reads_done_and_part_bytes() {
+        let raw = r#"{"idx":3,"path":"a","size":9,"done":true,"partBytes":33554432}"#;
+        let file: LeasedFile = serde_json::from_str(raw).unwrap();
+        assert!(file.done);
+        assert_eq!(file.part_bytes, Some(33_554_432));
+        let legacy: LeasedFile = serde_json::from_str(r#"{"idx":0,"path":"a","size":1}"#).unwrap();
+        assert!(!legacy.done && legacy.part_bytes.is_none());
+    }
+
+    #[test]
+    fn part_entry_serializes_optional_meter_fields_in_camel_case() {
+        let timed = PartEntry {
+            idx: 0,
+            number: 2,
+            etag: "\"e\"".to_owned(),
+            size: 5,
+            elapsed_ms: Some(1200),
+            failures: Some(3),
+        };
+        assert_eq!(
+            serde_json::to_value(&timed).unwrap(),
+            serde_json::json!({"idx":0,"number":2,"etag":"\"e\"","size":5,"elapsedMs":1200,"failures":3})
+        );
+        let bare = PartEntry {
+            elapsed_ms: None,
+            failures: None,
+            ..timed
+        };
+        let json = serde_json::to_value(&bare).unwrap();
+        assert!(json.get("elapsedMs").is_none() && json.get("failures").is_none());
+    }
+
+    #[test]
+    fn domain_probe_result_omits_absent_fields() {
+        let result = DomainProbeResult {
+            domain_id: "d1".to_owned(),
+            ok: false,
+            status_code: Some(403),
+            ttfb_ms: None,
+            mbps: None,
+            error: Some("HTTP 403".to_owned()),
+        };
+        assert_eq!(
+            serde_json::to_value(DomainProbeResultRequest { results: &[result] }).unwrap(),
+            serde_json::json!({"results":[{"domainId":"d1","ok":false,"statusCode":403,"error":"HTTP 403"}]})
+        );
     }
 }

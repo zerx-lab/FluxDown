@@ -83,10 +83,12 @@ pub fn worker_bt_config() -> BtConfig {
         enable_lsd: false,
         // 种子里的 webseed 是用户可控的 HTTP 来源；为避免绕开连接期校验，worker 不启用。
         enable_webseed: false,
-        // tracker 请求经本机 SOCKS5 出口（连接期校验）；对端连接由防吸血手动封禁层把关。
+        // tracker（HTTP 经 CONNECT、UDP 经 UDP ASSOCIATE）、对端连接与 DHT 数据报全部经本机 SOCKS5
+        // 出口，由它在连接期 / 发包期按 SSRF 拒绝清单校验目的地址；对端另有防吸血手动封禁层兜底。
+        // 代价：出站 uTP 关闭（引擎在代理后改用 TCP），入站连接不受影响。
         proxy_enabled: true,
         proxy_source: BtProxySource::Manual,
-        proxy_peers: false,
+        proxy_peers: true,
         ..BtConfig::default()
     }
 }

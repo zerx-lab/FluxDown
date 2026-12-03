@@ -347,6 +347,22 @@ mod tests {
     }
 
     #[test]
+    fn configured_slots_win_over_the_cpu_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let config = serde_json::json!({
+            "apiHosts": ["https://api.example"],
+            "joinToken": "tok",
+            "profile": profile(),
+            "workerVersion": "1.0.0",
+            "releasePubkey": STANDARD.encode([9u8; 32]),
+            "slots": 3,
+        });
+        std::fs::write(&path, config.to_string()).unwrap();
+        assert_eq!(WorkerConfig::load(&path).unwrap().slot_count(), 3);
+    }
+
+    #[test]
     fn reset_work_dirs_clears_previous_task_data() {
         let dir = tempfile::tempdir().unwrap();
         let state = StateDirs::new(dir.path());
