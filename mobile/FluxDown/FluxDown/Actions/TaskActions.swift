@@ -146,6 +146,22 @@ final class TaskActions {
         }
     }
 
+    #if FULL_FLAVOR
+    func canCreateFromTorrent(_ task: DownloadTask) -> Bool {
+        task.canCreateFromTorrent && store.state.config["bt_enabled"] != "false"
+    }
+
+    func createFromTorrent(_ task: DownloadTask) {
+        guard canCreateFromTorrent(task) else { return }
+        run { session throws(HostError) in
+            let _: CreatedTask = try await session.call(
+                HostMethod.daemonTaskCreateFromTorrent,
+                params: TaskIdParams(taskId: task.taskId)
+            )
+        }
+    }
+    #endif
+
     /// 可重新下载：已完成 / 失败，且 url 不是 `torrent-file://` 哨兵（GPUI `redownload_commands` 同规则）；
     /// store 构建不含 P2P，magnet / ed2k 任务也不可重新下载。
     func canRedownload(_ task: DownloadTask) -> Bool {

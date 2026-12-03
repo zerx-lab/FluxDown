@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Environment
 import android.os.storage.StorageManager
+import android.provider.DocumentsContract
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -87,6 +88,28 @@ internal fun storageLayout(context: Context): StorageLayout {
     val appRoots = externalFiles.mapNotNull { it.parentFile } + context.filesDir + context.cacheDir
     val withPrimary = if (volumes.any { it.path == primary.path }) volumes else listOf(StorageRoot(internalLabel, primary.path, false)) + volumes
     return StorageLayout(primary, withPrimary, appRoots)
+}
+
+/** 在系统文件管理器中定位外部存储目录；不支持的路径由调用方降级。 */
+internal fun Context.openFolder(path: String): Boolean {
+    val layout = storageLayout(this)
+    val volume = layout.volumes.firstOrNull { path == it.path || path.startsWith("${it.path}/") } ?: return false
+    val volumeId = if (volume.path == layout.primary.path) "primary" else File(volume.path).name
+    val relative = path.removePrefix(volume.path).trimStart('/')
+    val uri = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "$volumeId:$relative")
+    val view = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    return try {
+        startActivity(view)
+        true
+    } catch (e: ActivityNotFoundException) {
+        android.util.Log.i("FluxDown", "no directory viewer: ${e.message}")
+        false
+    } catch (e: SecurityException) {
+        android.util.Log.w("FluxDown", "directory viewer denied access: ${e.message}")
+        false
+    }
 }
 
 /** 按路径写入共享存储的授权：Android 11+ 为「所有文件访问」，更低版本为存储运行时权限（Android 10 另靠 legacy 存储）。 */

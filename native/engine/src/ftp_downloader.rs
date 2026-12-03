@@ -533,6 +533,7 @@ fn resolve_ftp_info_sync(
         last_modified,
         // FTP has no Content-Encoding concept.
         content_encoding_compressed: false,
+        sha256: None,
     })
 }
 
@@ -1357,19 +1358,32 @@ async fn run_ftp_download_inner(p: &DownloadParams) -> Result<i64, DownloadError
         }
     };
 
-    tokio::fs::rename(&temp_path, &dest_path)
-        .await
-        .map_err(|e| {
-            DownloadError::Other(format!(
-                "failed to rename {} → {}: {}",
-                temp_path.display(),
-                dest_path.display(),
-                e
-            ))
-        })?;
+    let avoid =
+        p.db.list_active_sibling_file_names(&p.save_dir, &p.task_id)
+            .await?
+            .into_iter()
+            .map(|name| name.to_lowercase())
+            .collect();
+    let chosen = crate::downloader::claim_final_name(
+        &p.db,
+        &temp_path,
+        &save_dir,
+        &actual_name,
+        &p.overwrite,
+        &avoid,
+    )
+    .await?;
+    if chosen != actual_name {
+        p.db.set_task_file_name(&p.task_id, &chosen).await?;
+    }
 
     if p.use_server_time {
-        crate::downloader::apply_server_mtime(&dest_path, &info.last_modified, &p.task_id).await;
+        crate::downloader::apply_server_mtime(
+            &save_dir.join(chosen),
+            &info.last_modified,
+            &p.task_id,
+        )
+        .await;
     }
 
     Ok(actual_total)

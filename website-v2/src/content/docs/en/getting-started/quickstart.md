@@ -13,6 +13,8 @@ Click **New Task** in the toolbar or press <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>N
 
 ![New Download window with three URLs pasted: a zip, an mp4, and a magnet link](/docs/desktop/new-download.en.webp)
 
+For a single browser-captured download on desktop or Web, **Link text** and **Page title** are offered when available. Select one to use it as the filename while preserving a known file extension, or leave the name alone to use the detected filename. The form warns if the same link is already in an unfinished download or the chosen folder already contains an item with the same name. These warnings don't block submission or replace the conflict check when the file is saved.
+
 Fields, top to bottom:
 
 | Field | What it does |
@@ -36,6 +38,10 @@ Click **Advanced Options** to override settings for these tasks only. Anything l
 | **HTTP Authentication** | User name and password; **Save for this site** remembers them. Shown for a single link. |
 | **Ignore HTTPS certificate errors** | Accept invalid certificates for these tasks. |
 
+For ordinary HTTP(S) file downloads, FluxDown automatically checks for a SHA-256 match in the default download folder and among files referenced by completed downloads. If a full-file SHA-256 is available up front, it can skip the transfer. Otherwise, it compares the downloaded bytes before keeping a second copy. On a match, the task points to the existing file and shows **Duplicate download**. **Re-download** forces a fresh transfer; files still referenced by another task are kept.
+
+Two action buttons submit the form, each with a queue picker on its arrow:
+
 When a link is captured from your browser and it already carries HTTP authentication, the window says so; enter a user name under **HTTP Authentication** to use your own credentials instead.
 
 The buttons at the bottom:
@@ -53,10 +59,20 @@ The buttons at the bottom:
 - **Right-click** a row for the full menu: **Pause** / **Resume**, **Boost Download**, **Open File**, **Open Folder**, **Copy URL**, **Move to Queue**, **Delete Task**, **Delete Task & File**, and more. The items depend on the task's state and protocol.
 - **Several tasks at once** - <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+click or <kbd>Shift</kbd>+click rows, press <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>A</kbd> for all, or choose **Select** in the menu. A selection bar then offers pause/resume, open, **Copy task information**, **Export task information (.txt)**, delete, and **Deselect All**. <kbd>Space</kbd> pauses or resumes the selection; <kbd>Esc</kbd> clears it.
 - **Everything at once** - **Pause All**, **Resume All**, and **Retry failed tasks** in the toolbar. **Resume All** skips stopped queues.
+- In the desktop download completion window, choose **Move to…** to archive a downloaded file to another folder. The task continues to point to the file at its new location; an existing destination file is not replaced.
+- Choose **Completion time** in the download list's sorting options to find recently finished files. Unfinished tasks remain below tasks with a completion time.
 
 ### Edit task properties
 
-Choose **Edit task** from a task's right-click menu to change its save directory, download limit, connection settings, User-Agent, headers, cookies, authentication reference, category, tags, and an optional one-shot start time. The URL is read-only; use **Change link** to replace a source.
+Choose **Edit task** from a task's right-click menu or **General** details. The unified editor covers save directory, file name, proxy, task download limit, connections, User-Agent, headers, cookies, credential reference, category, tags, and an optional one-shot start time. The URL is read-only; use the existing **Change link** action when replacing a source.
+
+For a browser download whose link expired, **Change link** can take you back to the source page when it was captured. Paste a fresh link and then resume. For HTTP downloads, FluxDown keeps the partial file if the server cannot prove the replacement is the same version. Use **Re-download** only if you want to discard the partial file and start over.
+
+Saving validates all changed fields before applying them. Relocation preserves existing files and progress, rejects destination conflicts, and rolls back on failure. Active transfers reconnect when their request settings or location change; changing a speed limit or tags does not restart them. No application or NAS service restart is needed. Sources without resume support may restart from zero, and live recordings may have gaps.
+
+Cookies are write-only; secret headers are redacted and retained unless explicitly changed or removed. Credential references must be valid for the task's origin. A positive task speed limit overrides the queue/global limit; zero follows it again. A future start time pauses the task until it is due; a stopped queue must still be started.
+
+Unsupported fields are disabled for the task's protocol or state. BT storage relocation and download limits use the existing BT core; BT file-tree renaming remains in its dedicated per-file actions. Task-level proxy and HTTP request fields do not apply to BT/eD2K. Manual categories override automatic classification; tags are searchable.
 
 Connection changes reconnect an active task immediately, and sources that cannot resume may restart. File changes pause, move, and resume the task. Cookies are write-only: once configured they are never shown again, only cleared with **Clear cookies**. A property a task does not support shows a notice instead of being changed.
 
@@ -112,3 +128,7 @@ Under **Settings → Notifications** you can control what happens when a task fi
 - **Show download progress window** - when you add a download while not looking at the main window, a separate progress window opens without taking focus. Closing it does not stop the download.
 
 You can always double-click a finished task to open it, or right-click it for **Open File** / **Open Folder**.
+
+With silent downloads on, desktop batch intake does not open a window for every file. The tray shows how many were added or rejected, how many are active or waiting, and a shortcut to **Failed Downloads**. System notifications follow your existing notification settings.
+
+To check a finished single file against a publisher’s hash, open its task details, select the hash algorithm, paste the expected value, and choose **Check file**. FluxDown re-reads the file and reports a match, a mismatch, or why it could not check the file.

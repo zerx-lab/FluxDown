@@ -319,6 +319,7 @@ async fn run_agent(
         Some(failure_rx) => effects.with_failure_notices(failure_rx),
         None => effects,
     };
+    let effects = effects.with_quiet_batches(shell.quiet_batches());
     let effects_task = tokio::spawn(effects.run(cancel.clone()));
 
     let shared_state = Arc::new(tokio::sync::Mutex::new(state));

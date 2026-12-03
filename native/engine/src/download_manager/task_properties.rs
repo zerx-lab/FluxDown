@@ -276,6 +276,9 @@ impl DownloadManager {
     async fn edit_move_plan(&self, edit: &PreparedEdit) -> Result<MovePlan, String> {
         let old = &edit.original;
         let new = &edit.updated;
+        if old.status == 3 && self.has_unowned_existing_path(&old.task_id).await {
+            return Err("shared-source-file".into());
+        }
         if !old.file_name.is_empty() && !is_safe_file_name(&old.file_name) {
             return Err("invalid-original-name".into());
         }

@@ -1,10 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 import { applyDaemonEvents, installTasks } from '../../../lib/rpc/apply'
 import type { DaemonEvent, DaemonSnapshot, QueuePositionDto, RemoteTaskDto, TaskDto, TaskRuntimeDto } from '../../../lib/rpc'
+import { normalizeTask } from '../../../lib/rpc/normalize'
+import { statusLabel } from '../table/text'
 import { CategoryIndex, builtinDefaults } from './categories'
 import { SidebarCounts } from './counts'
 import { FILTER_ALL, LOCAL_DEVICE, STATUS_FILTERS, sameSelection, selectionMatches } from './filters'
 import type { SidebarSelection } from './filters'
+import { buildVisibleRows } from './groupRows'
 import { RowEngine } from './rowEngine'
 import type { GroupTally, HoldClock, RowEngineInput, RowSnapshot } from './rowEngine'
 import { DYNAMIC_HOLD_MS, POINTER_HOLD_MS, isDynamicSortKey } from './rowOrder'
@@ -130,7 +133,7 @@ function runtime(taskId: string, sequence: number): TaskRuntimeDto {
 
 const categories = new CategoryIndex(builtinDefaults())
 const otherCategories = new CategoryIndex(builtinDefaults().slice(0, 3))
-const SORT_KEYS: ViewSortKey[] = ['smart', 'created', 'name', 'size', 'progress', 'speed', 'status']
+const SORT_KEYS: ViewSortKey[] = ['smart', 'created', 'completed_at', 'name', 'size', 'progress', 'speed', 'status']
 const SELECTIONS: SidebarSelection[] = [
   { kind: 'download', filter: FILTER_ALL },
   { kind: 'download', filter: { status: 'completed', category: null } },
@@ -205,6 +208,7 @@ function randomTask(random: () => number, id: string): TaskDto {
     status: Math.floor(random() * 6),
     downloadedBytes: Math.floor(random() * 1000),
     createdAt: String(1_700_000_000 + Math.floor(random() * 5)),
+    completedAt: String(1_700_000_100 + Math.floor(random() * 5)),
     queueId: random() < 0.3 ? 'later' : 'main',
     queueOrder: Math.floor(random() * 4),
     groupId: random() < 0.3 ? `g${Math.floor(random() * 3)}` : '',
@@ -436,7 +440,7 @@ describe('RowEngine 基本语义', () => {
     force: false,
     ...patch,
   })
-  const base = (tasks: TaskDto[], patch: Partial<RowEngineInput> = {}): RowEngineInput => ({
+  const base = (tasks: readonly TaskDto[], patch: Partial<RowEngineInput> = {}): RowEngineInput => ({
     tasks,
     speeds: {},
     uploads: {},
@@ -455,6 +459,43 @@ describe('RowEngine 基本语义', () => {
   })
   const keys = (snapshot: RowSnapshot): string[] => snapshot.rows.map((row) => row.key)
 
+  test('completion sort replays first completion and restart on the same row', () => {
+    const a = task('a', { status: 3, completedAt: '20', groupId: 'g2' })
+    const b = task('b', { status: 1, createdAt: '1700000001', completedAt: '99', groupId: 'g1' })
+    const engine = new RowEngine()
+    const sort = { sortKey: 'completed_at' as const, sortDir: 'desc' as const }
+    const groupedKeys = (snapshot: RowSnapshot) => buildVisibleRows({
+      rows: snapshot.rows,
+      groups: [
+        { groupId: 'g1', name: 'One', saveDir: '/d/1', sourceUrl: '', createdAt: '1' },
+        { groupId: 'g2', name: 'Two', saveDir: '/d/2', sourceUrl: '', createdAt: '2' },
+      ],
+      compare: (left, right) => compareViews({ sort_key: sort.sortKey, sort_dir: sort.sortDir }, left, right),
+      bucketOf: null,
+      collapsedBuckets: NO_GROUP_MATCHES,
+      expanded: NO_GROUP_MATCHES,
+      dirCollapsed: NO_GROUP_MATCHES,
+      searching: false,
+    }).rows.map((row) => row.key)
+    const first = engine.update(base([a, b], sort), clock())
+    expect(first.rows.map((row) => row.view.taskId)).toEqual(['a', 'b'])
+
+    const completed = { ...b, status: 3, completedAt: '20' }
+    const done = engine.update(base([a, completed], sort), clock())
+    expect(done.rows.map((row) => row.view.taskId)).toEqual(['b', 'a'])
+    expect(done.rows[0]).toBe(first.rows[1])
+    expect(groupedKeys(done)).toEqual(['g:g2', 'g:g1'])
+
+    const refreshed = engine.update(base([a, { ...completed, completedAt: '40' }], sort), clock())
+    expect(refreshed.rows).toBe(done.rows)
+    expect(refreshed.groupingVersion > done.groupingVersion).toBe(true)
+    expect(groupedKeys(refreshed)).toEqual(['g:g1', 'g:g2'])
+
+    const restarted = engine.update(base([a, b], sort), clock())
+    expect(restarted.rows.map((row) => row.view.taskId)).toEqual(['a', 'b'])
+    expect(restarted.rows[1]).toBe(first.rows[1])
+  })
+
   test('进度帧：行对象与数组身份不变，只换视图并递增内容版本', () => {
     const a = task('a', { status: 1, createdAt: '1' })
     const b = task('b', { status: 1, createdAt: '2' })
@@ -466,6 +507,29 @@ describe('RowEngine 基本语义', () => {
     expect(progressed.contentVersion).toBe(first.contentVersion + 1)
     expect(progressed.rows[1]?.view.downloadedBytes).toBe(500)
     expect(progressed.rows[0]).toBe(first.rows[0])
+  })
+
+  test('duplicate download updates a visible completed row without changing its filter, count or order', () => {
+    const a = normalizeTask(task('a', { status: 3, createdAt: '1' }))
+    const b = normalizeTask(task('b', { status: 3, createdAt: '2' }))
+    const snapshot = { tasks: [a, b], taskRuntime: {}, pendingSelections: [] } as unknown as DaemonSnapshot
+    const filter = { status: 'completed', category: null } as const
+    const input = (tasks: readonly TaskDto[]) => base(tasks, { selection: { kind: 'download', filter }, sortKey: 'status' })
+    const engine = new RowEngine()
+    const first = engine.update(input(snapshot.tasks), clock())
+    const before = engine.viewOf('l:a')!
+    expect(statusLabel((key) => key, before)).toBe('statusCompleted')
+
+    const updated = applyDaemonEvents(snapshot, [{ type: 'taskChanged', data: { ...a, duplicateDownload: true } }])
+    const next = engine.update(input(updated.tasks), clock({ now: 10_100 }))
+    const after = engine.viewOf('l:a')!
+    expect(statusLabel((key) => key, after)).toBe('statusDuplicateDownload')
+    expect(after).not.toBe(before)
+    expect(next.contentVersion).toBe(first.contentVersion + 1)
+    expect(next.rows).toBe(first.rows)
+    expect(keys(next)).toEqual(['l:b', 'l:a'])
+    expect(next.rows[1]?.view).toBe(after)
+    expect(next.counts.filter(filter)).toBe(2)
   })
 
   test('保存目录变化使目录分组投影失效', () => {

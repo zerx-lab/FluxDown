@@ -22,6 +22,10 @@ enum class TaskErrorMessage(val raw: String, val i18nKey: String) {
         "the server did not return a complete HTML page; nothing was saved",
         "taskErrorHtmlChanged",
     ),
+    UnverifiedSource(
+        "download address changed; the existing partial file was kept because the new source could not be verified",
+        "taskErrorUnverifiedSource",
+    ),
     ;
 
     companion object {

@@ -41,6 +41,9 @@ pub struct ActivateMessage {
     /// 打开新建下载窗口（`--new-download`）。
     #[serde(default)]
     pub new_download: bool,
+    /// 在已有主实例打开下载页的「失败」过滤器。
+    #[serde(default)]
+    pub failed_downloads: bool,
     /// agent 为静默建成的任务拉起界面时携带（`--progress-task`）：主实例按用户开始处理该任务。
     #[serde(default)]
     pub progress_task: Option<String>,
@@ -453,6 +456,7 @@ mod tests {
             activate: true,
             settings: true,
             new_download: true,
+            failed_downloads: true,
             progress_task: Some("task-1".to_owned()),
         };
         let json = serde_json::to_string(&message).expect("serialize");
@@ -479,6 +483,7 @@ mod tests {
             activate: true,
             settings: true,
             new_download: false,
+            failed_downloads: true,
             progress_task: None,
         };
         let sender_endpoint = endpoint.clone();

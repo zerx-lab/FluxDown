@@ -164,8 +164,8 @@ internal fun DownloadRow(
     val coords = remember { arrayOfNulls<LayoutCoordinates>(1) }
 
     val file by rememberLocalFileAvailability(item.task, view.localHost)
-    val opensFile = file == LocalFileAvailability.RegularFile
-    val tryOpenFile = file.canTryOpen
+    val opensFile = file.canOpen
+    val tryOpenFile = file.canTryOpen && !item.task.isDirectory
     val startActions = remember(item.visual, item.boosted, text, actions, tryOpenFile) {
         buildList {
             add(

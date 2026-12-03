@@ -810,7 +810,15 @@ impl GatewayService {
                 None => Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false)),
             },
             method::AGENT_CAPTURE_SUBMIT => {
-                self.capture_submit(params_or_empty(request.params)).await
+                let params = params_or_empty(request.params);
+                if params.get("items").is_some() {
+                    if self.server_mode || !session.allow_local_platform {
+                        return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
+                    }
+                    self.capture_submit_batch(params).await
+                } else {
+                    self.capture_submit(params).await
+                }
             }
             method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE => {
                 self.capture_submit_torrent_file(params_or_empty(request.params))
@@ -1535,15 +1543,7 @@ impl GatewayService {
         if self.open_associations.intercept(&params)? {
             return Ok(ignored_capture());
         }
-        let request_value = params
-            .get("request")
-            .cloned()
-            .unwrap_or_else(|| params.clone());
-        let request = serde_json::from_value::<fluxdown_protocol::DownloadRequest>(request_value)
-            .map_err(|error| {
-            tracing::debug!(error = %error, "rejected capture request");
-            RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
-        })?;
+        let request = capture_request(&params)?;
         // 本机调用方：`silent=true` 是系统打开的链接（桌面 / 外壳交来），按「免打扰下载」偏好
         // 直接建任务或排入确认队列（`SystemOpen`）；否则（剪贴板监听）恒请用户确认。外部接管走
         // HTTP / NMH，由 `CaptureOrigin::External` 分流。
@@ -1557,6 +1557,118 @@ impl GatewayService {
             crate::capture::CaptureOrigin::Prompt
         };
         capture_value(self.capture.submit(request, origin).await)
+    }
+
+    /// One desktop OS-open batch may contain URLs and local torrent files.
+    async fn capture_submit_batch(
+        &self,
+        mut params: serde_json::Value,
+    ) -> Result<serde_json::Value, RpcErrorData> {
+        use crate::capture::CaptureOrigin;
+        use serde_json::{Value, json};
+        let Value::Array(items) = params["items"].take() else {
+            return Err(invalid_field("items"));
+        };
+        if items.len() < 2
+            || items.len() > crate::capture::CAPTURE_CAPACITY
+            || params.get("silent").and_then(Value::as_bool) != Some(true)
+        {
+            return Err(invalid_field("items"));
+        }
+        let mut task_ids = Vec::new();
+        let mut transaction_ids = Vec::new();
+        let (mut rejected, mut quiet_count, mut quiet_accepted, mut quiet_rejected) = (0, 0, 0, 0);
+        for mut item in items {
+            let quiet;
+            let result = if item.get("path").is_some() {
+                quiet = item.is_object();
+                item["silent"] = Value::Bool(true);
+                self.capture_submit_torrent_file(item).await
+            } else {
+                let result = self.open_associations.intercept(&item).and_then(|ignored| {
+                    if ignored {
+                        Ok(None)
+                    } else {
+                        capture_request(&item).map(Some)
+                    }
+                });
+                match result {
+                    Ok(None) => continue,
+                    Ok(Some(request)) => {
+                        let (result, receipt) = self
+                            .capture
+                            .submit_with_receipt(vec![request], CaptureOrigin::SystemOpenBatch)
+                            .await;
+                        quiet = receipt;
+                        capture_value(result)
+                    }
+                    Err(error) => {
+                        quiet = false;
+                        Err(error)
+                    }
+                }
+            };
+            match result {
+                Ok(mut value)
+                    if !value
+                        .get("ignored")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false) =>
+                {
+                    let mut accepted = 0;
+                    if let Value::String(id) = value["taskId"].take() {
+                        task_ids.push(Value::String(id));
+                        accepted += 1;
+                    }
+                    if let Value::Array(ids) = value["taskIds"].take() {
+                        accepted += ids.iter().filter(|id| id.is_string()).count();
+                        task_ids.extend(ids.into_iter().filter(Value::is_string));
+                    }
+                    if let Value::Array(ids) = value["transactionIds"].take() {
+                        transaction_ids.extend(ids);
+                    }
+                    if quiet {
+                        quiet_count += 1;
+                        let created = value.get("createdCount").and_then(Value::as_u64);
+                        quiet_accepted += match created {
+                            Some(0) => 0,
+                            Some(_) => 1,
+                            None if value.get("created").and_then(Value::as_bool)
+                                == Some(false) =>
+                            {
+                                0
+                            }
+                            None => accepted.min(1),
+                        };
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::debug!(code = ?error.code, "system-open batch item rejected");
+                    rejected += 1;
+                    if quiet {
+                        quiet_count += 1;
+                        quiet_rejected += 1;
+                    }
+                }
+            }
+        }
+        if quiet_count > 0 {
+            self.local
+                .shell
+                .record_quiet_batch(quiet_count, quiet_accepted);
+        }
+        Ok(json!({
+            "taskIds": task_ids,
+            "transactionIds": transaction_ids,
+            "rejected": rejected,
+            "unreportedRejected": if self.local.shell.quiet_batches().is_some() {
+                rejected - quiet_rejected
+            } else {
+                rejected
+            },
+            "quiet": self.local.shell.quiet_batches().is_some() && quiet_count > 0 && quiet_rejected == rejected,
+        }))
     }
 
     async fn capture_resolve(
@@ -1574,6 +1686,7 @@ impl GatewayService {
                     &params.transaction_id,
                     params.accepted,
                     params.disable_category_route,
+                    params.file_name_explicit,
                     params.request,
                 )
                 .await,
@@ -1639,6 +1752,8 @@ impl GatewayService {
         let request = fluxdown_protocol::DownloadRequest {
             url: format!("torrent-file://{file_name}"),
             filename,
+            name_hints: None,
+            browser_source: None,
             save_dir: params
                 .save_dir
                 .filter(|dir| !dir.trim().is_empty())
@@ -1858,6 +1973,15 @@ impl GatewayService {
     async fn ui_disconnected(&self, was_ready: bool) {
         self.local.shell.ui_disconnected(was_ready).await;
     }
+}
+
+fn capture_request(
+    params: &serde_json::Value,
+) -> Result<fluxdown_protocol::DownloadRequest, RpcErrorData> {
+    serde_json::from_value(params.get("request").unwrap_or(params).clone()).map_err(|error| {
+        tracing::debug!(error = %error, "rejected capture request");
+        RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
+    })
 }
 
 fn required_string(params: &serde_json::Value, field: &str) -> Result<String, RpcErrorData> {
@@ -3100,7 +3224,17 @@ impl RequestLanes {
 
     /// 提交请求；队列已满 / 通道已终止时返回应立即发回的失败响应。
     fn submit(&self, request: RpcRequest) -> Option<RpcResponse> {
-        let sender = match lane_for(&request.method) {
+        let lane = if request.method == method::AGENT_CAPTURE_SUBMIT
+            && request
+                .params
+                .as_ref()
+                .is_some_and(|params| params.get("items").is_some())
+        {
+            Lane::DaemonSlow
+        } else {
+            lane_for(&request.method)
+        };
+        let sender = match lane {
             Lane::Cloud => &self.cloud,
             Lane::Daemon => &self.daemon,
             Lane::DaemonSlow => &self.daemon_slow,

@@ -3567,6 +3567,127 @@
         ]
       }
     },
+    "/api/v1/tasks/{id}/verify": {
+      "post": {
+        "tags": [
+          "management"
+        ],
+        "summary": "核对下载完成后的文件哈希",
+        "description": "重新读取已完成任务的单个磁盘文件，保存期望摘要与实际摘要，即使二者不匹配。\n这不是 BitTorrent 分片校验。\n\n`algorithm` 支持 `md5`、`sha1`、`sha256` 和 `sha512`。\n`expectedHex` 是对应长度的裸十六进制摘要，不区分大小写，忽略前后空白。",
+        "operationId": "api_verify_task_hash",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "任务 ID（UUID）",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyTaskHashRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "已完成核对，matches 表示是否匹配",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerifyTaskHashResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "载荷或摘要非法，或任务没有可核对的已完成单个文件",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultMessage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "token 无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultMessage"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "服务端未配置 token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultMessage"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "任务不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultMessage"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "正在计算哈希，或核对期间任务或文件发生变化",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultMessage"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "核对失败，或后端未提供核对结果",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultMessage"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "下载服务暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultMessage"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "tokenHeader": []
+          }
+        ]
+      }
+    },
     "/download": {
       "post": {
         "tags": [
@@ -3806,6 +3927,26 @@
           "seriesTitle": {
             "type": "string",
             "default": ""
+          }
+        }
+      },
+      "BrowserSource": {
+        "type": "object",
+        "description": "Browser-observed navigation, independent from the transmitted HTTP Referer.",
+        "properties": {
+          "firstUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "pageUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
           }
         }
       },
@@ -4255,6 +4396,24 @@
           }
         }
       },
+      "CaptureNameHints": {
+        "type": "object",
+        "description": "Display-only naming candidates for the download confirmation form.",
+        "properties": {
+          "linkText": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pageTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "CategoryRouteDto": {
         "type": "object",
         "description": "分类保存目录路由：外部捕获未指定保存目录时，agent 把 `custom_categories` 中与落点\n有关的规则随 `daemon.task.create` 交给 daemon；引擎建任务时按初始名定初始目录，\n下载完成、最终文件名确定后（插件改名、按响应推断的名字、HLS 转封装后的 `.mp4`）\n再按同一规则复核并把产物移入命中分类的目录。任务组成员与 BT / eD2K 任务不参与。\n\n匹配语义（唯一事实源为 agent `category_dir.rs` 与引擎 `category_route.rs`，两端共用\n夹具 `native/engine/src/fixtures/category_route_cases.json`）：网址规则固定优先于\n扩展名 / 正则分类（不看列表位置），网址规则之间按列表顺序取首个配置了目录且命中的；\n未被网址规则认领的任务再按文件名规则取首个配置了目录且命中的普通分类；都不命中时\n取「其他」的目录。",
@@ -4575,6 +4734,16 @@
               }
             ]
           },
+          "browserSource": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BrowserSource"
+              }
+            ]
+          },
           "cookies": {
             "type": "string"
           },
@@ -4615,6 +4784,17 @@
               "null"
             ]
           },
+          "nameHints": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CaptureNameHints",
+                "description": "Optional names observed by the browser. Never substitutes for `filename`."
+              }
+            ]
+          },
           "referrer": {
             "type": "string"
           },
@@ -4650,7 +4830,7 @@
           },
           "saveDir": {
             "type": "string",
-            "description": "组根目录（子任务落盘 = 本值 + 清单条目的相对路径）。"
+            "description": "组根目录（= 基础保存目录 + 成员公共目录；子任务落盘 = 本值 + 去掉公共目录后的相对路径）。"
           },
           "sourceUrl": {
             "type": "string",
@@ -5574,6 +5754,10 @@
               "type": "string"
             },
             "description": "全部桌面视图声明的网络主机（排序去重）。"
+          },
+          "origin": {
+            "type": "string",
+            "description": "云同步用安装来源：`market` / `private` / `local` / `dev` / `legacy`（旧版安装、来源未知）。\n只有 `market` / `private`（以及市场索引有同 identity 的 `legacy`）可跨设备同步。"
           },
           "packageDir": {
             "type": [
@@ -6640,6 +6824,10 @@
           "required": {
             "type": "boolean"
           },
+          "sync": {
+            "type": "boolean",
+            "description": "是否随云同步上云；manifest `\"sync\": false` 或 `password` / `folder` 控件为 `false`。"
+          },
           "title": {
             "type": "string"
           },
@@ -6811,6 +6999,10 @@
             "type": "integer",
             "format": "int64"
           },
+          "duplicateDownload": {
+            "type": "boolean",
+            "description": "Completed by associating this record with a verified existing file."
+          },
           "errorMessage": {
             "type": "string"
           },
@@ -6832,6 +7024,10 @@
           "ignoreTlsErrors": {
             "type": "boolean",
             "description": "是否显式忽略 HTTPS 证书错误。默认 false（严格验证）。"
+          },
+          "isDirectory": {
+            "type": "boolean",
+            "description": "The completed primary artifact is a directory; never inferred from its name."
           },
           "originUrl": {
             "type": "string",
@@ -6989,6 +7185,38 @@
             "type": "integer",
             "format": "int64",
             "description": "`ProxyMode::Auto` 下经候选代理路径（系统代理或手动代理）。"
+          }
+        }
+      },
+      "VerifyTaskHashRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/tasks/{id}/verify` 及 MCP `download_verify` 的摘要参数。",
+        "required": [
+          "algorithm",
+          "expectedHex"
+        ],
+        "properties": {
+          "algorithm": {
+            "type": "string"
+          },
+          "expectedHex": {
+            "type": "string"
+          }
+        }
+      },
+      "VerifyTaskHashResponse": {
+        "type": "object",
+        "description": "下载产物的实际摘要及与期望值比较的结果。",
+        "required": [
+          "fileHash",
+          "matches"
+        ],
+        "properties": {
+          "fileHash": {
+            "type": "string"
+          },
+          "matches": {
+            "type": "boolean"
           }
         }
       }

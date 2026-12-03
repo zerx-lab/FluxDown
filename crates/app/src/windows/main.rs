@@ -32,6 +32,27 @@ pub fn reveal(cx: &mut App) {
     cx.activate(true);
 }
 
+pub(crate) fn reveal_failed_downloads(cx: &mut App) {
+    crate::command_palette::navigate_now(cx, crate::activity::DOWNLOADS_ROUTE);
+    let Some(downloads) = Desktop::global(cx)
+        .main_downloads
+        .as_ref()
+        .and_then(gpui::WeakEntity::upgrade)
+    else {
+        return;
+    };
+    let Some(main) = WindowRegistry::handle(cx, &WindowKey::Main) else {
+        return;
+    };
+    if let Err(error) = main.update(cx, |_, window, cx| {
+        downloads.update(cx, |downloads, cx| {
+            downloads.show_failed_downloads(window, cx)
+        });
+    }) {
+        log::debug!("main window closed before navigating to failed downloads: {error:#}");
+    }
+}
+
 /// 打开或聚焦主窗口。返回新建窗口句柄（已开时 `None`）。
 pub fn open(cx: &mut App) -> Option<WindowHandle<Root>> {
     open_with(cx, true)

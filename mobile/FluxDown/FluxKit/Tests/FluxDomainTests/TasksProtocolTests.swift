@@ -338,6 +338,7 @@ struct TasksProtocolTests {
     @Test func taskErrorMessageLocalization() {
         #expect(TaskErrorMessage.localizationKey(for: TaskErrorMessage.postOnlyEndpoint) == "taskErrorPostOnlyEndpoint")
         #expect(TaskErrorMessage.localizationKey(for: " " + TaskErrorMessage.postOnlyResume + "\n") == "taskErrorPostOnlyResume")
+        #expect(TaskErrorMessage.localizationKey(for: "download address changed; the existing partial file was kept because the new source could not be verified") == "taskErrorUnverifiedSource")
         #expect(TaskErrorMessage.localizationKey(for: "connection reset") == nil)
         #expect(TaskErrorMessage.displayText("connection reset", localize: { _ in "x" }) == "connection reset")
         #expect(TaskErrorMessage.displayText(TaskErrorMessage.postOnlyResume, localize: { "L:" + $0 }) == "L:taskErrorPostOnlyResume")

@@ -2923,6 +2923,7 @@ async fn finalize_recording_inner(
     // 完成期占名:与 HTTP/ED2K 相同的 create_new 不覆盖语义。原名被占用时
     // dedup 换名(overwrite 策略只对原名删除旧文件),并把最终文件名写回 DB。
     let chosen = claim_output_name(
+        &p.db,
         &temp_path,
         &save_dir,
         &actual_name,
@@ -3130,6 +3131,7 @@ async fn retain_separate_audio(
         )));
     };
     let audio = claim_final_name(
+        &p.db,
         audio_temp,
         dir,
         name,
@@ -3230,6 +3232,7 @@ async fn convert_single(
     let moved_source = from == src;
     let desired = format!("{stem}.{ext}");
     match claim_output_name(
+        &p.db,
         &from,
         parent,
         &desired,
@@ -3982,18 +3985,26 @@ async fn mux_video_audio(
         crate::media_output::record_warning(p, message).await;
     }
     let desired = format!("{stem}.{ext}");
-    let chosen =
-        match claim_final_name(&mux_tmp, save_dir, &desired, &p.overwrite, pair.avoid).await {
-            Ok(name) => name,
-            Err(e) => {
-                if let Err(error) = tokio::fs::remove_file(&mux_tmp).await
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
-                }
-                return Err(e);
+    let chosen = match claim_final_name(
+        &p.db,
+        &mux_tmp,
+        save_dir,
+        &desired,
+        &p.overwrite,
+        pair.avoid,
+    )
+    .await
+    {
+        Ok(name) => name,
+        Err(e) => {
+            if let Err(error) = tokio::fs::remove_file(&mux_tmp).await
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
             }
-        };
+            return Err(e);
+        }
+    };
     let muxed_path = save_dir.join(&chosen);
     let muxed_size = tokio::fs::metadata(&muxed_path)
         .await

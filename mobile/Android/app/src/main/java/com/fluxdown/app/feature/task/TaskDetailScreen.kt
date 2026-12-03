@@ -76,6 +76,7 @@ import com.fluxdown.app.shell.LocalAppContainer
 import com.fluxdown.app.shell.hostState
 import com.fluxdown.app.ui.TaskVisualState
 import com.fluxdown.app.ui.fileCategory
+import com.fluxdown.app.ui.openFolder
 import com.fluxdown.app.ui.tileIcon
 import com.fluxdown.core.format.Format
 import com.fluxdown.core.model.HostRef
@@ -397,7 +398,7 @@ private fun StatusLine(model: DetailModel) {
     val type = FluxTheme.type
     val task = model.task
     val visual = model.visual
-    val word = statusWord(visual, model.queuePosition)
+    val word = statusWord(visual, model.queuePosition, task.duplicateDownload)
     val wordColor = when (visual) {
         TaskVisualState.Downloading -> c.accentHi
         TaskVisualState.Failed -> c.coralText
@@ -521,7 +522,7 @@ private fun heroChips(model: DetailModel): List<Pair<String, String>> {
 }
 
 internal fun detailCanOpenFile(file: LocalFileAvailability): Boolean =
-    file == LocalFileAvailability.RegularFile
+    file.canOpen
 
 @Composable
 private fun ActionRow(
@@ -542,7 +543,7 @@ private fun ActionRow(
             primaryIcon = FluxIcons.RotateCw
         }
         TaskVisualState.Completed, TaskVisualState.Seeding -> {
-            primaryLabel = str(R.string.openFile)
+            primaryLabel = str(if (task.isDirectory) R.string.openFolder else R.string.openFile)
             primaryIcon = FluxIcons.ExternalLink
         }
         TaskVisualState.Paused -> {

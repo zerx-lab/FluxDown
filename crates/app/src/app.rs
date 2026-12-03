@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::agent_client::{AgentClient, AgentClientConfig, AgentClientError};
 use crate::assets::DesktopAssets;
+use crate::downloads_port::CaptureSubmissionFailure;
 use crate::instance_ipc::{self, ActivateMessage, ActivationRequest, Endpoint};
 use crate::launch::{self, LaunchOptions};
 use crate::service_bootstrap::ServiceBootstrap;
@@ -30,6 +31,8 @@ use crate::windows::WindowRegistry;
 
 /// 事件泵单次批量上限。
 const EVENT_BATCH: usize = 256;
+// `agent.capture.submit` 的 items 受 agent `CAPTURE_CAPACITY` 限制。
+const CAPTURE_BATCH_MAX_ITEMS: usize = 1_000;
 /// 次实例等待刚启动主实例的 IPC 端点就绪、或等待旧主实例释放锁的最长时间。
 const ACTIVATION_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
 const ACTIVATION_RETRY_INTERVAL: Duration = Duration::from_millis(50);
@@ -135,13 +138,15 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
     let token_path = agent_token_path();
     let instance_dir = launch::instance_dir(&token_path);
     let endpoint = Endpoint::for_instance_dir(&instance_dir);
+    let capture_batch = launch.urls.len() + launch.torrent_files.len() > 1;
     let message = ActivateMessage {
         urls: launch.urls.clone(),
         files: launch.torrent_files.clone(),
         activate: launch.activate_existing
-            || (!launch.capture_only && launch.progress_task.is_none()),
+            || (!launch.capture_only && !capture_batch && launch.progress_task.is_none()),
         settings: launch.settings,
         new_download: launch.new_download,
+        failed_downloads: launch.failed_downloads,
         progress_task: launch.progress_task.clone(),
     };
     let lock_wait = if launch.after_update || launch.relaunch {
@@ -388,6 +393,8 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
                         crate::windows::settings::open(cx);
                     } else if message.new_download {
                         crate::windows::new_download::open_default(cx);
+                    } else if message.failed_downloads {
+                        crate::windows::main::reveal_failed_downloads(cx);
                     } else if message.activate {
                         crate::windows::main::reveal(cx);
                     }
@@ -427,10 +434,32 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
             after_session_settled(cx, crate::windows::settings::open);
         } else if launch.new_download {
             after_session_settled(cx, crate::windows::new_download::open_default);
+        } else if launch.failed_downloads {
+            after_session_settled(cx, crate::windows::main::reveal_failed_downloads);
         } else if launch.capture_only {
             // 由 agent 为待确认交互拉起：不开主窗口；确认窗口随快照 / 事件打开，全部关闭后由
             // 窗口注册表退出。启动链接提交完成后若首个快照里已无待确认项，直接退出。
             quit_when_nothing_to_confirm(launch_submissions, cx);
+        } else if capture_batch {
+            after_session_settled(cx, move |cx| {
+                let snapshot = Desktop::global(cx).session.read(cx).agent_snapshot();
+                let silent = snapshot
+                    .and_then(|snapshot| {
+                        snapshot.preferences.values.get("download.silent_download")
+                    })
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
+                if !silent {
+                    crate::windows::main::reveal(cx);
+                } else if snapshot.is_some_and(|snapshot| {
+                    snapshot.shell.tray_available && snapshot.shell.resident
+                }) {
+                    quit_when_nothing_to_confirm(launch_submissions, cx);
+                } else if WindowRegistry::open_count(cx) == 0 {
+                    // Without a resident tray, keep an entry point without activating the app.
+                    crate::windows::main::open_unfocused(cx);
+                }
+            });
         } else if launch.minimized {
             // 开机自启且托盘不可见（agent 判定没有其它入口时才拉起）：会话就绪后开最小化主窗口，
             // 新窗口不抢焦点。
@@ -748,50 +777,62 @@ fn apply_activity_bar_preferences(values: &BTreeMap<String, serde_json::Value>, 
     }
 }
 
-/// 系统交来的外部链接 / `.torrent` 文件 → agent 捕获入口的 RPC 列表。声明来源关联
-/// （[`OpenAssociation`]）：用户已在设置中关闭的关联由 agent 拦截，不建任务。
-///
-/// [`OpenAssociation`]: fluxdown_protocol::capture_link::OpenAssociation
+// Keep each item's original association and build only one RPC chunk at a time.
 fn capture_calls(
-    client: &Arc<AgentClient>,
     urls: Vec<String>,
     files: Vec<std::path::PathBuf>,
-) -> Vec<(
-    &'static str,
-    crate::agent_client::AgentFuture<serde_json::Value>,
-)> {
+) -> (
+    bool,
+    impl Iterator<Item = (&'static str, serde_json::Value)>,
+) {
     use fluxdown_protocol::capture_link::{
         OpenAssociation, deep_link_file_name, normalize_capture_url,
     };
-    let mut calls = Vec::with_capacity(urls.len() + files.len());
-    for url in urls {
-        // 关联按原始 scheme 判定：`fluxdown:` 深链解码出的 `magnet:` 不受 magnet 开关约束。
+    use fluxdown_protocol::method::{AGENT_CAPTURE_SUBMIT, AGENT_CAPTURE_SUBMIT_TORRENT_FILE};
+    use serde_json::{Value, json};
+
+    let mut remaining = urls.len() + files.len();
+    let batch = remaining > 1;
+
+    let links = urls.into_iter().map(|url| {
         let association = OpenAssociation::of_url(&url);
         let filename = deep_link_file_name(&url).unwrap_or_default();
-        let url = normalize_capture_url(&url);
-        let future = client.call::<serde_json::Value, serde_json::Value>(
-            fluxdown_protocol::method::AGENT_CAPTURE_SUBMIT,
-            Some(serde_json::json!({
-                "request": { "url": url, "filename": filename },
-                "silent": true,
-                "association": association,
-            })),
-        );
-        calls.push(("link", future));
-    }
-    for file in files {
-        let path = file.display().to_string();
-        let future = client.call::<serde_json::Value, serde_json::Value>(
-            fluxdown_protocol::method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE,
-            Some(serde_json::json!({
-                "path": path,
-                "silent": true,
-                "association": OpenAssociation::Torrent,
-            })),
-        );
-        calls.push(("torrent file", future));
-    }
-    calls
+        json!({
+            "request": { "url": normalize_capture_url(&url), "filename": filename },
+            "association": association,
+        })
+    });
+    let files = files.into_iter().map(|path| {
+        json!({ "path": path.display().to_string(), "association": OpenAssociation::Torrent })
+    });
+    let mut items = links.chain(files);
+    let calls = std::iter::from_fn(move || {
+        if !batch {
+            let mut item = items.next()?;
+            let method = if item.get("path").is_some() {
+                AGENT_CAPTURE_SUBMIT_TORRENT_FILE
+            } else {
+                AGENT_CAPTURE_SUBMIT
+            };
+            item["silent"] = Value::Bool(true);
+            return Some((method, item));
+        }
+        if remaining == 0 {
+            return None;
+        }
+
+        // The batch RPC requires at least two items. Leave two for the tail
+        // rather than switching back to the single-open window behavior.
+        let mut count = remaining.min(CAPTURE_BATCH_MAX_ITEMS);
+        if remaining - count == 1 {
+            count -= 1;
+        }
+        remaining -= count;
+        let mut params = json!({ "silent": true });
+        params["items"] = Value::Array(items.by_ref().take(count).collect());
+        Some((AGENT_CAPTURE_SUBMIT, params))
+    });
+    (batch, calls)
 }
 
 /// 主实例：不阻塞 UI 线程，在后台把链接交给 agent；返回的接收端在全部提交结束后完成。
@@ -807,23 +848,67 @@ pub(crate) fn submit_captures_detached(
         }
         return finished;
     }
-    let calls = capture_calls(client, urls, files);
     let failures = client.clone();
     client.spawn_background(async move {
-        for (kind, future) in calls {
-            if let Err(error) = future.await {
-                log::warn!("failed to submit captured {kind}: {:?}", error.code);
-                failures
-                    .submissions
-                    .capture_failure
-                    .send_replace(Some(error));
-            }
+        let failure = submit_capture_calls(urls, files, |method, params| {
+            failures.call(method, Some(params))
+        })
+        .await;
+        if let Some(failure) = failure {
+            failures
+                .submissions
+                .capture_failure
+                .send_replace(Some(failure));
         }
         if done.send(()).is_err() {
             log::trace!("capture submission completion receiver closed");
         }
     });
     finished
+}
+
+async fn submit_capture_calls<F>(
+    urls: Vec<String>,
+    files: Vec<std::path::PathBuf>,
+    mut call: impl FnMut(&'static str, serde_json::Value) -> F,
+) -> Option<CaptureSubmissionFailure>
+where
+    F: Future<Output = Result<serde_json::Value, fluxdown_protocol::RpcErrorData>>,
+{
+    let (batch, calls) = capture_calls(urls, files);
+    let mut rejected = 0;
+    let mut unknown = false;
+    for (method, params) in calls {
+        match call(method, params).await {
+            Ok(response) if batch => {
+                rejected += unreported_capture_rejections(&response).unwrap_or_default();
+            }
+            Ok(_) => {}
+            Err(error) => {
+                log::warn!("failed to submit capture via {method}: {:?}", error.code);
+                unknown = true;
+            }
+        }
+    }
+    match (batch, unknown) {
+        (false, true) => Some(CaptureSubmissionFailure::Single),
+        (true, true) => Some(CaptureSubmissionFailure::BatchUnknown { rejected }),
+        (true, false) if rejected != 0 => Some(CaptureSubmissionFailure::BatchRejected(rejected)),
+        _ => None,
+    }
+}
+
+fn unreported_capture_rejections(response: &serde_json::Value) -> Option<usize> {
+    use serde_json::Value;
+
+    let count = if let Some(count) = response.get("unreportedRejected").and_then(Value::as_u64) {
+        count
+    } else if response.get("quiet").and_then(Value::as_bool) == Some(true) {
+        return None;
+    } else {
+        response.get("rejected").and_then(Value::as_u64)?
+    };
+    usize::try_from(count).ok().filter(|count| *count != 0)
 }
 
 /// 桌面侧推导的 agent 路径；镜像 `native/agent/src/runtime.rs` 的 `resolve_agent_data_dir`。
@@ -962,6 +1047,160 @@ mod tests {
 
     fn test_dir(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("fluxdown-app-{label}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn system_open_groups_links_and_torrents_without_losing_association() {
+        use fluxdown_protocol::capture_link::OpenAssociation;
+        use fluxdown_protocol::method::{AGENT_CAPTURE_SUBMIT, AGENT_CAPTURE_SUBMIT_TORRENT_FILE};
+        use serde_json::json;
+
+        let urls = vec![
+            "fluxdown://download?url=magnet%3A%3Fxt%3Dabc&filename=one".to_owned(),
+            "magnet:?xt=def".to_owned(),
+        ];
+        let files = vec!["/tmp/two.torrent".into()];
+        let (grouped, mut calls) = capture_calls(urls, files.clone());
+        let (method, params) = calls.next().expect("mixed batch");
+        assert!(grouped);
+        assert_eq!(method, AGENT_CAPTURE_SUBMIT);
+        assert_eq!(
+            params,
+            json!({
+                "silent": true,
+                "items": [
+                    {
+                        "request": {"url": "magnet:?xt=abc", "filename": "one"},
+                        "association": null,
+                    },
+                    {
+                        "request": {"url": "magnet:?xt=def", "filename": ""},
+                        "association": OpenAssociation::Magnet,
+                    },
+                    {"path": "/tmp/two.torrent", "association": OpenAssociation::Torrent},
+                ],
+            }),
+        );
+        let (grouped, mut calls) = capture_calls(Vec::new(), files);
+        let (method, params) = calls.next().expect("single torrent");
+        assert!(!grouped);
+        assert_eq!(method, AGENT_CAPTURE_SUBMIT_TORRENT_FILE);
+        assert_eq!(
+            params,
+            json!({
+                "silent": true,
+                "path": "/tmp/two.torrent",
+                "association": OpenAssociation::Torrent,
+            }),
+        );
+    }
+
+    #[test]
+    fn system_open_keeps_all_sources_at_and_above_batch_limit() {
+        use fluxdown_protocol::{capture_link::OpenAssociation, method::AGENT_CAPTURE_SUBMIT};
+        use serde_json::json;
+
+        for (total, expected_sizes) in [(1_000, [1_000].as_slice()), (1_001, [999, 2].as_slice())] {
+            let urls = (0..total - 1)
+                .map(|id| format!("magnet:?xt=urn:btih:{id}"))
+                .collect::<Vec<_>>();
+            let files = vec!["/tmp/last.torrent".into()];
+            let (batch, calls) = capture_calls(urls.clone(), files);
+            assert!(batch);
+            let calls = calls.collect::<Vec<_>>();
+            let chunks = calls
+                .iter()
+                .map(|(method, params)| {
+                    assert_eq!(*method, AGENT_CAPTURE_SUBMIT);
+                    assert_eq!(params["silent"], true);
+                    params["items"].as_array().expect("batch items")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                chunks.iter().map(|chunk| chunk.len()).collect::<Vec<_>>(),
+                expected_sizes,
+            );
+            let mut items = chunks.into_iter().flatten();
+            for url in urls {
+                assert_eq!(
+                    items.next(),
+                    Some(&json!({
+                        "request": { "url": url, "filename": "" },
+                        "association": OpenAssociation::Magnet,
+                    })),
+                );
+            }
+            assert_eq!(
+                items.next(),
+                Some(&json!({
+                    "path": "/tmp/last.torrent",
+                    "association": OpenAssociation::Torrent,
+                })),
+            );
+            assert!(items.next().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn system_open_aggregates_receipts_even_after_unknown_chunk() {
+        use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData};
+        use serde_json::json;
+
+        for rpc_failed in [false, true] {
+            let urls = (0..2_001)
+                .map(|id| format!("https://example.test/{id}"))
+                .collect();
+            let middle = if rpc_failed {
+                Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true))
+            } else {
+                Ok(json!({ "rejected": 4, "quiet": true }))
+            };
+            let mut replies = [
+                Ok(json!({ "rejected": 2, "unreportedRejected": 1 })),
+                middle,
+                Ok(json!({ "rejected": 2 })),
+            ]
+            .into_iter();
+            let failure = submit_capture_calls(urls, Vec::new(), |_, _| {
+                std::future::ready(replies.next().expect("three batch submissions"))
+            })
+            .await;
+            assert!(replies.next().is_none());
+            assert_eq!(
+                failure,
+                Some(if rpc_failed {
+                    CaptureSubmissionFailure::BatchUnknown { rejected: 3 }
+                } else {
+                    CaptureSubmissionFailure::BatchRejected(3)
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn system_open_routes_only_unreported_rejections_to_the_local_toast() {
+        use serde_json::json;
+
+        assert_eq!(
+            unreported_capture_rejections(&json!({
+                "rejected": 3, "unreportedRejected": 1, "quiet": false,
+            })),
+            Some(1),
+        );
+        assert_eq!(
+            unreported_capture_rejections(&json!({
+                "rejected": 2, "unreportedRejected": 0, "quiet": true,
+            })),
+            None,
+        );
+        assert_eq!(
+            unreported_capture_rejections(&json!({"rejected": 2, "quiet": true})),
+            None,
+        );
+        assert_eq!(
+            unreported_capture_rejections(&json!({"rejected": 1})),
+            Some(1),
+        );
     }
 
     #[test]

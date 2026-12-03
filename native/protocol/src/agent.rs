@@ -1336,6 +1336,8 @@ pub struct PendingCaptureDto {
     pub url: String,
     #[serde(default)]
     pub file_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_hints: Option<crate::daemon::CaptureNameHints>,
     pub created_at_unix_ms: i64,
     /// 捕获方声明的文件大小（字节，0 = 未知）。
     #[serde(default)]
@@ -1374,6 +1376,9 @@ pub struct CaptureResolveParams {
     /// 即使目录等于捕获表单的预填分类目录，也显式禁用分类路由。
     #[serde(default, skip_serializing_if = "crate::daemon::is_false")]
     pub disable_category_route: bool,
+    /// The user explicitly chose the submitted filename, even if it equals the browser hint.
+    #[serde(default, skip_serializing_if = "crate::daemon::is_false")]
+    pub file_name_explicit: bool,
     /// 确认时官方 UI 表单产出的建任务参数（`None` = 按捕获原请求建任务）。
     ///
     /// agent 以捕获原请求为底合并：`url` / `method` / `body` / `audioUrl` 恒取捕获值；

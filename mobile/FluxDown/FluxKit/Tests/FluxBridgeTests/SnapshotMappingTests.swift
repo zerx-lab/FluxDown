@@ -62,22 +62,40 @@ struct SnapshotMappingTests {
         let dto = TaskDto(
             taskId: "t", url: "magnet:?xt=urn:btih:x", originUrl: "", fileName: "f", saveDir: "/d",
             status: 3, downloadedBytes: 0, totalBytes: 0, errorMessage: "", createdAt: 0, completedAt: 0,
-            queueId: "", groupId: "", rssSourceId: "", fileMissing: false, autoRoute: "",
+            queueId: "", groupId: "", rssSourceId: "", fileMissing: false, isDirectory: true, autoRoute: "",
             sourceCdn: 0, sourceProxy: 0, sourceNic: 0, uploadedBytes: 0, seedingStatus: 1,
             seedingMessage: "", seedingTimeSecs: 0, btSequential: true, btFirstLastPiecesFirst: false,
-            btDownloadLimitBps: 3_000_000_000, seedUploadLimitBps: 51_200, btSuperSeeding: true
+            btDownloadLimitBps: 3_000_000_000, seedUploadLimitBps: 51_200, btSuperSeeding: true, duplicateDownload: false
         )
         let task = dto.domain
         #expect(task.btSequential && !task.btFirstLastPiecesFirst)
         #expect(task.btDownloadLimitBps == 3_000_000_000)
         #expect(task.seedUploadLimitBps == 51_200)
         #expect(task.btSuperSeeding)
+        #expect(task.isDirectory)
         var unlimited = dto
         unlimited.btDownloadLimitBps = 0
         unlimited.seedUploadLimitBps = 0
         unlimited.btSuperSeeding = false
+        unlimited.isDirectory = false
         let plain = unlimited.domain
         #expect(plain.btDownloadLimitBps == 0 && plain.seedUploadLimitBps == 0 && !plain.btSuperSeeding)
+        #expect(!plain.isDirectory)
+    }
+
+    @Test func taskDtoKeepsDuplicateDownloadCompleted() {
+        var dto = TaskDto(
+            taskId: "t", url: "https://example.com/f", originUrl: "", fileName: "f", saveDir: "/d",
+            status: 3, downloadedBytes: 10, totalBytes: 10, errorMessage: "", createdAt: 0, completedAt: 1,
+            queueId: "", groupId: "", rssSourceId: "", fileMissing: false, isDirectory: false, autoRoute: "",
+            sourceCdn: 0, sourceProxy: 0, sourceNic: 0, uploadedBytes: 0, seedingStatus: 0,
+            seedingMessage: "", seedingTimeSecs: 0, btSequential: false, btFirstLastPiecesFirst: false,
+            btDownloadLimitBps: 0, seedUploadLimitBps: 0, btSuperSeeding: false, duplicateDownload: true
+        )
+        #expect(dto.domain.status == .completed)
+        #expect(dto.domain.duplicateDownload)
+        dto.duplicateDownload = false
+        #expect(!dto.domain.duplicateDownload)
     }
 
     @MainActor

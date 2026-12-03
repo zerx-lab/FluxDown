@@ -18,7 +18,7 @@ import { exportTaskInfo, taskInfoHeader } from '../model/actions'
 import { cloudPresenceKnown } from '../../../lib/cloud-presence'
 import { describeUploadError } from '../../../lib/rpcErrorText'
 import { ThreadsRiskCallout } from '../../../lib/ThreadsRiskCallout'
-import type { AgentSnapshot, CloudDevice, JsonValue, LinkDeviceInfo, PendingCaptureDto, QueueDto, ResolvePreviewResponse } from '../../../lib/rpc'
+import type { AgentSnapshot, CloudDevice, DaemonPreflightCreateParams, DaemonPreflightCreateResult, JsonValue, LinkDeviceInfo, PendingCaptureDto, QueueDto, ResolvePreviewResponse } from '../../../lib/rpc'
 import { UserAgentPresetControl } from '../../userAgent/UserAgentPresetControl'
 import { Button, Dialog, DialogFooter, FieldError, FieldHint, FieldLabel, Form, FormField, FormRow, Icon, Input, InputWithAction, OptionGroup, OptionRow, Select, Spinner, Switch, Textarea, toast } from '../../../ui'
 import type { MenuEntry } from '../../../ui'
@@ -27,7 +27,7 @@ import { ManifestSelectDialog } from './ManifestSelectDialog'
 import type { ManifestBaseOptions } from './ManifestSelectDialog'
 import { DEFAULT_HASH_ALGORITHM, HASH_ALGORITHMS, MAX_THREADS, PROXY_CHOICES, THREAD_PRESETS } from './model'
 import type { DraftOptions, ProxyChoice, ThreadChoice, UrlDraft, UrlEntry } from './model'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, checksumSpec, customSegments, downloadFileName, entryToText, isHttpUrl, isMagnetUrl, manualProxyUrl, parseEntries, parseManualInput, proxyWire, threadChoiceFromSegments } from './model'
+import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureConfirmation, captureEntry, captureNameSuggestions, capturedReferrer, checkDraftPreflight, checksumSpec, customSegments, downloadFileName, draftPreflight, entryToText, isHttpUrl, isMagnetUrl, manualProxyUrl, parseEntries, parseManualInput, proxyWire, threadChoiceFromSegments } from './model'
 import { applyHints, emptyHints, emptyTracking, hintsEqual, planFieldFill } from './aria2c'
 import type { FillTracking, RequestHints } from './aria2c'
 import { IMPORT_CHUNK_SIZE, importNotice, runImport } from './importRunner'
@@ -158,6 +158,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
 
   const parsed = useMemo(() => parseManualInput(text, literalUrls), [text, literalUrls])
   const entries = parsed.entries
+  const singleEntry = entries.length === 1 ? entries[0] : undefined
+  const singleCapture = singleEntry ? captures.find((capture) => capture.url === singleEntry.url) : undefined
+  const nameSuggestions = useMemo(() => captureNameSuggestions(singleCapture), [singleCapture])
 
   // aria2c 命令带出的 Cookie / UA / 请求头回填到高级字段（规则同桌面端，见 `aria2c.ts`）：
   // 与上次处理的 hints 相同则不处理；用户编辑过的字段 / 行不再覆盖。
@@ -208,7 +211,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const canSubmit = !busy && !parsed.rangeLimitExceeded && count > 0 && (target ? remoteDirCheck === 'ok' : saveDir.trim() !== '')
 
   const firstEntry = entries[0]
-  const captureFileName = firstEntry ? captures.find((capture) => capture.url === firstEntry.url)?.fileName.trim() ?? '' : ''
+  const captureFileName = (singleEntry ? singleCapture : captures.find((capture) => capture.url === firstEntry?.url))?.fileName.trim() ?? ''
   const explicitFileName = firstEntry?.fileName.trim() || captureFileName
   const probeUrl = localReady && !target && count === 1 && !explicitFileName && isHttpUrl(firstEntry.url) ? firstEntry.url : ''
   const [fileProbe, setFileProbe] = useState<{ url: string; fileName: string } | null>(null)
@@ -326,6 +329,38 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     saveDirManuallyChosen.current = true
     setSaveDir(dir)
   }
+
+  const preflightVisible = localReady && !busy && manifest === null && !pickerOpen
+  const preflightUrl = singleEntry?.url ?? ''
+  const preflightTarget = target?.value ?? LOCAL_TARGET
+  const preflightRoute = preflightVisible && preflightTarget === LOCAL_TARGET && singleEntry
+    ? eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen.current, saveDir, context.saveDir)
+    : null
+  const preflight = useMemo(() => draftPreflight({
+    visible: preflightVisible,
+    target: preflightTarget,
+    url: preflightUrl,
+    fileName: recognizedFileName,
+    saveDir,
+    offeredDir: context.saveDir,
+    route: preflightRoute,
+  }), [preflightVisible, preflightTarget, preflightUrl, recognizedFileName, saveDir, context.saveDir, preflightRoute])
+  const [preflightReply, setPreflightReply] = useState<{ query: DaemonPreflightCreateParams; result: DaemonPreflightCreateResult } | null>(null)
+  // Hide the previous result on the render that changes scope, before effect cleanup.
+  const preflightResult = preflightReply && preflightReply.query === preflight ? preflightReply.result : null
+  useEffect(() => {
+    if (!preflight) return
+    const controller = new AbortController()
+    const timer = setTimeout(() => {
+      void checkDraftPreflight(preflight, rpc.daemon.task.preflightCreate, controller.signal, (result) => {
+        setPreflightReply({ query: preflight, result })
+      })
+    }, DOWNLOAD_LOOKUP_DEBOUNCE_MS)
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [preflight])
 
   // ── 外部捕获并入表单 ──
   const capturesRef = useRef<PendingCaptureDto[]>([])
@@ -646,12 +681,12 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         continue
       }
       try {
-        await rpc.agent.capture.resolve({
-          transactionId: capture.transactionId,
-          accepted: true,
-          disableCategoryRoute: eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen.current, options.saveDir, context.saveDir) === null,
+        await rpc.agent.capture.resolve(captureConfirmation(
+          capture.transactionId,
           request,
-        })
+          options.rename,
+          eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen.current, options.saveDir, context.saveDir) === null,
+        ))
         consumed.add(capture.transactionId)
       } catch (error) {
         retained.push({ index, error })
@@ -1058,7 +1093,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                 input={
                   <div className="flex flex-wrap items-center gap-2">
                     <CategoryPicker mode={categoryMode} options={categoryOptions} predicted={predictedDir} onChange={pickCategory} />
-                    <div className="min-w-[14rem] flex-1">
+                    <div className="min-w-0 flex-[1_1_14rem]">
                       <SaveDirCombo
                         id="new-download-save-dir"
                         value={saveDir}
@@ -1076,6 +1111,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                   </Button>
                 }
               />
+              {preflightResult?.fileConflict === true ? (
+                <FieldHint className="text-warning"><span role="status">{t('downloadPreflightFileExists')}</span></FieldHint>
+              ) : null}
             </FormField>
           )}
 
@@ -1098,6 +1136,24 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                   if (event.currentTarget.value.trim() === '') setRenameDraft(null)
                 }}
               />
+              {preflightResult?.activeDuplicate === true && duplicateTaskName === null ? (
+                <FieldHint className="text-warning"><span role="status">{t('downloadPreflightDuplicate')}</span></FieldHint>
+              ) : null}
+              {nameSuggestions.map(({ label, fileName, extension }) => (
+                <Button
+                  key={label}
+                  className="w-full min-w-0 justify-start text-start"
+                  title={fileName}
+                  disabled={busy}
+                  onClick={() => setRenameDraft(fileName)}
+                >
+                  <span className="max-w-[45%] shrink-0 truncate text-xs text-text-tertiary">{t(label)}</span>
+                  <bdi className="flex min-w-0">
+                    <span className="truncate whitespace-pre">{extension ? fileName.slice(0, -extension.length) : fileName}</span>
+                    <span className="shrink-0">{extension}</span>
+                  </bdi>
+                </Button>
+              ))}
             </FormField>
           ) : null}
 

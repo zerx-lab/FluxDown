@@ -6,13 +6,6 @@ const sharedCalls: Array<{ action: string; payload: unknown; timeoutMs: number |
 const connections: Array<{ name: string; port: NmhPortLike & { sent: Array<Record<string, unknown>>; reply(data: object): void } }> = [];
 let sharedReply: { success: boolean; message?: string; data?: unknown } = { success: true };
 
-mock.module("@/utils/native-messaging", () => ({
-  NMH_NAME: "com.fluxdown.nmh",
-  nmhCall: async (action: string, payload: unknown, timeoutMs?: number) => {
-    sharedCalls.push({ action, payload, timeoutMs });
-    return sharedReply;
-  },
-}));
 // 与 sender.test.ts 共享同一进程内的 mock.module：这里必须列全 download-dispatch 的导出，
 // 否则 sender / breaker 等模块（已被先加载）重链接时会因缺失具名导出而报错。
 mock.module("@/utils/download-dispatch", () => ({
@@ -47,6 +40,16 @@ mock.module("wxt/browser", () => ({
         return port;
       },
     },
+  },
+}));
+
+// Bun 的模块 mock 在进程内共享；保留真实下载接口供 sender.test.ts 验证 wire 数据。
+const nativeMessaging = { ...await import("@/utils/native-messaging") };
+mock.module("@/utils/native-messaging", () => ({
+  ...nativeMessaging,
+  nmhCall: async (action: string, payload: unknown, timeoutMs?: number) => {
+    sharedCalls.push({ action, payload, timeoutMs });
+    return sharedReply;
   },
 }));
 

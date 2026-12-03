@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, downloadFileName, entryToText, parseEntries, parseManualInput } from './model'
+import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureConfirmation, captureEntry, captureNameSuggestions, capturedReferrer, checkDraftPreflight, downloadFileName, draftPreflight, entryToText, parseEntries, parseManualInput } from './model'
 import type { DraftOptions } from './model'
+import type { DaemonPreflightCreateResult } from '../../../lib/rpc'
+import { LOCAL_TARGET } from './target'
 
 describe('captureEntry', () => {
   test('省略与 URL 末段（含百分号解码后）相同的 out=', () => {
@@ -14,6 +16,82 @@ describe('captureEntry', () => {
     expect(captureEntry('https://x.example/%B6%D4.zip', '对.zip').fileName).toBe('对.zip')
     expect(captureEntry('https://x.example/%B6%D4.zip', '%B6%D4.zip').fileName).toBe('')
     expect(captureEntry('https://x.example/', 'index.html').fileName).toBe('index.html')
+  })
+})
+
+describe('captureNameSuggestions', () => {
+  test('preserves the captured type over a URL or a misleading title suffix', () => {
+    const suggestions = captureNameSuggestions({
+      url: 'https://example.test/fetch.php',
+      fileName: 'C:\\Downloads\\scan.pdf',
+      nameHints: { linkText: '   公告/修订:\u0085  第 2.1 期   ', pageTitle: 'Notice.docx' },
+    })
+    expect(suggestions.map(({ fileName, extension }) => [fileName, extension])).toEqual([
+      ['公告_修订_  第 2.1 期.pdf', '.pdf'],
+      ['Notice.docx.pdf', '.pdf'],
+    ])
+  })
+
+  test('uses an encoded URL extension as fallback without duplicating typed suffixes', () => {
+    const capture = { url: 'https://example.test/fetch%2Epdf?download=1', fileName: '.hidden' }
+    expect(captureNameSuggestions(capture)).toEqual([])
+    expect(captureNameSuggestions({
+      ...capture,
+      nameHints: { linkText: ' . \t ... ', pageTitle: '2026 Notice.PDF' },
+    })).toEqual([{ label: 'downloadNameFromPageTitle', fileName: '2026 Notice.PDF', extension: '.PDF' }])
+    expect(captureNameSuggestions({
+      ...capture,
+      url: 'https://example.test/fetch?name=guessed.pdf',
+      nameHints: { linkText: '2026 Notice' },
+    })[0]?.fileName).toBe('2026 Notice')
+  })
+})
+
+describe('draft preflight', () => {
+  const draft = {
+    visible: true,
+    target: LOCAL_TARGET,
+    url: 'https://example.test/fetch',
+    fileName: 'Notice.pdf',
+    saveDir: '/downloads',
+    offeredDir: '/downloads',
+    route: null,
+  }
+
+  test('uses the routed destination but respects explicit directories', () => {
+    const route = { rules: [{ matchMode: 'extension', extensions: ['pdf'], saveDir: '\\\\nas\\team\\  公告' }] }
+    expect(draftPreflight({ ...draft, route })?.saveDir).toBe('\\\\nas\\team\\  公告')
+    expect(draftPreflight({ ...draft, route, fileName: 'Notice.txt', saveDir: '\\\\nas\\team\\  公告' })?.saveDir).toBe('/downloads')
+    expect(draftPreflight({ ...draft, saveDir: ' /chosen path ' })?.saveDir).toBe('/chosen path')
+    expect(draftPreflight({ ...draft, fileName: '', saveDir: '' })).toEqual({ url: draft.url, fileName: '', saveDir: '' })
+  })
+
+  test('does not probe while hidden, in a batch, or targeting a dispatch-only device', () => {
+    expect(draftPreflight({ ...draft, visible: false })).toBeNull()
+    expect(draftPreflight({ ...draft, url: '' })).toBeNull()
+    expect(draftPreflight({ ...draft, url: 'magnet:?xt=urn:btih:123' })).toBeNull()
+    expect(draftPreflight({ ...draft, target: 'cloud:device' })).toBeNull()
+    expect(draftPreflight({ ...draft, target: 'link:device' })).toBeNull()
+  })
+
+  test('ignores an old in-flight reply after an edit and stays silent on old hosts', async () => {
+    const params = { url: draft.url, fileName: 'Old name.pdf', saveDir: '/old' }
+    let resolveOld!: (result: DaemonPreflightCreateResult) => void
+    const old = new Promise<DaemonPreflightCreateResult>((resolve) => {
+      resolveOld = resolve
+    })
+    const cancel = new AbortController()
+    const shown: DaemonPreflightCreateResult[] = []
+    const show = (result: DaemonPreflightCreateResult) => shown.push(result)
+    const pending = checkDraftPreflight(params, () => old, cancel.signal, show)
+    cancel.abort()
+    const current = { url: draft.url, fileName: draft.fileName, saveDir: '/projects' }
+    const { signal } = new AbortController()
+    await checkDraftPreflight(current, async () => ({ activeDuplicate: true }), signal, show)
+    resolveOld({ activeDuplicate: false, fileConflict: true })
+    await pending
+    await checkDraftPreflight(current, async () => { throw new Error('Method not found') }, signal, show)
+    expect(shown).toEqual([{ activeDuplicate: true }])
   })
 })
 
@@ -36,7 +114,7 @@ describe('capturedReferrer', () => {
   })
 })
 
-describe('buildRequests referrer', () => {
+describe('buildRequests', () => {
   const options: DraftOptions = {
     saveDir: '/dl',
     segments: 0,
@@ -62,6 +140,34 @@ describe('buildRequests referrer', () => {
     ]
     expect(buildRequests(entries, options).map((request) => request.referrer)).toEqual(['https://site.example/video/1', 'https://site.example/video/1'])
     expect(buildRequests(entries, { ...options, referrer: '' })[0].referrer).toBe('')
+  })
+
+  test('confirms the same filename as a hint or an override depending on user intent', () => {
+    const capture = { url: 'https://a/fetch', fileName: 'scan.pdf' }
+    const entries = [captureEntry(capture.url, capture.fileName)]
+    const confirm = (draft: string | null) => {
+      const { override: rename } = downloadFileName(entries, draft, capture.fileName, null)
+      const [request] = buildRequests(entries, { ...options, rename })
+      const params = captureConfirmation('tx', request, rename, false)
+      return [params.request?.fileName, params.fileNameExplicit]
+    }
+    expect(confirm(null)).toEqual(['scan.pdf', false])
+    expect(confirm('  scan.pdf ')).toEqual(['scan.pdf', true])
+    expect(confirm(' \t ')).toEqual(['scan.pdf', false])
+  })
+
+  test('choosing a suggestion explicitly renames only a single capture', () => {
+    const capture = { url: 'https://a/fetch', fileName: 'scan.pdf', nameHints: { linkText: 'Readable notice' } }
+    const entry = captureEntry(capture.url, capture.fileName)
+    const [suggestion] = captureNameSuggestions(capture)
+    const confirm = (entries: typeof entry[]) => {
+      const { override: rename } = downloadFileName(entries, suggestion.fileName, capture.fileName, null)
+      const [request] = buildRequests(entries, { ...options, rename })
+      const params = captureConfirmation('tx', request, rename, false)
+      return [params.request?.fileName, params.fileNameExplicit]
+    }
+    expect(confirm([entry])).toEqual(['Readable notice.pdf', true])
+    expect(confirm([entry, captureEntry('https://a/other', 'another.pdf')])).toEqual(['scan.pdf', false])
   })
 })
 

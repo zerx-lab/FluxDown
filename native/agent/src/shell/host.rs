@@ -34,8 +34,8 @@ use crate::runtime::AgentResult;
 
 /// 系统注销时等待完全退出（daemon 优雅关停）的上限；Windows 约 5s 后强制结束进程。
 const SESSION_END_BUDGET: Duration = Duration::from_millis(4500);
-/// 菜单位置：显示窗口、分隔线、全部暂停、全部恢复之后插入「取消完成后关机」。
-const CANCEL_SHUTDOWN_POSITION: usize = 4;
+/// 菜单位置：在下载总览和批量操作之后插入「取消完成后关机」。
+const CANCEL_SHUTDOWN_POSITION: usize = 6;
 #[cfg(not(target_os = "macos"))]
 const DEFAULT_TOOLTIP: &str = "FluxDown";
 /// 托盘固定标识。Linux 上 tray-icon 把它拼成 SNI `Id`（`tray-icon tray app fluxdown`），
@@ -349,6 +349,7 @@ fn configure_platform(_event_loop: &mut EventLoop<HostEvent>) {}
 #[derive(Clone)]
 struct MenuIds {
     show: MenuId,
+    failed_downloads: MenuId,
     settings: MenuId,
     pause: MenuId,
     resume: MenuId,
@@ -361,6 +362,8 @@ impl MenuIds {
     fn action(&self, id: &MenuId) -> Option<TrayAction> {
         if *id == self.show {
             Some(TrayAction::ShowWindow)
+        } else if *id == self.failed_downloads {
+            Some(TrayAction::ShowFailedDownloads)
         } else if *id == self.settings {
             Some(TrayAction::ShowSettings)
         } else if *id == self.pause {
@@ -386,6 +389,8 @@ struct TrayUi {
     _icon_dir: linux::IconDir,
     menu: Menu,
     show: MenuItem,
+    downloads_status: MenuItem,
+    failed_downloads: MenuItem,
     settings: MenuItem,
     pause: MenuItem,
     resume: MenuItem,
@@ -426,6 +431,7 @@ impl TrayUi {
         };
         let ids = MenuIds {
             show: ui.show.id().clone(),
+            failed_downloads: ui.failed_downloads.id().clone(),
             settings: ui.settings.id().clone(),
             pause: ui.pause.id().clone(),
             resume: ui.resume.id().clone(),
@@ -488,6 +494,8 @@ impl TrayUi {
 
     fn build() -> Result<Self, String> {
         let show = MenuItem::new("Show Window", true, None);
+        let downloads_status = MenuItem::new("", false, None);
+        let failed_downloads = MenuItem::new("", true, None);
         let settings = MenuItem::new("Settings", true, None);
         let pause = MenuItem::new("Pause All", true, None);
         let resume = MenuItem::new("Resume All", true, None);
@@ -496,6 +504,8 @@ impl TrayUi {
         let quit = MenuItem::new("Exit", true, None);
         let menu = Menu::with_items(&[
             &show,
+            &downloads_status,
+            &failed_downloads,
             &PredefinedMenuItem::separator(),
             &pause,
             &resume,
@@ -541,6 +551,8 @@ impl TrayUi {
             _icon_dir: icon_dir,
             menu,
             show,
+            downloads_status,
+            failed_downloads,
             settings,
             pause,
             resume,
@@ -579,6 +591,8 @@ impl TrayUi {
             }
         }
         self.show.set_text(&model.show_window);
+        self.downloads_status.set_text(&model.downloads_status);
+        self.failed_downloads.set_text(&model.failed_downloads);
         self.settings.set_text(&model.settings);
         self.pause.set_text(&model.pause_all);
         self.resume.set_text(&model.resume_all);

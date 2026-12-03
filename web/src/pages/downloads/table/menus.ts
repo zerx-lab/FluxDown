@@ -49,6 +49,8 @@ import {
   copyMagnet,
   exportTorrent,
   canShareTorrent,
+  canCreateFromTorrent,
+  createFromTorrent,
   copyTaskFiles,
   deleteGroup,
   deleteViews,
@@ -195,6 +197,15 @@ export function buildTaskMenu({ t, views, queues, queueName, showDetail, selecti
       label: t('webDownloadFile'),
       icon: Download,
       onSelect: () => downloadViewsFiles(views),
+    })
+  }
+  if (only && canCreateFromTorrent(only)) {
+    entries.push({
+      type: 'item',
+      key: 'create-from-torrent',
+      label: t('createFromTorrentAction'),
+      icon: Magnet,
+      onSelect: () => void createFromTorrent(only),
     })
   }
   if (only && canOpenTaskFile(only)) {

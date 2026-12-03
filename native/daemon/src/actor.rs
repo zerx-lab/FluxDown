@@ -78,6 +78,8 @@ pub enum ActorOperation {
         hint_file_size: i64,
         /// 参照文件名（浏览器捕获的原始名），见 `DaemonCreateTaskParams::name_hint`。
         name_hint: String,
+        name_is_hint: bool,
+        browser_source: Option<fluxdown_protocol::daemon::BrowserSource>,
         unattended: bool,
         /// 分类目录路由，见 `DaemonCreateTaskParams::category_route`。
         category_route: Option<fluxdown_protocol::CategoryRouteDto>,
@@ -231,6 +233,7 @@ pub enum ActorOperation {
     HashTask {
         task_id: String,
         algorithm: fluxdown_engine::file_hash::HashAlgorithm,
+        expected_hex: Option<String>,
     },
     CreateQueue {
         name: String,
@@ -395,6 +398,7 @@ pub enum ActorResult {
     Unit,
     CleanedUnfinished(usize),
     Created(String),
+    ExistingTask(String),
     /// 清单建组：多条目为组，单条目为普通任务。
     GroupCreated(fluxdown_engine::download_manager::GroupCreation),
     /// 与 `CreateTasks` 的 `items` 逐条同序的结果。
@@ -732,7 +736,7 @@ async fn run_actor(
             event = next_worker_event(&mut receivers.done, &mut redownload_timers) => match event {
                 WorkerEvent::Done(done) => {
                     arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
-                    let request = if done.phase == fluxdown_engine::download_manager::TaskDonePhase::Finished
+                    let request = if matches!(done.phase, fluxdown_engine::download_manager::TaskDonePhase::Finished)
                         && redownloads.get(&done.task_id)
                             .is_some_and(|request| request.generation == done.generation)
                     {
@@ -1261,8 +1265,16 @@ async fn dispatch_operation(
                 }
             }
         }
-        ActorOperation::HashTask { task_id, algorithm } => {
-            match engine.manager.file_hash_future(&task_id, algorithm).await {
+        ActorOperation::HashTask {
+            task_id,
+            algorithm,
+            expected_hex,
+        } => {
+            match engine
+                .manager
+                .file_hash_future(&task_id, algorithm, expected_hex.as_deref())
+                .await
+            {
                 Ok(future) => {
                     let maintenance_tx = maintenance_tx.clone();
                     tokio::spawn(async move {
@@ -1393,6 +1405,8 @@ async fn execute_operation(
             mut torrent_file_bytes,
             hint_file_size,
             name_hint,
+            name_is_hint,
+            browser_source,
             unattended,
             category_route,
         } => {
@@ -1415,9 +1429,9 @@ async fn execute_operation(
             }
             let save_dir = resolve_save_dir(&engine.db, request.save_dir).await?;
             let queue_id = resolve_queue_id(&engine.db, request.queue_id).await?;
-            let task_id = engine
+            let (task_id, inserted) = engine
                 .manager
-                .create_task(NewTaskSpec {
+                .create_task_with_receipt(NewTaskSpec {
                     url: request.url,
                     save_dir,
                     file_name: request.file_name,
@@ -1426,6 +1440,13 @@ async fn execute_operation(
                     referrer: request.referrer,
                     hint_file_size,
                     name_hint,
+                    name_is_hint,
+                    browser_source: browser_source.and_then(|source| {
+                        fluxdown_engine::task_edit::BrowserSource::from_urls(
+                            source.page_url.as_deref(),
+                            source.first_url.as_deref(),
+                        )
+                    }),
                     torrent_file_bytes,
                     proxy_url: request.proxy_url,
                     user_agent: request.user_agent,
@@ -1449,7 +1470,11 @@ async fn execute_operation(
                 })
                 .await
                 .ok_or_else(|| ActorError::Operation("failed to persist task".to_owned()))?;
-            return Ok(ActorResult::Created(task_id));
+            return Ok(if inserted {
+                ActorResult::Created(task_id)
+            } else {
+                ActorResult::ExistingTask(task_id)
+            });
         }
         ActorOperation::SeedLocal {
             path,
@@ -2420,8 +2445,11 @@ async fn commit_maintenance(
                 .manager
                 .commit_file_hash(outcome)
                 .await
-                .map(|file_hash| {
-                    ActorResult::TaskHash(fluxdown_protocol::TaskHashResult { file_hash })
+                .map(|result| {
+                    ActorResult::TaskHash(fluxdown_protocol::TaskHashResult {
+                        file_hash: result.file_hash,
+                        matches: result.matches,
+                    })
                 })
                 .map_err(file_hash_error);
             if ack.send(result).is_err() {
@@ -2822,7 +2850,9 @@ fn file_hash_error(error: fluxdown_engine::file_hash::FileHashError) -> ActorErr
     use fluxdown_engine::file_hash::FileHashError;
     match error {
         FileHashError::NotFound => ActorError::NotFound,
-        FileHashError::NotEligible => ActorError::InvalidArgument(error.to_string()),
+        FileHashError::NotEligible | FileHashError::InvalidExpectedHash(_) => {
+            ActorError::InvalidArgument(error.to_string())
+        }
         FileHashError::Busy => ActorError::Conflict(error.to_string()),
         // 取消只来自删除 / 重新下载 / 关停：对调用方即「任务已变化」，不是计算失败。
         FileHashError::Stale | FileHashError::Cancelled => {
@@ -2852,7 +2882,7 @@ fn log_auto_file_hash_error(task_id: &str, error: &fluxdown_engine::file_hash::F
         | FileHashError::NotEligible => {
             tracing::debug!(task_id, %error, "auto file hash discarded");
         }
-        FileHashError::Busy | FileHashError::Failed(_) => {
+        FileHashError::Busy | FileHashError::InvalidExpectedHash(_) | FileHashError::Failed(_) => {
             tracing::warn!(task_id, %error, "auto file hash failed");
         }
     }
@@ -3472,7 +3502,7 @@ async fn resolve_queue_id(
 }
 
 /// 请求未指定保存目录时依次套用设置项 `default_save_dir` 与系统下载目录。
-async fn resolve_save_dir(
+pub(crate) async fn resolve_save_dir(
     db: &fluxdown_engine::db::Db,
     requested: String,
 ) -> Result<String, ActorError> {
@@ -3495,10 +3525,12 @@ async fn resolve_save_dir(
 /// `field` 指向出问题的条目字段；`RpcErrorData` 不带文案，细节只进日志。
 fn create_task_outcome(outcome: BatchItemOutcome) -> CreateTaskOutcome {
     match outcome {
-        BatchItemOutcome::Created(task_id) => CreateTaskOutcome {
-            task_id: Some(task_id),
-            error: None,
-        },
+        BatchItemOutcome::Created(task_id) | BatchItemOutcome::Existing(task_id) => {
+            CreateTaskOutcome {
+                task_id: Some(task_id),
+                error: None,
+            }
+        }
         BatchItemOutcome::Rejected(rejection) => {
             let field = match rejection {
                 CreateRejection::BtDisabled
@@ -4189,6 +4221,8 @@ mod tests {
             torrent_file_bytes: torrent,
             hint_file_size: 0,
             name_hint: String::new(),
+            name_is_hint: false,
+            browser_source: None,
             unattended: false,
             category_route: None,
         };
@@ -5588,6 +5622,7 @@ mod tests {
             ActorOperation::HashTask {
                 task_id: "done".to_owned(),
                 algorithm: sha256,
+                expected_hex: None,
             },
             ack,
             &mut engine,
@@ -5617,7 +5652,7 @@ mod tests {
         // 计算期间任务被重新下载：结果作废，不写回。
         let job = engine
             .manager
-            .file_hash_future("again", sha256)
+            .file_hash_future("again", sha256, None)
             .await
             .expect("eligible");
         engine
@@ -5650,6 +5685,7 @@ mod tests {
                 ActorOperation::HashTask {
                     task_id: task_id.to_owned(),
                     algorithm: sha256,
+                    expected_hex: None,
                 },
                 ack,
                 &mut engine,

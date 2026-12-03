@@ -4,6 +4,10 @@ import { HTML_RESPONSE_CHANGED_MESSAGE, POST_ONLY_ENDPOINT_MESSAGE, POST_ONLY_RE
 test('引擎稳定错误消息映射到 i18n key，其余原样', () => {
   expect(taskErrorKey(POST_ONLY_ENDPOINT_MESSAGE)).toBe('taskErrorPostOnlyEndpoint')
   expect(taskErrorKey(`  ${POST_ONLY_RESUME_MESSAGE}\n`)).toBe('taskErrorPostOnlyResume')
+  expect(localizeTaskError(
+    (key) => `L:${key}`,
+    'download address changed; the existing partial file was kept because the new source could not be verified',
+  )).toBe('L:taskErrorUnverifiedSource')
   expect(taskErrorKey('connection reset')).toBeNull()
   expect(taskErrorKey(`${POST_ONLY_ENDPOINT_MESSAGE} extra`)).toBeNull()
   expect(localizeTaskError((key) => `L:${key}`, POST_ONLY_ENDPOINT_MESSAGE)).toBe('L:taskErrorPostOnlyEndpoint')

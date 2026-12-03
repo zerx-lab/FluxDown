@@ -218,7 +218,7 @@ fn behavior_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
         .title(ctx.t("settingsGroupBehavior"))
         .row(ctx.item(
             "silentDownload",
-            Some("silentDownloadDesc"),
+            Some("silentDownloadDesktopDesc"),
             ctx.pref_switch("download.silent_download", false),
         ));
     if silent {

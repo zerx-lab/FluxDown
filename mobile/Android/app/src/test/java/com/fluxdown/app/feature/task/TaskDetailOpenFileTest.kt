@@ -29,6 +29,17 @@ class TaskDetailOpenFileTest {
         assertFalse(detailCanOpenFile(task.probeLocalFileAvailability(localHost = true)))
     }
 
+    @Test fun declaredDirectoryOffersOpenFolderOnlyAfterProbe() {
+        val folder = files.newFolder("multi-file")
+        val task = completed(folder).copy(isDirectory = true)
+
+        assertFalse(detailCanOpenFile(task.initialLocalFileAvailability(localHost = true)))
+        assertTrue(detailCanOpenFile(task.probeLocalFileAvailability(localHost = true)))
+        assertFalse(detailCanOpenFile(task.probeLocalFileAvailability(localHost = false)))
+        val replacedByFile = completed(files.newFile("not-a-folder")).copy(isDirectory = true)
+        assertFalse(detailCanOpenFile(replacedByFile.probeLocalFileAvailability(localHost = true)))
+    }
+
     @Test fun regularFileOffersOpenFileOnlyAfterProbe() {
         val file = files.newFile("single.iso")
         val task = completed(file)

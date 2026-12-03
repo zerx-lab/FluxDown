@@ -8,7 +8,7 @@ import type { DispatchTarget } from "@/utils/download-dispatch";
 import { extractCleanFilename } from "@/utils/filename";
 import { t } from "@/utils/i18n";
 import { candidateFilename, defaultCandidateVariant } from "@/utils/media-candidates";
-import type { BatchDownloadItem } from "@/utils/native-messaging";
+import { hasQuietCaptureReceipt, type BatchDownloadItem } from "@/utils/native-messaging";
 import { isAndroidPlatform } from "@/utils/platform";
 import { getCachedSettings } from "./settings-cache";
 import { notify, sleep } from "./notify";
@@ -213,7 +213,7 @@ async function sendBatch(
   );
 
   const response = await sendBatchDownloadRequest(batchItems, channel);
-  const notifyOk = await shouldNotifyChannel(response.channel);
+  const notifyOk = !hasQuietCaptureReceipt(response.data) && await shouldNotifyChannel(response.channel);
   if (response.success) {
     await incrementStat("sent");
     maybeArmTaskPollForChannel(response.channel);

@@ -375,7 +375,7 @@ private struct TaskDetailHero: View {
 
     private var header: some View {
         HStack(alignment: typeSize.isAccessibilitySize ? .top : .center, spacing: 14) {
-            KindIcon(kind: FileKind.from(fileName: task.fileName), size: 72, dimmed: visual == .missing, badge: badge)
+            KindIcon(kind: FileKind.from(fileName: task.fileName, isDirectory: task.isDirectory), size: 72, dimmed: visual == .missing, badge: badge)
             VStack(alignment: .leading, spacing: 6) {
                 Text(task.fileName)
                     .font(.title3.bold())
@@ -421,7 +421,7 @@ private struct TaskDetailHero: View {
     private var statusLine: some View {
         HStack(spacing: 8) {
             StatusBadge(
-                text: TaskDetailText.statusWord(visual, queuePosition: model.queuePosition),
+                text: TaskDetailText.statusWord(visual, queuePosition: model.queuePosition, duplicateDownload: task.duplicateDownload),
                 tone: visual.badgeTone,
                 systemImage: visual.systemImage
             )
@@ -495,7 +495,7 @@ private struct TaskDetailHero: View {
     }
 
     private var spokenValue: String {
-        var parts = [TaskDetailText.statusWord(visual, queuePosition: model.queuePosition)]
+        var parts = [TaskDetailText.statusWord(visual, queuePosition: model.queuePosition, duplicateDownload: task.duplicateDownload)]
         if let progress = model.progress { parts.append(Format.percent(progress)) }
         if visual == .downloading {
             parts.append("\(L("infoSpeed")) \(Format.speedOrZero(model.speedDown).description)")

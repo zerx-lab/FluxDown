@@ -148,9 +148,9 @@ struct BtFileTreeTests {
     @Test func foldersFirstThenFilesAndSizesAccumulate() {
         let root = buildBtTree(files)
         let rows = flattenBtTree(root, collapsed: [])
-        #expect(rows.map(\.id) == ["d:a", "d:a/x", "f:2", "f:3", "d:B", "f:1", "f:0"])
+        #expect(rows.map(\.id) == ["d:B", "f:1", "d:a", "d:a/x", "f:2", "f:3", "f:0"])
         #expect(root.size == 4321)
-        guard case let .folder(a) = root.children[0] else {
+        guard case let .folder(a)? = root.children.first(where: { $0.id == "d:a" }) else {
             Issue.record("expected folder")
             return
         }
@@ -160,12 +160,12 @@ struct BtFileTreeTests {
 
     @Test func collapsedFolderHidesDescendants() {
         let rows = flattenBtTree(buildBtTree(files), collapsed: ["a"])
-        #expect(rows.map(\.id) == ["d:a", "d:B", "f:1", "f:0"])
+        #expect(rows.map(\.id) == ["d:B", "f:1", "d:a", "f:0"])
     }
 
     @Test func triStateFolder() {
         let root = buildBtTree(files)
-        guard case let .folder(a) = root.children[0] else {
+        guard case let .folder(a)? = root.children.first(where: { $0.id == "d:a" }) else {
             Issue.record("expected folder")
             return
         }
@@ -184,6 +184,119 @@ struct BtFileTreeTests {
         #expect(initialBtSelection(files: files, defaultIndices: [1, 99]) == [1])
         #expect(initialBtSelection(files: files, defaultIndices: []) == [0, 1, 2, 3])
         #expect(initialBtSelection(files: files, defaultIndices: [99]) == [0, 1, 2, 3])
+    }
+
+    @Test func filteredFolderOnlySelectsMatchesAndRestoresCollapsedDescendantsWhenCleared() {
+        let filter = BtSelectionFilter(query: "DEEP")
+        let matching = filter.matchingFiles(files, categoryByIndex: [:])
+        let rows = flattenBtTree(buildBtTree(matching), collapsed: [])
+        #expect(rows.map(\.id) == ["d:a", "d:a/x", "f:2"])
+        guard case let .folder(filtered)? = rows.first else {
+            Issue.record("expected matching folder")
+            return
+        }
+        var selected: Set<Int32> = [3]
+        #expect(btFolderState(filtered, selected: selected) == .off)
+        selected.formUnion(filtered.indices)
+        #expect(btFolderState(filtered, selected: selected) == .on)
+        let total = btSelectionSummary(files: files, selected: selected)
+        #expect(total.count == 2 && total.size == 4300)
+        selected.subtract(filtered.indices)
+        #expect(selected == [3])
+
+        let restored = flattenBtTree(buildBtTree(files), collapsed: ["a"])
+        #expect(!restored.contains { $0.id == "f:2" || $0.id == "f:3" })
+        guard case let .folder(full)? = restored.first(where: { $0.id == "d:a" }) else {
+            Issue.record("expected restored folder")
+            return
+        }
+        #expect(btFolderState(full, selected: selected) == .mixed)
+        selected.formUnion(full.indices)
+        #expect(selected == [2, 3])
+        #expect(btFolderState(full, selected: selected) == .on)
+    }
+
+    @Test func stableThreeStateSortKeepsSparseTorrentIndices() {
+        let files = [
+            BtFile(index: 41, path: "Zulu.MKV", size: 3_000_000_000),
+            BtFile(index: 9, path: "alpha.mkv", size: 20),
+            BtFile(index: 77, path: "ALPHA.mkv", size: 20),
+        ]
+        let root = buildBtTree(files)
+        var sort = BtSelectionSort()
+        sort.toggle(.name)
+        #expect(flattenBtTree(root, collapsed: [], sort: sort).map(\.id) == ["f:9", "f:77", "f:41"])
+        sort.toggle(.name)
+        #expect(flattenBtTree(root, collapsed: [], sort: sort).map(\.id) == ["f:41", "f:9", "f:77"])
+        sort.toggle(.name)
+        #expect(flattenBtTree(root, collapsed: [], sort: sort).map(\.id) == ["f:41", "f:9", "f:77"])
+        sort.toggle(.size)
+        #expect(flattenBtTree(root, collapsed: [], sort: sort).map(\.id) == ["f:9", "f:77", "f:41"])
+        let selected: Set<Int32> = [41, 77]
+        let summary = btSelectionSummary(files: files, selected: selected)
+        #expect(summary.count == 2 && summary.size == 3_000_000_020)
+    }
+
+    @Test func hostCategoryExtensionSizeAndTextFiltersComposeWithoutRenumbering() {
+        let files = [
+            BtFile(index: 41, path: "剧集  中文/EP1.MKV", size: 500),
+            BtFile(index: 7, path: "剧集  中文/Subs/EP1.ZH.SRT", size: 20),
+            BtFile(index: 90, path: "剧集  中文/Subs/EP2.ass", size: 30),
+            BtFile(index: 3, path: "README", size: 0),
+        ]
+        let categories: [Int32: String] = [41: "video", 7: "captions", 90: "captions", 3: "other"]
+        let query = BtSelectionFilter(query: "  剧集  中文  ", categoryIDs: ["captions"], fileExtension: ".SRT", minimumSize: 20)
+        #expect(query.matchingFiles(files, categoryByIndex: categories).map(\.index) == [7])
+        let multiple = BtSelectionFilter(categoryIDs: ["video", "captions"], minimumSize: 30)
+        #expect(multiple.matchingFiles(files, categoryByIndex: categories).map(\.index) == [41, 90])
+        #expect(BtSelectionFilter(query: "no match").matchingFiles(files, categoryByIndex: categories).isEmpty)
+    }
+
+    @Test func oversizedTorrentTotalsSaturateAndNegativeMetadataDoesNotSubtract() {
+        let files = [
+            BtFile(index: 17, path: "Pack/a.mkv", size: .max),
+            BtFile(index: 42, path: "Pack/b.mkv", size: .max),
+            BtFile(index: 9, path: "Pack/negative.srt", size: .min),
+        ]
+        let tree = buildBtTree(files)
+        #expect(tree.size == .max)
+        guard case let .folder(pack)? = tree.children.first else {
+            Issue.record("expected folder")
+            return
+        }
+        #expect(pack.size == .max)
+        let summary = btSelectionSummary(files: files, selected: [17, 42, 9])
+        #expect(summary.count == 3 && summary.size == .max)
+        let negativeOnly = btSelectionSummary(files: files, selected: [9])
+        #expect(negativeOnly.count == 1 && negativeOnly.size == 0)
+        guard case let .file(_, _, file)? = pack.children.last else {
+            Issue.record("expected negative metadata file")
+            return
+        }
+        #expect(file.size == 0)
+    }
+
+    @Test func negativeSizesSortAsZeroForBothDirectoriesAndFiles() {
+        let files = [
+            BtFile(index: 1, path: "Zero/a", size: 0),
+            BtFile(index: 2, path: "Negative/a", size: .min),
+            BtFile(index: 3, path: "Positive/a", size: 5),
+            BtFile(index: 4, path: "zero", size: 0),
+            BtFile(index: 5, path: "negative", size: .min),
+            BtFile(index: 6, path: "positive", size: 5),
+        ]
+        let tree = buildBtTree(files)
+        var sort = BtSelectionSort(column: .size, direction: .ascending)
+        #expect(flattenBtTree(tree, collapsed: [], sort: sort).map(\.id) == [
+            "d:Zero", "f:1", "d:Negative", "f:2", "d:Positive", "f:3", "f:4", "f:5", "f:6",
+        ])
+        sort.direction = .descending
+        #expect(flattenBtTree(tree, collapsed: [], sort: sort).map(\.id) == [
+            "d:Positive", "f:3", "d:Zero", "f:1", "d:Negative", "f:2", "f:6", "f:4", "f:5",
+        ])
+        let summary = btSelectionSummary(files: files, selected: Set(files.map(\.index)))
+        #expect(summary.count == 6 && summary.size == 10)
+        #expect(tree.size == 10)
     }
 }
 #endif

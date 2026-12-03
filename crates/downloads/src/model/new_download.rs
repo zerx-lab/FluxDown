@@ -4,9 +4,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use fluxdown_protocol::{CreateTaskItem, CreateTaskRequest, MAX_TASK_SEGMENTS, PendingCaptureDto};
+use fluxdown_protocol::{
+    CategoryRouteDto, CreateTaskItem, CreateTaskRequest, MAX_TASK_SEGMENTS, PendingCaptureDto,
+    TaskCreatePreflightParams,
+};
 
 use super::aria2c::{RequestHints, join_continuations, parse_command};
+use super::save_dir_category::predict_save_dir;
 use super::series_title::series_title;
 use super::url_range::{UrlRangeExpansion, parse_decimal_bounds};
 
@@ -47,6 +51,100 @@ pub(crate) fn capture_entry(url: &str, file_name: &str) -> UrlEntry {
         },
         checksum: String::new(),
     }
+}
+
+/// Alternative names offered by the capture page, never automatically added to the request.
+pub(crate) struct CaptureNameCandidates {
+    pub(crate) link_text: Option<String>,
+    pub(crate) page_title: Option<String>,
+}
+
+pub(crate) fn capture_name_candidates(
+    capture: &PendingCaptureDto,
+    probed_file_name: Option<&str>,
+) -> Option<CaptureNameCandidates> {
+    let hints = capture.name_hints.as_ref()?;
+    let url_name;
+    let extension = safe_name_extension(&capture.file_name)
+        .or_else(|| probed_file_name.and_then(safe_name_extension));
+    let extension = if extension.is_some() {
+        extension
+    } else {
+        url_name = url_file_segment(&capture.url).and_then(percent_decode_utf8);
+        url_name.as_deref().and_then(safe_name_extension)
+    };
+    Some(CaptureNameCandidates {
+        link_text: hints
+            .link_text
+            .as_deref()
+            .and_then(|hint| clean_name_candidate(hint, extension)),
+        page_title: hints
+            .page_title
+            .as_deref()
+            .and_then(|hint| clean_name_candidate(hint, extension)),
+    })
+}
+
+fn safe_name_extension(name: &str) -> Option<&str> {
+    let basename = name.trim().rsplit(['/', '\\']).next()?;
+    let (stem, extension) = basename.rsplit_once('.')?;
+    (!stem.is_empty()
+        && (1..=10).contains(&extension.len())
+        && extension.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    .then_some(extension)
+}
+
+fn clean_name_candidate(hint: &str, extension: Option<&str>) -> Option<String> {
+    let cleaned: String = hint
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .map(|ch| if "/\\:*?\"<>|".contains(ch) { '_' } else { ch })
+        .collect();
+    let stem = cleaned.trim();
+    if stem.is_empty() || stem.chars().all(|ch| ch == '.' || ch.is_whitespace()) {
+        return None;
+    }
+    let already_has_extension = |extension: &str| {
+        stem.rsplit_once('.')
+            .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(extension))
+    };
+    if let Some(extension) = extension.filter(|extension| !already_has_extension(extension)) {
+        Some(format!("{stem}.{extension}"))
+    } else if stem.len() == cleaned.len() {
+        Some(cleaned)
+    } else {
+        Some(stem.to_owned())
+    }
+}
+
+/// Use the same routing gate as submission, checking the resulting directory rather than the base.
+/// An empty name or directory still permits the daemon to check for an active duplicate.
+pub(crate) fn preflight_params(
+    entry: &UrlEntry,
+    file_name: &str,
+    directory: &str,
+    offered_directory: &str,
+    route: Option<&CategoryRouteDto>,
+) -> Option<TaskCreatePreflightParams> {
+    let (scheme, _) = entry.url.split_once("://")?;
+    if !["http", "https", "ftp"]
+        .into_iter()
+        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+    {
+        return None;
+    }
+    let save_dir = match route.filter(|route| route.follows(directory, offered_directory)) {
+        Some(route) => predict_save_dir(route, file_name, &entry.url).map_or_else(
+            || route.base_dir(directory, offered_directory),
+            str::to_owned,
+        ),
+        None => directory.trim().to_owned(),
+    };
+    Some(TaskCreatePreflightParams {
+        url: entry.url.clone(),
+        file_name: file_name.to_owned(),
+        save_dir,
+    })
 }
 
 /// 百分号解码为字节；非法 `%` 序列按字面保留。
@@ -675,6 +773,7 @@ pub(crate) struct DraftOptions {
 pub(crate) struct BuiltRequests {
     pub(crate) common: CreateTaskRequest,
     pub(crate) items: Vec<CreateTaskItem>,
+    pub(crate) file_name_explicit: bool,
 }
 
 impl BuiltRequests {
@@ -683,8 +782,19 @@ impl BuiltRequests {
         compose_request(&self.common, item.clone())
     }
 
+    /// The legacy captured URL line may contain its original browser name as `out=`.
+    /// Leave that default to the agent in a single-link draft unless the user chose a rename.
+    pub(crate) fn omit_automatic_capture_name(&mut self, captures: &[PendingCaptureDto]) {
+        if !self.file_name_explicit
+            && let [item] = self.items.as_mut_slice()
+            && is_automatic_capture_name(captures, &item.url, &item.file_name)
+        {
+            item.file_name.clear();
+        }
+    }
+
     /// 把一条完整请求拆回「共享选项 + 单条」（预解析后沿普通任务路径提交）。
-    pub(crate) fn from_single(mut request: CreateTaskRequest) -> Self {
+    pub(crate) fn from_single(mut request: CreateTaskRequest, file_name_explicit: bool) -> Self {
         let item = CreateTaskItem {
             url: std::mem::take(&mut request.url),
             file_name: std::mem::take(&mut request.file_name),
@@ -693,8 +803,19 @@ impl BuiltRequests {
         Self {
             common: request,
             items: vec![item],
+            file_name_explicit,
         }
     }
+}
+
+pub(crate) fn is_automatic_capture_name(
+    captures: &[PendingCaptureDto],
+    url: &str,
+    name: &str,
+) -> bool {
+    captures
+        .iter()
+        .any(|capture| capture.url == url && capture.file_name.trim() == name)
 }
 
 /// 共享选项 + 一条链接 → 完整请求。
@@ -715,11 +836,12 @@ pub(crate) fn compose_request(
 /// `checksum=`、附带 HTTP 认证；多条时仅使用条目自带的文件名 / 校验值。
 pub(crate) fn build_requests(entries: &[UrlEntry], options: &DraftOptions) -> BuiltRequests {
     let single = entries.len() == 1;
+    let file_name_explicit = single && !options.rename.is_empty();
     let items = entries
         .iter()
         .map(|entry| CreateTaskItem {
             url: entry.url.clone(),
-            file_name: if single && !options.rename.is_empty() {
+            file_name: if file_name_explicit {
                 options.rename.clone()
             } else {
                 entry.file_name.clone()
@@ -761,19 +883,25 @@ pub(crate) fn build_requests(entries: &[UrlEntry], options: &DraftOptions) -> Bu
         },
         save_site_auth: single && options.save_site_auth,
     };
-    BuiltRequests { common, items }
+    BuiltRequests {
+        common,
+        items,
+        file_name_explicit,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
 
-    use fluxdown_protocol::PendingCaptureDto;
+    use fluxdown_protocol::{
+        CaptureNameHints, CategoryRouteDto, CategoryRuleDto, PendingCaptureDto,
+    };
 
     use super::{
         DraftOptions, ProxyChoice, ThreadChoice, UrlEntry, append_entries, build_requests,
-        capture_entry, captured_referrer, checksum_spec, custom_segments, detect_ua_preset,
-        manual_proxy_url, parse_entries, parse_input,
+        capture_entry, capture_name_candidates, captured_referrer, checksum_spec, custom_segments,
+        detect_ua_preset, manual_proxy_url, parse_entries, parse_input, preflight_params,
     };
 
     #[test]
@@ -881,6 +1009,7 @@ mod tests {
             transaction_id: format!("tx-{url}"),
             url: url.to_owned(),
             file_name: String::new(),
+            name_hints: None,
             created_at_unix_ms: 0,
             file_size: 0,
             referrer: referrer.to_owned(),
@@ -888,6 +1017,81 @@ mod tests {
             has_cookies: false,
             header_names: Vec::new(),
         }
+    }
+
+    #[test]
+    fn capture_name_candidates_keep_original_extension_after_dotted_text() {
+        let mut capture = capture("https://a.example/file.txt", "");
+        capture.file_name = "browser.PDF".to_owned();
+        capture.name_hints = Some(CaptureNameHints {
+            page_title: Some("  通知 v2.1 / 学校\u{0085}  ".to_owned()),
+            link_text: Some("报告.pdf".to_owned()),
+        });
+
+        let names = capture_name_candidates(&capture, Some("probe.zip")).unwrap();
+        assert_eq!(names.page_title.as_deref(), Some("通知 v2.1 _ 学校.PDF"));
+        assert_eq!(names.link_text.as_deref(), Some("报告.pdf"));
+    }
+
+    #[test]
+    fn capture_name_candidates_skip_unusable_text_and_decode_url_extension() {
+        let mut capture = capture("https://a.example/report%2Epdf?x=1", "");
+        capture.file_name = ".hidden".to_owned();
+        capture.name_hints = Some(CaptureNameHints {
+            page_title: Some(" . \u{0000}. ".to_owned()),
+            link_text: Some(" 结果\\\"?| ".to_owned()),
+        });
+
+        let names = capture_name_candidates(&capture, None).unwrap();
+        assert_eq!(names.page_title, None);
+        assert_eq!(names.link_text.as_deref(), Some("结果____.pdf"));
+    }
+
+    #[test]
+    fn batch_capture_names_and_explicit_out_options_are_preserved() {
+        let url = "https://a.example/report";
+        let mut capture = capture(url, "");
+        capture.file_name = "browser.pdf".to_owned();
+        let entries = [
+            capture_entry(url, &capture.file_name),
+            entry_of("https://a.example/another"),
+        ];
+        let captures = [capture];
+        let mut batch = build_requests(&entries, &DraftOptions::default());
+        batch.omit_automatic_capture_name(&captures);
+        assert_eq!(batch.items[0].file_name, "browser.pdf");
+
+        let edited = capture_entry(url, "entered.pdf");
+        let mut single = build_requests(&[edited], &DraftOptions::default());
+        single.omit_automatic_capture_name(&captures);
+        assert_eq!(single.items[0].file_name, "entered.pdf");
+    }
+
+    #[test]
+    fn preflight_uses_the_current_routed_or_manually_chosen_directory() {
+        let route = CategoryRouteDto {
+            rules: vec![CategoryRuleDto {
+                match_mode: "extension".to_owned(),
+                extensions: vec!["pdf".to_owned()],
+                save_dir: "/projects".to_owned(),
+                ..CategoryRuleDto::default()
+            }],
+            ..CategoryRouteDto::default()
+        };
+        let entry = entry_of("https://a.example/get?id=123");
+        let routed =
+            preflight_params(&entry, "公告.pdf", "/downloads", "/downloads", Some(&route)).unwrap();
+        assert_eq!(routed.save_dir, "/projects");
+
+        // A formerly routed directory no longer applies after an edit changes the extension.
+        let changed =
+            preflight_params(&entry, "公告.txt", "/projects", "/downloads", Some(&route)).unwrap();
+        assert_eq!(changed.save_dir, "/downloads");
+
+        // Selecting a directory manually must be honored even if it is a routing destination.
+        let manual =
+            preflight_params(&entry, "公告.txt", " /projects ", "/downloads", None).unwrap();
+        assert_eq!(manual.save_dir, "/projects");
     }
 
     fn entry_of(url: &str) -> UrlEntry {

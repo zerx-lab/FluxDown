@@ -346,7 +346,7 @@ internal fun SelectionTaskRow(task: Task?, modifier: Modifier = Modifier) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        FileTile(fileTileIcon(cat, task.protocol == TaskProtocol.Bt), c.category(cat), size = FileTileSize.Sm)
+        FileTile(if (task.isDirectory) FluxIcons.Folder else fileTileIcon(cat, task.protocol == TaskProtocol.Bt), c.category(cat), size = FileTileSize.Sm)
         FluxText(task.fileName, style = type.mono, color = c.ink, maxLines = 1, modifier = Modifier.weight(1f))
         FluxTag(selectionTag(task))
     }

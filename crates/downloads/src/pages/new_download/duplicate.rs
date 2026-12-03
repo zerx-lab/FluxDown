@@ -101,6 +101,10 @@ fn reliable_file_name<'a>(
 }
 
 impl NewDownloadView {
+    pub(super) fn duplicate_scope_available(&self, cx: &App) -> bool {
+        (self.duplicate_hint.scope)(cx).is_some()
+    }
+
     /// Ignore unrelated task deltas so progress elsewhere never scans the download table.
     #[must_use]
     pub fn duplicate_hint_needs_refresh(&self, event: &DaemonEvent) -> bool {
@@ -157,6 +161,7 @@ impl NewDownloadView {
             cx.notify();
         }
         self.refresh_duplicate_hint(window, cx);
+        self.reset_preflight(window, cx);
     }
 
     /// Reconcile the visible hint against the live host table and the current form inputs.
@@ -280,11 +285,9 @@ impl NewDownloadView {
             };
             (name, true)
         } else {
-            let check = self
-                .duplicate_hint
-                .file
-                .as_ref()
-                .filter(|check| check.exists)?;
+            let check = self.duplicate_hint.file.as_ref().filter(|check| {
+                check.exists && !self.preflight_confirms_file(&check.name, &check.default_dir)
+            })?;
             (check.name.as_str(), false)
         };
         let text = self.strings.format_duplicate_hint(name, task_exists);

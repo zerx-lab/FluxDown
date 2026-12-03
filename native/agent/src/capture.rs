@@ -21,7 +21,7 @@ use crate::event_hub::AgentEventHub;
 use crate::shell::ShellState;
 
 /// 不小于 NMH 单批上限（1000），否则合法的整批多选会被确认队列整体拒绝。
-const CAPTURE_CAPACITY: usize = 1000;
+pub(crate) const CAPTURE_CAPACITY: usize = 1000;
 /// 已结束事务结局的保留数量；超出时丢弃最旧记录，仅供扩展轮询 `capture_status`。
 const CAPTURE_OUTCOME_CAPACITY: usize = 1024;
 
@@ -59,6 +59,8 @@ pub enum CaptureOrigin {
     /// 系统默认处理程序交来的链接（`magnet:` / `ed2k://` / 直链）：遵循「免打扰下载」偏好——
     /// 开启时直接建任务，二次选择由对应子开关决定；关闭时排入确认队列，由官方 UI 弹新建下载窗口。
     SystemOpen,
+    /// 同一次系统打开操作的多条输入；不按单条任务启动窗口。
+    SystemOpenBatch,
     /// 浏览器扩展 / 用户脚本 / NMH 等外部接管：按「免打扰下载」偏好静默或确认。
     External,
     /// 需要用户过目的探测结果（剪贴板监听）：恒入确认队列。
@@ -255,6 +257,15 @@ impl CaptureService {
         requests: Vec<DownloadRequest>,
         origin: CaptureOrigin,
     ) -> Result<Value, CaptureError> {
+        self.submit_with_receipt(requests, origin).await.0
+    }
+
+    /// 第二个值为本机扩展抑制重复通知提供本次投递的确切归属。
+    pub(crate) async fn submit_with_receipt(
+        &self,
+        requests: Vec<DownloadRequest>,
+        origin: CaptureOrigin,
+    ) -> (Result<Value, CaptureError>, bool) {
         let requests = requests
             .into_iter()
             .flat_map(split_batch)
@@ -267,37 +278,37 @@ impl CaptureService {
             )
         });
         if requests.is_empty() {
-            return Ok(json!({ "taskIds": [] }));
+            return (Ok(json!({ "taskIds": [] })), false);
         }
-        if origin == CaptureOrigin::SystemOpen && policy.silent {
-            return self
-                .create_all(requests, None, policy.skip_selection, None)
-                .await;
+        if !policy.silent || origin == CaptureOrigin::Prompt {
+            return (self.enqueue(requests, route.as_ref()).await, false);
         }
-        if origin == CaptureOrigin::External && policy.silent {
-            let save_dir = policy.remembered_save_dir.as_deref();
-            return self
-                .create_all(
-                    requests,
-                    save_dir,
-                    policy.skip_selection,
-                    route.as_ref().filter(|_| policy.auto_category),
-                )
-                .await;
-        }
-        self.enqueue(requests, route.as_ref()).await
+        let external = origin == CaptureOrigin::External;
+        let result = self
+            .create_all(
+                requests,
+                policy.remembered_save_dir.as_deref().filter(|_| external),
+                policy.skip_selection,
+                route.as_ref().filter(|_| external && policy.auto_category),
+                origin == CaptureOrigin::SystemOpen,
+                origin != CaptureOrigin::SystemOpenBatch,
+            )
+            .await;
+        (result, self.shell.quiet_batches().is_some())
     }
 
-    /// 直接建任务（不经确认）。建成的任务随后以 [`AgentEvent::CaptureTasksStarted`] 通知官方
-    /// UI；单任务按两个窗口开关登记冷启动意图，批量请求不自动拉起下载提示窗口。
+    /// 静默捕获统一记入桌面回执；手动单个系统打开操作保留既有窗口行为。
     async fn create_all(
         &self,
         requests: Vec<DownloadRequest>,
         fallback_save_dir: Option<&str>,
         unattended: bool,
         route: Option<&CategoryRouteDto>,
+        allow_windows: bool,
+        report_receipt: bool,
     ) -> Result<Value, CaptureError> {
-        let single_request = requests.len() == 1;
+        let requested = requests.len();
+        let single_request = requested == 1;
         let mut task_ids = Vec::with_capacity(requests.len());
         let mut started = Vec::with_capacity(requests.len());
         let mut outcome = Ok(());
@@ -320,20 +331,26 @@ impl CaptureService {
                 }
             };
             let task_id = created.get("taskId").cloned().unwrap_or(Value::Null);
-            if let Some(id) = task_id.as_str() {
+            if let Some(id) = task_id.as_str()
+                && created.get("created").and_then(Value::as_bool) != Some(false)
+            {
                 started.push(id.to_owned());
             }
             task_ids.push(task_id);
         }
+        let created_count = started.len();
+        if report_receipt {
+            self.shell.record_quiet_batch(requested, created_count);
+        }
         // 批量只成功首项后失败，也不能被 UI 误认为单任务用户意图。
-        if !started.is_empty() && (single_request || started.len() > 1) {
+        if allow_windows && !started.is_empty() && (single_request || started.len() > 1) {
             if single_request && let [task_id] = started.as_slice() {
                 self.shell.launch_for_task_windows(task_id);
             }
             self.events
                 .publish(AgentEvent::CaptureTasksStarted(started));
         }
-        outcome.map(|()| json!({ "taskIds": task_ids }))
+        outcome.map(|()| json!({ "taskIds": task_ids, "createdCount": created_count }))
     }
 
     /// 插件页面脚本调用开始的任务（`daemon.plugin.pageInvoke` 应答）按单任务静默捕获同一规则
@@ -433,7 +450,7 @@ impl CaptureService {
             .ok_or(CaptureError::NotFound)?
             .request
             .clone();
-        let request = merge_confirmed_request(captured, confirmed).request;
+        let request = merge_confirmed_request(captured, confirmed, false).request;
         if !supports_manifest(&request) {
             return Ok(ResolvePreviewResponse {
                 name: String::new(),
@@ -553,6 +570,7 @@ impl CaptureService {
         transaction_id: &str,
         accepted: bool,
         disable_category_route: bool,
+        file_name_explicit: bool,
         confirmed: Option<CreateTaskRequest>,
     ) -> Result<Value, CaptureError> {
         let CaptureTransaction {
@@ -578,7 +596,7 @@ impl CaptureService {
             return Ok(json!({ "accepted": false }));
         }
         let mut spec = match confirmed {
-            Some(confirmed) => merge_confirmed_request(request, confirmed),
+            Some(confirmed) => merge_confirmed_request(request, confirmed, file_name_explicit),
             None => captured_create_request(request),
         };
         if !disable_category_route && let Some(plan) = category {
@@ -620,6 +638,8 @@ impl CaptureService {
                     unattended,
                     hint_file_size: spec.hint_file_size,
                     name_hint: spec.name_hint,
+                    name_is_hint: spec.name_is_hint,
+                    browser_source: spec.browser_source,
                     category_route: spec.category_route,
                 }),
             )
@@ -648,10 +668,30 @@ fn pending_capture_dto(request: &DownloadRequest) -> PendingCaptureDto {
         .iter()
         .flatten()
         .any(|(name, value)| name.eq_ignore_ascii_case("cookie") && !value.trim().is_empty());
+    let name_hints = request.name_hints.as_ref().and_then(|hints| {
+        let bounded = |hint: Option<&str>| {
+            let hint: String = hint?
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(256)
+                .collect();
+            let trimmed = hint.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let page_title = bounded(hints.page_title.as_deref());
+        let link_text = bounded(hints.link_text.as_deref());
+        (page_title.is_some() || link_text.is_some()).then_some(
+            fluxdown_protocol::CaptureNameHints {
+                page_title,
+                link_text,
+            },
+        )
+    });
     PendingCaptureDto {
         transaction_id: Uuid::new_v4().to_string(),
         url: request.url.clone(),
         file_name: request.filename.clone(),
+        name_hints,
         created_at_unix_ms: now_unix_ms(),
         file_size: request.file_size.unwrap_or(0).max(0),
         referrer: request.referrer.clone(),
@@ -680,6 +720,8 @@ fn split_batch(request: DownloadRequest) -> Vec<DownloadRequest> {
         .map(|url| DownloadRequest {
             url,
             filename: String::new(),
+            name_hints: None,
+            browser_source: None,
             save_dir: request.save_dir.clone(),
             referrer: request.referrer.clone(),
             cookies: request.cookies.clone(),
@@ -700,6 +742,8 @@ struct CaptureCreate {
     hint_file_size: Option<i64>,
     /// 表单改了名时，浏览器定下的原始名：用户名缺扩展名时引擎借它的扩展名补全。
     name_hint: Option<String>,
+    name_is_hint: bool,
+    browser_source: Option<fluxdown_protocol::daemon::BrowserSource>,
     /// 由 [`CategoryPlan::apply`] 设置；`None` = 保存目录即最终目录。
     category_route: Option<CategoryRouteDto>,
 }
@@ -732,6 +776,8 @@ fn captured_create_request(request: DownloadRequest) -> CaptureCreate {
         },
         hint_file_size,
         name_hint: None,
+        name_is_hint: true,
+        browser_source: request.browser_source,
         category_route: None,
     }
 }
@@ -753,10 +799,12 @@ fn referrer_edited(form: &str, captured: &str) -> bool {
 fn merge_confirmed_request(
     captured: DownloadRequest,
     mut confirmed: CreateTaskRequest,
+    file_name_explicit: bool,
 ) -> CaptureCreate {
     let CaptureCreate {
         request: base,
         hint_file_size,
+        browser_source,
         ..
     } = captured_create_request(captured);
     confirmed.url = base.url;
@@ -764,6 +812,8 @@ fn merge_confirmed_request(
     confirmed.body = base.body;
     confirmed.audio_url = base.audio_url;
     confirmed.torrent_b64 = None;
+    let name_is_hint = confirmed.file_name.trim().is_empty()
+        || (!file_name_explicit && confirmed.file_name.trim() == base.file_name.trim());
     let name_hint = if confirmed.file_name.trim().is_empty() {
         confirmed.file_name = base.file_name;
         None
@@ -790,6 +840,8 @@ fn merge_confirmed_request(
         request: confirmed,
         hint_file_size,
         name_hint,
+        name_is_hint,
+        browser_source,
         category_route: None,
     }
 }
@@ -1310,6 +1362,7 @@ mod tests {
                             &transaction_id,
                             true,
                             true,
+                            false,
                             Some(form(json!({
                                 "url": "https://example.com/a.bin",
                                 "saveDir": "/category"
@@ -1373,6 +1426,8 @@ mod tests {
         DownloadRequest {
             url: "https://example.com/a.bin".to_owned(),
             filename: "a.bin".to_owned(),
+            name_hints: None,
+            browser_source: None,
             save_dir: "/captured".to_owned(),
             referrer: "https://example.com/page".to_owned(),
             cookies: "sid=1".to_owned(),
@@ -1448,8 +1503,9 @@ mod tests {
             "userAgent": "Form/2",
             "headers": { "authorization": "Bearer form", "accept": "form/type" },
         }));
-        let preview =
-            into_preview_request(merge_confirmed_request(get_capture(), context.clone()).request);
+        let preview = into_preview_request(
+            merge_confirmed_request(get_capture(), context.clone(), false).request,
+        );
         assert_eq!(preview.url, captured().url);
         assert_eq!(preview.cookies, "sid=1");
         assert_eq!(preview.referrer, captured().referrer);
@@ -1544,11 +1600,11 @@ mod tests {
             ));
             assert_eq!(capture.list().await.len(), 1);
             capture
-                .resolve(&id, false, false, None)
+                .resolve(&id, false, false, false, None)
                 .await
                 .expect("legacy rejection");
             assert!(matches!(
-                capture.resolve(&id, false, false, None).await,
+                capture.resolve(&id, false, false, false, None).await,
                 Err(CaptureError::NotFound)
             ));
         }
@@ -1600,7 +1656,7 @@ mod tests {
             assert_eq!(capture.list().await.len(), 1);
         }
         capture
-            .resolve(&id, false, false, None)
+            .resolve(&id, false, false, false, None)
             .await
             .expect("transaction remains rejectable");
     }
@@ -2068,7 +2124,7 @@ mod tests {
                 assert!(!wire.contains(secret), "{secret}");
             }
             assert_eq!(capture.list().await[0].transaction_id, id);
-            capture.resolve(&id, false, false, None).await.expect("still rejectable");
+            capture.resolve(&id, false, false, false, None).await.expect("still rejectable");
             assert!(calls.try_recv().is_err(), "preview did not create any task");
             stop.send(()).expect("stop test daemon");
             drop(capture);
@@ -2098,7 +2154,7 @@ mod tests {
             assert_eq!(request.method, fluxdown_protocol::method::DAEMON_GROUP_CREATE);
             for accepted in [false, true] {
                 assert!(matches!(
-                    capture.resolve(&id, accepted, false, Some(form(json!({ "url": "" })))).await,
+                    capture.resolve(&id, accepted, false, false, Some(form(json!({ "url": "" })))).await,
                     Err(CaptureError::Busy)
                 ));
             }
@@ -2125,7 +2181,7 @@ mod tests {
                 Err(CaptureError::NotFound)
             ));
             assert!(matches!(
-                capture.resolve(&id, true, false, None).await,
+                capture.resolve(&id, true, false, false, None).await,
                 Err(CaptureError::NotFound)
             ));
             assert!(calls.try_recv().is_err(), "no duplicate group or ordinary task");
@@ -2210,6 +2266,26 @@ mod tests {
     }
 
     #[test]
+    fn pending_summary_keeps_browser_title_and_link_separate_from_server_name() {
+        let request = DownloadRequest {
+            name_hints: Some(fluxdown_protocol::CaptureNameHints {
+                page_title: Some(format!("  {}  ", "公".repeat(300))),
+                link_text: Some("  Notice\u{0000}.pdf  ".into()),
+            }),
+            ..captured()
+        };
+        let public = pending_capture_dto(&request);
+        assert_eq!(public.file_name, "a.bin");
+        let hints = public.name_hints.expect("browser candidates");
+        assert_eq!(hints.link_text.as_deref(), Some("Notice.pdf"));
+        assert_eq!(
+            hints.page_title.as_deref().expect("title").chars().count(),
+            254
+        );
+        assert_eq!(captured_create_request(request).request.file_name, "a.bin");
+    }
+
+    #[test]
     fn declared_file_size_becomes_a_create_hint_only_when_positive() {
         let with_size = |size: Option<i64>| DownloadRequest {
             file_size: size,
@@ -2227,22 +2303,44 @@ mod tests {
             );
         }
         // 表单确认沿用捕获方声明的大小。
-        let merged = merge_confirmed_request(with_size(Some(4096)), form(json!({ "url": "" })));
+        let merged =
+            merge_confirmed_request(with_size(Some(4096)), form(json!({ "url": "" })), false);
         assert_eq!(merged.hint_file_size, Some(4096));
-        let merged = merge_confirmed_request(with_size(None), form(json!({ "url": "" })));
+        let merged = merge_confirmed_request(with_size(None), form(json!({ "url": "" })), false);
         assert_eq!(merged.hint_file_size, None);
     }
 
     #[test]
     fn renamed_form_carries_captured_name_as_extension_hint() {
-        let renamed =
-            merge_confirmed_request(captured(), form(json!({ "url": "", "fileName": "123" })));
+        let renamed = merge_confirmed_request(
+            captured(),
+            form(json!({ "url": "", "fileName": "123" })),
+            false,
+        );
         assert_eq!(renamed.request.file_name, "123");
         assert_eq!(renamed.name_hint.as_deref(), Some("a.bin"));
+        assert!(!renamed.name_is_hint);
         // 表单未改名：沿用捕获名本身，无需参照。
-        let kept = merge_confirmed_request(captured(), form(json!({ "url": "" })));
+        let kept = merge_confirmed_request(captured(), form(json!({ "url": "" })), false);
         assert_eq!(kept.request.file_name, "a.bin");
         assert_eq!(kept.name_hint, None);
+        assert!(kept.name_is_hint);
+        let echoed = merge_confirmed_request(
+            captured(),
+            form(json!({ "url": "", "fileName": "a.bin" })),
+            false,
+        );
+        assert!(
+            echoed.name_is_hint,
+            "a client echo of the browser name is not a rename"
+        );
+        let chosen = merge_confirmed_request(
+            captured(),
+            form(json!({ "url": "", "fileName": "a.bin" })),
+            true,
+        );
+        assert_eq!(chosen.request.file_name, "a.bin");
+        assert!(!chosen.name_is_hint);
     }
 
     #[test]
@@ -2255,6 +2353,7 @@ mod tests {
                 "segments": 8,
                 "startPaused": true,
             })),
+            false,
         )
         .request;
         assert_eq!(merged.url, "https://example.com/a.bin");
@@ -2297,6 +2396,7 @@ mod tests {
                 "httpPassword": "secret",
                 "saveSiteAuth": true,
             })),
+            false,
         )
         .request;
         assert_eq!(merged.file_name, "renamed.bin");
@@ -2346,6 +2446,7 @@ mod tests {
         let merged = merge_confirmed_request(
             captured_with_referer_header(),
             form(json!({ "url": "", "referrer": "https://edited.example/other" })),
+            false,
         )
         .request;
         assert_eq!(merged.referrer, "https://edited.example/other");
@@ -2358,6 +2459,7 @@ mod tests {
                 "referrer": "https://edited.example/other",
                 "headers": { "Referer": "https://explicit.example/" },
             })),
+            false,
         )
         .request;
         assert_eq!(
@@ -2377,6 +2479,7 @@ mod tests {
             let merged = merge_confirmed_request(
                 captured_with_referer_header(),
                 form(json!({ "url": "", "referrer": referrer })),
+                false,
             )
             .request;
             assert_eq!(

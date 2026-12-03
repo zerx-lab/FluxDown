@@ -19,6 +19,8 @@
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { cancelBeforeFilenameResolution } from "@/utils/download-cancellation";
+import type { DownloadNameHints } from "@/utils/download-name-hints";
+import type { BrowserDownloadSource } from "@/utils/native-messaging";
 import { browserOnlyReason, isReplayableUrl } from "@/utils/download-source";
 import type { NetworkEvidence, ServiceWorkerScopes } from "@/utils/download-source";
 import {
@@ -31,6 +33,8 @@ import {
 import { shouldIntercept } from "@/utils/settings";
 import type { DownloadItemInfo } from "@/utils/settings";
 import { hasActiveBypass, isAppKnownDown } from "./breaker";
+import { browserDownloadSource } from "./browser-download-source";
+import { downloadNameHints } from "./download-name-hints";
 import { linkCapture } from "./link-capture";
 import { sleep } from "./notify";
 import type { DispatchTarget } from "@/utils/download-dispatch";
@@ -403,6 +407,8 @@ async function handleResponseCacheHit(
       itemInfo,
       // 重定向场景：传入原始 URL，让 sendToFluxDown 可回退查找 headers 缓存
       fallbackAUrl !== url ? url : undefined,
+      downloadNameHints.takeDownload(url, fallbackAUrl, originalItem.referrer, originalItem.startTime),
+      browserDownloadSource.takeDownload(url, fallbackAUrl, originalItem.referrer, originalItem.startTime),
     );
   } finally {
     responseDownloadCache.delete(url);
@@ -480,6 +486,8 @@ async function handleDownloadMetaHit(
     itemInfo,
     // 重定向场景：传入原始 URL，让 sendToFluxDown 可回退查找 headers 缓存
     fallbackDownloadUrl !== url ? url : undefined,
+    downloadNameHints.takeDownload(url, fallbackDownloadUrl, itemInfo.referrerUrl, originalItem.startTime),
+    browserDownloadSource.takeDownload(url, fallbackDownloadUrl, itemInfo.referrerUrl, originalItem.startTime),
   );
 }
 
@@ -496,7 +504,9 @@ async function executeFallbackIntercept(
   url: string,
   referrer: string | undefined,
   itemInfo: DownloadItemInfo,
-  originalUrl?: string,
+  originalUrl: string | undefined,
+  nameHints: DownloadNameHints | undefined,
+  source: BrowserDownloadSource | undefined,
 ) {
   // 标记为 fallback 已处理，阻止其他层重复拦截
   handledDownloads.set(downloadId, "fallback");
@@ -522,6 +532,8 @@ async function executeFallbackIntercept(
         url,
         referrer,
         filename: cleanFilename,
+        nameHints,
+        browserSource: source,
         fileSize: itemInfo.fileSize,
         mimeType: itemInfo.mime,
         originalUrl,
@@ -644,6 +656,13 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         return;
       }
 
+      const nameHints = manual ? undefined : downloadNameHints.takeDownload(
+        url, downloadUrl, referrer, downloadItem.startTime,
+      );
+      const source = manual ? undefined : browserDownloadSource.takeDownload(
+        url, downloadUrl, referrer, downloadItem.startTime,
+      );
+
       const cachedResponse =
         [downloadUrl, url]
           .map((u) => responseDownloadCache.get(u))
@@ -662,6 +681,8 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
           url: downloadUrl,
           referrer,
           filename: cleanFilename,
+          nameHints,
+          browserSource: source,
           fileSize: itemInfo.fileSize,
           mimeType: itemInfo.mime,
           // finalUrl is the engine target; original url remains a cache fallback
@@ -1065,6 +1086,8 @@ const onDownloadHeadersBlocking = (
   // fire-and-forget：blocking 回调必须尽快返回（cancel 同步返回）；原始字节
   // 文件名需要发起页字符集先验时，异步取回后再重解码并发送。
   // 发送失败时回退浏览器下载。
+  const nameHints = downloadNameHints.takeNavigation(details.requestId, details.tabId);
+  const source = browserDownloadSource.takeNavigation(details);
   void (async () => {
     const decodedFilename = await decodeDispositionWithPageCharset(
       contentDisposition,
@@ -1085,6 +1108,8 @@ const onDownloadHeadersBlocking = (
           url: details.url,
           referrer,
           filename: cleanFilename,
+          nameHints,
+          browserSource: source,
           fileSize: itemInfo.fileSize,
           mimeType: itemInfo.mime,
           origin: "intercept",
@@ -1176,6 +1201,10 @@ const blockingHeadersEvent = browser.webRequest.onHeadersReceived as unknown as 
 export function setInterceptListenersActive(active: boolean): void {
   if (active === interceptListenersActive) return;
   interceptListenersActive = active;
+  if (!active) {
+    downloadNameHints.clear();
+    browserDownloadSource.clear();
+  }
   if (downloadsApi?.onDeterminingFilename) {
     if (active) downloadsApi.onDeterminingFilename.addListener(handleDeterminingFilename);
     else downloadsApi.onDeterminingFilename.removeListener(handleDeterminingFilename);

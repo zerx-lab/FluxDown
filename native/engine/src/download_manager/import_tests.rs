@@ -254,7 +254,7 @@ fn created(outcomes: &[BatchItemOutcome]) -> Vec<String> {
     outcomes
         .iter()
         .map(|outcome| match outcome {
-            BatchItemOutcome::Created(id) => id.clone(),
+            BatchItemOutcome::Created(id) | BatchItemOutcome::Existing(id) => id.clone(),
             BatchItemOutcome::Rejected(reason) => panic!("unexpected rejection: {reason}"),
         })
         .collect()
@@ -562,12 +562,14 @@ async fn dedup_resolves_existing_and_in_batch_duplicates_to_the_first_task() {
             ..spec(2)
         },
     ];
-    let ids = created(
-        &manager
-            .create_tasks_batch("dedup", specs)
-            .await
-            .expect("batch call"),
-    );
+    let outcomes = manager
+        .create_tasks_batch("dedup", specs)
+        .await
+        .expect("batch call");
+    assert!(matches!(&outcomes[0], BatchItemOutcome::Existing(_)));
+    assert!(matches!(&outcomes[1], BatchItemOutcome::Created(_)));
+    assert!(matches!(&outcomes[2], BatchItemOutcome::Existing(_)));
+    let ids = created(&outcomes);
     assert_eq!(ids[0], existing);
     assert_eq!(
         ids[1], ids[2],

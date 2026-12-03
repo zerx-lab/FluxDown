@@ -3,7 +3,7 @@ title: API 总览
 description: FluxDown 的 HTTP API——五组路由、鉴权方式,以及它与 headless 服务器的关系。
 section: api
 order: 1
-sourceHash: "7ca8ba422052"
+sourceHash: "ad721635dfc0"
 ---
 
 FluxDown 的 HTTP API 供扩展、用户脚本、aria2 客户端与自动化工具使用；不要把 aria2 的 `/jsonrpc` 与官方客户端的 `/rpc` 混为一谈。
@@ -110,6 +110,19 @@ curl -X POST http://<host>:17800/jsonrpc \
 
 `CreateTaskRequest` 接受必填的 `url`,以及可选的 `fileName`、`saveDir`、`segments`、`cookies`、`referrer`、`proxyUrl`、`userAgent`、`queueId`、`checksum`(`algo=hexhash`)与 `headers`——JSON body 全部为 camelCase。传入的 `fileName` 会被清洗(剥除路径分隔符与 `..`),确保下载始终落在其保存目录内。完整字段定义见下方的 OpenAPI 文档。
 
+## 核对已完成下载
+
+`POST /api/v1/tasks/{id}/verify` 会重新读取已完成任务的单个磁盘文件，将其与给定的摘要比较。请求需要管理 API token，并同时提供 `algorithm`（`md5`、`sha1`、`sha256` 或 `sha512`）及 `expectedHex`。摘要只填十六进制，不带算法前缀，长度分别为 32、40、64 或 128 字符；不区分大小写，忽略前后空白。
+
+```bash
+curl -X POST "http://<host>:17800/api/v1/tasks/<task-id>/verify" \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -d '{"algorithm":"sha256","expectedHex":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}'
+```
+
+核对完成后，期望和实际摘要都会保存到任务。HTTP 200 返回 `{ "fileHash": "algo=hex", "matches": true }`，不匹配时 `matches` 为 `false`。参数非法或没有可核对的已完成文件时返回 400；任务不存在时返回 404；已在计算哈希或核对期间任务或文件发生变化时返回 409。这不是 BitTorrent 分片校验，也不是新建下载时填写的 `checksum`。
+
 ## MCP(Model Context Protocol)
 
 FluxDown 支持通过 HTTP 提供 [MCP](https://modelcontextprotocol.io) 服务,让 AI 客户端(Claude Desktop、Cursor、Cline 及任何支持 MCP 的智能体)用自然语言驱动下载。它是单个端点 `POST /mcp`,由与管理 API 相同的 token 保护。
@@ -130,9 +143,10 @@ MCP 是"JSON-RPC 2.0 over 单 HTTP 端点"(不是 REST)——每个操作都是�
 | `download_pause_all` | 暂停全部活跃任务(pending / downloading / preparing)。 | 无 |
 | `download_resume_all` | 恢复全部已暂停任务。 | 无 |
 | `download_remove` | 删除任务,可选同时删除磁盘文件。 | `taskId`(必填);可选 `deleteFiles`(布尔) |
+| `download_verify` | 核对已完成文件的摘要，返回上文所述的 `fileHash` 和 `matches`。不匹配不是工具错误。 | `taskId`、`algorithm`、`expectedHex`（均必填） |
 | `queue_list` | 列出全部命名队列及其配置。 | 无 |
 
-这九个工具全部直接映射到管理 API 的宿主能力,所以 MCP 客户端与 REST 客户端看到的是完全相同的任务与队列。
+这些工具与管理 API 使用相同的下载宿主，因此 MCP 与 REST 客户端看到的是同一批任务和队列。
 
 ### 接入客户端
 

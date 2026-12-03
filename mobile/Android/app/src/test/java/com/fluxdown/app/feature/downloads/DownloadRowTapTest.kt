@@ -96,6 +96,22 @@ class DownloadRowTapTest {
         assertEquals(listOf(task.taskId, task.taskId), destinations)
     }
 
+    @Test fun declaredDirectoryCanOpenExplicitlyButRowTapStillShowsDetails() = runBlocking {
+        val directory = files.newFolder("multi-file")
+        val task = completed(directory).copy(isDirectory = true)
+        assertEquals(DownloadRowTap.Details, downloadRowTap(selecting = false, file = task.probeLocalFileAvailability(true)))
+
+        val details = FluxMenuItem.Action("Details", {})
+        val open = FluxMenuItem.Action("Open folder", {})
+        var items: State<List<FluxMenuItem>>? = null
+        showProbingTaskMenu(task, { true }, open, listOf(details)) { items = it }
+        assertEquals(listOf(open, details), checkNotNull(items).value)
+
+        var opened: File? = null
+        dispatchLocalFile(task, { true }, { error("The folder is present") }, allowDirectory = true) { opened = it }
+        assertEquals(directory, opened)
+    }
+
     private fun assertDetails(task: Task, localHost: Boolean) {
         assertEquals(null, task.openableLocalFile(localHost))
         assertEquals(DownloadRowTap.Details, downloadRowTap(selecting = false, file = task.probeLocalFileAvailability(localHost)))

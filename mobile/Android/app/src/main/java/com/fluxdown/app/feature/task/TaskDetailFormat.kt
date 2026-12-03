@@ -3,9 +3,6 @@ package com.fluxdown.app.feature.task
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
-import android.provider.DocumentsContract
 import androidx.compose.runtime.Composable
 import com.fluxdown.app.R
 import com.fluxdown.app.i18n.str
@@ -37,7 +34,7 @@ internal fun Task.siteLabel(): String {
 
 /** 状态词（详情英雄头与字段表共用）。 */
 @Composable
-internal fun statusWord(visual: TaskVisualState, queuePosition: Int): String = when (visual) {
+internal fun statusWord(visual: TaskVisualState, queuePosition: Int, duplicateDownload: Boolean): String = when (visual) {
     TaskVisualState.Downloading -> str(R.string.statusDownloading)
     TaskVisualState.Queued -> str(R.string.subtitleQueued, "pos" to queuePosition)
     TaskVisualState.Pending -> str(R.string.statusPending)
@@ -45,8 +42,11 @@ internal fun statusWord(visual: TaskVisualState, queuePosition: Int): String = w
     TaskVisualState.Verifying -> str(R.string.statusVerifying)
     TaskVisualState.Paused -> str(R.string.statusPaused)
     TaskVisualState.Failed -> str(R.string.statusError)
-    TaskVisualState.Completed -> str(R.string.statusCompleted)
-    TaskVisualState.Missing -> str(R.string.statusFileMissing)
+    TaskVisualState.Completed -> str(if (duplicateDownload) R.string.statusDuplicateDownload else R.string.statusCompleted)
+    TaskVisualState.Missing -> {
+        val missing = str(R.string.statusFileMissing)
+        if (duplicateDownload) "$missing · ${str(R.string.statusDuplicateDownload)}" else missing
+    }
     TaskVisualState.Seeding -> str(R.string.statusSeeding)
 }
 
@@ -130,27 +130,4 @@ internal fun routeLabel(route: String): String {
 
 internal fun Context.copyText(label: String, text: String) {
     getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(label, text))
-}
-
-/**
- * 在文件管理器中定位文件夹：外部存储路径映射为 DocumentsProvider 目录 URI（`ACTION_VIEW`）；
- * 无法映射或没有应用可处理时返回 false，由调用方降级。
- */
-internal fun Context.openFolder(path: String): Boolean {
-    val documentId = path.toExternalDocumentId() ?: return false
-    val uri: Uri = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", documentId)
-    val view = Intent(Intent.ACTION_VIEW)
-        .setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR)
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    return runCatching { startActivity(view) }.isSuccess
-}
-
-/** `/storage/emulated/0/Download/X` → `primary:Download/X`；`/storage/ABCD-1234/X` → `ABCD-1234:X`。 */
-private fun String.toExternalDocumentId(): String? {
-    val emulated = "/storage/emulated/0"
-    if (this == emulated || startsWith("$emulated/")) return "primary:" + removePrefix(emulated).trimStart('/')
-    val m = Regex("^/storage/([^/]+)(?:/(.*))?$").matchEntire(this) ?: return null
-    val volume = m.groupValues[1]
-    if (volume == "emulated" || volume == "self") return null
-    return "$volume:${m.groupValues[2]}"
 }

@@ -1283,6 +1283,15 @@ impl DownloadView {
         self.refresh_tasks(cx);
     }
 
+    /// Open the existing Failed filter without a stale search from another view.
+    pub fn show_failed_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_search(window, cx);
+        self.select_sidebar_item(
+            SidebarSelection::Download(DownloadFilter::status(DownloadStatusFilter::Failed)),
+            cx,
+        );
+    }
+
     fn set_strings(&mut self, strings: DownloadStrings, cx: &mut Context<Self>) {
         self.strings = strings.clone();
         self.table_state.update(cx, |table, cx| {
@@ -1440,7 +1449,7 @@ impl DownloadView {
         match self.detail.clone() {
             Some(detail) if detail.read(cx).task_id() == task_id => return,
             Some(detail) => {
-                detail.update(cx, |detail, cx| detail.set_task(task_id, cx));
+                detail.update(cx, |detail, cx| detail.set_task(task_id, window, cx));
             }
             None => {
                 let plugin_tabs = self.plugin_tabs.clone();
@@ -1662,6 +1671,10 @@ impl DownloadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_search(window, cx);
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.table_state.update(cx, |table, cx| {
@@ -2826,6 +2839,7 @@ impl Render for DownloadView {
             .on_action(cx.listener(Self::on_copy_selected_url))
             .on_action(cx.listener(Self::on_copy_magnet_selected))
             .on_action(cx.listener(Self::on_export_torrent_selected))
+            .on_action(cx.listener(Self::on_create_from_torrent_selected))
             .on_action(cx.listener(Self::on_redownload_selected))
             .on_action(cx.listener(Self::on_clear_selected_task_file))
             .on_action(cx.listener(Self::on_clean_stale_selected))

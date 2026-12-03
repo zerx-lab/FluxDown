@@ -177,6 +177,28 @@ impl PipeResponse {
             data: Some(data),
         }
     }
+
+    fn capture(
+        msg_id: u64,
+        message: impl Into<String>,
+        (result, quiet): (Result<Value, crate::capture::CaptureError>, bool),
+    ) -> Self {
+        match result {
+            Ok(mut value) => {
+                if quiet {
+                    value["quiet"] = Value::Bool(true);
+                }
+                Self::ok_data(msg_id, message, value)
+            }
+            Err(error) => {
+                let mut response = Self::error(msg_id, error.to_string());
+                if quiet {
+                    response.data = Some(serde_json::json!({ "quiet": true }));
+                }
+                response
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -267,14 +289,13 @@ impl NmhService {
         match message.action.as_str() {
             "ping" => PipeResponse::ok(message.msg_id, "pong"),
             "download" => match serde_json::from_value::<DownloadRequest>(message.payload) {
-                Ok(request) => match self
-                    .capture
-                    .submit(request, crate::capture::CaptureOrigin::External)
-                    .await
-                {
-                    Ok(value) => PipeResponse::ok_data(message.msg_id, "download accepted", value),
-                    Err(error) => PipeResponse::error(message.msg_id, error.to_string()),
-                },
+                Ok(request) => PipeResponse::capture(
+                    message.msg_id,
+                    "download accepted",
+                    self.capture
+                        .submit_with_receipt(vec![request], crate::capture::CaptureOrigin::External)
+                        .await,
+                ),
                 Err(error) => PipeResponse::error(message.msg_id, error.to_string()),
             },
             "batch_download" => self.batch_download(message.msg_id, message.payload).await,
@@ -319,16 +340,13 @@ impl NmhService {
             Err(error) => return PipeResponse::error(msg_id, error.to_string()),
         };
         let count = batch.items.len();
-        match self
-            .capture
-            .submit_many(batch.items, crate::capture::CaptureOrigin::External)
-            .await
-        {
-            Ok(value) => {
-                PipeResponse::ok_data(msg_id, format!("batch accepted ({count} items)"), value)
-            }
-            Err(error) => PipeResponse::error(msg_id, error.to_string()),
-        }
+        PipeResponse::capture(
+            msg_id,
+            format!("batch accepted ({count} items)"),
+            self.capture
+                .submit_with_receipt(batch.items, crate::capture::CaptureOrigin::External)
+                .await,
+        )
     }
 
     /// plugin 层嗅探规则包；daemon 不支持（未编入插件）或查询失败时按「无插件规则」降级。
@@ -3172,7 +3190,7 @@ mod tests {
         assert_eq!(status["data"]["statuses"]["missing"], "unknown");
 
         capture
-            .resolve(&id, false, false, None)
+            .resolve(&id, false, false, false, None)
             .await
             .expect("reject");
         let status = exchange(

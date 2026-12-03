@@ -1,11 +1,5 @@
-//! 换源续传回归：浏览器扩展 hint 任务下到一半后 `change_task_url`。
-//!
-//! - 换成**另一个**文件（只小 300 KiB，落在 CDN 漂移容差内）：必须真实探测新链接、
-//!   丢弃旧进度从头下载，成品逐字节等于新文件（修复前：沿用 hint 跳过探测，旧大小
-//!   被当作新大小，分段越过新文件 EOF 持续 416 卡死，或拼成新旧混合文件）。
-//! - 换成**同一文件**的新链接（CDN 签名过期场景）：沿用进度续传，成品等于原文件。
-//!
-//! 运行：`cargo test -p fluxdown_engine --test engine change_url_resume -- --ignored`
+//! A replacement URL must prove that it can continue the existing HTTP checkpoint.
+//! Run with `cargo test -p fluxdown_engine --test engine change_url_resume -- --ignored`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -20,9 +14,8 @@ use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-const SIZE_A: usize = 8 * 1024 * 1024;
-/// 新文件只小 300 KiB：< 1 MiB 漂移容差，修复前会被当成「同一文件」。
-const SIZE_B: usize = SIZE_A - 300 * 1024;
+const SIZE_A: usize = 2 * 1024 * 1024;
+const TEMP_FILE: &str = "file.bin.fdownloading";
 
 fn gen_body(len: usize, seed: u64) -> Vec<u8> {
     let mut x = seed.max(1);
@@ -99,8 +92,14 @@ async fn serve(
         return;
     };
     let total = body.len();
-    let common =
-        "Accept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nConnection: close";
+    let etag = if req.path.contains("edition=new") {
+        "\"edition-b\""
+    } else {
+        "\"edition-a\""
+    };
+    let common = format!(
+        "Accept-Ranges: bytes\r\nETag: {etag}\r\nContent-Type: application/octet-stream\r\nConnection: close"
+    );
     if req.method.eq_ignore_ascii_case("HEAD") {
         let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n{common}\r\n\r\n");
         let _ignored = stream.write_all(head.as_bytes()).await;
@@ -136,19 +135,26 @@ async fn serve(
     if stream.write_all(head.as_bytes()).await.is_err() {
         return;
     }
-    for piece in chunk.chunks(16 * 1024) {
+    let original = req.path.ends_with("X-Amz-Signature=old");
+    for (index, piece) in chunk.chunks(16 * 1024).enumerate() {
         if stream.write_all(piece).await.is_err() {
             return;
         }
-        if chunk.len() > 4096 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        if original && index == 23 && chunk.len() > 384 * 1024 {
+            // Hold the body before EOF until pause closes this request; polling
+            // durable progress must never race a completed fixture download.
+            if let Err(error) = stream.read(&mut [0u8; 1]).await {
+                assert!(matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                ));
+            }
+            return;
         }
     }
 }
 
-/// 建 hint 任务下载 `/a.bin` → 暂停 → 换到 `new_path` → 恢复到完成，返回
-/// （成品字节，恢复后从 0 起的数据请求数，换源前已下字节）。
-async fn run(name: &str, new_path: &str) -> (Vec<u8>, usize, i64) {
+async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool) {
     let work_dir = std::env::temp_dir().join(format!("fluxdown_cu_{name}_{}", std::process::id()));
     if let Err(error) = tokio::fs::remove_dir_all(&work_dir).await {
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
@@ -156,10 +162,15 @@ async fn run(name: &str, new_path: &str) -> (Vec<u8>, usize, i64) {
     tokio::fs::create_dir_all(&work_dir).await.unwrap();
 
     let body_a = Arc::new(gen_body(SIZE_A, 1));
+    let prefix = body_a[..16].to_vec();
     let mut files = HashMap::new();
-    files.insert("/a.bin".to_string(), body_a.clone());
-    files.insert("/a-resigned.bin".to_string(), body_a.clone());
-    files.insert("/b.bin".to_string(), Arc::new(gen_body(SIZE_B, 2)));
+    files.insert("/a.bin?X-Amz-Signature=old".to_string(), body_a.clone());
+    files.insert("/a.bin?X-Amz-Signature=new".to_string(), body_a.clone());
+    files.insert("/b.bin".to_string(), body_a);
+    files.insert(
+        "/a.bin?edition=new".to_string(),
+        Arc::new(gen_body(SIZE_A, 2)),
+    );
     let files = Arc::new(files);
     let zero_starts = Arc::new(AtomicUsize::new(0));
 
@@ -200,33 +211,30 @@ async fn run(name: &str, new_path: &str) -> (Vec<u8>, usize, i64) {
     let task_id = engine
         .manager
         .create_task(fluxdown_engine::download_manager::NewTaskSpec {
-            url: format!("http://{addr}/a.bin"),
+            url: format!("http://{addr}/a.bin?X-Amz-Signature=old"),
             save_dir: dir.clone(),
             file_name: "file.bin".to_string(),
-            segments: 4,
+            segments,
             hint_file_size: SIZE_A as i64,
             ..Default::default()
         })
         .await
         .expect("create_task");
 
-    let mut waited = 0;
-    let downloaded_before = loop {
-        let downloaded: i64 = engine
-            .db
-            .load_segments(&task_id)
-            .await
-            .unwrap_or_default()
-            .iter()
-            .map(|s| s.downloaded_bytes)
-            .sum();
-        if downloaded >= 512 * 1024 || waited >= 15_000 {
-            break downloaded;
+    let partial = work_dir.join(TEMP_FILE);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(mut file) = tokio::fs::File::open(&partial).await {
+                let mut bytes = [0; 16];
+                if file.read_exact(&mut bytes).await.is_ok() && bytes.as_slice() == prefix {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        waited += 100;
-    };
-    assert!(downloaded_before > 0, "[{name}] 换源前应已有进度");
+    })
+    .await
+    .expect("original transfer has written its partial file");
 
     engine.manager.pause_task(&task_id).await;
     let done = tokio::time::timeout(Duration::from_secs(10), done_rx.recv())
@@ -234,53 +242,68 @@ async fn run(name: &str, new_path: &str) -> (Vec<u8>, usize, i64) {
         .expect("pause should stop the downloader")
         .expect("done channel open");
     engine.manager.on_task_done(&done).await;
+    let checkpoint = tokio::fs::read(work_dir.join(TEMP_FILE)).await.unwrap();
+    let before = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
+    assert!(before.downloaded_bytes > 0);
 
     engine
         .manager
-        .change_task_url(&task_id, &format!("http://{addr}{new_path}"))
+        .change_task_url(&task_id, &format!("http://{addr}{replacement}"))
         .await
         .expect("change url");
     zero_starts.store(0, Ordering::SeqCst);
     engine.manager.resume_task(&task_id).await;
 
-    let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
+    let done = tokio::time::timeout(Duration::from_secs(8), done_rx.recv())
         .await
         .expect("resumed download must finish instead of hanging")
         .expect("done channel open");
     engine.manager.on_task_done(&done).await;
     let task = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
-    assert_eq!(
-        task.status, 3,
-        "[{name}] 应完成，实际 error={}",
-        task.error_message
-    );
-
-    let output = tokio::fs::read(work_dir.join("file.bin")).await.unwrap();
-    let restarted = zero_starts.load(Ordering::SeqCst);
+    assert_eq!(zero_starts.load(Ordering::SeqCst), 0, "must not restart");
+    if expect_verified {
+        assert_eq!(task.status, 3, "[{name}] {}", task.error_message);
+        let output = tokio::fs::read(work_dir.join("file.bin")).await.unwrap();
+        assert!(output == gen_body(SIZE_A, 1), "finished bytes differ");
+    } else {
+        assert_eq!(task.status, 4);
+        assert!(
+            task.error_message
+                .contains("the existing partial file was kept")
+        );
+        assert_eq!(task.downloaded_bytes, before.downloaded_bytes);
+        assert_eq!(
+            tokio::fs::read(work_dir.join(TEMP_FILE)).await.unwrap(),
+            checkpoint
+        );
+        assert!(!work_dir.join("file.bin").exists());
+    }
     drop(engine);
     if let Err(error) = tokio::fs::remove_dir_all(&work_dir).await {
         eprintln!("cleanup {name}: {error}");
     }
-    (output, restarted, downloaded_before)
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "binds a local port; run with --ignored"]
-async fn switching_to_a_different_file_restarts_from_zero() {
-    let (output, restarted, _) = run("different", "/b.bin").await;
-    assert_eq!(output.len(), SIZE_B, "成品大小应为新文件大小");
-    assert!(
-        output == gen_body(SIZE_B, 2),
-        "成品必须逐字节等于新文件，不得拼接"
-    );
-    assert!(restarted > 0, "换成另一个文件后必须从字节 0 重新下载");
+async fn switching_to_same_size_different_version_preserves_partial() {
+    run("different", "/a.bin?edition=new", 1, false).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "binds a local port; run with --ignored"]
 async fn switching_to_a_resigned_link_of_the_same_file_keeps_progress() {
-    let (output, restarted, before) = run("resigned", "/a-resigned.bin").await;
-    assert!(output == gen_body(SIZE_A, 1), "成品必须等于原文件");
-    assert!(before > 0);
-    assert_eq!(restarted, 0, "同一文件换链应沿用进度，不从字节 0 重下");
+    run("resigned", "/a.bin?X-Amz-Signature=new", 4, true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn single_stream_resumes_a_resigned_link_from_the_durable_offset() {
+    run("single-resigned", "/a.bin?X-Amz-Signature=new", 1, true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn strong_etag_from_another_resource_does_not_prove_reuse() {
+    run("unrelated", "/b.bin", 4, false).await;
 }

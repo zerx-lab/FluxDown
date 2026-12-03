@@ -9,6 +9,7 @@
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { hostOf } from "@/rules/url";
+import { MAX_DOWNLOAD_HINT_URL_LENGTH } from "@/utils/download-name-hints";
 import { installConnectionDiagnostics } from "@/utils/connection-diagnostics-background";
 import { ERROR_LOG_TYPES, handleErrorLogMessage } from "@/utils/error-log-background";
 import { checkRemoteAvailable, effectiveRemoteMode, warmupNativeHost } from "@/utils/download-dispatch";
@@ -39,6 +40,8 @@ import { CANCELLED_SELECTION } from "./manual-batches";
 import { createManualServerWriter } from "./manual-server-writes";
 import { chooseManualTarget } from "./manual-target";
 import { showBrowserDownload } from "./browser-downloads";
+import { browserDownloadSource } from "./browser-download-source";
+import { downloadNameHints } from "./download-name-hints";
 import { getCapabilities, listSniffShares, shareSniffRule, withdrawSniffShare } from "./host";
 import { isInterceptActive, markPreempted } from "./intercept";
 import { rememberServiceWorkerScope } from "./sw-scopes";
@@ -66,7 +69,7 @@ import { compileWithDraft, engineSettled } from "./rules-store";
 import { getRuleHits } from "./rule-hits";
 import { isListed, toListItem } from "./rule-view";
 import { BUILTIN_RULE_PREVIEW } from "@/utils/rule-preview";
-import { getCachedProfiles, getCachedSettings } from "./settings-cache";
+import { getCachedProfiles, getCachedSettings, peekCachedProfiles, peekCachedSettings } from "./settings-cache";
 import {
   addManifest,
   clearResourcesOnly,
@@ -235,6 +238,7 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
       interceptMagnet: settings.enabled && settings.interceptMagnet && profile.intercept !== "never",
       bypassKey: settings.enabled ? settings.bypassKey : "off",
       warmOnLinkPress: settings.enabled && profile.intercept !== "never",
+      captureDownloadNameHints: frameId === 0 && settings.enabled && profile.intercept !== "never",
       sniffImages: settings.sniffImages,
       sniffMaxResources: settings.sniffMaxResources,
       classify: engine.classifyRules(),
@@ -382,6 +386,24 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
     if (isLikelyDownloadClick(href, req.download === true, pageUrl, settings, profiles)) {
       warmupNativeHost();
     }
+    return { ok: true };
+  },
+
+  async downloadLinkClick(req, sender) {
+    const tabId = senderTabId(sender);
+    const pageUrl = sender.url;
+    if (tabId === undefined || sender.frameId !== 0 || !pageUrl || !isInterceptActive() ||
+        typeof req.href !== "string" || req.href.length > MAX_DOWNLOAD_HINT_URL_LENGTH ||
+        hasActiveBypass(req.href) || isAppKnownDown()) {
+      return { ok: false };
+    }
+    const profiles = peekCachedProfiles();
+    if (peekCachedSettings()?.enabled !== true || !profiles ||
+        [pageUrl, req.href].some((url) => profileFor(profiles, hostOf(url)).profile.intercept === "never")) {
+      return { ok: false };
+    }
+    downloadNameHints.rememberClick(tabId, req.href, pageUrl, req.linkText, req.pageTitle);
+    browserDownloadSource.rememberClick(tabId, req.href, pageUrl);
     return { ok: true };
   },
 

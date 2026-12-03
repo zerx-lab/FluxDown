@@ -57,12 +57,14 @@ export interface DownloadTaskView {
   runtimeConnected: boolean
   etaSeconds: number | null
   createdAtSecs: number
+  /** 当前已完成任务的有效 Unix 秒；0 = 未完成或时间未知。组代理取成员最大值。 */
   completedAtSecs: number
   kind: FileKind
   protocol: TaskProtocol
   /** 0..1。 */
   progress: number
   state: TaskState
+  duplicateDownload: boolean
   /** 文件名尚未解析（元数据加载中）。 */
   metadataPending: boolean
   url: string
@@ -73,6 +75,8 @@ export interface DownloadTaskView {
   groupId: string
   errorMessage: string
   fileMissing: boolean
+  /** Confirmed product shape, never inferred from protocol or filename. */
+  isDirectory: boolean
   /** BT 按顺序下载；远程 / 非 BT 为 false。 */
   btSequential: boolean
   /** BT 先下载首尾分块；远程 / 非 BT 为 false。 */
@@ -198,7 +202,10 @@ const REMOTE_STATUS: Record<RemoteTaskDto['status'], number> = {
 export function parseTimestampSecs(value: string): number {
   const text = value.trim()
   if (text === '') return 0
-  if (/^\d+$/.test(text)) return Number(text)
+  if (/^[+-]?\d+$/.test(text)) {
+    const seconds = Number(text)
+    return Number.isSafeInteger(seconds) ? seconds : 0
+  }
   const ms = Date.parse(text)
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : 0
 }
@@ -237,11 +244,12 @@ export function buildLocalView(
     runtimeConnected,
     etaSeconds: base.etaSeconds,
     createdAtSecs: parseTimestampSecs(task.createdAt),
-    completedAtSecs: parseTimestampSecs(task.completedAt),
-    kind: fileKindOf(task.fileName),
+    completedAtSecs: task.status === 3 ? Math.max(0, parseTimestampSecs(task.completedAt)) : 0,
+    kind: task.isDirectory ? 'directory' : fileKindOf(task.fileName),
     protocol: detectProtocol(task.url, task.fileName),
     progress: base.progress,
     state: stateOfStatus(task.status),
+    duplicateDownload: task.duplicateDownload,
     metadataPending: task.fileName.trim() === '',
     url: task.url,
     originUrl: task.originUrl,
@@ -251,6 +259,7 @@ export function buildLocalView(
     groupId: task.groupId,
     errorMessage: task.errorMessage,
     fileMissing: task.fileMissing,
+    isDirectory: task.isDirectory,
     btSequential: task.btSequential,
     btFirstLastPiecesFirst: task.btFirstLastPiecesFirst,
     btSuperSeeding: task.btSuperSeeding,
@@ -291,6 +300,7 @@ export function buildRemoteView(task: RemoteTaskDto): DownloadTaskView {
     protocol: detectProtocol(task.url, task.fileName),
     progress: base.progress,
     state: stateOfStatus(REMOTE_STATUS[task.status] ?? 0),
+    duplicateDownload: false,
     metadataPending: task.fileName.trim() === '',
     url: task.url,
     originUrl: '',
@@ -300,6 +310,7 @@ export function buildRemoteView(task: RemoteTaskDto): DownloadTaskView {
     groupId: '',
     errorMessage: task.error ?? '',
     fileMissing: false,
+    isDirectory: false,
     btSequential: false,
     btFirstLastPiecesFirst: false,
     btSuperSeeding: false,

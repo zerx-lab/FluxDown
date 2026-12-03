@@ -21,6 +21,12 @@ pub fn task_edit_snapshot_to_dto(value: EditSnapshot) -> TaskEditSnapshot {
     TaskEditSnapshot {
         task_id: value.task_id,
         url: value.url,
+        browser_source: value.properties.browser_source.as_ref().map(|source| {
+            fluxdown_protocol::daemon::BrowserSource {
+                page_url: source.page_url.clone(),
+                first_url: source.first_url.clone(),
+            }
+        }),
         revision: value.revision,
         save_dir: value.save_dir,
         file_name: value.file_name,

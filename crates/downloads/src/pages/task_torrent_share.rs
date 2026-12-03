@@ -24,6 +24,48 @@ use crate::{
 const MAX_FILE_STEM_CHARS: usize = 150;
 
 impl DownloadView {
+    pub(crate) fn on_create_from_torrent_selected(
+        &mut self,
+        _: &crate::actions::CreateFromTorrentSelected,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.table_state.read(cx).delegate().selected_keys();
+        let [key] = selected.as_slice() else { return };
+        if !task_menu_facts_for(self.controller.store(), key)
+            .is_some_and(|facts| facts.can_create_from_torrent())
+        {
+            return;
+        }
+        let pending = self
+            .controller
+            .execute(DownloadsCommand::CreateFromTorrent {
+                task_id: key.task_id().to_owned(),
+            });
+        let on_started = self.host.on_user_started.clone();
+        cx.spawn(async move |this, cx| {
+            let result = pending.await;
+            if let Err(error) = this.update(cx, |this, cx| {
+                this.last_error = result
+                    .as_ref()
+                    .err()
+                    .map(|error| error_text(this.translator.read(cx), error).into());
+                if let (Ok(result), Some(hook)) = (&result, &on_started) {
+                    for id in result.created_task_ids() {
+                        hook(
+                            crate::model::progress_window::UserStartIntent::Created(id),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            }) {
+                eprintln!("download view closed before torrent import result: {error:#}");
+            }
+        })
+        .detach();
+    }
+
     /// 右键 / 应用菜单「复制磁力链接」。
     pub(crate) fn on_copy_magnet_selected(
         &mut self,

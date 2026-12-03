@@ -478,6 +478,7 @@ pub(crate) struct TaskMenuFacts {
     pub(crate) is_plugin_retry_error: bool,
     /// 已完成但产物已不在下载目录（文件跟踪扫描结果）。
     pub(crate) file_missing: bool,
+    pub(crate) is_torrent_file: bool,
     /// 本地做种中（已完成且 seeding_status 1 / 8）：可暂停（停止做种）。
     pub(crate) is_seeding: bool,
     /// 已完成且做种已停止 / 达标（seeding_status 2..=7）、产物仍在：可继续（恢复做种）。
@@ -568,6 +569,10 @@ impl TaskMenuFacts {
         self.is_local && self.state == TaskState::Completed && !self.file_missing
     }
 
+    pub(crate) fn can_create_from_torrent(&self) -> bool {
+        self.has_product_on_disk() && self.is_torrent_file
+    }
+
     pub(crate) fn can_clear_task_file(&self) -> bool {
         self.has_product_on_disk() && !self.is_bt && !self.is_torrent_sentinel
     }
@@ -610,6 +615,8 @@ pub(crate) fn task_menu_facts_for(store: &TaskStore, key: &RowKey) -> Option<Tas
             && row.group_id.is_empty()
             && row.error_message.starts_with(PLUGIN_ERROR_PREFIX),
         file_missing: row.is_file_missing(),
+        is_torrent_file: row.kind != FileKind::Directory
+            && row.file_extension.eq_ignore_ascii_case("torrent"),
         is_seeding: row.is_seeding(),
         can_resume_seeding: row.can_resume_seeding(),
         bt_sequential: row.bt_sequential,
@@ -631,6 +638,7 @@ pub(crate) enum MenuEntry {
     OpenFolder,
     /// 把产物以文件写入系统剪贴板（条件同 [`MenuEntry::OpenFile`]，可多选）。
     CopyFile,
+    CreateFromTorrent,
     Rename,
     /// 更换下载链接（单选；条件见 [`TaskMenuFacts::can_change_url`]）。
     ChangeUrl,
@@ -718,6 +726,11 @@ pub(crate) fn context_menu_items(selection: &[TaskMenuFacts]) -> Vec<MenuEntry> 
     // 产物都在磁盘上才能整体放进剪贴板（agent 遇到任一缺失即整体拒绝）。
     if selection.iter().all(TaskMenuFacts::has_product_on_disk) {
         items.push(MenuEntry::CopyFile);
+    }
+    if let [only] = selection
+        && only.can_create_from_torrent()
+    {
+        items.push(MenuEntry::CreateFromTorrent);
     }
     if let [only] = selection
         && only.can_rename()
@@ -2738,7 +2751,7 @@ impl DownloadTableDelegate {
             FileKind::Image => &strings.category_image,
             FileKind::Archive | FileKind::DiskImage => &strings.category_archive,
             FileKind::Application | FileKind::Mobile => &strings.category_program,
-            FileKind::Other => &strings.category_other,
+            FileKind::Other | FileKind::Directory => &strings.category_other,
         }
         .clone()
     }
@@ -3481,6 +3494,11 @@ impl DownloadTableDelegate {
         destructive: Hsla,
     ) -> PopupMenu {
         match entry {
+            MenuEntry::CreateFromTorrent => menu.menu_with_icon(
+                self.strings.create_from_torrent.clone(),
+                FluxIcon::Download,
+                Box::new(crate::actions::CreateFromTorrentSelected),
+            ),
             MenuEntry::Resume => menu.menu_with_icon(
                 if resume_targets_only_seeds(facts) {
                     self.strings.resume_seeding.clone()
@@ -5991,6 +6009,62 @@ mod tests {
     }
 
     #[test]
+    fn completion_sort_replays_the_same_row_and_resorts_its_group() -> Result<(), I18nError> {
+        let mut delegate = delegate(&[3, 3, 1, 3, 3])?;
+        let mut rows = delegate.store.local().to_vec();
+        rows[0].completed_at_secs = 10;
+        rows[1].completed_at_secs = 20;
+        rows[3].completed_at_secs = 50;
+        rows[0].group_id = "mixed".into();
+        rows[2].group_id = "mixed".into();
+        rows[4].group_id = "unknown".into();
+        delegate.store.replace_local(rows.clone());
+        delegate.set_groups(HashMap::from([
+            ("mixed".into(), GroupMeta::default()),
+            ("unknown".into(), GroupMeta::default()),
+        ]));
+        delegate
+            .prefs_mut()
+            .select_sort_key(ViewSortKey::CompletedAt);
+        let top = |delegate: &DownloadTableDelegate| {
+            let local = delegate.store.local();
+            delegate
+                .visible
+                .iter()
+                .filter_map(|row| match row {
+                    VisibleRow::Task(super::RowId::Local(ix)) => {
+                        Some(local[*ix].key.task_id().to_owned())
+                    }
+                    VisibleRow::Group(ix) => Some(delegate.group_rows[*ix].id.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        delegate.refresh_view();
+        let full_sorts = delegate.sort_all_count;
+        assert_eq!(top(&delegate), ["t3", "t1", "mixed", "unknown"]);
+
+        rows[0].completed_at_secs = 40;
+        delegate.store.set_local(0, rows[0].clone());
+        delegate.refresh_view();
+        assert_eq!(top(&delegate), ["t3", "mixed", "t1", "unknown"]);
+
+        rows[2].state = TaskState::Completed;
+        rows[2].completed_at_secs = 60;
+        delegate.store.set_local(2, rows[2].clone());
+        delegate.refresh_view();
+        assert_eq!(top(&delegate), ["mixed", "t3", "t1", "unknown"]);
+
+        rows[2].state = TaskState::Downloading;
+        rows[2].completed_at_secs = 0;
+        delegate.store.set_local(2, rows[2].clone());
+        delegate.refresh_view();
+        assert_eq!(top(&delegate), ["t3", "mixed", "t1", "unknown"]);
+        assert_eq!(delegate.sort_all_count, full_sorts);
+        Ok(())
+    }
+
+    #[test]
     fn directory_grouping_tracks_task_moves_and_default_root_changes() -> Result<(), I18nError> {
         let mut delegate = delegate(&[3, 2, 2])?;
         let mut rows = delegate.store.local().to_vec();
@@ -6976,6 +7050,58 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn duplicate_download_refreshes_completed_status_without_changing_row_order()
+    -> Result<(), I18nError> {
+        let mut delegate = delegate(&[3, 3, 2])?;
+        delegate.set_filter(TableFilter::Download(DownloadFilter::status(
+            DownloadStatusFilter::Completed,
+        )));
+        delegate.refresh_view();
+        let before = delegate.visible_task_keys();
+        let mut task: fluxdown_protocol::TaskDto = serde_json::from_value(serde_json::json!({
+            "taskId": "t0", "url": "https://example.com/file", "fileName": "f0.bin",
+            "saveDir": "/tmp", "status": 3, "downloadedBytes": 0, "totalBytes": 1,
+            "createdAt": "100", "queueId": "main", "duplicateDownload": true
+        }))
+        .expect("task");
+        let row = DownloadTaskView::local(&task, None, false);
+
+        assert_eq!(
+            delegate.status_label(&delegate.store.local()[0]).as_ref(),
+            delegate.strings.status_completed.as_ref()
+        );
+        delegate.store.set_local(0, row);
+        assert!(delegate.refresh_view());
+        assert_eq!(delegate.visible_task_keys(), before);
+        let rows = delegate.store.local();
+        assert_eq!(
+            delegate.status_label(&rows[0]).as_ref(),
+            "Duplicate download"
+        );
+        assert_eq!(
+            delegate
+                .strings
+                .task_status_text(&rows[0], &delegate.store)
+                .as_ref(),
+            "Duplicate download"
+        );
+
+        task.file_missing = true;
+        let missing = DownloadTaskView::local(&task, None, false);
+        assert_eq!(
+            delegate.status_label(&missing).as_ref(),
+            delegate.strings.status_file_missing.as_ref()
+        );
+        task.status = 2;
+        let paused = DownloadTaskView::local(&task, None, false);
+        assert_eq!(
+            delegate.status_label(&paused).as_ref(),
+            delegate.strings.status_paused.as_ref()
+        );
+        Ok(())
+    }
+
     fn paired_delegates(
         statuses: &[i32],
     ) -> Result<(DownloadTableDelegate, DownloadTableDelegate), I18nError> {
@@ -7367,6 +7493,7 @@ mod tests {
         for sort_key in [
             ViewSortKey::Smart,
             ViewSortKey::Created,
+            ViewSortKey::CompletedAt,
             ViewSortKey::Name,
             ViewSortKey::Size,
             ViewSortKey::Progress,
@@ -7392,6 +7519,10 @@ mod tests {
             match sort_key {
                 ViewSortKey::Smart => row.boosted = true,
                 ViewSortKey::Created => row.created_at_secs += 1,
+                ViewSortKey::CompletedAt => {
+                    row.state = TaskState::Completed;
+                    row.completed_at_secs = 10;
+                }
                 ViewSortKey::Name => {
                     row.name = "a.bin".into();
                     row.name_fold = "a.bin".into();
@@ -7836,10 +7967,30 @@ mod context_menu_tests {
             url_replaceable: true,
             is_plugin_retry_error: false,
             file_missing: false,
+            is_torrent_file: false,
             is_seeding: false,
             can_resume_seeding: false,
             share_link: ShareLink::Url,
         }
+    }
+
+    #[test]
+    fn torrent_import_requires_one_completed_present_torrent_artifact() {
+        let mut torrent = task(true, TaskState::Completed);
+        torrent.is_torrent_file = true;
+        assert!(context_menu_items(&[torrent]).contains(&MenuEntry::CreateFromTorrent));
+        assert!(!context_menu_items(&[torrent, torrent]).contains(&MenuEntry::CreateFromTorrent));
+        torrent.file_missing = true;
+        assert!(!context_menu_items(&[torrent]).contains(&MenuEntry::CreateFromTorrent));
+        torrent.file_missing = false;
+        torrent.state = TaskState::Paused;
+        assert!(!context_menu_items(&[torrent]).contains(&MenuEntry::CreateFromTorrent));
+        torrent.state = TaskState::Completed;
+        torrent.is_local = false;
+        assert!(!context_menu_items(&[torrent]).contains(&MenuEntry::CreateFromTorrent));
+        torrent.is_local = true;
+        torrent.is_torrent_file = false;
+        assert!(!context_menu_items(&[torrent]).contains(&MenuEntry::CreateFromTorrent));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import { File, PanelBottom, PanelRight, X } from 'lucide-react'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useT } from '../../../i18n'
 import { Button, Icon, SegmentedTabs, Tooltip } from '../../../ui'
 import { usePluginDetailTabs } from '../../plugins/usePluginContributions'
@@ -87,8 +87,13 @@ function TaskDetail({ view }: { view: DownloadTaskView }) {
 /** 任务详情面板：docked = 带标题栏（切换位置 / 关闭）；sheet = 仅内容（Sheet 自带标题与关闭）。 */
 export function DetailPanel({ mode }: { mode: 'docked' | 'sheet' }) {
   const t = useT()
-  const { detailTaskId, byKey, closeDetail, prefs, updatePrefs, overviewGroupId } = useDownloads()
-  const view = detailTaskId ? byKey.get(`l:${detailTaskId}`) : undefined
+  const { detailTaskId, byKey, contentVersion, closeDetail, prefs, updatePrefs, overviewGroupId } = useDownloads()
+  const view = useMemo(
+    () => detailTaskId ? byKey.get(`l:${detailTaskId}`) : undefined,
+    // byKey is a stable lookup over the mutable row engine, not a snapshot.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- contentVersion invalidates the row
+    [byKey, contentVersion, detailTaskId],
+  )
   const right = prefs.detail_placement === 'right'
   const nextPlacement = right ? 'bottom' : 'right'
   const placementLabel = t(right ? 'viewDetailBottom' : 'viewDetailRight')

@@ -14,6 +14,23 @@ export interface TaskIdParams {
   taskId: string;
 }
 
+export interface DaemonPreflightCreateParams {
+  url: string;
+  fileName: string;
+  saveDir: string;
+}
+
+export interface DaemonPreflightCreateResult {
+  activeDuplicate: boolean;
+  /** Null or omitted when the daemon cannot check the destination. */
+  fileConflict?: boolean | null;
+}
+
+/** Read an already-downloaded ordinary .torrent on the daemon host, then create an interactive BT task. */
+export interface DaemonCreateFromTorrentParams {
+  taskId: string;
+}
+
 /** `daemon.task.seedLocal`：把守护进程所在机器上已有的文件 / 目录登记为已完成 BT 任务并做种。 */
 export interface DaemonSeedLocalParams {
   /** 守护进程所在机器上的绝对路径（文件或目录）。 */
@@ -709,6 +726,8 @@ export type CaptureSubmitResult =
 export interface CaptureResolveParams {
   transactionId: string;
   accepted: boolean;
+  /** 表单显式指定非空文件名时为 true；缺省 false 表示文件名只是提示。 */
+  fileNameExplicit?: boolean;
   /** 显式指定时，即使目录等于捕获表单的预填分类目录也禁止分类路由。 */
   disableCategoryRoute?: boolean;
   /** 确认时表单产出的建任务参数；省略 = 按捕获原请求建任务。 */

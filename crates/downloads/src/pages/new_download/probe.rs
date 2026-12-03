@@ -123,6 +123,13 @@ impl LinkProbe {
         }
     }
 
+    pub(super) fn observed_file_name(&self) -> Option<&str> {
+        match &self.status {
+            ProbeStatus::Found(info) if !info.file_name.is_empty() => Some(info.file_name.as_str()),
+            _ => None,
+        }
+    }
+
     /// 作废进行中的探测并切到新状态。
     fn retarget(&mut self, target: Option<String>, status: ProbeStatus) {
         self.generation += 1;
@@ -139,10 +146,7 @@ impl LinkProbe {
         if !entry.file_name.is_empty() {
             return &entry.file_name;
         }
-        match &self.status {
-            ProbeStatus::Found(info) => &info.file_name,
-            _ => "",
-        }
+        self.observed_file_name().unwrap_or_default()
     }
 }
 
@@ -320,11 +324,11 @@ impl NewDownloadView {
 
 #[cfg(test)]
 mod tests {
-    use std::{rc::Rc, sync::Arc};
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
 
     use fluxdown_protocol::{
         ApplicationErrorCode, CategoryRouteDto, CategoryRuleDto, LinkProbeResult, LinkProbeVerdict,
-        PendingCaptureDto, RpcErrorData,
+        PendingCaptureDto, ResolvePreviewResponse, RpcErrorData,
     };
     use fluxdown_ui_i18n::I18nCatalog;
     use gpui::{App, AppContext as _, Context, TestApp, TestAppWindow, Window};
@@ -334,6 +338,7 @@ mod tests {
     use crate::{
         controller::{DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture},
         model::new_download::{UrlEntry, build_requests},
+        submission::NewDownloadSubmission,
     };
 
     fn entry(url: &str) -> UrlEntry {
@@ -349,6 +354,7 @@ mod tests {
             url: url.to_owned(),
             file_name: file_name.to_owned(),
             created_at_unix_ms: 0,
+            name_hints: None,
             file_size,
             referrer: String::new(),
             save_dir: String::new(),
@@ -359,11 +365,25 @@ mod tests {
 
     const URL: &str = "https://example.com/download.zip";
 
-    struct Offline;
+    struct NoManifest;
 
-    impl DownloadsPort for Offline {
-        fn execute(&self, _: DownloadsCommand) -> PortFuture<DownloadsResult> {
-            Box::pin(async { Err(RpcErrorData::new(ApplicationErrorCode::Internal, false)) })
+    impl DownloadsPort for NoManifest {
+        fn execute(&self, command: DownloadsCommand) -> PortFuture<DownloadsResult> {
+            Box::pin(async move {
+                match command {
+                    DownloadsCommand::ResolvePreview { request, .. } => {
+                        Ok(DownloadsResult::Preview(Box::new(ResolvePreviewResponse {
+                            name: String::new(),
+                            source_url: request.url,
+                            error: String::new(),
+                            plugin_id: String::new(),
+                            items: Vec::new(),
+                            archive_metadata: None,
+                        })))
+                    }
+                    _ => Err(RpcErrorData::new(ApplicationErrorCode::Internal, false)),
+                }
+            })
         }
     }
 
@@ -394,7 +414,7 @@ mod tests {
         );
     }
 
-    fn with_download_view(check: impl FnOnce(&mut TestAppWindow<NewDownloadView>)) {
+    fn with_download_view(check: impl FnOnce(&mut TestAppWindow<NewDownloadView>, &mut TestApp)) {
         let mut app = TestApp::new();
         let translator = app.update(|cx| {
             gpui_component::init(cx);
@@ -406,19 +426,19 @@ mod tests {
             NewDownloadView::new(
                 translator,
                 Default::default(),
-                Arc::new(Offline),
+                Arc::new(NoManifest),
                 Rc::new(|_, _, _| {}),
                 |_| None,
                 window,
                 cx,
             )
         });
-        check(&mut win);
+        check(&mut win, &mut app);
     }
 
     #[test]
     fn probe_preserves_a_manual_draft_matching_the_detected_name() {
-        with_download_view(|win| {
+        with_download_view(|win, _| {
             const DRAFT: &str = "报告  版本.7z.001";
             win.update(|view, _, _| view.entries = vec![entry(URL)]);
             edit_name(win, DRAFT);
@@ -436,7 +456,7 @@ mod tests {
         const NAME: &str = "Detected.zip";
         const PADDED: &str = "  Detected.zip  ";
 
-        with_download_view(|win| {
+        with_download_view(|win, _| {
             win.update(|view, window, cx| {
                 view.entries = vec![entry(URL)];
                 apply_probe(view, NAME, window, cx);
@@ -458,7 +478,7 @@ mod tests {
         const DRAFT: &str = "  My  file.zip  ";
         const SUGGESTION: &str = "وثيقة.pdf";
 
-        with_download_view(|win| {
+        with_download_view(|win, _| {
             win.update(|view, window, cx| {
                 view.context.category_route = Some(CategoryRouteDto {
                     rules: vec![CategoryRuleDto {
@@ -502,7 +522,7 @@ mod tests {
     #[test]
     fn per_entry_names_survive_a_single_to_batch_transition() {
         const ENTRY_NAME: &str = "表示名.tar.gz";
-        with_download_view(|win| {
+        with_download_view(|win, _| {
             win.update(|view, window, cx| {
                 view.entries = vec![UrlEntry {
                     file_name: ENTRY_NAME.to_owned(),
@@ -536,6 +556,45 @@ mod tests {
                 input.replace_all(text.to_owned(), window, cx)
             });
         });
+    }
+
+    #[test]
+    fn preview_fallback_preserves_an_explicit_capture_name_matching_the_prefill() {
+        const NAME: &str = "公告.pdf";
+        for (pick_name, clear_name, expected) in [
+            (false, false, (false, "")),
+            (true, false, (true, NAME)),
+            (true, true, (false, "")),
+        ] {
+            with_download_view(|win, app| {
+                let submitted = Rc::new(RefCell::new(None));
+                win.update(|view, window, cx| {
+                    view.entries = vec![super::super::capture_entry(URL, NAME)];
+                    view.captures = vec![capture(URL, NAME, 0)];
+                    view.save_dir
+                        .update(cx, |input, cx| input.set_value("/downloads", window, cx));
+                    view.sync_probe(window, cx);
+                    if pick_name {
+                        view.choose_capture_name(NAME.into(), window, cx);
+                    }
+                    let submitted = submitted.clone();
+                    view.on_submit = Rc::new(move |submission, _, _| {
+                        let NewDownloadSubmission::Tasks { mut captures, .. } = submission else {
+                            panic!("expected a capture confirmation");
+                        };
+                        let capture = captures.pop().expect("captured task");
+                        *submitted.borrow_mut() =
+                            Some((capture.file_name_explicit, capture.request.file_name));
+                    });
+                });
+                if clear_name {
+                    edit_name(win, "  ");
+                }
+                win.update(|view, window, cx| view.submit(false, None, window, cx));
+                app.run_until_parked();
+                assert_eq!(submitted.take(), Some((expected.0, expected.1.to_owned())));
+            });
+        }
     }
 
     #[test]

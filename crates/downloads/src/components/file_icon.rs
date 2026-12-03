@@ -161,18 +161,22 @@ fn resolved_file_icon(
     let fallback = match choice {
         FileIconChoice::Pack(icon) => icon,
         FileIconChoice::System { fallback } => {
-            let physical = (f32::from(size) * window.scale_factor()).ceil() as u32;
-            let key = system_key(physical);
-            match window.use_asset::<SystemIconAsset>(&key, cx) {
-                None => return div().flex_none().size(size).into_any_element(),
-                Some(Some(image)) => {
-                    return img(image)
-                        .flex_none()
-                        .size(size)
-                        .when(dimmed, |this| this.opacity(MISSING_FILE_OPACITY))
-                        .into_any_element();
+            if kind == FileKind::Directory {
+                fallback
+            } else {
+                let physical = (f32::from(size) * window.scale_factor()).ceil() as u32;
+                let key = system_key(physical);
+                match window.use_asset::<SystemIconAsset>(&key, cx) {
+                    None => return div().flex_none().size(size).into_any_element(),
+                    Some(Some(image)) => {
+                        return img(image)
+                            .flex_none()
+                            .size(size)
+                            .when(dimmed, |this| this.opacity(MISSING_FILE_OPACITY))
+                            .into_any_element();
+                    }
+                    Some(None) => fallback,
                 }
-                Some(None) => fallback,
             }
         }
     };

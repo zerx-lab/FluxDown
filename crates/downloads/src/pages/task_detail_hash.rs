@@ -1,33 +1,28 @@
-//! 任务详情常规页的「文件哈希」行：已完成本地任务展示 `algo=hex`，可换算法重算。
-//!
-//! 布局：标签位是算法下拉（`SHA-256 ▾`，即摘要的标签），值位是 `摘要（中间省略，悬浮看全文）
-//! [✓ / ✕] [复制]`。打开详情时尚无任何记录的任务短暂停留后自动计算（停留门槛避免方向键
-//! 浏览列表时逐行读盘）；切到尚无记录的算法同样即时计算。自动计算失败不弹通知，值位回落为
-//! 「计算」按钮，手动重试时再提示原因。
-//!
-//! 计算走视图自己的 [`DownloadsPort`]（停靠面板与独立窗口同一条路径），手动发起的失败通知推到
-//! 发起时的窗口。成功不弹通知、也不回写：行内哈希只来自任务行（daemon 写回后发布 `TaskChanged`）。
+//! 任务详情的文件哈希及事后核对。摘要和历史比对来自持久化任务行；只有本次主机回执
+//! 可以确认本次核对的结果。停靠面板与独立窗口共用在途标记，不共用输入或本次结果。
 
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashMap, time::Duration};
 
 use fluxdown_protocol::{ApplicationErrorCode, ErrorReason, HASH_ALGORITHMS, RpcErrorData};
 use fluxdown_ui_components::toast;
 use fluxdown_ui_components::{
-    ControlExt as _, FluxIcon, IconControlExt as _, tabular_numbers, tooltip_view,
+    ControlExt as _, FluxIcon, IconControlExt as _, field_hint, tabular_numbers, tooltip_view,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    Anchor, AnyElement, AnyWindowHandle, App, ClipboardItem, Context, Global,
-    InteractiveElement as _, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, div, prelude::FluentBuilder as _,
+    Anchor, AnyElement, AnyWindowHandle, App, AppContext as _, ClipboardItem, Context, Entity,
+    EntityId, Global, InteractiveElement as _, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_component::{
     Disableable as _, Icon, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
+    v_flex,
 };
 
 use crate::{
@@ -35,8 +30,8 @@ use crate::{
     model::{
         DownloadTaskView, RowKey, TaskSource, TaskState,
         file_hash::{
-            DEFAULT_HASH_ALGORITHM, file_hash_algorithm, file_hash_matches_checksum,
-            hash_algorithm_label,
+            DEFAULT_HASH_ALGORITHM, expected_hash_length, file_hash_algorithm,
+            file_hash_matches_checksum, hash_algorithm_label, is_expected_hash,
         },
     },
     strings::error_text,
@@ -48,31 +43,84 @@ use super::{TaskDetailView, detail_row};
 /// 停靠面板与独立任务窗口之间都能看到同一任务仍在计算（与 Web 模块级在途集合同义）。
 /// 只记本进程发起的请求，daemon 自发的「下载完成后计算」不在其中。
 #[derive(Default)]
-struct FileHashInflight(HashSet<String>);
+struct FileHashInflight(HashMap<String, EntityId>);
 
 impl Global for FileHashInflight {}
 
 fn file_hash_inflight(cx: &App, task_id: &str) -> bool {
     cx.try_global::<FileHashInflight>()
-        .is_some_and(|inflight| inflight.0.contains(task_id))
+        .is_some_and(|inflight| inflight.0.contains_key(task_id))
 }
+
+pub(super) type FileHashVerification = Result<bool, SharedString>;
 
 impl TaskDetailView {
     /// 在途集合变化时重绘（渲染读全局，须由观察者通知）。
     pub(super) fn observe_file_hash_inflight(cx: &mut Context<Self>) {
-        cx.observe_global::<FileHashInflight>(|_, cx| cx.notify())
-            .detach();
+        cx.observe_global::<FileHashInflight>(|this, cx| {
+            let owner = cx
+                .global::<FileHashInflight>()
+                .0
+                .get(&this.task_id)
+                .copied();
+            if owner.is_some_and(|owner| owner != cx.entity_id()) {
+                this.file_hash_pending = false;
+                this.invalidate_file_hash_verification();
+            }
+            cx.notify();
+        })
+        .detach();
+    }
+
+    pub(super) fn new_hash_expected_input(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let input = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe(&input, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => {
+                this.invalidate_file_hash_verification();
+                this.file_hash_pending = false;
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => this.verify_file_hash(cx),
+            _ => {}
+        })
+        .detach();
+        input
+    }
+
+    pub(super) fn invalidate_file_hash_verification(&mut self) {
+        self.file_hash_generation = self.file_hash_generation.wrapping_add(1);
+        self.file_hash_verification = None;
+    }
+
+    pub(super) fn file_hash_is_directory(&self) -> bool {
+        self.current_dto().is_some_and(|dto| dto.is_directory)
     }
 
     /// 任务切换或行内 `fileHash` 算法变化时重置算法选择；随后检查是否需要「打开即计算」。
     pub(super) fn sync_file_hash(&mut self, cx: &mut Context<Self>) {
-        let stored = self.stored_file_hash();
+        let Some(row) = self.store.get(&RowKey::Local(self.task_id.clone())) else {
+            return;
+        };
+        let stored = row.file_hash.clone();
+        let completion = file_hash_computable(&row).then_some(row.completed_at_secs);
+        drop(row);
+        if self.file_hash_completion != completion {
+            self.file_hash_completion = completion;
+            self.file_hash_pending = false;
+            self.invalidate_file_hash_verification();
+        }
         let task_changed = self.file_hash_task.as_deref() != Some(self.task_id.as_str());
         if task_changed {
             self.file_hash_copied = 0;
         }
         let noted = self.file_hash_noted.as_deref().unwrap_or("");
-        if task_changed || file_hash_algorithm(noted) != file_hash_algorithm(&stored) {
+        if task_changed
+            || (self.file_hash_expected.read(cx).value().trim().is_empty()
+                && file_hash_algorithm(noted) != file_hash_algorithm(&stored))
+        {
             self.file_hash_algorithm = file_hash_algorithm(&stored)
                 .unwrap_or(DEFAULT_HASH_ALGORITHM)
                 .to_owned();
@@ -92,6 +140,8 @@ impl TaskDetailView {
     fn schedule_auto_file_hash(&mut self, cx: &mut Context<Self>) {
         if file_hash_inflight(cx, &self.task_id)
             || self.file_hash_auto.as_deref() == Some(&self.task_id)
+            || self.file_hash_is_directory()
+            || !self.file_hash_expected.read(cx).value().trim().is_empty()
         {
             return;
         }
@@ -106,15 +156,19 @@ impl TaskDetailView {
         self.file_hash_auto = Some(self.task_id.clone());
         self.file_hash_pending = true;
         let task_id = self.task_id.clone();
+        let generation = self.file_hash_generation;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(AUTO_FILE_HASH_DELAY).await;
             let Ok(()) = this.update(cx, |this, cx| {
-                if this.task_id != task_id {
+                if this.task_id != task_id
+                    || this.file_hash_generation != generation
+                    || !this.file_hash_pending
+                {
                     return;
                 }
                 this.file_hash_pending = false;
                 if this.stored_file_hash().is_empty() {
-                    this.compute_file_hash(None, cx);
+                    this.compute_file_hash(None, None, cx);
                 }
                 cx.notify();
             }) else {
@@ -153,7 +207,10 @@ impl TaskDetailView {
                 .current_dto()
                 .map(|dto| dto.checksum.as_str())
                 .unwrap_or("");
-            let matched = file_hash_matches_checksum(recorded, checksum);
+            let matched = (self.file_hash_expected.read(cx).value().trim().is_empty()
+                && !row.file_missing)
+                .then(|| file_hash_matches_checksum(recorded, checksum))
+                .flatten();
             let full = SharedString::from(hex.to_owned());
             let tip = full.clone();
             h_flex()
@@ -179,13 +236,13 @@ impl TaskDetailView {
                         (
                             FluxIcon::CircleCheck,
                             extended.colors.success,
-                            self.t(cx, "fileHashMatch"),
+                            self.t(cx, "fileHashRecordedMatch"),
                         )
                     } else {
                         (
                             FluxIcon::CircleAlert,
                             tokens.colors.destructive,
-                            self.t(cx, "fileHashMismatch"),
+                            self.t(cx, "fileHashRecordedMismatch"),
                         )
                     };
                     this.child(
@@ -209,11 +266,81 @@ impl TaskDetailView {
                 .control(cx)
                 .label(self.t(cx, "fileHashCompute"))
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.compute_file_hash(Some(window.window_handle()), cx);
+                    this.compute_file_hash(None, Some(window.window_handle()), cx);
                 }))
                 .into_any_element()
         };
-        detail_row(label, value, cx).into_any_element()
+        v_flex()
+            .child(detail_row(label, value, cx))
+            .child(self.render_file_hash_verification(row, inflight, cx))
+            .into_any_element()
+    }
+
+    fn render_file_hash_verification(
+        &self,
+        row: &DownloadTaskView,
+        inflight: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expected = self.file_hash_expected.read(cx).value();
+        let expected = expected.trim();
+        let algorithm = self.file_hash_algorithm.as_str();
+        let valid = is_expected_hash(algorithm, expected);
+        let theme = active_theme(cx);
+        let tokens = theme.tokens();
+        let spacing = tokens.spacing.sm;
+        let muted = tokens.colors.muted_foreground;
+        let destructive = theme.tokens().colors.destructive;
+        let success = theme.extended().colors.success;
+        let body = h_flex()
+            .gap(spacing)
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.file_hash_expected)
+                        .control(cx)
+                        .w_full()
+                        .disabled(row.file_missing),
+                ),
+            )
+            .child(
+                Button::new("detail-file-hash-verify")
+                    .outline()
+                    .control(cx)
+                    .label(self.t(cx, "fileHashVerify"))
+                    .disabled(!valid || inflight || row.file_missing)
+                    .on_click(cx.listener(|this, _, _, cx| this.verify_file_hash(cx))),
+            );
+        let status = if row.file_missing {
+            Some((self.t(cx, "fileHashVerificationUnavailable"), destructive))
+        } else if !expected.is_empty()
+            && !valid
+            && let Some(length) = expected_hash_length(algorithm)
+        {
+            let hint = self.translator.read(cx).text_with(
+                "fileHashExpectedInvalid",
+                &[("length", &length.to_string())],
+            );
+            Some((hint.into(), muted))
+        } else if !inflight {
+            match &self.file_hash_verification {
+                Some(Ok(true)) => Some((self.t(cx, "fileHashMatch"), success)),
+                Some(Ok(false)) => Some((self.t(cx, "fileHashMismatch"), destructive)),
+                Some(Err(error)) => Some((error.clone(), destructive)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        detail_row(
+            self.t(cx, "fileHashExpected"),
+            v_flex()
+                .child(body)
+                .when_some(status, |this, (label, color)| {
+                    this.child(field_hint(label, cx).text_color(color))
+                }),
+            cx,
+        )
+        .into_any_element()
     }
 
     fn file_hash_copy_button(&self, hex: SharedString, cx: &mut Context<Self>) -> Button {
@@ -283,10 +410,13 @@ impl TaskDetailView {
                                     return;
                                 }
                                 this.file_hash_algorithm = value.to_string();
+                                this.invalidate_file_hash_verification();
                                 cx.notify();
                                 let recorded = this.stored_file_hash();
-                                if file_hash_algorithm(&recorded) != Some(value.as_ref()) {
-                                    this.compute_file_hash(Some(window.window_handle()), cx);
+                                if this.file_hash_expected.read(cx).value().trim().is_empty()
+                                    && file_hash_algorithm(&recorded) != Some(value.as_ref())
+                                {
+                                    this.compute_file_hash(None, Some(window.window_handle()), cx);
                                 }
                             }) else {
                                 // 视图已释放，结束这次选择。
@@ -307,16 +437,28 @@ impl TaskDetailView {
         self.flash_copied(cx, |this| &mut this.file_hash_copied);
     }
 
-    /// 发起一次计算。`notify` = 失败通知推到的窗口；`None`（打开即计算）不弹通知，
-    /// 失败后值位回落为「计算」按钮。
-    fn compute_file_hash(&mut self, notify: Option<AnyWindowHandle>, cx: &mut Context<Self>) {
+    fn verify_file_hash(&mut self, cx: &mut Context<Self>) {
+        let value = self.file_hash_expected.read(cx).value();
+        let hex = value.trim();
+        if is_expected_hash(&self.file_hash_algorithm, hex) {
+            self.compute_file_hash(Some(hex.to_owned()), None, cx);
+        }
+    }
+
+    /// Automatic calculation is quiet; manual calculation can notify. Verification is inline.
+    fn compute_file_hash(
+        &mut self,
+        expected_hex: Option<String>,
+        notify: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
         if file_hash_inflight(cx, &self.task_id) {
             return;
         }
         let Some(row) = self.store.get(&RowKey::Local(self.task_id.clone())) else {
             return;
         };
-        if !file_hash_computable(&row) {
+        if !file_hash_computable(&row) || self.file_hash_is_directory() {
             return;
         }
         let task_id = self.task_id.clone();
@@ -327,22 +469,54 @@ impl TaskDetailView {
         } else {
             DEFAULT_HASH_ALGORITHM.to_owned()
         };
+        self.invalidate_file_hash_verification();
+        let generation = self.file_hash_generation;
+        let verifying = expected_hex.is_some();
+        let entity_id = cx.entity_id();
         cx.default_global::<FileHashInflight>()
             .0
-            .insert(task_id.clone());
+            .insert(task_id.clone(), entity_id);
 
         let future = self.port.execute(DownloadsCommand::HashTask {
             task_id: task_id.clone(),
             algorithm,
+            expected_hex,
         });
         let translator = self.translator.clone();
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             let result = future.await;
             // 成功不回写：daemon 写回后先发布任务行（TaskChanged）再回执，行内哈希随之更新。
             // 视图已释放（详情已关闭）也要撤掉在途标记，其它详情视图随全局通知重绘。
             cx.update(|cx| {
                 cx.default_global::<FileHashInflight>().0.remove(&task_id);
             });
+            if verifying {
+                let Ok(()) = this.update(cx, |this, cx| {
+                    if this.file_hash_generation != generation {
+                        return;
+                    }
+                    let translator = translator.read(cx);
+                    let unavailable = || {
+                        SharedString::from(
+                            translator
+                                .text("fileHashVerificationUnavailable")
+                                .to_owned(),
+                        )
+                    };
+                    this.file_hash_verification = Some(match result {
+                        Ok(DownloadsResult::TaskHash(result)) => {
+                            result.matches.ok_or_else(unavailable)
+                        }
+                        Err(error) => Err(hash_failure_text(translator, &name, &error).0),
+                        Ok(_) => Err(unavailable()),
+                    });
+                    cx.notify();
+                }) else {
+                    // The verification's detail view has closed.
+                    return;
+                };
+                return;
+            }
             let Some(handle) = notify else {
                 return;
             };
@@ -390,17 +564,45 @@ fn hash_notification(
 }
 
 fn hash_failure_notice(translator: &Translator, name: &str, error: &RpcErrorData) -> Notification {
+    let (text, busy) = hash_failure_text(translator, name, error);
+    if busy {
+        toast::warning(text)
+    } else {
+        toast::error(text)
+    }
+}
+
+fn hash_failure_text(
+    translator: &Translator,
+    name: &str,
+    error: &RpcErrorData,
+) -> (SharedString, bool) {
     if error.code == ApplicationErrorCode::Conflict {
         if error.reason == Some(ErrorReason::TaskStateConflict) {
-            return toast::error(translator.text_with("fileHashChanged", &[("name", name)]));
+            return (
+                translator
+                    .text_with("fileHashChanged", &[("name", name)])
+                    .into(),
+                false,
+            );
         }
         if error.reason.is_none() {
-            return toast::warning(translator.text_with("fileHashBusy", &[("name", name)]));
+            return (
+                translator
+                    .text_with("fileHashBusy", &[("name", name)])
+                    .into(),
+                true,
+            );
         }
     }
     let detail = error_text(translator, error);
-    toast::error(translator.text_with(
-        "fileHashFailed",
-        &[("name", name), ("error", detail.as_str())],
-    ))
+    (
+        translator
+            .text_with(
+                "fileHashFailed",
+                &[("name", name), ("error", detail.as_str())],
+            )
+            .into(),
+        false,
+    )
 }
