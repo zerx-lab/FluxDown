@@ -1034,6 +1034,36 @@ jobs:
             echo "::error::missing shared libraries"; exit 1
           fi
 
+      # 统信 UOS / deepin 商店包：info / control 只接受纯数字版本，预发布不产出。
+      - name: Package UOS store deb
+        if: ${{ !contains(needs.changes.outputs.version, '-') }}
+        env:
+          VERSION: ${{ needs.changes.outputs.version }}
+          BIN_DIR: target/release
+          OUT_DIR: build/installer
+        run: packaging/uos/build_deb.sh
+
+      # 商店包与官方包互斥（Conflicts: fluxdown）：先卸载官方包，再验证商店布局与动态库。
+      - name: Verify UOS deb install layout
+        if: ${{ !contains(needs.changes.outputs.version, '-') }}
+        run: |
+          sudo apt-get remove -y fluxdown
+          sudo apt-get install -y ./build/installer/FluxDown-*-uos-x64.deb
+          app=/opt/apps/com.fluxdown.app
+          for bin in fluxdown-desktop fluxdown-agent fluxdownd fluxdown_nmh; do test -x "$app/files/bin/$bin"; done
+          python3 -m json.tool "$app/info" >/dev/null
+          desktop-file-validate "$app/entries/applications/com.fluxdown.app.desktop"
+          test -f "$app/entries/icons/hicolor/scalable/apps/com.fluxdown.app.svg"
+          if dpkg-deb --ctrl-tarfile build/installer/FluxDown-*-uos-x64.deb | tar -t | grep -E 'preinst|postinst|prerm|postrm'; then
+            echo "::error::UOS store package must not ship maintainer scripts"; exit 1
+          fi
+          if dpkg -L com.fluxdown.app | grep -v -E '^/(\.|opt|opt/apps|opt/apps/com\.fluxdown\.app(/.*)?)$'; then
+            echo "::error::UOS store package installs outside /opt/apps/com.fluxdown.app"; exit 1
+          fi
+          if ldd "$app/files/bin/fluxdown-desktop" "$app/files/bin/fluxdown-agent" "$app/files/bin/fluxdownd" | grep "not found"; then
+            echo "::error::missing shared libraries"; exit 1
+          fi
+
       - name: Upload Linux AppImage artifact
         uses: actions/upload-artifact@v4
         with:
@@ -1059,6 +1089,16 @@ jobs:
           retention-days: 14
           name: linux-arch
           path: build/installer/FluxDown-*-linux-x64.pkg.tar.zst
+          if-no-files-found: error
+
+      - name: Upload Linux UOS deb artifact
+        if: ${{ !contains(needs.changes.outputs.version, '-') }}
+        uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          retention-days: 14
+          name: linux-uos-deb
+          path: build/installer/FluxDown-*-uos-x64.deb
           if-no-files-found: error
 
       - name: Upload Linux portable artifact

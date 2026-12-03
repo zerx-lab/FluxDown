@@ -169,6 +169,7 @@ function classify(name: string, t: T): { group: string; sub: string } {
   if (n.endsWith(".pkg")) return { group: "macOS", sub: `${macArch} ${t.asset.pkg}`.trim() };
   if (/-macos-(x64|arm64)\.tar\.gz$/.test(n)) return { group: "macOS", sub: `${macArch} ${t.asset.archive}` };
   if (n.endsWith(".appimage")) return { group: "Linux", sub: "AppImage x64" };
+  if (n.endsWith("-uos-x64.deb")) return { group: "Linux", sub: "UOS / deepin x64" };
   if (n.endsWith(".deb")) return { group: "Linux", sub: "Debian / Ubuntu" };
   if (n.endsWith(".pkg.tar.zst")) return { group: "Linux", sub: "Arch Linux" };
   if (n.endsWith(".rpm")) return { group: "Linux", sub: t.asset.rpm };
