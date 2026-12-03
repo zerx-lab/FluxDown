@@ -341,6 +341,8 @@ pub(crate) enum VisibleRow {
         count: usize,
         collapsed: bool,
     },
+    /// 已删除任务的替身行：扫除动画期间占住原位（见 `task_table_dissolve.rs`），不可交互。
+    Ghost(dissolve::GhostRow),
 }
 
 /// 分组计算结果。
@@ -2110,7 +2112,8 @@ impl DownloadTableDelegate {
                 ),
                 VisibleRow::Member { .. }
                 | VisibleRow::GroupDir { .. }
-                | VisibleRow::GroupHeader { .. } => (None, &[]),
+                | VisibleRow::GroupHeader { .. }
+                | VisibleRow::Ghost(_) => (None, &[]),
             };
             single.into_iter().chain(members.iter().copied())
         })
@@ -2442,7 +2445,9 @@ impl DownloadTableDelegate {
                         group_hit = Some(ix);
                     }
                 }
-                VisibleRow::GroupDir { .. } | VisibleRow::GroupHeader { .. } => {}
+                VisibleRow::GroupDir { .. }
+                | VisibleRow::GroupHeader { .. }
+                | VisibleRow::Ghost(_) => {}
             }
         }
         group_hit
@@ -2580,9 +2585,10 @@ impl DownloadTableDelegate {
             VisibleRow::Task(id) | VisibleRow::Member { id, .. } => {
                 self.store.row(*id).map(|row| row.key.clone())
             }
-            VisibleRow::Group(_) | VisibleRow::GroupDir { .. } | VisibleRow::GroupHeader { .. } => {
-                None
-            }
+            VisibleRow::Group(_)
+            | VisibleRow::GroupDir { .. }
+            | VisibleRow::GroupHeader { .. }
+            | VisibleRow::Ghost(_) => None,
         }
     }
 
@@ -3973,6 +3979,7 @@ impl DownloadTableDelegate {
                 return self.render_group_tr(row_ix, group, cx);
             }
             Some(VisibleRow::GroupDir { .. }) => return self.render_group_dir_tr(row_ix, cx),
+            Some(VisibleRow::Ghost(_)) => return self.render_ghost_tr(row_ix, cx),
             Some(VisibleRow::GroupHeader {
                 key,
                 label,
@@ -4021,7 +4028,10 @@ impl DownloadTableDelegate {
             .h(row_height)
             .group(ROW_GROUP)
             .relative()
-            .when(pending, |this| this.opacity(PENDING_DELETE_OPACITY))
+            // 正在扫除的行保持原样，等着被前沿抹去。
+            .when(pending && !self.dissolving(&key), |this| {
+                this.opacity(PENDING_DELETE_OPACITY)
+            })
             // 覆盖 DataTable 自带的满宽悬浮底色，两种状态共用内缩背景。
             .child(div().absolute().inset_0().bg(theme.tokens().colors.surface))
             .child(
@@ -4332,6 +4342,10 @@ impl TableDelegate for DownloadTableDelegate {
                 return self.render_group_dir_td(row_ix, col_ix, cx);
             }
             Some(VisibleRow::GroupHeader { .. }) => return div().into_any_element(),
+            Some(VisibleRow::Ghost(ghost)) => {
+                let ghost = ghost.clone();
+                return self.render_ghost_td(col_ix, &ghost, window, cx);
+            }
             None => return div().into_any_element(),
         };
         let Some(task) = self.store.row(id) else {
@@ -4423,7 +4437,10 @@ impl TableDelegate for DownloadTableDelegate {
                 }
                 self.task_context_menu(menu, active_theme(cx).tokens().colors.destructive)
             }
-            Some(VisibleRow::GroupDir { .. } | VisibleRow::GroupHeader { .. }) | None => menu,
+            Some(
+                VisibleRow::GroupDir { .. } | VisibleRow::GroupHeader { .. } | VisibleRow::Ghost(_),
+            )
+            | None => menu,
         }
     }
 }
@@ -5372,6 +5389,18 @@ impl DownloadView {
     ) {
         // 本地多任务删除走分块 + 进度 + 取消的专用路径；单任务删除与远程删除保持原路径。
         let (deletions, commands) = split_local_deletes(commands, MIN_BATCH_DELETE);
+        let deleting = !deletions.is_empty()
+            || commands.iter().any(|command| {
+                matches!(
+                    command,
+                    DownloadsCommand::Delete { .. } | DownloadsCommand::DeleteMany { .. }
+                )
+            });
+        if deleting && self.table_state.read(cx).right_clicked_row().is_some() {
+            // 右键菜单删除后 DataTable 的右键高亮框按行号留着，会落到补位上来的下一行上。
+            self.table_state
+                .update(cx, |table, cx| table.set_right_clicked_row(None, cx));
+        }
         for request in deletions {
             self.start_deletion(request, cx);
         }
@@ -6543,10 +6572,11 @@ mod tests {
         restart(&mut win, Instant::now() + Duration::from_secs(3600));
         assert_eq!(click(&mut win, 2), [keys[2].clone()]);
 
-        // 空档收拢完：同一位置换成再下一行。
+        // 扫完：替身行换成空档（帧外推进），再让空档收拢完；同一位置换成再下一行。
         let past = Instant::now()
             .checked_sub(Duration::from_secs(10))
             .expect("past instant");
+        restart(&mut win, past);
         restart(&mut win, past);
         assert_eq!(click(&mut win, 2), [keys[3].clone()]);
         Ok(())
