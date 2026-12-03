@@ -116,7 +116,7 @@ describe("option building", () => {
 
   test("compat prefers H.264 + AAC MP4 at the same height and pairs the original-language track", () => {
     const options = buildOptions(formats, "compat", "Title");
-    expect(options.map((o) => o.label)).toEqual(["2160p · AV1 · MP4", "1080p · H.264 · MP4", "720p · H.264 · MP4", "仅音频 · AAC · M4A"]);
+    expect(options.map((o) => o.label)).toEqual(["2160p · AV1", "1080p · H.264", "720p · H.264", "仅音频 · AAC · M4A"]);
     expect(options[1]!.video.itag).toBe(137);
     expect(options[1]!.audio?.itag).toBe(141);
     expect(options[2]).toMatchObject({ audio: null, fileName: "Title.mp4" });

@@ -5195,6 +5195,7 @@ impl DownloadManager {
         let second_stage = !req.resolver_item.is_empty();
         let subject_url = req.url.clone();
         let (plan, routes) = routing;
+        let db = self.db.clone();
         handle.spawn(async move {
             let mut identity = identity;
             // 多插件冲突待选：首次 resolve 前定案（站点默认 / 无人值守回退 / 询问用户），
@@ -5279,6 +5280,12 @@ impl DownloadManager {
                 return;
             }
             if let Ok(Some(res)) = &mut result
+                && (!res.variants.is_empty() || res.audio_url.is_some())
+            {
+                let container = crate::media_output::OutputPlan::load(&db).await.container;
+                resolve_route::align_output_container(res, &container);
+            }
+            if let Ok(Some(res)) = &mut result
                 && !res.variants.is_empty()
             {
                 if second_stage || unattended {
@@ -5310,7 +5317,11 @@ impl DownloadManager {
                     } => r,
                     _ = cancel.cancelled() => return,
                 };
-                result = replacement.and_then(|res| {
+                let container = crate::media_output::OutputPlan::load(&db).await.container;
+                result = replacement.and_then(|mut res| {
+                    if let Some(res) = &mut res {
+                        resolve_route::align_output_container(res, &container);
+                    }
                     resolve_route::accept_retry(
                         &subject_url, res, choice.as_ref(), protocol, &routes.overrides,
                     )
