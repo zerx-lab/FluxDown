@@ -185,6 +185,7 @@ impl OutputPlan {
 
 /// 需要引擎合并 / 转封装的媒体在全局设置 `container` 下的产物扩展名。`auto` / `original`
 /// 取决于码流，下载前无法确定，返回 `None`；插件 `remux` 阶段仍可在收尾时改写。
+#[cfg(feature = "plugins")]
 pub(crate) fn predicted_ext(container: &str) -> Option<&'static str> {
     match OutputPlan::global(container).container.as_str() {
         "mp4" => Some("mp4"),
