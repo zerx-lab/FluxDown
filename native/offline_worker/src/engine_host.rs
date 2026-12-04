@@ -62,6 +62,14 @@ enum Command {
         task_id: String,
         reply: oneshot::Sender<Result<(), HostError>>,
     },
+    Pause {
+        task_id: String,
+        reply: oneshot::Sender<()>,
+    },
+    Resume {
+        task_id: String,
+        reply: oneshot::Sender<()>,
+    },
     Shutdown {
         ack: oneshot::Sender<()>,
     },
@@ -234,6 +242,39 @@ impl EngineHost {
         rx.await.map_err(|_| HostError::Closed)?
     }
 
+    /// 暂停任务（引擎停止写盘，已落盘的数据与 BT 会话保留）；返回时暂停请求已交给引擎。
+    /// 用于账本暂时放不下 BT 任务的整盘占用时让引擎先停手，见 [`crate::fetch`]。
+    ///
+    /// # Errors
+    /// actor 已退出。
+    pub async fn pause(&self, task_id: &str) -> Result<(), HostError> {
+        let (reply, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Pause {
+                task_id: task_id.to_owned(),
+                reply,
+            })
+            .await
+            .map_err(|_| HostError::Closed)?;
+        rx.await.map_err(|_| HostError::Closed)
+    }
+
+    /// 恢复 [`Self::pause`] 暂停的任务。
+    ///
+    /// # Errors
+    /// actor 已退出。
+    pub async fn resume(&self, task_id: &str) -> Result<(), HostError> {
+        let (reply, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Resume {
+                task_id: task_id.to_owned(),
+                reply,
+            })
+            .await
+            .map_err(|_| HostError::Closed)?;
+        rx.await.map_err(|_| HostError::Closed)
+    }
+
     /// 暂停全部任务并关闭引擎（进程退出前调用）。
     pub async fn shutdown(&self) {
         let (ack, rx) = oneshot::channel();
@@ -285,6 +326,18 @@ async fn run_actor(
                         .map_err(|error| HostError::Delete(error.to_string()));
                     if reply.send(outcome).is_err() {
                         tracing::debug!("remove_task caller went away");
+                    }
+                }
+                Some(Command::Pause { task_id, reply }) => {
+                    engine.manager.pause_task(&task_id).await;
+                    if reply.send(()).is_err() {
+                        tracing::debug!("pause_task caller went away");
+                    }
+                }
+                Some(Command::Resume { task_id, reply }) => {
+                    engine.manager.resume_task(&task_id).await;
+                    if reply.send(()).is_err() {
+                        tracing::debug!("resume_task caller went away");
                     }
                 }
                 Some(Command::Shutdown { ack }) => {

@@ -13,11 +13,13 @@ use ed25519_dalek::Signer as _;
 use fluxdown_offline_worker::config::load_node_state;
 use fluxdown_offline_worker::worker::Exit;
 use ipnet::IpNet;
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use fake_node::{FakeNode, wait_until};
-use harness::{release_key, sample_bytes, start_worker};
+use fake_node::{
+    Corruption, FakeNode, QUIRK_BAD_RANGE, QUIRK_ETAG_FLIPS, QUIRK_THROTTLE_ONCE, wait_until,
+};
+use harness::{MIB, Tuning, release_key, sample_bytes, start_worker, start_worker_tuned};
 
 fn loopback() -> Vec<IpNet> {
     vec!["127.0.0.0/8".parse().unwrap()]
@@ -48,9 +50,12 @@ async fn http_task_flows_from_join_to_complete() {
     let complete = node.inner.completes.lock().unwrap()[0].clone();
     assert_eq!(complete["taskId"], "task-1");
     assert_eq!(complete["leaseEpoch"], 1);
+    assert_eq!(complete["files"], json!([{"idx": 0, "size": source.len()}]));
+    // 探测请求（`Range: bytes=0-`）的响应开头直接用作第 1 片，不白白丢弃再取一遍：
+    // 来源站只收到探测和第 2 片这两个请求。
     assert_eq!(
-        complete["files"],
-        json!([{"idx": 0, "sha256": hex::encode(Sha256::digest(&source)), "size": source.len()}])
+        sorted_ranges(&node),
+        vec!["bytes=0-", "bytes=16777216-16781312"]
     );
 
     let progress = node.inner.progress.lock().unwrap().clone();
@@ -60,6 +65,11 @@ async fn http_task_flows_from_join_to_complete() {
         .collect();
     assert_eq!(registrations.len(), 1, "文件清单只登记一次");
     assert_eq!(registrations[0]["files"][0]["size"], source.len());
+    assert!(
+        registrations[0]["files"][0].get("validator").is_none(),
+        "来源没有 ETag / Last-Modified 时登记不带 validator: {}",
+        registrations[0]
+    );
     let reported: Vec<u64> = progress
         .iter()
         .filter_map(|p| p["parts"].as_array())
@@ -277,8 +287,8 @@ async fn fully_done_lease_completes_without_downloading_or_uploading() {
         "name": "file.bin",
         "source": {"kind": "http", "url": node.source_url()},
         "files": [
-            {"idx": 0, "path": "file.bin", "size": 1024, "done": true, "doneParts": []},
-            {"idx": 1, "path": "empty.bin", "size": 0, "done": true, "doneParts": []},
+            {"idx": 0, "path": "file.bin", "size": 1024, "done": true, "doneParts": [1]},
+            {"idx": 1, "path": "empty.bin", "size": 0, "done": true, "doneParts": [1]},
         ],
     }));
     let worker = start_worker(&node, loopback());
@@ -290,7 +300,7 @@ async fn fully_done_lease_completes_without_downloading_or_uploading() {
     let complete = node.inner.completes.lock().unwrap()[0].clone();
     assert_eq!(complete["taskId"], "task-done");
     assert_eq!(complete["leaseEpoch"], 4);
-    assert_eq!(complete["files"], json!([]), "done 文件不再带摘要");
+    assert_eq!(complete["files"], json!([]), "done 文件不进 complete");
     assert_eq!(node.inner.source_gets.load(Ordering::SeqCst), 0);
     assert!(node.inner.sign_requests.lock().unwrap().is_empty());
     assert!(node.inner.puts.lock().unwrap().is_empty());
@@ -318,7 +328,11 @@ async fn lease_part_bytes_decides_the_part_split() {
             "doneParts": [],
         }],
     }));
-    let worker = start_worker(&node, loopback());
+    let tuning = Tuning {
+        server_part_floor: Some(8 * MIB),
+        ..Tuning::default()
+    };
+    let worker = start_worker_tuned(&node, loopback(), tuning);
 
     wait_until("complete", 90, || {
         !node.inner.completes.lock().unwrap().is_empty()
@@ -423,5 +437,597 @@ async fn domain_probes_are_run_and_reported() {
     assert_eq!(results[1]["ok"], false);
     assert_eq!(results[1]["statusCode"], 404);
     assert_eq!(node.inner.bad_signatures.load(Ordering::SeqCst), 0);
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 取源站收到的 Range 头（并发取片，到达顺序不定，排序后比较）。
+fn sorted_ranges(node: &FakeNode) -> Vec<String> {
+    let mut ranges: Vec<String> = node
+        .inner
+        .source_log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|request| request.range.clone())
+        .collect();
+    ranges.sort();
+    ranges
+}
+
+/// 对象存储里收到的全部分片按片号拼起来。
+fn uploaded(node: &FakeNode) -> Vec<u8> {
+    node.inner
+        .puts
+        .lock()
+        .unwrap()
+        .values()
+        .flatten()
+        .copied()
+        .collect()
+}
+
+async fn wait_complete(node: &FakeNode) {
+    wait_until("complete", 90, || {
+        !node.inner.completes.lock().unwrap().is_empty()
+    })
+    .await;
+}
+
+async fn wait_fail(node: &FakeNode) -> Value {
+    wait_until("fail", 90, || !node.inner.fails.lock().unwrap().is_empty()).await;
+    node.inner.fails.lock().unwrap()[0].clone()
+}
+
+fn mib(count: u64) -> usize {
+    usize::try_from(count * MIB).unwrap()
+}
+
+/// 文件（13 MiB）比账本（3 MiB）大得多：Range 模式按分片取、先预留再请求、传完即删，
+/// 本地盘上的暂存占用峰值始终不超过账本容量，且每个分片请求都带 `If-Range` 校验器。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_larger_than_the_ledger_is_relayed_through_a_bounded_window() {
+    let source = sample_bytes(mib(12) + 123);
+    let node = FakeNode::start(source.clone()).await;
+    node.inner.put_delay_ms.store(25, Ordering::SeqCst);
+    node.queue_fetch("task-window", &node.source_url_of("ranged.bin"));
+    let capacity = 3 * MIB;
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(capacity));
+    let watch = worker.watch_staged();
+
+    wait_complete(&node).await;
+    let peak = watch.finish().await;
+
+    assert!(
+        uploaded(&node) == source,
+        "上传的分片拼起来必须与来源逐字节一致"
+    );
+    assert_eq!(node.inner.puts.lock().unwrap().len(), 13);
+    assert!(peak > 0, "采样器必须看到过暂存文件");
+    assert!(
+        peak <= capacity,
+        "本地暂存占用峰值 {peak} 超过账本容量 {capacity}"
+    );
+    let complete = node.inner.completes.lock().unwrap()[0].clone();
+    assert_eq!(complete["files"], json!([{"idx": 0, "size": source.len()}]));
+    assert!(node.inner.fails.lock().unwrap().is_empty());
+
+    let log = node.inner.source_log.lock().unwrap().clone();
+    assert_eq!(log[0].range.as_deref(), Some("bytes=0-"));
+    assert_eq!(log[0].if_range, None, "探测请求还没有校验器");
+    for request in &log[1..] {
+        assert_eq!(request.if_range.as_deref(), Some("\"v1\""), "{request:?}");
+        assert!(
+            request
+                .range
+                .as_deref()
+                .is_some_and(|range| range.starts_with("bytes=") && !range.ends_with('-')),
+            "{request:?}"
+        );
+    }
+    let tasks_dir = worker.tasks_dir();
+    wait_until("task dir cleaned", 20, || {
+        std::fs::read_dir(&tasks_dir).is_ok_and(|mut entries| entries.next().is_none())
+    })
+    .await;
+    wait_until("ledger returned", 20, || worker.ledger.is_idle()).await;
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 不支持 Range（200 + Content-Length）：只开一条连接顺序读，下一片拿到账本预留之前不读 socket，
+/// 本地占用同样不超过账本容量。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_without_range_support_is_read_sequentially_through_the_window() {
+    let source = sample_bytes(mib(6) + 7);
+    let node = FakeNode::start(source.clone()).await;
+    node.inner.put_delay_ms.store(25, Ordering::SeqCst);
+    node.queue_fetch("task-seq", &node.source_url_of("plain.bin"));
+    let capacity = 3 * MIB;
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(capacity));
+    let watch = worker.watch_staged();
+
+    wait_complete(&node).await;
+    let peak = watch.finish().await;
+
+    assert!(
+        uploaded(&node) == source,
+        "上传的分片拼起来必须与来源逐字节一致"
+    );
+    assert_eq!(node.inner.puts.lock().unwrap().len(), 7);
+    assert!(peak > 0 && peak <= capacity, "峰值 {peak}，账本 {capacity}");
+    let log = node.inner.source_log.lock().unwrap().clone();
+    assert_eq!(log.len(), 1, "顺序模式只有探测这一条连接: {log:?}");
+    assert_eq!(log[0].path, "plain.bin");
+    let complete = node.inner.completes.lock().unwrap()[0].clone();
+    assert_eq!(complete["files"], json!([{"idx": 0, "size": source.len()}]));
+    assert!(node.inner.fails.lock().unwrap().is_empty());
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 没有长度（chunked）的来源：先流式写本地缓冲、读完才知道大小，再登记并按片上传。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_without_length_is_buffered_then_registered_and_uploaded() {
+    let source = sample_bytes(mib(3) + 17);
+    let node = FakeNode::start(source.clone()).await;
+    node.queue_fetch("task-chunked", &node.source_url_of("chunked.bin"));
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(8 * MIB));
+
+    wait_complete(&node).await;
+
+    assert!(
+        uploaded(&node) == source,
+        "上传的分片拼起来必须与来源逐字节一致"
+    );
+    assert_eq!(node.inner.puts.lock().unwrap().len(), 4);
+    let progress = node.inner.progress.lock().unwrap().clone();
+    let registrations: Vec<_> = progress
+        .iter()
+        .filter(|p| p.get("files").is_some())
+        .collect();
+    assert_eq!(registrations.len(), 1);
+    assert_eq!(registrations[0]["files"][0]["size"], source.len());
+    assert_eq!(registrations[0]["bytesTotal"], source.len());
+    let complete = node.inner.completes.lock().unwrap()[0].clone();
+    assert_eq!(complete["files"], json!([{"idx": 0, "size": source.len()}]));
+    assert!(node.inner.fails.lock().unwrap().is_empty());
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 没有长度的来源比账本还大：本地缓冲放不下，不可重试的 `unknown_size_too_large`，且从未登记。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_without_length_larger_than_the_ledger_fails_without_registering() {
+    let node = FakeNode::start(sample_bytes(mib(5))).await;
+    node.queue_fetch("task-unknown-big", &node.source_url_of("chunked.bin"));
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(3 * MIB));
+
+    let fail = wait_fail(&node).await;
+    assert_eq!(fail["code"], "unknown_size_too_large", "{fail}");
+    assert_eq!(fail["retryable"], false);
+    assert!(
+        fail["message"].as_str().unwrap().contains("已读取"),
+        "消息要写出已读字节: {fail}"
+    );
+    let progress = node.inner.progress.lock().unwrap().clone();
+    assert!(progress.iter().all(|p| p.get("files").is_none()));
+    assert!(node.inner.puts.lock().unwrap().is_empty());
+    assert!(node.inner.completes.lock().unwrap().is_empty());
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 取到一半来源的 ETag 变了（`If-Range` 不再匹配、来源回 200 全量）：不可重试的 `source_changed`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn etag_change_mid_transfer_fails_as_source_changed() {
+    let node = FakeNode::start(sample_bytes(mib(3) + 5)).await;
+    node.inner.quirk.store(QUIRK_ETAG_FLIPS, Ordering::SeqCst);
+    node.queue_fetch("task-etag", &node.source_url_of("ranged.bin"));
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(8 * MIB));
+
+    let fail = wait_fail(&node).await;
+    assert_eq!(fail["code"], "source_changed", "{fail}");
+    assert_eq!(fail["retryable"], false);
+    assert!(node.inner.completes.lock().unwrap().is_empty());
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 来源对分片请求回的 `Content-Range` 与请求对不上：可重试的 `source_range_invalid`（换节点也许能好）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mismatched_content_range_fails_as_source_range_invalid() {
+    let node = FakeNode::start(sample_bytes(mib(3) + 5)).await;
+    node.inner.quirk.store(QUIRK_BAD_RANGE, Ordering::SeqCst);
+    node.queue_fetch("task-badrange", &node.source_url_of("ranged.bin"));
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(8 * MIB));
+
+    let fail = wait_fail(&node).await;
+    assert_eq!(fail["code"], "source_range_invalid", "{fail}");
+    assert_eq!(fail["retryable"], true);
+    assert!(node.inner.completes.lock().unwrap().is_empty());
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 来源回 503（限流）：退避后重试同一个分片，任务照常完成。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn throttled_part_request_is_retried() {
+    let source = sample_bytes(mib(4));
+    let node = FakeNode::start(source.clone()).await;
+    node.inner
+        .quirk
+        .store(QUIRK_THROTTLE_ONCE, Ordering::SeqCst);
+    node.queue_fetch("task-503", &node.source_url_of("ranged.bin"));
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(8 * MIB));
+
+    wait_complete(&node).await;
+    assert!(
+        uploaded(&node) == source,
+        "上传的分片拼起来必须与来源逐字节一致"
+    );
+    // 探测 + 第 2 / 3 / 4 片各一次 + 被限流的那次重试。
+    assert_eq!(node.inner.ranged_requests.load(Ordering::SeqCst), 5);
+    assert!(node.inner.fails.lock().unwrap().is_empty());
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 本地暂存文件在接收后被破坏（模拟本地盘损坏）：上传流哈希与接收哈希对不上，该片作废、
+/// 从来源重取并重传，最终上传的字节与来源一致。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupted_staged_part_is_refetched_and_reuploaded() {
+    let source = sample_bytes(mib(3) + 5);
+    let node = FakeNode::start(source.clone()).await;
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(8 * MIB));
+    *node.inner.corruption.lock().unwrap() = Some(Corruption {
+        tasks_dir: worker.tasks_dir(),
+        part: 2,
+        times: Some(1),
+    });
+    node.queue_fetch("task-corrupt-once", &node.source_url_of("ranged.bin"));
+
+    wait_complete(&node).await;
+    assert!(uploaded(&node) == source, "坏数据不能进对象存储");
+    let part_two = format!("bytes={}-{}", MIB, 2 * MIB - 1);
+    assert_eq!(
+        sorted_ranges(&node)
+            .iter()
+            .filter(|range| **range == part_two)
+            .count(),
+        2,
+        "第 2 片从来源取了两遍"
+    );
+    let signed_part_two = node
+        .inner
+        .sign_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request["parts"] == json!([2]))
+        .count();
+    assert_eq!(signed_part_two, 2);
+    assert!(node.inner.fails.lock().unwrap().is_empty());
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 同一任务里本地数据累计第 2 次对不上：不再重取，可重试的 `local_corruption`（换节点）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_local_corruption_fails_as_local_corruption() {
+    let node = FakeNode::start(sample_bytes(mib(3) + 5)).await;
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(8 * MIB));
+    *node.inner.corruption.lock().unwrap() = Some(Corruption {
+        tasks_dir: worker.tasks_dir(),
+        part: 2,
+        times: None,
+    });
+    node.queue_fetch("task-corrupt-always", &node.source_url_of("ranged.bin"));
+
+    let fail = wait_fail(&node).await;
+    assert_eq!(fail["code"], "local_corruption", "{fail}");
+    assert_eq!(fail["retryable"], true);
+    assert!(
+        !node.inner.puts.lock().unwrap().contains_key(&(0, 2)),
+        "坏数据不能进对象存储"
+    );
+    assert!(node.inner.completes.lock().unwrap().is_empty());
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 续租：租约里 `doneParts` 的分片完全不取、不签名、不上传，`complete` 照常带上整个文件的 `{idx, size}`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resumed_lease_fetches_and_uploads_only_the_missing_parts() {
+    let source = sample_bytes(mib(4));
+    let node = FakeNode::start(source.clone()).await;
+    node.queue_lease(json!({
+        "taskId": "task-resume",
+        "leaseEpoch": 3,
+        "leaseSecs": 90,
+        "mode": "fetch",
+        "name": "file.bin",
+        "source": {"kind": "http", "url": node.source_url_of("ranged.bin")},
+        "files": [{
+            "idx": 0,
+            "path": "file.bin",
+            "size": source.len(),
+            "partBytes": MIB,
+            "doneParts": [1, 2],
+        }],
+    }));
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(4 * MIB));
+
+    wait_complete(&node).await;
+    assert_eq!(
+        sorted_ranges(&node),
+        vec!["bytes=0-", "bytes=2097152-3145727", "bytes=3145728-4194303"],
+        "第 1、2 片不再请求"
+    );
+    let puts = node.inner.puts.lock().unwrap().clone();
+    assert_eq!(
+        puts.keys().copied().collect::<Vec<_>>(),
+        vec![(0, 3), (0, 4)]
+    );
+    let joined: Vec<u8> = puts.values().flatten().copied().collect();
+    assert!(joined == source[2 * mib(1)..], "只上传缺的两片");
+    for request in node.inner.sign_requests.lock().unwrap().iter() {
+        let numbers = request["parts"].as_array().unwrap();
+        assert!(
+            numbers.iter().all(|number| number == 3 || number == 4),
+            "{request}"
+        );
+    }
+    let progress = node.inner.progress.lock().unwrap().clone();
+    assert!(
+        progress.iter().all(|p| p.get("files").is_none()),
+        "续租不重复登记文件清单"
+    );
+    let complete = node.inner.completes.lock().unwrap()[0].clone();
+    assert_eq!(complete["files"], json!([{"idx": 0, "size": source.len()}]));
+    assert!(node.inner.fails.lock().unwrap().is_empty());
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 租约里每个分片都已在服务端落定、文件本身还没标 `done`（上一个节点在收尾前掉线）：
+/// 不碰来源、不签名，直接 `complete`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lease_with_every_part_done_completes_without_touching_the_source() {
+    let size = 16 * mib(1) + 4097;
+    let node = FakeNode::start(sample_bytes(1024)).await;
+    node.queue_lease(json!({
+        "taskId": "task-all-parts",
+        "leaseEpoch": 5,
+        "leaseSecs": 90,
+        "mode": "fetch",
+        "name": "file.bin",
+        "source": {"kind": "http", "url": node.source_url_of("ranged.bin")},
+        "files": [{
+            "idx": 0,
+            "path": "file.bin",
+            "size": size,
+            "partBytes": 8 * MIB,
+            "doneParts": [1, 2, 3],
+        }],
+    }));
+    let tuning = Tuning {
+        server_part_floor: Some(8 * MIB),
+        ..Tuning::default()
+    };
+    let worker = start_worker_tuned(&node, loopback(), tuning);
+
+    wait_complete(&node).await;
+    let complete = node.inner.completes.lock().unwrap()[0].clone();
+    assert_eq!(complete["files"], json!([{"idx": 0, "size": size}]));
+    assert!(node.inner.source_log.lock().unwrap().is_empty());
+    assert!(node.inner.sign_requests.lock().unwrap().is_empty());
+    assert!(node.inner.fails.lock().unwrap().is_empty());
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 续租时来源的大小与已登记的不一致：不可重试的 `source_changed`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resumed_lease_with_a_different_source_size_fails_as_source_changed() {
+    let node = FakeNode::start(sample_bytes(mib(3))).await;
+    node.queue_lease(json!({
+        "taskId": "task-resize",
+        "leaseEpoch": 2,
+        "leaseSecs": 90,
+        "mode": "fetch",
+        "name": "file.bin",
+        "source": {"kind": "http", "url": node.source_url_of("ranged.bin")},
+        "files": [{
+            "idx": 0,
+            "path": "file.bin",
+            "size": 4 * MIB,
+            "partBytes": MIB,
+            "doneParts": [1],
+        }],
+    }));
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(8 * MIB));
+
+    let fail = wait_fail(&node).await;
+    assert_eq!(fail["code"], "source_changed", "{fail}");
+    assert_eq!(fail["retryable"], false);
+    assert!(node.inner.puts.lock().unwrap().is_empty());
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 单个分片就比账本总量大（租约给了 8 MiB 分片、账本只有 4 MiB）：不可重试的 `exceeds_node_disk`，
+/// 不登记也不取。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn part_larger_than_the_ledger_fails_as_exceeds_node_disk() {
+    let node = FakeNode::start(sample_bytes(mib(10))).await;
+    node.queue_lease(json!({
+        "taskId": "task-too-big",
+        "leaseEpoch": 1,
+        "leaseSecs": 90,
+        "mode": "fetch",
+        "name": "file.bin",
+        "source": {"kind": "http", "url": node.source_url_of("ranged.bin")},
+        "files": [{
+            "idx": 0,
+            "path": "file.bin",
+            "size": 10 * MIB,
+            "partBytes": 8 * MIB,
+            "doneParts": [],
+        }],
+    }));
+    let tuning = Tuning {
+        server_part_floor: Some(8 * MIB),
+        ..Tuning::small_window(4 * MIB)
+    };
+    let worker = start_worker_tuned(&node, loopback(), tuning);
+
+    let fail = wait_fail(&node).await;
+    assert_eq!(fail["code"], "exceeds_node_disk", "{fail}");
+    assert_eq!(fail["retryable"], false);
+    assert!(node.inner.puts.lock().unwrap().is_empty());
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 一个续租任务的租约（真服务端形状：`partBytes` 由服务端补，`validator` 是登记时记下的）。
+fn resume_lease(
+    task_id: &str,
+    node: &FakeNode,
+    size: u64,
+    done_parts: &[u32],
+    validator: Option<&str>,
+) -> Value {
+    let mut file = json!({
+        "idx": 0,
+        "path": "file.bin",
+        "size": size,
+        "doneParts": done_parts,
+    });
+    if let Some(validator) = validator {
+        file["validator"] = json!(validator);
+    }
+    json!({
+        "taskId": task_id,
+        "leaseEpoch": 2,
+        "leaseSecs": 90,
+        "mode": "fetch",
+        "name": "file.bin",
+        "source": {"kind": "http", "url": node.source_url_of("ranged.bin")},
+        "files": [file],
+    })
+}
+
+/// 任务目录已被清空（任务收拾完毕）。
+fn tasks_dir_is_empty(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+/// 首次登记带来源校验值（强 ETag 原样、`etag:` 前缀）；服务端只记第一次。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registration_carries_the_source_validator() {
+    let source = sample_bytes(mib(3) + 5);
+    let node = FakeNode::start(source).await;
+    node.queue_fetch("task-validator-report", &node.source_url_of("ranged.bin"));
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(8 * MIB));
+
+    wait_complete(&node).await;
+    let progress = node.inner.progress.lock().unwrap().clone();
+    let registrations: Vec<_> = progress
+        .iter()
+        .filter(|p| p.get("files").is_some())
+        .collect();
+    assert_eq!(registrations.len(), 1);
+    assert_eq!(
+        registrations[0]["files"][0]["validator"], "etag:\"v1\"",
+        "{}",
+        registrations[0]
+    );
+    let rows = node.inner.files.lock().unwrap().clone();
+    let row = &rows[&("task-validator-report".to_owned(), 0)];
+    assert_eq!(row.validator.as_deref(), Some("etag:\"v1\""));
+    assert!(node.inner.fails.lock().unwrap().is_empty());
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 续租时租约里的 validator 与探测算出的不一致（同样大小、内容已变）：不可重试的 `source_changed`，
+/// 来源只收到探测请求；validator 一致的续租照常只补缺的分片。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_with_a_changed_source_validator_fails_as_source_changed() {
+    let source = sample_bytes(mib(3));
+    let node = FakeNode::start(source.clone()).await;
+    node.queue_lease(resume_lease(
+        "task-validator-bad",
+        &node,
+        source.len() as u64,
+        &[1],
+        Some("etag:\"v0\""),
+    ));
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(8 * MIB));
+
+    let fail = wait_fail(&node).await;
+    assert_eq!(fail["code"], "source_changed", "{fail}");
+    assert_eq!(fail["retryable"], false);
+    assert_eq!(sorted_ranges(&node), vec!["bytes=0-"], "只有探测请求");
+    assert!(node.inner.puts.lock().unwrap().is_empty());
+    assert!(node.inner.completes.lock().unwrap().is_empty());
+
+    node.queue_lease(resume_lease(
+        "task-validator-ok",
+        &node,
+        source.len() as u64,
+        &[1],
+        Some("etag:\"v1\""),
+    ));
+    wait_complete(&node).await;
+    let puts = node.inner.puts.lock().unwrap().clone();
+    assert_eq!(
+        puts.keys().copied().collect::<Vec<_>>(),
+        vec![(0, 2), (0, 3)],
+        "validator 一致：只补缺的分片"
+    );
+    assert_eq!(node.inner.fails.lock().unwrap().len(), 1);
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 传输中租约被收回（409 `lease_lost`）：放弃任务、不报 `fail`、不 `complete`，任务目录删净、账本预留全部归还，
+/// worker 本身继续运行。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lease_lost_mid_transfer_abandons_the_task_and_returns_the_ledger() {
+    let node = FakeNode::start(sample_bytes(mib(12) + 123)).await;
+    node.inner.put_delay_ms.store(150, Ordering::SeqCst);
+    node.queue_fetch("task-lost", &node.source_url_of("ranged.bin"));
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(3 * MIB));
+
+    wait_until("first part signed", 60, || {
+        !node.inner.sign_requests.lock().unwrap().is_empty()
+    })
+    .await;
+    node.inner.revoke_lease.store(true, Ordering::SeqCst);
+    let tasks_dir = worker.tasks_dir();
+    wait_until("task cleaned up", 60, || {
+        tasks_dir_is_empty(&tasks_dir) && worker.ledger.is_idle()
+    })
+    .await;
+
+    assert!(node.inner.puts.lock().unwrap().len() < 13, "传到一半就该停");
+    assert!(
+        node.inner.fails.lock().unwrap().is_empty(),
+        "租约丢了不再报 fail"
+    );
+    assert!(node.inner.completes.lock().unwrap().is_empty());
+    assert!(!worker.handle.is_finished());
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 服务端经 `progress` 通知任务已取消（`canceled: true`）：同样收拾干净（目录、账本），不报 `fail`、不 `complete`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn canceled_progress_response_stops_the_task_and_returns_the_ledger() {
+    let node = FakeNode::start(sample_bytes(mib(30) + 1)).await;
+    node.inner.put_delay_ms.store(400, Ordering::SeqCst);
+    node.queue_fetch("task-canceled", &node.source_url_of("ranged.bin"));
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(3 * MIB));
+
+    wait_until("first part signed", 60, || {
+        !node.inner.sign_requests.lock().unwrap().is_empty()
+    })
+    .await;
+    node.inner.cancel_task.store(true, Ordering::SeqCst);
+    let tasks_dir = worker.tasks_dir();
+    wait_until("task cleaned up", 60, || {
+        tasks_dir_is_empty(&tasks_dir) && worker.ledger.is_idle()
+    })
+    .await;
+
+    assert!(node.inner.puts.lock().unwrap().len() < 31, "取消后不再传完");
+    assert!(node.inner.fails.lock().unwrap().is_empty(), "取消不是失败");
+    assert!(node.inner.completes.lock().unwrap().is_empty());
+    assert!(!worker.handle.is_finished());
     assert_eq!(worker.stop().await, Exit::Shutdown);
 }

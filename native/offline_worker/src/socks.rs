@@ -35,6 +35,8 @@ const ATYP_DOMAIN: u8 = 3;
 const ATYP_IPV6: u8 = 4;
 const REPLY_OK: u8 = 0;
 const REPLY_GENERAL_FAILURE: u8 = 1;
+/// 约定：`0x02` 只在 [`resolve_allowed`] 因 SSRF 策略拒绝了解析出的全部候选地址时回，别的失败用别的应答码；
+/// 取源任务据此（`http_source::is_policy_blocked`）沿自己请求的错误链认出「来源被拦」。
 const REPLY_NOT_ALLOWED: u8 = 2;
 const REPLY_HOST_UNREACHABLE: u8 = 4;
 const REPLY_REFUSED: u8 = 5;
@@ -113,7 +115,8 @@ impl SocksEgress {
         self.addr.port()
     }
 
-    /// 因连接期校验被拒绝的连接累计次数（任务失败时据此区分「来源被拦」与普通网络错误）。
+    /// 因连接期校验被拒绝的连接累计次数（整个节点的诊断计数，含 BT 对端；取源任务判定「来源被拦」不用它，
+    /// 见 `http_source::is_policy_blocked`）。
     #[must_use]
     pub fn denied_count(&self) -> u64 {
         self.denied.load(Ordering::Relaxed)

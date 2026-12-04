@@ -201,6 +201,10 @@ pub struct LeasedFile {
     /// 服务端为该文件定的分片大小；缺省时按 [`crate::parts::part_bytes`] 计算。
     #[serde(default)]
     pub part_bytes: Option<u64>,
+    /// 首次登记时节点上报的来源校验器（`etag:<强 ETag>` / `lm:<Last-Modified>`）；续租时与探测结果核对，
+    /// 不一致说明来源内容变了。缺省 = 登记时来源没有校验器（或服务端没存），不核对。
+    #[serde(default)]
+    pub validator: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -228,7 +232,14 @@ pub struct FileEntry {
     pub idx: u32,
     pub path: String,
     pub size: u64,
+    /// HTTP 来源的校验器（`etag:<强 ETag>` / `lm:<Last-Modified>`，不超过 [`MAX_VALIDATOR_CHARS`] 个字符）；
+    /// 来源没有校验器 / BT 时不带。服务端只在首次登记时保存，续租下发给下一个节点核对。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validator: Option<String>,
 }
+
+/// 校验器字符串长度上限（服务端同值，超过的不保存）。
+pub const MAX_VALIDATOR_CHARS: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -295,10 +306,10 @@ pub struct SignPartsResponse {
     pub urls: Vec<SignedPart>,
 }
 
+/// `complete` 里的一个文件：只有序号与大小。内容哈希由服务端在收尾时从对象存储整读后自己算，节点不上报。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct FileDigest {
+pub struct CompleteFile {
     pub idx: u32,
-    pub sha256: String,
     pub size: u64,
 }
 
@@ -307,7 +318,7 @@ pub struct FileDigest {
 pub struct CompleteRequest<'a> {
     pub task_id: &'a str,
     pub lease_epoch: i64,
-    pub files: &'a [FileDigest],
+    pub files: &'a [CompleteFile],
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -427,6 +438,37 @@ mod contract_tests {
         assert_eq!(file.part_bytes, Some(33_554_432));
         let legacy: LeasedFile = serde_json::from_str(r#"{"idx":0,"path":"a","size":1}"#).unwrap();
         assert!(!legacy.done && legacy.part_bytes.is_none());
+    }
+
+    #[test]
+    fn leased_file_reads_the_source_validator_and_old_servers_omit_it() {
+        let raw = r#"{"idx":0,"path":"a","size":9,"validator":"etag:\"v1\""}"#;
+        let file: LeasedFile = serde_json::from_str(raw).unwrap();
+        assert_eq!(file.validator.as_deref(), Some("etag:\"v1\""));
+        let old: LeasedFile = serde_json::from_str(r#"{"idx":0,"path":"a","size":9}"#).unwrap();
+        assert!(old.validator.is_none());
+    }
+
+    #[test]
+    fn file_entry_carries_the_validator_only_when_there_is_one() {
+        let with = FileEntry {
+            idx: 0,
+            path: "a".to_owned(),
+            size: 9,
+            validator: Some("lm:Sun, 06 Nov 1994 08:49:37 GMT".to_owned()),
+        };
+        assert_eq!(
+            serde_json::to_value(&with).unwrap(),
+            serde_json::json!({"idx":0,"path":"a","size":9,"validator":"lm:Sun, 06 Nov 1994 08:49:37 GMT"})
+        );
+        let without = FileEntry {
+            validator: None,
+            ..with
+        };
+        assert_eq!(
+            serde_json::to_value(&without).unwrap(),
+            serde_json::json!({"idx":0,"path":"a","size":9})
+        );
     }
 
     #[test]

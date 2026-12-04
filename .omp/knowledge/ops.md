@@ -158,7 +158,8 @@ iOS job 跑在 `runs-on: xcode-27`（GitHub 的 Xcode 27 镜像）：工程是 X
   - 一键安全网络编排（网络意图 → 适配器翻译；plan / apply / destroy，节点只出不进、零云凭据、三层防 SSRF；worker 经 join 下发的 `WorkerCloudProfile` 工作，不内置厂商常量）。
   - 主 / 备交付域名（应用层签 URL 选域 + DNS 兜底切换；本期 ESA + AliDNS）。
   - 后台拓扑 / 节点 / 云账户 / 存储视图。
-  - 产物统一落主存储桶（本期 OSS cn-beijing）`offline/c/{sha256}`。
+  - 产物统一落主存储桶（本期 OSS cn-beijing）：内容身份是服务端合并后自己算的 sha256（节点不报哈希），物理键 `offline_objects.key` = 分片上传目标 `offline/o/{taskId}/{idx}`，原地发布不复制；存量 `offline/c/{sha256}` 照常可用。
+  - worker 数据面（`native/offline_worker`）：HTTP 走自有有界窗口中转（`relay.rs` + `http_source.rs`，Range / 顺序 / 长度未知三种模式，每片先向节点磁盘账本 `ledger.rs` 排队预留再取，传完即删），本地盘只放「已下载未上传」的片；续租以登记时的来源校验器（`offline_task_files.source_validator`）防新旧内容混拼。BT 本期仍走引擎整文件落盘：种子建任务前、磁力元数据到手后（暂停引擎）向账本排队整任务预留，等满 10 分钟交还 `disk_busy`。BT 有界窗口方案见设计 §5.2.1。
 - **已实现（FluxCloud 嗅探规则管控，用户 2026-12-01 决定，取代归档的 GitHub 仓 `zerx-lab/fluxdown-sniff-rules`）**：
   - **存储与发布**：FluxCloud `server/crates/server/src/sniff_rules/` 统一管理官方 / 社区规则集（修订制，同主题市场）、吊销条目与三份规则文档（明文 JSON，经 HTTPS 下发），公开 `GET /api/v1/sniff-rules/{official,community,revocations}`（ETag / 304）。规则 id 永久保留，版本由服务端按内容变化递增；后台每小时续期剩余 < 14 天的社区包 / 吊销列表。官方规则由后台「从 GitHub 导入」一次性迁入（保留原版本），之后在后台编辑。
   - **分享与自动审核**：扩展本地规则 → NMH `sniff_rule_share` → agent → `POST /api/v1/sniff-rules/shares`（账号鉴权、每人待审 ≤ 5、每小时 ≤ 20 次）。FluxCloud 内嵌 QuickJS（`sniff_checker.rs`，每次调用新 Runtime、10 s / 256 MiB 上限、`url` crate 注入 `URL`）运行由扩展规则源码打包的 `assets/sniff-rules/checker.js`（`scripts/sniff-rules/cloud-checker.ts`，`sync-cloud.ts checker` 生成）：社区层 `validatePack` 全收、显式测试通过、每个 effect 样例被改变而 none 样例不变、每条规则都对某个样例或测试有效果（冗余 / 未覆盖即拒）、与已有规则语义不重复、不打破已上架规则集的测试、样例 URL 不含 userinfo 与疑似真实凭据参数、包体积 / 条数上限。不过直接拒（400 `sniff_rule_check_failed` + issues），通过进待审；批准 / 重新上架时重跑。effect 样例物化为快照测试，成为该规则集的回归测试。

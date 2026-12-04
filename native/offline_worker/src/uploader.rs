@@ -1,31 +1,37 @@
-//! 分片上传：向 `parts/sign` 换预签名 URL，PUT 到对象存储，回收 ETag。
+//! 分片上传：向 `parts/sign` 换预签名 URL，从文件区间流式 PUT 到对象存储，回收 ETag。
 //!
+//! - 请求体是文件区间的流（带 `Content-Length`），内存里只有一个读缓冲；全节点同时在途的 PUT 按个数限制
+//!   （[`MAX_CONCURRENT_PUTS`]），与分片大小无关。每次重试重新打开文件。
 //! - 每个分片独立重试；URL 过期（HTTP 400 / 403）或被拒就重新签名，其它失败沿用同一 URL。
-//! - 全节点共用一个信号量限制并发 PUT 的内存：一个许可 = 16 MiB，分片按大小占用许可
-//!   （内存上限 = 并发数 × 16 MiB，与单文件分片大小无关）。
+//! - 可选的期望哈希（`PartJob::expect_sha256`，HTTP 中转分片的接收哈希）：上传流边读边算 sha256，读到最后一块时
+//!   与期望值比对，不符就不发出最后一块并让请求以错误中止——对象存储收不到完整分片，也就不会登记出一个
+//!   坏 ETag；调用方据此丢弃暂存文件、从来源重取。
 //! - 成功时同时回报那次 PUT 的实际耗时与此前失败的 PUT 次数，服务端据此算上传吞吐与加速判定。
 //! - 上传流量属于 worker 自身流量：连接期校验用 `allowPlatform` 例外（同区对象存储内网 VIP），
 //!   与用户来源的校验是两套判定（见 [`crate::ssrf`]）。
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use futures_util::Stream;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Semaphore;
 use tokio_util::bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{ApiError, NodeClient};
-use crate::fileio::read_range;
 use crate::ssrf::Policy;
 use crate::wire::{SignPartsRequest, SignPartsResponse};
 
-/// 全节点并发 PUT 的许可总数（一个许可 = [`PERMIT_BYTES`] 的内存）。
-pub const MAX_CONCURRENT_PUTS: usize = 8;
-/// 一个许可对应的分片字节数。
-pub const PERMIT_BYTES: u64 = 16 * 1024 * 1024;
+/// 全节点并发 PUT 的个数上限。
+pub const MAX_CONCURRENT_PUTS: usize = 16;
 /// 单个分片最多尝试次数。
 pub const MAX_PART_ATTEMPTS: u32 = 5;
+/// 上传流每次读文件的块大小。
+const READ_CHUNK: u64 = 1024 * 1024;
 /// 单次 PUT 的最短超时。
 const PUT_TIMEOUT: Duration = Duration::from_secs(300);
 /// 分片大于 `PUT_TIMEOUT × 此速率` 时，超时按这个最低速率放宽。
@@ -38,9 +44,12 @@ pub enum UploadError {
     Gone,
     #[error("任务已被取消")]
     Canceled,
-    /// 本地文件暂时读不到（引擎正在搬动文件 / 数据还没落盘）：调用方重新定位后再试，不算任务失败。
+    /// 本地文件暂时读不到（引擎正在搬动文件 / 数据还没落盘 / 暂存文件被破坏）：不算 PUT 失败，由调用方处置。
     #[error("{0}")]
     Read(String),
+    /// 上传流的哈希与期望值（接收哈希）不符：本地暂存数据已被破坏，分片没有上传。
+    #[error("上传流哈希与接收哈希不一致")]
+    Mismatch,
     /// 服务端明确拒绝（422 / 其它不可重试的 4xx）：换节点重试没有意义。
     #[error("{0}")]
     Rejected(String),
@@ -61,6 +70,10 @@ enum PutError {
     NoEtag,
     #[error("{0}")]
     Blocked(String),
+    #[error("上传流哈希与接收哈希不一致")]
+    Mismatch,
+    #[error("{0}")]
+    Read(String),
 }
 
 /// 构造上传用 HTTP 客户端（控制流量校验，不走代理）。
@@ -71,22 +84,13 @@ pub fn put_client(policy: &Arc<Policy>) -> Result<reqwest::Client, reqwest::Erro
     crate::api::control_client(policy, PUT_TIMEOUT)
 }
 
-/// 分片占用的内存许可数：每 [`PERMIT_BYTES`] 一个，至少 1 个、至多总数（超大分片独占全部许可）。
-#[must_use]
-pub fn permit_units(len: u64) -> u32 {
-    let units = len
-        .div_ceil(PERMIT_BYTES)
-        .clamp(1, MAX_CONCURRENT_PUTS as u64);
-    u32::try_from(units).unwrap_or(1)
-}
-
 /// 单次 PUT 的超时：至少 [`PUT_TIMEOUT`]，大分片按最低速率放宽。
 #[must_use]
 pub fn put_timeout(len: u64) -> Duration {
     PUT_TIMEOUT.max(Duration::from_secs(len.div_ceil(MIN_PUT_BYTES_PER_SEC)))
 }
 
-/// 一个待上传的分片。
+/// 一个待上传的分片：`path` 里 `[start, end)` 这一段就是分片字节。
 #[derive(Clone, Debug)]
 pub struct PartJob {
     pub task_id: String,
@@ -96,6 +100,8 @@ pub struct PartJob {
     pub path: PathBuf,
     pub start: u64,
     pub end: u64,
+    /// 区间字节的期望 sha256；`None` 不校验（BT 分片、长度未知来源的缓冲文件没有接收哈希）。
+    pub expect_sha256: Option<[u8; 32]>,
 }
 
 /// 一个分片上传成功的结果。
@@ -114,12 +120,13 @@ pub struct Uploader {
     pub client: Arc<NodeClient>,
     pub http: reqwest::Client,
     pub policy: Arc<Policy>,
+    /// 并发 PUT 的个数许可（[`MAX_CONCURRENT_PUTS`] 个）。
     pub permits: Arc<Semaphore>,
     pub cancel: CancellationToken,
 }
 
 impl Uploader {
-    /// 读取分片字节、签名、PUT，返回 ETag 与耗时。分片至少 1 字节：空文件不走上传。
+    /// 签名、流式 PUT 文件区间，返回 ETag 与耗时。分片至少 1 字节：空文件不走上传。
     ///
     /// # Errors
     /// 见 [`UploadError`]。
@@ -128,17 +135,6 @@ impl Uploader {
         if span == 0 {
             return Err(UploadError::Failed(format!("分片 {} 是空区间", job.number)));
         }
-        let _permit = tokio::select! {
-            permit = self.permits.acquire_many(permit_units(span)) => permit
-                .map_err(|_| UploadError::Failed("上传信号量已关闭".to_owned()))?,
-            () = self.cancel.cancelled() => return Err(UploadError::Canceled),
-        };
-        let len = usize::try_from(span)
-            .map_err(|_| UploadError::Failed("分片超出地址空间".to_owned()))?;
-        let data = Bytes::from(read_range(job.path.clone(), job.start, len).await.map_err(
-            |error| UploadError::Read(format!("读取 {} 失败: {error}", job.path.display())),
-        )?);
-
         let mut url: Option<String> = None;
         let mut delay = Duration::from_millis(500);
         let mut last_error = String::new();
@@ -151,8 +147,18 @@ impl Uploader {
                 Some(existing) => existing,
                 None => self.sign(job).await?,
             };
-            let started = Instant::now();
-            match self.put(&target, data.clone(), put_timeout(span)).await {
+            let started;
+            let outcome = {
+                // 个数许可只在 PUT 期间占用：签名与退避等待都不占名额。
+                let _permit = tokio::select! {
+                    permit = self.permits.acquire() => permit
+                        .map_err(|_| UploadError::Failed("上传信号量已关闭".to_owned()))?,
+                    () = self.cancel.cancelled() => return Err(UploadError::Canceled),
+                };
+                started = Instant::now();
+                self.put(&target, job, put_timeout(span)).await
+            };
+            match outcome {
                 Ok(etag) => {
                     return Ok(PartUploaded {
                         etag,
@@ -161,6 +167,9 @@ impl Uploader {
                         failures,
                     });
                 }
+                // 本地数据问题，换 URL / 重试都没用：交给调用方。
+                Err(PutError::Mismatch) => return Err(UploadError::Mismatch),
+                Err(PutError::Read(message)) => return Err(UploadError::Read(message)),
                 Err(error) => {
                     tracing::warn!(
                         task = %job.task_id, idx = job.idx, part = job.number, attempt, %error,
@@ -218,20 +227,41 @@ impl Uploader {
             .ok_or_else(|| UploadError::Failed(format!("parts/sign 没有返回分片 {}", job.number)))
     }
 
-    async fn put(&self, url: &str, data: Bytes, timeout: Duration) -> Result<String, PutError> {
+    async fn put(&self, url: &str, job: &PartJob, timeout: Duration) -> Result<String, PutError> {
         let parsed = url::Url::parse(url).map_err(|error| PutError::Blocked(error.to_string()))?;
         self.policy
             .check_control_url(&parsed)
             .map_err(|error| PutError::Blocked(error.to_string()))?;
-        let response = self
+        let len = job.end.saturating_sub(job.start);
+        let flags = Arc::new(BodyFlags::default());
+        let body = reqwest::Body::wrap_stream(part_stream(
+            &job.path,
+            job.start,
+            len,
+            job.expect_sha256,
+            Arc::clone(&flags),
+        ));
+        let response = match self
             .http
             .put(parsed)
             .timeout(timeout)
-            .header(reqwest::header::CONTENT_LENGTH, data.len())
-            .body(data)
+            .header(reqwest::header::CONTENT_LENGTH, len)
+            .body(body)
             .send()
             .await
-            .map_err(|error| PutError::Transport(error.to_string()))?;
+        {
+            Ok(response) => response,
+            Err(error) => {
+                // 请求体流自己中止的（哈希不符 / 读文件失败）要和网络错误区分开。
+                if flags.mismatch.load(Ordering::SeqCst) {
+                    return Err(PutError::Mismatch);
+                }
+                if let Some(message) = flags.take_read_error() {
+                    return Err(PutError::Read(message));
+                }
+                return Err(PutError::Transport(error.to_string()));
+            }
+        };
         let status = response.status();
         if status.is_success() {
             return response
@@ -259,20 +289,118 @@ impl Uploader {
     }
 }
 
+/// 请求体流向 `put` 报告的失败原因（`send()` 只会给出笼统的 body error）。
+#[derive(Default)]
+struct BodyFlags {
+    mismatch: AtomicBool,
+    read_error: Mutex<Option<String>>,
+}
+
+impl BodyFlags {
+    fn fail_read(&self, message: String) {
+        *self
+            .read_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(message);
+    }
+
+    fn take_read_error(&self) -> Option<String> {
+        self.read_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+struct PartStream {
+    path: PathBuf,
+    start: u64,
+    remaining: u64,
+    file: Option<tokio::fs::File>,
+    check: Option<(Sha256, [u8; 32])>,
+    flags: Arc<BodyFlags>,
+}
+
+async fn open_at(path: &Path, start: u64) -> std::io::Result<tokio::fs::File> {
+    let mut file = tokio::fs::File::open(path).await?;
+    file.seek(std::io::SeekFrom::Start(start)).await?;
+    Ok(file)
+}
+
+async fn next_chunk(mut state: PartStream) -> std::io::Result<Option<(Bytes, PartStream)>> {
+    if state.remaining == 0 {
+        return Ok(None);
+    }
+    let mut file = match state.file.take() {
+        Some(file) => file,
+        None => match open_at(&state.path, state.start).await {
+            Ok(file) => file,
+            Err(error) => {
+                state
+                    .flags
+                    .fail_read(format!("打开 {} 失败: {error}", state.path.display()));
+                return Err(error);
+            }
+        },
+    };
+    let want = state.remaining.min(READ_CHUNK);
+    let mut buffer = vec![0u8; usize::try_from(want).map_err(std::io::Error::other)?];
+    if let Err(error) = file.read_exact(&mut buffer).await {
+        state
+            .flags
+            .fail_read(format!("读取 {} 失败: {error}", state.path.display()));
+        return Err(error);
+    }
+    state.remaining -= want;
+    if let Some((hasher, expected)) = &mut state.check {
+        hasher.update(&buffer);
+        // 最后一块在比对通过之前不外发：不符就让请求在缺这一块的状态下中止。
+        if state.remaining == 0 {
+            let actual: [u8; 32] = hasher.finalize_reset().into();
+            if actual != *expected {
+                state.flags.mismatch.store(true, Ordering::SeqCst);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "part hash differs from the received hash",
+                ));
+            }
+        }
+    }
+    state.file = Some(file);
+    Ok(Some((Bytes::from(buffer), state)))
+}
+
+/// 文件 `[start, start + len)` 的请求体流；`expected` 给出时在最后一块之前校验整段的 sha256。
+fn part_stream(
+    path: &Path,
+    start: u64,
+    len: u64,
+    expected: Option<[u8; 32]>,
+    flags: Arc<BodyFlags>,
+) -> impl Stream<Item = std::io::Result<Bytes>> + Send + 'static {
+    futures_util::stream::try_unfold(
+        PartStream {
+            path: path.to_path_buf(),
+            start,
+            remaining: len,
+            file: None,
+            check: expected.map(|expected| (Sha256::new(), expected)),
+            flags,
+        },
+        next_chunk,
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    use futures_util::TryStreamExt as _;
+
     use super::*;
 
     const MIB: u64 = 1024 * 1024;
 
-    #[test]
-    fn oversized_parts_take_more_memory_permits_but_never_deadlock() {
-        assert_eq!(permit_units(1), 1);
-        assert_eq!(permit_units(16 * MIB), 1);
-        assert_eq!(permit_units(16 * MIB + 1), 2);
-        assert_eq!(permit_units(64 * MIB), 4);
-        // 超大分片封顶在许可总数：否则永远拿不到许可。
-        assert_eq!(permit_units(100 * 1024 * MIB), MAX_CONCURRENT_PUTS as u32);
+    fn sample(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 253) as u8).collect()
     }
 
     #[test]
@@ -280,5 +408,110 @@ mod tests {
         assert_eq!(put_timeout(16 * MIB), PUT_TIMEOUT);
         // 1 GiB 在 128 KiB/s 下需要 8192 s。
         assert_eq!(put_timeout(1024 * MIB), Duration::from_secs(8192));
+    }
+
+    #[tokio::test]
+    async fn stream_yields_exactly_the_requested_region_in_bounded_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let data = sample(3 * 1024 * 1024 + 123);
+        std::fs::write(&path, &data).unwrap();
+
+        let flags = Arc::new(BodyFlags::default());
+        let (start, len) = (1000u64, 2 * MIB + 77);
+        let chunks: Vec<Bytes> = part_stream(&path, start, len, None, flags)
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(chunks.iter().all(|chunk| chunk.len() as u64 <= READ_CHUNK));
+        let joined: Vec<u8> = chunks.iter().flat_map(|chunk| chunk.to_vec()).collect();
+        let (from, to) = (start as usize, (start + len) as usize);
+        assert_eq!(joined, data[from..to]);
+    }
+
+    #[tokio::test]
+    async fn matching_hash_streams_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let data = sample(2 * 1024 * 1024 + 5);
+        std::fs::write(&path, &data).unwrap();
+        let expected: [u8; 32] = Sha256::digest(&data).into();
+
+        let flags = Arc::new(BodyFlags::default());
+        let chunks: Vec<Bytes> = part_stream(
+            &path,
+            0,
+            data.len() as u64,
+            Some(expected),
+            Arc::clone(&flags),
+        )
+        .try_collect()
+        .await
+        .unwrap();
+        assert_eq!(chunks.iter().map(Bytes::len).sum::<usize>(), data.len());
+        assert!(!flags.mismatch.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn corrupted_part_aborts_before_its_last_chunk_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let mut data = sample(2 * 1024 * 1024 + 5);
+        let expected: [u8; 32] = Sha256::digest(&data).into();
+        // 接收之后、上传之前磁盘上某个字节坏了。
+        data[MIB as usize + 9] ^= 0xff;
+        std::fs::write(&path, &data).unwrap();
+
+        let flags = Arc::new(BodyFlags::default());
+        let mut stream = Box::pin(part_stream(
+            &path,
+            0,
+            data.len() as u64,
+            Some(expected),
+            Arc::clone(&flags),
+        ));
+        let mut delivered = 0usize;
+        let mut failed = false;
+        loop {
+            match stream.try_next().await {
+                Ok(Some(chunk)) => delivered += chunk.len(),
+                Ok(None) => break,
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        assert!(failed, "哈希不符必须让请求体流报错");
+        assert!(flags.mismatch.load(Ordering::SeqCst));
+        assert_eq!(
+            delivered,
+            data.len() - 5,
+            "最后一块（5 字节）不能在比对通过前发出"
+        );
+    }
+
+    #[tokio::test]
+    async fn short_or_missing_files_are_reported_as_read_errors_not_mismatches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short");
+        std::fs::write(&path, [1u8; 100]).unwrap();
+
+        let flags = Arc::new(BodyFlags::default());
+        let outcome: std::io::Result<Vec<Bytes>> =
+            part_stream(&path, 0, 200, None, Arc::clone(&flags))
+                .try_collect()
+                .await;
+        assert!(outcome.is_err());
+        assert!(flags.take_read_error().is_some());
+        assert!(!flags.mismatch.load(Ordering::SeqCst));
+
+        let flags = Arc::new(BodyFlags::default());
+        let outcome: std::io::Result<Vec<Bytes>> =
+            part_stream(&dir.path().join("absent"), 0, 10, None, Arc::clone(&flags))
+                .try_collect()
+                .await;
+        assert!(outcome.is_err());
+        assert!(flags.take_read_error().is_some());
     }
 }
