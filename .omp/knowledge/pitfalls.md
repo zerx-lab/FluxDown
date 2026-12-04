@@ -18,7 +18,8 @@
 - **保留成品不等于保留所有残片**：仅删记录可清理有归属的未完成数据，但不得仅凭候选名清盘；同批中其他任务的认领也保护路径。BT 暂存只能按任务 ID 清理，已完成任务未发布的暂存数据应保留 → 回归 `record_only_delete_cleans_owned_partials_and_keeps_outputs`。
 - **同名残片不能证明任务曾启动**：「仅删记录」可能留下已预分配到全长的残片；同名新任务只看自己的 DB 进度或协议断点，防止单流把别人的满尺寸残片直接当成成品 → `download_manager.rs::never_started`、回归 `never_started_task_does_not_resume_another_tasks_partial`。
 - **候选名不是残片归属**：单删和批删都要凭同一查询中的任务状态、下载进度或任务 ID 绑定的断点判断能否清盘。未起跑的同名任务必须保留别人的残片，普通启动也要避让在用路径 → `db.rs::load_cleanup_task` / `load_deletion_facts`，回归 `never_started_task_deletion_preserves_another_tasks_partial`、`never_started_task_start_preserves_a_running_download`。
-- **成品、主残片、独立音轨分开认领**：旧完成状态不能证明当前 `.fdownloading` 归属；HLS/DASH 类型也不能证明存在独立音轨。删除前查实际音轨名的登记和占用；HTTP 单流开盘即登记残片，避免 0 字节残片被当成外来文件 → `download_manager.rs::{owns_main_partial,audio_cleanup_paths}`、`output.rs::{reserve_audio_partial,publish_audio}`；回归 `missing_file_restart_preserves_a_running_download`、`hls_delete_only_removes_registered_audio_outputs`、`zero_byte_single_stream_partial_is_deleted`。
+- **成品、主残片、独立音轨分开认领**：旧完成状态不能证明当前 `.fdownloading` 归属；HLS/DASH 类型也不能证明存在独立音轨。删除前查实际音轨名的登记和占用 → `download_manager.rs::{owns_main_partial,audio_cleanup_paths}`、`output.rs::{reserve_audio_partial,publish_audio}`。
+- **HTTP / FTP 单流首字节前失败不能占名（#1340）**：全新下载收到数据才创建 `.fdownloading`；成功的空响应仍须生成空成品。不要按长度扫删旧文件。落点 `downloader.rs::download_single_once`、`ftp_downloader.rs::ftp_download_single`，回归 `single_stream_failure_before_first_byte_leaves_no_partial_and_name_is_reusable`、`refused_retr_leaves_no_temp_file`。
 - **HLS 批删要先停写、再读计划、最后清盘**：停写信号只阻止定稿，不能顺手删除已录数据或断点，否则读计划失败时会保留任务记录却丢掉内容 → `hls_downloader.rs::run_live_recording`、回归 `hls_live_batch_delete_plan_failure_preserves_recording`。
 
 - **组件 Release 回退以可用资产为准，不以 HTTP 200 为准**：yt-dlp 列表和安装共用平台二进制与校验资产检查；所有来源失败时保留各来源的错误，避免官网缓存缺 tag 掩盖直连 403 → `native/engine/src/components/{mod.rs,ytdlp.rs}`，回归 `unusable_mirror_falls_back_to_installable_windows_versions`、`github_403_uses_only_the_requested_cached_ytdlp_release`。

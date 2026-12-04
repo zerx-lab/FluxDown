@@ -6113,13 +6113,15 @@ fn single_body_error(
 }
 
 async fn persist_single_progress(
-    file: &mut tokio::io::BufWriter<File>,
+    file: Option<&mut tokio::io::BufWriter<File>>,
     checkpoint: Option<&Db>,
     task_id: &str,
     downloaded: i64,
 ) -> Result<(), DownloadError> {
-    file.flush().await?;
-    file.get_ref().sync_data().await?;
+    if let Some(file) = file {
+        file.flush().await?;
+        file.get_ref().sync_data().await?;
+    }
     if let Some(db) = checkpoint {
         db.update_task_progress(task_id, downloaded).await?;
     }
@@ -6151,16 +6153,17 @@ async fn download_single_once(
     persist_checkpoint: bool,
 ) -> Result<SingleDownloadResult, DownloadError> {
     let checkpoint = persist_checkpoint.then_some(db);
-    let physical_existing_len = match tokio::fs::metadata(dest).await {
-        Ok(metadata) => i64::try_from(metadata.len()).map_err(|_| {
+    let existing_size = match tokio::fs::metadata(dest).await {
+        Ok(metadata) => Some(i64::try_from(metadata.len()).map_err(|_| {
             DownloadError::Other(format!(
                 "partial file is too large to resume: {} bytes",
                 metadata.len()
             ))
-        })?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        })?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
+    let physical_existing_len = existing_size.unwrap_or(0);
 
     // 续传时临时文件已写满（收尾阶段被中断/失败）：无需任何网络请求，直接交给
     // 调用方的完整性检查与收尾，避免把数 GB 整文件从 0 重下。
@@ -6219,9 +6222,6 @@ async fn download_single_once(
             existing_len
         );
     }
-
-    let mut downloaded: i64;
-    let mut file;
 
     // 插件 `maxRangeBytes`：每个请求（含首个、含重下）都必须是 ≤ cap 的有界 Range。
     // 全新下载也发 Range 窗口（起点 0），窗口之间由 `download_single` 的外层循环衔接。
@@ -6579,34 +6579,55 @@ async fn download_single_once(
         resp.content_length().map(|cl| cl as i64).unwrap_or(-1)
     };
 
-    if actual_resume {
-        downloaded = existing_len;
+    let open_from_zero = async || -> Result<_, DownloadError> {
+        let name = output::file_name(dest)?;
+        // Claim an existing partial before truncating it. A fresh task may only
+        // create a new path, even if another file appears while awaiting data.
+        let raw = OpenOptions::new()
+            .write(true)
+            .create_new(existing_size.is_none())
+            .open(dest)
+            .await?;
+        if let Some(db) = checkpoint
+            && let Err(error) = db.record_http_partial(task_id, name).await
+        {
+            if existing_size.is_none() {
+                drop(raw);
+                if let Err(cleanup) = tokio::fs::remove_file(dest).await {
+                    crate::logger::report_warning(
+                        "http-download",
+                        "remove unclaimed partial",
+                        &cleanup,
+                    );
+                }
+            }
+            return Err(error.into());
+        }
+        if existing_size.is_some() {
+            raw.set_len(0).await?;
+        }
+        Ok(tokio::io::BufWriter::with_capacity(
+            BUF_WRITER_CAPACITY,
+            raw,
+        ))
+    };
+    let mut downloaded = if actual_resume { existing_len } else { 0 };
+    let mut file = if actual_resume {
         let mut raw_file = OpenOptions::new().write(true).open(dest).await?;
         let resume_offset = u64::try_from(existing_len).map_err(|_| {
             DownloadError::Other(format!("invalid negative resume offset: {existing_len}"))
         })?;
         raw_file.set_len(resume_offset).await?;
         raw_file.seek(std::io::SeekFrom::End(0)).await?;
-        file = tokio::io::BufWriter::with_capacity(BUF_WRITER_CAPACITY, raw_file);
+        Some(tokio::io::BufWriter::with_capacity(
+            BUF_WRITER_CAPACITY,
+            raw_file,
+        ))
+    } else if existing_size.is_some() {
+        Some(open_from_zero().await?)
     } else {
-        downloaded = 0;
-        let raw_file = if let Some(db) = checkpoint {
-            // Claim only an opened file, and preserve its contents if the checkpoint reset fails.
-            let raw_file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(dest)
-                .await?;
-            db.record_http_partial(task_id, output::file_name(dest)?)
-                .await?;
-            raw_file.set_len(0).await?;
-            raw_file
-        } else {
-            File::create(dest).await?
-        };
-        file = tokio::io::BufWriter::with_capacity(BUF_WRITER_CAPACITY, raw_file);
-    }
+        None
+    };
 
     // 注：旧版本会从实际下载响应的 Content-Disposition 中提取"更好的文件名"，
     // 写入 DB 并通知宿主 UI。该机制已移除——新架构下文件名由 DownloadManager
@@ -6680,7 +6701,7 @@ async fn download_single_once(
         tokio::select! {
             _ = cancel_token.cancelled() => {
                 if persist_checkpoint {
-                    persist_single_progress(&mut file, checkpoint, task_id, downloaded).await?;
+                    persist_single_progress(file.as_mut(), checkpoint, task_id, downloaded).await?;
                 }
                 break 'body Err(DownloadError::Cancelled);
             }
@@ -6694,7 +6715,7 @@ async fn download_single_once(
                     Ok(c) => c,
                     Err(_) => {
                         if persist_checkpoint
-                            && let Err(cleanup_error) = persist_single_progress(&mut file, checkpoint, task_id, downloaded).await
+                            && let Err(cleanup_error) = persist_single_progress(file.as_mut(), checkpoint, task_id, downloaded).await
                         {
                             crate::logger::report_warning("http-download", "persist progress after stall", &cleanup_error);
                         }
@@ -6708,6 +6729,9 @@ async fn download_single_once(
                 };
                 match chunk {
                     Some(Ok(bytes)) => {
+                        if bytes.is_empty() {
+                            continue;
+                        }
                         if let Some((prefix, len)) = &mut html_prefix {
                             let count = bytes.len().min(prefix.len() - *len);
                             prefix[*len..*len + count].copy_from_slice(&bytes[..count]);
@@ -6722,6 +6746,10 @@ async fn download_single_once(
                         // --- Speed limiter: write in sub-chunks as tokens allow ---
                         // 令牌等待必须与取消竞速：低限速下一个 chunk 要等数秒，
                         // 期间暂停/删除不能被挡在 select 分支体外。
+                        let writer = match &mut file {
+                            Some(writer) => writer,
+                            None => file.insert(open_from_zero().await?),
+                        };
                         let mut offset = 0usize;
                         let chunk_len = bytes.len();
                         while offset < chunk_len {
@@ -6730,14 +6758,14 @@ async fn download_single_once(
                                 _ = cancel_token.cancelled() => {
                                     downloaded += offset as i64;
                                     if persist_checkpoint {
-                                        persist_single_progress(&mut file, checkpoint, task_id, downloaded).await?;
+                                        persist_single_progress(Some(writer), checkpoint, task_id, downloaded).await?;
                                     }
                                     break 'body Err(DownloadError::Cancelled);
                                 }
                                 allowed = speed_limiter.consume(remaining) => allowed,
                             };
                             let end = offset + allowed as usize;
-                            if let Err(error) = file.write_all(&bytes[offset..end]).await {
+                            if let Err(error) = writer.write_all(&bytes[offset..end]).await {
                                 downloaded += offset as i64;
                                 break 'body Err(error.into());
                             }
@@ -6770,13 +6798,13 @@ async fn download_single_once(
 
                         // DB persistence — periodic save for crash recovery.
                         if persist_checkpoint && last_db_save.elapsed().as_secs() >= DB_SAVE_INTERVAL_SECS {
-                            persist_single_progress(&mut file, checkpoint, task_id, downloaded).await?;
+                            persist_single_progress(Some(writer), checkpoint, task_id, downloaded).await?;
                             last_db_save = std::time::Instant::now();
                         }
                     }
                     Some(Err(e)) => {
                         if persist_checkpoint
-                            && let Err(cleanup_error) = persist_single_progress(&mut file, checkpoint, task_id, downloaded).await
+                            && let Err(cleanup_error) = persist_single_progress(file.as_mut(), checkpoint, task_id, downloaded).await
                         {
                             crate::logger::report_warning("http-download", "persist progress after read failure", &cleanup_error);
                         }
@@ -6830,7 +6858,17 @@ async fn download_single_once(
     if let Some(error) = staged_error {
         return Err(error);
     }
-    persist_single_progress(&mut file, checkpoint, task_id, downloaded).await?;
+    if file.is_none() {
+        // A clean EOF represents an empty file only if no payload was expected.
+        if total_bytes > 0 || declared_end.is_some_and(|end| end > 0) {
+            return Err(DownloadError::Other(format!(
+                "incomplete download: expected {} bytes, got 0",
+                declared_end.unwrap_or(total_bytes).max(total_bytes)
+            )));
+        }
+        file = Some(open_from_zero().await?);
+    }
+    persist_single_progress(file.as_mut(), checkpoint, task_id, downloaded).await?;
     Ok(SingleDownloadResult {
         response_content_length,
         decompressed: encoding.is_some(),
@@ -11314,7 +11352,7 @@ mod single_resume_tests {
         let mut writer = tokio::io::BufWriter::with_capacity(1024, file);
         writer.write_all(b"new").await.expect("buffer write");
         assert!(matches!(
-            super::persist_single_progress(&mut writer, Some(&db), "checkpoint", 6).await,
+            super::persist_single_progress(Some(&mut writer), Some(&db), "checkpoint", 6).await,
             Err(DownloadError::Io(_))
         ));
         assert_eq!(
