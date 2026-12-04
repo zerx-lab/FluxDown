@@ -31,6 +31,41 @@ impl Render for Host {
 }
 
 #[test]
+fn grouped_download_table_is_reachable_by_tab() -> Result<(), I18nError> {
+    use gpui::Focusable as _;
+
+    let catalog = I18nCatalog::load_embedded()?;
+    let mut snapshot = fluxdown_protocol::AgentSnapshot {
+        daemon_connected: true,
+        ..Default::default()
+    };
+    snapshot.preferences.values.insert(
+        "desktop.downloads.view".into(),
+        serde_json::json!({"group_by":"status"}),
+    );
+    let mut app = TestApp::new();
+    app.update(|cx| {
+        gpui_component::init(cx);
+        fluxdown_ui_theme::init(cx);
+    });
+    let mut win = app.open_window(|window, cx| {
+        let translator = cx.new(|_| catalog.translator("en"));
+        Host(cx.new(|cx| {
+            let mut view = DownloadView::new(translator, Arc::new(LocalPort), window, cx);
+            view.replace_snapshot(&snapshot, cx);
+            view
+        }))
+    });
+    win.draw();
+    win.update(|host, window, cx| {
+        window.focus_next(cx);
+        let table = host.0.read(cx).table_state.read(cx);
+        assert!(table.focus_handle(cx).is_focused(window));
+    });
+    Ok(())
+}
+
+#[test]
 fn grouped_row_details_stay_clickable_at_the_narrow_viewport_edge() -> Result<(), I18nError> {
     let catalog = I18nCatalog::load_embedded()?;
     let task = serde_json::from_value(serde_json::json!({

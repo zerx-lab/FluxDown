@@ -4944,6 +4944,7 @@ impl gpui::RenderOnce for GroupedDownloadTable {
                 .flex()
                 .flex_col()
                 .role(gpui::Role::Table)
+                .track_focus(&gpui::Focusable::focus_handle(table, cx))
                 .aria_row_count(count + 1)
                 .aria_column_count(table.delegate().columns_count(cx))
                 .child(
