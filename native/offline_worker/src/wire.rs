@@ -257,6 +257,10 @@ pub struct ProgressRequest<'a> {
     pub files: Option<&'a [FileEntry]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parts: Option<&'a [PartEntry]>,
+    /// 取到种子元数据后 info 字典的 `private` 标志(BEP 27)。服务端据此决定该 infohash 的内容能否
+    /// 秒传给只提交 magnet 的请求方;不知道(HTTP 来源 / 元数据未到)时不带。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -360,9 +364,28 @@ mod tests {
             bytes_total: None,
             files: None,
             parts: None,
+            private: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert_eq!(json, r#"{"taskId":"t","leaseEpoch":2,"bytesDone":5}"#);
+    }
+
+    #[test]
+    fn progress_request_carries_private_flag() {
+        let request = ProgressRequest {
+            task_id: "t",
+            lease_epoch: 2,
+            bytes_done: 5,
+            bytes_total: None,
+            files: None,
+            parts: None,
+            private: Some(true),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            json,
+            r#"{"taskId":"t","leaseEpoch":2,"bytesDone":5,"private":true}"#
+        );
     }
 
     #[test]

@@ -57,6 +57,8 @@ pub struct Snapshot {
     pub files: Option<Vec<FileLayout>>,
     /// 与 `files` 同下标：字节已落盘的区间。
     pub coverage: Vec<Coverage>,
+    /// 种子 info 字典的 `private` 标志（BEP 27）：BT 来源拿到元数据后才知道，其余来源恒为 `None`。
+    pub private: Option<bool>,
 }
 
 impl Snapshot {
@@ -67,6 +69,7 @@ impl Snapshot {
             bytes_total: None,
             files: None,
             coverage: Vec::new(),
+            private: None,
         }
     }
 }
@@ -178,6 +181,7 @@ impl HttpSource {
             bytes_total: total,
             files: None,
             coverage: Vec::new(),
+            private: None,
         };
         if name.is_empty() {
             return Ok(snapshot);
@@ -275,6 +279,8 @@ struct BtFile {
 struct BtLayout {
     info_hash: String,
     piece_length: u64,
+    /// info 字典带私有标记（BEP 27）。
+    private: bool,
     /// 种子名（多文件种子的容器目录名）。
     name: String,
     files: Vec<BtFile>,
@@ -348,6 +354,7 @@ impl BtSource {
                 .filter(|total| *total > 0),
             files: None,
             coverage: Vec::new(),
+            private: None,
         };
         if matches!(state, RunState::Failed(_)) {
             return Ok(snapshot);
@@ -358,6 +365,7 @@ impl BtSource {
         let Some(layout) = &self.layout else {
             return Ok(snapshot);
         };
+        snapshot.private = Some(layout.private);
         snapshot.files = Some(
             layout
                 .files
@@ -464,6 +472,7 @@ fn build_bt_layout(
     Ok(Some(BtLayout {
         info_hash: parsed.info_hash,
         piece_length: parsed.piece_length,
+        private: parsed.private,
         name: if multi {
             task_name.to_owned()
         } else {
@@ -603,6 +612,7 @@ mod tests {
         let parsed = TorrentLayout {
             info_hash: "ab".repeat(20),
             piece_length: 16,
+            private: false,
             files: vec![
                 TorrentFileFact {
                     path: "a.bin".into(),
@@ -633,11 +643,30 @@ mod tests {
     }
 
     #[test]
+    fn bt_layout_carries_private_flag_into_snapshot_source() {
+        use fluxdown_engine::bt_task_files::TorrentFileFact;
+        let parsed = TorrentLayout {
+            info_hash: "ab".repeat(20),
+            piece_length: 16,
+            private: true,
+            files: vec![TorrentFileFact {
+                path: "a.bin".into(),
+                size: 20,
+                offset: 0,
+                padding: false,
+            }],
+        };
+        let layout = build_bt_layout(parsed, "").unwrap().unwrap();
+        assert!(layout.private);
+    }
+
+    #[test]
     fn bt_layout_rejects_traversal_paths() {
         use fluxdown_engine::bt_task_files::TorrentFileFact;
         let parsed = TorrentLayout {
             info_hash: "ab".repeat(20),
             piece_length: 16,
+            private: false,
             files: vec![TorrentFileFact {
                 path: "../../etc/passwd".into(),
                 size: 1,

@@ -628,6 +628,7 @@ impl<'a> Run<'a> {
             bytes_done: snapshot.bytes_done,
             bytes_total: Some(total),
             files: Some(&entries),
+            private: snapshot.private,
             parts: None,
         };
         // 节点 API 请求体上限 4 MiB：文件清单只能一次性登记，收尾的 `complete`（每个文件一条 sha256）
@@ -803,6 +804,7 @@ impl<'a> Run<'a> {
             bytes_total: snapshot.bytes_total,
             files: None,
             parts,
+            private: None,
         };
         match self
             .env
@@ -1011,6 +1013,7 @@ mod tests {
         TorrentLayout {
             info_hash: "ab".repeat(20),
             piece_length: 16,
+            private: false,
             files,
         }
     }
