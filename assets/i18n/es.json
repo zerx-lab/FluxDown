@@ -439,7 +439,7 @@
   "taskErrorPostOnlyResume": "Esta tarea se inició con una solicitud POST del navegador y no se puede reanudar ni reintentar. Iníciala de nuevo desde el navegador (solo POST).",
   "configuredThreads": "Número de hilos",
   "activeSegments": "Segmentos activos",
-  "renameOptional": "Cambiar nombre (opcional, se detecta automáticamente si está vacío)",
+  "renameOptional": "Cambiar nombre",
   "autoDetectFilename": "Detectar automáticamente el nombre del archivo",
   "filenameOptional": "Nombre de archivo (detección automática si está vacío)",
   "fromBrowserExtension": "Solicitud de descarga desde la extensión del navegador",

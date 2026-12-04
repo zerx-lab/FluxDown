@@ -127,10 +127,9 @@ fn open(cx: &mut App, request: SelectionRequestDto) {
     let mut options = auxiliary_window_options(translator.read(cx).text(title_key).to_owned());
     options.display_id = display_id;
     options.window_min_size = None;
-    // BT 窗口有「浏览」保存目录：macOS 的 Floating 是 NSFloatingWindowLevel，系统目录选择面板
-    // 处于普通层级，会被压在窗口下面（#994）。BT 用普通窗口（与新建下载一致），其余选择保持置顶；
-    // 普通窗口不会自己浮到其他应用之上，所以开窗后另行请求置前（见下方）。
-    options.kind = if is_bt {
+    // macOS 的 BT 选择窗保持普通层级，让系统目录选择面板能盖在它上面（#994）。
+    // Windows 的 Floating 只在显示时抬升，之后可被浏览器和目录选择面板正常覆盖。
+    options.kind = if is_bt && !cfg!(windows) {
         WindowKind::Normal
     } else {
         WindowKind::Floating

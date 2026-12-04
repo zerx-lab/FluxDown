@@ -3,7 +3,7 @@ title: 插件系统概览
 description: FluxDown 插件能做什么、如何选择开发路线（纯 JavaScript 或 TypeScript SDK）、怎么运行、怎么安装，以及各客户端的支持情况。
 section: plugins
 order: 1
-sourceHash: "874c42550a40"
+sourceHash: "0ba3efbf5395"
 ---
 
 FluxDown 插件是一个文件夹（或这个文件夹打成的 `.fxplug` zip 包），里面有一份 `manifest.json` 和若干 JavaScript 文件。manifest 声明插件贡献了什么，脚本则由 FluxDown 在后台服务的沙箱里，于合适的时机调用。
@@ -91,7 +91,7 @@ hooks 是发出即不管的通知：
 
 ### interceptors
 
-拦截器是一个 `intercept(ctx)` 入口，FluxDown 在 manifest 列出的阶段调用它（`prepare`、`refresh`、`probed`、`selectVariant`、`selectPeriod`、`segments`、`liveSegments`、`finalize`、`failed`）。它在 daemon 上运行，针对 URL 命中 `interceptors.match.urls` 的任务，需要 `intercept` 权限，并在每次开始、恢复和重试时重新执行。调用失败时，按 `onFailure` 的设置，要么跳过并在任务活动日志里留一条记录，要么让任务失败。详见[拦截器指南](/docs/zh/plugins/interceptors-guide/)。
+拦截器是一个 `intercept(ctx)` 入口，FluxDown 在 manifest 列出的阶段调用它（`prepare`、`refresh`、`probed`、`selectVariant`、`selectPeriod`、`segments`、`liveSegments`、`remux`、`finalize`、`failed`）。它在 daemon 上运行，针对 URL 命中 `interceptors.match.urls` 的任务，需要 `intercept` 权限，并在每次开始、恢复和重试时重新执行。调用失败时，按 `onFailure` 的设置，要么跳过并在任务活动日志里留一条记录，要么让任务失败。详见[拦截器指南](/docs/zh/plugins/interceptors-guide/)。
 
 ### 限制
 
@@ -100,7 +100,7 @@ hooks 是发出即不管的通知：
 | resolve 超时 | 默认 10 秒；入口上的 `timeoutMs` 可调整，硬顶 120 秒（0.6.8 及更早：30 秒） |
 | 订阅超时 | 默认 10 秒；入口上的 `timeoutMs` 可调整，硬顶 30 秒 |
 | auth 超时 | 默认 30 秒；`auth.timeoutMs` 可调整，硬顶 30 秒 |
-| 拦截器超时 | 默认 5 秒；`interceptors.timeoutMs` 可调整，硬顶 30 秒。`liveSegments` 上限 2 秒，`refresh` 上限 5 秒。带 `ffmpeg` 或 `ytdlp` 权限的插件，其 `finalize` 使用与 hooks 相同的外部工具长预算 |
+| 拦截器超时 | 默认 5 秒；`interceptors.timeoutMs` 可调整，硬顶 30 秒。`liveSegments` 上限 2 秒，`refresh` 上限 5 秒。带 `ffmpeg` 或 `ytdlp` 权限的插件，其 `remux` 与 `finalize` 使用与 hooks 相同的外部工具长预算 |
 | resolve、auth、订阅、拦截器内存 | 64 MB |
 | hook 超时 / 内存 | 5 秒 / 32 MB；带 `ffmpeg`（在 `onDone` 中）或 `ytdlp` 权限的 hook 墙钟预算长得多，见[事件钩子指南](/docs/zh/plugins/hooks-guide/) |
 | `main` 单次调用 | 墙钟 30 秒、CPU 2 秒、内存 64 MB |

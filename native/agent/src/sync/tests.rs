@@ -1039,7 +1039,7 @@ impl Harness {
         Self::build(label, configure, None).await
     }
 
-    /// 带脚本化 daemon 入口的装配:`ready` 为 `false` 时 daemon 快照保持空(revision 0)。
+    /// 带脚本化 daemon 入口的装配:`ready` 为 `false` 时 daemon 快照尚未载入(未连上 daemon)。
     async fn build(
         label: &str,
         configure: impl FnOnce(&mut AgentState),
@@ -1093,10 +1093,11 @@ impl Harness {
             store.clone(),
         )
         .expect("sync cloud client");
-        let mut snapshot = fluxdown_protocol::AgentSnapshot::default();
-        if daemon.as_ref().is_some_and(|(_, ready)| *ready) {
-            snapshot.daemon.config.revision = 1;
-        }
+        // 配置 revision 保持 0:从没改过设置的设备同样已就绪。
+        let snapshot = fluxdown_protocol::AgentSnapshot {
+            daemon_connected: daemon.as_ref().is_some_and(|(_, ready)| *ready),
+            ..fluxdown_protocol::AgentSnapshot::default()
+        };
         let events = crate::event_hub::AgentEventHub::new(snapshot);
         let mut service = SyncService::new(
             crate::cloud::CloudApi::new(cloud_client),
@@ -2102,6 +2103,61 @@ mod collection_sync {
         assert_eq!(state.sync_collections.history[0].change, "added");
         drop(state);
         harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_pulled_rss_member_is_created_on_this_device() {
+        let daemon = Arc::new(FakeDaemon::default());
+        let harness = harness("rss_pulled", &daemon, true, |_| {}).await;
+        let key = member_key(RSS_SOURCES_SCOPE, "s1");
+        {
+            let mut state = harness.state.lock().await;
+            let wire = rss_wire("s1", Some("https://example.com/feed.xml"), &[]);
+            let report = apply_pull(
+                &mut state,
+                "device-1",
+                vec![item(&key, wire, 3, "device-2")],
+                &BTreeMap::new(),
+            );
+            assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        }
+        reconcile(&harness).await;
+        let created = daemon.called(method::DAEMON_RSS_CREATE_SOURCE);
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0]["sourceId"], json!("s1"));
+        harness.finish().await;
+    }
+
+    #[test]
+    fn empty_member_baselines_from_an_earlier_version_are_dropped_and_re_pulled() {
+        let poisoned = member_key(RSS_SOURCES_SCOPE, "s1");
+        let kept = member_key(RSS_SOURCES_SCOPE, "s2");
+        let mut state = AgentState::default();
+        state.sync.revision = 9;
+        state.sync_pulled = true;
+        state.sync_entries.insert(
+            poisoned.clone(),
+            PersistedSyncEntry {
+                version: 4,
+                ..PersistedSyncEntry::default()
+            },
+        );
+        state.sync_entries.insert(
+            kept.clone(),
+            cloud_entry(rss_wire("s2", Some("https://example.com/feed.xml"), &[]), 5),
+        );
+        assert!(crate::sync::seed::repair_collection_baselines(&mut state));
+        assert!(!state.sync_entries.contains_key(&poisoned));
+        assert!(state.sync_entries.contains_key(&kept));
+        assert_eq!(
+            (
+                state.sync.revision,
+                state.sync_reset_from,
+                state.sync_pulled
+            ),
+            (0, Some(9), false)
+        );
+        assert!(!crate::sync::seed::repair_collection_baselines(&mut state));
     }
 
     #[tokio::test]
@@ -3308,8 +3364,16 @@ mod collection_sync {
         let cancel = CancellationToken::new();
         let observer = tokio::spawn(harness.service.clone().observe_daemon(cancel.clone()));
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        // daemon 快照载入:此前的那一轮同步没有对账集合,载入后必须补一轮。
-        publish_daemon_config(&harness, 1, &[]);
+        // daemon 快照载入:此前的那一轮同步没有对账集合,载入后必须补一轮。配置 revision 为 0
+        // (从没改过设置)也算载入。
+        harness
+            .service
+            .events
+            .replace_daemon_snapshot(fluxdown_protocol::DaemonSnapshot::default());
+        harness
+            .service
+            .events
+            .publish(AgentEvent::DaemonConnectionChanged(true));
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             harness.service.wake.notified(),

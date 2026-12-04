@@ -60,6 +60,8 @@ pub mod ed2k;
 /// 宿主自身外网请求（应用更新、组件、插件包、订阅列表）的统一出口：全局代理 + 插件改写。
 pub mod egress;
 pub mod events;
+/// 插件提供的 ffmpeg 参数校验（`flux.ffmpeg` 与 `remux` 阶段 `ffmpegArgs` 共用）。
+pub(crate) mod ffmpeg_args;
 pub mod file_exists;
 /// 已完成任务落盘文件的哈希（按需计算 / 下载完成后自动计算）。
 pub mod file_hash;
@@ -74,6 +76,8 @@ pub mod intercept;
 pub mod logger;
 /// 下载来源标记（Windows Zone.Identifier / macOS quarantine）。
 pub mod mark_of_the_web;
+/// HLS / DASH 收尾的输出容器：设置 + 插件 `remux` 方案 → 封装步骤 → 执行。
+pub mod media_output;
 /// 按本机有效内存（物理内存与 cgroup 限额取小）分档的缓冲预算。
 pub(crate) mod mem_budget;
 pub mod meta_prober;

@@ -3,7 +3,7 @@ title: Manifest 参考
 description: manifest.json 全部字段及校验规则、设置项 widget 矩阵、URL pattern 规则，以及安装与加载时的检查方式。
 section: plugins
 order: 10
-sourceHash: "3b180b4f1320"
+sourceHash: "1b96f0419708"
 ---
 
 `manifest.json` 位于插件包根部，声明插件是什么、带有哪些入口脚本、向界面贡献什么，以及需要哪些能力。所有键名使用 camelCase。**未知键会被拒绝**——写错字段名会让整份 manifest 校验失败，而不是被静默忽略。
@@ -174,7 +174,7 @@ hooks 在下载生命周期事件发生时运行你的代码。
 | 字段 | 必填 | 规则 |
 |---|---|---|
 | `entry` | 是 | 脚本文件，安全相对路径。必须定义唯一的全局函数 `intercept(ctx)`，由它按 `ctx.stage` 分派。 |
-| `stages` | 是 | 非空且不重复，每项只能取 `prepare`、`probed`、`refresh`、`selectVariant`、`selectPeriod`、`segments`、`liveSegments`、`finalize`、`failed`。未知阶段会被拒绝并列出合法值。 |
+| `stages` | 是 | 非空且不重复，每项只能取 `prepare`、`probed`、`refresh`、`selectVariant`、`selectPeriod`、`segments`、`liveSegments`、`remux`、`finalize`、`failed`。未知阶段会被拒绝并列出合法值。 |
 | `match` | 是 | URL 过滤器，pattern 规则同上，`urls` 不能为空。任务的原始 URL 或解析后的 URL 命中任一 pattern 即被拦截。 |
 | `timeoutMs` | 否 | 单次调用的墙钟超时，不能是 `0`。默认 5 秒，受硬顶限制；`liveSegments` 另被限制在 2 秒内，`refresh` 另被限制在 5 秒内。 |
 | `onFailure` | 否 | `continue`（默认）或 `fail`。`continue` 时该插件的报错或非法返回值会记入任务活动并被忽略；`fail` 时任务失败，错误为 `[插件] <identity>（<阶段>）：<消息>`。 |

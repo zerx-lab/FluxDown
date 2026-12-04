@@ -58,6 +58,7 @@ private struct NewDownloadContent: View {
     /// 下发失败的内联说明（失败的链接留在文本框里供重试）。
     @State private var dispatchFailure: String?
     @FocusState private var linksFocused: Bool
+    @FocusState private var filenameFocused: Bool
 
     private static let probeId = "manifestProbe"
     /// 「下载到」里当前主机的选择键（远端目标为 `cloud:` / `link:` 前缀，不会冲突）。
@@ -127,7 +128,10 @@ private struct NewDownloadContent: View {
                 }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
-                    Button(L("confirm")) { linksFocused = false }
+                    Button(L("confirm")) {
+                        linksFocused = false
+                        filenameFocused = false
+                    }
                 }
             }
             .toolbar { bottomBar(entries, target: target) }
@@ -155,6 +159,9 @@ private struct NewDownloadContent: View {
             }
         }
         .fluxAnimation(.snappy, value: dropTargeted)
+        .onChange(of: filenameFocused) {
+            if !filenameFocused { form.finishFilenameEditing() }
+        }
         // Reconcile only against the draft host's live snapshot, including after returning to it.
         .onChange(of: isDraftHostLive ? form.categoryPredictionKey : nil, initial: true) {
             guard isDraftHostLive else { return }
@@ -325,7 +332,7 @@ private struct NewDownloadContent: View {
         let duplicate = duplicateName(entries)
         return Section {
             ForEach(Array(entries.prefix(3)), id: \.url) { entry in
-                PreviewRow(entry: entry)
+                PreviewRow(entry: entry, filenameOverride: entries.count == 1 ? form.manualFilename : nil)
             }
             if entries.count > 3 {
                 Text(L("mobileNewDownloadPreviewMore", ["n": entries.count - 3]))
@@ -539,11 +546,20 @@ private struct NewDownloadContent: View {
 
     @ViewBuilder
     private func renameField(_ entries: [UrlEntry]) -> some View {
-        if entries.count == 1 {
-            TextField(L("renameTask"), text: $form.rename, prompt: Text(L("autoDetectFilename")))
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .disabled(form.submitting)
+        if entries.count == 1, let entry = entries.first {
+            TextField(
+                L("renameTask"),
+                text: Binding(
+                    get: { form.filenameText(for: entry) },
+                    set: { form.editFilename($0, for: entry) }
+                ),
+                prompt: Text(L("autoDetectFilename"))
+            )
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .truncationMode(.middle)
+            .focused($filenameFocused)
+            .disabled(form.submitting || form.probe != nil)
         }
     }
 
@@ -829,6 +845,7 @@ private struct NewDownloadContent: View {
         )
         form.probe = probe
         linksFocused = false
+        filenameFocused = false
         AccessibilityNotification.Announcement(L("manifestResolvingLabel")).post()
         Task {
             let outcome = await probe.outcome()
@@ -912,6 +929,7 @@ private struct NewDownloadContent: View {
         let items = form.dispatchItems()
         form.submitting = true
         linksFocused = false
+        filenameFocused = false
         dispatchFailure = nil
         dispatchProgress = (0, items.count)
         let agent = container.agent
@@ -1093,9 +1111,10 @@ private nonisolated func readTextFile(_ url: URL) throws -> String {
 
 private struct PreviewRow: View {
     let entry: UrlEntry
+    let filenameOverride: String?
     var body: some View {
         let proto = protocolOf(entry.url)
-        let name = inferName(entry)
+        let name = filenameOverride ?? inferName(entry)
         let tag = Self.tag(proto)
         let subtitle = hostOrNull(entry.url) ?? tag
         HStack(spacing: 12) {

@@ -483,7 +483,7 @@
   "taskErrorPostOnlyResume": "Questa attività è stata avviata da una richiesta POST del browser e non può essere ripresa né ripetuta. Avviala nuovamente dal browser (solo POST).",
   "configuredThreads": "Numero di thread",
   "activeSegments": "Segmenti attivi",
-  "renameOptional": "Rinomina (facoltativo, rilevamento automatico se vuoto)",
+  "renameOptional": "Rinomina",
   "autoDetectFilename": "Rilevamento automatico del nome file",
   "filenameOptional": "Nome file (rilevamento automatico se vuoto)",
   "fromBrowserExtension": "Richiesta di download dall'estensione del browser",

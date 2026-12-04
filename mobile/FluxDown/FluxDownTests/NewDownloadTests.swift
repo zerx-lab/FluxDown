@@ -244,3 +244,51 @@ struct NewDownloadCategoryMemoryTests {
         #expect(third.categoryState.mode == .auto)
     }
 }
+
+@Suite("New download filename")
+@MainActor
+struct NewDownloadFilenameTests {
+    @Test func automaticNameTracksLinkUntilEditedAndReturnsAfterClearing() throws {
+        let form = NewDownloadForm(prefill: "https://example.com/%E6%96%87%E4%BB%B6%20%20name.tar.gz", state: HostState())
+        let original = try #require(form.entries.first)
+        #expect(form.filenameText(for: original) == "文件  name.tar.gz")
+        form.editFilename("文件  name.tar.gz", for: original)
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").map(\.fileName) == [""])
+        #expect(form.dispatchItems().map(\.fileName) == [nil])
+
+        form.urlText = "https://example.com/draft.zip"
+        let draft = try #require(form.entries.first)
+        #expect(form.filenameText(for: draft) == "draft.zip")
+        form.editFilename("  أرشيف 📦.tar.gz  ", for: draft)
+        form.urlText = "https://example.com/new.zip"
+        let updated = try #require(form.entries.first)
+        #expect(form.filenameText(for: updated) == "  أرشيف 📦.tar.gz  ")
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").map(\.fileName) == ["أرشيف 📦.tar.gz"])
+        #expect(form.dispatchItems().map(\.fileName) == ["أرشيف 📦.tar.gz"])
+
+        form.editFilename("", for: updated)
+        #expect(form.filenameText(for: updated).isEmpty)
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").map(\.fileName) == [""])
+        #expect(form.dispatchItems().map(\.fileName) == [nil])
+        form.finishFilenameEditing()
+        #expect(form.filenameText(for: updated) == "new.zip")
+    }
+
+    @Test func clearingKeepsPerEntryOutAndBatchIgnoresSingleOverride() throws {
+        let first = "https://example.com/a.zip\n  out=captured.tar.gz"
+        let form = NewDownloadForm(prefill: first, state: HostState())
+        let entry = try #require(form.entries.first)
+        #expect(form.filenameText(for: entry) == "captured.tar.gz")
+        form.editFilename("manual.bin", for: entry)
+        form.appendText("https://example.com/b.zip\n  out=second.bin")
+        #expect(form.buildRequests(startPaused: true, queue: "", manualProxy: "").map(\.fileName) == ["captured.tar.gz", "second.bin"])
+        #expect(form.dispatchItems().map(\.fileName) == ["captured.tar.gz", "second.bin"])
+
+        form.urlText = first
+        form.editFilename("   ", for: entry)
+        form.finishFilenameEditing()
+        #expect(form.filenameText(for: entry) == "captured.tar.gz")
+        #expect(form.buildRequests(startPaused: true, queue: "", manualProxy: "").map(\.fileName) == ["captured.tar.gz"])
+        #expect(form.dispatchItems().map(\.fileName) == ["captured.tar.gz"])
+    }
+}

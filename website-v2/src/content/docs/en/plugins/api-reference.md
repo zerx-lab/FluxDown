@@ -198,7 +198,7 @@ The two exceptions: [`flux.task.requestRetry`](#fluxtaskrequestretryopts) (insid
 
 ### `intercept(ctx)`
 
-The task interceptor entry point, called only when the manifest declares `interceptors.entry` (and `permissions` includes `"intercept"`). One global function handles every subscribed stage; dispatch on `ctx.stage` (`prepare`, `probed`, `refresh`, `selectVariant`, `selectPeriod`, `segments`, `liveSegments`, `finalize`, `failed`). Return `null` / `undefined` for no change. Contexts, results and the `RequestPatch` rules are in the [interceptors guide](/docs/en/plugins/interceptors-guide/); in TypeScript use `defineInterceptors` from `fluxdown-plugin-sdk/runtime`. Calls share the resolve pool and circuit breaker; `finalize` calls from a plugin with the `ffmpeg` or `ytdlp` permission run under the longer post-processing budget.
+The task interceptor entry point, called only when the manifest declares `interceptors.entry` (and `permissions` includes `"intercept"`). One global function handles every subscribed stage; dispatch on `ctx.stage` (`prepare`, `probed`, `refresh`, `selectVariant`, `selectPeriod`, `segments`, `liveSegments`, `remux`, `finalize`, `failed`). Return `null` / `undefined` for no change. Contexts, results and the `RequestPatch` rules are in the [interceptors guide](/docs/en/plugins/interceptors-guide/); in TypeScript use `defineInterceptors` from `fluxdown-plugin-sdk/runtime`. Calls share the resolve pool and circuit breaker; `remux` and `finalize` calls from a plugin with the `ffmpeg` or `ytdlp` permission run under the longer post-processing budget. In `remux`, `flux.ffmpeg` / `flux.ffprobe` and `flux.task.recordArtifact` also work, jailed to `ctx.saveDir`.
 
 ### `authenticate(ctx)`
 

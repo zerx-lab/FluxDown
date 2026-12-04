@@ -5195,6 +5195,7 @@ impl DownloadManager {
         let second_stage = !req.resolver_item.is_empty();
         let subject_url = req.url.clone();
         let (plan, routes) = routing;
+        let db = self.db.clone();
         handle.spawn(async move {
             let mut identity = identity;
             // 多插件冲突待选：首次 resolve 前定案（站点默认 / 无人值守回退 / 询问用户），
@@ -5279,6 +5280,12 @@ impl DownloadManager {
                 return;
             }
             if let Ok(Some(res)) = &mut result
+                && (!res.variants.is_empty() || res.audio_url.is_some())
+            {
+                let container = crate::media_output::OutputPlan::load(&db).await.container;
+                resolve_route::align_output_container(res, &container);
+            }
+            if let Ok(Some(res)) = &mut result
                 && !res.variants.is_empty()
             {
                 if second_stage || unattended {
@@ -5310,7 +5317,11 @@ impl DownloadManager {
                     } => r,
                     _ = cancel.cancelled() => return,
                 };
-                result = replacement.and_then(|res| {
+                let container = crate::media_output::OutputPlan::load(&db).await.container;
+                result = replacement.and_then(|mut res| {
+                    if let Some(res) = &mut res {
+                        resolve_route::align_output_container(res, &container);
+                    }
                     resolve_route::accept_retry(
                         &subject_url, res, choice.as_ref(), protocol, &routes.overrides,
                     )
@@ -16644,8 +16655,7 @@ impl DownloadManager {
         };
         // parts 边车（完成时写下）：优先用它做种——选中文件按记录的最终
         // 路径打开、未选文件路由到边车 blob，不在 save_dir 重建任何占位
-        // 文件，扁平化/重命名布局也能通过校验。缺失/损坏时回退默认
-        // storage（下面的 output_folder 推断仅在回退路径生效）。
+        // 文件，扁平化/重命名布局也能通过校验。缺失/损坏时回退到种子原路径（下面的 output_folder 推断仅在回退路径生效）。
         let parts_factory = match crate::bt_partfile::load_seed_factory(
             &crate::bt_partfile::sidecar_path(&self.app_data_dir, &task_id),
             std::path::Path::new(&task.save_dir),
@@ -16653,7 +16663,7 @@ impl DownloadManager {
             Ok(f) => f,
             Err(e) => {
                 log_info!(
-                    "[manager] reseed {}: parts sidecar unusable ({}) — falling back to default storage",
+                    "[manager] reseed {}: parts sidecar unusable ({}) — using original torrent paths",
                     task_id,
                     e
                 );

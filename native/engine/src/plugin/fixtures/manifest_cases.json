@@ -2344,6 +2344,23 @@
  "risk": "elevated"
 },
 {
+ "name": "interceptors remux stage ok",
+ "manifest": {
+  "identity": "a@b",
+  "name": "N",
+  "version": "1.0.0",
+  "permissions": ["intercept"],
+  "interceptors": {
+   "entry": "intercept.js",
+   "stages": ["segments", "remux", "finalize"],
+   "match": { "urls": ["https://example.com/*"] }
+  }
+ },
+ "files": ["intercept.js"],
+ "ok": true,
+ "risk": "elevated"
+},
+{
  "name": "interceptors without permission",
  "manifest": {
   "identity": "a@b",

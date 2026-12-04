@@ -156,13 +156,14 @@ nonisolated struct TaskSourceComposition: Equatable {
         if isP2P {
             rows = [Row(kind: .p2p, bytes: downloaded)]
         } else {
-            var rows = [Row(kind: .origin, bytes: max(downloaded - accel.total, 0))]
-            // HTTP 总是列出三条加速路径；其他协议只列有字节的行（02-downloads §5.3）。
-            let always = task.protocol == .http
-            for (kind, bytes) in [(Kind.cdn, accel.cdn), (.proxy, accel.proxy), (.nic, accel.nic)] where always || bytes > 0 {
-                rows.append(Row(kind: kind, bytes: max(bytes, 0)))
-            }
-            self.rows = rows
+            // 只列有字节的来源：没用上的路径（含被加速完全覆盖的源站）不出现在图例里。
+            let candidates = [
+                Row(kind: .origin, bytes: max(downloaded - accel.total, 0)),
+                Row(kind: .cdn, bytes: max(accel.cdn, 0)),
+                Row(kind: .proxy, bytes: max(accel.proxy, 0)),
+                Row(kind: .nic, bytes: max(accel.nic, 0)),
+            ]
+            rows = candidates.filter { $0.bytes > 0 }
         }
     }
 

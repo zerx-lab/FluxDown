@@ -194,6 +194,8 @@ const containerLabel = (ext) => ({ mp4: "MP4", webm: "WebM", m4a: "M4A", mkv: "M
 /**
  * 档位列表：按清晰度从高到低，每档一个「最佳视频轨 + 同容器音频轨」组合，末尾一个仅音频档。
  * 视频与音频容器不一致时落成 mkv（引擎合并时保留原编码，mkv 能装下任意组合）。
+ * 视频档的标签不写容器：分离轨由引擎按 FluxDown「视频流输出格式」封装，选择框的容器与
+ * 文件扩展名由引擎按该设置改写；仅音频档是直接下载，扩展名即真实格式。
  */
 export function buildOptions(formats, codec, base) {
   const list = usable(formats);
@@ -221,7 +223,7 @@ export function buildOptions(formats, codec, base) {
     options.push({
       preset: String(p),
       height: p,
-      label: `${p}p${fps}${hdr} · ${codecName(v.vcodec)} · ${containerLabel(ext)}${sr}`,
+      label: `${p}p${fps}${hdr} · ${codecName(v.vcodec)}${sr}`,
       video: v,
       audio: a,
       fileName: `${base}.${ext}`,

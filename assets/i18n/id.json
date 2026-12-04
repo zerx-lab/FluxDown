@@ -483,7 +483,7 @@
   "taskErrorPostOnlyResume": "Tugas ini dimulai oleh permintaan POST dari peramban dan tidak dapat dilanjutkan atau dicoba ulang. Mulai lagi dari peramban (hanya POST).",
   "configuredThreads": "Jumlah utas",
   "activeSegments": "Segmen aktif",
-  "renameOptional": "Ganti nama (opsional, deteksi otomatis jika kosong)",
+  "renameOptional": "Ganti nama",
   "autoDetectFilename": "Deteksi otomatis nama berkas",
   "filenameOptional": "Nama berkas (deteksi otomatis jika kosong)",
   "fromBrowserExtension": "Permintaan Unduh dari ekstensi peramban",

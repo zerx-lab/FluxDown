@@ -30,23 +30,46 @@ fun Category?.fileCategory(): FileCategory = when (this?.builtinType) {
     else -> FileCategory.Other
 }
 
-/** 图块图标：分类图标；BT 且分类为 other 时用 magnet。自定义分类按其 icon 名映射。 */
+/**
+ * 图块图标：分类的 icon（用户在分类编辑器里选的，内置分类同样生效）。
+ * 无分类、或 BT 任务落在仍是默认「文件」图标的 other 分类时，沿用 file / magnet。
+ */
 fun Category?.tileIcon(task: Task): ImageVector = tileIcon(bt = task.protocol == TaskProtocol.Bt)
 
-fun Category?.tileIcon(bt: Boolean): ImageVector {
-    if (this != null && builtinType == null) {
-        return when (icon) {
-            "library", "book" -> FluxIcons.Library
-            "film" -> FluxIcons.Film
-            "music" -> FluxIcons.Music
-            "image" -> FluxIcons.Image
-            "archive" -> FluxIcons.Archive
-            "cpu" -> FluxIcons.Cpu
-            "fileText" -> FluxIcons.FileText
-            else -> FluxIcons.File
-        }
-    }
-    return fileTileIcon(fileCategory(), bt)
+fun Category?.tileIcon(bt: Boolean): ImageVector = when {
+    this == null -> fileTileIcon(FileCategory.Other, bt)
+    bt && isOther && icon == "file" -> FluxIcons.Magnet
+    else -> categoryIcon(icon)
+}
+
+/** 分类图标 wire 名 → Lucide 图标（wire 名原样保留，与 PC / Web / iOS 互通）；未知名回退「文件」。 */
+internal fun categoryIcon(wire: String): ImageVector = when (wire) {
+    "folders" -> FluxIcons.Folders
+    "film" -> FluxIcons.Film
+    "music" -> FluxIcons.Music
+    "fileText" -> FluxIcons.FileText
+    "image" -> FluxIcons.Image
+    "archive" -> FluxIcons.Archive
+    "file" -> FluxIcons.File
+    "code" -> FluxIcons.Code
+    "database" -> FluxIcons.Database
+    "gamepad" -> FluxIcons.Gamepad
+    "globe" -> FluxIcons.Globe
+    "bookmark" -> FluxIcons.Bookmark
+    "box" -> FluxIcons.Box
+    "cpu" -> FluxIcons.Cpu
+    "disc" -> FluxIcons.Disc
+    "font" -> FluxIcons.Font
+    "hardDrive" -> FluxIcons.HardDrive
+    "library" -> FluxIcons.Library
+    "package2" -> FluxIcons.Package
+    "pen" -> FluxIcons.Pen
+    "printer" -> FluxIcons.Printer
+    "smartphone" -> FluxIcons.Smartphone
+    "subtitles" -> FluxIcons.Subtitles
+    "type" -> FluxIcons.Type
+    "zap" -> FluxIcons.Zap
+    else -> FluxIcons.File
 }
 
 /** 分类显示名：内置走 i18n（App / GPUI / Web 共用键），自定义用其名称。 */

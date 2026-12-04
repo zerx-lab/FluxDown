@@ -68,6 +68,7 @@ public enum SettingsCatalog {
     public static let fileExistsBehaviors = ["rename", "overwrite", "skip", "ask"]
     public static let fileMissingActions = ["keep", "delete"]
     public static let hashAlgorithms = ["md5", "sha1", "sha256", "sha512"]
+    public static let mediaOutputContainers = ["auto", "mp4", "mkv", "original"]
     public static let btSeedTimeUnits = ["minutes", "hours", "days"]
     public static let btSeedLimitOperators = ["or", "and"]
     public static let btSeedThenActions = ["stop", "delete", "delete_files"]
@@ -106,6 +107,7 @@ public enum SettingsCatalog {
         daemon("idle_file_scan", .bool, "false"),
         daemon("hash_after_download", .bool, "false"),
         daemon("hash_algorithm", .choice(hashAlgorithms), "sha256"),
+        daemon("media_output_container", .choice(mediaOutputContainers), "mp4"),
         daemon("global_user_agent", .text, ""),
         daemon("site_request_headers", .text, ""),
         daemon("default_queue_id", .text, ""),

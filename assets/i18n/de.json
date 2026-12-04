@@ -483,7 +483,7 @@
   "taskErrorPostOnlyResume": "Diese Aufgabe wurde durch eine Browser-POST-Anfrage gestartet und kann nicht fortgesetzt oder wiederholt werden. Starten Sie sie erneut im Browser (nur POST).",
   "configuredThreads": "Anzahl der Threads",
   "activeSegments": "Aktive Segmente",
-  "renameOptional": "Umbenennen (optional, automatische Erkennung, wenn leer)",
+  "renameOptional": "Umbenennen",
   "autoDetectFilename": "Dateiname automatisch erkennen",
   "filenameOptional": "Dateiname (automatisch erkennen, falls leer)",
   "fromBrowserExtension": "Downloadanfrage von der Browsererweiterung",

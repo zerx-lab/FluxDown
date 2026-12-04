@@ -224,7 +224,7 @@ internal fun DownloadRow(
                 enabled = !selecting && !view.readOnly,
             ) {
                 TaskRow(
-                    fileName = item.task.fileName,
+                    fileName = item.task.fileName.ifBlank { text.nameLoading },
                     meta = meta,
                     tileIcon = item.category.tileIcon(item.task),
                     categoryColor = colors.category(item.category.fileCategory()),
@@ -274,6 +274,7 @@ internal fun DownloadRow(
                     density = if (compact) TaskRowDensity.Compact else TaskRowDensity.Comfortable,
                     selection = selection,
                     strikethrough = item.visual == TaskVisualState.Missing,
+                    namePending = item.task.fileName.isBlank(),
                     horizontalPadding = hPad,
                     onClickLabel = when (downloadRowTap(selecting, file)) {
                         DownloadRowTap.ToggleSelection -> text.select

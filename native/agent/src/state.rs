@@ -148,6 +148,8 @@ pub struct SyncRuntime {
     pub restore: bool,
     /// 下一次对账要执行「以本机覆盖云端」(`overwriteCloud` 执行阶段)。
     pub overwrite: bool,
+    /// 本进程已检查过旧版本留下的空集合基线（见 `sync::seed::repair_collection_baselines`）。
+    pub baselines_checked: bool,
 }
 
 /// 单个账号的同步水位、条目与远程任务接单绑定；账号切换 / 登出时暂存，重新登录同一账号时恢复。

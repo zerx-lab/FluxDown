@@ -1394,16 +1394,16 @@ const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
 /// connection refusals and potential IP bans.
 const MAX_CONCURRENT_FTP_CONNECTIONS: usize = 4;
 
-/// Single-thread FTP download using sync FTP in a blocking task.
-/// Progress is reported back to the async world via mpsc channel.
-async fn persist_ftp_single_progress(
-    file: &mut tokio::io::BufWriter<File>,
+async fn persist_ftp_single_checkpoint(
+    file: Option<&mut tokio::io::BufWriter<File>>,
     db: &Db,
     task_id: &str,
     downloaded: i64,
 ) -> Result<(), DownloadError> {
-    file.flush().await?;
-    file.get_ref().sync_data().await?;
+    if let Some(file) = file {
+        file.flush().await?;
+        file.get_ref().sync_data().await?;
+    }
     db.update_task_progress(task_id, downloaded).await?;
     Ok(())
 }
@@ -1424,11 +1424,12 @@ async fn ftp_download_single(
 ) -> Result<(), DownloadError> {
     output::ensure_parent(dest).await?;
 
-    let existing_len = match tokio::fs::metadata(dest).await {
-        Ok(m) => m.len() as i64,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+    let existing_size = match tokio::fs::metadata(dest).await {
+        Ok(m) => Some(m.len() as i64),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
+    let existing_len = existing_size.unwrap_or(0);
 
     let resume =
         supports_range && existing_len > 0 && (total_bytes == 0 || existing_len < total_bytes);
@@ -1596,16 +1597,28 @@ async fn ftp_download_single(
         })
     };
 
+    let open_from_zero = async || {
+        OpenOptions::new()
+            .write(true)
+            .create_new(existing_size.is_none())
+            .truncate(existing_size.is_some())
+            .open(&dest)
+            .await
+    };
     // Every writer exit closes the channel and joins the blocking reader below.
     let writer_result = async {
         let mut downloaded = if resume { existing_len } else { 0 };
-        let mut file = if resume {
+        let start_offset = downloaded;
+        // A fresh output file is created on the first received byte, so a refused
+        // or empty RETR leaves no temp file and never truncates a file this attempt
+        // did not write. Resume reopens the partial that already exists.
+        let mut file: Option<tokio::io::BufWriter<File>> = if resume {
             let f = OpenOptions::new().write(true).open(&dest).await?;
             let mut f = tokio::io::BufWriter::with_capacity(BUF_WRITER_CAPACITY, f);
             f.seek(std::io::SeekFrom::End(0)).await?;
-            f
+            Some(f)
         } else {
-            tokio::io::BufWriter::with_capacity(BUF_WRITER_CAPACITY, File::create(&dest).await?)
+            None
         };
         // The actual file offset can differ from tasks.downloaded_bytes, and
         // REST fallback retries may have truncated it since the outer probe.
@@ -1630,7 +1643,7 @@ async fn ftp_download_single(
         loop {
             let bytes = tokio::select! {
                 _ = cancel_token.cancelled() => {
-                    persist_ftp_single_progress(&mut file, &db, &task_id, downloaded).await?;
+                    persist_ftp_single_checkpoint(file.as_mut(), &db, &task_id, downloaded).await?;
                     return Err(DownloadError::Cancelled);
                 }
                 chunk = chunk_rx.recv() => match chunk { Some(bytes) => bytes, None => break },
@@ -1639,13 +1652,20 @@ async fn ftp_download_single(
             while offset < bytes.len() {
                 let allowed = tokio::select! {
                     _ = cancel_token.cancelled() => {
-                        persist_ftp_single_progress(&mut file, &db, &task_id, downloaded).await?;
+                        persist_ftp_single_checkpoint(file.as_mut(), &db, &task_id, downloaded).await?;
                         return Err(DownloadError::Cancelled);
                     }
                     allowed = speed_limiter.consume((bytes.len() - offset) as u64) => allowed,
                 };
                 let end = offset + allowed as usize;
-                file.write_all(&bytes[offset..end]).await?;
+                let writer = match file.as_mut() {
+                    Some(writer) => writer,
+                    None => file.insert(tokio::io::BufWriter::with_capacity(
+                        BUF_WRITER_CAPACITY,
+                        open_from_zero().await?,
+                    )),
+                };
+                writer.write_all(&bytes[offset..end]).await?;
                 downloaded += (end - offset) as i64;
                 offset = end;
             }
@@ -1683,11 +1703,12 @@ async fn ftp_download_single(
                 last_report = std::time::Instant::now();
             }
             if last_db_save.elapsed().as_secs() >= DB_SAVE_INTERVAL_SECS {
-                persist_ftp_single_progress(&mut file, &db, &task_id, downloaded).await?;
+                persist_ftp_single_checkpoint(file.as_mut(), &db, &task_id, downloaded).await?;
                 last_db_save = std::time::Instant::now();
             }
         }
-        persist_ftp_single_progress(&mut file, &db, &task_id, downloaded).await
+        persist_ftp_single_checkpoint(file.as_mut(), &db, &task_id, downloaded).await?;
+        Ok(downloaded - start_offset)
     }
     .await;
     if writer_result.is_err() {
@@ -1706,23 +1727,26 @@ async fn ftp_download_single(
         .await
         .map_err(|e| DownloadError::Other(format!("FTP reader join error: {e}")))
         .and_then(|result| result);
-    if let Err(error) = writer_result {
-        if let Some(watcher_error) = watcher_error {
-            crate::logger::report_warning(
-                "ftp-download",
-                "stop cancellation watcher after writer failure",
-                &watcher_error,
-            );
+    let received = match writer_result {
+        Ok(received) => received,
+        Err(error) => {
+            if let Some(watcher_error) = watcher_error {
+                crate::logger::report_warning(
+                    "ftp-download",
+                    "stop cancellation watcher after writer failure",
+                    &watcher_error,
+                );
+            }
+            if let Err(reader_error) = reader_result {
+                crate::logger::report_warning(
+                    "ftp-download",
+                    "stop reader after writer failure",
+                    &reader_error,
+                );
+            }
+            return Err(error);
         }
-        if let Err(reader_error) = reader_result {
-            crate::logger::report_warning(
-                "ftp-download",
-                "stop reader after writer failure",
-                &reader_error,
-            );
-        }
-        return Err(error);
-    }
+    };
     if let Some(error) = watcher_error {
         if let Err(reader_error) = reader_result {
             crate::logger::report_warning(
@@ -1736,9 +1760,27 @@ async fn ftp_download_single(
     match reader_result {
         Err(DownloadError::Other(m)) if m.starts_with(REST_REJECTED_MSG) => {
             // A rejected REST cannot resume; reset only after the reader has exited.
-            File::create(&dest).await?;
+            tokio::fs::remove_file(&dest).await?;
             db.update_task_progress(&task_id, 0).await?;
             Err(DownloadError::Other(m))
+        }
+        // A clean end without a single byte. A cancelled reader also ends cleanly,
+        // so cancellation must not be mistaken for an empty remote file.
+        Ok(()) if received == 0 => {
+            if cancel_token.is_cancelled() {
+                return Err(DownloadError::Cancelled);
+            }
+            if total_bytes > 0 {
+                return Err(DownloadError::Other(format!(
+                    "FTP server sent no data for a file declared as {total_bytes} bytes"
+                )));
+            }
+            // Legitimately empty remote file: materialise the (empty) output.
+            // A resumed partial already exists and is left as is.
+            if !resume {
+                open_from_zero().await?.sync_data().await?;
+            }
+            Ok(())
         }
         other => other,
     }
@@ -2686,6 +2728,22 @@ mod tests {
         Arc<std::sync::atomic::AtomicUsize>,
         Arc<std::sync::Mutex<Vec<String>>>,
     )> {
+        spawn_fake_ftp_with_options(refuse_pasv, reject_retr, false, payload, mdtm)
+    }
+
+    /// 同 [`spawn_fake_ftp_with_mdtm`]；`reject_rest` 时 REST 回 502（服务器不支持断点续传）。
+    #[allow(clippy::type_complexity)]
+    fn spawn_fake_ftp_with_options(
+        refuse_pasv: bool,
+        reject_retr: bool,
+        reject_rest: bool,
+        payload: &'static [u8],
+        mdtm: Option<&'static str>,
+    ) -> std::io::Result<(
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    )> {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
@@ -2730,6 +2788,7 @@ mod tests {
                             "PASS" => "230 logged in\r\n".to_string(),
                             "TYPE" => "200 binary\r\n".to_string(),
                             "SIZE" => format!("213 {}\r\n", payload.len()),
+                            "REST" if reject_rest => "502 REST not supported\r\n".to_string(),
                             "REST" => "350 restarting\r\n".to_string(),
                             "MDTM" => match mdtm {
                                 Some(time) => format!("213 {time}\r\n"),
@@ -3019,7 +3078,7 @@ mod tests {
         let mut writer = tokio::io::BufWriter::with_capacity(1024, file);
         writer.write_all(b"new").await?;
         assert!(matches!(
-            super::persist_ftp_single_progress(&mut writer, &db, "checkpoint", 6).await,
+            super::persist_ftp_single_checkpoint(Some(&mut writer), &db, "checkpoint", 6).await,
             Err(super::DownloadError::Io(_))
         ));
         assert_eq!(
@@ -3110,8 +3169,9 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         tokio::fs::create_dir_all(&dest).await?;
-        // The local directory cannot be opened as an output file; RETR also fails.
-        let (port, _, _) = spawn_fake_ftp(false, true, b"")?;
+        // The local directory cannot be opened as an output file; the first body
+        // chunk makes the writer fail while the reader is still streaming.
+        let (port, _, _) = spawn_fake_ftp(false, false, b"payload")?;
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -3142,6 +3202,359 @@ mod tests {
             0
         );
         tokio::fs::remove_dir(dest).await?;
+        Ok(())
+    }
+
+    async fn new_test_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("fluxdown_ftp_{tag}_{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await?;
+        Ok(dir)
+    }
+
+    async fn single_stream_db(
+        task_id: &str,
+        total: i64,
+        downloaded: i64,
+    ) -> Result<crate::db::Db, Box<dyn std::error::Error>> {
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        db.insert_task(
+            task_id,
+            "ftp://localhost/f",
+            "f",
+            "",
+            1,
+            total,
+            "",
+            "",
+            "",
+            1,
+        )
+        .await?;
+        db.update_task_progress(task_id, downloaded).await?;
+        Ok(db)
+    }
+
+    async fn stored_progress(
+        db: &crate::db::Db,
+        task_id: &str,
+    ) -> Result<i64, Box<dyn std::error::Error>> {
+        Ok(db
+            .load_task_by_id(task_id)
+            .await?
+            .ok_or("missing task")?
+            .downloaded_bytes)
+    }
+
+    async fn run_single_stream(
+        port: u16,
+        task_id: &str,
+        dest: &Path,
+        total_bytes: i64,
+        supports_range: bool,
+        db: &crate::db::Db,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), crate::downloader::DownloadError> {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            super::ftp_download_single(
+                task_id,
+                &fake_ftp_url(port),
+                dest,
+                total_bytes,
+                supports_range,
+                db,
+                &tx,
+                cancel,
+                &crate::speed_limiter::SpeedLimiter::new(0),
+                &crate::proxy_config::ProxyConfig::default(),
+                &crate::transfer_activity::TransferTracker::new(),
+            ),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(crate::downloader::DownloadError::Other(
+                "single-stream FTP download timed out".to_string(),
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_retr_leaves_no_temp_file() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::downloader::DownloadError;
+        let dir = new_test_dir("refused_retr").await?;
+        let dest = dir.join("file.bin.fdownloading");
+        let db = single_stream_db("refused", 10, 0).await?;
+        let (port, _, _) = spawn_fake_ftp(false, true, b"")?;
+        let result = run_single_stream(
+            port,
+            "refused",
+            &dest,
+            10,
+            true,
+            &db,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(DownloadError::Other(m)) if m.contains("RETR")),
+            "{result:?}"
+        );
+        assert!(
+            !tokio::fs::try_exists(&dest).await?,
+            "a refused RETR must not leave a temp file behind"
+        );
+        assert_eq!(stored_progress(&db, "refused").await?, 0);
+        remove_test_dir(&dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refused_retr_never_touches_existing_files() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = new_test_dir("refused_existing").await?;
+        let db = single_stream_db("existing", 10, 0).await?;
+        let (port, _, commands) = spawn_fake_ftp(false, true, b"")?;
+
+        // No range support: the old file is not ours to resume, but it must survive.
+        let stale = dir.join("stale.fdownloading");
+        tokio::fs::write(&stale, b"stale-content").await?;
+        let result = run_single_stream(
+            port,
+            "existing",
+            &stale,
+            10,
+            false,
+            &db,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(tokio::fs::read(&stale).await?, b"stale-content");
+
+        // Resumable partial: REST is accepted, RETR is refused; the partial stays.
+        let partial = dir.join("partial.fdownloading");
+        tokio::fs::write(&partial, b"abc").await?;
+        db.update_task_progress("existing", 3).await?;
+        let result = run_single_stream(
+            port,
+            "existing",
+            &partial,
+            10,
+            true,
+            &db,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(tokio::fs::read(&partial).await?, b"abc");
+        assert_eq!(stored_progress(&db, "existing").await?, 3);
+        let seen = commands.lock().map(|c| c.clone()).unwrap_or_default();
+        assert!(seen.iter().any(|c| c == "REST 3"), "{seen:?}");
+        remove_test_dir(&dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_body_with_declared_length_is_an_error_and_leaves_no_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::downloader::DownloadError;
+        let dir = new_test_dir("empty_declared").await?;
+        let db = single_stream_db("declared", 9, 0).await?;
+        let (port, _, _) = spawn_fake_ftp(false, false, b"")?;
+
+        let fresh = dir.join("fresh.fdownloading");
+        let result = run_single_stream(
+            port,
+            "declared",
+            &fresh,
+            9,
+            true,
+            &db,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(DownloadError::Other(m)) if m.contains("no data")),
+            "{result:?}"
+        );
+        assert!(!tokio::fs::try_exists(&fresh).await?);
+
+        // An old file whose length equals the declared size must not be mistaken
+        // for a finished download when the server sent nothing.
+        let stale = dir.join("stale.fdownloading");
+        tokio::fs::write(&stale, b"123456789").await?;
+        let result = run_single_stream(
+            port,
+            "declared",
+            &stale,
+            9,
+            false,
+            &db,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(tokio::fs::read(&stale).await?, b"123456789");
+        remove_test_dir(&dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legitimate_empty_file_is_materialised() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = new_test_dir("empty_file").await?;
+        let db = single_stream_db("empty", 0, 0).await?;
+        let (port, _, _) = spawn_fake_ftp(false, false, b"")?;
+
+        for supports_range in [false, true] {
+            let dest = dir.join(format!("empty-{supports_range}.fdownloading"));
+            run_single_stream(
+                port,
+                "empty",
+                &dest,
+                0,
+                supports_range,
+                &db,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await?;
+            assert_eq!(tokio::fs::metadata(&dest).await?.len(), 0);
+        }
+
+        // Resuming a partial at EOF with nothing left to send keeps the partial.
+        let partial = dir.join("partial.fdownloading");
+        tokio::fs::write(&partial, b"abc").await?;
+        run_single_stream(
+            port,
+            "empty",
+            &partial,
+            0,
+            true,
+            &db,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await?;
+        assert_eq!(tokio::fs::read(&partial).await?, b"abc");
+        remove_test_dir(&dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resume_appends_to_existing_partial() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = new_test_dir("resume_append").await?;
+        let dest = dir.join("file.bin.fdownloading");
+        tokio::fs::write(&dest, b"abc").await?;
+        let db = single_stream_db("resume", 8, 3).await?;
+        let (port, _, commands) = spawn_fake_ftp(false, false, b"-tail")?;
+        run_single_stream(
+            port,
+            "resume",
+            &dest,
+            8,
+            true,
+            &db,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await?;
+        assert_eq!(tokio::fs::read(&dest).await?, b"abc-tail");
+        assert_eq!(stored_progress(&db, "resume").await?, 8);
+        let seen = commands.lock().map(|c| c.clone()).unwrap_or_default();
+        assert!(seen.iter().any(|c| c == "REST 3"), "{seen:?}");
+        remove_test_dir(&dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_rest_resets_partial_and_next_attempt_restarts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::downloader::DownloadError;
+        const PAYLOAD: &[u8] = b"reset-payload";
+        let dir = new_test_dir("rest_rejected").await?;
+        let dest = dir.join("file.bin.fdownloading");
+        tokio::fs::write(&dest, b"abc").await?;
+        let db = single_stream_db("rest", PAYLOAD.len() as i64, 3).await?;
+        let (port, _, _) = spawn_fake_ftp_with_options(false, false, true, PAYLOAD, None)?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        let first = run_single_stream(
+            port,
+            "rest",
+            &dest,
+            PAYLOAD.len() as i64,
+            true,
+            &db,
+            &cancel,
+        )
+        .await;
+        assert!(
+            matches!(&first, Err(DownloadError::Other(m)) if m.starts_with(super::REST_REJECTED_MSG)),
+            "{first:?}"
+        );
+        assert!(!tokio::fs::try_exists(&dest).await?);
+        assert_eq!(stored_progress(&db, "rest").await?, 0);
+
+        run_single_stream(
+            port,
+            "rest",
+            &dest,
+            PAYLOAD.len() as i64,
+            true,
+            &db,
+            &cancel,
+        )
+        .await?;
+        assert_eq!(tokio::fs::read(&dest).await?, PAYLOAD);
+        remove_test_dir(&dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancel_before_first_byte_creates_no_file_and_keeps_partial()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::downloader::DownloadError;
+        const PAYLOAD: &[u8] = b"cancel-payload";
+        let dir = new_test_dir("cancel_first_byte").await?;
+        let db = single_stream_db("cancel", PAYLOAD.len() as i64, 0).await?;
+        let (port, _, _) = spawn_fake_ftp(false, false, PAYLOAD)?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+
+        let fresh = dir.join("fresh.fdownloading");
+        let result = run_single_stream(
+            port,
+            "cancel",
+            &fresh,
+            PAYLOAD.len() as i64,
+            true,
+            &db,
+            &cancel,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(DownloadError::Cancelled)),
+            "{result:?}"
+        );
+        assert!(!tokio::fs::try_exists(&fresh).await?);
+
+        let partial = dir.join("partial.fdownloading");
+        tokio::fs::write(&partial, b"abc").await?;
+        let result = run_single_stream(
+            port,
+            "cancel",
+            &partial,
+            PAYLOAD.len() as i64,
+            true,
+            &db,
+            &cancel,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(DownloadError::Cancelled)),
+            "{result:?}"
+        );
+        assert_eq!(tokio::fs::read(&partial).await?, b"abc");
+        assert_eq!(stored_progress(&db, "cancel").await?, 3);
+        remove_test_dir(&dir).await;
         Ok(())
     }
 

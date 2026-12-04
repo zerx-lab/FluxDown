@@ -30,12 +30,13 @@ pub enum InterceptStage {
     SelectPeriod,
     Segments,
     LiveSegments,
+    Remux,
     Finalize,
     Failed,
 }
 
 /// 全部阶段的线协议名，manifest 校验与 SDK 共用此顺序。
-pub const STAGE_NAMES: [&str; 9] = [
+pub const STAGE_NAMES: [&str; 10] = [
     "prepare",
     "probed",
     "refresh",
@@ -43,12 +44,13 @@ pub const STAGE_NAMES: [&str; 9] = [
     "selectPeriod",
     "segments",
     "liveSegments",
+    "remux",
     "finalize",
     "failed",
 ];
 
 impl InterceptStage {
-    const ALL: [InterceptStage; 9] = [
+    const ALL: [InterceptStage; 10] = [
         InterceptStage::Prepare,
         InterceptStage::Probed,
         InterceptStage::Refresh,
@@ -56,6 +58,7 @@ impl InterceptStage {
         InterceptStage::SelectPeriod,
         InterceptStage::Segments,
         InterceptStage::LiveSegments,
+        InterceptStage::Remux,
         InterceptStage::Finalize,
         InterceptStage::Failed,
     ];
@@ -70,8 +73,9 @@ impl InterceptStage {
             InterceptStage::SelectPeriod => STAGE_NAMES[4],
             InterceptStage::Segments => STAGE_NAMES[5],
             InterceptStage::LiveSegments => STAGE_NAMES[6],
-            InterceptStage::Finalize => STAGE_NAMES[7],
-            InterceptStage::Failed => STAGE_NAMES[8],
+            InterceptStage::Remux => STAGE_NAMES[7],
+            InterceptStage::Finalize => STAGE_NAMES[8],
+            InterceptStage::Failed => STAGE_NAMES[9],
         }
     }
 
@@ -121,6 +125,8 @@ pub struct InterceptorEntry {
     pub stages: Vec<InterceptStage>,
     /// `onFailure: "fail"`：插件出错即让任务失败；否则记录活动后忽略。
     pub fail_task: bool,
+    /// 插件持有 `ffmpeg` 权限：`remux` 阶段声明式 `ffmpegArgs` 只对它放行。
+    pub ffmpeg_permitted: bool,
 }
 
 /// 任务当前出口：拦截阶段里插件的 `flux.fetch` / yt-dlp 未命中站点规则时走它，使插件

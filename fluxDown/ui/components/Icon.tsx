@@ -19,6 +19,7 @@ const UI_PATHS = {
   copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
   play: '<polygon points="6 3 20 12 6 21 6 3"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
+  listChecks: '<path d="m2 6 2 2 4-4m-6 12 2 2 4-4M12 7h10M12 17h10"/>',
   checkCircle: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.27"/>',
   chevronDown: '<path d="m6 9 6 6 6-6"/>',
   chevronLeft: '<path d="m15 18-6-6 6-6"/>',

@@ -21,8 +21,8 @@ use crate::{
         selection_bar::TaskCleanup,
         task_table::{
             DownloadTableDelegate, SelectModifiers, SelectionSummary, TableFilter, ToolbarCommand,
-            piece_picking_order_targets, piece_picking_toggle_target, spawn_midnight_refresh,
-            task_menu_facts_for,
+            install_delete_dissolve, piece_picking_order_targets, piece_picking_toggle_target,
+            spawn_midnight_refresh, task_menu_facts_for,
         },
         title_bar::{DownloadSearchBox, DownloadTitleBar, DownloadViewMenu},
     },
@@ -287,6 +287,7 @@ impl DownloadView {
             .col_selectable(false)
         });
         spawn_midnight_refresh(&table_state, cx);
+        install_delete_dissolve(&table_state, cx);
         let weak_self = cx.weak_entity();
         table_state.update(cx, |table, _| {
             table.delegate_mut().set_host(weak_self);

@@ -483,7 +483,7 @@
   "taskErrorPostOnlyResume": "Tác vụ này được bắt đầu bằng yêu cầu POST từ trình duyệt và không thể tiếp tục hoặc thử lại. Hãy bắt đầu lại từ trình duyệt (chỉ POST).",
   "configuredThreads": "Số luồng",
   "activeSegments": "Phần đang hoạt động",
-  "renameOptional": "Đổi tên (tùy chọn, tự động phát hiện nếu để trống)",
+  "renameOptional": "Đổi tên",
   "autoDetectFilename": "Tự động phát hiện tên tệp",
   "filenameOptional": "Tên tệp (tự động phát hiện nếu để trống)",
   "fromBrowserExtension": "Yêu cầu tải xuống từ tiện ích mở rộng trình duyệt",

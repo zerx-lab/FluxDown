@@ -25,7 +25,7 @@ export const legal = defineMessages("legal", {
       },
       eyebrow: "Legal · Privacy",
       title: "Privacy <em>Policy</em>",
-      updated: "December 1, 2026",
+      updated: "December 3, 2026",
       intro:
         'FluxDown ("we", "our", or "the software") is committed to protecting your privacy. This Privacy Policy explains what information we collect, what we do not collect, and how your data is handled when you use the FluxDown desktop application, the FluxDown mobile apps for iOS and Android, the browser extension, the optional FluxDown account, and this website.',
       sections: [
@@ -38,7 +38,7 @@ export const legal = defineMessages("legal", {
             "<strong>Feedback submissions:</strong> When you voluntarily submit feedback through our website, we collect the feedback type, title, description, and optionally your contact information. This data is stored as GitHub Issues in our repository.",
             "<strong>Email subscriptions:</strong> If you subscribe to platform availability notifications, we store your email address in a GitHub Issue. This is used solely to notify you when the requested platform becomes available.",
             "<strong>Anonymous usage counters (desktop and server):</strong> The desktop application and the headless server send two anonymous events: <code>app_installed</code> once and <code>app_active</code> at most once a day. They contain a random installation ID, the operating system, CPU architecture and app version — never URLs, file names or account data. You can turn them off with the Anonymous Usage Statistics switch in settings. The mobile apps do not send these events.",
-            "<strong>CDN acceleration network (on by default, desktop and server):</strong> anonymous speed measurements of the download servers' CDN nodes (server host name, node IP address, connection time, speed and whether it worked) and, when you start an HTTPS download, a request for recommended nodes for that host name. Never URLs, file names or account data; see CDN Acceleration Network below. You can turn it off in settings.",
+            "<strong>CDN acceleration network (on by default, desktop and server):</strong> anonymous speed measurements of the download servers' CDN nodes (server host name, node IP address, connection time, speed, whether it worked and which download path it was measured on) and, when you start an HTTPS download, a request for recommended nodes for that host name. Never URLs, file names or account data; see CDN Acceleration Network below. You can turn it off in settings.",
           ],
         },
         {
@@ -75,11 +75,11 @@ export const legal = defineMessages("legal", {
           title: "CDN Acceleration Network",
           body: "To pick faster CDN nodes for HTTPS downloads, FluxDown can share anonymous speed measurements and use the ones measured by other users. <strong>It is on by default</strong> and can be turned off at any time (see Your control below). It applies to direct HTTPS downloads only; downloads that go through a proxy or that ignore TLS certificate errors do not take part. When it is on, we process:",
           items: [
-            "<strong>What is collected:</strong> the domain name of the download server, the IP address of the CDN node the app actually connected to, the connection time, the transfer speed, whether the transfer succeeded, and whether that IP address was found through your system DNS or through a public DNS resolver. When measurements are uploaded, our server infers a province / network-operator level region from your network's outgoing IP address and then drops the link to that IP address: only the region group is kept.",
+            "<strong>What is collected:</strong> the domain name of the download server, the IP address of the CDN node the app actually connected to, the connection time, the transfer speed, whether the transfer succeeded, whether that IP address was found through your system DNS or through a public DNS resolver, and which download path the measurement comes from (the normal direct connection, an extra parallel node, or a node recommended by FluxDown). When measurements are uploaded, our server infers a province / network-operator level region from your network's outgoing IP address and then drops the link to that IP address: only the region group is kept.",
             "<strong>What is not collected:</strong> the full download address (path, parameters and tokens), the file name, the save location and your account identity. A device is identified only by a one-way hash made on our server with a secret salt, used to prevent abuse.",
             "<strong>Who can upload and look up:</strong> uploading measurements requires you to be signed in. Asking for recommended nodes sends the download's domain name to FluxDown (FluxCloud); this also works when you are not signed in.",
             "<strong>What we share:</strong> only in aggregated form. A node is recommended to all users only when enough measurements for it came from several different devices; we never provide individual users' data.",
-            "<strong>Retention:</strong> raw measurements are kept for at most 30 days, and an aggregated result is deleted after 30 days without new data.",
+            "<strong>Retention:</strong> raw measurements are kept for at most 30 days, and an aggregated result is deleted after 30 days without new data. To show how much faster downloads get, we also keep daily totals per domain name (for example how many downloads used extra nodes, the average speed-up, and how many recommended-node lookups were answered) for up to 180 days; these totals contain no device identifiers and no IP addresses.",
             "<strong>Your control:</strong> Settings → Download → Connection → CDN Acceleration Network. It is on by default. Turning it off immediately stops measuring, uploading and asking for recommended nodes, and clears measurements still waiting on your device. It is separate from the experimental multi-CDN switch.",
           ],
         },
@@ -380,7 +380,7 @@ export const legal = defineMessages("legal", {
       },
       eyebrow: "法律 · 隐私",
       title: "隐私<em>政策</em>",
-      updated: "2026 年 12 月 1 日",
+      updated: "2026 年 12 月 3 日",
       intro:
         "FluxDown（以下简称「我们」或「本软件」）致力于保护您的隐私。本隐私政策说明了当您使用 FluxDown 桌面应用、iOS 与 Android 移动应用、浏览器扩展、可选的 FluxDown 账户和本网站时，我们收集哪些信息、不收集哪些信息以及如何处理您的数据。",
       sections: [
@@ -393,7 +393,7 @@ export const legal = defineMessages("legal", {
             "<strong>反馈提交：</strong>当您通过网站自愿提交反馈时，我们收集反馈类型、标题、描述以及可选的联系方式。这些数据以 GitHub Issue 的形式存储在我们的代码仓库中。",
             "<strong>邮件订阅：</strong>如果您订阅了平台可用性通知，我们会将您的邮箱地址存储在 GitHub Issue 中，仅用于在所请求的平台可用时通知您。",
             "<strong>匿名使用计数（桌面端与服务器端）：</strong>桌面应用与无界面服务器会发送两个匿名事件：安装时一次 <code>app_installed</code>，每天至多一次 <code>app_active</code>。其中只包含随机安装 ID、操作系统、CPU 架构和应用版本，绝不包含链接、文件名或账户信息，可在设置中通过「匿名使用统计」开关关闭。移动应用不发送这些事件。",
-            "<strong>CDN 加速网络（默认开启，桌面端与服务器端）：</strong>下载服务器 CDN 节点的匿名测速数据（服务器域名、节点 IP、连接耗时、速度与是否成功），以及开始 HTTPS 下载时对该域名推荐节点的查询。绝不包含链接、文件名或账户信息，详见下文「CDN 加速网络」，可在设置中关闭。",
+            "<strong>CDN 加速网络（默认开启，桌面端与服务器端）：</strong>下载服务器 CDN 节点的匿名测速数据（服务器域名、节点 IP、连接耗时、速度、是否成功以及测速所在的下载路径），以及开始 HTTPS 下载时对该域名推荐节点的查询。绝不包含链接、文件名或账户信息，详见下文「CDN 加速网络」，可在设置中关闭。",
           ],
         },
         {
@@ -430,11 +430,11 @@ export const legal = defineMessages("legal", {
           title: "CDN 加速网络",
           body: "为了给 HTTPS 下载选择更快的 CDN 节点，FluxDown 可以匿名共享测速数据，并使用其他用户测得的数据。<strong>该功能默认开启</strong>，可随时关闭（见下文「您的控制」）。它只适用于直连的 HTTPS 下载；经过代理或忽略 TLS 证书错误的下载不参与。开启时，我们会处理：",
           items: [
-            "<strong>收集的内容：</strong>下载所用的服务器域名、应用实际连接的 CDN 节点 IP、连接耗时、传输速度、是否成功，以及该 IP 是由系统 DNS 还是公共 DNS 解析得到。上传时，我们的服务器会根据您网络的出口 IP 推断省份 / 运营商级别的地域，随后丢弃与该出口 IP 的关联，只保存地域分组。",
+            "<strong>收集的内容：</strong>下载所用的服务器域名、应用实际连接的 CDN 节点 IP、连接耗时、传输速度、是否成功、该 IP 是由系统 DNS 还是公共 DNS 解析得到，以及该测速来自哪条下载路径（常规直连、额外并行节点或 FluxDown 推荐的节点）。上传时，我们的服务器会根据您网络的出口 IP 推断省份 / 运营商级别的地域，随后丢弃与该出口 IP 的关联，只保存地域分组。",
             "<strong>不收集的内容：</strong>完整的下载地址（路径、参数、令牌）、文件名、保存位置与账户身份。设备只以服务器端加盐的单向散列标识，用于防止刷量。",
             "<strong>谁可以上传与查询：</strong>上传测速数据需要登录；查询推荐节点时会把下载所用的域名发送给 FluxDown（FluxCloud），未登录也可使用。",
             "<strong>我们如何共享：</strong>只以聚合形式共享。只有某个节点的足量样本来自多台不同设备时，才会向所有用户推荐；我们不提供任何个体用户的数据。",
-            "<strong>保存期限：</strong>原始测速数据最多保留 30 天；聚合结果在 30 天无新数据后删除。",
+            "<strong>保存期限：</strong>原始测速数据最多保留 30 天；聚合结果在 30 天无新数据后删除。为了展示下载实际提速多少，我们还会按域名保存每日汇总（例如使用额外节点的下载数、平均提速倍数、推荐节点查询的应答次数），最多 180 天；这些汇总不含设备标识，也不含 IP 地址。",
             "<strong>您的控制：</strong>设置 → 下载 → 连接 → 「CDN 加速网络」。默认开启；关闭后立即停止测速、上报与推荐节点查询，并清空本机尚未上报的数据。它与实验性的多 CDN 开关相互独立。",
           ],
         },

@@ -1,6 +1,6 @@
 // Auto-generated — add `gpui-kit.d.ts` to your .gitignore.
 //
-// The built-in modules, as TypeScript declarations, for gpui-shell 0.9.1.
+// The built-in modules, as TypeScript declarations, for gpui-shell 0.12.0.
 // Do not edit: gpui-shell rewrites this on every run, in every directory that
 // imports one of them, from the runtime that is about to execute the script. A
 // committed copy could only ever be the stale one.
@@ -608,7 +608,7 @@ declare module "gpui-kit" {
    * belongs to the render pass that built it; storing one and using it
    * again throws, which no type can prevent.
    */
-  export type Element = NativeElement | import("gpui-component").SpinnerElement | import("gpui-component").SeparatorElement | import("gpui-component").SkeletonElement | import("gpui-component").AttachmentElement | import("gpui-component").BubbleElement | import("gpui-component").MarkerElement | import("gpui-component").MessageElement | import("gpui-component").ShimmerTextElement | import("gpui-component").MessageScrollerElement | import("gpui-component").EmptyElement | import("gpui-component").EmptyHeaderElement | import("gpui-component").EmptyMediaElement | import("gpui-component").EmptyTitleElement | import("gpui-component").EmptyDescriptionElement | import("gpui-component").EmptyContentElement | import("gpui-component").InputGroupElement | import("gpui-component").InputGroupAddonElement | import("gpui-component").InputGroupButtonElement | import("gpui-component").InputGroupInputElement | import("gpui-component").InputGroupTextareaElement | import("gpui-component").InputGroupTextElement | import("gpui-component").ButtonElement | import("gpui-component").CheckboxElement | import("gpui-component").SwitchElement | import("gpui-component").ToggleElement | import("gpui-component").BadgeElement | import("gpui-component").TagElement | import("gpui-component").LabelElement | import("gpui-component").LinkElement | import("gpui-component").KbdElement | import("gpui-component").ListElement | import("gpui-component").ComboboxElement | import("gpui-component").SelectElement | import("gpui-component").DataTableElement | import("gpui-component").AlertElement | import("gpui-component").BreadcrumbElement | import("gpui-component").ClipboardElement | import("gpui-component").GroupBoxElement | import("gpui-component").RatingElement | import("gpui-component").StatusBarElement | import("gpui-component").TitleBarElement | import("gpui-component").ToolbarElement | import("gpui-component").AvatarElement | import("gpui-component").CollapsibleElement | import("gpui-component").PaginationElement | import("gpui-component").ProgressElement | import("gpui-component").RadioElement | import("gpui-component").AccordionItemElement | import("gpui-component").AccordionElement | import("gpui-component").RadioGroupElement | import("gpui-component").TabElement | import("gpui-component").TabBarElement | import("gpui-component").StepperItemElement | import("gpui-component").StepperElement | import("gpui-component").TooltipElement | import("gpui-component").MenuItemElement | import("gpui-component").MenuSeparatorElement | import("gpui-component").MenuElement | import("gpui-component").MenuBarElement | import("gpui-component").TreeItemElement | import("gpui-component").TreeElement | import("gpui-component").CommandItemElement | import("gpui-component").CommandGroupElement | import("gpui-component").CommandSeparatorElement | import("gpui-component").CommandElement | import("gpui-component").NativeMenuItemElement | import("gpui-component").NativeMenuSeparatorElement | import("gpui-component").NativeMenuTriggerElement | import("gpui-component").DialogElement | import("gpui-component").AlertDialogElement | import("gpui-component").SheetElement | import("gpui-component").NotificationElement | import("gpui-component").HoverCardElement | import("gpui-component").PopoverElement | import("gpui-component").DropdownMenuElement | import("gpui-component").InputElement | import("gpui-component").NumberInputElement | import("gpui-component").OtpInputElement | import("gpui-component").SliderElement | import("gpui-component").ColorPickerElement | import("gpui-component").CalendarElement | import("gpui-component").DatePickerElement | import("gpui-component").TimeFieldElement | import("gpui-component").TextareaElement | import("gpui-component").ResizablePanelElement | import("gpui-component").ResizableElement | import("gpui-component").ImageElement | import("gpui-component").EditorElement | import("gpui-component").DiffElement | import("gpui-component").ScrollElement | import("gpui-component").ScrollbarElement | import("gpui-component").SettingItemElement | import("gpui-component").SettingGroupElement | import("gpui-component").SettingPageElement | import("gpui-component").SettingsElement | import("gpui-component").DescriptionItemElement | import("gpui-component").DescriptionListElement | import("gpui-component").FieldElement | import("gpui-component").FormElement | import("gpui-component").TableHeaderElement | import("gpui-component").TableBodyElement | import("gpui-component").TableFooterElement | import("gpui-component").TableRowElement | import("gpui-component").TableHeadElement | import("gpui-component").TableCellElement | import("gpui-component").TableCaptionElement | import("gpui-component").TableElement | import("gpui-component").IconElement | import("gpui-component").SidebarMenuItemElement | import("gpui-component").SidebarMenuElement | import("gpui-component").SidebarHeaderElement | import("gpui-component").SidebarFooterElement | import("gpui-component").SidebarElement | import("gpui-component").SidebarToggleButtonElement | import("gpui-component").TextElement | import("gpui-component").DropdownButtonElement | import("gpui-component").BarChartElement | import("gpui-component").LineChartElement | import("gpui-component").AreaChartElement | import("gpui-component").PieChartElement | import("gpui-component").RadarChartElement | import("gpui-component").CarouselElement | import("gpui-component").CarouselContentElement | import("gpui-component").CarouselItemElement | import("gpui-component").CarouselPreviousElement | import("gpui-component").CarouselNextElement | import("gpui-component").CarouselPaginationElement | import("gpui-component").CarouselPaginationItemElement | import("gpui-component").GridLayoutElement | import("gpui-component").GridItemElement | import("gpui-component").GridDragHandleElement | import("gpui-component").QuestionnaireChoiceElement | import("gpui-component").QuestionnaireItemElement | import("gpui-component").QuestionnaireInputElement | import("gpui-component").QuestionnaireElement;
+  export type Element = NativeElement | import("gpui-component").SpinnerElement | import("gpui-component").SeparatorElement | import("gpui-component").SkeletonElement | import("gpui-component").AttachmentElement | import("gpui-component").BubbleElement | import("gpui-component").MarkerElement | import("gpui-component").MessageElement | import("gpui-component").ShimmerTextElement | import("gpui-component").MessageScrollerElement | import("gpui-component").EmptyElement | import("gpui-component").EmptyHeaderElement | import("gpui-component").EmptyMediaElement | import("gpui-component").EmptyTitleElement | import("gpui-component").EmptyDescriptionElement | import("gpui-component").EmptyContentElement | import("gpui-component").InputGroupElement | import("gpui-component").InputGroupAddonElement | import("gpui-component").InputGroupButtonElement | import("gpui-component").InputGroupInputElement | import("gpui-component").InputGroupTextareaElement | import("gpui-component").InputGroupTextElement | import("gpui-component").ButtonElement | import("gpui-component").CheckboxElement | import("gpui-component").SwitchElement | import("gpui-component").ToggleElement | import("gpui-component").BadgeElement | import("gpui-component").TagElement | import("gpui-component").LabelElement | import("gpui-component").LinkElement | import("gpui-component").KbdElement | import("gpui-component").LiveRegionElement | import("gpui-component").ListElement | import("gpui-component").ComboboxElement | import("gpui-component").SelectElement | import("gpui-component").DataTableElement | import("gpui-component").AlertElement | import("gpui-component").BreadcrumbElement | import("gpui-component").ClipboardElement | import("gpui-component").GroupBoxElement | import("gpui-component").RatingElement | import("gpui-component").StatusBarElement | import("gpui-component").TitleBarElement | import("gpui-component").ToolbarElement | import("gpui-component").AvatarElement | import("gpui-component").CollapsibleElement | import("gpui-component").PaginationElement | import("gpui-component").ProgressElement | import("gpui-component").RadioElement | import("gpui-component").AccordionItemElement | import("gpui-component").AccordionElement | import("gpui-component").RadioGroupElement | import("gpui-component").TabElement | import("gpui-component").TabBarElement | import("gpui-component").StepperItemElement | import("gpui-component").StepperElement | import("gpui-component").TooltipElement | import("gpui-component").MenuItemElement | import("gpui-component").MenuSeparatorElement | import("gpui-component").MenuElement | import("gpui-component").MenuBarElement | import("gpui-component").TreeItemElement | import("gpui-component").TreeElement | import("gpui-component").CommandItemElement | import("gpui-component").CommandGroupElement | import("gpui-component").CommandSeparatorElement | import("gpui-component").CommandElement | import("gpui-component").NativeMenuItemElement | import("gpui-component").NativeMenuSeparatorElement | import("gpui-component").NativeMenuTriggerElement | import("gpui-component").DialogElement | import("gpui-component").AlertDialogElement | import("gpui-component").SheetElement | import("gpui-component").NotificationElement | import("gpui-component").HoverCardElement | import("gpui-component").PopoverElement | import("gpui-component").DropdownMenuElement | import("gpui-component").InputElement | import("gpui-component").NumberInputElement | import("gpui-component").OtpInputElement | import("gpui-component").SliderElement | import("gpui-component").ColorPickerElement | import("gpui-component").CalendarElement | import("gpui-component").DatePickerElement | import("gpui-component").TimeFieldElement | import("gpui-component").TextareaElement | import("gpui-component").ResizablePanelElement | import("gpui-component").ResizableElement | import("gpui-component").ImageElement | import("gpui-component").EditorElement | import("gpui-component").DiffElement | import("gpui-component").ScrollElement | import("gpui-component").ScrollbarElement | import("gpui-component").SettingItemElement | import("gpui-component").SettingGroupElement | import("gpui-component").SettingPageElement | import("gpui-component").SettingsElement | import("gpui-component").DescriptionItemElement | import("gpui-component").DescriptionListElement | import("gpui-component").FieldElement | import("gpui-component").FormElement | import("gpui-component").TableHeaderElement | import("gpui-component").TableBodyElement | import("gpui-component").TableFooterElement | import("gpui-component").TableRowElement | import("gpui-component").TableHeadElement | import("gpui-component").TableCellElement | import("gpui-component").TableCaptionElement | import("gpui-component").TableElement | import("gpui-component").IconElement | import("gpui-component").SidebarMenuItemElement | import("gpui-component").SidebarMenuElement | import("gpui-component").SidebarHeaderElement | import("gpui-component").SidebarFooterElement | import("gpui-component").SidebarElement | import("gpui-component").SidebarToggleButtonElement | import("gpui-component").TextElement | import("gpui-component").DropdownButtonElement | import("gpui-component").BarChartElement | import("gpui-component").LineChartElement | import("gpui-component").AreaChartElement | import("gpui-component").PieChartElement | import("gpui-component").RadarChartElement | import("gpui-component").CarouselElement | import("gpui-component").CarouselContentElement | import("gpui-component").CarouselItemElement | import("gpui-component").CarouselPreviousElement | import("gpui-component").CarouselNextElement | import("gpui-component").CarouselPaginationElement | import("gpui-component").CarouselPaginationItemElement | import("gpui-component").GridLayoutElement | import("gpui-component").GridItemElement | import("gpui-component").GridDragHandleElement | import("gpui-component").QuestionnaireChoiceElement | import("gpui-component").QuestionnaireItemElement | import("gpui-component").QuestionnaireInputElement | import("gpui-component").QuestionnaireElement;
 
   /** The fluent builder returned by native and Base element factories. */
   export interface NativeElement {
@@ -23219,7 +23219,7 @@ declare module "gpui-component" {
   /**
    * A controlled stateless boolean control. Provide checked explicitly; boolean change callbacks are not exposed until the shell callback facade can carry values.
    */
-  export type CheckboxElement = Omit<NativeElement, "label" | "tooltip" | "checked" | "size" | "on_change" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type CheckboxElement = Omit<NativeElement, "label" | "tooltip" | "checked" | "size" | "on_change" | "disabled" | "accessibility_label" | "selected" | "on_click" | "role" | "transition"> & {
     /**
      * Sets the visible control label.
      */
@@ -23245,6 +23245,10 @@ declare module "gpui-component" {
      */
     disabled(disabled: boolean): CheckboxElement;
     /**
+     * Sets the accessible name independently of the visible label.
+     */
+    accessibility_label(accessibility_label: string): CheckboxElement;
+    /**
      * Not available on this component: `Checkbox` does not declare `selected`, and the runtime refuses it.
      */
     selected(unavailable: never): never;
@@ -23268,7 +23272,7 @@ declare module "gpui-component" {
   /**
    * A controlled stateless boolean control. Provide checked explicitly; boolean change callbacks are not exposed until the shell callback facade can carry values.
    */
-  export type SwitchElement = Omit<NativeElement, "label" | "tooltip" | "checked" | "size" | "on_change" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type SwitchElement = Omit<NativeElement, "label" | "tooltip" | "checked" | "size" | "on_change" | "disabled" | "accessibility_label" | "selected" | "on_click" | "role" | "transition"> & {
     /**
      * Sets the visible control label.
      */
@@ -23293,6 +23297,10 @@ declare module "gpui-component" {
      * Controls whether this component accepts interaction.
      */
     disabled(disabled: boolean): SwitchElement;
+    /**
+     * Sets the accessible name independently of the visible label.
+     */
+    accessibility_label(accessibility_label: string): SwitchElement;
     /**
      * Not available on this component: `Switch` does not declare `selected`, and the runtime refuses it.
      */
@@ -23573,6 +23581,39 @@ declare module "gpui-component" {
    */
   export const Kbd: { new(keystroke: string): KbdElement; new: (keystroke: string) => KbdElement };
   /**
+   * Text that screen readers announce whenever it changes. Keep the id stable.
+   */
+  export type LiveRegionElement = Omit<NativeElement, "assertive" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+    /**
+     * Interrupts current speech instead of waiting for it.
+     */
+    assertive(): LiveRegionElement;
+    /**
+     * Not available on this component: `LiveRegion` does not declare `disabled`, and the runtime refuses it.
+     */
+    disabled(unavailable: never): never;
+    /**
+     * Not available on this component: `LiveRegion` does not declare `selected`, and the runtime refuses it.
+     */
+    selected(unavailable: never): never;
+    /**
+     * Not available on this component: `LiveRegion` does not declare `on_click`, and the runtime refuses it.
+     */
+    on_click(unavailable: never): never;
+    /**
+     * Not available on this component: `LiveRegion` does not declare `role`, and the runtime refuses it.
+     */
+    role(unavailable: never): never;
+    /**
+     * Not available on this component: `LiveRegion` does not declare `transition`, and the runtime refuses it.
+     */
+    transition(unavailable: never): never;
+  }
+  /**
+   * Text that screen readers announce whenever it changes. Keep the id stable.
+   */
+  export const LiveRegion: { new(id: string, text: string): LiveRegionElement; new: (id: string, text: string) => LiveRegionElement };
+  /**
    * Native retained List backed by an immutable rows snapshot. Each row is lazily rendered; object rows should provide a stable string `id`.
    */
   export type ListElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
@@ -23649,7 +23690,7 @@ declare module "gpui-component" {
   /**
    * Native retained single-value Select backed by immutable `{id,label,disabled?}` snapshots and a lazy row renderer.
    */
-  export type SelectElement = Omit<NativeElement, "placeholder" | "menu_width" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type SelectElement = Omit<NativeElement, "placeholder" | "menu_width" | "disabled" | "accessibility_label" | "selected" | "on_click" | "role" | "transition"> & {
     /**
      * Sets the text shown while nothing is selected.
      */
@@ -23662,6 +23703,10 @@ declare module "gpui-component" {
      * Disables the select.
      */
     disabled(disabled: boolean): SelectElement;
+    /**
+     * Names the select for assistive technology; the placeholder and selected value describe its value, not the control.
+     */
+    accessibility_label(accessibility_label: string): SelectElement;
     /**
      * Not available on this component: `Select` does not declare `selected`, and the runtime refuses it.
      */
@@ -23686,7 +23731,11 @@ declare module "gpui-component" {
   /**
    * A real retained native DataTable. Rows are captured as an immutable plain-data snapshot and visible cells are built lazily from (row, column). Style applies to the full-size table host.
    */
-  export type DataTableElement = Omit<NativeElement, "stripe" | "bordered" | "scrollbar_visible" | "row_selectable" | "column_selectable" | "cell_selectable" | "row_header" | "sortable" | "column_resizable" | "column_movable" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type DataTableElement = Omit<NativeElement, "accessibility_label" | "stripe" | "bordered" | "scrollbar_visible" | "row_selectable" | "column_selectable" | "cell_selectable" | "row_header" | "sortable" | "column_resizable" | "column_movable" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+    /**
+     * Names the table for assistive technology.
+     */
+    accessibility_label(label: string): DataTableElement;
     /**
      * Sets native DataTable behavior.
      */
@@ -23845,7 +23894,7 @@ declare module "gpui-component" {
   /**
    * A button that copies a configured string to the system clipboard.
    */
-  export type ClipboardElement = Omit<NativeElement, "value" | "tooltip" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type ClipboardElement = Omit<NativeElement, "value" | "tooltip" | "accessibility_label" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
     /**
      * Sets the text copied when the button is pressed.
      */
@@ -23854,6 +23903,10 @@ declare module "gpui-component" {
      * Sets the copy button tooltip.
      */
     tooltip(tooltip: string): ClipboardElement;
+    /**
+     * Sets the accessible name of the icon-only copy button; the tooltip is a hint, not a name.
+     */
+    accessibility_label(accessibility_label: string): ClipboardElement;
     /**
      * Not available on this component: `Clipboard` does not declare `disabled`, and the runtime refuses it.
      */
@@ -25434,11 +25487,15 @@ declare module "gpui-component" {
   /**
    * A retained numeric text field with increment and decrement controls.
    */
-  export type NumberInputElement = Omit<NativeElement, "placeholder" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type NumberInputElement = Omit<NativeElement, "placeholder" | "accessibility_label" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
     /**
      * Sets the empty-value prompt shown by the control.
      */
     placeholder(placeholder: string): NumberInputElement;
+    /**
+     * Sets the name announced by accessibility clients.
+     */
+    accessibility_label(label: string): NumberInputElement;
     /**
      * Controls whether the form control accepts interaction.
      */
@@ -25500,7 +25557,7 @@ declare module "gpui-component" {
   /**
    * A retained numeric slider using SliderState defaults.
    */
-  export type SliderElement = Omit<NativeElement, "vertical" | "reverse" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type SliderElement = Omit<NativeElement, "vertical" | "reverse" | "accessibility_label" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
     /**
      * Uses a vertical track instead of the default horizontal track.
      */
@@ -25509,6 +25566,10 @@ declare module "gpui-component" {
      * Reverses the filled side for a single-value slider.
      */
     reverse(): SliderElement;
+    /**
+     * Sets the name announced by accessibility clients.
+     */
+    accessibility_label(label: string): SliderElement;
     /**
      * Controls whether the form control accepts interaction.
      */
@@ -26670,11 +26731,15 @@ declare module "gpui-component" {
   /**
    * A typed navigation row accepted by SidebarMenu. Shell style operations are unsupported because the native SidebarMenuItem is not Styled.
    */
-  export type SidebarMenuItemElement = Omit<NativeElement, "on_click" | "selected" | "default_open" | "click_to_open" | "click_to_toggle" | "disabled" | "icon" | "role" | "transition"> & {
+  export type SidebarMenuItemElement = Omit<NativeElement, "on_click" | "accessibility_label" | "selected" | "default_open" | "click_to_open" | "click_to_toggle" | "disabled" | "icon" | "role" | "transition"> & {
     /**
      * Invokes the callback when the control is activated.
      */
     on_click(callback: (event: ClickEvent, cx: Context) => void): SidebarMenuItemElement;
+    /**
+     * Sets the accessible name of the row; it defaults to the visible label.
+     */
+    accessibility_label(label: string): SidebarMenuItemElement;
     /**
      * Sets the active destination state.
      */
@@ -26843,11 +26908,15 @@ declare module "gpui-component" {
   /**
    * A button that reflects sidebar side and collapsed state; on_click is forwarded. Shell style is applied to an explicit wrapper, and children are rejected.
    */
-  export type SidebarToggleButtonElement = Omit<NativeElement, "on_click" | "side" | "collapsed" | "disabled" | "selected" | "role" | "transition"> & {
+  export type SidebarToggleButtonElement = Omit<NativeElement, "on_click" | "accessibility_label" | "side" | "collapsed" | "disabled" | "selected" | "role" | "transition"> & {
     /**
      * Invokes the callback when the control is activated.
      */
     on_click(callback: (event: ClickEvent, cx: Context) => void): SidebarToggleButtonElement;
+    /**
+     * Sets the accessible name of the icon-only toggle, which has none by default.
+     */
+    accessibility_label(label: string): SidebarToggleButtonElement;
     /**
      * Sets the physical side occupied by the sidebar control.
      */

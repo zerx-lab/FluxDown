@@ -54,10 +54,10 @@ use apply::apply_pull;
 use catalog::now_unix_ms;
 use catalog::{parse_items, push_item, to_sync_wire};
 use collections::{DaemonRpc, PrivateInstaller};
-use observe::{daemon_config_values, daemon_revision, observe_daemon_config};
+use observe::{daemon_config_values, daemon_loaded, daemon_revision, observe_daemon_config};
 use seed::{
     absent_theme_tombstones, dirty_entries, mark_local_value, reconcile_collection_resync,
-    seed_local_values,
+    repair_collection_baselines, seed_local_values,
 };
 
 pub use catalog::owner_for_key;
@@ -772,6 +772,12 @@ impl SyncService {
                 self.events
                     .publish(AgentEvent::SyncChanged(state.sync.clone()));
             }
+            // 每个进程(每个账号)只检查一次:真正的毒值整拉后仍是空基线,不能每轮都整拉。
+            if !std::mem::replace(&mut state.sync_runtime.baselines_checked, true)
+                && repair_collection_baselines(&mut state)
+            {
+                tracing::info!("re-pulling collection members dropped by an earlier version");
+            }
             let since = state.sync.revision;
             (
                 since,
@@ -803,7 +809,7 @@ impl SyncService {
         let items = parse_items(pull.items);
 
         let current_daemon = daemon_config_values(&self.events);
-        let daemon_ready = daemon_revision(&self.events) > 0;
+        let daemon_ready = daemon_loaded(&self.events);
         let observed_at = self.cloud.server_now_ms();
         let compacted = pull.resync && pull.resync_reason.as_deref() == Some("compacted");
         // 只有「墓碑已压缩」的 resync 整拉才能把云端的缺席当作删除:有基线、未脏、云端已无的条目已被删除。

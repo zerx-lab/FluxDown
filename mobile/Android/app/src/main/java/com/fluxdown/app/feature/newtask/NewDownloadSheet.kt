@@ -46,12 +46,12 @@ import com.fluxdown.app.actions.LocalTaskActions
 import com.fluxdown.app.data.DeviceSettings
 import com.fluxdown.core.capture.TorrentFile
 import com.fluxdown.app.feature.settings.general.categoryDisplayName
-import com.fluxdown.app.feature.settings.general.categoryIcon
 import com.fluxdown.app.i18n.str
 import com.fluxdown.app.nav.SheetRoute
 import com.fluxdown.app.shell.LocalAppContainer
 import com.fluxdown.app.shell.hostState
 import com.fluxdown.app.ui.TaskInfoRow
+import com.fluxdown.app.ui.categoryIcon
 import com.fluxdown.app.ui.defaultLocalSaveDir
 import com.fluxdown.app.ui.externalLocalDirectory
 import com.fluxdown.app.ui.fileCategory
@@ -60,6 +60,7 @@ import com.fluxdown.app.ui.label
 import com.fluxdown.app.ui.launchDocumentPicker
 import com.fluxdown.app.ui.rememberTaskInfoExport
 import com.fluxdown.app.ui.rememberLocalDirectoryPicker
+import com.fluxdown.app.ui.tileIcon
 import com.fluxdown.core.host.HostSession
 import com.fluxdown.core.host.ImportRules
 import com.fluxdown.core.host.groupImportBatches
@@ -95,7 +96,6 @@ import com.fluxdown.fluxui.controls.SegOption
 import com.fluxdown.fluxui.controls.SplitMenuAction
 import com.fluxdown.fluxui.data.FileTile
 import com.fluxdown.fluxui.data.FileTileSize
-import com.fluxdown.fluxui.data.fileTileIcon
 import com.fluxdown.fluxui.icons.FluxIcons
 import com.fluxdown.fluxui.overlay.FluxBanner
 import com.fluxdown.app.i18n.fill
@@ -656,12 +656,13 @@ private fun NewDownloadContent(
                     row(hasIcon = true) {
                         val name = inferName(e)
                         val proto = protocolOf(e.url)
-                        val cat = index.categoryOf(name, e.url).fileCategory()
+                        val category = index.categoryOf(name, e.url)
+                        val cat = category.fileCategory()
                         FluxListRow(
                             title = name,
                             modifier = if (hasRanges) Modifier.heightIn(max = 96.dp) else Modifier,
                             subtitle = if (hasRanges) e.url else hostOrNull(e.url) ?: proto.previewTag(),
-                            leading = { FileTile(fileTileIcon(cat, proto == TaskProtocol.Bt), c.category(cat), size = FileTileSize.Sm) },
+                            leading = { FileTile(category.tileIcon(bt = proto == TaskProtocol.Bt), c.category(cat), size = FileTileSize.Sm) },
                             trailing = { FluxTag(proto.previewTag()) },
                             onClick = if (hasRanges) ({
                                 overlays.showDialog(
@@ -743,16 +744,7 @@ private fun NewDownloadContent(
             }),
         )
 
-        // 重命名（仅单条）
-        if (form.single) {
-            FluxField(
-                value = form.rename,
-                onValueChange = { form.rename = it },
-                label = str(R.string.renameTask),
-                placeholder = str(R.string.autoDetectFilename),
-                enabled = !busy,
-            )
-        }
+        if (form.single) DownloadFileNameField(form, enabled = !busy)
 
         // 线程数
         if (form.threadsApplicable) {
@@ -1015,15 +1007,7 @@ private fun RemoteDestination(form: NewDownloadState, target: DispatchTarget, en
         ),
         enabled = enabled,
     )
-    if (form.single) {
-        FluxField(
-            value = form.rename,
-            onValueChange = { form.rename = it },
-            label = str(R.string.renameTask),
-            placeholder = str(R.string.autoDetectFilename),
-            enabled = enabled,
-        )
-    }
+    if (form.single) DownloadFileNameField(form, enabled)
     val progress = form.dispatchProgress
     val failure = form.dispatchFailure
     when {
@@ -1034,6 +1018,27 @@ private fun RemoteDestination(form: NewDownloadState, target: DispatchTarget, en
         )
         failure != null -> FluxBanner(text = failure, kind = FluxBannerKind.Error, slim = true)
     }
+}
+
+@Composable
+private fun DownloadFileNameField(form: NewDownloadState, enabled: Boolean) {
+    // Let the user clear the field before typing a replacement. Blank already submits in auto mode.
+    var blankDraft by remember(form) { mutableStateOf<String?>(null) }
+    FluxField(
+        value = blankDraft ?: form.displayedFileName,
+        onValueChange = {
+            blankDraft = it.takeIf(String::isBlank)
+            form.rename = it
+        },
+        label = str(R.string.colFileName),
+        placeholder = str(R.string.autoDetectFilename),
+        keyboardOptions = KeyboardOptions(
+            capitalization = KeyboardCapitalization.None,
+            autoCorrectEnabled = false,
+        ),
+        enabled = enabled,
+        onFocusChange = { if (!it) blankDraft = null },
+    )
 }
 
 private fun threadItem(label: String, checked: Boolean, onClick: () -> Unit) =

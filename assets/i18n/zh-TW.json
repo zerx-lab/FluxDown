@@ -439,7 +439,7 @@
   "taskErrorPostOnlyResume": "該任務需由瀏覽器重新發起（僅支援 POST），無法繼續或重試。",
   "configuredThreads": "執行緒數",
   "activeSegments": "使用中的分段",
-  "renameOptional": "重新命名（可選，留空自動辨識）",
+  "renameOptional": "重新命名",
   "autoDetectFilename": "自動辨識檔名",
   "filenameOptional": "檔名（留空自動辨識）",
   "fromBrowserExtension": "來自瀏覽器擴充套件的下載請求",

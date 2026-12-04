@@ -32,6 +32,8 @@ internal class RowText(c: Context) {
     val pending = c.str(R.string.statusPending)
     val queuedFmt = c.getString(R.string.subtitleQueued)
     val preparing = c.str(R.string.subtitlePreparing)
+    /** 引擎尚未给出文件名时的行标题占位（同 GPUI / Web `metadataPending`）。 */
+    val nameLoading = c.str(R.string.statusPreparing)
     val verifying = c.str(R.string.statusVerifying)
     val seeding = c.str(R.string.statusSeeding)
     val seedingQueued = c.str(R.string.seedingStatusQueued)

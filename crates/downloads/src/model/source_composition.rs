@@ -2,6 +2,7 @@
 //!
 //! 与 Web SPA 的同名算法逐条一致（同一组用例）：计数器只覆盖加速路径，
 //! 源站 = 已下载 − 加速路径之和；采样偏差导致加速之和超过已下载时按比例缩放。
+//! 只列有字节的来源：没用上的路径（含被加速完全覆盖的源站）不出现在图例里。
 
 use super::TaskProtocol;
 
@@ -100,20 +101,16 @@ pub(crate) fn compose(
     let accelerated_bytes = cdn + proxy + nic;
     let origin = downloaded - accelerated_bytes;
 
-    let is_http = protocol == TaskProtocol::Http;
-    let mut slices = vec![SourceSlice {
-        kind: SourceKind::Origin,
-        bytes: origin,
-    }];
-    for (kind, bytes) in [
+    let slices = [
+        (SourceKind::Origin, origin),
         (SourceKind::Cdn, cdn),
         (SourceKind::Proxy, proxy),
         (SourceKind::Nic, nic),
-    ] {
-        if is_http || bytes > 0 {
-            slices.push(SourceSlice { kind, bytes });
-        }
-    }
+    ]
+    .into_iter()
+    .filter(|&(_, bytes)| bytes > 0)
+    .map(|(kind, bytes)| SourceSlice { kind, bytes })
+    .collect();
     SourceComposition {
         downloaded,
         slices,
@@ -152,15 +149,7 @@ mod tests {
     #[test]
     fn http_without_accel_is_all_origin() {
         let c = compose(TaskProtocol::Http, 1000, 0, 0, 0);
-        assert_eq!(
-            rows(&c),
-            [
-                (SourceKind::Origin, 1000),
-                (SourceKind::Cdn, 0),
-                (SourceKind::Proxy, 0),
-                (SourceKind::Nic, 0),
-            ]
-        );
+        assert_eq!(rows(&c), [(SourceKind::Origin, 1000)]);
         assert_eq!(c.accelerated_share(), 0.);
     }
 
@@ -173,7 +162,6 @@ mod tests {
                 (SourceKind::Origin, 625),
                 (SourceKind::Cdn, 250),
                 (SourceKind::Proxy, 125),
-                (SourceKind::Nic, 0),
             ]
         );
         assert_eq!(format_percent(c.accelerated_share()), "37.5%");
@@ -182,15 +170,7 @@ mod tests {
     #[test]
     fn overshoot_scales_down_and_sums_to_downloaded() {
         let c = compose(TaskProtocol::Http, 1000, 900, 300, 0);
-        assert_eq!(
-            rows(&c),
-            [
-                (SourceKind::Origin, 0),
-                (SourceKind::Cdn, 750),
-                (SourceKind::Proxy, 250),
-                (SourceKind::Nic, 0),
-            ]
-        );
+        assert_eq!(rows(&c), [(SourceKind::Cdn, 750), (SourceKind::Proxy, 250)]);
         assert_eq!(c.slices.iter().map(|s| s.bytes).sum::<u64>(), 1000);
     }
 
@@ -211,12 +191,7 @@ mod tests {
         let c = compose(TaskProtocol::Http, 100, -50, 40, -1);
         assert_eq!(
             rows(&c),
-            [
-                (SourceKind::Origin, 60),
-                (SourceKind::Cdn, 0),
-                (SourceKind::Proxy, 40),
-                (SourceKind::Nic, 0),
-            ]
+            [(SourceKind::Origin, 60), (SourceKind::Proxy, 40)]
         );
     }
 

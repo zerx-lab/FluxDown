@@ -483,7 +483,7 @@
   "taskErrorPostOnlyResume": "Deze taak is gestart door een browser-POST-verzoek en kan niet worden hervat of herhaald. Start hem opnieuw vanuit de browser (alleen POST).",
   "configuredThreads": "Aantal threads",
   "activeSegments": "Actieve segmenten",
-  "renameOptional": "Naam wijzigen (optioneel, automatisch detecteren als leeg)",
+  "renameOptional": "Naam wijzigen",
   "autoDetectFilename": "Bestandsnaam automatisch detecteren",
   "filenameOptional": "Bestandsnaam (automatisch detecteren als leeg)",
   "fromBrowserExtension": "Downloadverzoek van browserextensie",

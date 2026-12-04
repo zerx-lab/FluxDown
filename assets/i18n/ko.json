@@ -483,7 +483,7 @@
   "taskErrorPostOnlyResume": "이 작업은 브라우저의 POST 요청으로 시작되었으며, 다시 시작하거나 재시도할 수 없습니다. 브라우저에서 다시 시작하십시오(POST 요청만 가능).",
   "configuredThreads": "스레드 수",
   "activeSegments": "활성 세그먼트",
-  "renameOptional": "이름 바꾸기 (선택 사항, 비어 있으면 자동 감지)",
+  "renameOptional": "이름 바꾸기",
   "autoDetectFilename": "파일명 자동 감지",
   "filenameOptional": "파일명 (비어 있으면 자동 감지)",
   "fromBrowserExtension": "브라우저 확장 프로그램에서 다운로드 요청",
