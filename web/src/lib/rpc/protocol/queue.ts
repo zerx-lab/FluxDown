@@ -82,10 +82,14 @@ export interface GroupDto {
   createdAt: string;
 }
 
-/** 创建任务组的单个成员条目。 */
+/** 创建任务组的单个成员条目：清单条目（`resolverItem`）或成员直链（`url`）。 */
 export interface GroupItemRequest {
-  /** `<itemId>` 或 `<itemId>@<variantId>`。 */
-  resolverItem: string;
+  /** `<itemId>` 或 `<itemId>@<variantId>`；成员直链时留空。 */
+  resolverItem?: string;
+  /** 成员直链：非空 = 直接下载该地址，不经插件二段解析。 */
+  url?: string;
+  /** 只给本成员的额外请求头；与组级 `extraHeaders` 同名（不分大小写）时以本值为准。 */
+  extraHeaders?: Record<string, string>;
   fileName: string;
   /** 相对组根目录的子路径（空 = 组根）。 */
   relPath?: string;
@@ -124,6 +128,8 @@ export interface CreateGroupResponse {
   groupId: string;
   /** 旧宿主不发送。 */
   taskId?: string;
+  /** 建组时的成员任务 ID，与请求 `items` 同序；某条目落库失败时为空串。旧宿主不发送。 */
+  taskIds?: string[];
 }
 
 /** 前置预解析请求（只读，不建任务）。 */

@@ -2911,14 +2911,22 @@ pub struct GroupDto {
 }
 
 /// [`CreateGroupRequest::items`] 的单个组成员条目（客户端在预览响应上
-/// 勾选后的清单条目/规格投影）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 勾选后的清单条目/规格投影，或调用方直接给出的成员直链）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct GroupItemRequest {
     /// 二段解析标识，按 `<itemId>` 或 `<itemId>@<variantId>` 拼接（见
-    /// [`PreviewItemDto::id`]/[`PreviewVariantDto::id`]）。
+    /// [`PreviewItemDto::id`]/[`PreviewVariantDto::id`]）。成员直链（`url` 非空）时留空。
+    #[serde(default)]
     pub resolver_item: String,
+    /// 成员直链：非空 = 直接下载该地址，不经插件二段解析；空 = 组来源地址 + `resolverItem`
+    /// 交插件解析。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    /// 只给本成员的额外请求头；与组级 `extraHeaders` 同名（不分大小写）时以本值为准。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra_headers: HashMap<String, String>,
     pub file_name: String,
     /// 相对组根目录的子路径（空 = 组根）。
     #[serde(default)]
@@ -3008,6 +3016,10 @@ pub struct CreateGroupRequest {
 pub struct CreateGroupResponse {
     pub group_id: String,
     pub task_id: String,
+    /// 建组时的成员任务 ID，与请求 `items` 同序；某条目落库失败时为空串。单条目不建组时为空
+    /// （见 `taskId`）。旧宿主不发送。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub task_ids: Vec<String>,
 }
 
 /// 前置预解析请求（`POST /api/v1/resolve/preview`）。只读、不建任务、

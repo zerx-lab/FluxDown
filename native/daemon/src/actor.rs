@@ -2130,6 +2130,22 @@ async fn execute_operation(
         }
         ActorOperation::CreateGroup { spec } => {
             let mut spec = *spec;
+            // 成员直链与单建任务同一道协议闸门：落库前整组拒绝，不留下半个组。
+            for url in spec
+                .items
+                .iter()
+                .map(|item| item.url.as_str())
+                .filter(|url| !url.is_empty())
+            {
+                if engine.manager.rejects_new_bt_task(url, &[]) {
+                    return Err(ActorError::InvalidArgument(BT_DISABLED_MESSAGE.to_owned()));
+                }
+                if rejects_unsupported_protocol(url) {
+                    return Err(ActorError::InvalidArgument(
+                        UNSUPPORTED_PROTOCOL_MESSAGE.to_owned(),
+                    ));
+                }
+            }
             spec.queue_id = resolve_queue_id(&engine.db, spec.queue_id).await?;
             let created = engine
                 .manager

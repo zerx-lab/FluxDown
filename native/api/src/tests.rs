@@ -456,7 +456,7 @@ impl ApiHost for MockHost {
         inner.created_groups.push(req);
         Ok(fluxdown_protocol::CreateGroupResponse {
             group_id,
-            task_id: String::new(),
+            ..Default::default()
         })
     }
 

@@ -4423,6 +4423,14 @@
           "taskId": {
             "type": "string",
             "default": ""
+          },
+          "taskIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "建组时的成员任务 ID，与请求 `items` 同序；某条目落库失败时为空串。单条目不建组时为空\n（见 `taskId`）。旧宿主不发送。",
+            "default": []
           }
         }
       },
@@ -4650,7 +4658,7 @@
           },
           "saveDir": {
             "type": "string",
-            "description": "组根目录（子任务落盘 = 本值 + 清单条目的相对路径）。"
+            "description": "组根目录（= 基础保存目录 + 成员公共目录；子任务落盘 = 本值 + 去掉公共目录后的相对路径）。"
           },
           "sourceUrl": {
             "type": "string",
@@ -4660,12 +4668,21 @@
       },
       "GroupItemRequest": {
         "type": "object",
-        "description": "[`CreateGroupRequest::items`] 的单个组成员条目（客户端在预览响应上\n勾选后的清单条目/规格投影）。",
+        "description": "[`CreateGroupRequest::items`] 的单个组成员条目（客户端在预览响应上\n勾选后的清单条目/规格投影，或调用方直接给出的成员直链）。",
         "required": [
-          "resolverItem",
           "fileName"
         ],
         "properties": {
+          "extraHeaders": {
+            "type": "object",
+            "description": "只给本成员的额外请求头；与组级 `extraHeaders` 同名（不分大小写）时以本值为准。",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "fileName": {
             "type": "string"
           },
@@ -4675,12 +4692,16 @@
           },
           "resolverItem": {
             "type": "string",
-            "description": "二段解析标识，按 `<itemId>` 或 `<itemId>@<variantId>` 拼接（见\n[`PreviewItemDto::id`]/[`PreviewVariantDto::id`]）。"
+            "description": "二段解析标识，按 `<itemId>` 或 `<itemId>@<variantId>` 拼接（见\n[`PreviewItemDto::id`]/[`PreviewVariantDto::id`]）。成员直链（`url` 非空）时留空。"
           },
           "size": {
             "type": "integer",
             "format": "int64",
             "description": "已知大小（字节，0 = 未知）。"
+          },
+          "url": {
+            "type": "string",
+            "description": "成员直链：非空 = 直接下载该地址，不经插件二段解析；空 = 组来源地址 + `resolverItem`\n交插件解析。"
           }
         }
       },
@@ -5574,6 +5595,10 @@
               "type": "string"
             },
             "description": "全部桌面视图声明的网络主机（排序去重）。"
+          },
+          "origin": {
+            "type": "string",
+            "description": "云同步用安装来源：`market` / `private` / `local` / `dev` / `legacy`（旧版安装、来源未知）。\n只有 `market` / `private`（以及市场索引有同 identity 的 `legacy`）可跨设备同步。"
           },
           "packageDir": {
             "type": [
@@ -6639,6 +6664,10 @@
           },
           "required": {
             "type": "boolean"
+          },
+          "sync": {
+            "type": "boolean",
+            "description": "是否随云同步上云；manifest `\"sync\": false` 或 `password` / `folder` 控件为 `false`。"
           },
           "title": {
             "type": "string"

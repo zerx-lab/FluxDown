@@ -797,6 +797,11 @@ impl DaemonService {
                     Ok(ActorResult::GroupCreated(created)) => to_value(CreateGroupResponse {
                         group_id: created.group_id().unwrap_or_default().to_owned(),
                         task_id: created.task_id().unwrap_or_default().to_owned(),
+                        task_ids: created
+                            .member_task_ids()
+                            .iter()
+                            .map(|id| id.clone().unwrap_or_default())
+                            .collect(),
                     }),
                     Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
                     Err(error) => Err(actor_error(error)),
@@ -2416,6 +2421,8 @@ impl DaemonService {
                 .into_iter()
                 .map(|item| GroupItemSpec {
                     resolver_item: item.resolver_item,
+                    url: item.url,
+                    extra_headers: item.extra_headers,
                     file_name: item.file_name,
                     rel_path: item.rel_path,
                     size: item.size,

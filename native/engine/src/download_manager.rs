@@ -3530,17 +3530,58 @@ enum CreationAnnounce {
 
 /// [`DownloadManager::create_task_group`] 的单个组成员条目（清单条目的引擎侧
 /// 投影；`resolver_item` 拼接规则见设计文档 D5/§7.2，由调用方按
-/// `<itemId>` / `<itemId>@<variantId>` 固定规则拼接）。
+/// `<itemId>` / `<itemId>@<variantId>` 固定规则拼接；或调用方直接给出的成员直链）。
 #[derive(Clone, Default)]
 pub struct GroupItemSpec {
-    /// 二段解析标识（不透明字符串）。
+    /// 二段解析标识（不透明字符串）；成员直链时为空。
     pub resolver_item: String,
+    /// 成员直链：非空 = 直接下载该地址（不经插件二段解析、不绑定插件、无人值守）；
+    /// 空 = 组来源地址 + `resolver_item`。
+    pub url: String,
+    /// 只给本成员的额外请求头；与组级 `extra_headers` 同名（不分大小写）时以本值为准。
+    pub extra_headers: std::collections::HashMap<String, String>,
     /// 文件名。
     pub file_name: String,
     /// 相对组根目录的子路径（空 = 组根）。
     pub rel_path: String,
     /// 已知大小（字节，0 = 未知），透传为 [`NewTaskSpec::hint_file_size`]。
     pub size: i64,
+}
+
+impl GroupItemSpec {
+    /// 成员直链：不经插件二段解析。
+    fn is_direct(&self) -> bool {
+        !self.url.is_empty()
+    }
+
+    /// 成员下载地址：直链优先，否则组来源地址（交插件按 `resolver_item` 解析）。
+    fn member_url(&self, spec: &CreateGroupSpec) -> String {
+        if self.is_direct() {
+            self.url.clone()
+        } else {
+            spec.source_url.clone()
+        }
+    }
+
+    /// 组级请求头叠加本成员请求头（同名不分大小写，以成员为准）。
+    fn member_headers(&self, spec: &CreateGroupSpec) -> std::collections::HashMap<String, String> {
+        let mut headers = spec.extra_headers.clone();
+        if self.extra_headers.is_empty() {
+            return headers;
+        }
+        headers.retain(|name, _| {
+            !self
+                .extra_headers
+                .keys()
+                .any(|own| own.eq_ignore_ascii_case(name))
+        });
+        headers.extend(
+            self.extra_headers
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+        headers
+    }
 }
 
 /// [`DownloadManager::create_task_group`] 的建组请求（B3 契约）。
@@ -3577,8 +3618,11 @@ pub struct CreateGroupSpec {
 /// [`DownloadManager::create_task_group`] 的结果：单条目不成组，直接建普通任务。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupCreation {
-    /// 多条目：新组 ID。
-    Group(String),
+    /// 多条目：新组 ID 与成员任务 ID（与清单同序；某条目落库失败时为 `None`）。
+    Group {
+        group_id: String,
+        task_ids: Vec<Option<String>>,
+    },
     /// 单条目：新任务 ID（不建组行）。
     Task(String),
 }
@@ -3587,7 +3631,7 @@ impl GroupCreation {
     /// 新组 ID；单条目建普通任务时为 `None`。
     pub fn group_id(&self) -> Option<&str> {
         match self {
-            Self::Group(id) => Some(id),
+            Self::Group { group_id, .. } => Some(group_id),
             Self::Task(_) => None,
         }
     }
@@ -3595,8 +3639,16 @@ impl GroupCreation {
     /// 新任务 ID；建组时为 `None`。
     pub fn task_id(&self) -> Option<&str> {
         match self {
-            Self::Group(_) => None,
+            Self::Group { .. } => None,
             Self::Task(id) => Some(id),
+        }
+    }
+
+    /// 建组时的成员任务 ID（与清单同序）；单条目时为空。
+    pub fn member_task_ids(&self) -> &[Option<String>] {
+        match self {
+            Self::Group { task_ids, .. } => task_ids,
+            Self::Task(_) => &[],
         }
     }
 }
@@ -17486,6 +17538,7 @@ impl DownloadManager {
         // 抑制逐成员广播：N 成员的 create_task 各发一条 TaskProgress + 每次
         // 排队一条全量队列位置（O(N²) 载荷）；尾部快照 + 单次位置广播覆盖。
         self.suppress_bulk_broadcasts = true;
+        let mut task_ids = Vec::with_capacity(spec.items.len());
         for item in &spec.items {
             let rel_path = group_dirs::strip_member_dir(&item.rel_path, common_dir.len());
             let save_dir = if rel_path.is_empty() {
@@ -17496,33 +17549,47 @@ impl DownloadManager {
                     .to_string_lossy()
                     .into_owned()
             };
-            self.create_task(NewTaskSpec {
-                url: spec.source_url.clone(),
-                save_dir,
-                file_name: item.file_name.clone(),
-                segments: spec.segments,
-                cookies: spec.cookies.clone(),
-                referrer: spec.referrer.clone(),
-                hint_file_size: item.size,
-                proxy_url: spec.proxy_url.clone(),
-                user_agent: spec.user_agent.clone(),
-                queue_id: spec.queue_id.clone(),
-                ignore_tls_errors: spec.ignore_tls_errors,
-                extra_headers: spec.extra_headers.clone(),
-                start_paused: spec.start_paused,
-                group_id: group_id.clone(),
-                resolver_item: item.resolver_item.clone(),
-                resolver_plugin_id: spec.resolver_plugin_id.clone(),
-                ..Default::default()
-            })
-            .await;
+            let direct = item.is_direct();
+            let task_id = self
+                .create_task(NewTaskSpec {
+                    url: item.member_url(&spec),
+                    save_dir,
+                    file_name: item.file_name.clone(),
+                    segments: spec.segments,
+                    cookies: spec.cookies.clone(),
+                    referrer: spec.referrer.clone(),
+                    hint_file_size: item.size,
+                    proxy_url: spec.proxy_url.clone(),
+                    user_agent: spec.user_agent.clone(),
+                    queue_id: spec.queue_id.clone(),
+                    ignore_tls_errors: spec.ignore_tls_errors,
+                    extra_headers: item.member_headers(&spec),
+                    start_paused: spec.start_paused,
+                    group_id: group_id.clone(),
+                    resolver_item: if direct {
+                        String::new()
+                    } else {
+                        item.resolver_item.clone()
+                    },
+                    resolver_plugin_id: if direct {
+                        String::new()
+                    } else {
+                        spec.resolver_plugin_id.clone()
+                    },
+                    // 组成员不逐个弹选择框（A1 契约）：清单成员走二段解析的静默收敛，直链成员
+                    // 在这里显式无人值守。
+                    unattended_selection: direct,
+                    ..Default::default()
+                })
+                .await;
+            task_ids.push(task_id);
         }
         self.suppress_bulk_broadcasts = false;
         // 逐成员抑制后统一广播一次队列位置（此前每入队一个成员就全量广播一次）。
         self.broadcast_queue_positions();
         self.send_tasks_snapshot().await;
         self.send_all_groups().await;
-        Some(GroupCreation::Group(group_id))
+        Some(GroupCreation::Group { group_id, task_ids })
     }
 
     /// 清单只选了一个条目：建普通任务，落在 `基础目录/rel_path`。无子路径时沿用分类路由
@@ -17554,18 +17621,25 @@ impl DownloadManager {
                 .into_owned()
         };
         // 清单条目归产出清单的插件：未显式给出时按预览同款规则选 multi resolver（与组成员
-        // 一致），不走普通任务的 `route_resolver`，免得交给不认识该条目标识的插件。
+        // 一致），不走普通任务的 `route_resolver`，免得交给不认识该条目标识的插件。成员直链
+        // 不绑定插件。
+        let direct = item.is_direct();
         #[cfg(feature = "plugins")]
-        let resolver_plugin_id =
-            if spec.resolver_plugin_id.is_empty() && !item.resolver_item.is_empty() {
-                self.plugin_auto_resolver(&spec.source_url, true).await.0
-            } else {
-                spec.resolver_plugin_id.clone()
-            };
+        let resolver_plugin_id = if direct {
+            String::new()
+        } else if spec.resolver_plugin_id.is_empty() && !item.resolver_item.is_empty() {
+            self.plugin_auto_resolver(&spec.source_url, true).await.0
+        } else {
+            spec.resolver_plugin_id.clone()
+        };
         #[cfg(not(feature = "plugins"))]
-        let resolver_plugin_id = spec.resolver_plugin_id.clone();
+        let resolver_plugin_id = if direct {
+            String::new()
+        } else {
+            spec.resolver_plugin_id.clone()
+        };
         self.create_task(NewTaskSpec {
-            url: spec.source_url.clone(),
+            url: item.member_url(spec),
             save_dir,
             file_name: item.file_name.clone(),
             segments: spec.segments,
@@ -17576,10 +17650,15 @@ impl DownloadManager {
             user_agent: spec.user_agent.clone(),
             queue_id: spec.queue_id.clone(),
             ignore_tls_errors: spec.ignore_tls_errors,
-            extra_headers: spec.extra_headers.clone(),
+            extra_headers: item.member_headers(spec),
             start_paused: spec.start_paused,
-            resolver_item: item.resolver_item.clone(),
+            resolver_item: if direct {
+                String::new()
+            } else {
+                item.resolver_item.clone()
+            },
             resolver_plugin_id,
+            unattended_selection: direct,
             category_route,
             ..Default::default()
         })
