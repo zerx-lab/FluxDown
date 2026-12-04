@@ -30,6 +30,7 @@ import com.fluxdown.app.i18n.str
 import com.fluxdown.app.shell.LocalAppContainer
 import com.fluxdown.app.shell.hostState
 import com.fluxdown.app.ui.fileCategory
+import com.fluxdown.app.ui.tileIcon
 import com.fluxdown.core.format.Format
 import com.fluxdown.core.host.HostErrorCode
 import com.fluxdown.core.host.HostException
@@ -51,7 +52,6 @@ import com.fluxdown.fluxui.controls.GlassSection
 import com.fluxdown.fluxui.data.CountdownRing
 import com.fluxdown.fluxui.data.FileTile
 import com.fluxdown.fluxui.data.FileTileSize
-import com.fluxdown.fluxui.data.fileTileIcon
 import com.fluxdown.fluxui.icons.FluxIcons
 import com.fluxdown.fluxui.overlay.FluxDialogButton
 import com.fluxdown.fluxui.overlay.FluxDialogButtonStyle
@@ -338,7 +338,8 @@ internal fun SelectionTaskRow(task: Task?, modifier: Modifier = Modifier) {
     val type = FluxTheme.type
     val host = hostState()
     val categories by remember { derivedStateOf { host.value.categories } }
-    val cat = remember(categories, task.fileName, task.shareUrl) { CategoryIndex(categories).categoryOf(task.fileName, task.shareUrl).fileCategory() }
+    val category = remember(categories, task.fileName, task.shareUrl) { CategoryIndex(categories).categoryOf(task.fileName, task.shareUrl) }
+    val cat = category.fileCategory()
     Row(
         modifier
             .fillMaxWidth()
@@ -346,7 +347,7 @@ internal fun SelectionTaskRow(task: Task?, modifier: Modifier = Modifier) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        FileTile(fileTileIcon(cat, task.protocol == TaskProtocol.Bt), c.category(cat), size = FileTileSize.Sm)
+        FileTile(category.tileIcon(task), c.category(cat), size = FileTileSize.Sm)
         FluxText(task.fileName, style = type.mono, color = c.ink, maxLines = 1, modifier = Modifier.weight(1f))
         FluxTag(selectionTag(task))
     }

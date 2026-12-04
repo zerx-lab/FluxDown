@@ -303,6 +303,7 @@
 - **链接文件名百分号解码的 UTF-8 转换须双向严格**：Kotlin 默认编码会把未配对的 UTF-16 代理项换成 `?`，默认解码会把无效的 `%XX` 字节序列换成 `�`。输入或解码结果无效时保留原字符串 → `mobile/Android/app/.../feature/newtask/LinkParser.kt::decode`、`TaskInfoExportTest`。
 - **真模糊玻璃面采样的背景源必须不透明**：页面级 `fluxBackdropSource` 常只录透明的列表（画布 / 颗粒在壳层），模糊副本透明处会让下方清晰文字透过玻璃显出来；推入页内的玻璃面又拿不到舞台级源（壳层对页面内容提供 null 防 RenderNode 环），不自建页面级源就静默退化为实色。`GlassNode` 在副本下先垫 `canvas`；推入页浮层自建源并只对浮层提供 `LocalFluxBackdrop` → `mobile/Android/fluxui/src/main/java/com/fluxdown/fluxui/material/FluxGlass.kt::GlassNode.draw`、`app/.../feature/rss/RssItemsScreen.kt`（选择坞）、`feature/downloads/DownloadsScreen.kt`（`listBackdrop`）。
 - **冷启动的设备外观偏好只在 Activity 组合根等待**：控件各自给 DataStore 初值会短暂显示错误单位；分别隐藏控件又会导致布局跳变。`app/.../shell/AppRoot.kt::FluxAppRoot` 用 `OnPreDrawListener` 推迟首帧绘制，加载后通过 `LocalAppearance` 给页面和弹层提供同一个非空快照。偏好流必须发出首个快照或报错，不可吞掉读取错误后无值结束，否则首帧不会绘制。
+- **任务图块图标要读分类的 `icon`，不能按内置类型写死**：`custom_categories` 里内置分类的图标同样可改，旧 `tileIcon` 对内置分类走 `fileTileIcon(builtinType)`、自定义只映射 7 个名字，用户在编辑器改完图标后设置页已变、任务行 / 详情 / 搜索仍是旧图标。图块与设置页、新建面板共用 `ui/TaskVisuals.kt::categoryIcon` 一张 wire 名表；仅无分类、或 BT 任务落在仍为默认 `file` 的 other 时用 magnet → `mobile/Android/app/src/main/java/com/fluxdown/app/ui/TaskVisuals.kt::tileIcon`（回归 `app/src/test/.../ui/TaskVisualsTest.kt`）。
 
 ## iOS
 

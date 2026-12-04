@@ -4,12 +4,12 @@ import android.content.Context
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Row
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.graphics.vector.ImageVector
 import com.fluxdown.app.R
 import com.fluxdown.app.feature.settings.SettingRowBox
 import com.fluxdown.app.feature.settings.SettingsCtx
 import com.fluxdown.app.i18n.fill
 import com.fluxdown.app.i18n.str
+import com.fluxdown.app.ui.categoryIcon
 import com.fluxdown.app.ui.friendlyLocalPath
 import com.fluxdown.app.ui.prepareLocalDirectories
 import com.fluxdown.core.protocol.CategoryRules
@@ -146,36 +146,6 @@ internal fun categoryDetail(context: Context, entry: CustomCategoryDto): String?
         return entry.urlPattern.takeIf { it.isNotEmpty() }?.let { "${context.str(R.string.urlPatternLabel)}: $it" }
     }
     return entry.extensions.takeIf { it.isNotEmpty() }?.joinToString(", ") { ".$it" }
-}
-
-/** 分类图标 wire 名 → Lucide 图标（wire 名原样保留，与 PC / Web / iOS 互通）；未知名回退「文件」。 */
-internal fun categoryIcon(wire: String): ImageVector = when (wire) {
-    "folders" -> FluxIcons.Folders
-    "film" -> FluxIcons.Film
-    "music" -> FluxIcons.Music
-    "fileText" -> FluxIcons.FileText
-    "image" -> FluxIcons.Image
-    "archive" -> FluxIcons.Archive
-    "file" -> FluxIcons.File
-    "code" -> FluxIcons.Code
-    "database" -> FluxIcons.Database
-    "gamepad" -> FluxIcons.Gamepad
-    "globe" -> FluxIcons.Globe
-    "bookmark" -> FluxIcons.Bookmark
-    "box" -> FluxIcons.Box
-    "cpu" -> FluxIcons.Cpu
-    "disc" -> FluxIcons.Disc
-    "font" -> FluxIcons.Font
-    "hardDrive" -> FluxIcons.HardDrive
-    "library" -> FluxIcons.Library
-    "package2" -> FluxIcons.Package
-    "pen" -> FluxIcons.Pen
-    "printer" -> FluxIcons.Printer
-    "smartphone" -> FluxIcons.Smartphone
-    "subtitles" -> FluxIcons.Subtitles
-    "type" -> FluxIcons.Type
-    "zap" -> FluxIcons.Zap
-    else -> FluxIcons.File
 }
 
 /** 图标格的无障碍名称（`mobileGeneralIconName_<wire>`）。 */
