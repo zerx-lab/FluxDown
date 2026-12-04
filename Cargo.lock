@@ -3986,6 +3986,7 @@ name = "fluxdown_ui_icon_pack"
 version = "0.1.0"
 dependencies = [
  "fluxdown_protocol",
+ "fluxdown_ui_theme",
  "gpui-fast",
  "serde_json",
 ]

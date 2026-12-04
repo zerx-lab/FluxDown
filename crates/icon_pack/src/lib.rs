@@ -5,14 +5,21 @@
 //! - [`parse_icon_pack`]：`fluxdown.icon-pack` 文件格式（内置包与用户包同一格式，容错解析 + 诊断）。
 //! - [`IconPackState`]：偏好 `appearance.file_icon_pack` 的投影与回退链（含系统图标环节）。
 //! - [`pack_icon`] / [`IconPackAssets`]：GPUI 绘制与资源。
+//! - [`name_file_icon`] / [`file_icon`] / [`pack_file_icon`] / [`SystemIconSource`]：按图标链绘制
+//!   文件图标（含系统图标环节）。
 //!
 //! TS 镜像：`web/src/lib/icon-pack/`（解析、回退链逐条对齐，共用 `tests/fixtures` 用例）。
 
+mod file_icon;
 mod kind;
 mod pack;
 mod registry;
 mod render;
 
+pub use file_icon::{
+    SystemIconKey, SystemIconSource, file_icon, install_system_icon_source, name_file_icon,
+    pack_file_icon,
+};
 pub use kind::FileKind;
 pub use pack::{
     Diagnostic, DiagnosticKind, ICON_PACK_FORMAT, ICON_PACK_SCHEMA_VERSION, IconMode, IconPack,
