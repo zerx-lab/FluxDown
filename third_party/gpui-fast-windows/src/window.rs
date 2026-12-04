@@ -100,6 +100,7 @@ pub(crate) struct WindowsWindowInner {
     hwnd: HWND,
     pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
     drop_target_helper: IDropTargetHelper,
+    pub(crate) external_drag: crate::drag_source::PendingExternalDrag,
     pub(crate) state: WindowsWindowState,
     system_settings: WindowsSystemSettings,
     pub(crate) handle: AnyWindowHandle,
@@ -294,6 +295,7 @@ impl WindowsWindowInner {
             hwnd,
             dialog_owner: crate::dialog::DialogOwner::new(hwnd),
             drop_target_helper: context.drop_target_helper.clone(),
+            external_drag: Default::default(),
             state,
             handle: context.handle,
             hide_title_bar: context.hide_title_bar,
@@ -1099,6 +1101,19 @@ impl PlatformWindow for WindowsWindow {
 
     fn get_raw_handle(&self) -> HWND {
         self.0.hwnd
+    }
+
+    fn can_start_external_drag(&self) -> bool {
+        true
+    }
+
+    fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
+        crate::drag_source::schedule(
+            self.0.hwnd,
+            self.0.validation_number,
+            &self.0.external_drag,
+            payload,
+        )
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {

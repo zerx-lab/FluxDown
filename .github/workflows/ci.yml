@@ -179,6 +179,10 @@ jobs:
       - name: librqbit fork source
         run: python3 .github/scripts/verify_librqbit.py
 
+      # 补丁化副本：third_party/gpui-fast-windows 必须等于 crates.io 原样 + 补丁序列（scripts/vendor-patches.py）。
+      - name: vendored crate patch drift
+        run: python3 scripts/vendor-patches.py check gpui-fast-windows
+
       # 发布对齐：Linux 桌面包与 release.yml build-linux 同一条命令（同 runner 镜像）。agent 的
       # desktop 特性与 GPUI 同次构建时依赖特性合并（v0.5.8 ashpd tokio+async-io compile_error），
       # 只有这条组合能暴露。check 不做代码生成，几分钟内完成。

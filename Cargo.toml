@@ -69,7 +69,9 @@ librqbit-utp = { git = "https://github.com/zerx-lab/librqbit-utp", rev = "f6d509
 librqbit-dualstack-sockets = { path = "third_party/librqbit-dualstack-sockets" }
 # TLS 1.2 CBC 的连接级兼容：保留 reqwest 的 DNS/代理/连接池，仅下载 client 显式开启。
 reqwest = { path = "third_party/reqwest" }
-# Floating windows rise once on Windows without retaining the topmost style.
+# crates.io 原样 + third_party/patches/gpui-fast-windows/*.patch（浮动窗口单次抬升、拖出窗口交给 Shell
+# 原生文件拖拽）。副本不手改：先改副本再 `python3 scripts/vendor-patches.py refresh`，升级走
+# `sync gpui-fast-windows <版本>`；CI `check` 拦漂移。补丁被上游合入后删除对应文件，全部合入后删除本条。
 gpui-fast-windows = { path = "third_party/gpui-fast-windows" }
 
 [profile.dev]
