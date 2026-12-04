@@ -193,6 +193,18 @@ pub(crate) fn short_datetime(raw: &str, now: &ZonedDateTime) -> Option<String> {
     Some(at.strftime(pattern).to_string())
 }
 
+/// 两个 RFC 3339 时刻之间的整秒数;任一解析失败或结束早于开始返回 `None`。
+pub(crate) fn elapsed_secs(start: &str, end: &str) -> Option<u64> {
+    let start = start.trim().parse::<Timestamp>().ok()?;
+    let end = end.trim().parse::<Timestamp>().ok()?;
+    u64::try_from(end.as_second().checked_sub(start.as_second())?).ok()
+}
+
+/// 平均速度文本:体积 / 用时;体积为 0 或用时不足 1 秒(秒完成)时没有。
+pub(crate) fn average_speed_text(bytes: u64, secs: u64) -> Option<String> {
+    (bytes > 0 && secs > 0).then(|| format!("{}/s", size_text(bytes / secs)))
+}
+
 #[cfg(test)]
 mod tests {
     use jiff::tz::Offset;
@@ -251,6 +263,35 @@ mod tests {
         assert_eq!(fraction(1, 0), None);
         assert_eq!(fraction(50, 100), Some(0.5));
         assert_eq!(fraction(200, 100), Some(1.));
+    }
+
+    #[test]
+    fn elapsed_rejects_bad_or_reversed_times() {
+        assert_eq!(
+            elapsed_secs("2026-11-28T00:00:00Z", "2026-11-28T08:02:03+08:00"),
+            Some(123)
+        );
+        assert_eq!(
+            elapsed_secs("2026-11-28T00:00:00Z", "2026-11-28T00:00:00Z"),
+            Some(0)
+        );
+        assert_eq!(
+            elapsed_secs("2026-11-28T00:00:10Z", "2026-11-28T00:00:00Z"),
+            None
+        );
+        assert_eq!(elapsed_secs("garbage", "2026-11-28T00:00:00Z"), None);
+        assert_eq!(elapsed_secs("2026-11-28T00:00:00Z", ""), None);
+    }
+
+    #[test]
+    fn average_speed_needs_bytes_and_time() {
+        assert_eq!(average_speed_text(0, 10), None);
+        assert_eq!(average_speed_text(10, 0), None);
+        assert_eq!(average_speed_text(3 * GB, 2).as_deref(), Some("1.5 GB/s"));
+        assert_eq!(
+            average_speed_text(u64::MAX, 1).as_deref(),
+            Some("16384.0 PB/s")
+        );
     }
 
     #[test]

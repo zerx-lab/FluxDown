@@ -18,6 +18,15 @@ use fluxdown_protocol::{
 
 pub use view::{LAYOUT_PREF, OfflineHost, OfflineView, PrefAction, WindowAction};
 
+/// 其他入口（新建下载窗口「下载到 → 云端离线下载」）交给离线下载页新建的一条链接。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfflineLink {
+    /// http(s) 直链或磁力链接；其他形状按「来源无效」计入失败。
+    pub url: String,
+    /// 云端任务名；`None` = 由云端按来源推断。
+    pub name: Option<String>,
+}
+
 pub type PortFuture<T> = Pin<Box<dyn Future<Output = Result<T, RpcErrorData>> + Send + 'static>>;
 
 /// 离线下载页调用 agent 的端口（`agent.offline.*`），由 app 注入实现。

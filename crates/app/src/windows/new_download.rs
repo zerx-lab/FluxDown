@@ -14,10 +14,11 @@ use fluxdown_protocol::{
 use fluxdown_ui_components::toast;
 use fluxdown_ui_downloads::{
     DownloadsCommand, DownloadsPort, NewDownloadContext, NewDownloadSubmission, NewDownloadView,
-    SubmissionHooks, SubmitNotice, new_download_context_from_snapshot, new_download_targets,
-    run_submission,
+    RemoteItem, SubmissionHooks, SubmitNotice, new_download_context_from_snapshot,
+    new_download_targets, run_submission,
 };
 use fluxdown_ui_i18n::keys;
+use fluxdown_ui_offline::OfflineLink;
 use fluxdown_ui_shell::{AuxiliaryWindowView, auxiliary_window_options};
 use gpui::{App, AppContext as _, Global, WeakEntity, WindowBounds, px, size};
 use gpui_component::{Root, WindowExt as _};
@@ -367,26 +368,37 @@ fn sync_duplicate_hint(cx: &mut App, event: Option<&DaemonEvent>) {
     }
 }
 
-/// 把最新设备名册（在线状态 / 默认目录 / 设备增减）推给已打开的新建下载表单。
-fn sync_targets(cx: &mut App) {
-    let (form, targets) = {
-        let dispatch = cx.global::<CaptureDispatch>();
-        (
-            dispatch.form.as_ref().and_then(WeakEntity::upgrade),
-            new_download_targets(
-                &dispatch.cloud_devices,
-                &dispatch.linked_devices,
-                dispatch.agent_current && dispatch.cloud_connected,
-                dispatch.agent_current,
-            ),
-        )
+/// 「下载到」可选云端离线下载：agent 通告了离线能力且已登录 FluxCloud（套餐是否开通由云端在
+/// 提交时判定，失败原因在离线下载页的提示里）。
+fn offline_available(cx: &App) -> bool {
+    Desktop::global(cx).offline_supported
+        && cx
+            .try_global::<CaptureDispatch>()
+            .is_some_and(|dispatch| dispatch.agent_current && dispatch.cloud_user.is_some())
+}
+
+/// 把最新设备名册（在线状态 / 默认目录 / 设备增减）与离线下载可用性推给已打开的新建下载表单。
+pub(crate) fn sync_targets(cx: &mut App) {
+    let offline = offline_available(cx);
+    let Some(dispatch) = cx.try_global::<CaptureDispatch>() else {
+        return;
     };
+    let form = dispatch.form.as_ref().and_then(WeakEntity::upgrade);
+    let targets = new_download_targets(
+        &dispatch.cloud_devices,
+        &dispatch.linked_devices,
+        dispatch.agent_current && dispatch.cloud_connected,
+        dispatch.agent_current,
+    );
     let (Some(form), Some(handle)) = (form, WindowRegistry::handle(cx, &WindowKey::NewDownload))
     else {
         return;
     };
     if let Err(error) = handle.update(cx, |_, window, cx| {
-        form.update(cx, |form, cx| form.set_targets(targets, window, cx));
+        form.update(cx, |form, cx| {
+            form.set_targets(targets, window, cx);
+            form.set_offline_available(offline, window, cx);
+        });
     }) {
         log::debug!("view or window released before lifecycle update: {error:#}");
     }
@@ -468,7 +480,8 @@ fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
     open_with(cx, context, fresh);
 }
 
-fn open_with(cx: &mut App, context: NewDownloadContext, captures: Vec<PendingCaptureDto>) {
+fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<PendingCaptureDto>) {
+    context.offline_available = offline_available(cx);
     let initial_urls = context.initial_urls.clone();
     let desktop = Desktop::global(cx);
     let translator = desktop.translator.clone();
@@ -505,6 +518,11 @@ fn open_with(cx: &mut App, context: NewDownloadContext, captures: Vec<PendingCap
                 },
             );
             let form_port: Arc<dyn DownloadsPort> = port.clone();
+            let on_offline_submit = Rc::new(
+                |items: Vec<RemoteItem>, _window: &mut gpui::Window, cx: &mut App| {
+                    submit_offline(items, cx);
+                },
+            );
             let form = cx.new(|cx| {
                 NewDownloadView::new(
                     translator.clone(),
@@ -515,6 +533,7 @@ fn open_with(cx: &mut App, context: NewDownloadContext, captures: Vec<PendingCap
                     window,
                     cx,
                 )
+                .with_offline_submit(on_offline_submit)
             });
             if !captures.is_empty() {
                 form.update(cx, |form, cx| form.add_captures(captures, window, cx));
@@ -579,6 +598,36 @@ fn ignore_captures(captures: Vec<PendingCaptureDto>, port: &AgentDownloadsPort, 
         });
         lifecycle::keep_alive(cx, task).detach();
     }
+}
+
+/// 「下载到 → 云端离线下载」：交给主窗口离线下载页新建（结果与失败原因在主窗口提示）；
+/// 没有主窗口时先打开它。
+fn submit_offline(items: Vec<RemoteItem>, cx: &mut App) {
+    let offline = |cx: &App| {
+        Desktop::global(cx)
+            .main_offline
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+    };
+    let view = match offline(cx) {
+        Some(view) => Some(view),
+        None => {
+            crate::windows::main::reveal(cx);
+            offline(cx)
+        }
+    };
+    let Some(view) = view else {
+        log::error!("offline download submission dropped: main window unavailable");
+        return;
+    };
+    let links = items
+        .into_iter()
+        .map(|item| OfflineLink {
+            url: item.url,
+            name: item.file_name,
+        })
+        .collect();
+    view.update(cx, |view, cx| view.create_links(links, cx));
 }
 
 /// 执行提交：有主窗口时经下载页（失败进横幅），否则直接走 agent 端口；完成后在主窗口

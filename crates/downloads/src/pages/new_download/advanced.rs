@@ -479,11 +479,19 @@ impl NewDownloadView {
             .child(risk)
     }
 
-    /// 「高级选项」：默认折叠；本机目标才显示（下发只带链接 / 文件名 / 目录）。
+    /// 「高级选项」：默认折叠；本机目标才显示（下发只带链接 / 文件名 / 目录）。顶部一条 hairline
+    /// 把它与上方常用字段分开。
     pub(super) fn render_advanced(&self, cx: &mut Context<Self>) -> Div {
+        let theme = active_theme(cx);
+        let hairline = theme.extended().colors.hairline;
+        let stroke = theme.extended().stroke.thin;
+        let pad = theme.tokens().spacing.sm;
         let section = v_flex()
             .w_full()
             .gap(form_gap(cx))
+            .pt(pad)
+            .border_t(stroke)
+            .border_color(hairline)
             .child(self.render_disclosure(cx));
         if !self.advanced_open {
             return section;

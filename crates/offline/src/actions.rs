@@ -10,23 +10,23 @@ use fluxdown_protocol::{
     OfflineTaskDto, RpcErrorData,
 };
 use fluxdown_ui_components::{DialogIntent, dialog_footer, dialog_title, toast};
-use gpui::{ClipboardItem, Context, PathPromptOptions, SharedString, Window};
+use gpui::{ClickEvent, ClipboardItem, Context, PathPromptOptions, SharedString, Window};
 use gpui_component::{WindowExt as _, button::Button, notification::Notification};
 
 use crate::{
-    OfflinePort,
+    OfflineLink, OfflinePort,
     dialogs::create as create_dialog,
     dialogs::fetch::{self as fetch_dialog, FilesMode},
     model::{
-        create::{self, CreateSummary},
+        create::{self, CreateOutcome, CreateSummary},
         errors,
         fetch::{self, FetchSummary},
-        source::{LinkSource, analyze, remove_lines},
+        source::{LinkSource, analyze, classify, remove_lines},
         text,
         torrent::{self, TorrentError, TorrentFile},
     },
     strings,
-    view::{Gate, OfflineView, Refresh},
+    view::{Gate, OfflineView, Refresh, WindowAction},
 };
 
 /// 一次提交的结果。
@@ -95,7 +95,7 @@ impl OfflineView {
         let torrents = self.torrents.clone();
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let batch = create_all(port, sources, torrents).await;
+            let batch = create_all(port, page_jobs(sources, torrents)).await;
             let Ok(()) = this.update_in(cx, |this, window, cx| {
                 if this.account_epoch != epoch {
                     return;
@@ -161,6 +161,82 @@ impl OfflineView {
             ),
             None => SharedString::from(joined),
         }
+    }
+
+    /// 其他入口（新建下载窗口「下载到 → 云端离线下载」）交来的链接：逐条新建，结果在本页所在
+    /// 窗口提示并附「查看离线任务」。不动本页输入框与新建对话框，也不占用它们的「提交中」状态。
+    pub fn create_links(&mut self, links: Vec<OfflineLink>, cx: &mut Context<Self>) {
+        if links.is_empty() {
+            return;
+        }
+        let mut invalid = 0_usize;
+        let jobs: Vec<_> = links
+            .into_iter()
+            .filter_map(|link| {
+                let Some(kind) = classify(&link.url) else {
+                    invalid += 1;
+                    return None;
+                };
+                let name = link.name.filter(|name| !name.trim().is_empty());
+                Some((
+                    Done::Nothing,
+                    link_params(kind, link.url.trim().to_owned(), name),
+                ))
+            })
+            .collect();
+        let epoch = self.account_epoch;
+        let port = Arc::clone(&self.port);
+        cx.spawn(async move |this, cx| {
+            let mut batch = create_all(port, jobs).await;
+            for _ in 0..invalid {
+                batch
+                    .summary
+                    .record(CreateOutcome::Failed(strings::ERROR_SOURCE_INVALID));
+            }
+            let Ok(()) = this.update(cx, |this, cx| {
+                if this.account_epoch != epoch {
+                    return;
+                }
+                this.finish_links(batch, cx);
+            }) else {
+                // 页面已释放，停止回写。
+                return;
+            };
+        })
+        .detach();
+    }
+
+    fn finish_links(&mut self, batch: Batch, cx: &mut Context<Self>) {
+        // 页面还没加载过（或处于登录 / 套餐提示）时不往列表里塞：进入页面会整页重拉。
+        if self.gate == Gate::Ready {
+            for task in batch.tasks {
+                self.list.upsert(task);
+            }
+        }
+        let summary = &batch.summary;
+        if !summary.is_empty() {
+            let message = self.summary_text(summary, cx);
+            let mut note = self.toast_for(summary.tone(), message);
+            if summary.created + summary.instant + summary.existing > 0 {
+                note = open_action(
+                    note,
+                    "offline-view-tasks",
+                    self.t(strings::VIEW_TASKS, cx),
+                    self.host.open_offline.clone(),
+                );
+            }
+            self.toast(note, cx);
+        }
+        // 只有未登录 / 未开通改页面状态；其余原因已在汇总提示里，不能把未加载的页面标成加载失败。
+        if let Some(error) = batch
+            .stopped_by
+            .filter(|error| errors::is_signed_out(error) || errors::is_disabled(error))
+        {
+            self.apply_failure(&error, Refresh::Poll, cx);
+        }
+        self.refresh_quota(cx);
+        self.list_changed(cx);
+        cx.notify();
     }
 
     // ───────────────────────── 种子文件 ─────────────────────────
@@ -545,40 +621,54 @@ impl OfflineView {
         if summary.started == 0 && summary.existing == 0 {
             return note;
         }
-        let open = self.host.open_downloads.clone();
-        let label = self.t(strings::VIEW_DOWNLOADS, cx);
-        note.action(move |_, _, _| {
-            let open = open.clone();
-            Button::new("offline-view-downloads")
-                .label(label.clone())
-                .on_click(move |_, window, cx| open(window, cx))
-        })
+        open_action(
+            note,
+            "offline-view-downloads",
+            self.t(strings::VIEW_DOWNLOADS, cx),
+            self.host.open_downloads.clone(),
+        )
     }
 }
 
-/// 逐条新建：先链接后种子，按输入顺序一条条请求（不并发，避免撞限流）。
-async fn create_all(
-    port: Arc<dyn OfflinePort>,
+/// 给提示挂一个跳转按钮：点按钮先收起这条提示，再跳转。
+fn open_action(
+    note: Notification,
+    id: &'static str,
+    label: SharedString,
+    open: WindowAction,
+) -> Notification {
+    note.action(move |_, _, cx| {
+        let open = open.clone();
+        Button::new(id).label(label.clone()).on_click(cx.listener(
+            move |note, _: &ClickEvent, window, cx| {
+                note.dismiss(window, cx);
+                open(window, cx);
+            },
+        ))
+    })
+}
+
+fn link_params(kind: OfflineSourceKind, url: String, name: Option<String>) -> OfflineCreateParams {
+    OfflineCreateParams {
+        source: OfflineSourceDto {
+            kind,
+            url: Some(url),
+            torrent_base64: None,
+        },
+        name,
+    }
+}
+
+/// 本页输入：先链接后种子，保持输入顺序。
+fn page_jobs(
     sources: Vec<LinkSource>,
     torrents: Vec<TorrentFile>,
-) -> Batch {
-    let mut batch = Batch {
-        tasks: Vec::new(),
-        summary: CreateSummary::default(),
-        done_links: HashSet::new(),
-        done_torrents: HashSet::new(),
-        stopped_by: None,
-    };
+) -> Vec<(Done, OfflineCreateParams)> {
     let links = sources.into_iter().map(|source| {
-        let params = OfflineCreateParams {
-            source: OfflineSourceDto {
-                kind: source.kind,
-                url: Some(source.url),
-                torrent_base64: None,
-            },
-            name: None,
-        };
-        (Done::Link(source.key), params)
+        (
+            Done::Link(source.key),
+            link_params(source.kind, source.url, None),
+        )
     });
     let files = torrents.into_iter().map(|file| {
         let params = OfflineCreateParams {
@@ -591,7 +681,19 @@ async fn create_all(
         };
         (Done::Torrent(file.path), params)
     });
-    for (done, params) in links.chain(files) {
+    links.chain(files).collect()
+}
+
+/// 逐条新建，按给定顺序一条条请求（不并发，避免撞限流）。
+async fn create_all(port: Arc<dyn OfflinePort>, jobs: Vec<(Done, OfflineCreateParams)>) -> Batch {
+    let mut batch = Batch {
+        tasks: Vec::new(),
+        summary: CreateSummary::default(),
+        done_links: HashSet::new(),
+        done_torrents: HashSet::new(),
+        stopped_by: None,
+    };
+    for (done, params) in jobs {
         match port.create(params).await {
             Ok(result) => {
                 batch.summary.record(create::outcome_of(&result));
@@ -603,6 +705,7 @@ async fn create_all(
                     Done::Torrent(path) => {
                         batch.done_torrents.insert(path);
                     }
+                    Done::Nothing => {}
                 }
             }
             Err(error) => {
@@ -621,4 +724,6 @@ async fn create_all(
 enum Done {
     Link(String),
     Torrent(PathBuf),
+    /// 来自其他入口，本页输入里没有对应内容。
+    Nothing,
 }

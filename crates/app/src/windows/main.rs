@@ -85,6 +85,9 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                     open_downloads: Rc::new(|_, cx| {
                         crate::command_palette::navigate(cx, activity::DOWNLOADS_ROUTE);
                     }),
+                    open_offline: Rc::new(|_, cx| {
+                        crate::command_palette::navigate(cx, activity::OFFLINE_ROUTE);
+                    }),
                     page_active: Rc::new(|cx| {
                         Desktop::global(cx)
                             .main_shell
@@ -356,6 +359,7 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
         {
             let desktop = Desktop::global_mut(cx);
             desktop.main_downloads = Some(downloads.downgrade());
+            desktop.main_offline = Some(offline.downgrade());
             desktop.main_shell = Some(shell.downgrade());
             desktop.main_assistant = Some(assistant.downgrade());
         }

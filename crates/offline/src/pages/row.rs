@@ -28,8 +28,8 @@ use crate::{
     model::{
         errors::{TaskFailure, task_failure},
         format::{
-            SizeText, Span, Unit, fraction, percent, retention, short_datetime, size_label,
-            size_text, speed_text,
+            SizeText, Span, Unit, average_speed_text, elapsed_secs, fraction, percent, retention,
+            short_datetime, size_label, size_text, speed_text,
         },
         icon::{IconKind, icon_kind},
         layout::{
@@ -37,6 +37,7 @@ use crate::{
             STATUS_WIDTH,
         },
         phase::{ProgressKind, phase_info},
+        source::url_host,
         text::{sanitize, task_title},
     },
     pages::{source_icon, source_label_key, tone_color},
@@ -50,8 +51,10 @@ const PROGRESS_HEIGHT: f32 = 4.;
 const INDETERMINATE_PERIOD: Duration = Duration::from_millis(1400);
 const INDETERMINATE_MIN_OPACITY: f32 = 0.35;
 /// 列表行图标底块边长与文件格式图标边长(随文字缩放)。
-const ICON_TILE: f32 = 34.;
-const FILE_ICON: f32 = 26.;
+const ICON_TILE: f32 = 36.;
+const FILE_ICON: f32 = 28.;
+/// 状态前的小圆点直径。
+const STATUS_DOT: f32 = 6.;
 
 /// 一个任务渲染所需的全部展示文本与数值(列表行与网格卡片共用)。
 pub(super) struct TaskView {
@@ -71,8 +74,16 @@ pub(super) struct TaskView {
     pub size: Option<SharedString>,
     /// 「已下 / 总计」(下载阶段且总量已知)。
     pub progress_text: Option<SharedString>,
-    /// 次行信息(BT 文件夹的文件数 + 体积 / 来源与创建时间)。
+    /// 次行信息(BT 文件夹的文件数 + 体积 · 来源站点 / 来源种类 · 创建时间)。
     pub meta: SharedString,
+    /// 来源图标(链接 / 磁力 / 种子)。
+    pub source_icon: FluxIcon,
+    /// 来源:直链的站点主机名,其余为来源种类。
+    pub source: SharedString,
+    /// 完成时刻(短格式)、用时与平均速度,只有已完成任务有。
+    pub finished: Option<SharedString>,
+    pub elapsed: Option<SharedString>,
+    pub avg_speed: Option<SharedString>,
     pub speed: Option<SharedString>,
     pub eta: Option<SharedString>,
     /// 保留倒计时文本与是否紧迫。
@@ -146,8 +157,27 @@ impl OfflineView {
             });
         let failure = (task.phase == OfflinePhase::Failed).then(|| self.failure_text(task, cx));
         let icon = icon_kind(task);
-        let meta = self.meta_text(task, icon, cx);
+        let source = match task.source.url.as_deref().and_then(url_host) {
+            Some(host) if task.source.kind == fluxdown_protocol::OfflineSourceKind::Http => {
+                SharedString::from(host)
+            }
+            _ => self.t(source_label_key(task.source.kind), cx),
+        };
+        let meta = self.meta_text(task, icon, &source, cx);
         let lower_name = sanitize(&task.name).to_lowercase();
+        let done = task.phase == OfflinePhase::Done;
+        let finished_at = task.finished_at.as_deref().filter(|_| done);
+        let finished = finished_at
+            .and_then(|raw| short_datetime(raw, &self.now))
+            .map(SharedString::from);
+        let elapsed = finished_at.and_then(|end| {
+            elapsed_secs(task.started_at.as_deref().unwrap_or(&task.created_at), end)
+        });
+        let avg_speed = elapsed
+            .filter(|_| !task.cache_hit)
+            .zip(known_total)
+            .and_then(|(secs, total)| average_speed_text(total, secs))
+            .map(SharedString::from);
         TaskView {
             id: id.clone(),
             title,
@@ -162,11 +192,16 @@ impl OfflineView {
             size,
             progress_text,
             meta,
+            source_icon: source_icon(task.source.kind),
+            source,
+            finished,
+            elapsed: elapsed.map(|secs| self.span_text(Span::eta(secs), cx)),
+            avg_speed,
             speed,
             eta,
             retention,
             failure,
-            done: task.phase == OfflinePhase::Done,
+            done,
             has_url: task
                 .source
                 .url
@@ -197,9 +232,15 @@ impl OfflineView {
         }
     }
 
-    /// 次行信息:BT 文件夹 = 文件数 · 体积;其余 = 来源 · 创建时间。
-    fn meta_text(&self, task: &OfflineTaskDto, icon: IconKind, cx: &gpui::App) -> SharedString {
-        let mut parts: Vec<SharedString> = Vec::with_capacity(2);
+    /// 次行信息:BT 文件夹 = 文件数 · 体积;再接来源(站点 / 种类)与创建时间。
+    fn meta_text(
+        &self,
+        task: &OfflineTaskDto,
+        icon: IconKind,
+        source: &SharedString,
+        cx: &gpui::App,
+    ) -> SharedString {
+        let mut parts: Vec<SharedString> = Vec::with_capacity(3);
         if icon == IconKind::Folder {
             let count = task.file_count.to_string();
             let known_total = task.bytes_total.filter(|total| *total > 0);
@@ -211,19 +252,27 @@ impl OfflineView {
                 ),
                 None => self.with(strings::FILES_COUNT, &[("total", &count)], cx),
             });
-        } else {
-            parts.push(self.t(source_label_key(task.source.kind), cx));
         }
+        parts.push(source.clone());
         if let Some(time) = short_datetime(&task.created_at, &self.now) {
             parts.push(self.with(strings::CREATED_AT, &[("time", &time)], cx));
         }
-        SharedString::from(
-            parts
-                .iter()
-                .map(SharedString::as_ref)
-                .collect::<Vec<&str>>()
-                .join(" \u{b7} "),
-        )
+        join_dot(&parts)
+    }
+
+    /// 已完成任务的补充信息:「完成于 18:15 · 用时 2 分 13 秒 · 均速 5.2 MB/s」(有几段显示几段)。
+    pub(super) fn done_detail(&self, view: &TaskView, cx: &gpui::App) -> Option<SharedString> {
+        let mut parts: Vec<SharedString> = Vec::with_capacity(3);
+        if let Some(time) = &view.finished {
+            parts.push(self.with(strings::FINISHED_AT, &[("time", time)], cx));
+        }
+        if let Some(time) = &view.elapsed {
+            parts.push(self.with(strings::ELAPSED, &[("time", time)], cx));
+        }
+        if let Some(speed) = &view.avg_speed {
+            parts.push(self.with(strings::AVG_SPEED, &[("speed", speed)], cx));
+        }
+        (!parts.is_empty()).then(|| join_dot(&parts))
     }
 
     /// 失败文案:已知错误码用本地化文案,未知码用云端说明,都没有用通用失败。
@@ -400,6 +449,70 @@ impl OfflineView {
         badges
     }
 
+    /// 状态行:状态色圆点 + 阶段名 + 百分比(下载阶段且总量已知)。
+    pub(super) fn status_line(&self, view: &TaskView, cx: &gpui::App) -> AnyElement {
+        let theme = active_theme(cx);
+        let tokens = theme.tokens();
+        let caption = theme.extended().caption;
+        let dot = theme.text_extent(STATUS_DOT);
+        h_flex()
+            .min_w_0()
+            .items_center()
+            .gap(tokens.spacing.xs)
+            .child(div().flex_none().size(dot).rounded_full().bg(view.tone))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(caption.size)
+                    .line_height(caption.line_height)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(view.tone)
+                    .child(view.status.clone()),
+            )
+            .when_some(view.percent.clone(), |row, text| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(caption.size)
+                        .line_height(caption.line_height)
+                        .font_features(tabular_numbers())
+                        .text_color(tokens.colors.muted_foreground)
+                        .child(text),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// 次行信息:来源图标 + 「文件数 · 来源 · 创建时间」。
+    pub(super) fn meta_line(&self, view: &TaskView, cx: &gpui::App) -> AnyElement {
+        let theme = active_theme(cx);
+        let tokens = theme.tokens();
+        let ext = theme.extended();
+        let caption = ext.caption;
+        h_flex()
+            .min_w_0()
+            .items_center()
+            .gap(tokens.spacing.xxs)
+            .text_color(ext.colors.text_tertiary)
+            .child(
+                Icon::new(view.source_icon)
+                    .flex_none()
+                    .size(ext.icon.sm)
+                    .text_color(ext.colors.text_tertiary),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(caption.size)
+                    .line_height(caption.line_height)
+                    .font_features(tabular_numbers())
+                    .child(view.meta.clone()),
+            )
+            .into_any_element()
+    }
+
     /// 一个列表行。
     pub(super) fn render_row(
         &self,
@@ -479,53 +592,37 @@ impl OfflineView {
                             .min_w_0()
                             .items_center()
                             .gap(tokens.spacing.xs)
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(caption.size)
-                                    .line_height(caption.line_height)
-                                    .font_features(tabular_numbers())
-                                    .text_color(ext.colors.text_tertiary)
-                                    .child(view.meta.clone()),
-                            )
+                            .child(self.meta_line(&view, cx))
                             .children(badges)
                             .into_any_element(),
                     }),
             );
 
+        let detail = view.done.then(|| self.done_detail(&view, cx)).flatten();
         let status_cell = cell(STATUS_WIDTH).child(
             v_flex()
                 .w_full()
                 .gap(tokens.spacing.xxs)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .gap(tokens.spacing.xs)
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(caption.size)
-                                .line_height(caption.line_height)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(view.tone)
-                                .child(view.status.clone()),
-                        )
-                        .when_some(view.percent.clone(), |row, text| {
-                            row.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(caption.size)
-                                    .line_height(caption.line_height)
-                                    .font_features(tabular_numbers())
-                                    .text_color(tokens.colors.muted_foreground)
-                                    .child(text),
-                            )
-                        }),
-                )
-                .when_some(bar, |column, bar| column.child(bar)),
+                .child(self.status_line(&view, cx))
+                .when_some(bar, |column, bar| column.child(bar))
+                .when_some(detail, |column, text| {
+                    column.child(
+                        div()
+                            .id(SharedString::from(format!("offline-task-detail-{id}")))
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(caption.size)
+                            .line_height(caption.line_height)
+                            .font_features(tabular_numbers())
+                            .text_color(ext.colors.text_tertiary)
+                            .tooltip({
+                                let full = text.clone();
+                                move |window, cx| tooltip_view(full.clone(), window, cx)
+                            })
+                            .child(text),
+                    )
+                }),
         );
 
         let retention_color = match &view.retention {
@@ -726,4 +823,15 @@ impl OfflineView {
             .child(div().flex_none().w(theme.text_extent(ACTIONS_WIDTH)))
             .into_any_element()
     }
+}
+
+/// 用「 · 」连接若干段文字。
+fn join_dot(parts: &[SharedString]) -> SharedString {
+    SharedString::from(
+        parts
+            .iter()
+            .map(SharedString::as_ref)
+            .collect::<Vec<&str>>()
+            .join(" \u{b7} "),
+    )
 }

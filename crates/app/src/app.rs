@@ -82,6 +82,8 @@ pub(crate) struct Desktop {
     pub referral_visibility: Entity<SlotVisibility>,
     /// 主窗口内的下载页（主窗口关闭后失效）。
     pub main_downloads: Option<WeakEntity<DownloadView>>,
+    /// 主窗口内的离线下载页（主窗口关闭后失效）：新建下载窗口「下载到 → 云端离线下载」经它新建。
+    pub main_offline: Option<WeakEntity<fluxdown_ui_offline::OfflineView>>,
     pub main_shell: Option<WeakEntity<ShellView>>,
     /// 主窗口右侧面板里的 AI 助手（主窗口关闭后失效）：命令面板「问 AI 助手」据此提问。
     pub main_assistant: Option<WeakEntity<fluxdown_ui_assistant::AssistantView>>,
@@ -290,6 +292,7 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
             account_host,
             referral_visibility,
             main_downloads: None,
+            main_offline: None,
             main_shell: None,
             main_assistant: None,
             assistant_visible: false,

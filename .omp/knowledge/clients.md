@@ -184,6 +184,7 @@ PC 与 Web SPA 都消费 agent 的 `AgentSnapshot.cloud_connection` / `CloudConn
 - 独立活动栏路由页 `offline`（默认 railTop、RSS 之后），不进下载页侧栏。入口（活动栏、⌘K `cmd.go_offline`、设置「活动栏」开关 `ui.show_activity_offline`）只在 agent hello 宣告 `agent.offline` 能力时出现（`Desktop::offline_supported`，`activity::set_offline_supported`）；Web / 移动端尚未接入，Web `chromeCatalog.ts` 暂无该条目。
 - 只经 `OfflinePort`（app `capability_ports.rs::AgentOfflinePort` → `agent.offline.*`）取数，客户端不接触签名地址 / 下载密钥头。页面：额度卡（未登录引导去账户页、套餐未开通引导 `open_plan_purchase_dialog`）、新建卡（多行链接 / magnet + 多个 `.torrent`，逐行识别、去重、种子 ≤4 MiB，⌘/Ctrl+Enter 提交）、任务列表（全部 / 进行中 / 已完成 / 失败筛选、游标「加载更多」）、取回对话框（多文件勾选、默认保存目录或另选目录，成功 toast 带「查看下载」）、删除确认。任务名 / 路径按不可信文本截断显示。
 - 刷新：进入页面与手动刷新拉额度 + 第一页；仅当本页是当前路由、窗口可见且已加载任务有未结束的才每 5 s 重拉第一页并按 id 合并，任务结束时顺带刷新额度，其余情况不挂定时器。账号变化清空并重载，在途响应按 `account_epoch` 丢弃。错误按 `ErrorReason::Offline*` / 任务 `error.code` 映射 `offlineError*` / `offlineTaskError*` 文案。
+- 新建下载窗口入口：`Desktop::offline_supported` 且已登录时，「保存目录」标签行右侧出现「直接下载 / 云端离线下载」分段切换（`save_field` + `render_mode_switch`，一步切换，排布同「下载链接」标签行右侧导入按钮；`NewDownloadContext.offline_available`，app `windows/new_download.rs::sync_targets` 随会话推 `set_offline_available`）。选离线后保存目录换成去向说明卡片，隐藏高级选项 / 打开种子 / 页脚「下载到」，只收 http(s) / magnet，提交经 `with_offline_submit` 回调交主窗口 `Desktop::main_offline` 的 `OfflineView::create_links`（结果 toast 带「查看离线任务」）；外部捕获不随行，关窗时照常忽略。toast 动作按钮经 `actions.rs::open_action` 先 `dismiss` 再跳转。
 
 ## 历史数据与主题兼容
 

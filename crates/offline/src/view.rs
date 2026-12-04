@@ -71,6 +71,8 @@ pub struct OfflineHost {
     pub open_plan_purchase: WindowAction,
     /// 切到下载页（取回后查看本机任务）。
     pub open_downloads: WindowAction,
+    /// 切到离线下载页（从其他入口新建离线任务后查看）。
+    pub open_offline: WindowAction,
     /// 本页是不是主窗口当前激活的路由。
     pub page_active: Rc<dyn Fn(&App) -> bool>,
     /// 把列表布局写进设备本地偏好 [`LAYOUT_PREF`]（参数为 `"list"` / `"grid"`）。

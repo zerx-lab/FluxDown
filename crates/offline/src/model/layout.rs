@@ -51,13 +51,14 @@ pub(crate) struct Columns {
 }
 
 impl Columns {
-    /// `available` 为表格内容宽度（基准 px，已除以文字缩放）。放不下时按
+    /// `available` 为表格内容宽度（基准 px，已除以文字缩放）。`live` 为假（没有进行中的任务）时
+    /// 速度与剩余时间两列不显示，把宽度让给名称。放不下时按
     /// 「保留期限 → 剩余时间 → 速度 → 大小」的顺序丢弃可选列。
-    pub(crate) fn fit(available: f32) -> Self {
+    pub(crate) fn fit(available: f32, live: bool) -> Self {
         let mut columns = Self {
             size: true,
-            speed: true,
-            eta: true,
+            speed: live,
+            eta: live,
             retention: true,
         };
         while columns.width() > available {
@@ -127,16 +128,27 @@ mod tests {
 
     #[test]
     fn wide_tables_show_every_column() {
-        let all = Columns::fit(1200.);
+        let all = Columns::fit(1200., true);
         assert!(all.size && all.speed && all.eta && all.retention);
     }
 
     #[test]
+    fn idle_tables_skip_live_columns() {
+        let idle = Columns::fit(1200., false);
+        assert!(idle.size && idle.retention);
+        assert!(!idle.speed && !idle.eta);
+        // 空出的宽度让保留期限在更窄的表格里也能留下。
+        let narrow = 900.;
+        assert!(!Columns::fit(narrow, true).retention);
+        assert!(Columns::fit(narrow, false).retention);
+    }
+
+    #[test]
     fn narrow_tables_drop_columns_in_priority_order() {
-        let mut previous = Columns::fit(2000.);
+        let mut previous = Columns::fit(2000., true);
         let mut width = 2000.;
         while width > 0. {
-            let columns = Columns::fit(width);
+            let columns = Columns::fit(width, true);
             // 宽度变小只会丢列，不会重新出现。
             assert!(columns.retention <= previous.retention);
             assert!(columns.eta <= previous.eta);
@@ -155,18 +167,20 @@ mod tests {
             previous = columns;
             width -= 7.;
         }
-        let none = Columns::fit(0.);
+        let none = Columns::fit(0., true);
         assert!(!none.size && !none.speed && !none.eta && !none.retention);
     }
 
     #[test]
     fn dropped_columns_leave_room_for_the_name() {
-        for width in [500., 640., 760., 900., 1100.] {
-            let columns = Columns::fit(width);
-            assert!(
-                columns.width() <= width || columns == Columns::fit(0.),
-                "{width}: {columns:?}"
-            );
+        for live in [true, false] {
+            for width in [500., 640., 760., 900., 1100.] {
+                let columns = Columns::fit(width, live);
+                assert!(
+                    columns.width() <= width || columns == Columns::fit(0., live),
+                    "{width}: {columns:?}"
+                );
+            }
         }
     }
 

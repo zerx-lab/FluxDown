@@ -7,6 +7,8 @@ use std::collections::HashSet;
 
 use fluxdown_protocol::OfflineSourceKind;
 
+use crate::model::text::sanitize;
+
 const MAGNET_PREFIX: &str = "magnet:";
 const HTTP_PREFIX: &str = "http://";
 const HTTPS_PREFIX: &str = "https://";
@@ -47,6 +49,34 @@ fn has_prefix(text: &str, prefix: &str) -> bool {
 
 fn clean(line: &str) -> &str {
     line.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+/// 直链的主机名(小写,去掉账号密码、端口与 `www.` 前缀),用于在任务行里标明来源站点。
+/// 不是 http(s) 链接或主机为空返回 `None`。
+pub(crate) fn url_host(url: &str) -> Option<String> {
+    let url = clean(url);
+    let rest = [HTTPS_PREFIX, HTTP_PREFIX]
+        .into_iter()
+        .find(|prefix| has_prefix(url, prefix))
+        .and_then(|prefix| url.get(prefix.len()..))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    // 账号密码里可能含 `@`,以最后一个为界。
+    let host_port = authority.rsplit('@').next()?;
+    let host = if host_port.starts_with('[') {
+        host_port.split_inclusive(']').next()?
+    } else {
+        host_port.split(':').next()?
+    };
+    let host = sanitize(host.trim_end_matches('.'))
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    let host = match host.strip_prefix("www.") {
+        Some(rest) if !rest.is_empty() => rest.to_owned(),
+        _ => host,
+    };
+    (!host.is_empty()).then_some(host)
 }
 
 /// 一行（已 trim）的来源种类；无法识别返回 `None`。
@@ -162,6 +192,31 @@ pub(crate) fn remove_lines(text: &str, done: &HashSet<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_host_strips_credentials_port_and_www() {
+        assert_eq!(
+            url_host("https://user:p@ss@WWW.Example.com:8443/a.zip?x=1").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            url_host(" http://[::1]:8080/file").as_deref(),
+            Some("[::1]")
+        );
+        assert_eq!(
+            url_host("https://github.com#frag").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(url_host("https://www./x").as_deref(), Some("www"));
+        assert_eq!(url_host("https:///path"), None);
+        assert_eq!(url_host("magnet:?xt=urn:btih:abc"), None);
+        assert_eq!(url_host("ftp://example.com/a"), None);
+        assert_eq!(url_host(""), None);
+        assert_eq!(
+            url_host("https://evil\u{202e}gpj.com/x").as_deref(),
+            Some("evilgpj.com")
+        );
+    }
 
     #[test]
     fn classifies_by_scheme_case_insensitively() {

@@ -1,10 +1,11 @@
-//! 网格布局的任务卡片:大图标、名称两行省略、次行信息、进度条或状态、底部操作。
+//! 网格布局的任务卡片:大图标 + 徽标、名称两行省略、来源信息、进度条、信息清单、
+//! 底栏(状态 + 操作)。
 
 use fluxdown_protocol::OfflineTaskDto;
 use fluxdown_ui_components::{card, tabular_numbers, tooltip_view};
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, InteractiveElement as _, IntoElement,
+    AnyElement, ClickEvent, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Window, div,
     prelude::FluentBuilder as _,
 };
@@ -28,23 +29,8 @@ impl OfflineView {
         let badges = self.task_badges(&view, cx);
         let actions = self.render_actions(&view, cx);
         let bar = self.progress_bar(&view, cx);
-        let live_text = {
-            // 下载中:速度 · 剩余时间;其余留空。
-            let mut parts: Vec<SharedString> = Vec::with_capacity(2);
-            parts.extend(view.speed.clone());
-            if let Some(eta) = view.eta.clone() {
-                parts.push(self.with(strings::ETA_LEFT, &[("time", &eta)], cx));
-            }
-            (!parts.is_empty()).then(|| {
-                SharedString::from(
-                    parts
-                        .iter()
-                        .map(SharedString::as_ref)
-                        .collect::<Vec<&str>>()
-                        .join(" \u{b7} "),
-                )
-            })
-        };
+        let status = self.status_line(&view, cx);
+        let meta = self.meta_line(&view, cx);
         let theme = active_theme(cx);
         let tokens = theme.tokens().clone();
         let ext = theme.extended().clone();
@@ -52,40 +38,108 @@ impl OfflineView {
         let id = view.id.clone();
         let open_id = id.clone();
         let deleting = view.deleting;
-        // 状态行:完成 / 失败显示保留倒计时,下载中显示进度文本。
-        let detail = view
-            .retention
-            .clone()
-            .map(|(text, urgent)| {
-                (
-                    text,
-                    if urgent {
-                        ext.colors.warning
-                    } else {
-                        ext.colors.text_tertiary
-                    },
-                )
-            })
-            .or_else(|| {
-                view.progress_text
-                    .clone()
-                    .map(|text| (text, tokens.colors.muted_foreground))
-            })
-            .or_else(|| {
-                view.size
-                    .clone()
-                    .map(|text| (text, tokens.colors.muted_foreground))
-            });
-        let third = live_text
-            .map(|text| (text, tokens.colors.muted_foreground))
-            .or(detail);
         let hover = ext.colors.row_hover;
+        let muted = tokens.colors.muted_foreground;
+        let dash = SharedString::from("-");
+
+        // 信息清单:大小 / 来源,再按阶段补速度与剩余时间或完成时间、用时、平均速度,最后保留期限。
+        let mut facts: Vec<(SharedString, SharedString, Hsla)> = Vec::with_capacity(6);
+        facts.push((
+            self.t(strings::COL_SIZE, cx),
+            view.progress_text
+                .clone()
+                .or_else(|| view.size.clone())
+                .unwrap_or_else(|| dash.clone()),
+            muted,
+        ));
+        facts.push((self.t(strings::INFO_SOURCE, cx), view.source.clone(), muted));
+        if view.done {
+            let rows = [
+                (strings::INFO_FINISHED, view.finished.clone()),
+                (strings::INFO_ELAPSED, view.elapsed.clone()),
+                (strings::INFO_AVG_SPEED, view.avg_speed.clone()),
+            ];
+            for (key, value) in rows {
+                if let Some(value) = value {
+                    facts.push((self.t(key, cx), value, muted));
+                }
+            }
+        } else if view.failure.is_none() && (view.speed.is_some() || view.eta.is_some()) {
+            facts.push((
+                self.t(strings::COL_SPEED, cx),
+                view.speed.clone().unwrap_or_else(|| dash.clone()),
+                muted,
+            ));
+            facts.push((
+                self.t(strings::COL_ETA, cx),
+                view.eta.clone().unwrap_or_else(|| dash.clone()),
+                muted,
+            ));
+        }
+        if let Some((text, urgent)) = view.retention.clone() {
+            facts.push((
+                self.t(strings::COL_RETENTION, cx),
+                text,
+                if urgent { ext.colors.warning } else { muted },
+            ));
+        }
+        let fact_rows = facts
+            .into_iter()
+            .map(|(label, value, color)| {
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap(tokens.spacing.sm)
+                    .text_size(caption.size)
+                    .line_height(caption.line_height)
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(ext.colors.text_tertiary)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_features(tabular_numbers())
+                            .text_color(color)
+                            .child(value),
+                    )
+            })
+            .collect::<Vec<_>>();
+
+        let subtitle = match view.failure.clone() {
+            Some(text) => div()
+                .id(SharedString::from(format!("offline-card-error-{id}")))
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .text_size(caption.size)
+                .line_height(caption.line_height)
+                .text_color(ext.colors.status_failed)
+                .tooltip({
+                    let full = text.clone();
+                    move |window, cx| tooltip_view(full.clone(), window, cx)
+                })
+                .child(text)
+                .into_any_element(),
+            None => meta,
+        };
+
+        // 名称固定占两行高度,同一行卡片的信息清单对齐。
+        let title_height = tokens.typography.sm.line_height * 2.;
 
         card(cx)
             .id(SharedString::from(format!("offline-card-{id}")))
             .w_full()
+            .h_full()
             .min_w_0()
-            .p(tokens.spacing.md)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
             .when(deleting, |card| card.opacity(0.6))
@@ -96,7 +150,9 @@ impl OfflineView {
                 v_flex()
                     .w_full()
                     .min_w_0()
+                    .flex_1()
                     .gap(tokens.spacing.sm)
+                    .p(tokens.spacing.md)
                     .child(
                         h_flex()
                             .w_full()
@@ -122,6 +178,7 @@ impl OfflineView {
                                     .id(SharedString::from(format!("offline-card-title-{id}")))
                                     .w_full()
                                     .min_w_0()
+                                    .h(title_height)
                                     .overflow_hidden()
                                     .line_clamp(2)
                                     .text_size(tokens.typography.sm.size)
@@ -134,80 +191,34 @@ impl OfflineView {
                                     })
                                     .child(view.title.clone()),
                             )
-                            .child(match view.failure.clone() {
-                                Some(text) => div()
-                                    .id(SharedString::from(format!("offline-card-error-{id}")))
-                                    .w_full()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(caption.size)
-                                    .line_height(caption.line_height)
-                                    .text_color(ext.colors.status_failed)
-                                    .tooltip({
-                                        let full = text.clone();
-                                        move |window, cx| tooltip_view(full.clone(), window, cx)
-                                    })
-                                    .child(text)
-                                    .into_any_element(),
-                                None => div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(caption.size)
-                                    .line_height(caption.line_height)
-                                    .font_features(tabular_numbers())
-                                    .text_color(ext.colors.text_tertiary)
-                                    .child(view.meta.clone())
-                                    .into_any_element(),
-                            }),
+                            .child(subtitle),
                     )
+                    .when_some(bar, |column, bar| column.child(bar))
                     .child(
                         v_flex()
                             .w_full()
+                            .min_w_0()
                             .gap(tokens.spacing.xxs)
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap(tokens.spacing.xs)
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(caption.size)
-                                            .line_height(caption.line_height)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(view.tone)
-                                            .child(view.status.clone()),
-                                    )
-                                    .when_some(view.percent.clone(), |row, text| {
-                                        row.child(
-                                            div()
-                                                .flex_none()
-                                                .text_size(caption.size)
-                                                .line_height(caption.line_height)
-                                                .font_features(tabular_numbers())
-                                                .text_color(tokens.colors.muted_foreground)
-                                                .child(text),
-                                        )
-                                    }),
-                            )
-                            .when_some(bar, |column, bar| column.child(bar))
-                            .when_some(third, |column, (text, color)| {
-                                column.child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(caption.size)
-                                        .line_height(caption.line_height)
-                                        .font_features(tabular_numbers())
-                                        .text_color(color)
-                                        .child(text),
-                                )
-                            }),
-                    )
-                    .child(h_flex().w_full().justify_end().child(actions)),
+                            .pt(tokens.spacing.xs)
+                            .border_t(ext.stroke.thin)
+                            .border_color(ext.colors.hairline)
+                            .children(fact_rows),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap(tokens.spacing.sm)
+                    .px(tokens.spacing.md)
+                    .py(tokens.spacing.sm)
+                    .border_t(ext.stroke.thin)
+                    .border_color(ext.colors.hairline)
+                    .bg(tokens.colors.muted.opacity(0.35))
+                    .child(div().min_w_0().flex_1().child(status))
+                    .child(actions),
             )
             .into_any_element()
     }

@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// 网格卡片的最小宽度(随文字缩放)。
-const CARD_MIN_WIDTH: f32 = 220.;
+const CARD_MIN_WIDTH: f32 = 248.;
 
 impl OfflineView {
     pub(super) fn render_ready(
@@ -190,11 +190,18 @@ impl OfflineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // 没有进行中的任务时不显示速度 / 剩余时间两列。
+        let live = visible.iter().any(|index| {
+            self.list
+                .items
+                .get(*index)
+                .is_some_and(|task| !task.phase.is_terminal())
+        });
         let columns = {
             let theme = active_theme(cx);
             let scale = f32::from(theme.text_extent(1.)).max(0.01);
             let padding = 2. * f32::from(theme.tokens().spacing.md);
-            Columns::fit((self.body_available(cx) - padding) / scale)
+            Columns::fit((self.body_available(cx) - padding) / scale, live)
         };
         let header = self.render_table_header(columns, cx);
         let rows = visible

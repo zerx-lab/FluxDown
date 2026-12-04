@@ -161,7 +161,12 @@ pub(crate) fn set_offline_supported(cx: &mut App, supported: bool) {
         return;
     }
     desktop.offline_supported = supported;
-    let Some(shell) = desktop.main_shell.as_ref().and_then(WeakEntity::upgrade) else {
+    crate::windows::new_download::sync_targets(cx);
+    let Some(shell) = Desktop::global(cx)
+        .main_shell
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+    else {
         return;
     };
     let preferences = Desktop::preferences(cx).clone();
