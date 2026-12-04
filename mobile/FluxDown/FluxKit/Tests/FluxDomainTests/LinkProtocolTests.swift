@@ -141,16 +141,17 @@ struct LinkProtocolTests {
         #expect(full.dirtyKeys == ["ui.show_sidebar_rss"])
         #expect(full.lastSyncedAtUnixMs == 1_760_000_000_000)
         #expect(full.localOnlyKeys == ["appearance.theme_mode"])
-        #expect(full.pendingGeneration == nil)
+        #expect(full.outdatedDevices.isEmpty && full.newerAppVersion == nil)
         // 旧 agent 不下发的字段取默认。
         let legacy = try Self.decode(#"{"enabled":false,"revision":0,"dirtyKeys":[]}"#, as: SyncStatusDto.self)
         #expect(legacy == SyncStatusDto())
-        let pending = try Self.decode(
-            #"{"enabled":true,"revision":3,"dirtyKeys":[],"localOnlyKeys":["proxy.mode"],"pendingGeneration":2}"#,
+        let versions = try Self.decode(
+            #"{"enabled":true,"revision":3,"dirtyKeys":[],"localOnlyKeys":["proxy.mode"],"outdatedDevices":[{"name":"Old PC","appVersion":"0.8.1"},{"name":"Unknown"}],"newerAppVersion":"0.9.0"}"#,
             as: SyncStatusDto.self
         )
-        #expect(pending.pendingGeneration == 2)
-        #expect(pending.localOnlyKeys == ["proxy.mode"])
+        #expect(versions.outdatedDevices == [SyncOutdatedDevice(name: "Old PC", appVersion: "0.8.1"), SyncOutdatedDevice(name: "Unknown")])
+        #expect(versions.newerAppVersion == "0.9.0")
+        #expect(versions.localOnlyKeys == ["proxy.mode"])
     }
 
     @Test func syncPhasePriority() {

@@ -48,7 +48,7 @@ export const legal = defineMessages("legal", {
           items: [
             "<strong>Account details:</strong> your email address, your password (stored only as a salted hash), and the nickname you choose.",
             "<strong>Signed-in devices:</strong> for each device you sign in on, a randomly generated device ID, the device name, platform, app version, and the IP address and time it was last seen, so you can see and manage your devices and keep your account secure.",
-            "<strong>Settings sync (optional):</strong> if you turn on sync, the settings groups you select are stored so they can be applied on your other devices. Download tasks and history are never synced.",
+            "<strong>Settings sync (optional):</strong> if you turn on sync, the settings groups you select are stored so they can be applied on your other devices. Credentials (feed tokens, cookies, proxies, webhook secrets, plugin passwords) stay on your device unless you separately turn on \"Sync credentials too\" for that collection; they are then stored as plain values with your account until you turn it off, which deletes them from our servers. Download tasks and history are never synced.",
             "<strong>Links you send to your devices:</strong> when you choose to send a download to another of your devices, the link and its options are stored so that device can receive and run it.",
             "<strong>Cloud notifications (opt-in, desktop and server):</strong> if you enable them, task events (file name, size, status, error and queue name) are sent so we can deliver email or Telegram notifications. Download URLs and save folders are only included if you turn on those options separately. Events are kept for 7 days.",
             "<strong>Download route quality:</strong> while signed in, the app reports connection measurements for download servers so FluxDown can choose faster routes. This is the report side of the CDN acceleration network; what it contains, how it is used and how to turn it off is described in the CDN Acceleration Network section below.",
@@ -403,7 +403,7 @@ export const legal = defineMessages("legal", {
           items: [
             "<strong>账户资料：</strong>您的邮箱地址、密码（仅以加盐哈希形式保存）以及您设置的昵称。",
             "<strong>已登录设备：</strong>每台登录设备的随机设备 ID、设备名称、平台、应用版本，以及最近一次在线的 IP 地址与时间，用于让您查看和管理设备并保障账户安全。",
-            "<strong>设置同步（可选）：</strong>开启同步后，保存您所选的设置分组，以便应用到您的其他设备。下载任务与历史永不同步。",
+            "<strong>设置同步（可选）：</strong>开启同步后，保存您所选的设置分组，以便应用到您的其他设备。凭据（订阅令牌、Cookie、代理、Webhook 密钥、插件密码）默认只留在本设备；仅当您对某个集合单独开启「同时同步凭据」时才随账号以明文保存，关闭后即从服务器删除。下载任务与历史永不同步。",
             "<strong>发送到您设备的链接：</strong>当您选择把下载发送到自己的另一台设备时，会保存该链接及其选项，以便那台设备接收并执行。",
             "<strong>云端推送（需主动开启，桌面端与服务器端）：</strong>开启后会发送任务事件（文件名、大小、状态、错误与队列名），用于投递邮件或 Telegram 通知。下载地址与保存目录只有在您分别开启对应选项时才会包含。事件保留 7 天。",
             "<strong>下载线路质量：</strong>登录期间，应用会上报下载服务器的连接测量数据，用于为 FluxDown 选择更快的线路。这是 CDN 加速网络的上报部分；具体内容、用途与关闭方法见下文「CDN 加速网络」一节。",

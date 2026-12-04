@@ -136,11 +136,19 @@ struct SyncScopeProtocolTests {
     @Test func collectionPolicyDefaultsAndRoundTrips() throws {
         #expect(try Self.decode("{}", as: SyncCollectionPolicyDto.self) == .default)
         #expect(SyncCollectionPolicyDto.default == SyncCollectionPolicyDto(incoming: .auto, deletes: .follow, rssAutoDownload: true))
+        #expect(!SyncCollectionPolicyDto.default.syncCredentials)
         let params = SyncCollectionPolicyParams(
             collection: "rss.sources", policy: SyncCollectionPolicyDto(incoming: .ask, deletes: .follow, rssAutoDownload: false)
         )
         #expect(try Self.encode(params)
-            == #"{"collection":"rss.sources","policy":{"deletes":"follow","incoming":"ask","rssAutoDownload":false}}"#)
+            == #"{"collection":"rss.sources","policy":{"deletes":"follow","incoming":"ask","rssAutoDownload":false,"syncCredentials":false}}"#)
+        // 缺省 = false；显式 true 解码与编码往返。
+        #expect(try !Self.decode(#"{"incoming":"ask"}"#, as: SyncCollectionPolicyDto.self).syncCredentials)
+        let creds = try Self.decode(#"{"syncCredentials":true}"#, as: SyncCollectionPolicyDto.self)
+        #expect(creds.syncCredentials && creds.incoming == .auto && creds.rssAutoDownload)
+        let sent = SyncCollectionPolicyParams(collection: "webhooks.endpoints", policy: creds)
+        #expect(try Self.encode(sent).contains(#""syncCredentials":true"#))
+        #expect(try Self.decode(Self.encode(sent), as: SyncCollectionPolicyParams.self) == sent)
         // 主机新增的取值原样往返。
         let future = try Self.decode(#"{"incoming":"sometimes","deletes":"follow"}"#, as: SyncCollectionPolicyDto.self)
         #expect(future.incoming == .unknown("sometimes"))
@@ -425,9 +433,11 @@ struct SyncScopeProtocolTests {
     // MARK: 集合策略
 
     @Test func policyFieldsAndUpdates() {
-        #expect(SyncScopeRules.policyFields(forCollection: "rss.sources") == [.incomingAsk, .deletesKeep, .rssAutoDownload])
+        #expect(SyncScopeRules.policyFields(forCollection: "rss.sources")
+            == [.incomingAsk, .deletesKeep, .rssAutoDownload, .syncCredentials])
         #expect(SyncScopeRules.policyFields(forCollection: "plugins.installed") == [.incomingAsk, .deletesKeep])
-        #expect(SyncScopeRules.policyFields(forCollection: "webhooks.endpoints") == [.incomingAsk, .deletesKeep])
+        #expect(SyncScopeRules.policyFields(forCollection: "plugins.settings") == [.incomingAsk, .deletesKeep, .syncCredentials])
+        #expect(SyncScopeRules.policyFields(forCollection: "webhooks.endpoints") == [.incomingAsk, .deletesKeep, .syncCredentials])
 
         let base = SyncCollectionPolicyDto.default
         #expect(SyncPolicyField.allCases.allSatisfy { $0 == .rssAutoDownload ? base.value($0) : !base.value($0) })
@@ -437,8 +447,13 @@ struct SyncScopeProtocolTests {
         #expect(keep == SyncCollectionPolicyDto(incoming: .ask, deletes: .keep, rssAutoDownload: false))
         #expect(keep.setting(.incomingAsk, to: false).incoming == .auto)
         #expect(keep.setting(.deletesKeep, to: false).deletes == .follow)
+        let creds = keep.setting(.syncCredentials, to: true)
+        #expect(creds.syncCredentials && creds.value(.syncCredentials) && creds.incoming == .ask && creds.deletes == .keep)
+        #expect(!creds.setting(.syncCredentials, to: false).syncCredentials)
+        #expect(SyncPolicyField.allCases.filter(\.needsEnableConfirmation) == [.syncCredentials])
+        #expect(SyncPolicyField.syncCredentials.descriptionKey == "syncPolicyCredentialsDesc")
         #expect(SyncPolicyField.allCases.map(\.labelKey)
-            == ["syncPolicyIncomingAsk", "syncPolicyDeletesKeep", "syncPolicyRssAutoDownload"])
+            == ["syncPolicyIncomingAsk", "syncPolicyDeletesKeep", "syncPolicyRssAutoDownload", "syncPolicyCredentials"])
         #expect(SyncScopeRules.policy(of: Self.item("rss.sources", kind: .collection)) == .default)
     }
 

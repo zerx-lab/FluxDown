@@ -23,8 +23,8 @@ pub struct SettingSpec {
     pub since_generation: u32,
 }
 
-/// 同步目录代次。已开同步的设备在确认（`ack_generation`）新代次之前，新代次引入的项保持本机专属，
-/// 避免升级后多台设备立刻互相合并大量新内容。
+/// 同步目录代次：新版本加入同步项时 +1。已开同步的设备升级后在下一轮同步前整盘拉取一次，让云端已有的
+/// 新项落地、本机值播种；新项立即按目录默认值参与同步，无需用户确认。
 pub const SYNC_CATALOG_GENERATION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

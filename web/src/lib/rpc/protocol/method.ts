@@ -243,7 +243,6 @@ export const METHOD = {
   AGENT_SYNC_DISABLE: 'agent.sync.disable',
   AGENT_SYNC_NOW: 'agent.sync.now',
   AGENT_SYNC_SET_LOCAL_ONLY: 'agent.sync.setLocalOnly',
-  AGENT_SYNC_ACK_GENERATION: 'agent.sync.ackGeneration',
   AGENT_SYNC_SCOPE: 'agent.sync.scope',
   AGENT_SYNC_SET_COLLECTION_POLICY: 'agent.sync.setCollectionPolicy',
   AGENT_SYNC_PENDING: 'agent.sync.pending',

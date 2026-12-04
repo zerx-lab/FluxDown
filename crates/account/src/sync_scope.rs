@@ -307,6 +307,16 @@ pub(crate) fn toggleable(item: &SyncScopeItemDto) -> bool {
     )
 }
 
+/// 集合的策略里提供「同时同步凭据」开关：只有带凭据字段的集合（RSS 订阅源 / Webhook / 插件设置）；
+/// 已装插件清单不含凭据，不显示。
+#[must_use]
+pub(crate) fn offers_credentials_sync(collection: &str) -> bool {
+    matches!(
+        collection,
+        RSS_SOURCES_SCOPE | WEBHOOK_ENDPOINTS_SCOPE | PLUGIN_SETTINGS_SCOPE
+    )
+}
+
 /// 一组顶层项上可切换节点的汇总开关；没有可切换节点时为 `None`。
 ///
 /// 只看给定的顶层项（设置键 / 集合范围键），不展开成员：agent 里成员自己的选择优先于集合，
@@ -787,6 +797,12 @@ mod tests {
             "syncPolicyIncomingAsk",
             "syncPolicyDeletesKeep",
             "syncPolicyRssAutoDownload",
+            "syncPolicyCredentials",
+            "syncPolicyCredentialsDesc",
+            "syncCredentialsConfirmTitle",
+            "syncCredentialsConfirmBody",
+            "syncCredentialsConfirmAction",
+            "cancel",
             "syncPluginSyncInstall",
             "syncPluginSyncSettings",
             "syncAutoInstallNotice",
@@ -969,6 +985,15 @@ mod tests {
         assert!(toggle_target(Toggle::Mixed));
         assert!(toggle_target(Toggle::Off));
         assert!(!toggle_target(Toggle::On));
+    }
+
+    #[test]
+    fn credentials_sync_toggle_only_for_credential_collections() {
+        assert!(offers_credentials_sync(RSS_SOURCES_SCOPE));
+        assert!(offers_credentials_sync(WEBHOOK_ENDPOINTS_SCOPE));
+        assert!(offers_credentials_sync(PLUGIN_SETTINGS_SCOPE));
+        assert!(!offers_credentials_sync(PLUGINS_SCOPE));
+        assert!(!offers_credentials_sync("future.collection"));
     }
 
     #[test]

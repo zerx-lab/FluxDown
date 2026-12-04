@@ -15,7 +15,6 @@ struct AccountCloudFeatures: View {
     @State private var optimistic = OptimisticValues<String, Bool>()
     @State private var syncingNow = false
     @State private var reconnecting = false
-    @State private var confirmingNewContent = false
     @State private var errorText: String?
     @State private var successCount = 0
     /// 范围树 / 待处理项与设置行云标记、订阅 / Webhook / 插件页共用一份。
@@ -62,18 +61,13 @@ struct AccountCloudFeatures: View {
                 }
             }
             if active {
+                versionNoticeSection(sync: sync)
                 if model.legacy {
                     // 旧主机没有 `agent.sync.scope`：回退内置分组开关（设计 §2.8）。
-                    if sync.pendingGeneration != nil {
-                        newContentSection(readOnly: readOnly)
-                    }
                     scopeSection(sync: sync, readOnly: readOnly)
                 } else if model.tree != nil {
                     if !model.visiblePending.isEmpty {
                         pendingSection(readOnly: readOnly)
-                    }
-                    if sync.pendingGeneration != nil {
-                        newContentSection(readOnly: readOnly)
                     }
                     scopeTreeSection(readOnly: readOnly)
                     bulkSection(readOnly: readOnly)
@@ -128,28 +122,37 @@ struct AccountCloudFeatures: View {
         .sensoryFeedback(.success, trigger: successCount)
     }
 
-    /// 目录新增内容：确认前新项保持本机专属；确认后按各项默认范围加入同步，下方分组可再逐项调整。
-    private func newContentSection(readOnly: Bool) -> some View {
-        Section {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(L("syncNewContentTitle")).font(.headline)
-                Text(L("syncNewContentDesc"))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Button {
-                confirmNewContent()
-            } label: {
-                HStack(spacing: 8) {
-                    Text(L("syncNewContentConfirm"))
-                    Spacer(minLength: 8)
-                    if confirmingNewContent { ProgressView() }
+    /// 版本提示：其他设备版本更新 / 落后时仅提示升级，不提供操作。
+    @ViewBuilder
+    private func versionNoticeSection(sync: SyncStatusDto) -> some View {
+        if sync.newerAppVersion != nil || !sync.outdatedDevices.isEmpty {
+            Section {
+                if let newer = sync.newerAppVersion {
+                    versionNotice(
+                        title: L("syncVersionNewerTitle"),
+                        desc: L("syncVersionNewerDesc", ["version": newer])
+                    )
                 }
-                .contentShape(.rect)
+                if !sync.outdatedDevices.isEmpty {
+                    let devices = sync.outdatedDevices
+                        .map { "\($0.name) (\($0.appVersion ?? L("syncVersionUnknown")))" }
+                        .joined(separator: ", ")
+                    versionNotice(
+                        title: L("syncVersionOutdatedTitle"),
+                        desc: L("syncVersionOutdatedDesc", ["devices": devices])
+                    )
+                }
             }
-            .disabled(readOnly || confirmingNewContent)
-            .sensoryFeedback(.success, trigger: successCount)
+        }
+    }
+
+    private func versionNotice(title: String, desc: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.headline)
+            Text(desc)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -411,22 +414,6 @@ struct AccountCloudFeatures: View {
             defer { syncingNow = false }
             do throws(HostError) {
                 try await api.syncNow()
-                successCount += 1
-            } catch {
-                errorText = AccountText.error(error, context: .sync)
-            }
-        }
-    }
-
-    private func confirmNewContent() {
-        guard !confirmingNewContent else { return }
-        confirmingNewContent = true
-        errorText = nil
-        let api = container.agent
-        Task {
-            defer { confirmingNewContent = false }
-            do throws(HostError) {
-                try await api.syncAckGeneration()
                 successCount += 1
             } catch {
                 errorText = AccountText.error(error, context: .sync)

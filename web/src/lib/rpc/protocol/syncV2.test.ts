@@ -42,7 +42,6 @@ function tsUnion(source: string, name: string): string[] {
 const sorted = (values: string[]) => [...values].sort()
 
 const SYNC_METHODS = [
-  'AGENT_SYNC_ACK_GENERATION',
   'AGENT_SYNC_SCOPE',
   'AGENT_SYNC_SET_COLLECTION_POLICY',
   'AGENT_SYNC_PENDING',
@@ -83,7 +82,7 @@ describe('云同步 v2 协议镜像与 Rust 对齐', () => {
       expect(sorted(tsFields(mirror, name))).toEqual(sorted(rustFields(rs, name)))
     }
     // SyncStatusDto 在 TS 侧还镜像更早的字段：新增字段必须都在
-    for (const field of ['pendingGeneration', 'pendingCount']) {
+    for (const field of ['outdatedDevices', 'newerAppVersion', 'pendingCount']) {
       expect(tsFields(mirror, 'SyncStatusDto').includes(field)).toBe(true)
       expect(rustFields(rs, 'SyncStatusDto').includes(field)).toBe(true)
     }

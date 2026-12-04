@@ -338,8 +338,6 @@ pub const AGENT_SYNC_DISABLE: &str = "agent.sync.disable";
 pub const AGENT_SYNC_NOW: &str = "agent.sync.now";
 /// `SyncLocalOnlyParams` → `SyncStatusDto`：把同步目录键设为本设备专属 / 恢复同步。
 pub const AGENT_SYNC_SET_LOCAL_ONLY: &str = "agent.sync.setLocalOnly";
-/// 无参 → `SyncStatusDto`：确认当前同步目录代次，新代次引入的项按目录默认值加入同步。
-pub const AGENT_SYNC_ACK_GENERATION: &str = "agent.sync.ackGeneration";
 /// 无参 → `SyncScopeDto`：同步范围树（组 → 项 → 成员），不含任何设置值。
 pub const AGENT_SYNC_SCOPE: &str = "agent.sync.scope";
 /// `SyncCollectionPolicyParams` → `SyncStatusDto`：集合的入站 / 删除策略。
@@ -776,7 +774,6 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_SYNC_DISABLE,
     AGENT_SYNC_NOW,
     AGENT_SYNC_SET_LOCAL_ONLY,
-    AGENT_SYNC_ACK_GENERATION,
     AGENT_SYNC_SCOPE,
     AGENT_SYNC_SET_COLLECTION_POLICY,
     AGENT_SYNC_PENDING,

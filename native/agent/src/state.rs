@@ -234,10 +234,11 @@ pub struct AgentState {
     pub cloud_base_url_override: Option<String>,
     /// 云端推送的设备本地偏好（上报开关 / 隐私字段）；不进配置同步，换号不重置。
     pub cloud_notify: CloudNotifyPrefs,
-    /// 逐项同步选择（范围键 → 是否同步）；未选择的项按目录默认值与代次决定，见 [`sync_key_is_local`]。
+    /// 逐项同步选择（范围键 → 是否同步）；未选择的项按目录默认值决定，见 [`sync_key_is_local`]。
     /// 设备本地，不随账号切换。
     pub sync_choices: BTreeMap<String, bool>,
-    /// 本设备已确认的同步目录代次；0 = 旧状态文件，按第 1 代处理。
+    /// 本设备已整盘拉取过的同步目录代次；低于当前代次时下一轮同步先整盘拉取（见
+    /// [`fluxdown_protocol::SYNC_CATALOG_GENERATION`]）。0 = 旧状态文件，按第 1 代处理。
     pub sync_ack_generation: u32,
     /// 旧 `sync.local_only_keys` 已迁入 `sync_choices`。
     pub sync_choices_migrated: bool,
@@ -257,10 +258,9 @@ pub struct AgentState {
     pub sync_runtime: SyncRuntime,
 }
 
-/// 键（按其范围键）在本设备是否不同步：用户选择优先；否则未确认代次的新项、默认本机专属的项不同步。
-/// 目录外键返回 `true`。
+/// 键（按其范围键）在本设备是否不同步：用户选择优先；否则默认本机专属的项不同步。目录外键返回 `true`。
 #[must_use]
-pub fn sync_key_is_local(choices: &BTreeMap<String, bool>, ack_generation: u32, key: &str) -> bool {
+pub fn sync_key_is_local(choices: &BTreeMap<String, bool>, key: &str) -> bool {
     // 成员选择 > 范围选择 > 目录默认值。
     if let Some(synced) = choices.get(key) {
         return !synced;
@@ -269,8 +269,7 @@ pub fn sync_key_is_local(choices: &BTreeMap<String, bool>, ack_generation: u32, 
     if let Some(synced) = choices.get(scope) {
         return !synced;
     }
-    fluxdown_protocol::setting_spec(scope)
-        .is_none_or(|spec| spec.since_generation > ack_generation.max(1) || !spec.default_synced)
+    fluxdown_protocol::setting_spec(scope).is_none_or(|spec| !spec.default_synced)
 }
 
 impl AgentState {
@@ -403,22 +402,17 @@ impl AgentState {
             .collect();
         self.sync.local_only_keys = fluxdown_protocol::SYNC_SETTING_SPECS
             .iter()
-            .filter(|spec| {
-                sync_key_is_local(&self.sync_choices, self.sync_ack_generation, spec.key)
-            })
+            .filter(|spec| sync_key_is_local(&self.sync_choices, spec.key))
             .map(|spec| spec.key.to_owned())
             .collect();
         self.sync.pending_count =
             u32::try_from(self.sync_collections.pending.len()).unwrap_or(u32::MAX);
-        self.sync.pending_generation = (self.sync_ack_generation.max(1)
-            < fluxdown_protocol::SYNC_CATALOG_GENERATION)
-            .then_some(fluxdown_protocol::SYNC_CATALOG_GENERATION);
     }
 
     /// 键在本设备是否不同步，见 [`sync_key_is_local`]。
     #[must_use]
     pub fn sync_is_local(&self, key: &str) -> bool {
-        sync_key_is_local(&self.sync_choices, self.sync_ack_generation, key)
+        sync_key_is_local(&self.sync_choices, key)
     }
 
     /// 同步的运行期字段不随进程 / 账号存活。

@@ -82,10 +82,10 @@ pub use agent::{
     RemoteDispatchResult, RemoteTaskDto, RemoteTaskStatus, ShellStatusDto, SyncAcceptPendingParams,
     SyncBulkChangeDto, SyncBulkParams, SyncBulkPlanDto, SyncCollectionPolicyDto,
     SyncCollectionPolicyParams, SyncDeletes, SyncHistoryEntryDto, SyncHistoryRevertParams,
-    SyncIncoming, SyncLocalOnlyParams, SyncPendingDto, SyncPendingIdParams, SyncPendingKind,
-    SyncPrefer, SyncScopeDto, SyncScopeGroupDto, SyncScopeItemDto, SyncScopeItemKind,
-    SyncScopeItemState, SyncStatusDto, TrayUnavailableReason, UpdateCheckParams, UpdateFailure,
-    UpdateInstallKind, UpdateManualReason, UpdatePhase, UpdateStatusDto,
+    SyncIncoming, SyncLocalOnlyParams, SyncOutdatedDeviceDto, SyncPendingDto, SyncPendingIdParams,
+    SyncPendingKind, SyncPrefer, SyncScopeDto, SyncScopeGroupDto, SyncScopeItemDto,
+    SyncScopeItemKind, SyncScopeItemState, SyncStatusDto, TrayUnavailableReason, UpdateCheckParams,
+    UpdateFailure, UpdateInstallKind, UpdateManualReason, UpdatePhase, UpdateStatusDto,
 };
 pub use cloud_notify::{
     CLOUD_NOTIFY_EMAIL_MAX_ADDRESSES, CLOUD_NOTIFY_RECENT_DELIVERIES,

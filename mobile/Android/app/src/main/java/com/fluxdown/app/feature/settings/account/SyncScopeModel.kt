@@ -31,8 +31,8 @@ import kotlinx.coroutines.launch
 
 internal enum class SyncBulkKind { Overwrite, Restore }
 
-/** 集合策略开关（`SyncCollectionPolicy` 的三个字段）。 */
-internal enum class SyncPolicyField { Incoming, Deletes, RssAutoDownload }
+/** 集合策略开关（`SyncCollectionPolicy` 的四个字段）。 */
+internal enum class SyncPolicyField { Incoming, Deletes, RssAutoDownload, Credentials }
 
 /** 同步页 / 集合页上的 Sheet；`Fill` / `Bulk` 带自己的载荷。 */
 internal sealed interface SyncSheet {
@@ -188,11 +188,21 @@ internal class SyncScopeModel(
         }
     }
 
+    /** 策略开关：[SyncPolicyField.Credentials] 由关到开先弹风险确认，确认后才发送；其余 / 关闭直接发送。 */
     fun setPolicy(collection: SyncScopeItem, field: SyncPolicyField, value: Boolean) {
+        if (field == SyncPolicyField.Credentials && value) {
+            showSyncCredentialsConfirm(overlays, env) { applyPolicy(collection, field, true) }
+        } else {
+            applyPolicy(collection, field, value)
+        }
+    }
+
+    private fun applyPolicy(collection: SyncScopeItem, field: SyncPolicyField, value: Boolean) {
         val params = when (field) {
             SyncPolicyField.Incoming -> SyncScopeRules.policyParams(collection, incomingAsk = value)
             SyncPolicyField.Deletes -> SyncScopeRules.policyParams(collection, deletesKeep = value)
             SyncPolicyField.RssAutoDownload -> SyncScopeRules.policyParams(collection, rssAutoDownload = value)
+            SyncPolicyField.Credentials -> SyncScopeRules.policyParams(collection, syncCredentials = value)
         }
         mutate(syncPolicyKey(collection, field), value) { env.api().syncSetCollectionPolicy(params) }
     }
@@ -309,6 +319,21 @@ internal fun showSyncPreferDialog(overlays: FluxOverlayState, env: AccountEnv, o
                 FluxDialogButton(env.text(R.string.cancel)),
                 FluxDialogButton(env.text(R.string.syncPreferLocal)) { onChoose(SyncPrefer.Local) },
                 FluxDialogButton(env.text(R.string.syncPreferCloud), FluxDialogButtonStyle.Primary) { onChoose(SyncPrefer.Cloud) },
+            ),
+        ),
+    )
+}
+
+/** 开启「同时同步凭据」前的风险确认：取消不发送任何请求。 */
+internal fun showSyncCredentialsConfirm(overlays: FluxOverlayState, env: AccountEnv, onConfirm: () -> Unit) {
+    overlays.showDialog(
+        FluxDialogSpec(
+            title = env.text(R.string.syncCredentialsConfirmTitle),
+            message = env.text(R.string.syncCredentialsConfirmBody),
+            icon = FluxIcons.CloudSync,
+            buttons = listOf(
+                FluxDialogButton(env.text(R.string.cancel)),
+                FluxDialogButton(env.text(R.string.syncCredentialsConfirmAction), FluxDialogButtonStyle.Destructive) { onConfirm() },
             ),
         ),
     )

@@ -12,7 +12,7 @@ use fluxdown_protocol::{
 };
 
 use super::catalog::entry_too_large;
-use super::collections::is_collection_scope;
+use super::collections::{is_collection_scope, purge_credentials};
 use super::{SyncError, SyncService};
 use crate::state::{AgentState, PersistedSyncEntry};
 
@@ -22,7 +22,8 @@ impl SyncService {
         build_scope(&*self.state.lock().await)
     }
 
-    /// 设置一个集合的入站 / 删除策略(设备本地);立即唤醒一轮对账,让新策略对已有待处理项生效。
+    /// 设置一个集合的入站 / 删除 / 凭据策略(设备本地);立即唤醒一轮对账,让新策略对已有待处理项生效。
+    /// 关闭「同时同步凭据」时清除云端该集合已保存的凭据。
     pub async fn set_collection_policy(
         &self,
         collection: &str,
@@ -32,11 +33,16 @@ impl SyncService {
             return Err(SyncError::UnknownKey(collection.to_owned()));
         }
         let epoch = self.cloud.request_epoch();
+        let edited_at = self.cloud.server_now_ms();
         let status = {
             let mut state = self.cloud.lock_epoch(epoch).await?;
-            state
+            let previous = state
                 .collection_policies
-                .insert(collection.to_owned(), policy);
+                .insert(collection.to_owned(), policy)
+                .unwrap_or_default();
+            if previous.sync_credentials && !policy.sync_credentials {
+                purge_credentials(&mut state, collection, edited_at);
+            }
             state.refresh_sync_projection();
             self.events
                 .publish(AgentEvent::SyncChanged(state.sync.clone()));

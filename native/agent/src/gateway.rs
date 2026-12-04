@@ -705,12 +705,6 @@ impl GatewayService {
                     .map_err(sync_error_data)
                     .and_then(to_value)
             }
-            method::AGENT_SYNC_ACK_GENERATION => self
-                .sync
-                .ack_generation()
-                .await
-                .map_err(sync_error_data)
-                .and_then(to_value),
             method::AGENT_SYNC_SCOPE => to_value(self.sync.scope().await),
             method::AGENT_SYNC_SET_COLLECTION_POLICY => {
                 let params =
@@ -2937,7 +2931,6 @@ fn lane_for(method_name: &str) -> Lane {
         method_name,
         method::AGENT_SYNC_NOW
             | method::AGENT_SYNC_SET_LOCAL_ONLY
-            | method::AGENT_SYNC_ACK_GENERATION
             | method::AGENT_SYNC_ACCEPT_PENDING
             | method::AGENT_SYNC_DISMISS_PENDING
             | method::AGENT_SYNC_OVERWRITE_CLOUD
@@ -5343,7 +5336,6 @@ mod tests {
         for name in [
             fluxdown_protocol::method::AGENT_SYNC_NOW,
             fluxdown_protocol::method::AGENT_SYNC_SET_LOCAL_ONLY,
-            fluxdown_protocol::method::AGENT_SYNC_ACK_GENERATION,
             fluxdown_protocol::method::AGENT_SYNC_ACCEPT_PENDING,
             fluxdown_protocol::method::AGENT_SYNC_DISMISS_PENDING,
             fluxdown_protocol::method::AGENT_SYNC_OVERWRITE_CLOUD,
