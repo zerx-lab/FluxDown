@@ -207,6 +207,17 @@ pub fn classify_engine_error(message: &str, blocked: bool) -> (&'static str, boo
     ("fetch_failed", true)
 }
 
+/// reqwest 经本机 SOCKS 出口失败时的措辞是 `error connecting to socks proxy → SOCKS error: connection refused`，
+/// 读起来像代理坏了；实际是出口已经回了 SOCKS 应答码（TCP `connect` 被目标拒绝 / 不可达），问题在目标侧。
+/// 出口自身起不来是另一种文本（`Connection refused (os error ..)` 不带 `SOCKS error`），不受影响。
+#[must_use]
+pub fn humanize_egress_error(message: &str) -> String {
+    message.replace(
+        "error connecting to socks proxy → SOCKS error:",
+        "经节点本机出口连接目标失败，目标侧结果:",
+    )
+}
+
 /// 运行一个取源任务直到结束，并在结束后清理引擎任务与本地目录。
 pub async fn run_fetch(env: TaskEnv, leased: LeasedTask) {
     let save_dir = env.host.task_dir(&leased.task_id);
@@ -338,7 +349,11 @@ async fn drive(
             // 被拒是常态（对端列表里混有私网地址），不代表来源本身被拦。
             let blocked = !is_bt && env.socks.denied_count() > denied_before;
             let (code, retryable_by_class) = classify_engine_error(&message, blocked);
-            Err(Stop::fail(code, message, retryable && retryable_by_class))
+            Err(Stop::fail(
+                code,
+                humanize_egress_error(&message),
+                retryable && retryable_by_class,
+            ))
         }
         other => other,
     }
@@ -998,6 +1013,18 @@ mod tests {
             piece_length: 16,
             files,
         }
+    }
+
+    #[test]
+    fn socks_reply_errors_are_reported_as_target_side_failures() {
+        let raw = "probes failed: plain GET=network-error: error sending request for url (http://x/a) → client error (Connect) → error connecting to socks proxy → SOCKS error: connection refused [net:connect]";
+        let text = humanize_egress_error(raw);
+        assert!(text.contains("经节点本机出口连接目标失败，目标侧结果: connection refused"));
+        assert!(!text.contains("error connecting to socks proxy"));
+        // 与分类无关：仍按可重试的取源失败处理。
+        assert_eq!(classify_engine_error(raw, false), ("fetch_failed", true));
+        let other = "probes failed: plain GET=404";
+        assert_eq!(humanize_egress_error(other), other);
     }
 
     #[test]
