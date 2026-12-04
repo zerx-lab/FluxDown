@@ -79,6 +79,7 @@ const SETTING_LABELS: &[(&str, &str)] = &[
     ("ui.show_sidebar_rss", "showSidebarRss"),
     ("ui.show_activity_rss", "showActivityRss"),
     ("ui.show_activity_webhooks", "showActivityWebhooks"),
+    ("ui.show_activity_offline", "showActivityOffline"),
     ("ui.show_activity_assistant", "showActivityAssistant"),
     ("ui.show_activity_theme", "showActivityTheme"),
     ("ui.show_activity_account", "showActivityAccount"),

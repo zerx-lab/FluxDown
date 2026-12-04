@@ -179,6 +179,12 @@ PC 与 Web SPA 都消费 agent 的 `AgentSnapshot.cloud_connection` / `CloudConn
 - 确认卡片：agent 挂起确认时调 `ClientTools::preview` 生成 `AssistantToolCallDto.preview`（`action` 固定集合 → `assistantPreviewAction*`、任务名、设置旧值 → 新值、地址、是否删文件）与 `destructive`（危险样式），生成失败回退原始参数。已批准的写操作被停止时 daemon 请求在后台跑完，调用标 `interrupted`（「结果未知」）而非普通失败。确认截止时刻是 agent 主机时钟，UI 用 `AssistantStateDto.nowUnixMs` 换算偏差（无执行时为 0 = 无偏差）。面板收起 / 停在历史视图时有待确认调用，入口显示角标（GPUI shell `ShellAction::indicator`、Web `ActivityItem`）。GPUI 面板开关快捷键 `toggle_assistant`（⌘⇧A / Ctrl+Shift+A，`native/protocol/src/shortcuts.rs`）。
 - 单会话提问上限：FluxCloud 套餐能力 `aiSessionMessages`（默认 10，0 = 不限；计法同每日额度、不分日期，重新生成 / 编辑重发也计）。`AssistantConfigDto.sessionLimit` + 会话详情 `questionsUsed` 决定 UI：达上限时输入区换成「开始新对话」提示卡并隐藏该会话的重新生成 / 编辑重发，剩余 1–3 次时显示剩余数；提问被拒为 `ErrorReason::AssistantSessionLimit`（云端 403 `ai_session_limit`）。客户端不自行累加计数（分诊直接回复不计），一律以详情的 `questionsUsed` 为准。GPUI / Web / 官网三端同口径。
 
+### 云端离线下载（`crates/offline` · agent `native/agent/src/offline/`）
+
+- 独立活动栏路由页 `offline`（默认 railTop、RSS 之后），不进下载页侧栏。入口（活动栏、⌘K `cmd.go_offline`、设置「活动栏」开关 `ui.show_activity_offline`）只在 agent hello 宣告 `agent.offline` 能力时出现（`Desktop::offline_supported`，`activity::set_offline_supported`）；Web / 移动端尚未接入，Web `chromeCatalog.ts` 暂无该条目。
+- 只经 `OfflinePort`（app `capability_ports.rs::AgentOfflinePort` → `agent.offline.*`）取数，客户端不接触签名地址 / 下载密钥头。页面：额度卡（未登录引导去账户页、套餐未开通引导 `open_plan_purchase_dialog`）、新建卡（多行链接 / magnet + 多个 `.torrent`，逐行识别、去重、种子 ≤4 MiB，⌘/Ctrl+Enter 提交）、任务列表（全部 / 进行中 / 已完成 / 失败筛选、游标「加载更多」）、取回对话框（多文件勾选、默认保存目录或另选目录，成功 toast 带「查看下载」）、删除确认。任务名 / 路径按不可信文本截断显示。
+- 刷新：进入页面与手动刷新拉额度 + 第一页；仅当本页是当前路由、窗口可见且已加载任务有未结束的才每 5 s 重拉第一页并按 id 合并，任务结束时顺带刷新额度，其余情况不挂定时器。账号变化清空并重载，在途响应按 `account_epoch` 丢弃。错误按 `ErrorReason::Offline*` / 任务 `error.code` 映射 `offlineError*` / `offlineTaskError*` 文案。
+
 ## 历史数据与主题兼容
 
 旧 Flutter 客户端及 Rinf/hub 工程已退役，不再有 Dart 开发、构建或镜像同步要求。现有 GPUI / Web 消费的旧偏好、数据目录、主题 `FluxThemeJson` 与升级兼容仍保留；官网旧主题编辑器继续服务已有主题文件。共享 `assets/` 不属于退役范围。

@@ -3870,6 +3870,7 @@ dependencies = [
  "fluxdown_ui_extensions",
  "fluxdown_ui_i18n",
  "fluxdown_ui_icon_pack",
+ "fluxdown_ui_offline",
  "fluxdown_ui_plugin_ui",
  "fluxdown_ui_rss",
  "fluxdown_ui_settings",
@@ -3988,6 +3989,23 @@ dependencies = [
  "fluxdown_protocol",
  "fluxdown_ui_theme",
  "gpui-fast",
+ "serde_json",
+]
+
+[[package]]
+name = "fluxdown_ui_offline"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "fluxdown_protocol",
+ "fluxdown_ui_components",
+ "fluxdown_ui_i18n",
+ "fluxdown_ui_icon_pack",
+ "fluxdown_ui_theme",
+ "gpui-component",
+ "gpui-fast",
+ "jiff 1.0.3",
+ "log",
  "serde_json",
 ]
 

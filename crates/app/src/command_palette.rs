@@ -259,7 +259,10 @@ fn commands(labels: &Labels, cx: &App) -> Vec<PaletteItem> {
     for entry in ActivityEntry::ALL {
         let label_key = entry.label_key();
         match entry {
-            ActivityEntry::Downloads | ActivityEntry::Rss | ActivityEntry::Webhooks => {
+            ActivityEntry::Downloads
+            | ActivityEntry::Rss
+            | ActivityEntry::Offline
+            | ActivityEntry::Webhooks => {
                 let Some(route) = entry.route() else {
                     continue;
                 };
@@ -267,18 +270,21 @@ fn commands(labels: &Labels, cx: &App) -> Vec<PaletteItem> {
                     Desktop::pref(cx, toggle.pref_key)
                         .and_then(|value| value.as_bool())
                         .unwrap_or(true)
-                });
+                }) && (entry != ActivityEntry::Offline
+                    || Desktop::global(cx).offline_supported);
                 if !visible {
                     continue;
                 }
                 let id: &'static str = match entry {
                     ActivityEntry::Downloads => "cmd.go_downloads",
                     ActivityEntry::Rss => "cmd.go_rss",
+                    ActivityEntry::Offline => "cmd.go_offline",
                     _ => "cmd.go_webhooks",
                 };
                 let icon = match entry {
                     ActivityEntry::Downloads => FluxIcon::Download,
                     ActivityEntry::Rss => FluxIcon::Rss,
+                    ActivityEntry::Offline => FluxIcon::CloudCog,
                     _ => FluxIcon::Webhook,
                 };
                 let page = labels.current.text(label_key);
@@ -442,7 +448,7 @@ fn run_in_downloads(cx: &mut App, command: PageCommand) {
 }
 
 /// 主窗口到前台并切到指定路由。
-fn navigate(cx: &mut App, route: RouteId) {
+pub(crate) fn navigate(cx: &mut App, route: RouteId) {
     cx.defer(move |cx| navigate_now(cx, route));
 }
 

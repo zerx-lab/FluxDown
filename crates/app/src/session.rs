@@ -56,6 +56,8 @@ pub struct AgentSession {
     offline_generation: u64,
     /// 冷启动宽限已启用过：agent 反复拉起失败时不无限顺延离线告知。
     cold_start_grace_armed: bool,
+    /// 当前连接的 agent 在 `system.hello` 里通告的能力；尚未连上过为空。
+    capabilities: Vec<String>,
 }
 
 impl EventEmitter<SessionSignal> for AgentSession {}
@@ -68,6 +70,7 @@ impl AgentSession {
             latest: None,
             tray_downloads_sequence: 0,
             stale: true,
+            capabilities: Vec::new(),
             offline_notified: false,
             offline_generation: 0,
             cold_start_grace_armed: false,
@@ -128,6 +131,12 @@ impl AgentSession {
         self.latest.is_some() || self.offline_notified
     }
 
+    /// 当前连接的 agent 是否通告了某项能力（`system.hello.capabilities`）。
+    #[must_use]
+    pub fn supports(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|item| item == capability)
+    }
+
     /// 把一批客户端事件逐个转为 [`SessionSignal`] 广播。
     pub fn ingest(&mut self, events: Vec<AgentClientEvent>, cx: &mut Context<Self>) {
         for event in events {
@@ -173,6 +182,7 @@ impl AgentSession {
                         _ => self.go_stale(cx),
                     }
                 }
+                AgentClientEvent::Capabilities(capabilities) => self.capabilities = capabilities,
                 AgentClientEvent::Stale => self.go_stale(cx),
                 AgentClientEvent::TablesLoaded(loaded) => {
                     let installed = self
@@ -459,6 +469,7 @@ forward_consumer!(
     fluxdown_ui_account::AccountHost,
     fluxdown_ui_rss::RssView,
     fluxdown_ui_assistant::AssistantView,
+    fluxdown_ui_offline::OfflineView,
     fluxdown_ui_extensions::ExtensionsView,
 );
 

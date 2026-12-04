@@ -421,6 +421,20 @@ pub const AGENT_CLOUD_THEME_SHARE: &str = "agent.cloudTheme.share";
 /// 本人的分享与审核状态 → `CloudThemeMineDto`（未登录不发云请求）。
 pub const AGENT_CLOUD_THEME_MINE: &str = "agent.cloudTheme.mine";
 
+/// FluxCloud 离线下载：本账号额度 → `OfflineQuotaDto`（未登录不发云请求，`signedIn: false`）。
+pub const AGENT_OFFLINE_QUOTA: &str = "agent.offline.quota";
+/// `OfflineListParams` → `OfflineTaskPageDto`：本人的离线任务，最近创建在前（未登录返回空页）。
+pub const AGENT_OFFLINE_LIST: &str = "agent.offline.list";
+/// `OfflineCreateParams` → `OfflineCreateResultDto`：新建离线任务（同一来源已有任务时直接返回它）。
+pub const AGENT_OFFLINE_CREATE: &str = "agent.offline.create";
+/// `OfflineTaskIdParams` → `OfflineTaskDto`：任务详情（含文件清单与各文件的取回状态）。
+pub const AGENT_OFFLINE_GET: &str = "agent.offline.get";
+/// `OfflineTaskIdParams` → `{ "ok": true }`：删除离线任务（进行中的先取消；已取回的本机文件不受影响）。
+pub const AGENT_OFFLINE_DELETE: &str = "agent.offline.delete";
+/// `OfflineFetchParams` → `OfflineFetchResultDto`：把已完成任务的文件取回本机（建本机 HTTP 任务；
+/// 下载地址过期 / 交付域名故障时 agent 自动换发续传）。
+pub const AGENT_OFFLINE_FETCH: &str = "agent.offline.fetch";
+
 /// 云端推送状态 → `CloudNotifyStateDto`（读本机缓存；过期时后台刷新并经 `CloudNotifyChanged` 推送）。
 pub const AGENT_CLOUD_NOTIFY_GET: &str = "agent.cloudNotify.get";
 /// 立即向 FluxCloud 拉取概览 → `CloudNotifyStateDto`。
@@ -568,6 +582,8 @@ pub const CAPABILITY_AGENT_OPEN_TASK_FILES: &str = "agent.openTaskFiles";
 /// （agent `desktop` 特性）且检测到图形会话；headless / NAS 构建与远程连接都没有（浏览器无法把文件
 /// 写进系统剪贴板，客户端据此隐藏「复制文件」）。
 pub const CAPABILITY_AGENT_COPY_TASK_FILES: &str = "agent.copyTaskFiles";
+/// 宿主支持 FluxCloud 离线下载（`agent.offline.*`）；旧宿主没有，客户端据此隐藏入口。
+pub const CAPABILITY_AGENT_OFFLINE: &str = "agent.offline";
 pub const CAPABILITY_CLIENT_SELECTIONS: &str = "client.selections";
 
 /// 规范ALL_METHODS。
@@ -819,6 +835,12 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_CLOUD_THEME_GET,
     AGENT_CLOUD_THEME_SHARE,
     AGENT_CLOUD_THEME_MINE,
+    AGENT_OFFLINE_QUOTA,
+    AGENT_OFFLINE_LIST,
+    AGENT_OFFLINE_CREATE,
+    AGENT_OFFLINE_GET,
+    AGENT_OFFLINE_DELETE,
+    AGENT_OFFLINE_FETCH,
     AGENT_CLOUD_NOTIFY_GET,
     AGENT_CLOUD_NOTIFY_REFRESH,
     AGENT_CLOUD_NOTIFY_SET_REPORTING,
@@ -982,6 +1004,7 @@ pub const AGENT_CAPABILITIES: &[&str] = &[
     CAPABILITY_AGENT_EXTERNAL_CAPTURE,
     CAPABILITY_AGENT_OPEN_TASK_FILES,
     CAPABILITY_AGENT_COPY_TASK_FILES,
+    CAPABILITY_AGENT_OFFLINE,
 ];
 
 /// 规范CLIENT_CAPABILITIES。

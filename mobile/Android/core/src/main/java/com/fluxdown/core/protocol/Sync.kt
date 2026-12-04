@@ -10,7 +10,7 @@ import kotlin.math.max
  * `scope|setCollectionPolicy|pending|acceptPending|dismissPending|overwriteCloud|restoreFromCloud|history|revert`）。
  * 镜像 `native/protocol/src/agent.rs` 的 `SyncStatusDto` / `SyncScopeDto` / `SyncPendingDto` 等（同 iOS `Sync.swift`）；
  * 范围分组与状态优先级镜像 Web `account/syncGroups.ts`
- * （键表 = `settings.rs::SYNC_SETTING_SPECS`（136 项 = 92 个 daemon 键 + 39 个偏好键 + 1 个自定义主题范围键 + 4 个集合范围键；目录代次 2），
+ * （键表 = `settings.rs::SYNC_SETTING_SPECS`（137 项 = 92 个 daemon 键 + 40 个偏好键 + 1 个自定义主题范围键 + 4 个集合范围键；目录代次 2），
  * 分组 = `settings.rs::sync_group`，与 [SettingsCatalog] 的同步目录一一对应）。
  * 内置分组表 [SyncRules.groups] 只服务没有 `agent.sync.scope` 的旧主机，且只含第 1 代键（设计 §2.8）；新主机一律渲染 [SyncScope]。
  */

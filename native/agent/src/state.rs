@@ -165,7 +165,23 @@ pub struct AccountSyncData {
     /// 远程任务 → 本机 daemon 任务。设备身份跨登出不变、FluxCloud 登出也不终止任务，所以重新登录同一账号后
     /// 本机仍是这些任务的执行端：恢复绑定才能接着上报进度、执行对端的暂停 / 取消，而不是凭 URL 猜。
     pub remote_bindings: BTreeMap<String, String>,
+    /// 取回到本机的离线文件（本机任务 → 云端任务文件）；与 `remote_bindings` 同理随账号暂存。
+    pub offline_bindings: BTreeMap<String, OfflineBinding>,
     pub collections: SyncCollectionData,
+}
+
+/// 取回到本机的一个离线文件：本机下载任务用的是 FluxCloud 签发的短期地址，地址过期或交付域名
+/// 故障导致任务失败时，agent 据此向云端换发新地址续传（见 `crate::offline`）。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct OfflineBinding {
+    /// 云端离线任务 id。
+    pub task_id: String,
+    /// 任务内文件序号。
+    pub file_idx: u32,
+    /// 最近一次签发所用的交付域名；换发时若是交付侧故障则排除它。
+    pub domain_id: Option<String>,
 }
 
 /// 暂存账号数上限；超出时丢弃最先的账号，避免状态文件无限增长。
@@ -224,6 +240,8 @@ pub struct AgentState {
     pub remote_tasks: Vec<RemoteTaskDto>,
     /// 已接单的远程任务 → 本机 daemon 任务；持久化以防重启后重复建任务，并恢复进度绑定。
     pub remote_bindings: BTreeMap<String, String>,
+    /// 取回到本机的离线文件：本机 daemon 任务 id → 云端任务文件（当前账号）。
+    pub offline_bindings: BTreeMap<String, OfflineBinding>,
     pub link_migration_revision: Option<u64>,
     pub gateway_migration_revision: Option<u64>,
     pub analytics_install_reported: bool,
@@ -333,6 +351,7 @@ impl AgentState {
             entries: std::mem::take(&mut self.sync_entries),
             pulled: self.sync_pulled,
             remote_bindings: std::mem::take(&mut self.remote_bindings),
+            offline_bindings: std::mem::take(&mut self.offline_bindings),
             collections: std::mem::take(&mut self.sync_collections),
         };
         let next = match (self.account_uid.take(), uid) {
@@ -355,6 +374,7 @@ impl AgentState {
                 entries: current.entries,
                 pulled: false,
                 remote_bindings: BTreeMap::new(),
+                offline_bindings: BTreeMap::new(),
                 collections: SyncCollectionData::default(),
             }),
             (None, None) => AccountSyncData::default(),
@@ -364,6 +384,7 @@ impl AgentState {
         self.sync_entries = next.entries;
         self.sync_pulled = next.pulled;
         self.remote_bindings = next.remote_bindings;
+        self.offline_bindings = next.offline_bindings;
         self.sync_collections = next.collections;
         self.sync_runtime = SyncRuntime::default();
         self.account_uid = uid.map(str::to_owned);

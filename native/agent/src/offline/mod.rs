@@ -1,0 +1,1065 @@
+//! FluxCloud 离线下载（`agent.offline.*`）：建任务、看进度、删除，并把完成的文件取回本机。
+//!
+//! 安全边界：
+//! - 只经当前登录会话访问本人的任务；云端按账号隔离，这里不缓存其他账号的数据。取回绑定随账号暂存
+//!   （[`crate::state::AgentState::bind_account`]），写入时用请求开始时的会话纪元确认会话没被换。
+//! - 签名地址与防盗链密钥头是下载凭据：只交给 daemon 建 / 改本机任务，不回传客户端、不进日志。
+//! - 文件路径来自来源元数据，落盘前逐段清洗（[`paths`]），落点永远在保存目录之内。
+//! - 云端返回的地址与请求头也做校验：只接受 https（自建 http 端点时允许 http）与 `X-` 自定义头。
+
+mod cloud;
+#[cfg(test)]
+mod flow_tests;
+mod paths;
+mod renew;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use fluxdown_protocol::{
+    AgentEvent, ApplicationErrorCode, ChangeTaskUrlParams, CreateGroupResponse, CreateTaskRequest,
+    DaemonCreateTaskParams, DaemonEvent, ErrorReason, GroupItemRequest, OfflineCreateParams,
+    OfflineCreateResultDto, OfflineFetchParams, OfflineFetchResultDto, OfflineListParams,
+    OfflinePhase, OfflineQuotaDto, OfflineSourceKind, OfflineTaskDto, OfflineTaskPageDto,
+    RpcErrorData, ServiceEvent, WsServerMsg, method,
+};
+use reqwest::Method;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+
+use crate::cloud::{CloudApi, CloudError, RequestEpoch, encode_path_segment};
+use crate::daemon_client::DaemonClient;
+use crate::event_hub::AgentEventHub;
+use crate::state::{AgentState, OfflineBinding, StateStore};
+
+/// 离线服务用到的 daemon 能力（建任务、改地址、继续）；测试以脚本化实现替换真实连接。
+#[async_trait::async_trait]
+pub(crate) trait OfflineDaemon: Send + Sync {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcErrorData>;
+}
+
+#[async_trait::async_trait]
+impl OfflineDaemon for DaemonClient {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcErrorData> {
+        self.call_detailed::<Value, Value>(method, Some(params))
+            .await
+            .map_err(|error| {
+                tracing::warn!(method, code = error.code, "offline daemon call failed");
+                error
+                    .data
+                    .unwrap_or_else(|| RpcErrorData::new(ApplicationErrorCode::Internal, false))
+            })
+    }
+}
+
+const TASKS_PATH: &str = "/api/v1/offline/tasks";
+const QUOTA_PATH: &str = "/api/v1/offline/quota";
+/// 与云端来源规范化的上限一致：超限的直接本地拒绝，不浪费一次往返。
+const MAX_SOURCE_URL_BYTES: usize = 4096;
+const MAX_TORRENT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_NAME_CHARS: usize = 255;
+const MAX_CURSOR_BYTES: usize = 128;
+const MAX_TASK_ID_BYTES: usize = 64;
+const DEFAULT_PAGE: u32 = 20;
+const MAX_PAGE: u32 = 100;
+/// 上传种子（最多约 5.6 MB 正文）的请求总超时。
+const CREATE_TORRENT_TIMEOUT: Duration = Duration::from_secs(60);
+/// 取回时并发签发地址 + 建本机任务的路数。
+const FETCH_PARALLEL: usize = 4;
+/// 云端返回的自定义请求头：数量与长度上限。
+const MAX_DELIVERY_HEADERS: usize = 4;
+const MAX_HEADER_VALUE_BYTES: usize = 512;
+
+pub struct OfflineService {
+    cloud: CloudApi,
+    daemon: Arc<dyn OfflineDaemon>,
+    events: AgentEventHub,
+    state: Arc<tokio::sync::Mutex<AgentState>>,
+    store: Arc<StateStore>,
+    attempts: renew::Attempts,
+}
+
+/// 一次取回共用的上下文。
+struct FetchJob<'a> {
+    task_id: &'a str,
+    layout: &'a paths::Layout,
+    base: Option<&'a Path>,
+    epoch: RequestEpoch,
+}
+
+/// 多文件取回里已签发地址、待建组的一个成员。
+struct GroupMember {
+    idx: u32,
+    domain_id: Option<String>,
+    item: GroupItemRequest,
+}
+
+impl OfflineService {
+    #[must_use]
+    pub fn new(
+        cloud: CloudApi,
+        daemon: Arc<dyn OfflineDaemon>,
+        events: AgentEventHub,
+        state: Arc<tokio::sync::Mutex<AgentState>>,
+        store: Arc<StateStore>,
+    ) -> Self {
+        Self {
+            cloud,
+            daemon,
+            events,
+            state,
+            store,
+            attempts: renew::Attempts::default(),
+        }
+    }
+
+    /// 本账号额度；未登录不发云请求。
+    pub async fn quota(&self) -> Result<OfflineQuotaDto, RpcErrorData> {
+        if !self.cloud.is_authenticated().await {
+            return Ok(OfflineQuotaDto::default());
+        }
+        let epoch = self.cloud.request_epoch();
+        let quota: cloud::CloudQuota = self
+            .request(Method::GET, QUOTA_PATH, None::<&()>, epoch, None)
+            .await?;
+        Ok(cloud::quota_dto(quota))
+    }
+
+    /// 本人的任务，最近创建在前；未登录返回空页。
+    pub async fn list(
+        &self,
+        params: OfflineListParams,
+    ) -> Result<OfflineTaskPageDto, RpcErrorData> {
+        if !self.cloud.is_authenticated().await {
+            return Ok(OfflineTaskPageDto::default());
+        }
+        let epoch = self.cloud.request_epoch();
+        let limit = params.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+        let mut path = format!("{TASKS_PATH}?limit={limit}");
+        if let Some(cursor) = params.cursor.as_deref().filter(|cursor| !cursor.is_empty()) {
+            if cursor.len() > MAX_CURSOR_BYTES {
+                return Err(invalid("cursor"));
+            }
+            path.push_str("&cursor=");
+            path.push_str(&encode_path_segment(cursor));
+        }
+        let page: cloud::CloudPage = self
+            .request(Method::GET, &path, None::<&()>, epoch, None)
+            .await?;
+        let local = self.local_files().await;
+        Ok(OfflineTaskPageDto {
+            signed_in: true,
+            items: page
+                .items
+                .into_iter()
+                .map(|task| {
+                    let fetched = local.get(&task.id);
+                    cloud::task_dto(task, fetched)
+                })
+                .collect(),
+            next_cursor: page.next_cursor,
+        })
+    }
+
+    /// 新建离线任务；同一来源已有任务时云端直接返回它（`created: false`）。
+    pub async fn create(
+        &self,
+        params: OfflineCreateParams,
+    ) -> Result<OfflineCreateResultDto, RpcErrorData> {
+        let params = validate_create(params)?;
+        let epoch = self.signed_in().await?;
+        let timeout =
+            (params.source.kind == OfflineSourceKind::Torrent).then_some(CREATE_TORRENT_TIMEOUT);
+        let created: cloud::CloudCreated = self
+            .request(Method::POST, TASKS_PATH, Some(&params), epoch, timeout)
+            .await?;
+        let local = self.local_files().await;
+        let fetched = local.get(&created.task.id);
+        Ok(OfflineCreateResultDto {
+            task: cloud::task_dto(created.task, fetched),
+            created: created.created,
+        })
+    }
+
+    /// 任务详情（含文件清单与各文件的取回状态）。
+    pub async fn get(&self, task_id: &str) -> Result<OfflineTaskDto, RpcErrorData> {
+        let task_id = valid_task_id(task_id)?;
+        let epoch = self.signed_in().await?;
+        let task = self.task(task_id, epoch).await?;
+        let local = self.local_files().await;
+        Ok(cloud::task_dto(task, local.get(task_id)))
+    }
+
+    /// 删除离线任务（进行中的由云端先取消）；已取回到本机的文件不受影响，但它们不再能续签地址。
+    /// 云端已经没有该任务时同样视为成功。
+    pub async fn delete(&self, task_id: &str) -> Result<(), RpcErrorData> {
+        let task_id = valid_task_id(task_id)?;
+        let epoch = self.signed_in().await?;
+        let deleted: Result<Value, RpcErrorData> = self
+            .request(
+                Method::DELETE,
+                &task_path(task_id),
+                None::<&()>,
+                epoch,
+                None,
+            )
+            .await;
+        match deleted {
+            Ok(_) => {}
+            Err(error) if error.code == ApplicationErrorCode::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let removed = match self.cloud.lock_epoch(epoch).await {
+            Ok(mut state) => {
+                let before = state.offline_bindings.len();
+                state
+                    .offline_bindings
+                    .retain(|_, binding| binding.task_id != task_id);
+                before != state.offline_bindings.len()
+            }
+            Err(error) => {
+                tracing::debug!(%error, "session changed; keeping offline bindings");
+                false
+            }
+        };
+        if removed {
+            self.persist().await;
+        }
+        Ok(())
+    }
+
+    /// 把已完成任务的文件取回本机：逐个签发地址、建本机任务（多个文件建成一个任务组）并记住
+    /// 对应关系。
+    pub async fn fetch(
+        &self,
+        params: OfflineFetchParams,
+    ) -> Result<OfflineFetchResultDto, RpcErrorData> {
+        let task_id = valid_task_id(&params.task_id)?;
+        let base = save_base(params.save_dir.as_deref())?;
+        let epoch = self.signed_in().await?;
+        let task = self.task(task_id, epoch).await?;
+        if task.phase != OfflinePhase::Done {
+            return Err(not_ready());
+        }
+        let wanted = select_files(&task.files, &params.files)?;
+        let layout = paths::Layout::new(
+            &task.name,
+            &task.id,
+            task.files.iter().map(|file| file.path.as_str()),
+        );
+        let already = self
+            .local_files()
+            .await
+            .remove(&task.id)
+            .unwrap_or_default();
+        let mut result = OfflineFetchResultDto::default();
+        let mut todo = Vec::with_capacity(wanted.len());
+        for (idx, file) in wanted {
+            if already.contains_key(&idx) {
+                result.existing = result.existing.saturating_add(1);
+            } else {
+                todo.push((idx, file));
+            }
+        }
+        let job = FetchJob {
+            task_id: &task.id,
+            layout: &layout,
+            base: base.as_deref(),
+            epoch,
+        };
+        // 一次取回多个文件建成本机任务组（组根 = 保存目录 + 任务文件夹），单个文件建普通任务。
+        let outcomes = match todo.as_slice() {
+            [] => Vec::new(),
+            [(idx, file)] => vec![self.fetch_file(&job, *idx, file).await],
+            _ => self.fetch_group(&job, &task, &todo).await,
+        };
+        let mut first_error = None;
+        for outcome in outcomes {
+            match outcome {
+                Ok(local_id) => result.task_ids.push(local_id),
+                Err(error) => {
+                    result.failed = result.failed.saturating_add(1);
+                    result.failure = result.failure.or(error.reason);
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if !result.task_ids.is_empty() {
+            self.persist().await;
+        }
+        // 一个也没建成且没有已取回的：整体失败，客户端按原因提示。
+        if result.task_ids.is_empty()
+            && result.existing == 0
+            && let Some(error) = first_error
+        {
+            return Err(error);
+        }
+        Ok(result)
+    }
+
+    async fn fetch_file(
+        &self,
+        job: &FetchJob<'_>,
+        idx: u32,
+        file: &cloud::CloudFile,
+    ) -> Result<String, RpcErrorData> {
+        let target = job
+            .layout
+            .target(&file.path, job.base, || self.default_base())
+            .ok_or_else(unplaceable)?;
+        let save_dir = match &target.dir {
+            Some(dir) => {
+                tokio::fs::create_dir_all(dir).await.map_err(|error| {
+                    tracing::warn!(error = %error, "creating offline save directory failed");
+                    RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
+                })?;
+                Some(dir.to_str().ok_or_else(|| invalid("saveDir"))?.to_owned())
+            }
+            None => None,
+        };
+        let issued = self.issue_url(job.task_id, idx, None, job.epoch).await?;
+        let mut request = json!({ "url": issued.url, "fileName": target.file_name });
+        if let Some(dir) = &save_dir {
+            request["saveDir"] = json!(dir);
+        }
+        if !issued.headers.is_empty() {
+            request["headers"] = json!(issued.headers);
+        }
+        let request = serde_json::from_value::<CreateTaskRequest>(request).map_err(|error| {
+            tracing::warn!(error = %error, "building offline fetch task failed");
+            RpcErrorData::new(ApplicationErrorCode::Internal, false)
+        })?;
+        let category_route = if save_dir.is_none() {
+            self.events.inspect(|snapshot| {
+                crate::category_dir::category_route(&snapshot.preferences.values)
+            })
+        } else {
+            None
+        };
+        let size = if file.bytes() > 0 {
+            file.bytes()
+        } else {
+            u64::try_from(issued.size).unwrap_or(0)
+        };
+        let params = DaemonCreateTaskParams {
+            request,
+            torrent_blob_id: None,
+            unattended: true,
+            hint_file_size: i64::try_from(size).ok().filter(|size| *size > 0),
+            name_hint: None,
+            category_route,
+        };
+        let params = serde_json::to_value(params).map_err(|error| {
+            tracing::warn!(error = %error, "encoding offline fetch task failed");
+            RpcErrorData::new(ApplicationErrorCode::Internal, false)
+        })?;
+        let created = self.daemon.call(method::DAEMON_TASK_CREATE, params).await?;
+        let local_id = created
+            .get("taskId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| RpcErrorData::new(ApplicationErrorCode::Internal, false))?;
+        let mut state = self
+            .cloud
+            .lock_epoch(job.epoch)
+            .await
+            .map_err(cloud_error)?;
+        state.offline_bindings.insert(
+            local_id.clone(),
+            OfflineBinding {
+                task_id: job.task_id.to_owned(),
+                file_idx: idx,
+                domain_id: issued.domain_id,
+            },
+        );
+        Ok(local_id)
+    }
+
+    /// 多文件取回：分批并发签发地址后一次建成本机任务组，成员按原层级落在保存目录下（与逐个
+    /// 建任务的落点一致，组根 = 成员公共目录）。结果与 `todo` 同序。
+    async fn fetch_group(
+        &self,
+        job: &FetchJob<'_>,
+        task: &cloud::CloudTask,
+        todo: &[(u32, &cloud::CloudFile)],
+    ) -> Vec<Result<String, RpcErrorData>> {
+        let Some(base) = job
+            .base
+            .map(Path::to_path_buf)
+            .or_else(|| self.default_base())
+        else {
+            return todo.iter().map(|_| Err(unplaceable())).collect();
+        };
+        let Some(save_dir) = base.to_str() else {
+            return todo.iter().map(|_| Err(invalid("saveDir"))).collect();
+        };
+        // 分批并发：签发地址是往返，逐个串行在大种子上太慢；不用流组合子是为了让引用着本地
+        // 布局的 future 保持 `Send`（网关要求）。
+        let mut prepared = Vec::with_capacity(todo.len());
+        for chunk in todo.chunks(FETCH_PARALLEL) {
+            let mut pending = Vec::with_capacity(chunk.len());
+            for &(idx, file) in chunk {
+                pending.push(self.prepare_member(job, idx, file));
+            }
+            prepared.extend(futures_util::future::join_all(pending).await);
+        }
+        let mut items = Vec::with_capacity(prepared.len());
+        let members: Vec<Result<(u32, Option<String>), RpcErrorData>> = prepared
+            .into_iter()
+            .map(|member| {
+                member.map(|member| {
+                    items.push(member.item);
+                    (member.idx, member.domain_id)
+                })
+            })
+            .collect();
+        if items.is_empty() {
+            return members
+                .into_iter()
+                .filter_map(Result::err)
+                .map(Err)
+                .collect();
+        }
+        let created = self.create_group(task, save_dir, items).await;
+        let state = match created {
+            Ok(created) => self
+                .cloud
+                .lock_epoch(job.epoch)
+                .await
+                .map(|state| (state, member_ids(created)))
+                .map_err(cloud_error),
+            Err(error) => Err(error),
+        };
+        let (mut state, ids) = match state {
+            Ok(state) => state,
+            Err(error) => {
+                return members
+                    .into_iter()
+                    .map(|member| member.and(Err(error.clone())))
+                    .collect();
+            }
+        };
+        // 成员任务 ID 与建组条目同序；宿主没建出来的条目（落库失败）为空串：计为失败，下次
+        // 取回只补它。
+        let mut ids = ids.into_iter();
+        members
+            .into_iter()
+            .map(|member| {
+                let (idx, domain_id) = member?;
+                let local_id = ids
+                    .next()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| RpcErrorData::new(ApplicationErrorCode::Internal, false))?;
+                state.offline_bindings.insert(
+                    local_id.clone(),
+                    OfflineBinding {
+                        task_id: job.task_id.to_owned(),
+                        file_idx: idx,
+                        domain_id,
+                    },
+                );
+                Ok(local_id)
+            })
+            .collect()
+    }
+
+    /// 组成员的相对落点与下载地址（目录由宿主建任务时创建）。
+    async fn prepare_member(
+        &self,
+        job: &FetchJob<'_>,
+        idx: u32,
+        file: &cloud::CloudFile,
+    ) -> Result<GroupMember, RpcErrorData> {
+        let (dirs, file_name) = job.layout.relative(&file.path).ok_or_else(unplaceable)?;
+        let issued = self.issue_url(job.task_id, idx, None, job.epoch).await?;
+        let size = if file.bytes() > 0 {
+            file.bytes()
+        } else {
+            u64::try_from(issued.size).unwrap_or(0)
+        };
+        Ok(GroupMember {
+            idx,
+            domain_id: issued.domain_id,
+            item: GroupItemRequest {
+                url: issued.url,
+                extra_headers: issued.headers.into_iter().collect(),
+                file_name,
+                rel_path: dirs.join("/"),
+                size: i64::try_from(size).unwrap_or(0),
+                ..GroupItemRequest::default()
+            },
+        })
+    }
+
+    /// 交 daemon 建组：保存目录显式给出（不走分类路由）；组名只作显示，宿主改用成员公共目录名。
+    async fn create_group(
+        &self,
+        task: &cloud::CloudTask,
+        save_dir: &str,
+        items: Vec<GroupItemRequest>,
+    ) -> Result<CreateGroupResponse, RpcErrorData> {
+        let request = json!({
+            "sourceUrl": task.source.url.as_deref().unwrap_or_default(),
+            "groupName": task.name,
+            "saveDir": save_dir,
+            "items": items,
+        });
+        let created = self
+            .daemon
+            .call(method::DAEMON_GROUP_CREATE, request)
+            .await?;
+        serde_json::from_value(created).map_err(|error| {
+            tracing::warn!(error = %error, "decoding offline group response failed");
+            RpcErrorData::new(ApplicationErrorCode::Internal, false)
+        })
+    }
+
+    /// 续签循环：观察 daemon 任务失败 / 删除事件；换发串行执行，不与事件接收互相阻塞。
+    pub async fn run(self: Arc<Self>, cancel: CancellationToken) {
+        let mut frames = self.events.subscribe();
+        let (queue, mut jobs) = mpsc::unbounded_channel::<(String, renew::Failure)>();
+        let worker = {
+            let this = Arc::clone(&self);
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                loop {
+                    let first = tokio::select! {
+                        () = cancel.cancelled() => return,
+                        job = jobs.recv() => job,
+                    };
+                    let Some(first) = first else {
+                        return;
+                    };
+                    // 同一次失败常同时带来进度帧与任务事实两条事件：合并已排队的同任务请求。
+                    let mut batch = vec![first];
+                    while let Ok(job) = jobs.try_recv() {
+                        batch.push(job);
+                    }
+                    for (local_id, failure) in renew::coalesce(batch) {
+                        this.renew(&local_id, failure).await;
+                    }
+                }
+            })
+        };
+        loop {
+            let frame = tokio::select! {
+                () = cancel.cancelled() => break,
+                frame = frames.recv() => frame,
+            };
+            match frame {
+                Ok(frame) => self.observe(&frame.event, &queue).await,
+                // 丢帧只会错过续签时机：用户重新开始任务时会再次失败并触发续签。
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::debug!(skipped, "offline renewal observer lagged");
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        drop(queue);
+        if let Err(error) = worker.await {
+            tracing::debug!(error = %error, "offline renewal worker ended abnormally");
+        }
+    }
+
+    async fn observe(
+        &self,
+        event: &ServiceEvent,
+        queue: &mpsc::UnboundedSender<(String, renew::Failure)>,
+    ) {
+        let ServiceEvent::Agent(AgentEvent::Daemon(event)) = event else {
+            return;
+        };
+        match event {
+            DaemonEvent::Engine(WsServerMsg::TaskProgress {
+                task_id,
+                status: 4,
+                error_message,
+                ..
+            }) => self.consider(task_id, error_message, queue).await,
+            DaemonEvent::TaskChanged(task) if task.status == 4 => {
+                self.consider(&task.task_id, &task.error_message, queue)
+                    .await;
+            }
+            DaemonEvent::TasksChanged(tasks) => {
+                for task in tasks.iter().filter(|task| task.status == 4) {
+                    self.consider(&task.task_id, &task.error_message, queue)
+                        .await;
+                }
+            }
+            DaemonEvent::TaskDeleted { task_id } => {
+                self.unbind(std::slice::from_ref(task_id)).await;
+            }
+            DaemonEvent::TasksDeleted { task_ids } => self.unbind(task_ids).await,
+            _ => {}
+        }
+    }
+
+    async fn consider(
+        &self,
+        local_id: &str,
+        error_message: &str,
+        queue: &mpsc::UnboundedSender<(String, renew::Failure)>,
+    ) {
+        // 删除哨兵（状态 4 + "deleted"）不是失败。
+        if error_message == "deleted" {
+            return;
+        }
+        let Some(failure) = renew::classify(error_message) else {
+            return;
+        };
+        if !self
+            .state
+            .lock()
+            .await
+            .offline_bindings
+            .contains_key(local_id)
+        {
+            return;
+        }
+        if queue.send((local_id.to_owned(), failure)).is_err() {
+            tracing::debug!("offline renewal worker stopped");
+        }
+    }
+
+    /// 换发地址 → 改任务地址 → 继续下载。
+    async fn renew(&self, local_id: &str, failure: renew::Failure) {
+        // 排队期间任务可能已被用户处理（删除 / 重新开始）：只在仍是可续签的失败时动手。
+        let current = self.events.inspect(|snapshot| {
+            snapshot
+                .daemon
+                .tasks
+                .iter()
+                .find(|task| task.task_id == local_id)
+                .map(|task| task.status == 4 && renew::classify(&task.error_message).is_some())
+        });
+        if current == Some(false) {
+            return;
+        }
+        if !self.attempts.allow(local_id, Instant::now()) {
+            tracing::info!(
+                task = local_id,
+                "offline download address renewal skipped (limit)"
+            );
+            return;
+        }
+        if !self.cloud.is_authenticated().await {
+            return;
+        }
+        let epoch = self.cloud.request_epoch();
+        let Some(binding) = self
+            .state
+            .lock()
+            .await
+            .offline_bindings
+            .get(local_id)
+            .cloned()
+        else {
+            return;
+        };
+        let exclude = match failure {
+            renew::Failure::Delivery => binding.domain_id.as_deref(),
+            renew::Failure::Expired => None,
+        };
+        let issued = match self
+            .issue_url(&binding.task_id, binding.file_idx, exclude, epoch)
+            .await
+        {
+            Ok(issued) => issued,
+            Err(error) => {
+                tracing::info!(
+                    task = local_id,
+                    code = ?error.code,
+                    reason = ?error.reason,
+                    "renewing offline download address failed"
+                );
+                // 云端任务 / 文件已不存在（删除或过期清理）：不再尝试。
+                if error.code == ApplicationErrorCode::NotFound {
+                    self.unbind(&[local_id.to_owned()]).await;
+                }
+                return;
+            }
+        };
+        let change = ChangeTaskUrlParams {
+            task_id: local_id.to_owned(),
+            url: issued.url,
+        };
+        let change = match serde_json::to_value(change) {
+            Ok(change) => change,
+            Err(error) => {
+                tracing::warn!(error = %error, "encoding offline address change failed");
+                return;
+            }
+        };
+        if self
+            .daemon
+            .call(method::DAEMON_TASK_CHANGE_URL, change)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let changed = match self.cloud.lock_epoch(epoch).await {
+            Ok(mut state) => state
+                .offline_bindings
+                .get_mut(local_id)
+                .is_some_and(|binding| {
+                    let changed = binding.domain_id != issued.domain_id;
+                    binding.domain_id = issued.domain_id;
+                    changed
+                }),
+            Err(error) => {
+                tracing::debug!(%error, "session changed during offline renewal");
+                false
+            }
+        };
+        if changed {
+            self.persist().await;
+        }
+        // 失败已在 daemon 调用处记录；任务停在失败态，用户手动继续时会再次触发续签。
+        if let Err(error) = self
+            .daemon
+            .call(method::DAEMON_TASK_RESUME, json!({ "taskId": local_id }))
+            .await
+        {
+            tracing::debug!(task = local_id, code = ?error.code, "offline task left failed after renewal");
+        }
+    }
+
+    /// 本机任务已删除：去掉对应绑定。
+    async fn unbind(&self, local_ids: &[String]) {
+        let removed = {
+            let mut state = self.state.lock().await;
+            let mut removed = false;
+            for local_id in local_ids {
+                removed |= state.offline_bindings.remove(local_id).is_some();
+            }
+            removed
+        };
+        if removed {
+            self.persist().await;
+        }
+    }
+
+    async fn persist(&self) {
+        if let Err(error) = self.store.persist(&self.state).await {
+            tracing::warn!(error = %error, "persisting offline bindings failed");
+        }
+    }
+
+    /// 本机仍在的取回任务：云端任务 id → (文件序号 → 本机任务 id)。daemon 未连接或任务表尚未
+    /// 载入完整时无法判断，按绑定全部仍在处理。
+    async fn local_files(&self) -> HashMap<String, BTreeMap<u32, String>> {
+        let bindings = self.state.lock().await.offline_bindings.clone();
+        if bindings.is_empty() {
+            return HashMap::new();
+        }
+        let live: Option<HashSet<String>> = self.events.inspect(|snapshot| {
+            (snapshot.daemon_connected && snapshot.daemon.task_total.is_none()).then(|| {
+                snapshot
+                    .daemon
+                    .tasks
+                    .iter()
+                    .filter(|task| bindings.contains_key(&task.task_id))
+                    .map(|task| task.task_id.clone())
+                    .collect()
+            })
+        });
+        let mut out: HashMap<String, BTreeMap<u32, String>> = HashMap::new();
+        for (local_id, binding) in bindings {
+            if live.as_ref().is_some_and(|live| !live.contains(&local_id)) {
+                continue;
+            }
+            out.entry(binding.task_id)
+                .or_default()
+                .insert(binding.file_idx, local_id);
+        }
+        out
+    }
+
+    /// 本机默认下载目录：daemon 配置的默认保存目录，未配置时取系统下载目录。
+    fn default_base(&self) -> Option<PathBuf> {
+        let configured = self.events.inspect(|snapshot| {
+            snapshot
+                .daemon
+                .config
+                .values
+                .get("default_save_dir")
+                .map(|dir| dir.trim().to_owned())
+                .filter(|dir| !dir.is_empty())
+        });
+        configured
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| {
+                directories::UserDirs::new().map(|dirs| {
+                    dirs.download_dir()
+                        .map_or_else(|| dirs.home_dir().join("Downloads"), Path::to_path_buf)
+                })
+            })
+    }
+
+    async fn task(
+        &self,
+        task_id: &str,
+        epoch: RequestEpoch,
+    ) -> Result<cloud::CloudTask, RpcErrorData> {
+        self.request(Method::GET, &task_path(task_id), None::<&()>, epoch, None)
+            .await
+    }
+
+    /// 签发一个文件的下载地址；`exclude` = 上一次故障的交付域名。
+    async fn issue_url(
+        &self,
+        task_id: &str,
+        idx: u32,
+        exclude: Option<&str>,
+        epoch: RequestEpoch,
+    ) -> Result<cloud::CloudFileUrl, RpcErrorData> {
+        let mut path = format!("{}/url?file={idx}", task_path(task_id));
+        if let Some(domain) = exclude.filter(|domain| !domain.is_empty()) {
+            path.push_str("&exclude=");
+            path.push_str(&encode_path_segment(domain));
+        }
+        let issued: cloud::CloudFileUrl = self
+            .request(Method::GET, &path, None::<&()>, epoch, None)
+            .await?;
+        let allow_http = self.cloud.endpoint().base_url.starts_with("http://");
+        if !delivery_url_ok(&issued.url, allow_http) || !delivery_headers_ok(&issued.headers) {
+            tracing::warn!("FluxCloud returned an unusable offline download address");
+            return Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(ErrorReason::OfflineDeliveryUnavailable));
+        }
+        Ok(issued)
+    }
+
+    async fn signed_in(&self) -> Result<RequestEpoch, RpcErrorData> {
+        let epoch = self.cloud.request_epoch();
+        if self.cloud.is_authenticated().await {
+            Ok(epoch)
+        } else {
+            Err(CloudError::unauthorized().to_rpc_error())
+        }
+    }
+
+    async fn request<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&P>,
+        epoch: RequestEpoch,
+        timeout: Option<Duration>,
+    ) -> Result<R, RpcErrorData> {
+        self.cloud
+            .offline_request(method, path, body, epoch, timeout)
+            .await
+            .map_err(cloud_error)
+    }
+}
+
+fn cloud_error(error: CloudError) -> RpcErrorData {
+    tracing::debug!(
+        status = ?error.status,
+        code = ?error.code,
+        message = %error.message,
+        "FluxCloud offline request failed"
+    );
+    error.to_rpc_error()
+}
+
+fn invalid(field: &str) -> RpcErrorData {
+    let mut data = RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false);
+    data.field = Some(field.to_owned());
+    data
+}
+
+fn not_ready() -> RpcErrorData {
+    RpcErrorData::new(ApplicationErrorCode::Conflict, false)
+        .with_reason(ErrorReason::OfflineNotReady)
+}
+
+/// 文件路径里没有可用的文件名或层级过深，无法在本机落点。
+fn unplaceable() -> RpcErrorData {
+    RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
+        .with_reason(ErrorReason::OfflineSourceInvalid)
+}
+
+/// 建组结果里的成员任务 ID（与请求条目同序）；只剩一个条目时宿主不建组，直接建普通任务。
+fn member_ids(created: CreateGroupResponse) -> Vec<String> {
+    if created.task_ids.is_empty() {
+        vec![created.task_id]
+    } else {
+        created.task_ids
+    }
+}
+
+fn source_invalid() -> RpcErrorData {
+    let mut data = RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
+        .with_reason(ErrorReason::OfflineSourceInvalid);
+    data.field = Some("source".to_owned());
+    data
+}
+
+fn task_path(task_id: &str) -> String {
+    format!("{TASKS_PATH}/{}", encode_path_segment(task_id))
+}
+
+/// 云端任务 id（UUID）：只放行 ASCII 字母数字与 `-`，拼进路径前就挡住畸形输入。
+fn valid_task_id(task_id: &str) -> Result<&str, RpcErrorData> {
+    let ok = !task_id.is_empty()
+        && task_id.len() <= MAX_TASK_ID_BYTES
+        && task_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    if ok {
+        Ok(task_id)
+    } else {
+        Err(invalid("taskId"))
+    }
+}
+
+/// 本地预校验建任务参数（与云端同口径的格式 / 大小上限），并规范化成只带该来源所需的字段。
+fn validate_create(mut params: OfflineCreateParams) -> Result<OfflineCreateParams, RpcErrorData> {
+    let source = &mut params.source;
+    match source.kind {
+        OfflineSourceKind::Http | OfflineSourceKind::Magnet => {
+            let url = source
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty() && url.len() <= MAX_SOURCE_URL_BYTES)
+                .ok_or_else(source_invalid)?;
+            let lower = url.to_ascii_lowercase();
+            let scheme_ok = match source.kind {
+                OfflineSourceKind::Http => {
+                    lower.starts_with("http://") || lower.starts_with("https://")
+                }
+                _ => lower.starts_with("magnet:?"),
+            };
+            if !scheme_ok {
+                return Err(source_invalid());
+            }
+            source.url = Some(url.to_owned());
+            source.torrent_base64 = None;
+        }
+        OfflineSourceKind::Torrent => {
+            let encoded = source
+                .torrent_base64
+                .as_deref()
+                .map(str::trim)
+                .filter(|encoded| {
+                    !encoded.is_empty() && encoded.len() <= MAX_TORRENT_BYTES.div_ceil(3) * 4
+                })
+                .ok_or_else(source_invalid)?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| source_invalid())?;
+            // 种子是 bencode 字典：必须以 `d` 开头。
+            if bytes.len() > MAX_TORRENT_BYTES || bytes.first() != Some(&b'd') {
+                return Err(source_invalid());
+            }
+            source.torrent_base64 = Some(encoded.to_owned());
+            source.url = None;
+        }
+        OfflineSourceKind::Unknown => return Err(source_invalid()),
+    }
+    params.name = params
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| name.chars().take(MAX_NAME_CHARS).collect());
+    Ok(params)
+}
+
+/// 用户选的保存目录：必须是宿主上的绝对路径；缺省 = 默认下载目录。
+fn save_base(save_dir: Option<&str>) -> Result<Option<PathBuf>, RpcErrorData> {
+    match save_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
+        None => Ok(None),
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            if dir.len() > MAX_SOURCE_URL_BYTES || !path.is_absolute() {
+                return Err(invalid("saveDir"));
+            }
+            Ok(Some(path))
+        }
+    }
+}
+
+/// 要取回的文件：空 = 全部已归档的文件；指定序号时每个都必须存在且已归档。重复序号去重。
+fn select_files<'a>(
+    files: &'a [cloud::CloudFile],
+    wanted: &[u32],
+) -> Result<Vec<(u32, &'a cloud::CloudFile)>, RpcErrorData> {
+    let indexed: BTreeMap<u32, &cloud::CloudFile> = files
+        .iter()
+        .filter_map(|file| Some((file.index()?, file)))
+        .collect();
+    if wanted.is_empty() {
+        let ready: Vec<_> = indexed.into_iter().filter(|(_, file)| file.ready).collect();
+        return if ready.is_empty() {
+            Err(not_ready())
+        } else {
+            Ok(ready)
+        };
+    }
+    let mut seen = HashSet::new();
+    let mut selected = Vec::new();
+    for idx in wanted {
+        if !seen.insert(*idx) {
+            continue;
+        }
+        let file = indexed.get(idx).copied().ok_or_else(|| {
+            let mut data = RpcErrorData::new(ApplicationErrorCode::NotFound, false);
+            data.field = Some("files".to_owned());
+            data
+        })?;
+        if !file.ready {
+            return Err(not_ready());
+        }
+        selected.push((*idx, file));
+    }
+    Ok(selected)
+}
+
+/// 云端签发的地址：https（端点本身是 http 的自建 / 开发环境才允许 http），有主机名，不带账号密码。
+fn delivery_url_ok(url: &str, allow_http: bool) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let scheme_ok = match parsed.scheme() {
+        "https" => true,
+        "http" => allow_http,
+        _ => false,
+    };
+    scheme_ok
+        && parsed.host_str().is_some_and(|host| !host.is_empty())
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+}
+
+/// 云端要求附带的请求头：只接受少量 `X-` 自定义头，值为可见 ASCII；挡住被篡改的响应注入
+/// `Cookie` / `Host` / `Authorization` 之类的头。
+fn delivery_headers_ok(headers: &BTreeMap<String, String>) -> bool {
+    headers.len() <= MAX_DELIVERY_HEADERS
+        && headers.iter().all(|(name, value)| {
+            name.len() <= 64
+                && name
+                    .get(..2)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-"))
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && !value.is_empty()
+                && value.len() <= MAX_HEADER_VALUE_BYTES
+                && value.bytes().all(|byte| byte.is_ascii_graphic())
+        })
+}

@@ -1,0 +1,571 @@
+//! 离线服务端到端行为：mock FluxCloud（axum）+ 脚本化 daemon + 真实 `CloudApi` / 事件 hub /
+//! 状态存储。覆盖取回落点、凭据只进 daemon、续签换发与解绑、未登录不发请求、拒收畸形交付地址。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum::{Json, Router};
+use fluxdown_protocol::{
+    AgentSnapshot, ApplicationErrorCode, DaemonEvent, ErrorReason, OfflineFetchParams,
+    OfflineListParams, RpcErrorData, WsServerMsg, method,
+};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+use super::{OfflineDaemon, OfflineService};
+use crate::cloud::{CloudApi, CloudClient};
+use crate::event_hub::AgentEventHub;
+use crate::state::{AgentState, CloudCredentials, StateStore};
+
+const TASK_ID: &str = "0b1d6f9e-2c1a-4a43-9e0e-6b2f4f0c9a11";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Delivery {
+    Normal,
+    /// 被篡改的响应：试图让 daemon 带上 Cookie。
+    HostileHeader,
+    /// 被篡改的响应：非 http(s) 地址。
+    HostileUrl,
+}
+
+struct Mock {
+    calls: AtomicUsize,
+    url_queries: std::sync::Mutex<Vec<HashMap<String, String>>>,
+    delivery: std::sync::Mutex<Delivery>,
+    /// 云端已删除 / 过期清理该任务：详情与签发都 404。
+    gone: AtomicBool,
+}
+
+fn task_json(with_files: bool) -> Value {
+    let files = if with_files {
+        json!([
+            { "idx": 0, "path": "../../etc/evil.bin", "size": 100, "ready": true },
+            { "idx": 1, "path": "Pack/sub/b.bin", "size": 200, "ready": true },
+            { "idx": 2, "path": "Pack/c.bin", "size": 0, "ready": false }
+        ])
+    } else {
+        json!([])
+    };
+    json!({
+        "id": TASK_ID, "name": "Pack", "source": { "kind": "magnet", "url": "magnet:?xt=urn:btih:x" },
+        "phase": "done", "bytesTotal": 300, "bytesDone": 300, "cacheHit": false,
+        "files": files, "createdAt": "2026-12-04T00:00:00Z", "expiresAt": "2026-12-11T00:00:00Z"
+    })
+}
+
+fn not_found() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "code": "not_found", "message": "not found" })),
+    )
+}
+
+async fn quota(State(mock): State<Arc<Mock>>) -> Json<Value> {
+    mock.calls.fetch_add(1, Ordering::SeqCst);
+    Json(json!({
+        "enabled": true, "quotaBytes": 1_073_741_824_i64, "usedBytes": -5,
+        "retentionDays": 7, "maxConcurrent": 2
+    }))
+}
+
+async fn list(State(mock): State<Arc<Mock>>) -> Json<Value> {
+    mock.calls.fetch_add(1, Ordering::SeqCst);
+    Json(json!({ "items": [task_json(false)], "nextCursor": null }))
+}
+
+async fn task(State(mock): State<Arc<Mock>>, Path(id): Path<String>) -> (StatusCode, Json<Value>) {
+    mock.calls.fetch_add(1, Ordering::SeqCst);
+    if id != TASK_ID || mock.gone.load(Ordering::SeqCst) {
+        return not_found();
+    }
+    (StatusCode::OK, Json(task_json(true)))
+}
+
+async fn file_url(
+    State(mock): State<Arc<Mock>>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> (StatusCode, Json<Value>) {
+    mock.calls.fetch_add(1, Ordering::SeqCst);
+    if id != TASK_ID || mock.gone.load(Ordering::SeqCst) {
+        return not_found();
+    }
+    let file = query.get("file").cloned().unwrap_or_default();
+    let serial = {
+        let mut queries = mock.url_queries.lock().unwrap();
+        queries.push(query);
+        queries.len()
+    };
+    let delivery = *mock.delivery.lock().unwrap();
+    let (url, headers) = match delivery {
+        Delivery::Normal => (
+            format!("https://dl.example.com/c/{file}?auth_key=sig{serial}"),
+            json!({ "X-Fd-Key": "k1" }),
+        ),
+        Delivery::HostileHeader => (
+            "https://dl.example.com/c/x".to_owned(),
+            json!({ "Cookie": "session=stolen" }),
+        ),
+        Delivery::HostileUrl => ("file:///etc/passwd".to_owned(), json!({})),
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "url": url, "expiresAt": "2026-12-04T00:15:00Z", "fileName": "x", "size": 100,
+            "domainId": format!("d{serial}"), "headers": headers
+        })),
+    )
+}
+
+#[derive(Default)]
+struct ScriptedDaemon {
+    calls: Mutex<Vec<(String, Value)>>,
+    /// 建组时第一个成员落库失败（成员 ID 回空串）。
+    drop_first_member: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl OfflineDaemon for ScriptedDaemon {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcErrorData> {
+        let members = params["items"].as_array().map_or(0, Vec::len);
+        let mut calls = self.calls.lock().await;
+        calls.push((method.to_owned(), params));
+        let serial = calls.len();
+        if method == method::DAEMON_TASK_CREATE {
+            return Ok(json!({ "taskId": format!("L{serial}") }));
+        }
+        if method == method::DAEMON_GROUP_CREATE {
+            let dropped = self.drop_first_member.load(Ordering::SeqCst);
+            let ids: Vec<String> = (0..members)
+                .map(|member| {
+                    if dropped && member == 0 {
+                        String::new()
+                    } else {
+                        format!("G{serial}-{member}")
+                    }
+                })
+                .collect();
+            return Ok(json!({ "groupId": format!("group-{serial}"), "taskIds": ids }));
+        }
+        Ok(json!({ "ok": true }))
+    }
+}
+
+impl ScriptedDaemon {
+    async fn calls_of(&self, name: &str) -> Vec<Value> {
+        self.calls
+            .lock()
+            .await
+            .iter()
+            .filter(|(method, _)| method == name)
+            .map(|(_, params)| params.clone())
+            .collect()
+    }
+}
+
+struct Fixture {
+    service: Arc<OfflineService>,
+    daemon: Arc<ScriptedDaemon>,
+    events: AgentEventHub,
+    state: Arc<Mutex<AgentState>>,
+    mock: Arc<Mock>,
+    cancel: CancellationToken,
+    dir: std::path::PathBuf,
+    save_dir: std::path::PathBuf,
+}
+
+impl Fixture {
+    async fn start(logged_in: bool) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mock = Arc::new(Mock {
+            calls: AtomicUsize::new(0),
+            url_queries: std::sync::Mutex::new(Vec::new()),
+            delivery: std::sync::Mutex::new(Delivery::Normal),
+            gone: AtomicBool::new(false),
+        });
+        let router = Router::new()
+            .route("/api/v1/offline/quota", get(quota))
+            .route("/api/v1/offline/tasks", get(list))
+            .route(
+                "/api/v1/offline/tasks/{id}",
+                get(task).delete(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route("/api/v1/offline/tasks/{id}/url", get(file_url))
+            .with_state(mock.clone());
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, router).await {
+                tracing::debug!(%error, "mock cloud stopped");
+            }
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "fluxdown_offline_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let save_dir = dir.join("downloads");
+        let store = Arc::new(StateStore::open(dir.join("agent")).await.unwrap());
+        let initial = AgentState {
+            device_id: "device-1".to_owned(),
+            credentials: logged_in.then(|| CloudCredentials {
+                access_token: "access".to_owned(),
+                refresh_token: "refresh".to_owned(),
+                expires_at_unix: i64::MAX,
+                session: None,
+                issuer: String::new(),
+            }),
+            ..AgentState::default()
+        };
+        store.save(&initial).await.unwrap();
+        let state = Arc::new(Mutex::new(initial));
+        let events = AgentEventHub::new(AgentSnapshot::default());
+        let cloud = CloudApi::new(
+            CloudClient::new(format!("http://{address}"), state.clone(), store.clone())
+                .unwrap()
+                .with_events(events.clone()),
+        );
+        let daemon = Arc::new(ScriptedDaemon::default());
+        let service = Arc::new(OfflineService::new(
+            cloud,
+            daemon.clone(),
+            events.clone(),
+            state.clone(),
+            store,
+        ));
+        let cancel = CancellationToken::new();
+        tokio::spawn(service.clone().run(cancel.clone()));
+        Self {
+            service,
+            daemon,
+            events,
+            state,
+            mock,
+            cancel,
+            dir,
+            save_dir,
+        }
+    }
+
+    fn fetch_all(&self) -> OfflineFetchParams {
+        OfflineFetchParams {
+            task_id: TASK_ID.to_owned(),
+            files: Vec::new(),
+            save_dir: Some(self.save_dir.to_string_lossy().into_owned()),
+        }
+    }
+
+    fn fail(&self, local_id: &str, message: &str) {
+        self.events
+            .apply_daemon_event(DaemonEvent::Engine(WsServerMsg::TaskProgress {
+                task_id: local_id.to_owned(),
+                status: 4,
+                downloaded_bytes: 10,
+                total_bytes: 100,
+                speed: 0,
+                upload_speed: 0,
+                file_name: String::new(),
+                save_dir: String::new(),
+                url: String::new(),
+                error_message: message.to_owned(),
+                uploaded_bytes: 0,
+                seeding_status: 0,
+                seeding_message: String::new(),
+                seeding_time_secs: 0,
+            }));
+    }
+
+    async fn wait_for(&self, method: &str, count: usize) -> Vec<Value> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let calls = self.daemon.calls_of(method).await;
+                if calls.len() >= count {
+                    return calls;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Err(error) = std::fs::remove_dir_all(&self.dir) {
+            tracing::debug!(%error, "removing offline test dir failed");
+        }
+    }
+}
+
+#[tokio::test]
+async fn signed_out_reads_skip_the_cloud_and_writes_need_a_session() {
+    let fixture = Fixture::start(false).await;
+    let quota = fixture.service.quota().await.unwrap();
+    assert!(!quota.signed_in);
+    let page = fixture
+        .service
+        .list(OfflineListParams::default())
+        .await
+        .unwrap();
+    assert!(!page.signed_in && page.items.is_empty());
+    let error = fixture
+        .service
+        .fetch(fixture.fetch_all())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ApplicationErrorCode::Unauthorized);
+    assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0);
+    assert!(fixture.daemon.calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn quota_clamps_corrupt_numbers() {
+    let fixture = Fixture::start(true).await;
+    let quota = fixture.service.quota().await.unwrap();
+    assert!(quota.signed_in && quota.enabled);
+    assert_eq!(quota.used_bytes, 0);
+    assert_eq!(quota.max_concurrent, 2);
+}
+
+#[tokio::test]
+async fn fetching_several_files_builds_one_local_group_and_binds_members() {
+    let fixture = Fixture::start(true).await;
+    let result = fixture.service.fetch(fixture.fetch_all()).await.unwrap();
+    assert_eq!(
+        result.task_ids,
+        ["G1-0", "G1-1"],
+        "the unfinished file is skipped"
+    );
+    assert_eq!(result.failed, 0);
+    assert!(
+        fixture
+            .daemon
+            .calls_of(method::DAEMON_TASK_CREATE)
+            .await
+            .is_empty()
+    );
+
+    let groups = fixture.daemon.calls_of(method::DAEMON_GROUP_CREATE).await;
+    assert_eq!(groups.len(), 1);
+    let group = &groups[0];
+    assert_eq!(group["saveDir"], json!(fixture.save_dir.to_str().unwrap()));
+    assert_eq!(group["groupName"], json!("Pack"));
+    let items = group["items"].as_array().unwrap();
+    // 没有共同顶层目录：整体包进任务名目录，成员保留原层级；`..` 段被丢弃。
+    let placed: Vec<(&str, &str)> = items
+        .iter()
+        .map(|item| {
+            (
+                item["relPath"].as_str().unwrap(),
+                item["fileName"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        placed,
+        [("Pack/etc", "evil.bin"), ("Pack/Pack/sub", "b.bin")]
+    );
+    for item in items {
+        assert_eq!(item["extraHeaders"]["X-Fd-Key"], json!("k1"));
+        assert!(
+            item["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://dl.example.com/c/")
+        );
+        assert!(item.get("resolverItem").is_none_or(|id| id == ""), "{item}");
+    }
+
+    let bindings = fixture.state.lock().await.offline_bindings.clone();
+    assert_eq!(bindings.len(), 2);
+    assert!(bindings.values().all(|binding| binding.task_id == TASK_ID));
+    assert_eq!(bindings["G1-1"].file_idx, 1);
+
+    // 再取一次：已取回的文件不重复建任务。
+    let again = fixture.service.fetch(fixture.fetch_all()).await.unwrap();
+    assert_eq!(again.existing, 2);
+    assert!(again.task_ids.is_empty());
+    assert_eq!(
+        fixture
+            .daemon
+            .calls_of(method::DAEMON_GROUP_CREATE)
+            .await
+            .len(),
+        1
+    );
+
+    // 列表与详情带出本机对应关系，但不回传任何签名地址。
+    let page = fixture
+        .service
+        .list(OfflineListParams::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items[0].fetched_files, 2);
+    let detail = fixture.service.get(TASK_ID).await.unwrap();
+    assert!(detail.files[0].local_task_id.is_some());
+    let wire = serde_json::to_string(&detail).unwrap();
+    assert!(
+        !wire.contains("auth_key") && !wire.contains("X-Fd-Key"),
+        "{wire}"
+    );
+}
+
+#[tokio::test]
+async fn group_members_the_host_failed_to_create_count_as_failed_and_are_retried() {
+    let fixture = Fixture::start(true).await;
+    fixture
+        .daemon
+        .drop_first_member
+        .store(true, Ordering::SeqCst);
+    let result = fixture.service.fetch(fixture.fetch_all()).await.unwrap();
+    assert_eq!(result.task_ids, ["G1-1"]);
+    assert_eq!(result.failed, 1);
+    assert_eq!(fixture.state.lock().await.offline_bindings.len(), 1);
+
+    // 只补没建成的那一个：单个文件建普通任务，落在同一个任务目录里。
+    fixture
+        .daemon
+        .drop_first_member
+        .store(false, Ordering::SeqCst);
+    let again = fixture.service.fetch(fixture.fetch_all()).await.unwrap();
+    assert_eq!(again.existing, 1);
+    let creates = fixture.daemon.calls_of(method::DAEMON_TASK_CREATE).await;
+    assert_eq!(creates.len(), 1);
+    let request = &creates[0]["request"];
+    assert_eq!(creates[0]["unattended"], json!(true));
+    assert_eq!(request["fileName"], json!("evil.bin"));
+    assert_eq!(request["headers"]["X-Fd-Key"], json!("k1"));
+    let save_dir = std::path::PathBuf::from(request["saveDir"].as_str().unwrap());
+    assert_eq!(save_dir, fixture.save_dir.join("Pack").join("etc"));
+    assert!(save_dir.is_dir(), "the target directory is created");
+    assert_eq!(again.task_ids, ["L2"]);
+    assert_eq!(fixture.state.lock().await.offline_bindings.len(), 2);
+}
+
+#[tokio::test]
+async fn tampered_delivery_responses_never_reach_the_daemon() {
+    for delivery in [Delivery::HostileHeader, Delivery::HostileUrl] {
+        let fixture = Fixture::start(true).await;
+        *fixture.mock.delivery.lock().unwrap() = delivery;
+        let error = fixture
+            .service
+            .fetch(fixture.fetch_all())
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason, Some(ErrorReason::OfflineDeliveryUnavailable));
+        assert!(fixture.daemon.calls.lock().await.is_empty());
+        assert!(fixture.state.lock().await.offline_bindings.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn unknown_task_ids_are_rejected_before_any_request() {
+    let fixture = Fixture::start(true).await;
+    let error = fixture.service.get("../quota").await.unwrap_err();
+    assert_eq!(error.code, ApplicationErrorCode::InvalidArgument);
+    let error = fixture
+        .service
+        .get("7c1f0000-0000-4000-8000-000000000000")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ApplicationErrorCode::NotFound);
+    assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn failed_fetches_renew_the_address_and_resume() {
+    let fixture = Fixture::start(true).await;
+    let result = fixture
+        .service
+        .fetch(OfflineFetchParams {
+            files: vec![1],
+            ..fixture.fetch_all()
+        })
+        .await
+        .unwrap();
+    let local_id = result.task_ids[0].clone();
+
+    // 地址过期：同域换发，不排除交付域名。
+    fixture.fail(
+        &local_id,
+        "HTTP status client error (403 Forbidden) for url (https://dl.example.com/c/1)",
+    );
+    let changes = fixture.wait_for(method::DAEMON_TASK_CHANGE_URL, 1).await;
+    assert_eq!(changes[0]["taskId"], json!(local_id));
+    assert!(
+        changes[0]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("auth_key=sig2")
+    );
+    fixture.wait_for(method::DAEMON_TASK_RESUME, 1).await;
+    assert!(!fixture.mock.url_queries.lock().unwrap()[1].contains_key("exclude"));
+
+    // 交付故障：换发时排除上一次（d2）的交付域名。
+    fixture.fail(&local_id, "error sending request [net:timeout]");
+    fixture.wait_for(method::DAEMON_TASK_CHANGE_URL, 2).await;
+    fixture.wait_for(method::DAEMON_TASK_RESUME, 2).await;
+    assert_eq!(
+        fixture.mock.url_queries.lock().unwrap()[2]
+            .get("exclude")
+            .map(String::as_str),
+        Some("d2")
+    );
+
+    // 本地错误（磁盘满）不续签。
+    fixture.fail(&local_id, "No space left on device (os error 28)");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        fixture
+            .daemon
+            .calls_of(method::DAEMON_TASK_CHANGE_URL)
+            .await
+            .len(),
+        2
+    );
+
+    // 云端任务已删除：不再续签并解绑。
+    fixture.mock.gone.store(true, Ordering::SeqCst);
+    fixture.fail(&local_id, "HTTP 403");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fixture.state.lock().await.offline_bindings.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fixture
+            .daemon
+            .calls_of(method::DAEMON_TASK_CHANGE_URL)
+            .await
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn deleting_local_tasks_or_the_cloud_task_drops_bindings() {
+    let fixture = Fixture::start(true).await;
+    let result = fixture.service.fetch(fixture.fetch_all()).await.unwrap();
+    fixture.events.apply_daemon_event(DaemonEvent::TaskDeleted {
+        task_id: result.task_ids[0].clone(),
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.state.lock().await.offline_bindings.len() != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    fixture.service.delete(TASK_ID).await.unwrap();
+    assert!(fixture.state.lock().await.offline_bindings.is_empty());
+}

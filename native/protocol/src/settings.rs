@@ -423,6 +423,7 @@ pub const SYNC_SETTING_SPECS: &[SettingSpec] = &[
     spec2!("webhooks.endpoints", Collection, true),
     spec2!("plugins.installed", Collection, true),
     spec2!("plugins.settings", Collection, true),
+    spec2!("ui.show_activity_offline", Preferences, true),
 ];
 
 /// 第 2 代 daemon 目录项的值域直接取 daemon 配置目录，不另维护一份范围表。
@@ -729,6 +730,7 @@ fn boolean_key(key: &str) -> bool {
             | "ui.show_activity_rss"
             | "ui.show_activity_webhooks"
             | "ui.show_activity_assistant"
+            | "ui.show_activity_offline"
             | "ui.show_activity_theme"
             | "ui.show_activity_account"
             | "ui.show_titlebar_pause_all"
@@ -834,14 +836,14 @@ mod tests {
             .filter(|spec| spec.since_generation == 1)
             .count();
         assert_eq!(gen1, 83);
-        assert_eq!(SYNC_SETTING_SPECS.len(), 136);
+        assert_eq!(SYNC_SETTING_SPECS.len(), 137);
         assert_eq!(
             SYNC_SETTING_SPECS
                 .iter()
                 .map(|spec| spec.key)
                 .collect::<HashSet<_>>()
                 .len(),
-            136
+            137
         );
         let spec = setting_spec("download.max_concurrent_tasks").expect("download spec");
         assert_eq!(spec.owner, SettingOwner::Daemon);
@@ -1202,6 +1204,11 @@ mod frozen_catalog_tests {
             "ui.show_activity_assistant",
             SettingOwner::Preferences,
             "ui.show_activity_assistant",
+        ),
+        (
+            "ui.show_activity_offline",
+            SettingOwner::Preferences,
+            "ui.show_activity_offline",
         ),
         (
             "ui.show_activity_theme",

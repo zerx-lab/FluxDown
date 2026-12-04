@@ -88,6 +88,9 @@ pub(crate) struct Desktop {
     /// 云端开放了 AI 助手入口（`AgentSnapshot.assistant.visible`）：为 false 时状态栏按钮、命令面板
     /// 与设置页的助手开关一律隐藏。变化只经 [`crate::activity::set_assistant_visible`] 写入。
     pub assistant_visible: bool,
+    /// 已连接的 agent 在 hello 里通告了离线下载能力（`agent.offline`）：为 false 时活动栏入口、路由与命令面板
+    /// 一律隐藏。变化只经 [`crate::activity::set_offline_supported`] 写入。
+    pub offline_supported: bool,
     /// 设置窗口内的设置页（窗口关闭后失效）：命令面板据此定位设置项。
     pub settings_view: Option<WeakEntity<SettingsView>>,
     /// 最新运行时统计（关窗 / 退出提示用）。
@@ -290,6 +293,7 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
             main_shell: None,
             main_assistant: None,
             assistant_visible: false,
+            offline_supported: false,
             settings_view: None,
             runtime_stats: DaemonRuntimeStatsDto::default(),
             shell: ShellStatusDto::default(),
@@ -301,7 +305,7 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
         observe_preferences(cx);
         crate::account_host::bind_referral_visibility(cx);
         after_first_snapshot(cx, crate::legacy_themes::migrate);
-        cx.subscribe(&session, |_, signal, cx| match signal {
+        cx.subscribe(&session, |session, signal, cx| match signal {
             SessionSignal::Snapshot(snapshot) => {
                 #[cfg(windows)]
                 crate::app_icon::agent_link_changed(true, cx);
@@ -309,10 +313,14 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
                     let stats = body.daemon.runtime_stats.clone();
                     let shell = body.shell.clone();
                     let assistant_visible = body.assistant.visible;
+                    let offline_supported = session
+                        .read(cx)
+                        .supports(fluxdown_protocol::method::CAPABILITY_AGENT_OFFLINE);
                     let desktop = Desktop::global_mut(cx);
                     desktop.runtime_stats = stats;
                     desktop.shell = shell;
                     crate::activity::set_assistant_visible(cx, assistant_visible);
+                    crate::activity::set_offline_supported(cx, offline_supported);
                 }
             }
             SessionSignal::Event(frame) => match &frame.event {

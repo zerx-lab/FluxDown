@@ -228,6 +228,7 @@ object SettingsCatalog {
         pref("ui.show_activity_rss", bool, "true"),
         pref("ui.show_activity_webhooks", bool, "true"),
         pref("ui.show_activity_assistant", bool, "true"),
+        pref("ui.show_activity_offline", bool, "true"),
         pref("ui.show_activity_theme", bool, "true"),
         // 下载 / 通知
         pref("download.remember_last_save_dir", bool, "false"),
@@ -264,11 +265,12 @@ object SettingsCatalog {
         "custom_categories",
     )
 
-    /** 第 2 代偏好键（9 项）。 */
+    /** 第 2 代偏好键（10 项）。 */
     private val syncedPreferenceKeysGen2: Set<String> = setOf(
         "download.user_agent_presets", "desktop.shortcuts.app", "desktop.shortcuts.global", "desktop.notify_on_fail",
         "desktop.sound.task_started", "desktop.sound.task_completed", "desktop.sound.task_failed",
         "desktop.sound.queue_started", "desktop.sound.queue_finished",
+        "ui.show_activity_offline",
     )
 
     /** 偏好 / agent 所有、参与云同步的键（`SYNC_SETTING_SPECS` 中 owner ≠ Daemon，不含集合范围键）。 */

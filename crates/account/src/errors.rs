@@ -146,6 +146,12 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         | ErrorReason::CloudThemePendingLimit
         | ErrorReason::CloudThemeNameTaken
         | ErrorReason::CloudThemeTooSimilar
+        | ErrorReason::OfflineDisabled
+        | ErrorReason::OfflineQuotaExceeded
+        | ErrorReason::OfflineSourceInvalid
+        | ErrorReason::OfflineDeliveryUnavailable
+        | ErrorReason::OfflineContentBlocked
+        | ErrorReason::OfflineNotReady
         | ErrorReason::MarketUnreachable
         | ErrorReason::MarketIndexInvalid
         | ErrorReason::MarketIndexRollback

@@ -9,6 +9,7 @@ pub mod assistant;
 pub mod browser_extension;
 pub mod capture_link;
 pub mod cloud_notify;
+pub mod cloud_offline;
 pub mod cloud_theme;
 pub mod coalesce;
 pub mod daemon;
@@ -97,6 +98,12 @@ pub use cloud_notify::{
     CloudNotifyTelegramBindDto, CloudNotifyTelegramBindStatusDto,
     CloudNotifyTelegramBindStatusParams, CloudNotifyTestResult, CloudNotifyUsageDto, TaskNoticeDto,
     TaskNoticeTaskDto,
+};
+pub use cloud_offline::{
+    OfflineCreateParams, OfflineCreateResultDto, OfflineFetchParams, OfflineFetchResultDto,
+    OfflineFileDto, OfflineListParams, OfflinePhase, OfflineQuotaDto, OfflineSourceDto,
+    OfflineSourceKind, OfflineTaskDto, OfflineTaskErrorDto, OfflineTaskIdParams,
+    OfflineTaskPageDto,
 };
 pub use cloud_theme::{
     CloudThemeContentDto, CloudThemeDto, CloudThemeGetParams, CloudThemeListDto, CloudThemeMineDto,

@@ -51,6 +51,7 @@ export const SYNCED_PREF_KEYS: ReadonlySet<string> = new Set([
   'ui.show_activity_rss',
   'ui.show_activity_webhooks',
   'ui.show_activity_assistant',
+  'ui.show_activity_offline',
   'ui.show_activity_theme',
   'ui.show_activity_account',
   'ui.show_titlebar_pause_all',
