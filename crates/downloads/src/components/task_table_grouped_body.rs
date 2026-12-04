@@ -7,6 +7,7 @@ pub(super) fn render_body(
     table: &mut TableState<DownloadTableDelegate>,
     list: &gpui::ListState,
     widths: Rc<Vec<Pixels>>,
+    heights: GroupedRowHeights,
     window: &mut Window,
     cx: &mut Context<TableState<DownloadTableDelegate>>,
 ) -> AnyElement {
@@ -19,7 +20,7 @@ pub(super) fn render_body(
     let delegate = table.delegate_mut();
     if delegate.loading(cx) {
         return body
-            .child(delegate.render_loading(Size::Size(table_header_height(cx)), window, cx))
+            .child(delegate.render_loading(Size::Size(heights.heading), window, cx))
             .into_any_element();
     }
     if delegate.rows_count(cx) == 0 {
@@ -36,8 +37,8 @@ pub(super) fn render_body(
             render_row(
                 table,
                 row_ix,
-                &widths,
-                content_width,
+                (&widths, content_width),
+                heights,
                 &horizontal,
                 window,
                 cx,
@@ -81,31 +82,24 @@ pub(super) fn render_body(
 fn render_row(
     table: &mut TableState<DownloadTableDelegate>,
     row_ix: usize,
-    widths: &[Pixels],
-    content_width: Pixels,
+    columns: (&[Pixels], Pixels),
+    heights: GroupedRowHeights,
     horizontal: &gpui::ScrollHandle,
     window: &mut Window,
     cx: &mut Context<TableState<DownloadTableDelegate>>,
 ) -> AnyElement {
+    let (widths, content_width) = columns;
     let right_clicked = table.right_clicked_row() == Some(row_ix);
     let delegate = table.delegate_mut();
     let heading = matches!(
         delegate.visible.get(row_ix),
         Some(VisibleRow::GroupHeader { .. })
     );
-    let height = grouped_row_height(
-        heading,
-        table_header_height(cx),
-        delegate
-            .prefs
-            .density
-            .row_height(active_theme(cx).density()),
-    );
     let row = delegate
         .render_tr(row_ix, window, cx)
         .h_flex()
         .w_full()
-        .h(height)
+        .h(heights.for_row(heading))
         .role(Role::Row)
         .aria_row_index(row_ix + 1);
     if heading {

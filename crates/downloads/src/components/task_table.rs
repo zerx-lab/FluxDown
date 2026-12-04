@@ -1052,7 +1052,7 @@ fn group_menu_item_windowed(
 
 struct GroupedList {
     state: gpui::ListState,
-    metrics: Option<(Pixels, Pixels, f32)>,
+    metrics: Option<(GroupedRowHeights, f32)>,
     resize: Option<grouped_header::ResizePreview>,
     horizontal: gpui::ScrollHandle,
 }
@@ -4907,11 +4907,7 @@ impl gpui::RenderOnce for GroupedDownloadTable {
         self.0.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             delegate.dissolve_frame(window, cx);
-            let heading = table_header_height(cx);
-            let task = delegate
-                .prefs
-                .density
-                .row_height(active_theme(cx).density());
+            let heights = GroupedRowHeights::new(delegate, cx);
             let mut widths = (0..delegate.columns_count(cx))
                 .map(|col| delegate.column(col, cx).width)
                 .collect::<Vec<_>>();
@@ -4926,7 +4922,8 @@ impl gpui::RenderOnce for GroupedDownloadTable {
                     count.saturating_sub(old_count),
                 );
             }
-            let metrics = (heading, task, delegate.viewport_width);
+            let viewport_width = delegate.viewport_width;
+            let metrics = (heights, viewport_width);
             if group.metrics != Some(metrics) {
                 group.state.remeasure();
                 group.metrics = Some(metrics);
@@ -4934,8 +4931,8 @@ impl gpui::RenderOnce for GroupedDownloadTable {
             let list = group.state.clone();
             let horizontal = group.horizontal.clone();
             let content_width = widths.iter().copied().sum::<Pixels>() + px(TABLE_TRAILING_GUTTER);
-            let header = grouped_header::render_header(table, &widths, window, cx);
-            let body = grouped_body::render_body(table, &list, widths, window, cx);
+            let header = grouped_header::render_header(table, &widths, heights.heading, window, cx);
+            let body = grouped_body::render_body(table, &list, widths, heights, window, cx);
             let inspector = window.is_inspector_picking(cx);
             div()
                 .id("grouped-download-table")
@@ -4951,14 +4948,14 @@ impl gpui::RenderOnce for GroupedDownloadTable {
                     div()
                         .id("grouped-download-header-scroll")
                         .w_full()
-                        .h(heading)
+                        .h(heights.heading)
                         .flex_shrink_0()
                         .overflow_x_scroll()
                         .track_scroll(&horizontal)
                         .child(
                             div()
                                 .h_full()
-                                .min_w(px(metrics.2))
+                                .min_w(px(viewport_width))
                                 .w(content_width)
                                 .child(header),
                         ),
@@ -4968,7 +4965,7 @@ impl gpui::RenderOnce for GroupedDownloadTable {
                     root.child(
                         div()
                             .absolute()
-                            .top(heading)
+                            .top(heights.heading)
                             .right_0()
                             .bottom_0()
                             .w(Scrollbar::width())
@@ -5097,8 +5094,26 @@ pub(crate) fn render_download_table(
         })
 }
 
-fn grouped_row_height(heading_row: bool, heading: Pixels, task: Pixels) -> Pixels {
-    if heading_row { heading } else { task }
+#[derive(Clone, Copy, PartialEq)]
+struct GroupedRowHeights {
+    heading: Pixels,
+    task: Pixels,
+}
+
+impl GroupedRowHeights {
+    fn new(delegate: &DownloadTableDelegate, cx: &App) -> Self {
+        Self {
+            heading: table_header_height(cx),
+            task: delegate
+                .prefs
+                .density
+                .row_height(active_theme(cx).density()),
+        }
+    }
+
+    fn for_row(self, heading: bool) -> Pixels {
+        if heading { self.heading } else { self.task }
+    }
 }
 
 /// Count rows intersecting the laid-out viewport, not the virtual list's overdraw.
@@ -5110,11 +5125,7 @@ fn grouped_visible_rows(delegate: &DownloadTableDelegate, cx: &App) -> std::ops:
     if viewport_height <= px(0.) {
         return start..start;
     }
-    let heading = table_header_height(cx);
-    let task = delegate
-        .prefs
-        .density
-        .row_height(active_theme(cx).density());
+    let heights = GroupedRowHeights::new(delegate, cx);
     let mut top = -scroll.offset_in_item;
     let mut first = start;
     let mut end = start;
@@ -5122,7 +5133,7 @@ fn grouped_visible_rows(delegate: &DownloadTableDelegate, cx: &App) -> std::ops:
         if top >= viewport_height {
             break;
         }
-        top += grouped_row_height(matches!(row, VisibleRow::GroupHeader { .. }), heading, task);
+        top += heights.for_row(matches!(row, VisibleRow::GroupHeader { .. }));
         end += 1;
         if top <= px(0.) {
             first = end;

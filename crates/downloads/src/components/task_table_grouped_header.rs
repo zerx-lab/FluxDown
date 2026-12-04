@@ -152,6 +152,7 @@ fn drop_half(
 pub(super) fn render_header(
     table: &mut TableState<DownloadTableDelegate>,
     widths: &[Pixels],
+    heading_height: Pixels,
     window: &mut Window,
     cx: &mut Context<TableState<DownloadTableDelegate>>,
 ) -> AnyElement {
@@ -167,7 +168,7 @@ pub(super) fn render_header(
         .role(Role::Row)
         .aria_row_index(0)
         .w_full()
-        .h(table_header_height(cx))
+        .h(heading_height)
         .flex_shrink_0()
         .bg(surface)
         .on_drag_move(cx.listener(
