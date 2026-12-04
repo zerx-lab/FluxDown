@@ -65,9 +65,7 @@ fn grouped_download_table_is_reachable_by_tab() -> Result<(), I18nError> {
     Ok(())
 }
 
-#[test]
-fn grouped_row_details_stay_clickable_at_the_narrow_viewport_edge() -> Result<(), I18nError> {
-    let catalog = I18nCatalog::load_embedded()?;
+fn grouped_snapshot() -> fluxdown_protocol::AgentSnapshot {
     let task = serde_json::from_value(serde_json::json!({
         "taskId":"narrow-task", "url":"https://example.invalid/file", "fileName":"file",
         "saveDir":"/tmp", "status":3, "downloadedBytes":1, "totalBytes":1,
@@ -83,6 +81,55 @@ fn grouped_row_details_stay_clickable_at_the_narrow_viewport_edge() -> Result<()
         "desktop.downloads.view".into(),
         serde_json::json!({"group_by":"status"}),
     );
+    snapshot
+}
+
+#[gpui::test]
+fn grouped_last_column_lines_up_at_the_right_scroll_limit(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        fluxdown_ui_theme::init(cx);
+    });
+    let catalog = I18nCatalog::load_embedded().expect("i18n");
+    let snapshot = grouped_snapshot();
+    let (host, cx) = cx.add_window_view(|window, cx| {
+        let translator = cx.new(|_| catalog.translator("en"));
+        Host(cx.new(|cx| {
+            let mut view = DownloadView::new(translator, Arc::new(LocalPort), window, cx);
+            view.replace_snapshot(&snapshot, cx);
+            view
+        }))
+    });
+    for width in [440., 600.] {
+        cx.update(|window, _| window.resize(size(px(width), px(260.))));
+        cx.refresh().expect("lay out grouped table");
+        cx.refresh().expect("apply viewport width");
+        let right = cx.update(|window, cx| {
+            let delegate = host.read(cx).0.read(cx).table_state.read(cx).delegate();
+            let scroll = &delegate.grouped_list.horizontal;
+            let max = scroll.max_offset().x;
+            assert!(max > px(0.), "table must overflow at {width}px");
+            scroll.set_offset(point(-max, px(0.)));
+            let viewport_width = window.viewport_size().width;
+            assert_eq!(viewport_width, px(width));
+            viewport_width - px(TABLE_TRAILING_GUTTER)
+        });
+        cx.refresh().expect("draw at the right scroll limit");
+        for selector in ["grouped-last-header-cell", "grouped-last-body-cell-1"] {
+            let cell = cx.debug_bounds(selector).expect("last column is laid out");
+            assert!(
+                (cell.right() - right).abs() <= px(1.),
+                "{selector} at {width}px: expected right edge {right:?}, got {:?}",
+                cell.right()
+            );
+        }
+    }
+}
+
+#[test]
+fn grouped_row_details_stay_clickable_at_the_narrow_viewport_edge() -> Result<(), I18nError> {
+    let catalog = I18nCatalog::load_embedded()?;
+    let snapshot = grouped_snapshot();
     let mut app = TestApp::new();
     app.update(|cx| {
         gpui_component::init(cx);

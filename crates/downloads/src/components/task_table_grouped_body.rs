@@ -117,7 +117,7 @@ fn render_row(
         Some(VisibleRow::Task(_) | VisibleRow::Member { .. } | VisibleRow::Group(_))
     );
     let cells = widths.iter().enumerate().map(|(col_ix, &width)| {
-        div()
+        let cell = div()
             .id(("grouped-download-cell", col_ix))
             .h_flex()
             .w(width)
@@ -128,7 +128,12 @@ fn render_row(
             .when(col_ix != 0, |cell| cell.px(px(CELL_PADDING_X)))
             .role(Role::Cell)
             .aria_column_index(col_ix)
-            .child(delegate.render_td(row_ix, col_ix, window, cx))
+            .child(delegate.render_td(row_ix, col_ix, window, cx));
+        #[cfg(test)]
+        let cell = cell.when(col_ix + 1 == widths.len(), |cell| {
+            cell.debug_selector(|| format!("grouped-last-body-cell-{row_ix}"))
+        });
+        cell
     });
     // Only the data cells scroll; the action strip is a sibling at the
     // right edge of the viewport-sized row.

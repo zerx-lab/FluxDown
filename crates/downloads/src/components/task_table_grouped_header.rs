@@ -217,6 +217,10 @@ pub(super) fn render_header(
             .pt(padding.top)
             .pb(padding.bottom)
             .child(delegate.render_th(index, window, cx));
+        #[cfg(test)]
+        let cell = cell.when(index + 1 == widths.len(), |cell| {
+            cell.debug_selector(|| "grouped-last-header-cell".into())
+        });
         header = header.child(cell.when_some(kind, |cell, kind| {
             cell.when(config.movable, |cell| {
                 cell.on_drag(
