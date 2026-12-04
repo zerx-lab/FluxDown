@@ -6772,8 +6772,8 @@ mod tests {
         use super::install_delete_dissolve;
         use fluxdown_ui_theme::active_theme;
         use gpui::{
-            AppContext as _, Context, Entity, IntoElement, MouseButton, ParentElement as _, Pixels,
-            Point, Render, Styled as _, TestApp, Window, div, point, px,
+            AppContext as _, Context, Entity, IntoElement, MouseButton, ParentElement as _, Render,
+            Styled as _, TestApp, Window, div, point, px,
         };
         use gpui_component::table::TableState;
 
