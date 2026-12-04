@@ -64,6 +64,7 @@ pub struct WindowsWindowState {
     pub last_reported_capslock: Cell<Option<Capslock>>,
     pub hovered: Cell<bool>,
     pub last_visibility: Cell<Option<WindowVisibility>>,
+    pub(crate) fast_teardown: crate::fast::teardown::Teardown,
     pub direct_manipulation: DirectManipulationHandler,
 
     pub renderer: RefCell<DirectXRenderer>,
@@ -184,6 +185,7 @@ impl WindowsWindowState {
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
             last_visibility: Cell::new(None),
+            fast_teardown: crate::fast::teardown::Teardown::default(),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
             click_state,
@@ -266,9 +268,7 @@ impl WindowsWindowInner {
     /// has no notification for a window fully covered by other windows, so
     /// that case reports `Visible`.
     pub(crate) fn visibility(&self) -> WindowVisibility {
-        let is_visible =
-            unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
-        if is_visible {
+        if is_window_presentable(self.hwnd) {
             WindowVisibility::Visible
         } else {
             WindowVisibility::Hidden
@@ -563,16 +563,17 @@ impl WindowsWindow {
             draw_coordinator,
             parent_hwnd,
         };
+        let fast_rect = crate::fast::initial_placement::create_rect(display, params.bounds);
         let creation_result = unsafe {
             CreateWindowExW(
                 dwexstyle,
                 WINDOW_CLASS_NAME,
                 &window_name,
                 dwstyle,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                fast_rect.0,
+                fast_rect.1,
+                fast_rect.2,
+                fast_rect.3,
                 parent_hwnd,
                 None,
                 Some(hinstance.into()),
@@ -629,7 +630,7 @@ impl rwh::HasDisplayHandle for WindowsWindow {
 impl Drop for WindowsWindow {
     fn drop(&mut self) {
         self.0.dialog_owner.close();
-        unsafe { ShowWindowAsync(self.0.hwnd, SW_HIDE).ok().log_err() };
+        crate::fast::teardown::hide_window(&self.0.state.fast_teardown, self.0.hwnd);
         // `DestroyWindow` below sends `WM_SHOWWINDOW`; without a callback the
         // resulting visibility report has nothing to notify.
         self.0.state.callbacks.visibility_change.take();
@@ -639,11 +640,7 @@ impl Drop for WindowsWindow {
             .executor
             .spawn(async move {
                 this.dialog_owner.when_idle().await;
-                let handle = this.hwnd;
-                unsafe {
-                    RevokeDragDrop(handle).log_err();
-                    DestroyWindow(handle).log_err();
-                }
+                crate::fast::teardown::destroy_window(&this.state.fast_teardown, this.hwnd);
             })
             .detach();
     }
@@ -714,7 +711,7 @@ impl PlatformWindow for WindowsWindow {
             GetCursorPos(&mut point)
                 .context("unable to get cursor position")
                 .log_err();
-            ScreenToClient(self.0.hwnd, &mut point).ok().log_err();
+            crate::fast::teardown::to_client(&self.0.state.fast_teardown, self.0.hwnd, &mut point);
             point
         };
         logical_point(point.x as f32, point.y as f32, scale_factor)
@@ -941,12 +938,14 @@ impl PlatformWindow for WindowsWindow {
         match background_appearance {
             WindowBackgroundAppearance::Opaque => {
                 set_window_composition_attribute(hwnd, None, 0);
+                crate::fast::backdrop::clear(hwnd);
             }
             WindowBackgroundAppearance::Transparent => {
                 set_window_composition_attribute(hwnd, None, 2);
+                crate::fast::backdrop::clear(hwnd);
             }
             WindowBackgroundAppearance::Blurred => {
-                set_window_composition_attribute(hwnd, Some((0, 0, 0, 0)), 4);
+                crate::fast::backdrop::blur(hwnd);
             }
             WindowBackgroundAppearance::MicaBackdrop => {
                 // DWMSBT_MAINWINDOW => MicaBase
@@ -1670,7 +1669,7 @@ fn dwm_set_window_composition_attribute(hwnd: HWND, backdrop_type: u32) {
     }
 }
 
-fn set_window_composition_attribute(hwnd: HWND, color: Option<Color>, state: u32) {
+pub(crate) fn set_window_composition_attribute(hwnd: HWND, color: Option<Color>, state: u32) {
     let mut version = unsafe { std::mem::zeroed() };
     let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
 
@@ -1750,6 +1749,26 @@ fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
     }
 }
 
+/// Whether the window's contents can reach the screen: it's shown, not
+/// minimized, and not cloaked by DWM, which hides windows on other virtual
+/// desktops without changing their visible state.
+pub(crate) fn is_window_presentable(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && !is_cloaked(hwnd) }
+}
+
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok_and(|()| cloaked != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ClickState, raise_floating_window};
@@ -1774,8 +1793,8 @@ mod tests {
                     w!("STATIC"),
                     w!("GPUI floating window regression"),
                     WS_OVERLAPPEDWINDOW,
-                    CW_USEDEFAULT,
-                    CW_USEDEFAULT,
+                    0,
+                    0,
                     320,
                     200,
                     None,
@@ -1802,12 +1821,30 @@ mod tests {
     fn floating_raise_preserves_focus_and_normal_z_order() -> windows::core::Result<()> {
         let focused = TestWindow::new()?;
         let floating = TestWindow::new()?;
-        let show = SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE;
+        let position_only = SWP_NOMOVE | SWP_NOSIZE;
         // SAFETY: Both top-level windows belong to this test thread.
-        unsafe { SetWindowPos(focused.0, Some(HWND_TOP), 0, 0, 0, 0, show)? };
-        let show_without_focus = show | SWP_NOACTIVATE;
-        // SAFETY: Show the owned HWND below the focused one without taking focus.
         unsafe {
+            SetWindowPos(
+                focused.0,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                position_only | SWP_SHOWWINDOW,
+            )?
+        };
+
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: The HWND is owned by this thread and `placement` has the required length.
+        unsafe { GetWindowPlacement(floating.0, &mut placement)? };
+        placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+        // SAFETY: Use the native placement path, then put the shown window below the focused one.
+        unsafe {
+            SetWindowPlacement(floating.0, &placement)?;
             SetWindowPos(
                 floating.0,
                 Some(HWND_BOTTOM),
@@ -1815,9 +1852,9 @@ mod tests {
                 0,
                 0,
                 0,
-                show_without_focus,
-            )?
-        };
+                position_only | SWP_NOACTIVATE,
+            )?;
+        }
         // SAFETY: Queries keyboard focus for the current thread.
         assert_eq!(unsafe { GetFocus() }, focused.0);
 
