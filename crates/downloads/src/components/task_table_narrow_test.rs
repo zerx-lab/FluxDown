@@ -101,17 +101,17 @@ fn grouped_last_column_lines_up_at_the_right_scroll_limit(cx: &mut gpui::TestApp
         }))
     });
     for width in [440., 600.] {
-        cx.update(|window, _| window.resize(size(px(width), px(260.))));
+        cx.simulate_resize(size(px(width), px(260.)));
         cx.refresh().expect("lay out grouped table");
         cx.refresh().expect("apply viewport width");
         let right = cx.update(|window, cx| {
+            let viewport_width = window.viewport_size().width;
+            assert_eq!(viewport_width, px(width));
             let delegate = host.read(cx).0.read(cx).table_state.read(cx).delegate();
             let scroll = &delegate.grouped_list.horizontal;
             let max = scroll.max_offset().x;
             assert!(max > px(0.), "table must overflow at {width}px");
             scroll.set_offset(point(-max, px(0.)));
-            let viewport_width = window.viewport_size().width;
-            assert_eq!(viewport_width, px(width));
             viewport_width - px(TABLE_TRAILING_GUTTER)
         });
         cx.refresh().expect("draw at the right scroll limit");
