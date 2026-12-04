@@ -124,6 +124,7 @@ fn open_on(cx: &mut App, display_id: Option<DisplayId>) {
         let window_view = cx.new(|cx| {
             AuxiliaryWindowView::new(translator.clone(), TITLE_KEY, view.clone().into(), cx)
                 .resizable(false)
+                .content_paints_panes()
         });
         let root = cx.new(|cx| {
             let root = Root::new(window_view, window, cx);

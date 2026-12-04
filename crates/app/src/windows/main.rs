@@ -53,6 +53,7 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
     WindowRegistry::restore_bounds(RememberedWindow::Main, &mut options, MAIN_WINDOW_SIZE, cx);
 
     let handle = WindowRegistry::open_or_focus(cx, WindowKey::Main, options, move |window, cx| {
+        fluxdown_ui_theme::show_backdrop_image(window, cx);
         let downloads_port = Arc::new(AgentDownloadsPort::new(client.clone()));
         let downloads =
             cx.new(|cx| DownloadView::new(translator.clone(), downloads_port, window, cx));

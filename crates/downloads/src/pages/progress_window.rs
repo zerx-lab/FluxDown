@@ -26,7 +26,7 @@ use fluxdown_ui_components::{
     tooltip_view,
 };
 use fluxdown_ui_i18n::Translator;
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     AnyElement, App, AppContext as _, Context, CursorStyle, DispatchPhase, Entity, EventEmitter,
     ExternalDragPayload, FileDragPaths, FileDropEvent, FontWeight, InteractiveElement as _,
@@ -1249,13 +1249,12 @@ impl ProgressWindowView {
         let tokens = theme.tokens();
         h_flex()
             .flex_none()
-            .mt(tokens.spacing.lg)
             .gap(tokens.spacing.sm)
             .px(tokens.spacing.lg)
             .py(tokens.spacing.md)
             .border_t(theme.extended().stroke.thin)
             .border_color(theme.extended().colors.hairline)
-            .bg(theme.extended().colors.chrome)
+            .bg(theme.pane(Pane::Chrome))
     }
 
     fn render_completed(
@@ -1451,7 +1450,10 @@ fn format_elapsed(seconds: u64) -> String {
 
 impl gpui::Render for ProgressWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let surface = active_theme(cx).tokens().colors.surface;
+        let (surface, footer_gap) = {
+            let theme = active_theme(cx);
+            (theme.pane(Pane::Surface), theme.tokens().spacing.lg)
+        };
         let (content, footer) = match self.row() {
             Some(row) if row.state == TaskState::Completed => {
                 let row = row.clone();
@@ -1474,23 +1476,31 @@ impl gpui::Render for ProgressWindowView {
             Some(_) | None => (div().into_any_element(), div().into_any_element()),
         };
         let navigation = self.render_completion_navigation(cx);
+        // 底栏是独立的 chrome 区域：内容面（含底栏上方的间距）只铺在它上方，半透明时各着色一次。
         v_flex()
             .size_full()
-            .bg(surface)
             .when(
                 completion_drag_tracks_move(std::env::consts::OS, cx.compositor_name()),
                 |view| view.child(Self::watch_drag_end(cx)),
             )
             .child(
-                div()
-                    .id("progress-content")
+                v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
-                    .child(content),
+                    .pb(footer_gap)
+                    .bg(surface)
+                    .child(
+                        div()
+                            .id("progress-content")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .child(content),
+                    )
+                    .when_some(navigation, |view, navigation| view.child(navigation)),
             )
-            .when_some(navigation, |view, navigation| view.child(navigation))
             .child(footer)
     }
 }

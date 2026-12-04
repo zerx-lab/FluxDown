@@ -555,7 +555,7 @@ impl DownloadView {
         let theme = active_theme(cx);
         let tokens = theme.tokens();
         let spacing = tokens.spacing;
-        let surface = tokens.colors.surface;
+        let surface = theme.mask(tokens.colors.surface);
         let foreground = tokens.colors.foreground;
         let text_size = tokens.typography.xs.size;
         let line_height = tokens.typography.xs.line_height;

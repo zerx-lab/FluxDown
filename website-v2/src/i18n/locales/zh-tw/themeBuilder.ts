@@ -201,6 +201,7 @@ export default {
       icon: "圖示",
       density: "密度",
       components: "元件",
+      translucency: "Translucency",
     },
     source: { label: "數值來源", inherit: "繼承", ref: "參考", literal: "值" },
     inherited: (value: string) => `已繼承 · ${value}`,

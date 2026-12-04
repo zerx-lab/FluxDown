@@ -5,7 +5,7 @@ use fluxdown_ui_components::{
     Button, FluxIcon, category_icon, nav_icon_color, sidebar_navigation_button, tabular_numbers,
     tooltip_view,
 };
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     AnyElement, App, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement, Pixels, SharedString, StatefulInteractiveElement as _, Styled,
@@ -1024,7 +1024,7 @@ impl DownloadView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = active_theme(cx);
-        let chrome = theme.extended().colors.chrome;
+        let chrome = theme.pane(Pane::Chrome);
         let spacing = theme.tokens().spacing;
         let mut root = v_flex()
             .size_full()

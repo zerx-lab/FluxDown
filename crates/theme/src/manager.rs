@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    AppearancePreferences, BuiltinThemeId, ComponentTokens, DensityTokens, Diagnostic,
-    ExtendedTokens, ResolveOptions, ResolvedTheme, SemanticThemeTokens, ThemeDocument,
+    AppearancePreferences, BackdropPreferences, BuiltinThemeId, ComponentTokens, DensityTokens,
+    Diagnostic, ExtendedTokens, ResolveOptions, ResolvedTheme, SemanticThemeTokens, ThemeDocument,
     ThemeSelection, resolve_with,
 };
 
@@ -76,6 +76,10 @@ impl ThemeDocuments {
 pub struct FluxThemeState {
     documents: ThemeDocuments,
     appearance: AppearancePreferences,
+    /// 主窗口背景（设备本地偏好；不影响主题解析，只决定各层底色的不透明度与 kit 投影）。
+    pub(crate) backdrop: BackdropPreferences,
+    /// 安装时系统是否为深色外观（半透明时据此估计窗口背后的内容亮度）。
+    dark_backdrop: bool,
     mode: ThemeMode,
     theme: ResolvedTheme,
     diagnostics: Arc<[Diagnostic]>,
@@ -212,8 +216,15 @@ fn reinstall_if_selected(id: &str, cx: &mut App) {
         });
     if selected {
         let documents = selection_documents(&appearance, cx);
-        install(documents, appearance, None, cx);
+        let backdrop = current_backdrop(cx);
+        install(documents, appearance, backdrop, None, cx);
     }
+}
+
+fn current_backdrop(cx: &App) -> BackdropPreferences {
+    cx.try_global::<FluxThemeState>()
+        .map(|state| state.backdrop.clone())
+        .unwrap_or_default()
 }
 
 /// 槽位选择 → 主题文件；未提供的自定义主题回退到该槽位的内置默认主题。
@@ -230,12 +241,19 @@ fn selection_documents(appearance: &AppearancePreferences, cx: &App) -> ThemeDoc
 }
 
 /// 在 `gpui_component::init` 后、创建任何窗口前安装默认主题，并注册把汉字回退链挂到每个
-/// 窗口根节点的 Root 插件。
+/// 窗口根节点、以及同步主窗口背景的 Root 插件。
 pub fn init(cx: &mut App) {
     crate::cjk::register_root_plugin(cx);
+    crate::backdrop::register_root_plugin(cx);
     let appearance = AppearancePreferences::default();
     let documents = selection_documents(&appearance, cx);
-    install(documents, appearance, None, cx);
+    install(
+        documents,
+        appearance,
+        BackdropPreferences::default(),
+        None,
+        cx,
+    );
 }
 
 /// 返回当前完整主题状态。
@@ -262,7 +280,14 @@ pub fn install_document(
             state.appearance.clone()
         });
     appearance.theme_mode = preference;
-    install(ThemeDocuments::single(document), appearance, window, cx);
+    let backdrop = current_backdrop(cx);
+    install(
+        ThemeDocuments::single(document),
+        appearance,
+        backdrop,
+        window,
+        cx,
+    );
 }
 
 /// 应用一组外观选项。主题槽位/强调色未变时沿用当前文件（含通过
@@ -273,27 +298,33 @@ pub fn install_document(
 ///
 /// 不对外公开：外观是偏好的纯投影，只经 [`apply_appearance_preferences`] 修改。界面若绕过偏好
 /// 直接改外观，下一次偏好快照 / 事件回流就会把它改回去。
-fn set_appearance(appearance: AppearancePreferences, window: Option<&mut Window>, cx: &mut App) {
+fn set_appearance(
+    appearance: AppearancePreferences,
+    backdrop: BackdropPreferences,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
     let documents = match cx.try_global::<FluxThemeState>() {
         Some(state) if state.appearance.same_palette(&appearance) => state.documents.clone(),
         _ => selection_documents(&appearance, cx),
     };
-    install(documents, appearance, window, cx);
+    install(documents, appearance, backdrop, window, cx);
 }
 
 /// 偏好快照 → 外观。读取 `appearance.theme_mode` / `appearance.dark_theme` /
 /// `appearance.light_theme` / `appearance.color_scheme` / `appearance.custom_color` /
-/// `ui_scale` / `desktop.font_family` / `desktop.font_size` / `desktop.font_weight`；
-/// 与当前状态一致时不做任何事，可在每次快照/偏好事件上幂等调用。
+/// `ui_scale` / `desktop.font_family` / `desktop.font_size` / `desktop.font_weight` 与
+/// `desktop.backdrop.*`；与当前状态一致时不做任何事，可在每次快照/偏好事件上幂等调用。
 pub fn apply_appearance_preferences(values: &BTreeMap<String, Value>, cx: &mut App) {
     let appearance = AppearancePreferences::from_values(values);
+    let backdrop = BackdropPreferences::from_values(values);
     if cx
         .try_global::<FluxThemeState>()
-        .is_some_and(|state| state.appearance == appearance)
+        .is_some_and(|state| state.appearance == appearance && state.backdrop == backdrop)
     {
         return;
     }
-    set_appearance(appearance, None, cx);
+    set_appearance(appearance, backdrop, None, cx);
 }
 
 /// 系统外观变化时按当前偏好重新解析 `System`；显式亮/暗偏好保持不变。
@@ -301,11 +332,15 @@ pub fn apply_appearance_preferences(values: &BTreeMap<String, Value>, cx: &mut A
 /// 每个窗口都订阅系统外观，同一次变化会回调多次：解析结果与当前模式一致时不重装。
 pub fn sync_system_theme(window: &mut Window, cx: &mut App) {
     let state = active_theme(cx);
-    if state.preference() == ThemePreference::System
-        && ThemePreference::System.resolve(cx) != state.mode
-    {
+    let system_changed = ThemePreference::System.resolve(cx) != state.mode;
+    let follows_system = state.preference() == ThemePreference::System;
+    // 半透明时文字对比度按系统明暗估计窗口背后的内容，系统外观一变就要重算。
+    let backdrop_stale = state.backdrop.is_translucent()
+        && state.dark_backdrop != (ThemePreference::System.resolve(cx) == ThemeMode::Dark);
+    if (follows_system && system_changed) || backdrop_stale {
         let appearance = state.appearance.clone();
-        set_appearance(appearance, Some(window), cx);
+        let backdrop = state.backdrop.clone();
+        set_appearance(appearance, backdrop, Some(window), cx);
     }
 }
 
@@ -313,7 +348,13 @@ pub fn sync_system_theme(window: &mut Window, cx: &mut App) {
 /// 并在脚本改写了 gpui-component / gpui-base 全局主题后恢复 FluxDown 投影。
 pub fn reinstall_current(cx: &mut App) {
     let state = active_theme(cx);
-    install(state.documents.clone(), state.appearance.clone(), None, cx);
+    install(
+        state.documents.clone(),
+        state.appearance.clone(),
+        state.backdrop.clone(),
+        None,
+        cx,
+    );
 }
 
 /// 系统辅助功能「文本大小」倍率（Windows `UISettings.TextScaleFactor`）；由宿主读取后经
@@ -367,6 +408,7 @@ pub fn resolved_token_map(cx: &App) -> BTreeMap<String, Value> {
 fn install(
     documents: ThemeDocuments,
     appearance: AppearancePreferences,
+    backdrop: BackdropPreferences,
     window: Option<&mut Window>,
     cx: &mut App,
 ) {
@@ -409,11 +451,13 @@ fn install(
     let theme_body_size = theme.base.typography.sm.size.as_f32() / appearance.ui_scale();
     let font_scale = appearance.font_scale(theme_body_size) * system_text_scale(cx);
     crate::fonts::fit_text(&mut theme, font_scale, line_ratio);
+    let dark_backdrop = ThemePreference::System.resolve(cx) == ThemeMode::Dark;
+    crate::backdrop::adapt_for_backdrop(&mut theme, &backdrop, dark_backdrop);
     let tokens = &theme.base;
     let extended = &theme.extended;
 
     ComponentTheme::change(mode, None, cx);
-    project_onto_kit(ComponentTheme::global_mut(cx), &theme);
+    project_onto_kit(ComponentTheme::global_mut(cx), &theme, &backdrop);
     ComponentTheme::sync_base(cx);
     {
         let base_theme = gpui_base::Theme::global_mut(cx);
@@ -424,6 +468,8 @@ fn install(
     cx.set_global(FluxThemeState {
         documents,
         appearance,
+        backdrop,
+        dark_backdrop,
         mode,
         theme,
         diagnostics: diagnostics.into(),
@@ -458,7 +504,15 @@ macro_rules! paint {
 /// `ComponentTheme::change` 按库默认主题（primary = neutral-900 / neutral-50）推导全部派生色，
 /// `apply_semantic_tokens` 只覆盖 17 个 Base 色；凡是库控件会读、又应跟随 FluxDown 主题的派生色
 /// 都必须在这里重写，否则停留在库默认的黑 / 白 / 灰。强调色派生取注册表 token，主题文件可覆盖。
-fn project_onto_kit(kit: &mut ComponentTheme, theme: &ResolvedTheme) {
+///
+/// 窗口半透明时，库控件自绘的整块底色（表格、表头、标题栏窗口按钮）取透明，
+/// 由所在区域的半透明底色着色一次；表格整行悬停色也取透明（下载列表本就用内缩的悬停块）。
+fn project_onto_kit(
+    kit: &mut ComponentTheme,
+    theme: &ResolvedTheme,
+    backdrop: &BackdropPreferences,
+) {
+    let translucent = backdrop.is_translucent();
     let tokens = &theme.base;
     let colors = tokens.colors;
     let extended = theme.extended.colors;
@@ -477,12 +531,17 @@ fn project_onto_kit(kit: &mut ComponentTheme, theme: &ResolvedTheme) {
     // 下载列表不画网格：行分隔线与表头竖线都取透明，只靠悬停 / 选中底色
     // 区分行；表头与内容同底色。列宽拖拽柄在悬停表头时仍按 `border` 显示。
     let no_line = colors.surface.opacity(0.);
+    let (table_fill, title_bar_fill, table_hover) = if translucent {
+        (no_line, no_line, no_line)
+    } else {
+        (colors.surface, extended.chrome, extended.row_hover)
+    };
     paint!(
         kit,
         // 对话框、输入框、Root 等取 `background`；FluxDown 的内容面统一是 `surface`
         // （chrome 区由各页显式着色），这里对齐，避免对话框发灰与白色内容区不一致。
         background = colors.surface,
-        title_bar = extended.chrome,
+        title_bar = title_bar_fill,
         title_bar_border = extended.hairline,
         // Sidebar / Settings 侧栏只读 sidebar_* 系列。
         sidebar = colors.surface,
@@ -524,15 +583,25 @@ fn project_onto_kit(kit: &mut ComponentTheme, theme: &ResolvedTheme) {
         slider_thumb = colors.primary_foreground,
         drag_border = extended.drag_border,
         drop_target = extended.drop_target,
-        table = colors.surface,
+        table = table_fill,
         table_active = colors.accent,
         table_active_border = colors.primary,
-        table_even = colors.surface,
-        table_head = colors.surface,
+        table_even = table_fill,
+        table_head = table_fill,
         table_head_foreground = extended.text_tertiary,
-        table_hover = extended.row_hover,
+        table_hover = table_hover,
         table_row_border = no_line,
     );
+    if translucent {
+        // 输入框 / 下拉框 / 默认按钮 / 复选框经 `input_background()` 读 legacy `background`，
+        // 取窗口不透明度；对话框读 `tokens.background`，按内容面层权重取稍实一档，
+        // 叠在遮罩与下层内容上仍能看清对话框内文字。
+        kit.background = colors.surface.opacity(f32::from(backdrop.opacity) / 100.);
+        kit.tokens.background = colors
+            .surface
+            .opacity(backdrop.pane_alpha(theme.translucency.surface))
+            .into();
+    }
 }
 
 /// 向对比方向偏移亮度：亮色变暗、暗色变亮（hover / active 派生）。

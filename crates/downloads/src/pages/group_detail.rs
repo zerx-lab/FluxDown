@@ -8,7 +8,7 @@ use std::{rc::Rc, sync::Arc};
 use fluxdown_protocol::{AgentEvent, AgentSnapshot, DaemonEvent, ServiceEvent, WsServerMsg};
 use fluxdown_ui_components::tabular_numbers;
 use fluxdown_ui_i18n::Translator;
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     App, AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement, SharedString,
     Styled, Window, div, prelude::FluentBuilder as _,
@@ -233,7 +233,7 @@ impl gpui::Render for GroupDetailView {
         v_flex()
             .size_full()
             .min_h_0()
-            .bg(tokens.colors.surface)
+            .bg(theme.nested_pane(Pane::Surface))
             .child(self.render_overview(cx))
             .when_some(self.last_error.clone(), |this, error| {
                 this.child(

@@ -528,6 +528,7 @@ fn open_with(cx: &mut App, context: NewDownloadContext, captures: Vec<PendingCap
             dispatch.provisional = provisional;
             let window_view = cx.new(|cx| {
                 AuxiliaryWindowView::new(translator, keys::NEW_DOWNLOAD, form.into(), cx)
+                    .content_paints_panes()
             });
             cx.new(|cx| Root::new(window_view, window, cx))
         });

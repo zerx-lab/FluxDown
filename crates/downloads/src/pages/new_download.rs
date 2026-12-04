@@ -70,7 +70,7 @@ use fluxdown_ui_components::{
     form_field, input_with_action, option_row, tooltip_view,
 };
 use fluxdown_ui_i18n::Translator;
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     Anchor, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, Entity,
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
@@ -2276,7 +2276,7 @@ impl NewDownloadView {
             .py(tokens.spacing.md)
             .items_center()
             .gap(tokens.spacing.sm)
-            .bg(theme.extended().colors.chrome)
+            .bg(theme.pane(Pane::Chrome))
             .border_t(theme.extended().stroke.thin)
             .border_color(theme.extended().colors.hairline)
             .child(
@@ -2344,22 +2344,22 @@ impl NewDownloadView {
 
 impl Render for NewDownloadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = active_theme(cx).tokens().clone();
+        let surface = active_theme(cx).pane(Pane::Surface);
         if let Some(manifest) = &self.manifest {
             return div().size_full().child(manifest.clone()).into_any_element();
         }
         if self.preview_gate.is_active() {
             return self.render_preview(cx).into_any_element();
         }
+        // 表单区用 surface（白），与设置窗口内容区一致；底栏是独立的 chrome 区域，各着色一次。
         v_flex()
             .size_full()
-            // 表单区用 surface（白），与设置窗口内容区一致。
-            .bg(tokens.colors.surface)
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    .bg(surface)
                     .child(self.height_fit.scroll_probe())
                     // 滚动元素自身被设为 `min_h_full`（撑满槽位），探针必须量内层表单的
                     // 自然高度，否则永远等于槽位高度、窗口不会收缩。

@@ -12,6 +12,7 @@ mod agent_ipc;
 mod app;
 mod app_icon;
 mod assets;
+mod backdrop;
 mod capability_ports;
 mod chrome_layout;
 mod command_palette;

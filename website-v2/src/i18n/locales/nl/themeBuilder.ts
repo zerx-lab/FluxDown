@@ -201,6 +201,7 @@ export default {
       icon: "Pictogram",
       density: "Dichtheid",
       components: "Onderdelen",
+      translucency: "Translucency",
     },
     source: { label: "Waardebron", inherit: "Overnemen", ref: "Ref", literal: "Waarde" },
     inherited: (value: string) => `Overgenomen · ${value}`,

@@ -82,8 +82,10 @@ pub fn open(cx: &mut App) {
             ExtensionsEvent::OpenAccount => crate::activity::open_account(cx),
         })
         .detach();
-        let window_view =
-            cx.new(|cx| AuxiliaryWindowView::new(translator, keys::SETTINGS, settings.into(), cx));
+        let window_view = cx.new(|cx| {
+            AuxiliaryWindowView::new(translator, keys::SETTINGS, settings.into(), cx)
+                .content_paints_panes()
+        });
         let root = cx.new(|cx| Root::new(window_view, window, cx));
         WindowRegistry::persist_bounds(RememberedWindow::Settings, client, &root, window, cx);
         root

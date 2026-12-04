@@ -676,6 +676,7 @@ fn apply_preferences(values: &BTreeMap<String, serde_json::Value>, cx: &mut App)
         log::warn!("failed to load imported theme: {failure}");
     }
     fluxdown_ui_theme::apply_appearance_preferences(values, cx);
+    crate::backdrop::apply_preference(values, cx);
     fluxdown_ui_icon_pack::apply_icon_pack_preference(values, cx);
     {
         let client = Arc::clone(&Desktop::global(cx).client);

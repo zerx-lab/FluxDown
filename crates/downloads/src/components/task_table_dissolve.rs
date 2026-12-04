@@ -25,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Stateful,
@@ -252,7 +252,12 @@ impl DownloadTableDelegate {
             .id(("download-ghost-row", row_ix))
             .h(self.prefs.density.row_height(theme.density()))
             .relative()
-            .child(div().absolute().inset_0().bg(theme.tokens().colors.surface))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.nested_pane(Pane::Surface)),
+            )
     }
 
     /// 替身行的单元格：按快照画出与原行相同的内容（选择列只画文件图标），不挂交互。
@@ -333,16 +338,17 @@ impl Render for DissolveOverlay {
 struct Palette {
     /// 尘埃统一用主题主色，每粒按自身深浅（`Dust::tone`）调透明度。
     dust: Hsla,
-    /// 行底色：遮罩用它抹去前沿身后的内容。
+    /// 行底色：遮罩用它抹去前沿身后的内容（透明模式下已按内容面不透明度减淡）。
     surface: Hsla,
 }
 
 impl Palette {
     fn from_theme(cx: &App) -> Self {
-        let colors = &active_theme(cx).tokens().colors;
+        let theme = active_theme(cx);
+        let colors = &theme.tokens().colors;
         Self {
             dust: colors.primary,
-            surface: colors.surface,
+            surface: theme.mask(colors.surface),
         }
     }
 }

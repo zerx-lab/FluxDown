@@ -13,7 +13,7 @@ use fluxdown_ui_components::{
     CheckState, FluxIcon, check_mark, tabular_numbers, tooltip_view, truncated_text,
 };
 use fluxdown_ui_icon_pack::FileKind;
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Div, Edges, Entity, FocusHandle,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, Modifiers, MouseButton, MouseDownEvent,
@@ -3388,7 +3388,12 @@ impl DownloadTableDelegate {
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(on_click)
-            .child(div().absolute().inset_0().bg(tokens.colors.surface))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.nested_pane(Pane::Surface)),
+            )
             .child(
                 div()
                     .absolute()
@@ -4033,7 +4038,12 @@ impl DownloadTableDelegate {
                 this.opacity(PENDING_DELETE_OPACITY)
             })
             // 覆盖 DataTable 自带的满宽悬浮底色，两种状态共用内缩背景。
-            .child(div().absolute().inset_0().bg(theme.tokens().colors.surface))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.nested_pane(Pane::Surface)),
+            )
             .child(
                 div()
                     .absolute()
@@ -4815,15 +4825,17 @@ fn percent_label(progress: f32) -> SharedString {
     }
 }
 
-/// 操作条不透明底色：与行选中 / 悬停叠色一致，避免半透明盖住「创建时间」等末列文字透出。
+/// 操作条底色：与行选中 / 悬停叠色一致，避免半透明盖住「创建时间」等末列文字透出；
+/// 透明模式下按内容面不透明度减淡（[`FluxThemeState::mask`]）。
 fn row_action_strip_bg(selected: bool, cx: &App) -> Hsla {
     let theme = active_theme(cx);
     let surface = theme.tokens().colors.surface;
-    if selected {
+    let blended = if selected {
         surface.blend(theme.tokens().colors.accent)
     } else {
         surface.blend(theme.extended().colors.row_hover)
-    }
+    };
+    theme.mask(blended)
 }
 
 /// 把已拼好的操作按钮包进贴右缘的悬停浮层（不透明底 + 左侧渐隐）。
@@ -4905,7 +4917,7 @@ pub(crate) fn render_download_table(
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .bg(active_theme(cx).tokens().colors.surface)
+        .bg(active_theme(cx).nested_pane(Pane::Surface))
         .on_mouse_move(note_pointer::<MouseMoveEvent>(table_state, cx))
         .on_scroll(note_pointer::<ScrollEvent>(table_state, cx))
         .capture_any_mouse_down(note_pointer::<MouseDownEvent>(table_state, cx))

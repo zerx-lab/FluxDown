@@ -12,7 +12,8 @@
     "focusRing",
     "icon",
     "density",
-    "components"
+    "components",
+    "translucency"
   ],
   "extends": [
     "builtin:default",
@@ -1921,6 +1922,66 @@
       "modeDependent": false,
       "kitBound": true,
       "scales": true
+    },
+    {
+      "path": "translucency.background",
+      "group": "translucency",
+      "kind": "number",
+      "default": {
+        "kind": "literal",
+        "value": {
+          "dark": 0.4,
+          "light": 0.4
+        }
+      },
+      "range": {
+        "min": 0,
+        "max": 1
+      },
+      "since": 2,
+      "modeDependent": false,
+      "kitBound": false,
+      "scales": false
+    },
+    {
+      "path": "translucency.chrome",
+      "group": "translucency",
+      "kind": "number",
+      "default": {
+        "kind": "literal",
+        "value": {
+          "dark": 0.25,
+          "light": 0.25
+        }
+      },
+      "range": {
+        "min": 0,
+        "max": 1
+      },
+      "since": 2,
+      "modeDependent": false,
+      "kitBound": false,
+      "scales": false
+    },
+    {
+      "path": "translucency.surface",
+      "group": "translucency",
+      "kind": "number",
+      "default": {
+        "kind": "literal",
+        "value": {
+          "dark": 0.55,
+          "light": 0.55
+        }
+      },
+      "range": {
+        "min": 0,
+        "max": 1
+      },
+      "since": 2,
+      "modeDependent": false,
+      "kitBound": false,
+      "scales": false
     }
   ],
   "builtins": {

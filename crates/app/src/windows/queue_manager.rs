@@ -40,6 +40,7 @@ pub fn open(cx: &mut App) {
         attach(&session, &queue_manager, cx);
         let window_view = cx.new(|cx| {
             AuxiliaryWindowView::new(translator, "manageQueueAction", queue_manager.into(), cx)
+                .content_paints_panes()
         });
         let root = cx.new(|cx| Root::new(window_view, window, cx));
         WindowRegistry::persist_bounds(RememberedWindow::QueueManager, client, &root, window, cx);
