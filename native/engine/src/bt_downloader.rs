@@ -282,6 +282,49 @@ fn upload_slots(configured: u32) -> UploadSlots {
     NonZeroU32::new(configured).map_or(UploadSlots::RateBased, UploadSlots::Fixed)
 }
 
+/// DHT 引导节点：上游默认仅 transmissionbt + libtorrent.org（后者在部分网络反复失败），补主流
+/// 路由器保证纯 DHT 磁力（URL 无 tracker）能可靠引导并发现 seed。
+/// 注：router.bitcomet.net 已废弃（bitcomet.net 域名整体指向 127.0.0.1，官方迁移至
+/// bitcomet.com，且无对应 DHT 子域），已移除。
+pub(crate) fn dht_bootstrap_addrs() -> Vec<String> {
+    vec![
+        "router.bittorrent.com:6881".to_string(),
+        "router.utorrent.com:6881".to_string(),
+        "dht.transmissionbt.com:6881".to_string(),
+        "dht.libtorrent.org:25401".to_string(),
+    ]
+}
+
+/// 对端连接参数（桌面会话与离线节点的窗口会话共用）。
+pub(crate) fn peer_connection_options() -> PeerConnectionOptions {
+    PeerConnectionOptions {
+        // Slightly shorter connect timeout — drop unresponsive
+        // peers faster so we can try others sooner.
+        connect_timeout: Some(Duration::from_secs(10)),
+        // Generous read/write timeout to avoid dropping slow
+        // but otherwise healthy peers.
+        read_write_timeout: Some(Duration::from_secs(20)),
+        // 独立握手超时（BT 握手 + MSE 交换）：静默/无响应 peer 10s
+        // 内出局，不占用连接槽位，swarm 启动爬升更快。
+        handshake_timeout: Some(Duration::from_secs(10)),
+        // 出站连接平滑：每秒最多 30 个尝试，避免对劣质 peer 池
+        // 发起连接风暴（78% 无效连接淹没有效连接）。
+        connect_rate: Some(30),
+        ..Default::default()
+    }
+}
+
+/// 失败 peer 激进淘汰：5s 起步、factor 4、封顶 600s、累计 30 分钟出池（上游默认
+/// 10s/6x/3600s/24h）。更快淘汰僵尸 peer 并让短暂失败的好 peer 更快重试。
+pub(crate) fn peer_backoff() -> librqbit::PeerBackoffConfig {
+    librqbit::PeerBackoffConfig {
+        min_delay: Duration::from_secs(5),
+        factor: 4.0,
+        max_delay: Duration::from_secs(600),
+        total_delay: Some(Duration::from_secs(1800)),
+    }
+}
+
 /// `bt_i2p_*` → librqbit 的 I2P 选项；未启用为 `None`。SAM 地址可以是主机名（如 Docker 里的
 /// I2P 路由容器名），建会话时解析一次；解析不出时记日志并关闭 I2P（`.i2p` tracker 会报
 /// 「未启用 I2P」），不影响明网种子。
@@ -521,7 +564,7 @@ fn torrent_is_private(torrent_bytes: &[u8]) -> bool {
 }
 
 /// 磁力链接自带的 tracker（`tr=` 参数，已解码），保持链接内顺序。
-fn magnet_trackers(magnet: &str) -> Vec<String> {
+pub(crate) fn magnet_trackers(magnet: &str) -> Vec<String> {
     url::Url::parse(magnet)
         .map(|url| {
             url.query_pairs()
@@ -956,17 +999,7 @@ impl SharedBtSession {
             // explicit path makes it work on every platform and keeps DHT
             // state next to session.json.
             dht: dht.then(|| librqbit::DhtSessionConfig {
-                // 多节点 bootstrap：上游默认仅 transmissionbt + libtorrent.org
-                // （后者在部分网络反复失败），补主流路由器保证纯 DHT 磁力
-                // （URL 无 tracker）能可靠引导并发现 seed。
-                // 注：router.bitcomet.net 已废弃（bitcomet.net 域名整体指向
-                // 127.0.0.1，官方迁移至 bitcomet.com，且无对应 DHT 子域），已移除。
-                bootstrap_addrs: Some(vec![
-                    "router.bittorrent.com:6881".to_string(),
-                    "router.utorrent.com:6881".to_string(),
-                    "dht.transmissionbt.com:6881".to_string(),
-                    "dht.libtorrent.org:25401".to_string(),
-                ]),
+                bootstrap_addrs: Some(dht_bootstrap_addrs()),
                 persistence: Some(librqbit::dht::DhtPersistenceConfig {
                     config_filename: Some(dht_config_path.clone()),
                     dump_interval: Some(DHT_PERSIST_DUMP_INTERVAL),
@@ -1012,21 +1045,7 @@ impl SharedBtSession {
                 proxy_url: proxy_url.map(str::to_owned),
                 proxy_peer_connections: bt_config.proxy_peers,
                 // Optimised peer connection parameters.
-                peer_opts: Some(PeerConnectionOptions {
-                    // Slightly shorter connect timeout — drop unresponsive
-                    // peers faster so we can try others sooner.
-                    connect_timeout: Some(Duration::from_secs(10)),
-                    // Generous read/write timeout to avoid dropping slow
-                    // but otherwise healthy peers.
-                    read_write_timeout: Some(Duration::from_secs(20)),
-                    // 独立握手超时（BT 握手 + MSE 交换）：静默/无响应 peer 10s
-                    // 内出局，不占用连接槽位，swarm 启动爬升更快。
-                    handshake_timeout: Some(Duration::from_secs(10)),
-                    // 出站连接平滑：每秒最多 30 个尝试，避免对劣质 peer 池
-                    // 发起连接风暴（78% 无效连接淹没有效连接）。
-                    connect_rate: Some(30),
-                    ..Default::default()
-                }),
+                peer_opts: Some(peer_connection_options()),
             }),
             ratelimits: librqbit::limits::LimitsConfig {
                 download_bps,
@@ -1045,15 +1064,7 @@ impl SharedBtSession {
             // DHT/tracker storms when many BT tasks start at once.
             concurrent_init_limit: Some(3),
             mse_mode: bt_config.mse_mode.into(),
-            // 失败 peer 激进淘汰：5s 起步、factor 4、封顶 600s、累计 30 分钟
-            // 出池（上游默认 10s/6x/3600s/24h）。更快淘汰僵尸 peer 并让短暂
-            // 失败的好 peer 更快重试。
-            peer_backoff: Some(librqbit::PeerBackoffConfig {
-                min_delay: Duration::from_secs(5),
-                factor: 4.0,
-                max_delay: Duration::from_secs(600),
-                total_delay: Some(Duration::from_secs(1800)),
-            }),
+            peer_backoff: Some(peer_backoff()),
             // 连接中与已连接共用此上限，见 `BT_PEER_LIMIT`。
             peer_limit: Some(peer_limit),
             global_peer_limit,

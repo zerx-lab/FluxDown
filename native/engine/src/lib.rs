@@ -41,6 +41,9 @@ pub mod bt_task_files;
 /// 已完成 BT 任务的完整性校验（按 piece 表重哈希落盘数据）。
 #[cfg(feature = "bt")]
 pub mod bt_verify;
+/// 离线下载节点的有界窗口 BT 取数（独立会话 + 按上传分片落盘的存储）。仅 `bt-window` feature 下编译。
+#[cfg(feature = "bt-window")]
+pub mod bt_window;
 /// 外部捕获的分类保存目录路由：建任务时选初始目录，完成前按最终文件名复核落点。
 pub mod category_route;
 pub mod cdn;
