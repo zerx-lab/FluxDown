@@ -292,8 +292,13 @@ impl OfflineService {
     }
 
     /// 以捕获原请求为底建任务：来源地址恒取捕获地址（表单看不到 method / body，不能改它），
-    /// 没填任务名时取浏览器定下的文件名。捕获带音频轨时作为分轨来源的音频地址发给云端，由离线
-    /// 节点分别取回两轨。捕获不经插件解析（浏览器已给出最终地址）。
+    /// 没填任务名时取插件解析出的文件名，再没有取浏览器定下的文件名。捕获带音频轨时作为分轨来源的
+    /// 音频地址发给云端，由离线节点分别取回两轨。
+    ///
+    /// 捕获同样先交插件解析：插件页面脚本经扩展交来的捕获可能只是本机插件才认得的任务地址（如账号直链
+    /// 插件的 `https://pan.quark.cn/__accountdl/…`），原样发给云端只会取回站点首页。已带音频轨的捕获
+    /// （浏览器给出的最终分轨地址）与 POST 原请求（插件只按链接解析，换地址会丢掉请求体语义）不解析；
+    /// 没有插件命中时与原先一样按捕获地址建任务。
     async fn create_captured(
         &self,
         mut params: OfflineCreateParams,
@@ -308,16 +313,22 @@ impl OfflineService {
             .filter(|url| !url.is_empty())
             .map(|url| http_source_url(Some(url)))
             .transpose()?;
-        if params.name.is_none() {
-            params.name = task_name(Some(&captured.filename));
-        }
+        let captured_name = task_name(Some(&captured.filename));
         let merged = crate::capture::merge_offline_request(captured, form);
         let url = http_source_url(Some(&merged.url))?;
-        let request = self
-            .source_request(&url, request::SourceContext::from_task_request(merged))
-            .await?;
+        let mut context = request::SourceContext::from_task_request(merged);
         params.source.url = Some(url);
         params.source.audio_url = audio_url;
+        if params.source.audio_url.is_none() && context.is_plain_get() {
+            self.resolve_with_plugins(&mut params, &mut context).await?;
+        }
+        if params.name.is_none() {
+            params.name = captured_name;
+        }
+        let request = match params.source.url.as_deref() {
+            Some(url) => self.source_request(url, context).await?,
+            None => None,
+        };
         self.post_create(&params, request, epoch).await
     }
 

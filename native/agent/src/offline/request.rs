@@ -136,6 +136,11 @@ impl SourceContext {
             http_password: request.http_password,
         }
     }
+
+    /// GET 类请求（没有请求体、方法缺省或按 GET 处理）：只有这种原请求可以换成插件解析出的地址。
+    pub fn is_plain_get(&self) -> bool {
+        self.body.is_none() && matches!(is_post(self.method.as_deref()), Ok(false))
+    }
 }
 
 /// 规范化后的请求上下文，尚未做总量校验。

@@ -799,7 +799,7 @@ async fn captures_are_kept_when_signed_out_and_failed_when_unusable() {
             "audioUrl": "https://v.example.com/audio.m4a"
         })
     );
-    // 捕获的是浏览器给出的最终地址：不再交插件解析。
+    // 带音频轨的捕获是浏览器给出的最终分轨地址：不再交插件解析。
     assert!(
         fixture
             .daemon
@@ -1113,6 +1113,100 @@ async fn explicit_audio_tracks_skip_the_plugin_and_non_http_sources_are_not_reso
         "{}",
         bodies[1]
     );
+}
+
+#[tokio::test]
+async fn plugin_task_captures_are_resolved_before_reaching_the_cloud() {
+    let fixture = Fixture::start(true).await;
+    *fixture.daemon.resolve.lock().unwrap() = Some(Ok(resolved_reply()));
+    // 插件页面脚本经扩展交来的捕获：只有本机插件认得的任务地址。
+    let placeholder = "https://pan.example.com/__accountdl/demo?key=abc";
+    let captures = FakeCaptures::with(
+        "tx-plugin",
+        json!({
+            "url": placeholder,
+            "filename": "demo",
+            "referrer": "https://pan.example.com/s/abc",
+            "cookies": "page=1"
+        }),
+    );
+    let mut params = http_params(placeholder);
+    params.capture_id = Some("tx-plugin".to_owned());
+    let created = fixture.service.create(params, &captures).await.unwrap();
+    assert!(created.created);
+    assert_eq!(captures.settled(), [("tx-plugin".to_owned(), true)]);
+
+    // 交给插件的是捕获的上下文。
+    let asked = fixture
+        .daemon
+        .calls_of(method::DAEMON_PLUGIN_RESOLVE_SOURCE)
+        .await;
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["url"], placeholder);
+    assert_eq!(asked[0]["cookies"], "page=1");
+    assert_eq!(asked[0]["referrer"], "https://pan.example.com/s/abc");
+
+    // 云端拿到解析后的来源与插件给的上下文；插件文件名优先于捕获推出的文件名。
+    let body = fixture.mock.created.lock().unwrap()[0].clone();
+    assert_eq!(body["source"]["url"], "https://cdn.example.com/v.m4s?sig=1");
+    assert_eq!(
+        body["source"]["audioUrl"],
+        "https://cdn.example.com/a.m4s?sig=2"
+    );
+    assert_eq!(body["name"], "Plugin Title.mp4");
+    assert_eq!(body["request"]["headers"]["Cookie"], "sid=plugin-secret");
+
+    // 插件命中但结果离不开本机：拒绝并记 failed，扩展据此回退到本机下载。
+    let mut unsupported = resolved_reply();
+    unsupported["unsupported"] = json!("manifest");
+    *fixture.daemon.resolve.lock().unwrap() = Some(Ok(unsupported));
+    let captures = FakeCaptures::with("tx-folder", json!({ "url": placeholder }));
+    let mut params = http_params(placeholder);
+    params.capture_id = Some("tx-folder".to_owned());
+    let error = fixture.service.create(params, &captures).await.unwrap_err();
+    assert_eq!(error.reason, Some(ErrorReason::OfflineSourceUnsupported));
+    assert_eq!(captures.settled(), [("tx-folder".to_owned(), false)]);
+    assert_eq!(fixture.mock.created.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn unmatched_and_post_captures_keep_the_captured_request() {
+    let fixture = Fixture::start(true).await;
+    // 没有插件命中：按捕获地址与浏览器定下的文件名建任务（与原先一致）。
+    let url = "https://dl.example.com/file.zip";
+    let captures = FakeCaptures::with("tx-1", json!({ "url": url, "filename": "file.zip" }));
+    let mut params = http_params(url);
+    params.capture_id = Some("tx-1".to_owned());
+    fixture.service.create(params, &captures).await.unwrap();
+
+    // POST 原请求不交插件（换地址会丢掉请求体语义），即使有插件会命中。
+    *fixture.daemon.resolve.lock().unwrap() = Some(Ok(resolved_reply()));
+    let captures = FakeCaptures::with(
+        "tx-post",
+        json!({
+            "url": "https://dl.example.com/export",
+            "method": "POST",
+            "body": { "kind": "urlencoded", "raw": "a=1" }
+        }),
+    );
+    let mut params = http_params("https://dl.example.com/export");
+    params.capture_id = Some("tx-post".to_owned());
+    fixture.service.create(params, &captures).await.unwrap();
+
+    let asked = fixture
+        .daemon
+        .calls_of(method::DAEMON_PLUGIN_RESOLVE_SOURCE)
+        .await;
+    assert_eq!(asked.len(), 1, "only the GET capture is offered to plugins");
+    assert_eq!(asked[0]["url"], url);
+    let bodies = fixture.mock.created.lock().unwrap().clone();
+    assert_eq!(bodies[0]["source"], json!({ "kind": "http", "url": url }));
+    assert_eq!(bodies[0]["name"], "file.zip");
+    assert_eq!(
+        bodies[1]["source"],
+        json!({ "kind": "http", "url": "https://dl.example.com/export" })
+    );
+    assert_eq!(bodies[1]["request"]["method"], "POST");
 }
 
 #[tokio::test]
