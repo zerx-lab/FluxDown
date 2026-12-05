@@ -3,7 +3,7 @@ title: 插件 API 参考
 description: 全部入口函数、flux.* 接口、JavaScript 运行环境、运行时限制，以及插件会遇到的错误信息。
 section: plugins
 order: 11
-sourceHash: "94b74ce4549a"
+sourceHash: "6920c60427c6"
 ---
 
 本页列出插件脚本能看到的一切：FluxDown 会调用的入口函数、注入的 `flux` 对象、JavaScript 运行环境、运行时限制，以及开发中会遇到的错误信息。这是一份参考手册；分步教程请看[你的第一个插件](/docs/zh/plugins/your-first-plugin/)、[TypeScript 项目](/docs/zh/plugins/typescript-project/)、[事件钩子指南](/docs/zh/plugins/hooks-guide/)、[账号登录指南](/docs/zh/plugins/auth-guide/)、[订阅源指南](/docs/zh/plugins/subscription-guide/)、[可移植界面指南](/docs/zh/plugins/ui-guide/)和[桌面原生界面指南](/docs/zh/plugins/desktop-ui-guide/)。
@@ -313,6 +313,8 @@ flux.timers.setInterval(() => flux.logger.info("tick"), 60000);
 ### 图片加载（仅视图会话）
 
 可移植视图回调中可用 `ctx.images.load(opts)`，请求会绑定到该视图会话。常驻 `main` 脚本也可调用 `flux.images.load({ session: ctx.session, ...opts })`，其中 `session` 使用视图上下文里的会话 ID。两者都返回 `Promise<string>`，内容为小写的 `flux-image:<uuid>` 资源引用。把它作为图片节点的 `src` 使用即可，和现有 PNG/JPEG/WebP data URI 一样；视图协议传递的仍只是短字符串，不会承载图片字节。原有 data URI 图片行为保持不变。
+
+可选封面建议先检查宿主是否提供 `ctx.images.loadInBackground`。它接受同样的选项和回调 `(src, error)`，其中一个参数是字符串，另一个是 `null`。下载和缩略图处理不占用插件事件队列；在回调中更新状态并调用 `ctx.refresh()`，不要在视图事件中等待该回调。队列满时提交会抛错，视图关闭后不再投递回调。
 
 宿主按净化后 PNG 的内容在同一会话内去重：即使 `cache: false` 或来源缓存过期，相同内容也复用同一个引用。禁用缓存仍会重新校验认证并请求源站；不同会话不共享引用。
 
