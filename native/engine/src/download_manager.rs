@@ -5219,6 +5219,34 @@ impl DownloadManager {
         rx
     }
 
+    /// 提交前把链接解析成最终单个来源（`daemon.plugin.resolveSource`，见
+    /// [`crate::plugin::resolve_source`]）：off-actor、只读，不建任务、不写库。没有插件管理器时
+    /// 立即给出 `Unmatched`。本方法立即返回 receiver，不阻塞调用方 actor。
+    #[cfg(feature = "plugins")]
+    pub fn spawn_resolve_source(
+        &self,
+        request: crate::plugin::resolve_source::SourceResolveRequest,
+    ) -> oneshot::Receiver<crate::plugin::resolve_source::SourceResolveOutcome> {
+        let (tx, rx) = oneshot::channel();
+        let Some(pm) = self.plugin_manager.clone() else {
+            if tx
+                .send(crate::plugin::resolve_source::SourceResolveOutcome::Unmatched)
+                .is_err()
+            {
+                tracing::debug!("resolve source receiver closed");
+            }
+            return rx;
+        };
+        let handle = pm.runtime_handle();
+        handle.spawn(async move {
+            let outcome = crate::plugin::resolve_source::resolve_source(pm, request).await;
+            if tx.send(outcome).is_err() {
+                tracing::debug!("resolve source receiver closed");
+            }
+        });
+        rx
+    }
+
     /// off-actor resolve worker：在插件专用 runtime 上 spawn（禁裸 tokio::spawn），
     /// panic 隔离，无条件回流（交 on_resolve_ready 兜底）。
     #[allow(clippy::too_many_arguments)]
@@ -17986,7 +18014,14 @@ impl DownloadManager {
     ///   另一个文件，含只差几百 KB 的新版本）即清空进度从头下载，见
     ///   `Db::settle_source_change`；大小完全一致时沿用进度（内容是否相同无从判定）。
     ///   不主动切换任务状态——续传或重试由调用方另行触发。
-    pub async fn change_task_url(&mut self, task_id: &str, new_url: &str) -> Result<(), String> {
+    /// - `new_audio_url`：视频 + 音频轨对任务同时换音频地址（与旧地址同协议分类）；只对已有
+    ///   音轨的任务有效，否则 `audio-unsupported`。`None` = 音轨地址不变。
+    pub async fn change_task_url(
+        &mut self,
+        task_id: &str,
+        new_url: &str,
+        new_audio_url: Option<&str>,
+    ) -> Result<(), String> {
         if self.edit_jobs.is_running(task_id) {
             return Err("edit-busy".into());
         }
@@ -18024,10 +18059,38 @@ impl DownloadManager {
         if old_protocol != new_protocol {
             return Err("protocol-mismatch".to_string());
         }
-        if t.url == decoded_new {
+        let new_audio = match new_audio_url.map(str::trim) {
+            None => None,
+            Some("") => return Err("invalid-url".to_string()),
+            Some(audio) => {
+                if task_url_protocol(audio) != Some(old_protocol) {
+                    return Err("protocol-mismatch".to_string());
+                }
+                let current = self
+                    .db
+                    .load_audio_url(task_id)
+                    .await
+                    .map_err(|e| format!("db: {e}"))?
+                    .ok_or_else(|| "audio-unsupported".to_string())?;
+                (current != audio).then(|| audio.to_owned())
+            }
+        };
+        if t.url == decoded_new && new_audio.is_none() {
             return Ok(());
         }
-        if let Err(e) = self.db.update_task_url(task_id, &decoded_new).await {
+        if let Some(audio) = &new_audio
+            && let Err(e) = self.db.save_audio_url(task_id, audio).await
+        {
+            log_info!(
+                "[manager] change_task_url {} audio db error: {}",
+                task_id,
+                e
+            );
+            return Err(format!("db: {e}"));
+        }
+        if t.url != decoded_new
+            && let Err(e) = self.db.update_task_url(task_id, &decoded_new).await
+        {
             log_info!("[manager] change_task_url {} db error: {}", task_id, e);
             return Err(format!("db: {e}"));
         }
@@ -26925,7 +26988,7 @@ mod tests {
         )
         .expect("construct manager");
 
-        mgr.change_task_url("u-paused", "http://example.com/new.bin")
+        mgr.change_task_url("u-paused", "http://example.com/new.bin", None)
             .await
             .expect("change paused task url");
         let t = db
@@ -26938,7 +27001,7 @@ mod tests {
 
         // thunder:// 新地址：落库的是解出的真实地址，且历史错误信息被清空。
         let thunder_url = "thunder://QUFodHRwOi8vZXhhbXBsZS5jb20vZmlsZS56aXBaWg==";
-        mgr.change_task_url("u-error", thunder_url)
+        mgr.change_task_url("u-error", thunder_url, None)
             .await
             .expect("change error task url via thunder link");
         let t = db
@@ -27008,27 +27071,64 @@ mod tests {
         .expect("construct manager");
 
         assert_eq!(
-            mgr.change_task_url("c-done", "http://example.com/new.bin")
+            mgr.change_task_url("c-done", "http://example.com/new.bin", None)
                 .await,
             Err("task-completed".to_string())
         );
         assert_eq!(
-            mgr.change_task_url("c-bt", "http://example.com/new.bin")
+            mgr.change_task_url("c-bt", "http://example.com/new.bin", None)
                 .await,
             Err("bt-unsupported".to_string())
         );
         assert_eq!(
-            mgr.change_task_url("c1", "ftp://example.com/new.bin").await,
+            mgr.change_task_url("c1", "ftp://example.com/new.bin", None)
+                .await,
             Err("protocol-mismatch".to_string())
         );
         assert_eq!(
-            mgr.change_task_url("c1", "  ").await,
+            mgr.change_task_url("c1", "  ", None).await,
             Err("invalid-url".to_string())
         );
         assert_eq!(
-            mgr.change_task_url("ghost", "http://example.com/new.bin")
+            mgr.change_task_url("ghost", "http://example.com/new.bin", None)
                 .await,
             Err("not-found".to_string())
+        );
+        // 音轨地址：只对已有音轨的任务有效，且须与旧地址同协议分类。
+        assert_eq!(
+            mgr.change_task_url(
+                "c1",
+                "http://example.com/file.bin",
+                Some("http://example.com/a2.m4a")
+            )
+            .await,
+            Err("audio-unsupported".to_string())
+        );
+        db.save_audio_url("c1", "http://example.com/a1.m4a")
+            .await
+            .expect("save audio");
+        assert_eq!(
+            mgr.change_task_url(
+                "c1",
+                "http://example.com/file.bin",
+                Some("ftp://example.com/a2.m4a")
+            )
+            .await,
+            Err("protocol-mismatch".to_string())
+        );
+        // 视频地址不变、只换音轨：写入新音轨地址。
+        assert_eq!(
+            mgr.change_task_url(
+                "c1",
+                "http://example.com/file.bin",
+                Some(" http://example.com/a2.m4a ")
+            )
+            .await,
+            Ok(())
+        );
+        assert_eq!(
+            db.load_audio_url("c1").await.expect("load audio"),
+            Some("http://example.com/a2.m4a".to_string())
         );
         mgr.active_tasks.insert(
             "c1".to_string(),
@@ -27042,7 +27142,7 @@ mod tests {
             },
         );
         assert_eq!(
-            mgr.change_task_url("c1", "http://example.com/new.bin")
+            mgr.change_task_url("c1", "http://example.com/new.bin", None)
                 .await,
             Err("task-active".to_string())
         );

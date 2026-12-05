@@ -118,6 +118,7 @@ export type ErrorReason =
   | 'offlineDeliveryUnavailable'
   | 'offlineContentBlocked'
   | 'offlineNotReady'
+  | 'offlineSourceUnsupported'
   | 'subscriptionConflict'
   | 'syncInvalidHeaders'
   | 'syncCredentialRequired'

@@ -149,6 +149,7 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         | ErrorReason::OfflineDisabled
         | ErrorReason::OfflineQuotaExceeded
         | ErrorReason::OfflineSourceInvalid
+        | ErrorReason::OfflineSourceUnsupported
         | ErrorReason::OfflineDeliveryUnavailable
         | ErrorReason::OfflineContentBlocked
         | ErrorReason::OfflineNotReady

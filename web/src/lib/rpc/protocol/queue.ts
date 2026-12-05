@@ -171,3 +171,26 @@ export interface ResolvePreviewResponse {
   /** Root metadata shared by all preview items. */
   archiveMetadata?: ArchiveMetadataDto;
 }
+
+/** `daemon.plugin.resolveSource` 无法交给本机以外下载方的原因；`unknown` 为本端不认识的原因。 */
+export type ResolveSourceUnsupported = 'manifest' | 'ephemeral' | 'request' | 'segmented' | 'unknown';
+
+/**
+ * `daemon.plugin.resolveSource`（参数同 `ResolvePreviewRequest`）：按无人值守规则选插件把链接解析成最终单个来源。
+ * `matched=false` = 没有插件处理；`error` 非空 = 解析失败；`unsupported` 非空 = 结果不能脱离本机使用。
+ */
+export interface ResolveSourceResponse {
+  matched: boolean;
+  pluginId?: string;
+  url?: string;
+  audioUrl?: string | null;
+  fileName?: string | null;
+  totalBytes?: number | null;
+  /** 以下取源上下文全是凭据，不进日志。 */
+  cookies?: string;
+  referrer?: string;
+  userAgent?: string;
+  headers?: Record<string, string>;
+  unsupported?: ResolveSourceUnsupported | null;
+  error?: string;
+}

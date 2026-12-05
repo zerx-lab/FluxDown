@@ -226,6 +226,9 @@ pub enum ErrorReason {
     OfflineContentBlocked,
     /// 离线下载：任务尚未完成或文件尚未归档，还不能取回。
     OfflineNotReady,
+    /// 离线下载：来源需要云端不具备的能力（HLS / DASH 分段流媒体、插件给出的一次性链接或
+    /// 多文件清单、插件改写了请求方法等），只能用本机下载。
+    OfflineSourceUnsupported,
     /// 云同步补填：请求头格式不正确（须为「名称: 值」行或字符串值的 JSON 对象）。
     SyncInvalidHeaders,
     /// 云同步补填：缺少必填的凭据，`field` 为缺少的字段名。

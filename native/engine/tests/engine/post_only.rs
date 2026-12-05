@@ -461,7 +461,7 @@ async fn changing_the_url_of_a_post_task_downloads_the_new_link_with_get() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     h.engine
         .manager
-        .change_task_url(&task_id, &format!("http://{}{PLAIN_PATH}", h.addr))
+        .change_task_url(&task_id, &format!("http://{}{PLAIN_PATH}", h.addr), None)
         .await
         .expect("change url");
     h.clear_requests();

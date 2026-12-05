@@ -471,9 +471,13 @@ impl DaemonService {
             method::DAEMON_TASK_CHANGE_URL => {
                 let params = parse_params::<fluxdown_protocol::ChangeTaskUrlParams>(params)?;
                 self.demo_guard(&params.url)?;
+                if let Some(audio_url) = &params.audio_url {
+                    self.demo_guard(audio_url)?;
+                }
                 self.execute_unit(ActorOperation::ChangeTaskUrl {
                     task_id: params.task_id,
                     url: params.url,
+                    audio_url: params.audio_url,
                 })
                 .await
             }
@@ -778,6 +782,35 @@ impl DaemonService {
                 {
                     let _ = request;
                     Err(unsupported_error("resolve preview requires plugins"))
+                }
+            }
+            method::DAEMON_PLUGIN_RESOLVE_SOURCE => {
+                let request = parse_params::<fluxdown_protocol::ResolvePreviewRequest>(params)?;
+                #[cfg(feature = "plugins")]
+                {
+                    let request = fluxdown_engine::plugin::resolve_source::SourceResolveRequest {
+                        url: request.url,
+                        cookies: request.cookies,
+                        referrer: request.referrer,
+                        user_agent: request.user_agent,
+                        extra_headers: request.extra_headers,
+                    };
+                    match self
+                        .actor
+                        .execute(ActorOperation::ResolveSource(request))
+                        .await
+                    {
+                        Ok(ActorResult::ResolveSource(outcome)) => {
+                            to_value(resolve_source_response(outcome))
+                        }
+                        Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                        Err(error) => Err(actor_error(error)),
+                    }
+                }
+                #[cfg(not(feature = "plugins"))]
+                {
+                    let _ = request;
+                    Err(unsupported_error("resolve source requires plugins"))
                 }
             }
             method::DAEMON_GROUP_CREATE => {
@@ -2778,6 +2811,52 @@ impl DaemonService {
             dirs,
             denied,
         })
+    }
+}
+
+#[cfg(feature = "plugins")]
+fn resolve_source_response(
+    outcome: fluxdown_engine::plugin::resolve_source::SourceResolveOutcome,
+) -> fluxdown_protocol::ResolveSourceResponse {
+    use fluxdown_engine::plugin::resolve_source::{SourceResolveOutcome, Unsupported};
+    use fluxdown_protocol::{ResolveSourceResponse, ResolveSourceUnsupported};
+    match outcome {
+        SourceResolveOutcome::Unmatched => ResolveSourceResponse::default(),
+        SourceResolveOutcome::Resolved { plugin_id, source } => ResolveSourceResponse {
+            matched: true,
+            plugin_id,
+            url: source.url,
+            audio_url: source.audio_url,
+            file_name: source.file_name,
+            total_bytes: source.total_bytes,
+            cookies: source.cookies,
+            referrer: source.referrer,
+            user_agent: source.user_agent,
+            headers: source.headers,
+            unsupported: None,
+            error: String::new(),
+        },
+        SourceResolveOutcome::Unsupported { plugin_id, reason } => ResolveSourceResponse {
+            matched: true,
+            plugin_id,
+            unsupported: Some(match reason {
+                Unsupported::Manifest => ResolveSourceUnsupported::Manifest,
+                Unsupported::Ephemeral => ResolveSourceUnsupported::Ephemeral,
+                Unsupported::Request => ResolveSourceUnsupported::Request,
+                Unsupported::Segmented => ResolveSourceUnsupported::Segmented,
+            }),
+            ..ResolveSourceResponse::default()
+        },
+        SourceResolveOutcome::Failed { plugin_id, error } => ResolveSourceResponse {
+            matched: true,
+            plugin_id,
+            error: if error.is_empty() {
+                "plugin resolve failed".to_owned()
+            } else {
+                error
+            },
+            ..ResolveSourceResponse::default()
+        },
     }
 }
 

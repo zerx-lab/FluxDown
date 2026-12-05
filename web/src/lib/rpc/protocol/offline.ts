@@ -10,6 +10,8 @@ export interface OfflineSourceDto {
   kind: OfflineSourceKind;
   url?: string | null;
   torrentBase64?: string | null;
+  /** 视频 + 音频分轨来源的音频地址（只对 `http` 有效，只在新建时发送）。 */
+  audioUrl?: string | null;
 }
 
 /** 离线任务阶段；`unknown` 按进行中展示。 */
@@ -73,6 +75,12 @@ export interface OfflineTaskDto {
   expiresAt?: string | null;
   /** 云端最近一次刷新进度的时间（RFC 3339），用相邻两次的 bytesDone 估算速度；旧云端不发送。 */
   updatedAt?: string | null;
+  /** 已开始的取源次数（含正在进行的这次）；大于 1 = 之前失败过，`error` 为上次失败原因。 */
+  attempts?: number;
+  /** 排队等待重试的时刻（RFC 3339），只在 `queued` 的失败退避期出现。 */
+  retryAt?: string | null;
+  /** 视频 + 音频分轨任务：0 号文件为视频、1 号为音频，一起取回时本机合成一个文件。 */
+  trackPair?: boolean;
 }
 
 /** `agent.offline.quota`；未登录时 `signedIn=false`。 */

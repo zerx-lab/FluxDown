@@ -152,6 +152,7 @@ export const METHOD = {
   DAEMON_PLUGIN_VIEW_SET_LOCALE: 'daemon.plugin.view.setLocale',
   DAEMON_PLUGIN_COMMAND: 'daemon.plugin.command',
   DAEMON_PLUGIN_INVOKE: 'daemon.plugin.invoke',
+  DAEMON_PLUGIN_RESOLVE_SOURCE: 'daemon.plugin.resolveSource',
   DAEMON_PLUGIN_PAGE_INVOKE: 'daemon.plugin.pageInvoke',
   DAEMON_COMPONENT_GET: 'daemon.component.get',
   DAEMON_COMPONENT_LIST_VERSIONS: 'daemon.component.listVersions',

@@ -140,6 +140,7 @@ object HostMethod {
     const val daemonPluginViewKeepalive = "daemon.plugin.view.keepalive"
     const val daemonPluginCommand = "daemon.plugin.command"
     const val daemonPluginInvoke = "daemon.plugin.invoke"
+    const val daemonPluginResolveSource = "daemon.plugin.resolveSource"
     const val daemonPluginPageInvoke = "daemon.plugin.pageInvoke"
     const val daemonComponentGet = "daemon.component.get"
     const val daemonComponentListVersions = "daemon.component.listVersions"

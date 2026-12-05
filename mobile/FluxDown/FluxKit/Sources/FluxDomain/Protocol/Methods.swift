@@ -142,6 +142,7 @@ public enum HostMethod {
     public static let daemonPluginViewKeepalive = "daemon.plugin.view.keepalive"
     public static let daemonPluginCommand = "daemon.plugin.command"
     public static let daemonPluginInvoke = "daemon.plugin.invoke"
+    public static let daemonPluginResolveSource = "daemon.plugin.resolveSource"
     public static let daemonPluginPageInvoke = "daemon.plugin.pageInvoke"
     public static let daemonComponentGet = "daemon.component.get"
     public static let daemonComponentListVersions = "daemon.component.listVersions"

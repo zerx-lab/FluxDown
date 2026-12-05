@@ -39,6 +39,10 @@ pub struct OfflineSourceDto {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub torrent_base64: Option<String>,
+    /// 视频 + 音频分轨来源的音频地址（只对 `http` 有效）：云端把两条轨分别取回为任务的 0 号
+    /// （视频）与 1 号（音频）文件，取回本机时合成一个文件。只在新建时发送，任务视图不回显。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_url: Option<String>,
 }
 
 /// 离线任务阶段。
@@ -142,6 +146,15 @@ pub struct OfflineTaskDto {
     /// 两次的 `bytesDone` / `updatedAt` 估算速度；旧云端不发送。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// 已开始的取源次数（含正在进行的这次）；大于 1 = 之前的尝试失败过，`error` 为上次失败原因。
+    #[serde(default)]
+    pub attempts: u32,
+    /// 排队等待重试的时刻（RFC 3339）：只在 `queued` 且处于失败后的退避期时出现。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<String>,
+    /// 视频 + 音频分轨任务：0 号文件为视频、1 号文件为音频，一起取回时本机合成一个文件。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub track_pair: bool,
 }
 
 /// `agent.offline.quota`：本账号的离线下载额度。
@@ -329,6 +342,7 @@ mod tests {
                 kind: OfflineSourceKind::Torrent,
                 url: None,
                 torrent_base64: Some("ZA==".to_string()),
+                audio_url: None,
             },
             name: None,
             request: None,
