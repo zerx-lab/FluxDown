@@ -25,7 +25,7 @@ export const legal = defineMessages("legal", {
       },
       eyebrow: "Legal · Privacy",
       title: "Privacy <em>Policy</em>",
-      updated: "December 4, 2026",
+      updated: "December 5, 2026",
       intro:
         'FluxDown ("we", "our", or "the software") is committed to protecting your privacy. This Privacy Policy explains what information we collect, what we do not collect, and how your data is handled when you use the FluxDown desktop application, the FluxDown mobile apps for iOS and Android, the browser extension, the optional FluxDown account, and this website.',
       sections: [
@@ -102,6 +102,7 @@ export const legal = defineMessages("legal", {
           body: "Cloud offline download lets FluxDown's servers (FluxCloud) download a link, magnet link or torrent for you and keep the result so you can fetch it to your devices later. <strong>It only runs when you are signed in and create an offline task yourself</strong>; nothing is sent otherwise. It is a service you ask for, not telemetry. When you use it, we process:",
           items: [
             "<strong>What you submit:</strong> the download link, magnet link or torrent file and the optional task name. They are stored with your account so the task can be carried out, shown to you and cleaned up. Your tasks, their sources and their files are only visible to your own account; another account can never list, open, fetch or delete them.",
+            "<strong>Request details for HTTP links:</strong> when a link only downloads with your browser session or a login (for example a link captured by the browser extension, or one you created with a cookie, custom request headers or an HTTP username and password), the app sends those details together with the link: cookies, request headers (such as User-Agent and Referer), the HTTP login, and for form downloads the request method and body. If you saved an HTTP login for that site in the app, it is included as well. FluxCloud stores these details encrypted, hands them only to the server that downloads your task, and deletes them as soon as the task finishes, fails or is deleted. They never appear in task lists, logs or the records below, and a task that carries such details is never reused for another user's task nor served from one.",
             "<strong>Downloaded files:</strong> the files are downloaded by servers we rent from our cloud provider (Alibaba Cloud), stored in our cloud storage and delivered to your devices through short-lived signed addresses (about 15 minutes) over our download domains and CDN. Files are kept for the retention period of your plan (7 days if your plan does not set one) and are removed when the task expires or when you delete it. When identical content has already been stored for another task, it is stored only once and your task finishes immediately; the other user never sees your task, your link or your task name.",
             "<strong>Fetching to your device:</strong> the app asks FluxCloud for a download address for each file and downloads it like a normal download. The app remembers which local download belongs to which offline file so that it can request a new address automatically when one expires; this mapping stays on your device.",
             "<strong>Records:</strong> to prevent abuse and to meet legal obligations, we keep a log of offline download events (task created, finished, failed, deleted, download address issued) with your account, the source identifier, the IP address and the device the request came from. This log is kept for 180 days by default and then deleted.",
@@ -393,7 +394,7 @@ export const legal = defineMessages("legal", {
       },
       eyebrow: "法律 · 隐私",
       title: "隐私<em>政策</em>",
-      updated: "2026 年 12 月 4 日",
+      updated: "2026 年 12 月 5 日",
       intro:
         "FluxDown（以下简称「我们」或「本软件」）致力于保护您的隐私。本隐私政策说明了当您使用 FluxDown 桌面应用、iOS 与 Android 移动应用、浏览器扩展、可选的 FluxDown 账户和本网站时，我们收集哪些信息、不收集哪些信息以及如何处理您的数据。",
       sections: [
@@ -470,6 +471,7 @@ export const legal = defineMessages("legal", {
           body: "云端离线下载由 FluxDown 服务器（FluxCloud）替您下载链接、磁力链接或种子，并保存结果，方便您稍后取回到自己的设备。<strong>只有在您登录后亲自创建离线任务时才会运行</strong>，否则不会发送任何内容。这是您主动使用的服务，不属于遥测。使用时，我们会处理：",
           items: [
             "<strong>您提交的内容：</strong>下载链接、磁力链接或种子文件，以及可选的任务名称。这些内容随您的账户保存，用于执行任务、向您展示进度和到期清理。您的任务、来源与文件只对您自己的账户可见，其他账户无法列出、查看、取回或删除。",
+            "<strong>HTTP 链接的请求信息：</strong>链接需要您的浏览器会话或登录才能下载时（例如浏览器扩展捕获的链接，或您新建时填写了 Cookie、自定义请求头、HTTP 用户名和密码的链接），应用会把这些信息随链接一起发送：Cookie、请求头（如 User-Agent、Referer）、HTTP 登录信息，表单下载还包括请求方法与请求体。若您在应用中为该站点保存过 HTTP 登录信息，也会一并发送。FluxCloud 加密保存这些信息，只交给替您下载该任务的服务器，任务完成、失败或被删除后立即删除。它们不会出现在任务列表、日志与下文的记录中；带有这些信息的任务既不会被其他用户的任务复用，也不会复用其他用户的任务。",
             "<strong>下载的文件：</strong>文件由我们向云服务商（阿里云）租用的服务器下载，存放在我们的云存储中，并通过短期签名地址（约 15 分钟有效）经我们的下载域名与 CDN 交付到您的设备。文件按您套餐的保留期保存（套餐未设置时为 7 天），任务到期或被您删除后清理。若相同内容已为其他任务保存过，只保存一份，您的任务会立即完成；其他用户看不到您的任务、链接或任务名称。",
             "<strong>取回到设备：</strong>应用为每个文件向 FluxCloud 申请下载地址，再像普通下载一样下载。应用会记住哪个本机下载对应哪个离线文件，以便地址过期时自动申请新地址；这份对应关系只保存在您的设备上。",
             "<strong>记录：</strong>为防止滥用并履行法律义务，我们会记录离线下载事件（创建、完成、失败、删除任务，签发下载地址），包含您的账户、来源标识、发起请求的 IP 地址与设备。该记录默认保留 180 天后删除。",

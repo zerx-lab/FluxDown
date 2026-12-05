@@ -105,6 +105,7 @@ export default {
           "ローカルネットワークへのアクセスは、追加またはペアリングしたFluxDownホスト（お使いのパソコン、NAS、またはサーバー）を検出し、接続するためだけに使用されます。ご自身のホストとの接続は、当社のサーバー経由ではなく、直接行われます。",
           "Face ID／Touch IDは、アクセスキーを保護するためにデバイス上でのみ使用されます。生体認証データは決してデバイス外に流出することもなく、当社が利用することもありません。",
           "完了または失敗したダウンロードに関する通知は、お使いのデバイス上でローカルに生成されます。",
+          "<strong>Records:</strong> to prevent abuse and to meet legal obligations, we keep a log of offline download events (task created, finished, failed, deleted, download address issued) with your account, the source identifier, the IP address and the device the request came from. This log is kept for 180 days by default and then deleted.",
           "<strong>Content rules:</strong> sources and files can be checked against content rules maintained by our administrators. Content that violates our terms or the law can be blocked, which stops the task and prevents the files from being fetched; administrators can review the records above when investigating abuse.",
           "<strong>Your control:</strong> you can delete an offline task at any time in the app; this cancels it if it is still running and releases its storage. Files you have already fetched to your device are not affected.",
         ],

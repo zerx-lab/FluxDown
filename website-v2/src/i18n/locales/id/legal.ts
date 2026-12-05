@@ -105,6 +105,7 @@ export default {
           "Akses jaringan lokal hanya digunakan untuk menemukan dan terhubung ke host FluxDown (komputer, NAS, atau server Anda) yang Anda tambahkan atau pasangkan. Koneksi ke host milik Anda langsung menuju host tersebut, bukan melalui server kami.",
           "Face ID / Touch ID hanya digunakan di perangkat Anda untuk melindungi kunci akses; data biometrik tidak pernah meninggalkan perangkat Anda dan tidak pernah tersedia bagi kami.",
           "Notifikasi tentang unduhan yang selesai atau gagal dibuat secara lokal di perangkat Anda.",
+          "<strong>Records:</strong> to prevent abuse and to meet legal obligations, we keep a log of offline download events (task created, finished, failed, deleted, download address issued) with your account, the source identifier, the IP address and the device the request came from. This log is kept for 180 days by default and then deleted.",
           "<strong>Content rules:</strong> sources and files can be checked against content rules maintained by our administrators. Content that violates our terms or the law can be blocked, which stops the task and prevents the files from being fetched; administrators can review the records above when investigating abuse.",
           "<strong>Your control:</strong> you can delete an offline task at any time in the app; this cancels it if it is still running and releases its storage. Files you have already fetched to your device are not affected.",
         ],

@@ -105,6 +105,7 @@ export default {
           "Yerel ağ erişimi yalnızca eklediğiniz veya eşleştirdiğiniz FluxDown ana bilgisayarlarına (bilgisayarınız, NAS veya sunucunuz) bağlanmak ve onları keşfetmek için kullanılır. Kendi ana bilgisayarlarınıza yapılan Bağlantılar doğrudan onlara gider, bizim sunucularımız üzerinden değil.",
           "Face ID / Touch ID, erişim anahtarlarını korumak için yalnızca cihazınızda kullanılır; biyometrik veriler asla cihazınızdan dışarı çıkmaz ve bize hiçbir şekilde ulaşmaz.",
           "Tamamlanan veya başarısız olan indirmelerle ilgili bildirimler cihazınızda yerel olarak oluşturulur.",
+          "<strong>Records:</strong> to prevent abuse and to meet legal obligations, we keep a log of offline download events (task created, finished, failed, deleted, download address issued) with your account, the source identifier, the IP address and the device the request came from. This log is kept for 180 days by default and then deleted.",
           "<strong>Content rules:</strong> sources and files can be checked against content rules maintained by our administrators. Content that violates our terms or the law can be blocked, which stops the task and prevents the files from being fetched; administrators can review the records above when investigating abuse.",
           "<strong>Your control:</strong> you can delete an offline task at any time in the app; this cancels it if it is still running and releases its storage. Files you have already fetched to your device are not affected.",
         ],

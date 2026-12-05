@@ -105,6 +105,7 @@ export default {
           "Truy cập mạng cục bộ chỉ được sử dụng để phát hiện và kết nối với các máy chủ FluxDown (máy tính, NAS hoặc máy chủ) mà bạn thêm hoặc ghép nối. Kết nối với các máy chủ của riêng bạn được thực hiện trực tiếp, không qua máy chủ của chúng tôi.",
           "Face ID / Touch ID chỉ được sử dụng trên thiết bị để bảo vệ các khóa truy cập; dữ liệu sinh trắc học không bao giờ rời khỏi thiết bị của bạn và cũng không bao giờ đến tay chúng tôi.",
           "Thông báo về các tải xuống đã hoàn tất hoặc thất bại được tạo cục bộ trên thiết bị của bạn.",
+          "<strong>Records:</strong> to prevent abuse and to meet legal obligations, we keep a log of offline download events (task created, finished, failed, deleted, download address issued) with your account, the source identifier, the IP address and the device the request came from. This log is kept for 180 days by default and then deleted.",
           "<strong>Content rules:</strong> sources and files can be checked against content rules maintained by our administrators. Content that violates our terms or the law can be blocked, which stops the task and prevents the files from being fetched; administrators can review the records above when investigating abuse.",
           "<strong>Your control:</strong> you can delete an offline task at any time in the app; this cancels it if it is still running and releases its storage. Files you have already fetched to your device are not affected.",
         ],

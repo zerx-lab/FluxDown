@@ -105,6 +105,7 @@ export default {
           "本機網路存取權限僅用於發現並連線到您新增或配對的 FluxDown 主機（您的電腦、NAS 或伺服器）。與您自有主機的連線會直接連至該主機，而不經過我們的伺服器。",
           "Face ID／Touch ID 僅在裝置上用於保護存取金鑰；生物辨識資料絕不會離開您的裝置，也絕不會提供給我們。",
           "已完成或下載失敗的通知會在您的裝置上本地產生。",
+          "<strong>Records:</strong> to prevent abuse and to meet legal obligations, we keep a log of offline download events (task created, finished, failed, deleted, download address issued) with your account, the source identifier, the IP address and the device the request came from. This log is kept for 180 days by default and then deleted.",
           "<strong>Content rules:</strong> sources and files can be checked against content rules maintained by our administrators. Content that violates our terms or the law can be blocked, which stops the task and prevents the files from being fetched; administrators can review the records above when investigating abuse.",
           "<strong>Your control:</strong> you can delete an offline task at any time in the app; this cancels it if it is still running and releases its storage. Files you have already fetched to your device are not affected.",
         ],
