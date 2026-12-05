@@ -1608,6 +1608,7 @@ impl CloudError {
             Some("offline_disabled") => Some(ErrorReason::OfflineDisabled),
             Some("offline_quota_exceeded") => Some(ErrorReason::OfflineQuotaExceeded),
             Some("offline_source_invalid") => Some(ErrorReason::OfflineSourceInvalid),
+            Some("offline_source_unsupported") => Some(ErrorReason::OfflineSourceUnsupported),
             Some("offline_delivery_unavailable") => Some(ErrorReason::OfflineDeliveryUnavailable),
             Some("offline_content_blocked") => Some(ErrorReason::OfflineContentBlocked),
             Some("offline_not_ready") => Some(ErrorReason::OfflineNotReady),
@@ -1640,7 +1641,8 @@ impl CloudError {
                 | ErrorReason::ReferralAlreadyUsed
                 | ErrorReason::ReferralPlanExcluded
                 | ErrorReason::CloudThemeInvalid
-                | ErrorReason::OfflineSourceInvalid,
+                | ErrorReason::OfflineSourceInvalid
+                | ErrorReason::OfflineSourceUnsupported,
             ) => (ApplicationErrorCode::InvalidArgument, false),
             Some(ErrorReason::RateLimited) => (ApplicationErrorCode::Unavailable, true),
             Some(
@@ -3358,6 +3360,12 @@ mod tests {
                 422,
                 "offline_source_invalid",
                 ErrorReason::OfflineSourceInvalid,
+                ApplicationErrorCode::InvalidArgument,
+            ),
+            (
+                422,
+                "offline_source_unsupported",
+                ErrorReason::OfflineSourceUnsupported,
                 ApplicationErrorCode::InvalidArgument,
             ),
             (

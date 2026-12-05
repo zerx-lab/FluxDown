@@ -199,6 +199,7 @@ impl ApiHost for AgentApiHost {
                 Some(ChangeTaskUrlParams {
                     task_id: task_id.to_owned(),
                     url: url.to_owned(),
+                    audio_url: None,
                 }),
             )
             .await

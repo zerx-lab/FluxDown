@@ -8,6 +8,8 @@
 //! - 云端返回的地址与请求头也做校验：只接受 https（自建 http 端点时允许 http）与 `X-` 自定义头。
 //! - http 来源的取源请求上下文（Cookie / 请求头 / HTTP Basic / 请求体，见 [`request`]）只随建任务
 //!   发给 FluxCloud（云端加密保存、只交给取源的离线节点、任务结束即删），不回传客户端、不进日志。
+//! - 提交前的来源识别（[`resolve`]）：插件解析返回的 Cookie / 请求头同属取源请求上下文，规则同上；
+//!   HLS / DASH 分段流与插件无法脱离本机的结果在本机拒绝，不发往云端。
 
 mod cloud;
 #[cfg(test)]
@@ -15,6 +17,7 @@ mod flow_tests;
 mod paths;
 mod renew;
 mod request;
+mod resolve;
 #[cfg(test)]
 mod tests;
 
@@ -27,10 +30,10 @@ use base64::Engine as _;
 use fluxdown_protocol::{
     AgentEvent, ApplicationErrorCode, ChangeTaskUrlParams, CreateGroupResponse, CreateTaskRequest,
     DaemonCreateTaskParams, DaemonEvent, DownloadRequest, ErrorReason, GroupItemRequest,
-    OfflineCreateParams, OfflineCreateResultDto, OfflineFetchParams, OfflineFetchResultDto,
-    OfflineHttpRequestDto, OfflineListParams, OfflinePhase, OfflineQuotaDto, OfflineSourceKind,
-    OfflineTaskDto, OfflineTaskPageDto, RpcErrorData, ServiceEvent, SiteAuthCredentialDto,
-    WsServerMsg, method,
+    METHOD_NOT_FOUND_CODE, OfflineCreateParams, OfflineCreateResultDto, OfflineFetchParams,
+    OfflineFetchResultDto, OfflineHttpRequestDto, OfflineListParams, OfflinePhase, OfflineQuotaDto,
+    OfflineSourceKind, OfflineTaskDto, OfflineTaskPageDto, ResolvePreviewRequest,
+    ResolveSourceResponse, RpcErrorData, ServiceEvent, SiteAuthCredentialDto, WsServerMsg, method,
 };
 use reqwest::Method;
 use serde::Serialize;
@@ -56,6 +59,12 @@ impl OfflineDaemon for DaemonClient {
         self.call_detailed::<Value, Value>(method, Some(params))
             .await
             .map_err(|error| {
+                // 对端不认识这个方法（旧版 daemon）：协议级错误不带应用错误详情，归一为
+                // `Unsupported`，调用方据此回退。
+                if error.code == METHOD_NOT_FOUND_CODE && error.data.is_none() {
+                    tracing::debug!(method, "offline daemon method not supported");
+                    return RpcErrorData::new(ApplicationErrorCode::Unsupported, false);
+                }
                 tracing::warn!(method, code = error.code, "offline daemon call failed");
                 error
                     .data
@@ -129,6 +138,12 @@ const FETCH_PARALLEL: usize = 4;
 /// 云端返回的自定义请求头：数量与长度上限。
 const MAX_DELIVERY_HEADERS: usize = 4;
 const MAX_HEADER_VALUE_BYTES: usize = 512;
+/// 视频 + 音频分轨任务的文件序号：0 号是视频、1 号是音频（云端契约）。
+const TRACK_VIDEO_IDX: u32 = 0;
+const TRACK_AUDIO_IDX: u32 = 1;
+
+/// 一次签发的结果：主文件（分轨任务为视频）的地址，分轨任务另带音频文件序号与地址。
+type IssuedUrls = (cloud::CloudFileUrl, Option<(u32, cloud::CloudFileUrl)>);
 
 pub struct OfflineService {
     cloud: CloudApi,
@@ -152,6 +167,19 @@ struct GroupMember {
     idx: u32,
     domain_id: Option<String>,
     item: GroupItemRequest,
+}
+
+/// 一个待建的本机取回任务：单个文件，或视频 + 音频分轨对（本机引擎的轨对下载器负责合并成一个
+/// 文件）。
+struct LocalFetch {
+    idx: u32,
+    video: cloud::CloudFileUrl,
+    /// 分轨对的音频文件序号与已签发地址。
+    audio: Option<(u32, cloud::CloudFileUrl)>,
+    save_dir: Option<String>,
+    file_name: String,
+    /// 云端文件清单里的字节数（分轨为两轨之和）；0 = 未知，取签发响应里的大小。
+    bytes: u64,
 }
 
 impl OfflineService {
@@ -224,7 +252,9 @@ impl OfflineService {
     /// 新建离线任务；同一来源已有任务时云端直接返回它（`created: false`）。
     ///
     /// http 来源带上取源请求上下文（`request` 模块）：表单字段，或 `captureId` 指向的外部捕获
-    /// 原请求合并表单；外部捕获只在已登录时才被取出，取出后无论成败都记下结局。
+    /// 原请求合并表单；外部捕获只在已登录时才被取出，取出后无论成败都记下结局。非捕获的 http
+    /// 来源先交本机插件无人值守解析（`resolve` 模块）：命中的换成解析后的来源（含分轨音频）与
+    /// 取源上下文，HLS / DASH 分段流与插件无法脱离本机的结果直接拒绝。
     pub async fn create(
         &self,
         params: OfflineCreateParams,
@@ -234,12 +264,18 @@ impl OfflineService {
         let epoch = self.signed_in().await?;
         let form = params.request.take();
         let Some(capture_id) = params.capture_id.take() else {
-            let request = match (params.source.kind, params.source.url.as_deref()) {
-                (OfflineSourceKind::Http, Some(url)) => {
-                    self.source_request(url, request::SourceContext::from_form(form))
-                        .await?
+            let request = if params.source.kind == OfflineSourceKind::Http {
+                let mut context = request::SourceContext::from_form(form);
+                // 调用方显式给出音频地址：已是最终的分轨来源，不再交插件解析。
+                if params.source.audio_url.is_none() {
+                    self.resolve_with_plugins(&mut params, &mut context).await?;
                 }
-                _ => None,
+                match params.source.url.as_deref() {
+                    Some(url) => self.source_request(url, context).await?,
+                    None => None,
+                }
+            } else {
+                None
             };
             return self.post_create(&params, request, epoch).await;
         };
@@ -256,7 +292,8 @@ impl OfflineService {
     }
 
     /// 以捕获原请求为底建任务：来源地址恒取捕获地址（表单看不到 method / body，不能改它），
-    /// 没填任务名时取浏览器定下的文件名。视频 + 音频轨成对的捕获离线节点无法合并，拒绝。
+    /// 没填任务名时取浏览器定下的文件名。捕获带音频轨时作为分轨来源的音频地址发给云端，由离线
+    /// 节点分别取回两轨。捕获不经插件解析（浏览器已给出最终地址）。
     async fn create_captured(
         &self,
         mut params: OfflineCreateParams,
@@ -264,23 +301,82 @@ impl OfflineService {
         form: Option<OfflineHttpRequestDto>,
         epoch: RequestEpoch,
     ) -> Result<OfflineCreateResultDto, RpcErrorData> {
-        if captured
+        let audio_url = captured
             .audio_url
             .as_deref()
-            .is_some_and(|url| !url.trim().is_empty())
-        {
-            return Err(source_invalid());
-        }
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(|url| http_source_url(Some(url)))
+            .transpose()?;
         if params.name.is_none() {
             params.name = task_name(Some(&captured.filename));
         }
         let merged = crate::capture::merge_offline_request(captured, form);
-        let url = source_url(OfflineSourceKind::Http, Some(&merged.url))?;
+        let url = http_source_url(Some(&merged.url))?;
         let request = self
             .source_request(&url, request::SourceContext::from_task_request(merged))
             .await?;
         params.source.url = Some(url);
+        params.source.audio_url = audio_url;
         self.post_create(&params, request, epoch).await
+    }
+
+    /// 把链接交 daemon 的插件无人值守解析；命中且成功时替换来源地址 / 音频轨、补任务名并把解析
+    /// 返回的取源上下文并入 `context`。daemon 不认识该方法或没编插件 = 没有插件处理，按原链接继续。
+    async fn resolve_with_plugins(
+        &self,
+        params: &mut OfflineCreateParams,
+        context: &mut request::SourceContext,
+    ) -> Result<(), RpcErrorData> {
+        let Some(url) = params.source.url.clone() else {
+            return Ok(());
+        };
+        let mut extra_headers = context.headers.clone();
+        if !context.http_user.is_empty() {
+            // 与新建下载的预解析一致：HTTP Basic 以 Authorization 头交给插件。
+            let credentials = base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{}", context.http_user, context.http_password));
+            extra_headers.retain(|name, _| !name.trim().eq_ignore_ascii_case("authorization"));
+            extra_headers.insert("Authorization".to_owned(), format!("Basic {credentials}"));
+        }
+        let request = serde_json::to_value(ResolvePreviewRequest {
+            url,
+            cookies: context.cookies.clone(),
+            referrer: context.referrer.clone(),
+            user_agent: context.user_agent.clone(),
+            extra_headers,
+        })
+        .map_err(|error| {
+            tracing::warn!(error = %error, "encoding offline source resolve request failed");
+            RpcErrorData::new(ApplicationErrorCode::Internal, false)
+        })?;
+        let reply = match self
+            .daemon
+            .call(method::DAEMON_PLUGIN_RESOLVE_SOURCE, request)
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) if error.code == ApplicationErrorCode::Unsupported => {
+                tracing::debug!(
+                    "offline: daemon has no plugin source resolver; using the link as is"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let response: ResolveSourceResponse = serde_json::from_value(reply).map_err(|error| {
+            tracing::warn!(error = %error, "decoding offline source resolve reply failed");
+            RpcErrorData::new(ApplicationErrorCode::Internal, false)
+        })?;
+        let Some(resolved) = resolve::apply(response, context)? else {
+            return Ok(());
+        };
+        params.source.url = Some(resolved.url);
+        params.source.audio_url = resolved.audio_url;
+        if params.name.is_none() {
+            params.name = task_name(resolved.file_name.as_deref());
+        }
+        Ok(())
     }
 
     /// 规范化取源请求上下文：没有任何 UA 时取全局 UA 设置；没填 HTTP Basic 且没有
@@ -441,12 +537,17 @@ impl OfflineService {
             base: base.as_deref(),
             epoch,
         };
-        // 一次取回多个文件建成本机任务组（组根 = 保存目录 + 任务文件夹），单个文件建普通任务。
-        let outcomes = match todo.as_slice() {
+        // 分轨任务的两条轨都要取回：建成一个本机任务（轨对由本机引擎合并）；其余一次取回多个
+        // 文件建成本机任务组（组根 = 保存目录 + 任务文件夹），单个文件建普通任务。
+        let mut outcomes = Vec::new();
+        if let Some((video, audio)) = take_track_pair(&task, &mut todo) {
+            outcomes.push(self.fetch_track_pair(&job, &task, video, audio).await);
+        }
+        outcomes.extend(match todo.as_slice() {
             [] => Vec::new(),
             [(idx, file)] => vec![self.fetch_file(&job, *idx, file).await],
             _ => self.fetch_group(&job, &task, &todo).await,
-        };
+        });
         let mut first_error = None;
         for outcome in outcomes {
             match outcome {
@@ -481,23 +582,102 @@ impl OfflineService {
             .layout
             .target(&file.path, job.base, || self.default_base())
             .ok_or_else(unplaceable)?;
-        let save_dir = match &target.dir {
-            Some(dir) => {
-                tokio::fs::create_dir_all(dir).await.map_err(|error| {
-                    tracing::warn!(error = %error, "creating offline save directory failed");
-                    RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
-                })?;
-                Some(dir.to_str().ok_or_else(|| invalid("saveDir"))?.to_owned())
-            }
-            None => None,
+        let save_dir = ensure_save_dir(&target).await?;
+        let video = self.issue_url(job.task_id, idx, None, job.epoch).await?;
+        self.create_local(
+            job,
+            LocalFetch {
+                idx,
+                video,
+                audio: None,
+                save_dir,
+                file_name: target.file_name,
+                bytes: file.bytes(),
+            },
+        )
+        .await
+    }
+
+    /// 视频 + 音频分轨对：签发两条轨的地址，建**一个**本机任务（`audioUrl` = 音频轨，由本机引擎
+    /// 的轨对下载器合并）。文件名取视频的目标文件名；成品是单个文件，落点按单文件处理（不套任务
+    /// 文件夹）。
+    async fn fetch_track_pair(
+        &self,
+        job: &FetchJob<'_>,
+        task: &cloud::CloudTask,
+        video: &cloud::CloudFile,
+        audio: &cloud::CloudFile,
+    ) -> Result<String, RpcErrorData> {
+        let layout = paths::Layout::new(&task.name, &task.id, std::iter::once(video.path.as_str()));
+        let target = layout
+            .target(&video.path, job.base, || self.default_base())
+            .ok_or_else(unplaceable)?;
+        let save_dir = ensure_save_dir(&target).await?;
+        let (video_url, audio_url) = self
+            .issue_urls(
+                job.task_id,
+                TRACK_VIDEO_IDX,
+                Some(TRACK_AUDIO_IDX),
+                None,
+                job.epoch,
+            )
+            .await?;
+        self.create_local(
+            job,
+            LocalFetch {
+                idx: TRACK_VIDEO_IDX,
+                video: video_url,
+                audio: audio_url,
+                save_dir,
+                file_name: target.file_name,
+                bytes: video.bytes().saturating_add(audio.bytes()),
+            },
+        )
+        .await
+    }
+
+    /// 把已签发的地址交 daemon 建本机任务，并记下与云端文件的对应关系。
+    async fn create_local(
+        &self,
+        job: &FetchJob<'_>,
+        fetch: LocalFetch,
+    ) -> Result<String, RpcErrorData> {
+        let LocalFetch {
+            idx,
+            video,
+            audio,
+            save_dir,
+            file_name,
+            bytes,
+        } = fetch;
+        let size = if bytes > 0 {
+            bytes
+        } else {
+            let issued_size =
+                |issued: &cloud::CloudFileUrl| u64::try_from(issued.size).unwrap_or(0);
+            issued_size(&video)
+                .saturating_add(audio.as_ref().map_or(0, |(_, audio)| issued_size(audio)))
         };
-        let issued = self.issue_url(job.task_id, idx, None, job.epoch).await?;
-        let mut request = json!({ "url": issued.url, "fileName": target.file_name });
+        // 引擎对分轨的两路取源共用同一组请求头：两次签发的同名头必须一致才能配成一个本机任务。
+        let (audio_idx, audio_url, headers) = match audio {
+            Some((audio_idx, audio)) => {
+                let headers = shared_headers(video.headers, audio.headers).ok_or_else(|| {
+                    tracing::warn!("FluxCloud issued conflicting headers for the two tracks");
+                    delivery_unavailable()
+                })?;
+                (Some(audio_idx), Some(audio.url), headers)
+            }
+            None => (None, None, video.headers),
+        };
+        let mut request = json!({ "url": video.url, "fileName": file_name });
         if let Some(dir) = &save_dir {
             request["saveDir"] = json!(dir);
         }
-        if !issued.headers.is_empty() {
-            request["headers"] = json!(issued.headers);
+        if let Some(audio_url) = audio_url {
+            request["audioUrl"] = json!(audio_url);
+        }
+        if !headers.is_empty() {
+            request["headers"] = json!(headers);
         }
         let request = serde_json::from_value::<CreateTaskRequest>(request).map_err(|error| {
             tracing::warn!(error = %error, "building offline fetch task failed");
@@ -509,11 +689,6 @@ impl OfflineService {
             })
         } else {
             None
-        };
-        let size = if file.bytes() > 0 {
-            file.bytes()
-        } else {
-            u64::try_from(issued.size).unwrap_or(0)
         };
         let params = DaemonCreateTaskParams {
             request,
@@ -544,7 +719,8 @@ impl OfflineService {
             OfflineBinding {
                 task_id: job.task_id.to_owned(),
                 file_idx: idx,
-                domain_id: issued.domain_id,
+                audio_file_idx: audio_idx,
+                domain_id: video.domain_id,
             },
         );
         Ok(local_id)
@@ -630,6 +806,7 @@ impl OfflineService {
                     OfflineBinding {
                         task_id: job.task_id.to_owned(),
                         file_idx: idx,
+                        audio_file_idx: None,
                         domain_id,
                     },
                 );
@@ -835,8 +1012,14 @@ impl OfflineService {
             renew::Failure::Delivery => binding.domain_id.as_deref(),
             renew::Failure::Expired => None,
         };
-        let issued = match self
-            .issue_url(&binding.task_id, binding.file_idx, exclude, epoch)
+        let (issued, audio) = match self
+            .issue_urls(
+                &binding.task_id,
+                binding.file_idx,
+                binding.audio_file_idx,
+                exclude,
+                epoch,
+            )
             .await
         {
             Ok(issued) => issued,
@@ -857,6 +1040,7 @@ impl OfflineService {
         let change = ChangeTaskUrlParams {
             task_id: local_id.to_owned(),
             url: issued.url,
+            audio_url: audio.map(|(_, audio)| audio.url),
         };
         let change = match serde_json::to_value(change) {
             Ok(change) => change,
@@ -944,9 +1128,12 @@ impl OfflineService {
             if live.as_ref().is_some_and(|live| !live.contains(&local_id)) {
                 continue;
             }
-            out.entry(binding.task_id)
-                .or_default()
-                .insert(binding.file_idx, local_id);
+            let files = out.entry(binding.task_id).or_default();
+            // 分轨任务的两个文件共用同一个本机任务。
+            if let Some(audio_idx) = binding.audio_file_idx {
+                files.insert(audio_idx, local_id.clone());
+            }
+            files.insert(binding.file_idx, local_id);
         }
         out
     }
@@ -1001,10 +1188,29 @@ impl OfflineService {
         let allow_http = self.cloud.endpoint().base_url.starts_with("http://");
         if !delivery_url_ok(&issued.url, allow_http) || !delivery_headers_ok(&issued.headers) {
             tracing::warn!("FluxCloud returned an unusable offline download address");
-            return Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
-                .with_reason(ErrorReason::OfflineDeliveryUnavailable));
+            return Err(delivery_unavailable());
         }
         Ok(issued)
+    }
+
+    /// 签发一个文件的下载地址；分轨任务同时并发签发音频轨（文件序号 `audio_idx`）的地址。
+    async fn issue_urls(
+        &self,
+        task_id: &str,
+        idx: u32,
+        audio_idx: Option<u32>,
+        exclude: Option<&str>,
+        epoch: RequestEpoch,
+    ) -> Result<IssuedUrls, RpcErrorData> {
+        let Some(audio_idx) = audio_idx else {
+            return Ok((self.issue_url(task_id, idx, exclude, epoch).await?, None));
+        };
+        let (video, audio) = futures_util::future::try_join(
+            self.issue_url(task_id, idx, exclude, epoch),
+            self.issue_url(task_id, audio_idx, exclude, epoch),
+        )
+        .await?;
+        Ok((video, Some((audio_idx, audio))))
     }
 
     async fn signed_in(&self) -> Result<RequestEpoch, RpcErrorData> {
@@ -1052,6 +1258,67 @@ fn not_ready() -> RpcErrorData {
         .with_reason(ErrorReason::OfflineNotReady)
 }
 
+/// 云端签发的地址交付不可用（响应被篡改 / 两条轨的请求头对不上），客户端稍后重试。
+fn delivery_unavailable() -> RpcErrorData {
+    RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+        .with_reason(ErrorReason::OfflineDeliveryUnavailable)
+}
+
+/// 视频 + 音频分轨任务：把「视频与音频两个文件都在待取回范围内」的这一对从 `todo` 取出（只选了
+/// 其中一个文件时按普通单文件取回，不动 `todo`）。
+fn take_track_pair<'a>(
+    task: &cloud::CloudTask,
+    todo: &mut Vec<(u32, &'a cloud::CloudFile)>,
+) -> Option<(&'a cloud::CloudFile, &'a cloud::CloudFile)> {
+    if !task.track_pair {
+        return None;
+    }
+    let find = |wanted: u32| {
+        todo.iter()
+            .find(|(idx, _)| *idx == wanted)
+            .map(|(_, file)| *file)
+    };
+    let pair = find(TRACK_VIDEO_IDX).zip(find(TRACK_AUDIO_IDX))?;
+    todo.retain(|(idx, _)| *idx != TRACK_VIDEO_IDX && *idx != TRACK_AUDIO_IDX);
+    Some(pair)
+}
+
+/// 取回目标目录：建好并给出 daemon 要的保存目录字符串；`None` = 交给 daemon 的默认目录。
+async fn ensure_save_dir(target: &paths::Target) -> Result<Option<String>, RpcErrorData> {
+    let Some(dir) = &target.dir else {
+        return Ok(None);
+    };
+    tokio::fs::create_dir_all(dir).await.map_err(|error| {
+        tracing::warn!(error = %error, "creating offline save directory failed");
+        RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
+    })?;
+    Ok(Some(
+        dir.to_str().ok_or_else(|| invalid("saveDir"))?.to_owned(),
+    ))
+}
+
+/// 分轨任务两次签发的请求头合并成本机任务的一份：同名头（名字不分大小写）值必须一致，否则这两个
+/// 地址配不成一个本机任务。
+fn shared_headers(
+    mut video: BTreeMap<String, String>,
+    audio: BTreeMap<String, String>,
+) -> Option<BTreeMap<String, String>> {
+    for (name, value) in audio {
+        let same = video
+            .iter()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+            .map(|(_, current)| *current == value);
+        match same {
+            Some(true) => {}
+            Some(false) => return None,
+            None => {
+                video.insert(name, value);
+            }
+        }
+    }
+    Some(video)
+}
+
 /// 文件路径里没有可用的文件名或层级过深，无法在本机落点。
 fn unplaceable() -> RpcErrorData {
     RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
@@ -1093,12 +1360,23 @@ fn valid_task_id(task_id: &str) -> Result<&str, RpcErrorData> {
 }
 
 /// 本地预校验建任务参数（与云端同口径的格式 / 大小上限），并规范化成只带该来源所需的字段。
-/// 请求上下文与外部捕获只对 http 来源有效：其他来源丢弃请求上下文、带捕获则拒绝（不悄悄
-/// 吞掉一个待确认的捕获）。
+/// 请求上下文、分轨音频地址与外部捕获只对 http 来源有效：其他来源丢弃请求上下文与音频地址、带
+/// 捕获则拒绝（不悄悄吞掉一个待确认的捕获）。http 来源（含音频地址）是 HLS / DASH 清单的拒绝。
 fn validate_create(mut params: OfflineCreateParams) -> Result<OfflineCreateParams, RpcErrorData> {
     let source = &mut params.source;
     match source.kind {
-        OfflineSourceKind::Http | OfflineSourceKind::Magnet => {
+        OfflineSourceKind::Http => {
+            source.url = Some(http_source_url(source.url.as_deref())?);
+            source.audio_url = source
+                .audio_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|audio| !audio.is_empty())
+                .map(|audio| http_source_url(Some(audio)))
+                .transpose()?;
+            source.torrent_base64 = None;
+        }
+        OfflineSourceKind::Magnet => {
             source.url = Some(source_url(source.kind, source.url.as_deref())?);
             source.torrent_base64 = None;
         }
@@ -1136,6 +1414,7 @@ fn validate_create(mut params: OfflineCreateParams) -> Result<OfflineCreateParam
     };
     if params.source.kind != OfflineSourceKind::Http {
         params.request = None;
+        params.source.audio_url = None;
     }
     Ok(params)
 }
@@ -1156,6 +1435,17 @@ fn source_url(kind: OfflineSourceKind, url: Option<&str>) -> Result<String, RpcE
         Ok(url.to_owned())
     } else {
         Err(source_invalid())
+    }
+}
+
+/// http(s) 来源地址：同 [`source_url`]，且不是云端无法合并的 HLS / DASH 分段清单（路径后缀
+/// `.m3u8` / `.m3u` / `.mpd`）。
+fn http_source_url(url: Option<&str>) -> Result<String, RpcErrorData> {
+    let url = source_url(OfflineSourceKind::Http, url)?;
+    if resolve::is_segmented_manifest(&url) {
+        Err(resolve::source_unsupported())
+    } else {
+        Ok(url)
     }
 }
 

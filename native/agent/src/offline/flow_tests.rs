@@ -33,6 +33,8 @@ enum Delivery {
     HostileHeader,
     /// 被篡改的响应：非 http(s) 地址。
     HostileUrl,
+    /// 分轨任务的两条轨签发了对不上的防盗链密钥。
+    SplitKeys,
 }
 
 struct Mock {
@@ -43,21 +45,39 @@ struct Mock {
     gone: AtomicBool,
     /// `POST tasks` 收到的正文。
     created: std::sync::Mutex<Vec<Value>>,
+    /// 任务视图是视频 + 音频分轨任务（0 号文件 = 视频、1 号文件 = 音频）。
+    track_pair: AtomicBool,
 }
 
-fn task_json(with_files: bool) -> Value {
-    let files = if with_files {
-        json!([
+fn task_json(with_files: bool, pair: bool) -> Value {
+    let files = match (with_files, pair) {
+        (false, _) => json!([]),
+        (true, true) => json!([
+            { "idx": 0, "path": "Clip.mp4", "size": 100, "ready": true },
+            { "idx": 1, "path": "Clip.m4a", "size": 50, "ready": true }
+        ]),
+        (true, false) => json!([
             { "idx": 0, "path": "../../etc/evil.bin", "size": 100, "ready": true },
             { "idx": 1, "path": "Pack/sub/b.bin", "size": 200, "ready": true },
             { "idx": 2, "path": "Pack/c.bin", "size": 0, "ready": false }
-        ])
+        ]),
+    };
+    let (name, source, total) = if pair {
+        (
+            "Clip",
+            json!({ "kind": "http", "url": "https://v.example.com/v.mp4" }),
+            150,
+        )
     } else {
-        json!([])
+        (
+            "Pack",
+            json!({ "kind": "magnet", "url": "magnet:?xt=urn:btih:x" }),
+            300,
+        )
     };
     json!({
-        "id": TASK_ID, "name": "Pack", "source": { "kind": "magnet", "url": "magnet:?xt=urn:btih:x" },
-        "phase": "done", "bytesTotal": 300, "bytesDone": 300, "cacheHit": false,
+        "id": TASK_ID, "name": name, "source": source, "trackPair": pair,
+        "phase": "done", "bytesTotal": total, "bytesDone": total, "cacheHit": false,
         "files": files, "createdAt": "2026-12-04T00:00:00Z", "expiresAt": "2026-12-11T00:00:00Z"
     })
 }
@@ -79,13 +99,14 @@ async fn quota(State(mock): State<Arc<Mock>>) -> Json<Value> {
 
 async fn list(State(mock): State<Arc<Mock>>) -> Json<Value> {
     mock.calls.fetch_add(1, Ordering::SeqCst);
-    Json(json!({ "items": [task_json(false)], "nextCursor": null }))
+    let pair = mock.track_pair.load(Ordering::SeqCst);
+    Json(json!({ "items": [task_json(false, pair)], "nextCursor": null }))
 }
 
 async fn create_task(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Json<Value> {
     mock.calls.fetch_add(1, Ordering::SeqCst);
     mock.created.lock().unwrap().push(body);
-    let mut task = task_json(false);
+    let mut task = task_json(false, false);
     task["created"] = json!(true);
     Json(task)
 }
@@ -95,7 +116,8 @@ async fn task(State(mock): State<Arc<Mock>>, Path(id): Path<String>) -> (StatusC
     if id != TASK_ID || mock.gone.load(Ordering::SeqCst) {
         return not_found();
     }
-    (StatusCode::OK, Json(task_json(true)))
+    let pair = mock.track_pair.load(Ordering::SeqCst);
+    (StatusCode::OK, Json(task_json(true, pair)))
 }
 
 async fn file_url(
@@ -124,6 +146,10 @@ async fn file_url(
             json!({ "Cookie": "session=stolen" }),
         ),
         Delivery::HostileUrl => ("file:///etc/passwd".to_owned(), json!({})),
+        Delivery::SplitKeys => (
+            format!("https://dl.example.com/c/{file}?auth_key=sig{serial}"),
+            json!({ "X-Fd-Key": format!("k{file}") }),
+        ),
     };
     (
         StatusCode::OK,
@@ -141,6 +167,8 @@ struct ScriptedDaemon {
     drop_first_member: AtomicBool,
     /// `daemon.siteAuth.match` 命中已保存的站点凭据。
     saved_auth: AtomicBool,
+    /// `daemon.plugin.resolveSource` 的脚本化应答；缺省 = 没有插件命中。
+    resolve: std::sync::Mutex<Option<Result<Value, RpcErrorData>>>,
 }
 
 #[async_trait::async_trait]
@@ -159,6 +187,12 @@ impl OfflineDaemon for ScriptedDaemon {
             } else {
                 Value::Null
             });
+        }
+        if method == method::DAEMON_PLUGIN_RESOLVE_SOURCE {
+            return match self.resolve.lock().unwrap().clone() {
+                Some(scripted) => scripted,
+                None => Ok(json!({ "matched": false })),
+            };
         }
         if method == method::DAEMON_GROUP_CREATE {
             let dropped = self.drop_first_member.load(Ordering::SeqCst);
@@ -236,6 +270,7 @@ fn http_params(url: &str) -> OfflineCreateParams {
             kind: OfflineSourceKind::Http,
             url: Some(url.to_owned()),
             torrent_base64: None,
+            audio_url: None,
         },
         name: None,
         request: None,
@@ -263,6 +298,7 @@ impl Fixture {
             url_queries: std::sync::Mutex::new(Vec::new()),
             delivery: std::sync::Mutex::new(Delivery::Normal),
             gone: AtomicBool::new(false),
+            track_pair: AtomicBool::new(false),
             created: std::sync::Mutex::new(Vec::new()),
         });
         let router = Router::new()
@@ -750,11 +786,27 @@ async fn captures_are_kept_when_signed_out_and_failed_when_unusable() {
     assert!(captures.pending.lock().unwrap().contains_key("tx-pair"));
 
     let fixture = Fixture::start(true).await;
-    let error = fixture.service.create(params, &captures).await.unwrap_err();
-    // 视频 + 音频轨成对的捕获离线节点无法合并：拒绝并记 failed（扩展据此回退）。
-    assert_eq!(error.reason, Some(ErrorReason::OfflineSourceInvalid));
-    assert_eq!(captures.settled(), [("tx-pair".to_owned(), false)]);
-    assert!(fixture.mock.created.lock().unwrap().is_empty());
+    let created = fixture.service.create(params, &captures).await.unwrap();
+    // 视频 + 音频轨成对的捕获：音频轨作为 `audioUrl` 发给云端，由离线节点分别取回两轨。
+    assert!(created.created);
+    assert_eq!(captures.settled(), [("tx-pair".to_owned(), true)]);
+    let body = fixture.mock.created.lock().unwrap()[0].clone();
+    assert_eq!(
+        body["source"],
+        json!({
+            "kind": "http",
+            "url": "https://v.example.com/video.mp4",
+            "audioUrl": "https://v.example.com/audio.m4a"
+        })
+    );
+    // 捕获的是浏览器给出的最终地址：不再交插件解析。
+    assert!(
+        fixture
+            .daemon
+            .calls_of(method::DAEMON_PLUGIN_RESOLVE_SOURCE)
+            .await
+            .is_empty()
+    );
 
     let unknown = FakeCaptures::default();
     let mut params = http_params("https://example.com/a");
@@ -776,4 +828,498 @@ async fn captures_are_kept_when_signed_out_and_failed_when_unusable() {
         .unwrap_err();
     assert_eq!(error.field.as_deref(), Some("request"));
     assert_eq!(oversized.settled(), [("tx-big".to_owned(), false)]);
+}
+
+#[tokio::test]
+async fn captured_manifests_and_manifest_audio_tracks_fail_the_capture() {
+    let fixture = Fixture::start(true).await;
+    for (id, request) in [
+        (
+            "tx-hls",
+            json!({ "url": "https://v.example.com/live/index.m3u8?t=1" }),
+        ),
+        (
+            "tx-audio",
+            json!({
+                "url": "https://v.example.com/video.mp4",
+                "audioUrl": "https://v.example.com/audio.MPD"
+            }),
+        ),
+    ] {
+        let captures = FakeCaptures::with(id, request);
+        let mut params = http_params("https://v.example.com/video.mp4");
+        params.capture_id = Some(id.to_owned());
+        let error = fixture.service.create(params, &captures).await.unwrap_err();
+        assert_eq!(
+            error.reason,
+            Some(ErrorReason::OfflineSourceUnsupported),
+            "{id}"
+        );
+        // 拒绝并记 failed：扩展据此回退到本机下载。
+        assert_eq!(captures.settled(), [(id.to_owned(), false)]);
+    }
+    assert!(fixture.mock.created.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn manifest_suffixes_are_rejected_before_any_request() {
+    let fixture = Fixture::start(true).await;
+    for url in [
+        "https://v.example.com/live/INDEX.M3U8?token=a#frag",
+        "https://v.example.com/a/list.m3u",
+        "http://v.example.com/dash/manifest.mpd",
+    ] {
+        let error = fixture
+            .service
+            .create(http_params(url), &FakeCaptures::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.reason,
+            Some(ErrorReason::OfflineSourceUnsupported),
+            "{url}"
+        );
+    }
+    let mut params = http_params("https://v.example.com/video.mp4");
+    params.source.audio_url = Some("https://v.example.com/audio.m3u8".to_owned());
+    let error = fixture
+        .service
+        .create(params, &FakeCaptures::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason, Some(ErrorReason::OfflineSourceUnsupported));
+    assert!(fixture.daemon.calls.lock().await.is_empty());
+    assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0);
+}
+
+fn resolved_reply() -> Value {
+    json!({
+        "matched": true,
+        "pluginId": "demo.bilibili",
+        "url": "https://cdn.example.com/v.m4s?sig=1",
+        "audioUrl": "https://cdn.example.com/a.m4s?sig=2",
+        "fileName": "Plugin Title.mp4",
+        "cookies": "sid=plugin-secret",
+        "referrer": "https://www.example.com/video/1",
+        "userAgent": "PluginUA",
+        "headers": { "X-Token": "t" }
+    })
+}
+
+#[tokio::test]
+async fn plugin_hits_replace_the_source_and_the_request_context() {
+    let fixture = Fixture::start(true).await;
+    *fixture.daemon.resolve.lock().unwrap() = Some(Ok(resolved_reply()));
+    let mut params = http_params("https://www.example.com/video/1");
+    params.request = Some(OfflineHttpRequestDto {
+        cookies: "form=1".to_owned(),
+        referrer: "https://form.example/".to_owned(),
+        headers: [("X-Form".to_owned(), "f".to_owned())]
+            .into_iter()
+            .collect(),
+        http_user: "u".to_owned(),
+        http_password: "p".to_owned(),
+        ..OfflineHttpRequestDto::default()
+    });
+    let created = fixture
+        .service
+        .create(params, &FakeCaptures::default())
+        .await
+        .unwrap();
+    assert!(created.created);
+
+    // 交给插件的是表单的上下文（HTTP Basic 以 Authorization 头）。
+    let asked = fixture
+        .daemon
+        .calls_of(method::DAEMON_PLUGIN_RESOLVE_SOURCE)
+        .await;
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["url"], "https://www.example.com/video/1");
+    assert_eq!(asked[0]["cookies"], "form=1");
+    assert_eq!(asked[0]["referrer"], "https://form.example/");
+    assert_eq!(asked[0]["extraHeaders"]["X-Form"], "f");
+    assert_eq!(asked[0]["extraHeaders"]["Authorization"], "Basic dTpw");
+
+    // 云端拿到的是解析后的分轨来源与合并后的取源上下文；没填任务名时取插件给出的文件名。
+    let body = fixture.mock.created.lock().unwrap()[0].clone();
+    assert_eq!(
+        body["source"],
+        json!({
+            "kind": "http",
+            "url": "https://cdn.example.com/v.m4s?sig=1",
+            "audioUrl": "https://cdn.example.com/a.m4s?sig=2"
+        })
+    );
+    assert_eq!(body["name"], "Plugin Title.mp4");
+    let headers = &body["request"]["headers"];
+    assert_eq!(headers["Cookie"], "sid=plugin-secret");
+    assert_eq!(headers["Referer"], "https://www.example.com/video/1");
+    assert_eq!(headers["User-Agent"], "PluginUA");
+    assert_eq!(headers["X-Token"], "t");
+    assert_eq!(
+        headers["X-Form"], "f",
+        "form headers the plugin left alone stay"
+    );
+    assert_eq!(headers["Authorization"], "Basic dTpw");
+
+    // 用户自己填的任务名优先于插件文件名。
+    let mut named = http_params("https://www.example.com/video/2");
+    named.name = Some("  My Name  ".to_owned());
+    fixture
+        .service
+        .create(named, &FakeCaptures::default())
+        .await
+        .unwrap();
+    assert_eq!(fixture.mock.created.lock().unwrap()[1]["name"], "My Name");
+}
+
+#[tokio::test]
+async fn plugin_unsupported_or_failed_results_never_reach_the_cloud() {
+    let fixture = Fixture::start(true).await;
+    let mut replies = Vec::new();
+    for patch in [
+        json!({ "error": "login required" }),
+        json!({ "unsupported": "manifest" }),
+        json!({ "unsupported": "ephemeral" }),
+        json!({ "unsupported": "request" }),
+        json!({ "unsupported": "segmented" }),
+        json!({ "url": "https://cdn.example.com/master.m3u8" }),
+        json!({ "audioUrl": "https://cdn.example.com/audio.mpd?x=1" }),
+        json!({ "url": "" }),
+    ] {
+        let mut reply = resolved_reply();
+        for (key, value) in patch.as_object().into_iter().flatten() {
+            reply[key] = value.clone();
+        }
+        replies.push(reply);
+    }
+    for reply in replies {
+        let label = reply.to_string();
+        *fixture.daemon.resolve.lock().unwrap() = Some(Ok(reply));
+        let error = fixture
+            .service
+            .create(
+                http_params("https://www.example.com/video/1"),
+                &FakeCaptures::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.reason,
+            Some(ErrorReason::OfflineSourceUnsupported),
+            "{label}"
+        );
+        // 解析结果里的凭据不进错误。
+        let shown = format!("{error:?}");
+        assert!(!shown.contains("plugin-secret"), "{shown}");
+    }
+    assert!(fixture.mock.created.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unmatched_links_and_daemons_without_the_resolver_fall_back_to_the_original_link() {
+    let fixture = Fixture::start(true).await;
+    // daemon 没有插件解析（未编插件 / 旧版）：按原链接继续。
+    *fixture.daemon.resolve.lock().unwrap() = Some(Err(RpcErrorData::new(
+        ApplicationErrorCode::Unsupported,
+        false,
+    )));
+    fixture
+        .service
+        .create(
+            http_params("https://example.com/a.iso"),
+            &FakeCaptures::default(),
+        )
+        .await
+        .unwrap();
+    // 没有插件命中：同样按原链接继续，无音频轨。
+    *fixture.daemon.resolve.lock().unwrap() = None;
+    fixture
+        .service
+        .create(
+            http_params("https://example.com/b.iso"),
+            &FakeCaptures::default(),
+        )
+        .await
+        .unwrap();
+    let bodies = fixture.mock.created.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(
+        bodies[0]["source"],
+        json!({ "kind": "http", "url": "https://example.com/a.iso" })
+    );
+    assert_eq!(
+        bodies[1]["source"],
+        json!({ "kind": "http", "url": "https://example.com/b.iso" })
+    );
+    assert!(bodies.iter().all(|body| body.get("name").is_none()));
+
+    // 其他 daemon 故障不当作「没有插件」：原样报错，不把链接发往云端。
+    *fixture.daemon.resolve.lock().unwrap() =
+        Some(Err(RpcErrorData::new(ApplicationErrorCode::Timeout, true)));
+    let error = fixture
+        .service
+        .create(
+            http_params("https://example.com/c.iso"),
+            &FakeCaptures::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ApplicationErrorCode::Timeout);
+    assert_eq!(fixture.mock.created.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn explicit_audio_tracks_skip_the_plugin_and_non_http_sources_are_not_resolved() {
+    let fixture = Fixture::start(true).await;
+    *fixture.daemon.resolve.lock().unwrap() = Some(Ok(resolved_reply()));
+    let mut params = http_params("https://v.example.com/video.mp4");
+    params.source.audio_url = Some("https://v.example.com/audio.m4a".to_owned());
+    fixture
+        .service
+        .create(params, &FakeCaptures::default())
+        .await
+        .unwrap();
+    let magnet = OfflineCreateParams {
+        source: OfflineSourceDto {
+            kind: OfflineSourceKind::Magnet,
+            url: Some("magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a".to_owned()),
+            torrent_base64: None,
+            audio_url: Some("https://v.example.com/audio.m4a".to_owned()),
+        },
+        name: None,
+        request: None,
+        capture_id: None,
+    };
+    fixture
+        .service
+        .create(magnet, &FakeCaptures::default())
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .daemon
+            .calls_of(method::DAEMON_PLUGIN_RESOLVE_SOURCE)
+            .await
+            .is_empty()
+    );
+    let bodies = fixture.mock.created.lock().unwrap().clone();
+    assert_eq!(
+        bodies[0]["source"]["audioUrl"],
+        "https://v.example.com/audio.m4a"
+    );
+    assert!(
+        bodies[1]["source"].get("audioUrl").is_none(),
+        "{}",
+        bodies[1]
+    );
+}
+
+#[tokio::test]
+async fn track_pair_tasks_are_fetched_as_one_local_task_with_an_audio_address() {
+    let fixture = Fixture::start(true).await;
+    fixture.mock.track_pair.store(true, Ordering::SeqCst);
+    let page = fixture
+        .service
+        .list(OfflineListParams::default())
+        .await
+        .unwrap();
+    assert!(page.items[0].track_pair);
+
+    let result = fixture.service.fetch(fixture.fetch_all()).await.unwrap();
+    assert_eq!(result.failed, 0);
+    assert_eq!(result.task_ids.len(), 1, "{:?}", result.task_ids);
+    assert!(
+        fixture
+            .daemon
+            .calls_of(method::DAEMON_GROUP_CREATE)
+            .await
+            .is_empty()
+    );
+    let created = fixture.daemon.calls_of(method::DAEMON_TASK_CREATE).await;
+    assert_eq!(created.len(), 1);
+    let request = &created[0]["request"];
+    assert!(
+        request["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://dl.example.com/c/0?auth_key=")
+    );
+    assert!(
+        request["audioUrl"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://dl.example.com/c/1?auth_key=")
+    );
+    // 成品是单个文件：文件名取视频的目标文件名、落在保存目录本身。
+    assert_eq!(request["fileName"], "Clip.mp4");
+    assert_eq!(
+        request["saveDir"],
+        json!(fixture.save_dir.to_str().unwrap())
+    );
+    assert_eq!(request["headers"], json!({ "X-Fd-Key": "k1" }));
+    assert_eq!(created[0]["hintFileSize"], 150);
+
+    let local_id = result.task_ids[0].clone();
+    let bindings = fixture.state.lock().await.offline_bindings.clone();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[&local_id].task_id, TASK_ID);
+    assert_eq!(bindings[&local_id].file_idx, 0);
+    assert_eq!(bindings[&local_id].audio_file_idx, Some(1));
+
+    // 两个文件都视为已取回：再取不重复建任务，视图两个文件都指向同一个本机任务。
+    let again = fixture.service.fetch(fixture.fetch_all()).await.unwrap();
+    assert_eq!((again.existing, again.task_ids.len()), (2, 0));
+    assert_eq!(
+        fixture
+            .daemon
+            .calls_of(method::DAEMON_TASK_CREATE)
+            .await
+            .len(),
+        1
+    );
+    let detail = fixture.service.get(TASK_ID).await.unwrap();
+    assert!(detail.track_pair);
+    assert_eq!(detail.fetched_files, 2);
+    assert_eq!(
+        detail
+            .files
+            .iter()
+            .map(|file| file.local_task_id.as_deref())
+            .collect::<Vec<_>>(),
+        [Some(local_id.as_str()), Some(local_id.as_str())]
+    );
+    let wire = serde_json::to_string(&detail).unwrap();
+    assert!(
+        !wire.contains("auth_key") && !wire.contains("X-Fd-Key"),
+        "{wire}"
+    );
+
+    // 删除本机任务：两个文件一起解绑。
+    fixture.events.apply_daemon_event(DaemonEvent::TaskDeleted {
+        task_id: local_id.clone(),
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fixture.state.lock().await.offline_bindings.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn selecting_one_track_of_a_pair_fetches_a_plain_single_file_task() {
+    let fixture = Fixture::start(true).await;
+    fixture.mock.track_pair.store(true, Ordering::SeqCst);
+    let result = fixture
+        .service
+        .fetch(OfflineFetchParams {
+            files: vec![1],
+            ..fixture.fetch_all()
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.task_ids.len(), 1);
+    let created = fixture.daemon.calls_of(method::DAEMON_TASK_CREATE).await;
+    let request = &created[0]["request"];
+    assert!(request["url"].as_str().unwrap().contains("/c/1?"));
+    assert!(request["audioUrl"].is_null(), "{request}");
+    assert_eq!(request["fileName"], "Clip.m4a");
+    // 多文件任务的单个文件：按任务的文件布局落在任务文件夹里（与不选分轨时一致）。
+    assert_eq!(
+        request["saveDir"],
+        json!(fixture.save_dir.join("Clip").to_str().unwrap())
+    );
+    let bindings = fixture.state.lock().await.offline_bindings.clone();
+    assert_eq!(bindings[&result.task_ids[0]].file_idx, 1);
+    assert_eq!(bindings[&result.task_ids[0]].audio_file_idx, None);
+    // 只取回了音频：视频还没有，之后可以再单独取。
+    let detail = fixture.service.get(TASK_ID).await.unwrap();
+    assert_eq!(detail.fetched_files, 1);
+    assert!(detail.files[0].local_task_id.is_none());
+}
+
+#[tokio::test]
+async fn track_pair_tracks_with_conflicting_keys_are_not_fetched() {
+    let fixture = Fixture::start(true).await;
+    fixture.mock.track_pair.store(true, Ordering::SeqCst);
+    *fixture.mock.delivery.lock().unwrap() = Delivery::SplitKeys;
+    let error = fixture
+        .service
+        .fetch(fixture.fetch_all())
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason, Some(ErrorReason::OfflineDeliveryUnavailable));
+    assert!(
+        fixture
+            .daemon
+            .calls_of(method::DAEMON_TASK_CREATE)
+            .await
+            .is_empty()
+    );
+    assert!(fixture.state.lock().await.offline_bindings.is_empty());
+}
+
+#[tokio::test]
+async fn track_pair_renewals_issue_both_addresses() {
+    let fixture = Fixture::start(true).await;
+    fixture.mock.track_pair.store(true, Ordering::SeqCst);
+    let local_id = fixture
+        .service
+        .fetch(fixture.fetch_all())
+        .await
+        .unwrap()
+        .task_ids[0]
+        .clone();
+    let issued_before = fixture.mock.url_queries.lock().unwrap().len();
+    assert_eq!(issued_before, 2);
+
+    fixture.fail(
+        &local_id,
+        "HTTP status client error (403 Forbidden) for url (https://dl.example.com/c/0)",
+    );
+    let changes = fixture.wait_for(method::DAEMON_TASK_CHANGE_URL, 1).await;
+    assert_eq!(changes[0]["taskId"], json!(local_id));
+    assert!(
+        changes[0]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://dl.example.com/c/0?auth_key=")
+    );
+    assert!(
+        changes[0]["audioUrl"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://dl.example.com/c/1?auth_key=")
+    );
+    fixture.wait_for(method::DAEMON_TASK_RESUME, 1).await;
+    let files: Vec<String> = {
+        let queries = fixture.mock.url_queries.lock().unwrap();
+        let mut files: Vec<String> = queries[issued_before..]
+            .iter()
+            .map(|query| query["file"].clone())
+            .collect();
+        files.sort();
+        assert!(
+            queries[issued_before..]
+                .iter()
+                .all(|q| !q.contains_key("exclude"))
+        );
+        files
+    };
+    assert_eq!(files, ["0", "1"]);
+
+    // 交付故障：两条轨的换发都排除上一次的交付域名（视频轨记下的那个）。
+    let domain = fixture.state.lock().await.offline_bindings[&local_id]
+        .domain_id
+        .clone()
+        .unwrap();
+    fixture.fail(&local_id, "error sending request [net:timeout]");
+    fixture.wait_for(method::DAEMON_TASK_CHANGE_URL, 2).await;
+    let queries = fixture.mock.url_queries.lock().unwrap().clone();
+    assert_eq!(queries.len(), issued_before + 4);
+    for query in &queries[issued_before + 2..] {
+        assert_eq!(query.get("exclude"), Some(&domain), "{query:?}");
+    }
 }

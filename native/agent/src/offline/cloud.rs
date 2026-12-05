@@ -79,6 +79,15 @@ pub(super) struct CloudTask {
     /// 最近一次刷新进度的时间；旧云端不发送。
     #[serde(default)]
     pub updated_at: Option<String>,
+    /// 已开始的取源次数（含正在进行的这次）；旧云端不发送。
+    #[serde(default)]
+    pub attempts: i64,
+    /// 失败后退避期的重试时刻（仅排队中出现）；旧云端不发送。
+    #[serde(default)]
+    pub retry_at: Option<String>,
+    /// 视频 + 音频分轨任务（0 号文件为视频、1 号为音频）；旧云端不发送。
+    #[serde(default)]
+    pub track_pair: bool,
 }
 
 /// `POST tasks` 响应：任务视图 + 是否新建（旧云端没有该字段时按新建处理）。
@@ -169,6 +178,7 @@ pub(super) fn task_dto(task: CloudTask, local: Option<&BTreeMap<u32, String>>) -
             kind: task.source.kind,
             url: task.source.url,
             torrent_base64: None,
+            audio_url: None,
         },
         phase: task.phase,
         bytes_total: task.bytes_total.and_then(|total| u64::try_from(total).ok()),
@@ -190,5 +200,8 @@ pub(super) fn task_dto(task: CloudTask, local: Option<&BTreeMap<u32, String>>) -
         finished_at: task.finished_at,
         expires_at: task.expires_at,
         updated_at: task.updated_at,
+        attempts: u32::try_from(task.attempts).unwrap_or(0),
+        retry_at: task.retry_at,
+        track_pair: task.track_pair,
     }
 }

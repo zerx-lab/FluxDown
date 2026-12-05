@@ -180,6 +180,9 @@ pub struct OfflineBinding {
     pub task_id: String,
     /// 任务内文件序号。
     pub file_idx: u32,
+    /// 视频 + 音频分轨任务：本机任务同时承载的音频文件序号（`file_idx` 为视频）。两个文件共用
+    /// 这一个本机任务，续签时一并换发两个地址；旧状态文件没有该字段，按普通单文件处理。
+    pub audio_file_idx: Option<u32>,
     /// 最近一次签发所用的交付域名；换发时若是交付侧故障则排除它。
     pub domain_id: Option<String>,
 }
