@@ -8,7 +8,7 @@
 //! 时间窗超出时按契约返回带 `Date` 头的 401 `node_clock_skew`（假服务端时钟可用 `clock_offset` 偏移）。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -93,6 +93,17 @@ pub struct Inner {
     pub task_probe_results: Mutex<Vec<Value>>,
     /// `/src/once.bin` 已收到的请求数。
     pub once_requests: AtomicU32,
+    /// 并进每个 `progress` 应答的内容匹配字段（`files` 指令清单、`pollMs`）；空对象 = 不下发任何指令。
+    pub directives: Mutex<Value>,
+    /// 按序消费的 `progress` 应答指令（每个 `progress` 弹出一条，用尽后回落到 `directives`）：
+    /// 模拟服务端「登记 -> sample -> skip」这样随回报推进的指令序列。
+    pub directive_script: Mutex<VecDeque<Value>>,
+    /// 签分片时回 409 `file_done` 的文件序号（服务端在这一刻已把该文件落定）。
+    pub done_on_sign: Mutex<HashSet<u32>>,
+    /// 本地 BT tracker（`/announce`）收到过的对端端口（全部在 127.0.0.1）：每次 announce 都把它们全部回给请求方。
+    pub bt_peers: Mutex<BTreeSet<u16>>,
+    /// 租约带 `partialFiles` 的任务：租约里那几个已落定的文件行不算已登记，首次带 `files` 的 `progress` 照常登记。
+    pub partial_tasks: Mutex<HashSet<String>>,
 }
 
 /// 假服务端里一个已登记的文件。
@@ -150,6 +161,11 @@ impl FakeNode {
             complete_status: AtomicU32::new(202),
             source_log: Mutex::new(Vec::new()),
             quirk: AtomicU32::new(QUIRK_NONE),
+            directives: Mutex::new(json!({})),
+            directive_script: Mutex::new(VecDeque::new()),
+            done_on_sign: Mutex::new(HashSet::new()),
+            bt_peers: Mutex::new(BTreeSet::new()),
+            partial_tasks: Mutex::new(HashSet::new()),
             ranged_requests: AtomicU32::new(0),
             put_delay_ms: AtomicU64::new(0),
             corruption: Mutex::new(None),
@@ -170,6 +186,8 @@ impl FakeNode {
             .route("/src/file.bin", get(serve_source))
             .route("/src/ranged.bin", get(serve_ranged))
             .route("/src/audio.bin", get(serve_audio))
+            .route("/src/digest.bin", get(serve_digest))
+            .route("/src/digest-no206.bin", get(serve_digest_no206))
             .route("/audio/file.bin", get(serve_audio_same_name))
             .route("/src/manifest.bin", get(serve_manifest))
             .route("/src/plain.bin", get(serve_plain))
@@ -182,6 +200,7 @@ impl FakeNode {
             .route("/src/once-busy.bin", get(serve_once_busy))
             .route("/src/gate.bin", get(serve_gate))
             .route("/src/form.bin", any(serve_form))
+            .route("/announce", get(serve_announce))
             .route("/", any(serve_root))
             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
             .with_state(Arc::clone(&inner));
@@ -204,6 +223,24 @@ impl FakeNode {
         format!("{}/probe/{kind}", self.inner.base)
     }
 
+    /// 本地 BT tracker 的 announce 地址。
+    pub fn tracker_url(&self) -> String {
+        format!("{}/announce", self.inner.base)
+    }
+
+    /// 排一个 BT fetch 租约：`source` 是 `{"kind": "torrent", "torrentBase64": …}` 或 `{"kind": "magnet", "url": …}`。
+    pub fn queue_bt(&self, task_id: &str, source: Value) {
+        self.queue_lease(json!({
+            "taskId": task_id,
+            "leaseEpoch": 1,
+            "leaseSecs": 90,
+            "mode": "fetch",
+            "name": "pack",
+            "source": source,
+            "files": [],
+        }));
+    }
+
     pub fn queue_fetch(&self, task_id: &str, url: &str) {
         self.queue_lease(json!({
             "taskId": task_id,
@@ -216,17 +253,18 @@ impl FakeNode {
         }));
     }
 
-    /// 排一个租约。租约的形状必须与真服务端一致：`done` 的文件带全部分片号（空文件也是 `[1]`），
-    /// 否则测出来的是真服务端永远不会下发的状态。
+    /// 排一个租约。租约的形状必须与真服务端一致：被取走的文件 `done` 时带全部分片号（空文件也是 `[1]`）；
+    /// 内容匹配（跨来源秒传）落定的文件没有分片，`done` 且不带 `doneParts`，这两种都是真服务端会下发的状态。
     pub fn queue_lease(&self, lease: Value) {
         for file in lease["files"].as_array().into_iter().flatten() {
             let done = file["done"].as_bool().unwrap_or(false);
             let has_parts = file["doneParts"]
                 .as_array()
                 .is_some_and(|parts| !parts.is_empty());
+            let matched = file["matched"].as_bool().unwrap_or(false);
             assert!(
-                !done || has_parts,
-                "真服务端下发的 done 文件一定带全部分片号: {file}"
+                !done || has_parts || matched,
+                "真服务端下发的 done 文件要么带全部分片号、要么是内容匹配落定的(测试用 matched 标注): {file}"
             );
         }
         self.inner.leases.lock().unwrap().push_back(lease);
@@ -413,6 +451,9 @@ fn issue_lease(state: &Inner, mut lease: Value) -> Value {
         .lock()
         .unwrap()
         .insert(task.clone(), lease["leaseEpoch"].as_i64().unwrap_or(1));
+    if lease["partialFiles"].as_bool().unwrap_or(false) {
+        state.partial_tasks.lock().unwrap().insert(task.clone());
+    }
     let floor = state.part_floor.load(Ordering::SeqCst);
     let mut rows = state.files.lock().unwrap();
     for file in lease["files"].as_array_mut().into_iter().flatten() {
@@ -488,7 +529,13 @@ fn register_files(
         ));
     }
     for (idx, row) in staged {
-        rows.insert((task.to_owned(), idx), row);
+        // `partialFiles` 租约里服务端已匹配的文件：假服务端登记后直接保持落定（真服务端登记时批量落定，落定不了的
+        // 由收尾回队重租；节点侧语义一样：不取、不进 `complete`）。
+        let key = (task.to_owned(), idx);
+        if rows.get(&key).is_some_and(|existing| existing.done) {
+            continue;
+        }
+        rows.insert(key, row);
     }
     Ok(())
 }
@@ -498,9 +545,11 @@ fn record_progress(state: &Inner, request: &Value) -> Result<(), Rejection> {
     let task = request["taskId"].as_str().unwrap_or_default();
     let floor = state.part_floor.load(Ordering::SeqCst);
     let mut rows = state.files.lock().unwrap();
-    let registered = rows.keys().any(|(owner, _)| owner == task);
+    let partial = state.partial_tasks.lock().unwrap().contains(task);
+    let registered = !partial && rows.keys().any(|(owner, _)| owner == task);
     if !registered && let Some(reports) = request["files"].as_array() {
         register_files(&mut rows, task, reports)?;
+        state.partial_tasks.lock().unwrap().remove(task);
     }
     let mut accepted = Vec::new();
     for part in request["parts"].as_array().into_iter().flatten() {
@@ -618,6 +667,14 @@ fn check_complete(state: &Inner, request: &Value) -> Result<(), Rejection> {
     Ok(())
 }
 
+/// 服务端把文件落定（内容匹配命中 / `file_done`）：之后不再接受签名 / 分片，`complete` 也不必列出它。
+fn settle(state: &Inner, request: &Value, idx: u32) {
+    let task = request["taskId"].as_str().unwrap_or_default().to_owned();
+    if let Some(row) = state.files.lock().unwrap().get_mut(&(task, idx)) {
+        row.done = true;
+    }
+}
+
 async fn node_api(
     State(state): State<Shared>,
     Path(endpoint): Path<String>,
@@ -669,6 +726,11 @@ async fn node_api(
             if let Err(response) = fence(&state, &request) {
                 return *response;
             }
+            let idx = as_u32(&request["idx"]).unwrap_or(u32::MAX);
+            if state.done_on_sign.lock().unwrap().contains(&idx) {
+                settle(&state, &request, idx);
+                return error_response(StatusCode::CONFLICT, "file_done");
+            }
             match sign_parts(&state, &request) {
                 Ok(reply) => reply,
                 Err(response) => return *response,
@@ -685,7 +747,25 @@ async fn node_api(
                 if let Err(response) = record_progress(&state, &request) {
                     return *response;
                 }
-                json!({"canceled": false, "leaseSecs": 90})
+                let extra = state
+                    .directive_script
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| state.directives.lock().unwrap().clone());
+                // 服务端下 `skip` 时文件已落定：之后不接受签名 / 分片，`complete` 也不必列出它。
+                for directive in extra["files"].as_array().into_iter().flatten() {
+                    if directive["action"] == "skip"
+                        && let Some(idx) = as_u32(&directive["idx"])
+                    {
+                        settle(&state, &request, idx);
+                    }
+                }
+                let mut reply = json!({"canceled": false, "leaseSecs": 90});
+                if let (Some(extra), Some(map)) = (extra.as_object(), reply.as_object_mut()) {
+                    map.extend(extra.clone());
+                }
+                reply
             }
         }
         "complete" => {
@@ -1127,4 +1207,72 @@ async fn serve_probe(Path(kind): Path<String>, headers: HeaderMap) -> Response {
         .and_then(|end| end.parse().ok())
         .unwrap_or(0);
     (StatusCode::PARTIAL_CONTENT, vec![7u8; last + 1]).into_response()
+}
+
+/// `Repr-Digest: sha-256=:<base64>:`（RFC 9530 字典格式）。
+fn with_digest(mut response: Response, source: &[u8]) -> Response {
+    use sha2::Digest as _;
+    let value = format!(
+        "sha-256=:{}:",
+        STANDARD.encode(sha2::Sha256::digest(source))
+    );
+    response.headers_mut().insert(
+        HeaderName::from_static("repr-digest"),
+        HeaderValue::from_str(&value).unwrap(),
+    );
+    response
+}
+
+/// 带强 ETag 与 `Repr-Digest` 的来源站，支持 Range：登记带摘要证据，取样可用 `Range` + `If-Range`。
+async fn serve_digest(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    log_source(&state, "digest.bin", &headers);
+    let response = serve_range_tagged(&state.source, &headers, Some("\"d1\""));
+    with_digest(response, &state.source)
+}
+
+/// 同 `digest.bin`，但很短的 `Range` 请求（取样）被中间层无视，回 200 完整正文；取整片的 `Range` 仍回 206。
+async fn serve_digest_no206(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    log_source(&state, "digest-no206.bin", &headers);
+    let sample =
+        parse_range(&headers, state.source.len()).is_some_and(|(from, to)| to - from < 1024);
+    let response = if sample {
+        full(&state.source, Some("\"d1\""), true)
+    } else {
+        serve_range_tagged(&state.source, &headers, Some("\"d1\""))
+    };
+    with_digest(response, &state.source)
+}
+
+/// 本地 BT tracker：记下请求方宣告的端口（`event=stopped` 时移除），回全部已知对端（紧凑格式，都在 127.0.0.1）。
+/// `info_hash` 是百分号编码的二进制，不经 serde 解码，直接扫原始查询串。
+async fn serve_announce(State(state): State<Shared>, uri: Uri) -> Response {
+    let query = uri.query().unwrap_or_default();
+    let field = |name: &str| {
+        query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+    };
+    let port = field("port").and_then(|port| port.parse::<u16>().ok());
+    let mut peers = state.bt_peers.lock().unwrap();
+    if let Some(port) = port.filter(|port| *port != 0) {
+        if field("event") == Some("stopped") {
+            peers.remove(&port);
+        } else {
+            peers.insert(port);
+        }
+    }
+    let mut compact = Vec::with_capacity(peers.len() * 6);
+    for port in peers.iter() {
+        compact.extend_from_slice(&[127, 0, 0, 1]);
+        compact.extend_from_slice(&port.to_be_bytes());
+    }
+    drop(peers);
+    let mut body = format!(
+        "d8:completei1e10:incompletei0e8:intervali5e5:peers{}:",
+        compact.len()
+    )
+    .into_bytes();
+    body.extend_from_slice(&compact);
+    body.push(b'e');
+    body.into_response()
 }

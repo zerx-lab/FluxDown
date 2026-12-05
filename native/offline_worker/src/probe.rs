@@ -5,16 +5,17 @@
 //!   不带路径、查询，更不带任何请求上下文（Cookie / 头 / 请求体）：它只回答「这个区域的出口连不连得上源站」，
 //!   凭据不该经过探测路径。经本机 SOCKS5 出口、不跟随重定向、总共 10s；收到任何 HTTP 应答即可达，
 //!   上报从发出请求到收到响应头的 `rttMs`，不报速度。
-//! - BT：用内嵌引擎起一个任务，最多 30s；30s 内收到数据即视为可连通，速度取窗口平均值。
+//! - BT：经节点共享的 BT 会话加一个只取开头几个 piece 的窗口种子（磁力先解析元数据），最多 30s；30s 内收到数据
+//!   即视为可连通，速度取平均值。
 
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
 use reqwest::Url;
 
-use crate::fetch::{TaskEnv, cleanup, prepare};
+use crate::fetch::{Prepared, TaskEnv, cleanup, prepare};
 use crate::http_source::transport_text;
-use crate::wire::{Empty, LeasedTask, ProbeResultRequest, SourceKind};
+use crate::wire::{Empty, LeasedTask, ProbeResultRequest};
 
 pub const HTTP_PROBE_BYTES: u64 = 8 * 1024 * 1024;
 pub const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -154,70 +155,34 @@ pub async fn reach_probe(url: &str, proxy_url: &str) -> ProbeOutcome {
     }
 }
 
-/// BT 探测：起一个引擎任务，窗口内有数据到达即成功。
-async fn probe_bt(env: &TaskEnv, leased: &LeasedTask) -> ProbeOutcome {
-    let save_dir = env.host.task_dir(&leased.task_id);
-    let prepared = match prepare(leased, &save_dir) {
-        Ok(prepared) => prepared,
-        Err(reason) => return ProbeOutcome::failed(reason.to_string()),
-    };
-    if let Err(error) = tokio::fs::create_dir_all(&save_dir).await {
-        return ProbeOutcome::failed(format!("创建探测目录失败: {error}"));
-    }
-    let id = match env.host.create(prepared.spec).await {
-        Ok(id) => id,
-        Err(error) => return ProbeOutcome::failed(error.to_string()),
-    };
-    let outcome = watch_bt(env, &id).await;
-    cleanup(env, Some(id), &save_dir).await;
-    outcome
-}
-
-async fn watch_bt(env: &TaskEnv, id: &str) -> ProbeOutcome {
+/// BT 探测：探测目录与租约任务同名，结束后整个删掉。
+async fn probe_bt(env: &TaskEnv, task_id: &str, input: crate::bt_relay::BtInput) -> ProbeOutcome {
+    let root = env.task_dir(task_id);
     let start = Instant::now();
-    let mut downloaded = 0u64;
-    let mut ticker = tokio::time::interval(Duration::from_millis(500));
-    while start.elapsed() < BT_PROBE_TIMEOUT {
-        tokio::select! {
-            _ = ticker.tick() => {}
-            () = env.cancel.cancelled() => return ProbeOutcome::failed("worker 正在退出"),
-        }
-        match env.host.db().load_task_by_id(id).await {
-            Ok(Some(task)) => {
-                if task.status == 4 {
-                    return ProbeOutcome::failed(task.error_message);
-                }
-                downloaded = u64::try_from(task.downloaded_bytes).unwrap_or(0);
-                if downloaded >= HTTP_PROBE_BYTES || task.status == 3 {
-                    break;
-                }
-            }
-            Ok(None) => return ProbeOutcome::failed("引擎里找不到探测任务"),
-            Err(error) => tracing::warn!(%error, "probe snapshot failed"),
-        }
-    }
-    if downloaded == 0 {
-        return ProbeOutcome::failed("30 秒内没有收到任何数据");
-    }
-    ProbeOutcome {
-        ok: true,
-        mbps: Some(mbps(downloaded, start.elapsed())),
-        rtt_ms: None,
-        error: None,
+    let deadline = tokio::time::Instant::now() + BT_PROBE_TIMEOUT;
+    let outcome = crate::bt_relay::probe(env, input, &root, HTTP_PROBE_BYTES, deadline).await;
+    cleanup(&root).await;
+    match outcome {
+        Ok(0) => ProbeOutcome::failed("30 秒内没有收到任何数据"),
+        Ok(received) => ProbeOutcome {
+            ok: true,
+            mbps: Some(mbps(received, start.elapsed())),
+            rtt_ms: None,
+            error: None,
+        },
+        Err(error) => ProbeOutcome::failed(error),
     }
 }
 
 /// 运行一个探测任务并回报结果。
 pub async fn run_probe(env: TaskEnv, leased: LeasedTask) {
-    let outcome = match leased.source.kind {
-        SourceKind::Http => match prepare(&leased, std::path::Path::new("")) {
-            Ok(prepared) if leased.is_reach_probe() => {
-                reach_probe(&prepared.spec.url, &env.socks.proxy_url()).await
-            }
-            Ok(prepared) => probe_http(&prepared.spec.url, &env.socks.proxy_url()).await,
-            Err(reason) => ProbeOutcome::failed(reason.to_string()),
-        },
-        SourceKind::Magnet | SourceKind::Torrent => probe_bt(&env, &leased).await,
+    let outcome = match prepare(&leased) {
+        Ok(Prepared::Http { url, .. }) if leased.is_reach_probe() => {
+            reach_probe(&url, &env.socks.proxy_url()).await
+        }
+        Ok(Prepared::Http { url, .. }) => probe_http(&url, &env.socks.proxy_url()).await,
+        Ok(Prepared::Bt(input)) => probe_bt(&env, &leased.task_id, input).await,
+        Err(reason) => ProbeOutcome::failed(reason.to_string()),
     };
     tracing::info!(task = %leased.task_id, ok = outcome.ok, mbps = ?outcome.mbps, rtt_ms = ?outcome.rtt_ms, "probe finished");
     let request = ProbeResultRequest {

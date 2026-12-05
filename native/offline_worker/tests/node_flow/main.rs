@@ -1,6 +1,8 @@
 //! worker 与假节点 API 的端到端集成测试（唯一的集成测试二进制，按场景分模块）。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod bt;
+mod content_match;
 mod fake_node;
 mod harness;
 mod source_failures;

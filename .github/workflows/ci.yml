@@ -248,9 +248,10 @@ jobs:
         include:
           - name: engine
             packages: "-p fluxdown_engine"
-          # 插件运行时（quickjs-jit）与常驻宿主只在 feature 下编译，单独成组。
+          # 插件运行时（quickjs-jit）与常驻宿主只在 feature 下编译，单独成组；离线节点的有界窗口 BT（bt-window）
+          # 只多一个默认关闭的会话选项，同组跑它的端到端测试。
           - name: engine-plugins
-            packages: "-p fluxdown_engine --features plugins,components"
+            packages: "-p fluxdown_engine --features plugins,components,bt-window"
           - name: core
             packages: "-p fluxdown_api -p fluxdown_protocol -p fluxdown_daemon -p fluxdown_engine_protocol -p fluxdown_link -p fluxdown_logfile -p fluxdown_cli -p fluxdown_offline_worker"
           - name: agent

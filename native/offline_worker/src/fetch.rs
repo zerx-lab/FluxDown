@@ -1,47 +1,40 @@
-//! 取源任务（`mode = "fetch"`）：按来源类型走两条路径，共用同一份节点磁盘账本（[`crate::ledger`]）。
+//! 取源任务（`mode = "fetch"`）：按来源类型走两条有界窗口中转，共用同一份节点磁盘账本（[`crate::ledger`]）。
 //!
-//! - **HTTP / HTTPS**：[`crate::relay`] 有界窗口中转——边下边传边删，本地盘只放「已下载、还没传完」的分片窗口，
-//!   引擎不参与。
-//! - **BT（种子 / 磁力）**：建引擎任务，每 500ms 读一次引擎状态快照（[`crate::source`]），凡是字节已全部落盘的
-//!   分片（每个文件的分片大小见 [`crate::parts::part_bytes`]，租约里的 `partBytes` 优先）就立即起一个上传
-//!   （乱序到达也行），ETag 与 PUT 耗时 / 失败次数经 `progress.parts` 成批回报。引擎对 BT 预分配整盘文件并在
-//!   完成时校验与搬移，已上传部分不能在引擎之下被抽走，所以 BT 仍是整文件落盘：登记文件时按待取大小整任务向
-//!   账本预留，任务收尾（引擎任务与目录都清掉）之后才归还。
+//! - **HTTP / HTTPS**：[`crate::relay`]，worker 自己按片发请求取源。
+//! - **BT（种子 / 磁力）**：[`crate::bt_relay`]，经节点共享的 BT 会话按 piece 取数，按文件分片凑齐即上传。
 //!
-//! 租约里已在服务端落定的文件（`done`）不下载、不上传，也不进 `complete`：
-//! - 全部文件都已落定：不建引擎任务，直接发空清单的 `complete`；
-//! - 种子来源：只让引擎选取未落定的文件；
-//! - 磁力来源：元数据到手前不知道文件序号，引擎仍会取全部文件（只是不再上传已落定的文件）。
+//! 两条路径都是边下边传边删：本地盘只放「已下载、还没传完」的窗口，分片（每个文件的分片大小见
+//! [`crate::parts::part_bytes`]，租约里的 `partBytes` 优先）传完即删、归还预留，ETag 与 PUT 耗时 / 失败次数经
+//! `progress.parts` 成批回报。
 //!
-//! 收尾的 `complete` 只带 `{idx, size}`：内容哈希由服务端从对象存储读回后权威计算，节点不上报任何哈希。
+//! 租约里已在服务端落定的文件（`done`）不下载、不上传，也不进 `complete`；全部文件都已落定（或每个分片服务端
+//! 都已有）时不取源，直接收尾。收尾的 `complete` 只带 `{idx, size}`：内容哈希由服务端从对象存储读回后权威计算，
+//! 节点不上报任何哈希。
 //!
-//! 每个租约任务一个独占目录，`complete` / `fail` / 取消 / 租约丢失后整目录连同引擎任务一起删除。运行中剩余
+//! 每个租约任务一个独占目录，`complete` / `fail` / 取消 / 租约丢失后整目录删除，之后才归还账本预留。运行中剩余
 //! 物理空间低于 [`DISK_FLOOR`] 同样失败（账本只管本进程的预留，管不到别的进程占的盘）。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use fluxdown_engine::bt_task_files::{TorrentLayout, layout_from_torrent_bytes};
-use fluxdown_engine::download_manager::NewTaskSpec;
-use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{ApiError, NodeClient};
-use crate::engine_host::EngineHost;
+use crate::bt_relay::{BtHost, BtInput};
+use crate::content_match::Directives;
 use crate::http_source::{NetClass, SEGMENTED_UNSUPPORTED, classify_text, is_segmented_url};
 use crate::ledger::{DiskLedger, Reservation, ReserveError};
-use crate::parts::{self, Coverage};
+use crate::parts;
 use crate::socks::SocksEgress;
-use crate::source::{BtSource, FileLayout, RunState, Snapshot, SourceError};
-use crate::sysinfo::disk_free_checked;
-use crate::uploader::{PartJob, PartUploaded, UploadError, Uploader};
+use crate::source::FileLayout;
+use crate::uploader::Uploader;
 use crate::wire::{
-    CompleteFile, CompleteRequest, Empty, FailRequest, FileEntry, LeasedFile, LeasedTask,
-    PartEntry, ProgressRequest, ProgressResponse, SourceKind,
+    CompleteFile, CompleteRequest, Empty, FailRequest, LeasedFile, LeasedTask, PartEntry,
+    ProgressRequest, ProgressResponse, SourceKind,
 };
 
 pub(crate) const TICK: Duration = Duration::from_millis(500);
@@ -49,12 +42,11 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 const PROGRESS_RETRY: Duration = Duration::from_secs(5);
 const EARLY_REPORT_GAP: Duration = Duration::from_secs(2);
 pub(crate) const STALL_TIMEOUT: Duration = Duration::from_secs(600);
-const MAX_INFLIGHT_PARTS: usize = 32;
 const MAX_PENDING_PARTS: usize = 8;
 const MAX_TORRENT_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const DISK_CHECK_EVERY_TICKS: u32 = 20;
 /// 文件清单登记请求体上限：与 FluxCloud 节点 API 的 4 MiB 上限（`MAX_NODE_BODY_BYTES`）对齐，留 4 KiB 余量。
-const MAX_REGISTER_BODY_BYTES: usize = 4 * 1024 * 1024 - 4 * 1024;
+pub(crate) const MAX_REGISTER_BODY_BYTES: usize = 4 * 1024 * 1024 - 4 * 1024;
 /// 节点磁盘账本的容量 = 启动时 `tasks_dir` 所在盘的可用空间减去这个保留量：留给系统、日志与引擎自身的开销。
 pub const DISK_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
 /// 运行中物理剩余空间的下限。
@@ -69,7 +61,10 @@ const FLUSH_ATTEMPTS: u32 = 4;
 #[derive(Clone)]
 pub struct TaskEnv {
     pub client: Arc<NodeClient>,
-    pub host: Arc<EngineHost>,
+    /// 节点共享的 BT 会话（BT 来源与 BT 探测用，第一次用到时启动）。
+    pub bt: Arc<BtHost>,
+    /// 每个租约任务一个独占子目录的落盘根目录。
+    pub tasks_dir: PathBuf,
     pub uploader: Uploader,
     pub socks: Arc<SocksEgress>,
     /// 节点磁盘账本（全部任务共享）。
@@ -78,7 +73,17 @@ pub struct TaskEnv {
     pub source_http: reqwest::Client,
     /// 分片大小公式的下限；生产恒为 [`parts::MIN_PART_BYTES`]（与 FluxCloud 同一个公式）。
     pub min_part_bytes: u64,
+    /// 等服务端内容匹配指令的总时长上限（每任务一份）；生产恒为 [`crate::content_match::HOLD_BUDGET`]。
+    pub hold_budget: Duration,
     pub cancel: CancellationToken,
+}
+
+impl TaskEnv {
+    /// 租约任务的独占落盘目录（以租约任务 ID 命名）。
+    #[must_use]
+    pub fn task_dir(&self, lease_task_id: &str) -> PathBuf {
+        self.tasks_dir.join(lease_task_id)
+    }
 }
 
 /// 任务停止的原因（除成功之外）。
@@ -198,22 +203,16 @@ pub(crate) async fn wait_ledger<T>(
     }
 }
 
-/// 把租约里的来源翻译成引擎建任务参数。
-pub struct Prepared {
-    pub spec: NewTaskSpec,
-    /// 分轨来源的音频地址（只有 HTTP 来源可能有，已校验为带主机的 http(s) 地址）。
-    pub audio_url: Option<String>,
-    pub torrent_bytes: Option<Vec<u8>>,
-    /// 种子来源的文件布局（`prepare` 已经解析过）；HTTP / 磁力来源为 `None`。
-    pub torrent_layout: Option<TorrentLayout>,
-    pub magnet: Option<String>,
-}
-
-impl Prepared {
-    #[must_use]
-    pub fn is_bt(&self) -> bool {
-        self.torrent_bytes.is_some() || self.magnet.is_some()
-    }
+/// 租约里的来源（已校验）。
+#[derive(Debug, PartialEq, Eq)]
+pub enum Prepared {
+    /// HTTP(S) 来源：视频地址与分轨来源的音频地址（都已校验为带主机的 http(s) 地址）。
+    Http {
+        url: String,
+        audio_url: Option<String>,
+    },
+    /// 种子 / 磁力来源。
+    Bt(BtInput),
 }
 
 /// 来源翻译失败的原因。
@@ -269,13 +268,8 @@ fn parse_http_source(text: &str, what: &str) -> Result<url::Url, PrepareError> {
 }
 
 /// # Errors
-/// 来源不合法（协议不是 http(s) / magnet、种子无法解析等），或是 HLS / DASH 分段清单。
-pub fn prepare(task: &LeasedTask, save_dir: &Path) -> Result<Prepared, PrepareError> {
-    let mut spec = NewTaskSpec {
-        save_dir: save_dir.to_string_lossy().into_owned(),
-        unattended_selection: true,
-        ..NewTaskSpec::default()
-    };
+/// 来源不合法（协议不是 http(s) / magnet、种子为空或过大等），或是 HLS / DASH 分段清单。
+pub fn prepare(task: &LeasedTask) -> Result<Prepared, PrepareError> {
     match task.source.kind {
         SourceKind::Http => {
             let text = task.source.url.as_deref().unwrap_or_default();
@@ -284,13 +278,9 @@ pub fn prepare(task: &LeasedTask, save_dir: &Path) -> Result<Prepared, PrepareEr
                 Some(audio) => Some(String::from(parse_http_source(audio, "音频来源")?)),
                 None => None,
             };
-            spec.url = parsed.into();
-            Ok(Prepared {
-                spec,
+            Ok(Prepared::Http {
+                url: parsed.into(),
                 audio_url,
-                torrent_bytes: None,
-                torrent_layout: None,
-                magnet: None,
             })
         }
         SourceKind::Magnet => {
@@ -301,14 +291,7 @@ pub fn prepare(task: &LeasedTask, save_dir: &Path) -> Result<Prepared, PrepareEr
             {
                 return Err("磁力来源必须以 magnet: 开头".into());
             }
-            spec.url = text.to_owned();
-            Ok(Prepared {
-                spec,
-                audio_url: None,
-                torrent_bytes: None,
-                torrent_layout: None,
-                magnet: Some(text.to_owned()),
-            })
+            Ok(Prepared::Bt(BtInput::Magnet(text.to_owned())))
         }
         SourceKind::Torrent => {
             let encoded = task.source.torrent_base64.as_deref().unwrap_or_default();
@@ -318,20 +301,7 @@ pub fn prepare(task: &LeasedTask, save_dir: &Path) -> Result<Prepared, PrepareEr
             if bytes.is_empty() || bytes.len() > MAX_TORRENT_BYTES {
                 return Err("种子为空或超过 8 MiB".into());
             }
-            let layout = layout_from_torrent_bytes(&bytes).ok_or("种子无法解析")?;
-            if let Some(selected) = remaining_file_indices(&task.files, &layout) {
-                // 已落定的文件不再取：显式选择其余文件（非无人值守路径，引擎按预选直接开始，不弹选择框）。
-                spec.selected_file_indices = selected;
-                spec.unattended_selection = false;
-            }
-            spec.torrent_file_bytes.clone_from(&bytes);
-            Ok(Prepared {
-                spec,
-                audio_url: None,
-                torrent_bytes: Some(bytes),
-                torrent_layout: Some(layout),
-                magnet: None,
-            })
+            Ok(Prepared::Bt(BtInput::Torrent(bytes)))
         }
     }
 }
@@ -379,12 +349,11 @@ pub fn humanize_egress_error(message: &str) -> String {
     )
 }
 
-/// 运行一个取源任务直到结束，并在结束后清理引擎任务、本地目录与账本预留。
+/// 运行一个取源任务直到结束，并在结束后清理本地目录与账本预留。
 pub async fn run_fetch(env: TaskEnv, leased: LeasedTask) {
-    let save_dir = env.host.task_dir(&leased.task_id);
-    let mut engine_id: Option<String> = None;
+    let save_dir = env.task_dir(&leased.task_id);
     let mut held: Option<Reservation> = None;
-    let outcome = drive(&env, &leased, &save_dir, &mut engine_id, &mut held).await;
+    let outcome = drive(&env, &leased, &save_dir, &mut held).await;
     match outcome {
         Ok(()) => tracing::info!(task = %leased.task_id, "fetch task completed"),
         Err(Stop::Gone) => tracing::warn!(task = %leased.task_id, "lease lost, task abandoned"),
@@ -399,7 +368,7 @@ pub async fn run_fetch(env: TaskEnv, leased: LeasedTask) {
             report_fail(&env.client, &leased, code, &message, retryable, net).await;
         }
     }
-    cleanup(&env, engine_id, &save_dir).await;
+    cleanup(&save_dir).await;
     // 文件都删完了才把空间还给账本。
     drop(held);
 }
@@ -429,18 +398,7 @@ pub(crate) async fn report_fail(
     }
 }
 
-pub(crate) async fn cleanup(env: &TaskEnv, engine_id: Option<String>, save_dir: &Path) {
-    if let Some(id) = engine_id {
-        for attempt in 1..=3 {
-            match env.host.remove(&id).await {
-                Ok(()) => break,
-                Err(error) => {
-                    tracing::warn!(task = %id, attempt, %error, "engine task removal failed");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            }
-        }
-    }
+pub(crate) async fn cleanup(save_dir: &Path) {
     match tokio::fs::remove_dir_all(save_dir).await {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -454,15 +412,16 @@ async fn drive(
     env: &TaskEnv,
     leased: &LeasedTask,
     save_dir: &Path,
-    engine_id: &mut Option<String>,
     held: &mut Option<Reservation>,
 ) -> Result<(), Stop> {
-    // 全部文件都已在服务端落定（`done`，或每个分片服务端都已有；上一个节点已传完、只差收尾）：不取源、
-    // 不建引擎任务，直接收尾。
-    if let Some(files) = settled_complete_files(&leased.files, env.min_part_bytes) {
+    // 全部文件都已在服务端落定（`done`，或每个分片服务端都已有；上一个节点已传完、只差收尾）：不取源，直接收尾。
+    // 部分清单（`partialFiles`）只列出已匹配的文件，其余文件还没登记，不能据此收尾。
+    if !leased.partial_files
+        && let Some(files) = settled_complete_files(&leased.files, env.min_part_bytes)
+    {
         return send_complete(&env.client, &leased.task_id, leased.lease_epoch, &files).await;
     }
-    let prepared = prepare(leased, save_dir).map_err(PrepareError::into_stop)?;
+    let prepared = prepare(leased).map_err(PrepareError::into_stop)?;
     match tokio::fs::remove_dir_all(save_dir).await {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -477,62 +436,18 @@ async fn drive(
     tokio::fs::create_dir_all(save_dir)
         .await
         .map_err(|error| Stop::fail("local_io", format!("创建任务目录失败: {error}"), true))?;
-
-    if !prepared.is_bt() {
-        return crate::relay::run(env, leased, prepared.spec.url, prepared.audio_url, save_dir)
-            .await;
+    match prepared {
+        Prepared::Http { url, audio_url } => {
+            crate::relay::run(env, leased, url, audio_url, save_dir).await
+        }
+        Prepared::Bt(input) => {
+            classify_bt_failure(crate::bt_relay::run(env, leased, input, save_dir, held).await)
+        }
     }
+}
 
-    // 磁力来源在元数据到手前不知道文件序号，引擎会取全部文件，已落定的也占盘。
-    let fetches_done_files = prepared.magnet.is_some();
-    let torrent_bytes = prepared.torrent_bytes.clone();
-    let magnet = prepared.magnet.clone();
-    let mut reporter = Reporter::new(Arc::clone(&env.client), &leased.task_id, leased.lease_epoch);
-    // 种子来源的文件布局此刻就知道：在引擎写下第一个字节之前先等到账本放得下整任务要写盘的字节
-    // （等待期间继续续租；等满 `LEDGER_WAIT_MAX` 以可重试的 `disk_busy` 放弃）。引擎因此从不写没有记账的字节。
-    // 磁力来源要等元数据到手才知道布局，见 `Run::reserve_disk`。
-    if let Some(layout) = &prepared.torrent_layout {
-        let bytes = torrent_disk_bytes(layout, &leased.files);
-        let (bytes_done, bytes_total) = lease_progress(leased, env.min_part_bytes);
-        let reservation = wait_ledger(
-            env.ledger.reserve(bytes, &env.cancel),
-            LEDGER_WAIT_PACING,
-            &mut reporter,
-            bytes_done,
-            bytes_total,
-        )
-        .await?;
-        *held = Some(reservation);
-    }
-    let id = env
-        .host
-        .create(prepared.spec)
-        .await
-        .map_err(|error| Stop::fail("source_invalid", error.to_string(), false))?;
-    *engine_id = Some(id.clone());
-
-    let source = BtSource::new(
-        env.host.db().clone(),
-        id,
-        save_dir.to_path_buf(),
-        env.host.engine_dir(),
-        torrent_bytes,
-        magnet.as_deref(),
-    );
-    let mut run = Run::new(
-        env,
-        leased,
-        source,
-        save_dir.to_path_buf(),
-        held,
-        fetches_done_files,
-        reporter,
-    );
-    let outcome = run.run().await;
-    // 失败退出前把已经传完的分片登记再报一次，下一个节点续租时不必重传；租约丢失 / 被取消时没有可回报的对象。
-    if matches!(outcome, Err(Stop::Fail { .. })) {
-        run.flush_before_fail().await;
-    }
+/// BT 会话侧的失败（`fetch_failed`）按文案归类：传输层失败带网络类别、磁盘满与永久性来源错误各有失败码。
+fn classify_bt_failure(outcome: Result<(), Stop>) -> Result<(), Stop> {
     match outcome {
         Err(Stop::Fail {
             code: "fetch_failed",
@@ -551,54 +466,6 @@ async fn drive(
     }
 }
 
-struct FileState {
-    size: u64,
-    /// 该文件的分片大小（租约下发值，缺省按公式）。
-    part_bytes: u64,
-    /// 服务端已把该文件落定：不下载、不上传、不进 `complete`。
-    done: bool,
-    /// 之前的租约已经传好的分片（服务端有）。
-    skip: BTreeSet<u32>,
-    uploaded: BTreeSet<u32>,
-    inflight: BTreeSet<u32>,
-}
-
-impl FileState {
-    fn new(size: u64, part_bytes: u64, skip: BTreeSet<u32>, done: bool) -> Self {
-        Self {
-            size,
-            part_bytes,
-            done,
-            skip,
-            uploaded: BTreeSet::new(),
-            inflight: BTreeSet::new(),
-        }
-    }
-
-    fn is_done(&self, number: u32) -> bool {
-        self.skip.contains(&number) || self.uploaded.contains(&number)
-    }
-
-    /// 空文件没有分片，这里恒为真。
-    fn all_parts_done(&self) -> bool {
-        self.inflight.is_empty()
-            && (1..=parts::part_count(self.size, self.part_bytes))
-                .all(|number| self.is_done(number))
-    }
-
-    /// 该文件在本次租约里已经没有要做的事：服务端已落定，或所有分片都已上传。
-    fn settled(&self) -> bool {
-        self.done || self.all_parts_done()
-    }
-}
-
-struct UploadDone {
-    idx: u32,
-    number: u32,
-    size: u64,
-    result: Result<PartUploaded, UploadError>,
-}
-
 /// 进度回报：攒着待回报的分片，按节奏（或攒够）发 `progress`；收尾 `complete` 之前再 [`Reporter::flush`] 一次。
 pub(crate) struct Reporter {
     client: Arc<NodeClient>,
@@ -608,23 +475,37 @@ pub(crate) struct Reporter {
     pub(crate) pending_parts: Vec<PartEntry>,
     next_progress: Instant,
     last_report: Instant,
+    /// 服务端文件指令（`hold` / `sample` / `skip`）的最新快照：每次 `progress` 应答都并入；任务内别处
+    /// （各轨的取样门、BT 驱动）共享同一份。
+    directives: Arc<Directives>,
 }
 
 impl Reporter {
-    pub(crate) fn new(client: Arc<NodeClient>, task_id: &str, epoch: i64) -> Self {
+    pub(crate) fn new(
+        client: Arc<NodeClient>,
+        task_id: &str,
+        epoch: i64,
+        hold_budget: Duration,
+    ) -> Self {
         let now = Instant::now();
         Self {
             client,
             task_id: task_id.to_owned(),
             epoch,
             pending_parts: Vec::new(),
+            directives: Arc::new(Directives::new(hold_budget)),
             next_progress: now + PROGRESS_EVERY,
             last_report: now,
         }
     }
 
+    /// 服务端文件指令的最新快照（共享句柄）：Reporter 之外也经它读指令、等预算。
+    pub(crate) fn directives(&self) -> &Arc<Directives> {
+        &self.directives
+    }
+
     /// 刚发过别的请求（登记）：下一次例行回报从现在起算。
-    fn postpone(&mut self) {
+    pub(crate) fn postpone(&mut self) {
         self.next_progress = Instant::now() + PROGRESS_EVERY;
     }
 
@@ -644,6 +525,8 @@ impl Reporter {
             files: None,
             parts,
             private: None,
+            torrent_info: None,
+            samples: None,
         };
         self.client.post_retry("progress", &request, attempts).await
     }
@@ -668,6 +551,7 @@ impl Reporter {
                 if response.canceled {
                     return Err(Stop::Canceled);
                 }
+                self.directives.absorb(&response);
                 Ok(())
             }
             Err(ApiError::LeaseLost | ApiError::Unauthorized) => Err(Stop::Gone),
@@ -681,6 +565,30 @@ impl Reporter {
                 Ok(())
             }
         }
+    }
+
+    /// 立即发一次 `progress`（带待回报的分片），把应答里的指令并入快照：等服务端指令（`hold`）时按建议间隔
+    /// 轮询用。
+    ///
+    /// # Errors
+    /// 租约丢失 / 节点失效、服务端要求取消，或回报失败（带重试之后）。
+    pub(crate) async fn report_now(
+        &mut self,
+        bytes_done: u64,
+        bytes_total: Option<u64>,
+    ) -> Result<(), Stop> {
+        self.last_report = Instant::now();
+        let response = self
+            .send(bytes_done, bytes_total, 4)
+            .await
+            .map_err(|error| api_stop("回报进度失败", error))?;
+        self.pending_parts.clear();
+        self.next_progress = Instant::now() + PROGRESS_EVERY;
+        if response.canceled {
+            return Err(Stop::Canceled);
+        }
+        self.directives.absorb(&response);
+        Ok(())
     }
 
     /// 收尾 `complete` 之前把攒着的分片再报一次（带重试）。这只是个提示：服务端在 `complete` 时会自己
@@ -702,6 +610,7 @@ impl Reporter {
                 if response.canceled {
                     return Err(Stop::Canceled);
                 }
+                self.directives.absorb(&response);
                 Ok(())
             }
             Err(ApiError::LeaseLost | ApiError::Unauthorized) => Err(Stop::Gone),
@@ -725,567 +634,6 @@ impl Reporter {
         if let Err(stop) = self.flush(bytes_done, bytes_total).await {
             tracing::debug!(task = %self.task_id, ?stop, "pending parts not flushed before the failure report");
         }
-    }
-}
-
-/// BT 任务上报给服务端的进度：`base`（引擎不会再取的、服务端已落定的文件字节）+ 引擎自己的增量，租约内单调。
-///
-/// 服务端领取任务时把进度重置为本租约的基线（已落定文件 + 已登记分片），引擎的计数从 0 起、且（种子来源）只含
-/// 还要取的文件，直接上报会让进度从基线之下起步、回队后冻结；`floor` 是租约基线，上报值不低于它，也不会随引擎
-/// 重新校验 / 重试而回退。
-struct BtProgress {
-    base: u64,
-    high: u64,
-}
-
-impl BtProgress {
-    fn new(base: u64, floor: u64) -> Self {
-        Self { base, high: floor }
-    }
-
-    /// 引擎当前已完成的字节 -> 上报值；`total` 是已登记的文件总大小（没登记前为 `None`），上报值不超过它。
-    fn observe(&mut self, engine_done: u64, total: Option<u64>) -> u64 {
-        let mut now = self.base.saturating_add(engine_done);
-        if let Some(total) = total {
-            now = now.min(total);
-        }
-        self.high = self.high.max(now);
-        self.high
-    }
-}
-
-/// 文件清单已登记时的总大小（Σ 各文件大小）；还没登记（磁力来源的元数据没到）为 `None`。
-fn registered_total(registered: bool, files: &BTreeMap<u32, FileState>) -> Option<u64> {
-    registered.then(|| {
-        files
-            .values()
-            .fold(0u64, |sum, file| sum.saturating_add(file.size))
-    })
-}
-
-struct Run<'a> {
-    env: &'a TaskEnv,
-    task_id: String,
-    epoch: i64,
-    source: BtSource,
-    save_dir: PathBuf,
-    registered: bool,
-    /// 续传租约带来的文件清单，等第一次快照时与引擎实际清单核对。
-    verify: Option<Vec<LeasedFile>>,
-    files: BTreeMap<u32, FileState>,
-    located: HashMap<u32, PathBuf>,
-    reporter: Reporter,
-    uploads: JoinSet<UploadDone>,
-    inflight_total: usize,
-    /// 整任务的账本预留：放在调用方手里，任务目录清完才归还。
-    held: &'a mut Option<Reservation>,
-    /// 引擎会连已落定的文件一起取（磁力来源），预留时要算上。
-    fetches_done_files: bool,
-    last_activity: Instant,
-    last_bytes: u64,
-    ticks: u32,
-    progress: BtProgress,
-}
-
-impl<'a> Run<'a> {
-    fn new(
-        env: &'a TaskEnv,
-        leased: &LeasedTask,
-        source: BtSource,
-        save_dir: PathBuf,
-        held: &'a mut Option<Reservation>,
-        fetches_done_files: bool,
-        reporter: Reporter,
-    ) -> Self {
-        let mut files = BTreeMap::new();
-        let mut registered = false;
-        let mut verify = None;
-        if !leased.files.is_empty() {
-            registered = true;
-            for file in &leased.files {
-                files.insert(
-                    file.idx,
-                    FileState::new(
-                        file.size,
-                        parts::effective_part_bytes(file.part_bytes, file.size, env.min_part_bytes),
-                        file.done_parts.iter().copied().collect(),
-                        file.done,
-                    ),
-                );
-            }
-            verify = Some(leased.files.clone());
-        }
-        // 种子来源的引擎只取未落定的文件，其增量要加上已落定文件的字节；磁力来源的引擎连已落定的文件一起取，
-        // 增量里已经包含它们。
-        let base = if fetches_done_files {
-            0
-        } else {
-            leased
-                .files
-                .iter()
-                .filter(|file| file.done)
-                .fold(0u64, |sum, file| sum.saturating_add(file.size))
-        };
-        let floor = lease_progress(leased, env.min_part_bytes).0;
-        Self {
-            env,
-            task_id: leased.task_id.clone(),
-            epoch: leased.lease_epoch,
-            source,
-            save_dir,
-            registered,
-            verify,
-            files,
-            located: HashMap::new(),
-            reporter,
-            uploads: JoinSet::new(),
-            inflight_total: 0,
-            held,
-            fetches_done_files,
-            last_activity: Instant::now(),
-            last_bytes: 0,
-            ticks: 0,
-            progress: BtProgress::new(base, floor),
-        }
-    }
-
-    /// 文件清单已登记的总大小；清单还没登记（磁力来源的元数据没到）前为 `None`，此时不上报 `bytesTotal`。
-    fn registered_total(&self) -> Option<u64> {
-        registered_total(self.registered, &self.files)
-    }
-
-    /// 本次要上报的（已完成字节, 总字节）。
-    fn progress_of(&mut self, snapshot: &Snapshot) -> (u64, Option<u64>) {
-        let total = self.registered_total();
-        (self.progress.observe(snapshot.bytes_done, total), total)
-    }
-
-    /// 任务失败、正要上报失败前：把已上传分片的登记尽力再报一次（不改变原来的失败）。
-    async fn flush_before_fail(&mut self) {
-        let bytes_done = self.progress.high;
-        let bytes_total = self.registered_total();
-        self.reporter
-            .flush_before_fail(bytes_done, bytes_total)
-            .await;
-    }
-
-    async fn run(&mut self) -> Result<(), Stop> {
-        let mut ticker = tokio::time::interval(TICK);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut source_errors = 0u32;
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => {}
-                () = self.env.cancel.cancelled() => return Err(Stop::Canceled),
-            }
-            self.ticks = self.ticks.wrapping_add(1);
-            self.drain_uploads()?;
-
-            let snapshot = match self.source.snapshot().await {
-                Ok(snapshot) => {
-                    source_errors = 0;
-                    snapshot
-                }
-                Err(SourceError::UnsafePath(path)) => {
-                    return Err(Stop::fail(
-                        "source_invalid",
-                        format!("来源包含不安全的路径: {path}"),
-                        false,
-                    ));
-                }
-                Err(error) => {
-                    source_errors += 1;
-                    tracing::warn!(task = %self.task_id, %error, "engine snapshot failed");
-                    if source_errors >= 20 {
-                        return Err(Stop::fail("engine_state", error.to_string(), true));
-                    }
-                    continue;
-                }
-            };
-            match &snapshot.state {
-                RunState::Failed(message) => {
-                    return Err(Stop::fail("fetch_failed", message.clone(), true));
-                }
-                RunState::Missing => {
-                    return Err(Stop::fail("engine_lost", "引擎里找不到该任务", true));
-                }
-                RunState::Running | RunState::Completed => {}
-            }
-            if snapshot.bytes_done > self.last_bytes {
-                self.last_bytes = snapshot.bytes_done;
-                self.last_activity = Instant::now();
-            }
-
-            if let Some(layout) = &snapshot.files {
-                self.ensure_registered(layout, &snapshot).await?;
-            }
-            if self.registered
-                && let Some(layout) = &snapshot.files
-            {
-                self.advance(layout, &snapshot.coverage).await;
-            }
-            let (bytes_done, bytes_total) = self.progress_of(&snapshot);
-            self.reporter.maybe_report(bytes_done, bytes_total).await?;
-
-            if snapshot.state == RunState::Completed && self.registered && self.finished() {
-                self.reporter.flush(bytes_done, bytes_total).await?;
-                return self.complete().await;
-            }
-            self.guard(&snapshot).await?;
-        }
-    }
-
-    fn drain_uploads(&mut self) -> Result<(), Stop> {
-        while let Some(joined) = self.uploads.try_join_next() {
-            let done = joined.map_err(|error| {
-                Stop::fail("internal", format!("上传任务异常退出: {error}"), true)
-            })?;
-            self.inflight_total = self.inflight_total.saturating_sub(1);
-            let Some(file) = self.files.get_mut(&done.idx) else {
-                continue;
-            };
-            file.inflight.remove(&done.number);
-            match done.result {
-                Ok(uploaded) => {
-                    file.uploaded.insert(done.number);
-                    self.reporter.pending_parts.push(PartEntry {
-                        idx: done.idx,
-                        number: done.number,
-                        etag: uploaded.etag,
-                        size: done.size,
-                        elapsed_ms: Some(uploaded.elapsed_ms),
-                        failures: (uploaded.failures > 0).then_some(uploaded.failures),
-                    });
-                    self.last_activity = Instant::now();
-                }
-                Err(UploadError::Gone) => return Err(Stop::Gone),
-                Err(UploadError::Canceled) => return Err(Stop::Canceled),
-                Err(UploadError::Read(message)) => {
-                    tracing::debug!(task = %self.task_id, %message, "part not readable yet, will retry");
-                    self.located.remove(&done.idx);
-                }
-                // BT 分片没有接收哈希，上传器不会做这项检查；万一出现就当本地数据损坏处理。
-                Err(UploadError::Mismatch) => {
-                    return Err(Stop::fail(
-                        "local_corruption",
-                        format!("分片 {} 的上传流哈希校验失败", done.number),
-                        true,
-                    ));
-                }
-                Err(UploadError::Rejected(message)) => {
-                    return Err(Stop::fail("upload_rejected", message, false));
-                }
-                Err(UploadError::Failed(message)) => {
-                    return Err(Stop::fail("upload_failed", message, true));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// 引擎要写盘的字节数：待取文件大小之和（磁力来源连已落定的一起算）。
-    fn disk_bytes(&self, layout: &[FileLayout]) -> u64 {
-        layout
-            .iter()
-            .filter(|file| {
-                self.fetches_done_files
-                    || !self.files.get(&file.idx).is_some_and(|state| state.done)
-            })
-            .map(|file| file.size)
-            .sum()
-    }
-
-    /// 整任务向账本预留引擎要写盘的字节。
-    ///
-    /// - 种子来源在建引擎任务之前已经按种子布局预留过（`drive`）：这里只在引擎给出的待取文件比预留的多时补差额；
-    /// - 超过账本总量不可重试（`exceeds_node_disk`）；
-    /// - 此刻放不下（被别的任务占着）：先暂停引擎任务，再在账本的先来先服务队列里等空位（等待期间继续续租，
-    ///   等满 [`LEDGER_WAIT_MAX`] 以可重试的 `disk_busy` 放弃），拿到后恢复引擎任务。
-    ///
-    /// 残余的少记窗口：磁力来源要等元数据到手才知道布局，从元数据到手到暂停生效之间引擎可能已经写了（预分配了）
-    /// 一部分字节，这一小段窗口里账本短暂少记；物理空间不足由 [`DISK_FLOOR`] 守卫兜底。
-    async fn reserve_disk(
-        &mut self,
-        layout: &[FileLayout],
-        snapshot: &Snapshot,
-    ) -> Result<(), Stop> {
-        let bytes = self.disk_bytes(layout);
-        let have = self.held.as_ref().map_or(0, Reservation::bytes);
-        if bytes <= have {
-            return Ok(());
-        }
-        let extra = bytes - have;
-        let immediate = match self.held.as_mut() {
-            Some(held) => held.try_grow(extra),
-            None => match self.env.ledger.try_reserve(bytes) {
-                Ok(reservation) => {
-                    *self.held = Some(reservation);
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            },
-        };
-        match immediate {
-            Ok(()) => return Ok(()),
-            Err(ReserveError::Busy { .. }) => {}
-            Err(error) => return Err(reserve_stop(error)),
-        }
-
-        let env = self.env;
-        let engine_id = self.source.task_id().to_owned();
-        tracing::info!(task = %self.task_id, bytes, "node disk ledger busy; pausing the engine task until space frees up");
-        env.host
-            .pause(&engine_id)
-            .await
-            .map_err(|error| Stop::fail("engine_state", error.to_string(), true))?;
-        let (bytes_done, bytes_total) = self.progress_of(snapshot);
-        match self.held.as_mut() {
-            Some(held) => {
-                wait_ledger(
-                    held.grow(extra, &env.cancel),
-                    LEDGER_WAIT_PACING,
-                    &mut self.reporter,
-                    bytes_done,
-                    bytes_total,
-                )
-                .await?;
-            }
-            None => {
-                let reservation = wait_ledger(
-                    env.ledger.reserve(bytes, &env.cancel),
-                    LEDGER_WAIT_PACING,
-                    &mut self.reporter,
-                    bytes_done,
-                    bytes_total,
-                )
-                .await?;
-                *self.held = Some(reservation);
-            }
-        }
-        env.host
-            .resume(&engine_id)
-            .await
-            .map_err(|error| Stop::fail("engine_state", error.to_string(), true))?;
-        self.last_activity = Instant::now();
-        Ok(())
-    }
-
-    /// 文件清单首次可用：核对续传清单，或向服务端登记。
-    async fn ensure_registered(
-        &mut self,
-        layout: &[FileLayout],
-        snapshot: &Snapshot,
-    ) -> Result<(), Stop> {
-        if let Some(expected) = self.verify.take() {
-            let same = expected.len() == layout.len()
-                && expected.iter().all(|old| {
-                    layout
-                        .iter()
-                        .any(|new| new.idx == old.idx && new.size == old.size)
-                });
-            if !same {
-                return Err(Stop::fail(
-                    "source_changed",
-                    "来源文件与已登记的清单不一致",
-                    false,
-                ));
-            }
-            return self.reserve_disk(layout, snapshot).await;
-        }
-        if self.registered {
-            return Ok(());
-        }
-        // 先预留再登记：账本放不下时不必让服务端记下一份注定做不完的清单。
-        self.reserve_disk(layout, snapshot).await?;
-        let total: u64 = layout.iter().map(|file| file.size).sum();
-        let entries: Vec<FileEntry> = layout
-            .iter()
-            .map(|file| FileEntry {
-                idx: file.idx,
-                path: file.path.clone(),
-                size: file.size,
-                validator: None,
-            })
-            .collect();
-        let bytes_done = self.progress.observe(snapshot.bytes_done, Some(total));
-        let request = ProgressRequest {
-            task_id: &self.task_id,
-            lease_epoch: self.epoch,
-            bytes_done,
-            bytes_total: Some(total),
-            files: Some(&entries),
-            private: snapshot.private,
-            parts: None,
-        };
-        // 节点 API 请求体上限 4 MiB：文件清单只能一次性登记，收尾的 `complete`（每个文件一条 `{idx, size}`）
-        // 也是一个请求。两者任一超限的种子都无法在离线下载里处理，登记前就以不可重试失败，免得下完才发现。
-        let encoded = serde_json::to_vec(&request).map_or(usize::MAX, |body| body.len());
-        let complete_len = complete_body_len(&self.task_id, self.epoch, layout);
-        if encoded > MAX_REGISTER_BODY_BYTES || complete_len > MAX_REGISTER_BODY_BYTES {
-            return Err(Stop::fail(
-                "too_many_files",
-                format!(
-                    "文件清单过大（{} 个文件），登记 {encoded} 字节、收尾 {complete_len} 字节，超出节点 API 请求体上限",
-                    layout.len()
-                ),
-                false,
-            ));
-        }
-        let response: ProgressResponse = self
-            .env
-            .client
-            .post_retry("progress", &request, 4)
-            .await
-            .map_err(|error| api_stop("登记文件清单失败", error))?;
-        if response.canceled {
-            return Err(Stop::Canceled);
-        }
-        for file in layout {
-            self.files.insert(
-                file.idx,
-                FileState::new(
-                    file.size,
-                    parts::part_bytes(file.size, self.env.min_part_bytes),
-                    BTreeSet::new(),
-                    false,
-                ),
-            );
-        }
-        self.registered = true;
-        self.last_activity = Instant::now();
-        self.reporter.postpone();
-        Ok(())
-    }
-
-    /// 为已完整落盘的分片起上传。
-    async fn advance(&mut self, layout: &[FileLayout], coverage: &[Coverage]) {
-        for (file_layout, cover) in layout.iter().zip(coverage) {
-            let idx = file_layout.idx;
-            let (ready, part_bytes) = match self.files.get(&idx) {
-                // 服务端已落定的文件：不上传。
-                Some(state) if state.done => continue,
-                Some(state) => (
-                    parts::ready_parts(
-                        cover,
-                        state.size,
-                        state.part_bytes,
-                        |number| state.is_done(number),
-                        |number| state.inflight.contains(&number),
-                    ),
-                    state.part_bytes,
-                ),
-                None => continue,
-            };
-            // 空文件没有分片（`ready` 恒空）：不签名、不上传，由服务端在收尾时直接落定。
-            if ready.is_empty() {
-                continue;
-            }
-            let path = match self.located.get(&idx) {
-                Some(path) => path.clone(),
-                None => {
-                    let Some(found) = self.source.locate(idx).await else {
-                        continue;
-                    };
-                    self.located.insert(idx, found.clone());
-                    found
-                }
-            };
-            for number in ready {
-                if self.inflight_total >= MAX_INFLIGHT_PARTS {
-                    return;
-                }
-                let (start, end) = parts::part_range(number, file_layout.size, part_bytes);
-                self.spawn_upload(idx, number, path.clone(), start, end);
-            }
-        }
-    }
-
-    fn spawn_upload(&mut self, idx: u32, number: u32, path: PathBuf, start: u64, end: u64) {
-        let Some(state) = self.files.get_mut(&idx) else {
-            return;
-        };
-        state.inflight.insert(number);
-        self.inflight_total += 1;
-        let uploader = self.env.uploader.clone();
-        let job = PartJob {
-            task_id: self.task_id.clone(),
-            lease_epoch: self.epoch,
-            idx,
-            number,
-            path,
-            start,
-            end,
-            expect_sha256: None,
-        };
-        self.uploads.spawn(async move {
-            let result = uploader.upload(&job).await;
-            UploadDone {
-                idx,
-                number,
-                size: job.end - job.start,
-                result,
-            }
-        });
-    }
-
-    /// 每个文件都已落定（服务端已有，或所有分片都已上传）。
-    fn finished(&self) -> bool {
-        !self.files.is_empty() && self.files.values().all(FileState::settled)
-    }
-
-    /// 收尾：把本次租约里取到的文件序号与大小交给服务端；服务端接受（202）后读回对象存储、算内容哈希并在
-    /// 后台落定，worker 随即视为完成。服务端已落定的文件不再带上。
-    async fn complete(&mut self) -> Result<(), Stop> {
-        let files: Vec<CompleteFile> = self
-            .files
-            .iter()
-            .filter(|(_, file)| !file.done)
-            .map(|(idx, file)| CompleteFile {
-                idx: *idx,
-                size: file.size,
-            })
-            .collect();
-        send_complete(&self.env.client, &self.task_id, self.epoch, &files).await
-    }
-
-    /// 终态文件大小须与登记值一致；停滞与磁盘空间守卫。
-    async fn guard(&mut self, snapshot: &Snapshot) -> Result<(), Stop> {
-        if snapshot.state == RunState::Completed
-            && self.registered
-            && let Some(layout) = &snapshot.files
-        {
-            let drifted = layout.iter().any(|file| {
-                self.files
-                    .get(&file.idx)
-                    .is_some_and(|state| state.size != file.size)
-            });
-            if drifted {
-                return Err(Stop::fail(
-                    "size_mismatch",
-                    "下载完成的文件大小与登记值不一致",
-                    false,
-                ));
-            }
-        }
-        // 上传在途（可能排着全局 PUT 并发名额、也可能在慢速 PUT 里）不算停滞：PUT 自己有超时。
-        if self.inflight_total > 0 {
-            self.last_activity = Instant::now();
-        }
-        if self.last_activity.elapsed() > STALL_TIMEOUT {
-            return Err(Stop::fail("stalled", "长时间没有任何进展", false));
-        }
-        if self.ticks.is_multiple_of(DISK_CHECK_EVERY_TICKS)
-            && snapshot.state == RunState::Running
-            && let Some(free) = disk_free_checked(&self.save_dir).await
-            && free < DISK_FLOOR
-        {
-            return Err(Stop::fail(
-                "disk_full",
-                format!("节点剩余空间仅 {free} 字节"),
-                true,
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -1318,7 +666,7 @@ fn settled_complete_files(files: &[LeasedFile], floor: u64) -> Option<Vec<Comple
 }
 
 /// 租约里已落定的字节数与文件总大小：等账本期间续租心跳报给服务端的进度（清单为空时是 `(0, None)`）。
-fn lease_progress(leased: &LeasedTask, floor: u64) -> (u64, Option<u64>) {
+pub(crate) fn lease_progress(leased: &LeasedTask, floor: u64) -> (u64, Option<u64>) {
     if leased.files.is_empty() {
         return (0, None);
     }
@@ -1335,23 +683,8 @@ fn lease_progress(leased: &LeasedTask, floor: u64) -> (u64, Option<u64>) {
         };
         done = done.saturating_add(settled);
     }
-    (done.min(total), Some(total))
-}
-
-/// 种子来源整任务要写盘的字节数：非 padding、且服务端尚未落定的文件大小之和（引擎只取这些文件）。
-fn torrent_disk_bytes(layout: &TorrentLayout, files: &[LeasedFile]) -> u64 {
-    let done: BTreeSet<u32> = files
-        .iter()
-        .filter(|file| file.done)
-        .map(|file| file.idx)
-        .collect();
-    layout
-        .files
-        .iter()
-        .enumerate()
-        .filter(|(_, file)| !file.padding)
-        .filter(|(index, _)| !u32::try_from(*index).is_ok_and(|idx| done.contains(&idx)))
-        .fold(0u64, |sum, (_, file)| sum.saturating_add(file.size))
+    // 只列出部分文件（`partialFiles`）时总量未知：已落定的字节照算，总量等登记后再报。
+    (done.min(total), (!leased.partial_files).then_some(total))
 }
 
 /// 发 `complete`（可重试；重发幂等，服务端已接受时再次回 202）。
@@ -1387,7 +720,7 @@ impl std::io::Write for ByteCounter {
     }
 }
 
-fn json_len(value: &impl serde::Serialize) -> usize {
+pub(crate) fn json_len(value: &impl serde::Serialize) -> usize {
     let mut counter = ByteCounter(0);
     match serde_json::to_writer(&mut counter, value) {
         Ok(()) => counter.0,
@@ -1396,7 +729,7 @@ fn json_len(value: &impl serde::Serialize) -> usize {
 }
 
 /// 收尾 `complete` 请求体的字节数（每个文件一条 `{idx, size}`，上界按全部文件都要带计）。
-fn complete_body_len(task_id: &str, lease_epoch: i64, layout: &[FileLayout]) -> usize {
+pub(crate) fn complete_body_len(task_id: &str, lease_epoch: i64, layout: &[FileLayout]) -> usize {
     let files: Vec<CompleteFile> = layout
         .iter()
         .map(|file| CompleteFile {
@@ -1411,37 +744,8 @@ fn complete_body_len(task_id: &str, lease_epoch: i64, layout: &[FileLayout]) -> 
     })
 }
 
-/// 种子里尚未在服务端落定的（非 padding）文件序号，作为引擎的文件预选；没有落定文件、
-/// 或剩余为空（调用方应直接收尾）时返回 `None`。
-fn remaining_file_indices(files: &[LeasedFile], layout: &TorrentLayout) -> Option<Vec<i32>> {
-    if !files.iter().any(|file| file.done) {
-        return None;
-    }
-    let done: BTreeSet<u32> = files
-        .iter()
-        .filter(|file| file.done)
-        .map(|file| file.idx)
-        .collect();
-    let remaining: Vec<i32> = layout
-        .files
-        .iter()
-        .enumerate()
-        .filter(|(_, file)| !file.padding)
-        .filter_map(|(index, _)| {
-            let idx = u32::try_from(index).ok()?;
-            if done.contains(&idx) {
-                return None;
-            }
-            i32::try_from(index).ok()
-        })
-        .collect();
-    (!remaining.is_empty()).then_some(remaining)
-}
-
 #[cfg(test)]
 mod tests {
-    use fluxdown_engine::bt_task_files::TorrentFileFact;
-
     use super::*;
 
     fn leased(idx: u32, size: u64, done: bool) -> LeasedFile {
@@ -1454,24 +758,6 @@ mod tests {
             done,
             part_bytes: None,
             validator: None,
-        }
-    }
-
-    fn fact(size: u64, padding: bool) -> TorrentFileFact {
-        TorrentFileFact {
-            path: "x".to_owned(),
-            size,
-            offset: 0,
-            padding,
-        }
-    }
-
-    fn layout(files: Vec<TorrentFileFact>) -> TorrentLayout {
-        TorrentLayout {
-            info_hash: "ab".repeat(20),
-            piece_length: 16,
-            private: false,
-            files,
         }
     }
 
@@ -1575,6 +861,7 @@ mod tests {
                 request: None,
             },
             files: Vec::new(),
+            partial_files: false,
             probe: None,
         }
     }
@@ -1587,7 +874,7 @@ mod tests {
             "https://e.test/a.m3u",
             "https://e.test/manifest.mpd",
         ] {
-            let error = prepare(&http_task(url, None), Path::new("")).err();
+            let error = prepare(&http_task(url, None)).err();
             assert_eq!(error, Some(PrepareError::Segmented), "{url}");
             assert!(matches!(
                 error.map(PrepareError::into_stop),
@@ -1603,89 +890,43 @@ mod tests {
             "https://e.test/video.mp4?format=a.m3u8",
             "https://e.test/a.mpd/video.mp4",
         ] {
-            assert!(
-                prepare(&http_task(url, None), Path::new("")).is_ok(),
-                "{url}"
-            );
+            assert!(prepare(&http_task(url, None)).is_ok(), "{url}");
         }
         // 音频地址同样检查。
-        let error = prepare(
-            &http_task("https://e.test/v.mp4", Some("https://e.test/a.mpd")),
-            Path::new(""),
-        )
+        let error = prepare(&http_task(
+            "https://e.test/v.mp4",
+            Some("https://e.test/a.mpd"),
+        ))
         .err();
         assert_eq!(error, Some(PrepareError::Segmented));
     }
 
     #[test]
     fn prepare_carries_a_valid_audio_url_and_rejects_a_bad_one() {
-        let prepared = prepare(
-            &http_task("https://e.test/v.mp4", Some(" https://e.test/a.m4a ")),
-            Path::new(""),
-        )
+        let prepared = prepare(&http_task(
+            "https://e.test/v.mp4",
+            Some(" https://e.test/a.m4a "),
+        ))
         .unwrap();
-        assert_eq!(prepared.audio_url.as_deref(), Some("https://e.test/a.m4a"));
-        assert!(!prepared.is_bt());
-        let plain = prepare(&http_task("https://e.test/v.mp4", None), Path::new("")).unwrap();
-        assert_eq!(plain.audio_url, None);
+        assert_eq!(
+            prepared,
+            Prepared::Http {
+                url: "https://e.test/v.mp4".to_owned(),
+                audio_url: Some("https://e.test/a.m4a".to_owned()),
+            }
+        );
+        let plain = prepare(&http_task("https://e.test/v.mp4", None)).unwrap();
+        assert!(matches!(
+            plain,
+            Prepared::Http {
+                audio_url: None,
+                ..
+            }
+        ));
         for bad in ["ftp://e.test/a.m4a", "not a url", "magnet:?xt=urn:btih:abc"] {
-            let error = prepare(&http_task("https://e.test/v.mp4", Some(bad)), Path::new("")).err();
+            let error = prepare(&http_task("https://e.test/v.mp4", Some(bad))).err();
             assert!(matches!(error, Some(PrepareError::Invalid(_))), "{bad}");
         }
-    }
-
-    #[test]
-    fn bt_progress_adds_the_settled_base_and_never_goes_backwards() {
-        // 租约基线 60（已落定文件 + 已登记分片），引擎不会再取的已落定文件占 50。
-        let mut progress = BtProgress::new(50, 60);
-        // 引擎刚起步（计数从 0 起）：上报值从租约基线起步，不低于它。
-        assert_eq!(progress.observe(0, Some(200)), 60);
-        // 引擎增量要加上已落定文件的字节。
-        assert_eq!(progress.observe(30, Some(200)), 80);
-        // 引擎重新校验 / 重试让计数回退：租约内单调，不回退。
-        assert_eq!(progress.observe(5, Some(200)), 80);
-        assert_eq!(progress.observe(100, Some(200)), 150);
-        // 不超过已登记的总大小。
-        assert_eq!(progress.observe(900, Some(200)), 200);
-        // 磁力来源：引擎连已落定的一起取，基数为 0。
-        let mut magnet = BtProgress::new(0, 0);
-        assert_eq!(magnet.observe(70, None), 70);
-    }
-
-    #[test]
-    fn bt_total_is_withheld_until_the_file_list_is_registered() {
-        let mut files = BTreeMap::new();
-        files.insert(0, FileState::new(10, 4, BTreeSet::new(), false));
-        files.insert(2, FileState::new(30, 4, BTreeSet::new(), true));
-        assert_eq!(registered_total(false, &files), None);
-        assert_eq!(registered_total(true, &files), Some(40));
-        assert_eq!(registered_total(true, &BTreeMap::new()), Some(0));
-    }
-
-    #[test]
-    fn done_files_are_deselected_in_the_engine_but_padding_never_is() {
-        // 种子文件序号：0 普通、1 padding、2 普通（已落定）、3 普通。
-        let layout = layout(vec![
-            fact(5, false),
-            fact(3, true),
-            fact(7, false),
-            fact(9, false),
-        ]);
-        let files = [leased(0, 5, false), leased(2, 7, true), leased(3, 9, false)];
-        assert_eq!(remaining_file_indices(&files, &layout), Some(vec![0, 3]));
-    }
-
-    #[test]
-    fn selection_is_left_alone_without_done_files_or_when_nothing_remains() {
-        let layout = layout(vec![fact(5, false), fact(7, false)]);
-        assert_eq!(
-            remaining_file_indices(&[leased(0, 5, false), leased(1, 7, false)], &layout),
-            None
-        );
-        assert_eq!(
-            remaining_file_indices(&[leased(0, 5, true), leased(1, 7, true)], &layout),
-            None
-        );
     }
 
     #[test]
@@ -1799,31 +1040,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn settled_files_cover_done_and_fully_uploaded_ones() {
-        let mut file = FileState::new(
-            40 * 1024 * 1024,
-            parts::MIN_PART_BYTES,
-            BTreeSet::new(),
-            false,
-        );
-        assert!(!file.settled(), "分片还没传完");
-        file.uploaded.extend([1, 2, 3]);
-        assert!(file.settled());
-        file.inflight.insert(3);
-        assert!(!file.settled(), "还有分片在传输中");
-        let done = FileState::new(
-            40 * 1024 * 1024,
-            parts::MIN_PART_BYTES,
-            BTreeSet::new(),
-            true,
-        );
-        assert!(done.settled());
-        // 空文件没有分片：恒为落定，由服务端在收尾时直接落定。
-        let empty = FileState::new(0, parts::MIN_PART_BYTES, BTreeSet::new(), false);
-        assert!(empty.settled());
-    }
-
     fn full_leased(idx: u32, size: u64, done_parts: Vec<u32>) -> LeasedFile {
         LeasedFile {
             done_parts,
@@ -1876,6 +1092,7 @@ mod tests {
                 leased(0, 100, true),
                 full_leased(1, 40 * 1024 * 1024, vec![1, 3]),
             ],
+            partial_files: false,
             probe: None,
         };
         // 片 1 = 16 MiB，片 3 = 8 MiB（40 - 32）。
@@ -1889,19 +1106,12 @@ mod tests {
             ..task
         };
         assert_eq!(lease_progress(&empty, floor), (0, None));
-    }
-
-    #[test]
-    fn torrent_ledger_bytes_skip_padding_and_settled_files() {
-        let layout = layout(vec![
-            fact(5, false),
-            fact(3, true),
-            fact(7, false),
-            fact(9, false),
-        ]);
-        let files = [leased(2, 7, true)];
-        assert_eq!(torrent_disk_bytes(&layout, &files), 14);
-        assert_eq!(torrent_disk_bytes(&layout, &[]), 21);
+        let partial = LeasedTask {
+            files: vec![leased(0, 100, true)],
+            partial_files: true,
+            ..empty
+        };
+        assert_eq!(lease_progress(&partial, floor), (100, None));
     }
 
     fn test_reporter() -> Reporter {
@@ -1910,7 +1120,7 @@ mod tests {
         );
         let client =
             Arc::new(NodeClient::new(&["http://127.0.0.1:9".to_owned()], policy, None).unwrap());
-        Reporter::new(client, "task", 1)
+        Reporter::new(client, "task", 1, crate::content_match::HOLD_BUDGET)
     }
 
     const FAST_WAIT: WaitPacing = WaitPacing {

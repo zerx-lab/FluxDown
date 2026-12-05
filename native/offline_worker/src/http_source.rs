@@ -16,7 +16,12 @@ use reqwest::header::{
     RETRY_AFTER,
 };
 
-use crate::wire::MAX_VALIDATOR_CHARS;
+use base64::Engine as _;
+use base64::engine::general_purpose::{
+    STANDARD as BASE64_STANDARD, STANDARD_NO_PAD as BASE64_STANDARD_NO_PAD,
+};
+
+use crate::wire::{DigestAlg, DigestEntry, Evidence, MAX_DIGESTS, MAX_VALIDATOR_CHARS};
 
 /// 与引擎默认 UA 同一形态（`FluxDown/<版本>`）：非浏览器 UA 配非浏览器 TLS 指纹，不会被 Cloudflare
 /// 当成「伪装浏览器的机器人」。引擎的常量是私有的，这里取本 crate 版本。
@@ -357,6 +362,154 @@ pub fn validator_text(headers: &HeaderMap) -> Option<String> {
     };
     let full = format!("{prefix}{text}");
     (full.chars().count() <= MAX_VALIDATOR_CHARS).then_some(full)
+}
+
+/// 把来源给的摘要文本规范化成小写 hex：`value` 是 `alg` 对应长度的 hex 就转小写，否则按 base64
+/// （标准字母表，带不带填充都认）解码、长度必须恰好是摘要字节数。非法值返回 `None`。
+fn normalize_digest(alg: DigestAlg, value: &str) -> Option<String> {
+    let bytes = match alg {
+        DigestAlg::Sha256 => 32,
+        DigestAlg::Md5 => 16,
+        DigestAlg::Sha1 => 20,
+    };
+    let value = value.trim();
+    if value.len() == bytes * 2 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Some(value.to_ascii_lowercase());
+    }
+    let raw = BASE64_STANDARD
+        .decode(value)
+        .or_else(|_| BASE64_STANDARD_NO_PAD.decode(value.trim_end_matches('=')))
+        .ok()?;
+    (raw.len() == bytes).then(|| hex::encode(raw))
+}
+
+/// 摘要算法名 -> 节点支持的算法；`sha-512` 等其它算法返回 `None`（丢弃）。
+fn digest_alg(name: &str) -> Option<DigestAlg> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "sha-256" | "sha256" => Some(DigestAlg::Sha256),
+        "md5" => Some(DigestAlg::Md5),
+        // RFC 3230 的 `SHA` 即 SHA-1。
+        "sha" | "sha-1" | "sha1" => Some(DigestAlg::Sha1),
+        _ => None,
+    }
+}
+
+/// 一条摘要加进清单：同算法同值只留一条（来源明说的优先于 ETag 猜测），超过 [`MAX_DIGESTS`] 条丢弃。
+fn push_digest(out: &mut Vec<DigestEntry>, alg: DigestAlg, value: String, weak: bool) {
+    if let Some(existing) = out
+        .iter_mut()
+        .find(|entry| entry.alg == alg && entry.value == value)
+    {
+        existing.weak &= weak;
+        return;
+    }
+    if out.len() < MAX_DIGESTS {
+        out.push(DigestEntry { alg, value, weak });
+    }
+}
+
+/// RFC 9530 结构化字典头（`Repr-Digest` / `Content-Digest`）：`sha-256=:<base64>:, md5=:<base64>:`。
+fn push_dictionary_digests(out: &mut Vec<DigestEntry>, headers: &HeaderMap, name: &str) {
+    for value in headers.get_all(name) {
+        let Ok(text) = value.to_str() else { continue };
+        for member in text.split(',') {
+            let Some((alg, item)) = member.split_once('=') else {
+                continue;
+            };
+            let item = item.trim();
+            // 字节序列项写成 `:base64:`；不是这个形态的项（整数 / 字符串等）不是摘要。
+            let Some(inner) = item
+                .strip_prefix(':')
+                .and_then(|rest| rest.strip_suffix(':'))
+            else {
+                continue;
+            };
+            if let Some((alg, value)) =
+                digest_alg(alg).and_then(|alg| Some((alg, normalize_digest(alg, inner)?)))
+            {
+                push_digest(out, alg, value, false);
+            }
+        }
+    }
+}
+
+/// 从响应头收集来源声明的摘要（≤ [`MAX_DIGESTS`] 条，小写 hex）。
+///
+/// 来源：`Repr-Digest`（RFC 9530）、`Content-Digest`（仅 `whole_body` 时，即响应体就是完整表示）、
+/// RFC 3230 `Digest`（`SHA-256=` / `MD5=` / `SHA=`，base64 或 hex）、`Content-MD5`、`x-goog-hash: md5=`、
+/// 无 `W/` 且形如 32 位 hex 的 `ETag`（`md5` + `weak`：只是猜测，不是来源明说的摘要）。
+/// 不支持的算法与非法值丢弃。
+#[must_use]
+pub fn digests_of(headers: &HeaderMap, whole_body: bool) -> Vec<DigestEntry> {
+    let mut out = Vec::new();
+    push_dictionary_digests(&mut out, headers, "repr-digest");
+    if whole_body {
+        push_dictionary_digests(&mut out, headers, "content-digest");
+    }
+    for value in headers.get_all("digest") {
+        let Ok(text) = value.to_str() else { continue };
+        for member in text.split(',') {
+            let Some((alg, value)) = member.split_once('=') else {
+                continue;
+            };
+            if let Some(alg) = digest_alg(alg)
+                && let Some(value) = normalize_digest(alg, value)
+            {
+                push_digest(&mut out, alg, value, false);
+            }
+        }
+    }
+    for value in headers.get_all("content-md5") {
+        if let Some(value) = value
+            .to_str()
+            .ok()
+            .and_then(|text| normalize_digest(DigestAlg::Md5, text))
+        {
+            push_digest(&mut out, DigestAlg::Md5, value, false);
+        }
+    }
+    for value in headers.get_all("x-goog-hash") {
+        let Ok(text) = value.to_str() else { continue };
+        for member in text.split(',') {
+            // base64 值自带 `=` 填充，只按第一个 `=` 切。
+            let Some((alg, value)) = member.trim().split_once('=') else {
+                continue;
+            };
+            if alg.trim().eq_ignore_ascii_case("md5")
+                && let Some(value) = normalize_digest(DigestAlg::Md5, value)
+            {
+                push_digest(&mut out, DigestAlg::Md5, value, false);
+            }
+        }
+    }
+    if let Some(etag) = headers.get(ETAG).and_then(|value| value.to_str().ok()) {
+        let etag = etag.trim();
+        if !etag.starts_with("W/") && !etag.starts_with("w/") {
+            let inner = etag.trim_matches('"');
+            if inner.len() == 32 && inner.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                push_digest(&mut out, DigestAlg::Md5, inner.to_ascii_lowercase(), true);
+            }
+        }
+    }
+    out
+}
+
+/// 一个 HTTP 文件的内容证据；没有任何证据（不支持取样、也没有摘要）返回 `None`，登记时不带。
+///
+/// `ranged` = 探测请求 `Range: bytes=0-` 得到 206 且 `Content-Range` 总长等于文件体积
+/// （[`Shape::Ranged`]）；`whole_body` = 探测响应体就是完整表示（200，或 206 覆盖了全部字节）。
+#[must_use]
+pub fn evidence_of(headers: &HeaderMap, shape: Shape) -> Option<Evidence> {
+    let (ranged, whole_body) = match shape {
+        Shape::Ranged { size, covered } => (true, covered >= size),
+        Shape::Sequential { .. } | Shape::Unknown => (false, true),
+        Shape::Empty => (false, false),
+    };
+    let evidence = Evidence {
+        ranges: ranged,
+        digests: digests_of(headers, whole_body),
+    };
+    (!evidence.is_empty()).then_some(evidence)
 }
 
 /// `Retry-After`（只认秒数；HTTP-date 形式罕见，按没有处理）。
@@ -1093,5 +1246,182 @@ mod tests {
         assert!(is_segmented_response(&HeaderMap::new(), &manifest));
         assert!(!is_segmented_response(&binary, &plain));
         assert!(!is_segmented_response(&HeaderMap::new(), &plain));
+    }
+
+    const EMPTY_MD5: &str = "d41d8cd98f00b204e9800998ecf8427e";
+    const EMPTY_MD5_B64: &str = "1B2M2Y8AsgTpgAmY7PhCfg==";
+    const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const EMPTY_SHA256_B64: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    const EMPTY_SHA1: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
+    const EMPTY_SHA1_B64: &str = "2jmj7l5rSw0yVb/vlWAYkK/YBwk=";
+
+    fn digest(alg: DigestAlg, value: &str, weak: bool) -> DigestEntry {
+        DigestEntry {
+            alg,
+            value: value.to_owned(),
+            weak,
+        }
+    }
+
+    #[test]
+    fn repr_digest_reads_the_rfc9530_dictionary_and_drops_unsupported_algorithms() {
+        let value = format!("sha-512=:AAAA:, sha-256=:{EMPTY_SHA256_B64}:, md5=:{EMPTY_MD5_B64}:");
+        assert_eq!(
+            digests_of(&headers(&[("repr-digest", &value)]), true),
+            vec![
+                digest(DigestAlg::Sha256, EMPTY_SHA256, false),
+                digest(DigestAlg::Md5, EMPTY_MD5, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn content_digest_counts_only_when_the_body_is_the_whole_representation() {
+        let value = format!("sha-256=:{EMPTY_SHA256_B64}:");
+        let map = headers(&[("content-digest", &value)]);
+        assert_eq!(
+            digests_of(&map, true),
+            vec![digest(DigestAlg::Sha256, EMPTY_SHA256, false)]
+        );
+        assert!(digests_of(&map, false).is_empty());
+    }
+
+    #[test]
+    fn rfc3230_digest_accepts_base64_and_hex_in_any_letter_case() {
+        let value = format!("SHA-256={EMPTY_SHA256_B64},MD5={EMPTY_MD5_B64}, SHA={EMPTY_SHA1}");
+        assert_eq!(
+            digests_of(&headers(&[("digest", &value)]), true),
+            vec![
+                digest(DigestAlg::Sha256, EMPTY_SHA256, false),
+                digest(DigestAlg::Md5, EMPTY_MD5, false),
+                digest(DigestAlg::Sha1, EMPTY_SHA1, false),
+            ]
+        );
+        let upper = EMPTY_SHA256.to_ascii_uppercase();
+        assert_eq!(
+            digests_of(&headers(&[("digest", &format!("sha-256={upper}"))]), true),
+            vec![digest(DigestAlg::Sha256, EMPTY_SHA256, false)]
+        );
+        // 没有填充的 base64 也认。
+        assert_eq!(
+            digests_of(
+                &headers(&[(
+                    "digest",
+                    &format!("sha={}", EMPTY_SHA1_B64.trim_end_matches('='))
+                )]),
+                true
+            ),
+            vec![digest(DigestAlg::Sha1, EMPTY_SHA1, false)]
+        );
+    }
+
+    #[test]
+    fn content_md5_and_x_goog_hash_carry_base64_md5() {
+        assert_eq!(
+            digests_of(&headers(&[("content-md5", EMPTY_MD5_B64)]), true),
+            vec![digest(DigestAlg::Md5, EMPTY_MD5, false)]
+        );
+        let goog = format!("crc32c=AAAAAA==, md5={EMPTY_MD5_B64}");
+        assert_eq!(
+            digests_of(&headers(&[("x-goog-hash", &goog)]), true),
+            vec![digest(DigestAlg::Md5, EMPTY_MD5, false)]
+        );
+    }
+
+    #[test]
+    fn a_strong_md5_looking_etag_is_a_weak_digest_and_a_weak_etag_is_not_one() {
+        let quoted = format!("\"{}\"", EMPTY_MD5.to_ascii_uppercase());
+        assert_eq!(
+            digests_of(&headers(&[("etag", &quoted)]), true),
+            vec![digest(DigestAlg::Md5, EMPTY_MD5, true)]
+        );
+        let weak = format!("W/\"{EMPTY_MD5}\"");
+        assert!(digests_of(&headers(&[("etag", &weak)]), true).is_empty());
+        // S3 分段上传的 ETag（`<md5>-<份数>`）与任意不透明 ETag 都不是摘要。
+        for etag in [format!("\"{EMPTY_MD5}-12\""), "\"abc123\"".to_owned()] {
+            assert!(
+                digests_of(&headers(&[("etag", &etag)]), true).is_empty(),
+                "{etag}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_digest_wins_over_the_etag_guess_with_the_same_value() {
+        let quoted = format!("\"{EMPTY_MD5}\"");
+        let map = headers(&[("content-md5", EMPTY_MD5_B64), ("etag", &quoted)]);
+        assert_eq!(
+            digests_of(&map, true),
+            vec![digest(DigestAlg::Md5, EMPTY_MD5, false)]
+        );
+    }
+
+    #[test]
+    fn invalid_digest_values_are_dropped() {
+        for (name, value) in [
+            ("digest", "sha-256=not*base64"),
+            ("digest", "sha-256=AAAA"),
+            ("digest", "md5"),
+            ("digest", "unixsum=30637"),
+            ("repr-digest", "sha-256=AAAA"),
+            ("repr-digest", "sha-256=:AAAA:"),
+            ("content-md5", "!!!"),
+            ("content-md5", "AAAA"),
+            ("x-goog-hash", "md5=AAAA"),
+        ] {
+            assert!(
+                digests_of(&headers(&[(name, value)]), true).is_empty(),
+                "{name}: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn digests_are_capped_at_the_contract_limit() {
+        let mut out = Vec::new();
+        for index in 0..MAX_DIGESTS + 3 {
+            push_digest(&mut out, DigestAlg::Md5, format!("{index:032x}"), false);
+        }
+        assert_eq!(out.len(), MAX_DIGESTS);
+    }
+
+    #[test]
+    fn evidence_marks_ranges_only_for_a_ranged_probe_and_is_absent_when_empty() {
+        let ranged = Shape::Ranged {
+            size: 10,
+            covered: 10,
+        };
+        let plain = Shape::Sequential { size: 10 };
+        let bare = HeaderMap::new();
+        assert_eq!(
+            evidence_of(&bare, ranged),
+            Some(Evidence {
+                ranges: true,
+                digests: Vec::new()
+            })
+        );
+        assert_eq!(evidence_of(&bare, plain), None);
+        assert_eq!(evidence_of(&bare, Shape::Unknown), None);
+        let with_digest = headers(&[("content-md5", EMPTY_MD5_B64)]);
+        assert_eq!(
+            evidence_of(&with_digest, plain),
+            Some(Evidence {
+                ranges: false,
+                digests: vec![digest(DigestAlg::Md5, EMPTY_MD5, false)]
+            })
+        );
+        // 探测响应只覆盖了前缀（`covered < size`）时，`Content-Digest` 不是整份表示的摘要。
+        let prefix = Shape::Ranged {
+            size: 10,
+            covered: 4,
+        };
+        let content_digest = headers(&[("content-digest", &format!("md5=:{EMPTY_MD5_B64}:"))]);
+        assert_eq!(
+            evidence_of(&content_digest, prefix),
+            Some(Evidence {
+                ranges: true,
+                digests: Vec::new()
+            })
+        );
     }
 }

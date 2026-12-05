@@ -189,6 +189,62 @@ async fn track_pair_with_the_same_derived_name_renames_the_audio() {
     assert_eq!(worker.stop().await, Exit::Shutdown);
 }
 
+/// 服务端在登记应答里对音频轨下 `skip`（内容匹配命中）：音频不取正文、不签分片、不上传、不进 `complete`，
+/// 视频轨照常取完并上传，`complete` 只列视频。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_skipped_audio_track_leaves_the_video_track_running() {
+    let video = sample_bytes(mib(3) + 5);
+    let audio = audio_bytes(mib(2) + 7);
+    let node = FakeNode::start_with_audio(video.clone(), audio.clone()).await;
+    *node.inner.directives.lock().unwrap() = json!({"files": [{"idx": 1, "action": "skip"}]});
+    node.queue_lease(track_lease(
+        "task-audio-skip",
+        &node.source_url_of("ranged.bin"),
+        &node.source_url_of("audio.bin"),
+        json!([]),
+    ));
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(8 * MIB));
+
+    wait_complete(&node).await;
+
+    let registered = registrations(&node);
+    assert_eq!(registered.len(), 1, "两条轨仍在同一次 progress 里登记");
+    assert_eq!(registered[0]["files"].as_array().unwrap().len(), 2);
+    let puts = node.inner.puts.lock().unwrap().clone();
+    assert_eq!(
+        puts.keys().copied().collect::<Vec<_>>(),
+        vec![(0, 1), (0, 2), (0, 3), (0, 4)],
+        "只有视频轨的分片被上传"
+    );
+    assert!(track_bytes(&node, 0) == video, "视频轨逐字节一致");
+    for request in node.inner.sign_requests.lock().unwrap().iter() {
+        assert_eq!(request["idx"], 0, "skip 的音频轨不签分片: {request}");
+    }
+    let audio_bodies = node
+        .inner
+        .source_log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| {
+            request.path == "audio.bin" && request.range.as_deref() != Some("bytes=0-")
+        })
+        .count();
+    assert_eq!(audio_bodies, 0, "音频轨只有登记前的探测，不取正文");
+    let reported: BTreeSet<(u64, u64)> = [(0, 1), (0, 2), (0, 3), (0, 4)].into_iter().collect();
+    assert_eq!(reported_parts(&node), reported);
+    let complete = node.inner.completes.lock().unwrap()[0].clone();
+    assert_eq!(
+        complete["files"],
+        json!([{"idx": 0, "size": video.len()}]),
+        "skip 的音频轨不进 complete"
+    );
+    assert!(node.inner.fails.lock().unwrap().is_empty());
+
+    wait_until("ledger returned", 20, || worker.ledger.is_idle()).await;
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
 /// 续租：视频还差第 2 片、音频的分片服务端都已有：只补视频第 2 片，音频不碰来源，`complete` 仍列两个文件。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resumed_track_pair_fetches_only_the_missing_parts_of_each_track() {

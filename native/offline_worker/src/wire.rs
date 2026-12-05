@@ -1,6 +1,6 @@
 //! 节点 API（worker ↔ FluxCloud）的 wire 类型，JSON camelCase。
 //!
-//! FluxCloud 侧 `cloud/model/worker.rs` 与 `offline/*` 持有对应定义，改字段须两侧同步。
+//! FluxCloud 侧 `cloud/model/worker.rs` 与 `offline/tasks/wire.rs` 持有对应定义，改字段须两侧同步。
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -161,8 +161,11 @@ pub struct SpotNoticeRequest<'a> {
 /// - `sourceRequest` = 能把租约里的取源请求上下文（Cookie / UA / Referer / 自定义头 / 表单 POST）原样带给来源。
 ///   服务端只把带请求上下文的任务租给宣告了它的节点；
 /// - `trackPair` = 能取视频 + 音频分轨（租约里 `source.audioUrl` 非空，文件 idx 0 = 视频、idx 1 = 音频）。
-///   服务端只把带 `audioUrl` 的任务租给宣告了它的节点。
-pub const NODE_FEATURES: &[&str] = &["sourceRequest", "trackPair"];
+///   服务端只把带 `audioUrl` 的任务租给宣告了它的节点；
+/// - `contentMatch` = 懂内容匹配：登记带 `evidence` / `torrentInfo`、回答取样挑战、执行 `progress` 应答里的
+///   文件指令（`hold` / `sample` / `skip`），`parts/sign` 遇 409 `file_done` 按该文件 `skip` 处理。
+///   服务端只对宣告了它的节点下发 `files` 指令。
+pub const NODE_FEATURES: &[&str] = &["sourceRequest", "trackPair", "contentMatch"];
 
 /// `reach` 探测：只验证本区域出口能否连上来源源站，不取数据、不带任何请求上下文。
 pub const PROBE_REACH: &str = "reach";
@@ -295,6 +298,10 @@ pub struct LeasedTask {
     pub source: TaskSource,
     #[serde(default)]
     pub files: Vec<LeasedFile>,
+    /// `true` = `files` 不是已登记的清单，只列出服务端在建任务时就已匹配落定的文件（只对宣告了 `contentMatch`
+    /// 的节点、只在 BT 任务上出现）：节点按未登记任务登记完整清单，这些文件不选、不取、不进 `complete`。
+    #[serde(default)]
+    pub partial_files: bool,
     /// 探测方式（仅 probe 模式）：[`PROBE_REACH`] = 可达探测；缺省或其它值 = 既有的吞吐探测。
     #[serde(default)]
     pub probe: Option<String>,
@@ -314,6 +321,47 @@ pub struct LeaseResponse {
     pub tasks: Vec<LeasedTask>,
 }
 
+/// 来源摘要的算法（`alg` 取值 `sha-256` | `md5` | `sha1`）；`sha-512` 等其它算法节点直接丢弃。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum DigestAlg {
+    #[serde(rename = "sha-256")]
+    Sha256,
+    #[serde(rename = "md5")]
+    Md5,
+    #[serde(rename = "sha1")]
+    Sha1,
+}
+
+/// 来源声明的一条摘要：`value` 小写 hex；`weak` = 由 ETag 形似 md5 猜出（不是来源明说的摘要）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DigestEntry {
+    pub alg: DigestAlg,
+    pub value: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub weak: bool,
+}
+
+/// 内容匹配的证据（仅 HTTP）：节点上报的摘要只是候选查询键，命中必须由服务端取样比对对象字节验证。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Evidence {
+    /// 探测请求 `Range: bytes=0-` 得到 206 且 `Content-Range` 总长等于文件体积：来源支持取样。
+    pub ranges: bool,
+    /// 至多 [`MAX_DIGESTS`] 条。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub digests: Vec<DigestEntry>,
+}
+
+impl Evidence {
+    /// 没有任何证据：登记时不带 `evidence`。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.ranges && self.digests.is_empty()
+    }
+}
+
+/// 单个文件上报的摘要条数上限。
+pub const MAX_DIGESTS: usize = 8;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FileEntry {
     pub idx: u32,
@@ -323,6 +371,9 @@ pub struct FileEntry {
     /// 来源没有校验器 / BT 时不带。服务端只在首次登记时保存，续租下发给下一个节点核对。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validator: Option<String>,
+    /// 内容匹配证据（仅 HTTP、且为空时不带）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
 }
 
 /// 校验器字符串长度上限（服务端同值，超过的不保存）。
@@ -359,15 +410,73 @@ pub struct ProgressRequest<'a> {
     /// 秒传给只提交 magnet 的请求方;不知道(HTTP 来源 / 元数据未到)时不带。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub private: Option<bool>,
+    /// magnet 来源与首次登记文件清单同一个请求带上的 info 字典原始字节（标准 base64）；原始字节超过
+    /// [`MAX_TORRENT_INFO_BYTES`] 不带，种子文件来源不带。服务端重算 SHA-1 与 infohash 相符才收。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrent_info: Option<&'a str>,
+    /// 取样挑战的回答。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub samples: Option<&'a [SampleAnswer]>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// 随登记上报的 info 字典原始字节上限（服务端同值）。
+pub const MAX_TORRENT_INFO_BYTES: usize = 3 * 1024 * 1024;
+
+/// 服务端对一个文件的指令动作；未知动作（新服务端的新取值）按 `go` 处理。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DirectiveAction {
+    /// 等：还不能取正文（BT v1 分片校验排队 / 进行中）。
+    Hold,
+    /// 取样：按 `challenge` 读来源里的区间，回答各区间的 sha256。
+    Sample,
+    /// 已在服务端落定 / 内容匹配命中：停止该文件的一切工作，不进 `complete`。
+    Skip,
+    /// 照常取（缺省，也是未知动作的归宿）。
+    #[serde(other)]
+    Go,
+}
+
+/// 取样挑战：`ranges` 的每项是 `[偏移, 长度]`。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct SampleChallenge {
+    pub nonce: String,
+    #[serde(default)]
+    pub ranges: Vec<[u64; 2]>,
+}
+
+/// 一条文件指令。服务端只列非默认的文件，未列出的文件 = `go`。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct FileDirective {
+    pub idx: u32,
+    pub action: DirectiveAction,
+    #[serde(default)]
+    pub challenge: Option<SampleChallenge>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgressResponse {
     #[serde(default)]
     pub canceled: bool,
     #[serde(default)]
     pub lease_secs: u32,
+    /// 本任务当前全部非默认的文件指令（只对宣告了 `contentMatch` 的节点下发）；每次应答都是完整清单。
+    #[serde(default)]
+    pub files: Vec<FileDirective>,
+    /// 有 `hold` / `sample` 指令时给出的建议下一次 `progress` 间隔（毫秒）。
+    #[serde(default)]
+    pub poll_ms: Option<u64>,
+}
+
+/// 一个文件的取样回答：`sha256` 的个数等于挑战的区间个数（小写 hex）；`ok = false` = 来源不支持 /
+/// `If-Range` 不符 / 出错（服务端按未命中）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SampleAnswer {
+    pub idx: u32,
+    pub nonce: String,
+    pub ok: bool,
+    pub sha256: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -451,12 +560,14 @@ mod tests {
             "name":"a.bin","source":{"kind":"http","url":"https://e.test/a.bin"},
             "files":[{"idx":0,"path":"a.bin","size":10,"uploadId":"u","doneParts":[1,2]}]},
             {"taskId":"t2","leaseEpoch":1,"leaseSecs":90,"mode":"probe","name":"",
-            "source":{"kind":"torrent","torrentBase64":"AAAA"}}]}"#;
+            "source":{"kind":"torrent","torrentBase64":"AAAA"},
+            "files":[{"idx":1,"path":"pack/b.bin","size":5,"done":true}],"partialFiles":true}]}"#;
         let lease: LeaseResponse = serde_json::from_str(raw).unwrap();
         assert_eq!(lease.tasks.len(), 2);
         assert_eq!(lease.tasks[0].files[0].done_parts, vec![1, 2]);
         assert_eq!(lease.tasks[1].mode, TaskMode::Probe);
-        assert!(lease.tasks[1].files.is_empty());
+        assert!(!lease.tasks[0].partial_files);
+        assert!(lease.tasks[1].partial_files && lease.tasks[1].files[0].done);
         assert_eq!(lease.tasks[1].source.kind, SourceKind::Torrent);
         assert!(lease.tasks[0].source.request.is_none() && lease.tasks[0].probe.is_none());
     }
@@ -465,7 +576,7 @@ mod tests {
     fn lease_request_always_declares_the_source_request_feature() {
         assert_eq!(
             serde_json::to_value(LeaseRequest::new(3)).unwrap(),
-            serde_json::json!({"free": 3, "features": ["sourceRequest", "trackPair"]})
+            serde_json::json!({"free": 3, "features": ["sourceRequest", "trackPair", "contentMatch"]})
         );
     }
 
@@ -558,6 +669,8 @@ mod tests {
             files: None,
             parts: None,
             private: None,
+            torrent_info: None,
+            samples: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert_eq!(json, r#"{"taskId":"t","leaseEpoch":2,"bytesDone":5}"#);
@@ -573,6 +686,8 @@ mod tests {
             files: None,
             parts: None,
             private: Some(true),
+            torrent_info: None,
+            samples: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert_eq!(
@@ -638,6 +753,7 @@ mod contract_tests {
             path: "a".to_owned(),
             size: 9,
             validator: Some("lm:Sun, 06 Nov 1994 08:49:37 GMT".to_owned()),
+            evidence: None,
         };
         assert_eq!(
             serde_json::to_value(&with).unwrap(),
@@ -731,5 +847,109 @@ mod contract_tests {
             serde_json::from_str(r#"{"kind":"http","url":"https://e.test/v.mp4"}"#).unwrap();
         assert!(old.audio_url.is_none());
         assert!(NODE_FEATURES.contains(&"trackPair"));
+    }
+
+    #[test]
+    fn evidence_serializes_in_the_contract_shape_and_is_omitted_when_empty() {
+        let entry = FileEntry {
+            idx: 0,
+            path: "a.bin".to_owned(),
+            size: 123,
+            validator: Some("etag:\"x\"".to_owned()),
+            evidence: Some(Evidence {
+                ranges: true,
+                digests: vec![
+                    DigestEntry {
+                        alg: DigestAlg::Sha256,
+                        value: "ab".repeat(32),
+                        weak: false,
+                    },
+                    DigestEntry {
+                        alg: DigestAlg::Md5,
+                        value: "cd".repeat(16),
+                        weak: true,
+                    },
+                ],
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(&entry).unwrap(),
+            serde_json::json!({
+                "idx": 0, "path": "a.bin", "size": 123, "validator": "etag:\"x\"",
+                "evidence": {"ranges": true, "digests": [
+                    {"alg": "sha-256", "value": "ab".repeat(32)},
+                    {"alg": "md5", "value": "cd".repeat(16), "weak": true},
+                ]}
+            })
+        );
+        let ranges_only = Evidence {
+            ranges: true,
+            digests: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(&ranges_only).unwrap(),
+            serde_json::json!({"ranges": true})
+        );
+        assert!(Evidence::default().is_empty() && !ranges_only.is_empty());
+    }
+
+    #[test]
+    fn progress_response_reads_directives_and_unknown_actions_mean_go() {
+        let raw = r#"{"canceled":false,"leaseSecs":90,"files":[
+            {"idx":0,"action":"hold"},
+            {"idx":1,"action":"sample","challenge":{"nonce":"n1","ranges":[[0,262144],[123456,65536]]}},
+            {"idx":2,"action":"skip"},
+            {"idx":3,"action":"teleport"}],"pollMs":1000}"#;
+        let response: ProgressResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(response.poll_ms, Some(1000));
+        let actions: Vec<_> = response.files.iter().map(|file| file.action).collect();
+        assert_eq!(
+            actions,
+            [
+                DirectiveAction::Hold,
+                DirectiveAction::Sample,
+                DirectiveAction::Skip,
+                DirectiveAction::Go
+            ]
+        );
+        let challenge = response.files[1].challenge.as_ref().unwrap();
+        assert_eq!(challenge.nonce, "n1");
+        assert_eq!(challenge.ranges, vec![[0, 262_144], [123_456, 65_536]]);
+        // 旧服务端 / 没有指令的应答：全部照常取。
+        let plain: ProgressResponse = serde_json::from_str(r#"{"canceled":true}"#).unwrap();
+        assert!(plain.canceled && plain.files.is_empty() && plain.poll_ms.is_none());
+    }
+
+    #[test]
+    fn progress_request_carries_torrent_info_and_samples() {
+        let answers = [SampleAnswer {
+            idx: 0,
+            nonce: "n1".to_owned(),
+            ok: true,
+            sha256: vec!["ab".repeat(32)],
+        }];
+        let request = ProgressRequest {
+            task_id: "t",
+            lease_epoch: 2,
+            bytes_done: 0,
+            bytes_total: None,
+            files: None,
+            parts: None,
+            private: None,
+            torrent_info: Some("ZDQ6"),
+            samples: Some(&answers),
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({
+                "taskId": "t", "leaseEpoch": 2, "bytesDone": 0, "torrentInfo": "ZDQ6",
+                "samples": [{"idx": 0, "nonce": "n1", "ok": true, "sha256": ["ab".repeat(32)]}]
+            })
+        );
+    }
+
+    #[test]
+    fn lease_request_declares_content_match() {
+        assert!(NODE_FEATURES.contains(&"contentMatch"));
     }
 }

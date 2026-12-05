@@ -10,6 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::SigningKey;
 use fluxdown_offline_worker::config::{StateDirs, WorkerConfig};
+use fluxdown_offline_worker::content_match::HOLD_BUDGET;
 use fluxdown_offline_worker::ledger::DiskLedger;
 use fluxdown_offline_worker::parts::MIN_PART_BYTES;
 use fluxdown_offline_worker::worker::{self, Exit, WorkerError, WorkerOptions};
@@ -118,6 +119,8 @@ pub struct Tuning {
     pub min_part_bytes: u64,
     /// 假服务端按它算分片大小；`None` = 与 worker 的下限相同（生产里两边恒为 16 MiB）。
     pub server_part_floor: Option<u64>,
+    /// 一个任务等服务端内容匹配指令的总时长上限（生产恒为 45 s）。
+    pub hold_budget: Duration,
 }
 
 impl Default for Tuning {
@@ -127,6 +130,7 @@ impl Default for Tuning {
             ledger_capacity: 512 * MIB,
             min_part_bytes: MIN_PART_BYTES,
             server_part_floor: None,
+            hold_budget: HOLD_BUDGET,
         }
     }
 }
@@ -138,6 +142,7 @@ impl Tuning {
             ledger_capacity,
             min_part_bytes: MIB,
             server_part_floor: None,
+            hold_budget: HOLD_BUDGET,
         }
     }
 }
@@ -172,6 +177,8 @@ pub fn start_worker_tuned(node: &FakeNode, source_allow: Vec<IpNet>, tuning: Tun
     let ledger = DiskLedger::new(tuning.ledger_capacity);
     options.ledger = Some(ledger.clone());
     options.min_part_bytes = tuning.min_part_bytes;
+    options.hold_budget = tuning.hold_budget;
+    options.bt_public_swarm = false;
     node.inner.part_floor.store(
         tuning.server_part_floor.unwrap_or(tuning.min_part_bytes),
         Ordering::SeqCst,

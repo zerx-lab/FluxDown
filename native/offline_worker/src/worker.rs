@@ -17,12 +17,13 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{ApiError, NodeClient};
+use crate::bt_relay::BtHost;
 use crate::config::{
     ConfigError, NodeState, StateDirs, WorkerConfig, load_node_state, load_or_create_key,
     save_node_state,
 };
+use crate::content_match::HOLD_BUDGET;
 use crate::domain_probe;
-use crate::engine_host::{EngineHost, HostError, HostOptions};
 use crate::fetch::{DISK_RESERVE, TaskEnv, run_fetch};
 use crate::http_source;
 use crate::ledger::DiskLedger;
@@ -61,8 +62,6 @@ pub enum WorkerError {
     #[error(transparent)]
     Metadata(#[from] MetadataError),
     #[error(transparent)]
-    Host(#[from] HostError),
-    #[error(transparent)]
     Api(#[from] ApiError),
     #[error(transparent)]
     Upgrade(#[from] UpgradeError),
@@ -95,6 +94,11 @@ pub struct WorkerOptions {
     pub ledger: Option<DiskLedger>,
     /// 仅供测试注入：分片大小公式的下限。二进制入口恒为 [`MIN_PART_BYTES`]，与 FluxCloud 同一个公式。
     pub min_part_bytes: u64,
+    /// 仅供测试注入：一个任务等服务端内容匹配指令的总时长上限。二进制入口恒为 [`crate::content_match::HOLD_BUDGET`]。
+    pub hold_budget: Duration,
+    /// 仅供测试注入：BT 会话是否加入公共 swarm（开 DHT、给非私有种子追加公共 tracker）。二进制入口恒为 `true`；
+    /// 端到端测试关掉它，对端只来自测试自己的 tracker，不向公网宣告测试种子。
+    pub bt_public_swarm: bool,
     pub shutdown: CancellationToken,
 }
 
@@ -115,6 +119,8 @@ impl WorkerOptions {
             lease_poll: Duration::from_secs(3),
             ledger: None,
             min_part_bytes: MIN_PART_BYTES,
+            hold_budget: HOLD_BUDGET,
+            bt_public_swarm: true,
             shutdown,
         }
     }
@@ -186,6 +192,8 @@ pub async fn run(options: WorkerOptions) -> Result<Exit, WorkerError> {
         lease_poll,
         ledger: injected_ledger,
         min_part_bytes,
+        hold_budget,
+        bt_public_swarm,
         shutdown,
     } = options;
     std::fs::create_dir_all(&dirs.root)?;
@@ -215,14 +223,12 @@ pub async fn run(options: WorkerOptions) -> Result<Exit, WorkerError> {
     let tasks_cancel = shutdown.child_token();
     let socks = Arc::new(SocksEgress::start(Arc::clone(&policy), shutdown.clone()).await?);
     let slots = config.slot_count().clamp(1, MAX_LEASE_FREE);
-    let host = EngineHost::start(HostOptions {
-        engine_dir: dirs.engine_dir(),
-        tasks_dir: dirs.tasks_dir(),
-        max_concurrent: usize::try_from(slots).unwrap_or(1),
-        proxy_url: socks.proxy_url(),
-        policy: Arc::clone(&policy),
-    })
-    .await?;
+    let bt = Arc::new(BtHost::new(
+        dirs.engine_dir(),
+        socks.proxy_url(),
+        Arc::clone(&policy),
+        bt_public_swarm,
+    ));
     let client = Arc::new(NodeClient::new(
         &node.api_hosts,
         Arc::clone(&policy),
@@ -260,12 +266,14 @@ pub async fn run(options: WorkerOptions) -> Result<Exit, WorkerError> {
     let source_http = http_source::build_client(&socks.proxy_url())?;
     let env = TaskEnv {
         client: Arc::clone(&client),
-        host: Arc::clone(&host),
+        bt: Arc::clone(&bt),
+        tasks_dir: dirs.tasks_dir(),
         uploader,
         socks,
         ledger,
         source_http,
         min_part_bytes,
+        hold_budget,
         cancel: tasks_cancel.clone(),
     };
 
@@ -315,7 +323,7 @@ pub async fn run(options: WorkerOptions) -> Result<Exit, WorkerError> {
         tracing::warn!("tasks did not stop in time, aborting");
         state.tasks.abort_all();
     }
-    host.shutdown().await;
+    bt.shutdown().await;
     match end {
         LoopEnd::Shutdown => Ok(Exit::Shutdown),
         LoopEnd::Upgraded => Ok(Exit::Upgraded),

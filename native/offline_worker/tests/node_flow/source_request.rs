@@ -54,7 +54,7 @@ async fn lease_request_declares_the_source_request_feature() {
     let request = node.inner.lease_requests.lock().unwrap()[0].clone();
     assert_eq!(
         request["features"],
-        json!(["sourceRequest", "trackPair"]),
+        json!(["sourceRequest", "trackPair", "contentMatch"]),
         "{request}"
     );
     assert!(request["free"].is_u64(), "{request}");

@@ -45,6 +45,7 @@ use tokio::task::{JoinError, JoinSet};
 use tokio_util::bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
+use crate::content_match::Directives;
 use crate::fetch::{
     DISK_CHECK_EVERY_TICKS, DISK_FLOOR, LEDGER_WAIT_MAX, Reporter, STALL_TIMEOUT, Stop, TICK,
     TaskEnv, api_stop, ledger_wait_stop, reserve_stop, send_complete,
@@ -52,9 +53,9 @@ use crate::fetch::{
 use crate::fileio::{Slot, StagedWriter};
 use crate::http_source::{
     NetClass, PartVerdict, ProbeError, READ_TIMEOUT, SEGMENTED_UNSUPPORTED, Shape, Verdict,
-    backoff, check_part_response, classify_probe, classify_transport, is_permanent_status,
-    is_policy_blocked, is_segmented_response, is_throttle, is_transient, retry_after,
-    transport_text, validator_of, validator_text,
+    backoff, check_part_response, classify_probe, classify_transport, evidence_of,
+    is_permanent_status, is_policy_blocked, is_segmented_response, is_throttle, is_transient,
+    retry_after, transport_text, validator_of, validator_text,
 };
 use crate::ledger::{Reservation, ReserveError};
 use crate::parts;
@@ -63,12 +64,14 @@ use crate::source_request::{RequestContext, SendFailure};
 use crate::sysinfo::disk_free_checked;
 use crate::uploader::{PartJob, PartUploaded, UploadError};
 use crate::wire::{
-    CompleteFile, FileEntry, LeasedFile, LeasedTask, PartEntry, ProgressRequest, ProgressResponse,
-    SourceRequest,
+    CompleteFile, DirectiveAction, Evidence, FileEntry, LeasedFile, LeasedTask, PartEntry,
+    ProgressRequest, ProgressResponse, SourceRequest,
 };
 
+mod gate;
 mod lane;
 
+use self::gate::{Cleared, clear};
 use self::lane::{Claims, Lane, LaneStep, is_refusal_status, upload_lane_part};
 
 /// 每任务同时取片的连接数上限。
@@ -291,6 +294,10 @@ struct Ctx {
     relay_dir: PathBuf,
     shared: Shared,
     throttle: Arc<Throttle>,
+    /// 服务端文件指令的最新快照（任务内各轨与 [`Reporter`] 共享）。
+    directives: Arc<Directives>,
+    /// 这一轨被服务端喊停（指令 `skip`，或签分片遇 409 `file_done`）：只停这一个文件，别的轨照常。
+    skip: CancellationToken,
 }
 
 impl Ctx {
@@ -430,6 +437,7 @@ fn new_ctx(
     url: String,
     request: Option<&SourceRequest>,
     save_dir: &Path,
+    directives: &Arc<Directives>,
 ) -> Result<Arc<Ctx>, Stop> {
     let request = RequestContext::from_lease(&url, request)
         .map_err(|reason| Stop::fail("source_invalid", reason, false))?;
@@ -443,6 +451,8 @@ fn new_ctx(
         relay_dir: save_dir.join("relay").join(idx.to_string()),
         shared: Shared::new(),
         throttle: Throttle::new(MAX_CONCURRENT_FETCHES),
+        directives: Arc::clone(directives),
+        skip: CancellationToken::new(),
     }))
 }
 
@@ -495,6 +505,13 @@ pub async fn run(
     audio_url: Option<String>,
     save_dir: &Path,
 ) -> Result<(), Stop> {
+    let mut reporter = Reporter::new(
+        Arc::clone(&env.client),
+        &leased.task_id,
+        leased.lease_epoch,
+        env.hold_budget,
+    );
+    let directives = Arc::clone(reporter.directives());
     let mut ctxs = vec![new_ctx(
         env,
         leased,
@@ -502,6 +519,7 @@ pub async fn run(
         url,
         leased.source.request.as_ref(),
         save_dir,
+        &directives,
     )?];
     if let Some(audio_url) = audio_url {
         let request = audio_request(leased.source.request.as_ref());
@@ -512,9 +530,9 @@ pub async fn run(
             audio_url,
             request.as_ref(),
             save_dir,
+            &directives,
         )?);
     }
-    let mut reporter = Reporter::new(Arc::clone(&env.client), &leased.task_id, leased.lease_epoch);
     let mut tasks: Tasks = JoinSet::new();
     let outcome = supervise(env, &ctxs, leased, save_dir, &mut reporter, &mut tasks).await;
     // 不管怎么结束，先让所有分片任务停下并等它们收拾完（暂存文件删除、预留归还），调用方才清理任务目录。
@@ -535,11 +553,18 @@ pub async fn run(
     collect_parts(&ctxs, &mut reporter);
     let (done, total) = progress(&ctxs);
     reporter.flush(done, total).await?;
+    // 租约里已落定的、被服务端 `skip` 的（内容匹配命中 / 签分片遇 `file_done`）都不取、不上传、不进 `complete`；
+    // 全部文件都是这样时 `complete` 带空清单。
     let files: Vec<CompleteFile> = ctxs
         .iter()
         .zip(sizes)
         .filter(|(ctx, _)| !lease_file_done(leased, ctx.idx))
-        .map(|(ctx, size)| CompleteFile { idx: ctx.idx, size })
+        .filter_map(|(ctx, size)| {
+            let skipped = ctx.skip.is_cancelled()
+                || ctx.directives.action(ctx.idx).0 == DirectiveAction::Skip;
+            size.filter(|_| !skipped)
+                .map(|size| CompleteFile { idx: ctx.idx, size })
+        })
         .collect();
     send_complete(&env.client, &leased.task_id, leased.lease_epoch, &files).await
 }
@@ -552,7 +577,7 @@ async fn supervise(
     save_dir: &Path,
     reporter: &mut Reporter,
     tasks: &mut Tasks,
-) -> Result<Vec<u64>, Stop> {
+) -> Result<Vec<Option<u64>>, Stop> {
     let work = produce(ctxs, &leased.files, tasks);
     tokio::pin!(work);
     let mut ticker = tokio::time::interval(TICK);
@@ -570,6 +595,12 @@ async fn supervise(
         watch.observe(ctxs.iter().map(|ctx| &ctx.shared));
         let (done, total) = progress(ctxs);
         reporter.maybe_report(done, total).await?;
+        // 服务端的 `skip` 随 progress 应答到达：只停对应的那一轨。
+        for idx in reporter.directives().skipped() {
+            for ctx in ctxs.iter().filter(|ctx| ctx.idx == idx) {
+                ctx.skip.cancel();
+            }
+        }
         if let Some(stop) = watch.verdict(STALL_TIMEOUT, LEDGER_WAIT_MAX) {
             return Err(stop);
         }
@@ -643,6 +674,8 @@ struct Probed {
     /// 同一个校验器的文本形式（`etag:..` / `lm:..`）：登记时上报给服务端，续租时与登记值核对。
     validator_text: Option<String>,
     name: String,
+    /// 内容匹配证据（支持取样的探测结果 + 来源声明的摘要）：登记时上报，没有就不带。
+    evidence: Option<Evidence>,
 }
 
 /// 探测响应里已经在手的前缀（用作第 1 片，不白白丢弃）。
@@ -732,6 +765,7 @@ async fn probe(ctx: &Ctx) -> Result<Probed, Stop> {
                     shape,
                     validator: validator_of(response.headers()),
                     validator_text: validator_text(response.headers()),
+                    evidence: evidence_of(response.headers(), shape),
                     name,
                     response,
                 });
@@ -794,12 +828,19 @@ fn registered_files(files: &[LeasedFile], tracks: usize) -> Result<Vec<Option<&L
     Ok(slots)
 }
 
-fn file_entry(ctx: &Ctx, name: &str, size: u64, validator: Option<&str>) -> FileEntry {
+fn file_entry(
+    ctx: &Ctx,
+    name: &str,
+    size: u64,
+    validator: Option<&str>,
+    evidence: Option<Evidence>,
+) -> FileEntry {
     FileEntry {
         idx: ctx.idx,
         path: name.to_owned(),
         size,
         validator: validator.map(str::to_owned),
+        evidence,
     }
 }
 
@@ -816,6 +857,8 @@ async fn register_files(ctx: &Ctx, entries: &[FileEntry]) -> Result<(), Stop> {
         files: Some(entries),
         parts: None,
         private: None,
+        torrent_info: None,
+        samples: None,
     };
     let response: ProgressResponse = ctx
         .env
@@ -826,11 +869,19 @@ async fn register_files(ctx: &Ctx, entries: &[FileEntry]) -> Result<(), Stop> {
     if response.canceled {
         return Err(Stop::Canceled);
     }
+    // 登记应答可能已经带了文件指令（内容匹配命中的 `skip`、等 BT 校验的 `hold` 等）。
+    ctx.directives.absorb(&response);
     Ok(())
 }
 
-async fn register(ctx: &Ctx, name: &str, size: u64, validator: Option<&str>) -> Result<(), Stop> {
-    register_files(ctx, &[file_entry(ctx, name, size, validator)]).await
+async fn register(
+    ctx: &Ctx,
+    name: &str,
+    size: u64,
+    validator: Option<&str>,
+    evidence: Option<Evidence>,
+) -> Result<(), Stop> {
+    register_files(ctx, &[file_entry(ctx, name, size, validator, evidence)]).await
 }
 
 /// 还没传完的分片号（升序）：租约里已落定的不取。
@@ -882,20 +933,23 @@ async fn produce(
     ctxs: &[Arc<Ctx>],
     leased_files: &[LeasedFile],
     tasks: &mut Tasks,
-) -> Result<Vec<u64>, Stop> {
+) -> Result<Vec<Option<u64>>, Stop> {
     let registered = registered_files(leased_files, ctxs.len())?;
     if let ([ctx], [file]) = (ctxs, registered.as_slice()) {
-        return Ok(vec![fetch_track(ctx, *file, None, tasks).await?]);
+        let fresh = file.is_none();
+        return Ok(vec![fetch_or_skip(ctx, *file, None, fresh, tasks).await?]);
     }
 
     // 分轨：已登记（续租）就按登记续取；首次租约先探测两条来源、一次登记两个文件，之后两轨都按「已登记」处理。
     let mut first = None;
+    let mut fresh = false;
     let announced: Vec<LeasedFile>;
     let files: Vec<&LeasedFile> = if registered.iter().all(Option::is_some) {
         registered.into_iter().flatten().collect()
     } else {
         let (probed, entries) = announce_tracks(ctxs).await?;
         first = Some(probed);
+        fresh = true;
         announced = entries;
         announced.iter().collect()
     };
@@ -912,9 +966,34 @@ async fn produce(
     for (position, (ctx, file)) in ctxs.iter().zip(files).enumerate() {
         // 只有第一轨的探测响应还在手；音频轨轮到时再探测一次（探测响应放在手里等整条视频取完会断掉）。
         let probed = if position == 0 { first.take() } else { None };
-        sizes.push(fetch_track(ctx, Some(file), probed, tasks).await?);
+        sizes.push(fetch_or_skip(ctx, Some(file), probed, fresh, tasks).await?);
     }
     Ok(sizes)
+}
+
+/// 取一个文件（轨）；这一轨被服务端喊停（指令 `skip`，或签分片遇 409 `file_done`）就返回 `None`：
+/// 停掉它的分片任务（暂存文件删除、预留归还）、清零它的进度，别的轨不受影响，也不进 `complete`。
+async fn fetch_or_skip(
+    ctx: &Arc<Ctx>,
+    registered: Option<&LeasedFile>,
+    probed: Option<Probed>,
+    fresh: bool,
+    tasks: &mut Tasks,
+) -> Result<Option<u64>, Stop> {
+    let result = tokio::select! {
+        result = fetch_track(ctx, registered, probed, fresh, tasks) => Some(result),
+        () = ctx.skip.cancelled() => None,
+    };
+    match result {
+        // 取片失败的同时被喊停（上传遇 `file_done` 会让分片工作者带着错误退出）：喊停优先。
+        Some(result) if !ctx.skip.is_cancelled() => result.map(Some),
+        _ => {
+            tasks.shutdown().await;
+            ctx.shared.total.store(0, Ordering::SeqCst);
+            ctx.shared.settled.store(0, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
 }
 
 /// 音频文件的登记名：视频、音频推导出同一个名字时音频改成 `<主名>.audio.<扩展名>`（没有扩展名就是 `<名>.audio`）。
@@ -972,7 +1051,13 @@ async fn announce_tracks(ctxs: &[Arc<Ctx>]) -> Result<(Probed, Vec<LeasedFile>),
         .zip(&probed)
         .zip(sizes.iter().zip(&names))
         .map(|((ctx, found), (&size, name))| {
-            file_entry(ctx, name, size, found.validator_text.as_deref())
+            file_entry(
+                ctx,
+                name,
+                size,
+                found.validator_text.as_deref(),
+                found.evidence.clone(),
+            )
         })
         .collect();
     let (Some(owner), Some(video)) = (ctxs.first(), probed.into_iter().next()) else {
@@ -1001,6 +1086,8 @@ async fn fetch_track(
     ctx: &Arc<Ctx>,
     registered: Option<&LeasedFile>,
     probed: Option<Probed>,
+    // 这个文件是本节点刚刚登记的（单轨首次租约、分轨统一登记之后）：取正文前要先过 [`clear`] 的指令门。
+    fresh: bool,
     tasks: &mut Tasks,
 ) -> Result<u64, Stop> {
     let floor = ctx.env.min_part_bytes;
@@ -1008,7 +1095,8 @@ async fn fetch_track(
     if let Some(file) = registered {
         let part_bytes = parts::effective_part_bytes(file.part_bytes, file.size, floor);
         let done = done_set(registered);
-        if pending_parts(file.size, part_bytes, &done).is_empty() {
+        // 租约里 `done` 的文件（内容匹配命中、别的节点传完）：不取、不上传；没有 `doneParts` 也一样。
+        if file.done || pending_parts(file.size, part_bytes, &done).is_empty() {
             ctx.shared.total.store(file.size, Ordering::SeqCst);
             ctx.shared.settled.store(file.size, Ordering::SeqCst);
             return Ok(file.size);
@@ -1020,6 +1108,7 @@ async fn fetch_track(
         response,
         validator,
         validator_text: source_validator,
+        evidence,
         name,
     } = match probed {
         Some(probed) => probed,
@@ -1064,7 +1153,7 @@ async fn fetch_track(
     match plan {
         Plan::Empty => {
             if registered.is_none() {
-                register(ctx, &name, 0, source_validator.as_deref()).await?;
+                register(ctx, &name, 0, source_validator.as_deref(), None).await?;
             }
             ctx.shared.total.store(0, Ordering::SeqCst);
             Ok(0)
@@ -1077,14 +1166,24 @@ async fn fetch_track(
                 &name,
                 size,
                 part_bytes,
-                &done,
                 source_validator.as_deref(),
+                evidence,
             )
             .await?;
+            let mut initial = Some(initial);
+            if fresh {
+                match clear(ctx, size, validator.as_ref(), true).await? {
+                    Cleared::Skip => return Ok(skip_track(ctx)),
+                    // 等过指令：探测响应放久了会被来源断掉，不再留作首连接通道。
+                    Cleared::Waited => initial = None,
+                    Cleared::Go => {}
+                }
+            }
             let pending = pending_parts(size, part_bytes, &done);
             // 探测响应只在第 1 片还要取、且它覆盖得了整片时才留作首连接通道；否则立刻放掉连接。
-            let initial = (pending.first() == Some(&1) && initial.covered >= size.min(part_bytes))
-                .then_some(initial);
+            let initial = initial.filter(|initial| {
+                pending.first() == Some(&1) && initial.covered >= size.min(part_bytes)
+            });
             let spec = Arc::new(RangeSpec {
                 size,
                 part_bytes,
@@ -1106,10 +1205,14 @@ async fn fetch_track(
                 &name,
                 size,
                 part_bytes,
-                &done,
                 source_validator.as_deref(),
+                evidence,
             )
             .await?;
+            // 不支持 Range 的来源没法取样（回答 `ok = false`），但服务端仍可能直接 `skip`。
+            if fresh && matches!(clear(ctx, size, None, false).await?, Cleared::Skip) {
+                return Ok(skip_track(ctx));
+            }
             let body = Body::new(response, declared);
             run_sequential(ctx, size, part_bytes, &done, body, tasks).await?;
             Ok(size)
@@ -1118,6 +1221,12 @@ async fn fetch_track(
             run_unknown(ctx, response, &name, source_validator.as_deref(), tasks).await
         }
     }
+}
+
+/// 这一轨被喊停：让 [`fetch_or_skip`] 收尾。返回值只是占位的大小（喊停的轨不进 `complete`）。
+fn skip_track(ctx: &Ctx) -> u64 {
+    ctx.skip.cancel();
+    0
 }
 
 fn part_bytes_for(floor: u64, registered: Option<&LeasedFile>, size: u64) -> u64 {
@@ -1134,8 +1243,8 @@ async fn begin_known(
     name: &str,
     size: u64,
     part_bytes: u64,
-    done: &BTreeSet<u32>,
     validator: Option<&str>,
+    evidence: Option<Evidence>,
 ) -> Result<(), Stop> {
     let largest = size.min(part_bytes);
     let capacity = ctx.env.ledger.capacity();
@@ -1147,12 +1256,13 @@ async fn begin_known(
         }));
     }
     if registered.is_none() {
-        register(ctx, name, size, validator).await?;
+        register(ctx, name, size, validator, evidence).await?;
     }
     ctx.shared.total.store(size, Ordering::SeqCst);
-    ctx.shared
-        .settled
-        .store(settled_bytes(size, part_bytes, done), Ordering::SeqCst);
+    ctx.shared.settled.store(
+        settled_bytes(size, part_bytes, &done_set(registered)),
+        Ordering::SeqCst,
+    );
     Ok(())
 }
 
@@ -1591,6 +1701,11 @@ async fn upload_part(
         }
         Err(UploadError::Read(message)) => Ok(Uploaded::Corrupt(message)),
         Err(UploadError::Rejected(message)) => Err(Stop::fail("upload_rejected", message, false)),
+        Err(UploadError::FileDone) => {
+            // 服务端说这个文件已经落定（内容匹配命中）：只停这一轨，别的轨照常。
+            ctx.skip.cancel();
+            Err(Stop::Canceled)
+        }
         Err(UploadError::Failed(message)) => Err(Stop::fail("upload_failed", message, true)),
     }
 }
@@ -1894,7 +2009,7 @@ async fn run_unknown(
         .map_err(|error| io_stop("写入缓冲文件失败", &error))?;
     // 长度现在已知：多预留的部分立刻还给账本，再登记、按片上传。
     slot.shrink_to(size);
-    register(ctx, name, size, validator).await?;
+    register(ctx, name, size, validator, None).await?;
     ctx.shared.total.store(size, Ordering::SeqCst);
 
     let part_bytes = parts::part_bytes(size, ctx.env.min_part_bytes);

@@ -47,6 +47,9 @@ pub enum UploadError {
     /// 本地文件暂时读不到（引擎正在搬动文件 / 数据还没落盘 / 暂存文件被破坏）：不算 PUT 失败，由调用方处置。
     #[error("{0}")]
     Read(String),
+    /// 服务端说这个文件已经落定（409 `file_done`，内容匹配命中）：调用方按该文件 `skip` 处理。
+    #[error("文件已在服务端落定")]
+    FileDone,
     /// 上传流的哈希与期望值（接收哈希）不符：本地暂存数据已被破坏，分片没有上传。
     #[error("上传流哈希与接收哈希不一致")]
     Mismatch,
@@ -214,6 +217,12 @@ impl Uploader {
             .await
             .map_err(|error| match error {
             ApiError::LeaseLost | ApiError::Unauthorized => UploadError::Gone,
+            // 409 `file_done`：这个文件已被内容匹配（跨来源秒传）落定，不必再传。
+            ApiError::Rejected {
+                status: 409,
+                ref code,
+                ..
+            } if code == "file_done" => UploadError::FileDone,
             ApiError::Validation(_) | ApiError::Rejected { .. } => {
                 UploadError::Rejected(format!("分片签名被拒绝: {error}"))
             }

@@ -1,28 +1,14 @@
-//! 取源进度快照：从引擎的持久化状态（任务行 / BT 会话目录）推断「哪些字节已经落盘」。
+//! BT 来源的文件清单：从解析好的种子得出要登记的文件（序号、展示路径、大小）。
 //!
-//! 只服务 BT 来源（HTTP 来源由 [`crate::relay`] 自己取，不经引擎）。引擎的写入者租约独占数据目录，这里只读
-//! 它自己对外公开的事实，不碰引擎内部状态：
-//!
-//! - librqbit 的 have 位图 `{info_hash}.bitv`（按累计字节周期性落盘），经种子布局折算成每个文件内的
-//!   已校验区间；乱序到达的 piece 只要覆盖整片就可上传。
-//! - 任务完成（`status = 3`）后整个文件都算已落盘。
+//! 文件序号 = 种子内下标（含 BEP 47 padding 在内计数，padding 本身不登记）。多文件种子的展示路径以种子名
+//! （`info.name`）为容器目录、保留种子里的嵌套目录层级；单文件种子的路径就是文件名。节点不按这些路径落盘
+//! （窗口存储按「文件序号 / 分片号」暂存），它们只登记给服务端，取回时由客户端在保存目录下重建同样的层级，
+//! 所以任何不安全的路径（`..`、绝对路径、空分量、反斜杠）整任务拒绝，而不是悄悄改名。
 
-use std::path::{Path, PathBuf};
-
-use fluxdown_engine::bt_partfile::persistence_dir;
-use fluxdown_engine::bt_task_files::{TorrentLayout, layout_from_torrent_bytes};
-use fluxdown_engine::db::{Db, DbError};
-use fluxdown_engine::model::TaskInfo;
-
-use crate::parts::{Coverage, TorrentSpan, file_coverage_from_pieces};
-
-const STATUS_COMPLETED: i32 = 3;
-const STATUS_ERROR: i32 = 4;
+use fluxdown_engine::bt_window::ParsedTorrent;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {
-    #[error("读取引擎状态失败: {0}")]
-    Db(#[from] DbError),
     #[error("来源包含不安全的文件路径: {0}")]
     UnsafePath(String),
 }
@@ -34,41 +20,6 @@ pub struct FileLayout {
     /// 展示路径（`/` 分隔，多文件种子带种子名根目录）。
     pub path: String,
     pub size: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RunState {
-    Running,
-    Completed,
-    Failed(String),
-    /// 引擎里已经没有这个任务。
-    Missing,
-}
-
-#[derive(Clone, Debug)]
-pub struct Snapshot {
-    pub state: RunState,
-    pub bytes_done: u64,
-    pub bytes_total: Option<u64>,
-    /// 文件清单已确定（可经 `progress.files` 登记）时给出。
-    pub files: Option<Vec<FileLayout>>,
-    /// 与 `files` 同下标：字节已落盘的区间。
-    pub coverage: Vec<Coverage>,
-    /// 种子 info 字典的 `private` 标志（BEP 27）：BT 来源拿到元数据后才知道，其余来源恒为 `None`。
-    pub private: Option<bool>,
-}
-
-impl Snapshot {
-    fn missing() -> Self {
-        Self {
-            state: RunState::Missing,
-            bytes_done: 0,
-            bytes_total: None,
-            files: None,
-            coverage: Vec::new(),
-            private: None,
-        }
-    }
 }
 
 /// 文件名 / 种子内路径必须是安全的相对路径（不含 `..`、绝对路径、空分量、反斜杠）。
@@ -89,292 +40,105 @@ pub fn check_relative_path(path: &str) -> Result<(), SourceError> {
     Ok(())
 }
 
-fn state_of(task: &TaskInfo) -> RunState {
-    match task.status {
-        STATUS_COMPLETED => RunState::Completed,
-        STATUS_ERROR => RunState::Failed(task.error_message.clone()),
-        _ => RunState::Running,
-    }
+/// 一个种子解出的、登记文件清单所需的全部信息（与取数驱动无关）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TorrentFiles {
+    /// info 字典的 `private` 标志（BEP 27）。
+    pub private: bool,
+    /// 待登记的文件（序号是种子内下标，跳过 padding；多文件种子的路径带种子名作容器目录）。
+    pub files: Vec<FileLayout>,
 }
 
-fn non_negative(value: i64) -> u64 {
-    u64::try_from(value).unwrap_or(0)
-}
-
-struct BtFile {
-    idx: u32,
-    /// 种子内相对路径（`/` 分隔，已校验安全）。
-    rel: String,
-    display: String,
-    size: u64,
-    offset: u64,
-}
-
-struct BtLayout {
-    info_hash: String,
-    piece_length: u64,
-    /// info 字典带私有标记（BEP 27）。
-    private: bool,
-    /// 种子名（多文件种子的容器目录名）。
-    name: String,
-    files: Vec<BtFile>,
-}
-
-pub struct BtSource {
-    db: Db,
-    task_id: String,
-    save_dir: PathBuf,
-    session_dir: PathBuf,
-    /// 种子字节（`torrent` 来源）；磁力来源为 `None`。
-    torrent_bytes: Option<Vec<u8>>,
-    magnet_hash: Option<String>,
-    layout: Option<BtLayout>,
-}
-
-impl BtSource {
-    #[must_use]
-    pub fn new(
-        db: Db,
-        task_id: String,
-        save_dir: PathBuf,
-        app_data_dir: &Path,
-        torrent_bytes: Option<Vec<u8>>,
-        magnet: Option<&str>,
-    ) -> Self {
-        Self {
-            db,
-            task_id,
-            save_dir,
-            session_dir: persistence_dir(&app_data_dir.to_string_lossy()),
-            torrent_bytes,
-            magnet_hash: magnet.and_then(magnet_info_hash),
-            layout: None,
-        }
-    }
-
-    /// 引擎任务 ID。
-    #[must_use]
-    pub fn task_id(&self) -> &str {
-        &self.task_id
-    }
-
-    async fn load_layout(&self, task_name: &str) -> Result<Option<BtLayout>, SourceError> {
-        let bytes = if let Some(bytes) = &self.torrent_bytes {
-            Some(bytes.clone())
-        } else if let Some(hash) = &self.magnet_hash {
-            tokio::fs::read(self.session_dir.join(format!("{hash}.torrent")))
-                .await
-                .ok()
-        } else {
-            None
-        };
-        let bytes = match bytes {
-            Some(bytes) if !bytes.is_empty() => bytes,
-            _ => match self.db.load_torrent_file_bytes(&self.task_id).await? {
-                Some(bytes) if !bytes.is_empty() => bytes,
-                _ => return Ok(None),
-            },
-        };
-        let Some(parsed) = layout_from_torrent_bytes(&bytes) else {
-            return Ok(None);
-        };
-        build_bt_layout(parsed, task_name)
-    }
-
-    /// 当前快照。
-    ///
-    /// # Errors
-    /// 读引擎状态失败，或来源给出不安全的路径。
-    pub async fn snapshot(&mut self) -> Result<Snapshot, SourceError> {
-        let Some(task) = self.db.load_task_by_id(&self.task_id).await? else {
-            return Ok(Snapshot::missing());
-        };
-        let state = state_of(&task);
-        let mut snapshot = Snapshot {
-            state: state.clone(),
-            bytes_done: non_negative(task.downloaded_bytes),
-            bytes_total: u64::try_from(task.total_bytes)
-                .ok()
-                .filter(|total| *total > 0),
-            files: None,
-            coverage: Vec::new(),
-            private: None,
-        };
-        if matches!(state, RunState::Failed(_)) {
-            return Ok(snapshot);
-        }
-        if self.layout.is_none() {
-            self.layout = self.load_layout(&task.file_name).await?;
-        }
-        let Some(layout) = &self.layout else {
-            return Ok(snapshot);
-        };
-        snapshot.private = Some(layout.private);
-        snapshot.files = Some(
-            layout
-                .files
-                .iter()
-                .map(|file| FileLayout {
-                    idx: file.idx,
-                    path: file.display.clone(),
-                    size: file.size,
-                })
-                .collect(),
-        );
-        snapshot.coverage = if state == RunState::Completed {
-            layout
-                .files
-                .iter()
-                .map(|file| {
-                    let mut coverage = Coverage::new();
-                    coverage.add(0, file.size);
-                    coverage
-                })
-                .collect()
-        } else {
-            let have =
-                match tokio::fs::read(self.session_dir.join(format!("{}.bitv", layout.info_hash)))
-                    .await
-                {
-                    Ok(bytes) => bytes,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                    Err(error) => {
-                        tracing::warn!(%error, "read bt have bitfield failed");
-                        Vec::new()
-                    }
-                };
-            let spans: Vec<TorrentSpan> = layout
-                .files
-                .iter()
-                .map(|file| TorrentSpan {
-                    offset: file.offset,
-                    size: file.size,
-                })
-                .collect();
-            file_coverage_from_pieces(layout.piece_length, &spans, &have)
-        };
-        Ok(snapshot)
-    }
-
-    /// 文件 `idx` 当前在磁盘上的位置（引擎会在暂存目录 / 终点之间搬动，调用方遇读取失败要重新定位）。
-    pub async fn locate(&self, idx: u32) -> Option<PathBuf> {
-        let layout = self.layout.as_ref()?;
-        let file = layout.files.iter().find(|file| file.idx == idx)?;
-        let save = self.save_dir.to_string_lossy();
-        let stage = fluxdown_engine::bt_downloader::bt_stage_dir(&save, &self.task_id);
-        let mut candidates = vec![stage.join(&file.rel), self.save_dir.join(&file.rel)];
-        if !layout.name.is_empty() && check_relative_path(&layout.name).is_ok() {
-            candidates.push(stage.join(&layout.name).join(&file.rel));
-            candidates.push(self.save_dir.join(&layout.name).join(&file.rel));
-        }
-        for candidate in candidates {
-            if is_file(&candidate).await {
-                return Some(candidate);
-            }
-        }
-        None
-    }
-}
-
-/// 种子布局 -> 待登记文件（跳过 padding，校验路径）；多文件种子在展示路径前加种子名。
-fn build_bt_layout(
-    parsed: TorrentLayout,
-    task_name: &str,
-) -> Result<Option<BtLayout>, SourceError> {
-    let real: Vec<(usize, _)> = parsed
-        .files
+/// 待登记的文件清单。多文件种子没有名字时以 info hash 作容器目录（BEP 3 要求有名字，缺了也不该拒收）。
+/// 没有非 padding 文件返回 `None`。
+///
+/// # Errors
+/// 种子里有不安全的路径（含不安全的种子名）。
+pub fn torrent_files(parsed: &ParsedTorrent) -> Result<Option<TorrentFiles>, SourceError> {
+    let real: Vec<(usize, u64, &str)> = parsed
+        .geometry
+        .files()
         .iter()
+        .zip(&parsed.paths)
         .enumerate()
-        .filter(|(_, file)| !file.padding)
+        .filter(|(_, (file, _))| !file.padding)
+        .map(|(index, (file, path))| (index, file.len, path.as_str()))
         .collect();
     if real.is_empty() {
         return Ok(None);
     }
-    let multi = real.len() > 1;
-    if multi && task_name.is_empty() {
-        // 多文件种子的展示路径带种子名；种子名一旦登记就不能再变，等引擎把任务名定下来。
-        return Ok(None);
-    }
-    if multi {
-        check_relative_path(task_name)?;
+    let container = (real.len() > 1).then(|| {
+        parsed
+            .name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&parsed.info_hash)
+    });
+    if let Some(name) = container {
+        check_relative_path(name)?;
     }
     let mut files = Vec::with_capacity(real.len());
-    for (index, file) in real {
-        check_relative_path(&file.path)?;
-        let idx = u32::try_from(index).map_err(|_| SourceError::UnsafePath(file.path.clone()))?;
-        files.push(BtFile {
+    for (index, size, path) in real {
+        check_relative_path(path)?;
+        let idx = u32::try_from(index).map_err(|_| SourceError::UnsafePath(path.to_owned()))?;
+        files.push(FileLayout {
             idx,
-            rel: file.path.clone(),
-            display: if multi {
-                format!("{task_name}/{}", file.path)
-            } else {
-                file.path.clone()
+            path: match container {
+                Some(name) => format!("{name}/{path}"),
+                None => path.to_owned(),
             },
-            size: file.size,
-            offset: file.offset,
+            size,
         });
     }
-    Ok(Some(BtLayout {
-        info_hash: parsed.info_hash,
-        piece_length: parsed.piece_length,
+    Ok(Some(TorrentFiles {
         private: parsed.private,
-        name: if multi {
-            task_name.to_owned()
-        } else {
-            String::new()
-        },
         files,
     }))
 }
 
-async fn is_file(path: &Path) -> bool {
-    tokio::fs::metadata(path)
-        .await
-        .is_ok_and(|metadata| metadata.is_file())
-}
-
-/// 磁力链接里的 BTv1 info hash（40 位十六进制或 32 位 base32），统一成小写十六进制。
-#[must_use]
-pub fn magnet_info_hash(magnet: &str) -> Option<String> {
-    let query = magnet.split_once('?')?.1;
-    let value = query
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .filter(|(key, _)| key.eq_ignore_ascii_case("xt"))
-        .find_map(|(_, value)| {
-            let lower = value.to_ascii_lowercase();
-            lower.strip_prefix("urn:btih:").map(str::to_owned)
-        })?;
-    match value.len() {
-        40 if value.bytes().all(|byte| byte.is_ascii_hexdigit()) => Some(value),
-        32 => base32_decode(&value).map(hex::encode),
-        _ => None,
-    }
-}
-
-fn base32_decode(text: &str) -> Option<Vec<u8>> {
-    let mut bits = 0u32;
-    let mut width = 0u32;
-    let mut out = Vec::with_capacity(20);
-    for byte in text.bytes() {
-        let value = match byte {
-            b'a'..=b'z' => byte - b'a',
-            b'2'..=b'7' => byte - b'2' + 26,
-            _ => return None,
-        };
-        bits = (bits << 5) | u32::from(value);
-        width += 5;
-        if width >= 8 {
-            width -= 8;
-            out.push(u8::try_from((bits >> width) & 0xff).ok()?);
-        }
-    }
-    (out.len() == 20).then_some(out)
-}
-
 #[cfg(test)]
 mod tests {
+    use fluxdown_engine::bt_window::geometry::{GeoFile, TorrentGeometry};
+
     use super::*;
+
+    fn parsed(name: Option<&str>, files: &[(&str, u64, bool)]) -> ParsedTorrent {
+        let mut offset = 0;
+        let geo: Vec<GeoFile> = files
+            .iter()
+            .map(|(_, len, padding)| {
+                let file = GeoFile {
+                    offset,
+                    len: *len,
+                    padding: *padding,
+                };
+                offset += len;
+                file
+            })
+            .collect();
+        let pieces = u32::try_from(offset.div_ceil(16).max(1)).unwrap_or(1);
+        ParsedTorrent {
+            geometry: TorrentGeometry::new(16, pieces, geo).unwrap(),
+            name: name.map(str::to_owned),
+            paths: files
+                .iter()
+                .map(|(path, _, _)| (*path).to_owned())
+                .collect(),
+            info_hash: "ab".repeat(20),
+            private: false,
+            info_bytes: Vec::new(),
+        }
+    }
+
+    fn listed(parsed: &ParsedTorrent) -> Vec<(u32, String, u64)> {
+        torrent_files(parsed)
+            .unwrap()
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|file| (file.idx, file.path, file.size))
+            .collect()
+    }
 
     #[test]
     fn relative_paths_reject_traversal() {
@@ -398,91 +162,62 @@ mod tests {
     }
 
     #[test]
-    fn magnet_hash_accepts_hex_and_base32() {
-        let hex40 = "0123456789abcdef0123456789abcdef01234567";
-        let magnet = format!(
-            "magnet:?dn=x&xt=urn:btih:{}&tr=udp://t",
-            hex40.to_uppercase()
-        );
-        assert_eq!(magnet_info_hash(&magnet).as_deref(), Some(hex40));
-        // 20 个 0xff 的 base32 是 32 个 `7`。
-        let base32 = format!("magnet:?xt=urn:btih:{}", "7".repeat(32));
-        assert_eq!(magnet_info_hash(&base32), Some("ff".repeat(20)));
-        assert_eq!(magnet_info_hash("magnet:?xt=urn:btmh:1220abcd"), None);
-        assert_eq!(
-            magnet_info_hash("https://example.com/?xt=urn:btih:zz"),
-            None
-        );
-    }
-
-    #[test]
-    fn bt_layout_skips_padding_and_prefixes_container_name() {
-        use fluxdown_engine::bt_task_files::TorrentFileFact;
-        let parsed = TorrentLayout {
-            info_hash: "ab".repeat(20),
-            piece_length: 16,
-            private: false,
-            files: vec![
-                TorrentFileFact {
-                    path: "a.bin".into(),
-                    size: 20,
-                    offset: 0,
-                    padding: false,
-                },
-                TorrentFileFact {
-                    path: ".pad/12".into(),
-                    size: 12,
-                    offset: 20,
-                    padding: true,
-                },
-                TorrentFileFact {
-                    path: "sub/b.bin".into(),
-                    size: 5,
-                    offset: 32,
-                    padding: false,
-                },
+    fn multi_file_torrents_keep_nested_dirs_under_the_container_and_skip_padding() {
+        let torrent = parsed(
+            Some("Album"),
+            &[
+                ("a.bin", 20, false),
+                (".pad/12", 12, true),
+                ("disc 2/sub/b.bin", 5, false),
             ],
-        };
-        let layout = build_bt_layout(parsed.clone(), "Album").unwrap().unwrap();
-        let idxs: Vec<u32> = layout.files.iter().map(|file| file.idx).collect();
-        assert_eq!(idxs, [0, 2]);
-        assert_eq!(layout.files[1].display, "Album/sub/b.bin");
-        // 种子名还没定下来：先不给布局，免得登记后路径又变。
-        assert!(build_bt_layout(parsed, "").unwrap().is_none());
+        );
+        assert_eq!(
+            listed(&torrent),
+            vec![
+                (0, "Album/a.bin".to_owned(), 20),
+                (2, "Album/disc 2/sub/b.bin".to_owned(), 5),
+            ]
+        );
     }
 
     #[test]
-    fn bt_layout_carries_private_flag_into_snapshot_source() {
-        use fluxdown_engine::bt_task_files::TorrentFileFact;
-        let parsed = TorrentLayout {
-            info_hash: "ab".repeat(20),
-            piece_length: 16,
-            private: true,
-            files: vec![TorrentFileFact {
-                path: "a.bin".into(),
-                size: 20,
-                offset: 0,
-                padding: false,
-            }],
-        };
-        let layout = build_bt_layout(parsed, "").unwrap().unwrap();
-        assert!(layout.private);
+    fn single_file_torrents_register_the_bare_file_name() {
+        // 单文件种子（真实文件只有一个，padding 不算）不加容器目录。
+        let torrent = parsed(
+            Some("movie.mkv"),
+            &[("movie.mkv", 40, false), (".pad/8", 8, true)],
+        );
+        assert_eq!(listed(&torrent), vec![(0, "movie.mkv".to_owned(), 40)]);
     }
 
     #[test]
-    fn bt_layout_rejects_traversal_paths() {
-        use fluxdown_engine::bt_task_files::TorrentFileFact;
-        let parsed = TorrentLayout {
-            info_hash: "ab".repeat(20),
-            piece_length: 16,
-            private: false,
-            files: vec![TorrentFileFact {
-                path: "../../etc/passwd".into(),
-                size: 1,
-                offset: 0,
-                padding: false,
-            }],
-        };
-        assert!(build_bt_layout(parsed, "x").is_err());
+    fn a_nameless_multi_file_torrent_falls_back_to_the_info_hash() {
+        let torrent = parsed(None, &[("a", 1, false), ("b", 2, false)]);
+        let paths: Vec<String> = listed(&torrent)
+            .into_iter()
+            .map(|(_, path, _)| path)
+            .collect();
+        let hash = "ab".repeat(20);
+        assert_eq!(paths, vec![format!("{hash}/a"), format!("{hash}/b")]);
+    }
+
+    #[test]
+    fn unsafe_paths_or_names_reject_the_whole_torrent() {
+        let traversal = parsed(
+            Some("x"),
+            &[("ok", 1, false), ("../../etc/passwd", 1, false)],
+        );
+        assert!(torrent_files(&traversal).is_err());
+        let bad_name = parsed(Some(".."), &[("a", 1, false), ("b", 1, false)]);
+        assert!(torrent_files(&bad_name).is_err());
+        // 单文件种子不用种子名作目录，名字不参与校验；文件路径本身仍要安全。
+        let single = parsed(Some("a\\b"), &[("c:\\x", 1, false)]);
+        assert!(torrent_files(&single).is_err());
+    }
+
+    #[test]
+    fn padding_only_torrents_have_nothing_to_register() {
+        let torrent = parsed(Some("x"), &[(".pad/1", 16, true)]);
+        assert!(torrent_files(&torrent).unwrap().is_none());
     }
 }
