@@ -562,7 +562,7 @@ pub fn card(cx: &App) -> Div {
     let theme = active_theme(cx);
     let tokens = theme.tokens();
     div()
-        .bg(tokens.colors.surface)
+        .bg(theme.raised(tokens.colors.surface))
         .text_color(tokens.colors.surface_foreground)
         .border(theme.extended().stroke.thin)
         .border_color(theme.extended().colors.hairline)

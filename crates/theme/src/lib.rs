@@ -12,6 +12,7 @@
 mod json;
 
 mod appearance;
+mod backdrop;
 mod builtin;
 mod cjk;
 mod document;
@@ -27,6 +28,7 @@ mod schema;
 mod value;
 
 pub use appearance::*;
+pub use backdrop::*;
 pub use builtin::{
     ACCENT_TOKEN_PATHS, BuiltinBase, MONO_FONT_SENTINEL, SANS_FONT_SENTINEL, foreground_for,
 };
@@ -53,7 +55,9 @@ pub use registry::{
     ByMode, DefaultExpr, GROUPS, Literal, TOKENS, TokenKind, TokenSpec, registry_json, token,
 };
 pub use resolve::{ResolveOptions, ResolvedModeTokens, resolve, resolve_with, resolved_snapshot};
-pub use runtime::{ComponentTokens, DensityTokens, RADIUS_FULL_THRESHOLD, ResolvedTheme};
+pub use runtime::{
+    ComponentTokens, DensityTokens, RADIUS_FULL_THRESHOLD, ResolvedTheme, TranslucencyTokens,
+};
 pub use schema::json_schema;
 pub use value::{ShadowValue, TokenValue, color_hex, parse_hex_color};
 

@@ -353,234 +353,202 @@ pub(crate) async fn ffmpeg_usable(ffmpeg: &Path) -> bool {
     )
 }
 
-/// 以 `codec_args` 运行一次 ffmpeg 封装；取消或无法启动时清理 `output`。
-async fn run_ffmpeg_mux_step(
-    ffmpeg: &Path,
-    video: &Path,
+/// 两轨（或唯一视频轨）落盘后的收尾：插件 `remux` 阶段 → 按输出方案合并 / 转封装 →
+/// 定稿。`dest` 是已定稿的视频轨，`audio` 是已落盘的独立音轨。
+///
+/// 返回 `(最终文件, 是否已合并为单文件)`：双轨全部封装失败（ffmpeg 缺失 / 失败）时返回
+/// `(dest, false)`，由调用方把音轨登记为独立产物。名字变化（容器改变或插件成品）已写回 DB。
+async fn finish_output(
+    p: &DownloadParams,
+    dest: &Path,
     audio: Option<&Path>,
-    output: &Path,
-    codec_args: &[&str],
-    cancel_token: &tokio_util::sync::CancellationToken,
-) -> Result<std::process::Output, DownloadError> {
-    use tokio::process::Command;
+    total_bytes: i64,
+) -> Result<(PathBuf, bool), DownloadError> {
+    use crate::media_output::{
+        MuxInputs, OutputPlan, Produced, SourceFormat, StageInput, StageOutcome,
+    };
 
-    let mut cmd = Command::new(ffmpeg);
-    crate::proc::no_console_window(&mut cmd);
-    cmd.arg("-y").arg("-i").arg(video);
-    if let Some(audio) = audio {
-        cmd.arg("-i").arg(audio);
-        cmd.args(["-map", "0:v:0", "-map", "1:a:0"]);
-    } else {
-        cmd.args(["-map", "0:v?", "-map", "0:a?"]);
+    let save_dir = dest
+        .parent()
+        .ok_or_else(|| DownloadError::Other(format!("invalid output path: {}", dest.display())))?;
+    let file_name = output::file_name(dest)?.to_string();
+    let stem = dest
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output")
+        .to_string();
+    let global = OutputPlan::load(&p.db).await;
+    let source = SourceFormat::sniff(dest).await;
+    let avoid = crate::media_output::sibling_avoid(p).await;
+    // ffmpeg 只在需要时探测：无插件参与且方案用不到 ffmpeg 时不起进程。
+    let wants_stage = crate::intercept::wants(
+        p.interceptor.as_ref(),
+        crate::intercept::InterceptStage::Remux,
+    );
+    let mut ffmpeg: Option<Option<&Path>> = None;
+    let candidate = effective_ffmpeg(p);
+    if wants_stage {
+        ffmpeg = Some(ffmpeg_usable(candidate).await.then_some(candidate));
     }
-    cmd.args(codec_args);
-    cmd.arg(output)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
 
-    let started = std::time::Instant::now();
-    let output_fut = cmd.output();
-    let result = tokio::select! {
-        _ = cancel_token.cancelled() => {
-            if let Err(error) = tokio::fs::remove_file(output).await
-                && error.kind() != std::io::ErrorKind::NotFound
+    let plan = match crate::media_output::plugin_stage(
+        p,
+        StageInput {
+            protocol: crate::intercept::ProtocolKind::Dash,
+            save_dir,
+            video: dest,
+            audio,
+            source,
+            file_name: &file_name,
+            total_bytes,
+            ffmpeg_available: ffmpeg.flatten().is_some(),
+        },
+        &global,
+        &p.cancel_token,
+    )
+    .await?
+    {
+        StageOutcome::Plan(plan) => plan,
+        StageOutcome::Product(product) => {
+            let (path, _) =
+                crate::media_output::adopt_product(p, save_dir, product, Some(dest), &avoid)
+                    .await?;
+            if path != dest {
+                remove_file_logged(dest).await;
+            }
+            if let Some(audio) = audio
+                && let Err(error) =
+                    output::remove_muxed_audio(&p.db, &p.task_id, audio, false).await
             {
                 crate::logger::report_warning("dash-download", "remove_temporary_file", &error);
             }
-            Err(DownloadError::Cancelled)
-        }
-        res = output_fut => {
-            match res {
-                Ok(o) => Ok(o),
-                Err(e) => {
-                    if let Err(error) = tokio::fs::remove_file(output).await
-                        && error.kind() != std::io::ErrorKind::NotFound
-                    {
-                        crate::logger::report_warning("dash-download", "remove_temporary_file", &error);
-                    }
-                    Err(DownloadError::Other(format!("failed to run ffmpeg: {e}")))
-                }
-            }
+            return Ok((path, true));
         }
     };
-    tracing::info!(
-        separate_audio = audio.is_some(),
-        outcome = match &result {
-            Ok(output) if output.status.success() => "completed",
-            Ok(_) => "nonzero_exit",
-            Err(DownloadError::Cancelled) => "cancelled",
-            Err(_) => "process_error",
+
+    let mut steps = crate::media_output::plan_steps(&plan, &global, source, audio.is_some(), true);
+    let needs_ffmpeg = steps
+        .iter()
+        .any(|s| matches!(s, crate::media_output::Step::Ffmpeg(_)));
+    let ffmpeg = match ffmpeg {
+        Some(probed) => probed,
+        None if needs_ffmpeg => ffmpeg_usable(candidate).await.then_some(candidate),
+        None => None,
+    };
+    if ffmpeg.is_none() && needs_ffmpeg {
+        steps = crate::media_output::plan_steps(&plan, &global, source, audio.is_some(), false);
+    }
+    let produced = crate::media_output::produce(
+        &MuxInputs {
+            task_id: &p.task_id,
+            video: dest,
+            audio,
+            work_dir: save_dir,
+            stem: &stem,
+            ffmpeg,
+            expected_bytes: u64::try_from(total_bytes).unwrap_or(0),
+            cancel: &p.cancel_token,
         },
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "Media mux process finished"
-    );
-    result
+        &steps,
+    )
+    .await;
+    let produced = match produced {
+        Ok((produced, fallback)) => {
+            if let Some(message) = fallback {
+                crate::media_output::record_warning(p, message).await;
+            }
+            produced
+        }
+        Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+        Err(error) if audio.is_some() => {
+            log_info!(
+                "[dash-download] task {} audio+video mux failed: {}",
+                p.task_id,
+                error
+            );
+            return Ok((dest.to_path_buf(), false));
+        }
+        Err(error) => return Err(error),
+    };
+    let current_ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let (src, ext) = match produced {
+        Produced::Keep { ext: Some(ext) } if !ext.eq_ignore_ascii_case(current_ext) => {
+            (dest.to_path_buf(), ext.to_string())
+        }
+        Produced::Keep { .. } => return Ok((dest.to_path_buf(), true)),
+        Produced::File { path, ext } => (path, ext),
+    };
+    let desired = format!("{stem}.{ext}");
+    let final_path = if desired == file_name {
+        // 同名产物替换自己的视频轨。
+        if let Err(error) = tokio::fs::rename(&src, dest).await {
+            remove_file_logged(&src).await;
+            return Err(error.into());
+        }
+        dest.to_path_buf()
+    } else {
+        let chosen = match crate::downloader::claim_final_name(
+            &src,
+            save_dir,
+            &desired,
+            &p.overwrite,
+            &avoid,
+        )
+        .await
+        {
+            Ok(chosen) => chosen,
+            Err(error) => {
+                // 产物占名失败：清理临时产物，视频轨原样保留。
+                if src != dest {
+                    remove_file_logged(&src).await;
+                }
+                return Err(error);
+            }
+        };
+        let path = save_dir.join(&chosen);
+        let size = tokio::fs::metadata(&path)
+            .await
+            .map(|m| i64::try_from(m.len()).unwrap_or(i64::MAX))
+            .unwrap_or(total_bytes);
+        if let Err(error) = p.db.update_task_file_info(&p.task_id, &chosen, size).await {
+            // 任务记录仍指向原名：撤回改名（原样定稿）或移除产物，避免留下孤儿文件。
+            if src == dest {
+                if let Err(rename_error) = tokio::fs::rename(&path, dest).await {
+                    crate::logger::report_warning(
+                        "dash-download",
+                        "restore_output_name",
+                        &rename_error,
+                    );
+                }
+            } else {
+                remove_file_logged(&path).await;
+            }
+            return Err(error.into());
+        }
+        if src != dest {
+            remove_file_logged(dest).await;
+        }
+        log_info!(
+            "[dash-download] task {} output finalized as '{}'",
+            p.task_id,
+            chosen
+        );
+        path
+    };
+    if let Some(audio) = audio
+        && let Err(error) = output::remove_muxed_audio(&p.db, &p.task_id, audio, false).await
+    {
+        crate::logger::report_warning("dash-download", "remove_temporary_file", &error);
+    }
+    Ok((final_path, true))
 }
 
-/// ffmpeg 流复制（`-c copy`）封装 mp4，写到 `output`；独立音轨因编码不被 mp4 容器
-/// 支持而失败时，回退为视频直拷 + 音频转码 AAC 再试一次。
-///
-/// - `audio = Some`：取 `video` 的首个视频流与 `audio` 的首个音频流；
-/// - `audio = None`：取 `video` 的全部视频与音频流（丢弃 TS 里 ffmpeg mp4 muxer
-///   不支持的 data/字幕流）。
-///
-/// 输出格式显式指定为 mp4，`output` 可以使用任意临时扩展名。失败或取消时清理
-/// `output`。`expected_bytes` 为产物预估大小，用于 ENOSPC 预检：mux 期间输入与
-/// 产物并存，峰值 ≈ 2x，空间不足时提前返回 Err，由调用方走各自的降级路径。
-pub(crate) async fn ffmpeg_copy_to_mp4(
-    video: &Path,
-    audio: Option<&Path>,
-    output: &Path,
-    expected_bytes: u64,
-    cancel_token: &tokio_util::sync::CancellationToken,
-    ffmpeg: &Path,
-) -> Result<(), DownloadError> {
-    if cancel_token.is_cancelled() {
-        return Err(DownloadError::Cancelled);
-    }
-
-    // ENOSPC 预检:None(网络盘/超时,无法探测)乐观放行——预检是优化,
-    // 安全网是下方既有的 ffmpeg 失败清理路径。
-    if let Some(parent) = output.parent() {
-        let avail = crate::disk_space::available_space_checked(parent.to_path_buf()).await;
-        if let Some(a) = avail
-            && a < expected_bytes.saturating_add(crate::disk_space::PRECHECK_MARGIN)
-        {
-            return Err(DownloadError::Other(format!(
-                "insufficient disk space for mux: need ~{expected_bytes}B + margin, have {a}B"
-            )));
-        }
-    }
-
-    // 不加 `+faststart`:它会在封装完成后把整份 mp4 再重写一遍(搬移 moov),
-    // 本地播放不需要,只徒增一倍写盘。
-    let copy_args = ["-c", "copy", "-f", "mp4"];
-    let first_result =
-        run_ffmpeg_mux_step(ffmpeg, video, audio, output, &copy_args, cancel_token).await?;
-
-    if first_result.status.success() {
-        return Ok(());
-    }
-
-    let first_stderr = String::from_utf8_lossy(&first_result.stderr);
-
-    // 若直接 stream copy 失败，判断是否为音频编码/标签不兼容容器导致的错误。
-    // 如果存在独立音频轨且未取消，尝试将音频转码为通用 AAC（-c:v copy -c:a aac -b:a 192k），
-    // 消除 QuickTime / Apple AVFoundation / Windows Media Player 无声及容器封装失败。
-    let is_codec_incompatible = first_stderr.contains("Could not find tag for codec")
-        || first_stderr.contains("codec not currently supported in container");
-
-    if audio.is_some() && is_codec_incompatible && !cancel_token.is_cancelled() {
-        if let Err(error) = tokio::fs::remove_file(output).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::logger::report_warning("dash-download", "remove_temporary_file", &error);
-        }
-
-        tracing::debug!("Media copy mux codec incompatible; retrying with AAC");
-
-        let aac_fallback_args = ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-f", "mp4"];
-
-        let retry_result = run_ffmpeg_mux_step(
-            ffmpeg,
-            video,
-            audio,
-            output,
-            &aac_fallback_args,
-            cancel_token,
-        )
-        .await?;
-
-        if retry_result.status.success() {
-            tracing::debug!("Media AAC mux fallback succeeded");
-            return Ok(());
-        }
-
-        let retry_stderr = String::from_utf8_lossy(&retry_result.stderr);
-        let err = std::io::Error::other(format!(
-            "copy failed: {}; fallback failed: {}",
-            first_stderr.chars().take(200).collect::<String>(),
-            retry_stderr.chars().take(200).collect::<String>()
-        ));
-        crate::logger::report_warning("dash-download", "ffmpeg_mux_fallback_failed", &err);
-
-        if let Err(error) = tokio::fs::remove_file(output).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::logger::report_warning("dash-download", "remove_temporary_file", &error);
-        }
-
-        return Err(DownloadError::Other(format!(
-            "ffmpeg copy failed with {}: {}; aac fallback failed with {}: {}",
-            first_result.status,
-            first_stderr.chars().take(300).collect::<String>(),
-            retry_result.status,
-            retry_stderr.chars().take(300).collect::<String>(),
-        )));
-    }
-
-    if let Err(error) = tokio::fs::remove_file(output).await
+async fn remove_file_logged(path: &Path) {
+    if let Err(error) = tokio::fs::remove_file(path).await
         && error.kind() != std::io::ErrorKind::NotFound
     {
         crate::logger::report_warning("dash-download", "remove_temporary_file", &error);
     }
-    Err(DownloadError::Other(format!(
-        "ffmpeg exited with {}: {}",
-        first_result.status,
-        first_stderr.chars().take(500).collect::<String>()
-    )))
-}
-
-/// Attempt to mux separate audio and video files into a single MP4 using ffmpeg.
-///
-/// DASH streams split audio and video into separate files.  This function
-/// invokes the resolved `ffmpeg` binary (if available) to combine them into a
-/// single playable file.  If ffmpeg is not installed, returns an error — the
-/// caller should fall back to keeping both files.
-///
-/// The muxing is done with `-c copy` (stream copy, no re-encoding) which is
-/// near-instant regardless of file size.
-///
-/// `expected_bytes`:muxed 产物预估大小(≈ video+audio 之和,stream copy
-/// 无转码)。用于 ENOSPC 预检——mux 期间 video、audio、muxed_tmp 三文件
-/// 并存,峰值 ≈ 2x;空间不足时提前返回 Err,复用调用方"mux 失败保留
-/// 双文件"的既有降级分支,避免 ffmpeg 中途 ENOSPC。
-async fn mux_audio_video(
-    video_path: &Path,
-    audio_path: &Path,
-    expected_bytes: u64,
-    cancel_token: &tokio_util::sync::CancellationToken,
-    ffmpeg: &Path,
-) -> Result<(), DownloadError> {
-    // Build a temporary output path to avoid overwriting the video while muxing
-    let muxed_tmp = video_path.with_extension("muxed.mp4");
-    ffmpeg_copy_to_mp4(
-        video_path,
-        Some(audio_path),
-        &muxed_tmp,
-        expected_bytes,
-        cancel_token,
-        ffmpeg,
-    )
-    .await?;
-
-    // Replace the original video-only file with the muxed version
-    if let Err(e) = tokio::fs::rename(&muxed_tmp, video_path).await {
-        // rename 失败时清理临时 mux 产物,避免残留临时文件
-        if let Err(error) = tokio::fs::remove_file(&muxed_tmp).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::logger::report_warning("dash-download", "remove_temporary_file", &error);
-        }
-        return Err(DownloadError::Other(format!(
-            "failed to replace video with muxed file: {}",
-            e
-        )));
-    }
-
-    Ok(())
 }
 
 async fn run_dash_download_inner(p: &DownloadParams) -> Result<i64, DownloadError> {
@@ -880,15 +848,10 @@ async fn run_dash_download_inner(p: &DownloadParams) -> Result<i64, DownloadErro
     };
     let _local_work = crate::transfer_activity::LocalWorkGuard::new(p.sink.clone());
 
-    // --- Audio+Video muxing ---
-    // DASH streams typically have separate audio and video tracks.
-    // Try to mux them into a single file using ffmpeg if available.
-    // If ffmpeg is not installed, keep both files — the user can mux manually.
-    // 是否最终合并为单文件：无音轨时本就是单文件；有音轨时取决于 mux 是否成功。
-    let mut mux_succeeded = true;
+    // --- 输出：插件 remux 阶段 → 音视频合并 / 转封装（按输出容器设置）---
+    // ffmpeg 缺失或全部封装失败时保留双文件（用户可手动合并）。
+    let audio_path = build_audio_path(&dest_path);
     if audio_bytes > 0 {
-        let audio_path = build_audio_path(&dest_path);
-        let expected = (video_bytes + audio_bytes).max(0) as u64;
         let total_downloaded = video_bytes + audio_bytes;
         if let Err(e) = p.db.update_task_status(&p.task_id, 5, "").await {
             crate::logger::report_warning("dash-download", "update_task_status_preparing", &e);
@@ -909,39 +872,17 @@ async fn run_dash_download_inner(p: &DownloadParams) -> Result<i64, DownloadErro
         {
             tracing::debug!("download progress receiver closed");
         }
-
-        match mux_audio_video(
-            &dest_path,
-            &audio_path,
-            expected,
-            &p.cancel_token,
-            effective_ffmpeg(p),
-        )
-        .await
-        {
-            Ok(()) => {
-                log_info!(
-                    "[dash] task {} audio+video muxed successfully, cleaning up audio track",
-                    p.task_id
-                );
-                if let Err(error) =
-                    output::remove_muxed_audio(&p.db, &p.task_id, &audio_path, false).await
-                {
-                    crate::logger::report_warning("dash-download", "remove_temporary_file", &error);
-                }
-            }
-            Err(DownloadError::Cancelled) => {
-                return Err(DownloadError::Cancelled);
-            }
-            Err(_) => {
-                // mux 失败（ffmpeg 未安装或失败）：音频保留为独立文件。
-                // 警告用户：需要 ffmpeg 才能合并，音频为独立文件。
-                tracing::warn!(task_id = %p.task_id, "DASH mux failed; keeping separate audio and video");
-                // Don't fail the download — both files are valid, just not merged
-                mux_succeeded = false;
-                record_audio_output(p, &audio_path).await?;
-            }
-        }
+    }
+    let (dest_path, mux_succeeded) = finish_output(
+        p,
+        &dest_path,
+        (audio_bytes > 0).then_some(audio_path.as_path()),
+        video_bytes + audio_bytes,
+    )
+    .await?;
+    if !mux_succeeded {
+        tracing::warn!(task_id = %p.task_id, "DASH mux failed; keeping separate audio and video");
+        record_audio_output(p, &audio_path).await?;
     }
 
     // 上报大小（BUG-DASH-MUX-SIZE-MISMATCH）：
@@ -1306,8 +1247,8 @@ async fn finalize_track_rename(
 }
 
 /// 离散音视频轨对下载旁路：`p.url` 为视频轨、`audio_url` 为音频轨，两条均为
-/// 可直接 GET 的完整轨道直链（如 DASH 分离的 m4s）。分别下载后用 ffmpeg mux
-/// 合并为单 mp4。与 MPD manifest 解析路径共用 `download_track` / `mux_audio_video`
+/// 可直接 GET 的完整轨道直链（如 DASH 分离的 m4s）。分别下载后按输出容器设置用 ffmpeg
+/// 合并为单文件。与 MPD manifest 解析路径共用 `download_track` / `finish_output`
 /// / `build_audio_path`，不依赖 `dash_mpd` 解析，因此对任何提供离散轨对的站点通用。
 async fn run_track_pair_inner(
     p: &DownloadParams,
@@ -1572,10 +1513,9 @@ async fn run_track_pair_inner(
     }
     let _local_work = crate::transfer_activity::LocalWorkGuard::new(p.sink.clone());
 
-    // 合并两轨；ffmpeg 缺失/失败时保留双文件（与 manifest 路径一致的优雅降级）。
-    let mut mux_succeeded = true;
+    // 插件 remux 阶段 → 合并两轨 / 转封装；ffmpeg 缺失/失败时保留双文件（与 manifest
+    // 路径一致的优雅降级）。
     if audio_bytes > 0 {
-        let expected = (video_bytes + audio_bytes).max(0) as u64;
         let pair_actual = video_bytes + audio_bytes;
         if let Err(e) = p.db.update_task_status(&p.task_id, 5, "").await {
             crate::logger::report_warning("dash-download", "update_task_status_preparing", &e);
@@ -1596,34 +1536,17 @@ async fn run_track_pair_inner(
         {
             tracing::debug!("download progress receiver closed");
         }
-
-        match mux_audio_video(
-            &dest_path,
-            &audio_path,
-            expected,
-            &p.cancel_token,
-            effective_ffmpeg(p),
-        )
-        .await
-        {
-            Ok(()) => {
-                log_info!(
-                    "[dash] task {} track-pair muxed successfully, cleaning up audio track",
-                    p.task_id
-                );
-                if let Err(error) =
-                    output::remove_muxed_audio(&p.db, &p.task_id, &audio_path, false).await
-                {
-                    crate::logger::report_warning("dash-download", "remove_temporary_file", &error);
-                }
-            }
-            Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
-            Err(_) => {
-                tracing::warn!(task_id = %p.task_id, "DASH direct-track mux failed; keeping separate audio and video");
-                mux_succeeded = false;
-                record_audio_output(p, &audio_path).await?;
-            }
-        }
+    }
+    let (dest_path, mux_succeeded) = finish_output(
+        p,
+        &dest_path,
+        (audio_bytes > 0).then_some(audio_path.as_path()),
+        video_bytes + audio_bytes,
+    )
+    .await?;
+    if !mux_succeeded {
+        tracing::warn!(task_id = %p.task_id, "DASH direct-track mux failed; keeping separate audio and video");
+        record_audio_output(p, &audio_path).await?;
     }
 
     if p.use_server_time {
@@ -4230,9 +4153,9 @@ mod tests {
             "direct -c copy 必须失败才能证明回退生效"
         );
 
-        // 4. 调用 ffmpeg_copy_to_mp4，断言其通过 AAC 回退路径成功输出
+        // 4. MP4 流复制封装，断言其通过 AAC 回退路径成功输出
         let cancel = tokio_util::sync::CancellationToken::new();
-        let res = super::ffmpeg_copy_to_mp4(
+        let res = crate::media_output::copy_to_mp4(
             &v_path,
             Some(&a_path),
             &out_path,
@@ -4241,10 +4164,7 @@ mod tests {
             &ffmpeg_bin,
         )
         .await;
-        assert!(
-            res.is_ok(),
-            "ffmpeg_copy_to_mp4 必须通过 AAC 回退成功封装: {res:?}"
-        );
+        assert!(res.is_ok(), "MP4 封装必须通过 AAC 回退成功: {res:?}");
         assert!(out_path.exists(), "产物 out.mp4 必须存在");
 
         // 5. probe 产物：验证音频轨确实被重编码为 aac
@@ -4263,7 +4183,7 @@ mod tests {
         let cancel_tok = tokio_util::sync::CancellationToken::new();
         cancel_tok.cancel();
         let out_cancelled = temp_dir_path.join("out_cancelled.mp4");
-        let res_cancelled = super::ffmpeg_copy_to_mp4(
+        let res_cancelled = crate::media_output::copy_to_mp4(
             &v_path,
             Some(&a_path),
             &out_cancelled,
@@ -4280,7 +4200,7 @@ mod tests {
 
         // 7. 测试 audio = None 时正常复制，不走回退
         let out_video_only = temp_dir_path.join("out_v_only.mp4");
-        let res_v = super::ffmpeg_copy_to_mp4(
+        let res_v = crate::media_output::copy_to_mp4(
             &v_path,
             None,
             &out_video_only,

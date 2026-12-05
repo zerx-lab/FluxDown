@@ -222,6 +222,9 @@ pub const DAEMON_PLUGIN_VIEW_KEEPALIVE: &str = "daemon.plugin.view.keepalive";
 pub const DAEMON_PLUGIN_COMMAND: &str = "daemon.plugin.command";
 /// 调用插件 `flux.rpc.handle` 注册的处理器（`{identity, name, args}`）。慢方法。
 pub const DAEMON_PLUGIN_INVOKE: &str = "daemon.plugin.invoke";
+/// 按无人值守规则把链接交插件解析成最终的单个来源（`ResolvePreviewRequest` →
+/// `ResolveSourceResponse`），不建任务、不写库，供云端离线下载在提交前使用。慢方法。
+pub const DAEMON_PLUGIN_RESOLVE_SOURCE: &str = "daemon.plugin.resolveSource";
 /// 页面脚本调用插件处理器（`PluginPageInvokeParams` → `PluginPageInvokeResultDto`）：只命中以
 /// `{ page: true }` 注册的处理器，且插件须已授权 `pageScripts`。慢方法。
 pub const DAEMON_PLUGIN_PAGE_INVOKE: &str = "daemon.plugin.pageInvoke";
@@ -338,8 +341,6 @@ pub const AGENT_SYNC_DISABLE: &str = "agent.sync.disable";
 pub const AGENT_SYNC_NOW: &str = "agent.sync.now";
 /// `SyncLocalOnlyParams` → `SyncStatusDto`：把同步目录键设为本设备专属 / 恢复同步。
 pub const AGENT_SYNC_SET_LOCAL_ONLY: &str = "agent.sync.setLocalOnly";
-/// 无参 → `SyncStatusDto`：确认当前同步目录代次，新代次引入的项按目录默认值加入同步。
-pub const AGENT_SYNC_ACK_GENERATION: &str = "agent.sync.ackGeneration";
 /// 无参 → `SyncScopeDto`：同步范围树（组 → 项 → 成员），不含任何设置值。
 pub const AGENT_SYNC_SCOPE: &str = "agent.sync.scope";
 /// `SyncCollectionPolicyParams` → `SyncStatusDto`：集合的入站 / 删除策略。
@@ -422,6 +423,20 @@ pub const AGENT_CLOUD_THEME_GET: &str = "agent.cloudTheme.get";
 pub const AGENT_CLOUD_THEME_SHARE: &str = "agent.cloudTheme.share";
 /// 本人的分享与审核状态 → `CloudThemeMineDto`（未登录不发云请求）。
 pub const AGENT_CLOUD_THEME_MINE: &str = "agent.cloudTheme.mine";
+
+/// FluxCloud 离线下载：本账号额度 → `OfflineQuotaDto`（未登录不发云请求，`signedIn: false`）。
+pub const AGENT_OFFLINE_QUOTA: &str = "agent.offline.quota";
+/// `OfflineListParams` → `OfflineTaskPageDto`：本人的离线任务，最近创建在前（未登录返回空页）。
+pub const AGENT_OFFLINE_LIST: &str = "agent.offline.list";
+/// `OfflineCreateParams` → `OfflineCreateResultDto`：新建离线任务（同一来源已有任务时直接返回它）。
+pub const AGENT_OFFLINE_CREATE: &str = "agent.offline.create";
+/// `OfflineTaskIdParams` → `OfflineTaskDto`：任务详情（含文件清单与各文件的取回状态）。
+pub const AGENT_OFFLINE_GET: &str = "agent.offline.get";
+/// `OfflineTaskIdParams` → `{ "ok": true }`：删除离线任务（进行中的先取消；已取回的本机文件不受影响）。
+pub const AGENT_OFFLINE_DELETE: &str = "agent.offline.delete";
+/// `OfflineFetchParams` → `OfflineFetchResultDto`：把已完成任务的文件取回本机（建本机 HTTP 任务；
+/// 下载地址过期 / 交付域名故障时 agent 自动换发续传）。
+pub const AGENT_OFFLINE_FETCH: &str = "agent.offline.fetch";
 
 /// 云端推送状态 → `CloudNotifyStateDto`（读本机缓存；过期时后台刷新并经 `CloudNotifyChanged` 推送）。
 pub const AGENT_CLOUD_NOTIFY_GET: &str = "agent.cloudNotify.get";
@@ -570,6 +585,8 @@ pub const CAPABILITY_AGENT_OPEN_TASK_FILES: &str = "agent.openTaskFiles";
 /// （agent `desktop` 特性）且检测到图形会话；headless / NAS 构建与远程连接都没有（浏览器无法把文件
 /// 写进系统剪贴板，客户端据此隐藏「复制文件」）。
 pub const CAPABILITY_AGENT_COPY_TASK_FILES: &str = "agent.copyTaskFiles";
+/// 宿主支持 FluxCloud 离线下载（`agent.offline.*`）；旧宿主没有，客户端据此隐藏入口。
+pub const CAPABILITY_AGENT_OFFLINE: &str = "agent.offline";
 pub const CAPABILITY_CLIENT_SELECTIONS: &str = "client.selections";
 
 /// 规范ALL_METHODS。
@@ -698,6 +715,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_PLUGIN_VIEW_KEEPALIVE,
     DAEMON_PLUGIN_COMMAND,
     DAEMON_PLUGIN_INVOKE,
+    DAEMON_PLUGIN_RESOLVE_SOURCE,
     DAEMON_PLUGIN_PAGE_INVOKE,
     DAEMON_COMPONENT_GET,
     DAEMON_COMPONENT_LIST_VERSIONS,
@@ -776,7 +794,6 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_SYNC_DISABLE,
     AGENT_SYNC_NOW,
     AGENT_SYNC_SET_LOCAL_ONLY,
-    AGENT_SYNC_ACK_GENERATION,
     AGENT_SYNC_SCOPE,
     AGENT_SYNC_SET_COLLECTION_POLICY,
     AGENT_SYNC_PENDING,
@@ -822,6 +839,12 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_CLOUD_THEME_GET,
     AGENT_CLOUD_THEME_SHARE,
     AGENT_CLOUD_THEME_MINE,
+    AGENT_OFFLINE_QUOTA,
+    AGENT_OFFLINE_LIST,
+    AGENT_OFFLINE_CREATE,
+    AGENT_OFFLINE_GET,
+    AGENT_OFFLINE_DELETE,
+    AGENT_OFFLINE_FETCH,
     AGENT_CLOUD_NOTIFY_GET,
     AGENT_CLOUD_NOTIFY_REFRESH,
     AGENT_CLOUD_NOTIFY_SET_REPORTING,
@@ -902,6 +925,7 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_PLUGIN_VIEW_OPEN,
     DAEMON_PLUGIN_COMMAND,
     DAEMON_PLUGIN_INVOKE,
+    DAEMON_PLUGIN_RESOLVE_SOURCE,
     DAEMON_PLUGIN_PAGE_INVOKE,
     DAEMON_GROUP_RESOLVE_PREVIEW,
     DAEMON_RSS_VALIDATE,
@@ -985,6 +1009,7 @@ pub const AGENT_CAPABILITIES: &[&str] = &[
     CAPABILITY_AGENT_EXTERNAL_CAPTURE,
     CAPABILITY_AGENT_OPEN_TASK_FILES,
     CAPABILITY_AGENT_COPY_TASK_FILES,
+    CAPABILITY_AGENT_OFFLINE,
 ];
 
 /// 规范CLIENT_CAPABILITIES。

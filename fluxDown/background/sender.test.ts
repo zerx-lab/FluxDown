@@ -42,7 +42,7 @@ mock.module("./tasks", () => ({ maybeArmTaskPollForChannel: () => {} }));
 
 // 必须先 mock 再加载被测模块（与 host-page-scripts.test.ts 同一约定），故此处动态导入。
 const { sendToFluxDown } = await import("./sender");
-const { requestRecordCache } = await import("./request-cache");
+const { extractAuthFromCache, requestHeaderCache, requestRecordCache } = await import("./request-cache");
 const { recordCapturedRequest } = await import("./request-record");
 
 // 去重状态是模块级的（3s 窗口），每个用例用独立 URL 隔离。
@@ -55,6 +55,7 @@ beforeEach(() => {
   url = `https://oa.example.com/api/export?case=${(seq += 1)}`;
   dispatched.length = 0;
   requestRecordCache.clear();
+  requestHeaderCache.clear();
 });
 
 describe("sendToFluxDown 自动拦截去重接线", () => {
@@ -99,4 +100,66 @@ describe("sendToFluxDown 自动拦截去重接线", () => {
     await sendToFluxDown({ url, origin: "intercept", channel: "local" });
     expect(dispatched).toHaveLength(4);
   });
+});
+
+test("request header cache prefers the exact URL and restricts cross-origin fallback", async () => {
+  const cacheHeaders = (key: string, token: string) =>
+    requestHeaderCache.set(key, {
+      cookies: `session=${token}`,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Cookie: `session=${token}`,
+        "Proxy-Authorization": `Basic ${token}`,
+        "X-Session": token,
+        Referer: `https://oa.example.com/${token}`,
+        Origin: "https://oa.example.com",
+        "aCcEpT": `application/${token}`,
+        "Accept-Language": "en",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Custom": token,
+      },
+      ts: Date.now(),
+      navigationPreload: false,
+    });
+  const sameOrigin = "https://oa.example.com:443/start";
+  const otherOrigin = "https://oa.example.com:8443/start";
+  cacheHeaders(sameOrigin, "same");
+  cacheHeaders(otherOrigin, "other");
+
+  await sendToFluxDown({ url, originalUrl: otherOrigin });
+  await sendToFluxDown({ url, originalUrl: sameOrigin });
+  cacheHeaders(url, "final");
+  cacheHeaders(otherOrigin, "other");
+  await sendToFluxDown({ url, originalUrl: otherOrigin });
+
+  expect(dispatched[0].cookies).toBe("");
+  expect(dispatched[0].headers).toEqual({
+    aCcEpT: "application/other",
+    "Accept-Language": "en",
+    "Sec-Fetch-Mode": "navigate",
+    "User-Agent": navigator.userAgent,
+  });
+  expect(dispatched[1].cookies).toBe("session=same");
+  expect(dispatched[1].headers?.Authorization).toBe("Bearer same");
+  expect(dispatched[1].headers?.["X-Session"]).toBe("same");
+  expect(dispatched[2].cookies).toBe("session=final");
+  expect(dispatched[2].headers?.Authorization).toBe("Bearer final");
+  expect(dispatched[2].headers?.aCcEpT).toBe("application/final");
+});
+
+test("an empty exact cache record still wins, and an invalid or non-HTTP(S) hop cannot supply fallback", () => {
+  const source = "https://source.example/start";
+  const entry = { cookies: "", headers: { Accept: "application/octet-stream" }, ts: Date.now(), navigationPreload: false };
+  const empty = { cookies: undefined, headers: undefined };
+  requestHeaderCache.set(source, entry);
+  requestHeaderCache.set(url, { ...entry, headers: {} });
+  expect(extractAuthFromCache(url, source)).toEqual(empty);
+
+  requestHeaderCache.delete(url);
+  expect(extractAuthFromCache(url, source)).toEqual({ ...empty, headers: entry.headers });
+  expect(extractAuthFromCache(`blob:${url}`, source)).toEqual(empty);
+  for (const unsupported of [`blob:${url}`, "not-a-url"]) {
+    requestHeaderCache.set(unsupported, entry);
+    expect(extractAuthFromCache(url, unsupported)).toEqual(empty);
+  }
 });

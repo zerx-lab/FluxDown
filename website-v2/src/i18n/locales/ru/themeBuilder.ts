@@ -201,6 +201,7 @@ export default {
       icon: "Иконка",
       density: "Плотность",
       components: "Компоненты",
+      translucency: "Translucency",
     },
     source: { label: "Источник значения", inherit: "Наследовать", ref: "Ссылка", literal: "Значение" },
     inherited: (value: string) => `Наследовано · ${value}`,

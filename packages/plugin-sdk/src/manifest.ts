@@ -26,6 +26,7 @@ export const VALID_INTERCEPT_STAGES = [
   "selectPeriod",
   "segments",
   "liveSegments",
+  "remux",
   "finalize",
   "failed",
 ] as const;

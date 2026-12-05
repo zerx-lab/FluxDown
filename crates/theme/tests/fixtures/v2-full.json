@@ -157,6 +157,11 @@
       "tab": {
         "radius": 2
       }
+    },
+    "translucency": {
+      "background": 0.4,
+      "chrome": 0.25,
+      "surface": 0.55
     }
   },
   "dark": {

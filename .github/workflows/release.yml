@@ -1034,6 +1034,36 @@ jobs:
             echo "::error::missing shared libraries"; exit 1
           fi
 
+      # 统信 UOS / deepin 商店包：info / control 只接受纯数字版本，预发布不产出。
+      - name: Package UOS store deb
+        if: ${{ !contains(needs.changes.outputs.version, '-') }}
+        env:
+          VERSION: ${{ needs.changes.outputs.version }}
+          BIN_DIR: target/release
+          OUT_DIR: build/installer
+        run: packaging/uos/build_deb.sh
+
+      # 商店包与官方包互斥（Conflicts: fluxdown）：先卸载官方包，再验证商店布局与动态库。
+      - name: Verify UOS deb install layout
+        if: ${{ !contains(needs.changes.outputs.version, '-') }}
+        run: |
+          sudo apt-get remove -y fluxdown
+          sudo apt-get install -y ./build/installer/FluxDown-*-uos-x64.deb
+          app=/opt/apps/com.fluxdown.app
+          for bin in fluxdown-desktop fluxdown-agent fluxdownd fluxdown_nmh; do test -x "$app/files/bin/$bin"; done
+          python3 -m json.tool "$app/info" >/dev/null
+          desktop-file-validate "$app/entries/applications/com.fluxdown.app.desktop"
+          test -f "$app/entries/icons/hicolor/scalable/apps/com.fluxdown.app.svg"
+          if dpkg-deb --ctrl-tarfile build/installer/FluxDown-*-uos-x64.deb | tar -t | grep -E 'preinst|postinst|prerm|postrm'; then
+            echo "::error::UOS store package must not ship maintainer scripts"; exit 1
+          fi
+          if dpkg -L com.fluxdown.app | grep -v -E '^/(\.|opt|opt/apps|opt/apps/com\.fluxdown\.app(/.*)?)$'; then
+            echo "::error::UOS store package installs outside /opt/apps/com.fluxdown.app"; exit 1
+          fi
+          if ldd "$app/files/bin/fluxdown-desktop" "$app/files/bin/fluxdown-agent" "$app/files/bin/fluxdownd" | grep "not found"; then
+            echo "::error::missing shared libraries"; exit 1
+          fi
+
       - name: Upload Linux AppImage artifact
         uses: actions/upload-artifact@v4
         with:
@@ -1059,6 +1089,16 @@ jobs:
           retention-days: 14
           name: linux-arch
           path: build/installer/FluxDown-*-linux-x64.pkg.tar.zst
+          if-no-files-found: error
+
+      - name: Upload Linux UOS deb artifact
+        if: ${{ !contains(needs.changes.outputs.version, '-') }}
+        uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          retention-days: 14
+          name: linux-uos-deb
+          path: build/installer/FluxDown-*-uos-x64.deb
           if-no-files-found: error
 
       - name: Upload Linux portable artifact
@@ -2456,6 +2496,101 @@ jobs:
         run: |
           gh release view "$TAG" --json isDraft,isPrerelease,name,url,body > "$RUNNER_TEMP/release.json"
           python3 .github/scripts/release_notify_qq.py "$RUNNER_TEMP/release.json"
+
+  # ── Homebrew Cask：稳定版转正后更新 zerx-lab/homebrew-tap 的 Casks/fluxdown.rb ──
+  # 判定与渲染见 .github/scripts/release_homebrew.py：只认已转正的稳定版、带 app 完成哨兵、
+  # 且版本高于 cask 现有版本，所以补发 / Re-run 幂等，app 未变更的稳定版自动跳过。
+  # publish-release 失败（组件不齐仍为草稿）时跳过，由补齐转正的那次运行更新。
+  # 写 tap 用部署密钥 secrets.HOMEBREW_TAP_DEPLOY_KEY（仅该仓库可写）。
+  # 两个 Homebrew job 都在 publish-release 之后、continue-on-error：失败只标黄，不影响已发布的 release。
+  bump-homebrew:
+    name: Bump Homebrew Cask
+    runs-on: ubuntu-latest
+    needs: [changes, publish-release]
+    if: ${{ always() && !cancelled() && needs.changes.outputs.rehearsal == 'false' && needs.changes.outputs.prerelease != 'true' && needs.publish-release.result == 'success' }}
+    continue-on-error: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Checkout tap
+        uses: actions/checkout@v4
+        with:
+          repository: zerx-lab/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          path: homebrew-tap
+
+      - name: Update and push cask
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.changes.outputs.tag }}
+        run: |
+          python3 .github/scripts/release_homebrew.py --tag "$TAG" --cask homebrew-tap/Casks/fluxdown.rb
+          cd homebrew-tap
+          git add Casks/fluxdown.rb
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "fluxdown ${TAG#v}"
+          for _ in 1 2 3; do
+            git push && exit 0
+            sleep 10
+            git pull --rebase
+          done
+          exit 1
+
+  # ── 官方 Homebrew/homebrew-cask：cask 合并进官方后，稳定版转正即提升级 PR（brew bump-cask-pr）──
+  # 官方仓库还没有 Casks/f/fluxdown.rb（新 cask PR 未合并）时跳过；合并后无需改动本 job 即生效。
+  # 门控同 bump-homebrew；另要求 release 已转正、非预览、带 app 完成哨兵，且官方 cask 版本更低
+  # （补发 / Re-run / BrewTestBot 已自动提过同版本 PR 都会跳过或由 bump-cask-pr 拒绝，不重复）。
+  # 凭据 secrets.HOMEBREW_GITHUB_API_TOKEN（classic PAT，public_repo）：bump-cask-pr 用它 fork
+  # homebrew-cask 并开 PR；未配置时跳过，官方 BrewTestBot 仍会按 livecheck 自动升级（有延迟）。
+  bump-homebrew-official:
+    name: Bump Official Homebrew Cask
+    runs-on: macos-latest
+    needs: [changes, publish-release]
+    if: ${{ always() && !cancelled() && needs.changes.outputs.rehearsal == 'false' && needs.changes.outputs.prerelease != 'true' && needs.publish-release.result == 'success' }}
+    continue-on-error: true
+
+    steps:
+      - name: Open bump PR on Homebrew/homebrew-cask
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.changes.outputs.tag }}
+          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.HOMEBREW_GITHUB_API_TOKEN }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_FROM_API: "1"
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          if [ -z "$HOMEBREW_GITHUB_API_TOKEN" ]; then
+            echo "::notice::HOMEBREW_GITHUB_API_TOKEN 未配置，跳过官方 cask 升级（BrewTestBot 会按 livecheck 自动升级）"
+            exit 0
+          fi
+          read -r DRAFT PRE APP < <(gh release view "$TAG" \
+            --json isDraft,isPrerelease,assets \
+            -q '[.isDraft, .isPrerelease, ([.assets[].name] | index("SHA256SUMS-app.txt") != null)] | @tsv')
+          if [ "$DRAFT" != false ] || [ "$PRE" != false ] || [ "$APP" != true ]; then
+            echo "::notice::$TAG 不是已转正且带桌面端的稳定版，跳过"
+            exit 0
+          fi
+          if ! CASK=$(gh api -H "Accept: application/vnd.github.raw" \
+            repos/Homebrew/homebrew-cask/contents/Casks/f/fluxdown.rb 2>/dev/null); then
+            echo "::notice::官方仓库尚无 fluxdown cask（新 cask PR 未合并），跳过"
+            exit 0
+          fi
+          CURRENT=$(sed -nE 's/^  version "([^"]+)".*/\1/p' <<<"$CASK")
+          if [ "$(printf '%s\n%s\n' "$CURRENT" "$VERSION" | sort -V | tail -1)" = "$CURRENT" ]; then
+            echo "::notice::官方 cask 已是 $CURRENT，不低于 $VERSION，跳过"
+            exit 0
+          fi
+          brew tap --force homebrew/cask
+          brew bump-cask-pr --no-browse --version "$VERSION" \
+            --message "Automated bump from the FluxDown release pipeline." fluxdown
 
   # ── 最终 Job: 清理 GitHub Actions Artifact 与 tag 缓存（实现见 .github/scripts/release_artifacts.py）──
   # artifact 只是中间产物（release 资产独立存储在 GitHub Release）：tag 已正式发布的运行

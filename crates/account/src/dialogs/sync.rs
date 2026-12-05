@@ -99,6 +99,68 @@ pub(crate) fn open_prefer(
     });
 }
 
+// ───────────────────────── 同时同步凭据 ─────────────────────────
+
+/// 打开「同时同步凭据」前的风险确认：确认才写回策略，取消保持关闭。
+pub(crate) fn open_credentials_confirm(
+    view: &Entity<SyncScopeView>,
+    collection: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let title = view.read(cx).text("syncCredentialsConfirmTitle", cx);
+    let body = view.read(cx).text("syncCredentialsConfirmBody", cx);
+    let cancel = view.read(cx).text("cancel", cx);
+    let action = view.read(cx).text("syncCredentialsConfirmAction", cx);
+    let view = view.clone();
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let (view, collection) = (view.clone(), collection.clone());
+        let (body, cancel, action) = (body.clone(), cancel.clone(), action.clone());
+        dialog
+            .title(dialog_title(title.clone(), cx))
+            .w(active_theme(cx).text_extent(440.))
+            .on_ok(|_, _, _| false)
+            .content(move |content, _, cx| {
+                let spacing = active_theme(cx).tokens().spacing;
+                let (view, collection) = (view.clone(), collection.clone());
+                content.child(
+                    v_flex()
+                        .w_full()
+                        .gap(spacing.lg)
+                        .child(field_hint(body.clone(), cx))
+                        .child(
+                            footer()
+                                .child(
+                                    Button::new("sync-credentials-cancel")
+                                        .outline()
+                                        .label(cancel.clone())
+                                        .control(cx)
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    Button::new("sync-credentials-confirm")
+                                        .primary()
+                                        .label(action.clone())
+                                        .control(cx)
+                                        .on_click(move |_, window, cx| {
+                                            window.close_dialog(cx);
+                                            let collection = collection.clone();
+                                            view.update(cx, |this, cx| {
+                                                this.set_policy(
+                                                    &collection,
+                                                    true,
+                                                    |policy, value| policy.sync_credentials = value,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+            })
+    });
+}
+
 // ───────────────────────── 覆盖 / 恢复清单 ─────────────────────────
 
 /// 清单一行：显示名、动作文案与动作码（决定胶囊语气）。

@@ -6,7 +6,7 @@ use fluxdown_protocol::{
 };
 use fluxdown_ui_components::ControlExt as _;
 use fluxdown_ui_components::toast;
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     App, AppContext as _, ClickEvent, Context, IntoElement, ParentElement as _, Styled as _, Window,
 };
@@ -213,10 +213,11 @@ impl NewDownloadView {
     }
 
     pub(super) fn render_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = active_theme(cx).tokens().clone();
+        let theme = active_theme(cx);
+        let tokens = theme.tokens().clone();
         v_flex()
             .size_full()
-            .bg(tokens.colors.surface)
+            .bg(theme.pane(Pane::Surface))
             .items_center()
             .justify_center()
             .gap(tokens.spacing.lg)

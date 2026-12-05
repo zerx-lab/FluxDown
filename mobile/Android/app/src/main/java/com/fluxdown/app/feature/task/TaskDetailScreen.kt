@@ -321,11 +321,12 @@ private fun DetailHero(modelOf: () -> DetailModel?, gate: FlowInGate) {
             )
             Spacer(Modifier.width(14.dp))
             SelectionContainer(Modifier.weight(1f)) {
+                val namePending = task.fileName.isBlank()
                 FluxText(
-                    task.fileName,
+                    if (namePending) str(R.string.statusPreparing) else task.fileName,
                     modifier = Modifier.semantics { heading() },
                     style = type.h1.copy(letterSpacing = (-0.01).em),
-                    color = c.ink,
+                    color = if (namePending) c.inkMuted else c.ink,
                     maxLines = 2,
                 )
             }

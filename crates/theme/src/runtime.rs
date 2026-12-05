@@ -56,6 +56,27 @@ pub struct ComponentTokens {
     pub tooltip_radius: Pixels,
 }
 
+/// 窗口半透明时各层底色的层次权重（0 ~ 1，`translucency.*`；不随界面缩放）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TranslucencyTokens {
+    /// 窗口底色（无内容面覆盖的区域）。
+    pub background: f32,
+    /// 标题栏、活动栏、状态栏与侧栏。
+    pub chrome: f32,
+    /// 内容面。
+    pub surface: f32,
+}
+
+impl Default for TranslucencyTokens {
+    fn default() -> Self {
+        Self {
+            background: 1.,
+            chrome: 1.,
+            surface: 1.,
+        }
+    }
+}
+
 /// 单个模式完整解析后的运行时主题（已按界面缩放）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedTheme {
@@ -64,6 +85,7 @@ pub struct ResolvedTheme {
     pub extended: ExtendedTokens,
     pub density: DensityTokens,
     pub components: ComponentTokens,
+    pub translucency: TranslucencyTokens,
 }
 
 impl ResolvedTheme {
@@ -87,6 +109,7 @@ impl ResolvedTheme {
             },
             density: DensityTokens::default(),
             components: ComponentTokens::default(),
+            translucency: TranslucencyTokens::default(),
         };
         for spec in TOKENS {
             let (Some(value), Some(slot)) = (tokens.get(spec.path), theme.slot(spec.path)) else {
@@ -129,6 +152,7 @@ impl ResolvedTheme {
         let colors = &mut extended.colors;
         let density = &mut self.density;
         let components = &mut self.components;
+        let translucency = &mut self.translucency;
         Some(match path {
             "colors.success" => Slot::Color(&mut colors.success),
             "colors.warning" => Slot::Color(&mut colors.warning),
@@ -189,6 +213,9 @@ impl ResolvedTheme {
             "components.tab.radius" => Slot::Px(&mut components.tab_radius),
             "components.menu.radius" => Slot::Px(&mut components.menu_radius),
             "components.tooltip.radius" => Slot::Px(&mut components.tooltip_radius),
+            "translucency.background" => Slot::Number(&mut translucency.background),
+            "translucency.chrome" => Slot::Number(&mut translucency.chrome),
+            "translucency.surface" => Slot::Number(&mut translucency.surface),
             _ => return None,
         })
     }
@@ -220,6 +247,8 @@ fn scaled(value: &TokenValue, scale: f32) -> TokenValue {
 pub(crate) enum Slot<'a> {
     Color(&'a mut Hsla),
     Px(&'a mut Pixels),
+    /// 无单位数值（不透明度系数等）。
+    Number(&'a mut f32),
     Weight(&'a mut FontWeight),
     Font(&'a mut SharedString),
     Shadow(&'a mut Vec<BoxShadow>),
@@ -230,6 +259,7 @@ impl Slot<'_> {
         match self {
             Self::Color(color) => TokenValue::Color(**color),
             Self::Px(pixels) => TokenValue::Number(pixels.as_f32()),
+            Self::Number(number) => TokenValue::Number(**number),
             Self::Weight(weight) => TokenValue::Number(weight.0),
             Self::Font(font) => TokenValue::Font(font.to_string()),
             Self::Shadow(layers) => TokenValue::Shadow(
@@ -253,6 +283,7 @@ impl Slot<'_> {
         match (self, value) {
             (Self::Color(slot), TokenValue::Color(color)) => *slot = *color,
             (Self::Px(slot), TokenValue::Number(number)) => *slot = px(*number),
+            (Self::Number(slot), TokenValue::Number(number)) => *slot = *number,
             (Self::Weight(slot), TokenValue::Number(number)) => *slot = FontWeight(*number),
             (Self::Font(slot), TokenValue::Font(font)) => *slot = font.clone().into(),
             (Self::Shadow(slot), TokenValue::Shadow(layers)) => {

@@ -38,17 +38,13 @@ class SyncForwardCompatTest {
     private fun tree(): SyncScope = SyncScope.fromJson(Json.parse(futureScope))
 
     @Test
-    fun pendingGenerationAcceptsAnyGenerationNumber() {
-        fun gen(json: String) = SyncStatusDto.fromJson(Json.parse(json)).pendingGeneration
-        assertEquals(3, gen("""{"enabled":true,"pendingGeneration":3}"""))
-        assertEquals(0, gen("""{"enabled":true,"pendingGeneration":0}"""))
-        assertEquals(Int.MAX_VALUE, gen("""{"enabled":true,"pendingGeneration":99999999999}"""))
-        assertNull(gen("""{"enabled":true,"pendingGeneration":null}"""))
-        // 非数字不让整份状态解码失败。
-        val odd = SyncStatusDto.fromJson(Json.parse("""{"enabled":true,"revision":"x","dirtyKeys":5,"pendingGeneration":"two","pendingCount":-4}"""))
+    fun statusDecodingToleratesWrongTypes() {
+        val odd = SyncStatusDto.fromJson(Json.parse("""{"enabled":true,"revision":"x","dirtyKeys":5,"outdatedDevices":{"name":"a"},"newerAppVersion":[],"pendingCount":-4}"""))
         assertTrue(odd.enabled)
         assertEquals(0, odd.pendingCount)
         assertTrue(odd.dirtyKeys.isEmpty())
+        assertTrue(odd.outdatedDevices.isEmpty())
+        assertNull(odd.newerAppVersion)
     }
 
     @Test
@@ -116,7 +112,7 @@ class SyncForwardCompatTest {
         // 只改「保留删除」时，未知的入站策略原样回写，不被改成默认值。
         val params = SyncScopeRules.policyParams(items, deletesKeep = true)
         assertEquals(
-            Json.parse("""{"collection":"notes.items","policy":{"incoming":"never","deletes":"keep","rssAutoDownload":true}}"""),
+            Json.parse("""{"collection":"notes.items","policy":{"incoming":"never","deletes":"keep","rssAutoDownload":true,"syncCredentials":false}}"""),
             params.toJson(),
         )
         assertEquals(SyncIncoming.Auto, SyncIncoming.fromWire(null))

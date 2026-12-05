@@ -194,7 +194,14 @@ export function itemBadge(item: SyncScopeItemDto): SyncBadge | null {
 
 // ── 集合策略 ──
 
-export const DEFAULT_COLLECTION_POLICY: SyncCollectionPolicyDto = { incoming: 'auto', deletes: 'follow', rssAutoDownload: true }
+export const DEFAULT_COLLECTION_POLICY: SyncCollectionPolicyDto = { incoming: 'auto', deletes: 'follow', rssAutoDownload: true, syncCredentials: false }
+
+/** 带「同时同步凭据」开关的集合（`plugins.installed` 不含凭据，不显示）。 */
+const CREDENTIAL_COLLECTIONS: readonly string[] = [RSS_SOURCES_SCOPE, WEBHOOK_ENDPOINTS_SCOPE, PLUGIN_SETTINGS_SCOPE]
+
+export function hasCredentialsToggle(collectionKey: string): boolean {
+  return CREDENTIAL_COLLECTIONS.includes(collectionKey)
+}
 
 /** agent 缺省 `policy` = 默认策略。 */
 export function collectionPolicy(item: Pick<SyncScopeItemDto, 'policy'>): SyncCollectionPolicyDto {

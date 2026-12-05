@@ -25,8 +25,8 @@ use gpui_component::{Disableable as _, Icon, WindowExt as _, h_flex, switch::Swi
 use super::{SyncScopeView, badge_pill, chevron, row_title};
 use crate::dialogs::sync as sync_dialogs;
 use crate::sync_scope::{
-    Toggle, filter_items, find_item, group_label_key, item_label, keys_to_set, state_badge,
-    toggle_badge, toggle_state, toggle_target, toggleable,
+    Toggle, filter_items, find_item, group_label_key, item_label, keys_to_set,
+    offers_credentials_sync, state_badge, toggle_badge, toggle_state, toggle_target, toggleable,
 };
 use crate::t;
 use crate::ui::{self, NoticeTone};
@@ -61,7 +61,11 @@ enum Target {
 /// 集合下的一个策略开关：文案、当前值与写回策略的函数。
 struct PolicySwitch {
     label: SharedString,
+    /// 标签下的说明；多数开关一行标签即可。
+    description: Option<SharedString>,
     checked: bool,
+    /// 由关到开前要先让用户确认风险；确认前不写回策略。
+    confirm_enable: bool,
     apply: fn(&mut SyncCollectionPolicyDto, bool),
 }
 
@@ -73,7 +77,9 @@ fn policy_switches(item: &SyncScopeItemDto, translator: &Translator) -> Vec<Poli
     let mut switches = vec![
         PolicySwitch {
             label: t(translator, "syncPolicyIncomingAsk"),
+            description: None,
             checked: policy.incoming == SyncIncoming::Ask,
+            confirm_enable: false,
             apply: |policy, value| {
                 policy.incoming = if value {
                     SyncIncoming::Ask
@@ -84,7 +90,9 @@ fn policy_switches(item: &SyncScopeItemDto, translator: &Translator) -> Vec<Poli
         },
         PolicySwitch {
             label: t(translator, "syncPolicyDeletesKeep"),
+            description: None,
             checked: policy.deletes == SyncDeletes::Keep,
+            confirm_enable: false,
             apply: |policy, value| {
                 policy.deletes = if value {
                     SyncDeletes::Keep
@@ -97,8 +105,19 @@ fn policy_switches(item: &SyncScopeItemDto, translator: &Translator) -> Vec<Poli
     if item.key == RSS_SOURCES_SCOPE {
         switches.push(PolicySwitch {
             label: t(translator, "syncPolicyRssAutoDownload"),
+            description: None,
             checked: policy.rss_auto_download,
+            confirm_enable: false,
             apply: |policy, value| policy.rss_auto_download = value,
+        });
+    }
+    if offers_credentials_sync(&item.key) {
+        switches.push(PolicySwitch {
+            label: t(translator, "syncPolicyCredentials"),
+            description: Some(t(translator, "syncPolicyCredentialsDesc")),
+            checked: policy.sync_credentials,
+            confirm_enable: true,
+            apply: |policy, value| policy.sync_credentials = value,
         });
     }
     switches
@@ -148,7 +167,7 @@ impl SyncScopeView {
         }
     }
 
-    fn set_policy(
+    pub(crate) fn set_policy(
         &mut self,
         collection: &str,
         value: bool,
@@ -320,6 +339,7 @@ impl SyncScopeEditor {
         let tokens = active_theme(cx).tokens().clone();
         let collection = collection.to_owned();
         let apply = switch.apply;
+        let confirm_enable = switch.confirm_enable;
         h_flex()
             .w_full()
             .items_center()
@@ -327,20 +347,36 @@ impl SyncScopeEditor {
             .py(tokens.spacing.xs)
             .pl(tokens.spacing.lg * depth as f32)
             .child(
-                div()
+                v_flex()
                     .flex_1()
                     .min_w_0()
-                    .text_size(tokens.typography.xs.size)
-                    .line_height(tokens.typography.xs.line_height)
-                    .text_color(tokens.colors.muted_foreground)
-                    .child(switch.label),
+                    .gap(tokens.spacing.xs)
+                    .child(
+                        div()
+                            .text_size(tokens.typography.xs.size)
+                            .line_height(tokens.typography.xs.line_height)
+                            .text_color(tokens.colors.muted_foreground)
+                            .child(switch.label),
+                    )
+                    .when_some(switch.description, |column, description| {
+                        column.child(field_hint(description, cx))
+                    }),
             )
             .child(
                 Switch::new(("sync-policy-switch", id))
                     .checked(switch.checked)
                     .disabled(disabled)
-                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                    .on_click(cx.listener(move |this, checked: &bool, window, cx| {
                         let checked = *checked;
+                        if checked && confirm_enable {
+                            sync_dialogs::open_credentials_confirm(
+                                &this.view,
+                                collection.clone(),
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
                         this.view.update(cx, |view, cx| {
                             view.set_policy(&collection, checked, apply, cx);
                         });

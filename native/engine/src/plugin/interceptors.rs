@@ -55,6 +55,7 @@ impl PluginManager {
                     identity: p.manifest.identity.clone(),
                     stages,
                     fail_task: decl.on_failure == InterceptFailure::Fail,
+                    ffmpeg_permitted: p.manifest.has_permission(PERMISSION_FFMPEG),
                 })
             })
             .collect();
@@ -121,10 +122,11 @@ impl PluginManager {
         }
         let settings_json = build_typed_settings_json(&manifest, &values);
 
-        let finalize = stage == InterceptStage::Finalize;
+        // `remux` 与 `finalize` 面对落盘文件：同样可用外部工具长预算、牢笼根与产物登记。
+        let file_stage = matches!(stage, InterceptStage::Finalize | InterceptStage::Remux);
         let ffmpeg_permitted = manifest.has_permission(PERMISSION_FFMPEG);
         let ytdlp_permitted = manifest.has_permission(PERMISSION_YTDLP);
-        let long_running = finalize && (ffmpeg_permitted || ytdlp_permitted);
+        let long_running = file_stage && (ffmpeg_permitted || ytdlp_permitted);
         let budget = if long_running {
             EXTERNAL_TOOL_HOOK_BUDGET
         } else {
@@ -156,7 +158,7 @@ impl PluginManager {
         };
         let host = HostContext {
             ffmpeg_permitted,
-            ffmpeg_root: if finalize { file_root } else { None },
+            ffmpeg_root: if file_stage { file_root } else { None },
             ytdlp_permitted,
             auth_permitted: manifest.has_permission(PERMISSION_AUTH),
             private_network_allowed: dev_mode,
@@ -172,7 +174,7 @@ impl PluginManager {
                 budget,
                 host,
                 long_running,
-                finalize.then(|| task_id.to_string()),
+                file_stage.then(|| task_id.to_string()),
             )
             .await;
         self.note_execution(identity, &streak, result.as_ref().err(), egress.as_deref())

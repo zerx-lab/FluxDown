@@ -188,6 +188,7 @@ function FilesSections() {
       <SettingsSection title={t('settingsGroupFileHandling')}>
         <DaemonEnumRow configKey="file_exists_behavior" titleKey="fileExistsBehavior" descKey="fileExistsBehaviorDesc" labelPrefix="fileExists" />
         <DaemonSwitchRow configKey="use_server_time" titleKey="useServerTime" descKey="useServerTimeDesc" />
+        <DaemonEnumRow configKey="media_output_container" titleKey="mediaOutputContainer" descKey="mediaOutputContainerDesc" labelPrefix="mediaOutputContainer" />
         <DaemonSwitchRow configKey="hash_after_download" titleKey="hashAfterDownload" descKey="hashAfterDownloadDesc" />
         <DaemonEnumRow configKey="hash_algorithm" titleKey="hashAlgorithm" descKey="hashAlgorithmDesc" labels={HASH_ALGORITHM_LABELS} />
       </SettingsSection>

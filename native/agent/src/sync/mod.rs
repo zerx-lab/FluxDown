@@ -4,7 +4,7 @@
 //! - 只有同步目录（`fluxdown_protocol::SYNC_SETTING_SPECS`）内的键才会上云 / 被应用，目录外键
 //!   是设备本地偏好；
 //! - 逐项选择 `sync_choices` 设备本地持久化：不同步的键不推送、也不应用云端值；未选择的项按目录
-//!   默认值与已确认代次决定（`state::sync_key_is_local`）；
+//!   默认值决定（`state::sync_key_is_local`）；新版本扩展同步目录后下一轮先整盘拉取一次，无需确认；
 //! - 登录后默认开启（除非用户曾显式关闭）；关闭在 SSE 存活期间立即生效；
 //! - `sync_device_untrusted` → `halted`，停止自动重试；`online_device_limit`（在线名额已满）不 halt：
 //!   记录原因、每 30 秒重试，本机任务通道连上时立即恢复；
@@ -24,6 +24,7 @@ mod pending;
 mod reconcile;
 mod scope;
 mod seed;
+mod versions;
 
 #[cfg(test)]
 mod tests;
@@ -54,10 +55,10 @@ use apply::apply_pull;
 use catalog::now_unix_ms;
 use catalog::{parse_items, push_item, to_sync_wire};
 use collections::{DaemonRpc, PrivateInstaller};
-use observe::{daemon_config_values, daemon_revision, observe_daemon_config};
+use observe::{daemon_config_values, daemon_loaded, daemon_revision, observe_daemon_config};
 use seed::{
     absent_theme_tombstones, dirty_entries, mark_local_value, reconcile_collection_resync,
-    seed_local_values,
+    repair_collection_baselines, seed_local_values,
 };
 
 pub use catalog::owner_for_key;
@@ -279,30 +280,9 @@ impl SyncService {
         Ok(status)
     }
 
-    /// 确认当前同步目录代次：新代次引入的项按目录默认值加入同步，并全量拉取一次让它们落地 / 播种。
-    pub async fn ack_generation(&self) -> Result<SyncStatusDto, SyncError> {
-        // 与进行中的一轮同步串行:重置水位不能被它收尾时的水位 / 已拉取标记覆盖,否则代次新增项永远不整拉。
-        let _gate = self.gate.lock().await;
-        let epoch = self.cloud.request_epoch();
-        let status = {
-            let mut state = self.cloud.lock_epoch(epoch).await?;
-            if state.sync_ack_generation < fluxdown_protocol::SYNC_CATALOG_GENERATION {
-                state.sync_ack_generation = fluxdown_protocol::SYNC_CATALOG_GENERATION;
-                state.reset_sync_watermark();
-                state.sync_pulled = false;
-            }
-            state.refresh_sync_projection();
-            self.events
-                .publish(AgentEvent::SyncChanged(state.sync.clone()));
-            state.sync.clone()
-        };
-        self.persist().await?;
-        self.wake.notify_one();
-        Ok(status)
-    }
-
     pub async fn run(self: Arc<Self>, cancel: CancellationToken) {
         tokio::spawn(self.clone().observe_daemon(cancel.clone()));
+        tokio::spawn(self.clone().watch_peer_versions(cancel.clone()));
         let mut retry_attempt = 0_usize;
         let (mut session_events, _) = self.events.subscribe_and_snapshot();
         loop {
@@ -772,6 +752,18 @@ impl SyncService {
                 self.events
                     .publish(AgentEvent::SyncChanged(state.sync.clone()));
             }
+            // 每个进程(每个账号)只检查一次:真正的毒值整拉后仍是空基线,不能每轮都整拉。
+            if !std::mem::replace(&mut state.sync_runtime.baselines_checked, true)
+                && repair_collection_baselines(&mut state)
+            {
+                tracing::info!("re-pulling collection members dropped by an earlier version");
+            }
+            // 新版本扩展了同步目录：整盘拉取一次，让云端已有的新项落地、本机值随首次同步播种。
+            if state.sync_ack_generation < fluxdown_protocol::SYNC_CATALOG_GENERATION {
+                state.sync_ack_generation = fluxdown_protocol::SYNC_CATALOG_GENERATION;
+                state.reset_sync_watermark();
+                state.sync_pulled = false;
+            }
             let since = state.sync.revision;
             (
                 since,
@@ -803,7 +795,7 @@ impl SyncService {
         let items = parse_items(pull.items);
 
         let current_daemon = daemon_config_values(&self.events);
-        let daemon_ready = daemon_revision(&self.events) > 0;
+        let daemon_ready = daemon_loaded(&self.events);
         let observed_at = self.cloud.server_now_ms();
         let compacted = pull.resync && pull.resync_reason.as_deref() == Some("compacted");
         // 只有「墓碑已压缩」的 resync 整拉才能把云端的缺席当作删除:有基线、未脏、云端已无的条目已被删除。

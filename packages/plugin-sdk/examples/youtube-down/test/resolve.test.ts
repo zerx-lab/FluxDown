@@ -83,7 +83,7 @@ describe("video resolve", () => {
     expect(urlParam(out!.url, "sig")).toBe("1GIS");
     expect(urlParam(out!.url, "n")).toBe("N(nA)");
     expect(urlParam(out!.audioUrl, "n")).toBe("N(nA)");
-    expect(out!.variants?.map((v) => v.label)).toEqual(["1080p · H.264 · MP4", "仅音频 · AAC · M4A"]);
+    expect(out!.variants?.map((v) => v.label)).toEqual(["1080p · H.264", "仅音频 · AAC · M4A"]);
     expect(solver.calls).toEqual([{ type: "player", requests: [{ type: "n", challenges: ["nA"] }, { type: "sig", challenges: ["SIG1"] }] }]);
     expect(shim.files.get("ejs-player-abcd1234.js")).toStartWith("pre:");
     const sent = JSON.parse(shim.requests.find((r) => r.url.includes("/youtubei/v1/player"))!.body ?? "{}");

@@ -18,8 +18,10 @@ use crate::windows::{WindowKey, WindowRegistry};
 const DOWNLOADS_ID: &str = "downloads";
 const RSS_ID: &str = "rss";
 const WEBHOOKS_ID: &str = "webhooks";
+const OFFLINE_ID: &str = "offline";
 pub(crate) const DOWNLOADS_ROUTE: RouteId = RouteId::new(DOWNLOADS_ID);
 pub(crate) const RSS_ROUTE: RouteId = RouteId::new(RSS_ID);
+pub(crate) const OFFLINE_ROUTE: RouteId = RouteId::new(OFFLINE_ID);
 pub(crate) const WEBHOOKS_ROUTE: RouteId = RouteId::new(WEBHOOKS_ID);
 
 /// chrome 条目，按自上而下顺序（路由在上，动作在下）。AI 助手不是路由：它是窗口右侧面板的
@@ -31,6 +33,7 @@ pub(crate) const WEBHOOKS_ROUTE: RouteId = RouteId::new(WEBHOOKS_ID);
 pub(crate) enum ActivityEntry {
     Downloads,
     Rss,
+    Offline,
     Webhooks,
     Assistant,
     Account,
@@ -38,9 +41,10 @@ pub(crate) enum ActivityEntry {
 }
 
 impl ActivityEntry {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Downloads,
         Self::Rss,
+        Self::Offline,
         Self::Webhooks,
         Self::Assistant,
         Self::Account,
@@ -52,6 +56,7 @@ impl ActivityEntry {
         match self {
             Self::Downloads => "activity-downloads",
             Self::Rss => "activity-rss",
+            Self::Offline => "activity-offline",
             Self::Webhooks => "activity-webhooks",
             Self::Assistant => "activity-assistant",
             Self::Account => "activity-account",
@@ -65,6 +70,7 @@ impl ActivityEntry {
         match self {
             Self::Downloads => DOWNLOADS_ID,
             Self::Rss => RSS_ID,
+            Self::Offline => OFFLINE_ID,
             Self::Webhooks => WEBHOOKS_ID,
             Self::Assistant => "assistantPanel",
             Self::Account => "account",
@@ -77,6 +83,7 @@ impl ActivityEntry {
         match self {
             Self::Downloads => fluxdown_ui_i18n::keys::MOBILE_NAV_DOWNLOADS,
             Self::Rss => "sidebarRss",
+            Self::Offline => "offlineNavTitle",
             Self::Webhooks => "pushNavTitle",
             Self::Assistant => "assistantNavTitle",
             Self::Account => "settingsCatAccount",
@@ -89,6 +96,7 @@ impl ActivityEntry {
         match self {
             Self::Downloads => Some(DOWNLOADS_ROUTE),
             Self::Rss => Some(RSS_ROUTE),
+            Self::Offline => Some(OFFLINE_ROUTE),
             Self::Webhooks => Some(WEBHOOKS_ROUTE),
             Self::Assistant | Self::Account | Self::Settings => None,
         }
@@ -102,6 +110,11 @@ impl ActivityEntry {
                 pref_key: "ui.show_activity_rss",
                 title_key: "showActivityRss",
                 desc_key: "showActivityRssDesc",
+            }),
+            Self::Offline => Some(ActivityBarToggle {
+                pref_key: "ui.show_activity_offline",
+                title_key: "showActivityOffline",
+                desc_key: "showActivityOfflineDesc",
             }),
             Self::Webhooks => Some(ActivityBarToggle {
                 pref_key: "ui.show_activity_webhooks",
@@ -120,16 +133,44 @@ impl ActivityEntry {
             }),
         }
     }
+
+    /// 该入口当前是否可用：云端未开放助手、agent 没有离线下载能力时整条隐藏（活动栏与设置开关）。
+    fn available(self, desktop: &Desktop) -> bool {
+        match self {
+            Self::Assistant => desktop.assistant_visible,
+            Self::Offline => desktop.offline_supported,
+            Self::Downloads | Self::Rss | Self::Webhooks | Self::Account | Self::Settings => true,
+        }
+    }
 }
 
-/// 设置页「活动栏」分区的开关行，与活动栏同序；云端未开放助手入口时不含助手开关。
+/// 设置页「活动栏」分区的开关行，与活动栏同序；云端未开放助手入口、agent 无离线下载能力时不含对应开关。
 pub(crate) fn toggles(cx: &App) -> Vec<ActivityBarToggle> {
-    let assistant_visible = Desktop::global(cx).assistant_visible;
+    let desktop = Desktop::global(cx);
     ActivityEntry::ALL
         .into_iter()
-        .filter(|entry| *entry != ActivityEntry::Assistant || assistant_visible)
+        .filter(|entry| entry.available(desktop))
         .filter_map(ActivityEntry::toggle)
         .collect()
+}
+
+/// agent 离线下载能力 → 主窗口活动栏入口（与偏好取与）；命令面板在构建时读 [`Desktop::offline_supported`]。
+pub(crate) fn set_offline_supported(cx: &mut App, supported: bool) {
+    let desktop = Desktop::global_mut(cx);
+    if desktop.offline_supported == supported {
+        return;
+    }
+    desktop.offline_supported = supported;
+    crate::windows::new_download::sync_targets(cx);
+    let Some(shell) = Desktop::global(cx)
+        .main_shell
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+    else {
+        return;
+    };
+    let preferences = Desktop::preferences(cx).clone();
+    shell.update(cx, |shell, cx| apply_visibility(shell, &preferences, cx));
 }
 
 /// 云端入口可见性 → 主窗口状态栏按钮（与偏好取与）；变为不可见时收起已打开的助手面板。
@@ -158,7 +199,6 @@ pub(crate) fn apply_visibility(
     preferences: &BTreeMap<String, serde_json::Value>,
     cx: &mut Context<ShellView>,
 ) {
-    let assistant_visible = Desktop::global(cx).assistant_visible;
     for entry in ActivityEntry::ALL {
         let Some(toggle) = entry.toggle() else {
             continue;
@@ -167,7 +207,7 @@ pub(crate) fn apply_visibility(
             .get(toggle.pref_key)
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(true)
-            && (entry != ActivityEntry::Assistant || assistant_visible);
+            && entry.available(Desktop::global(cx));
         shell.set_entry_visible(entry.button_id(), visible, cx);
     }
 }

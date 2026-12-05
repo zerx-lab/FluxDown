@@ -201,6 +201,7 @@ export default {
       icon: "アイコン",
       density: "密度",
       components: "コンポーネント",
+      translucency: "Translucency",
     },
     source: { label: "値のソース", inherit: "継承", ref: "参照", literal: "値" },
     inherited: (value: string) => `継承済み · ${value}`,

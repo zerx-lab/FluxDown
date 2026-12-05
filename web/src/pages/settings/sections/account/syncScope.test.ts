@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import type { SyncPendingDto, SyncScopeDto, SyncScopeItemDto } from '../../../../lib/rpc'
+import type { SyncCollectionPolicyDto, SyncPendingDto, SyncScopeDto, SyncScopeItemDto } from '../../../../lib/rpc'
 import { PLUGINS_SCOPE, RSS_SOURCES_SCOPE, WEBHOOK_ENDPOINTS_SCOPE, syncMemberKey } from '../../../../lib/syncMember'
 import {
   KNOWN_GROUP_IDS,
@@ -16,6 +16,7 @@ import {
   groupLabelKey,
   groupToggleRequest,
   groupToggleState,
+  hasCredentialsToggle,
   hasSyncableSettings,
   hostDeviceName,
   humanizeKey,
@@ -147,13 +148,26 @@ describe('同步范围：徽标与原因', () => {
     expect(keyText('bt.mse_mode', 'bt.mse_mode', translate)).toBe('MSE 模式')
   })
 
-  test('缺省策略 = 自动加入 / 跟随删除 / RSS 自动下载', () => {
-    expect(collectionPolicy({})).toEqual({ incoming: 'auto', deletes: 'follow', rssAutoDownload: true })
-    expect(collectionPolicy({ policy: { incoming: 'ask', deletes: 'keep', rssAutoDownload: false } })).toEqual({
+  test('缺省策略 = 自动加入 / 跟随删除 / RSS 自动下载 / 不同步凭据', () => {
+    expect(collectionPolicy({})).toEqual({ incoming: 'auto', deletes: 'follow', rssAutoDownload: true, syncCredentials: false })
+    expect(collectionPolicy({ policy: { incoming: 'ask', deletes: 'keep', rssAutoDownload: false, syncCredentials: true } })).toEqual({
       incoming: 'ask',
       deletes: 'keep',
       rssAutoDownload: false,
+      syncCredentials: true,
     })
+  })
+
+  test('旧 agent 的策略缺 syncCredentials 字段 → false', () => {
+    const legacy = { incoming: 'ask', deletes: 'keep', rssAutoDownload: false } as SyncCollectionPolicyDto
+    expect(collectionPolicy({ policy: legacy }).syncCredentials).toBe(false)
+  })
+
+  test('凭据开关只属于 RSS / Webhook / 插件配置集合，不含插件安装', () => {
+    expect(hasCredentialsToggle('rss.sources')).toBe(true)
+    expect(hasCredentialsToggle('webhooks.endpoints')).toBe(true)
+    expect(hasCredentialsToggle('plugins.settings')).toBe(true)
+    expect(hasCredentialsToggle('plugins.installed')).toBe(false)
   })
 })
 

@@ -1,0 +1,9 @@
+{
+  "$schema": "https://fluxdown.zerx.dev/schemas/gpui-theme.v2.json",
+  "format": "fluxdown.gpui-theme",
+  "schemaVersion": 2,
+  "meta": { "id": "nord-glass", "name": "Nord Glass", "author": "x", "version": "1.0.0" },
+  "extends": "builtin:nord",
+  "tokens": { "translucency": { "chrome": 0.6, "background": 1.5 } },
+  "dark": { "translucency": { "surface": 0.8 } }
+}

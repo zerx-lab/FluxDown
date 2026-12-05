@@ -237,7 +237,7 @@ async fn run(name: &str, new_path: &str) -> (Vec<u8>, usize, i64) {
 
     engine
         .manager
-        .change_task_url(&task_id, &format!("http://{addr}{new_path}"))
+        .change_task_url(&task_id, &format!("http://{addr}{new_path}"), None)
         .await
         .expect("change url");
     zero_starts.store(0, Ordering::SeqCst);

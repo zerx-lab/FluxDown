@@ -199,6 +199,12 @@ pub(super) trait Collection: Send + Sync {
         &[]
     }
 
+    /// 从线上值里移除凭据(有值的字段名记入 `needs`):关闭「同时同步凭据」时清除云端副本、待处理
+    /// 草稿展示前脱敏。`url_safe`:成员被本机标记为「地址不含凭据」。返回是否改动了线上值。
+    fn remove_credentials(&self, _wire: &mut Map<String, Value>, _url_safe: bool) -> bool {
+        false
+    }
+
     /// 云端新成员在「新成员先询问」策略下是否先进入待确认(配置类成员应用到本机已有对象,不算新增内容)。
     fn new_member_needs_approval(&self) -> bool {
         true
@@ -357,9 +363,10 @@ pub(super) fn pending_for<'a>(
         .find(|item| item.kind == kind && item.key == key)
 }
 
-/// 草稿的共享字段:线上值去掉格式版本与凭据清单。
-fn draft_fields(wire: &Map<String, Value>) -> Value {
+/// 草稿的共享字段:线上值去掉格式版本、凭据清单与凭据本身(别的设备开启「同时同步凭据」时线上值带凭据)。
+fn draft_fields(col: &dyn Collection, wire: &Map<String, Value>) -> Value {
     let mut fields = wire.clone();
+    col.remove_credentials(&mut fields, false);
     fields.remove("v");
     fields.remove("needs");
     Value::Object(fields)
@@ -375,6 +382,75 @@ fn wire_needs(wire: &Map<String, Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// 线上值里有非空值的字段(空串 / 空对象 / `null` 都算没有:上传方没有这项凭据,不清掉接收方的)。
+pub(super) fn has_value(wire: &Map<String, Value>, name: &str) -> bool {
+    match wire.get(name) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Object(object)) => !object.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// 新成员还缺的凭据:`needs` 里列出、线上值又没带(开启「同时同步凭据」的设备会带上)的字段。
+pub(super) fn missing_credentials(wire: &Map<String, Value>) -> Vec<String> {
+    wire_needs(wire)
+        .into_iter()
+        .filter(|name| !has_value(wire, name))
+        .collect()
+}
+
+/// 从线上值移除字段 `names`;有值的字段名并入 `needs`。返回是否改动。
+pub(super) fn withhold(wire: &mut Map<String, Value>, names: &[&str]) -> bool {
+    let mut needs: BTreeSet<String> = wire_needs(wire).into_iter().collect();
+    let mut changed = false;
+    for name in names {
+        let had_value = has_value(wire, name);
+        if wire.remove(*name).is_some() {
+            changed = true;
+            if had_value {
+                needs.insert((*name).to_owned());
+            }
+        }
+    }
+    if changed {
+        wire.insert(
+            "needs".to_owned(),
+            Value::Array(needs.into_iter().map(Value::from).collect()),
+        );
+    }
+    changed
+}
+
+/// 关闭「同时同步凭据」:从该集合的云端条目里移除凭据并标脏推送。返回是否有条目被改动。
+pub(super) fn purge_credentials(state: &mut AgentState, scope: &str, edited_at: i64) -> bool {
+    let Some(col) = collection(scope) else {
+        return false;
+    };
+    let keys: Vec<String> = state
+        .sync_entries
+        .iter()
+        .filter(|(key, entry)| collection_scope_of(key) == Some(scope) && !entry.deleted)
+        .map(|(key, _)| key.clone())
+        .collect();
+    let mut purged = false;
+    for key in keys {
+        let url_safe = state.sync_url_safe.contains(&key);
+        let Some(entry) = state.sync_entries.get_mut(&key) else {
+            continue;
+        };
+        let Some(wire) = entry.value.as_object_mut() else {
+            continue;
+        };
+        if col.remove_credentials(wire, url_safe) {
+            entry.dirty = true;
+            entry.edited_at_ms = Some(edited_at);
+            purged = true;
+        }
+    }
+    purged
 }
 
 /// 引擎的出站 + 入站规划(同步,只改状态,不做 I/O)。
@@ -447,8 +523,13 @@ pub(super) fn plan_scope(state: &mut AgentState, input: &PlanInput<'_>) -> Plan 
                     .get(key)
                     .filter(|entry| !entry.deleted)
                     .map_or(Value::Null, |entry| entry.value.clone());
+                let shadow = state
+                    .sync_collections
+                    .members
+                    .get(key)
+                    .map_or(Value::Null, |record| record.shadow.clone());
                 let mut merged = merge3(&base, &Value::Null, &cur);
-                strip_withheld(&mut merged, &cur);
+                strip_withheld(&mut merged, &shadow, &cur);
                 let entry = state.sync_entries.entry(key.clone()).or_default();
                 if merged != base {
                     entry.value = merged;
@@ -505,7 +586,7 @@ pub(super) fn plan_scope(state: &mut AgentState, input: &PlanInput<'_>) -> Plan 
                                 .filter(|entry| !entry.deleted)
                                 .map_or(Value::Null, |entry| entry.value.clone());
                             let mut merged = merge3(&base, &record.shadow, &cur);
-                            strip_withheld(&mut merged, &cur);
+                            strip_withheld(&mut merged, &record.shadow, &cur);
                             let entry = state.sync_entries.entry(key.clone()).or_default();
                             entry.value = merged;
                             entry.deleted = false;
@@ -887,15 +968,27 @@ pub(super) fn mark_deleted(state: &mut AgentState, key: &str, edited_at: i64) {
     state.sync_collections.members.remove(key);
 }
 
-/// 线上值不得带出本机标注为「未上云」的凭据字段(例如「地址不含凭据」标记被撤销后云端残留的地址)。
-fn strip_withheld(merged: &mut Value, current: &Value) {
-    let (Some(object), Some(needs)) = (
-        merged.as_object_mut(),
-        current.get("needs").and_then(Value::as_array),
-    ) else {
+/// 线上值不得带出本机「新近」未上云的凭据字段:本机值刚变成凭据(地址换成带令牌的、「地址不含凭据」
+/// 标记被撤销)时,云端残留的旧值随这次推送清掉。影子里本就未上云的字段不动--云端那份可能来自开启
+/// 「同时同步凭据」的其他设备。
+fn strip_withheld(merged: &mut Value, shadow: &Value, current: &Value) {
+    let needs_of = |value: &Value| -> BTreeSet<String> {
+        value
+            .get("needs")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let Some(object) = merged.as_object_mut() else {
         return;
     };
-    for name in needs.iter().filter_map(Value::as_str) {
+    let before = needs_of(shadow);
+    for name in needs_of(current).difference(&before) {
         object.remove(name);
     }
 }
@@ -956,7 +1049,7 @@ fn plan_new_member(
                     key: key.to_owned(),
                     label,
                     missing_fields: Vec::new(),
-                    fields: draft_fields(&wire),
+                    fields: draft_fields(input.col, &wire),
                     members: Vec::new(),
                     member_keys: Vec::new(),
                     outbound: false,
@@ -997,7 +1090,7 @@ fn plan_new_member(
                     key: key.to_owned(),
                     label,
                     missing_fields: missing,
-                    fields: draft_fields(&wire),
+                    fields: draft_fields(input.col, &wire),
                     members: Vec::new(),
                     member_keys: Vec::new(),
                     outbound: false,
@@ -1014,7 +1107,7 @@ fn plan_new_member(
                 key: key.to_owned(),
                 label,
                 missing_fields: Vec::new(),
-                fields: draft_fields(&wire),
+                fields: draft_fields(input.col, &wire),
                 members: Vec::new(),
                 member_keys: Vec::new(),
                 outbound: false,
@@ -1086,7 +1179,7 @@ pub(super) fn finish_scope(
                             key: key.clone(),
                             label: label.clone(),
                             missing_fields: Vec::new(),
-                            fields: draft_fields(wire),
+                            fields: draft_fields(col, wire),
                             members: Vec::new(),
                             member_keys: Vec::new(),
                             outbound: false,

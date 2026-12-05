@@ -201,6 +201,7 @@ export default {
       icon: "Ikon",
       density: "Kepadatan",
       components: "Komponen",
+      translucency: "Translucency",
     },
     source: { label: "Sumber nilai", inherit: "Warisi", ref: "Ref", literal: "Nilai" },
     inherited: (value: string) => `Diwarisi · ${value}`,

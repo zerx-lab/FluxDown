@@ -1119,7 +1119,8 @@ thread_local! {
 /// 下拉选择按钮：当前值显示为 label，菜单项带勾选态；供 [`Control::Dropdown`]
 /// 与需要自定义值映射的分区（如 User-Agent 预设）共用同一视觉。
 /// `min_width`：最小宽度（文案更长时自然撑开）；`None` 占满父容器。
-/// 展开的菜单与按钮等宽、右缘对齐（同原生 select）：按钮宽度在 prepaint 时按 `id` 记入
+/// 展开的菜单右缘与按钮对齐（同原生 select）：至少与按钮等宽，选项文案更长时向左加宽到
+/// 容得下最长项（上限沿用菜单默认最大宽度）。按钮宽度在 prepaint 时按 `id` 记入
 /// [`DROPDOWN_TRIGGER_WIDTHS`]，打开菜单时读取。不能用本次 render 新建的 `Rc`：点击后
 /// 菜单在下一帧的 render 阶段构建，那时本帧的 prepaint 还没跑，读到的是空值。
 pub(crate) fn dropdown_button(
@@ -1154,7 +1155,7 @@ pub(crate) fn dropdown_button(
                     .with_borrow(|widths| widths.get(&id).copied())
                     .unwrap_or(px(0.));
                 let menu = if width > px(0.) {
-                    menu.min_w(width).max_w(width)
+                    menu.min_w(width)
                 } else {
                     menu
                 };

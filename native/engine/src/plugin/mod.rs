@@ -48,6 +48,7 @@ pub mod page_scripts;
 mod private_install_tests;
 pub mod quickjs;
 pub mod quickjs_host;
+pub mod resolve_source;
 pub mod runtime;
 pub mod semver;
 mod setting_localization;

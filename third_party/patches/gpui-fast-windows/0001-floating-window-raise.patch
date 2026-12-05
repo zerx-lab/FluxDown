@@ -1,0 +1,208 @@
+Subject: windows: raise floating windows once without keeping them topmost
+
+Floating windows rise once on Windows without retaining the topmost style.
+
+diff --git a/src/window.rs b/src/window.rs
+index 3a8db1108391c6e80b51d2fcb6f004eaa4ccf611..9b54850a3fd8a4760b784edc3be28fd641f74c9e 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -107,6 +107,7 @@ pub(crate) struct WindowsWindowInner {
+     pub(crate) is_movable: bool,
+     pub(crate) is_resizable: bool,
+     pub(crate) is_minimizable: bool,
++    is_floating: bool,
+     pub(crate) executor: ForegroundExecutor,
+     pub(crate) validation_number: usize,
+     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
+@@ -299,6 +300,7 @@ impl WindowsWindowInner {
+             is_movable: context.is_movable,
+             is_resizable: context.is_resizable,
+             is_minimizable: context.is_minimizable,
++            is_floating: context.is_floating,
+             executor: context.executor.clone(),
+             validation_number: context.validation_number,
+             main_receiver: context.main_receiver.clone(),
+@@ -396,6 +398,12 @@ impl WindowsWindowInner {
+         Ok(())
+     }
+ 
++    fn raise_if_floating(&self) {
++        if self.is_floating {
++            raise_floating_window(self.hwnd);
++        }
++    }
++
+     pub(crate) fn system_settings(&self) -> &WindowsSystemSettings {
+         &self.system_settings
+     }
+@@ -425,6 +433,7 @@ struct WindowCreateContext {
+     is_movable: bool,
+     is_resizable: bool,
+     is_minimizable: bool,
++    is_floating: bool,
+     min_size: Option<Size<Pixels>>,
+     executor: ForegroundExecutor,
+     current_cursor: Option<HCURSOR>,
+@@ -538,6 +547,7 @@ impl WindowsWindow {
+             is_movable: params.is_movable,
+             is_resizable: params.is_resizable,
+             is_minimizable: params.is_minimizable,
++            is_floating: params.kind == WindowKind::Floating,
+             min_size: params.window_min_size,
+             executor,
+             current_cursor,
+@@ -589,6 +599,7 @@ impl WindowsWindow {
+                 placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+             }
+             unsafe { SetWindowPlacement(hwnd, &placement)? };
++            this.raise_if_floating();
+         } else {
+             this.state.initial_placement.set(Some(WindowOpenStatus {
+                 placement,
+@@ -866,6 +877,7 @@ impl PlatformWindow for WindowsWindow {
+                 // todo(windows)
+                 // crate `windows 0.56` reports true as Err
+                 unsafe { SetForegroundWindow(hwnd).as_bool() };
++                this.raise_if_floating();
+             })
+             .detach();
+     }
+@@ -1704,6 +1716,28 @@ pub(crate) fn set_window_composition_attribute(hwnd: HWND, color: Option<Color>,
+     }
+ }
+ 
++fn raise_floating_window(hwnd: HWND) {
++    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
++    // HWND_NOTOPMOST cannot reorder an already non-topmost window. Enter the
++    // topmost group briefly, then immediately move to the front of the normal group.
++    // SAFETY: The GPUI window belongs to this UI thread. This only changes Z order.
++    let raise = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
++    // SAFETY: Same UI thread and window. Restore the normal group even if promotion failed.
++    let restore = unsafe { SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags) };
++    if let Err(error) = restore {
++        // HWND_BOTTOM also clears topmost status. Suppress WM_WINDOWPOSCHANGING
++        // during recovery so a window procedure cannot override the demotion.
++        let recovery_flags = flags | SWP_NOSENDCHANGING;
++        // SAFETY: Same UI thread and window. Win32 reports an invalid or destroyed HWND.
++        let recovery = unsafe { SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, recovery_flags) };
++        log::warn!("failed to place floating window at the front of the normal Z order: {error}");
++        recovery
++            .context("failed to clear floating window's temporary topmost state")
++            .log_err();
++    }
++    raise.context("failed to raise floating window").log_err();
++}
++
+ // When the platform title bar is hidden, Windows may think that our application is meant to appear 'fullscreen'
+ // and will stop the taskbar from appearing on top of our window. Prevent this.
+ // https://devblogs.microsoft.com/oldnewthing/20250522-00/?p=111211
+@@ -1737,9 +1771,108 @@ fn is_cloaked(hwnd: HWND) -> bool {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::ClickState;
++    use super::{ClickState, raise_floating_window};
+     use gpui::{DevicePixels, MouseButton, point};
+     use std::time::Duration;
++    use windows::{
++        Win32::{
++            Foundation::HWND,
++            UI::{Input::KeyboardAndMouse::GetFocus, WindowsAndMessaging::*},
++        },
++        core::w,
++    };
++
++    struct TestWindow(HWND);
++
++    impl TestWindow {
++        fn new() -> windows::core::Result<Self> {
++            // SAFETY: STATIC is a system class. No pointers or owned window handles are passed.
++            unsafe {
++                CreateWindowExW(
++                    WINDOW_EX_STYLE::default(),
++                    w!("STATIC"),
++                    w!("GPUI floating window regression"),
++                    WS_OVERLAPPEDWINDOW,
++                    0,
++                    0,
++                    320,
++                    200,
++                    None,
++                    None,
++                    None,
++                    None,
++                )
++            }
++            .map(Self)
++        }
++    }
++
++    impl Drop for TestWindow {
++        fn drop(&mut self) {
++            // SAFETY: TestWindow owns this HWND and is dropped on the creating thread.
++            if let Err(error) = unsafe { DestroyWindow(self.0) } {
++                log::error!("failed to destroy native test window: {error}");
++            }
++        }
++    }
++
++    #[test]
++    #[ignore = "interactive Windows desktop"]
++    fn floating_raise_preserves_focus_and_normal_z_order() -> windows::core::Result<()> {
++        let focused = TestWindow::new()?;
++        let floating = TestWindow::new()?;
++        let position_only = SWP_NOMOVE | SWP_NOSIZE;
++        // SAFETY: Both top-level windows belong to this test thread.
++        unsafe {
++            SetWindowPos(
++                focused.0,
++                Some(HWND_TOP),
++                0,
++                0,
++                0,
++                0,
++                position_only | SWP_SHOWWINDOW,
++            )?
++        };
++
++        let mut placement = WINDOWPLACEMENT {
++            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
++            ..Default::default()
++        };
++        // SAFETY: The HWND is owned by this thread and `placement` has the required length.
++        unsafe { GetWindowPlacement(floating.0, &mut placement)? };
++        placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
++        // SAFETY: Use the native placement path, then put the shown window below the focused one.
++        unsafe {
++            SetWindowPlacement(floating.0, &placement)?;
++            SetWindowPos(
++                floating.0,
++                Some(HWND_BOTTOM),
++                0,
++                0,
++                0,
++                0,
++                position_only | SWP_NOACTIVATE,
++            )?;
++        }
++        // SAFETY: Queries keyboard focus for the current thread.
++        assert_eq!(unsafe { GetFocus() }, focused.0);
++
++        raise_floating_window(floating.0);
++
++        // SAFETY: Both owned windows still belong to this thread. GetWindow reads Z order.
++        assert_eq!(unsafe { GetWindow(focused.0, GW_HWNDPREV)? }, floating.0);
++        // SAFETY: Queries keyboard focus for the current thread.
++        assert_eq!(unsafe { GetFocus() }, focused.0);
++        let mut info = WINDOWINFO {
++            cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
++            ..Default::default()
++        };
++        // SAFETY: `info` is writable and has the required cbSize.
++        unsafe { GetWindowInfo(floating.0, &mut info)? };
++        assert!(!info.dwExStyle.contains(WS_EX_TOPMOST));
++        Ok(())
++    }
+ 
+     #[test]
+     fn test_double_click_interval() {

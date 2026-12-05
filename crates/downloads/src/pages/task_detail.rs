@@ -35,7 +35,7 @@ use fluxdown_ui_components::{
     tabular_numbers,
 };
 use fluxdown_ui_i18n::Translator;
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     Anchor, AnyElement, AnyView, App, AppContext as _, ClipboardItem, Context, Div, Entity,
     EventEmitter, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement,
@@ -2533,6 +2533,7 @@ impl gpui::Render for TaskDetailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = active_theme(cx);
         let tokens = theme.tokens().clone();
+        let root_bg = theme.nested_pane(Pane::Surface);
         let extended = theme.extended().clone();
         let has_row = self
             .store
@@ -2545,7 +2546,7 @@ impl gpui::Render for TaskDetailView {
                 .items_center()
                 .justify_center()
                 .gap(tokens.spacing.sm)
-                .bg(tokens.colors.surface)
+                .bg(root_bg)
                 .child(
                     Icon::new(FluxIcon::FileText)
                         .size(px(EMPTY_ICON_SIZE))
@@ -2588,7 +2589,7 @@ impl gpui::Render for TaskDetailView {
         v_flex()
             .size_full()
             .min_h_0()
-            .bg(tokens.colors.surface)
+            .bg(root_bg)
             .when(self.mode == DetailMode::Window, |this| {
                 this.child(self.render_progress_head(window, cx))
             })

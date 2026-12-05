@@ -11,7 +11,7 @@ use fluxdown_ui_components::{
     ControlExt as _, FluxIcon, nav_icon_color, segmented_tabs, sidebar_navigation_button,
 };
 use fluxdown_ui_i18n::Translator;
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     AnyView, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement, Render, SharedString, Styled, Task, Window, div, prelude::FluentBuilder as _,
@@ -336,6 +336,7 @@ impl SettingsView {
         let tokens = theme.tokens().clone();
         let sidebar_width = theme.text_extent(SIDEBAR_WIDTH);
         let extended = theme.extended().clone();
+        let chrome = theme.pane(Pane::Chrome);
         let items: Vec<_> = pages
             .iter()
             .map(|page| self.render_nav_item(page, cx).into_any_element())
@@ -349,7 +350,7 @@ impl SettingsView {
             .px(tokens.spacing.sm)
             .py(tokens.spacing.md)
             .gap(tokens.spacing.md)
-            .bg(extended.colors.chrome)
+            .bg(chrome)
             .border_r_1()
             .border_color(extended.colors.hairline)
             .child(
@@ -428,6 +429,7 @@ impl SettingsView {
         let theme = active_theme(cx);
         let tokens = theme.tokens().clone();
         let extended = theme.extended().clone();
+        let surface = theme.pane(Pane::Surface);
         let tab_id = self.active_tab_id(page);
         let tabs = self.render_tabs(page, tab_id, cx);
         let fill = page.tab_fills_height(tab_id);
@@ -436,7 +438,7 @@ impl SettingsView {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .bg(tokens.colors.surface)
+            .bg(surface)
             .child(
                 v_flex()
                     .w_full()
@@ -536,7 +538,9 @@ pub(crate) fn build_pages(
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = active_theme(cx).tokens().clone();
+        let theme = active_theme(cx);
+        let tokens = theme.tokens().clone();
+        let surface = theme.pane(Pane::Surface);
         let query = self.search.read(cx).value().trim().to_lowercase();
         let pages: Vec<SettingsPage> = self
             .pages(cx)
@@ -561,15 +565,16 @@ impl Render for SettingsView {
             active.is_some_and(|page| page.key == "bt" && self.active_tab_id(page) == "connection");
         self.sync_port_status_poll(port_status_visible, cx);
 
+        // 外壳不铺内容面（`content_paints_panes`）：侧栏 chrome、内容面各自着色一次。
         v_flex()
             .size_full()
             .min_w_0()
             .min_h_0()
-            .bg(tokens.colors.surface)
             .when_some(feedback, |this, (text, is_error)| {
                 this.child(
                     meta_text(cx)
                         .w_full()
+                        .bg(surface)
                         .px(px(CONTENT_PADDING_LEFT))
                         .py(tokens.spacing.sm)
                         .when(is_error, |this| this.text_color(tokens.colors.destructive))
@@ -584,7 +589,10 @@ impl Render for SettingsView {
                     .flex()
                     .items_stretch()
                     .child(self.render_sidebar(&pages, cx))
-                    .children(active.map(|page| self.render_content(page, window, cx))),
+                    .child(match active {
+                        Some(page) => self.render_content(page, window, cx).into_any_element(),
+                        None => div().flex_1().bg(surface).into_any_element(),
+                    }),
             )
     }
 }

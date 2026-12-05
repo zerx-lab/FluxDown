@@ -14,9 +14,10 @@ use super::{InstallTarget, ReleaseComponent};
 
 /// 容器 / NAS 包在启动脚本里导出的安装来源。
 const INSTALL_SOURCE_ENV: &str = "FLUXDOWN_INSTALL_SOURCE";
-/// deb / Arch 包的安装根。
+/// deb / Arch 包的安装根：官方包 `/opt/fluxdown`，统信 / deepin 应用商店包按商店规范装在
+/// `/opt/apps/<appid>`（`packaging/uos/build_deb.sh`，包名即 appid，按第三方包只经商店更新）。
 #[cfg(target_os = "linux")]
-const PACKAGE_ROOT: &str = "/opt/fluxdown";
+const PACKAGE_ROOTS: [&str; 2] = ["/opt/fluxdown", "/opt/apps/com.fluxdown.app/"];
 /// 官方 deb / Arch 包的包名（`scripts/package_gpui_linux.sh`）。安装根归其它包所有时（AUR 的
 /// `zerx-lab-fluxdown-bin`、发行版仓库、第三方重打包）只能经包管理器更新：官方包与之冲突，
 /// 应用内 `pacman -U` / `apt-get install` 会失败，成功也会顶掉用户选择的包来源。
@@ -101,7 +102,7 @@ pub(super) struct Facts {
     pub portable_marker: bool,
     /// Linux：以 AppImage 运行（`$APPIMAGE` 指向存在的文件）。
     pub appimage: bool,
-    /// Linux：`/opt/fluxdown` 下的程序归哪个系统包所有。
+    /// Linux：安装根（`PACKAGE_ROOTS`）下的程序归哪个系统包所有。
     pub package_owner: Option<PackageOwner>,
     /// macOS：从只读位置运行（App Translocation / 磁盘映像卷）。
     pub read_only_location: bool,
@@ -315,7 +316,7 @@ pub(super) fn is_read_only_location(bundle: &Path) -> bool {
 #[cfg(target_os = "linux")]
 fn linux_package_owner(exe: &Path) -> Option<PackageOwner> {
     let exe = exe.to_str()?;
-    if !exe.starts_with(PACKAGE_ROOT) {
+    if !PACKAGE_ROOTS.iter().any(|root| exe.starts_with(root)) {
         return None;
     }
     // 认不出包名时按非官方包处理：宁可提示手动更新，也不对别人的包执行安装。
@@ -527,6 +528,12 @@ mod tests {
                 PackageManager::Dpkg,
                 UpdateInstallKind::LinuxDeb,
                 "fluxdown-bin",
+            ),
+            // 统信 / deepin 应用商店包：包名即 appid，由商店负责更新。
+            (
+                PackageManager::Dpkg,
+                UpdateInstallKind::LinuxDeb,
+                "com.fluxdown.app",
             ),
             // 包名认不出时同样不在应用内安装。
             (PackageManager::Pacman, UpdateInstallKind::LinuxArch, ""),

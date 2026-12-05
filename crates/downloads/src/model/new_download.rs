@@ -4,7 +4,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use fluxdown_protocol::{CreateTaskItem, CreateTaskRequest, MAX_TASK_SEGMENTS, PendingCaptureDto};
+use fluxdown_protocol::{
+    CreateTaskItem, CreateTaskRequest, MAX_TASK_SEGMENTS, OfflineHttpRequestDto, PendingCaptureDto,
+};
+
+use crate::submission::OfflineItem;
 
 use super::aria2c::{RequestHints, join_continuations, parse_command};
 use super::series_title::series_title;
@@ -764,6 +768,78 @@ pub(crate) fn build_requests(entries: &[UrlEntry], options: &DraftOptions) -> Bu
     BuiltRequests { common, items }
 }
 
+/// 离线下载取源请求的表单输入（高级选项里对离线有意义的部分）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OfflineDraft {
+    pub(crate) user_agent: String,
+    pub(crate) referrer: String,
+    pub(crate) cookies: String,
+    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) http_user: String,
+    pub(crate) http_password: String,
+    /// 单条时用户改过的文件名（空 = 未改）。
+    pub(crate) rename: String,
+}
+
+/// http(s) 直链（云端取源请求与外部捕获只对它们有意义）。
+pub(crate) fn is_http_link(url: &str) -> bool {
+    ["http://", "https://"].into_iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+    })
+}
+
+/// 表单条目 → 离线下载条目。
+///
+/// 取源请求只给 http(s) 条目、且表单有内容时才带；HTTP 认证只在单条时带（批量时同一份凭据
+/// 不该发给每个链接）。http(s) 条目的外部捕获从 `captures` 摘出并配对成 `capture_id`
+/// （事务交给离线下载结束）；其余条目的捕获留在 `captures` 里由表单释放时忽略。
+pub(crate) fn build_offline_items(
+    entries: &[UrlEntry],
+    captures: &mut Vec<PendingCaptureDto>,
+    draft: &OfflineDraft,
+) -> Vec<OfflineItem> {
+    let single = entries.len() == 1;
+    let (http_user, http_password) = if single && !draft.http_user.is_empty() {
+        (draft.http_user.clone(), draft.http_password.clone())
+    } else {
+        (String::new(), String::new())
+    };
+    let request = OfflineHttpRequestDto {
+        user_agent: draft.user_agent.clone(),
+        referrer: draft.referrer.clone(),
+        cookies: draft.cookies.clone(),
+        headers: draft.headers.clone(),
+        http_user,
+        http_password,
+    };
+    let request = (request != OfflineHttpRequestDto::default()).then_some(request);
+    entries
+        .iter()
+        .map(|entry| {
+            let http = is_http_link(&entry.url);
+            let capture_id = if http {
+                captures
+                    .iter()
+                    .position(|capture| capture.url == entry.url)
+                    .map(|index| captures.remove(index).transaction_id)
+            } else {
+                None
+            };
+            OfflineItem {
+                url: entry.url.clone(),
+                file_name: if single && !draft.rename.is_empty() {
+                    Some(draft.rename.clone())
+                } else {
+                    Some(entry.file_name.clone()).filter(|name| !name.is_empty())
+                },
+                request: request.clone().filter(|_| http),
+                capture_id,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
@@ -771,9 +847,9 @@ mod tests {
     use fluxdown_protocol::PendingCaptureDto;
 
     use super::{
-        DraftOptions, ProxyChoice, ThreadChoice, UrlEntry, append_entries, build_requests,
-        capture_entry, captured_referrer, checksum_spec, custom_segments, detect_ua_preset,
-        manual_proxy_url, parse_entries, parse_input,
+        DraftOptions, OfflineDraft, ProxyChoice, ThreadChoice, UrlEntry, append_entries,
+        build_offline_items, build_requests, capture_entry, captured_referrer, checksum_spec,
+        custom_segments, detect_ua_preset, manual_proxy_url, parse_entries, parse_input,
     };
 
     #[test]
@@ -895,6 +971,117 @@ mod tests {
             url: url.to_owned(),
             ..UrlEntry::default()
         }
+    }
+
+    fn offline_draft() -> OfflineDraft {
+        OfflineDraft {
+            user_agent: "UA/1".to_owned(),
+            cookies: "sid=1".to_owned(),
+            headers: BTreeMap::from([("X-Token".to_owned(), "t".to_owned())]),
+            http_user: "alice".to_owned(),
+            http_password: "pw".to_owned(),
+            ..OfflineDraft::default()
+        }
+    }
+
+    #[test]
+    fn offline_items_pair_http_captures_and_leave_the_rest() {
+        let entries = [
+            entry_of("https://a.example/x?sig=1"),
+            entry_of("magnet:?xt=urn:btih:abc"),
+            entry_of("HTTP://b.example/y"),
+        ];
+        let mut captures = vec![
+            capture("magnet:?xt=urn:btih:abc", ""),
+            capture("https://a.example/x?sig=1", ""),
+            capture("https://unrelated.example/z", ""),
+        ];
+        let items = build_offline_items(&entries, &mut captures, &offline_draft());
+        assert_eq!(items.len(), 3);
+        assert_eq!(
+            items[0].capture_id.as_deref(),
+            Some("tx-https://a.example/x?sig=1")
+        );
+        // 磁力的捕获不交给离线（留在表单里，释放时忽略）；没配对的捕获也留着。
+        assert_eq!(items[1].capture_id, None);
+        assert_eq!(items[2].capture_id, None);
+        let left: Vec<_> = captures.iter().map(|c| c.url.as_str()).collect();
+        assert_eq!(
+            left,
+            ["magnet:?xt=urn:btih:abc", "https://unrelated.example/z"]
+        );
+    }
+
+    #[test]
+    fn offline_request_goes_to_http_entries_only_and_basic_only_when_single() {
+        let draft = offline_draft();
+        let mut none = Vec::new();
+
+        let single = build_offline_items(&[entry_of("https://a.example/x")], &mut none, &draft);
+        let request = single[0].request.as_ref().expect("http entry has request");
+        assert_eq!(request.user_agent, "UA/1");
+        assert_eq!(request.cookies, "sid=1");
+        assert_eq!(
+            request.headers.get("X-Token").map(String::as_str),
+            Some("t")
+        );
+        assert_eq!(request.http_user, "alice");
+        assert_eq!(request.http_password, "pw");
+
+        let batch = build_offline_items(
+            &[
+                entry_of("https://a.example/x"),
+                entry_of("magnet:?xt=urn:btih:abc"),
+            ],
+            &mut none,
+            &draft,
+        );
+        let request = batch[0].request.as_ref().expect("http entry has request");
+        assert_eq!(request.cookies, "sid=1");
+        assert!(request.http_user.is_empty() && request.http_password.is_empty());
+        assert_eq!(batch[1].request, None);
+
+        // 单条磁力：表单里填了也不带。
+        let magnet = build_offline_items(&[entry_of("magnet:?xt=urn:btih:abc")], &mut none, &draft);
+        assert_eq!(magnet[0].request, None);
+    }
+
+    #[test]
+    fn offline_request_is_none_when_form_is_empty_and_lone_password_is_dropped() {
+        let mut none = Vec::new();
+        let empty = build_offline_items(
+            &[entry_of("https://a.example/x")],
+            &mut none,
+            &OfflineDraft::default(),
+        );
+        assert_eq!(empty[0].request, None);
+
+        let lone_password = build_offline_items(
+            &[entry_of("https://a.example/x")],
+            &mut none,
+            &OfflineDraft {
+                http_password: "pw".to_owned(),
+                ..OfflineDraft::default()
+            },
+        );
+        assert_eq!(lone_password[0].request, None);
+    }
+
+    #[test]
+    fn offline_file_name_prefers_rename_only_for_single_entry() {
+        let mut none = Vec::new();
+        let mut named = entry_of("https://a.example/x");
+        named.file_name = "out.bin".to_owned();
+        let draft = OfflineDraft {
+            rename: "renamed.bin".to_owned(),
+            ..OfflineDraft::default()
+        };
+        let single = build_offline_items(std::slice::from_ref(&named), &mut none, &draft);
+        assert_eq!(single[0].file_name.as_deref(), Some("renamed.bin"));
+        let batch =
+            build_offline_items(&[named, entry_of("https://a.example/y")], &mut none, &draft);
+        assert_eq!(batch[0].file_name.as_deref(), Some("out.bin"));
+        assert_eq!(batch[1].file_name, None);
     }
 
     #[test]

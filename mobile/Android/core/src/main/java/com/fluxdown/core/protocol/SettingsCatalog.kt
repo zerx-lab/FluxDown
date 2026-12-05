@@ -51,6 +51,7 @@ object SettingsCatalog {
     val fileExistsBehaviors = listOf("rename", "overwrite", "skip", "ask")
     val fileMissingActions = listOf("keep", "delete")
     val hashAlgorithms = listOf("md5", "sha1", "sha256", "sha512")
+    val mediaOutputContainers = listOf("auto", "mp4", "mkv", "original")
     val btSeedTimeUnits = listOf("minutes", "hours", "days")
     val btSeedLimitOperators = listOf("or", "and")
     val btGuardModes = listOf("off", "observe", "enforce")
@@ -102,6 +103,7 @@ object SettingsCatalog {
         daemon("idle_file_scan", bool, "false"),
         daemon("hash_after_download", bool, "false"),
         daemon("hash_algorithm", choice(hashAlgorithms), "sha256"),
+        daemon("media_output_container", choice(mediaOutputContainers), "mp4"),
         daemon("global_user_agent", text, ""),
         daemon("site_request_headers", text, ""),
         daemon("default_queue_id", text, ""),
@@ -226,6 +228,7 @@ object SettingsCatalog {
         pref("ui.show_activity_rss", bool, "true"),
         pref("ui.show_activity_webhooks", bool, "true"),
         pref("ui.show_activity_assistant", bool, "true"),
+        pref("ui.show_activity_offline", bool, "true"),
         pref("ui.show_activity_theme", bool, "true"),
         // 下载 / 通知
         pref("download.remember_last_save_dir", bool, "false"),
@@ -262,11 +265,12 @@ object SettingsCatalog {
         "custom_categories",
     )
 
-    /** 第 2 代偏好键（9 项）。 */
+    /** 第 2 代偏好键（10 项）。 */
     private val syncedPreferenceKeysGen2: Set<String> = setOf(
         "download.user_agent_presets", "desktop.shortcuts.app", "desktop.shortcuts.global", "desktop.notify_on_fail",
         "desktop.sound.task_started", "desktop.sound.task_completed", "desktop.sound.task_failed",
         "desktop.sound.queue_started", "desktop.sound.queue_finished",
+        "ui.show_activity_offline",
     )
 
     /** 偏好 / agent 所有、参与云同步的键（`SYNC_SETTING_SPECS` 中 owner ≠ Daemon，不含集合范围键）。 */

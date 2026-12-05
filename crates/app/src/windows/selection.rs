@@ -167,7 +167,8 @@ fn open(cx: &mut App, request: SelectionRequestDto) {
         let close_content = content.downgrade();
         let window_view = cx.new(|cx| {
             let view = AuxiliaryWindowView::new(translator.clone(), title_key, content.into(), cx)
-                .resizable(is_bt);
+                .resizable(is_bt)
+                .content_paints_panes();
             if is_bt {
                 view.on_close_requested(
                     move |window, cx| {

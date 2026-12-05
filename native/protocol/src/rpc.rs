@@ -39,8 +39,13 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// `ErrorReason::{AssistantQuotaExceeded,AssistantConfirmExpired,AssistantSessionLimit}`（纯增量），
 /// v32 增加云端主题市场：`agent.cloudTheme.{list,get,share,mine}` 与
 /// `ErrorReason::{CloudThemeInvalid,CloudThemeUnchanged,CloudThemePendingLimit,CloudThemeNameTaken,
-/// CloudThemeTooSimilar}`（纯增量）。
-pub const PROTOCOL_VERSION: u32 = 32;
+/// CloudThemeTooSimilar}`（纯增量），v33 增加云端离线下载：`agent.offline.{quota,list,create,get,
+/// delete,fetch}`、能力 `agent.offline` 与 `ErrorReason::{OfflineDisabled,OfflineQuotaExceeded,
+/// OfflineSourceInvalid,OfflineDeliveryUnavailable,OfflineContentBlocked,OfflineNotReady}`（纯增量），
+/// v34 增加离线下载提交前插件解析与分轨：`daemon.plugin.resolveSource`、
+/// `ChangeTaskUrlParams.audioUrl`、`OfflineSourceDto.audioUrl`、`OfflineTaskDto.{attempts,retryAt,
+/// trackPair}` 与 `ErrorReason::OfflineSourceUnsupported`（纯增量）。
+pub const PROTOCOL_VERSION: u32 = 34;
 /// 旧客户端不能解析 v19 起的协议语义，必须在握手时拒绝混用。
 pub const MIN_PROTOCOL_VERSION: u32 = 19;
 /// 服务收到 `system.shutdown` 而退出时的 WebSocket 关闭原因：客户端据此停止重连与重拉。

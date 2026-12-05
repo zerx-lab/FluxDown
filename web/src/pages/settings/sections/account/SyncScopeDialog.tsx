@@ -9,7 +9,7 @@ import { cn } from '../../../../lib/cn'
 import { rpc } from '../../../../lib/rpc'
 import type { SyncCollectionPolicyDto, SyncScopeDto, SyncScopeGroupDto, SyncScopeItemDto } from '../../../../lib/rpc'
 import { RSS_SOURCES_SCOPE } from '../../../../lib/syncMember'
-import { Badge, Button, Dialog, Icon, Input, Spinner, Switch, Tooltip, toast } from '../../../../ui'
+import { Badge, Button, Dialog, Icon, Input, Spinner, Switch, Tooltip, confirmDialog, toast } from '../../../../ui'
 import { accountErrorKey } from './errorText'
 import { useSyncToggle } from './SyncPreferDialog'
 import type { SyncToggleRequest } from './SyncPreferDialog'
@@ -20,6 +20,7 @@ import {
   groupLabelKey,
   groupToggleRequest,
   groupToggleState,
+  hasCredentialsToggle,
   isSwitchable,
   itemBadge,
   itemText,
@@ -35,10 +36,27 @@ function indent(depth: number): string {
   return INDENT[Math.min(depth, INDENT.length - 1)] ?? 'pl-0'
 }
 
-function PolicyRow({ label, checked, depth, disabled, onChange }: { label: string; checked: boolean; depth: number; disabled: boolean; onChange: (checked: boolean) => void }) {
+function PolicyRow({
+  label,
+  description,
+  checked,
+  depth,
+  disabled,
+  onChange,
+}: {
+  label: string
+  description?: string
+  checked: boolean
+  depth: number
+  disabled: boolean
+  onChange: (checked: boolean) => void
+}) {
   return (
     <div className={cn('flex items-center gap-3 py-1.5', indent(depth))}>
-      <div className="min-w-0 flex-1 break-words text-xs text-muted-foreground">{label}</div>
+      <div className="min-w-0 flex-1 break-words text-xs text-muted-foreground">
+        {label}
+        {description !== undefined ? <div className="mt-0.5 text-[11px] opacity-80">{description}</div> : null}
+      </div>
       <Switch checked={checked} disabled={disabled} onCheckedChange={onChange} aria-label={label} />
     </div>
   )
@@ -54,6 +72,19 @@ function CollectionPolicyRows({ item, depth, disabled }: { item: SyncScopeItemDt
     } catch (error) {
       toast.key(accountErrorKey(error), 'error')
     }
+  }
+  // 关→开先确认风险；开→关直接保存（agent 清除云端凭据）。
+  const changeCredentials = async (on: boolean) => {
+    if (on) {
+      const ok = await confirmDialog({
+        title: t('syncCredentialsConfirmTitle'),
+        description: t('syncCredentialsConfirmBody'),
+        okLabel: t('syncCredentialsConfirmAction'),
+        intent: 'destructive',
+      })
+      if (!ok) return
+    }
+    await save({ ...policy, syncCredentials: on })
   }
   return (
     <>
@@ -78,6 +109,16 @@ function CollectionPolicyRows({ item, depth, disabled }: { item: SyncScopeItemDt
           depth={depth}
           disabled={disabled}
           onChange={(auto) => void save({ ...policy, rssAutoDownload: auto })}
+        />
+      ) : null}
+      {hasCredentialsToggle(item.key) ? (
+        <PolicyRow
+          label={t('syncPolicyCredentials')}
+          description={t('syncPolicyCredentialsDesc')}
+          checked={policy.syncCredentials}
+          depth={depth}
+          disabled={disabled}
+          onChange={(on) => void changeCredentials(on)}
         />
       ) : null}
     </>

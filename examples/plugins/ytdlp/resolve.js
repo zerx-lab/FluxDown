@@ -279,7 +279,8 @@ function buildVariants(info, preferMp4, base, singleMeta) {
       var container = vf.ext || 'mp4';
       var pairAudio = !hasMuxedAudio && bestAudio;
       list.push(buildVariant({
-        label: vf.height + 'p ' + container.toUpperCase(),
+        // 分离轨由引擎按「视频流输出格式」合并，最终容器由引擎决定并改写展示，标签不写容器。
+        label: pairAudio ? vf.height + 'p' : vf.height + 'p ' + container.toUpperCase(),
         url: vf.url,
         audioUrl: pairAudio ? bestAudio.url : '',
         fileName: base + '.' + container,
@@ -643,7 +644,9 @@ globalThis.resolve = async (ctx) => {
         );
       }
       var builtV = buildVariants(info, preferMp4, base, {
-        label: (vHeight ? vHeight + 'p ' : '') + vContainer.toUpperCase(),
+        label: (af && af.url)
+          ? (vHeight ? vHeight + 'p' : 'Video')
+          : (vHeight ? vHeight + 'p ' : '') + vContainer.toUpperCase(),
         url: vf.url,
         audioUrl: (af && af.url) ? af.url : '',
         fileName: vFileName,

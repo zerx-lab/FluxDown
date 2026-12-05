@@ -45,6 +45,8 @@ struct SyncForwardCompatTests {
             "cloud_backup.targets.0123456789abcdef01234567", "cloud_backup.targets.fedcba9876543210fedcba98",
         ])
         #expect(targets.policy == SyncCollectionPolicyDto(incoming: .unknown("maybe"), deletes: .unknown("archive")))
+        // 旧主机不下发 `syncCredentials`：缺省为 false。
+        #expect(targets.policy?.syncCredentials == false)
     }
 
     @Test func unknownStateIsNeutralNotToggleableAndNeverShownAsSynced() throws {
@@ -162,16 +164,32 @@ struct SyncForwardCompatTests {
         #expect(SyncScopeRules.changeKey(history[0].change) == "syncHistoryChanged")
     }
 
-    // MARK: 状态与代次
+    // MARK: 状态与版本提示
 
-    @Test func pendingGenerationAcceptsAnyGenerationNumber() throws {
-        for generation in ["2", "3", "17", "4294967295", "4294967296", "99999999999"] {
-            let status = try Self.decode(#"{"enabled":true,"pendingGeneration":\#(generation)}"#, as: SyncStatusDto.self)
-            #expect(status.pendingGeneration != nil, "generation \(generation)")
+    @Test func versionNoticeFieldsDecodeTolerantly() throws {
+        let ok = try Self.decode(
+            #"{"enabled":true,"outdatedDevices":[{"name":"A","appVersion":"1.0.0"},{"name":"B"}],"newerAppVersion":"2.0.0"}"#,
+            as: SyncStatusDto.self
+        )
+        #expect(ok.outdatedDevices == [SyncOutdatedDevice(name: "A", appVersion: "1.0.0"), SyncOutdatedDevice(name: "B")])
+        #expect(ok.newerAppVersion == "2.0.0")
+        // 缺省 / null：空列表与 nil。
+        for json in [#"{"enabled":true}"#, #"{"enabled":true,"outdatedDevices":null,"newerAppVersion":null}"#] {
+            let status = try Self.decode(json, as: SyncStatusDto.self)
+            #expect(status.outdatedDevices.isEmpty && status.newerAppVersion == nil, "\(json)")
         }
-        #expect(try Self.decode(#"{"enabled":true,"pendingGeneration":3}"#, as: SyncStatusDto.self).pendingGeneration == 3)
-        #expect(try Self.decode(#"{"enabled":true,"pendingGeneration":null}"#, as: SyncStatusDto.self).pendingGeneration == nil)
-        #expect(try Self.decode(#"{"enabled":true}"#, as: SyncStatusDto.self).pendingGeneration == nil)
+        // 类型错误：按缺省处理，不影响其余字段。
+        let bad = try Self.decode(
+            #"{"enabled":true,"revision":4,"outdatedDevices":"x","newerAppVersion":7}"#,
+            as: SyncStatusDto.self
+        )
+        #expect(bad.revision == 4 && bad.outdatedDevices.isEmpty && bad.newerAppVersion == nil)
+        // 坏元素逐个丢弃；appVersion 类型错误按未上报处理。
+        let mixed = try Self.decode(
+            #"{"enabled":true,"outdatedDevices":[{"name":"A","appVersion":"1.0.0"},{"appVersion":"0.1"},3,{"name":"C","appVersion":5}]}"#,
+            as: SyncStatusDto.self
+        )
+        #expect(mixed.outdatedDevices == [SyncOutdatedDevice(name: "A", appVersion: "1.0.0"), SyncOutdatedDevice(name: "C")])
         // 同一份状态里未知字段与未知原因不影响其余字段。
         let status = try Self.decode(
             #"{"enabled":true,"revision":9,"lastErrorReason":"quotaExceededSoon","halted":true,"somethingNew":{"a":1},"pendingCount":2}"#,

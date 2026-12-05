@@ -173,7 +173,7 @@ Interceptors let a plugin read and change a task while the engine runs it — re
 | Field | Required | Rules |
 |---|---|---|
 | `entry` | yes | Script file, safe relative path. Must define the single global `intercept(ctx)`; it dispatches on `ctx.stage`. |
-| `stages` | yes | Non-empty, no duplicates. Each item one of `prepare`, `probed`, `refresh`, `selectVariant`, `selectPeriod`, `segments`, `liveSegments`, `finalize`, `failed`. An unknown name is rejected with the list of valid ones. |
+| `stages` | yes | Non-empty, no duplicates. Each item one of `prepare`, `probed`, `refresh`, `selectVariant`, `selectPeriod`, `segments`, `liveSegments`, `remux`, `finalize`, `failed`. An unknown name is rejected with the list of valid ones. |
 | `match` | yes | URL filter, same pattern rules; `urls` must be non-empty. A task is intercepted when a pattern matches its original URL or its resolved URL. |
 | `timeoutMs` | no | Wall-clock limit of one call, must not be `0`. Default 5 s, capped by the hard ceiling; `liveSegments` is further capped at 2 s and `refresh` at 5 s. |
 | `onFailure` | no | `continue` (default) or `fail`. With `continue`, an error or invalid return value of this plugin is noted in the task activity and ignored; with `fail`, the task fails with `[插件] <identity>（<stage>）：<message>`. |

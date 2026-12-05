@@ -122,6 +122,25 @@ pub(super) fn reconcile_collection_resync(
     }
 }
 
+/// 旧版本拉取集合成员时按范围键校验,把每个远端成员都当毒值:条目只留了版本、没有值,别的设备的
+/// RSS 订阅 / Webhook / 插件永远落不到本机,水位又已越过它们。丢弃这些空基线并重置水位整拉一次,
+/// 让它们按新成员重新走一遍。返回是否做了修复。
+pub(super) fn repair_collection_baselines(state: &mut AgentState) -> bool {
+    let before = state.sync_entries.len();
+    state.sync_entries.retain(|key, entry| {
+        collection_scope_of(key).is_none()
+            || entry.deleted
+            || entry.dirty
+            || entry.value.is_object()
+    });
+    if state.sync_entries.len() == before {
+        return false;
+    }
+    state.reset_sync_watermark();
+    state.sync_pulled = false;
+    true
+}
+
 /// 云端存活清单(`since == 0` 或 `compacted` 的整拉)里没有的自定义主题:有基线(版本 > 0)、未脏、
 /// 未本机专属的,按远端删除处理——返回对应的墓碑条目,交给 [`super::apply::apply_pull`] 应用。
 pub(super) fn absent_theme_tombstones(

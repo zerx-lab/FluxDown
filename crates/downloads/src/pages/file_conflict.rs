@@ -24,7 +24,7 @@ use fluxdown_protocol::{
 use fluxdown_ui_components::toast;
 use fluxdown_ui_components::{BusyExt as _, ControlExt as _, field_hint, tabular_numbers};
 use fluxdown_ui_i18n::Translator;
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     Context, Div, Entity, EventEmitter, FocusHandle, InteractiveElement as _, IntoElement,
     KeyDownEvent, ParentElement, Render, SharedString, Styled, Window, div,
@@ -416,7 +416,7 @@ impl FileConflictView {
             .gap(tokens.spacing.sm)
             .px(tokens.spacing.md)
             .py(tokens.spacing.sm)
-            .bg(extended.colors.chrome)
+            .bg(theme.pane(Pane::Chrome))
             .border_t(extended.stroke.thin)
             .border_color(extended.colors.hairline)
             .children(bulk)
@@ -456,7 +456,7 @@ impl FileConflictView {
 
 impl Render for FileConflictView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = active_theme(cx).tokens().clone();
+        let surface = active_theme(cx).pane(Pane::Surface);
         let body = if self.set.len() > 1 {
             self.render_many(window, cx)
         } else {
@@ -467,9 +467,14 @@ impl Render for FileConflictView {
             .key_context("FileConflict")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .bg(tokens.colors.surface)
-            .child(self.render_header(cx))
-            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(surface)
+                    .child(self.render_header(cx))
+                    .child(div().flex_1().min_h_0().child(body)),
+            )
             .child(self.render_footer(cx))
     }
 }

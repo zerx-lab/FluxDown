@@ -7,7 +7,7 @@ use std::{cmp::Ordering, collections::HashMap, rc::Rc};
 use fluxdown_ui_components::{
     CheckState, FluxIcon, check_mark, tabular_numbers, tooltip_view, truncated_text,
 };
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement, SharedString, Stateful, StatefulInteractiveElement as _, Styled,
@@ -479,7 +479,12 @@ impl DownloadTableDelegate {
         let row = row
             .group(ROW_GROUP)
             .relative()
-            .child(div().absolute().inset_0().bg(theme.tokens().colors.surface))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.nested_pane(Pane::Surface)),
+            )
             .child(
                 div()
                     .absolute()
@@ -531,7 +536,12 @@ impl DownloadTableDelegate {
             .group(ROW_GROUP)
             .relative()
             .cursor_pointer()
-            .child(div().absolute().inset_0().bg(theme.tokens().colors.surface))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.nested_pane(Pane::Surface)),
+            )
             .child(
                 div()
                     .absolute()

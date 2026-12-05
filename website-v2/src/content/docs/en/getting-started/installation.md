@@ -49,6 +49,7 @@ All Linux packages are x64:
 - **AppImage** — `FluxDown-<version>-linux-x64.AppImage`. Make it executable (`chmod +x`) and run it. Distributions released in the last few years may need `libfuse2` installed for AppImages to launch.
 - **deb** — `FluxDown-<version>-linux-x64.deb`, for Debian/Ubuntu and derivatives: `sudo apt install ./FluxDown-<version>-linux-x64.deb`.
 - **Arch package** — `FluxDown-<version>-linux-x64.pkg.tar.zst`: `sudo pacman -U FluxDown-<version>-linux-x64.pkg.tar.zst`.
+- **UOS / deepin** — `FluxDown-<version>-uos-x64.deb`, packaged to the UnionTech app store spec (installs to `/opt/apps/com.fluxdown.app`) for UOS V25, deepin V23 and newer; stable releases only. Install either this or the deb above, not both; it updates through the app store.
 - **Portable** — `FluxDown-<version>-linux-x64.tar.gz`. Extract it and run the bundled binary.
 
 ## First Launch

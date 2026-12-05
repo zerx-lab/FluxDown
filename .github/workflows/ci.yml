@@ -179,6 +179,10 @@ jobs:
       - name: librqbit fork source
         run: python3 .github/scripts/verify_librqbit.py
 
+      # 补丁化副本：third_party/gpui-fast-windows 必须等于 crates.io 原样 + 补丁序列（scripts/vendor-patches.py）。
+      - name: vendored crate patch drift
+        run: python3 scripts/vendor-patches.py check gpui-fast-windows
+
       # 发布对齐：Linux 桌面包与 release.yml build-linux 同一条命令（同 runner 镜像）。agent 的
       # desktop 特性与 GPUI 同次构建时依赖特性合并（v0.5.8 ashpd tokio+async-io compile_error），
       # 只有这条组合能暴露。check 不做代码生成，几分钟内完成。
@@ -248,13 +252,13 @@ jobs:
           - name: engine-plugins
             packages: "-p fluxdown_engine --features plugins,components"
           - name: core
-            packages: "-p fluxdown_api -p fluxdown_protocol -p fluxdown_daemon -p fluxdown_engine_protocol -p fluxdown_link -p fluxdown_logfile -p fluxdown_cli"
+            packages: "-p fluxdown_api -p fluxdown_protocol -p fluxdown_daemon -p fluxdown_engine_protocol -p fluxdown_link -p fluxdown_logfile -p fluxdown_cli -p fluxdown_offline_worker"
           - name: agent
             packages: "-p fluxdown_agent"
           - name: mobile
             packages: "-p fluxdown_mobile"
           - name: gpui
-            packages: "-p fluxdown_ui_account -p fluxdown_ui_app -p fluxdown_ui_command_palette -p fluxdown_ui_components -p fluxdown_ui_downloads -p fluxdown_ui_extensions -p fluxdown_ui_i18n -p fluxdown_ui_plugin_ui -p fluxdown_ui_rss -p fluxdown_ui_settings -p fluxdown_ui_shell -p fluxdown_ui_theme"
+            packages: "-p fluxdown_ui_account -p fluxdown_ui_app -p fluxdown_ui_command_palette -p fluxdown_ui_components -p fluxdown_ui_downloads -p fluxdown_ui_extensions -p fluxdown_ui_i18n -p fluxdown_ui_offline -p fluxdown_ui_plugin_ui -p fluxdown_ui_rss -p fluxdown_ui_settings -p fluxdown_ui_shell -p fluxdown_ui_theme"
     steps:
       - uses: actions/checkout@v4
 

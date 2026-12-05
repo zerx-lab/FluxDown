@@ -59,6 +59,8 @@ pub struct TorrentLayout {
     /// 小写十六进制 info hash。
     pub info_hash: String,
     pub piece_length: u64,
+    /// info 字典带私有标记（BEP 27，`private=1`）。
+    pub private: bool,
     pub files: Vec<TorrentFileFact>,
 }
 
@@ -67,6 +69,7 @@ pub struct TorrentLayout {
 pub fn layout_from_torrent_bytes(torrent_bytes: &[u8]) -> Option<TorrentLayout> {
     let parsed = librqbit::torrent_from_bytes(torrent_bytes).ok()?;
     let info_hash = parsed.info_hash.as_string();
+    let private = parsed.info.data.private;
     let info = parsed.info.data.validate().ok()?;
     // 偏移取种子自己的分片空间：纯 v2 种子每个文件从分片边界开始，不是前一个文件的末尾。
     let files = info
@@ -81,6 +84,7 @@ pub fn layout_from_torrent_bytes(torrent_bytes: &[u8]) -> Option<TorrentLayout> 
     Some(TorrentLayout {
         info_hash,
         piece_length: u64::from(info.info().piece_length),
+        private,
         files,
     })
 }
@@ -554,6 +558,29 @@ mod tests {
             ]
         );
         assert!(layout_from_torrent_bytes(b"not a torrent").is_none());
+    }
+
+    #[test]
+    fn layout_reports_private_flag_from_info_dict() {
+        let public =
+            b"d4:infod6:lengthi5e4:name1:t12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAAee";
+        let private = b"d4:infod6:lengthi5e4:name1:t12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAA7:privatei1eee";
+        let zero = b"d4:infod6:lengthi5e4:name1:t12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAA7:privatei0eee";
+        assert!(
+            !layout_from_torrent_bytes(public)
+                .expect("valid torrent")
+                .private
+        );
+        assert!(
+            layout_from_torrent_bytes(private)
+                .expect("valid torrent")
+                .private
+        );
+        assert!(
+            !layout_from_torrent_bytes(zero)
+                .expect("valid torrent")
+                .private
+        );
     }
 
     /// 视频 + padding + 字幕 + 说明：下标 1 是 padding。

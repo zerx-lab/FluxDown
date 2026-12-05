@@ -93,6 +93,9 @@ pub struct GatewayService {
     /// 嵌入宿主：`exportLogs` 的目标路径由同进程 App 给出（应用沙盒内），server 模式下仍放行。
     local_log_export: bool,
     link: Option<Arc<LinkService>>,
+    /// FluxCloud 离线下载（`agent.offline.*`）；未装配的宿主（嵌入式移动端）返回 Unsupported，
+    /// 也不宣告 `agent.offline` 能力。
+    offline: Option<Arc<crate::offline::OfflineService>>,
     /// 访问密钥被改时递增：以旧密钥认证的 `/rpc` 会话据此重新校验，失效即断开。
     access_key_epoch: tokio::sync::watch::Sender<u64>,
     gateway_patch_lock: tokio::sync::Mutex<()>,
@@ -173,6 +176,7 @@ impl GatewayService {
             logging_dir: None,
             local_log_export: false,
             link: None,
+            offline: None,
             access_key_epoch: tokio::sync::watch::Sender::new(0),
             gateway_patch_lock: tokio::sync::Mutex::new(()),
             listener_control: restart::GatewayControl::new(),
@@ -208,6 +212,23 @@ impl GatewayService {
             self.hello.capabilities.push(capability);
         }
         self
+    }
+
+    /// 装配离线下载服务（`agent.offline.*`），并宣告 `agent.offline` 能力。
+    #[must_use]
+    pub(crate) fn with_offline(mut self, offline: Arc<crate::offline::OfflineService>) -> Self {
+        self.offline = Some(offline);
+        let capability = method::CAPABILITY_AGENT_OFFLINE.to_owned();
+        if !self.hello.capabilities.contains(&capability) {
+            self.hello.capabilities.push(capability);
+        }
+        self
+    }
+
+    fn offline(&self) -> Result<&Arc<crate::offline::OfflineService>, RpcErrorData> {
+        self.offline
+            .as_ref()
+            .ok_or_else(|| RpcErrorData::new(ApplicationErrorCode::Unsupported, false))
     }
 
     /// 装配 AI 助手（`agent.assistant.*`）。
@@ -527,6 +548,37 @@ impl GatewayService {
                 cloud_value(self.cloud.share_cloud_theme(&request).await)
             }
             method::AGENT_CLOUD_THEME_MINE => cloud_value(self.cloud.cloud_theme_mine().await),
+            method::AGENT_OFFLINE_QUOTA => self.offline()?.quota().await.and_then(to_value),
+            method::AGENT_OFFLINE_LIST => {
+                let params = parse_params::<fluxdown_protocol::OfflineListParams>(request.params)?;
+                self.offline()?.list(params).await.and_then(to_value)
+            }
+            method::AGENT_OFFLINE_CREATE => {
+                let params =
+                    parse_params::<fluxdown_protocol::OfflineCreateParams>(request.params)?;
+                self.offline()?
+                    .create(params, self.capture.as_ref())
+                    .await
+                    .and_then(to_value)
+            }
+            method::AGENT_OFFLINE_GET => {
+                let params =
+                    parse_params::<fluxdown_protocol::OfflineTaskIdParams>(request.params)?;
+                self.offline()?
+                    .get(&params.task_id)
+                    .await
+                    .and_then(to_value)
+            }
+            method::AGENT_OFFLINE_DELETE => {
+                let params =
+                    parse_params::<fluxdown_protocol::OfflineTaskIdParams>(request.params)?;
+                self.offline()?.delete(&params.task_id).await?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            method::AGENT_OFFLINE_FETCH => {
+                let params = parse_params::<fluxdown_protocol::OfflineFetchParams>(request.params)?;
+                self.offline()?.fetch(params).await.and_then(to_value)
+            }
             method::AGENT_REFERRAL_SUMMARY => {
                 cloud_value(self.cloud.referral("/summary", Method::GET, None).await)
             }
@@ -705,12 +757,6 @@ impl GatewayService {
                     .map_err(sync_error_data)
                     .and_then(to_value)
             }
-            method::AGENT_SYNC_ACK_GENERATION => self
-                .sync
-                .ack_generation()
-                .await
-                .map_err(sync_error_data)
-                .and_then(to_value),
             method::AGENT_SYNC_SCOPE => to_value(self.sync.scope().await),
             method::AGENT_SYNC_SET_COLLECTION_POLICY => {
                 let params =
@@ -1573,6 +1619,7 @@ impl GatewayService {
                 .resolve(
                     &params.transaction_id,
                     params.accepted,
+                    params.failed,
                     params.disable_category_route,
                     params.request,
                 )
@@ -2922,6 +2969,11 @@ fn lane_for(method_name: &str) -> Lane {
     if method_name.starts_with("agent.assistant.") {
         return Lane::DaemonSlow;
     }
+    // 离线下载 = 云端往返，`fetch` 还要逐个签发地址并建本机任务；前台轮询进度时不能被串行 Cloud
+    // 通道上的登录 / 同步堵住，也不能反过来堵住它们：与慢 daemon 调用同道并发下发。
+    if method_name.starts_with("agent.offline.") {
+        return Lane::DaemonSlow;
+    }
     // 私有包安装 = 云端目录 + 下载（分钟级）+ daemon 安装：与慢 daemon 调用同道并发下发，
     // 不占用串行的 Cloud 通道（登录 / 设备 / 同步等不能被它堵住）。目录 `list` 仍走 Cloud。
     if matches!(
@@ -2937,7 +2989,6 @@ fn lane_for(method_name: &str) -> Lane {
         method_name,
         method::AGENT_SYNC_NOW
             | method::AGENT_SYNC_SET_LOCAL_ONLY
-            | method::AGENT_SYNC_ACK_GENERATION
             | method::AGENT_SYNC_ACCEPT_PENDING
             | method::AGENT_SYNC_DISMISS_PENDING
             | method::AGENT_SYNC_OVERWRITE_CLOUD
@@ -3591,6 +3642,13 @@ mod tests {
                 events.clone(),
                 tokio_util::sync::CancellationToken::new(),
             ));
+            let offline = Arc::new(crate::offline::OfflineService::new(
+                cloud_api.clone(),
+                daemon.clone(),
+                events.clone(),
+                state.clone(),
+                store.clone(),
+            ));
             let mut gateway = GatewayService::new(
                 daemon,
                 events.clone(),
@@ -3610,7 +3668,8 @@ mod tests {
                 local,
             )
             .with_server_mode(server_mode)
-            .with_assistant(assistant);
+            .with_assistant(assistant)
+            .with_offline(offline);
             if attach_link {
                 gateway = gateway.with_link(link.clone());
             }
@@ -5343,7 +5402,6 @@ mod tests {
         for name in [
             fluxdown_protocol::method::AGENT_SYNC_NOW,
             fluxdown_protocol::method::AGENT_SYNC_SET_LOCAL_ONLY,
-            fluxdown_protocol::method::AGENT_SYNC_ACK_GENERATION,
             fluxdown_protocol::method::AGENT_SYNC_ACCEPT_PENDING,
             fluxdown_protocol::method::AGENT_SYNC_DISMISS_PENDING,
             fluxdown_protocol::method::AGENT_SYNC_OVERWRITE_CLOUD,

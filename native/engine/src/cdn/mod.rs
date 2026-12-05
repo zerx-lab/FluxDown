@@ -27,7 +27,7 @@ pub mod node_pool;
 pub mod resolver;
 pub mod telemetry;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -118,6 +118,8 @@ pub struct AggregationOutcome {
     alive: Vec<IpAddr>,
     /// 每个候选 IP 的解析来源（`resolver::CandidateSet::origins`）。
     origins: HashMap<IpAddr, String>,
+    /// 云端推荐（hints）过的候选 IP。
+    hinted: HashSet<IpAddr>,
     /// 去重候选 IP 总数（预筛前）。
     candidates: usize,
     /// 预筛存活总数（截断前）。
@@ -172,12 +174,13 @@ fn aggregation_gates_open(
 }
 
 /// TCP connect 预筛：并发探测候选，保序返回存活者，并采遥测样本
-/// （连接耗时/死活，P2）。死 IP（连不通/超时）被剔除；本机无 v6 路由时
-/// AAAA 候选在此天然过滤。
+/// （连接耗时/死活，P2；`hinted` 内的候选标 `role = hint`）。死 IP（连不通/超时）
+/// 被剔除；本机无 v6 路由时 AAAA 候选在此天然过滤。
 async fn probe_alive(
     host: &str,
     ips: Vec<IpAddr>,
     origins: &HashMap<IpAddr, String>,
+    hinted: &HashSet<IpAddr>,
     port: u16,
     db: &Db,
 ) -> Vec<IpAddr> {
@@ -194,7 +197,8 @@ async fn probe_alive(
     let mut alive = Vec::new();
     for (ip, ok, connect_ms) in results {
         let origin = origins.get(&ip).map_or("", String::as_str);
-        telemetry::record_connect(host, ip, connect_ms, ok, origin, db);
+        let role = telemetry::SampleRole::pinned(hinted.contains(&ip));
+        telemetry::record_connect(host, ip, connect_ms, ok, origin, role, db);
         if ok {
             alive.push(ip);
         }
@@ -250,6 +254,8 @@ pub fn spawn_aggregation(
             )
         };
         let candidates = set.ips.len();
+        // 云端推荐过的候选：遥测按 `role = hint` 归因（推荐贡献统计）。
+        let hinted: HashSet<IpAddr> = hint_ips.iter().copied().collect();
         let ordered = if multi {
             if candidates < 2 {
                 return AggregationOutcome {
@@ -273,7 +279,7 @@ pub fn spawn_aggregation(
             }
             recommended
         };
-        let alive = probe_alive(&spawn_host, ordered, &set.origins, port, &db).await;
+        let alive = probe_alive(&spawn_host, ordered, &set.origins, &hinted, port, &db).await;
         log_info!(
             "[cdn] task {} host {} 候选预筛（{}）: {} 存活，取前 {}",
             task_id,
@@ -286,6 +292,7 @@ pub fn spawn_aggregation(
         AggregationOutcome {
             alive: alive.into_iter().take(max_nodes).collect(),
             origins: set.origins,
+            hinted,
             candidates,
             alive_total,
             skipped: false,
@@ -433,6 +440,7 @@ async fn build_pool(
         &host,
         outcome.alive,
         outcome.origins,
+        outcome.hinted,
         task_client.clone(),
         db.clone(),
         task_id,
@@ -568,6 +576,7 @@ mod tests {
             "probe.example",
             vec![dead_ip, alive_ip],
             &std::collections::HashMap::new(),
+            &std::collections::HashSet::new(),
             port,
             &db,
         )

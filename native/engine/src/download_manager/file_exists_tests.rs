@@ -1924,6 +1924,7 @@ async fn gated_download(
     prefix_len: usize,
 ) -> (
     String,
+    tokio::sync::oneshot::Receiver<()>,
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<()>,
 ) {
@@ -1934,6 +1935,7 @@ async fn gated_download(
         .await
         .expect("bind slow download");
     let url = format!("http://{}", listener.local_addr().expect("local address"));
+    let (headers, seen) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel();
     let slow_server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.expect("accept download");
@@ -1956,10 +1958,13 @@ async fn gated_download(
             .write_all(&vec![b'a'; prefix_len])
             .await
             .expect("prefix");
+        if headers.send(()).is_err() {
+            tracing::debug!("download headers observer closed");
+        }
         released.await.expect("release response");
         socket.write_all(tail).await.expect("tail");
     });
-    (url, release, slow_server)
+    (url, seen, release, slow_server)
 }
 
 async fn wait_for_partial(path: &Path, min_size: u64) {
@@ -2009,7 +2014,7 @@ async fn assert_start_preserves_a_running_download(restart_missing: bool) {
         );
     }
     let prefix_len = downloader::BUF_WRITER_CAPACITY * 2;
-    let (url, release, slow_server) = gated_download(prefix_len).await;
+    let (url, _headers, release, slow_server) = gated_download(prefix_len).await;
     fx.base_url = url;
 
     let mut first = fx.spec("same.bin");
@@ -2054,19 +2059,77 @@ async fn assert_start_preserves_a_running_download(restart_missing: bool) {
     std::fs::remove_dir_all(fx.dir).expect("remove fixture");
 }
 
+/// 本机 HTTP 端：`HEAD` 恒回 `body` 的长度；`GET` 在 `healthy` 为假时只发响应头随即断开
+/// （一个响应体字节都没有），为真时发完整 `body`。
+fn flaky_body_server(
+    body: &'static [u8],
+    healthy: bool,
+) -> (String, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind flaky server");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    let address = listener.local_addr().expect("flaky server address");
+    let listener = tokio::net::TcpListener::from_std(listener).expect("register listener");
+    let healthy = Arc::new(AtomicBool::new(healthy));
+    let serving = healthy.clone();
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            let head = match socket.read_line(&mut line).await {
+                Ok(0) | Err(_) => continue,
+                Ok(_) => line.starts_with("HEAD "),
+            };
+            loop {
+                line.clear();
+                match socket.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if line == "\r\n" => break,
+                    Ok(_) => {}
+                }
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let socket = socket.get_mut();
+            let mut response = header.into_bytes();
+            if !head && serving.load(Ordering::SeqCst) {
+                response.extend_from_slice(body);
+            }
+            if let Err(error) = socket.write_all(&response).await {
+                tracing::debug!("flaky fixture connection closed: {error}");
+            }
+            if let Err(error) = socket.shutdown().await {
+                tracing::debug!("flaky fixture shutdown: {error}");
+            }
+        }
+    });
+    (format!("http://{address}"), healthy, server)
+}
+
 #[tokio::test]
-async fn zero_byte_single_stream_partial_is_deleted() {
+async fn single_stream_delete_before_first_byte_leaves_no_partial() {
     let (selector, _answers) = FakeSelector::new(false);
     let mut fx = fixture("empty_partial", 1, selector, FileExistsBehavior::Rename).await;
     for batch in [false, true] {
-        let (url, release, server) = gated_download(0).await;
+        let (url, seen, release, server) = gated_download(0).await;
         fx.base_url = url;
         let mut spec = fx.spec("same.bin");
         spec.segments = 1;
         let id = fx.mgr.create_task(spec).await.expect("start single stream");
+        tokio::time::timeout(Duration::from_secs(10), seen)
+            .await
+            .expect("server saw the request")
+            .expect("headers were sent");
         let path = fx.dir.join(format!("same.bin{}", downloader::TEMP_EXT));
-        wait_for_partial(&path, 0).await;
-        assert_eq!(std::fs::metadata(&path).expect("partial exists").len(), 0);
+        assert!(
+            !path.exists(),
+            "waiting for the first byte must not claim a file"
+        );
         if batch {
             let outcome = fx
                 .mgr
@@ -2083,6 +2146,86 @@ async fn zero_byte_single_stream_partial_is_deleted() {
         assert!(server.await.expect_err("abort gated server").is_cancelled());
         drop(release);
     }
+    fx.mgr.shutdown().await;
+    std::fs::remove_dir_all(fx.dir).expect("remove fixture");
+}
+
+#[tokio::test]
+async fn single_stream_failure_before_first_byte_leaves_no_partial_and_name_is_reusable() {
+    let (selector, _answers) = FakeSelector::new(false);
+    let mut fx = fixture("pre_byte_fail", 1, selector, FileExistsBehavior::Rename).await;
+    fx.mgr.set_max_auto_retries(0);
+    let (url, healthy, server) = flaky_body_server(b"hello", false);
+    fx.base_url = url;
+    for recreate in [false, true] {
+        let name = if recreate {
+            "recreate.bin"
+        } else {
+            "resume.bin"
+        };
+        let partial = fx.dir.join(format!("{name}{}", downloader::TEMP_EXT));
+        healthy.store(false, Ordering::SeqCst);
+        let mut spec = fx.spec(name);
+        spec.segments = 1;
+        let id = fx.mgr.create_task(spec).await.expect("start single stream");
+        fx.pump_until_status(&id, 4).await;
+        assert!(
+            !partial.exists(),
+            "failure must not reserve the name on disk"
+        );
+        assert!(
+            !fx.dir.join(name).exists(),
+            "failure must not publish output"
+        );
+
+        healthy.store(true, Ordering::SeqCst);
+        let id = if recreate {
+            fx.mgr
+                .delete_task(&id, true)
+                .await
+                .expect("delete failed task");
+            let mut spec = fx.spec(name);
+            spec.segments = 1;
+            fx.mgr.create_task(spec).await.expect("recreate same name")
+        } else {
+            fx.mgr.resume_task(&id).await;
+            id
+        };
+        fx.pump_until_status(&id, 3).await;
+        assert_eq!(fx.name(&id).await, name, "the name must not be dodged");
+        assert_eq!(
+            std::fs::read(fx.dir.join(name)).expect("completed output"),
+            b"hello"
+        );
+        assert!(!partial.exists(), "completion consumes the partial");
+    }
+    server.abort();
+    assert!(server.await.expect_err("abort server").is_cancelled());
+    fx.mgr.shutdown().await;
+    std::fs::remove_dir_all(fx.dir).expect("remove fixture");
+}
+
+#[tokio::test]
+async fn single_stream_empty_response_still_completes_as_empty_file() {
+    let (selector, _answers) = FakeSelector::new(false);
+    let mut fx = fixture("empty_ok", 1, selector, FileExistsBehavior::Rename).await;
+    fx.mgr.set_max_auto_retries(0);
+    let (url, _healthy, server) = flaky_body_server(b"", true);
+    fx.base_url = url;
+    let mut spec = fx.spec("empty.bin");
+    spec.segments = 1;
+    let id = fx.mgr.create_task(spec).await.expect("start single stream");
+    fx.pump_until_status(&id, 3).await;
+    let output = fx.dir.join("empty.bin");
+    assert!(output.is_file(), "a legitimately empty file must be kept");
+    assert_eq!(std::fs::metadata(&output).expect("output").len(), 0);
+    assert!(
+        !fx.dir
+            .join(format!("empty.bin{}", downloader::TEMP_EXT))
+            .exists()
+    );
+    server.abort();
+    assert!(server.await.expect_err("abort server").is_cancelled());
     fx.mgr.shutdown().await;
     std::fs::remove_dir_all(fx.dir).expect("remove fixture");
 }

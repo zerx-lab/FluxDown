@@ -498,16 +498,12 @@ async fn create_task_group_then_delete_group_cleans_up_rows() {
             start_paused: true,
             items: vec![
                 GroupItemSpec {
-                    resolver_item: String::new(),
                     file_name: "one.bin".to_string(),
-                    rel_path: String::new(),
-                    size: 0,
+                    ..Default::default()
                 },
                 GroupItemSpec {
-                    resolver_item: String::new(),
                     file_name: "two.bin".to_string(),
-                    rel_path: String::new(),
-                    size: 0,
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -573,6 +569,112 @@ async fn create_task_group_then_delete_group_cleans_up_rows() {
     }
 }
 
+/// 成员直链（离线取回的多文件任务）：各成员下载自己的地址、带自己的请求头（同名不分大小写
+/// 覆盖组级头）、不绑定插件且无人值守；成员任务 ID 与清单同序返回，落盘保持清单层级。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_members_keep_their_own_urls_headers_and_order() {
+    let work = std::env::temp_dir().join(format!("fluxdown-manifest-it-{}", uuid_like()));
+    tokio::fs::create_dir_all(&work).await.expect("mkdir work");
+    let mut engine = Engine::new(
+        engine_config(&work),
+        Arc::new(NoopSink),
+        Arc::new(NoopSelection),
+    )
+    .await
+    .expect("engine");
+
+    let member = |file: &str, rel: &str, key: &str| GroupItemSpec {
+        url: format!("https://cdn.example.test/{file}?sig=1"),
+        extra_headers: HashMap::from([(key.to_owned(), file.to_owned())]),
+        file_name: file.to_owned(),
+        rel_path: rel.to_owned(),
+        size: 7,
+        ..Default::default()
+    };
+    let created = engine
+        .manager
+        .create_task_group(CreateGroupSpec {
+            source_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_owned(),
+            group_name: "Show".to_owned(),
+            base_save_dir: work.to_string_lossy().into_owned(),
+            segments: 1,
+            start_paused: true,
+            extra_headers: HashMap::from([
+                ("X-KEY".to_owned(), "group".to_owned()),
+                ("X-Group".to_owned(), "1".to_owned()),
+            ]),
+            resolver_plugin_id: "ignored.for.direct".to_owned(),
+            items: vec![
+                member("a.mkv", "Show", "X-Key"),
+                member("b.srt", "Show/Subs", "x-key"),
+            ],
+            ..Default::default()
+        })
+        .await
+        .expect("create group");
+    let GroupCreation::Group { group_id, task_ids } = created else {
+        panic!("two items form a group: {created:?}");
+    };
+    let groups = engine.db.load_all_groups().await.expect("load groups");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "Show");
+
+    let tasks = engine.db.load_all_tasks().await.expect("load tasks");
+    let root = work.join("Show");
+    let expected = [
+        ("a.mkv", root.clone(), "X-Key"),
+        ("b.srt", root.join("Subs"), "x-key"),
+    ];
+    assert_eq!(task_ids.len(), expected.len());
+    for (task_id, (file, dir, key)) in task_ids.iter().zip(expected) {
+        let task_id = task_id.as_deref().expect("member persisted");
+        let task = tasks
+            .iter()
+            .find(|task| task.task_id == task_id)
+            .expect("member row");
+        assert_eq!(task.file_name, file);
+        assert_eq!(task.group_id, group_id);
+        assert_eq!(task.url, format!("https://cdn.example.test/{file}?sig=1"));
+        assert_eq!(task.save_dir, dir.to_string_lossy());
+        assert!(
+            engine
+                .db
+                .get_task_resolver_item(task_id)
+                .await
+                .expect("resolver item")
+                .is_empty()
+        );
+        assert!(
+            engine
+                .db
+                .is_task_unattended(task_id)
+                .await
+                .expect("unattended")
+        );
+        let (_, _, headers) = engine
+            .db
+            .load_task_request_context(task_id)
+            .await
+            .expect("request context")
+            .expect("task exists");
+        let headers: HashMap<String, String> =
+            serde_json::from_str(&headers).expect("headers json");
+        assert_eq!(
+            headers,
+            HashMap::from([
+                (key.to_owned(), file.to_owned()),
+                ("X-Group".to_owned(), "1".to_owned()),
+            ])
+        );
+    }
+
+    if let Err(error) = tokio::fs::remove_dir_all(&work).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("best-effort test directory cleanup: {error}");
+    }
+}
+
 /// 清单只选了一个条目：不建组行，直接建普通任务，落在 `基础目录/rel_path`。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_item_selection_creates_plain_task_without_group() {
@@ -596,10 +698,10 @@ async fn single_item_selection_creates_plain_task_without_group() {
             start_paused: true,
             items: vec![GroupItemSpec {
                 // 无插件可绑定：空 resolver_item 让暂停的普通任务不走二段解析失败收尾。
-                resolver_item: String::new(),
                 file_name: "a.bin".to_owned(),
                 rel_path: "folder/sub".to_owned(),
                 size: 5,
+                ..Default::default()
             }],
             ..Default::default()
         })
@@ -658,6 +760,7 @@ async fn shared_folder_group_root_is_named_and_pruned_on_delete() {
         file_name: file.to_owned(),
         rel_path: rel.to_owned(),
         size: 1,
+        ..Default::default()
     };
     let created = engine
         .manager
@@ -672,7 +775,7 @@ async fn shared_folder_group_root_is_named_and_pruned_on_delete() {
         })
         .await
         .expect("create group");
-    let GroupCreation::Group(group_id) = created else {
+    let GroupCreation::Group { group_id, .. } = created else {
         panic!("two items form a group: {created:?}");
     };
     let root = base.join("pack");

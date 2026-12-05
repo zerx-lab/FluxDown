@@ -201,6 +201,7 @@ export default {
       icon: "Іконка",
       density: "Щільність",
       components: "Компоненти",
+      translucency: "Translucency",
     },
     source: { label: "Джерело значення", inherit: "Успадковувати", ref: "Посилання", literal: "Значення" },
     inherited: (value: string) => `Успадковано · ${value}`,

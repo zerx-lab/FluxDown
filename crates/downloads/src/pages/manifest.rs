@@ -11,7 +11,7 @@ use fluxdown_ui_components::{
     ControlExt as _, FluxIcon, field_hint, field_label, form, form_field, input_with_action,
 };
 use fluxdown_ui_i18n::Translator;
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     App, AppContext as _, ClickEvent, Context, Div, Entity, IntoElement, ParentElement, Render,
     SharedString, Styled, Window, div,
@@ -266,7 +266,9 @@ impl ManifestView {
 
 impl Render for ManifestView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = active_theme(cx).tokens().clone();
+        let theme = active_theme(cx);
+        let tokens = theme.tokens().clone();
+        let surface = theme.pane(Pane::Surface);
         let body = v_flex()
             .w_full()
             .gap(tokens.spacing.md)
@@ -281,10 +283,16 @@ impl Render for ManifestView {
             .child(self.render_toolbar(cx))
             .child(self.render_breadcrumb(cx))
             .child(self.render_rows(cx));
+        // 底栏是独立的 chrome 区域：内容面只铺在列表区，半透明时各着色一次。
         v_flex()
             .size_full()
-            .bg(tokens.colors.surface)
-            .child(div().flex_1().min_h_0().child(body.overflow_y_scrollbar()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(surface)
+                    .child(body.overflow_y_scrollbar()),
+            )
             .child(self.render_footer(cx))
     }
 }

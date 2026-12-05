@@ -1,8 +1,9 @@
 //! 主窗口状态栏右下角的版本条目（chrome 布局条目 [`VERSION_WIDGET_ID`]）：平时显示当前版本号，
 //! 有新版本时就地变成更新入口——更新提示与版本号是同一个控件，不再另挂更新按钮。
 //!
-//! 更新流程对齐 Zed 更新按钮：agent 在后台自行检查并下载新版本，条目依次显示「→ v新版本」
-//! 「下载进度」「重启以更新」，整个过程不弹窗、不抢焦点。单击弹出菜单：当前状态对应的更新动作、
+//! 更新流程对齐 Zed 更新按钮：agent 在后台自行检查并下载新版本。有新版本时条目不再显示版本号，
+//! 只显示「重启以更新」（下载中显示进度），单击菜单里的同名动作即下载（如未就绪）、安装并重启；
+//! 整个过程不弹窗、不抢焦点。单击弹出菜单：当前状态对应的更新动作、
 //! 检查更新、复制诊断信息（用于问题反馈）、打开日志目录、关于。
 //!
 //! 状态全部来自 [`SettingsStore`]（agent 推送的 `UpdateStatusDto` + 偏好），本视图只做映射；
@@ -19,9 +20,9 @@ use fluxdown_ui_components::{FluxIcon, tabular_numbers};
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    Anchor, AnyElement, App, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, SharedString, Styled as _, Window, div,
-    prelude::FluentBuilder as _,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, ClipboardItem, Context, Entity,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render,
+    SharedString, Styled as _, Window, div, ease_out_quint, prelude::FluentBuilder as _,
 };
 use gpui_component::{
     Icon, Sizable as _, Size, WindowExt as _,
@@ -92,7 +93,6 @@ pub struct UpdateRequests {
 /// 菜单里的更新动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateBadgeAction {
-    Download,
     Install,
     OpenPrompt,
 }
@@ -102,11 +102,12 @@ impl UpdateBadge {
     #[must_use]
     pub fn action(&self) -> Option<UpdateBadgeAction> {
         match self {
-            Self::Available { manual: false, .. } => Some(UpdateBadgeAction::Download),
+            Self::Available { manual: false, .. } | Self::Ready { .. } => {
+                Some(UpdateBadgeAction::Install)
+            }
             Self::Available { manual: true, .. } | Self::Failed { .. } => {
                 Some(UpdateBadgeAction::OpenPrompt)
             }
-            Self::Ready { .. } => Some(UpdateBadgeAction::Install),
             Self::Downloading { .. } | Self::Installing { .. } => None,
         }
     }
@@ -203,6 +204,8 @@ pub struct VersionButton {
     translator: Entity<Translator>,
     host: VersionHost,
     state: VersionState,
+    /// 下载进度上一次显示的百分比：数字从它滚动到当前值。
+    percent_from: Option<u8>,
     /// 菜单相对条目的锚点：随所在区域变化（状态栏向上弹，顶栏向下弹）。
     anchor: Anchor,
 }
@@ -218,6 +221,7 @@ impl VersionButton {
         cx.observe(&store, |this, _, cx| {
             let state = this.compute(cx);
             if state != this.state {
+                this.percent_from = downloading_percent(&this.state);
                 this.state = state;
                 cx.notify();
             }
@@ -228,6 +232,7 @@ impl VersionButton {
             translator,
             host,
             state: VersionState::default(),
+            percent_from: None,
             anchor: Anchor::BottomRight,
         };
         this.state = this.compute(cx);
@@ -284,16 +289,24 @@ impl VersionButton {
             return (leading, None, SharedString::from(tooltip));
         };
         let (icon, suffix, tooltip) = match badge {
-            UpdateBadge::Available { version, .. } => (
-                Some(FluxIcon::CircleArrowDown),
-                format!("→ v{version}"),
+            UpdateBadge::Available { version, manual } => (
+                Some(if *manual {
+                    FluxIcon::CircleArrowDown
+                } else {
+                    FluxIcon::RotateCw
+                }),
+                text(if *manual {
+                    "updateViewDetails"
+                } else {
+                    "updateTitleReady"
+                }),
                 with_version("newVersionFound", version),
             ),
             UpdateBadge::Downloading { version, percent } => {
                 let percent = percent.to_string();
                 (
                     Some(FluxIcon::Download),
-                    format!("→ v{version} · {percent}%"),
+                    format!("{percent}%"),
                     translator.text_with(
                         "updateDownloadingProgress",
                         &[("v", version), ("percent", &percent)],
@@ -326,6 +339,84 @@ impl VersionButton {
             SharedString::from(tooltip),
         )
     }
+}
+
+/// 下载中时的百分比；其它状态 `None`。
+fn downloading_percent(state: &VersionState) -> Option<u8> {
+    match state.badge {
+        Some(UpdateBadge::Downloading { percent, .. }) => Some(percent),
+        _ => None,
+    }
+}
+
+/// 滚轮式数字的单个位：`from` 为 `None` 表示此位原本不存在（如 9 → 10 的十位），从空白滚入。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DigitRoll {
+    from: Option<char>,
+    to: char,
+}
+
+/// 按个位对齐把新旧数值拆成逐位滚动；没有旧值时各位静止。
+fn digit_rolls(from: Option<u8>, to: u8) -> Vec<DigitRoll> {
+    let to_digits: Vec<char> = to.to_string().chars().collect();
+    let Some(from) = from else {
+        return to_digits
+            .into_iter()
+            .map(|to| DigitRoll { from: Some(to), to })
+            .collect();
+    };
+    let from_digits: Vec<char> = from.to_string().chars().collect();
+    let lead = to_digits.len().saturating_sub(from_digits.len());
+    let skip = from_digits.len().saturating_sub(to_digits.len());
+    to_digits
+        .into_iter()
+        .enumerate()
+        .map(|(index, to)| DigitRoll {
+            from: index
+                .checked_sub(lead)
+                .and_then(|i| from_digits.get(i + skip).copied()),
+            to,
+        })
+        .collect()
+}
+
+/// 滚动时长：比进度推送间隔短，连续变化不会堆积。
+const DIGIT_ROLL: std::time::Duration = std::time::Duration::from_millis(350);
+
+/// 下载百分比的滚轮效果：变化的位把旧数字向上推出、新数字从下方滚入。
+fn rolling_percent(from: Option<u8>, to: u8, line_height: Pixels) -> AnyElement {
+    let mut row = h_flex().items_center();
+    for (index, roll) in digit_rolls(from, to).into_iter().enumerate() {
+        let to_text = SharedString::from(roll.to.to_string());
+        if roll.from == Some(roll.to) {
+            row = row.child(div().child(to_text));
+            continue;
+        }
+        let from_text = SharedString::from(roll.from.map(String::from).unwrap_or_default());
+        // 透明占位撑出宽度，滚动列绝对定位在裁剪框内。
+        let column = div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .flex()
+            .flex_col()
+            .child(div().h(line_height).child(from_text))
+            .child(div().h(line_height).child(to_text.clone()))
+            .with_animation(
+                SharedString::from(format!("status-version-digit-{index}-{to}")),
+                Animation::new(DIGIT_ROLL).with_easing(ease_out_quint()),
+                move |column, delta| column.top(-line_height * delta),
+            );
+        row = row.child(
+            div()
+                .relative()
+                .h(line_height)
+                .overflow_hidden()
+                .child(div().invisible().child(to_text))
+                .child(column),
+        );
+    }
+    row.child("%").into_any_element()
 }
 
 /// 菜单：标题（版本 + 渠道 / 状态）→ 更新动作 → 检查更新、复制诊断信息、日志、关于。
@@ -375,22 +466,13 @@ fn version_menu(menu: PopupMenu, entity: &Entity<VersionButton>, cx: &App) -> Po
     if let Some(badge) = &this.state.badge
         && let Some(action) = badge.action()
     {
-        let (label, icon) = match (action, badge) {
-            (UpdateBadgeAction::Download, UpdateBadge::Available { version, .. }) => (
-                SharedString::from(
-                    translator.text_with("downloadUpdateVersion", &[("v", version)]),
-                ),
-                FluxIcon::Download,
-            ),
-            (UpdateBadgeAction::Install, _) => (text("updateTitleReady"), FluxIcon::RotateCw),
-            _ => (text("updateViewDetails"), FluxIcon::CircleArrowDown),
+        let (label, icon) = match action {
+            UpdateBadgeAction::Install => (text("updateTitleReady"), FluxIcon::RotateCw),
+            UpdateBadgeAction::OpenPrompt => (text("updateViewDetails"), FluxIcon::CircleArrowDown),
         };
         let action_store = store.clone();
         menu = menu.item(PopupMenuItem::new(label).icon(icon).on_click(
             move |_, _, cx| match action {
-                UpdateBadgeAction::Download => {
-                    action_store.update(cx, |store, cx| store.download_update(cx));
-                }
                 UpdateBadgeAction::Install => {
                     action_store.update(cx, |store, cx| store.install_update(cx));
                 }
@@ -494,8 +576,17 @@ impl Render for VersionButton {
             .font_features(tabular_numbers())
             .text_color(color)
             .children(leading)
-            .child(SharedString::from(format!("v{APP_VERSION}")))
-            .children(suffix);
+            .when(suffix.is_none(), |this| {
+                this.child(SharedString::from(format!("v{APP_VERSION}")))
+            })
+            .map(|this| match downloading_percent(&self.state) {
+                Some(percent) => this.child(rolling_percent(
+                    self.percent_from,
+                    percent,
+                    extended.caption.line_height,
+                )),
+                None => this.children(suffix),
+            });
         let view = cx.entity();
         let anchor = self.anchor;
         let trigger = Button::new("status-app-version")
@@ -606,7 +697,7 @@ mod tests {
         let available = badge(&status(UpdatePhase::Available));
         assert_eq!(
             available.and_then(|b| b.action()),
-            Some(UpdateBadgeAction::Download)
+            Some(UpdateBadgeAction::Install)
         );
         let requested = UpdateRequests {
             download: true,
@@ -678,5 +769,28 @@ mod tests {
         let text = diagnostic_text(&current, "en");
         assert!(text.contains("\nService: v0.0.1\n"), "{text}");
         assert!(text.ends_with("\nLatest: v9.9.9"), "{text}");
+    }
+
+    #[test]
+    fn digit_rolls_align_on_units_and_roll_only_changed_digits() {
+        let roll = |from: Option<char>, to: char| DigitRoll { from, to };
+        assert_eq!(
+            digit_rolls(None, 12),
+            vec![roll(Some('1'), '1'), roll(Some('2'), '2')]
+        );
+        assert_eq!(
+            digit_rolls(Some(10), 11),
+            vec![roll(Some('1'), '1'), roll(Some('0'), '1')]
+        );
+        assert_eq!(
+            digit_rolls(Some(9), 10),
+            vec![roll(None, '1'), roll(Some('9'), '0')]
+        );
+        assert_eq!(
+            digit_rolls(Some(99), 100),
+            vec![roll(None, '1'), roll(Some('9'), '0'), roll(Some('9'), '0')]
+        );
+        // 重新下载时百分比回落：多出的高位直接消失，个位对齐滚动。
+        assert_eq!(digit_rolls(Some(42), 3), vec![roll(Some('2'), '3')]);
     }
 }

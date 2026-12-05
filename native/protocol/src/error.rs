@@ -214,6 +214,21 @@ pub enum ErrorReason {
     CloudThemeNameTaken,
     /// 主题市场：配色与另一个已公开主题雷同（超过 80% 的颜色参数相同）。
     CloudThemeTooSimilar,
+    /// 离线下载：当前套餐未开通离线下载。
+    OfflineDisabled,
+    /// 离线下载：额度、同时进行的任务数或单任务体积超出套餐上限。
+    OfflineQuotaExceeded,
+    /// 离线下载：下载来源无效（链接格式、内网地址、缺少 infohash、种子无法解析或过大）。
+    OfflineSourceInvalid,
+    /// 离线下载：交付通道暂不可用（签发下载地址失败），稍后重试。
+    OfflineDeliveryUnavailable,
+    /// 离线下载：该内容已被屏蔽，不能离线或取回。
+    OfflineContentBlocked,
+    /// 离线下载：任务尚未完成或文件尚未归档，还不能取回。
+    OfflineNotReady,
+    /// 离线下载：来源需要云端不具备的能力（HLS / DASH 分段流媒体、插件给出的一次性链接或
+    /// 多文件清单、插件改写了请求方法等），只能用本机下载。
+    OfflineSourceUnsupported,
     /// 云同步补填：请求头格式不正确（须为「名称: 值」行或字符串值的 JSON 对象）。
     SyncInvalidHeaders,
     /// 云同步补填：缺少必填的凭据，`field` 为缺少的字段名。

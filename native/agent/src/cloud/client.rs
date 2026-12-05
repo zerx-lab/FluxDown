@@ -1605,6 +1605,13 @@ impl CloudError {
             Some("theme_pending_limit") => Some(ErrorReason::CloudThemePendingLimit),
             Some("theme_name_taken") => Some(ErrorReason::CloudThemeNameTaken),
             Some("theme_too_similar") => Some(ErrorReason::CloudThemeTooSimilar),
+            Some("offline_disabled") => Some(ErrorReason::OfflineDisabled),
+            Some("offline_quota_exceeded") => Some(ErrorReason::OfflineQuotaExceeded),
+            Some("offline_source_invalid") => Some(ErrorReason::OfflineSourceInvalid),
+            Some("offline_source_unsupported") => Some(ErrorReason::OfflineSourceUnsupported),
+            Some("offline_delivery_unavailable") => Some(ErrorReason::OfflineDeliveryUnavailable),
+            Some("offline_content_blocked") => Some(ErrorReason::OfflineContentBlocked),
+            Some("offline_not_ready") => Some(ErrorReason::OfflineNotReady),
             _ => None,
         };
         by_code.or(match self.status {
@@ -1633,7 +1640,9 @@ impl CloudError {
                 | ErrorReason::ReferralSelfUse
                 | ErrorReason::ReferralAlreadyUsed
                 | ErrorReason::ReferralPlanExcluded
-                | ErrorReason::CloudThemeInvalid,
+                | ErrorReason::CloudThemeInvalid
+                | ErrorReason::OfflineSourceInvalid
+                | ErrorReason::OfflineSourceUnsupported,
             ) => (ApplicationErrorCode::InvalidArgument, false),
             Some(ErrorReason::RateLimited) => (ApplicationErrorCode::Unavailable, true),
             Some(
@@ -1654,20 +1663,25 @@ impl CloudError {
                 | ErrorReason::CloudThemeUnchanged
                 | ErrorReason::CloudThemePendingLimit
                 | ErrorReason::CloudThemeNameTaken
-                | ErrorReason::CloudThemeTooSimilar,
+                | ErrorReason::CloudThemeTooSimilar
+                | ErrorReason::OfflineQuotaExceeded
+                | ErrorReason::OfflineNotReady,
             ) => (ApplicationErrorCode::Conflict, false),
             Some(
                 ErrorReason::RegistrationClosed
                 | ErrorReason::OriginIdChangeNotAllowed
                 | ErrorReason::NotifyDisabled
                 | ErrorReason::PaymentDisabled
-                | ErrorReason::PlanNotPurchasable,
+                | ErrorReason::PlanNotPurchasable
+                | ErrorReason::OfflineDisabled
+                | ErrorReason::OfflineContentBlocked,
             ) => (ApplicationErrorCode::Unsupported, false),
             Some(ErrorReason::MailNotConfigured) => (ApplicationErrorCode::Unavailable, false),
             Some(
                 ErrorReason::CloudUnreachable
                 | ErrorReason::TargetDeviceOffline
-                | ErrorReason::PaymentGatewayFailed,
+                | ErrorReason::PaymentGatewayFailed
+                | ErrorReason::OfflineDeliveryUnavailable,
             ) => (ApplicationErrorCode::Unavailable, true),
             _ => {
                 let code = match (self.status, self.code.as_deref()) {
@@ -3328,6 +3342,48 @@ mod tests {
                 409,
                 "theme_too_similar",
                 ErrorReason::CloudThemeTooSimilar,
+                ApplicationErrorCode::Conflict,
+            ),
+            (
+                403,
+                "offline_disabled",
+                ErrorReason::OfflineDisabled,
+                ApplicationErrorCode::Unsupported,
+            ),
+            (
+                403,
+                "offline_quota_exceeded",
+                ErrorReason::OfflineQuotaExceeded,
+                ApplicationErrorCode::Conflict,
+            ),
+            (
+                422,
+                "offline_source_invalid",
+                ErrorReason::OfflineSourceInvalid,
+                ApplicationErrorCode::InvalidArgument,
+            ),
+            (
+                422,
+                "offline_source_unsupported",
+                ErrorReason::OfflineSourceUnsupported,
+                ApplicationErrorCode::InvalidArgument,
+            ),
+            (
+                503,
+                "offline_delivery_unavailable",
+                ErrorReason::OfflineDeliveryUnavailable,
+                ApplicationErrorCode::Unavailable,
+            ),
+            (
+                403,
+                "offline_content_blocked",
+                ErrorReason::OfflineContentBlocked,
+                ApplicationErrorCode::Unsupported,
+            ),
+            (
+                409,
+                "offline_not_ready",
+                ErrorReason::OfflineNotReady,
                 ApplicationErrorCode::Conflict,
             ),
         ];

@@ -158,6 +158,7 @@ pub enum ActorOperation {
     ChangeTaskUrl {
         task_id: String,
         url: String,
+        audio_url: Option<String>,
     },
     SetTaskSegments {
         task_id: String,
@@ -351,6 +352,8 @@ pub enum ActorOperation {
         user_agent: String,
         extra_headers: HashMap<String, String>,
     },
+    #[cfg(feature = "plugins")]
+    ResolveSource(fluxdown_engine::plugin::resolve_source::SourceResolveRequest),
     RssCreate {
         source: Box<RssSourceInfo>,
     },
@@ -416,6 +419,8 @@ pub enum ActorResult {
     GatewayMigration(fluxdown_protocol::GatewayMigrationExport),
     #[cfg(feature = "plugins")]
     ResolvePreview(ResolvePreviewOutcome),
+    #[cfg(feature = "plugins")]
+    ResolveSource(fluxdown_engine::plugin::resolve_source::SourceResolveOutcome),
     RssValidation(Box<RssValidateOutcome>),
     LinkProbe(fluxdown_protocol::LinkProbeResult),
     NetMeasure(fluxdown_protocol::NetMeasureResultDto),
@@ -946,6 +951,19 @@ async fn dispatch_operation(
                         }
                         _ => tracing::debug!("resolve preview caller disconnected before result"),
                     }
+                }
+            });
+        }
+        #[cfg(feature = "plugins")]
+        ActorOperation::ResolveSource(request) => {
+            let receiver = engine.manager.spawn_resolve_source(request);
+            tokio::spawn(async move {
+                let result = receiver
+                    .await
+                    .map(ActorResult::ResolveSource)
+                    .map_err(|_| ActorError::Operation("resolve source worker dropped".to_owned()));
+                if ack.send(result).is_err() {
+                    tracing::debug!("resolve source caller disconnected before result");
                 }
             });
         }
@@ -1821,9 +1839,13 @@ async fn execute_operation(
                 "file-clear-pending" => ActorError::TaskFileClearPending,
                 _ => ActorError::Operation(error),
             })?,
-        ActorOperation::ChangeTaskUrl { task_id, url } => engine
+        ActorOperation::ChangeTaskUrl {
+            task_id,
+            url,
+            audio_url,
+        } => engine
             .manager
-            .change_task_url(&task_id, &url)
+            .change_task_url(&task_id, &url, audio_url.as_deref())
             .await
             .map_err(ActorError::Operation)?,
         ActorOperation::SetTaskSegments { task_id, segments } => {
@@ -2130,6 +2152,22 @@ async fn execute_operation(
         }
         ActorOperation::CreateGroup { spec } => {
             let mut spec = *spec;
+            // 成员直链与单建任务同一道协议闸门：落库前整组拒绝，不留下半个组。
+            for url in spec
+                .items
+                .iter()
+                .map(|item| item.url.as_str())
+                .filter(|url| !url.is_empty())
+            {
+                if engine.manager.rejects_new_bt_task(url, &[]) {
+                    return Err(ActorError::InvalidArgument(BT_DISABLED_MESSAGE.to_owned()));
+                }
+                if rejects_unsupported_protocol(url) {
+                    return Err(ActorError::InvalidArgument(
+                        UNSUPPORTED_PROTOCOL_MESSAGE.to_owned(),
+                    ));
+                }
+            }
             spec.queue_id = resolve_queue_id(&engine.db, spec.queue_id).await?;
             let created = engine
                 .manager
@@ -2148,6 +2186,8 @@ async fn execute_operation(
         }
         #[cfg(feature = "plugins")]
         ActorOperation::ResolvePreview { .. } => unreachable!("handled off actor"),
+        #[cfg(feature = "plugins")]
+        ActorOperation::ResolveSource(_) => unreachable!("handled off actor"),
         ActorOperation::RssListSources => {
             engine.manager.rss.load().await;
             return Ok(ActorResult::RssSources(
