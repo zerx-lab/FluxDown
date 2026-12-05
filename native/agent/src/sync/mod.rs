@@ -280,9 +280,17 @@ impl SyncService {
         Ok(status)
     }
 
+    /// 同步主循环与两个观察循环同在调用方的任务里：返回时三者都已结束，不留游离任务继续持有
+    /// 状态存储（嵌入式宿主关停后要靠它释放 agent 数据目录锁）。
     pub async fn run(self: Arc<Self>, cancel: CancellationToken) {
-        tokio::spawn(self.clone().observe_daemon(cancel.clone()));
-        tokio::spawn(self.clone().watch_peer_versions(cancel.clone()));
+        tokio::join!(
+            self.clone().observe_daemon(cancel.clone()),
+            self.clone().watch_peer_versions(cancel.clone()),
+            self.sync_loop(cancel),
+        );
+    }
+
+    async fn sync_loop(self: Arc<Self>, cancel: CancellationToken) {
         let mut retry_attempt = 0_usize;
         let (mut session_events, _) = self.events.subscribe_and_snapshot();
         loop {
