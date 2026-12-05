@@ -1017,10 +1017,13 @@ async fn run_coord(
     Result<(), fluxdown_engine::downloader::DownloadError>,
     std::path::PathBuf,
 ) {
-    run_coord_opts(work_dir, task_id, url, total, segments, etag, cancel, false).await
+    let (result, dest, _) =
+        run_coord_opts(work_dir, task_id, url, total, segments, etag, cancel, false).await;
+    (result, dest)
 }
 
 /// 同 [`run_coord`]，`allow_uncap` = Auto 默认档（允许 hint / 任务内解封抬高天花板）。
+/// 返回数据库句柄，供需要立即释放磁盘资源的用例显式关闭。
 #[allow(clippy::too_many_arguments)]
 async fn run_coord_opts(
     work_dir: &Path,
@@ -1034,6 +1037,7 @@ async fn run_coord_opts(
 ) -> (
     Result<(), fluxdown_engine::downloader::DownloadError>,
     std::path::PathBuf,
+    Db,
 ) {
     let dest = work_dir.join(format!("{task_id}.bin"));
     let client = test_client();
@@ -1087,7 +1091,7 @@ async fn run_coord_opts(
     drop(tx);
 
     dh.await.expect("test background task must not panic");
-    (res.map(|_| ()), dest)
+    (res.map(|_| ()), dest, db)
 }
 
 /// 一次性签名 CDN 可能在看见 `If-Range` 时立即作废 URL，403 后再降级已经太晚。
@@ -1815,9 +1819,9 @@ async fn automatic_connection_recovery_does_not_retry_unproven_forbidden() {
     st.max_range_len = Some(1);
     let st = Arc::new(st);
     let server = start_server(st.clone()).await;
-    let (result, _) = tokio::time::timeout(
+    let (result, _, db) = tokio::time::timeout(
         std::time::Duration::from_secs(4),
-        run_coord(
+        run_coord_opts(
             &work_dir,
             "forbidden",
             &server.url("/file"),
@@ -1825,6 +1829,7 @@ async fn automatic_connection_recovery_does_not_retry_unproven_forbidden() {
             16,
             "\"etag-forbidden\"",
             &CancellationToken::new(),
+            false,
         ),
     )
     .await
@@ -1832,6 +1837,7 @@ async fn automatic_connection_recovery_does_not_retry_unproven_forbidden() {
     assert!(result.is_err());
     assert_eq!(st.rejected_range_count.load(Ordering::SeqCst), 1);
     drop(server);
+    db.close().await;
     tokio::fs::remove_dir_all(work_dir).await.unwrap();
 }
 
@@ -1857,7 +1863,7 @@ async fn uncap_overshoot_rejection_reverts_without_learning_cap() {
     let host_key = server.addr.to_string();
 
     let cancel = CancellationToken::new();
-    let (res, dest) = run_coord_opts(
+    let (res, dest, _) = run_coord_opts(
         &work_dir,
         "task-overshoot",
         &url,
