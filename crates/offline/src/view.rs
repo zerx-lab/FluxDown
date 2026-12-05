@@ -134,6 +134,8 @@ pub struct OfflineView {
     pub(crate) filter: TaskFilter,
     pub(crate) layout: Layout,
     pub(crate) refreshing: bool,
+    /// 最近一次发起刷新的时刻（窗口重新可见时据此决定要不要立即补刷）。
+    last_refresh: Option<Instant>,
     pub(crate) loading_more: bool,
     polling: bool,
     /// 渲染用的当前时间（进入页面、每次刷新与本地重绘时更新，不在渲染里取，保证一帧内一致）。
@@ -200,8 +202,7 @@ impl OfflineView {
         let this = cx.weak_entity();
         let visibility = window.observe_window_visibility(move |visibility, _, cx| {
             let Ok(()) = this.update(cx, |this, cx| {
-                this.window_visible = visibility.is_visible();
-                this.sync_timers(cx);
+                this.visibility_changed(visibility.is_visible(), cx);
             }) else {
                 // 视图已释放，观察随之失效。
                 return;
@@ -223,6 +224,7 @@ impl OfflineView {
             filter: TaskFilter::default(),
             layout: Layout::default(),
             refreshing: false,
+            last_refresh: None,
             loading_more: false,
             polling: false,
             now: local_now(),
@@ -362,6 +364,23 @@ impl OfflineView {
         self.sync_timers(cx);
     }
 
+    /// 窗口可见性变化。轮询在窗口不可见（最小化、被其他窗口完全遮挡）时停下，列表停在旧数据上；
+    /// 重新可见时先立即补一次刷新再恢复轮询，不让用户对着过期状态等一个轮询间隔。距上次刷新
+    /// 不足一个轮询间隔时不补，避免遮挡状态来回切换时连发请求。
+    fn visibility_changed(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let shown = visible && !self.window_visible;
+        self.window_visible = visible;
+        if shown
+            && self.poll_wanted(cx)
+            && self
+                .last_refresh
+                .is_none_or(|at| at.elapsed() >= POLL_INTERVAL)
+        {
+            self.start_refresh(Refresh::Poll, cx);
+        }
+        self.sync_timers(cx);
+    }
+
     /// 刷新渲染用的时间。
     fn touch_clock(&mut self) {
         self.now = local_now();
@@ -379,6 +398,7 @@ impl OfflineView {
             return;
         }
         self.refreshing = true;
+        self.last_refresh = Some(Instant::now());
         self.touch_clock();
         let epoch = self.account_epoch;
         let port = Arc::clone(&self.port);
