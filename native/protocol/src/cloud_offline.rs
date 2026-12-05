@@ -177,6 +177,17 @@ pub struct OfflineQuotaDto {
     /// 同时进行（排队 + 处理中）的任务数上限。
     #[serde(default)]
     pub max_concurrent: u32,
+    /// 每月取回额度（UTC+08:00 自然月）；`0` = 当前套餐不能取回。
+    #[serde(default)]
+    pub delivery_monthly_bytes: u64,
+    /// 本月已取回：每个文件当月第一次取回时按体积计一次，删除任务不退还；跨过额度的那个文件
+    /// 照常给，所以可能超过额度。
+    #[serde(default)]
+    pub delivery_used_bytes: u64,
+    /// 下一次月额度重置时刻（RFC 3339）。云端没有提供每月取回额度（旧版服务端）时为空，
+    /// 客户端据此不显示取回额度。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_resets_at: Option<String>,
 }
 
 /// `agent.offline.list` 参数。

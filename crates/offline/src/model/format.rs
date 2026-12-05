@@ -26,13 +26,14 @@ pub(crate) fn fraction(done: u64, total: u64) -> Option<f32> {
     Some((done.min(total) as f64 / total as f64) as f32)
 }
 
-/// 额度卡的展示数据。
+/// 额度指示的展示数据（云端空间 / 本月取回共用）。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct QuotaUsage {
     pub(crate) used: String,
     pub(crate) total: String,
     pub(crate) fraction: f32,
-    /// 已用超过总额度（降套餐后可能出现）。
+    /// 额度已经不够用：空间是已用超过总额度（降套餐后可能出现）；取回是已取回达到额度
+    /// （不能再取回新文件，额度为 0 时同样如此）。
     pub(crate) over: bool,
 }
 
@@ -47,6 +48,19 @@ pub(crate) fn quota_usage(quota: &OfflineQuotaDto) -> QuotaUsage {
         fraction,
         over,
     }
+}
+
+/// 本月取回的展示数据；云端没有提供每月取回额度（旧版服务端，`delivery_resets_at` 为空）时为 `None`。
+pub(crate) fn delivery_usage(quota: &OfflineQuotaDto) -> Option<QuotaUsage> {
+    quota.delivery_resets_at.as_ref()?;
+    let (used, total) = (quota.delivery_used_bytes, quota.delivery_monthly_bytes);
+    Some(QuotaUsage {
+        used: size_text(used),
+        total: size_text(total),
+        // 额度为 0（套餐不含取回）：进度条满格。
+        fraction: fraction(used, total).unwrap_or(1.),
+        over: used >= total,
+    })
 }
 
 /// 任务行里的体积文本。
@@ -313,6 +327,7 @@ mod tests {
             used_bytes: used,
             retention_days: 7,
             max_concurrent: 2,
+            ..OfflineQuotaDto::default()
         };
         let usage = quota_usage(&quota(0, 0));
         assert_eq!((usage.fraction, usage.over), (0., false));
@@ -324,6 +339,33 @@ mod tests {
         assert_eq!(usage.used, "1.0 GB");
         let usage = quota_usage(&quota(5 * GB, 4 * GB));
         assert_eq!((usage.fraction, usage.over), (1., true));
+    }
+
+    #[test]
+    fn delivery_usage_is_hidden_for_old_clouds_and_exhausted_at_the_allowance() {
+        let quota = |used, total, resets: Option<&str>| OfflineQuotaDto {
+            signed_in: true,
+            enabled: true,
+            delivery_used_bytes: used,
+            delivery_monthly_bytes: total,
+            delivery_resets_at: resets.map(str::to_owned),
+            ..OfflineQuotaDto::default()
+        };
+        let resets = Some("2026-12-31T16:00:00Z");
+        // 旧版云端没给重置时间：不显示（不能把缺省的 0 当成「不含取回」）。
+        assert_eq!(delivery_usage(&quota(0, 0, None)), None);
+        let usage = delivery_usage(&quota(GB, 4 * GB, resets)).unwrap();
+        assert_eq!((usage.fraction, usage.over), (0.25, false));
+        // 刚好用到额度就不能再取回新文件。
+        let usage = delivery_usage(&quota(4 * GB, 4 * GB, resets)).unwrap();
+        assert_eq!((usage.fraction, usage.over), (1., true));
+        // 跨过额度的那个文件照常给：已取回可以超过额度。
+        let usage = delivery_usage(&quota(5 * GB, 4 * GB, resets)).unwrap();
+        assert_eq!((usage.fraction, usage.over), (1., true));
+        // 套餐不含取回：满格、用完。
+        let usage = delivery_usage(&quota(0, 0, resets)).unwrap();
+        assert_eq!((usage.fraction, usage.over), (1., true));
+        assert_eq!(usage.total, "0 B");
     }
 
     #[test]

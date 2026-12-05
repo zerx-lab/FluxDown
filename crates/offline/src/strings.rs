@@ -23,6 +23,13 @@ keys! {
     QUOTA_RETENTION = "offlineQuotaRetention",
     QUOTA_CONCURRENT = "offlineQuotaConcurrent",
     QUOTA_NEAR_FULL = "offlineQuotaNearFull",
+    // 本月取回指示
+    DELIVERY_TITLE = "offlineDeliveryTitle",
+    DELIVERY_COMPACT = "offlineDeliveryCompact",
+    DELIVERY_RULE = "offlineDeliveryRule",
+    DELIVERY_RESETS = "offlineDeliveryResets",
+    DELIVERY_EXHAUSTED = "offlineDeliveryExhausted",
+    DELIVERY_NONE = "offlineDeliveryNone",
     SIGNED_OUT_TITLE = "offlineSignedOutTitle",
     SIGNED_OUT_BODY = "offlineSignedOutBody",
     SIGN_IN = "offlineSignIn",
@@ -152,6 +159,7 @@ keys! {
     ERROR_NOT_READY = "offlineErrorNotReady",
     ERROR_NOT_FOUND = "offlineErrorNotFound",
     ERROR_SOURCE_UNSUPPORTED = "offlineErrorSourceUnsupported",
+    ERROR_DELIVERY_DAILY_EXCEEDED = "offlineErrorDeliveryDailyExceeded",
 }
 
 /// 提交快捷键的显示名（填进 `offlineInputHint` 的 `{shortcut}`）。

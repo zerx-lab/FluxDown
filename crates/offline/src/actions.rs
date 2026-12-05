@@ -563,6 +563,8 @@ impl OfflineView {
     ) -> Result<(), &'static str> {
         match result {
             Ok(result) => {
+                // 本月取回按文件首次取回计量：成功或部分失败都可能变了，失败也可能是额度用完。
+                self.refresh_quota(cx);
                 let summary = fetch::fetch_summary(&result);
                 if summary.all_failed() {
                     return Err(summary.failure_key().unwrap_or(strings::ACTION_FAILED));
@@ -579,6 +581,8 @@ impl OfflineView {
                     self.list_changed(cx);
                 } else if errors::is_signed_out(&error) || errors::is_disabled(&error) {
                     self.apply_failure(&error, Refresh::Poll, cx);
+                } else if errors::is_delivery_exhausted(&error) {
+                    self.refresh_quota(cx);
                 }
                 cx.notify();
                 Err(errors::error_key(&error))

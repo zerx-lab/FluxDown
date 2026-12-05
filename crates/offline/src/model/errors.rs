@@ -21,6 +21,8 @@ pub(crate) fn reason_key(reason: ErrorReason) -> Option<&'static str> {
         ErrorReason::OfflineDeliveryUnavailable => strings::ERROR_DELIVERY_UNAVAILABLE,
         ErrorReason::OfflineContentBlocked => strings::ERROR_CONTENT_BLOCKED,
         ErrorReason::OfflineNotReady => strings::ERROR_NOT_READY,
+        ErrorReason::OfflineDeliveryMonthlyExceeded => strings::DELIVERY_EXHAUSTED,
+        ErrorReason::OfflineDeliveryDailyExceeded => strings::ERROR_DELIVERY_DAILY_EXCEEDED,
         _ => return None,
     })
 }
@@ -45,6 +47,16 @@ pub(crate) fn is_signed_out(error: &RpcErrorData) -> bool {
 /// 当前套餐未开通：页面改显示「查看套餐」提示。
 pub(crate) fn is_disabled(error: &RpcErrorData) -> bool {
     error.reason == Some(ErrorReason::OfflineDisabled)
+}
+
+/// 取回额度用完（本月额度或每日上限）：额度指示需要刷新。
+pub(crate) fn is_delivery_exhausted(error: &RpcErrorData) -> bool {
+    matches!(
+        error.reason,
+        Some(
+            ErrorReason::OfflineDeliveryMonthlyExceeded | ErrorReason::OfflineDeliveryDailyExceeded
+        )
+    )
 }
 
 /// 批量新建时遇到这类失败就不再继续：后面的来源只会同样失败（或加重限流）。

@@ -126,6 +126,13 @@ pub(super) struct CloudQuota {
     pub retention_days: i64,
     #[serde(default)]
     pub max_concurrent: i64,
+    #[serde(default)]
+    pub delivery_monthly_bytes: i64,
+    #[serde(default)]
+    pub delivery_used_bytes: i64,
+    /// 旧版服务端没有每月取回额度：缺省为空。
+    #[serde(default)]
+    pub delivery_resets_at: Option<String>,
 }
 
 /// `GET tasks/{id}/url` 响应。签名地址与密钥头都是下载凭据：刻意不实现 `Debug`，不进日志，
@@ -151,6 +158,9 @@ pub(super) fn quota_dto(quota: CloudQuota) -> OfflineQuotaDto {
         used_bytes: u64::try_from(quota.used_bytes).unwrap_or(0),
         retention_days: u32::try_from(quota.retention_days).unwrap_or(0),
         max_concurrent: u32::try_from(quota.max_concurrent).unwrap_or(0),
+        delivery_monthly_bytes: u64::try_from(quota.delivery_monthly_bytes).unwrap_or(0),
+        delivery_used_bytes: u64::try_from(quota.delivery_used_bytes).unwrap_or(0),
+        delivery_resets_at: quota.delivery_resets_at,
     }
 }
 

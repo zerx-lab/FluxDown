@@ -95,6 +95,12 @@ export interface OfflineQuotaDto {
   retentionDays?: number;
   /** 同时进行（排队 + 处理中）的任务数上限。 */
   maxConcurrent?: number;
+  /** 每月取回额度（UTC+08:00 自然月）；0 = 当前套餐不能取回。 */
+  deliveryMonthlyBytes?: number;
+  /** 本月已取回：每个文件当月第一次取回时按体积计一次；跨过额度的那个文件照常给，可能超过额度。 */
+  deliveryUsedBytes?: number;
+  /** 下一次月额度重置时刻（RFC 3339）；旧版云端不提供每月取回额度时缺省。 */
+  deliveryResetsAt?: string;
 }
 
 export interface OfflineListParams {

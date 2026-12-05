@@ -1607,6 +1607,12 @@ impl CloudError {
             Some("theme_too_similar") => Some(ErrorReason::CloudThemeTooSimilar),
             Some("offline_disabled") => Some(ErrorReason::OfflineDisabled),
             Some("offline_quota_exceeded") => Some(ErrorReason::OfflineQuotaExceeded),
+            Some("offline_delivery_monthly_exceeded") => {
+                Some(ErrorReason::OfflineDeliveryMonthlyExceeded)
+            }
+            Some("offline_delivery_daily_exceeded") => {
+                Some(ErrorReason::OfflineDeliveryDailyExceeded)
+            }
             Some("offline_source_invalid") => Some(ErrorReason::OfflineSourceInvalid),
             Some("offline_source_unsupported") => Some(ErrorReason::OfflineSourceUnsupported),
             Some("offline_delivery_unavailable") => Some(ErrorReason::OfflineDeliveryUnavailable),
@@ -1665,6 +1671,8 @@ impl CloudError {
                 | ErrorReason::CloudThemeNameTaken
                 | ErrorReason::CloudThemeTooSimilar
                 | ErrorReason::OfflineQuotaExceeded
+                | ErrorReason::OfflineDeliveryMonthlyExceeded
+                | ErrorReason::OfflineDeliveryDailyExceeded
                 | ErrorReason::OfflineNotReady,
             ) => (ApplicationErrorCode::Conflict, false),
             Some(
@@ -3367,6 +3375,18 @@ mod tests {
                 "offline_source_unsupported",
                 ErrorReason::OfflineSourceUnsupported,
                 ApplicationErrorCode::InvalidArgument,
+            ),
+            (
+                403,
+                "offline_delivery_monthly_exceeded",
+                ErrorReason::OfflineDeliveryMonthlyExceeded,
+                ApplicationErrorCode::Conflict,
+            ),
+            (
+                403,
+                "offline_delivery_daily_exceeded",
+                ErrorReason::OfflineDeliveryDailyExceeded,
+                ApplicationErrorCode::Conflict,
             ),
             (
                 503,

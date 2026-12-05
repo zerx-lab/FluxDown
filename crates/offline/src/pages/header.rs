@@ -1,4 +1,4 @@
-//! 页头:标题 + 一行说明,右侧紧凑额度指示、刷新、「新建任务」;以及连接中断提示条。
+//! 页头:标题 + 一行说明,右侧紧凑额度指示(云端空间、本月取回)、刷新、「新建任务」;以及连接中断提示条。
 
 use fluxdown_ui_components::{
     ButtonVariant, ControlExt as _, FluxIcon, loading_icon_button, tabular_numbers, tooltip_view,
@@ -15,7 +15,7 @@ use gpui_component::{
 };
 
 use crate::{
-    model::format::{QuotaUsage, quota_usage},
+    model::format::{QuotaUsage, delivery_usage, quota_usage, short_datetime},
     strings,
     view::{Gate, OfflineView},
 };
@@ -90,6 +90,7 @@ impl OfflineView {
                     .items_center()
                     .gap(tokens.spacing.sm)
                     .children(ready.then(|| self.render_quota(cx)).flatten())
+                    .children(ready.then(|| self.render_delivery(cx)).flatten())
                     .child(refresh)
                     .children(ready.then_some(new_task)),
             )
@@ -118,21 +119,7 @@ impl OfflineView {
     fn render_quota(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let quota = self.quota.as_ref()?;
         let usage = quota_usage(quota);
-        let theme = active_theme(cx);
-        let tokens = theme.tokens().clone();
-        let ext = theme.extended().clone();
-        let caption = ext.caption;
         let near_full = usage.over || usage.fraction >= QUOTA_WARN_FRACTION;
-        let tone = if near_full {
-            ext.colors.warning
-        } else {
-            tokens.colors.muted_foreground
-        };
-        let fill = if near_full {
-            ext.colors.warning
-        } else {
-            ext.colors.progress_fill
-        };
         let text = self.with(
             strings::QUOTA_COMPACT,
             &[("used", &usage.used), ("total", &usage.total)],
@@ -157,65 +144,112 @@ impl OfflineView {
         if near_full {
             tip.push(self.t(strings::QUOTA_NEAR_FULL, cx));
         }
-        let tip = SharedString::from(
-            tip.iter()
-                .map(SharedString::as_ref)
-                .collect::<Vec<&str>>()
-                .join("\n"),
+        Some(quota_chip(
+            "offline-quota",
+            FluxIcon::Cloud,
+            text,
+            &usage,
+            near_full,
+            &tip,
+            cx,
+        ))
+    }
+
+    /// 本月取回指示:下载图标 + 「本月取回 已用 / 额度」+ 细进度条;悬停显示计量口径与重置时间。
+    /// 云端没有提供每月取回额度(旧版服务端)时不显示。
+    fn render_delivery(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let quota = self.quota.as_ref()?;
+        let usage = delivery_usage(quota)?;
+        let near_full = usage.over || usage.fraction >= QUOTA_WARN_FRACTION;
+        let text = self.with(
+            strings::DELIVERY_COMPACT,
+            &[("used", &usage.used), ("total", &usage.total)],
+            cx,
         );
-        Some(
-            h_flex()
-                .id("offline-quota")
-                .flex_none()
-                .items_center()
-                .gap(tokens.spacing.xs)
-                .px(tokens.spacing.xs)
-                .child(
-                    Icon::new(FluxIcon::Cloud)
-                        .size(ext.icon.md)
-                        .text_color(tone),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(caption.size)
-                        .line_height(caption.line_height)
-                        .font_features(tabular_numbers())
-                        .text_color(tone)
-                        .child(text),
-                )
-                .child(quota_bar(
-                    &usage,
-                    fill,
-                    theme.text_extent(QUOTA_BAR_WIDTH),
-                    cx,
-                ))
-                .tooltip(move |window, cx| tooltip_view(tip.clone(), window, cx))
-                .into_any_element(),
-        )
+        let mut tip: Vec<SharedString> = Vec::with_capacity(4);
+        tip.push(self.t(strings::DELIVERY_TITLE, cx));
+        tip.push(self.t(strings::DELIVERY_RULE, cx));
+        if let Some(at) = quota
+            .delivery_resets_at
+            .as_deref()
+            .and_then(|raw| short_datetime(raw, &self.now))
+        {
+            tip.push(self.with(strings::DELIVERY_RESETS, &[("at", &at)], cx));
+        }
+        if quota.delivery_monthly_bytes == 0 {
+            tip.push(self.t(strings::DELIVERY_NONE, cx));
+        } else if usage.over {
+            tip.push(self.t(strings::DELIVERY_EXHAUSTED, cx));
+        }
+        Some(quota_chip(
+            "offline-delivery",
+            FluxIcon::Download,
+            text,
+            &usage,
+            near_full,
+            &tip,
+            cx,
+        ))
     }
 }
 
-fn quota_bar(
+/// 紧凑额度指示的公共外观:图标 + 文字 + 细进度条,悬停逐行显示 `tip`;`warn` 时整体用警示色。
+fn quota_chip(
+    id: &'static str,
+    icon: FluxIcon,
+    text: SharedString,
     usage: &QuotaUsage,
-    fill: gpui::Hsla,
-    width: gpui::Pixels,
+    warn: bool,
+    tip: &[SharedString],
     cx: &gpui::App,
 ) -> AnyElement {
     let theme = active_theme(cx);
-    div()
+    let tokens = theme.tokens();
+    let ext = theme.extended();
+    let caption = ext.caption;
+    let (tone, fill) = if warn {
+        (ext.colors.warning, ext.colors.warning)
+    } else {
+        (tokens.colors.muted_foreground, ext.colors.progress_fill)
+    };
+    let tip = SharedString::from(
+        tip.iter()
+            .map(SharedString::as_ref)
+            .collect::<Vec<&str>>()
+            .join("\n"),
+    );
+    h_flex()
+        .id(id)
         .flex_none()
-        .w(width)
-        .h(px(QUOTA_BAR_HEIGHT))
-        .rounded_full()
-        .overflow_hidden()
-        .bg(theme.extended().colors.progress_track)
+        .items_center()
+        .gap(tokens.spacing.xs)
+        .px(tokens.spacing.xs)
+        .child(Icon::new(icon).size(ext.icon.md).text_color(tone))
         .child(
             div()
-                .h_full()
-                .w(relative(usage.fraction.clamp(0., 1.)))
-                .rounded_full()
-                .bg(fill),
+                .flex_none()
+                .text_size(caption.size)
+                .line_height(caption.line_height)
+                .font_features(tabular_numbers())
+                .text_color(tone)
+                .child(text),
         )
+        .child(
+            div()
+                .flex_none()
+                .w(theme.text_extent(QUOTA_BAR_WIDTH))
+                .h(px(QUOTA_BAR_HEIGHT))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(ext.colors.progress_track)
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(usage.fraction.clamp(0., 1.)))
+                        .rounded_full()
+                        .bg(fill),
+                ),
+        )
+        .tooltip(move |window, cx| tooltip_view(tip.clone(), window, cx))
         .into_any_element()
 }
