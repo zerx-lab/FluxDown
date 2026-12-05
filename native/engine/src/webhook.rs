@@ -652,7 +652,7 @@ fn ntfy_endpoint(url: &str) -> (String, String) {
 /// - 其余（Turbo `SCT...` 等）：路由到 `https://sctapi.ftqq.com/<sendkey>.send`。
 ///
 /// 错误消息绝不回显原始 SendKey 或含密钥的 URL。
-pub fn resolve_serverchan_sendkey(raw_key: &str) -> Result<String, String> {
+fn resolve_serverchan_sendkey(raw_key: &str) -> Result<String, String> {
     let sendkey = raw_key.trim();
     if sendkey.is_empty() {
         return Err("ServerChan SendKey is required".to_string());
@@ -1787,7 +1787,7 @@ impl Inner {
                     let text = resp.text().await.unwrap_or_default();
                     record.response_body = truncate(&text, MAX_LOG_BODY);
                     if status.is_success() {
-                        // HTTP 200 但平台业务码失败（wecom / feishu / dingtalk）：配置或关键词
+                        // HTTP 200 但平台业务码失败（wecom / feishu / dingtalk / serverchan）：配置或关键词
                         // 错误，重试无益——记为失败、错误文本进投递日志、不重试。
                         if let Some(error) = preset.business_error(&text) {
                             record.error = error;
@@ -3266,90 +3266,40 @@ mod tests {
         }
     }
 
+    /// 自定义 / 反代地址在 Server酱预设下原样投递（SendKey 大小写不变），载荷为 JSON。
     #[tokio::test]
-    async fn serverchan_delivery_posts_json_payload_and_preserves_sendkey_case() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let captured: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
-        let captured_c = captured.clone();
-        std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                use std::io::Read as _;
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 4096];
-                while let Ok(n) = stream.read(&mut tmp) {
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&tmp[..n]);
-                    let s = String::from_utf8_lossy(&buf);
-                    if let Some((head, body)) = s.split_once("\r\n\r\n") {
-                        let content_len = head
-                            .lines()
-                            .find_map(|line| {
-                                let (k, v) = line.split_once(':')?;
-                                k.eq_ignore_ascii_case("content-length")
-                                    .then(|| v.trim().parse::<usize>().ok())
-                                    .flatten()
-                            })
-                            .unwrap_or(0);
-                        if body.len() >= content_len {
-                            break;
-                        }
-                    }
-                }
-                if let Ok(mut slot) = captured_c.lock() {
-                    *slot = Some(String::from_utf8_lossy(&buf).into_owned());
-                }
-                let resp_body = r#"{"code":0,"message":"","data":{"pushid":"42"}}"#;
-                let _ = stream.write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                        resp_body.len()
-                    )
-                    .as_bytes(),
-                );
-                let _ = stream.flush();
-            }
-        });
-
-        let sendkey = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx";
-        let resolved = resolve_serverchan_sendkey(sendkey).unwrap();
-        let parsed = url::Url::parse(&resolved).unwrap();
-        assert_eq!(parsed.host_str(), Some("12345.max.ft07.com"));
-        assert_eq!(parsed.path(), "/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send");
-
-        // 用解析出的精确路径打到本地 mock HTTP 服务器，验证真实 POST 请求行、头与 JSON 载荷。
-        let d = dispatcher();
-        let record = d
+    async fn serverchan_reverse_proxy_url_is_posted_verbatim_with_json_payload() {
+        let server = spawn_mock_body(
+            "HTTP/1.1 200 OK",
+            r#"{"code":0,"message":"","data":{"pushid":"42"}}"#,
+        );
+        let url = format!(
+            "http://{}/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send",
+            server.addr
+        );
+        let record = dispatcher()
             .test_endpoint(EndpointSpec {
-                id: "sc-max".to_string(),
-                name: "ServerChan Max".to_string(),
+                id: "sc-proxy".to_string(),
                 preset: "serverchan".to_string(),
-                url: format!("http://{addr}{}", parsed.path()),
+                url: url.clone(),
                 allow_http: true,
                 ..Default::default()
             })
             .await;
 
         assert!(record.success, "delivery error: {}", record.error);
-        assert_eq!(record.status_code, 200);
         assert_eq!(record.attempts, 1);
-
-        let raw_req = captured.lock().unwrap().clone().expect("captured request");
-        let (head, body) = raw_req.split_once("\r\n\r\n").expect("http framing");
-        let request_line = head.lines().next().unwrap_or_default();
-        assert_eq!(
-            request_line,
-            "POST /scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send HTTP/1.1"
-        );
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(record.url, url);
         assert!(
-            head.to_ascii_lowercase()
-                .contains("content-type: application/json"),
-            "missing JSON Content-Type: {head}"
+            record
+                .request_headers
+                .contains("Content-Type: application/json"),
+            "{}",
+            record.request_headers
         );
-        let payload: serde_json::Value = serde_json::from_str(body).expect("json body");
+        let payload: serde_json::Value =
+            serde_json::from_str(&record.request_body).expect("json body");
         assert_eq!(payload["title"], "Download completed");
         assert!(
             payload["desp"]

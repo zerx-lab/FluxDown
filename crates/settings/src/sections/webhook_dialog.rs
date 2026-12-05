@@ -233,6 +233,8 @@ pub(crate) fn resolve_serverchan_url(raw: &str) -> Option<String> {
     };
     let host_port = authority.split(['?', '#']).next().unwrap_or_default();
     let host = host_port
+        .rsplit_once('@')
+        .map_or(host_port, |(_, host)| host)
         .split(':')
         .next()
         .unwrap_or_default()
@@ -280,16 +282,8 @@ pub(crate) fn resolve_serverchan_url(raw: &str) -> Option<String> {
 }
 
 /// URL 内联校验错误的文案键；`None` = 通过。空 URL 由保存按钮禁用兜底。
-pub(crate) fn url_error_key(raw: &str, allow_http: bool) -> Option<&'static str> {
-    url_error_key_for_preset(raw, allow_http, "")
-}
-
-/// 按预设执行 URL 内联校验：`serverchan` 预设额外支持裸 SendKey 并拒绝非法 `scx-`/`sctp` 密钥。
-pub(crate) fn url_error_key_for_preset(
-    raw: &str,
-    allow_http: bool,
-    preset: &str,
-) -> Option<&'static str> {
+/// `serverchan` 预设额外接受裸 SendKey，并拒绝非法 `scx-` / `sctp` 密钥。
+pub(crate) fn url_error_key(raw: &str, allow_http: bool, preset: &str) -> Option<&'static str> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
@@ -600,7 +594,7 @@ impl WebhookDialog {
     }
 
     fn url_error(&self, cx: &App) -> Option<&'static str> {
-        url_error_key_for_preset(&self.url.read(cx).value(), self.allow_http, &self.preset)
+        url_error_key(&self.url.read(cx).value(), self.allow_http, &self.preset)
     }
 
     fn can_save(&self, cx: &App) -> bool {
@@ -1402,19 +1396,25 @@ mod tests {
 
     #[test]
     fn url_validation() {
-        assert_eq!(url_error_key("", false), None);
-        assert_eq!(url_error_key("https://ntfy.sh/topic", false), None);
+        assert_eq!(url_error_key("", false, ""), None);
+        assert_eq!(url_error_key("https://ntfy.sh/topic", false, ""), None);
         assert_eq!(
-            url_error_key("http://192.168.1.2:8123/api", false),
+            url_error_key("http://192.168.1.2:8123/api", false, ""),
             Some("webhookUrlWarnHttp")
         );
-        assert_eq!(url_error_key("http://192.168.1.2:8123/api", true), None);
-        assert_eq!(url_error_key("ftp://host", true), Some("webhookUrlInvalid"));
+        assert_eq!(url_error_key("http://192.168.1.2:8123/api", true, ""), None);
         assert_eq!(
-            url_error_key("https:///path", true),
+            url_error_key("ftp://host", true, ""),
             Some("webhookUrlInvalid")
         );
-        assert_eq!(url_error_key("not a url", true), Some("webhookUrlInvalid"));
+        assert_eq!(
+            url_error_key("https:///path", true, ""),
+            Some("webhookUrlInvalid")
+        );
+        assert_eq!(
+            url_error_key("not a url", true, ""),
+            Some("webhookUrlInvalid")
+        );
     }
 
     #[test]
@@ -1484,7 +1484,7 @@ mod tests {
         ] {
             assert_eq!(resolve_serverchan_url(bad), None, "{bad}");
             assert_eq!(
-                url_error_key_for_preset(bad, false, "serverchan"),
+                url_error_key(bad, false, "serverchan"),
                 Some("webhookUrlInvalid"),
                 "{bad}"
             );
@@ -1492,19 +1492,13 @@ mod tests {
 
         // 仅 serverchan 预设接受裸 SendKey，其余预设仍要求完整 http(s) URL。
         assert_eq!(
-            url_error_key_for_preset("scx-12345-AbCdEfGhIjKlMnOpQrStUvWx", false, "serverchan"),
+            url_error_key("scx-12345-AbCdEfGhIjKlMnOpQrStUvWx", false, "serverchan"),
             None
         );
+        assert_eq!(url_error_key("sctp12345tAbCdEf", false, "serverchan"), None);
+        assert_eq!(url_error_key("SCT12345TAbCdEf", false, "serverchan"), None);
         assert_eq!(
-            url_error_key_for_preset("sctp12345tAbCdEf", false, "serverchan"),
-            None
-        );
-        assert_eq!(
-            url_error_key_for_preset("SCT12345TAbCdEf", false, "serverchan"),
-            None
-        );
-        assert_eq!(
-            url_error_key_for_preset(
+            url_error_key(
                 "https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send",
                 false,
                 "serverchan"
@@ -1512,11 +1506,11 @@ mod tests {
             None
         );
         assert_eq!(
-            url_error_key_for_preset("not a url", false, "serverchan"),
+            url_error_key("not a url", false, "serverchan"),
             Some("webhookUrlInvalid")
         );
         assert_eq!(
-            url_error_key_for_preset("scx-12345-AbCdEfGhIjKlMnOpQrStUvWx", false, "custom"),
+            url_error_key("scx-12345-AbCdEfGhIjKlMnOpQrStUvWx", false, "custom"),
             Some("webhookUrlInvalid")
         );
     }
