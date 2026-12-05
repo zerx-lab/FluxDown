@@ -389,7 +389,14 @@ impl EndpointSpec {
 
 /// 端点配置校验。返回稳定英文 wire 消息，展示层按 locale 映射。
 pub fn validate_endpoint(spec: &EndpointSpec) -> Result<(), String> {
-    let url = spec.url.trim();
+    if spec.preset() == Preset::ServerChan {
+        serverchan_endpoint(&spec.url, spec.allow_http).map(|_| ())
+    } else {
+        validate_http_url(spec.url.trim(), spec.allow_http).map(|_| ())
+    }
+}
+
+fn validate_http_url(url: &str, allow_http: bool) -> Result<url::Url, String> {
     if url.is_empty() {
         return Err("webhook url is required".to_string());
     }
@@ -397,7 +404,7 @@ pub fn validate_endpoint(spec: &EndpointSpec) -> Result<(), String> {
     match parsed.scheme() {
         "https" => {}
         "http" => {
-            if !spec.allow_http {
+            if !allow_http {
                 return Err("plaintext http requires allowHttp".to_string());
             }
         }
@@ -406,7 +413,7 @@ pub fn validate_endpoint(spec: &EndpointSpec) -> Result<(), String> {
     if parsed.host_str().unwrap_or("").is_empty() {
         return Err("webhook url is invalid".to_string());
     }
-    Ok(())
+    Ok(parsed)
 }
 
 // ---------------------------------------------------------------------------
@@ -545,7 +552,7 @@ impl Preset {
             Preset::Ntfy => "https://ntfy.sh/<topic>",
             Preset::Gotify => "https://gotify.example.com/message?token=<token>",
             Preset::Bark => "https://api.day.app/<key>",
-            Preset::ServerChan => "https://sctapi.ftqq.com/<SendKey>.send",
+            Preset::ServerChan => "https://<uid>.max.ft07.com/<SendKey>.send",
             Preset::Wecom => "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<key>",
             Preset::Feishu => "https://open.feishu.cn/open-apis/bot/v2/hook/<id>",
             Preset::Dingtalk => "https://oapi.dingtalk.com/robot/send?access_token=<token>",
@@ -556,12 +563,14 @@ impl Preset {
         }
     }
 
-    /// 企业微信 / 飞书 / 钉钉的失败也回 HTTP 200，错误在响应体里：wecom / dingtalk 看
-    /// `errcode`，飞书看 `code`（旧版为 `StatusCode`）。非零即业务失败，返回带错误码与
-    /// 平台 `errmsg` / `msg` 的文本。响应体不是 JSON 或没有这些字段一律按成功处理
+    /// 企业微信 / 飞书 / 钉钉 / Server酱 的失败也可能回 HTTP 200，错误在响应体里：
+    /// wecom / dingtalk 看 `errcode`，飞书看 `code`（旧版为 `StatusCode`），
+    /// Server酱（Max / Server酱³ / Turbo）看 `code` 与 `message`。非零即业务失败，
+    /// 返回带错误码与平台提示的文本。响应体不是 JSON 或没有这些字段一律按成功处理
     /// （不猜测未知形态）；其余预设恒返回 `None`。
     fn business_error(self, body: &str) -> Option<String> {
         let (code_keys, msg_keys): (&[&str], &[&str]) = match self {
+            Preset::ServerChan => (&["code"], &["message", "info"]),
             Preset::Wecom | Preset::Dingtalk => (&["errcode"], &["errmsg"]),
             Preset::Feishu => (&["code", "StatusCode"], &["msg", "StatusMessage"]),
             _ => return None,
@@ -631,6 +640,126 @@ fn ntfy_endpoint(url: &str) -> (String, String) {
     parsed.set_path(&path);
     parsed.set_query(None);
     (parsed.to_string(), topic)
+}
+
+/// 按 Server酱官方 SDK（1.2.0）规则将 SendKey 解析为推送端点 URL：
+///
+/// - `scx-` 开头（严格区分大小写）：必须匹配 `^scx-([1-9][0-9]{0,19})-(.+)$`，
+///   路由到 `https://<uid>.max.ft07.com/<sendkey>.send`；非法格式直接报错，
+///   绝不静默回退 `sctapi.ftqq.com`；
+/// - `sctp` 开头（严格区分大小写）：必须匹配 `^sctp([0-9]+)t`，
+///   路由到 `https://<uid>.push.ft07.com/send/<sendkey>.send`；非法格式直接报错；
+/// - 其余（Turbo `SCT...` 等）：路由到 `https://sctapi.ftqq.com/<sendkey>.send`。
+///
+/// 错误消息绝不回显原始 SendKey 或含密钥的 URL。
+fn resolve_serverchan_sendkey(raw_key: &str) -> Result<String, String> {
+    let sendkey = raw_key.trim();
+    if sendkey.is_empty() {
+        return Err("ServerChan SendKey is required".to_string());
+    }
+    if sendkey
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("invalid ServerChan SendKey".to_string());
+    }
+
+    if let Some(rest) = sendkey.strip_prefix("scx-") {
+        let Some((uid, token)) = rest.split_once('-') else {
+            return Err("invalid ServerChan Max SendKey".to_string());
+        };
+        let valid_uid = !uid.is_empty()
+            && uid.len() <= 20
+            && uid
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_digit() && b != b'0')
+            && uid.bytes().all(|b| b.is_ascii_digit());
+        if !valid_uid || token.is_empty() {
+            return Err("invalid ServerChan Max SendKey".to_string());
+        }
+        return Ok(format!("https://{uid}.max.ft07.com/{sendkey}.send"));
+    }
+
+    if let Some(rest) = sendkey.strip_prefix("sctp") {
+        let Some((uid, _tail)) = rest.split_once('t') else {
+            return Err("invalid ServerChan3 SendKey".to_string());
+        };
+        if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid ServerChan3 SendKey".to_string());
+        }
+        return Ok(format!("https://{uid}.push.ft07.com/send/{sendkey}.send"));
+    }
+
+    Ok(format!("https://sctapi.ftqq.com/{sendkey}.send"))
+}
+
+/// 解析并校验 Server酱端点输入（兼容直接粘贴 SendKey 或完整推送 URL）。
+///
+/// - 裸 SendKey（不含 `://`）：走 [`resolve_serverchan_sendkey`]；
+/// - 完整 URL：校验 scheme/host，并对官方域名（`sctapi.ftqq.com`、`*.max.ft07.com`、
+///   `*.push.ft07.com`）路径中携带的 `scx-` / `sctp` SendKey 做严格校验与正确路由，
+///   防止将 Max / Server酱³ 密钥误投到旧 Turbo 地址或静默放行非法密钥；
+/// - 自定义/本地反代 URL 原样保留。
+fn serverchan_endpoint(raw: &str, allow_http: bool) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("webhook url is required".to_string());
+    }
+    if !trimmed.contains("://") {
+        if trimmed.starts_with("scx-") || trimmed.starts_with("sctp") {
+            return resolve_serverchan_sendkey(trimmed);
+        }
+        if trimmed
+            .chars()
+            .any(|ch| matches!(ch, ':' | '/' | '?' | '#') || ch.is_whitespace() || ch.is_control())
+        {
+            return Err("webhook url is invalid".to_string());
+        }
+        return resolve_serverchan_sendkey(trimmed);
+    }
+
+    let parsed = validate_http_url(trimmed, allow_http)?;
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let path = parsed.path();
+    let with_query = |base: String| match parsed.query() {
+        Some(q) if !q.is_empty() => format!("{base}?{q}"),
+        _ => base,
+    };
+
+    if host == "sctapi.ftqq.com"
+        && let Some(key) = path
+            .strip_prefix('/')
+            .and_then(|rest| rest.strip_suffix(".send"))
+        && !key.contains('/')
+        && (key.starts_with("scx-") || key.starts_with("sctp"))
+    {
+        return resolve_serverchan_sendkey(key).map(with_query);
+    }
+
+    if host.ends_with(".max.ft07.com")
+        && let Some(key) = path
+            .strip_prefix('/')
+            .and_then(|rest| rest.strip_suffix(".send"))
+        && !key.contains('/')
+    {
+        if !key.starts_with("scx-") {
+            return Err("invalid ServerChan Max SendKey".to_string());
+        }
+        return resolve_serverchan_sendkey(key).map(with_query);
+    }
+
+    if host.ends_with(".push.ft07.com")
+        && let Some(key) = path
+            .strip_prefix("/send/")
+            .and_then(|rest| rest.strip_suffix(".send"))
+        && !key.contains('/')
+        && (key.starts_with("sctp") || key.starts_with("scx-"))
+    {
+        return resolve_serverchan_sendkey(key).map(with_query);
+    }
+
+    Ok(trimmed.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1255,10 +1384,12 @@ fn spawn_worker(inner: std::sync::Weak<Inner>, queue: Arc<EndpointQueue>) {
 /// 队列满丢弃的汇总投递记录（失败、0 次尝试）。
 fn dropped_record(dropped: &DroppedJobs) -> WebhookDelivery {
     let spec = &dropped.spec;
-    let url = if spec.preset() == Preset::Ntfy {
-        ntfy_endpoint(spec.url.trim()).0
-    } else {
-        spec.url.trim().to_string()
+    let url = match spec.preset() {
+        Preset::Ntfy => ntfy_endpoint(spec.url.trim()).0,
+        Preset::ServerChan => {
+            serverchan_endpoint(spec.url.trim(), spec.allow_http).unwrap_or_default()
+        }
+        _ => spec.url.trim().to_string(),
     };
     log_info!(
         "[webhook] endpoint={} queue full, dropped {} oldest pending delivery(ies)",
@@ -1499,10 +1630,37 @@ impl Inner {
         let timestamp = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let preset = spec.preset();
 
-        let (target_url, ntfy_topic) = if preset == Preset::Ntfy {
-            ntfy_endpoint(spec.url.trim())
-        } else {
-            (spec.url.trim().to_string(), String::new())
+        let resolved = match preset {
+            Preset::Ntfy => validate_endpoint(spec).map(|()| ntfy_endpoint(spec.url.trim())),
+            Preset::ServerChan => serverchan_endpoint(spec.url.trim(), spec.allow_http)
+                .map(|url| (url, String::new())),
+            _ => validate_endpoint(spec).map(|()| (spec.url.trim().to_string(), String::new())),
+        };
+
+        let (target_url, ntfy_topic) = match resolved {
+            Ok(pair) => pair,
+            Err(e) => {
+                return WebhookDelivery {
+                    delivery_id,
+                    timestamp_ms: now.timestamp_millis(),
+                    event: event.kind.wire().to_string(),
+                    endpoint_id: spec.id.clone(),
+                    endpoint_name: spec.display_name(),
+                    url: if preset == Preset::ServerChan {
+                        String::new()
+                    } else {
+                        spec.url.trim().to_string()
+                    },
+                    request_headers: String::new(),
+                    request_body: String::new(),
+                    status_code: 0,
+                    response_body: String::new(),
+                    latency_ms: 0,
+                    attempts: 0,
+                    success: false,
+                    error: e,
+                };
+            }
         };
 
         let mut record = WebhookDelivery {
@@ -1521,11 +1679,6 @@ impl Inner {
             success: false,
             error: String::new(),
         };
-
-        if let Err(e) = validate_endpoint(spec) {
-            record.error = e;
-            return record;
-        }
 
         // ---- body ----
         let vars = self.vars(event, &ntfy_topic);
@@ -1634,7 +1787,7 @@ impl Inner {
                     let text = resp.text().await.unwrap_or_default();
                     record.response_body = truncate(&text, MAX_LOG_BODY);
                     if status.is_success() {
-                        // HTTP 200 但平台业务码失败（wecom / feishu / dingtalk）：配置或关键词
+                        // HTTP 200 但平台业务码失败（wecom / feishu / dingtalk / serverchan）：配置或关键词
                         // 错误，重试无益——记为失败、错误文本进投递日志、不重试。
                         if let Some(error) = preset.business_error(&text) {
                             record.error = error;
@@ -2894,5 +3047,298 @@ mod tests {
             assert_eq!(WebhookEventKind::from_wire(kind.wire()), Some(kind));
         }
         assert_eq!(WebhookEventKind::from_wire("task.unknown"), None);
+    }
+
+    // ---- Server酱（Max / Server酱³ / Turbo）路由与校验 ----
+
+    #[test]
+    fn serverchan_sendkey_routes_max_sc3_and_turbo_with_case_preserved() {
+        // Server酱 Max：保留大小写，去除首尾空白。
+        assert_eq!(
+            resolve_serverchan_sendkey("scx-12345-AbCdEfGhIjKlMnOpQrStUvWx").unwrap(),
+            "https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send"
+        );
+        assert_eq!(
+            resolve_serverchan_sendkey("  scx-12345-AbCdEfGhIjKlMnOpQrStUvWx \t\n ").unwrap(),
+            "https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send"
+        );
+        // UID 边界：1 位与 20 位数字均有效，token 允许含连字符。
+        assert_eq!(
+            resolve_serverchan_sendkey("scx-1-a").unwrap(),
+            "https://1.max.ft07.com/scx-1-a.send"
+        );
+        assert_eq!(
+            resolve_serverchan_sendkey("scx-12345678901234567890-AbCd-EfGh").unwrap(),
+            "https://12345678901234567890.max.ft07.com/scx-12345678901234567890-AbCd-EfGh.send"
+        );
+
+        // Server酱³（sctp）。
+        assert_eq!(
+            resolve_serverchan_sendkey("sctp12345tAbCdEf").unwrap(),
+            "https://12345.push.ft07.com/send/sctp12345tAbCdEf.send"
+        );
+        assert_eq!(
+            resolve_serverchan_sendkey("  sctp12345tAbCdEf  ").unwrap(),
+            "https://12345.push.ft07.com/send/sctp12345tAbCdEf.send"
+        );
+
+        // Server酱 Turbo（SCT...）；前缀严格区分大小写（SCX- 不走 Max，不改写大小写）。
+        assert_eq!(
+            resolve_serverchan_sendkey("SCT12345TAbCdEf").unwrap(),
+            "https://sctapi.ftqq.com/SCT12345TAbCdEf.send"
+        );
+        assert_eq!(
+            resolve_serverchan_sendkey(" SCX-12345-AbCdEf ").unwrap(),
+            "https://sctapi.ftqq.com/SCX-12345-AbCdEf.send"
+        );
+    }
+
+    #[test]
+    fn serverchan_sendkey_rejects_invalid_max_and_sc3_without_fallback_or_leak() {
+        for bad in [
+            "scx-0-abc",
+            "scx-01-abc",
+            "scx-abc-def",
+            "scx-1-",
+            "scx-1",
+            "scx-123456789012345678901-abc",
+            "scx-12345-has space",
+            "sctpabc",
+            "sctp12345",
+            "sctptAbCdEf",
+            "sctp12345t has space",
+            "",
+            "   ",
+        ] {
+            let err = resolve_serverchan_sendkey(bad).unwrap_err();
+            if !bad.trim().is_empty() {
+                assert!(
+                    !err.contains(bad.trim()),
+                    "error message must not echo raw SendKey: {err}"
+                );
+            }
+            assert!(
+                !err.contains("sctapi.ftqq.com"),
+                "invalid key must not fall back to Turbo: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn serverchan_endpoint_handles_raw_keys_and_urls() {
+        // 裸 SendKey。
+        assert_eq!(
+            serverchan_endpoint("scx-12345-AbCdEfGhIjKlMnOpQrStUvWx", false).unwrap(),
+            "https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send"
+        );
+        assert_eq!(
+            serverchan_endpoint("sctp12345tAbCdEf", false).unwrap(),
+            "https://12345.push.ft07.com/send/sctp12345tAbCdEf.send"
+        );
+        assert_eq!(
+            serverchan_endpoint("SCT12345TAbCdEf", false).unwrap(),
+            "https://sctapi.ftqq.com/SCT12345TAbCdEf.send"
+        );
+
+        // 完整 URL：原生 Max / SC3 / Turbo 均合法。
+        assert_eq!(
+            serverchan_endpoint(
+                "https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send",
+                false
+            )
+            .unwrap(),
+            "https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send"
+        );
+        assert_eq!(
+            serverchan_endpoint(
+                "https://12345.push.ft07.com/send/sctp12345tAbCdEf.send",
+                false
+            )
+            .unwrap(),
+            "https://12345.push.ft07.com/send/sctp12345tAbCdEf.send"
+        );
+        assert_eq!(
+            serverchan_endpoint("https://sctapi.ftqq.com/SCT12345TAbCdEf.send", false).unwrap(),
+            "https://sctapi.ftqq.com/SCT12345TAbCdEf.send"
+        );
+
+        // 把 scx- / sctp SendKey 误填进旧 Turbo URL 模板时自动纠正到正确端点（并保留 query）。
+        assert_eq!(
+            serverchan_endpoint(
+                "https://sctapi.ftqq.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send",
+                false
+            )
+            .unwrap(),
+            "https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send"
+        );
+        assert_eq!(
+            serverchan_endpoint(
+                "https://sctapi.ftqq.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send?short=done",
+                false
+            )
+            .unwrap(),
+            "https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send?short=done"
+        );
+        assert_eq!(
+            serverchan_endpoint("https://sctapi.ftqq.com/sctp12345tAbCdEf.send", false).unwrap(),
+            "https://12345.push.ft07.com/send/sctp12345tAbCdEf.send"
+        );
+
+        // URL 内嵌非法 Max / SC3 SendKey 必须明确拒绝且不泄漏 key。
+        for bad_url in [
+            "https://sctapi.ftqq.com/scx-0-abc.send",
+            "https://12345.max.ft07.com/scx-abc-def.send",
+            "https://12345.max.ft07.com/scx-1-.send",
+            "https://12345.max.ft07.com/scx-1.send",
+            "https://sctapi.ftqq.com/sctpabc.send",
+        ] {
+            let err = serverchan_endpoint(bad_url, false).unwrap_err();
+            assert!(!err.contains("scx-") && !err.contains("sctp"), "{err}");
+            assert!(
+                !err.contains("ft07.com") && !err.contains("ftqq.com"),
+                "{err}"
+            );
+        }
+
+        // validate_endpoint 仅在 ServerChan 预设下接受裸 SendKey，非 ServerChan 预设不受影响。
+        let sc_spec = EndpointSpec {
+            preset: "serverchan".to_string(),
+            url: "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx".to_string(),
+            ..Default::default()
+        };
+        assert!(validate_endpoint(&sc_spec).is_ok());
+
+        let custom_spec = EndpointSpec {
+            preset: "custom".to_string(),
+            url: "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx".to_string(),
+            ..Default::default()
+        };
+        assert!(validate_endpoint(&custom_spec).is_err());
+
+        // 非法非 URL 文本仍然被拒绝。
+        let bad_text = EndpointSpec {
+            preset: "serverchan".to_string(),
+            url: "not a url".to_string(),
+            ..Default::default()
+        };
+        assert!(validate_endpoint(&bad_text).is_err());
+    }
+
+    #[test]
+    fn serverchan_business_error_checks_code_and_message() {
+        assert_eq!(
+            Preset::ServerChan.business_error(r#"{"code":0,"message":"","data":{}}"#),
+            None
+        );
+        assert_eq!(
+            Preset::ServerChan
+                .business_error(r#"{"code":40001,"message":"invalid sendkey"}"#)
+                .as_deref(),
+            Some("Server酱 error 40001: invalid sendkey")
+        );
+        assert_eq!(Preset::ServerChan.business_error("ok"), None);
+    }
+
+    #[tokio::test]
+    async fn serverchan_invalid_max_key_fails_before_network_without_leaking_key() {
+        let d = dispatcher();
+        for bad in ["scx-0-abc", "scx-abc-def", "scx-1-", "scx-1"] {
+            let record = d
+                .test_endpoint(EndpointSpec {
+                    id: "sc-bad".to_string(),
+                    preset: "serverchan".to_string(),
+                    url: bad.to_string(),
+                    ..Default::default()
+                })
+                .await;
+            assert!(!record.success, "{bad} must fail");
+            assert_eq!(record.attempts, 0, "{bad} must not hit the network");
+            assert!(
+                !record.error.contains(bad),
+                "error must not leak key {bad}: {}",
+                record.error
+            );
+            assert!(
+                !record.url.contains(bad) && !record.url.contains("sctapi.ftqq.com"),
+                "url must not leak key or fall back: {}",
+                record.url
+            );
+        }
+    }
+
+    /// 自定义 / 反代地址在 Server酱预设下原样投递（SendKey 大小写不变），载荷为 JSON。
+    #[tokio::test]
+    async fn serverchan_reverse_proxy_url_is_posted_verbatim_with_json_payload() {
+        let server = spawn_mock_body(
+            "HTTP/1.1 200 OK",
+            r#"{"code":0,"message":"","data":{"pushid":"42"}}"#,
+        );
+        let url = format!(
+            "http://{}/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send",
+            server.addr
+        );
+        let record = dispatcher()
+            .test_endpoint(EndpointSpec {
+                id: "sc-proxy".to_string(),
+                preset: "serverchan".to_string(),
+                url: url.clone(),
+                allow_http: true,
+                ..Default::default()
+            })
+            .await;
+
+        assert!(record.success, "delivery error: {}", record.error);
+        assert_eq!(record.attempts, 1);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(record.url, url);
+        assert!(
+            record
+                .request_headers
+                .contains("Content-Type: application/json"),
+            "{}",
+            record.request_headers
+        );
+        let payload: serde_json::Value =
+            serde_json::from_str(&record.request_body).expect("json body");
+        assert_eq!(payload["title"], "Download completed");
+        assert!(
+            payload["desp"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("ubuntu-24.04.2-desktop-amd64.iso"),
+            "unexpected desp: {payload}"
+        );
+    }
+
+    #[tokio::test]
+    async fn serverchan_http_200_business_error_is_recorded_and_not_retried() {
+        let server = spawn_mock_body(
+            "HTTP/1.1 200 OK",
+            r#"{"code":40001,"message":"invalid sendkey"}"#,
+        );
+        let d = dispatcher();
+        let record = d
+            .inner
+            .deliver(
+                &EndpointSpec {
+                    id: "sc-biz-err".to_string(),
+                    preset: "serverchan".to_string(),
+                    url: format!(
+                        "http://{}/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send",
+                        server.addr
+                    ),
+                    allow_http: true,
+                    ..Default::default()
+                },
+                &WebhookEvent::sample(),
+                MAX_ATTEMPTS,
+            )
+            .await;
+        assert!(!record.success);
+        assert_eq!(record.status_code, 200);
+        assert_eq!(record.attempts, 1, "business errors must not be retried");
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+        assert!(record.error.contains("40001"), "{}", record.error);
+        assert!(record.error.contains("invalid sendkey"), "{}", record.error);
     }
 }

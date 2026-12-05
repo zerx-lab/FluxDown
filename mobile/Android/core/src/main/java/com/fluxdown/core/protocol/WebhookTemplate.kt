@@ -126,21 +126,85 @@ object WebhookTemplate {
         """.trimIndent()
     }
 
-    /** URL 内联校验错误：[UrlError.Invalid] / [UrlError.WarnHttp]；null = 通过。空 URL 由保存按钮禁用兜底。 */
-    fun urlError(rawUrl: String, allowHttp: Boolean): UrlError? {
+    /**
+     * URL 内联校验错误：[UrlError.Invalid] / [UrlError.WarnHttp]；null = 通过。空 URL 由保存按钮禁用兜底。
+     * `serverchan` 预设额外接受裸 SendKey，并拒绝非法 `scx-` / `sctp` 密钥。
+     */
+    fun urlError(rawUrl: String, allowHttp: Boolean, preset: String = ""): UrlError? {
         val raw = rawUrl.trim()
         if (raw.isEmpty()) return null
         val sep = raw.indexOf("://")
-        if (sep < 0) return UrlError.Invalid
+        if (sep < 0) {
+            return if (preset == SERVERCHAN && resolveServerChanUrl(raw) != null) null else UrlError.Invalid
+        }
         val scheme = raw.substring(0, sep).lowercase()
         val host = raw.substring(sep + 3).takeWhile { it != '/' && it != '?' && it != '#' }
         if (host.isEmpty()) return UrlError.Invalid
-        return when (scheme) {
-            "https" -> null
-            "http" -> if (allowHttp) null else UrlError.WarnHttp
-            else -> UrlError.Invalid
+        when (scheme) {
+            "https" -> Unit
+            "http" -> if (!allowHttp) return UrlError.WarnHttp
+            else -> return UrlError.Invalid
         }
+        return if (preset == SERVERCHAN && resolveServerChanUrl(raw) == null) UrlError.Invalid else null
     }
+
+    /**
+     * Server酱端点输入（裸 SendKey 或完整 URL）→ 投递地址；非法返回 null。
+     * 规则与引擎 `webhook::serverchan_endpoint` 逐条对齐：官方域名路径里的 `scx-` / `sctp` 密钥严格校验并改投正确端点，
+     * 自定义 / 反代地址原样保留。
+     */
+    fun resolveServerChanUrl(rawUrl: String): String? {
+        val raw = rawUrl.trim()
+        if (raw.isEmpty()) return null
+        val sep = raw.indexOf("://")
+        if (sep < 0) {
+            if (raw.startsWith("scx-") || raw.startsWith("sctp")) return resolveServerChanSendKey(raw)
+            if (raw.any { it in ":/?#" || it.isWhitespace() || it.isISOControl() }) return null
+            return resolveServerChanSendKey(raw)
+        }
+        val rest = raw.substring(sep + 3)
+        val authority = rest.substringBefore('/')
+        val tail = rest.substringAfter('/', "")
+        val host = authority.substringBefore('?').substringBefore('#').substringAfterLast('@').substringBefore(':').lowercase()
+        if (host.isEmpty()) return null
+        val noFragment = tail.substringBefore('#')
+        val path = noFragment.substringBefore('?')
+        val query = noFragment.substringAfter('?', "")
+        fun keepQuery(base: String?): String? = base?.let { if (query.isEmpty()) it else "$it?$query" }
+
+        if (host == "sctapi.ftqq.com" && path.endsWith(".send")) {
+            val key = path.removeSuffix(".send")
+            if ('/' !in key && (key.startsWith("scx-") || key.startsWith("sctp"))) return keepQuery(resolveServerChanSendKey(key))
+        }
+        if (host.endsWith(".max.ft07.com") && path.endsWith(".send")) {
+            val key = path.removeSuffix(".send")
+            if ('/' !in key) return if (key.startsWith("scx-")) keepQuery(resolveServerChanSendKey(key)) else null
+        }
+        if (host.endsWith(".push.ft07.com") && path.startsWith("send/") && path.endsWith(".send")) {
+            val key = path.removePrefix("send/").removeSuffix(".send")
+            if ('/' !in key && (key.startsWith("sctp") || key.startsWith("scx-"))) return keepQuery(resolveServerChanSendKey(key))
+        }
+        return raw
+    }
+
+    /** SendKey 路由（Server酱 SDK 1.2.0，前缀区分大小写）：非法 `scx-` / `sctp` 返回 null，不回退 Turbo。 */
+    private fun resolveServerChanSendKey(rawKey: String): String? {
+        val sendkey = rawKey.trim()
+        if (sendkey.isEmpty() || sendkey.any { it.isWhitespace() || it.isISOControl() }) return null
+        if (sendkey.startsWith("scx-")) {
+            val uid = serverChanMaxKey.find(sendkey)?.groupValues?.get(1) ?: return null
+            return "https://$uid.max.ft07.com/$sendkey.send"
+        }
+        if (sendkey.startsWith("sctp")) {
+            val uid = serverChanSc3Key.find(sendkey)?.groupValues?.get(1) ?: return null
+            return "https://$uid.push.ft07.com/send/$sendkey.send"
+        }
+        return "https://sctapi.ftqq.com/$sendkey.send"
+    }
+
+    private const val SERVERCHAN = "serverchan"
+    private val serverChanMaxKey = Regex("^scx-([1-9][0-9]{0,19})-(.+)$")
+    private val serverChanSc3Key = Regex("^sctp([0-9]+)t")
 
     enum class UrlError {
         /** 非 http(s) 或缺主机（`webhookUrlInvalid`）。 */
@@ -175,7 +239,11 @@ object WebhookTemplate {
     /** 右栏「实时请求预览」全文；[firstEvent] = 按规范顺序第一个已订阅事件。 */
     fun previewRequest(url: String, firstEvent: String?, signEnabled: Boolean, template: String, preset: WebhookPreset?): String {
         val trimmed = url.trim()
-        val shownUrl = if (trimmed.isEmpty()) preset?.urlPlaceholder.orEmpty() else trimmed
+        val shownUrl = when {
+            trimmed.isEmpty() -> preset?.urlPlaceholder.orEmpty()
+            preset?.id == SERVERCHAN -> resolveServerChanUrl(trimmed) ?: trimmed
+            else -> trimmed
+        }
         val lines = mutableListOf(
             "POST $shownUrl",
             "Content-Type: ${preset?.contentType ?: "application/json"}",

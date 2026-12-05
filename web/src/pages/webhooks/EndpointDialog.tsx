@@ -87,7 +87,7 @@ export function EndpointDialog({
   }, [])
 
   const currentPreset = presets.find((entry) => entry.id === preset)
-  const urlError = urlErrorKey(url, options.allowHttp)
+  const urlError = urlErrorKey(url, options.allowHttp, preset)
   const canSave = name.trim() !== '' && url.trim() !== '' && urlError === null
   const canTest = !testing && url.trim() !== ''
 

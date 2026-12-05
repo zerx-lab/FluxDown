@@ -10,6 +10,10 @@ globs:
   - '**/native/engine/src/webhook.rs'
   - '**/crates/settings/src/sections/webhook.rs'
   - '**/web/src/pages/webhooks/endpoints.ts'
+  - '**/crates/settings/src/sections/webhook_dialog.rs'
+  - '**/web/src/pages/webhooks/template{,.test}.ts'
+  - '**/mobile/Android/core/src/main/java/com/fluxdown/core/protocol/WebhookTemplate.kt'
+  - '**/mobile/FluxDown/FluxKit/Sources/FluxDomain/Protocol/WebhookTemplate.swift'
   - '**/native/protocol/src/daemon_config.rs'
   - '**/native/engine/src/segment_coordinator.rs'
   - '**/web/src/lib/threadsRisk.ts'
@@ -48,6 +52,10 @@ interruptMode: never
 ## `engine/src/webhook.rs` 的 `EndpointSpec` 宽松解析（`lenient` / `reload_endpoints`）
 
 → GPUI `crates/settings/src/sections/webhook.rs::parse_endpoints` + Web `web/src/pages/webhooks/endpoints.ts::parseEndpoint`：非对象元素跳过、字段类型不符回退默认值；端点写入两端都走「取最新值重算、冲突重放」（GPUI `SettingsStore::mutate_daemon` ↔ Web `patchEndpoints`），不得写回整份旧数组
+
+## `engine/src/webhook.rs` 的 Server酱端点解析（`serverchan_endpoint` / `resolve_serverchan_sendkey`）
+
+→ GPUI `crates/settings/src/sections/webhook_dialog.rs::{resolve_serverchan_url,url_error_key}` + Web `web/src/pages/webhooks/template.ts::{resolveServerChanUrl,urlErrorKey,previewRequest}` + Android `core/.../protocol/WebhookTemplate.kt` + iOS `FluxDomain/Protocol/WebhookTemplate.swift`：裸 SendKey 只在 `serverchan` 预设放行；`scx-`（`^scx-([1-9][0-9]{0,19})-(.+)$` → `<uid>.max.ft07.com`）/ `sctp`（`^sctp([0-9]+)t` → `<uid>.push.ft07.com/send/`）前缀区分大小写、非法即拒不回退 Turbo，其余走 `sctapi.ftqq.com`；官方域名路径里的密钥严格校验并改投正确端点（保留 query），自定义 / 反代地址原样；实时预览显示解析后的地址。四端用例同组
 
 ## 线程数上限与风险档（`native/protocol/src/daemon_config.rs`：`MAX_TASK_SEGMENTS` = 512 / `HIGH_SEGMENTS_WARN_ABOVE` = 64 / `SEVERE_SEGMENTS_WARN_ABOVE` = 256）
 
