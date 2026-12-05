@@ -3,6 +3,7 @@
 
 mod fake_node;
 mod harness;
+mod source_request;
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -17,7 +18,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use fake_node::{
-    Corruption, FakeNode, QUIRK_BAD_RANGE, QUIRK_ETAG_FLIPS, QUIRK_THROTTLE_ONCE, wait_until,
+    Corruption, FakeNode, QUIRK_BAD_RANGE, QUIRK_ETAG_FLIPS, QUIRK_SHORT_PROBE_BAD_RANGE,
+    QUIRK_SHORT_PROBE_ETAG_FLIPS, QUIRK_THROTTLE_ONCE, wait_until,
 };
 use harness::{MIB, Tuning, release_key, sample_bytes, start_worker, start_worker_tuned};
 
@@ -613,11 +615,14 @@ async fn source_without_length_larger_than_the_ledger_fails_without_registering(
     assert_eq!(worker.stop().await, Exit::Shutdown);
 }
 
-/// 取到一半来源的 ETag 变了（`If-Range` 不再匹配、来源回 200 全量）：不可重试的 `source_changed`。
+/// 取到一半来源的 ETag 变了（`If-Range` 不再匹配、来源回 200 全量），而首连接通道只覆盖第 1 片、救不了剩下的分片：
+/// 不可重试的 `source_changed`。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn etag_change_mid_transfer_fails_as_source_changed() {
     let node = FakeNode::start(sample_bytes(mib(3) + 5)).await;
-    node.inner.quirk.store(QUIRK_ETAG_FLIPS, Ordering::SeqCst);
+    node.inner
+        .quirk
+        .store(QUIRK_SHORT_PROBE_ETAG_FLIPS, Ordering::SeqCst);
     node.queue_fetch("task-etag", &node.source_url_of("ranged.bin"));
     let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(8 * MIB));
 
@@ -628,12 +633,53 @@ async fn etag_change_mid_transfer_fails_as_source_changed() {
     assert_eq!(worker.stop().await, Exit::Shutdown);
 }
 
-/// 来源对分片请求回的 `Content-Range` 与请求对不上：可重试的 `source_range_invalid`（换节点也许能好）。
+/// 同样的 ETag 变化，但探测响应覆盖整个文件：通道手里的响应自成一体（全是第一次请求时的内容），
+/// 并发请求的「已变」不让任务失败，通道读完全部分片，上传的字节与来源一致。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn mismatched_content_range_fails_as_source_range_invalid() {
-    let node = FakeNode::start(sample_bytes(mib(3) + 5)).await;
+async fn etag_change_is_harmless_while_the_lane_covers_the_whole_file() {
+    let source = sample_bytes(mib(3) + 5);
+    let node = FakeNode::start(source.clone()).await;
+    node.inner.quirk.store(QUIRK_ETAG_FLIPS, Ordering::SeqCst);
+    node.queue_fetch("task-etag-lane", &node.source_url_of("ranged.bin"));
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(8 * MIB));
+
+    wait_complete(&node).await;
+    assert!(
+        uploaded(&node) == source,
+        "上传的分片拼起来必须与来源逐字节一致"
+    );
+    assert!(node.inner.fails.lock().unwrap().is_empty());
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 来源对分片请求回的 `Content-Range` 与请求对不上，但探测响应（首连接通道）覆盖整个文件：并发请求被当成
+/// 「来源不允许多连接」，通道读完全部分片，任务照常完成，上传的字节与来源一致。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mismatched_content_range_is_refused_and_the_lane_finishes_the_file() {
+    let source = sample_bytes(mib(3) + 5);
+    let node = FakeNode::start(source.clone()).await;
     node.inner.quirk.store(QUIRK_BAD_RANGE, Ordering::SeqCst);
     node.queue_fetch("task-badrange", &node.source_url_of("ranged.bin"));
+    let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(8 * MIB));
+
+    wait_complete(&node).await;
+    assert!(
+        uploaded(&node) == source,
+        "上传的分片拼起来必须与来源逐字节一致"
+    );
+    assert!(node.inner.fails.lock().unwrap().is_empty());
+    assert_eq!(worker.stop().await, Exit::Shutdown);
+}
+
+/// 探测响应只覆盖第 1 片、之后的分片请求又都回对不上的 `Content-Range`：通道读完第 1 片就结束，剩下的分片走
+/// 普通 Range 请求并失败——可重试的 `source_range_invalid`（换节点也许能好）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mismatched_content_range_after_the_lane_ends_fails_as_source_range_invalid() {
+    let node = FakeNode::start(sample_bytes(mib(3) + 5)).await;
+    node.inner
+        .quirk
+        .store(QUIRK_SHORT_PROBE_BAD_RANGE, Ordering::SeqCst);
+    node.queue_fetch("task-badrange-short", &node.source_url_of("ranged.bin"));
     let worker = start_worker_tuned(&node, loopback(), Tuning::small_window(8 * MIB));
 
     let fail = wait_fail(&node).await;

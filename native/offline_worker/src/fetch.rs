@@ -1528,11 +1528,13 @@ mod tests {
                 kind: crate::wire::SourceKind::Http,
                 url: None,
                 torrent_base64: None,
+                request: None,
             },
             files: vec![
                 leased(0, 100, true),
                 full_leased(1, 40 * 1024 * 1024, vec![1, 3]),
             ],
+            probe: None,
         };
         // 片 1 = 16 MiB，片 3 = 8 MiB（40 - 32）。
         let expected = 100 + 24 * 1024 * 1024;

@@ -2,6 +2,9 @@
 //!
 //! FluxCloud 侧 `cloud/model/worker.rs` 与 `offline/*` 持有对应定义，改字段须两侧同步。
 
+use std::collections::BTreeMap;
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 /// 节点 API 路径前缀；签名串里的 path 以它开头。
@@ -154,9 +157,29 @@ pub struct SpotNoticeRequest<'a> {
     pub termination_time: &'a str,
 }
 
+/// 本节点宣告的可选能力：`sourceRequest` = 能把租约里的取源请求上下文（Cookie / UA / Referer / 自定义头 /
+/// 表单 POST）原样带给来源。服务端只把带请求上下文的任务租给宣告了它的节点。
+pub const NODE_FEATURES: &[&str] = &["sourceRequest"];
+
+/// `reach` 探测：只验证本区域出口能否连上来源源站，不取数据、不带任何请求上下文。
+pub const PROBE_REACH: &str = "reach";
+
 #[derive(Clone, Debug, Serialize)]
 pub struct LeaseRequest {
     pub free: u32,
+    /// 节点能力（见 [`NODE_FEATURES`]）；旧服务端不认识该字段，会忽略它。
+    pub features: &'static [&'static str],
+}
+
+impl LeaseRequest {
+    /// 宣告 [`NODE_FEATURES`] 的租约请求。
+    #[must_use]
+    pub const fn new(free: u32) -> Self {
+        Self {
+            free,
+            features: NODE_FEATURES,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -182,6 +205,52 @@ pub struct TaskSource {
     pub url: Option<String>,
     #[serde(default)]
     pub torrent_base64: Option<String>,
+    /// 取源请求上下文（仅 fetch 模式的 HTTP 来源；probe 模式永不带）。旧服务端不下发。
+    #[serde(default)]
+    pub request: Option<SourceRequest>,
+}
+
+/// 租约里的取源请求上下文：方法、请求头（Cookie / User-Agent / Referer / 自定义头 / Authorization）与表单 POST 请求体。
+///
+/// 值都是凭据：`Debug` 只输出头名与请求体长度，永远不带值。
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceRequest {
+    /// 缺省 = `GET`；只可能是 `GET` / `POST`。
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: Option<SourceBody>,
+}
+
+/// 请求体：标准 base64，解码后 1..=65536 字节。
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceBody {
+    #[serde(default)]
+    pub content_type: Option<String>,
+    pub base64: String,
+}
+
+impl fmt::Debug for SourceRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SourceRequest")
+            .field("method", &self.method)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("body", &self.body)
+            .finish()
+    }
+}
+
+impl fmt::Debug for SourceBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SourceBody")
+            .field("has_content_type", &self.content_type.is_some())
+            .field("base64_len", &self.base64.len())
+            .finish()
+    }
 }
 
 /// 续传用的已登记文件。
@@ -219,6 +288,17 @@ pub struct LeasedTask {
     pub source: TaskSource,
     #[serde(default)]
     pub files: Vec<LeasedFile>,
+    /// 探测方式（仅 probe 模式）：[`PROBE_REACH`] = 可达探测；缺省或其它值 = 既有的吞吐探测。
+    #[serde(default)]
+    pub probe: Option<String>,
+}
+
+impl LeasedTask {
+    /// 是不是可达探测（只 `HEAD` 来源源站根，不取数据）。
+    #[must_use]
+    pub fn is_reach_probe(&self) -> bool {
+        self.mode == TaskMode::Probe && self.probe.as_deref() == Some(PROBE_REACH)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -339,6 +419,9 @@ pub struct ProbeResultRequest<'a> {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mbps: Option<f64>,
+    /// 可达探测：从发出请求到收到响应头的毫秒数；吞吐探测不带。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<&'a str>,
 }
@@ -364,6 +447,94 @@ mod tests {
         assert_eq!(lease.tasks[1].mode, TaskMode::Probe);
         assert!(lease.tasks[1].files.is_empty());
         assert_eq!(lease.tasks[1].source.kind, SourceKind::Torrent);
+        assert!(lease.tasks[0].source.request.is_none() && lease.tasks[0].probe.is_none());
+    }
+
+    #[test]
+    fn lease_request_always_declares_the_source_request_feature() {
+        assert_eq!(
+            serde_json::to_value(LeaseRequest::new(3)).unwrap(),
+            serde_json::json!({"free": 3, "features": ["sourceRequest"]})
+        );
+    }
+
+    #[test]
+    fn leased_task_reads_the_source_request_and_probe_kind() {
+        let raw = r#"{"tasks":[
+            {"taskId":"t1","leaseEpoch":1,"leaseSecs":90,"mode":"fetch","name":"",
+             "source":{"kind":"http","url":"https://e.test/a","request":{
+                "method":"POST","headers":{"Cookie":"sid=1","X-Token":"t"},
+                "body":{"contentType":"application/x-www-form-urlencoded","base64":"YT0x"}}}},
+            {"taskId":"t2","leaseEpoch":1,"leaseSecs":90,"mode":"probe","name":"","probe":"reach",
+             "source":{"kind":"http","url":"https://e.test/a"}},
+            {"taskId":"t3","leaseEpoch":1,"leaseSecs":90,"mode":"probe","name":"","probe":"anything-else",
+             "source":{"kind":"http","url":"https://e.test/a"}},
+            {"taskId":"t4","leaseEpoch":1,"leaseSecs":90,"mode":"fetch","name":"",
+             "source":{"kind":"http","url":"https://e.test/a","request":{}}}]}"#;
+        let lease: LeaseResponse = serde_json::from_str(raw).unwrap();
+        let request = lease.tasks[0].source.request.as_ref().unwrap();
+        assert_eq!(request.method.as_deref(), Some("POST"));
+        assert_eq!(request.headers["Cookie"], "sid=1");
+        assert_eq!(request.headers["X-Token"], "t");
+        let body = request.body.as_ref().unwrap();
+        assert_eq!(
+            body.content_type.as_deref(),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert_eq!(body.base64, "YT0x");
+        assert!(lease.tasks[1].is_reach_probe());
+        assert!(
+            !lease.tasks[2].is_reach_probe(),
+            "未知的 probe 值按吞吐探测"
+        );
+        assert!(lease.tasks[2].probe.is_some());
+        let empty = lease.tasks[3].source.request.as_ref().unwrap();
+        assert!(empty.method.is_none() && empty.headers.is_empty() && empty.body.is_none());
+    }
+
+    #[test]
+    fn source_request_debug_prints_header_names_but_never_values() {
+        let request = SourceRequest {
+            method: Some("POST".to_owned()),
+            headers: BTreeMap::from([("Cookie".to_owned(), "sid=SECRET".to_owned())]),
+            body: Some(SourceBody {
+                content_type: None,
+                base64: "U0VDUkVU".to_owned(),
+            }),
+        };
+        let text = format!("{request:?}");
+        assert!(text.contains("Cookie"), "{text}");
+        assert!(
+            !text.contains("SECRET") && !text.contains("U0VDUkVU"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn probe_result_request_carries_rtt_only_when_measured() {
+        let reach = ProbeResultRequest {
+            task_id: "t",
+            lease_epoch: 1,
+            ok: true,
+            mbps: None,
+            rtt_ms: Some(42),
+            error: None,
+        };
+        assert_eq!(
+            serde_json::to_value(reach).unwrap(),
+            serde_json::json!({"taskId": "t", "leaseEpoch": 1, "ok": true, "rttMs": 42})
+        );
+        let speed = ProbeResultRequest {
+            task_id: "t",
+            lease_epoch: 1,
+            ok: true,
+            mbps: Some(8.5),
+            rtt_ms: None,
+            error: None,
+        };
+        let json = serde_json::to_value(speed).unwrap();
+        assert_eq!(json["mbps"], 8.5);
+        assert!(json.get("rttMs").is_none());
     }
 
     #[test]

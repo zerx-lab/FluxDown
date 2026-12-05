@@ -642,20 +642,20 @@ impl Loop {
             );
             return None;
         }
-        let response: LeaseResponse = match self.client.post("lease", &LeaseRequest { free }).await
-        {
-            Ok(response) => response,
-            Err(ApiError::Unauthorized) => return Some(LoopEnd::Parked),
-            Err(ApiError::RateLimited(wait)) => {
-                tracing::debug!(?wait, "lease rate limited");
-                tokio::time::sleep(wait).await;
-                return None;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "lease failed");
-                return None;
-            }
-        };
+        let response: LeaseResponse =
+            match self.client.post("lease", &LeaseRequest::new(free)).await {
+                Ok(response) => response,
+                Err(ApiError::Unauthorized) => return Some(LoopEnd::Parked),
+                Err(ApiError::RateLimited(wait)) => {
+                    tracing::debug!(?wait, "lease rate limited");
+                    tokio::time::sleep(wait).await;
+                    return None;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "lease failed");
+                    return None;
+                }
+            };
         for task in response.tasks {
             tracing::info!(task = %task.task_id, epoch = task.lease_epoch, mode = ?task.mode, "task leased");
             self.active.fetch_add(1, Ordering::SeqCst);

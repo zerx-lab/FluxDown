@@ -11,6 +11,16 @@
 //! | Cookie | 与锚点同一可注册域（公共后缀表 eTLD+1，含私有段）；锚点是 IP 或本身没有可注册域时要求同主机；锚点为 https 时目标也须 https | 浏览器按 Domain 属性匹配（RFC 6265 §5.1.3）。属性未知时取「同站」上界：不越出站点边界，`*.github.io` 等私有后缀下的租户互不相通 |
 //! | Authorization / Proxy-Authorization | 与锚点同源，或同主机由 http 升级到 https（均为默认端口） | Fetch 规范跨源重定向移除 Authorization；curl ≥ 7.58 只发原主机 |
 //! | Referer | 原值保持，目标为 http 而 Referer 为 https 时不发 | RFC 9110 §10.1.3；Go `net/http` 显式 Referer 跨跳保持 |
+//!
+//! ```
+//! use fluxdown_engine::credential_scope::{cookies_apply, merge_cookies};
+//! use url::Url;
+//!
+//! let anchor = Url::parse("https://www.example.com/dl?id=1").unwrap();
+//! assert!(cookies_apply(&anchor, &Url::parse("https://cdn.example.com/f").unwrap()));
+//! assert!(!cookies_apply(&anchor, &Url::parse("https://evil.test/f").unwrap()));
+//! assert_eq!(merge_cookies("sid=1; t=old", Some("t=new")), "sid=1; t=new");
+//! ```
 
 use std::borrow::Cow;
 
@@ -41,7 +51,7 @@ fn is_http(url: &Url) -> bool {
 }
 
 /// 锚点捕获的 Cookie 能否随发往 `target` 的请求发出。
-pub(crate) fn cookies_apply(anchor: &Url, target: &Url) -> bool {
+pub fn cookies_apply(anchor: &Url, target: &Url) -> bool {
     if !is_http(anchor) || !is_http(target) {
         return false;
     }
@@ -56,7 +66,7 @@ pub(crate) fn cookies_apply(anchor: &Url, target: &Url) -> bool {
 }
 
 /// 锚点的 Authorization / Proxy-Authorization 能否随发往 `target` 的请求发出。
-pub(crate) fn authorization_applies(anchor: &Url, target: &Url) -> bool {
+pub fn authorization_applies(anchor: &Url, target: &Url) -> bool {
     if !is_http(anchor) || !is_http(target) {
         return false;
     }
@@ -72,7 +82,7 @@ pub(crate) fn authorization_applies(anchor: &Url, target: &Url) -> bool {
 }
 
 /// Referer 能否随发往 `target` 的请求发出：只拦 https 来源 → http 目标的降级。
-pub(crate) fn referer_applies(referer: &str, target: &Url) -> bool {
+pub fn referer_applies(referer: &str, target: &Url) -> bool {
     let downgrade = referer
         .trim()
         .get(..6)
@@ -86,7 +96,7 @@ pub(crate) fn same_origin(a: &Url, b: &Url) -> bool {
 }
 
 /// 名为 `name` 的凭据类请求头（只受同源约束，不随 Cookie 作用域放宽）。
-pub(crate) fn is_authorization_header(name: &str) -> bool {
+pub fn is_authorization_header(name: &str) -> bool {
     !name.eq_ignore_ascii_case("cookie") && crate::task_edit::secret_header(name)
 }
 
@@ -96,7 +106,7 @@ fn cookie_name(pair: &str) -> &str {
 
 /// 合并捕获的 Cookie 串与本进程从响应 `Set-Cookie` 学到的 Cookie 串：同名以学到的为准
 /// （服务器在本次下载中刚下发，比捕获快照新），其余保留捕获值。`learned` 为空时零拷贝。
-pub(crate) fn merge_cookies<'a>(captured: &'a str, learned: Option<&str>) -> Cow<'a, str> {
+pub fn merge_cookies<'a>(captured: &'a str, learned: Option<&str>) -> Cow<'a, str> {
     let Some(learned) = learned.map(str::trim).filter(|s| !s.is_empty()) else {
         return Cow::Borrowed(captured);
     };

@@ -2,6 +2,10 @@
 //!
 //! 与引擎无关：HTTP 来源由 [`crate::relay`] 自己取。出口与引擎同一个本机 `socks5h://`，所以连接期 SSRF 判定
 //! （逐跳、逐次重定向）完全不变。每个请求都用租约里的原始 URL：重定向目标可能是会过期的签名地址，不能缓存。
+//!
+//! 来源 client 不自动跟随重定向（`Policy::none()`）：租约可能带 Cookie / Authorization 等请求上下文，每一跳带什么
+//! 要按作用域重新判定，所以请求一律经 [`crate::source_request::RequestContext`] 发出，由它逐跳跟随（上限
+//! [`MAX_REDIRECTS`]）。
 
 use std::time::Duration;
 
@@ -38,7 +42,7 @@ pub fn build_client(proxy_url: &str) -> Result<reqwest::Client, reqwest::Error> 
         .no_brotli()
         .no_deflate()
         .no_zstd()
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         .tcp_nodelay(true)

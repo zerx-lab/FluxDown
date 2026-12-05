@@ -1,16 +1,23 @@
 //! HTTP 来源的有界窗口中转：边下边传边删，本地盘只放「已下载、还没传完」的窗口。
 //!
-//! 引擎不参与 HTTP（BT 仍走引擎整文件落盘，见 [`crate::fetch`]）。流程：
+//! 引擎不参与 HTTP（BT 仍走引擎整文件落盘，见 [`crate::fetch`]）。每个来源请求都经
+//! [`crate::source_request::RequestContext`] 发出：带上租约里的 Cookie / User-Agent / Referer / 自定义头 /
+//! HTTP Basic 与表单 POST 的方法、请求体，并由它逐跳跟随重定向（凭据按每一跳的作用域重新判定）。流程：
 //!
 //! 1. **探测**：`GET` + `Range: bytes=0-`（[`crate::http_source::classify_probe`]）。206 且 `Content-Range` 合法 =
 //!    支持 Range、总长已知；200 + `Content-Length` = 顺序模式；200 无长度 = 长度未知模式。文件名由引擎的
-//!    `naming` 纯函数从 `Content-Disposition` / 最终 URL / `Content-Type` 推导。
+//!    `naming` 纯函数从 `Content-Disposition` / 最终 URL / `Content-Type` 推导。表单 POST 的探测不带 `Range`
+//!    （原方法与请求体只提交一次），只会走顺序 / 长度未知模式；POST 来源回 206 是自相矛盾，按
+//!    `source_range_invalid` 处理。
 //! 2. **登记**：大小已知就立即向服务端登记文件清单；续租时核对大小，不一致即 `source_changed`。
 //! 3. **按模式取片并上传**：
-//!    - Range：按分片并发取（每任务并发上限 [`MAX_CONCURRENT_FETCHES`]，遇 429 / 503 退避并减半，连续成功后
-//!      逐步恢复），每个分片 **先向账本预留、再发请求**，账本满了就等——这就是对来源的背压。每个请求都带
-//!      `If-Range`，必须 206 且 `Content-Range` 精确匹配；租约 `done_parts` 里的分片完全不取。
-//!    - 顺序（大小已知、无 Range）：单连接顺序读，下一片拿到账本预留之前不再读 socket（TCP 背压）。
+//!    - Range：探测响应不丢，作为**首连接通道**从低端顺序读分片；并发工作者（每任务并发上限
+//!      [`MAX_CONCURRENT_FETCHES`]，遇 429 / 503 退避并减半，连续成功后逐步恢复）从高端认领、各发 Range 请求，
+//!      两头在中间相遇。每个分片 **先向账本预留、再发请求**，账本满了就等——这就是对来源的背压。并发请求都带
+//!      `If-Range`，必须 206 且 `Content-Range` 精确匹配；租约 `done_parts` 里的分片完全不取。一次性鉴权 / 限连接
+//!      的来源会拒绝并发请求（401 / 403 / 404 / 410，或不再遵守 Range）：此时不再开新连接，首连接通道读完剩下的
+//!      所有分片；通道结束后剩下的分片回到普通 Range 请求（来源拒绝过并发则并发降到 1）。认领与通道细节见 [`lane`]。
+//!    - 顺序（大小已知、无 Range，或表单 POST）：单连接顺序读，下一片拿到账本预留之前不再读 socket（TCP 背压）。
 //!    - 长度未知：流式写一个本地缓冲文件、边写边向账本追加预留，读完才知道大小，随后登记并按片上传。
 //!      这是已拍板的取舍：无长度来源罕见且通常小，不为它改服务端登记协议。
 //! 4. 每个分片一个暂存文件（`<任务目录>/relay/0/<n>`），接收时边写边算 sha256（接收哈希）；上传器边读边传、
@@ -27,8 +34,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use fluxdown_engine::naming::extract_filename;
-use reqwest::header::{HeaderValue, IF_RANGE, RANGE};
-use reqwest::{RequestBuilder, Response};
+use reqwest::Response;
+use reqwest::header::{HeaderMap, HeaderValue, IF_RANGE, RANGE};
 use tokio::sync::Notify;
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::bytes::Bytes;
@@ -47,11 +54,16 @@ use crate::http_source::{
 use crate::ledger::{Reservation, ReserveError};
 use crate::parts;
 use crate::source::check_relative_path;
+use crate::source_request::{RequestContext, SendFailure};
 use crate::sysinfo::disk_free_checked;
 use crate::uploader::{PartJob, PartUploaded, UploadError};
 use crate::wire::{
     CompleteFile, FileEntry, LeasedFile, LeasedTask, PartEntry, ProgressRequest, ProgressResponse,
 };
+
+mod lane;
+
+use self::lane::{Claims, Lane, LaneStep, is_refusal_status, upload_lane_part};
 
 /// 每任务同时取片的连接数上限。
 pub const MAX_CONCURRENT_FETCHES: usize = 8;
@@ -82,6 +94,8 @@ struct ThrottleState {
     limit: usize,
     active: usize,
     streak: u32,
+    /// 来源只允许一条连接：并发钉在 1，不再随连续成功恢复。
+    pinned: bool,
 }
 
 /// 每任务的取片并发控制：上限随 429 / 503 减半（至少 1），连续成功后每次加 1，不超过初始上限。
@@ -106,6 +120,7 @@ impl Throttle {
                 limit: max,
                 active: 0,
                 streak: 0,
+                pinned: false,
             }),
             notify: Notify::new(),
         })
@@ -149,12 +164,20 @@ impl Throttle {
         state.streak = 0;
     }
 
+    /// 来源只允许一条连接（一次性 / 限连接）：并发降到 1，之后也不再恢复。
+    pub fn pin_to_one(&self) {
+        let mut state = self.lock();
+        state.limit = 1;
+        state.streak = 0;
+        state.pinned = true;
+    }
+
     /// 一个分片取成功：连续成功够多就把上限加回 1。
     pub fn succeeded(&self) {
         let raised = {
             let mut state = self.lock();
             state.streak += 1;
-            if state.streak >= RECOVER_AFTER_SUCCESSES && state.limit < self.max {
+            if state.streak >= RECOVER_AFTER_SUCCESSES && !state.pinned && state.limit < self.max {
                 state.limit += 1;
                 state.streak = 0;
                 true
@@ -257,6 +280,8 @@ struct Ctx {
     task_id: String,
     epoch: i64,
     url: String,
+    /// 租约里的请求上下文（没有就是普通 GET）：每个来源请求都经它发出、逐跳跟随重定向。
+    request: RequestContext,
     relay_dir: PathBuf,
     shared: Shared,
     throttle: Arc<Throttle>,
@@ -275,6 +300,26 @@ impl Ctx {
             .reserve(bytes, &self.env.cancel)
             .await
             .map_err(reserve_stop)
+    }
+
+    /// 经来源 client 发一个取源请求（带租约里的请求上下文，逐跳跟随重定向）；`extra` 是分片专属头
+    /// （`Range` / `If-Range`），每一跳都带。响应头等待不超过 [`READ_TIMEOUT`]。
+    async fn send(&self, extra: &HeaderMap) -> Result<Response, SendError> {
+        match self.request.send(&self.env.source_http, extra).await {
+            Ok(response) => Ok(response),
+            Err(SendFailure::Transport(error)) => Err(SendError {
+                blocked: is_policy_blocked(&error),
+                text: transport_text(error),
+            }),
+            Err(SendFailure::Timeout) => Err(SendError {
+                text: format!("来源 {} 秒内没有回应", READ_TIMEOUT.as_secs()),
+                blocked: false,
+            }),
+            Err(SendFailure::Redirect(text)) => Err(SendError {
+                text,
+                blocked: false,
+            }),
+        }
     }
 
     fn record_part(&self, number: u32, size: u64, uploaded: PartUploaded) {
@@ -364,11 +409,14 @@ pub async fn run(
     url: String,
     save_dir: &Path,
 ) -> Result<(), Stop> {
+    let request = RequestContext::from_lease(&url, leased.source.request.as_ref())
+        .map_err(|reason| Stop::fail("source_invalid", reason, false))?;
     let ctx = Arc::new(Ctx {
         env: env.clone(),
         task_id: leased.task_id.clone(),
         epoch: leased.lease_epoch,
         url,
+        request,
         relay_dir: save_dir.join("relay").join(FILE_IDX.to_string()),
         shared: Shared::new(),
         throttle: Throttle::new(MAX_CONCURRENT_FETCHES),
@@ -480,21 +528,6 @@ fn blocked_stop(error: SendError) -> Stop {
     Stop::fail("source_blocked", error.text, false)
 }
 
-/// 发请求，响应头等待不超过 [`READ_TIMEOUT`]。
-async fn send(request: RequestBuilder) -> Result<Response, SendError> {
-    match tokio::time::timeout(READ_TIMEOUT, request.send()).await {
-        Ok(Ok(response)) => Ok(response),
-        Ok(Err(error)) => Err(SendError {
-            blocked: is_policy_blocked(&error),
-            text: transport_text(error),
-        }),
-        Err(_) => Err(SendError {
-            text: format!("来源 {} 秒内没有回应", READ_TIMEOUT.as_secs()),
-            blocked: false,
-        }),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 探测、登记、模式选择
 // ---------------------------------------------------------------------------
@@ -540,16 +573,17 @@ fn derive_name(url: &str, response: &Response) -> Result<String, Stop> {
 }
 
 async fn probe(ctx: &Ctx) -> Result<Probed, Stop> {
-    let mut ranged = true;
+    // 表单 POST 的探测不带 `Range`：原方法与请求体只提交一次，也不会有并发分片。
+    let mut ranged = !ctx.request.is_post();
     let mut last = String::new();
     let mut attempt = 0u32;
     while attempt < MAX_PROBE_ATTEMPTS {
         attempt += 1;
-        let mut request = ctx.env.source_http.get(&ctx.url);
+        let mut extra = HeaderMap::new();
         if ranged {
-            request = request.header(RANGE, "bytes=0-");
+            extra.insert(RANGE, HeaderValue::from_static("bytes=0-"));
         }
-        let response = match send(request).await {
+        let response = match ctx.send(&extra).await {
             Ok(response) => response,
             Err(error) if error.blocked => return Err(blocked_stop(error)),
             Err(error) => {
@@ -765,15 +799,16 @@ async fn produce(
             )
             .await?;
             let pending = pending_parts(size, part_bytes, &done);
-            // 探测响应只在第 1 片还要取、且它覆盖得了整片时才有用；否则立刻放掉连接。
+            // 探测响应只在第 1 片还要取、且它覆盖得了整片时才留作首连接通道；否则立刻放掉连接。
             let initial = (pending.first() == Some(&1) && initial.covered >= size.min(part_bytes))
                 .then_some(initial);
             let spec = Arc::new(RangeSpec {
                 size,
                 part_bytes,
                 validator,
+                claims: Claims::new(pending, initial.is_some()),
             });
-            run_ranged(ctx, &spec, pending, initial, tasks).await?;
+            run_ranged(ctx, &spec, initial, tasks).await?;
             Ok(size)
         }
         Plan::Sequential {
@@ -846,6 +881,8 @@ struct RangeSpec {
     size: u64,
     part_bytes: u64,
     validator: Option<HeaderValue>,
+    /// 分片认领表：并发工作者与首连接通道共用。
+    claims: Claims,
 }
 
 /// 一个分片在文件里的位置。
@@ -856,72 +893,151 @@ struct Span {
     len: u64,
 }
 
+/// 驱动 Range 模式：首连接通道（有就用）从低端顺序读分片，并发工作者从高端认领，两头在中间相遇。
+///
+/// 通道结束（相遇 / 字节读完 / 断流）后，队列里剩下的分片都交给并发工作者按普通 Range 请求取。
 async fn run_ranged(
     ctx: &Arc<Ctx>,
     spec: &Arc<RangeSpec>,
-    pending: Vec<u32>,
-    mut initial: Option<Initial>,
+    initial: Option<Initial>,
     tasks: &mut Tasks,
 ) -> Result<(), Stop> {
-    let mut queue = pending.into_iter();
+    let mut lane = initial.map(Lane::new);
     loop {
-        while tasks.len() < WINDOW_PARTS {
-            let Some(number) = queue.next() else {
-                break;
-            };
-            let first = if number == 1 { initial.take() } else { None };
-            tasks.spawn(range_part(Arc::clone(ctx), Arc::clone(spec), number, first));
-        }
-        match tasks.join_next().await {
-            None => return Ok(()),
-            Some(joined) => settle(joined)?,
-        }
-    }
-}
-
-/// 一个分片的完整生命周期：预留 -> 取 -> 传 -> 删 -> 还预留。
-async fn range_part(
-    ctx: Arc<Ctx>,
-    spec: Arc<RangeSpec>,
-    number: u32,
-    mut initial: Option<Initial>,
-) -> Result<(), Stop> {
-    let (start, end) = parts::part_range(number, spec.size, spec.part_bytes);
-    let span = Span {
-        number,
-        start,
-        len: end - start,
-    };
-    let slot = Slot::new(ctx.part_path(number), ctx.reserve(span.len).await?);
-    loop {
-        let hash = fetch_part(&ctx, &spec, span, slot.path(), initial.take()).await?;
-        match upload_part(&ctx, number, slot.path(), 0, span.len, Some(hash)).await? {
-            Uploaded::Done(uploaded) => {
-                ctx.record_part(number, span.len, uploaded);
-                slot.discard().await;
-                return Ok(());
-            }
-            Uploaded::Corrupt(reason) => {
-                // 这一片的字节要重新取一遍：先把它在进度里的贡献扣掉。
-                ctx.shared.fetched.fetch_sub(span.len, Ordering::SeqCst);
-                let seen = ctx.shared.corruptions.fetch_add(1, Ordering::SeqCst) + 1;
-                tracing::warn!(task = %ctx.task_id, part = number, seen, %reason, "staged part is corrupt, refetching");
-                if seen >= MAX_CORRUPTIONS {
+        spawn_workers(ctx, spec, tasks);
+        let Some(active) = lane.as_mut() else {
+            match tasks.join_next().await {
+                Some(joined) => settle(joined)?,
+                None if spec.claims.has_free() => {
                     return Err(Stop::fail(
-                        "local_corruption",
-                        format!(
-                            "本地暂存数据 {seen} 次与接收时的哈希不一致（磁盘可能损坏）: {reason}"
-                        ),
+                        "internal",
+                        "分片队列没有取完，却没有工作者可以取",
                         true,
                     ));
+                }
+                None => return Ok(()),
+            }
+            continue;
+        };
+        while tasks.len() >= WINDOW_PARTS {
+            if let Some(joined) = tasks.join_next().await {
+                settle(joined)?;
+            }
+        }
+        match with_workers(active.step(ctx, spec), ctx, spec, tasks).await? {
+            LaneStep::Part(part) => {
+                tasks.spawn(upload_lane_part(Arc::clone(ctx), Arc::clone(spec), part));
+            }
+            LaneStep::Ended => {
+                lane = None;
+                spec.claims.end_lane();
+                // 来源拒绝过并发请求：剩下的分片也只能一条一条取。
+                if spec.claims.is_refused() {
+                    ctx.throttle.pin_to_one();
                 }
             }
         }
     }
 }
 
+/// 给队列里还没人管的分片补并发工作者（每个分片至多一个，总数受窗口限制）。
+fn spawn_workers(ctx: &Arc<Ctx>, spec: &Arc<RangeSpec>, tasks: &mut Tasks) {
+    // 通道还活着时留一个名额给它自己的上传任务，工作者不能把窗口占满。
+    let room = WINDOW_PARTS - usize::from(spec.claims.lane_alive());
+    while tasks.len() < room && spec.claims.register_worker() {
+        tasks.spawn(range_part(Arc::clone(ctx), Arc::clone(spec)));
+    }
+}
+
+/// 在 `work` 进行的同时收割已结束的任务（出错立刻让整个任务失败），并为腾出的窗口补并发工作者。
+async fn with_workers<T>(
+    work: impl Future<Output = Result<T, Stop>>,
+    ctx: &Arc<Ctx>,
+    spec: &Arc<RangeSpec>,
+    tasks: &mut Tasks,
+) -> Result<T, Stop> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            result = &mut work => return result,
+            Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
+                settle(joined)?;
+                spawn_workers(ctx, spec, tasks);
+            }
+        }
+    }
+}
+
+/// 一个并发工作者的完整生命周期：预留 -> 并发名额 -> 认领分片 -> 取 -> 传 -> 删 -> 还预留。
+///
+/// 分片号一直留在队列里，直到工作者拿到账本预留和并发名额、马上要发请求才认领：首连接通道随时能从低端接手，
+/// 来源拒绝并发后还没认领的工作者也不会白白发请求。账本按一整片预留，尾片比整片短，认领后把多出的还回去。
+async fn range_part(ctx: Arc<Ctx>, spec: Arc<RangeSpec>) -> Result<(), Stop> {
+    let claims = &spec.claims;
+    if !claims.workers_may_claim() {
+        claims.worker_left();
+        return Ok(());
+    }
+    let reservation = ctx.reserve(spec.size.min(spec.part_bytes)).await?;
+    let Some(permit) = ctx.throttle.acquire(&ctx.env.cancel).await else {
+        return Err(Stop::Canceled);
+    };
+    let Some(number) = claims.claim_for_worker() else {
+        return Ok(());
+    };
+    let (start, end) = parts::part_range(number, spec.size, spec.part_bytes);
+    let span = Span {
+        number,
+        start,
+        len: end - start,
+    };
+    let mut slot = Slot::new(ctx.part_path(number), reservation);
+    slot.shrink_to(span.len);
+    let mut permit = Some(permit);
+    loop {
+        let hash = match fetch_part(&ctx, &spec, span, slot.path(), permit.take()).await? {
+            Fetched::Hash(hash) => hash,
+            Fetched::Refused(stop) => {
+                // 先删暂存文件、再把分片退给通道（顺序见 `Claims::hand_back`）；通道已结束就按原因失败。
+                if claims.hand_back(slot, number).await {
+                    tracing::info!(task = %ctx.task_id, part = number, "part given back to the first-connection lane");
+                    return Ok(());
+                }
+                return Err(stop);
+            }
+        };
+        match upload_part(&ctx, number, slot.path(), 0, span.len, Some(hash)).await? {
+            Uploaded::Done(uploaded) => {
+                ctx.record_part(number, span.len, uploaded);
+                slot.discard().await;
+                return Ok(());
+            }
+            Uploaded::Corrupt(reason) => on_corrupt(&ctx, number, span.len, &reason)?,
+        }
+    }
+}
+
+/// 暂存数据与接收哈希对不上：这一片在进度里的贡献先扣掉（重取会重新计）、累计次数加一；达到
+/// [`MAX_CORRUPTIONS`] 就让任务失败，否则由调用方重取。
+fn on_corrupt(ctx: &Ctx, number: u32, len: u64, reason: &str) -> Result<(), Stop> {
+    ctx.shared.fetched.fetch_sub(len, Ordering::SeqCst);
+    let seen = ctx.shared.corruptions.fetch_add(1, Ordering::SeqCst) + 1;
+    tracing::warn!(task = %ctx.task_id, part = number, seen, %reason, "staged part is corrupt, refetching");
+    if seen >= MAX_CORRUPTIONS {
+        return Err(Stop::fail(
+            "local_corruption",
+            format!("本地暂存数据 {seen} 次与接收时的哈希不一致（磁盘可能损坏）: {reason}"),
+            true,
+        ));
+    }
+    Ok(())
+}
+
 enum Attempt {
     Fatal(Stop),
+    /// 来源不让并发取这个分片（401 / 403 / 404 / 410，或不再遵守 Range）。首连接通道还活着 = 来源不允许多连接，
+    /// 分片退回队列；否则就是 `Stop`（与没有通道时的处理一致）。
+    Refusal(Stop),
     Retry {
         message: String,
         wait: Option<Duration>,
@@ -939,27 +1055,65 @@ impl Attempt {
     }
 }
 
-/// 取一个分片到暂存文件（含重试、退避与限流降并发），返回接收哈希。
+/// 一个分片取到了暂存文件，或这个工作者不再取它。
+enum Fetched {
+    Hash([u8; 32]),
+    /// 来源不让并发取这个分片（拒绝 / 应答与已登记的对不上 / 重试耗尽）。调用方须**先**丢掉暂存文件、**再**用
+    /// [`Claims::hand_back`] 把分片退给还活着的首连接通道；通道已结束就以这个 `Stop` 失败。
+    Refused(Stop),
+}
+
+/// 分片取源失败：已尝试 `attempts` 次，`last` 是最后一次的原因。
+fn fetch_failed(number: u32, attempts: u32, last: &str) -> Stop {
+    Stop::fail(
+        "fetch_failed",
+        format!("分片 {number} 取源失败 {attempts} 次: {last}"),
+        true,
+    )
+}
+
+/// 取一个已认领的分片到暂存文件（含重试、退避与限流降并发），返回接收哈希。`first_permit` 是认领时已经拿到的并发名额，
+/// 用于第一次尝试。
+///
+/// 首连接通道还活着时，并发请求失败不让整个任务失败：被拒绝、应答对不上、重试耗尽、或重试前发现别的请求已经被拒绝
+/// （来源不允许多连接），都返回 [`Fetched::Refused`]，分片交给通道。
 async fn fetch_part(
     ctx: &Ctx,
     spec: &RangeSpec,
     span: Span,
     path: &Path,
-    mut initial: Option<Initial>,
-) -> Result<[u8; 32], Stop> {
+    mut first_permit: Option<FetchPermit>,
+) -> Result<Fetched, Stop> {
+    // 来源已拒绝过并发请求（通道还活着）：别的请求都被拒了，这个分片不再重试，交给通道。
+    let refused_meanwhile = |attempts: u32, last: &str| {
+        spec.claims
+            .closed_to_workers()
+            .then(|| Fetched::Refused(fetch_failed(span.number, attempts, last)))
+    };
     let mut last = String::new();
     for attempt in 1..=MAX_FETCH_ATTEMPTS {
-        let Some(permit) = ctx.throttle.acquire(&ctx.env.cancel).await else {
-            return Err(Stop::Canceled);
+        if attempt > 1
+            && let Some(refused) = refused_meanwhile(attempt - 1, &last)
+        {
+            return Ok(refused);
+        }
+        let permit = match first_permit.take() {
+            Some(permit) => permit,
+            None => ctx
+                .throttle
+                .acquire(&ctx.env.cancel)
+                .await
+                .ok_or(Stop::Canceled)?,
         };
-        let outcome = fetch_range_once(ctx, spec, span, path, initial.take()).await;
+        let outcome = fetch_range_once(ctx, spec, span, path).await;
         drop(permit);
         match outcome {
             Ok(hash) => {
                 ctx.throttle.succeeded();
-                return Ok(hash);
+                return Ok(Fetched::Hash(hash));
             }
             Err(Attempt::Fatal(stop)) => return Err(stop),
+            Err(Attempt::Refusal(stop)) => return Ok(Fetched::Refused(stop)),
             Err(Attempt::Retry {
                 message,
                 wait,
@@ -971,32 +1125,32 @@ async fn fetch_part(
                 tracing::warn!(task = %ctx.task_id, part = span.number, attempt, throttled, %message, "part fetch failed");
                 last = message;
                 if attempt < MAX_FETCH_ATTEMPTS {
+                    // 退避可能长达一分钟（`Retry-After`）：睡之前先看，别让通道在这期间干等这个分片。
+                    if let Some(refused) = refused_meanwhile(attempt, &last) {
+                        return Ok(refused);
+                    }
                     tokio::time::sleep(wait.unwrap_or_else(|| backoff(attempt))).await;
                 }
             }
         }
     }
-    Err(Stop::fail(
-        "fetch_failed",
-        format!(
-            "分片 {} 取源失败 {MAX_FETCH_ATTEMPTS} 次: {last}",
-            span.number
-        ),
-        true,
-    ))
+    Ok(Fetched::Refused(fetch_failed(
+        span.number,
+        MAX_FETCH_ATTEMPTS,
+        &last,
+    )))
 }
 
 async fn send_range(ctx: &Ctx, spec: &RangeSpec, span: Span) -> Result<Response, Attempt> {
     let last = span.start + span.len - 1;
-    let mut request = ctx
-        .env
-        .source_http
-        .get(&ctx.url)
-        .header(RANGE, format!("bytes={}-{last}", span.start));
+    let range = HeaderValue::from_str(&format!("bytes={}-{last}", span.start))
+        .map_err(|_| Attempt::Fatal(Stop::fail("internal", "Range 请求头构造失败", true)))?;
+    let mut extra = HeaderMap::new();
+    extra.insert(RANGE, range);
     if let Some(validator) = &spec.validator {
-        request = request.header(IF_RANGE, validator.clone());
+        extra.insert(IF_RANGE, validator.clone());
     }
-    let response = send(request).await.map_err(|error| {
+    let response = ctx.send(&extra).await.map_err(|error| {
         if error.blocked {
             Attempt::Fatal(blocked_stop(error))
         } else {
@@ -1013,15 +1167,26 @@ async fn send_range(ctx: &Ctx, spec: &RangeSpec, span: Span) -> Result<Response,
         spec.size,
         spec.validator.is_some(),
     ) {
-        PartVerdict::Ok => Ok(response),
-        PartVerdict::Changed(message) => {
-            Err(Attempt::Fatal(Stop::fail("source_changed", message, false)))
+        PartVerdict::Ok => {
+            // 来源认可了这个并发请求：首连接通道遇到这个分片就知道有人在取。
+            spec.claims.confirm(span.number);
+            Ok(response)
         }
-        PartVerdict::RangeInvalid(message) => Err(Attempt::Fatal(Stop::fail(
+        // 内容已变 / 总长对不上（含一次性链接第二次请求常见的 200 + 「已失效」页面）：首连接通道还活着时，通道手里的
+        // 响应自成一体，由它读完；通道已结束时与原来一样失败（`Fetched::Refused` 的 `Stop`，不可重试）。
+        PartVerdict::Changed(message) => Err(Attempt::Refusal(Stop::fail(
+            "source_changed",
+            message,
+            false,
+        ))),
+        PartVerdict::RangeInvalid(message) => Err(Attempt::Refusal(Stop::fail(
             "source_range_invalid",
             message,
             true,
         ))),
+        PartVerdict::Status(status) if is_refusal_status(status) => {
+            Err(Attempt::Refusal(status_stop(status)))
+        }
         PartVerdict::Status(status) if is_permanent_status(status) => {
             Err(Attempt::Fatal(status_stop(status)))
         }
@@ -1038,26 +1203,13 @@ async fn fetch_range_once(
     spec: &RangeSpec,
     span: Span,
     path: &Path,
-    initial: Option<Initial>,
 ) -> Result<[u8; 32], Attempt> {
-    // 探测响应（`bytes=0-`）的体比第 1 片长：读够本片就丢弃其余。
-    let (mut response, surplus_ok) = match initial {
-        Some(initial) => (initial.response, true),
-        None => (send_range(ctx, spec, span).await?, false),
-    };
+    let mut response = send_range(ctx, spec, span).await?;
     let mut writer = StagedWriter::create(path, true)
         .await
         .map_err(|error| Attempt::Fatal(io_stop("创建暂存文件失败", &error)))?;
     let mut received = 0u64;
-    let streamed = stream_range(
-        ctx,
-        &mut response,
-        &mut writer,
-        span,
-        surplus_ok,
-        &mut received,
-    )
-    .await;
+    let streamed = stream_range(ctx, &mut response, &mut writer, span, &mut received).await;
     let finished = match streamed {
         Ok(()) => writer
             .finish()
@@ -1085,7 +1237,6 @@ async fn stream_range(
     response: &mut Response,
     writer: &mut StagedWriter,
     span: Span,
-    surplus_ok: bool,
     received: &mut u64,
 ) -> Result<(), Attempt> {
     while *received < span.len {
@@ -1100,20 +1251,21 @@ async fn stream_range(
             Err(error) => return Err(Attempt::retry(transport_text(error))),
         };
         let room = usize::try_from(span.len - *received).unwrap_or(usize::MAX);
-        if chunk.len() > room && !surplus_ok {
+        if chunk.len() > room {
             return Err(Attempt::Fatal(Stop::fail(
                 "source_range_invalid",
                 format!("分片 {} 的响应体比请求的区间长", span.number),
                 true,
             )));
         }
-        let take = chunk.len().min(room);
         writer
-            .write(chunk.split_at(take).0)
+            .write(&chunk)
             .await
             .map_err(|error| Attempt::Fatal(io_stop("写入暂存文件失败", &error)))?;
-        *received += take as u64;
-        ctx.shared.fetched.fetch_add(take as u64, Ordering::SeqCst);
+        *received += chunk.len() as u64;
+        ctx.shared
+            .fetched
+            .fetch_add(chunk.len() as u64, Ordering::SeqCst);
     }
     Ok(())
 }
@@ -1262,12 +1414,27 @@ impl Body {
         Ok(())
     }
 
-    /// 读 `len` 字节写进 `writer`。
+    /// 读 `len` 字节写进 `writer`。失败时把这次已经计入进度的字节扣回去（调用方要么放弃这一片，要么整个任务失败）。
     async fn read_into(
         &mut self,
         writer: &mut StagedWriter,
         len: u64,
         shared: &Shared,
+    ) -> Result<(), Stop> {
+        let mut counted = 0u64;
+        let result = self.fill(writer, len, shared, &mut counted).await;
+        if result.is_err() {
+            shared.fetched.fetch_sub(counted, Ordering::SeqCst);
+        }
+        result
+    }
+
+    async fn fill(
+        &mut self,
+        writer: &mut StagedWriter,
+        len: u64,
+        shared: &Shared,
+        counted: &mut u64,
     ) -> Result<(), Stop> {
         let mut left = len;
         while left > 0 {
@@ -1282,6 +1449,7 @@ impl Body {
             self.carry = chunk.slice(take..);
             left -= take as u64;
             shared.fetched.fetch_add(take as u64, Ordering::SeqCst);
+            *counted += take as u64;
         }
         Ok(())
     }

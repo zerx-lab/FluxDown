@@ -19,7 +19,8 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{OriginalUri, Path, State};
 use axum::http::header::{
-    ACCEPT_RANGES, CONTENT_RANGE, DATE, ETAG, HeaderName, IF_RANGE, RANGE, RETRY_AFTER,
+    ACCEPT_RANGES, CONTENT_RANGE, DATE, ETAG, HeaderName, IF_RANGE, LOCATION, RANGE, RETRY_AFTER,
+    SET_COOKIE,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -84,6 +85,12 @@ pub struct Inner {
     pub revoke_lease: AtomicBool,
     /// 为真时 `progress` 回 `canceled: true`：模拟用户取消了任务。
     pub cancel_task: AtomicBool,
+    /// 节点收到的全部 `lease` 请求体。
+    pub lease_requests: Mutex<Vec<Value>>,
+    /// 节点收到的任务级 `probe-result`（域名探测的结果另记在 `probe_results`）。
+    pub task_probe_results: Mutex<Vec<Value>>,
+    /// `/src/once.bin` 已收到的请求数。
+    pub once_requests: AtomicU32,
 }
 
 /// 假服务端里一个已登记的文件。
@@ -144,6 +151,9 @@ impl FakeNode {
             part_floor: AtomicU64::new(SERVER_MIN_PART_BYTES),
             revoke_lease: AtomicBool::new(false),
             cancel_task: AtomicBool::new(false),
+            lease_requests: Mutex::new(Vec::new()),
+            task_probe_results: Mutex::new(Vec::new()),
+            once_requests: AtomicU32::new(0),
         });
         let node_routes = Router::new().route("/offline-node/{*endpoint}", any(node_api));
         let app = Router::new()
@@ -156,6 +166,13 @@ impl FakeNode {
             .route("/src/chunked.bin", get(serve_chunked))
             .route("/bin/worker", get(serve_binary))
             .route("/probe/{kind}", get(serve_probe))
+            .route("/src/echo.bin", get(serve_echo))
+            .route("/src/once.bin", get(serve_once))
+            .route("/src/once-etag.bin", get(serve_once_expiring))
+            .route("/src/once-busy.bin", get(serve_once_busy))
+            .route("/src/gate.bin", get(serve_gate))
+            .route("/src/form.bin", any(serve_form))
+            .route("/", any(serve_root))
             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
             .with_state(Arc::clone(&inner));
         tokio::spawn(async move {
@@ -631,6 +648,7 @@ async fn node_api(
         }
         "lease" => {
             state.lease_calls.fetch_add(1, Ordering::SeqCst);
+            state.lease_requests.lock().unwrap().push(request.clone());
             let task = state.leases.lock().unwrap().pop_front();
             let task = task.map(|task| issue_lease(&state, task));
             json!({ "tasks": task.into_iter().collect::<Vec<_>>() })
@@ -680,6 +698,10 @@ async fn node_api(
             if let Err(response) = fence(&state, &request) {
                 return *response;
             }
+            json!({})
+        }
+        "probe-result" => {
+            state.task_probe_results.lock().unwrap().push(request);
             json!({})
         }
         "domain-probe-result" => {
@@ -742,8 +764,18 @@ async fn put_part(
 #[derive(Clone, Debug)]
 pub struct SourceRequest {
     pub path: &'static str,
+    pub method: String,
     pub range: Option<String>,
     pub if_range: Option<String>,
+    /// 全部请求头（头名小写）。
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+impl SourceRequest {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(String::as_str)
+    }
 }
 
 /// `/src/ranged.bin` 正常：Range + 强 ETag `"v1"`。
@@ -754,6 +786,12 @@ pub const QUIRK_ETAG_FLIPS: u32 = 1;
 pub const QUIRK_BAD_RANGE: u32 = 2;
 /// 第二个请求回 503 + `Retry-After: 0`，其余正常。
 pub const QUIRK_THROTTLE_ONCE: u32 = 3;
+/// 第一个请求（探测）只回第 1 个 MiB（`Content-Range: bytes 0-1048575/总长`），之后的 206 同 [`QUIRK_BAD_RANGE`]：
+/// 首连接通道覆盖不到整个文件，剩下的只能靠（坏掉的）Range 请求。
+pub const QUIRK_SHORT_PROBE_BAD_RANGE: u32 = 4;
+/// 第一个请求（探测）只回第 1 个 MiB，之后 ETag 变成 `"v2"`（同 [`QUIRK_ETAG_FLIPS`]）：首连接通道覆盖不到整个文件，
+/// 剩下的分片请求都得到 200 全量，即来源内容真的变了、通道又救不了。
+pub const QUIRK_SHORT_PROBE_ETAG_FLIPS: u32 = 5;
 
 /// 本地暂存文件的破坏计划。
 pub struct Corruption {
@@ -771,10 +809,29 @@ fn header_text(headers: &HeaderMap, name: HeaderName) -> Option<String> {
 }
 
 fn log_source(state: &Inner, path: &'static str, headers: &HeaderMap) {
+    log_source_request(state, path, &Method::GET, headers, &[]);
+}
+
+fn log_source_request(
+    state: &Inner,
+    path: &'static str,
+    method: &Method,
+    headers: &HeaderMap,
+    body: &[u8],
+) {
+    let all = headers
+        .iter()
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+        })
+        .collect();
     state.source_log.lock().unwrap().push(SourceRequest {
         path,
+        method: method.to_string(),
         range: header_text(headers, RANGE),
         if_range: header_text(headers, IF_RANGE),
+        headers: all,
+        body: body.to_vec(),
     });
 }
 
@@ -825,14 +882,95 @@ fn full(source: &[u8], etag: Option<&str>, accept_ranges: bool) -> Response {
     response
 }
 
+/// 按 `Range` 回 206 / 200（无 ETag）。
+fn serve_range(source: &[u8], headers: &HeaderMap) -> Response {
+    serve_range_tagged(source, headers, None)
+}
+
+/// 按 `Range` 回 206 / 200，应答带给定的 ETag。
+fn serve_range_tagged(source: &[u8], headers: &HeaderMap, etag: Option<&str>) -> Response {
+    match parse_range(headers, source.len()) {
+        Some((from, to)) => partial(source, from, to, etag),
+        None => full(source, etag, true),
+    }
+}
+
 /// 支持 `Range: bytes=a-b` 的来源站（没有 ETag）。
 async fn serve_source(State(state): State<Shared>, headers: HeaderMap) -> Response {
     state.source_gets.fetch_add(1, Ordering::SeqCst);
     log_source(&state, "file.bin", &headers);
-    match parse_range(&headers, state.source.len()) {
-        Some((from, to)) => partial(&state.source, from, to, None),
-        None => full(&state.source, None, true),
+    serve_range(&state.source, &headers)
+}
+
+/// 同 `file.bin`，用来核对来源站收到的全部请求头（`source_log` 记着每个请求的头）。
+async fn serve_echo(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    log_source(&state, "echo.bin", &headers);
+    serve_range(&state.source, &headers)
+}
+
+/// 一次性链接：只有第一个请求有效（不论带不带 Range），之后一律 403。
+async fn serve_once(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    log_source(&state, "once.bin", &headers);
+    if state.once_requests.fetch_add(1, Ordering::SeqCst) > 0 {
+        return StatusCode::FORBIDDEN.into_response();
     }
+    serve_range(&state.source, &headers)
+}
+
+/// 一次性链接，且带强 ETag：第一个请求正常（206 + `ETag: "v1"`），之后一律 200 + 一页很短的「链接已失效」。
+/// 来源回 200 而不是 Range 的 206：带 `If-Range` 的并发请求会被判成「来源内容已变」。
+async fn serve_once_expiring(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    log_source(&state, "once-etag.bin", &headers);
+    if state.once_requests.fetch_add(1, Ordering::SeqCst) > 0 {
+        return (StatusCode::OK, "link expired").into_response();
+    }
+    serve_range_tagged(&state.source, &headers, Some("\"v1\""))
+}
+
+/// 一次性 / 限连接的链接，之后的请求一律 503 + `Retry-After: 0`（并发请求重试到耗尽也拿不到数据）。
+async fn serve_once_busy(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    log_source(&state, "once-busy.bin", &headers);
+    if state.once_requests.fetch_add(1, Ordering::SeqCst) > 0 {
+        let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from_static("0"));
+        return response;
+    }
+    serve_range(&state.source, &headers)
+}
+
+/// 302 + `Set-Cookie`，跳到 `echo.bin`：核对跳转链内下发的 Cookie 带到了下一跳。
+async fn serve_gate(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    log_source(&state, "gate.bin", &headers);
+    (
+        StatusCode::FOUND,
+        [
+            (LOCATION, "/src/echo.bin"),
+            (SET_COOKIE, "ticket=new; Path=/"),
+        ],
+    )
+        .into_response()
+}
+
+/// 表单 POST 来源：只接受 POST，不支持 Range，应答 200 + `Content-Length`。
+async fn serve_form(
+    State(state): State<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    log_source_request(&state, "form.bin", &method, &headers, &body);
+    if method != Method::POST {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    full(&state.source, None, false)
+}
+
+/// 源站根：可达探测只会 `HEAD` 这里；故意回 404，证明「任何 HTTP 应答都算可达」。
+async fn serve_root(State(state): State<Shared>, method: Method, headers: HeaderMap) -> Response {
+    log_source_request(&state, "/", &method, &headers, &[]);
+    StatusCode::NOT_FOUND.into_response()
 }
 
 /// 支持 Range + 强 ETag + `If-Range` 的来源站，行为按 `quirk` 变化。
@@ -847,7 +985,7 @@ async fn serve_ranged(State(state): State<Shared>, headers: HeaderMap) -> Respon
             .insert(RETRY_AFTER, HeaderValue::from_static("0"));
         return response;
     }
-    let etag = if quirk == QUIRK_ETAG_FLIPS && n > 1 {
+    let etag = if matches!(quirk, QUIRK_ETAG_FLIPS | QUIRK_SHORT_PROBE_ETAG_FLIPS) && n > 1 {
         "\"v2\""
     } else {
         "\"v1\""
@@ -858,8 +996,17 @@ async fn serve_ranged(State(state): State<Shared>, headers: HeaderMap) -> Respon
     if header_text(&headers, IF_RANGE).is_some_and(|validator| validator != etag) {
         range = None;
     }
+    if matches!(
+        quirk,
+        QUIRK_SHORT_PROBE_BAD_RANGE | QUIRK_SHORT_PROBE_ETAG_FLIPS
+    ) && n == 1
+    {
+        let first_mib = usize::try_from(MIB_BYTES).unwrap() - 1;
+        range = range.map(|(from, to)| (from, to.min(first_mib)));
+    }
+    let bad_range = matches!(quirk, QUIRK_BAD_RANGE | QUIRK_SHORT_PROBE_BAD_RANGE) && n > 1;
     match range {
-        Some((from, to)) if quirk == QUIRK_BAD_RANGE && n > 1 => {
+        Some((from, to)) if bad_range => {
             let mut response = partial(&state.source, from, to, Some(etag));
             response.headers_mut().insert(
                 CONTENT_RANGE,

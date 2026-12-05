@@ -47,7 +47,8 @@ pub mod cdn;
 pub(crate) mod client_cache;
 pub mod components;
 /// 请求凭据（Cookie / Authorization / Referer）对锚点 URL 的作用域判定（公共后缀表）。
-pub(crate) mod credential_scope;
+/// 离线节点（`fluxdown_offline_worker`）逐跳跟随重定向时复用同一套规则。
+pub mod credential_scope;
 pub mod dash_downloader;
 pub mod data_dir;
 pub mod db;
