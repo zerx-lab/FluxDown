@@ -159,7 +159,7 @@ async fn probe_bt(env: &TaskEnv, leased: &LeasedTask) -> ProbeOutcome {
     let save_dir = env.host.task_dir(&leased.task_id);
     let prepared = match prepare(leased, &save_dir) {
         Ok(prepared) => prepared,
-        Err(reason) => return ProbeOutcome::failed(reason),
+        Err(reason) => return ProbeOutcome::failed(reason.to_string()),
     };
     if let Err(error) = tokio::fs::create_dir_all(&save_dir).await {
         return ProbeOutcome::failed(format!("创建探测目录失败: {error}"));
@@ -215,7 +215,7 @@ pub async fn run_probe(env: TaskEnv, leased: LeasedTask) {
                 reach_probe(&prepared.spec.url, &env.socks.proxy_url()).await
             }
             Ok(prepared) => probe_http(&prepared.spec.url, &env.socks.proxy_url()).await,
-            Err(reason) => ProbeOutcome::failed(reason),
+            Err(reason) => ProbeOutcome::failed(reason.to_string()),
         },
         SourceKind::Magnet | SourceKind::Torrent => probe_bt(&env, &leased).await,
     };

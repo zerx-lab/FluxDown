@@ -3,7 +3,9 @@
 
 mod fake_node;
 mod harness;
+mod source_failures;
 mod source_request;
+mod tracks;
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;

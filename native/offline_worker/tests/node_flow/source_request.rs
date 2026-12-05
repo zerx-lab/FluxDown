@@ -41,7 +41,7 @@ fn requests_to(node: &FakeNode, path: &str) -> Vec<SourceRequest> {
         .collect()
 }
 
-/// 租约请求体宣告 `sourceRequest` 能力，服务端据此才会把带请求上下文的任务租给本节点。
+/// 租约请求体宣告 `sourceRequest` 与 `trackPair` 能力，服务端据此才会把带请求上下文 / 分轨的任务租给本节点。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lease_request_declares_the_source_request_feature() {
     let node = FakeNode::start(sample_bytes(16)).await;
@@ -52,7 +52,11 @@ async fn lease_request_declares_the_source_request_feature() {
     })
     .await;
     let request = node.inner.lease_requests.lock().unwrap()[0].clone();
-    assert_eq!(request["features"], json!(["sourceRequest"]), "{request}");
+    assert_eq!(
+        request["features"],
+        json!(["sourceRequest", "trackPair"]),
+        "{request}"
+    );
     assert!(request["free"].is_u64(), "{request}");
     assert_eq!(worker.stop().await, Exit::Shutdown);
 }

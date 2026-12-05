@@ -9,9 +9,11 @@
 
 use std::time::Duration;
 
+use fluxdown_engine::net_failure::{self, NetFailure};
 use reqwest::StatusCode;
 use reqwest::header::{
-    ACCEPT_ENCODING, CONTENT_RANGE, ETAG, HeaderMap, HeaderValue, LAST_MODIFIED, RETRY_AFTER,
+    ACCEPT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderMap, HeaderValue, LAST_MODIFIED,
+    RETRY_AFTER,
 };
 
 use crate::wire::MAX_VALIDATOR_CHARS;
@@ -90,6 +92,173 @@ pub fn is_policy_blocked(error: &(dyn std::error::Error + 'static)) -> bool {
         next = cause.source();
     }
     false
+}
+
+/// 来源连不上的类别（节点 API `fail.net`）：只描述传输层失败（没有拿到 HTTP 应答），不含 HTTP 状态码。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetClass {
+    /// 域名解析失败。
+    Dns,
+    /// 连接被拒。
+    Refused,
+    /// 建连 / 等应答超时。
+    Timeout,
+    /// 连接被重置或在应答前被关闭。
+    Reset,
+    /// TLS 握手 / 证书失败。
+    Tls,
+    /// 网络 / 主机不可达。
+    Unreachable,
+    /// 建连失败但原因不可辨识。
+    Connect,
+}
+
+impl NetClass {
+    /// 节点 API 里的取值。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dns => "dns",
+            Self::Refused => "refused",
+            Self::Timeout => "timeout",
+            Self::Reset => "reset",
+            Self::Tls => "tls",
+            Self::Unreachable => "unreachable",
+            Self::Connect => "connect",
+        }
+    }
+
+    /// 给用户看的一句话原因（写进任务失败说明）。
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Dns => "域名解析失败",
+            Self::Refused => "连接被拒绝",
+            Self::Timeout => "连接超时",
+            Self::Reset => "连接被重置",
+            Self::Tls => "TLS 握手失败",
+            Self::Unreachable => "网络不可达",
+            Self::Connect => "连接失败",
+        }
+    }
+
+    /// 引擎的传输失败分类 -> 节点 API 类别：建连超时与读超时合并为 `timeout`，应答中途断流按 `reset`，
+    /// 引擎自己的停滞判定按 `timeout`。
+    fn from_engine(failure: NetFailure) -> Self {
+        match failure {
+            NetFailure::Dns => Self::Dns,
+            NetFailure::Refused => Self::Refused,
+            NetFailure::ConnectTimeout | NetFailure::Timeout | NetFailure::Stalled => Self::Timeout,
+            NetFailure::Unreachable => Self::Unreachable,
+            NetFailure::Reset | NetFailure::Interrupted => Self::Reset,
+            NetFailure::Tls => Self::Tls,
+            NetFailure::Connect => Self::Connect,
+        }
+    }
+}
+
+/// 本机 SOCKS 出口应答码在错误链里的文本前缀（hyper-util 的 `SocksError` `Display`）。
+const SOCKS_ERROR_PREFIX: &str = "SOCKS error: ";
+
+/// 出口回的 SOCKS 应答：`0x05` 拒绝连接、`0x04`（目标解析失败 / 连接失败 / 连接超时，见 `socks.rs`）不可达。
+/// 这是出口替目标侧报告的结果，比 reqwest 的 `is_connect` 标志更具体，所以优先于引擎的通用分类。
+fn socks_status(status: &str) -> Option<NetClass> {
+    match status {
+        "connection refused" => Some(NetClass::Refused),
+        "host unreachable" | "network unreachable" => Some(NetClass::Unreachable),
+        "ttl expired" => Some(NetClass::Timeout),
+        _ => None,
+    }
+}
+
+/// 沿错误链判定一次请求为什么没拿到 HTTP 应答；不是传输层失败（或原因不可辨识）返回 `None`。
+///
+/// 被 SSRF 策略拦下的目标（`0x02`）不在此列，调用方先用 [`is_policy_blocked`] 区分。
+#[must_use]
+pub fn classify_transport(error: &(dyn std::error::Error + 'static)) -> Option<NetClass> {
+    let mut next = Some(error);
+    while let Some(cause) = next {
+        let text = cause.to_string();
+        if let Some(class) = text.strip_prefix(SOCKS_ERROR_PREFIX).and_then(socks_status) {
+            return Some(class);
+        }
+        next = cause.source();
+    }
+    net_failure::classify(error).map(NetClass::from_engine)
+}
+
+/// 引擎失败文案（BT 任务的错误文本，不是错误链）里的「连不上」类别：SOCKS 应答措辞优先，其次是引擎的
+/// `[net:<code>]` 标签。应答中途断流（`interrupted`）与引擎停滞（`stalled`）不是「连不上」，不归入。
+#[must_use]
+pub fn classify_text(message: &str) -> Option<NetClass> {
+    for (status, class) in [
+        ("connection refused", NetClass::Refused),
+        ("host unreachable", NetClass::Unreachable),
+        ("network unreachable", NetClass::Unreachable),
+        ("ttl expired", NetClass::Timeout),
+    ] {
+        if message.contains(&format!("{SOCKS_ERROR_PREFIX}{status}")) {
+            return Some(class);
+        }
+    }
+    match net_failure::tag_of(message)? {
+        NetFailure::Interrupted | NetFailure::Stalled => None,
+        failure => Some(NetClass::from_engine(failure)),
+    }
+}
+
+/// HLS / DASH 分段清单的 `Content-Type`（媒体类型部分，大小写不敏感）。
+const SEGMENTED_CONTENT_TYPES: &[&str] = &[
+    "application/vnd.apple.mpegurl",
+    "application/x-mpegurl",
+    "audio/mpegurl",
+    "audio/x-mpegurl",
+    "application/dash+xml",
+];
+
+/// HLS / DASH 分段清单的 URL 路径后缀。
+const SEGMENTED_SUFFIXES: &[&str] = &[".m3u8", ".m3u", ".mpd"];
+
+/// 分段清单来源的失败说明（不含地址：地址可能带签名令牌）。
+pub const SEGMENTED_UNSUPPORTED: &str =
+    "来源是 HLS / DASH 分段清单（.m3u8 / .m3u / .mpd），云端离线下载不支持";
+
+fn ends_with_ignore_case(text: &str, suffix: &str) -> bool {
+    text.len()
+        .checked_sub(suffix.len())
+        .and_then(|start| text.as_bytes().get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix.as_bytes()))
+}
+
+/// URL 路径（忽略 query / fragment，大小写不敏感）是不是以 HLS / DASH 清单后缀结尾；地址解析不了按否。
+#[must_use]
+pub fn is_segmented_url(url: &str) -> bool {
+    reqwest::Url::parse(url.trim()).is_ok_and(|parsed| is_segmented_path(parsed.path()))
+}
+
+fn is_segmented_path(path: &str) -> bool {
+    SEGMENTED_SUFFIXES
+        .iter()
+        .any(|suffix| ends_with_ignore_case(path, suffix))
+}
+
+/// 应答 `Content-Type` 是不是 HLS / DASH 清单类型。
+#[must_use]
+pub fn is_segmented_content_type(value: &str) -> bool {
+    let media_type = value.split(';').next().unwrap_or_default().trim();
+    SEGMENTED_CONTENT_TYPES
+        .iter()
+        .any(|known| media_type.eq_ignore_ascii_case(known))
+}
+
+/// 探测应答是不是 HLS / DASH 分段清单：`Content-Type` 命中，或最终 URL（跟随重定向之后）的路径后缀命中。
+#[must_use]
+pub fn is_segmented_response(headers: &HeaderMap, final_url: &reqwest::Url) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(is_segmented_content_type)
+        || is_segmented_path(final_url.path())
 }
 
 /// `Content-Range` 头。
@@ -706,5 +875,223 @@ mod tests {
         assert_eq!(waits[4], Duration::from_secs(8));
         assert_eq!(waits[5], Duration::from_secs(10));
         assert_eq!(waits[7], Duration::from_secs(10));
+    }
+
+    /// 人造错误链：`text` 是本层的 `Display`，`source` 是下一层。
+    #[derive(Debug)]
+    struct Link {
+        text: String,
+        source: Option<Box<dyn std::error::Error + 'static>>,
+    }
+
+    impl std::fmt::Display for Link {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.text)
+        }
+    }
+
+    impl std::error::Error for Link {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.source.as_deref()
+        }
+    }
+
+    /// 由外到内的文本链。
+    fn chain(texts: &[&str]) -> Link {
+        let mut inner: Option<Box<dyn std::error::Error + 'static>> = None;
+        for text in texts.iter().rev() {
+            inner = Some(Box::new(Link {
+                text: (*text).to_owned(),
+                source: inner.take(),
+            }));
+        }
+        Link {
+            text: "error sending request".to_owned(),
+            source: inner,
+        }
+    }
+
+    /// 外层包着一个 `io::Error` 的链（reqwest / hyper 的错误链末端就是它）。
+    fn io_chain(kind: std::io::ErrorKind) -> Link {
+        Link {
+            text: "error sending request".to_owned(),
+            source: Some(Box::new(std::io::Error::from(kind))),
+        }
+    }
+
+    #[test]
+    fn socks_replies_from_the_local_egress_decide_refused_and_unreachable() {
+        let socks = |status: &str| {
+            chain(&[
+                "client error (Connect)",
+                "error connecting to socks proxy",
+                &format!("SOCKS error: {status}"),
+            ])
+        };
+        assert_eq!(
+            classify_transport(&socks("connection refused")),
+            Some(NetClass::Refused)
+        );
+        assert_eq!(
+            classify_transport(&socks("host unreachable")),
+            Some(NetClass::Unreachable)
+        );
+        assert_eq!(
+            classify_transport(&socks("network unreachable")),
+            Some(NetClass::Unreachable)
+        );
+        assert_eq!(
+            classify_transport(&socks("ttl expired")),
+            Some(NetClass::Timeout)
+        );
+    }
+
+    #[test]
+    fn io_and_tls_failures_in_the_chain_get_their_own_class() {
+        use std::io::ErrorKind as K;
+        for (kind, expected) in [
+            (K::ConnectionReset, NetClass::Reset),
+            (K::ConnectionAborted, NetClass::Reset),
+            // 握手 / 应答头读到一半对端关连接。
+            (K::UnexpectedEof, NetClass::Reset),
+            (K::TimedOut, NetClass::Timeout),
+            (K::ConnectionRefused, NetClass::Refused),
+            (K::NetworkUnreachable, NetClass::Unreachable),
+            (K::HostUnreachable, NetClass::Unreachable),
+        ] {
+            assert_eq!(
+                classify_transport(&io_chain(kind)),
+                Some(expected),
+                "{kind:?}"
+            );
+        }
+        assert_eq!(
+            classify_transport(&chain(&[
+                "client error (Connect)",
+                "invalid peer certificate: UnknownIssuer"
+            ])),
+            Some(NetClass::Tls)
+        );
+        assert_eq!(
+            classify_transport(&chain(&[
+                "client error (Connect)",
+                "received fatal alert: HandshakeFailure"
+            ])),
+            Some(NetClass::Tls)
+        );
+        assert_eq!(
+            classify_transport(&chain(&[
+                "client error (Connect)",
+                "dns error: failed to lookup address information"
+            ])),
+            Some(NetClass::Dns)
+        );
+    }
+
+    #[test]
+    fn errors_that_are_not_transport_failures_stay_unclassified() {
+        assert_eq!(classify_transport(&chain(&["builder error"])), None);
+        // 出口自己回的「被策略拒绝」不是类别：由 `is_policy_blocked` 先拦。
+        let blocked = chain(&["error connecting to socks proxy", POLICY_BLOCKED_TEXT]);
+        assert!(is_policy_blocked(&blocked));
+        assert_eq!(classify_transport(&blocked), None);
+    }
+
+    #[test]
+    fn engine_failure_text_is_classified_by_socks_wording_then_by_tag() {
+        let refused = "probes failed: plain GET=network-error: error sending request for url (http://x/a) → client error (Connect) → error connecting to socks proxy → SOCKS error: connection refused [net:connect]";
+        assert_eq!(classify_text(refused), Some(NetClass::Refused));
+        assert_eq!(
+            classify_text("x → SOCKS error: host unreachable [net:connect]"),
+            Some(NetClass::Unreachable)
+        );
+        assert_eq!(classify_text("boom [net:tls]"), Some(NetClass::Tls));
+        assert_eq!(classify_text("boom [net:dns]"), Some(NetClass::Dns));
+        assert_eq!(
+            classify_text("boom [net:connect-timeout]"),
+            Some(NetClass::Timeout)
+        );
+        assert_eq!(classify_text("boom [net:reset]"), Some(NetClass::Reset));
+        // 传输中途的断流 / 停滞不是「连不上」。
+        assert_eq!(classify_text("boom [net:interrupted]"), None);
+        assert_eq!(classify_text("download stalled: 30s [net:stalled]"), None);
+        assert_eq!(classify_text("probes failed: plain GET=404"), None);
+    }
+
+    #[test]
+    fn net_class_wire_names_match_the_node_api() {
+        let all = [
+            (NetClass::Dns, "dns"),
+            (NetClass::Refused, "refused"),
+            (NetClass::Timeout, "timeout"),
+            (NetClass::Reset, "reset"),
+            (NetClass::Tls, "tls"),
+            (NetClass::Unreachable, "unreachable"),
+            (NetClass::Connect, "connect"),
+        ];
+        for (class, name) in all {
+            assert_eq!(class.as_str(), name);
+        }
+    }
+
+    #[test]
+    fn manifest_urls_are_recognized_by_path_suffix_only() {
+        for url in [
+            "https://e.test/live/index.m3u8",
+            "https://e.test/live/INDEX.M3U8?token=a#frag",
+            "https://e.test/pl/list.m3u",
+            "http://e.test/dash/manifest.mpd?sig=1",
+            "  https://e.test/a/b.Mpd  ",
+        ] {
+            assert!(is_segmented_url(url), "{url}");
+        }
+        for url in [
+            "https://e.test/video.mp4",
+            "https://e.test/video.mp4?name=x.m3u8",
+            "https://e.test/a.m3u8.mp4",
+            "https://e.test/m3u8",
+            "https://e.test/a.m3u8/segment-1.ts",
+            "not a url",
+        ] {
+            assert!(!is_segmented_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn manifest_content_types_are_recognized_ignoring_case_and_parameters() {
+        for value in [
+            "application/vnd.apple.mpegurl",
+            "Application/X-MPEGURL; charset=utf-8",
+            "audio/mpegurl",
+            "audio/x-mpegurl",
+            " application/dash+xml ",
+        ] {
+            assert!(is_segmented_content_type(value), "{value}");
+        }
+        for value in [
+            "application/octet-stream",
+            "video/mp4",
+            "audio/mpeg",
+            "application/xml",
+            "",
+        ] {
+            assert!(!is_segmented_content_type(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_response_is_a_manifest_by_content_type_or_by_its_final_url() {
+        let plain = reqwest::Url::parse("https://e.test/v").unwrap();
+        let manifest = reqwest::Url::parse("https://e.test/v/index.m3u8?a=1").unwrap();
+        let by_type = headers(&[("content-type", "application/vnd.apple.mpegurl")]);
+        let binary = headers(&[("content-type", "application/octet-stream")]);
+        assert!(is_segmented_response(&by_type, &plain));
+        assert!(
+            is_segmented_response(&binary, &manifest),
+            "重定向后的最终地址"
+        );
+        assert!(is_segmented_response(&HeaderMap::new(), &manifest));
+        assert!(!is_segmented_response(&binary, &plain));
+        assert!(!is_segmented_response(&HeaderMap::new(), &plain));
     }
 }

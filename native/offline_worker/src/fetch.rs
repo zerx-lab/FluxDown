@@ -32,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::{ApiError, NodeClient};
 use crate::engine_host::EngineHost;
+use crate::http_source::{NetClass, SEGMENTED_UNSUPPORTED, classify_text, is_segmented_url};
 use crate::ledger::{DiskLedger, Reservation, ReserveError};
 use crate::parts::{self, Coverage};
 use crate::socks::SocksEgress;
@@ -91,6 +92,8 @@ pub enum Stop {
         code: &'static str,
         message: String,
         retryable: bool,
+        /// 网络失败类别（节点 API `fail.net`）：只有 `source_unreachable` 带。
+        net: Option<&'static str>,
     },
 }
 
@@ -100,6 +103,17 @@ impl Stop {
             code,
             message: message.into(),
             retryable,
+            net: None,
+        }
+    }
+
+    /// 来源在本节点所在网络不可达（探测 / 首请求全部尝试都是传输层失败）：换区域 / 稍后可能就通，可重试。
+    pub(crate) fn unreachable(message: impl Into<String>, class: NetClass) -> Self {
+        Self::Fail {
+            code: "source_unreachable",
+            message: message.into(),
+            retryable: true,
+            net: Some(class.as_str()),
         }
     }
 }
@@ -187,6 +201,8 @@ pub(crate) async fn wait_ledger<T>(
 /// 把租约里的来源翻译成引擎建任务参数。
 pub struct Prepared {
     pub spec: NewTaskSpec,
+    /// 分轨来源的音频地址（只有 HTTP 来源可能有，已校验为带主机的 http(s) 地址）。
+    pub audio_url: Option<String>,
     pub torrent_bytes: Option<Vec<u8>>,
     /// 种子来源的文件布局（`prepare` 已经解析过）；HTTP / 磁力来源为 `None`。
     pub torrent_layout: Option<TorrentLayout>,
@@ -200,9 +216,61 @@ impl Prepared {
     }
 }
 
+/// 来源翻译失败的原因。
+#[derive(Debug, PartialEq, Eq)]
+pub enum PrepareError {
+    /// 来源不合法（协议不是 http(s) / magnet、种子无法解析等）。
+    Invalid(String),
+    /// 来源是 HLS / DASH 分段清单（地址路径以 `.m3u8` / `.m3u` / `.mpd` 结尾）：云端离线下载不支持，不必联网探测。
+    Segmented,
+}
+
+impl std::fmt::Display for PrepareError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(reason) => f.write_str(reason),
+            Self::Segmented => f.write_str(SEGMENTED_UNSUPPORTED),
+        }
+    }
+}
+
+impl PrepareError {
+    fn into_stop(self) -> Stop {
+        match self {
+            Self::Invalid(reason) => Stop::fail("source_invalid", reason, false),
+            Self::Segmented => Stop::fail("source_unsupported", SEGMENTED_UNSUPPORTED, false),
+        }
+    }
+}
+
+impl From<String> for PrepareError {
+    fn from(reason: String) -> Self {
+        Self::Invalid(reason)
+    }
+}
+
+impl From<&str> for PrepareError {
+    fn from(reason: &str) -> Self {
+        Self::Invalid(reason.to_owned())
+    }
+}
+
+/// 校验一个 HTTP 来源地址（视频或音频）：必须是带主机的 http(s) 地址，且不是 HLS / DASH 分段清单。
+fn parse_http_source(text: &str, what: &str) -> Result<url::Url, PrepareError> {
+    let parsed =
+        url::Url::parse(text.trim()).map_err(|error| format!("{what}地址无效: {error}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+        return Err("HTTP 来源只接受带主机的 http(s) 地址".into());
+    }
+    if is_segmented_url(parsed.as_str()) {
+        return Err(PrepareError::Segmented);
+    }
+    Ok(parsed)
+}
+
 /// # Errors
-/// 来源不合法（协议不是 http(s) / magnet、种子无法解析等）。
-pub fn prepare(task: &LeasedTask, save_dir: &Path) -> Result<Prepared, String> {
+/// 来源不合法（协议不是 http(s) / magnet、种子无法解析等），或是 HLS / DASH 分段清单。
+pub fn prepare(task: &LeasedTask, save_dir: &Path) -> Result<Prepared, PrepareError> {
     let mut spec = NewTaskSpec {
         save_dir: save_dir.to_string_lossy().into_owned(),
         unattended_selection: true,
@@ -210,14 +278,16 @@ pub fn prepare(task: &LeasedTask, save_dir: &Path) -> Result<Prepared, String> {
     };
     match task.source.kind {
         SourceKind::Http => {
-            let text = task.source.url.as_deref().unwrap_or_default().trim();
-            let parsed = url::Url::parse(text).map_err(|error| format!("来源地址无效: {error}"))?;
-            if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
-                return Err("HTTP 来源只接受带主机的 http(s) 地址".to_owned());
-            }
+            let text = task.source.url.as_deref().unwrap_or_default();
+            let parsed = parse_http_source(text, "来源")?;
+            let audio_url = match task.source.audio_url.as_deref() {
+                Some(audio) => Some(String::from(parse_http_source(audio, "音频来源")?)),
+                None => None,
+            };
             spec.url = parsed.into();
             Ok(Prepared {
                 spec,
+                audio_url,
                 torrent_bytes: None,
                 torrent_layout: None,
                 magnet: None,
@@ -229,11 +299,12 @@ pub fn prepare(task: &LeasedTask, save_dir: &Path) -> Result<Prepared, String> {
                 .get(..7)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("magnet:"))
             {
-                return Err("磁力来源必须以 magnet: 开头".to_owned());
+                return Err("磁力来源必须以 magnet: 开头".into());
             }
             spec.url = text.to_owned();
             Ok(Prepared {
                 spec,
+                audio_url: None,
                 torrent_bytes: None,
                 torrent_layout: None,
                 magnet: Some(text.to_owned()),
@@ -245,7 +316,7 @@ pub fn prepare(task: &LeasedTask, save_dir: &Path) -> Result<Prepared, String> {
                 .decode(encoded.trim())
                 .map_err(|error| format!("种子 base64 无效: {error}"))?;
             if bytes.is_empty() || bytes.len() > MAX_TORRENT_BYTES {
-                return Err("种子为空或超过 8 MiB".to_owned());
+                return Err("种子为空或超过 8 MiB".into());
             }
             let layout = layout_from_torrent_bytes(&bytes).ok_or("种子无法解析")?;
             if let Some(selected) = remaining_file_indices(&task.files, &layout) {
@@ -256,6 +327,7 @@ pub fn prepare(task: &LeasedTask, save_dir: &Path) -> Result<Prepared, String> {
             spec.torrent_file_bytes.clone_from(&bytes);
             Ok(Prepared {
                 spec,
+                audio_url: None,
                 torrent_bytes: Some(bytes),
                 torrent_layout: Some(layout),
                 magnet: None,
@@ -264,12 +336,19 @@ pub fn prepare(task: &LeasedTask, save_dir: &Path) -> Result<Prepared, String> {
     }
 }
 
-/// 引擎报错文本 -> (失败码, 是否值得换节点重试)。
+/// 引擎报错文本 -> (失败码, 是否值得换节点重试, 网络失败类别)。
+///
+/// 文案里带传输层失败信号（本机出口的 SOCKS 应答措辞，或引擎的 `[net:<code>]` 标签）= 来源在本节点所在网络
+/// 连不上（`source_unreachable`，带类别）；它先于下面的关键词判定，因为 TLS 失败文本（`invalid peer
+/// certificate`）会撞上「invalid」。
 #[must_use]
-pub fn classify_engine_error(message: &str) -> (&'static str, bool) {
+pub fn classify_engine_error(message: &str) -> (&'static str, bool, Option<NetClass>) {
     let lower = message.to_ascii_lowercase();
     if lower.contains("no space left") || lower.contains("disk full") || lower.contains("enospc") {
-        return ("disk_full", true);
+        return ("disk_full", true, None);
+    }
+    if let Some(class) = classify_text(message) {
+        return ("source_unreachable", true, Some(class));
     }
     let permanent = [
         "404",
@@ -284,9 +363,9 @@ pub fn classify_engine_error(message: &str) -> (&'static str, bool) {
         "unexpected status",
     ];
     if permanent.iter().any(|needle| lower.contains(needle)) {
-        return ("source_unavailable", false);
+        return ("source_unavailable", false, None);
     }
-    ("fetch_failed", true)
+    ("fetch_failed", true, None)
 }
 
 /// reqwest 经本机 SOCKS 出口失败时的措辞是 `error connecting to socks proxy → SOCKS error: connection refused`，
@@ -314,9 +393,10 @@ pub async fn run_fetch(env: TaskEnv, leased: LeasedTask) {
             code,
             message,
             retryable,
+            net,
         }) => {
-            tracing::warn!(task = %leased.task_id, code, %message, retryable, "fetch task failed");
-            report_fail(&env.client, &leased, code, &message, retryable).await;
+            tracing::warn!(task = %leased.task_id, code, %message, retryable, ?net, "fetch task failed");
+            report_fail(&env.client, &leased, code, &message, retryable, net).await;
         }
     }
     cleanup(&env, engine_id, &save_dir).await;
@@ -330,6 +410,7 @@ pub(crate) async fn report_fail(
     code: &str,
     message: &str,
     retryable: bool,
+    net: Option<&str>,
 ) {
     let request = FailRequest {
         task_id: &leased.task_id,
@@ -337,6 +418,7 @@ pub(crate) async fn report_fail(
         code,
         message,
         retryable,
+        net,
     };
     match client.post_retry::<_, Empty>("fail", &request, 5).await {
         Ok(_) => {}
@@ -380,8 +462,7 @@ async fn drive(
     if let Some(files) = settled_complete_files(&leased.files, env.min_part_bytes) {
         return send_complete(&env.client, &leased.task_id, leased.lease_epoch, &files).await;
     }
-    let prepared =
-        prepare(leased, save_dir).map_err(|reason| Stop::fail("source_invalid", reason, false))?;
+    let prepared = prepare(leased, save_dir).map_err(PrepareError::into_stop)?;
     match tokio::fs::remove_dir_all(save_dir).await {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -398,7 +479,8 @@ async fn drive(
         .map_err(|error| Stop::fail("local_io", format!("创建任务目录失败: {error}"), true))?;
 
     if !prepared.is_bt() {
-        return crate::relay::run(env, leased, prepared.spec.url, save_dir).await;
+        return crate::relay::run(env, leased, prepared.spec.url, prepared.audio_url, save_dir)
+            .await;
     }
 
     // 磁力来源在元数据到手前不知道文件序号，引擎会取全部文件，已落定的也占盘。
@@ -446,18 +528,24 @@ async fn drive(
         fetches_done_files,
         reporter,
     );
-    match run.run().await {
+    let outcome = run.run().await;
+    // 失败退出前把已经传完的分片登记再报一次，下一个节点续租时不必重传；租约丢失 / 被取消时没有可回报的对象。
+    if matches!(outcome, Err(Stop::Fail { .. })) {
+        run.flush_before_fail().await;
+    }
+    match outcome {
         Err(Stop::Fail {
             code: "fetch_failed",
             message,
             retryable,
+            ..
         }) => {
-            let (code, retryable_by_class) = classify_engine_error(&message);
-            Err(Stop::fail(
-                code,
-                humanize_egress_error(&message),
-                retryable && retryable_by_class,
-            ))
+            let (code, retryable_by_class, class) = classify_engine_error(&message);
+            let message = humanize_egress_error(&message);
+            Err(match class {
+                Some(class) => Stop::unreachable(message, class),
+                None => Stop::fail(code, message, retryable && retryable_by_class),
+            })
         }
         other => other,
     }
@@ -627,6 +715,52 @@ impl Reporter {
             }
         }
     }
+
+    /// 任务已经失败、正要退出：把攒着的已上传分片登记再报一次（带重试），下一个节点续租时少重传。尽力而为——
+    /// 这不能掩盖原来的失败，所以回报的任何结果（租约已丢失、服务端要求取消、网络错误）都只记日志。
+    pub(crate) async fn flush_before_fail(&mut self, bytes_done: u64, bytes_total: Option<u64>) {
+        if self.pending_parts.is_empty() {
+            return;
+        }
+        if let Err(stop) = self.flush(bytes_done, bytes_total).await {
+            tracing::debug!(task = %self.task_id, ?stop, "pending parts not flushed before the failure report");
+        }
+    }
+}
+
+/// BT 任务上报给服务端的进度：`base`（引擎不会再取的、服务端已落定的文件字节）+ 引擎自己的增量，租约内单调。
+///
+/// 服务端领取任务时把进度重置为本租约的基线（已落定文件 + 已登记分片），引擎的计数从 0 起、且（种子来源）只含
+/// 还要取的文件，直接上报会让进度从基线之下起步、回队后冻结；`floor` 是租约基线，上报值不低于它，也不会随引擎
+/// 重新校验 / 重试而回退。
+struct BtProgress {
+    base: u64,
+    high: u64,
+}
+
+impl BtProgress {
+    fn new(base: u64, floor: u64) -> Self {
+        Self { base, high: floor }
+    }
+
+    /// 引擎当前已完成的字节 -> 上报值；`total` 是已登记的文件总大小（没登记前为 `None`），上报值不超过它。
+    fn observe(&mut self, engine_done: u64, total: Option<u64>) -> u64 {
+        let mut now = self.base.saturating_add(engine_done);
+        if let Some(total) = total {
+            now = now.min(total);
+        }
+        self.high = self.high.max(now);
+        self.high
+    }
+}
+
+/// 文件清单已登记时的总大小（Σ 各文件大小）；还没登记（磁力来源的元数据没到）为 `None`。
+fn registered_total(registered: bool, files: &BTreeMap<u32, FileState>) -> Option<u64> {
+    registered.then(|| {
+        files
+            .values()
+            .fold(0u64, |sum, file| sum.saturating_add(file.size))
+    })
 }
 
 struct Run<'a> {
@@ -650,6 +784,7 @@ struct Run<'a> {
     last_activity: Instant,
     last_bytes: u64,
     ticks: u32,
+    progress: BtProgress,
 }
 
 impl<'a> Run<'a> {
@@ -680,6 +815,18 @@ impl<'a> Run<'a> {
             }
             verify = Some(leased.files.clone());
         }
+        // 种子来源的引擎只取未落定的文件，其增量要加上已落定文件的字节；磁力来源的引擎连已落定的文件一起取，
+        // 增量里已经包含它们。
+        let base = if fetches_done_files {
+            0
+        } else {
+            leased
+                .files
+                .iter()
+                .filter(|file| file.done)
+                .fold(0u64, |sum, file| sum.saturating_add(file.size))
+        };
+        let floor = lease_progress(leased, env.min_part_bytes).0;
         Self {
             env,
             task_id: leased.task_id.clone(),
@@ -698,7 +845,28 @@ impl<'a> Run<'a> {
             last_activity: Instant::now(),
             last_bytes: 0,
             ticks: 0,
+            progress: BtProgress::new(base, floor),
         }
+    }
+
+    /// 文件清单已登记的总大小；清单还没登记（磁力来源的元数据没到）前为 `None`，此时不上报 `bytesTotal`。
+    fn registered_total(&self) -> Option<u64> {
+        registered_total(self.registered, &self.files)
+    }
+
+    /// 本次要上报的（已完成字节, 总字节）。
+    fn progress_of(&mut self, snapshot: &Snapshot) -> (u64, Option<u64>) {
+        let total = self.registered_total();
+        (self.progress.observe(snapshot.bytes_done, total), total)
+    }
+
+    /// 任务失败、正要上报失败前：把已上传分片的登记尽力再报一次（不改变原来的失败）。
+    async fn flush_before_fail(&mut self) {
+        let bytes_done = self.progress.high;
+        let bytes_total = self.registered_total();
+        self.reporter
+            .flush_before_fail(bytes_done, bytes_total)
+            .await;
     }
 
     async fn run(&mut self) -> Result<(), Stop> {
@@ -756,14 +924,11 @@ impl<'a> Run<'a> {
             {
                 self.advance(layout, &snapshot.coverage).await;
             }
-            self.reporter
-                .maybe_report(snapshot.bytes_done, snapshot.bytes_total)
-                .await?;
+            let (bytes_done, bytes_total) = self.progress_of(&snapshot);
+            self.reporter.maybe_report(bytes_done, bytes_total).await?;
 
             if snapshot.state == RunState::Completed && self.registered && self.finished() {
-                self.reporter
-                    .flush(snapshot.bytes_done, snapshot.bytes_total)
-                    .await?;
+                self.reporter.flush(bytes_done, bytes_total).await?;
                 return self.complete().await;
             }
             self.guard(&snapshot).await?;
@@ -873,7 +1038,7 @@ impl<'a> Run<'a> {
             .pause(&engine_id)
             .await
             .map_err(|error| Stop::fail("engine_state", error.to_string(), true))?;
-        let (bytes_done, bytes_total) = (snapshot.bytes_done, snapshot.bytes_total);
+        let (bytes_done, bytes_total) = self.progress_of(snapshot);
         match self.held.as_mut() {
             Some(held) => {
                 wait_ledger(
@@ -942,10 +1107,11 @@ impl<'a> Run<'a> {
                 validator: None,
             })
             .collect();
+        let bytes_done = self.progress.observe(snapshot.bytes_done, Some(total));
         let request = ProgressRequest {
             task_id: &self.task_id,
             lease_epoch: self.epoch,
-            bytes_done: snapshot.bytes_done,
+            bytes_done,
             bytes_total: Some(total),
             files: Some(&entries),
             private: snapshot.private,
@@ -1315,10 +1481,185 @@ mod tests {
         let text = humanize_egress_error(raw);
         assert!(text.contains("经节点本机出口连接目标失败，目标侧结果: connection refused"));
         assert!(!text.contains("error connecting to socks proxy"));
-        // 与分类无关：仍按可重试的取源失败处理。
-        assert_eq!(classify_engine_error(raw), ("fetch_failed", true));
+        // 出口替目标报告了「拒绝连接」：来源在本节点网络连不上，带类别，可重试。
+        assert_eq!(
+            classify_engine_error(raw),
+            ("source_unreachable", true, Some(NetClass::Refused))
+        );
         let other = "probes failed: plain GET=404";
         assert_eq!(humanize_egress_error(other), other);
+        assert_eq!(
+            classify_engine_error(other),
+            ("source_unavailable", false, None)
+        );
+        assert_eq!(
+            classify_engine_error("write failed: No space left on device"),
+            ("disk_full", true, None)
+        );
+        assert_eq!(
+            classify_engine_error("metadata timeout"),
+            ("fetch_failed", true, None)
+        );
+    }
+
+    #[test]
+    fn engine_failure_tags_map_to_their_net_class() {
+        for (tag, class) in [
+            ("dns", NetClass::Dns),
+            ("refused", NetClass::Refused),
+            ("connect-timeout", NetClass::Timeout),
+            ("timeout", NetClass::Timeout),
+            ("unreachable", NetClass::Unreachable),
+            ("reset", NetClass::Reset),
+            ("tls", NetClass::Tls),
+            ("connect", NetClass::Connect),
+        ] {
+            let raw = format!("peer handshake failed [net:{tag}]");
+            assert_eq!(
+                classify_engine_error(&raw),
+                ("source_unreachable", true, Some(class)),
+                "{tag}"
+            );
+        }
+        // 断流 / 停滞不是「连不上」：仍按普通可重试失败处理。
+        for tag in ["interrupted", "stalled"] {
+            let raw = format!("read failed [net:{tag}]");
+            assert_eq!(
+                classify_engine_error(&raw),
+                ("fetch_failed", true, None),
+                "{tag}"
+            );
+        }
+        // TLS 失败文本含「invalid」：分类先于关键词判定，不会被当成永久性来源错误。
+        assert_eq!(
+            classify_engine_error("invalid peer certificate: UnknownIssuer [net:tls]"),
+            ("source_unreachable", true, Some(NetClass::Tls))
+        );
+        // 没有传输层信号的永久性失败不受影响。
+        assert_eq!(
+            classify_engine_error("unexpected status 403"),
+            ("source_unavailable", false, None)
+        );
+    }
+
+    #[test]
+    fn unreachable_stops_carry_the_class_and_are_retryable() {
+        let stop = Stop::unreachable("连不上", NetClass::Tls);
+        assert!(matches!(
+            stop,
+            Stop::Fail {
+                code: "source_unreachable",
+                retryable: true,
+                net: Some("tls"),
+                ..
+            }
+        ));
+        assert!(matches!(
+            Stop::fail("fetch_failed", "x", true),
+            Stop::Fail { net: None, .. }
+        ));
+    }
+
+    fn http_task(url: &str, audio: Option<&str>) -> LeasedTask {
+        LeasedTask {
+            task_id: "t".to_owned(),
+            lease_epoch: 1,
+            lease_secs: 90,
+            mode: crate::wire::TaskMode::Fetch,
+            name: String::new(),
+            source: crate::wire::TaskSource {
+                kind: crate::wire::SourceKind::Http,
+                url: Some(url.to_owned()),
+                torrent_base64: None,
+                audio_url: audio.map(str::to_owned),
+                request: None,
+            },
+            files: Vec::new(),
+            probe: None,
+        }
+    }
+
+    #[test]
+    fn prepare_rejects_manifest_urls_before_any_network_access() {
+        for url in [
+            "https://e.test/live/index.m3u8",
+            "https://e.test/live/INDEX.M3U8?token=a.b#frag",
+            "https://e.test/a.m3u",
+            "https://e.test/manifest.mpd",
+        ] {
+            let error = prepare(&http_task(url, None), Path::new("")).err();
+            assert_eq!(error, Some(PrepareError::Segmented), "{url}");
+            assert!(matches!(
+                error.map(PrepareError::into_stop),
+                Some(Stop::Fail {
+                    code: "source_unsupported",
+                    retryable: false,
+                    ..
+                })
+            ));
+        }
+        // 后缀只看路径：query 里带 `.m3u8` 的普通文件、路径中间的 `.mpd` 不算。
+        for url in [
+            "https://e.test/video.mp4?format=a.m3u8",
+            "https://e.test/a.mpd/video.mp4",
+        ] {
+            assert!(
+                prepare(&http_task(url, None), Path::new("")).is_ok(),
+                "{url}"
+            );
+        }
+        // 音频地址同样检查。
+        let error = prepare(
+            &http_task("https://e.test/v.mp4", Some("https://e.test/a.mpd")),
+            Path::new(""),
+        )
+        .err();
+        assert_eq!(error, Some(PrepareError::Segmented));
+    }
+
+    #[test]
+    fn prepare_carries_a_valid_audio_url_and_rejects_a_bad_one() {
+        let prepared = prepare(
+            &http_task("https://e.test/v.mp4", Some(" https://e.test/a.m4a ")),
+            Path::new(""),
+        )
+        .unwrap();
+        assert_eq!(prepared.audio_url.as_deref(), Some("https://e.test/a.m4a"));
+        assert!(!prepared.is_bt());
+        let plain = prepare(&http_task("https://e.test/v.mp4", None), Path::new("")).unwrap();
+        assert_eq!(plain.audio_url, None);
+        for bad in ["ftp://e.test/a.m4a", "not a url", "magnet:?xt=urn:btih:abc"] {
+            let error = prepare(&http_task("https://e.test/v.mp4", Some(bad)), Path::new("")).err();
+            assert!(matches!(error, Some(PrepareError::Invalid(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bt_progress_adds_the_settled_base_and_never_goes_backwards() {
+        // 租约基线 60（已落定文件 + 已登记分片），引擎不会再取的已落定文件占 50。
+        let mut progress = BtProgress::new(50, 60);
+        // 引擎刚起步（计数从 0 起）：上报值从租约基线起步，不低于它。
+        assert_eq!(progress.observe(0, Some(200)), 60);
+        // 引擎增量要加上已落定文件的字节。
+        assert_eq!(progress.observe(30, Some(200)), 80);
+        // 引擎重新校验 / 重试让计数回退：租约内单调，不回退。
+        assert_eq!(progress.observe(5, Some(200)), 80);
+        assert_eq!(progress.observe(100, Some(200)), 150);
+        // 不超过已登记的总大小。
+        assert_eq!(progress.observe(900, Some(200)), 200);
+        // 磁力来源：引擎连已落定的一起取，基数为 0。
+        let mut magnet = BtProgress::new(0, 0);
+        assert_eq!(magnet.observe(70, None), 70);
+    }
+
+    #[test]
+    fn bt_total_is_withheld_until_the_file_list_is_registered() {
+        let mut files = BTreeMap::new();
+        files.insert(0, FileState::new(10, 4, BTreeSet::new(), false));
+        files.insert(2, FileState::new(30, 4, BTreeSet::new(), true));
+        assert_eq!(registered_total(false, &files), None);
+        assert_eq!(registered_total(true, &files), Some(40));
+        assert_eq!(registered_total(true, &BTreeMap::new()), Some(0));
     }
 
     #[test]
@@ -1528,6 +1869,7 @@ mod tests {
                 kind: crate::wire::SourceKind::Http,
                 url: None,
                 torrent_base64: None,
+                audio_url: None,
                 request: None,
             },
             files: vec![

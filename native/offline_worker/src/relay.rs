@@ -23,6 +23,10 @@
 //! 4. 每个分片一个暂存文件（`<任务目录>/relay/0/<n>`），接收时边写边算 sha256（接收哈希）；上传器边读边传、
 //!    边算，与接收哈希对不上就作废重取（Range 模式；累计 [`MAX_CORRUPTIONS`] 次即 `local_corruption`）。
 //!    分片传完即删文件、还预留。
+//! 5. **分轨**（视频 + 音频，租约 `source.audioUrl`）：两个文件（序号 0 视频、序号 1 音频），首次租约先探测两条来源、
+//!    一次登记两个文件，再依次取视频、音频（各自一套分片与暂存目录），`bytesDone` / `bytesTotal` 跨两轨累计；
+//!    续租时已登记的文件直接按各自的 `doneParts` 续取，不必先登记。音频没有自己的请求上下文：与视频共用同一份
+//!    Cookie / UA / Referer / 自定义头（表单 POST 的方法与请求体只属于视频地址）。
 //!
 //! 所有分片任务都挂在 [`run`] 持有的一个 `JoinSet` 上：任务以任何方式结束（成功、失败、取消、租约丢失）都先
 //! `shutdown` 它并等待收拾完毕，暂存文件与预留由 [`Slot`] 的 `Drop` 归还，之后调用方才清理任务目录。
@@ -47,8 +51,9 @@ use crate::fetch::{
 };
 use crate::fileio::{Slot, StagedWriter};
 use crate::http_source::{
-    PartVerdict, ProbeError, READ_TIMEOUT, Shape, Verdict, backoff, check_part_response,
-    classify_probe, is_permanent_status, is_policy_blocked, is_throttle, is_transient, retry_after,
+    NetClass, PartVerdict, ProbeError, READ_TIMEOUT, SEGMENTED_UNSUPPORTED, Shape, Verdict,
+    backoff, check_part_response, classify_probe, classify_transport, is_permanent_status,
+    is_policy_blocked, is_segmented_response, is_throttle, is_transient, retry_after,
     transport_text, validator_of, validator_text,
 };
 use crate::ledger::{Reservation, ReserveError};
@@ -59,6 +64,7 @@ use crate::sysinfo::disk_free_checked;
 use crate::uploader::{PartJob, PartUploaded, UploadError};
 use crate::wire::{
     CompleteFile, FileEntry, LeasedFile, LeasedTask, PartEntry, ProgressRequest, ProgressResponse,
+    SourceRequest,
 };
 
 mod lane;
@@ -81,8 +87,6 @@ const UNKNOWN_GROW_STEP: u64 = 16 * 1024 * 1024;
 const RECOVER_AFTER_SUCCESSES: u32 = 4;
 /// `Retry-After` 的采信上限。
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
-/// 取源任务只有一个文件。
-const FILE_IDX: u32 = 0;
 
 type Tasks = JoinSet<Result<(), Stop>>;
 
@@ -279,6 +283,8 @@ struct Ctx {
     env: TaskEnv,
     task_id: String,
     epoch: i64,
+    /// 文件序号：视频 = 0，分轨任务的音频 = 1；登记、分片上传与暂存目录都按它区分。
+    idx: u32,
     url: String,
     /// 租约里的请求上下文（没有就是普通 GET）：每个来源请求都经它发出、逐跳跟随重定向。
     request: RequestContext,
@@ -307,17 +313,27 @@ impl Ctx {
     async fn send(&self, extra: &HeaderMap) -> Result<Response, SendError> {
         match self.request.send(&self.env.source_http, extra).await {
             Ok(response) => Ok(response),
-            Err(SendFailure::Transport(error)) => Err(SendError {
-                blocked: is_policy_blocked(&error),
-                text: transport_text(error),
-            }),
+            Err(SendFailure::Transport(error)) => {
+                let blocked = is_policy_blocked(&error);
+                Err(SendError {
+                    net: if blocked {
+                        None
+                    } else {
+                        classify_transport(&error)
+                    },
+                    blocked,
+                    text: transport_text(error),
+                })
+            }
             Err(SendFailure::Timeout) => Err(SendError {
                 text: format!("来源 {} 秒内没有回应", READ_TIMEOUT.as_secs()),
                 blocked: false,
+                net: Some(NetClass::Timeout),
             }),
             Err(SendFailure::Redirect(text)) => Err(SendError {
                 text,
                 blocked: false,
+                net: None,
             }),
         }
     }
@@ -328,7 +344,7 @@ impl Ctx {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(PartEntry {
-                idx: FILE_IDX,
+                idx: self.idx,
                 number,
                 etag: uploaded.etag,
                 size,
@@ -363,11 +379,18 @@ impl Watch {
         }
     }
 
-    fn observe(&mut self, shared: &Shared) {
-        let fetched = shared.fetched.load(Ordering::SeqCst);
-        let activity = shared.activity.load(Ordering::SeqCst);
-        let uploading = shared.uploading.load(Ordering::SeqCst) > 0;
-        let waiting = shared.waiting.load(Ordering::SeqCst) > 0;
+    /// 观察一次所有轨的共享状态（单轨任务就是一个）：任何一轨有真进展都算进展。
+    fn observe<'a>(&mut self, shared: impl IntoIterator<Item = &'a Shared>) {
+        let mut fetched = 0u64;
+        let mut activity = 0u64;
+        let mut uploading = false;
+        let mut waiting = false;
+        for shared in shared {
+            fetched = fetched.saturating_add(shared.fetched.load(Ordering::SeqCst));
+            activity = activity.wrapping_add(shared.activity.load(Ordering::SeqCst));
+            uploading |= shared.uploading.load(Ordering::SeqCst) > 0;
+            waiting |= shared.waiting.load(Ordering::SeqCst) > 0;
+        }
         let now = Instant::now();
         if fetched != self.seen_fetched || activity != self.seen_activity || uploading {
             self.seen_fetched = fetched;
@@ -399,7 +422,69 @@ impl Watch {
 // 主循环
 // ---------------------------------------------------------------------------
 
+/// 一个来源地址（轨）的取源上下文：`idx` 0 = 视频，1 = 分轨任务的音频。
+fn new_ctx(
+    env: &TaskEnv,
+    leased: &LeasedTask,
+    idx: u32,
+    url: String,
+    request: Option<&SourceRequest>,
+    save_dir: &Path,
+) -> Result<Arc<Ctx>, Stop> {
+    let request = RequestContext::from_lease(&url, request)
+        .map_err(|reason| Stop::fail("source_invalid", reason, false))?;
+    Ok(Arc::new(Ctx {
+        env: env.clone(),
+        task_id: leased.task_id.clone(),
+        epoch: leased.lease_epoch,
+        idx,
+        url,
+        request,
+        relay_dir: save_dir.join("relay").join(idx.to_string()),
+        shared: Shared::new(),
+        throttle: Throttle::new(MAX_CONCURRENT_FETCHES),
+    }))
+}
+
+/// 音频地址的请求上下文：同一份头（Cookie / UA / Referer / 自定义头），但永远是无体 GET——表单 POST 的方法与
+/// 请求体只属于视频地址。
+fn audio_request(request: Option<&SourceRequest>) -> Option<SourceRequest> {
+    request.map(|request| SourceRequest {
+        method: None,
+        headers: request.headers.clone(),
+        body: None,
+    })
+}
+
+/// 把各轨已上传、待回报的分片并入 `reporter`。
+fn collect_parts(ctxs: &[Arc<Ctx>], reporter: &mut Reporter) {
+    for ctx in ctxs {
+        reporter.pending_parts.extend(ctx.shared.take_parts());
+    }
+}
+
+/// 跨轨累计的进度：已完成字节之和，以及（每一轨的总大小都已知时）总大小之和。
+fn progress(ctxs: &[Arc<Ctx>]) -> (u64, Option<u64>) {
+    let mut done = 0u64;
+    let mut total = Some(0u64);
+    for ctx in ctxs {
+        done = done.saturating_add(ctx.shared.bytes_done());
+        total = total
+            .zip(ctx.shared.total())
+            .map(|(sum, size)| sum.saturating_add(size));
+    }
+    (done, total)
+}
+
+/// 租约里这个序号的文件在服务端已经落定（`done`）：不取、不上传、也不进 `complete`。
+fn lease_file_done(leased: &LeasedTask, idx: u32) -> bool {
+    leased.files.iter().any(|file| file.idx == idx && file.done)
+}
+
 /// 运行一个 HTTP 取源任务直到收尾：探测 -> 登记 -> 取片 / 上传 -> `complete`。
+///
+/// 分轨任务（`audio_url` 非空）有两个文件：序号 0 = 视频（`url`）、序号 1 = 音频；首次租约先探测两条来源再
+/// 一次登记两个文件，然后依次取视频、音频，收尾时一并 `complete`。
 ///
 /// # Errors
 /// 任务停止原因（见 [`Stop`]）。
@@ -407,51 +492,68 @@ pub async fn run(
     env: &TaskEnv,
     leased: &LeasedTask,
     url: String,
+    audio_url: Option<String>,
     save_dir: &Path,
 ) -> Result<(), Stop> {
-    let request = RequestContext::from_lease(&url, leased.source.request.as_ref())
-        .map_err(|reason| Stop::fail("source_invalid", reason, false))?;
-    let ctx = Arc::new(Ctx {
-        env: env.clone(),
-        task_id: leased.task_id.clone(),
-        epoch: leased.lease_epoch,
+    let mut ctxs = vec![new_ctx(
+        env,
+        leased,
+        0,
         url,
-        request,
-        relay_dir: save_dir.join("relay").join(FILE_IDX.to_string()),
-        shared: Shared::new(),
-        throttle: Throttle::new(MAX_CONCURRENT_FETCHES),
-    });
+        leased.source.request.as_ref(),
+        save_dir,
+    )?];
+    if let Some(audio_url) = audio_url {
+        let request = audio_request(leased.source.request.as_ref());
+        ctxs.push(new_ctx(
+            env,
+            leased,
+            1,
+            audio_url,
+            request.as_ref(),
+            save_dir,
+        )?);
+    }
     let mut reporter = Reporter::new(Arc::clone(&env.client), &leased.task_id, leased.lease_epoch);
     let mut tasks: Tasks = JoinSet::new();
-    let outcome = supervise(&ctx, leased, save_dir, &mut reporter, &mut tasks).await;
+    let outcome = supervise(env, &ctxs, leased, save_dir, &mut reporter, &mut tasks).await;
     // 不管怎么结束，先让所有分片任务停下并等它们收拾完（暂存文件删除、预留归还），调用方才清理任务目录。
     tasks.shutdown().await;
-    let size = outcome?;
-    reporter.pending_parts.extend(ctx.shared.take_parts());
-    reporter
-        .flush(ctx.shared.bytes_done(), ctx.shared.total())
-        .await?;
-    send_complete(
-        &env.client,
-        &ctx.task_id,
-        ctx.epoch,
-        &[CompleteFile {
-            idx: FILE_IDX,
-            size,
-        }],
-    )
-    .await
+    let sizes = match outcome {
+        Ok(sizes) => sizes,
+        Err(stop) => {
+            // 失败退出前尽量把已经上传的分片登记一次（下一个节点续租时不必重传）；这不能改变原来的失败。
+            // 租约丢失 / 被取消时没有可回报的对象，不做。
+            if matches!(stop, Stop::Fail { .. }) {
+                collect_parts(&ctxs, &mut reporter);
+                let (done, total) = progress(&ctxs);
+                reporter.flush_before_fail(done, total).await;
+            }
+            return Err(stop);
+        }
+    };
+    collect_parts(&ctxs, &mut reporter);
+    let (done, total) = progress(&ctxs);
+    reporter.flush(done, total).await?;
+    let files: Vec<CompleteFile> = ctxs
+        .iter()
+        .zip(sizes)
+        .filter(|(ctx, _)| !lease_file_done(leased, ctx.idx))
+        .map(|(ctx, size)| CompleteFile { idx: ctx.idx, size })
+        .collect();
+    send_complete(&env.client, &leased.task_id, leased.lease_epoch, &files).await
 }
 
-/// 驱动 [`produce`] 并同时做进度回报、停滞与磁盘守卫；返回文件大小。
+/// 驱动 [`produce`] 并同时做进度回报、停滞与磁盘守卫；返回每个文件（按序号）的大小。
 async fn supervise(
-    ctx: &Arc<Ctx>,
+    env: &TaskEnv,
+    ctxs: &[Arc<Ctx>],
     leased: &LeasedTask,
     save_dir: &Path,
     reporter: &mut Reporter,
     tasks: &mut Tasks,
-) -> Result<u64, Stop> {
-    let work = produce(ctx, &leased.files, tasks);
+) -> Result<Vec<u64>, Stop> {
+    let work = produce(ctxs, &leased.files, tasks);
     tokio::pin!(work);
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -461,14 +563,13 @@ async fn supervise(
         tokio::select! {
             result = &mut work => return result,
             _ = ticker.tick() => {}
-            () = ctx.env.cancel.cancelled() => return Err(Stop::Canceled),
+            () = env.cancel.cancelled() => return Err(Stop::Canceled),
         }
         ticks = ticks.wrapping_add(1);
-        reporter.pending_parts.extend(ctx.shared.take_parts());
-        watch.observe(&ctx.shared);
-        reporter
-            .maybe_report(ctx.shared.bytes_done(), ctx.shared.total())
-            .await?;
+        collect_parts(ctxs, reporter);
+        watch.observe(ctxs.iter().map(|ctx| &ctx.shared));
+        let (done, total) = progress(ctxs);
+        reporter.maybe_report(done, total).await?;
         if let Some(stop) = watch.verdict(STALL_TIMEOUT, LEDGER_WAIT_MAX) {
             return Err(stop);
         }
@@ -517,10 +618,12 @@ fn io_stop(context: &str, error: &std::io::Error) -> Stop {
     }
 }
 
-/// 发请求失败：给人看的文本，以及是不是被本机出口按 SSRF 策略拦下的（来源地址落在私网 / 回环等被禁网段）。
+/// 发请求失败：给人看的文本、是不是被本机出口按 SSRF 策略拦下的（来源地址落在私网 / 回环等被禁网段），以及
+/// 传输层失败的类别（没有拿到任何 HTTP 应答；被拦下的、重定向本身不可跟随的没有类别）。
 struct SendError {
     text: String,
     blocked: bool,
+    net: Option<NetClass>,
 }
 
 /// 被拦下的来源：换节点同样会被拦，不可重试，也不必再重试同一个请求。
@@ -572,10 +675,21 @@ fn derive_name(url: &str, response: &Response) -> Result<String, Stop> {
     Ok(resolved.name)
 }
 
+/// 来源连不上（探测全部尝试都是传输层失败）时写给用户的说明。`detail` 是最后一次失败的原因（已去掉地址）。
+fn unreachable_message(class: NetClass, detail: &str) -> String {
+    format!(
+        "云端节点无法连接下载源（{}），所在网络可能无法访问该网站：{detail}",
+        class.describe()
+    )
+}
+
 async fn probe(ctx: &Ctx) -> Result<Probed, Stop> {
     // 表单 POST 的探测不带 `Range`：原方法与请求体只提交一次，也不会有并发分片。
     let mut ranged = !ctx.request.is_post();
     let mut last = String::new();
+    // 全部尝试都是传输层失败（没拿到任何 HTTP 应答、原因可辨识）时 `unreachable` 保持为真，`net` 是最后一次的类别。
+    let mut unreachable = true;
+    let mut net: Option<NetClass> = None;
     let mut attempt = 0u32;
     while attempt < MAX_PROBE_ATTEMPTS {
         attempt += 1;
@@ -588,6 +702,10 @@ async fn probe(ctx: &Ctx) -> Result<Probed, Stop> {
             Err(error) if error.blocked => return Err(blocked_stop(error)),
             Err(error) => {
                 tracing::warn!(task = %ctx.task_id, attempt, error = %error.text, "source probe failed");
+                match error.net {
+                    Some(class) => net = Some(class),
+                    None => unreachable = false,
+                }
                 last = error.text;
                 tokio::time::sleep(backoff(attempt)).await;
                 continue;
@@ -601,6 +719,14 @@ async fn probe(ctx: &Ctx) -> Result<Probed, Stop> {
             ranged,
         ) {
             Ok(Verdict::Shape(shape)) => {
+                // HLS / DASH 分段清单：下回来的是清单文本而不是媒体，云端不支持，换节点也一样。
+                if is_segmented_response(response.headers(), response.url()) {
+                    return Err(Stop::fail(
+                        "source_unsupported",
+                        SEGMENTED_UNSUPPORTED,
+                        false,
+                    ));
+                }
                 let name = derive_name(&ctx.url, &response)?;
                 return Ok(Probed {
                     shape,
@@ -612,10 +738,12 @@ async fn probe(ctx: &Ctx) -> Result<Probed, Stop> {
             }
             // 来源对 `bytes=0-` 回了 416 却不是空文件：去掉 Range 再探一次（不占重试次数）。
             Ok(Verdict::PlainRetry) => {
+                unreachable = false;
                 ranged = false;
                 attempt -= 1;
             }
             Err(ProbeError::Status(status)) if is_transient(status) => {
+                unreachable = false;
                 last = format!("来源返回 HTTP {status}");
                 let wait = retry_after(response.headers())
                     .unwrap_or_else(|| backoff(attempt))
@@ -629,35 +757,63 @@ async fn probe(ctx: &Ctx) -> Result<Probed, Stop> {
             }
         }
     }
-    Err(Stop::fail("fetch_failed", last, true))
-}
-
-/// 租约清单：HTTP 来源恒为单文件（序号 0）或空清单。
-fn registered_file(files: &[LeasedFile]) -> Result<Option<&LeasedFile>, Stop> {
-    match files {
-        [] => Ok(None),
-        [file] if file.idx == FILE_IDX => Ok(Some(file)),
-        _ => Err(Stop::fail(
-            "source_changed",
-            "续传清单与 HTTP 来源的单文件结构不一致",
-            false,
-        )),
+    match net {
+        Some(class) if unreachable => {
+            Err(Stop::unreachable(unreachable_message(class, &last), class))
+        }
+        _ => Err(Stop::fail("fetch_failed", last, true)),
     }
 }
 
-async fn register(ctx: &Ctx, name: &str, size: u64, validator: Option<&str>) -> Result<(), Stop> {
-    let entries = [FileEntry {
-        idx: FILE_IDX,
+/// 租约清单：每个来源地址（轨）一个文件，序号恰为 `0..tracks`（视频、分轨任务的音频）；清单为空 = 首次租约，
+/// 全部未登记。返回按序号排列的登记。
+fn registered_files(files: &[LeasedFile], tracks: usize) -> Result<Vec<Option<&LeasedFile>>, Stop> {
+    let mut slots: Vec<Option<&LeasedFile>> = vec![None; tracks];
+    if files.is_empty() {
+        return Ok(slots);
+    }
+    let mismatch = || {
+        Stop::fail(
+            "source_changed",
+            "续传清单与 HTTP 来源的文件结构不一致",
+            false,
+        )
+    };
+    for file in files {
+        match usize::try_from(file.idx)
+            .ok()
+            .and_then(|idx| slots.get_mut(idx))
+        {
+            Some(slot) if slot.is_none() => *slot = Some(file),
+            _ => return Err(mismatch()),
+        }
+    }
+    if slots.iter().any(Option::is_none) {
+        return Err(mismatch());
+    }
+    Ok(slots)
+}
+
+fn file_entry(ctx: &Ctx, name: &str, size: u64, validator: Option<&str>) -> FileEntry {
+    FileEntry {
+        idx: ctx.idx,
         path: name.to_owned(),
         size,
         validator: validator.map(str::to_owned),
-    }];
+    }
+}
+
+/// 向服务端登记文件清单（一次请求；分轨任务的两个文件一起登记）。
+async fn register_files(ctx: &Ctx, entries: &[FileEntry]) -> Result<(), Stop> {
+    let total = entries
+        .iter()
+        .fold(0u64, |sum, entry| sum.saturating_add(entry.size));
     let request = ProgressRequest {
         task_id: &ctx.task_id,
         lease_epoch: ctx.epoch,
         bytes_done: 0,
-        bytes_total: Some(size),
-        files: Some(&entries),
+        bytes_total: Some(total),
+        files: Some(entries),
         parts: None,
         private: None,
     };
@@ -671,6 +827,10 @@ async fn register(ctx: &Ctx, name: &str, size: u64, validator: Option<&str>) -> 
         return Err(Stop::Canceled);
     }
     Ok(())
+}
+
+async fn register(ctx: &Ctx, name: &str, size: u64, validator: Option<&str>) -> Result<(), Stop> {
+    register_files(ctx, &[file_entry(ctx, name, size, validator)]).await
 }
 
 /// 还没传完的分片号（升序）：租约里已落定的不取。
@@ -717,12 +877,132 @@ fn check_validator(registered: Option<&LeasedFile>, current: Option<&str>) -> Re
     ))
 }
 
+/// 取全部文件：单轨任务一个，分轨任务两个（视频、音频，依次取）。返回每个文件（按序号）的大小。
 async fn produce(
-    ctx: &Arc<Ctx>,
+    ctxs: &[Arc<Ctx>],
     leased_files: &[LeasedFile],
     tasks: &mut Tasks,
+) -> Result<Vec<u64>, Stop> {
+    let registered = registered_files(leased_files, ctxs.len())?;
+    if let ([ctx], [file]) = (ctxs, registered.as_slice()) {
+        return Ok(vec![fetch_track(ctx, *file, None, tasks).await?]);
+    }
+
+    // 分轨：已登记（续租）就按登记续取；首次租约先探测两条来源、一次登记两个文件，之后两轨都按「已登记」处理。
+    let mut first = None;
+    let announced: Vec<LeasedFile>;
+    let files: Vec<&LeasedFile> = if registered.iter().all(Option::is_some) {
+        registered.into_iter().flatten().collect()
+    } else {
+        let (probed, entries) = announce_tracks(ctxs).await?;
+        first = Some(probed);
+        announced = entries;
+        announced.iter().collect()
+    };
+    // 进度的总量与起点：登记之后两个文件的大小都已知，不等轮到音频才算。
+    for (ctx, &file) in ctxs.iter().zip(&files) {
+        let part_bytes = part_bytes_for(ctx.env.min_part_bytes, Some(file), file.size);
+        ctx.shared.total.store(file.size, Ordering::SeqCst);
+        ctx.shared.settled.store(
+            settled_bytes(file.size, part_bytes, &done_set(Some(file))),
+            Ordering::SeqCst,
+        );
+    }
+    let mut sizes = Vec::with_capacity(ctxs.len());
+    for (position, (ctx, file)) in ctxs.iter().zip(files).enumerate() {
+        // 只有第一轨的探测响应还在手；音频轨轮到时再探测一次（探测响应放在手里等整条视频取完会断掉）。
+        let probed = if position == 0 { first.take() } else { None };
+        sizes.push(fetch_track(ctx, Some(file), probed, tasks).await?);
+    }
+    Ok(sizes)
+}
+
+/// 音频文件的登记名：视频、音频推导出同一个名字时音频改成 `<主名>.audio.<扩展名>`（没有扩展名就是 `<名>.audio`）。
+#[must_use]
+pub fn audio_file_name(video: &str, audio: &str) -> String {
+    if !video.eq_ignore_ascii_case(audio) {
+        return audio.to_owned();
+    }
+    match audio.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => format!("{stem}.audio.{extension}"),
+        _ => format!("{audio}.audio"),
+    }
+}
+
+/// 分轨任务首次租约：探测全部来源、一次登记全部文件。返回第一条来源的探测（它的响应留给取片用）与登记内容
+/// （按服务端续租时会下发的形状，视作「刚登记过」）。
+///
+/// 每个文件登记前都要知道大小，所以没有声明长度的来源（流式、无 `Content-Length`）不支持分轨。
+async fn announce_tracks(ctxs: &[Arc<Ctx>]) -> Result<(Probed, Vec<LeasedFile>), Stop> {
+    let mut probed = Vec::with_capacity(ctxs.len());
+    for ctx in ctxs {
+        probed.push(probe(ctx).await?);
+    }
+    let mut sizes = Vec::with_capacity(probed.len());
+    for found in &probed {
+        sizes.push(match found.shape {
+            Shape::Ranged { size, .. } | Shape::Sequential { size } => size,
+            Shape::Empty => 0,
+            Shape::Unknown => {
+                return Err(Stop::fail(
+                    "source_unsupported",
+                    "分轨来源的视频与音频都必须声明文件大小（Content-Length），无法一次登记两个文件",
+                    false,
+                ));
+            }
+        });
+    }
+    // 账本放不下最大的一片就不必登记一份注定做不完的清单。
+    for (ctx, &size) in ctxs.iter().zip(&sizes) {
+        let largest = size.min(parts::part_bytes(size, ctx.env.min_part_bytes));
+        let capacity = ctx.env.ledger.capacity();
+        if largest > capacity {
+            return Err(reserve_stop(ReserveError::ExceedsCapacity {
+                requested: largest,
+                capacity,
+            }));
+        }
+    }
+    let mut names: Vec<String> = probed.iter().map(|found| found.name.clone()).collect();
+    if let [video, audio] = names.as_mut_slice() {
+        *audio = audio_file_name(video, audio);
+    }
+    let entries: Vec<FileEntry> = ctxs
+        .iter()
+        .zip(&probed)
+        .zip(sizes.iter().zip(&names))
+        .map(|((ctx, found), (&size, name))| {
+            file_entry(ctx, name, size, found.validator_text.as_deref())
+        })
+        .collect();
+    let (Some(owner), Some(video)) = (ctxs.first(), probed.into_iter().next()) else {
+        return Err(Stop::fail("internal", "分轨任务没有来源", false));
+    };
+    register_files(owner, &entries).await?;
+    let announced = entries
+        .into_iter()
+        .map(|entry| LeasedFile {
+            idx: entry.idx,
+            path: entry.path,
+            size: entry.size,
+            upload_id: None,
+            done_parts: Vec::new(),
+            done: false,
+            part_bytes: None,
+            validator: entry.validator,
+        })
+        .collect();
+    Ok((video, announced))
+}
+
+/// 取一个文件（轨）。`registered` 是服务端已有的登记（续租，或分轨任务刚统一登记过），没有就在探测后自己登记；
+/// `probed` 是已经做过的探测（没有就现在探测）。
+async fn fetch_track(
+    ctx: &Arc<Ctx>,
+    registered: Option<&LeasedFile>,
+    probed: Option<Probed>,
+    tasks: &mut Tasks,
 ) -> Result<u64, Stop> {
-    let registered = registered_file(leased_files)?;
     let floor = ctx.env.min_part_bytes;
     // 租约里所有分片服务端都已有：只差收尾，不必再碰来源。
     if let Some(file) = registered {
@@ -741,7 +1021,10 @@ async fn produce(
         validator,
         validator_text: source_validator,
         name,
-    } = probe(ctx).await?;
+    } = match probed {
+        Some(probed) => probed,
+        None => probe(ctx).await?,
+    };
     let known_size = match shape {
         Shape::Ranged { size, .. } | Shape::Sequential { size } => Some(size),
         Shape::Empty => Some(0),
@@ -1292,7 +1575,7 @@ async fn upload_part(
     let job = PartJob {
         task_id: ctx.task_id.clone(),
         lease_epoch: ctx.epoch,
-        idx: FILE_IDX,
+        idx: ctx.idx,
         number,
         path: path.to_path_buf(),
         start,
@@ -1675,6 +1958,67 @@ mod tests {
         assert_eq!(settled_bytes(33 * MIB, 16 * MIB, &done), 17 * MIB);
     }
 
+    fn lease_file(idx: u32) -> LeasedFile {
+        LeasedFile {
+            idx,
+            path: format!("f{idx}"),
+            size: 9,
+            upload_id: None,
+            done_parts: Vec::new(),
+            done: false,
+            part_bytes: None,
+            validator: None,
+        }
+    }
+
+    #[test]
+    fn registered_files_line_up_by_index_for_one_or_two_tracks() {
+        // 首次租约（清单为空）：每轨都还没登记。
+        let fresh = registered_files(&[], 2).unwrap();
+        assert_eq!(fresh.len(), 2);
+        assert!(fresh.iter().all(Option::is_none));
+        // 续租：按序号对位，与下发顺序无关。
+        let files = [lease_file(1), lease_file(0)];
+        let slots = registered_files(&files, 2).unwrap();
+        assert_eq!(slots[0].map(|file| file.idx), Some(0));
+        assert_eq!(slots[1].map(|file| file.idx), Some(1));
+        assert_eq!(
+            registered_files(&[lease_file(0)], 1).unwrap()[0].map(|file| file.idx),
+            Some(0)
+        );
+        // 清单与来源的轨数对不上、序号缺口 / 重复 / 越界：来源结构变了。
+        for (files, tracks) in [
+            (vec![lease_file(0)], 2),
+            (vec![lease_file(0), lease_file(1)], 1),
+            (vec![lease_file(0), lease_file(0)], 2),
+            (vec![lease_file(1)], 1),
+            (vec![lease_file(0), lease_file(2)], 2),
+        ] {
+            assert!(
+                matches!(
+                    registered_files(&files, tracks),
+                    Err(Stop::Fail {
+                        code: "source_changed",
+                        retryable: false,
+                        ..
+                    })
+                ),
+                "{} 个文件 / {tracks} 轨",
+                files.len()
+            );
+        }
+    }
+
+    #[test]
+    fn the_audio_file_is_renamed_only_when_both_tracks_derive_the_same_name() {
+        assert_eq!(audio_file_name("v.mp4", "a.m4a"), "a.m4a");
+        assert_eq!(audio_file_name("file.bin", "file.bin"), "file.audio.bin");
+        assert_eq!(audio_file_name("File.BIN", "file.bin"), "file.audio.bin");
+        assert_eq!(audio_file_name("a.tar.gz", "a.tar.gz"), "a.tar.audio.gz");
+        assert_eq!(audio_file_name("video", "video"), "video.audio");
+        assert_eq!(audio_file_name(".hidden", ".hidden"), ".hidden.audio");
+    }
+
     #[test]
     fn progress_bytes_include_settled_parts_and_never_exceed_the_total() {
         let shared = Shared::new();
@@ -1699,13 +2043,13 @@ mod tests {
     fn activity_watch_treats_waiting_for_the_ledger_as_progress() {
         let shared = Shared::new();
         let mut watch = aged_watch();
-        watch.observe(&shared);
+        watch.observe([&shared]);
         assert!(
             watch.last_activity.elapsed() > Duration::from_secs(900),
             "没有任何动静就保持旧时间"
         );
         shared.waiting.fetch_add(1, Ordering::SeqCst);
-        watch.observe(&shared);
+        watch.observe([&shared]);
         assert!(watch.last_activity.elapsed() < Duration::from_secs(5));
     }
 
@@ -1723,7 +2067,7 @@ mod tests {
         ));
         // 上传里（含排队等全局 PUT 名额）：PUT 自带超时，可以比停滞上限还长。
         let guard = CounterGuard::enter(&shared.uploading);
-        watch.observe(&shared);
+        watch.observe([&shared]);
         assert!(watch.verdict(STALL_TIMEOUT, LEDGER_WAIT_MAX).is_none());
         drop(guard);
         assert_eq!(shared.uploading.load(Ordering::SeqCst), 0, "RAII 归还");
@@ -1734,7 +2078,7 @@ mod tests {
         let shared = Shared::new();
         let mut watch = Watch::new();
         shared.waiting.fetch_add(1, Ordering::SeqCst);
-        watch.observe(&shared);
+        watch.observe([&shared]);
         // 只在等账本：没到上限不算停滞，也不放弃。
         assert!(watch.verdict(STALL_TIMEOUT, LEDGER_WAIT_MAX).is_none());
         // 到了上限：可重试的 disk_busy（别的节点的盘也许有空），而不是不可重试的 stalled。
@@ -1748,12 +2092,12 @@ mod tests {
         ));
         // 有真进展（取到新字节）就重新计时。
         shared.fetched.fetch_add(1, Ordering::SeqCst);
-        watch.observe(&shared);
+        watch.observe([&shared]);
         assert!(watch.ledger_wait_since.is_none());
         assert!(watch.verdict(STALL_TIMEOUT, Duration::ZERO).is_none());
         // 不再等账本：计时清空。
         shared.waiting.fetch_sub(1, Ordering::SeqCst);
-        watch.observe(&shared);
+        watch.observe([&shared]);
         assert!(watch.verdict(STALL_TIMEOUT, Duration::ZERO).is_none());
     }
 
@@ -1771,7 +2115,7 @@ mod tests {
         // 没有新取到的字节、也没有完成的分片，只有跳过：主循环不能把它当成停滞。
         assert_eq!(shared.fetched.load(Ordering::SeqCst), 0);
         let mut watch = aged_watch();
-        watch.observe(&shared);
+        watch.observe([&shared]);
         assert!(watch.verdict(STALL_TIMEOUT, LEDGER_WAIT_MAX).is_none());
     }
 
@@ -1913,6 +2257,7 @@ mod tests {
                 code,
                 message,
                 retryable,
+                ..
             } => {
                 assert_eq!(code, "unknown_size_too_large");
                 assert!(!retryable);

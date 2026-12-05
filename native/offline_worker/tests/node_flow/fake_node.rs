@@ -19,8 +19,8 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{OriginalUri, Path, State};
 use axum::http::header::{
-    ACCEPT_RANGES, CONTENT_RANGE, DATE, ETAG, HeaderName, IF_RANGE, LOCATION, RANGE, RETRY_AFTER,
-    SET_COOKIE,
+    ACCEPT_RANGES, CONTENT_RANGE, CONTENT_TYPE, DATE, ETAG, HeaderName, IF_RANGE, LOCATION, RANGE,
+    RETRY_AFTER, SET_COOKIE,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -39,6 +39,8 @@ pub const JOIN_TOKEN: &str = "join-token-1";
 pub struct Inner {
     pub base: String,
     pub source: Vec<u8>,
+    /// 分轨任务的音频来源字节（`/src/audio.bin`、`/audio/file.bin`）。
+    pub audio: Vec<u8>,
     pub binary: Mutex<Vec<u8>>,
     pub leases: Mutex<VecDeque<Value>>,
     pub join_status: AtomicU32,
@@ -113,11 +115,16 @@ pub struct FakeNode {
 
 impl FakeNode {
     pub async fn start(source: Vec<u8>) -> Self {
+        Self::start_with_audio(source, Vec::new()).await
+    }
+
+    pub async fn start_with_audio(source: Vec<u8>, audio: Vec<u8>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let inner = Arc::new(Inner {
             base: format!("http://{addr}"),
             source,
+            audio,
             binary: Mutex::new(Vec::new()),
             leases: Mutex::new(VecDeque::new()),
             join_status: AtomicU32::new(200),
@@ -162,6 +169,9 @@ impl FakeNode {
             .route("/put/{idx}/{number}", put(put_part))
             .route("/src/file.bin", get(serve_source))
             .route("/src/ranged.bin", get(serve_ranged))
+            .route("/src/audio.bin", get(serve_audio))
+            .route("/audio/file.bin", get(serve_audio_same_name))
+            .route("/src/manifest.bin", get(serve_manifest))
             .route("/src/plain.bin", get(serve_plain))
             .route("/src/chunked.bin", get(serve_chunked))
             .route("/bin/worker", get(serve_binary))
@@ -1023,6 +1033,28 @@ async fn serve_ranged(State(state): State<Shared>, headers: HeaderMap) -> Respon
 async fn serve_plain(State(state): State<Shared>, headers: HeaderMap) -> Response {
     log_source(&state, "plain.bin", &headers);
     full(&state.source, None, false)
+}
+
+/// 分轨任务的音频来源站：Range + 强 ETag。
+async fn serve_audio(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    log_source(&state, "audio.bin", &headers);
+    serve_range_tagged(&state.audio, &headers, Some("\"a1\""))
+}
+
+/// 与视频来源 `file.bin` 同文件名的音频来源（推导出的文件名相同）。
+async fn serve_audio_same_name(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    log_source(&state, "audio/file.bin", &headers);
+    serve_range_tagged(&state.audio, &headers, Some("\"a1\""))
+}
+
+/// 地址没有清单后缀、但 `Content-Type` 是 HLS 清单：证明按应答类型也能认出分段来源。
+async fn serve_manifest(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    log_source(&state, "manifest.bin", &headers);
+    (
+        [(CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+        "#EXTM3U\n#EXT-X-ENDLIST\n",
+    )
+        .into_response()
 }
 
 /// 没有长度的来源站：分块传输、不带 Content-Length，也不支持 Range。

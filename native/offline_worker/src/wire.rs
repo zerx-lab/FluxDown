@@ -157,9 +157,12 @@ pub struct SpotNoticeRequest<'a> {
     pub termination_time: &'a str,
 }
 
-/// 本节点宣告的可选能力：`sourceRequest` = 能把租约里的取源请求上下文（Cookie / UA / Referer / 自定义头 /
-/// 表单 POST）原样带给来源。服务端只把带请求上下文的任务租给宣告了它的节点。
-pub const NODE_FEATURES: &[&str] = &["sourceRequest"];
+/// 本节点宣告的可选能力：
+/// - `sourceRequest` = 能把租约里的取源请求上下文（Cookie / UA / Referer / 自定义头 / 表单 POST）原样带给来源。
+///   服务端只把带请求上下文的任务租给宣告了它的节点；
+/// - `trackPair` = 能取视频 + 音频分轨（租约里 `source.audioUrl` 非空，文件 idx 0 = 视频、idx 1 = 音频）。
+///   服务端只把带 `audioUrl` 的任务租给宣告了它的节点。
+pub const NODE_FEATURES: &[&str] = &["sourceRequest", "trackPair"];
 
 /// `reach` 探测：只验证本区域出口能否连上来源源站，不取数据、不带任何请求上下文。
 pub const PROBE_REACH: &str = "reach";
@@ -205,6 +208,10 @@ pub struct TaskSource {
     pub url: Option<String>,
     #[serde(default)]
     pub torrent_base64: Option<String>,
+    /// 视频 + 音频分轨来源的音频地址（仅 fetch 模式的 HTTP 来源）：与 `url`（视频）共用同一个取源请求上下文。
+    /// 旧服务端不下发。
+    #[serde(default)]
+    pub audio_url: Option<String>,
     /// 取源请求上下文（仅 fetch 模式的 HTTP 来源；probe 模式永不带）。旧服务端不下发。
     #[serde(default)]
     pub request: Option<SourceRequest>,
@@ -409,6 +416,10 @@ pub struct FailRequest<'a> {
     pub code: &'a str,
     pub message: &'a str,
     pub retryable: bool,
+    /// 网络失败类别（`dns | refused | timeout | reset | tls | unreachable | connect`）：仅 `source_unreachable`
+    /// 失败带；旧服务端不认识该字段，会忽略它。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -454,7 +465,7 @@ mod tests {
     fn lease_request_always_declares_the_source_request_feature() {
         assert_eq!(
             serde_json::to_value(LeaseRequest::new(3)).unwrap(),
-            serde_json::json!({"free": 3, "features": ["sourceRequest"]})
+            serde_json::json!({"free": 3, "features": ["sourceRequest", "trackPair"]})
         );
     }
 
@@ -679,5 +690,46 @@ mod contract_tests {
             serde_json::to_value(DomainProbeResultRequest { results: &[result] }).unwrap(),
             serde_json::json!({"results":[{"domainId":"d1","ok":false,"statusCode":403,"error":"HTTP 403"}]})
         );
+    }
+
+    #[test]
+    fn fail_request_carries_the_net_class_only_when_there_is_one() {
+        let unreachable = FailRequest {
+            task_id: "t1",
+            lease_epoch: 2,
+            code: "source_unreachable",
+            message: "云端节点无法连接下载源",
+            retryable: true,
+            net: Some("tls"),
+        };
+        assert_eq!(
+            serde_json::to_value(&unreachable).unwrap(),
+            serde_json::json!({
+                "taskId": "t1",
+                "leaseEpoch": 2,
+                "code": "source_unreachable",
+                "message": "云端节点无法连接下载源",
+                "retryable": true,
+                "net": "tls",
+            })
+        );
+        let plain = FailRequest {
+            code: "fetch_failed",
+            net: None,
+            ..unreachable
+        };
+        assert!(serde_json::to_value(&plain).unwrap().get("net").is_none());
+    }
+
+    #[test]
+    fn leased_source_reads_the_audio_url_and_old_servers_omit_it() {
+        let raw =
+            r#"{"kind":"http","url":"https://e.test/v.mp4","audioUrl":"https://e.test/a.m4a"}"#;
+        let source: TaskSource = serde_json::from_str(raw).unwrap();
+        assert_eq!(source.audio_url.as_deref(), Some("https://e.test/a.m4a"));
+        let old: TaskSource =
+            serde_json::from_str(r#"{"kind":"http","url":"https://e.test/v.mp4"}"#).unwrap();
+        assert!(old.audio_url.is_none());
+        assert!(NODE_FEATURES.contains(&"trackPair"));
     }
 }
