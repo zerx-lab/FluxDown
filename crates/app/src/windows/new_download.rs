@@ -14,7 +14,7 @@ use fluxdown_protocol::{
 use fluxdown_ui_components::toast;
 use fluxdown_ui_downloads::{
     DownloadsCommand, DownloadsPort, NewDownloadContext, NewDownloadSubmission, NewDownloadView,
-    RemoteItem, SubmissionHooks, SubmitNotice, new_download_context_from_snapshot,
+    OfflineItem, SubmissionHooks, SubmitNotice, new_download_context_from_snapshot,
     new_download_targets, run_submission,
 };
 use fluxdown_ui_i18n::keys;
@@ -512,6 +512,7 @@ fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<Pendin
         WindowRegistry::open_or_focus(cx, WindowKey::NewDownload, options, move |window, cx| {
             let port = Arc::new(AgentDownloadsPort::new(client.clone()));
             let submit_port = Arc::clone(&port);
+            let offline_port = Arc::clone(&port);
             let on_submit = Rc::new(
                 move |submission, _window: &mut gpui::Window, cx: &mut App| {
                     submit(submission, &submit_port, cx);
@@ -519,8 +520,8 @@ fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<Pendin
             );
             let form_port: Arc<dyn DownloadsPort> = port.clone();
             let on_offline_submit = Rc::new(
-                |items: Vec<RemoteItem>, _window: &mut gpui::Window, cx: &mut App| {
-                    submit_offline(items, cx);
+                move |items: Vec<OfflineItem>, _window: &mut gpui::Window, cx: &mut App| {
+                    submit_offline(items, &offline_port, cx);
                 },
             );
             let form = cx.new(|cx| {
@@ -580,11 +581,27 @@ fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<Pendin
 
 /// 表单关闭时仍未确认的捕获：逐条忽略，界面退出前等它们送达 agent。
 fn ignore_captures(captures: Vec<PendingCaptureDto>, port: &AgentDownloadsPort, cx: &mut App) {
-    for capture in captures {
+    let transactions = captures
+        .into_iter()
+        .map(|capture| capture.transaction_id)
+        .collect();
+    ignore_transactions(transactions, false, port, cx);
+}
+
+/// 忽略一组捕获事务（`accepted: false`），界面退出前等它们送达 agent。`failed` = 没能接管
+/// （扩展按失败回退），否则按用户拒绝记。
+fn ignore_transactions(
+    transactions: Vec<String>,
+    failed: bool,
+    port: &AgentDownloadsPort,
+    cx: &mut App,
+) {
+    for transaction_id in transactions {
         let ignore = port.execute(DownloadsCommand::CaptureResolve(Box::new(
             CaptureResolveParams {
-                transaction_id: capture.transaction_id,
+                transaction_id,
                 accepted: false,
+                failed,
                 disable_category_route: true,
                 request: None,
             },
@@ -601,8 +618,8 @@ fn ignore_captures(captures: Vec<PendingCaptureDto>, port: &AgentDownloadsPort, 
 }
 
 /// 「下载到 → 云端离线下载」：交给主窗口离线下载页新建（结果与失败原因在主窗口提示）；
-/// 没有主窗口时先打开它。
-fn submit_offline(items: Vec<RemoteItem>, cx: &mut App) {
+/// 没有主窗口时先打开它。主窗口始终打不开时，条目带的外部捕获不会再有人处理，这里忽略它们。
+fn submit_offline(items: Vec<OfflineItem>, port: &AgentDownloadsPort, cx: &mut App) {
     let offline = |cx: &App| {
         Desktop::global(cx)
             .main_offline
@@ -618,6 +635,8 @@ fn submit_offline(items: Vec<RemoteItem>, cx: &mut App) {
     };
     let Some(view) = view else {
         log::error!("offline download submission dropped: main window unavailable");
+        let captures = items.into_iter().filter_map(|item| item.capture_id);
+        ignore_transactions(captures.collect(), true, port, cx);
         return;
     };
     let links = items
@@ -625,6 +644,8 @@ fn submit_offline(items: Vec<RemoteItem>, cx: &mut App) {
         .map(|item| OfflineLink {
             url: item.url,
             name: item.file_name,
+            request: item.request,
+            capture_id: item.capture_id,
         })
         .collect();
     view.update(cx, |view, cx| view.create_links(links, cx));

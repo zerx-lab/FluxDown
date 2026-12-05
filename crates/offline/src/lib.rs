@@ -25,6 +25,11 @@ pub struct OfflineLink {
     pub url: String,
     /// 云端任务名；`None` = 由云端按来源推断。
     pub name: Option<String>,
+    /// 取源请求上下文（Cookie / 请求头 / UA / 来源页 / HTTP 认证）；只对 http(s) 直链有效。
+    pub request: Option<fluxdown_protocol::OfflineHttpRequestDto>,
+    /// 外部捕获事务 id；只对 http(s) 直链有效，agent 以捕获的原请求为底建任务并结束该事务。
+    /// 没有随新建送出的（来源无效、非 http、整批提前结束、请求失败）由本页释放。
+    pub capture_id: Option<String>,
 }
 
 pub type PortFuture<T> = Pin<Box<dyn Future<Output = Result<T, RpcErrorData>> + Send + 'static>>;
@@ -43,4 +48,8 @@ pub trait OfflinePort: Send + Sync {
     fn delete(&self, task_id: String) -> PortFuture<()>;
     /// `agent.offline.fetch`：把已完成任务的文件取回本机。
     fn fetch(&self, params: OfflineFetchParams) -> PortFuture<OfflineFetchResultDto>;
+    /// 释放一个外部捕获事务（`agent.capture.resolve`，`accepted: false, failed: true`，记 `failed`）：
+    /// 离线下载没有把它交给 `create` 时，浏览器扩展按失败回退，agent 不留悬挂事务。事务已被结束时
+    /// 返回 `NotFound`。
+    fn release_capture(&self, transaction_id: String) -> PortFuture<()>;
 }

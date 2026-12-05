@@ -40,12 +40,12 @@ use crate::{
         devices::{DeviceEntry, DeviceKind, DispatchTarget, other_devices, resolve_target},
         dispatch::{RemoteDirCheck, check_remote_save_dir},
         new_download::{
-            BuiltRequests, DEFAULT_HASH_ALGORITHM, DraftOptions, MAX_THREADS, ProxyChoice,
-            SubfolderError, ThreadChoice, UA_PRESET_CUSTOM, UA_PRESET_DEFAULT, UrlEntry,
-            append_entries, build_requests, capture_entry, captured_referrer, check_subfolder,
-            checksum_spec, compose_request, custom_segments, detect_ua_preset, manual_proxy_url,
-            parse_entries, parse_manual_input, retain_literal_urls, suggested_subfolder,
-            ua_preset_value,
+            BuiltRequests, DEFAULT_HASH_ALGORITHM, DraftOptions, MAX_THREADS, OfflineDraft,
+            ProxyChoice, SubfolderError, ThreadChoice, UA_PRESET_CUSTOM, UA_PRESET_DEFAULT,
+            UrlEntry, append_entries, build_offline_items, build_requests, capture_entry,
+            captured_referrer, check_subfolder, checksum_spec, compose_request, custom_segments,
+            detect_ua_preset, manual_proxy_url, parse_entries, parse_manual_input,
+            retain_literal_urls, suggested_subfolder, ua_preset_value,
         },
         save_dir_category::{
             CategoryMode, NewDownloadCategory, category_mode_preference, category_options,
@@ -59,7 +59,8 @@ use crate::{
     },
     strings::NewDownloadStrings,
     submission::{
-        CapturedTask, NewDownloadSubmission, RemoteItem, RemoteSubmission, TorrentFileOptions,
+        CapturedTask, NewDownloadSubmission, OfflineItem, RemoteItem, RemoteSubmission,
+        TorrentFileOptions,
     },
 };
 use fluxdown_protocol::{
@@ -295,9 +296,9 @@ fn custom_threads_text(segments: i32) -> String {
 /// 新建下载对话框的提交回调。
 pub type NewDownloadSubmit = Rc<dyn Fn(NewDownloadSubmission, &mut Window, &mut App)>;
 
-/// 「下载到 → 云端离线下载」的提交回调：逐条链接（单条时带用户改过的文件名），由宿主交给离线
-/// 下载能力新建云端任务。
-pub type NewDownloadOfflineSubmit = Rc<dyn Fn(Vec<RemoteItem>, &mut Window, &mut App)>;
+/// 「下载到 → 云端离线下载」的提交回调：逐条链接（单条时带用户改过的文件名；http(s) 链接带取源
+/// 请求上下文与外部捕获事务），由宿主交给离线下载能力新建云端任务。
+pub type NewDownloadOfflineSubmit = Rc<dyn Fn(Vec<OfflineItem>, &mut Window, &mut App)>;
 
 /// 云端离线下载接受的链接形状：http(s) 直链与磁力（与离线下载页输入框同一规则；能否真正
 /// 下载由云端判定）。
@@ -569,6 +570,8 @@ impl NewDownloadView {
         if !available && self.offline {
             self.offline = false;
             self.sync_duplicate_hint(window, cx);
+            // 回到直连：离线期间没有探测，按当前链接补上。
+            self.sync_probe(window, cx);
         }
         cx.notify();
     }
@@ -962,7 +965,8 @@ impl NewDownloadView {
         cx.notify();
     }
 
-    /// 取走仍未确认的外部捕获（宿主在视图释放时忽略它们，agent 不留悬挂事务）。
+    /// 取走仍未确认的外部捕获（宿主在视图释放时忽略它们，agent 不留悬挂事务）。已随下发或
+    /// 云端离线下载处理的捕获已从表单摘出，不在其中。
     pub fn take_captures(&mut self) -> Vec<PendingCaptureDto> {
         std::mem::take(&mut self.captures)
     }
@@ -1070,6 +1074,8 @@ impl NewDownloadView {
         }
         self.offline = offline;
         self.save_dir_menu_open = false;
+        // 离线下载不在本机探测链接；切回直连时按当前链接重新探测。
+        self.sync_probe(window, cx);
         self.sync_duplicate_hint(window, cx);
         cx.notify();
     }
@@ -1649,14 +1655,30 @@ impl NewDownloadView {
             .collect()
     }
 
-    /// 交给云端离线下载。外部捕获留在表单里，关窗时随表单释放一并忽略（离线只带走链接）。
+    /// 交给云端离线下载。http(s) 条目带上表单的取源请求上下文，并把各自的外部捕获事务从表单
+    /// 摘出配对（`capture_id`，由离线下载结束事务，窗口释放时不再被忽略）；其余条目的捕获留在
+    /// 表单里，随释放一并忽略。
     fn submit_offline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(on_offline_submit) = self.on_offline_submit.clone() else {
             return;
         };
-        let items = self.remote_items(cx);
+        let draft = self.offline_draft(cx);
+        let items = build_offline_items(&self.entries, &mut self.captures, &draft);
         on_offline_submit(items, window, cx);
         window.remove_window();
+    }
+
+    /// 离线下载只取高级选项里对云端取源有意义的部分（UA / 来源页 / Cookie / 请求头 / HTTP 认证）。
+    fn offline_draft(&self, cx: &App) -> OfflineDraft {
+        OfflineDraft {
+            user_agent: self.user_agent.read(cx).value().trim().to_owned(),
+            referrer: self.referrer.read(cx).value().trim().to_owned(),
+            cookies: self.cookie.read(cx).value().trim().to_owned(),
+            headers: self.header_map(cx).into_iter().collect(),
+            http_user: self.http_user.read(cx).value().trim().to_owned(),
+            http_password: self.http_password.read(cx).value().to_string(),
+            rename: self.rename_value(cx),
+        }
     }
 
     fn pick_save_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2461,7 +2483,9 @@ impl NewDownloadView {
             .child(self.render_urls(cx))
             .children(self.render_file_card(window, cx))
             .child(self.render_save_dir(cx))
-            .children((!self.is_remote()).then(|| self.render_advanced(cx)))
+            .children(
+                (self.offline || self.target_entry().is_none()).then(|| self.render_advanced(cx)),
+            )
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> Div {

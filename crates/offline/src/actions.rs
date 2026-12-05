@@ -6,8 +6,8 @@
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 use fluxdown_protocol::{
-    OfflineCreateParams, OfflineFetchResultDto, OfflineSourceDto, OfflineSourceKind,
-    OfflineTaskDto, RpcErrorData,
+    ApplicationErrorCode, OfflineCreateParams, OfflineFetchResultDto, OfflineHttpRequestDto,
+    OfflineSourceDto, OfflineSourceKind, OfflineTaskDto, RpcErrorData,
 };
 use fluxdown_ui_components::{DialogIntent, dialog_footer, dialog_title, toast};
 use gpui::{ClickEvent, ClipboardItem, Context, PathPromptOptions, SharedString, Window};
@@ -170,24 +170,21 @@ impl OfflineView {
             return;
         }
         let mut invalid = 0_usize;
+        let mut unused_captures: Vec<String> = Vec::new();
         let jobs: Vec<_> = links
             .into_iter()
             .filter_map(|link| {
-                let Some(kind) = classify(&link.url) else {
-                    invalid += 1;
-                    return None;
-                };
-                let name = link.name.filter(|name| !name.trim().is_empty());
-                Some((
-                    Done::Nothing,
-                    link_params(kind, link.url.trim().to_owned(), name),
-                ))
+                let (job, unused) = link_job(link);
+                unused_captures.extend(unused);
+                invalid += usize::from(job.is_none());
+                job
             })
             .collect();
         let epoch = self.account_epoch;
         let port = Arc::clone(&self.port);
         cx.spawn(async move |this, cx| {
-            let mut batch = create_all(port, jobs).await;
+            let mut batch = create_all(Arc::clone(&port), jobs).await;
+            release_captures(&port, unused_captures).await;
             for _ in 0..invalid {
                 batch
                     .summary
@@ -648,7 +645,15 @@ fn open_action(
     })
 }
 
-fn link_params(kind: OfflineSourceKind, url: String, name: Option<String>) -> OfflineCreateParams {
+/// 请求上下文与捕获事务只对 http 来源有效，其他来源一律不带。
+fn link_params(
+    kind: OfflineSourceKind,
+    url: String,
+    name: Option<String>,
+    request: Option<OfflineHttpRequestDto>,
+    capture_id: Option<String>,
+) -> OfflineCreateParams {
+    let http = kind == OfflineSourceKind::Http;
     OfflineCreateParams {
         source: OfflineSourceDto {
             kind,
@@ -656,7 +661,30 @@ fn link_params(kind: OfflineSourceKind, url: String, name: Option<String>) -> Of
             torrent_base64: None,
         },
         name,
+        request: request.filter(|_| http),
+        capture_id: capture_id.filter(|_| http),
     }
+}
+
+/// 其他入口的链接 → 新建任务；来源无效返回 `None`。第二项是不会随新建送出的捕获事务
+/// （来源无效，或不是 http 来源），调用方须释放。
+fn link_job(link: OfflineLink) -> (Option<(Done, OfflineCreateParams)>, Option<String>) {
+    let Some(kind) = classify(&link.url) else {
+        return (None, link.capture_id);
+    };
+    let unused = link
+        .capture_id
+        .clone()
+        .filter(|_| kind != OfflineSourceKind::Http);
+    let name = link.name.filter(|name| !name.trim().is_empty());
+    let params = link_params(
+        kind,
+        link.url.trim().to_owned(),
+        name,
+        link.request,
+        link.capture_id,
+    );
+    (Some((Done::Nothing, params)), unused)
 }
 
 /// 本页输入：先链接后种子，保持输入顺序。
@@ -667,7 +695,7 @@ fn page_jobs(
     let links = sources.into_iter().map(|source| {
         (
             Done::Link(source.key),
-            link_params(source.kind, source.url, None),
+            link_params(source.kind, source.url, None, None, None),
         )
     });
     let files = torrents.into_iter().map(|file| {
@@ -678,6 +706,8 @@ fn page_jobs(
                 torrent_base64: Some(file.base64),
             },
             name: None,
+            request: None,
+            capture_id: None,
         };
         (Done::Torrent(file.path), params)
     });
@@ -685,6 +715,9 @@ fn page_jobs(
 }
 
 /// 逐条新建，按给定顺序一条条请求（不并发，避免撞限流）。
+///
+/// 带外部捕获事务的条目：成功的由 agent 单次消费；请求失败或整批提前结束而没发出的，事务不一定
+/// 已被结束，这里逐条释放（`accepted: false`），浏览器扩展据此回退，agent 不留悬挂事务。
 async fn create_all(port: Arc<dyn OfflinePort>, jobs: Vec<(Done, OfflineCreateParams)>) -> Batch {
     let mut batch = Batch {
         tasks: Vec::new(),
@@ -693,7 +726,10 @@ async fn create_all(port: Arc<dyn OfflinePort>, jobs: Vec<(Done, OfflineCreatePa
         done_torrents: HashSet::new(),
         stopped_by: None,
     };
-    for (done, params) in jobs {
+    let mut unresolved: Vec<String> = Vec::new();
+    let mut jobs = jobs.into_iter();
+    for (done, params) in jobs.by_ref() {
+        let capture_id = params.capture_id.clone();
         match port.create(params).await {
             Ok(result) => {
                 batch.summary.record(create::outcome_of(&result));
@@ -709,6 +745,7 @@ async fn create_all(port: Arc<dyn OfflinePort>, jobs: Vec<(Done, OfflineCreatePa
                 }
             }
             Err(error) => {
+                unresolved.extend(capture_id);
                 batch.summary.record(create::failure_of(&error));
                 if errors::stops_batch(&error) {
                     batch.stopped_by = Some(error);
@@ -717,7 +754,22 @@ async fn create_all(port: Arc<dyn OfflinePort>, jobs: Vec<(Done, OfflineCreatePa
             }
         }
     }
+    unresolved.extend(jobs.filter_map(|(_, params)| params.capture_id));
+    release_captures(&port, unresolved).await;
     batch
+}
+
+/// 释放不会再有人处理的外部捕获事务；失败只记日志（事务已被结束时 agent 返回 `NotFound`）。
+async fn release_captures(port: &Arc<dyn OfflinePort>, transaction_ids: Vec<String>) {
+    for transaction_id in transaction_ids {
+        match port.release_capture(transaction_id).await {
+            Ok(()) => log::debug!("offline capture released"),
+            Err(error) if error.code == ApplicationErrorCode::NotFound => {
+                log::debug!("offline capture already resolved");
+            }
+            Err(error) => log::warn!("failed to release offline capture: {:?}", error.code),
+        }
+    }
 }
 
 /// 成功后要从输入里清掉的东西。
@@ -726,4 +778,227 @@ enum Done {
     Torrent(PathBuf),
     /// 来自其他入口，本页输入里没有对应内容。
     Nothing,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        future::Future,
+        sync::Mutex,
+        task::{Context as TaskContext, Poll, Waker},
+    };
+
+    use fluxdown_protocol::{
+        ErrorReason, OfflineCreateResultDto, OfflineFetchParams, OfflineListParams,
+        OfflineQuotaDto, OfflineTaskPageDto,
+    };
+
+    use super::*;
+    use crate::PortFuture;
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+                return value;
+            }
+        }
+    }
+
+    fn unused<T: Send + 'static>() -> PortFuture<T> {
+        Box::pin(async { Err(RpcErrorData::new(ApplicationErrorCode::Internal, false)) })
+    }
+
+    fn created_result() -> OfflineCreateResultDto {
+        let task: OfflineTaskDto = serde_json::from_value(serde_json::json!({
+            "id": "t",
+            "name": "n",
+            "source": {"kind": "http"},
+            "phase": "queued",
+            "cacheHit": false,
+            "createdAt": "2026-11-28T00:00:00Z",
+        }))
+        .expect("task fixture");
+        OfflineCreateResultDto {
+            task,
+            created: true,
+        }
+    }
+
+    /// 按预设结果依次应答 `create`，记录每次请求与释放的捕获。
+    #[derive(Default)]
+    struct FakePort {
+        outcomes: Mutex<VecDeque<Result<OfflineCreateResultDto, RpcErrorData>>>,
+        created: Mutex<Vec<OfflineCreateParams>>,
+        released: Mutex<Vec<String>>,
+    }
+
+    impl FakePort {
+        fn with(outcomes: Vec<Result<OfflineCreateResultDto, RpcErrorData>>) -> Arc<Self> {
+            Arc::new(Self {
+                outcomes: Mutex::new(outcomes.into()),
+                ..Self::default()
+            })
+        }
+
+        fn released(&self) -> Vec<String> {
+            self.released.lock().expect("released lock").clone()
+        }
+
+        fn created(&self) -> Vec<OfflineCreateParams> {
+            self.created.lock().expect("created lock").clone()
+        }
+    }
+
+    impl OfflinePort for FakePort {
+        fn quota(&self) -> PortFuture<OfflineQuotaDto> {
+            unused()
+        }
+
+        fn list(&self, _params: OfflineListParams) -> PortFuture<OfflineTaskPageDto> {
+            unused()
+        }
+
+        fn create(&self, params: OfflineCreateParams) -> PortFuture<OfflineCreateResultDto> {
+            self.created.lock().expect("created lock").push(params);
+            let outcome = self
+                .outcomes
+                .lock()
+                .expect("outcomes lock")
+                .pop_front()
+                .unwrap_or_else(|| Err(RpcErrorData::new(ApplicationErrorCode::Internal, false)));
+            Box::pin(async move { outcome })
+        }
+
+        fn get(&self, _task_id: String) -> PortFuture<OfflineTaskDto> {
+            unused()
+        }
+
+        fn delete(&self, _task_id: String) -> PortFuture<()> {
+            unused()
+        }
+
+        fn fetch(&self, _params: OfflineFetchParams) -> PortFuture<OfflineFetchResultDto> {
+            unused()
+        }
+
+        fn release_capture(&self, transaction_id: String) -> PortFuture<()> {
+            self.released
+                .lock()
+                .expect("released lock")
+                .push(transaction_id);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn request() -> OfflineHttpRequestDto {
+        OfflineHttpRequestDto {
+            cookies: "sid=1".to_owned(),
+            ..OfflineHttpRequestDto::default()
+        }
+    }
+
+    fn link(url: &str, capture: Option<&str>) -> OfflineLink {
+        OfflineLink {
+            url: url.to_owned(),
+            name: None,
+            request: Some(request()),
+            capture_id: capture.map(str::to_owned),
+        }
+    }
+
+    fn job_with_capture(url: &str, capture: Option<&str>) -> (Done, OfflineCreateParams) {
+        let (job, unused) = link_job(link(url, capture));
+        assert_eq!(unused, None);
+        job.expect("valid link")
+    }
+
+    #[test]
+    fn request_and_capture_only_ride_on_http_sources() {
+        let http = link_params(
+            OfflineSourceKind::Http,
+            "https://a.example/x".to_owned(),
+            None,
+            Some(request()),
+            Some("tx".to_owned()),
+        );
+        assert_eq!(http.request, Some(request()));
+        assert_eq!(http.capture_id.as_deref(), Some("tx"));
+
+        let magnet = link_params(
+            OfflineSourceKind::Magnet,
+            "magnet:?xt=urn:btih:abc".to_owned(),
+            None,
+            Some(request()),
+            Some("tx".to_owned()),
+        );
+        assert_eq!(magnet.request, None);
+        assert_eq!(magnet.capture_id, None);
+    }
+
+    #[test]
+    fn link_job_hands_back_captures_that_will_not_be_sent() {
+        // http：随新建送出，不释放。
+        let (job, unused) = link_job(link("https://a.example/x?sig=1", Some("tx-http")));
+        assert_eq!(unused, None);
+        let (_, params) = job.expect("http link");
+        assert_eq!(params.capture_id.as_deref(), Some("tx-http"));
+        assert_eq!(params.request, Some(request()));
+
+        // 磁力带了事务：任务照建，但事务不送出，必须释放。
+        let (job, unused) = link_job(link("magnet:?xt=urn:btih:abc", Some("tx-magnet")));
+        assert_eq!(unused.as_deref(), Some("tx-magnet"));
+        let (_, params) = job.expect("magnet link");
+        assert_eq!(params.capture_id, None);
+        assert_eq!(params.request, None);
+
+        // 来源无效：不建任务，事务释放。
+        let (job, unused) = link_job(link("https://bad host/x", Some("tx-bad")));
+        assert!(job.is_none());
+        assert_eq!(unused.as_deref(), Some("tx-bad"));
+        let (job, unused) = link_job(link("ftp://a.example/x", None));
+        assert!(job.is_none());
+        assert_eq!(unused, None);
+    }
+
+    #[test]
+    fn stopped_batch_releases_failed_and_unsent_captures_but_not_consumed_ones() {
+        let rate_limited = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+            .with_reason(ErrorReason::RateLimited);
+        let port = FakePort::with(vec![Ok(created_result()), Err(rate_limited)]);
+        let jobs = vec![
+            job_with_capture("https://a.example/1", Some("tx-1")),
+            job_with_capture("https://a.example/2", Some("tx-2")),
+            job_with_capture("https://a.example/3", Some("tx-3")),
+            job_with_capture("https://a.example/4", None),
+            job_with_capture("https://a.example/5", Some("tx-5")),
+        ];
+        let dyn_port: Arc<dyn OfflinePort> = port.clone();
+        let batch = block_on(create_all(dyn_port, jobs));
+
+        assert!(batch.stopped_by.is_some());
+        assert_eq!(batch.tasks.len(), 1);
+        // 只发出了前两条；第 1 条建成（事务由 agent 消费），其余全部释放。
+        assert_eq!(port.created().len(), 2);
+        assert_eq!(port.released(), ["tx-2", "tx-3", "tx-5"]);
+    }
+
+    #[test]
+    fn single_failure_releases_its_capture_and_the_batch_continues() {
+        let invalid = RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
+            .with_reason(ErrorReason::OfflineSourceInvalid);
+        let port = FakePort::with(vec![Err(invalid), Ok(created_result())]);
+        let jobs = vec![
+            job_with_capture("https://a.example/1", Some("tx-1")),
+            job_with_capture("https://a.example/2", Some("tx-2")),
+        ];
+        let dyn_port: Arc<dyn OfflinePort> = port.clone();
+        let batch = block_on(create_all(dyn_port, jobs));
+
+        assert!(batch.stopped_by.is_none());
+        assert_eq!(port.created().len(), 2);
+        assert_eq!(port.released(), ["tx-1"]);
+    }
 }

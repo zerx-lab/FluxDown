@@ -298,4 +298,18 @@ impl fluxdown_ui_offline::OfflinePort for AgentOfflinePort {
         self.client
             .call(fluxdown_protocol::method::AGENT_OFFLINE_FETCH, Some(params))
     }
+
+    fn release_capture(&self, transaction_id: String) -> fluxdown_ui_offline::PortFuture<()> {
+        let future = self.client.call::<_, serde_json::Value>(
+            fluxdown_protocol::method::AGENT_CAPTURE_RESOLVE,
+            Some(fluxdown_protocol::CaptureResolveParams {
+                transaction_id,
+                accepted: false,
+                failed: true,
+                disable_category_route: true,
+                request: None,
+            }),
+        );
+        Box::pin(async move { future.await.map(|_| ()) })
+    }
 }
