@@ -4887,6 +4887,14 @@ mod tests {
         // Model a terminal state published while that generation still owns its
         // worker. Keep the HTTP connection open without sending response headers.
         let partial = dir.join("sample.bin.fdownloading");
+        if !worker_finishes {
+            // The stalled worker never receives data, so the earlier attempt's partial stays.
+            // A finishing worker creates its own partial on the first byte and never claims one
+            // that appeared while it waited for headers.
+            tokio::fs::write(&partial, b"saved")
+                .await
+                .expect("write partial");
+        }
         let db = engine.db.clone();
         db.update_task_progress(&id, 5).await.expect("progress");
         db.insert_segments(&id, &[(0, 0, 9)])
@@ -4898,10 +4906,6 @@ mod tests {
                 .expect("completed state");
             assert!(db.update_task_file_missing(&id, true).await.unwrap());
         } else {
-            // The finishing worker creates its own partial on the first body chunk.
-            tokio::fs::write(&partial, b"saved")
-                .await
-                .expect("write partial");
             db.update_task_status(&id, 4, "original error")
                 .await
                 .expect("terminal state");
