@@ -9,6 +9,8 @@
 //! 全部方法需要登录。未登录时 `quota` / `list` 不发云请求，返回 `signedIn: false`；其余方法
 //! 返回 `ErrorReason::SessionExpired`。
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::ErrorReason;
@@ -198,6 +200,53 @@ pub struct OfflineCreateParams {
     /// 自定义任务名；缺省由来源推导。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// 取源请求上下文（新建下载表单的高级选项），只对 `http` 来源有效。agent 规范化后加密交给
+    /// 云端，离线节点取源的每个请求都带上；任务结束后云端即删除。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<OfflineHttpRequestDto>,
+    /// 外部捕获事务 id（[`crate::PendingCaptureDto::transaction_id`]），只对 `http` 来源有效。
+    /// agent 以捕获的原请求（Cookie / 请求头 / Referer / 方法与请求体）为底合并 `request`
+    /// （规则同 `agent.capture.resolve` 的表单合并），来源地址恒取捕获地址，并结束该事务：
+    /// 建成记为 `accepted`，失败记为 `failed`（浏览器扩展据此回退）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_id: Option<String>,
+}
+
+/// 离线任务的取源请求上下文。字段语义与新建下载（`CreateTaskRequest`）同名字段一致：
+/// 请求头里的 `Cookie` / `Referer` / `User-Agent` 优先于同义字段，`httpUser` 非空时注入的
+/// `Authorization: Basic …` 覆盖同名头。
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineHttpRequestDto {
+    /// 空 = 请求头里的 `User-Agent`，再没有取全局 UA 设置，都没有时由离线节点用默认 UA。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_agent: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub referrer: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cookies: String,
+    /// 附加请求头（名字不分大小写）。逐跳、分连接控制类的头（`Host`、`Range`、
+    /// `Accept-Encoding`、`Content-Length` 等）由 agent 丢弃。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub http_user: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub http_password: String,
+}
+
+/// 只输出头名与是否填写：Cookie / 认证 / 头值都是凭据，不进日志。
+impl std::fmt::Debug for OfflineHttpRequestDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OfflineHttpRequestDto")
+            .field("user_agent", &!self.user_agent.is_empty())
+            .field("referrer", &!self.referrer.is_empty())
+            .field("cookies", &!self.cookies.is_empty())
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("http_user", &!self.http_user.is_empty())
+            .finish_non_exhaustive()
+    }
 }
 
 /// `agent.offline.create` 结果。
@@ -282,6 +331,8 @@ mod tests {
                 torrent_base64: Some("ZA==".to_string()),
             },
             name: None,
+            request: None,
+            capture_id: None,
         };
         assert_eq!(
             serde_json::to_value(params).unwrap(),

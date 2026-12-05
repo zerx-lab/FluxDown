@@ -1392,6 +1392,10 @@ impl PendingCaptureDto {
 pub struct CaptureResolveParams {
     pub transaction_id: String,
     pub accepted: bool,
+    /// 不确认时：`true` = 没能接管（例如转交云端离线下载失败），记为 `failed`，浏览器扩展按失败
+    /// 回退；`false` = 用户拒绝，记为 `rejected`。确认时忽略。
+    #[serde(default, skip_serializing_if = "crate::daemon::is_false")]
+    pub failed: bool,
     /// 即使目录等于捕获表单的预填分类目录，也显式禁用分类路由。
     #[serde(default, skip_serializing_if = "crate::daemon::is_false")]
     pub disable_category_route: bool,

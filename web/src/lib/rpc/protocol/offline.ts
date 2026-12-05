@@ -107,6 +107,20 @@ export interface OfflineCreateParams {
   source: OfflineSourceDto;
   /** 自定义任务名；缺省由来源推导。 */
   name?: string | null;
+  /** 取源请求上下文，只对 `http` 来源有效；agent 规范化后加密交给云端，任务结束即删除。 */
+  request?: OfflineHttpRequestDto | null;
+  /** 外部捕获事务 id，只对 `http` 来源有效：agent 以捕获原请求为底合并 `request` 并结束该事务。 */
+  captureId?: string | null;
+}
+
+/** 取源请求上下文；语义同新建下载同名字段（请求头里的 Cookie / Referer / User-Agent 优先）。 */
+export interface OfflineHttpRequestDto {
+  userAgent?: string;
+  referrer?: string;
+  cookies?: string;
+  headers?: Record<string, string>;
+  httpUser?: string;
+  httpPassword?: string;
 }
 
 export interface OfflineCreateResultDto {

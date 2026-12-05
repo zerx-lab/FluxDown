@@ -556,7 +556,10 @@ impl GatewayService {
             method::AGENT_OFFLINE_CREATE => {
                 let params =
                     parse_params::<fluxdown_protocol::OfflineCreateParams>(request.params)?;
-                self.offline()?.create(params).await.and_then(to_value)
+                self.offline()?
+                    .create(params, self.capture.as_ref())
+                    .await
+                    .and_then(to_value)
             }
             method::AGENT_OFFLINE_GET => {
                 let params =
@@ -1616,6 +1619,7 @@ impl GatewayService {
                 .resolve(
                     &params.transaction_id,
                     params.accepted,
+                    params.failed,
                     params.disable_category_route,
                     params.request,
                 )

@@ -6,12 +6,15 @@
 //! - 签名地址与防盗链密钥头是下载凭据：只交给 daemon 建 / 改本机任务，不回传客户端、不进日志。
 //! - 文件路径来自来源元数据，落盘前逐段清洗（[`paths`]），落点永远在保存目录之内。
 //! - 云端返回的地址与请求头也做校验：只接受 https（自建 http 端点时允许 http）与 `X-` 自定义头。
+//! - http 来源的取源请求上下文（Cookie / 请求头 / HTTP Basic / 请求体，见 [`request`]）只随建任务
+//!   发给 FluxCloud（云端加密保存、只交给取源的离线节点、任务结束即删），不回传客户端、不进日志。
 
 mod cloud;
 #[cfg(test)]
 mod flow_tests;
 mod paths;
 mod renew;
+mod request;
 #[cfg(test)]
 mod tests;
 
@@ -23,10 +26,11 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use fluxdown_protocol::{
     AgentEvent, ApplicationErrorCode, ChangeTaskUrlParams, CreateGroupResponse, CreateTaskRequest,
-    DaemonCreateTaskParams, DaemonEvent, ErrorReason, GroupItemRequest, OfflineCreateParams,
-    OfflineCreateResultDto, OfflineFetchParams, OfflineFetchResultDto, OfflineListParams,
-    OfflinePhase, OfflineQuotaDto, OfflineSourceKind, OfflineTaskDto, OfflineTaskPageDto,
-    RpcErrorData, ServiceEvent, WsServerMsg, method,
+    DaemonCreateTaskParams, DaemonEvent, DownloadRequest, ErrorReason, GroupItemRequest,
+    OfflineCreateParams, OfflineCreateResultDto, OfflineFetchParams, OfflineFetchResultDto,
+    OfflineHttpRequestDto, OfflineListParams, OfflinePhase, OfflineQuotaDto, OfflineSourceKind,
+    OfflineTaskDto, OfflineTaskPageDto, RpcErrorData, ServiceEvent, SiteAuthCredentialDto,
+    WsServerMsg, method,
 };
 use reqwest::Method;
 use serde::Serialize;
@@ -60,6 +64,53 @@ impl OfflineDaemon for DaemonClient {
     }
 }
 
+/// 外部捕获事务的单次消费（`agent.offline.create` 的 `captureId`）；测试以内存实现替换。
+#[async_trait::async_trait]
+pub(crate) trait OfflineCaptures: Send + Sync {
+    /// 取出待确认事务的捕获原请求；之后它不再出现在确认队列。
+    async fn take(&self, transaction_id: &str) -> Result<DownloadRequest, RpcErrorData>;
+    /// 记结局：`true` = 离线任务已建成（`accepted`），否则 `failed`（浏览器扩展据此回退）。
+    fn settle(&self, transaction_id: &str, created: bool);
+}
+
+#[async_trait::async_trait]
+impl OfflineCaptures for crate::capture::CaptureService {
+    async fn take(&self, transaction_id: &str) -> Result<DownloadRequest, RpcErrorData> {
+        use crate::capture::CaptureError;
+        self.take_for_offline(transaction_id)
+            .await
+            .map_err(|error| match error {
+                CaptureError::NotFound => {
+                    let mut data = RpcErrorData::new(ApplicationErrorCode::NotFound, false);
+                    data.field = Some("captureId".to_owned());
+                    data
+                }
+                CaptureError::Busy => RpcErrorData::new(ApplicationErrorCode::Conflict, true),
+                other => {
+                    tracing::warn!(error = %other, "offline capture take failed");
+                    RpcErrorData::new(ApplicationErrorCode::Internal, false)
+                }
+            })
+    }
+
+    fn settle(&self, transaction_id: &str, created: bool) {
+        self.settle_offline(transaction_id, created);
+    }
+}
+
+/// 离线接管的捕获在离开作用域时记结局（含 future 被取消的情况）。
+struct Settle<'a> {
+    captures: &'a dyn OfflineCaptures,
+    transaction_id: &'a str,
+    created: bool,
+}
+
+impl Drop for Settle<'_> {
+    fn drop(&mut self) {
+        self.captures.settle(self.transaction_id, self.created);
+    }
+}
+
 const TASKS_PATH: &str = "/api/v1/offline/tasks";
 const QUOTA_PATH: &str = "/api/v1/offline/quota";
 /// 与云端来源规范化的上限一致：超限的直接本地拒绝，不浪费一次往返。
@@ -67,6 +118,7 @@ const MAX_SOURCE_URL_BYTES: usize = 4096;
 const MAX_TORRENT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_NAME_CHARS: usize = 255;
 const MAX_CURSOR_BYTES: usize = 128;
+const MAX_CAPTURE_ID_BYTES: usize = 128;
 const MAX_TASK_ID_BYTES: usize = 64;
 const DEFAULT_PAGE: u32 = 20;
 const MAX_PAGE: u32 = 100;
@@ -170,16 +222,130 @@ impl OfflineService {
     }
 
     /// 新建离线任务；同一来源已有任务时云端直接返回它（`created: false`）。
+    ///
+    /// http 来源带上取源请求上下文（`request` 模块）：表单字段，或 `captureId` 指向的外部捕获
+    /// 原请求合并表单；外部捕获只在已登录时才被取出，取出后无论成败都记下结局。
     pub async fn create(
         &self,
         params: OfflineCreateParams,
+        captures: &dyn OfflineCaptures,
     ) -> Result<OfflineCreateResultDto, RpcErrorData> {
-        let params = validate_create(params)?;
+        let mut params = validate_create(params)?;
         let epoch = self.signed_in().await?;
+        let form = params.request.take();
+        let Some(capture_id) = params.capture_id.take() else {
+            let request = match (params.source.kind, params.source.url.as_deref()) {
+                (OfflineSourceKind::Http, Some(url)) => {
+                    self.source_request(url, request::SourceContext::from_form(form))
+                        .await?
+                }
+                _ => None,
+            };
+            return self.post_create(&params, request, epoch).await;
+        };
+        let captured = captures.take(&capture_id).await?;
+        // 取出后必须记下结局；请求在途被取消（future 被丢弃）时按失败记，扩展不会一直等。
+        let mut settle = Settle {
+            captures,
+            transaction_id: &capture_id,
+            created: false,
+        };
+        let result = self.create_captured(params, captured, form, epoch).await;
+        settle.created = result.is_ok();
+        result
+    }
+
+    /// 以捕获原请求为底建任务：来源地址恒取捕获地址（表单看不到 method / body，不能改它），
+    /// 没填任务名时取浏览器定下的文件名。视频 + 音频轨成对的捕获离线节点无法合并，拒绝。
+    async fn create_captured(
+        &self,
+        mut params: OfflineCreateParams,
+        captured: DownloadRequest,
+        form: Option<OfflineHttpRequestDto>,
+        epoch: RequestEpoch,
+    ) -> Result<OfflineCreateResultDto, RpcErrorData> {
+        if captured
+            .audio_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty())
+        {
+            return Err(source_invalid());
+        }
+        if params.name.is_none() {
+            params.name = task_name(Some(&captured.filename));
+        }
+        let merged = crate::capture::merge_offline_request(captured, form);
+        let url = source_url(OfflineSourceKind::Http, Some(&merged.url))?;
+        let request = self
+            .source_request(&url, request::SourceContext::from_task_request(merged))
+            .await?;
+        params.source.url = Some(url);
+        self.post_create(&params, request, epoch).await
+    }
+
+    /// 规范化取源请求上下文：没有任何 UA 时取全局 UA 设置；没填 HTTP Basic 且没有
+    /// Authorization 头时套用已保存的站点凭据（与引擎对本机任务的自动套用同一份）。
+    async fn source_request(
+        &self,
+        url: &str,
+        context: request::SourceContext,
+    ) -> Result<Option<request::SourceRequest>, RpcErrorData> {
+        let global_user_agent = self.events.inspect(|snapshot| {
+            snapshot
+                .daemon
+                .config
+                .values
+                .get("global_user_agent")
+                .cloned()
+                .unwrap_or_default()
+        });
+        let mut prepared = request::prepare(context, &global_user_agent)?;
+        if prepared.needs_site_auth
+            && let Some(saved) = self.saved_site_auth(url).await
+        {
+            prepared.apply_basic_auth(&saved.user, &saved.pass);
+        }
+        prepared.finish()
+    }
+
+    /// 按下载地址查已保存的站点凭据。查询失败只记日志不阻断建任务（同引擎
+    /// `apply_site_auth`：凭据库读写失败不影响建任务）。
+    async fn saved_site_auth(&self, url: &str) -> Option<SiteAuthCredentialDto> {
+        let value = match self
+            .daemon
+            .call(method::DAEMON_SITE_AUTH_MATCH, json!({ "url": url }))
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(code = ?error.code, "offline: saved site auth lookup failed");
+                return None;
+            }
+        };
+        match serde_json::from_value::<Option<SiteAuthCredentialDto>>(value) {
+            Ok(saved) => saved,
+            Err(error) => {
+                tracing::warn!(%error, "offline: saved site auth reply malformed");
+                None
+            }
+        }
+    }
+
+    async fn post_create(
+        &self,
+        params: &OfflineCreateParams,
+        request: Option<request::SourceRequest>,
+        epoch: RequestEpoch,
+    ) -> Result<OfflineCreateResultDto, RpcErrorData> {
         let timeout =
             (params.source.kind == OfflineSourceKind::Torrent).then_some(CREATE_TORRENT_TIMEOUT);
+        let body = request::CreateBody {
+            source: &params.source,
+            name: params.name.as_deref(),
+            request,
+        };
         let created: cloud::CloudCreated = self
-            .request(Method::POST, TASKS_PATH, Some(&params), epoch, timeout)
+            .request(Method::POST, TASKS_PATH, Some(&body), epoch, timeout)
             .await?;
         let local = self.local_files().await;
         let fetched = local.get(&created.task.id);
@@ -927,27 +1093,13 @@ fn valid_task_id(task_id: &str) -> Result<&str, RpcErrorData> {
 }
 
 /// 本地预校验建任务参数（与云端同口径的格式 / 大小上限），并规范化成只带该来源所需的字段。
+/// 请求上下文与外部捕获只对 http 来源有效：其他来源丢弃请求上下文、带捕获则拒绝（不悄悄
+/// 吞掉一个待确认的捕获）。
 fn validate_create(mut params: OfflineCreateParams) -> Result<OfflineCreateParams, RpcErrorData> {
     let source = &mut params.source;
     match source.kind {
         OfflineSourceKind::Http | OfflineSourceKind::Magnet => {
-            let url = source
-                .url
-                .as_deref()
-                .map(str::trim)
-                .filter(|url| !url.is_empty() && url.len() <= MAX_SOURCE_URL_BYTES)
-                .ok_or_else(source_invalid)?;
-            let lower = url.to_ascii_lowercase();
-            let scheme_ok = match source.kind {
-                OfflineSourceKind::Http => {
-                    lower.starts_with("http://") || lower.starts_with("https://")
-                }
-                _ => lower.starts_with("magnet:?"),
-            };
-            if !scheme_ok {
-                return Err(source_invalid());
-            }
-            source.url = Some(url.to_owned());
+            source.url = Some(source_url(source.kind, source.url.as_deref())?);
             source.torrent_base64 = None;
         }
         OfflineSourceKind::Torrent => {
@@ -971,13 +1123,47 @@ fn validate_create(mut params: OfflineCreateParams) -> Result<OfflineCreateParam
         }
         OfflineSourceKind::Unknown => return Err(source_invalid()),
     }
-    params.name = params
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(|name| name.chars().take(MAX_NAME_CHARS).collect());
+    params.name = task_name(params.name.as_deref());
+    params.capture_id = match params.capture_id.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(id)
+            if params.source.kind == OfflineSourceKind::Http
+                && id.len() <= MAX_CAPTURE_ID_BYTES =>
+        {
+            Some(id.to_owned())
+        }
+        Some(_) => return Err(invalid("captureId")),
+    };
+    if params.source.kind != OfflineSourceKind::Http {
+        params.request = None;
+    }
     Ok(params)
+}
+
+/// http(s) / magnet 来源地址：去首尾空白、不超长、协议对得上。
+fn source_url(kind: OfflineSourceKind, url: Option<&str>) -> Result<String, RpcErrorData> {
+    let url = url
+        .map(str::trim)
+        .filter(|url| !url.is_empty() && url.len() <= MAX_SOURCE_URL_BYTES)
+        .ok_or_else(source_invalid)?;
+    let lower = url.to_ascii_lowercase();
+    let scheme_ok = match kind {
+        OfflineSourceKind::Http => lower.starts_with("http://") || lower.starts_with("https://"),
+        OfflineSourceKind::Magnet => lower.starts_with("magnet:?"),
+        OfflineSourceKind::Torrent | OfflineSourceKind::Unknown => false,
+    };
+    if scheme_ok {
+        Ok(url.to_owned())
+    } else {
+        Err(source_invalid())
+    }
+}
+
+/// 任务名：去首尾空白，空 = 由云端按来源推导，过长按字符截断。
+fn task_name(name: Option<&str>) -> Option<String> {
+    name.map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| name.chars().take(MAX_NAME_CHARS).collect())
 }
 
 /// 用户选的保存目录：必须是宿主上的绝对路径；缺省 = 默认下载目录。

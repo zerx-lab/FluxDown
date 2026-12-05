@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use fluxdown_protocol::{
-    ApplicationErrorCode, ErrorReason, OfflineCreateParams, OfflinePhase, OfflineSourceDto,
-    OfflineSourceKind,
+    ApplicationErrorCode, ErrorReason, OfflineCreateParams, OfflineHttpRequestDto, OfflinePhase,
+    OfflineSourceDto, OfflineSourceKind,
 };
 use serde_json::json;
 
@@ -28,6 +28,8 @@ fn create(
             torrent_base64: torrent.map(str::to_owned),
         },
         name: None,
+        request: None,
+        capture_id: None,
     }
 }
 
@@ -136,6 +138,39 @@ fn create_trims_and_caps_names() {
     params.name = Some(format!(" {} ", "名".repeat(300)));
     let name = validate_create(params).unwrap().name.unwrap();
     assert_eq!(name.chars().count(), 255);
+}
+
+#[test]
+fn request_context_and_captures_only_ride_on_http_sources() {
+    let magnet = "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a";
+    let mut params = create(OfflineSourceKind::Magnet, Some(magnet), None);
+    params.request = Some(OfflineHttpRequestDto {
+        cookies: "sid=1".to_owned(),
+        ..OfflineHttpRequestDto::default()
+    });
+    // 磁力不取 HTTP 源：请求上下文丢弃。
+    assert_eq!(validate_create(params.clone()).unwrap().request, None);
+    // 带捕获则拒绝，不悄悄吞掉一个待确认的捕获。
+    params.capture_id = Some("tx-1".to_owned());
+    let error = validate_create(params).unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("captureId"));
+
+    let mut params = create(OfflineSourceKind::Http, Some("https://example.com/a"), None);
+    params.capture_id = Some("  ".to_owned());
+    assert_eq!(validate_create(params.clone()).unwrap().capture_id, None);
+    params.capture_id = Some(" tx-1 ".to_owned());
+    assert_eq!(
+        validate_create(params.clone())
+            .unwrap()
+            .capture_id
+            .as_deref(),
+        Some("tx-1")
+    );
+    params.capture_id = Some("x".repeat(129));
+    assert_eq!(
+        validate_create(params).unwrap_err().field.as_deref(),
+        Some("captureId")
+    );
 }
 
 #[test]

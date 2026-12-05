@@ -101,8 +101,8 @@ pub use cloud_notify::{
 };
 pub use cloud_offline::{
     OfflineCreateParams, OfflineCreateResultDto, OfflineFetchParams, OfflineFetchResultDto,
-    OfflineFileDto, OfflineListParams, OfflinePhase, OfflineQuotaDto, OfflineSourceDto,
-    OfflineSourceKind, OfflineTaskDto, OfflineTaskErrorDto, OfflineTaskIdParams,
+    OfflineFileDto, OfflineHttpRequestDto, OfflineListParams, OfflinePhase, OfflineQuotaDto,
+    OfflineSourceDto, OfflineSourceKind, OfflineTaskDto, OfflineTaskErrorDto, OfflineTaskIdParams,
     OfflineTaskPageDto,
 };
 pub use cloud_theme::{

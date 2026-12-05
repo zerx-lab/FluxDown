@@ -3172,7 +3172,7 @@ mod tests {
         assert_eq!(status["data"]["statuses"]["missing"], "unknown");
 
         capture
-            .resolve(&id, false, false, None)
+            .resolve(&id, false, false, false, None)
             .await
             .expect("reject");
         let status = exchange(

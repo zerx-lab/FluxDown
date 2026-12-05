@@ -11,14 +11,15 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
 use fluxdown_protocol::{
-    AgentSnapshot, ApplicationErrorCode, DaemonEvent, ErrorReason, OfflineFetchParams,
-    OfflineListParams, RpcErrorData, WsServerMsg, method,
+    AgentSnapshot, ApplicationErrorCode, DaemonEvent, DownloadRequest, ErrorReason,
+    OfflineCreateParams, OfflineFetchParams, OfflineHttpRequestDto, OfflineListParams,
+    OfflineSourceDto, OfflineSourceKind, RpcErrorData, WsServerMsg, method,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::{OfflineDaemon, OfflineService};
+use super::{OfflineCaptures, OfflineDaemon, OfflineService};
 use crate::cloud::{CloudApi, CloudClient};
 use crate::event_hub::AgentEventHub;
 use crate::state::{AgentState, CloudCredentials, StateStore};
@@ -40,6 +41,8 @@ struct Mock {
     delivery: std::sync::Mutex<Delivery>,
     /// 云端已删除 / 过期清理该任务：详情与签发都 404。
     gone: AtomicBool,
+    /// `POST tasks` 收到的正文。
+    created: std::sync::Mutex<Vec<Value>>,
 }
 
 fn task_json(with_files: bool) -> Value {
@@ -77,6 +80,14 @@ async fn quota(State(mock): State<Arc<Mock>>) -> Json<Value> {
 async fn list(State(mock): State<Arc<Mock>>) -> Json<Value> {
     mock.calls.fetch_add(1, Ordering::SeqCst);
     Json(json!({ "items": [task_json(false)], "nextCursor": null }))
+}
+
+async fn create_task(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Json<Value> {
+    mock.calls.fetch_add(1, Ordering::SeqCst);
+    mock.created.lock().unwrap().push(body);
+    let mut task = task_json(false);
+    task["created"] = json!(true);
+    Json(task)
 }
 
 async fn task(State(mock): State<Arc<Mock>>, Path(id): Path<String>) -> (StatusCode, Json<Value>) {
@@ -128,6 +139,8 @@ struct ScriptedDaemon {
     calls: Mutex<Vec<(String, Value)>>,
     /// 建组时第一个成员落库失败（成员 ID 回空串）。
     drop_first_member: AtomicBool,
+    /// `daemon.siteAuth.match` 命中已保存的站点凭据。
+    saved_auth: AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -139,6 +152,13 @@ impl OfflineDaemon for ScriptedDaemon {
         let serial = calls.len();
         if method == method::DAEMON_TASK_CREATE {
             return Ok(json!({ "taskId": format!("L{serial}") }));
+        }
+        if method == method::DAEMON_SITE_AUTH_MATCH {
+            return Ok(if self.saved_auth.load(Ordering::SeqCst) {
+                json!({ "site": "example.com", "user": "saved", "pass": "pw" })
+            } else {
+                Value::Null
+            });
         }
         if method == method::DAEMON_GROUP_CREATE {
             let dropped = self.drop_first_member.load(Ordering::SeqCst);
@@ -169,6 +189,60 @@ impl ScriptedDaemon {
     }
 }
 
+/// 内存版确认队列：取出即删除，记下每个事务的结局。
+#[derive(Default)]
+struct FakeCaptures {
+    pending: std::sync::Mutex<HashMap<String, DownloadRequest>>,
+    settled: std::sync::Mutex<Vec<(String, bool)>>,
+}
+
+impl FakeCaptures {
+    fn with(id: &str, request: Value) -> Self {
+        let captures = Self::default();
+        captures
+            .pending
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), serde_json::from_value(request).unwrap());
+        captures
+    }
+
+    fn settled(&self) -> Vec<(String, bool)> {
+        self.settled.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl OfflineCaptures for FakeCaptures {
+    async fn take(&self, transaction_id: &str) -> Result<DownloadRequest, RpcErrorData> {
+        self.pending
+            .lock()
+            .unwrap()
+            .remove(transaction_id)
+            .ok_or_else(|| RpcErrorData::new(ApplicationErrorCode::NotFound, false))
+    }
+
+    fn settle(&self, transaction_id: &str, created: bool) {
+        self.settled
+            .lock()
+            .unwrap()
+            .push((transaction_id.to_owned(), created));
+    }
+}
+
+fn http_params(url: &str) -> OfflineCreateParams {
+    OfflineCreateParams {
+        source: OfflineSourceDto {
+            kind: OfflineSourceKind::Http,
+            url: Some(url.to_owned()),
+            torrent_base64: None,
+        },
+        name: None,
+        request: None,
+        capture_id: None,
+    }
+}
+
 struct Fixture {
     service: Arc<OfflineService>,
     daemon: Arc<ScriptedDaemon>,
@@ -189,10 +263,11 @@ impl Fixture {
             url_queries: std::sync::Mutex::new(Vec::new()),
             delivery: std::sync::Mutex::new(Delivery::Normal),
             gone: AtomicBool::new(false),
+            created: std::sync::Mutex::new(Vec::new()),
         });
         let router = Router::new()
             .route("/api/v1/offline/quota", get(quota))
-            .route("/api/v1/offline/tasks", get(list))
+            .route("/api/v1/offline/tasks", get(list).post(create_task))
             .route(
                 "/api/v1/offline/tasks/{id}",
                 get(task).delete(|| async { StatusCode::NO_CONTENT }),
@@ -568,4 +643,137 @@ async fn deleting_local_tasks_or_the_cloud_task_drops_bindings() {
 
     fixture.service.delete(TASK_ID).await.unwrap();
     assert!(fixture.state.lock().await.offline_bindings.is_empty());
+}
+
+#[tokio::test]
+async fn captured_requests_reach_the_cloud_merged_with_the_form() {
+    let fixture = Fixture::start(true).await;
+    let url = "https://dl.example.com/f?token=once";
+    let captures = FakeCaptures::with(
+        "tx-1",
+        json!({
+            "url": url,
+            "filename": "report.pdf",
+            "referrer": "https://example.com/page",
+            "cookies": "sid=1",
+            "headers": { "Authorization": "Bearer cap", "X-Req": "1", "Range": "bytes=0-" },
+            "method": "POST",
+            "body": { "kind": "urlencoded", "raw": "a=1" }
+        }),
+    );
+    let mut params = http_params(url);
+    params.capture_id = Some("tx-1".to_owned());
+    params.request = Some(OfflineHttpRequestDto {
+        user_agent: "FormUA".to_owned(),
+        headers: [("x-req".to_owned(), "2".to_owned())].into_iter().collect(),
+        ..OfflineHttpRequestDto::default()
+    });
+    let created = fixture.service.create(params, &captures).await.unwrap();
+    assert!(created.created);
+    assert_eq!(captures.settled(), [("tx-1".to_owned(), true)]);
+
+    let body = fixture.mock.created.lock().unwrap()[0].clone();
+    assert_eq!(body["source"], json!({ "kind": "http", "url": url }));
+    // 没填任务名：取浏览器定下的文件名。
+    assert_eq!(body["name"], "report.pdf");
+    assert_eq!(
+        body["request"],
+        json!({
+            "method": "POST",
+            "headers": {
+                "Authorization": "Bearer cap",
+                "Cookie": "sid=1",
+                "Referer": "https://example.com/page",
+                "User-Agent": "FormUA",
+                "x-req": "2"
+            },
+            "body": { "contentType": "application/x-www-form-urlencoded", "base64": "YT0x" }
+        })
+    );
+    // 捕获自带 Authorization：不查已保存的站点凭据。
+    assert!(
+        fixture
+            .daemon
+            .calls_of(method::DAEMON_SITE_AUTH_MATCH)
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn manual_http_tasks_carry_saved_site_auth_and_plain_ones_carry_nothing() {
+    let fixture = Fixture::start(true).await;
+    let captures = FakeCaptures::default();
+    fixture
+        .service
+        .create(http_params("https://example.com/a.iso"), &captures)
+        .await
+        .unwrap();
+    fixture.daemon.saved_auth.store(true, Ordering::SeqCst);
+    fixture
+        .service
+        .create(http_params("https://example.com/b.iso"), &captures)
+        .await
+        .unwrap();
+
+    let bodies = fixture.mock.created.lock().unwrap().clone();
+    assert!(bodies[0].get("request").is_none(), "{}", bodies[0]);
+    assert_eq!(
+        bodies[1]["request"],
+        json!({ "headers": { "Authorization": "Basic c2F2ZWQ6cHc=" } })
+    );
+    let lookups = fixture
+        .daemon
+        .calls_of(method::DAEMON_SITE_AUTH_MATCH)
+        .await;
+    assert_eq!(lookups[1], json!({ "url": "https://example.com/b.iso" }));
+}
+
+#[tokio::test]
+async fn captures_are_kept_when_signed_out_and_failed_when_unusable() {
+    let pair = json!({
+        "url": "https://v.example.com/video.mp4",
+        "audioUrl": "https://v.example.com/audio.m4a"
+    });
+    let signed_out = Fixture::start(false).await;
+    let captures = FakeCaptures::with("tx-pair", pair.clone());
+    let mut params = http_params("https://v.example.com/video.mp4");
+    params.capture_id = Some("tx-pair".to_owned());
+    let error = signed_out
+        .service
+        .create(params.clone(), &captures)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ApplicationErrorCode::Unauthorized);
+    // 未登录：捕获原样留在确认队列。
+    assert!(captures.settled().is_empty());
+    assert!(captures.pending.lock().unwrap().contains_key("tx-pair"));
+
+    let fixture = Fixture::start(true).await;
+    let error = fixture.service.create(params, &captures).await.unwrap_err();
+    // 视频 + 音频轨成对的捕获离线节点无法合并：拒绝并记 failed（扩展据此回退）。
+    assert_eq!(error.reason, Some(ErrorReason::OfflineSourceInvalid));
+    assert_eq!(captures.settled(), [("tx-pair".to_owned(), false)]);
+    assert!(fixture.mock.created.lock().unwrap().is_empty());
+
+    let unknown = FakeCaptures::default();
+    let mut params = http_params("https://example.com/a");
+    params.capture_id = Some("gone".to_owned());
+    let error = fixture.service.create(params, &unknown).await.unwrap_err();
+    assert_eq!(error.code, ApplicationErrorCode::NotFound);
+    assert!(unknown.settled().is_empty());
+
+    let oversized = FakeCaptures::with(
+        "tx-big",
+        json!({ "url": "https://example.com/big", "cookies": "c".repeat(9000) }),
+    );
+    let mut params = http_params("https://example.com/big");
+    params.capture_id = Some("tx-big".to_owned());
+    let error = fixture
+        .service
+        .create(params, &oversized)
+        .await
+        .unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("request"));
+    assert_eq!(oversized.settled(), [("tx-big".to_owned(), false)]);
 }
