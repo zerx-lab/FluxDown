@@ -158,12 +158,28 @@ export default defineConfig({
         },
         description: "__MSG_commandDownloadPlayingMedia__",
       },
-      [browser === "firefox" ? "_execute_sidebar_action" : "open-side-panel"]: {
-        suggested_key: {
-          default: "Alt+Shift+S",
-        },
-        description: "__MSG_commandOpenSidePanel__",
-      },
+      ...(browser === "firefox"
+        ? {
+            _execute_action: {
+              suggested_key: {
+                default: "Alt+Shift+J",
+              },
+            },
+            _execute_sidebar_action: {
+              suggested_key: {
+                default: "Alt+Shift+S",
+              },
+              description: "__MSG_commandOpenSidePanel__",
+            },
+          }
+        : {
+            "open-side-panel": {
+              suggested_key: {
+                default: "Alt+Shift+S",
+              },
+              description: "__MSG_commandOpenSidePanel__",
+            },
+          }),
     },
   }),
   // WXT bug: addDevModeCsp() 只给 script-src 加了 localhost，未加 style-src，
