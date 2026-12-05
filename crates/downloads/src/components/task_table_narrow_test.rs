@@ -85,6 +85,45 @@ fn grouped_snapshot() -> fluxdown_protocol::AgentSnapshot {
 }
 
 #[gpui::test]
+fn grouped_header_respects_the_projected_table_background(cx: &mut gpui::TestAppContext) {
+    let catalog = I18nCatalog::load_embedded().expect("i18n");
+    let snapshot = grouped_snapshot();
+    for translucent in [false, true] {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            fluxdown_ui_theme::init(cx);
+            if translucent {
+                // Mirrors the component theme projection for a translucent window.
+                gpui_component::Theme::global_mut(cx).tokens.table_head =
+                    gpui::transparent_black().into();
+            }
+        });
+        let (_, window_cx) = cx.add_window_view(|window, cx| {
+            let translator = cx.new(|_| catalog.translator("en"));
+            Host(cx.new(|cx| {
+                let mut view = DownloadView::new(translator, Arc::new(LocalPort), window, cx);
+                view.replace_snapshot(&snapshot, cx);
+                view
+            }))
+        });
+        window_cx.refresh().expect("lay out grouped table");
+        window_cx.refresh().expect("apply viewport width");
+        window_cx.update(|window, cx| {
+            let scale = window.scale_factor();
+            let header_height = table_header_height(cx).scale(scale);
+            let viewport_width = window.viewport_size().width.scale(scale);
+            let has_header_fill = window.painted_quads().iter().any(|quad| {
+                quad.bounds.top() == px(0.).scale(scale)
+                    && quad.bounds.size.height == header_height
+                    && quad.bounds.size.width >= viewport_width
+                    && !quad.background.is_transparent()
+            });
+            assert_eq!(has_header_fill, !translucent, "translucent: {translucent}");
+        });
+    }
+}
+
+#[gpui::test]
 fn grouped_last_column_lines_up_at_the_right_scroll_limit(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
         gpui_component::init(cx);

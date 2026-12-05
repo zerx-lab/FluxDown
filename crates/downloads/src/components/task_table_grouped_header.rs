@@ -1,5 +1,6 @@
 use super::*;
 use gpui::{DragMoveEvent, Empty, EntityId, Role};
+use gpui_component::ActiveTheme as _;
 
 const RESIZE_HALF_WIDTH: Pixels = px(4.);
 
@@ -157,7 +158,6 @@ pub(super) fn render_header(
     cx: &mut Context<TableState<DownloadTableDelegate>>,
 ) -> AnyElement {
     let theme = active_theme(cx);
-    let surface = theme.tokens().colors.surface;
     let border = theme.tokens().colors.border;
     let accent = theme.extended().colors.drag_border;
     let entity = cx.entity_id();
@@ -170,7 +170,7 @@ pub(super) fn render_header(
         .w_full()
         .h(heading_height)
         .flex_shrink_0()
-        .bg(surface)
+        .bg(cx.theme().tokens.table_head)
         .on_drag_move(cx.listener(
             move |table, event: &DragMoveEvent<HeaderResizeDrag>, _, cx| {
                 if event.drag(cx).0 == entity
