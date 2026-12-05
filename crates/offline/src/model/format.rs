@@ -200,6 +200,16 @@ pub(crate) fn elapsed_secs(start: &str, end: &str) -> Option<u64> {
     u64::try_from(end.as_second().checked_sub(start.as_second())?).ok()
 }
 
+/// 失败后重试的等待时间（`retry_at` 到 `now` 的剩余）；已到点、已过期或解析失败返回 `None`。
+pub(crate) fn retry_remaining(retry_at: &str, now: &ZonedDateTime) -> Option<Span> {
+    let at = retry_at.trim().parse::<Timestamp>().ok()?;
+    let left = at.as_second().saturating_sub(now.timestamp().as_second());
+    u64::try_from(left)
+        .ok()
+        .filter(|secs| *secs > 0)
+        .map(Span::eta)
+}
+
 /// 平均速度文本:体积 / 用时;体积为 0 或用时不足 1 秒(秒完成)时没有。
 pub(crate) fn average_speed_text(bytes: u64, secs: u64) -> Option<String> {
     (bytes > 0 && secs > 0).then(|| format!("{}/s", size_text(bytes / secs)))
@@ -498,6 +508,24 @@ mod tests {
         let now = now_utc8();
         for raw in ["", " ", "soon", "2026-13-40T00:00:00Z"] {
             assert_eq!(retention(raw, &now), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn retry_wait_counts_down_in_seconds_and_ends_at_zero() {
+        let now = now_utc8();
+        // now = 01:00:00Z。
+        assert_eq!(
+            retry_remaining("2026-11-28T01:00:30Z", &now),
+            Some(Span::eta(30))
+        );
+        assert_eq!(
+            retry_remaining(" 2026-11-28T01:02:05Z ", &now),
+            Some(Span::eta(125))
+        );
+        // 已到点 / 已过期 / 解析失败：不显示倒计时。
+        for raw in ["2026-11-28T01:00:00Z", "2026-11-28T00:59:00Z", "", "later"] {
+            assert_eq!(retry_remaining(raw, &now), None, "{raw:?}");
         }
     }
 }

@@ -24,12 +24,22 @@ pub(crate) struct LinkSource {
     pub(crate) key: String,
 }
 
-/// 无法识别的一行。
+/// 无法提交的原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InvalidReason {
+    /// 形状无法识别。
+    Unrecognized,
+    /// HLS / DASH 分段清单：云端取不到完整文件。
+    Segmented,
+}
+
+/// 无法提交的一行。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InvalidLine {
     /// 1 起算的行号（空行也计数，与输入框里看到的一致）。
     pub(crate) line: usize,
     pub(crate) text: String,
+    pub(crate) reason: InvalidReason,
 }
 
 /// 输入框全文的分析结果。
@@ -77,6 +87,31 @@ pub(crate) fn url_host(url: &str) -> Option<String> {
         _ => host,
     };
     (!host.is_empty()).then_some(host)
+}
+
+/// 直链路径（忽略查询串与片段，大小写不敏感）是 HLS / DASH 分段清单（`.m3u8` / `.m3u` /
+/// `.mpd`）：云端取不到完整文件，离线下载不支持。不是 http(s) 链接返回 `false`。
+pub(crate) fn is_segmented_manifest(url: &str) -> bool {
+    const SUFFIXES: [&str; 3] = [".m3u8", ".m3u", ".mpd"];
+    let url = clean(url);
+    let Some(rest) = [HTTPS_PREFIX, HTTP_PREFIX]
+        .into_iter()
+        .find(|prefix| has_prefix(url, prefix))
+        .and_then(|prefix| url.get(prefix.len()..))
+    else {
+        return false;
+    };
+    // 主机之后第一个 `/` `?` `#` 起是路径 + 查询 + 片段；`?` / `#` 排在前面说明没有路径。
+    let Some(tail) = rest.find(['/', '?', '#']).and_then(|at| rest.get(at..)) else {
+        return false;
+    };
+    let path = tail.split(['?', '#']).next().unwrap_or_default().as_bytes();
+    SUFFIXES.iter().any(|suffix| {
+        path.len()
+            .checked_sub(suffix.len())
+            .and_then(|start| path.get(start..))
+            .is_some_and(|end| end.eq_ignore_ascii_case(suffix.as_bytes()))
+    })
 }
 
 /// 一行（已 trim）的来源种类；无法识别返回 `None`。
@@ -151,9 +186,18 @@ pub(crate) fn analyze(text: &str) -> InputAnalysis {
             analysis.invalid.push(InvalidLine {
                 line: index + 1,
                 text: line.to_owned(),
+                reason: InvalidReason::Unrecognized,
             });
             continue;
         };
+        if is_segmented_manifest(line) {
+            analysis.invalid.push(InvalidLine {
+                line: index + 1,
+                text: line.to_owned(),
+                reason: InvalidReason::Segmented,
+            });
+            continue;
+        }
         let key = dedup_key(kind, line);
         if !seen.insert(key.clone()) {
             analysis.duplicates += 1;
@@ -283,12 +327,78 @@ mod tests {
             vec![
                 InvalidLine {
                     line: 3,
-                    text: "not a link".to_owned()
+                    text: "not a link".to_owned(),
+                    reason: InvalidReason::Unrecognized,
                 },
                 InvalidLine {
                     line: 6,
-                    text: "ftp://c".to_owned()
+                    text: "ftp://c".to_owned(),
+                    reason: InvalidReason::Unrecognized,
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn segmented_manifest_is_decided_by_the_path_suffix_only() {
+        for url in [
+            "https://v.example.com/live/index.m3u8",
+            "http://v.example.com/a/b.M3U8",
+            "https://v.example.com/a/list.m3u",
+            "https://v.example.com/a/manifest.MPD",
+            "https://v.example.com/a.m3u8?token=abc&exp=1",
+            "https://v.example.com/a.mpd#t=10",
+            "https://v.example.com/a.m3u8?x=1#frag.mp4",
+            "  https://v.example.com/a.m3u8  ",
+        ] {
+            assert!(is_segmented_manifest(url), "{url}");
+        }
+        for url in [
+            "https://v.example.com/a.mp4",
+            "https://v.example.com/a.m3u8.zip",
+            "https://v.example.com/m3u8",
+            "https://v.example.com/a.mpd5",
+            // 后缀只出现在查询串 / 片段里不算。
+            "https://v.example.com/a.mp4?file=b.m3u8",
+            "https://v.example.com/a.mp4#b.mpd",
+            // 没有路径：后缀属于主机名或查询串。
+            "https://stream.m3u8",
+            "https://v.example.com?x=/a.m3u8",
+            "https://v.example.com#/a.m3u8",
+            // 不是 http(s)。
+            "magnet:?xt=urn:btih:abc&dn=a.m3u8",
+            "ftp://v.example.com/a.m3u8",
+            "",
+        ] {
+            assert!(!is_segmented_manifest(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn segmented_manifest_survives_very_long_queries_and_multibyte_paths() {
+        let long = format!("https://v.example.com/a.m3u8?{}", "q=é&".repeat(50_000));
+        assert!(is_segmented_manifest(&long));
+        let long_path = format!("https://v.example.com/{}.mp4", "视频/".repeat(10_000));
+        assert!(!is_segmented_manifest(&long_path));
+        assert!(is_segmented_manifest(
+            "https://v.example.com/视频/列表.m3u8"
+        ));
+    }
+
+    #[test]
+    fn segmented_manifests_are_reported_not_submitted() {
+        let analysis = analyze("https://a.com/live.M3U8?t=1\nhttps://a.com/x.zip\nftp://c");
+        assert_eq!(analysis.sources.len(), 1);
+        assert_eq!(analysis.sources[0].url, "https://a.com/x.zip");
+        assert_eq!(
+            analysis
+                .invalid
+                .iter()
+                .map(|line| (line.line, line.reason))
+                .collect::<Vec<_>>(),
+            [
+                (1, InvalidReason::Segmented),
+                (3, InvalidReason::Unrecognized)
             ]
         );
     }

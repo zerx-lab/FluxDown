@@ -64,7 +64,9 @@ impl OfflineView {
                     facts.push((self.t(key, cx), value, muted));
                 }
             }
-        } else if view.failure.is_none() && (view.speed.is_some() || view.eta.is_some()) {
+        } else if (view.failure.is_none() || view.failure_is_retry)
+            && (view.speed.is_some() || view.eta.is_some())
+        {
             facts.push((
                 self.t(strings::COL_SPEED, cx),
                 view.speed.clone().unwrap_or_else(|| dash.clone()),
@@ -119,7 +121,11 @@ impl OfflineView {
                 .truncate()
                 .text_size(caption.size)
                 .line_height(caption.line_height)
-                .text_color(ext.colors.status_failed)
+                .text_color(if view.failure_is_retry {
+                    ext.colors.warning
+                } else {
+                    ext.colors.status_failed
+                })
                 .tooltip({
                     let full = text.clone();
                     move |window, cx| tooltip_view(full.clone(), window, cx)

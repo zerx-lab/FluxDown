@@ -37,38 +37,72 @@ struct Tracked {
     last: Sample,
     /// 平滑后的速度（字节 / 秒）；只有一份样本时没有。
     speed: Option<f64>,
+    /// 已经显示过的下限：新样本（字节可能小于上一次的外推值）到达时，显示值不会回退到它以下。
+    floor: u64,
 }
 
 impl Tracked {
-    fn advance(&mut self, next: Sample) {
+    /// `at` 时刻的显示字节：最后一份样本 + 外推，且不小于 `floor`。
+    ///
+    /// 外推只用来平滑进度条，不能比服务端更早宣布完成：总量已知时封顶 `total - 1`
+    /// （服务端自己报告已到总量的除外），100% 只在阶段翻转后出现。停滞后不再增长，
+    /// 但停在封顶的外推值上而不是回落，进度条不会倒退。
+    fn display_at(&self, at: Instant, total: Option<u64>) -> u64 {
+        let age = at.saturating_duration_since(self.last.received);
+        let extra = self.speed.map_or(0, |speed| {
+            // `f64 as u64` 饱和：负数 / NaN 为 0，过大为 `u64::MAX`。
+            (speed * age.min(MAX_EXTRAPOLATION).as_secs_f64()) as u64
+        });
+        let shown = self.last.bytes.saturating_add(extra).max(self.floor);
+        match total {
+            Some(total) if self.last.bytes >= total => shown.min(total),
+            Some(total) => shown.min(total.saturating_sub(1)),
+            None => shown,
+        }
+    }
+
+    fn advance(&mut self, next: Sample, total: Option<u64>) {
         let prev = self.last;
+        let reported = match (prev.reported_ms, next.reported_ms) {
+            (Some(before), Some(after)) => Some((before, after)),
+            _ => None,
+        };
+        // 上报时间比已记下的更早：迟到的旧数据，整份忽略。
+        if reported.is_some_and(|(before, after)| after < before) {
+            return;
+        }
         if next.bytes < prev.bytes {
-            // 已下载量回退：任务重试 / 重新开始，旧速度不再适用。
+            // 服务端字节真的回退（换租约基线 / 重新开始）：旧速度与显示下限都不再适用。
             *self = Self {
                 last: next,
                 speed: None,
+                floor: next.bytes,
             };
             return;
         }
-        let (fresh, elapsed) = match (prev.reported_ms, next.reported_ms) {
-            (Some(before), Some(after)) => (after > before, (after - before) as f64 / 1000.0),
-            // 旧云端（或之前没有时间戳）：只有已下载量变化才算新上报，间隔取本地收到时间差。
-            _ => (
-                next.bytes != prev.bytes,
-                next.received
-                    .saturating_duration_since(prev.received)
-                    .as_secs_f64(),
-            ),
-        };
-        if !fresh || elapsed <= 0. {
+        // 只有字节变化才算新样本：`updatedAt` 变了而字节没变（心跳、状态更新）不能拉低速度，
+        // 间隔仍从上一次字节变化算起。
+        if next.bytes == prev.bytes {
             return;
         }
-        let instant = (next.bytes - prev.bytes) as f64 / elapsed;
-        self.speed = Some(match self.speed {
-            Some(old) => SMOOTHING * instant + (1. - SMOOTHING) * old,
-            None => instant,
-        });
+        // 有两份上报时间就用它们的差；否则（旧云端）用本地收到的时间差。
+        let elapsed = match reported {
+            Some((before, after)) => (after - before) as f64 / 1000.0,
+            None => next
+                .received
+                .saturating_duration_since(prev.received)
+                .as_secs_f64(),
+        };
+        let floor = self.display_at(next.received, total);
+        if elapsed > 0. {
+            let instant = (next.bytes - prev.bytes) as f64 / elapsed;
+            self.speed = Some(match self.speed {
+                Some(old) => SMOOTHING * instant + (1. - SMOOTHING) * old,
+                None => instant,
+            });
+        }
         self.last = next;
+        self.floor = floor;
     }
 }
 
@@ -112,9 +146,10 @@ impl ProgressTracker {
                     slot.insert(Tracked {
                         last: sample,
                         speed: None,
+                        floor: sample.bytes,
                     });
                 }
-                Entry::Occupied(mut slot) => slot.get_mut().advance(sample),
+                Entry::Occupied(mut slot) => slot.get_mut().advance(sample, known_total(task)),
             }
         }
     }
@@ -134,16 +169,8 @@ impl ProgressTracker {
         let entry = self.entries.get(&task.id)?;
         let age = now.saturating_duration_since(entry.last.received);
         let speed = entry.speed.filter(|_| age <= STALL_AFTER);
-        let total = task.bytes_total.filter(|total| *total > 0);
-        let mut bytes_done = entry.last.bytes;
-        if let Some(speed) = speed {
-            let extra = speed * age.min(MAX_EXTRAPOLATION).as_secs_f64();
-            // `f64 as u64` 饱和：负数 / NaN 为 0，过大为 `u64::MAX`。
-            bytes_done = bytes_done.saturating_add(extra as u64);
-        }
-        if let Some(total) = total {
-            bytes_done = bytes_done.min(total);
-        }
+        let total = known_total(task);
+        let bytes_done = entry.display_at(now, total);
         let eta_secs = match (speed, total) {
             (Some(speed), Some(total)) if speed > 0. => {
                 Some((total.saturating_sub(bytes_done) as f64 / speed).ceil() as u64)
@@ -156,6 +183,10 @@ impl ProgressTracker {
             eta_secs,
         })
     }
+}
+
+fn known_total(task: &OfflineTaskDto) -> Option<u64> {
+    task.bytes_total.filter(|total| *total > 0)
 }
 
 fn parse_millis(raw: &str) -> Option<i64> {
@@ -320,12 +351,12 @@ mod tests {
             tracker.live(&t, secs(base, 25)).unwrap().bytes_done,
             25 * MB
         );
-        // 接近总量时不超过总量。
+        // 接近总量时封顶在总量差 1 字节（100% 留给阶段翻转），剩余时间不为 0。
         let near_end = fetching(99 * MB, Some(100 * MB), Some(&at(20)));
         tracker.sync(std::slice::from_ref(&near_end), secs(base, 10));
         let live = tracker.live(&near_end, secs(base, 20)).unwrap();
-        assert_eq!(live.bytes_done, 100 * MB);
-        assert_eq!(live.eta_secs, Some(0));
+        assert_eq!(live.bytes_done, 100 * MB - 1);
+        assert_eq!(live.eta_secs, Some(1));
     }
 
     #[test]
@@ -340,11 +371,12 @@ mod tests {
         let stalled = tracker
             .live(&t, base + STALL_AFTER + Duration::from_millis(1))
             .unwrap();
-        // 停滞：不外推、没有速度与剩余时间，停在最后一份样本。
+        // 停滞：没有速度与剩余时间，也不再增长；停在外推上限（1 MB/s × 15 s）而不是回落。
         assert_eq!(
             (stalled.speed, stalled.eta_secs, stalled.bytes_done),
-            (None, None, 10 * MB)
+            (None, None, 25 * MB)
         );
+        assert_eq!(stalled.bytes_done, edge.bytes_done);
     }
 
     #[test]
@@ -360,14 +392,91 @@ mod tests {
     }
 
     #[test]
-    fn zero_speed_has_no_eta() {
+    fn heartbeat_without_new_bytes_does_not_drag_the_speed_down() {
         let base = Instant::now();
         let mut tracker = ProgressTracker::default();
-        tracker.sync(&[fetching(MB, Some(100 * MB), Some(&at(0)))], base);
-        let t = fetching(MB, Some(100 * MB), Some(&at(10)));
+        tracker.sync(&[fetching(0, Some(100 * MB), Some(&at(0)))], base);
+        tracker.sync(
+            &[fetching(10 * MB, Some(100 * MB), Some(&at(10)))],
+            secs(base, 10),
+        );
+        // `updatedAt` 往前走了，字节没动：不是新速度样本，速度与外推起点都不变。
+        let beat = fetching(10 * MB, Some(100 * MB), Some(&at(20)));
+        tracker.sync(std::slice::from_ref(&beat), secs(base, 20));
+        let live = tracker.live(&beat, secs(base, 20)).unwrap();
+        assert_eq!(live.speed, Some(MB as f64));
+        assert_eq!(live.bytes_done, 20 * MB);
+        // 下一次字节变化：间隔从上一次字节变化（第 10 秒）算起，20 MB / 20 s = 1 MB/s。
+        let next = fetching(30 * MB, Some(100 * MB), Some(&at(30)));
+        tracker.sync(std::slice::from_ref(&next), secs(base, 30));
+        let live = tracker.live(&next, secs(base, 30)).unwrap();
+        assert_eq!(live.speed, Some(MB as f64));
+        assert_eq!(live.bytes_done, 30 * MB);
+    }
+
+    #[test]
+    fn display_never_goes_backwards_when_a_lower_sample_arrives() {
+        let base = Instant::now();
+        let mut tracker = ProgressTracker::default();
+        tracker.sync(&[fetching(0, Some(1000 * MB), Some(&at(0)))], base);
+        // 5 MB/s；到第 10 秒外推到 100 MB。
+        tracker.sync(
+            &[fetching(50 * MB, Some(1000 * MB), Some(&at(10)))],
+            secs(base, 0),
+        );
+        let before = tracker
+            .live(&fetching(50 * MB, Some(1000 * MB), None), secs(base, 10))
+            .unwrap()
+            .bytes_done;
+        assert_eq!(before, 100 * MB);
+        // 新样本只有 80 MB（外推高估了）：显示值停在已显示过的位置，之后才继续增长。
+        let lower = fetching(80 * MB, Some(1000 * MB), Some(&at(20)));
+        tracker.sync(std::slice::from_ref(&lower), secs(base, 10));
+        let mut last = 0;
+        for second in 10..=40 {
+            let shown = tracker.live(&lower, secs(base, second)).unwrap().bytes_done;
+            assert!(shown >= last, "t={second}: {shown} < {last}");
+            last = shown;
+        }
+        assert_eq!(
+            tracker.live(&lower, secs(base, 10)).unwrap().bytes_done,
+            100 * MB
+        );
+        assert!(last > 100 * MB);
+    }
+
+    #[test]
+    fn extrapolation_never_reaches_the_total_before_the_phase_flips() {
+        let base = Instant::now();
+        let mut tracker = ProgressTracker::default();
+        tracker.sync(&[fetching(0, Some(100 * MB), Some(&at(0)))], base);
+        let t = fetching(90 * MB, Some(100 * MB), Some(&at(10)));
         tracker.sync(std::slice::from_ref(&t), base);
-        let live = tracker.live(&t, base).unwrap();
-        assert_eq!((live.speed, live.eta_secs), (Some(0.), None));
+        // 9 MB/s：外推 2 秒就越过总量，但显示封顶在总量差 1 字节。
+        for second in 0..=40 {
+            let live = tracker.live(&t, secs(base, second)).unwrap();
+            assert!(live.bytes_done < 100 * MB, "t={second}");
+        }
+        // 阶段翻转后任务不再被跟踪，行显示服务端自己的数字。
+        let uploading = task("a", OfflinePhase::Uploading, 100 * MB, Some(100 * MB), None);
+        tracker.sync(std::slice::from_ref(&uploading), secs(base, 41));
+        assert!(tracker.live(&uploading, secs(base, 41)).is_none());
+    }
+
+    #[test]
+    fn a_lower_server_baseline_resets_the_floor_too() {
+        let base = Instant::now();
+        let mut tracker = ProgressTracker::default();
+        tracker.sync(&[fetching(0, Some(100 * MB), Some(&at(0)))], base);
+        tracker.sync(
+            &[fetching(40 * MB, Some(100 * MB), Some(&at(10)))],
+            secs(base, 0),
+        );
+        // 回队换租约基线：字节真的变少，显示随之回到服务端值，而不是卡在旧外推值。
+        let rebased = fetching(10 * MB, Some(100 * MB), Some(&at(30)));
+        tracker.sync(std::slice::from_ref(&rebased), secs(base, 8));
+        let live = tracker.live(&rebased, secs(base, 8)).unwrap();
+        assert_eq!((live.bytes_done, live.speed), (10 * MB, None));
     }
 
     #[test]

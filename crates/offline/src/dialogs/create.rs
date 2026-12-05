@@ -19,7 +19,10 @@ use gpui_component::{
 };
 
 use crate::{
-    model::text::{ellipsize_name, sanitize},
+    model::{
+        source::InvalidReason,
+        text::{ellipsize_name, sanitize},
+    },
     strings,
     view::OfflineView,
 };
@@ -168,8 +171,12 @@ impl Render for CreateDialog {
             .take(MAX_INVALID_SHOWN)
             .map(|line| {
                 let text = ellipsize_name(&sanitize(&line.text), INVALID_TEXT_WIDTH);
+                let key = match line.reason {
+                    InvalidReason::Unrecognized => strings::INVALID_LINE,
+                    InvalidReason::Segmented => strings::INVALID_SEGMENTED,
+                };
                 view.with(
-                    strings::INVALID_LINE,
+                    key,
                     &[("line", &line.line.to_string()), ("text", &text)],
                     cx,
                 )

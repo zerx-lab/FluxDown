@@ -6,6 +6,9 @@ use fluxdown_protocol::{OfflinePhase, OfflineTaskDto, OfflineTaskPageDto};
 
 use crate::strings;
 
+/// 每次轮询最多另行刷新的第一页以外的未结束任务数（每个一次 `agent.offline.get`）。
+pub(crate) const TAIL_REFRESH_LIMIT: usize = 6;
+
 /// 列表筛选（只过滤已加载的任务）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum TaskFilter {
@@ -116,19 +119,31 @@ impl TaskList {
         }
     }
 
+    /// 用拉到的详情刷新列表里已有的任务；任务已不在列表（删除、账号切换）时丢弃。
+    pub(crate) fn refresh_existing(&mut self, task: OfflineTaskDto) -> bool {
+        match self.items.iter_mut().find(|item| item.id == task.id) {
+            Some(slot) => {
+                *slot = task;
+                true
+            }
+            None => false,
+        }
+    }
+
     pub(crate) fn remove(&mut self, id: &str) -> bool {
         let before = self.items.len();
         self.items.retain(|task| task.id != id);
         self.items.len() != before
     }
 
-    /// 合并重拉的第一页。
+    /// 合并重拉的第一页。返回第一页刷新不到、仍未结束的任务 id（最多 [`TAIL_REFRESH_LIMIT`] 个，
+    /// 靠前的先）：它们留在已加载的后续页里，调用方应另行拉详情刷新，否则进度会停在旧值。
     ///
     /// - 第一页就是全部（没有下一页）：以它为准，云端已删除的任务随之消失。
     /// - 否则：第一页的任务按云端顺序放在最前并替换同 id 的旧数据；旧列表里排在「最后一个仍在
     ///   第一页中的任务」之后的部分（已加载的后续页，以及被新任务挤下去的）原样保留，所以已翻出的
     ///   页不会被收回、滚动位置不被打乱。游标：已有后续页时沿用旧游标，否则取第一页的。
-    pub(crate) fn merge_first_page(&mut self, page: OfflineTaskPageDto) {
+    pub(crate) fn merge_first_page(&mut self, page: OfflineTaskPageDto) -> Vec<String> {
         let OfflineTaskPageDto {
             items: fresh,
             next_cursor,
@@ -137,7 +152,7 @@ impl TaskList {
         if next_cursor.is_none() {
             self.items = fresh;
             self.next_cursor = None;
-            return;
+            return Vec::new();
         }
         let fresh_ids: HashSet<&str> = fresh.iter().map(|task| task.id.as_str()).collect();
         let tail_start = self
@@ -151,21 +166,30 @@ impl TaskList {
             .filter(|task| !fresh_ids.contains(task.id.as_str()))
             .collect();
         let keeps_old_cursor = !tail.is_empty() && self.next_cursor.is_some();
+        // 留在尾部、没被第一页刷新到的未结束任务：调用方逐个拉详情补刷新（有数量上限）。
+        let stale = tail
+            .iter()
+            .filter(|task| !task.phase.is_terminal())
+            .take(TAIL_REFRESH_LIMIT)
+            .map(|task| task.id.clone())
+            .collect();
         self.items = fresh;
         self.items.extend(tail);
         if !keeps_old_cursor {
             self.next_cursor = next_cursor;
         }
+        stale
     }
 
-    /// 追加翻出的下一页（按 id 去重，翻页期间被第一页刷新带进来的任务不重复）。
+    /// 追加翻出的下一页：已在列表里的任务（翻页期间被第一页刷新带进来的）原位用新数据覆盖，
+    /// 其余追加到末尾。
     pub(crate) fn append_page(&mut self, page: OfflineTaskPageDto) {
-        let known: HashSet<String> = self.items.iter().map(|task| task.id.clone()).collect();
-        self.items.extend(
-            page.items
-                .into_iter()
-                .filter(|task| !known.contains(&task.id)),
-        );
+        for task in page.items {
+            match self.items.iter_mut().find(|item| item.id == task.id) {
+                Some(slot) => *slot = task,
+                None => self.items.push(task),
+            }
+        }
         self.next_cursor = page.next_cursor;
     }
 }
@@ -332,5 +356,83 @@ mod tests {
         assert!(current.any_finished_since(&before));
         current.clear();
         assert!(!current.has_active());
+    }
+
+    fn task_at(id: &str, phase: OfflinePhase, done: u64) -> OfflineTaskDto {
+        let mut task = task(id, phase);
+        task.bytes_done = done;
+        task
+    }
+
+    #[test]
+    fn append_page_overwrites_known_tasks_with_the_new_data() {
+        let mut current = TaskList {
+            items: vec![
+                task_at("a", OfflinePhase::Fetching, 1),
+                task_at("b", OfflinePhase::Fetching, 1),
+            ],
+            next_cursor: Some("after-b".to_owned()),
+        };
+        let next = OfflineTaskPageDto {
+            signed_in: true,
+            items: vec![
+                task_at("b", OfflinePhase::Fetching, 7),
+                task_at("c", OfflinePhase::Queued, 0),
+            ],
+            next_cursor: None,
+        };
+        current.append_page(next);
+        assert_eq!(ids(&current), ["a", "b", "c"]);
+        // 同 id 以新数据为准、位置不变；没出现在新页里的旧任务不动。
+        assert_eq!(current.items[0].bytes_done, 1);
+        assert_eq!(current.items[1].bytes_done, 7);
+        assert_eq!(current.next_cursor, None);
+    }
+
+    #[test]
+    fn merge_reports_unfinished_tasks_the_first_page_cannot_refresh() {
+        let mut current = TaskList {
+            items: vec![
+                task("a", OfflinePhase::Fetching),
+                task("b", OfflinePhase::Done),
+                task("c", OfflinePhase::Queued),
+                task("d", OfflinePhase::Failed),
+                task("e", OfflinePhase::Fetching),
+            ],
+            next_cursor: Some("after-e".to_owned()),
+        };
+        // 第一页只刷新到 a；b 起是已加载的后续页，其中 c、e 仍未结束。
+        let stale = current.merge_first_page(page(&["a"], Some("after-a")));
+        assert_eq!(stale, ["c", "e"]);
+        assert_eq!(ids(&current), ["a", "b", "c", "d", "e"]);
+        // 第一页就是全部：没有刷新不到的任务。
+        let stale = current.merge_first_page(page(&["a", "c"], None));
+        assert!(stale.is_empty());
+    }
+
+    #[test]
+    fn tail_refresh_is_bounded() {
+        let tail_ids: Vec<String> = (0..TAIL_REFRESH_LIMIT * 3)
+            .map(|n| format!("t{n}"))
+            .collect();
+        let mut current = TaskList {
+            items: std::iter::once(task("head", OfflinePhase::Fetching))
+                .chain(tail_ids.iter().map(|id| task(id, OfflinePhase::Fetching)))
+                .collect(),
+            next_cursor: Some("more".to_owned()),
+        };
+        let stale = current.merge_first_page(page(&["head"], Some("after-head")));
+        // 靠前（较新）的先刷新，总数封顶。
+        assert_eq!(stale, tail_ids[..TAIL_REFRESH_LIMIT]);
+    }
+
+    #[test]
+    fn refresh_existing_never_resurrects_a_removed_task() {
+        let mut current = list(&["a", "b"], None);
+        assert!(current.refresh_existing(task_at("b", OfflinePhase::Done, 9)));
+        assert_eq!(current.items[1].bytes_done, 9);
+        current.remove("b");
+        assert!(!current.refresh_existing(task_at("b", OfflinePhase::Done, 9)));
+        assert_eq!(ids(&current), ["a"]);
     }
 }

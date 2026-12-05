@@ -300,15 +300,44 @@ pub type NewDownloadSubmit = Rc<dyn Fn(NewDownloadSubmission, &mut Window, &mut 
 /// 请求上下文与外部捕获事务），由宿主交给离线下载能力新建云端任务。
 pub type NewDownloadOfflineSubmit = Rc<dyn Fn(Vec<OfflineItem>, &mut Window, &mut App)>;
 
-/// 云端离线下载接受的链接形状：http(s) 直链与磁力（与离线下载页输入框同一规则；能否真正
-/// 下载由云端判定）。
+/// 云端离线下载接受的链接形状：http(s) 直链（不含 HLS / DASH 分段清单）与磁力（与离线下载页
+/// 输入框同一规则；能否真正下载由云端判定）。
 fn offline_link_supported(url: &str) -> bool {
-    ["http://", "https://", "magnet:"]
+    let has_prefix = |prefix: &str| {
+        url.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    if has_prefix("magnet:") {
+        return true;
+    }
+    let Some(rest) = ["http://", "https://"]
         .into_iter()
-        .any(|prefix| {
-            url.get(..prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        })
+        .find(|prefix| has_prefix(prefix))
+        .and_then(|prefix| url.get(prefix.len()..))
+    else {
+        return false;
+    };
+    !is_segmented_manifest_path(rest)
+}
+
+/// `scheme://` 之后的部分：主机之后的路径（忽略查询串与片段，大小写不敏感）以 `.m3u8` / `.m3u` /
+/// `.mpd` 结尾，是云端取不到完整文件的分段流清单。
+fn is_segmented_manifest_path(after_scheme: &str) -> bool {
+    const SUFFIXES: [&str; 3] = [".m3u8", ".m3u", ".mpd"];
+    // `?` / `#` 排在第一个 `/` 之前说明没有路径。
+    let Some(tail) = after_scheme
+        .find(['/', '?', '#'])
+        .and_then(|at| after_scheme.get(at..))
+    else {
+        return false;
+    };
+    let path = tail.split(['?', '#']).next().unwrap_or_default().as_bytes();
+    SUFFIXES.iter().any(|suffix| {
+        path.len()
+            .checked_sub(suffix.len())
+            .and_then(|start| path.get(start..))
+            .is_some_and(|end| end.eq_ignore_ascii_case(suffix.as_bytes()))
+    })
 }
 
 struct HeaderRow {
@@ -2667,6 +2696,34 @@ mod context_tests {
             "下载://中文",
         ] {
             assert!(!offline_link_supported(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn offline_rejects_segmented_stream_manifests_by_path_suffix() {
+        for url in [
+            "https://v.example.com/live/index.m3u8",
+            "http://v.example.com/a/LIST.M3U",
+            "https://v.example.com/a/manifest.MPD",
+            "https://v.example.com/a.m3u8?token=abc&exp=1",
+            "https://v.example.com/a.mpd#t=10",
+            "https://v.example.com/视频/列表.m3u8",
+        ] {
+            assert!(!offline_link_supported(url), "{url}");
+        }
+        let long_query = format!("https://v.example.com/a.m3u8?{}", "q=é&".repeat(50_000));
+        assert!(!offline_link_supported(&long_query));
+        // 后缀只出现在查询串、片段、主机名里，或只是文件名的一部分：照常受理。
+        for url in [
+            "https://v.example.com/a.mp4?file=b.m3u8",
+            "https://v.example.com/a.mp4#b.mpd",
+            "https://stream.m3u8",
+            "https://v.example.com?x=/a.m3u8",
+            "https://v.example.com/a.m3u8.zip",
+            "https://v.example.com/a.mpdx",
+            "magnet:?xt=urn:btih:ABCDEF&dn=a.m3u8",
+        ] {
+            assert!(offline_link_supported(url), "{url}");
         }
     }
 

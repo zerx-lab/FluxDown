@@ -63,6 +63,7 @@ pub(crate) struct Init {
     pub(crate) title: String,
     pub(crate) rows: Vec<FileRow>,
     pub(crate) mode: FilesMode,
+    pub(crate) track_pair: bool,
 }
 
 pub(crate) fn open(init: Init, window: &mut Window, cx: &mut gpui::App) {
@@ -99,6 +100,8 @@ struct FetchDialog {
     /// 折叠后的可见行（`tree.visible(&collapsed)` 的缓存，折叠状态变化时重算）。
     items: Vec<Item>,
     mode: FilesMode,
+    /// 视频 + 音频分轨任务：取回后合成一个文件。
+    track_pair: bool,
     selected: HashSet<u32>,
     /// `None` = 默认下载目录。
     save_dir: Option<String>,
@@ -132,6 +135,7 @@ impl FetchDialog {
             collapsed,
             items,
             mode: init.mode,
+            track_pair: init.track_pair,
             selected,
             save_dir: None,
             picking_dir: false,
@@ -545,6 +549,10 @@ impl FetchDialog {
 
     /// 多文件取回会建成任务组:组名 = 种子根目录名(没有公共根目录时用任务名)。
     fn group_note(&self, cx: &gpui::App) -> Option<SharedString> {
+        // 分轨任务取回后合成一个文件，不是任务组。
+        if self.track_pair {
+            return Some(self.t(strings::TRACK_PAIR_NOTE, cx));
+        }
         if self.mode != FilesMode::Fetch || fetch::summarize(&self.rows, &self.selected).count < 2 {
             return None;
         }

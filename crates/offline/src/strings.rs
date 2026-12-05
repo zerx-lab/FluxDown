@@ -42,6 +42,7 @@ keys! {
     TORRENT_IGNORED = "offlineTorrentIgnored",
     INVALID_LINE = "offlineInvalidLine",
     INVALID_MORE = "offlineInvalidMore",
+    INVALID_SEGMENTED = "offlineInvalidSegmented",
     START = "offlineStart",
     SUMMARY_CREATED = "offlineSummaryCreated",
     SUMMARY_INSTANT = "offlineSummaryInstant",
@@ -99,6 +100,16 @@ keys! {
     TASK_ERROR_SOURCE_INVALID = "offlineTaskErrorSourceInvalid",
     TASK_ERROR_STALLED = "offlineTaskErrorStalled",
     TASK_ERROR_GENERIC = "offlineTaskErrorGeneric",
+    TASK_ERROR_SOURCE_UNREACHABLE = "offlineTaskErrorSourceUnreachable",
+    TASK_ERROR_SOURCE_UNSUPPORTED = "offlineTaskErrorSourceUnsupported",
+    TASK_ERROR_SOURCE_NEEDS_CONTEXT = "offlineTaskErrorSourceNeedsContext",
+    // 失败后重试期间的行内说明
+    RETRY_WAITING = "offlineRetryWaiting",
+    RETRY_WAITING_IN = "offlineRetryWaitingIn",
+    RETRYING = "offlineRetrying",
+    // 视频 + 音频分轨
+    TRACK_PAIR = "offlineTrackPair",
+    TRACK_PAIR_NOTE = "offlineTrackPairNote",
     // 行操作与对话框
     FETCH = "offlineFetch",
     DETAILS = "offlineDetails",
@@ -140,6 +151,7 @@ keys! {
     ERROR_CONTENT_BLOCKED = "offlineErrorContentBlocked",
     ERROR_NOT_READY = "offlineErrorNotReady",
     ERROR_NOT_FOUND = "offlineErrorNotFound",
+    ERROR_SOURCE_UNSUPPORTED = "offlineErrorSourceUnsupported",
 }
 
 /// 提交快捷键的显示名（填进 `offlineInputHint` 的 `{shortcut}`）。

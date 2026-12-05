@@ -26,10 +26,10 @@ use gpui_component::{
 use crate::{
     dialogs::fetch::FilesMode,
     model::{
-        errors::{TaskFailure, task_failure},
+        errors::{RetryStage, TaskFailure, retry_attempt, retry_key, retry_stage, task_failure},
         format::{
             SizeText, Span, Unit, average_speed_text, elapsed_secs, fraction, percent, retention,
-            short_datetime, size_label, size_text, speed_text,
+            retry_remaining, short_datetime, size_label, size_text, speed_text,
         },
         icon::{IconKind, icon_kind},
         layout::{
@@ -88,13 +88,18 @@ pub(super) struct TaskView {
     pub eta: Option<SharedString>,
     /// 保留倒计时文本与是否紧迫。
     pub retention: Option<(SharedString, bool)>,
+    /// 失败 / 重试说明（行内第二行替换来源信息显示）。
     pub failure: Option<SharedString>,
+    /// `failure` 是失败后的重试说明（不是终态失败）：用警示色。
+    pub failure_is_retry: bool,
     pub done: bool,
     pub has_url: bool,
     pub deleting: bool,
     pub fetching: bool,
     pub cache_hit: bool,
     pub fetched_files: u32,
+    /// 视频 + 音频分轨任务。
+    pub track_pair: bool,
 }
 
 impl OfflineView {
@@ -155,7 +160,7 @@ impl OfflineView {
                 };
                 (text, retention.urgent)
             });
-        let failure = (task.phase == OfflinePhase::Failed).then(|| self.failure_text(task, cx));
+        let failure_note = self.failure_note(task, cx);
         let icon = icon_kind(task);
         let source = match task.source.url.as_deref().and_then(url_host) {
             Some(host) if task.source.kind == fluxdown_protocol::OfflineSourceKind::Http => {
@@ -200,7 +205,8 @@ impl OfflineView {
             speed,
             eta,
             retention,
-            failure,
+            failure: failure_note.as_ref().map(|(text, _)| text.clone()),
+            failure_is_retry: failure_note.is_some_and(|(_, retry)| retry),
             done,
             has_url: task
                 .source
@@ -211,6 +217,7 @@ impl OfflineView {
             fetching: self.fetching.contains(&id),
             cache_hit: task.cache_hit,
             fetched_files: task.fetched_files,
+            track_pair: task.track_pair,
         }
     }
 
@@ -282,6 +289,40 @@ impl OfflineView {
             Some(TaskFailure::Message(message)) => SharedString::from(sanitize(&message)),
             Some(TaskFailure::Generic) | None => self.t(strings::TASK_ERROR_GENERIC, cx),
         }
+    }
+
+    /// 行内失败 / 重试说明及其是否属于重试（重试用警示色，终态失败用失败色）。
+    ///
+    /// - 终态失败：失败原因。
+    /// - 排队且有上次原因（退避期）：「等待重试（第 N 次失败[，M 秒后]）· 原因」。
+    /// - 下载 / 探测且仍有上次原因（新一次尝试尚未推进）：「正在重试（第 N 次）· 原因」。
+    fn failure_note(&self, task: &OfflineTaskDto, cx: &gpui::App) -> Option<(SharedString, bool)> {
+        if task.phase == OfflinePhase::Failed {
+            return Some((self.failure_text(task, cx), false));
+        }
+        let stage = retry_stage(task)?;
+        let reason = self.failure_text(task, cx);
+        let attempt = retry_attempt(task).to_string();
+        let remaining = task
+            .retry_at
+            .as_deref()
+            .filter(|_| stage == RetryStage::Waiting)
+            .and_then(|raw| retry_remaining(raw, &self.now))
+            .map(|span| self.span_text(span, cx));
+        // 云端原因文本放最后替换，其中即使带 `{n}` 之类字样也不会被误当占位符。
+        let text = match remaining {
+            Some(time) => self.with(
+                retry_key(stage, true),
+                &[("n", &attempt), ("time", &time), ("reason", &reason)],
+                cx,
+            ),
+            None => self.with(
+                retry_key(stage, false),
+                &[("n", &attempt), ("reason", &reason)],
+                cx,
+            ),
+        };
+        Some((text, true))
     }
 
     /// 任务图标:BT 文件夹 = 文件夹图标(强调色淡底);文件 = 文件格式图标;还不知道内容 = 来源图标。
@@ -423,13 +464,22 @@ impl OfflineView {
         let theme = active_theme(cx);
         let tokens = theme.tokens();
         let ext = theme.extended();
-        let mut badges = Vec::with_capacity(2);
+        let mut badges = Vec::with_capacity(3);
         if view.cache_hit {
             badges.push(self.badge(
                 Some(FluxIcon::Zap),
                 self.t(strings::CACHE_HIT, cx),
                 ext.colors.accent_text,
                 ext.colors.accent_text.opacity(0.12),
+                cx,
+            ));
+        }
+        if view.track_pair {
+            badges.push(self.badge(
+                None,
+                self.t(strings::TRACK_PAIR, cx),
+                tokens.colors.muted_foreground,
+                tokens.colors.muted,
                 cx,
             ));
         }
@@ -581,7 +631,11 @@ impl OfflineView {
                             .truncate()
                             .text_size(caption.size)
                             .line_height(caption.line_height)
-                            .text_color(ext.colors.status_failed)
+                            .text_color(if view.failure_is_retry {
+                                ext.colors.warning
+                            } else {
+                                ext.colors.status_failed
+                            })
                             .tooltip({
                                 let full = text.clone();
                                 move |window, cx| tooltip_view(full.clone(), window, cx)
