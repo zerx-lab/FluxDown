@@ -324,7 +324,7 @@ private fun RuleFields(
         FluxField(
             value = draft.userAgent,
             onValueChange = { onChange(draft.copy(userAgent = it)) },
-            placeholder = str(R.string.userAgentPlaceholder),
+            placeholder = str(R.string.userAgent),
             enabled = enabled,
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
         )
