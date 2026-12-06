@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, downloadFileName, entryToText, parseEntries, parseManualInput } from './model'
+import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, downloadFileName, editUrlDraft, entryToText, parseEntries, parseManualInput } from './model'
 import type { DraftOptions } from './model'
 
 describe('captureEntry', () => {
@@ -211,6 +211,22 @@ describe('manual HTTP filename ranges', () => {
     ])
     expect(parsed.rangeCount).toBe(2)
     expect(parseEntries(capture.url, false)).toEqual([{ url: capture.url, fileName: '', checksum: '' }])
+  })
+
+  test('restoring a retained capture preserves its raw URL alongside manual ranges', () => {
+    const capture = captureEntry('https://a/capture[1-2].zip', 'captured.zip')
+    const manual = 'https://a/manual[1-2].zip'
+    const expanded = ['https://a/manual1.zip', 'https://a/manual2.zip']
+    const draft = appendLiteralEntries({ text: manual, literalUrls: new Set() }, [capture])
+    const deleted = editUrlDraft(draft, manual)
+    expect(parseManualInput(deleted.text, deleted.literalUrls, [capture]).entries.map((entry) => entry.url)).toEqual(expanded)
+    const undone = editUrlDraft(deleted, draft.text)
+    const restored = parseManualInput(undone.text, undone.literalUrls, [capture])
+    expect(restored.entries.map((entry) => entry.url)).toEqual([...expanded, capture.url])
+    const released = parseManualInput(undone.text, undone.literalUrls)
+    expect(released.entries.map((entry) => entry.url)).toEqual([
+      ...expanded, 'https://a/capture1.zip', 'https://a/capture2.zip',
+    ])
   })
 
   test('serialized command failures keep their literal meaning when retried', () => {

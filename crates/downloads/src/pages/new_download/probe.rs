@@ -550,6 +550,42 @@ mod tests {
     }
 
     #[test]
+    fn restoring_a_retained_capture_does_not_expand_its_url() {
+        with_download_view(|win| {
+            win.update(|view, window, cx| {
+                let url = "https://example.com/capture[1-2].zip";
+                let manual = "https://example.com/manual[1-2].zip";
+                let mut pending = capture(url, "", 0);
+                pending.suggested_target = Some("cloud:phone".to_owned());
+                view.add_captures(vec![pending], window, cx);
+
+                view.urls.update(cx, |input, cx| input.set_value(manual, window, cx));
+                view.refresh_entries(window, cx);
+                assert_eq!(view.target, super::super::DispatchTarget::Local);
+                let urls: Vec<_> = view.entries.iter().map(|entry| entry.url.as_str()).collect();
+                assert_eq!(
+                    urls,
+                    ["https://example.com/manual1.zip", "https://example.com/manual2.zip"]
+                );
+
+                view.urls.update(cx, |input, cx| {
+                    input.set_value(format!("{url}\n{manual}"), window, cx)
+                });
+                view.refresh_entries(window, cx);
+                let urls: Vec<_> = view.entries.iter().map(|entry| entry.url.as_str()).collect();
+                assert_eq!(
+                    urls,
+                    [url, "https://example.com/manual1.zip", "https://example.com/manual2.zip"]
+                );
+                assert_eq!(
+                    view.target,
+                    super::super::DispatchTarget::Cloud("phone".to_owned())
+                );
+            });
+        });
+    }
+
+    #[test]
     fn replacement_capture_waits_for_the_stale_url_to_be_removed() {
         with_download_view(|win| {
             win.update(|view, window, cx| {

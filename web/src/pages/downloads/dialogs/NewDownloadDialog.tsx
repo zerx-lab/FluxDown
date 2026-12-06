@@ -27,7 +27,7 @@ import { ManifestSelectDialog } from './ManifestSelectDialog'
 import type { ManifestBaseOptions } from './ManifestSelectDialog'
 import { DEFAULT_HASH_ALGORITHM, HASH_ALGORITHMS, MAX_THREADS, PROXY_CHOICES, THREAD_PRESETS } from './model'
 import type { DraftOptions, ProxyChoice, ThreadChoice, UrlDraft, UrlEntry } from './model'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, checksumSpec, customSegments, downloadFileName, entryToText, isHttpUrl, isMagnetUrl, manualProxyUrl, parseEntries, parseManualInput, proxyWire, threadChoiceFromSegments } from './model'
+import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, checksumSpec, customSegments, downloadFileName, editUrlDraft, entryToText, isHttpUrl, isMagnetUrl, manualProxyUrl, parseEntries, parseManualInput, proxyWire, threadChoiceFromSegments } from './model'
 import { applyHints, emptyHints, emptyTracking, hintsEqual, planFieldFill } from './aria2c'
 import type { FillTracking, RequestHints } from './aria2c'
 import { IMPORT_CHUNK_SIZE, importNotice, runImport } from './importRunner'
@@ -49,7 +49,7 @@ import {
   saveDirChoices,
 } from '../../../lib/saveDirHistory'
 import { accountErrorKey } from '../../settings/sections/account/errorText'
-import { buildRemoteTargets, captureAllowsRemote, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, findUnavailableCapture, inferCaptureTarget, isDispatchDeliveryUncertain, LOCAL_TARGET, linkDispatchParams, localCaptureSaveDir, needsCaptureTargetOverride, pathExample, reconcileCaptureBindings, remoteDispatchParams, resolveDownloadTarget } from './target'
+import { buildRemoteTargets, captureAllowsRemote, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, findUnavailableCapture, isDispatchDeliveryUncertain, LOCAL_TARGET, linkDispatchParams, localCaptureSaveDir, pathExample, reconcileCaptureBindings, remoteDispatchParams, resolveDraftDownloadTarget } from './target'
 import type { RemoteTarget } from './target'
 import { queueLabel } from './utils'
 
@@ -155,11 +155,12 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const txtInput = useRef<HTMLInputElement>(null)
   const resolveToken = useRef(0)
 
-  const parsed = useMemo(() => parseManualInput(text, literalUrls), [text, literalUrls])
+  const parsed = useMemo(() => parseManualInput(text, literalUrls, captures), [text, literalUrls, captures])
   const entries = parsed.entries
-  const inferredTarget = inferCaptureTarget(chosenTarget, captures, entries)
-  const targetValue = chosenTarget ?? inferredTarget ?? LOCAL_TARGET
-  const { target, remoteSelected, targetUnavailable } = resolveDownloadTarget(targetValue, remoteTargets)
+  const { inferredTarget, targetValue, target, remoteSelected, targetUnavailable, needsTargetOverride, pickerValue } =
+    resolveDraftDownloadTarget(chosenTarget, captures, entries, remoteTargets)
+  const targetLabel = (item: RemoteTarget) =>
+    `${item.name} · ${item.kind === 'link' ? `${t('deviceLocalTag')} · ` : ''}${t(item.online === null ? 'devicePresenceUnknown' : item.online ? 'deviceOnline' : 'deviceOffline')}`
 
   // aria2c 命令带出的 Cookie / UA / 请求头回填到高级字段（规则同桌面端，见 `aria2c.ts`）：
   // 与上次处理的 hints 相同则不处理；用户编辑过的字段 / 行不再覆盖。
@@ -208,7 +209,6 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const busy = phase !== 'idle' || busyFiles
   const remoteDirCheck = target ? checkRemoteSaveDir(remoteSaveDir, target.pathStyle) : 'ok'
   const unavailableCapture = findUnavailableCapture(captures, pendingCaptures, entries)
-  const needsTargetOverride = needsCaptureTargetOverride(chosenTarget, captures, entries)
   const routingBlocked = needsTargetOverride || targetUnavailable || Boolean(inferredTarget && target && entries.some((entry) => {
     const capture = captures.find((item) => item.url === entry.url)
     return !capture || !captureAllowsRemote(capture, target, remoteTargets)
@@ -371,15 +371,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
           setSaveDir(dir)
         }
       }
-      setUrlDraft((current) => {
-        const draft = appendLiteralEntries(current, fresh.map((capture) => captureEntry(capture.url, capture.fileName)))
-        // An existing URL line can also be used to confirm this newly arrived capture.
-        const literalUrls = new Set(draft.literalUrls)
-        for (const capture of fresh) {
-          if (capture.url.includes('[')) literalUrls.add(capture.url)
-        }
-        return { ...draft, literalUrls }
-      })
+      setUrlDraft((current) => appendLiteralEntries(current, fresh.map((capture) => captureEntry(capture.url, capture.fileName))))
       setCaptures([...bound, ...fresh])
     } else if (bound !== capturesRef.current) {
       setCaptures(bound)
@@ -994,11 +986,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               placeholder={t('newDownloadUrlPlaceholder')}
               onChange={(event) => {
                 const value = event.target.value
-                setUrlDraft((current) => {
-                  if (current.literalUrls.size === 0) return { ...current, text: value }
-                  const present = new Set(parseEntries(value, false).map((item) => item.url))
-                  return { text: value, literalUrls: new Set([...current.literalUrls].filter((url) => present.has(url))) }
-                })
+                setUrlDraft((current) => editUrlDraft(current, value))
               }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
@@ -1060,7 +1048,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
           </div>
 
           {/* 下载到：本服务器 / 云账号其他设备 / 已配对设备 */}
-          {remoteTargets.length > 0 || remoteSelected || needsTargetOverride ? (
+          {remoteTargets.length > 0 || remoteSelected || needsTargetOverride || inferredTarget !== undefined ? (
             <FormField
               label={t('downloadTo')}
               htmlFor="new-download-target"
@@ -1070,14 +1058,15 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
             >
               <Select
                 id="new-download-target"
-                value={needsTargetOverride ? '' : target?.value ?? targetValue}
-                placeholder={needsTargetOverride ? t('captureRoutingTargetUnavailable') : undefined}
+                value={pickerValue}
+                placeholder={needsTargetOverride || targetUnavailable ? t('captureRoutingTargetUnavailable')
+                  : inferredTarget !== undefined ? (target ? targetLabel(target) : t('webDownloadToServer')) : undefined}
                 options={[
-                  ...(targetUnavailable ? [{ value: targetValue, label: t('captureRoutingTargetUnavailable') }] : []),
+                  ...(targetUnavailable ? [{ value: targetValue, label: t('captureRoutingTargetUnavailable'), disabled: true }] : []),
                   { value: LOCAL_TARGET, label: t('webDownloadToServer') },
                   ...remoteTargets.map((item) => ({
                     value: item.value,
-                    label: `${item.name} · ${item.kind === 'link' ? `${t('deviceLocalTag')} · ` : ''}${t(item.online === null ? 'devicePresenceUnknown' : item.online ? 'deviceOnline' : 'deviceOffline')}`,
+                    label: targetLabel(item),
                   })),
                 ]}
                 aria-label={t('downloadTo')}

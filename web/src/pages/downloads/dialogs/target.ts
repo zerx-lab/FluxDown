@@ -134,6 +134,24 @@ export function resolveDownloadTarget(value: string, targets: readonly RemoteTar
   return { target, remoteSelected, targetUnavailable: remoteSelected && !target }
 }
 
+export function resolveDraftDownloadTarget(
+  chosenTarget: string | undefined,
+  captures: readonly PendingCaptureDto[],
+  entries: readonly { url: string }[],
+  targets: readonly RemoteTarget[],
+) {
+  const inferredTarget = inferCaptureTarget(chosenTarget, captures, entries)
+  const targetValue = chosenTarget ?? inferredTarget ?? LOCAL_TARGET
+  const resolved = resolveDownloadTarget(targetValue, targets)
+  const needsTargetOverride = needsCaptureTargetOverride(chosenTarget, captures, entries)
+  // Display the suggestion as a placeholder, not a selected option: Radix only
+  // reports changed selections, including when the user confirms the suggestion.
+  const pickerValue = needsTargetOverride || inferredTarget !== undefined
+    ? ''
+    : resolved.target?.value ?? targetValue
+  return { ...resolved, inferredTarget, targetValue, needsTargetOverride, pickerValue }
+}
+
 /** A pending snapshot is not the source of the draft's URL-to-transaction bindings. */
 export function findUnavailableCapture(
   captures: readonly PendingCaptureDto[],

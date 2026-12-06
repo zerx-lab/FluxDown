@@ -215,22 +215,21 @@ async function sendBatch(
 
   const response = await sendBatchDownloadRequest(batchItems, channel);
   trackCaptureResponse(response, items, "manual");
-  const notifyOk = await shouldNotifyChannel(response.channel);
+  const deliveryUncertain = response.deliveryUncertain;
+  if (deliveryUncertain) {
+    notify(t("notify.deliveryUncertain"), t("notify.deliveryUncertainDetail"));
+  }
+  const notifyOk = !deliveryUncertain && await shouldNotifyChannel(response.channel);
   if (response.success) {
-    if (response.deliveryUncertain) {
-      notify(t("notify.deliveryUncertain"), t("notify.deliveryUncertainDetail"));
-    }
     await incrementStat("sent");
     maybeArmTaskPollForChannel(response.channel);
-    if (notifyOk && !response.deliveryUncertain) {
+    if (notifyOk) {
       notify(t("notify.downloadSent"), t("notify.batchSentDetail", { count: String(items.length) }));
     }
     return { success: true, channel: response.channel, deliveryUncertain: response.deliveryUncertain };
   }
   await incrementStat("failed");
-  if (response.deliveryUncertain) {
-    notify(t("notify.deliveryUncertain"), t("notify.deliveryUncertainDetail"));
-  } else if (notifyOk) {
+  if (notifyOk) {
     notify(t("notify.sendFailed"), describeSendError(response.message));
   }
   return {

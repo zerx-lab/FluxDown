@@ -89,6 +89,26 @@ class CaptureDestinationTest {
         assertTrue(form.remoteContextSupported())
     }
 
+    @Test fun perLinkChecksumMustNotBeDiscardedByAnyRemoteSubmit() {
+        val form = NewDownloadState.create("", HostState(), capture, targetId = device.id)
+        form.urlText = "${capture.url}\n  out=archive.zip\n  checksum=sha-256=abcd"
+        assertFalse(form.remoteContextSupported())
+
+        form.chooseTarget(device.id)
+        form.appendText("https://x.test/other.zip")
+        assertFalse(form.remoteContextSupported())
+        assertEquals("sha-256=abcd", form.buildRequests(false, "", "").first().checksum)
+
+        form.urlText = "https://x.test/other.zip\n  out=other.zip"
+        assertTrue(form.remoteContextSupported())
+    }
+
+    @Test fun regularRemoteBatchRejectsOneLinkWithAChecksum() {
+        val form = NewDownloadState.create("https://x.test/one.zip\nhttps://x.test/two.zip\n  checksum=sha-256=abcd", HostState())
+        form.chooseTarget(device.id)
+        assertFalse(form.remoteContextSupported())
+    }
+
     @Test fun captureWithoutASourceSnapshotNeedsExplicitConfirmationOnReturn() {
         val form = NewDownloadState.create(
             "", HostState(), capture.copy(routingTargetId = null), requiresTargetChoice = true,

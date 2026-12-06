@@ -1,4 +1,5 @@
 import FluxDomain
+import Foundation
 import Testing
 
 @testable import FluxDown
@@ -215,7 +216,7 @@ struct NewDownloadCategoryMemoryTests {
             #expect(request.offeredSaveDir == nil)
             #expect(request.saveDir == form.saveDir)
             #if FULL_FLAVOR
-            let base = form.manifestBase(queue: "", manualProxy: "")
+            let base = try #require(form.manifestBase(for: request))
             #expect(base.categoryMode == mode)
             #expect(base.offeredSaveDir == nil)
             #expect(base.saveDir == form.saveDir)
@@ -291,4 +292,83 @@ struct NewDownloadFilenameTests {
         #expect(form.buildRequests(startPaused: true, queue: "", manualProxy: "").map(\.fileName) == ["captured.tar.gz"])
         #expect(form.dispatchItems().map(\.fileName) == ["captured.tar.gz"])
     }
+
+    @Test func capturedFilenamePrecedesOutInDisplayAndBothSubmissionPaths() throws {
+        let link = "https://example.com/source.zip"
+        let url = try #require(URL(string: link))
+        var capture = try #require(ExternalCapture(url))
+        capture.fileName = "captured.tar.gz"
+        let form = NewDownloadForm(prefill: "\(link)\n  out=output.zip", state: HostState(), capture: capture)
+        let entry = try #require(form.entries.first)
+        #expect(form.filenameText(for: entry) == "captured.tar.gz")
+        #expect(form.displayFilename(for: entry, single: true) == "captured.tar.gz")
+        #expect(form.dispatchItems().first?.fileName == "captured.tar.gz")
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first?.fileName == "captured.tar.gz")
+
+        form.editFilename("manual.tar.gz", for: entry)
+        #expect(form.displayFilename(for: entry, single: true) == "manual.tar.gz")
+        #expect(form.dispatchItems().first?.fileName == "manual.tar.gz")
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first?.fileName == "manual.tar.gz")
+    }
+}
+
+@MainActor
+struct NewDownloadRequestContextTests {
+    @Test func aBatchWithAnyPerLinkChecksumCannotBeDispatchedRemotely() {
+        let form = NewDownloadForm(prefill: """
+        https://example.com/first.zip
+        ftp://example.com/second.zip
+          checksum=sha-256=1234
+        """, state: HostState())
+        #expect(form.blocksRemoteDispatch)
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").map(\.checksum) == ["", "sha-256=1234"])
+        form.urlText = "ftp://example.com/second.zip"
+        #expect(!form.blocksRemoteDispatch)
+    }
+
+    #if FULL_FLAVOR
+    @Test func manifestPreviewAndGroupCarryEffectiveCaptureAndFormContext() throws {
+        let link = "https://example.com/archive"
+        let url = try #require(URL(string: link))
+        var capture = try #require(ExternalCapture(url))
+        capture.cookies = "sid=capture"
+        capture.referrer = "https://origin.example/"
+        capture.headers = ["X-Token": "captured", "X-Source": "browser"]
+        let form = NewDownloadForm(prefill: link, state: HostState(), capture: capture)
+        form.advanced.referrer = " https://edited.example/ "
+        form.advanced.userAgent = " Custom UA "
+        form.advanced.addHeader()
+        form.advanced.headers[0].key = "X-Token"
+        form.advanced.headers[0].value = "edited"
+        form.advanced.ignoreTls = true
+
+        let request = try #require(form.buildRequests(startPaused: false, queue: "test", manualProxy: "").first)
+        let base = try #require(form.manifestBase(for: request))
+        let preview = base.previewRequest(url: link)
+        let group = base.groupRequest(sourceUrl: link, groupName: "", queueId: "test", startPaused: false,
+                                      items: [], resolverPluginId: "", archiveMetadata: nil)
+        let headers = ["X-Token": "edited", "X-Source": "browser"]
+        #expect(preview.cookies == "sid=capture")
+        #expect(preview.referrer == "https://edited.example/")
+        #expect(preview.userAgent == "Custom UA")
+        #expect(preview.extraHeaders == headers)
+        #expect(group.cookies == "sid=capture")
+        #expect(group.referrer == "https://edited.example/")
+        #expect(group.userAgent == "Custom UA")
+        #expect(group.extraHeaders == headers)
+        #expect(group.ignoreTlsErrors)
+    }
+
+    @Test func taskOnlyChecksumAndAuthenticationPreventManifestProbing() throws {
+        let form = NewDownloadForm(prefill: "https://example.com/file\n  checksum=sha-256=1234", state: HostState())
+        let checksummed = try #require(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first)
+        #expect(form.manifestBase(for: checksummed) == nil)
+
+        form.urlText = "https://example.com/file"
+        form.advanced.httpUser = "reader"
+        form.advanced.httpPassword = "secret"
+        let authenticated = try #require(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first)
+        #expect(form.manifestBase(for: authenticated) == nil)
+    }
+    #endif
 }

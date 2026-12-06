@@ -77,6 +77,9 @@ pub enum ApiError {
     /// 整批请求未受理：接管确认队列容量不足 → 503（`queue_full`）。
     #[error("capture confirmation queue is full")]
     CaptureQueueFull,
+    /// 整批请求未发送到 daemon → 503（`not_sent`）。
+    #[error("download not sent")]
+    CaptureNotSent,
     /// 业务状态冲突（如重命名活跃任务）→ 409。消息为稳定错误码字符串，
     /// 原样透传给客户端做 i18n 映射。
     #[error("{0}")]

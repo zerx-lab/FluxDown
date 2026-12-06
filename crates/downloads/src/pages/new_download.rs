@@ -44,7 +44,7 @@ use crate::{
             ProxyChoice, SubfolderError, ThreadChoice, UA_PRESET_CUSTOM, UA_PRESET_DEFAULT,
             UrlEntry, append_entries, build_offline_items, build_requests, capture_entry,
             captured_referrer, check_subfolder, checksum_spec, compose_request, custom_segments,
-            detect_ua_preset, entries_text, manual_proxy_url, parse_entries, parse_manual_input,
+            detect_ua_preset, entries_text, manual_proxy_url, parse_capture_draft, parse_entries,
             retain_literal_urls, suggested_subfolder, ua_preset_value,
         },
         save_dir_category::{
@@ -776,7 +776,7 @@ impl NewDownloadView {
     fn refresh_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.urls.read(cx).value();
         retain_literal_urls(&value, &mut self.literal_urls);
-        let parsed = parse_manual_input(&value, &self.literal_urls);
+        let parsed = parse_capture_draft(&value, &self.literal_urls, &self.captures);
         self.entries = parsed.entries;
         self.ranges = parsed.ranges;
         let capture_count = self.captures.len();
@@ -883,13 +883,6 @@ impl NewDownloadView {
             self.save_dir
                 .update(cx, |input, cx| input.set_value(save_dir, window, cx));
         }
-        // 已存在的同 URL 行也将用于确认这一捕获。
-        self.literal_urls.extend(
-            fresh
-                .iter()
-                .filter(|capture| capture.url.contains('['))
-                .map(|capture| capture.url.clone()),
-        );
         let text = append_entries(
             &current,
             fresh

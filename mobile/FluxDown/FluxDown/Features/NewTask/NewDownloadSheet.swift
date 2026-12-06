@@ -130,7 +130,7 @@ private struct NewDownloadContent: View {
                     if let probe = form.probe { probeSection(probe) }
                     #endif
                     linksSection(entries, remote: target != nil)
-                    if form.captureUnreadableContext || form.captureBlocksRemote {
+                    if form.captureUnreadableContext || (target != nil && form.blocksRemoteDispatch) {
                         Banner(text: L("captureRoutingContextRequired"), tone: .warning, slim: true)
                     } else if form.requiresCaptureDestination && target == nil {
                         Banner(text: L("captureRoutingTargetUnavailable"), tone: .warning, slim: true)
@@ -377,7 +377,7 @@ private struct NewDownloadContent: View {
         let duplicate = duplicateName(entries)
         return Section {
             ForEach(Array(entries.prefix(3)), id: \.url) { entry in
-                PreviewRow(entry: entry, filenameOverride: entries.count == 1 ? form.manualFilename : nil)
+                PreviewRow(entry: entry, name: form.displayFilename(for: entry, single: entries.count == 1))
             }
             if entries.count > 3 {
                 Text(L("mobileNewDownloadPreviewMore", ["n": entries.count - 3]))
@@ -749,7 +749,7 @@ private struct NewDownloadContent: View {
         let canSubmit = !form.submitting && form.probe == nil && !entries.isEmpty
             && (target != nil || !form.requiresCaptureDestination)
             && (!inferred || entries.count == 1)
-            && (target == nil || !form.captureBlocksRemote)
+            && (target == nil || !form.blocksRemoteDispatch)
             && !form.captureUnreadableContext
         if target != nil {
             // 下发只有「立即开始」：没有队列，也没有稍后下载（同 GPUI）。
@@ -877,8 +877,9 @@ private struct NewDownloadContent: View {
         #if FULL_FLAVOR
         // N5：单条 http(s) 链接先探测插件多文件清单；未命中 / 失败 / 超时都静默回退为普通建任务。
         // store 构建不含插件，不探测。
-        if requests.count == 1, let request = requests.first, shouldProbeManifest(request.url) {
-            probeManifest(request, requests: requests, startPaused: startPaused, queueId: queueId, manualProxy: manualProxy)
+        if requests.count == 1, let request = requests.first, shouldProbeManifest(request.url),
+           let base = form.manifestBase(for: request) {
+            probeManifest(request, base: base)
             return
         }
         #endif
@@ -891,15 +892,8 @@ private struct NewDownloadContent: View {
     }
 
     /// 行内进度（非阻塞）：探测期间表单保持可见，提交键禁用；关闭 Sheet 取消。
-    private func probeManifest(
-        _ request: CreateTaskRequest,
-        requests: [CreateTaskRequest],
-        startPaused: Bool,
-        queueId: String,
-        manualProxy: String
-    ) {
+    private func probeManifest(_ request: CreateTaskRequest, base: ManifestBaseOptions) {
         let url = request.url
-        let base = form.manifestBase(queue: queueId, manualProxy: manualProxy)
         let session = container.session
         let probe = ManifestProbe(
             session: session,
@@ -924,7 +918,7 @@ private struct NewDownloadContent: View {
                 FluxHaptic.soft.play()
                 path.append(.manifest(.daemon(preview: preview, sourceUrl: url), base))
             } else {
-                createTasks(requests, startPaused: startPaused, categoryMode: base.categoryMode)
+                createTasks([request], startPaused: request.startPaused, categoryMode: base.categoryMode)
             }
         }
     }
@@ -967,7 +961,7 @@ private struct NewDownloadContent: View {
     /// 全部成功关闭表单；有失败时只把失败的链接留在文本框里，成功的不会被重复下发。
     private func submitRemote() {
         guard !form.submitting, form.probe == nil else { return }
-        guard !form.captureBlocksRemote, !form.captureUnreadableContext,
+        guard !form.blocksRemoteDispatch, !form.captureUnreadableContext,
               !form.inferredCaptureTarget || form.entries.count == 1 else {
             reject()
             container.toasts.show(text: L("captureRoutingContextRequired"), tone: .warning)
@@ -1186,10 +1180,9 @@ private nonisolated func readTextFile(_ url: URL) throws -> String {
 
 private struct PreviewRow: View {
     let entry: UrlEntry
-    let filenameOverride: String?
+    let name: String
     var body: some View {
         let proto = protocolOf(entry.url)
-        let name = filenameOverride ?? inferName(entry)
         let tag = Self.tag(proto)
         let subtitle = hostOrNull(entry.url) ?? tag
         HStack(spacing: 12) {

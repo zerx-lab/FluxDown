@@ -831,7 +831,7 @@ async fn download_wrong_token_returns_401() {
 }
 
 #[tokio::test]
-async fn takeover_503_only_marks_explicit_queue_refusal() {
+async fn takeover_503_only_marks_explicit_admission_refusals() {
     let server = TestServer::start(MockHost::new(), |_| {}).await;
     for (path, body) in [
         (routes::DOWNLOAD, json!({"url": "https://example.com/file.zip"})),
@@ -839,6 +839,7 @@ async fn takeover_503_only_marks_explicit_queue_refusal() {
     ] {
         for (error, expected_code) in [
             (ApiError::CaptureQueueFull, json!("queue_full")),
+            (ApiError::CaptureNotSent, json!("not_sent")),
             (ApiError::Unavailable, Value::Null),
         ] {
             server.host.inner.lock().unwrap().submit_error = Some(error);

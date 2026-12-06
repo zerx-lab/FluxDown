@@ -17,6 +17,7 @@ import {
   reconcileCaptureBindings,
   remoteDispatchParams,
   resolveDownloadTarget,
+  resolveDraftDownloadTarget,
   resolveTargetValue,
 } from './target'
 import { mergeDevices } from '../model/devices'
@@ -90,6 +91,22 @@ test('keeps the inferred destination when any retained capture still suggests it
   expect(inferCaptureTarget(undefined, [], [second])).toBeUndefined()
   expect(inferCaptureTarget(LOCAL_TARGET, [second], [second])).toBeUndefined()
   expect(inferCaptureTarget('cloud:other', [second], [second])).toBeUndefined()
+})
+
+test('directly picking the displayed inferred device makes it an explicit destination', () => {
+  const captured = capture({ suggestedTarget: 'cloud:dev' })
+  const targets = buildRemoteTargets([cloud({ deviceId: 'dev' })], [], { cloud: true, local: true })
+  const untouched = resolveDraftDownloadTarget(undefined, [captured], [captured], targets)
+  expect(untouched.target).toBe(targets[0]!)
+  const displayedOption = untouched.target!.value
+  expect(untouched.pickerValue).not.toBe(displayedOption)
+
+  const manual = { url: 'https://host.test/manual.zip' }
+  const confirmed = resolveDraftDownloadTarget(displayedOption, [captured], [manual], targets)
+  expect(confirmed.pickerValue).toBe(displayedOption)
+  expect(confirmed.target).toBe(targets[0]!)
+  expect(confirmed.inferredTarget).toBeUndefined()
+  expect(resolveDraftDownloadTarget(undefined, [captured], [manual], targets).target).toBeNull()
 })
 
 test('a vanished explicit destination stays selected until the user switches to local', () => {

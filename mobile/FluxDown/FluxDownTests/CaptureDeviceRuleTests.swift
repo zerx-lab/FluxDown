@@ -57,13 +57,15 @@ struct CaptureDeviceRuleTests {
         let matchedForm = NewDownloadForm(prefill: protected.link, state: HostState(), capture: protected)
         #expect(!capture.portable)
         #expect(matchedForm.captureUnreadableContext)
-        #expect(matchedForm.captureBlocksRemote)
+        #expect(matchedForm.blocksRemoteDispatch)
     }
 
-    @Test @MainActor func unmatchedHashLinksCanBeSentManuallyOnlyWithoutRequestContext() throws {
+    @Test @MainActor func unmatchedFTPAndHashLinksCanBeSentManuallyOnlyWithoutRequestContext() throws {
         let target = DispatchTarget(kind: .link, deviceId: "desktop", name: "Desktop",
                                     online: true, defaultSaveDir: nil, pathStyle: nil)
         for url in [
+            "ftp://host.test/a.zip",
+            "fluxdown://download?url=ftp%3A%2F%2Fhost.test%2Fa.zip",
             "magnet:?xt=urn:btih:abc",
             "ed2k://%7Cfile%7Ca.zip%7C1%7Ch%7C/",
             "fluxdown://download?url=ed2k%3A%2F%2F%7Cfile%7Ca.zip%7C1%7Ch%7C%2F",
@@ -76,16 +78,16 @@ struct CaptureDeviceRuleTests {
             let form = NewDownloadForm(prefill: payload.link, state: HostState(), capture: payload)
             form.chooseTarget(target.id)
             #expect(form.target(in: [target]) == target)
-            #expect(!form.captureBlocksRemote)
+            #expect(!form.blocksRemoteDispatch)
             #expect(form.dispatchItems().map(\.entry.url) == [capture.link])
             form.advanced.referrer = "https://origin.test/"
-            #expect(form.captureBlocksRemote)
+            #expect(form.blocksRemoteDispatch)
 
             capture.cookies = "sid=secret"
             let contextual = NewDownloadForm(prefill: capture.link, state: HostState(),
                                              capture: capture.confirmationPayload(ruleMatched: false))
             contextual.chooseTarget(target.id)
-            #expect(contextual.captureBlocksRemote)
+            #expect(contextual.blocksRemoteDispatch)
         }
 
         let extra = try parse("fluxdown://download?url=magnet%3A%3Fxt%3Durn%3Abtih%3Aabc&context=unrecognized")
@@ -93,7 +95,12 @@ struct CaptureDeviceRuleTests {
                                    capture: extra.confirmationPayload(ruleMatched: false))
         form.chooseTarget(target.id)
         #expect(!form.captureUnreadableContext)
-        #expect(form.captureBlocksRemote)
+        #expect(form.blocksRemoteDispatch)
+    }
+
+    @Test func FTPWithCredentialsCannotDispatchManually() throws {
+        let capture = try parse("ftp://user:secret@host.test/a.zip")
+        #expect(!capture.confirmationPayload(ruleMatched: false).canDispatchManually)
     }
 
     @Test @MainActor func unsupportedActionsAreNotTreatedAsBenignNoRuleMetadata() throws {
@@ -107,7 +114,7 @@ struct CaptureDeviceRuleTests {
             let confirmation = capture.confirmationPayload(ruleMatched: false)
             let form = NewDownloadForm(prefill: capture.link, state: HostState(), capture: confirmation)
             #expect(form.captureUnreadableContext)
-            #expect(form.captureBlocksRemote)
+            #expect(form.blocksRemoteDispatch)
         }
     }
 
@@ -119,7 +126,7 @@ struct CaptureDeviceRuleTests {
         let confirmation = capture.confirmationPayload(ruleMatched: rule != nil)
         let form = NewDownloadForm(prefill: capture.link, state: HostState(), capture: confirmation)
         #expect(!form.captureUnreadableContext)
-        #expect(form.captureBlocksRemote)
+        #expect(form.blocksRemoteDispatch)
         form.appendText("https://host.test/another.zip")
         let requests = form.buildRequests(startPaused: false, queue: "", manualProxy: "")
         #expect(requests.map(\.fileName) == ["capture.zip", ""])

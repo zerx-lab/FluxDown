@@ -38,3 +38,15 @@ test("an action rejection after admission does not replay the prefix through leg
   expect(response.message).toMatch(/^partial batch:/);
   expect(captureReceiptsOf(response.data)).toEqual([{ id: "admitted", itemIndex: 0 }]);
 });
+
+test("an uncertain admission is not lost when the next chunk succeeds", async () => {
+  const response = await sendNmhBatch(
+    [["first"], ["second"]],
+    async ([item]) => item === "first"
+      ? { success: true, deliveryUncertain: true }
+      : { success: true, data: { transactionIds: ["second-tx"] } },
+    unexpectedLegacy,
+  );
+  expect(response).toMatchObject({ success: true, deliveryUncertain: true });
+  expect(captureReceiptsOf(response.data)).toEqual([{ id: "second-tx", itemIndex: 1 }]);
+});

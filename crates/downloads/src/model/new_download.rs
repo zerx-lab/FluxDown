@@ -241,14 +241,27 @@ pub(crate) fn parse_input(text: &str, loose: bool) -> ParsedInput {
 }
 
 /// 只展开手动输入的链接行；外部导入和 aria2c 命令里的链接保持字面值。
+#[cfg(test)]
 pub(crate) fn parse_manual_input(text: &str, literal_urls: &HashSet<String>) -> ParsedInput {
-    parse_input_impl(text, false, Some(literal_urls))
+    parse_input_impl(text, false, Some(&|url| literal_urls.contains(url)))
+}
+
+/// Retained transaction bindings outlive edits that temporarily remove their URL rows.
+pub(crate) fn parse_capture_draft(
+    text: &str,
+    literal_urls: &HashSet<String>,
+    captures: &[PendingCaptureDto],
+) -> ParsedInput {
+    parse_input_impl(text, false, Some(&|url| {
+        literal_urls.contains(url)
+            || (url.contains('[') && captures.iter().any(|capture| capture.url == url))
+    }))
 }
 
 fn parse_input_impl(
     text: &str,
     loose: bool,
-    literal_urls: Option<&HashSet<String>>,
+    is_literal: Option<&dyn Fn(&str) -> bool>,
 ) -> ParsedInput {
     let visible = strip_invisible(text);
     let text = join_continuations(&visible);
@@ -304,13 +317,13 @@ fn parse_input_impl(
             }
         } else if let Some(url) = leading_manual_url(trimmed) {
             current = Some(UrlEntry::with_url(url));
-            current_manual = literal_urls.is_some_and(|urls| !urls.contains(url));
+            current_manual = is_literal.is_some_and(|is_literal| !is_literal(url));
         }
     }
     if let Some(entry) = current {
         ranges.push(&mut entries, entry, current_manual);
     }
-    if literal_urls.is_some() {
+    if is_literal.is_some() {
         ranges.deduplicate(&mut entries);
     }
     ParsedInput {

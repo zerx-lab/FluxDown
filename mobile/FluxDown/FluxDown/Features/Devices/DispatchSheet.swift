@@ -158,7 +158,7 @@ final class DispatchModel {
     func send() async -> Bool {
         guard !isBusy, isOnSourceHost else { return false }
         let entries = entries
-        guard !entries.isEmpty else { return false }
+        guard !entries.isEmpty, !entries.contains(where: { !$0.checksum.isEmpty }) else { return false }
         let dir: String?
         switch saveDirCheck {
         case .invalid: return false
@@ -216,7 +216,8 @@ private struct DispatchForm: View {
         let target = model.target
         let saveDirInvalid: Bool = if case .invalid = model.saveDirCheck { true } else { false }
         let onSourceHost = model.isOnSourceHost
-        let canSend = onSourceHost && !entries.isEmpty && !saveDirInvalid && !readOnly && !model.isBusy
+        let hasChecksum = entries.contains { !$0.checksum.isEmpty }
+        let canSend = onSourceHost && !entries.isEmpty && !hasChecksum && !saveDirInvalid && !readOnly && !model.isBusy
         NavigationStack {
             Form {
                 if !onSourceHost {
@@ -254,6 +255,9 @@ private struct DispatchForm: View {
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets())
                     }
+                }
+                if hasChecksum {
+                    Banner(text: L("captureRoutingContextRequired"), tone: .warning, slim: true)
                 }
                 if let failure = model.failure {
                     Section {

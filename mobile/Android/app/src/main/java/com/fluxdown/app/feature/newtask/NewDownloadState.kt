@@ -221,6 +221,7 @@ internal class NewDownloadState(
 
     fun remoteContextSupported(): Boolean {
         val entries = entries
+        if (entries.any { it.checksum.isNotEmpty() }) return false
         val routed = captureDestinationUrl?.takeIf { url -> entries.any { it.url == url } }?.let { external[it] }
         if (routed != null) {
             val fallbackUserAgent = routed.takeIf { it.browserUserAgentFallback && it.url == primaryUrl }

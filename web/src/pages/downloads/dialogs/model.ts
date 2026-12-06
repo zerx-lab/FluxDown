@@ -184,7 +184,11 @@ export interface ManualInput extends ParsedInput {
 }
 
 /** Expand one decimal range in each manually entered HTTP(S) filename, without rewriting the URL. */
-export function parseManualInput(text: string, literalUrls?: ReadonlySet<string>): ManualInput {
+export function parseManualInput(
+  text: string,
+  literalUrls?: ReadonlySet<string>,
+  captures?: readonly { url: string }[],
+): ManualInput {
   const manualEntries = new Set<UrlEntry>()
   const parsed = parseLines(text, false, manualEntries)
   const entries: UrlEntry[] = []
@@ -198,7 +202,8 @@ export function parseManualInput(text: string, literalUrls?: ReadonlySet<string>
   let firstRangeUrl: string | undefined
   let lastRangeUrl: string | undefined
   for (const item of parsed.entries) {
-    const filename = manualEntries.has(item) && !literalUrls?.has(item.url) && isHttpUrl(item.url)
+    const filename = manualEntries.has(item) && !literalUrls?.has(item.url) && isHttpUrl(item.url) &&
+      !(item.url.includes('[') && captures?.some((capture) => capture.url === item.url))
       ? urlFileSegment(item.url)
       : null
     const range = filename?.match(/^([^[\]]*)\[([0-9]+)-([0-9]+)\]([^[\]]*)$/)
@@ -248,6 +253,12 @@ export function entryToText(item: UrlEntry): string {
 export interface UrlDraft {
   text: string
   literalUrls: ReadonlySet<string>
+}
+
+export function editUrlDraft(draft: UrlDraft, text: string): UrlDraft {
+  if (draft.literalUrls.size === 0) return { ...draft, text }
+  const present = new Set(parseEntries(text, false).map((item) => item.url))
+  return { text, literalUrls: new Set([...draft.literalUrls].filter((url) => present.has(url))) }
 }
 
 /** Only newly inserted entries become literal; a skipped duplicate does not change a manual range. */

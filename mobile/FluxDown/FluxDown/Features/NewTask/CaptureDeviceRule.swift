@@ -128,6 +128,11 @@ nonisolated struct ExternalCapture: Hashable {
         if portable { return true }
         guard hasPortableContext, !hasUnrecognizedFields, targetId == nil,
               !link.contains(where: \.isWhitespace) else { return false }
+        if !link.contains("\\"), let parts = URLComponents(string: link),
+           parts.scheme?.lowercased() == "ftp", parts.host?.isEmpty == false,
+           parts.user == nil, parts.password == nil {
+            return true
+        }
         let prefix: String.CompareOptions = [.anchored, .caseInsensitive]
         return link.range(of: "magnet:?", options: prefix) != nil
             || link.range(of: "ed2k://|", options: prefix) != nil

@@ -737,6 +737,9 @@ fn capture_error(error: CaptureError) -> ApiError {
         {
             ApiError::Internal("download admission uncertain".to_owned())
         }
+        CaptureError::Daemon(data) if data.reason == Some(ErrorReason::DispatchNotDelivered) => {
+            ApiError::CaptureNotSent
+        }
         CaptureError::Daemon(data) => object_error(RpcErrorObject::application(
             "daemon capture create failed",
             data,
@@ -779,6 +782,21 @@ mod tests {
         assert!(matches!(
             capture_error(CaptureError::Daemon(data)),
             ApiError::Internal(_)
+        ));
+    }
+
+    #[test]
+    fn only_explicit_not_delivered_capture_errors_get_the_not_sent_marker() {
+        let unavailable = RpcErrorData::new(ApplicationErrorCode::Unavailable, true);
+        assert!(matches!(
+            capture_error(CaptureError::Daemon(unavailable.clone())),
+            ApiError::Unavailable
+        ));
+        assert!(matches!(
+            capture_error(CaptureError::Daemon(
+                unavailable.with_reason(ErrorReason::DispatchNotDelivered)
+            )),
+            ApiError::CaptureNotSent
         ));
     }
 

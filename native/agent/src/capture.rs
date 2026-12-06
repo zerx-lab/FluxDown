@@ -38,7 +38,7 @@ const LAST_SAVE_DIR_PREF: &str = "download.last_save_dir";
 
 /// 确认事务的结局，供浏览器扩展判断被拒 / 失败后的回退。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CaptureOutcome {
+pub(crate) enum CaptureOutcome {
     Accepted,
     Rejected,
     Failed,
@@ -77,10 +77,13 @@ fn create_not_delivered(error: &DaemonCallFailure) -> bool {
 
 fn create_error(error: DaemonCallFailure, already_created: bool) -> CaptureError {
     let uncertain = already_created || !create_not_delivered(&error);
+    let not_sent = matches!(&error, DaemonCallFailure::NotSent(_));
     let mut data = error.into_data();
     if uncertain {
         data.reason = Some(ErrorReason::DispatchDeliveryUncertain);
         data.retryable = false;
+    } else if not_sent {
+        data.reason = Some(ErrorReason::DispatchNotDelivered);
     }
     CaptureError::Daemon(data)
 }
@@ -873,13 +876,7 @@ impl CaptureService {
             .map(|transaction| transaction.request)
     }
 
-    /// 离线任务建成记 `accepted`，否则记 `failed`（浏览器扩展据此回退到浏览器下载）。
-    pub(crate) fn settle_offline(&self, transaction_id: &str, created: bool) {
-        let outcome = if created {
-            CaptureOutcome::Accepted
-        } else {
-            CaptureOutcome::Failed
-        };
+    pub(crate) fn settle_offline(&self, transaction_id: &str, outcome: CaptureOutcome) {
         self.record_outcome(transaction_id, outcome);
     }
 }
@@ -1358,8 +1355,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        CaptureError, CaptureOrigin, CaptureService, CategoryPlan, DownloadRequest, ExternalPolicy,
-        SILENT_DOWNLOAD_PREF, captured_create_request, into_preview_request,
+        CaptureError, CaptureOrigin, CaptureOutcome, CaptureService, CategoryPlan, DownloadRequest,
+        ExternalPolicy, SILENT_DOWNLOAD_PREF, captured_create_request, into_preview_request,
         merge_confirmed_request, merge_group_request, pending_capture_dto, split_batch,
     };
 
@@ -1383,6 +1380,20 @@ mod tests {
             events.clone(),
         );
         Arc::new(CaptureService::new(daemon, events, shell))
+    }
+
+    #[tokio::test]
+    async fn disconnected_silent_capture_is_explicitly_not_delivered() {
+        let capture = service(json!({ "download.silent_download": true }));
+        let error = capture
+            .submit(get_capture(), CaptureOrigin::External)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CaptureError::Daemon(data)
+                if data.reason == Some(fluxdown_protocol::ErrorReason::DispatchNotDelivered)
+        ));
     }
 
     #[tokio::test]
@@ -1906,8 +1917,13 @@ mod tests {
         assert!(capture.list().await.is_empty());
         // 出队后、云端往返结束前：扩展仍看到 pending，不会把它当作结束。
         assert_eq!(status(capture.clone(), id.clone()).await, "pending");
-        capture.settle_offline(&id, false);
+        capture.settle_offline(&id, CaptureOutcome::Failed);
         assert_eq!(status(capture.clone(), id.clone()).await, "failed");
+
+        let id = queued_capture(&capture, get_capture()).await;
+        capture.take_for_offline(&id).await.expect("take");
+        capture.settle_offline(&id, CaptureOutcome::Uncertain);
+        assert_eq!(status(capture.clone(), id).await, "uncertain");
 
         let id = queued_capture(&capture, get_capture()).await;
         capture

@@ -8,9 +8,11 @@ export async function sendNmhBatch<T>(
 ): Promise<ApiResponse> {
   const receipts: CaptureReceipt[] = [];
   let sentItems = 0;
+  let deliveryUncertain: true | undefined;
   for (let sentChunks = 0; sentChunks < chunks.length; sentChunks++) {
     const chunk = chunks[sentChunks];
     const result = await send(chunk);
+    deliveryUncertain ||= result.deliveryUncertain;
     for (const receipt of captureReceiptsOf(result.data)) {
       if (receipt.itemIndex < chunk.length) {
         receipts.push({ id: receipt.id, itemIndex: sentItems + receipt.itemIndex });
@@ -21,6 +23,7 @@ export async function sendNmhBatch<T>(
       if (sentChunks > 0 || receipts.length > 0) {
         return {
           ...result,
+          ...(deliveryUncertain ? { deliveryUncertain } : {}),
           message: `partial batch: ${sentChunks}/${chunks.length} chunks sent, then: ${result.message}`,
           data: captureReceiptData(receipts),
         };
@@ -34,5 +37,10 @@ export async function sendNmhBatch<T>(
     }
     sentItems += chunk.length;
   }
-  return { success: true, message: `${sentItems} items sent`, data: captureReceiptData(receipts) };
+  return {
+    success: true,
+    ...(deliveryUncertain ? { deliveryUncertain } : {}),
+    message: `${sentItems} items sent`,
+    data: captureReceiptData(receipts),
+  };
 }

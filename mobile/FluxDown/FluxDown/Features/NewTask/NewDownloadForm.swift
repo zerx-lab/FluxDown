@@ -120,9 +120,12 @@ final class NewDownloadForm {
         return entries.contains { $0.url == capture.link }
     }
 
-    var captureBlocksRemote: Bool {
-        guard let capture, entries.contains(where: { $0.url == capture.link }) else { return false }
-        return !capture.canDispatchManually || !advanced.modified(single: entries.count == 1, singleHttp: true).isEmpty
+    var blocksRemoteDispatch: Bool {
+        let list = entries
+        if list.contains(where: { !$0.checksum.isEmpty }) { return true }
+        if list.count == 1, !advanced.checksumHex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        guard let capture, list.contains(where: { $0.url == capture.link }) else { return false }
+        return !capture.canDispatchManually || !advanced.modified(single: list.count == 1, singleHttp: true).isEmpty
     }
     /// 远端保存目录（与 `saveDir` 各自保留，来回切换目标不互相覆盖）；空 = 目标设备默认目录。
     var remoteSaveDir = ""
@@ -167,13 +170,27 @@ final class NewDownloadForm {
         }
     }
 
-    var manualFilename: String? {
+    private var manualFilename: String? {
         guard let name = renameDraft?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
         return name
     }
 
+    private func explicitFilename(for entry: UrlEntry, single: Bool) -> String {
+        if single, let manualFilename { return manualFilename }
+        if let capture, capture.link == entry.url {
+            let name = capture.fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty { return name }
+        }
+        return entry.fileName
+    }
+
+    func displayFilename(for entry: UrlEntry, single: Bool) -> String {
+        let name = explicitFilename(for: entry, single: single)
+        return name.isEmpty ? inferName(entry) : name
+    }
+
     func filenameText(for entry: UrlEntry) -> String {
-        renameDraft ?? inferName(entry)
+        renameDraft ?? displayFilename(for: entry, single: true)
     }
 
     func editFilename(_ text: String, for entry: UrlEntry) {
@@ -198,14 +215,16 @@ final class NewDownloadForm {
 
     /// 分类预测的输入签名（第一条链接的文件名 + 链接）；变化时重新预测并按「自动」规则跟随目录。
     var categoryPredictionKey: String {
-        guard let first = entries.first else { return "" }
-        return SaveDirCategoryState.predictionName(rename: renameDraft ?? "", entryFileName: first.fileName) + "\n" + first.url
+        let list = entries
+        guard let first = list.first else { return "" }
+        return explicitFilename(for: first, single: list.count == 1) + "\n" + first.url
     }
 
     /// 预测第一条链接命中的分类目录（Rust `route_save_dir`，与建任务时同一套匹配）。
     private func predictCategoryDir(session: any HostSession) -> String? {
-        guard let first = entries.first else { return nil }
-        let name = SaveDirCategoryState.predictionName(rename: renameDraft ?? "", entryFileName: first.fileName)
+        let list = entries
+        guard let first = list.first else { return nil }
+        let name = explicitFilename(for: first, single: list.count == 1)
         return session.categorySaveDir(fileName: name, url: first.url)
     }
 
@@ -263,10 +282,8 @@ final class NewDownloadForm {
     /// 只带链接 / 文件名，线程、队列与高级选项只对当前主机有意义，不随下发。
     func dispatchItems() -> [DispatchItem] {
         let list = entries
-        let renamed = list.count == 1 ? manualFilename : nil
         return list.map { entry in
-            let capturedName = capture?.link == entry.url ? capture?.fileName : nil
-            let name = renamed ?? capturedName.flatMap { $0.isEmpty ? nil : $0 } ?? entry.fileName
+            let name = explicitFilename(for: entry, single: list.count == 1)
             return DispatchItem(entry: entry, fileName: name.isEmpty ? nil : name)
         }
     }
@@ -298,14 +315,12 @@ final class NewDownloadForm {
         let headers = adv.headerMap()
         let panelChecksum = single ? checksumSpec(algorithm: adv.checksumAlgo, hash: adv.checksumHex) : ""
         let authOk = single && Self.isHttpLike(list[0].url)
-        let renamed = single ? manualFilename : nil
         let threadsOk = Self.threadsApplicable(list)
         return list.map { e in
             let external = capture.flatMap { $0.link == e.url ? $0 : nil }
-            let capturedName = (external?.fileName).flatMap { $0.isEmpty ? nil : $0 }
             return CreateTaskRequest(
                 url: e.url,
-                fileName: renamed ?? capturedName ?? e.fileName,
+                fileName: explicitFilename(for: e, single: single),
                 saveDir: saveDir.trimmingCharacters(in: .whitespacesAndNewlines),
                 segments: threadsOk ? Int32(segments) : 0,
                 queueId: queue,
@@ -326,21 +341,22 @@ final class NewDownloadForm {
     }
 
     #if FULL_FLAVOR
-    /// 清单（任务组）的组级选项：沿用表单里的线程 / Cookie / UA / 代理 / 请求头 / TLS 设置。
-    func manifestBase(queue: String, manualProxy: String) -> ManifestBaseOptions {
-        let adv = advanced
+    func manifestBase(for request: CreateTaskRequest) -> ManifestBaseOptions? {
+        // Group creation cannot carry task-level verification or HTTP authentication.
+        guard request.checksum.isEmpty, request.httpUser.isEmpty, request.httpPassword.isEmpty,
+              !request.saveSiteAuth else { return nil }
         return ManifestBaseOptions(
-            saveDir: saveDir.trimmingCharacters(in: .whitespacesAndNewlines),
-            offeredSaveDir: categoryState.offeredSaveDir(dir: saveDir, initial: initialSaveDir),
+            saveDir: request.saveDir,
+            offeredSaveDir: request.offeredSaveDir,
             categoryMode: categoryState.mode,
-            queueId: queue,
-            segments: Int32(segments),
-            cookies: adv.cookie.trimmingCharacters(in: .whitespacesAndNewlines),
-            referrer: adv.referrer.trimmingCharacters(in: .whitespacesAndNewlines),
-            userAgent: adv.userAgent.trimmingCharacters(in: .whitespacesAndNewlines),
-            proxyUrl: adv.proxyChoice.wire(manualUrl: manualProxy, customUrl: adv.proxyCustom),
-            headers: adv.headerMap(),
-            ignoreTls: adv.ignoreTls
+            queueId: request.queueId,
+            segments: request.segments,
+            cookies: request.cookies,
+            referrer: request.referrer,
+            userAgent: request.userAgent,
+            proxyUrl: request.proxyUrl,
+            headers: request.headers,
+            ignoreTls: request.ignoreTlsErrors
         )
     }
     #endif
