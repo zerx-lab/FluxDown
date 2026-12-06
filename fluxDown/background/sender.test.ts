@@ -43,7 +43,7 @@ mock.module("./tasks", () => ({ maybeArmTaskPollForChannel: () => {} }));
 // 必须先 mock 再加载被测模块（与 host-page-scripts.test.ts 同一约定），故此处动态导入。
 const { sendToFluxDown } = await import("./sender");
 const { extractAuthFromCache, requestHeaderCache, requestRecordCache } = await import("./request-cache");
-const { recordCapturedRequest } = await import("./request-record");
+const { carryAcrossRedirect, recordCapturedRequest } = await import("./request-record");
 
 // 去重状态是模块级的（3s 窗口），每个用例用独立 URL 隔离。
 let seq = 0;
@@ -129,22 +129,36 @@ test("request header cache prefers the exact URL and restricts cross-origin fall
   await sendToFluxDown({ url, originalUrl: otherOrigin });
   await sendToFluxDown({ url, originalUrl: sameOrigin });
   cacheHeaders(url, "final");
-  cacheHeaders(otherOrigin, "other");
-  await sendToFluxDown({ url, originalUrl: otherOrigin });
+  cacheHeaders(sameOrigin, "same");
+  await sendToFluxDown({ url, originalUrl: sameOrigin });
 
   expect(dispatched[0].cookies).toBe("");
-  expect(dispatched[0].headers).toEqual({
-    aCcEpT: "application/other",
-    "Accept-Language": "en",
-    "Sec-Fetch-Mode": "navigate",
-    "User-Agent": navigator.userAgent,
-  });
+  expect(dispatched[0].headers).toEqual({ "User-Agent": navigator.userAgent });
   expect(dispatched[1].cookies).toBe("session=same");
   expect(dispatched[1].headers?.Authorization).toBe("Bearer same");
   expect(dispatched[1].headers?.["X-Session"]).toBe("same");
   expect(dispatched[2].cookies).toBe("session=final");
   expect(dispatched[2].headers?.Authorization).toBe("Bearer final");
   expect(dispatched[2].headers?.aCcEpT).toBe("application/final");
+});
+
+test.each([307, 308])("%i 回放保留终点 POST 正文，不回退到同源首跳凭据", async (status) => {
+  const source = new URL("/start", url).href;
+  const body = form("redirected");
+  const now = Date.now();
+  recordCapturedRequest(requestRecordCache, source, "POST", body, now);
+  carryAcrossRedirect(requestRecordCache, source, url, status, now);
+  requestHeaderCache.set(source, {
+    cookies: "session=first",
+    headers: { Authorization: "Bearer first", "X-Session": "first" },
+    ts: now,
+    navigationPreload: false,
+  });
+
+  await sendToFluxDown({ url, originalUrl: source, origin: "intercept" });
+
+  expect(dispatched[0]).toMatchObject({ url, method: "POST", body, cookies: "" });
+  expect(dispatched[0].headers).toEqual({ "User-Agent": navigator.userAgent });
 });
 
 test("an empty exact cache record still wins, and an invalid or non-HTTP(S) hop cannot supply fallback", () => {
