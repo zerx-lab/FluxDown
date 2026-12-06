@@ -5,7 +5,7 @@ import { RpcError, useAgent, useConfigValue } from '../../../../lib/rpc'
 import { rpcErrorText } from '../../../../lib/rpcErrorText'
 import { editSiteUserAgentRules, parseSiteUserAgentRules, SITE_USER_AGENT_RULES_KEY } from '../../../../lib/siteUserAgentRules'
 import type { SiteUserAgentRule } from '../../../../lib/siteUserAgentRules'
-import { Badge, Button, ConfirmFooter, Dialog, FieldError, FormField, Icon, Input, Switch, toast } from '../../../../ui'
+import { Badge, Button, ConfirmFooter, Dialog, FieldError, FormField, Icon, Input, Switch, confirmDialog, toast } from '../../../../ui'
 import { daemonSyncKey, optionalText, SettingsRow, setDaemon, useDaemonValue, useSettingsReadOnly } from '../../kit'
 import { UserAgentPresetControl } from '../../../userAgent/UserAgentPresetControl'
 
@@ -85,10 +85,18 @@ export function SiteUserAgentRulesRow() {
     list.splice(index + delta, 0, rule)
     return list
   })
-  const remove = (index: number) => changeList((list) => {
-    list.splice(index, 1)
-    return list
-  })
+  const remove = async (index: number) => {
+    const rule = rules?.[index]
+    if (!rule || disabled) return
+    const confirmed = await confirmDialog({
+      title: t('delete'), description: rule.domain, intent: 'destructive', okLabel: t('delete'),
+    })
+    if (!confirmed) return
+    await changeList((list) => {
+      list.splice(index, 1)
+      return list
+    })
+  }
 
   const rowKeys = new Map<string, number>()
   const closeEditor = () => { if (!busy) setEditor(null) }
@@ -107,9 +115,11 @@ export function SiteUserAgentRulesRow() {
                 <li key={`${identity}:${occurrence}`} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-hairline px-2 py-1.5">
                   <Badge className="shrink-0 font-mono tabular-nums">{index + 1}</Badge>
                   <div className="min-w-0 flex-1 basis-32">
-                    <div className="truncate text-sm" title={rule.domain}>{rule.domain}</div>
+                    <div className="flex min-w-0 items-baseline gap-1.5 text-sm">
+                      <span className="truncate" title={rule.domain}>{rule.domain}</span>
+                      {rule.includeSubdomains ? <span className="shrink-0 text-xs text-muted-foreground">· {t('siteUserAgentSubdomains')}</span> : null}
+                    </div>
                     <div className="truncate whitespace-pre font-mono text-xs text-muted-foreground" title={rule.userAgent}>{rule.userAgent}</div>
-                    {rule.includeSubdomains ? <div className="text-xs text-muted-foreground">{t('siteUserAgentSubdomains')}</div> : null}
                   </div>
                   <div className="flex flex-wrap items-center gap-1">
                     <Button variant="ghost" iconOnly aria-label={t('siteUserAgentMoveUp')} title={t('siteUserAgentMoveUp')} disabled={disabled || index === 0} onClick={() => void move(index, -1)}>
@@ -118,7 +128,7 @@ export function SiteUserAgentRulesRow() {
                     <Button variant="ghost" iconOnly aria-label={t('siteUserAgentMoveDown')} title={t('siteUserAgentMoveDown')} disabled={disabled || index === rules.length - 1} onClick={() => void move(index, 1)}>
                       <Icon icon={ArrowDown} size="md" />
                     </Button>
-                    <Button variant="outline" disabled={disabled} onClick={() => openEditor(index)}>{t('siteUserAgentEdit')}</Button>
+                    <Button variant="ghost" aria-label={t('siteUserAgentEdit')} disabled={disabled} onClick={() => openEditor(index)}>{t('menuEdit')}</Button>
                     <Button variant="ghost" className="text-destructive" disabled={disabled} onClick={() => void remove(index)}>{t('delete')}</Button>
                   </div>
                 </li>
@@ -127,7 +137,7 @@ export function SiteUserAgentRulesRow() {
           </ol>
         ) : null}
         <div className="flex justify-end">
-          <Button variant="outline" disabled={disabled || !rules || rules.length >= MAX_SITE_USER_AGENT_RULES} onClick={() => openEditor(null)}>{t('siteUserAgentAdd')}</Button>
+          <Button variant="primary" disabled={disabled || !rules || rules.length >= MAX_SITE_USER_AGENT_RULES} onClick={() => openEditor(null)}>{t('siteUserAgentAdd')}</Button>
         </div>
       </div>
       {editor ? (
