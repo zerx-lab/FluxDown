@@ -85,6 +85,17 @@ impl DeviceEntry {
         }
     }
 
+    pub(crate) fn matches_target(&self, target: &DispatchTarget) -> bool {
+        match target {
+            DispatchTarget::Local => false,
+            DispatchTarget::Cloud(id) => self.kind == DeviceKind::Cloud && self.id == *id,
+            DispatchTarget::Paired(fingerprint) => {
+                (self.kind == DeviceKind::Paired && self.id == *fingerprint)
+                    || self.link_fingerprint.as_deref() == Some(fingerprint.as_str())
+            }
+        }
+    }
+
     /// 实际下发路由：挂接直连且直连在线时走局域网直连（一次性投递），否则按条目本身
     /// （云条目走云端，独立直连条目走直连）。
     #[must_use]
@@ -230,15 +241,10 @@ pub(crate) fn resolve_target(
 ) -> Option<DispatchTarget> {
     match &target {
         DispatchTarget::Local => Some(target),
-        DispatchTarget::Cloud(id) => entries
+        _ => entries
             .iter()
-            .any(|entry| entry.kind == DeviceKind::Cloud && entry.id == *id)
-            .then_some(target),
-        DispatchTarget::Paired(fingerprint) => entries.iter().find_map(|entry| {
-            let standalone = entry.kind == DeviceKind::Paired && entry.id == *fingerprint;
-            let attached = entry.link_fingerprint.as_deref() == Some(fingerprint.as_str());
-            (standalone || attached).then(|| entry.target())
-        }),
+            .find(|entry| entry.matches_target(&target))
+            .map(DeviceEntry::target),
     }
 }
 

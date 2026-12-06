@@ -388,8 +388,9 @@ pub struct NewDownloadView {
     ranges: UrlRangeExpansion,
     /// 可能被误识别成模板的外部链接（捕获、TXT 或拖入），只按字面提交。
     literal_urls: HashSet<String>,
-    /// 尚未确认 / 忽略的外部捕获；按 URL 与链接行对应。
+    /// 按 URL 与链接行对应的外部捕获，包括 agent 已不再等待确认、但链接行仍在的事务。
     captures: Vec<PendingCaptureDto>,
+    stale_capture_ids: HashSet<String>,
     routed_remote: Option<RoutedRemoteSubmission>,
     save_dir: Entity<InputState>,
     use_subfolder: bool,
@@ -549,6 +550,7 @@ impl NewDownloadView {
             ranges: UrlRangeExpansion::default(),
             literal_urls,
             captures: Vec::new(),
+            stale_capture_ids: HashSet::new(),
             routed_remote: None,
             save_dir,
             use_subfolder: false,
@@ -772,7 +774,15 @@ impl NewDownloadView {
         let parsed = parse_manual_input(&value, &self.literal_urls);
         self.entries = parsed.entries;
         self.ranges = parsed.ranges;
+        // An oversized range clears the parsed entries, not the underlying draft rows.
+        if !self.ranges.limit_exceeded && !self.stale_capture_ids.is_empty() {
+            self.captures.retain(|capture| {
+                self.entries.iter().any(|entry| entry.url == capture.url)
+                    || !self.stale_capture_ids.remove(&capture.transaction_id)
+            });
+        }
         if self.routed_remote.is_none()
+            && !self.ranges.limit_exceeded
             && let Some((inferred, previous)) = &self.inferred_capture_target
             && !self.entries.iter().any(|entry| {
                 self.capture_for(&entry.url)
@@ -821,7 +831,7 @@ impl NewDownloadView {
         {
             let previous = self.inferred_capture_target.take()
                 .map_or_else(|| self.target.clone(), |(_, previous)| previous);
-            self.target = resolve_target(target.clone(), &self.context.targets).unwrap_or_else(|| target.clone());
+            self.target = target.clone();
             self.inferred_capture_target = Some((target, previous));
             self.refresh_remote_placeholder(window, cx);
         }
@@ -884,21 +894,34 @@ impl NewDownloadView {
         self.refresh_entries(window, cx);
     }
 
-    /// 只保留 agent 仍在等待确认的捕获（其余已在别处处理 / agent 重启丢失）；对应链接行
-    /// 保留为普通链接。
+    /// 用 agent 的待确认列表标记已失效的事务；链接行删掉前保留其原事务，禁止普通提交。
     pub fn retain_captures(
         &mut self,
         pending: &[PendingCaptureDto],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let before = self.captures.len();
+        let mut changed = false;
         self.captures.retain(|capture| {
-            pending
-                .iter()
-                .any(|pending| pending.transaction_id == capture.transaction_id)
+            let id = &capture.transaction_id;
+            if pending.iter().any(|item| item.transaction_id == *id) {
+                changed |= self.stale_capture_ids.remove(id);
+                true
+            } else if self.ranges.limit_exceeded
+                || self.entries.iter().any(|entry| entry.url == capture.url)
+            {
+                if !self.stale_capture_ids.contains(id) {
+                    self.stale_capture_ids.insert(id.clone());
+                    changed = true;
+                }
+                true
+            } else {
+                self.stale_capture_ids.remove(id);
+                changed = true;
+                false
+            }
         });
-        if self.captures.len() != before && self.routed_remote.is_none() {
+        if changed && self.routed_remote.is_none() {
             self.refresh_entries(window, cx);
         }
     }
@@ -907,7 +930,19 @@ impl NewDownloadView {
         self.captures.iter().find(|capture| capture.url == url)
     }
 
+    fn unavailable_capture(&self) -> Option<&PendingCaptureDto> {
+        if self.stale_capture_ids.is_empty() {
+            return None;
+        }
+        self.captures
+            .iter()
+            .find(|capture| self.stale_capture_ids.contains(&capture.transaction_id))
+    }
+
     fn has_routed_entries(&self) -> bool {
+        if self.ranges.limit_exceeded {
+            return self.captures.iter().any(routed_capture);
+        }
         self.entries
             .iter()
             .any(|entry| self.capture_for(&entry.url).is_some_and(routed_capture))
@@ -1092,7 +1127,7 @@ impl NewDownloadView {
                 .context
                 .targets
                 .iter()
-                .find(|entry| entry.target() == *target),
+                .find(|entry| entry.matches_target(target)),
         }
     }
 
@@ -1122,12 +1157,15 @@ impl NewDownloadView {
             || self.manifest.is_some()
             || self.entries.is_empty()
             || self.ranges.limit_exceeded
-            || self.needs_capture_target_override()
+            || self.unavailable_capture().is_some()
         {
             return false;
         }
         if self.offline {
             return self.offline_available() && self.offline_unsupported_count() == 0;
+        }
+        if self.needs_capture_target_override() {
+            return false;
         }
         if self.target != DispatchTarget::Local && self.target_entry().is_none() {
             return false;
@@ -1161,8 +1199,8 @@ impl NewDownloadView {
                 && self.entries.iter().all(|item| self.capture_for(&item.url).is_none_or(|capture| {
                     capture.routing_error.as_deref() != Some("captureRoutingContextRequired")
                         && (self.target_edited || capture.suggested_target.as_deref().is_none_or(|raw| {
-                            DispatchTarget::from_pref(raw).and_then(|target| resolve_target(target, &self.context.targets)).as_ref()
-                                == Some(&entry.target())
+                            DispatchTarget::from_pref(raw)
+                                .is_some_and(|target| entry.matches_target(&target))
                         }))
                 })),
             None => !self.save_dir.read(cx).value().trim().is_empty(),
@@ -1192,7 +1230,7 @@ impl NewDownloadView {
                 .context
                 .targets
                 .iter()
-                .any(|entry| entry.target() == target)
+                .any(|entry| entry.matches_target(&target))
         {
             return;
         }
@@ -1240,10 +1278,7 @@ impl NewDownloadView {
             return;
         }
         self.context.targets = targets;
-        if let Some((inferred, _)) = &self.inferred_capture_target {
-            self.target = resolve_target(inferred.clone(), &self.context.targets)
-                .unwrap_or_else(|| inferred.clone());
-        } else if self.target != DispatchTarget::Local
+        if self.target != DispatchTarget::Local
             && self.target_entry().is_none()
             && self.routed_remote.is_none()
             && !self.has_routed_entries()
@@ -1768,12 +1803,7 @@ impl NewDownloadView {
                     if !routed_ids.insert(capture.transaction_id.clone()) {
                         return false;
                     }
-                    let target = if self.inferred_capture_target.is_some() {
-                        capture.suggested_target.clone().unwrap_or_else(|| entry.target().to_pref())
-                    } else {
-                        entry.target().to_pref()
-                    };
-                    item.capture_route = Some((capture.transaction_id.clone(), target));
+                    item.capture_route = Some((capture.transaction_id.clone(), self.target.to_pref()));
                 } else {
                     captures.push(self.captures.remove(index).transaction_id);
                 }
@@ -1787,14 +1817,17 @@ impl NewDownloadView {
             });
             cx.notify();
         }
-        // 挂接直连且在线 → 局域网直连（一次性投递），否则云端 / 独立直连按条目本身。
-        let route = entry.route();
+        // A selected fingerprint remains a paired route even when its roster row is merged.
+        let route = match &self.target {
+            DispatchTarget::Paired(_) => self.target.clone(),
+            _ => entry.route(),
+        };
+        let target_offline = matches!(route, DispatchTarget::Cloud(_)) && entry.online == Some(false);
         (self.on_submit)(
             NewDownloadSubmission::Remote(RemoteSubmission {
-                target: route.clone(),
+                target: route,
                 device_label: entry.label.clone(),
-                target_offline: matches!(route, DispatchTarget::Cloud(_))
-                    && entry.online == Some(false),
+                target_offline,
                 items,
                 save_dir,
                 captures,
@@ -1819,8 +1852,14 @@ impl NewDownloadView {
             return false;
         };
         self.captures.retain(|capture| {
-            !attempt.capture_ids.contains(&capture.transaction_id)
-                || refused.contains(&capture.transaction_id)
+            if attempt.capture_ids.contains(&capture.transaction_id)
+                && !refused.contains(&capture.transaction_id)
+            {
+                self.stale_capture_ids.remove(&capture.transaction_id);
+                false
+            } else {
+                true
+            }
         });
         let keep_entry = |entry: &UrlEntry| {
             !attempt.urls.contains(&entry.url)
@@ -2298,6 +2337,15 @@ impl NewDownloadView {
                 self.offline && count > 0 && self.offline_unsupported_count() > 0,
                 |this| this.child(field_error(self.strings.offline_unsupported.clone(), cx)),
             )
+            .children(self.unavailable_capture().map(|capture| {
+                field_error(
+                    SharedString::from(self.translator.read(cx).text_with(
+                        "downloadCaptureUnavailable",
+                        &[("url", &capture.url)],
+                    )),
+                    cx,
+                )
+            }))
             // 单条链接的重复提示在文件卡片里。
             .children(
                 (count > 1)
@@ -2363,7 +2411,7 @@ impl NewDownloadView {
                 .child(field_hint(self.strings.download_to.clone(), cx).flex_none())
                 .child(Self::pick_menu(
                     button,
-                    self.target.clone(),
+                    self.target_entry().map_or_else(|| self.target.clone(), DeviceEntry::target),
                     options,
                     |this, target, window, cx| this.set_target(target, window, cx),
                     cx,

@@ -36,6 +36,7 @@ nonisolated struct ExternalCapture: Hashable {
     var autoStart: Bool?
     private(set) var unsupported = false
     private var hasUnrecognizedFields = false
+    private var ignoresUnrecognizedFieldsForReview = false
     var targetId: String?
     var requiresTargetChoice = false
 
@@ -83,7 +84,7 @@ nonisolated struct ExternalCapture: Hashable {
         }
     }
 
-    var requiresContextReview: Bool { unsupported || hasUnrecognizedFields }
+    var requiresContextReview: Bool { unsupported || (hasUnrecognizedFields && !ignoresUnrecognizedFieldsForReview) }
 
     /// An offline cloud device can receive queued work; an unknown or offline direct peer cannot be auto-selected.
     func automaticTarget(_ target: DispatchTarget?, silent: Bool) -> DispatchTarget? {
@@ -102,7 +103,7 @@ nonisolated struct ExternalCapture: Hashable {
         // Unrecognized metadata was ignored before suffix routing. Request-changing fields
         // that cannot be replayed still need review, even when no rule matches.
         var capture = self
-        capture.hasUnrecognizedFields = false
+        capture.ignoresUnrecognizedFieldsForReview = true
         return capture
     }
 
@@ -114,10 +115,23 @@ nonisolated struct ExternalCapture: Hashable {
         return parts
     }
 
+    private var hasPortableContext: Bool {
+        cookies.isEmpty && referrer.isEmpty && headers.isEmpty && !requiresContextReview && saveDir.isEmpty
+    }
+
     var portable: Bool {
         guard let parts = http else { return false }
-        return parts.user == nil && parts.password == nil && cookies.isEmpty && referrer.isEmpty
-            && headers.isEmpty && !requiresContextReview && saveDir.isEmpty
+        return parts.user == nil && parts.password == nil && hasPortableContext
+    }
+
+    var canDispatchManually: Bool {
+        if portable { return true }
+        guard hasPortableContext, !hasUnrecognizedFields, targetId == nil,
+              !link.contains(where: \.isWhitespace) else { return false }
+        let prefix: String.CompareOptions = [.anchored, .caseInsensitive]
+        return link.range(of: "magnet:?", options: prefix) != nil
+            || link.range(of: "ed2k://|", options: prefix) != nil
+            || link.range(of: "ed2k://%7C", options: prefix) != nil
     }
 
     func route(_ wire: String) -> String? {

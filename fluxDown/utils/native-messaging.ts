@@ -21,18 +21,18 @@
  */
 
 import { browser } from "wxt/browser";
+import { captureReceiptData, captureReceiptsOf, type CaptureReceipt } from "./capture-receipts";
 import { recordConnectionDiagnostic } from "./connection-diagnostics";
 import type { NmhPortLike } from "./nmh-dedicated";
 import { createSharedChannel } from "./nmh-shared";
+import { sendNmhBatch } from "./nmh-download-batch";
 
 export const NMH_NAME = "com.fluxdown.nmh";
 
 // 每请求超时时间（NMH 启动 App 最多需要 ~7.5s，预留充足余量）
 const REQUEST_TIMEOUT_MS = 12000;
 
-// 熔断确认 ping 的短超时：仅用于探测 App 是否"当下可达"（liveness），
-// 无需等待 App 冷启动——下载发送阶段已用 12s×2 给过 App 充足的拉起窗口。
-// 用短超时避免回退前再额外阻塞 ~24s（review round2 发现 #3/#5 的 ~48s 卡顿）。
+// 可用性探测的短超时，不用于判断先前的建任务请求是否送达。
 const PING_TIMEOUT_MS = 4000;
 
 // 任务面板轮询超时：不走 sendWithRetry（失败即视为"未连接"，由 popup/alarm
@@ -82,6 +82,11 @@ export interface DownloadRequest {
   saveDir?: string;
 }
 
+export interface RemoteCaptureTarget {
+  remoteUrl: string;
+  manualServerId?: string;
+}
+
 export interface ApiResponse {
   success: boolean;
   message?: string;
@@ -92,6 +97,10 @@ export interface ApiResponse {
    * 直接调用 native-messaging/remote-server 时不设置。
    */
   channel?: "local" | "remote";
+  /** Capture status is polled against the same server that admitted the request. */
+  captureTarget?: RemoteCaptureTarget;
+  /** The request may already have been admitted. Never replay automatically. */
+  deliveryUncertain?: true;
   /**
    * action:"tasks" 响应携带的任务列表（仅 "tasks" action 使用，其余 action 不设置）。
    */
@@ -169,12 +178,17 @@ async function sendMessage(
   timeoutMs: number = REQUEST_TIMEOUT_MS,
 ): Promise<ApiResponse> {
   const reply = await shared.send(action, payload, timeoutMs);
+  const malformedDownload =
+    (action === "download" || action === "batch_download") && typeof reply.success !== "boolean";
+  const uncertain = reply.data && typeof reply.data === "object" &&
+    "deliveryStatus" in reply.data && reply.data.deliveryStatus === "uncertain";
   return {
     success: reply.success === true,
     message: typeof reply.message === "string" ? reply.message : undefined,
     taskId: typeof reply.taskId === "string" ? reply.taskId : undefined,
     tasks: Array.isArray(reply.tasks) ? (reply.tasks as TaskBrief[]) : undefined,
     data: reply.data,
+    ...(malformedDownload || uncertain ? { deliveryUncertain: true } as const : {}),
   };
 }
 
@@ -235,6 +249,28 @@ async function sendWithRetry(
   return sendMessage(action, payload, timeoutMs);
 }
 
+async function sendDownloadAction(
+  action: "download" | "batch_download",
+  payload: Record<string, unknown>,
+): Promise<ApiResponse> {
+  let result = await sendMessage(action, payload);
+  if (!result.success && !result.deliveryUncertain && result.message === "postMessage failed") {
+    // The browser never wrote this message. Any failure after a successful write is
+    // ambiguous: probe availability separately, never use it to infer admission.
+    recordConnectionDiagnostic({ event: "native.retry", action, detail: result.message });
+    result = await sendMessage(action, payload);
+  }
+  if (!result.success && (
+    result.message === undefined ||
+    result.message === "port disconnected" ||
+    result.message === "timeout" ||
+    result.message === "app_not_running"
+  )) {
+    return { ...result, deliveryUncertain: true };
+  }
+  return result;
+}
+
 // ──────────────────────────────────────────────────────────────
 // 导出接口（与原 HTTP 版本完全兼容）
 // ──────────────────────────────────────────────────────────────
@@ -252,10 +288,10 @@ function sanitizeReferrer(referrer: string | undefined): string {
 export async function nmhSendDownloadRequest(
   request: DownloadRequest,
 ): Promise<ApiResponse> {
-  return sendWithRetry("download", {
+  return sendDownloadAction("download", {
     ...request,
     referrer: sanitizeReferrer(request.referrer),
-  } as Record<string, any>);
+  });
 }
 
 // NMH/hub 两端对单帧强制 1MB 上限；留给 action/msg_id 等帧头开销及安全冗余，
@@ -358,6 +394,19 @@ async function nmhSendBatchDownloadLegacy(
     (r) => r.status === "fulfilled" && r.value.success,
   ).length;
   const failed = results.length - succeeded;
+  const receipts: CaptureReceipt[] = [];
+  let deliveryUncertain: true | undefined;
+  results.forEach((result, itemIndex) => {
+    if (result.status !== "fulfilled") {
+      deliveryUncertain = true;
+      return;
+    }
+    if (result.value.deliveryUncertain) deliveryUncertain = true;
+    for (const receipt of captureReceiptsOf(result.value.data)) {
+      if (receipt.itemIndex === 0) receipts.push({ id: receipt.id, itemIndex });
+    }
+  });
+  const data = captureReceiptData(receipts);
 
   if (succeeded === 0) {
     const firstError = results.find(
@@ -371,11 +420,13 @@ async function nmhSendBatchDownloadLegacy(
         : firstError?.status === "rejected"
           ? String(firstError.reason)
           : "All items failed";
-    return { success: false, message: `Batch failed: ${message}` };
+    return { success: false, message: `Batch failed: ${message}`, data, deliveryUncertain };
   }
 
   return {
     success: true,
+    data,
+    deliveryUncertain,
     message:
       failed > 0
         ? `${succeeded}/${results.length} items sent (${failed} failed)`
@@ -393,15 +444,8 @@ async function nmhSendBatchDownloadLegacy(
  *
  * 分块：NMH 与 hub 两端都对单帧强制 1MB 上限，因此按条目 JSON 字节数贪心
  * 切块（见 chunkBatchWireItems），单块 ≤ 700KB；典型批量（数十条）落在
- * 一块内。多块时按顺序 sendWithRetry：首块唤起 App 小窗，后续块携带同一
- * 批次的剩余条目，由 App 侧 append 到已打开的窗口，不重复弹窗。
- *
- * Legacy 回退：若某块的失败响应 message 含 "unknown action"，说明连接的是
- * 不认识 batch_download action 的旧版 App——整批切换到
- * nmhSendBatchDownloadLegacy 的逐条 download 循环（保留旧实现原样，包括
- * 其 "x/y items sent (z failed)" 部分成功聚合语义）。其余失败（端口不可达、
- * 超时等）按现有语义直接返回该块的失败 ApiResponse，不做逐条回退——是否
- * 改投远程通道由上层 download-dispatch 决定。
+ * 一块内。多块按序投递；后续失败仍返回此前已入队的回执及原始条目位置。
+ * 仅首块明确回复不支持此动作时，才使用旧版的逐条发送。
  */
 export async function nmhSendBatchDownloadRequest(
   items: BatchDownloadItem[],
@@ -412,36 +456,11 @@ export async function nmhSendBatchDownloadRequest(
 
   const chunks = chunkBatchWireItems(items.map(toBatchWireItem));
 
-  let sentChunks = 0;
-  const transactionIds: string[] = [];
-  for (const chunk of chunks) {
-    const result = await sendWithRetry("batch_download", { items: chunk });
-    if (!result.success) {
-      // 部分成功守卫优先于一切回退：已有分块送达后,无论何种失败都不能
-      // 触发「全量重发」类兜底(legacy 逐条 / 远程改投都会重复已建任务)。
-      if (sentChunks > 0) {
-        return {
-          success: false,
-          message: `partial batch: ${sentChunks}/${chunks.length} chunks sent, then: ${result.message}`,
-        };
-      }
-      if (result.message?.includes("unknown action")) {
-        return nmhSendBatchDownloadLegacy(items);
-      }
-      return result;
-    }
-    sentChunks += 1;
-    const data = result.data;
-    if (data && typeof data === "object" && "transactionIds" in data && Array.isArray(data.transactionIds)) {
-      for (const id of data.transactionIds) if (typeof id === "string") transactionIds.push(id);
-    }
-  }
-
-  return {
-    success: true,
-    message: `${items.length} items sent`,
-    data: transactionIds.length > 0 ? { transactionIds } : undefined,
-  };
+  return sendNmhBatch(
+    chunks,
+    (items) => sendDownloadAction("batch_download", { items }),
+    () => nmhSendBatchDownloadLegacy(items),
+  );
 }
 
 /**

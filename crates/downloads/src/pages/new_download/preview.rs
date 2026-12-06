@@ -81,6 +81,10 @@ impl NewDownloadView {
         let Some((request, transaction_id)) = self.preview_request.take() else {
             return;
         };
+        if self.unavailable_capture().is_some() {
+            cx.notify();
+            return;
+        }
         let manifest = match result {
             Ok(DownloadsResult::Preview(manifest))
                 if manifest.error.is_empty() && !manifest.items.is_empty() =>
@@ -168,6 +172,11 @@ impl NewDownloadView {
         cx: &mut Context<Self>,
     ) {
         if self.manifest.is_none() {
+            return;
+        }
+        if self.unavailable_capture().is_some() {
+            self.manifest = None;
+            cx.notify();
             return;
         }
         self.record_save_dir_history(&request.save_dir, cx);

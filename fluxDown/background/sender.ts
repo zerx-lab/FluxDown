@@ -4,9 +4,9 @@
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { profileFor } from "@/utils/site-profiles";
-import { sendBatchDownloadRequest, sendDownloadRequest, warmupNativeHost, isUnreachableFailure } from "@/utils/download-dispatch";
+import { sendDownloadRequest, warmupNativeHost, isUnreachableFailure } from "@/utils/download-dispatch";
 import type { DispatchTarget } from "@/utils/download-dispatch";
-import type { DownloadRequest } from "@/utils/native-messaging";
+import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
 import { extractCleanFilename } from "@/utils/filename";
 import { t } from "@/utils/i18n";
 import { allowBypass, claimAppDownNotice, markAppDown, markAppUp, probeAppReachable } from "./breaker";
@@ -58,12 +58,12 @@ export interface SendInput {
   downloadId?: number;
 }
 
-export type SendOutcome = SendResult & { data?: unknown };
+export type SendOutcome = SendResult & Pick<ApiResponse, "data" | "captureTarget">;
 
 type SendObserver = (input: SendInput, outcome: SendOutcome) => void;
 const sendObservers: SendObserver[] = [];
 
-/** 订阅「发送成功」事件（capture 跟踪等）。避免 sender 反向依赖上层模块。 */
+/** 订阅发送回执（capture 跟踪等），避免 sender 反向依赖上层模块。 */
 export function addSendObserver(observer: SendObserver): void {
   sendObservers.push(observer);
 }
@@ -224,6 +224,22 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   rejectedSends.delete(url);
   failedPostRecords.delete(url);
   const response = await sendDownloadRequest(request, channel);
+  const outcome: SendOutcome = {
+    success: response.success,
+    channel: response.channel,
+    data: response.data,
+    captureTarget: response.captureTarget,
+    ...(response.message && !response.success ? { message: response.message } : {}),
+    ...(response.deliveryUncertain ? { deliveryUncertain: response.deliveryUncertain } : {}),
+  };
+  if (response.data !== undefined) {
+    for (const observer of sendObservers) observer(input, outcome);
+  }
+  if (response.deliveryUncertain) {
+    notify(t("notify.deliveryUncertain"), t("notify.deliveryUncertainDetail"));
+    await incrementStat("failed");
+    return outcome;
+  }
   const notifyOk = await shouldNotifyChannel(response.channel);
 
   if (response.success) {
@@ -236,8 +252,6 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
       const shownName = filename || extractCleanFilename(undefined, url) || url;
       notify(t("notify.downloadSent"), t("notify.sentToFluxDown", { name: shownName }));
     }
-    const outcome: SendOutcome = { success: true, channel: response.channel, data: response.data };
-    for (const observer of sendObservers) observer(input, outcome);
     return outcome;
   }
 
@@ -254,7 +268,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     if (failedPostRecords.size >= 32) failedPostRecords.clear();
     failedPostRecords.set(url, { body: reqRecord.body });
   }
-  return { success: false, message: response.message, channel: response.channel };
+  return outcome;
 }
 
 /**

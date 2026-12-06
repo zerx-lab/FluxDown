@@ -30,8 +30,8 @@ use fluxdown_api::service::{ApiError, LinkAuthReason, link_unsupported};
 use fluxdown_link::pairing::{CODE_TTL_SECS, DECISION_WINDOW_SECS};
 use fluxdown_link::{
     DiscoveredPeer, DiscoveryKind, LINK_CONTROL_VERSION, LINK_PROTOCOL_VERSION, LinkEngineEvent,
-    LinkError, LinkManager, LinkOptions, LinkResult, PairConfirmOutcome, PeerAddress, PeerInfo,
-    SelfInfo, WireHello, WireReveal,
+    LinkError, LinkManager, LinkOptions, LinkResult, LinkTaskRefusal, PairConfirmOutcome,
+    PeerAddress, PeerInfo, SelfInfo, WireHello, WireReveal,
 };
 use fluxdown_protocol::{
     AgentEvent, ApplicationErrorCode, CreateTaskRequest, DaemonCreateTaskParams, ErrorReason,
@@ -1620,26 +1620,26 @@ impl LinkService {
             .map_err(data_plane_error)
     }
 
-    /// 已配对设备下发下载任务（数据面 v2，链路 MAC 鉴权 + AEAD 解密）。成功返回封装好的
-    /// `{"taskId":…}`——发起方只在响应解封成功后才认为对端确实是那台已配对设备。
+    /// 已配对设备下发下载任务。成功与建任务前的验证拒绝均用链路密钥封装。
     pub async fn api_create_task(
         &self,
         auth: LinkAuth,
         body: Vec<u8>,
     ) -> Result<Vec<u8>, ApiError> {
         let request = self.authorize_link(API_LINK_TASKS, &auth, &body).await?;
-        let task: LinkTaskRequest = serde_json::from_slice(&request.body)
-            .map_err(|error| ApiError::BadRequest(format!("invalid link task payload: {error}")))?;
+        let Ok(task) = serde_json::from_slice::<LinkTaskRequest>(&request.body) else {
+            return Ok(request.seal_task_refusal(LinkTaskRefusal::InvalidPayload));
+        };
         let url = task.url.trim();
         if !valid_url(url) {
-            return Err(ApiError::BadRequest("invalid url".to_owned()));
+            return Ok(request.seal_task_refusal(LinkTaskRefusal::InvalidUrl));
         }
         let file_name = task.file_name.trim();
         if !file_name.is_empty() && !valid_file_name(file_name) {
-            return Err(ApiError::BadRequest("invalid fileName".to_owned()));
+            return Ok(request.seal_task_refusal(LinkTaskRefusal::InvalidFileName));
         }
         if !valid_save_dir(&task.save_dir) {
-            return Err(ApiError::BadRequest("invalid saveDir".to_owned()));
+            return Ok(request.seal_task_refusal(LinkTaskRefusal::InvalidSaveDir));
         }
         let task_id = self
             .create_local_task(url, file_name, resolve_receive_dir(&task.save_dir))
@@ -1647,7 +1647,7 @@ impl LinkService {
         Ok(request.seal_response(json!({ "taskId": task_id }).to_string().as_bytes()))
     }
 
-    /// 接单建任务：带目录失败 → 去掉目录（使用本机默认目录）重试一次。
+    /// 接单一次；没有可信回执时不能换目录重发，daemon 可能已经建了任务。
     async fn create_local_task(
         &self,
         url: &str,
@@ -1661,23 +1661,8 @@ impl LinkService {
         } else {
             None
         };
-        let first = build_task_request(url, file_name, save_dir.as_deref().unwrap_or_default())?;
-        match self.tasks.create_task_with_route(first, route).await {
-            Ok(task_id) => Ok(task_id),
-            Err(error) if save_dir.is_some() => {
-                tracing::warn!(
-                    error = %error,
-                    "link task rejected with the requested directory; retrying with the default directory"
-                );
-                let route = self.events.inspect(|snapshot| {
-                    crate::category_dir::category_route(&snapshot.preferences.values)
-                });
-                self.tasks
-                    .create_task_with_route(build_task_request(url, file_name, "")?, route)
-                    .await
-            }
-            Err(error) => Err(error),
-        }
+        let request = build_task_request(url, file_name, save_dir.as_deref().unwrap_or_default())?;
+        self.tasks.create_task_with_route(request, route).await
     }
 
     /// `POST /api/v1/link/info`：双向交换设备信息（数据面 v2，请求 / 响应均为密文）。请求方的

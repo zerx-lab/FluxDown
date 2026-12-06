@@ -45,6 +45,7 @@ import com.fluxdown.app.R
 import com.fluxdown.app.actions.LocalTaskActions
 import com.fluxdown.app.data.DeviceSettings
 import com.fluxdown.core.capture.TorrentFile
+import com.fluxdown.app.feature.devices.hostErrorText
 import com.fluxdown.app.feature.settings.general.categoryDisplayName
 import com.fluxdown.app.i18n.str
 import com.fluxdown.app.nav.SheetRoute
@@ -149,15 +150,29 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
     val context = LocalContext.current
     var appliedRoute by remember { mutableStateOf(route) }
     var draft by remember { mutableStateOf<Pair<String, NewDownloadState>?>(null) }
-    LaunchedEffect(container, visible) {
-        if (visible && draft == null) {
-            val host = container.hostSelection.hostForNewDownloadDraft()
-            appliedRoute = route
-            draft = host.id to NewDownloadState.create(route.prefill, container.store.state.value, route.external, route.targetId)
-        }
-    }
-    val (draftHostId, form) = draft ?: return
     val hostRef by container.host.collectAsStateWithLifecycle()
+    val host = hostState()
+    val sourceHostId = route.sourceHostId
+    val sourceHostChanged = sourceHostId != null && sourceHostId != hostRef.id
+    val connecting by remember { derivedStateOf { host.value.connection == Connection.Connecting } }
+    LaunchedEffect(container, visible, sourceHostId, hostRef.id, connecting) {
+        if (!visible || draft != null) return@LaunchedEffect
+        val state = container.store.state.value
+        if (sourceHostId != null &&
+            (sourceHostId != container.host.value.id || state.connection == Connection.Connecting)
+        ) return@LaunchedEffect
+        val draftHostId = sourceHostId ?: container.hostSelection.hostForNewDownloadDraft().id
+        appliedRoute = route
+        draft = draftHostId to NewDownloadState.create(
+            route.prefill, state, route.external, route.targetId, requiresTargetChoice = route.requiresTargetChoice,
+        )
+    }
+    val initialized = draft
+    if (sourceHostId != null && (initialized == null || sourceHostChanged)) {
+        NewDownloadSourceSheet(visible, sourceHostId, sourceHostChanged, onDismiss)
+        return
+    }
+    val (draftHostId, form) = initialized ?: return
     val requestedLocalDir = form.saveDir.takeIf { form.hasExternalSaveDir && hostRef is HostRef.Local }
     var localConfirmation by remember(requestedLocalDir) { mutableStateOf<LocalDirectoryConfirmation?>(null) }
     LaunchedEffect(requestedLocalDir) {
@@ -183,7 +198,6 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
     val submitted by rememberUpdatedState(onSubmitted)
 
     // 「下载到」候选：云账号其他设备 + 局域网已配对设备（快照实时投影；输入不变不重算）
-    val host = hostState()
     val cloudDevices by remember { derivedStateOf { host.value.cloudDevices } }
     val linkDevices by remember { derivedStateOf { host.value.linkDevices } }
     val live by remember { derivedStateOf { host.value.connection == Connection.Live } }
@@ -239,7 +253,7 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
     }
     fun submit(startPaused: Boolean, queueId: String) {
         if (form.submitting || form.rangeLimitExceeded) return
-        if (form.hasInferredTarget) {
+        if (form.requiresCaptureDestination) {
             haptics.reject()
             overlays.toast(context.str(R.string.captureRoutingTargetUnavailable), FluxToastKind.Warn)
             return
@@ -310,7 +324,7 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
     }
 
     /** 「下载到」其他设备：逐条下发链接 / 文件名 / 保存目录；全部成功关闭，有失败时只把失败的链接留在文本框里。 */
-    fun submitRemote(target: DispatchTarget) {
+    fun submitRemote() {
         if (form.submitting || form.rangeLimitExceeded) return
         if (!form.remoteContextSupported()) {
             haptics.reject()
@@ -325,6 +339,11 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
         if (container.host.value.id != draftHostId) {
             haptics.reject()
             overlays.toast(context.str(R.string.mobileDownloadDraftHostChanged), FluxToastKind.Error)
+            return
+        }
+        val target = form.target(container.store.state.value) ?: run {
+            haptics.reject()
+            overlays.toast(context.str(R.string.captureRoutingTargetUnavailable), FluxToastKind.Warn)
             return
         }
         if (form.entries.isEmpty()) {
@@ -377,7 +396,7 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
         title = str(R.string.newDownload),
         header = { FluxSheetHeader(title = str(R.string.newDownload), onClose = ::requestClose) },
         footer = {
-            NewDownloadFooter(form, target, needsDirectory, ::submit, onSubmitRemote = { target?.let(::submitRemote) })
+            NewDownloadFooter(form, target, needsDirectory, ::submit, onSubmitRemote = ::submitRemote)
         },
     ) {
         NewDownloadContent(
@@ -415,6 +434,53 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
         },
     ) {
         AdvancedContent(form)
+    }
+}
+
+@Composable
+private fun NewDownloadSourceSheet(
+    visible: Boolean,
+    sourceHostId: String,
+    changed: Boolean,
+    onDismiss: () -> Unit,
+) {
+    val container = LocalAppContainer.current
+    val context = LocalContext.current
+    val overlays = LocalFluxOverlays.current
+    val hosts by container.hosts.collectAsStateWithLifecycle()
+    val source = hosts.firstOrNull { it.id == sourceHostId }
+    var switching by remember { mutableStateOf(false) }
+    val title = str(R.string.newDownload)
+    FluxSheet(
+        visible = visible,
+        onDismissRequest = onDismiss,
+        detent = FluxSheetDetent.Full,
+        title = title,
+        header = { FluxSheetHeader(title = title, onClose = onDismiss) },
+    ) {
+        FluxBanner(
+            str(when {
+                !changed -> R.string.localServiceDisconnected
+                source == null -> R.string.mobileDispatchSourceHostMissing
+                else -> R.string.mobileDownloadDraftHostChanged
+            }),
+            kind = FluxBannerKind.Warn,
+        )
+        if (changed && source != null) {
+            FluxButton(
+                str(R.string.mobileDispatchReturnToSourceHost),
+                enabled = !switching,
+                onClick = {
+                    switching = true
+                    container.appScope.launch {
+                        container.hostSelection.switchHost(source, remember = false).onFailure { error ->
+                            overlays.toast(context.hostErrorText(error, source), FluxToastKind.Error)
+                        }
+                        switching = false
+                    }
+                },
+            )
+        }
     }
 }
 
@@ -723,9 +789,10 @@ private fun NewDownloadContent(
         }
 
         // 下载到：当前主机 / 云账号其他设备 / 局域网已配对设备
-        if (targets.isNotEmpty() || form.hasInferredTarget) {
+        if (targets.isNotEmpty() || form.requiresCaptureDestination) {
             TargetSelect(form, targets, target, hostRef, enabled = !busy)
         }
+        if (target == null && form.requiresCaptureDestination) return@Column
         if (target != null) {
             // 下发只带链接 / 文件名 / 保存目录：线程、队列与高级选项只对当前主机有意义（同 iOS / GPUI）
             RemoteDestination(form, target, enabled = !busy)
@@ -870,6 +937,8 @@ private fun TargetSelect(
     /** 同 GPUI `target_label`：云设备 `状态`，已配对设备 `局域网 · 状态`。 */
     fun detail(t: DispatchTarget): String = if (t.isCloud) status(t) else "$localTag · ${status(t)}"
 
+    val unresolved = selected == null && form.requiresCaptureDestination
+
     fun choose(id: String?) {
         form.chooseTarget(id)
         form.dispatchFailure = null
@@ -881,10 +950,10 @@ private fun TargetSelect(
                 label = hostLabel,
                 onClick = { choose(null) },
                 icon = if (hostRef is HostRef.Local) FluxIcons.Smartphone else FluxIcons.Server,
-                checked = selected == null,
+                checked = selected == null && !unresolved,
             ),
         )
-        add(FluxMenuItem.Divider)
+        if (targets.isNotEmpty()) add(FluxMenuItem.Divider)
         targets.forEach { t ->
             add(
                 FluxMenuItem.Action(
@@ -899,7 +968,7 @@ private fun TargetSelect(
     }
     // 目标非在线：云设备离线由云端排队，局域网设备离线送不到，状态未知如实说明
     val hint = if (selected == null) {
-        hostHint
+        hostHint.takeUnless { unresolved }
     } else {
         val presence = when (selected.online) {
             true -> null
@@ -910,7 +979,7 @@ private fun TargetSelect(
     }
     MenuSelect(
         value = selected?.let { "${it.name} · ${detail(it)}" }
-            ?: if (form.hasInferredTarget) str(R.string.captureRoutingTargetUnavailable) else hostLabel,
+            ?: if (unresolved) str(R.string.captureRoutingTargetUnavailable) else hostLabel,
         label = str(R.string.downloadTo),
         hint = hint,
         leadingIcon = when {
@@ -1188,7 +1257,7 @@ private fun NewDownloadFooter(
                     { submit(true, queueId) },
                     modifier = Modifier.weight(1f),
                     icon = FluxIcons.Clock,
-                    enabled = submitEnabled && !needsDirectory,
+                    enabled = submitEnabled && !needsDirectory && !form.requiresCaptureDestination,
                 )
                 FluxSplitButton(
                     label = startLabel,
@@ -1198,7 +1267,7 @@ private fun NewDownloadFooter(
                     },
                     modifier = Modifier.weight(1.4f),
                     icon = FluxIcons.ArrowDown,
-                    enabled = submitEnabled && !needsDirectory,
+                    enabled = submitEnabled && !needsDirectory && !form.requiresCaptureDestination,
                     menuLabel = moreLabel,
                     menuActions = a11y,
                 )

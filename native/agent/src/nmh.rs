@@ -147,6 +147,18 @@ impl PipeResponse {
         }
     }
 
+    fn capture_error(msg_id: u64, error: crate::capture::CaptureError) -> Self {
+        if error.delivery_uncertain() {
+            Self::error_with_data(
+                msg_id,
+                error.to_string(),
+                serde_json::json!({ "deliveryStatus": "uncertain" }),
+            )
+        } else {
+            Self::error(msg_id, error.to_string())
+        }
+    }
+
     /// 失败应答带结构化 `data`（如嗅探规则分享的 `{ code, issues? }`）。
     fn error_with_data(msg_id: u64, message: impl Into<String>, data: Value) -> Self {
         Self {
@@ -273,7 +285,7 @@ impl NmhService {
                     .await
                 {
                     Ok(value) => PipeResponse::ok_data(message.msg_id, "download accepted", value),
-                    Err(error) => PipeResponse::error(message.msg_id, error.to_string()),
+                    Err(error) => PipeResponse::capture_error(message.msg_id, error),
                 },
                 Err(error) => PipeResponse::error(message.msg_id, error.to_string()),
             },
@@ -327,7 +339,7 @@ impl NmhService {
             Ok(value) => {
                 PipeResponse::ok_data(msg_id, format!("batch accepted ({count} items)"), value)
             }
-            Err(error) => PipeResponse::error(msg_id, error.to_string()),
+            Err(error) => PipeResponse::capture_error(msg_id, error),
         }
     }
 

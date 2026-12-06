@@ -513,7 +513,6 @@ mod pipe {
             let len = data.len() as u32;
             self.stream.write_all(&len.to_le_bytes())?;
             self.stream.write_all(data)?;
-            self.stream.flush()?;
             Ok(())
         }
 
@@ -1079,6 +1078,11 @@ fn relay() -> io::Result<()> {
         let msg_id = parsed.as_ref().map_or(0, |m| m.msg_id);
         let action = parsed.as_ref().map_or("", |m| m.action.as_str());
         let is_no_launch = is_no_launch_action(action);
+        let prewrite_failure = if matches!(action, "download" | "batch_download") {
+            "app_not_reached"
+        } else {
+            "app_not_running"
+        };
 
         // Ensure IPC connection.
         // No-launch actions only do a direct connect (no App launch for
@@ -1111,7 +1115,7 @@ fn relay() -> io::Result<()> {
         let mut p = match pipe.take() {
             Some(p) => p,
             None => {
-                respond_status(false, "app_not_running", msg_id)?;
+                respond_status(false, prewrite_failure, msg_id)?;
                 continue;
             }
         };
@@ -1124,7 +1128,7 @@ fn relay() -> io::Result<()> {
             match reconnect_and_resend(&raw, is_no_launch, &mut last_launch) {
                 Some(fresh) => p = fresh,
                 None => {
-                    respond_status(false, "app_not_running", msg_id)?;
+                    respond_status(false, prewrite_failure, msg_id)?;
                     continue;
                 }
             }

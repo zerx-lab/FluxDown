@@ -11,7 +11,7 @@ interface FakePort extends NmhPortLike {
   drop(): void;
 }
 
-function harness() {
+function harness(reason?: string) {
   const ports: FakePort[] = [];
   const channel = createSharedChannel({
     connect() {
@@ -40,7 +40,7 @@ function harness() {
       ports.push(port);
       return port;
     },
-    disconnectReason: () => undefined,
+    disconnectReason: () => reason,
     record: () => {},
   });
   return { ports, channel };
@@ -89,5 +89,12 @@ describe("shared NMH channel", () => {
     ports[0].drop();
     ports[1].reply("ping");
     expect(await fresh).toMatchObject({ success: true });
+  });
+
+  test("an explicit browser refusal to open NMH is distinguishable from a lost reply", async () => {
+    const { ports, channel } = harness("Specified native messaging host not found.");
+    const send = channel.send("download", {}, 1_000);
+    ports[0].drop();
+    expect(await send).toMatchObject({ success: false, message: "native_messaging_unavailable" });
   });
 });

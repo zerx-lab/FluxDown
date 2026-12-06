@@ -10,7 +10,7 @@ import { t } from "@/utils/i18n";
 import { candidateFilename, defaultCandidateVariant } from "@/utils/media-candidates";
 import type { BatchDownloadItem } from "@/utils/native-messaging";
 import { isAndroidPlatform } from "@/utils/platform";
-import { trackCaptures, transactionIdsOf } from "./capture-tracker";
+import { trackCaptureResponse } from "./capture-tracker";
 import { getCachedSettings } from "./settings-cache";
 import { notify, sleep } from "./notify";
 import { CANCELLED_SELECTION, createManualBatches } from "./manual-batches";
@@ -214,21 +214,31 @@ async function sendBatch(
   );
 
   const response = await sendBatchDownloadRequest(batchItems, channel);
+  trackCaptureResponse(response, items, "manual");
   const notifyOk = await shouldNotifyChannel(response.channel);
   if (response.success) {
-    if (response.channel === "local") {
-      trackCaptures(transactionIdsOf(response.data), items, "manual");
+    if (response.deliveryUncertain) {
+      notify(t("notify.deliveryUncertain"), t("notify.deliveryUncertainDetail"));
     }
     await incrementStat("sent");
     maybeArmTaskPollForChannel(response.channel);
-    if (notifyOk) {
+    if (notifyOk && !response.deliveryUncertain) {
       notify(t("notify.downloadSent"), t("notify.batchSentDetail", { count: String(items.length) }));
     }
-    return { success: true, channel: response.channel };
+    return { success: true, channel: response.channel, deliveryUncertain: response.deliveryUncertain };
   }
   await incrementStat("failed");
-  if (notifyOk) notify(t("notify.sendFailed"), describeSendError(response.message));
-  return { success: false, message: response.message, channel: response.channel };
+  if (response.deliveryUncertain) {
+    notify(t("notify.deliveryUncertain"), t("notify.deliveryUncertainDetail"));
+  } else if (notifyOk) {
+    notify(t("notify.sendFailed"), describeSendError(response.message));
+  }
+  return {
+    success: false,
+    channel: response.channel,
+    message: response.message,
+    deliveryUncertain: response.deliveryUncertain,
+  };
 }
 
 /** 资源行下载：只有一条走 sendToFluxDown（可携带完整认证与请求事务），多条走批量。 */

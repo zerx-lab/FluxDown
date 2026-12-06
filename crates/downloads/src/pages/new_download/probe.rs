@@ -149,7 +149,9 @@ impl LinkProbe {
 impl NewDownloadView {
     /// 链接 / 捕获变化后同步探测：满足条件才（防抖后）发请求，其余情况清除状态。
     pub(super) fn sync_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.inferred_capture_target.is_some() && self.target != super::DispatchTarget::Local {
+        if self.unavailable_capture().is_some()
+            || (self.inferred_capture_target.is_some() && self.target != super::DispatchTarget::Local)
+        {
             self.probe.retarget(None, ProbeStatus::Idle);
             self.sync_rename(window, cx);
             return;
@@ -468,7 +470,13 @@ mod tests {
 
                 assert!(!view.can_submit(cx));
                 assert!(view.render_target_picker(cx).is_some());
-                view.set_target(super::super::DispatchTarget::Local, window, cx);
+                view.on_offline_submit = Some(Rc::new(|_, _, _| {}));
+                view.set_offline_available(true, window, cx);
+                view.set_offline(true, window, cx);
+                assert!(view.can_submit(cx), "Cloud Offline is an explicit destination");
+                view.set_offline(false, window, cx);
+                assert!(!view.can_submit(cx), "returning to Direct still requires a device choice");
+                view.set_target(DispatchTarget::Local, window, cx);
                 assert!(view.can_submit(cx));
             });
         });
@@ -535,6 +543,121 @@ mod tests {
                 assert!(view.inferred_capture_target.is_none());
             });
         });
+    }
+
+    #[test]
+    fn explicitly_chosen_paired_capture_keeps_its_fingerprint_when_the_roster_merges_it() {
+        let submissions = Rc::new(RefCell::new(Vec::new()));
+        let output = submissions.clone();
+        with_download_submit(
+            Rc::new(move |submission, _, _| output.borrow_mut().push(submission)),
+            |win| {
+                win.update(|view, window, cx| {
+                    let paired = DeviceEntry {
+                        id: "fingerprint".into(),
+                        kind: DeviceKind::Paired,
+                        link_fingerprint: None,
+                        link_online: None,
+                        label: "Phone".into(),
+                        online: Some(true),
+                        default_save_dir: None,
+                        path_style: None,
+                    };
+                    let mut pending = capture(URL, "", 0);
+                    pending.routing_error = Some("captureRoutingTargetUnavailable".into());
+                    view.add_captures(vec![pending], window, cx);
+                    view.set_targets(vec![paired.clone()], window, cx);
+                    view.set_target(paired.target(), window, cx);
+                    assert!(view.can_submit(cx));
+
+                    let cloud = DeviceEntry {
+                        id: "cloud-id".into(),
+                        kind: DeviceKind::Cloud,
+                        ..paired
+                    };
+                    let merged = DeviceEntry {
+                        link_fingerprint: Some("fingerprint".into()),
+                        link_online: Some(false),
+                        ..cloud.clone()
+                    };
+                    view.set_targets(vec![merged.clone()], window, cx);
+                    assert!(view.can_submit(cx));
+                    view.set_targets(vec![cloud], window, cx);
+                    assert!(!view.can_submit(cx), "the cloud ID cannot replace a missing pairing");
+                    view.set_targets(vec![merged], window, cx);
+                    view.submit(false, None, window, cx);
+                });
+            },
+        );
+        let submissions = submissions.borrow();
+        let [NewDownloadSubmission::Remote(submission)] = submissions.as_slice() else {
+            panic!("expected one routed remote submission after the pairing returned");
+        };
+        assert_eq!(submission.target, DispatchTarget::Paired("fingerprint".into()));
+        assert_eq!(
+            submission.items[0].capture_route,
+            Some(("t".into(), "link:fingerprint".into()))
+        );
+    }
+
+    #[test]
+    fn vanished_capture_blocks_submission_until_its_link_is_removed() {
+        let submissions = Rc::new(RefCell::new(Vec::new()));
+        let output = submissions.clone();
+        with_download_submit(
+            Rc::new(move |submission, _, _| output.borrow_mut().push(submission)),
+            |win| {
+                win.update(|view, window, cx| {
+                    let mut pending = capture(URL, "download.zip", 0);
+                    pending.save_dir = "/downloads".into();
+                    pending.suggested_target = Some("cloud:phone".into());
+                    view.set_targets(
+                        vec![DeviceEntry {
+                            id: "phone".into(),
+                            kind: DeviceKind::Cloud,
+                            link_fingerprint: None,
+                            link_online: None,
+                            label: "Phone".into(),
+                            online: Some(true),
+                            default_save_dir: None,
+                            path_style: None,
+                        }],
+                        window,
+                        cx,
+                    );
+                    view.add_captures(vec![pending], window, cx);
+                    assert!(view.can_submit(cx));
+
+                    view.urls.update(cx, |input, cx| {
+                        input.set_value(
+                            format!("https://example.com/part[1-1001].zip\n{URL}"),
+                            window,
+                            cx,
+                        );
+                    });
+                    view.refresh_entries(window, cx);
+                    view.retain_captures(&[], window, cx);
+                    view.urls.update(cx, |input, cx| input.set_value(URL, window, cx));
+                    view.refresh_entries(window, cx);
+                    assert_eq!(
+                        view.unavailable_capture().map(|capture| capture.transaction_id.as_str()),
+                        Some("t")
+                    );
+                    assert!(!view.can_submit(cx));
+                    view.set_target(DispatchTarget::Local, window, cx);
+                    assert!(!view.can_submit(cx));
+                    view.submit(false, None, window, cx);
+
+                    view.urls.update(cx, |input, cx| input.set_value("", window, cx));
+                    view.refresh_entries(window, cx);
+                    view.urls.update(cx, |input, cx| input.set_value(URL, window, cx));
+                    view.refresh_entries(window, cx);
+                    assert!(view.capture_for(URL).is_none());
+                    assert!(view.can_submit(cx), "re-entering the removed link is a manual download");
+                });
+            },
+        );
+        assert!(submissions.borrow().is_empty(), "the stale capture must not be submitted as a plain URL");
     }
 
     #[test]

@@ -6,6 +6,12 @@
  * 同一站点 7 天内被取消 ≥ 3 次时询问是否不再接管该站点（#484）。
  */
 
+import type { ManualServer } from "@/utils/manual-servers";
+import type { RemoteCaptureTarget } from "@/utils/native-messaging";
+import type { RemoteServerConfig } from "@/utils/remote-server";
+
+export const CAPTURE_STATUS_MAX_IDS = 256;
+
 export interface PendingCapture {
   id: string;
   url: string;
@@ -14,9 +20,28 @@ export interface PendingCapture {
   createdAt: number;
   /** 手动发送只跟踪投递不确定，不重放或记录取消。 */
   notifyOnly?: boolean;
+  /** Saved destination identity only; access keys stay in their settings store. */
+  remote?: RemoteCaptureTarget;
 }
 
 export type CaptureState = "pending" | "accepted" | "rejected" | "failed" | "uncertain" | "unknown";
+
+/** Receipt IDs are only meaningful on the server that issued them. */
+export function captureStatusKey(id: string, remote?: RemoteCaptureTarget): string {
+  return remote ? JSON.stringify([remote.remoteUrl, remote.manualServerId, id]) : id;
+}
+
+export function remoteCaptureConfig(
+  target: RemoteCaptureTarget,
+  current: RemoteServerConfig,
+  manual: readonly ManualServer[],
+): RemoteServerConfig | undefined {
+  const config = target.manualServerId
+    ? manual.find((server) => server.id === target.manualServerId)
+    : current;
+  if (config?.remoteUrl !== target.remoteUrl) return undefined;
+  return { remoteUrl: target.remoteUrl, remoteToken: config.remoteToken, rejectRedirects: true };
+}
 
 /** host → 被拒时间戳（只保留 7 天内）。 */
 export type CancelStats = Record<string, number[]>;
@@ -76,7 +101,7 @@ export function nextCaptureActions(
 
   for (const capture of pending) {
     if (now - capture.createdAt > PENDING_MAX_AGE_MS) continue;
-    const state = statuses[capture.id];
+    const state = statuses[captureStatusKey(capture.id, capture.remote)];
     if (state === undefined || state === "pending") {
       keep.push(capture);
       continue;
@@ -109,14 +134,12 @@ export function nextCaptureActions(
 }
 
 /**
- * 轮询往返（一次 NMH 调用）期间 `current` 可能新增了条目：
- * 把本轮 `keep`（来自快照 `snapshotIds`）与往返期间新登记、不在快照里的条目合并，
- * 避免整体赋值 `pending = keep` 丢掉新事务。
+ * 合并本轮继续跟踪的事务与轮询期间新登记的事务。
  */
 export function reconcilePending(
   current: readonly PendingCapture[],
-  snapshotIds: ReadonlySet<string>,
+  snapshotKeys: ReadonlySet<string>,
   keep: readonly PendingCapture[],
 ): PendingCapture[] {
-  return [...keep, ...current.filter((p) => !snapshotIds.has(p.id))];
+  return [...keep, ...current.filter((p) => !snapshotKeys.has(captureStatusKey(p.id, p.remote)))];
 }

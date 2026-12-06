@@ -10,7 +10,8 @@
  * - 请求超时：该请求以 `timeout` 失败。若队首（最早发出仍未应答的请求，含已超时的）已超过自身时限，
  *   说明连接卡死，排在后面的请求注定全部超时 → 立即回收连接，下一次请求换新的 NMH 进程；
  *   只是排在合法慢请求（如强制规则同步）后面而超时的请求不回收；
- * - 连接断开 / 回收：其上等待中的请求以 `port disconnected` 失败（下载类请求据此先探活再决定是否重发）；
+ * - 断开 / 回收：等待中的请求通常失败为 `port disconnected`，不代表未投递；
+ *   浏览器明确拒绝启动 NMH 时才返回 `native_messaging_unavailable`。
  *   旧连接迟到的断开事件不会波及新连接。
  */
 import type { ConnectionDiagnostic } from "./connection-diagnostics-store";
@@ -66,7 +67,7 @@ export function createSharedChannel(options: SharedChannelOptions): SharedChanne
   const pending = new Map<number, Pending>();
 
   /** `reason` 为 null 时调用方已另行记录诊断。 */
-  function close(lane: Lane, reason: string | null): void {
+  function close(lane: Lane, reason: string | null, message: SharedFailure = "port disconnected"): void {
     if (current !== lane) return;
     current = null;
     connected = false;
@@ -80,7 +81,7 @@ export function createSharedChannel(options: SharedChannelOptions): SharedChanne
       if (request.lane !== lane) continue;
       clearTimeout(request.timer);
       pending.delete(id);
-      request.resolve(failure("port disconnected"));
+      request.resolve(failure(message));
     }
   }
 
@@ -130,7 +131,10 @@ export function createSharedChannel(options: SharedChannelOptions): SharedChanne
       const reason = options.disconnectReason(port);
       if (reason) logError("[FluxDown NMH] port disconnected, reason:", reason);
       else logWarn("[FluxDown NMH] port disconnected (no error reason)");
-      close(opened, reason || "port disconnected (no error reason)");
+      const notOpened = reason !== undefined &&
+        /^(Specified native messaging host not found\.?|No such native application(?:\s.*)?|Access to the specified native messaging host is forbidden\.?)$/.test(reason);
+      close(opened, reason || "port disconnected (no error reason)",
+        notOpened ? "native_messaging_unavailable" : "port disconnected");
     });
     return opened;
   }

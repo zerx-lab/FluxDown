@@ -84,6 +84,28 @@ export function captureGroup(
     : capture.suggestedTarget === undefined && capture.routingError === undefined)
 }
 
+/** Keep pending captures for dismissal and stale bindings only while their URL is still in the draft.
+ * `entries` is absent when an oversized range makes the parsed draft unavailable. */
+export function reconcileCaptureBindings(
+  captures: PendingCaptureDto[],
+  pending: readonly PendingCaptureDto[],
+  entries: readonly { url: string }[] | undefined,
+  emptyDraft: boolean,
+  shown: ReadonlySet<string>,
+) {
+  const shouldRelease = (capture: PendingCaptureDto) =>
+    entries !== undefined && !entries.some((entry) => entry.url === capture.url) &&
+    !pending.some((item) => item.transactionId === capture.transactionId)
+  const bound = captures.some(shouldRelease) ? captures.filter((capture) => !shouldRelease(capture)) : captures
+  const fresh = captureGroup(
+    pending.filter((capture) => !shown.has(capture.transactionId) &&
+      !bound.some((item) => item.url === capture.url)),
+    bound,
+    emptyDraft,
+  )
+  return { bound, fresh }
+}
+
 /** A capture suggestion survives until the last matching link leaves the draft. */
 export function inferCaptureTarget(
   chosenTarget: string | undefined,
@@ -92,6 +114,17 @@ export function inferCaptureTarget(
 ): string | undefined {
   if (chosenTarget !== undefined) return undefined
   return captures.find((capture) => capture.suggestedTarget && entries.some((entry) => entry.url === capture.url))?.suggestedTarget
+}
+
+/** A rule can report a missing device without supplying the original device ID. */
+export function needsCaptureTargetOverride(
+  chosenTarget: string | undefined,
+  captures: readonly PendingCaptureDto[],
+  entries: readonly { url: string }[],
+): boolean {
+  return chosenTarget === undefined && captures.some((capture) =>
+    capture.routingError === 'captureRoutingTargetUnavailable' &&
+    entries.some((entry) => entry.url === capture.url))
 }
 
 /** Keep a selected device distinct from local even if its roster entry disappears. */

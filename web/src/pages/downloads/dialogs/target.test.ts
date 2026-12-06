@@ -12,6 +12,8 @@ import {
   inferCaptureTarget,
   LOCAL_TARGET,
   linkDispatchParams,
+  needsCaptureTargetOverride,
+  reconcileCaptureBindings,
   remoteDispatchParams,
   resolveDownloadTarget,
   resolveTargetValue,
@@ -104,6 +106,15 @@ test('a vanished explicit destination stays selected until the user switches to 
   })
 })
 
+test('a rule with no available device ID requires choosing the server or another device', () => {
+  const missing = capture({ routingError: 'captureRoutingTargetUnavailable' })
+  const links = [{ url: missing.url }]
+  expect(needsCaptureTargetOverride(undefined, [missing], links)).toBe(true)
+  expect(needsCaptureTargetOverride(LOCAL_TARGET, [missing], links)).toBe(false)
+  expect(needsCaptureTargetOverride('cloud:another', [missing], links)).toBe(false)
+  expect(needsCaptureTargetOverride(undefined, [missing], [])).toBe(false)
+})
+
 test('retry keeps the original capture identity even if the same URL is offered again', () => {
   const original = capture({ suggestedTarget: 'cloud:dev' })
   const replacement = { ...original, transactionId: 'replacement' }
@@ -114,6 +125,28 @@ test('retry keeps the original capture identity even if the same URL is offered 
   expect(inferCaptureTarget(undefined, [original], retry)).toBe('cloud:dev')
   expect(findUnavailableCapture([original], [original, replacement], retry)).toBeUndefined()
   expect(findUnavailableCapture([original], [replacement], [{ url: 'https://host.test/manual.zip' }])).toBeUndefined()
+})
+
+test('removing a stale row releases its URL and its routing group', () => {
+  const original = capture({ suggestedTarget: 'cloud:dev' })
+  const sameUrl = capture({ transactionId: 'next', suggestedTarget: 'cloud:other' })
+  const differentUrl = capture({
+    transactionId: 'different', url: 'https://host.test/b.zip', suggestedTarget: 'cloud:other',
+  })
+  const pending = [sameUrl, differentUrl]
+  const shown = new Set([original.transactionId])
+  const before = reconcileCaptureBindings([original], pending, [{ url: original.url }], false, shown)
+  expect(before.bound).toEqual([original])
+  expect(before.fresh).toEqual([])
+  const overflow = reconcileCaptureBindings(before.bound, pending, undefined, false, shown)
+  expect(overflow.bound).toEqual([original])
+  expect(overflow.fresh).toEqual([])
+
+  const after = reconcileCaptureBindings(before.bound, pending, [], true, shown)
+  expect(after.bound).toEqual([])
+  expect(after.fresh).toEqual([sameUrl, differentUrl])
+  expect(findUnavailableCapture(after.fresh, pending, [sameUrl, differentUrl])).toBeUndefined()
+  expect(inferCaptureTarget(undefined, after.fresh, [sameUrl, differentUrl])).toBe('cloud:other')
 })
 
 describe('远端保存目录校验', () => {

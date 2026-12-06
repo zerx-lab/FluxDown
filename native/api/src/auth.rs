@@ -3,7 +3,7 @@
 //! ## 安全模型（继承自原 http_takeover 模块，逐条保留）
 //!
 //! 1. **仅监听 `127.0.0.1`**（硬编码，永不监听 `0.0.0.0`），外网不可达。
-//! 2. **浏览器来源门禁**：变更类接管端点 `/download`、`/download/batch` 要求
+//! 2. **浏览器来源门禁**：接管端点 `/download`、`/download/batch`、`/download/status` 要求
 //!    请求带 `X-FluxDown-Client` 头，恶意网页跨域携带自定义头会触发 CORS 预检
 //!    （OPTIONS），而本服务**不返回** `Access-Control-Allow-Origin`，预检失败 →
 //!    浏览器拦截真实请求。但 `/jsonrpc` 的 `text/plain` POST 是 CORS 简单请求、
@@ -134,7 +134,7 @@ pub fn header_token_ok(headers: &HeaderMap, config_token: &str) -> bool {
     constant_time_eq(provided, config_token)
 }
 
-/// 变更类接管端点门禁：要求 `X-FluxDown-Client` 头存在（挡跨域网页）+ token 校验。
+/// 接管端点门禁：要求 `X-FluxDown-Client` 头存在（挡跨域网页）+ token 校验。
 ///
 /// 返回 `Err((状态码, 消息))`。
 pub(crate) fn check_takeover_auth(

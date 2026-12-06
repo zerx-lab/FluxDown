@@ -106,6 +106,7 @@ internal class NewDownloadState(
     categories: List<CustomCategoryDto> = emptyList(),
     rememberedMode: String = "auto",
     private val externalSaveDir: String? = null,
+    private val captureDestinationUrl: String? = null,
 ) {
     private var text by mutableStateOf(prefill)
     private var literalUrls by mutableStateOf(emptySet<String>())
@@ -138,13 +139,21 @@ internal class NewDownloadState(
 
     /** 「下载到」所选远端目标的 [DispatchTarget.id]；null = 当前主机。 */
     var targetId by mutableStateOf(initialTargetId)
-    private var inferredCapture by mutableStateOf<Pair<String, String>?>(null)
+        private set
+    private var captureTargetEdited by mutableStateOf(false)
 
-    val hasInferredTarget: Boolean
-        get() = inferredCapture?.let { (url, id) -> targetId == id && entries.any { it.url == url } } == true
+    val requiresCaptureDestination: Boolean
+        get() = (!captureTargetEdited || targetId != null) &&
+            captureDestinationUrl?.let { url -> entries.any { it.url == url } } == true
+
+    private val inferredCaptureTarget: Boolean
+        get() = !captureTargetEdited && requiresCaptureDestination
+
+    private val eligibleTargetId: String?
+        get() = targetId.takeUnless { captureDestinationUrl != null && !captureTargetEdited && !inferredCaptureTarget }
 
     fun chooseTarget(id: String?) {
-        inferredCapture = null
+        captureTargetEdited = true
         targetId = id
     }
 
@@ -201,17 +210,18 @@ internal class NewDownloadState(
             targetId != initialTargetId || remoteSaveDir.isNotBlank() ||
             advanced.modified(single = true, singleHttp = true).isNotEmpty()
 
-    /** 当前选中的远端目标；目标已不在候选里（登出 / 解除配对 / 对方解除）时回落到当前主机；`link:<fp>` 已挂接时解析为云条目。 */
-    fun target(targets: List<DispatchTarget>): DispatchTarget? {
-        if (inferredCapture != null && !hasInferredTarget) return null
-        return targetId?.let { id -> DeviceRules.resolveTarget(id, targets) }
-    }
+    /** 已失效的自动路由不能回落到当前主机；`link:<fp>` 已挂接时解析为云条目。 */
+    fun target(targets: List<DispatchTarget>): DispatchTarget? =
+        eligibleTargetId?.let { id -> DeviceRules.resolveTarget(id, targets) }
+
+    fun target(state: HostState): DispatchTarget? =
+        eligibleTargetId?.let { id -> CaptureDeviceRules.target(id, state) }
 
     fun remoteContextSupported(): Boolean = entries.all { entry ->
         external[entry.url]?.let { request ->
             request.isCanonicalRoutingEnvelope && !request.hasUnusableRoutingContext &&
-                (request.routingTargetId == null || CaptureDeviceRules.canDispatch(request))
-        } != false && (!hasInferredTarget || entry.url == inferredCapture?.first)
+                (entry.url != captureDestinationUrl || CaptureDeviceRules.canDispatch(request))
+        } != false && (!inferredCaptureTarget || entry.url == captureDestinationUrl)
     }
 
     /**
@@ -478,6 +488,7 @@ internal class NewDownloadState(
             external: ExternalDownload? = null,
             targetId: String? = null,
             rememberedMode: String = state.preferences.string(LAST_CATEGORY_MODE_KEY, "auto"),
+            requiresTargetChoice: Boolean = false,
         ): NewDownloadState {
             val cfg = state.config
             val offered = cfg["default_save_dir"].orEmpty().trim()
@@ -491,11 +502,9 @@ internal class NewDownloadState(
                 categories = CustomCategoryDto.fromPreference(state.preferences[CustomCategoryDto.PREFERENCE_KEY]),
                 rememberedMode = rememberedMode,
                 externalSaveDir = external?.saveDir,
+                captureDestinationUrl = external?.takeIf { requiresTargetChoice || it.routingTargetId != null }?.url,
             ).also { form ->
                 external?.let(form::addExternal)
-                if (external?.routingTargetId != null && targetId != null) {
-                    form.inferredCapture = external.url to targetId
-                }
                 form.syncAuto()
             }
         }

@@ -904,6 +904,26 @@ async fn dispatch_does_not_replay_after_a_gateway_times_out() {
 }
 
 #[tokio::test]
+async fn an_unsealed_validation_error_does_not_prove_non_delivery() {
+    let secret = vec![7u8; 32];
+    let peer = FakePeer::start(
+        peer_fp(),
+        Some(2),
+        Arc::new(|_| status_reply(400, r#"{"success":false,"message":"invalid fileName"}"#)),
+    )
+    .await;
+    let (mgr, fp, _rx) = mgr_with_events(
+        secret,
+        Arc::new(MemoryLinkStorage::default()),
+        vec![peer.candidate()],
+    )
+    .await;
+    let result = mgr.dispatch(&fp, "https://example.com/f", None, None).await;
+    assert!(matches!(result, Err(LinkError::DispatchDeliveryUncertain(_))));
+    assert_eq!(peer.posts().len(), 1);
+}
+
+#[tokio::test]
 async fn peers_with_an_older_data_plane_are_refused_before_any_request() {
     let secret = vec![7u8; 32];
     for link_protocol in [None, Some(1)] {

@@ -431,8 +431,8 @@ fn refresh_provisional_context(cx: &mut App, snapshot: &AgentSnapshot) {
     }
 }
 
-/// 对齐 agent 的待确认列表：已消失的事务从表单移除（链接行保留为普通链接），新事务追加
-/// 进现有表单并置前；没有表单时以快照投影的环境开一个。
+/// 对齐 agent 的待确认列表：保留已失效事务的链接行与原绑定；新事务追加进现有表单并置前，
+/// 没有表单时以快照投影的环境开一个。
 fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
     let (form, fresh) = {
         let dispatch = cx.global_mut::<CaptureDispatch>();

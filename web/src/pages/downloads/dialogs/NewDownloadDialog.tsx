@@ -49,7 +49,7 @@ import {
   saveDirChoices,
 } from '../../../lib/saveDirHistory'
 import { accountErrorKey } from '../../settings/sections/account/errorText'
-import { buildRemoteTargets, captureAllowsRemote, captureGroup, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, findUnavailableCapture, inferCaptureTarget, isDispatchDeliveryUncertain, LOCAL_TARGET, linkDispatchParams, pathExample, remoteDispatchParams, resolveDownloadTarget } from './target'
+import { buildRemoteTargets, captureAllowsRemote, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, findUnavailableCapture, inferCaptureTarget, isDispatchDeliveryUncertain, LOCAL_TARGET, linkDispatchParams, needsCaptureTargetOverride, pathExample, reconcileCaptureBindings, remoteDispatchParams, resolveDownloadTarget } from './target'
 import type { RemoteTarget } from './target'
 import { queueLabel } from './utils'
 
@@ -208,7 +208,8 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const busy = phase !== 'idle' || busyFiles
   const remoteDirCheck = target ? checkRemoteSaveDir(remoteSaveDir, target.pathStyle) : 'ok'
   const unavailableCapture = findUnavailableCapture(captures, pendingCaptures, entries)
-  const routingBlocked = targetUnavailable || Boolean(inferredTarget && target && entries.some((entry) => {
+  const needsTargetOverride = needsCaptureTargetOverride(chosenTarget, captures, entries)
+  const routingBlocked = needsTargetOverride || targetUnavailable || Boolean(inferredTarget && target && entries.some((entry) => {
     const capture = captures.find((item) => item.url === entry.url)
     return !capture || !captureAllowsRemote(capture, target, remoteTargets)
   }))
@@ -347,21 +348,16 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   capturesRef.current = captures
   const injectionsDone = useRef(0)
   const pendingTorrentInjections = useRef<File[][]>([])
-  const textRef = useRef(text)
-  textRef.current = text
+  const emptyDraft = text.trim() === ''
 
   useEffect(() => {
-    if (busy) return
-    const fresh = captureGroup(
-      pendingCaptures.filter((capture) => !capturesShown.has(capture.transactionId) &&
-        !capturesRef.current.some((bound) => bound.url === capture.url)),
-      capturesRef.current,
-      textRef.current.trim() === '',
+    if (busy || (pendingCaptures.length === 0 && capturesRef.current.length === 0)) return
+    const { bound, fresh } = reconcileCaptureBindings(
+      capturesRef.current, pendingCaptures, parsed.rangeLimitExceeded ? undefined : entries, emptyDraft, capturesShown,
     )
     if (fresh.length > 0) {
       for (const capture of fresh) capturesShown.add(capture.transactionId)
-      const current = textRef.current
-      if (current.trim() === '') {
+      if (emptyDraft) {
         const dir = fresh.map((capture) => capture.saveDir.trim()).find((value) => value !== '')
         if (dir) {
           // 非默认 / 分类目录的捕获目录是显式选择；不得再被 Auto 路由覆盖。
@@ -380,10 +376,11 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         }
         return { ...draft, literalUrls }
       })
-      setCaptures((prev) => [...prev, ...fresh])
+      setCaptures([...bound, ...fresh])
+    } else if (bound !== capturesRef.current) {
+      setCaptures(bound)
     }
-    // Keep bindings for vanished transactions: their lines must never become ordinary URLs.
-  }, [pendingCaptures, categoryRoute, context.saveDir, busy])
+  }, [pendingCaptures, entries, parsed.rangeLimitExceeded, emptyDraft, categoryRoute, context.saveDir, busy])
 
   // 关闭 / 取消时，仍未确认的捕获一并忽略（agent 不留悬挂事务）。
   useEffect(
@@ -970,7 +967,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
           ) : null}
           {!busy && unavailableCapture ? (
             <p role="status" className="break-all text-sm text-amber-600">
-              {t('webDownloadCaptureUnavailable', { url: unavailableCapture.url })}
+              {t('downloadCaptureUnavailable', { url: unavailableCapture.url })}
             </p>
           ) : null}
           {/* 链接 */}
@@ -1055,7 +1052,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
           </div>
 
           {/* 下载到：本服务器 / 云账号其他设备 / 已配对设备 */}
-          {remoteTargets.length > 0 || remoteSelected ? (
+          {remoteTargets.length > 0 || remoteSelected || needsTargetOverride ? (
             <FormField
               label={t('downloadTo')}
               htmlFor="new-download-target"
@@ -1065,7 +1062,8 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
             >
               <Select
                 id="new-download-target"
-                value={target?.value ?? targetValue}
+                value={needsTargetOverride ? '' : target?.value ?? targetValue}
+                placeholder={needsTargetOverride ? t('captureRoutingTargetUnavailable') : undefined}
                 options={[
                   ...(targetUnavailable ? [{ value: targetValue, label: t('captureRoutingTargetUnavailable') }] : []),
                   { value: LOCAL_TARGET, label: t('webDownloadToServer') },

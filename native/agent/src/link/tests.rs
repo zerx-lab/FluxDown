@@ -33,7 +33,7 @@ use crate::state::{AgentState, CloudCredentials, StateStore};
 
 // ── 测试夹具 ───────────────────────────────────────────────────────────────
 
-/// 记录每次建任务尝试；`reject_with_dir` 时带目录的尝试一律失败（模拟目录不可写）。
+/// 记录建任务尝试；可在记录请求后模拟无法确认结果。
 #[derive(Default)]
 struct RecordingTasks {
     attempts: StdMutex<Vec<CreateTaskRequest>>,
@@ -56,7 +56,7 @@ impl LinkTaskCreator for RecordingTasks {
         attempts.push(request);
         self.routes.lock().unwrap().push(category_route);
         if reject {
-            return Err(ApiError::Internal("directory not writable".to_owned()));
+            return Err(ApiError::Internal("daemon reply lost".to_owned()));
         }
         Ok(format!("task-{}", attempts.len()))
     }
@@ -96,7 +96,10 @@ impl ApiHost for LinkOnlyHost {
     async fn list_queues(&self) -> Result<Vec<QueueDto>, ApiError> {
         Ok(Vec::new())
     }
-    async fn submit_external(&self, _req: DownloadRequest) -> Result<(), ApiError> {
+    async fn submit_external(
+        &self,
+        _requests: Vec<DownloadRequest>,
+    ) -> Result<serde_json::Value, ApiError> {
         Err(ApiError::Unavailable)
     }
 
@@ -647,7 +650,7 @@ async fn pairs_over_real_http_exchanges_info_and_dispatches() {
 }
 
 #[tokio::test]
-async fn receiver_falls_back_to_default_dir_and_retries_without_dir() {
+async fn receiver_uses_default_for_foreign_paths_but_never_replays_after_uncertain_creation() {
     let responder = Node::start("nas").await;
     let initiator = Node::start("laptop").await;
     pair(&responder, &initiator).await;
@@ -674,31 +677,38 @@ async fn receiver_falls_back_to_default_dir_and_retries_without_dir() {
         );
     }
 
-    // 带目录建任务失败 → 去掉目录重试一次，任务仍然建成。
+    // daemon 可能已完成第一次请求；不能换目录再发。
     responder
         .tasks
         .reject_with_dir
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let dir = local_abs_dir("readonly");
-    let task_id = initiator
+    let error = initiator
         .service
         .dispatch(&target, "https://example.com/b.bin", None, Some(&dir))
         .await
-        .unwrap();
-    assert_eq!(task_id, "task-3");
+        .unwrap_err();
+    assert_eq!(
+        rpc_error(&error, ErrorContext::Peer).reason,
+        Some(ErrorReason::DispatchDeliveryUncertain),
+    );
     let attempts = responder.attempts();
-    assert_eq!(attempts.len(), 3);
+    assert_eq!(attempts.len(), 2, "exactly one call for each request");
     assert_eq!(attempts[1].save_dir, dir);
-    assert_eq!(attempts[2].save_dir, "");
-    let routes = responder.tasks.routes.lock().unwrap();
-    assert!(
-        routes[1].is_none(),
-        "explicit usable directory disables routing"
-    );
-    assert!(
-        routes[2].is_some(),
-        "unavailable directory fallback enables routing"
-    );
+}
+
+#[tokio::test]
+async fn authenticated_link_validation_refusal_proves_no_task_was_created() {
+    let responder = Node::start("nas").await;
+    let initiator = Node::start("laptop").await;
+    pair(&responder, &initiator).await;
+    let target = responder.fingerprint();
+    // Bypass the sender's own checks so the authenticated receiving validator is exercised.
+    let error = initiator.service.manager().unwrap()
+        .dispatch(&target, "https://example.com/a.bin", None, Some("../invalid"))
+        .await.unwrap_err();
+    assert!(matches!(error, LinkError::BadPayload(message) if message == "invalid fileName"));
+    assert!(responder.attempts().is_empty());
 }
 
 #[tokio::test]

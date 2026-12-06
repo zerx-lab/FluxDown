@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { nextCaptureActions, PENDING_MAX_AGE_MS, reconcilePending } from "./capture-logic";
+import { captureStatusKey, nextCaptureActions, PENDING_MAX_AGE_MS, reconcilePending, remoteCaptureConfig } from "./capture-logic";
 import type { CaptureSettings, PendingCapture } from "./capture-logic";
 
 const NOW = 1_000_000_000_000;
@@ -111,4 +111,25 @@ describe("reconcilePending", () => {
     const { keep } = nextCaptureActions([a], { a: "accepted" }, settings, {}, NOW);
     expect(reconcilePending([a, b], new Set(["a"]), keep)).toEqual([b]);
   });
+});
+
+test("HTTP receipts only use credentials for the original server", () => {
+  const primary = { remoteUrl: "https://primary.example", remoteToken: "primary-key" };
+  const manual = { id: "nas", name: "NAS", remoteUrl: "https://nas.example", remoteToken: "nas-key" };
+  const receipt = { remoteUrl: manual.remoteUrl, manualServerId: manual.id };
+  expect(remoteCaptureConfig(receipt, primary, [manual])).toEqual({
+    remoteUrl: manual.remoteUrl, remoteToken: manual.remoteToken, rejectRedirects: true,
+  });
+  expect(remoteCaptureConfig(receipt, primary, [{ ...manual, remoteUrl: primary.remoteUrl }])).toBeUndefined();
+  expect(remoteCaptureConfig(receipt, { ...primary, remoteUrl: manual.remoteUrl }, [])).toBeUndefined();
+  expect(remoteCaptureConfig({ remoteUrl: primary.remoteUrl }, manual, [manual])).toBeUndefined();
+});
+
+test("one server's receipt cannot cause replay of another server's download", () => {
+  const local = capture("same");
+  const remote = capture("same", { url: "https://example.com/other.zip", remote: { remoteUrl: "https://nas.example" } });
+  const status = { same: "pending", [captureStatusKey(remote.id, remote.remote)]: "failed" } as const;
+  const result = nextCaptureActions([local, remote], status, settings, {}, NOW);
+  expect(result.actions).toEqual([{ kind: "fallback", capture: remote }]);
+  expect(result.keep).toEqual([local]);
 });

@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use serde::Deserialize as _;
 use tokio::sync::mpsc;
 
 use super::address::PeerAddress;
@@ -56,6 +57,27 @@ pub const LINK_INFO_PATH: &str = "/api/v1/link/info";
 pub const LINK_TASKS_PATH: &str = "/api/v1/link/tasks";
 /// 数据面：通知对端解除配对的路径（与 `fluxdown_api::routes::API_LINK_UNPAIR` 一致）。
 pub const LINK_UNPAIR_PATH: &str = "/api/v1/link/unpair";
+
+/// Authenticated evidence that task validation stopped before any creation attempt.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkTaskRefusal {
+    InvalidPayload,
+    InvalidUrl,
+    InvalidFileName,
+    InvalidSaveDir,
+}
+
+impl LinkTaskRefusal {
+    fn message(self) -> &'static str {
+        match self {
+            Self::InvalidPayload => "invalid link task payload",
+            Self::InvalidUrl => "invalid url",
+            Self::InvalidFileName => "invalid fileName",
+            Self::InvalidSaveDir => "invalid saveDir",
+        }
+    }
+}
 
 /// 解除配对时通知在线对端的总时限（含拨号）。对端不可达 / 太慢不阻断本地删除。
 const UNPAIR_NOTIFY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1398,6 +1420,12 @@ impl LinkManager {
         let json: serde_json::Value = serde_json::from_slice(&reply).map_err(|_| {
             dispatch_delivery_uncertain(LinkError::Io("malformed dispatch reply".into()))
         })?;
+        if json.get("taskId").is_none()
+            && let Some(refusal) = json.get("validationError")
+            && let Ok(refusal) = LinkTaskRefusal::deserialize(refusal)
+        {
+            return Err(LinkError::BadPayload(refusal.message().into()));
+        }
         let task_id = json
             .get("taskId")
             .and_then(|v| v.as_str())
@@ -1473,15 +1501,9 @@ impl LinkManager {
                 }
             })?;
         if !resp.status().is_success() {
-            let status = resp.status();
-            let error = classify_failure(resp).await;
-            // The task endpoint's recognized 401 is an authorization rejection, before creation.
-            if status == reqwest::StatusCode::UNAUTHORIZED
-                && matches!(error, LinkError::Unauthorized | LinkError::ClockSkew)
-            {
-                return Err(error);
-            }
-            return Err(uncertain(error));
+            // An intermediary can generate an unsealed HTTP error even after the POST
+            // reached its destination. Use it for diagnosis, not proof of non-delivery.
+            return Err(uncertain(classify_failure(resp).await));
         }
         let enc_ok = resp
             .headers()
@@ -1816,6 +1838,14 @@ impl std::fmt::Debug for LinkRequest {
 }
 
 impl LinkRequest {
+    /// Seal a pre-create refusal without exposing it to alteration by an HTTP intermediary.
+    #[must_use]
+    pub fn seal_task_refusal(&self, refusal: LinkTaskRefusal) -> Vec<u8> {
+        self.seal_response(
+            serde_json::json!({ "validationError": refusal }).to_string().as_bytes(),
+        )
+    }
+
     /// 封装响应体：用链路 AEAD 密钥 + 响应 AAD（绑定方向、方法、路径、双方指纹与**本次请求的
     /// nonce**）加密。HTTP 层必须同时回 `X-FluxLink-Enc: v2`。
     #[must_use]

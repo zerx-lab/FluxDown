@@ -1,0 +1,38 @@
+import { captureReceiptData, captureReceiptsOf, type CaptureReceipt } from "./capture-receipts";
+import type { ApiResponse } from "./native-messaging";
+
+export async function sendNmhBatch<T>(
+  chunks: T[][],
+  send: (chunk: T[]) => Promise<ApiResponse>,
+  sendLegacy: () => Promise<ApiResponse>,
+): Promise<ApiResponse> {
+  const receipts: CaptureReceipt[] = [];
+  let sentItems = 0;
+  for (let sentChunks = 0; sentChunks < chunks.length; sentChunks++) {
+    const chunk = chunks[sentChunks];
+    const result = await send(chunk);
+    for (const receipt of captureReceiptsOf(result.data)) {
+      if (receipt.itemIndex < chunk.length) {
+        receipts.push({ id: receipt.id, itemIndex: sentItems + receipt.itemIndex });
+      }
+    }
+    if (!result.success) {
+      // Once any part was admitted, falling back with the whole batch would replay it.
+      if (sentChunks > 0 || receipts.length > 0) {
+        return {
+          ...result,
+          message: `partial batch: ${sentChunks}/${chunks.length} chunks sent, then: ${result.message}`,
+          data: captureReceiptData(receipts),
+        };
+      }
+      if (!result.deliveryUncertain && (
+        result.message === "unknown action" || result.message === "unknown action: batch_download"
+      )) {
+        return sendLegacy();
+      }
+      return result;
+    }
+    sentItems += chunk.length;
+  }
+  return { success: true, message: `${sentItems} items sent`, data: captureReceiptData(receipts) };
+}

@@ -60,6 +60,42 @@ struct CaptureDeviceRuleTests {
         #expect(matchedForm.captureBlocksRemote)
     }
 
+    @Test @MainActor func unmatchedHashLinksCanBeSentManuallyOnlyWithoutRequestContext() throws {
+        let target = DispatchTarget(kind: .link, deviceId: "desktop", name: "Desktop",
+                                    online: true, defaultSaveDir: nil, pathStyle: nil)
+        for url in [
+            "magnet:?xt=urn:btih:abc",
+            "ed2k://%7Cfile%7Ca.zip%7C1%7Ch%7C/",
+            "fluxdown://download?url=ed2k%3A%2F%2F%7Cfile%7Ca.zip%7C1%7Ch%7C%2F",
+        ] {
+            var capture = try parse(url)
+            let rule = capture.route("zip=link:desktop")
+            #expect(rule == nil)
+            #expect(capture.automaticTarget(target, silent: true) == nil)
+            let payload = capture.confirmationPayload(ruleMatched: false)
+            let form = NewDownloadForm(prefill: payload.link, state: HostState(), capture: payload)
+            form.chooseTarget(target.id)
+            #expect(form.target(in: [target]) == target)
+            #expect(!form.captureBlocksRemote)
+            #expect(form.dispatchItems().map(\.entry.url) == [capture.link])
+            form.advanced.referrer = "https://origin.test/"
+            #expect(form.captureBlocksRemote)
+
+            capture.cookies = "sid=secret"
+            let contextual = NewDownloadForm(prefill: capture.link, state: HostState(),
+                                             capture: capture.confirmationPayload(ruleMatched: false))
+            contextual.chooseTarget(target.id)
+            #expect(contextual.captureBlocksRemote)
+        }
+
+        let extra = try parse("fluxdown://download?url=magnet%3A%3Fxt%3Durn%3Abtih%3Aabc&context=unrecognized")
+        let form = NewDownloadForm(prefill: extra.link, state: HostState(),
+                                   capture: extra.confirmationPayload(ruleMatched: false))
+        form.chooseTarget(target.id)
+        #expect(!form.captureUnreadableContext)
+        #expect(form.captureBlocksRemote)
+    }
+
     @Test @MainActor func unsupportedActionsAreNotTreatedAsBenignNoRuleMetadata() throws {
         let link = "url=https%3A%2F%2Fhost.test%2Fa.zip"
         for envelope in ["fluxdown://open?\(link)", "fluxdown://download/remove?\(link)"] {

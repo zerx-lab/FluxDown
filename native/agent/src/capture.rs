@@ -3,14 +3,15 @@
 //! Cookie / 请求头 / 请求体只留在事务里；官方 UI 只拿到 [`PendingCaptureDto`] 摘要，
 //! 确认时提交表单产出的 [`CreateTaskRequest`]，由 [`merge_confirmed_request`] 以捕获原请求为底合并。
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use base64::Engine;
 use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, ApplicationErrorCode, CategoryRouteDto, CreateGroupRequest,
     CreateGroupResponse, CreateTaskRequest, DaemonCreateTaskParams, DownloadRequest,
-    PendingCaptureDto, ResolvePreviewRequest, ResolvePreviewResponse, RpcErrorData,
+    ErrorReason, PendingCaptureDto, ResolvePreviewRequest, ResolvePreviewResponse, RpcErrorData,
+    RpcErrorObject,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -42,9 +43,6 @@ enum CaptureOutcome {
     Rejected,
     Failed,
     Uncertain,
-    /// 已出队、仍在处理（云端离线下载建任务要一次云端往返）：对扩展仍报 `pending`，
-    /// 否则扩展把 `unknown` 当作结束而错过随后的 `failed`。
-    InFlight,
 }
 
 impl CaptureOutcome {
@@ -54,9 +52,37 @@ impl CaptureOutcome {
             Self::Rejected => "rejected",
             Self::Failed => "failed",
             Self::Uncertain => "uncertain",
-            Self::InFlight => "pending",
         }
     }
+}
+
+#[derive(Default)]
+struct CaptureStatuses {
+    in_flight: HashSet<String>,
+    recent: VecDeque<(String, CaptureOutcome)>,
+}
+
+// daemon.task.create emits InvalidArgument during request validation, before it asks the
+// engine to create a task. Other RPC errors can be returned after the creation attempt.
+fn create_not_delivered(error: &DaemonCallFailure) -> bool {
+    match error {
+        DaemonCallFailure::NotSent(_) => true,
+        DaemonCallFailure::Rejected(error) => error
+            .data
+            .as_ref()
+            .is_some_and(|data| data.code == ApplicationErrorCode::InvalidArgument),
+        DaemonCallFailure::Uncertain(_) => false,
+    }
+}
+
+fn create_error(error: DaemonCallFailure, already_created: bool) -> CaptureError {
+    let uncertain = already_created || !create_not_delivered(&error);
+    let mut data = error.into_data();
+    if uncertain {
+        data.reason = Some(ErrorReason::DispatchDeliveryUncertain);
+        data.retryable = false;
+    }
+    CaptureError::Daemon(data)
 }
 
 /// 捕获来源，决定是否需要用户确认。
@@ -204,8 +230,8 @@ pub struct CaptureService {
     /// 静默建成单个任务且没有就绪 UI 时按需拉起官方 UI 承载进度 / 完成提示（待确认捕获的
     /// 拉起由外壳控制循环按快照电平触发，见 `shell::prompt_launch`）。
     shell: Arc<ShellState>,
-    /// 最近的事务结局（最新在队尾）；std 锁只在内存操作期间短持有，不跨 await。
-    outcomes: std::sync::Mutex<VecDeque<(String, CaptureOutcome)>>,
+    /// In-flight transactions must not be evicted with bounded terminal history.
+    outcomes: std::sync::Mutex<CaptureStatuses>,
 }
 
 impl CaptureService {
@@ -217,7 +243,7 @@ impl CaptureService {
             dispatch: None,
             pending: Mutex::new(VecDeque::new()),
             shell,
-            outcomes: std::sync::Mutex::new(VecDeque::new()),
+            outcomes: std::sync::Mutex::new(CaptureStatuses::default()),
         }
     }
 
@@ -252,10 +278,11 @@ impl CaptureService {
             .outcomes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if outcomes.len() >= CAPTURE_OUTCOME_CAPACITY {
-            outcomes.pop_front();
+        outcomes.in_flight.remove(id);
+        if outcomes.recent.len() >= CAPTURE_OUTCOME_CAPACITY {
+            outcomes.recent.pop_front();
         }
-        outcomes.push_back((id.to_owned(), outcome));
+        outcomes.recent.push_back((id.to_owned(), outcome));
     }
 
     /// 按事务 ID 查询状态：待确认为 `pending`，已结束取最新结局，查不到为 `unknown`。
@@ -267,13 +294,14 @@ impl CaptureService {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         ids.iter()
             .map(|id| {
-                let status = if pending
-                    .iter()
-                    .any(|transaction| transaction.public.transaction_id == *id)
+                let status = if outcomes.in_flight.contains(id)
+                    || pending
+                        .iter()
+                        .any(|transaction| transaction.public.transaction_id == *id)
                 {
                     "pending"
                 } else {
-                    outcomes
+                    outcomes.recent
                         .iter()
                         .rev()
                         .find(|(outcome_id, _)| outcome_id == id)
@@ -348,8 +376,7 @@ impl CaptureService {
         if origin == CaptureOrigin::SystemOpen && policy.silent {
             return self
                 .create_all(requests, None, policy.skip_selection, None, true)
-                .await
-                .map_err(|error| CaptureError::Daemon(error.into_data()));
+                .await;
         }
         if origin == CaptureOrigin::External && policy.silent {
             let save_dir = policy.remembered_save_dir.as_deref();
@@ -361,8 +388,7 @@ impl CaptureService {
                     route.as_ref().filter(|_| policy.auto_category),
                     true,
                 )
-                .await
-                .map_err(|error| CaptureError::Daemon(error.into_data()));
+                .await;
         }
         self.enqueue(requests, route.as_ref()).await
     }
@@ -395,11 +421,9 @@ impl CaptureService {
                 }
             } else {
                 match self.create_all(vec![request], dir, policy.skip_selection, local_route, single).await {
-                    Ok(created) if created["taskIds"][0].as_str().is_some_and(|id| !id.is_empty()) => {
-                        Some(CaptureOutcome::Accepted)
-                    }
-                    Err(DaemonCallFailure::NotSent(_)) => None,
-                    _ => Some(CaptureOutcome::Uncertain),
+                    Ok(_) => Some(CaptureOutcome::Accepted),
+                    Err(error) if error.delivery_uncertain() => Some(CaptureOutcome::Uncertain),
+                    Err(_) => None,
                 }
             };
             let mut pending = self.pending.lock().await;
@@ -428,7 +452,7 @@ impl CaptureService {
         unattended: bool,
         route: Option<&CategoryRouteDto>,
         notify_single: bool,
-    ) -> Result<Value, DaemonCallFailure> {
+    ) -> Result<Value, CaptureError> {
         let single_request = notify_single && requests.len() == 1;
         let mut task_ids = Vec::with_capacity(requests.len());
         let mut started = Vec::with_capacity(requests.len());
@@ -447,7 +471,7 @@ impl CaptureService {
             let created = match self.create(create, None, unattended).await {
                 Ok(created) => created,
                 Err(error) => {
-                    outcome = Err(error);
+                    outcome = Err(create_error(error, !task_ids.is_empty()));
                     break;
                 }
             };
@@ -704,24 +728,23 @@ impl CaptureService {
     /// 确认/拒绝均只消费一次；确认时 `confirmed`（官方 UI 表单结果）经
     /// [`merge_confirmed_request`] 合并进捕获原请求，`None` 按原请求建任务。
     /// 不确认时 `failed` 区分「没能接管」（`failed`，扩展按失败回退）与用户拒绝（`rejected`）。
+    /// 建任务独立于等待中的 UI；断开 UI 不会丢掉已开始的确认及其结局。
     pub async fn resolve(
-        &self,
+        self: &Arc<Self>,
         transaction_id: &str,
         accepted: bool,
         failed: bool,
         disable_category_route: bool,
         confirmed: Option<CreateTaskRequest>,
     ) -> Result<Value, CaptureError> {
-        let CaptureTransaction {
-            request, category, ..
-        } = self.remove_pending(transaction_id).await?;
+        let final_outcome = (!accepted).then_some(if failed {
+            CaptureOutcome::Failed
+        } else {
+            CaptureOutcome::Rejected
+        });
+        let CaptureTransaction { request, category, .. } =
+            self.take_pending(transaction_id, final_outcome).await?;
         if !accepted {
-            let outcome = if failed {
-                CaptureOutcome::Failed
-            } else {
-                CaptureOutcome::Rejected
-            };
-            self.record_outcome(transaction_id, outcome);
             return Ok(json!({ "accepted": false }));
         }
         let mut spec = match confirmed {
@@ -740,21 +763,32 @@ impl CaptureService {
                 plan.apply(&mut spec, remembered.as_deref());
             }
         }
-        match self.create(spec, None, false).await {
-            Ok(created) => {
-                self.record_outcome(transaction_id, CaptureOutcome::Accepted);
-                Ok(created)
+        let service = Arc::clone(self);
+        let id = transaction_id.to_owned();
+        tokio::spawn(async move {
+            match service.create(spec, None, false).await {
+                Ok(created) => {
+                    service.record_outcome(&id, CaptureOutcome::Accepted);
+                    Ok(created)
+                }
+                Err(error) => {
+                    let outcome = if create_not_delivered(&error) {
+                        CaptureOutcome::Failed
+                    } else {
+                        CaptureOutcome::Uncertain
+                    };
+                    service.record_outcome(&id, outcome);
+                    Err(create_error(error, false))
+                }
             }
-            Err(error) => {
-                let outcome = if matches!(error, DaemonCallFailure::Uncertain(_)) {
-                    CaptureOutcome::Uncertain
-                } else {
-                    CaptureOutcome::Failed
-                };
-                self.record_outcome(transaction_id, outcome);
-                Err(CaptureError::Daemon(error.into_data()))
-            }
-        }
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "capture creation worker failed");
+            self.record_outcome(transaction_id, CaptureOutcome::Uncertain);
+            CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::Internal, false)
+                .with_reason(ErrorReason::DispatchDeliveryUncertain))
+        })?
     }
 
     async fn create(
@@ -763,7 +797,7 @@ impl CaptureService {
         torrent_blob_id: Option<String>,
         unattended: bool,
     ) -> Result<Value, DaemonCallFailure> {
-        self.daemon
+        let created: Value = self.daemon
             .call_classified(
                 fluxdown_protocol::method::DAEMON_TASK_CREATE,
                 Some(DaemonCreateTaskParams {
@@ -775,7 +809,14 @@ impl CaptureService {
                     category_route: spec.category_route,
                 }),
             )
-            .await
+            .await?;
+        if !created["taskId"].as_str().is_some_and(|id| !id.is_empty()) {
+            return Err(DaemonCallFailure::Uncertain(RpcErrorObject::application(
+                "invalid task creation receipt",
+                RpcErrorData::new(ApplicationErrorCode::Internal, false),
+            )));
+        }
+        Ok(created)
     }
 
     fn publish_pending(&self, pending: &VecDeque<CaptureTransaction>) {
@@ -786,20 +827,11 @@ impl CaptureService {
 }
 
 impl CaptureService {
-    /// 从确认队列取出事务（单次消费）并发布队列变更；正在建组的事务回 `Busy`。
-    async fn remove_pending(
-        &self,
-        transaction_id: &str,
-    ) -> Result<CaptureTransaction, CaptureError> {
-        self.take_pending(transaction_id, None).await
-    }
-
-    /// 同 [`remove_pending`](Self::remove_pending)；`interim` 在出队的同一把锁内记下，
-    /// 状态查询不会在出队与记结局之间看到 `unknown`。
+    /// 从确认队列取出事务并原子地登记最终结局或待完成状态。正在建组的事务回 `Busy`。
     async fn take_pending(
         &self,
         transaction_id: &str,
-        interim: Option<CaptureOutcome>,
+        outcome: Option<CaptureOutcome>,
     ) -> Result<CaptureTransaction, CaptureError> {
         let transaction = {
             let mut pending = self.pending.lock().await;
@@ -815,8 +847,14 @@ impl CaptureService {
                 return Err(CaptureError::Busy);
             }
             let transaction = pending.remove(index).ok_or(CaptureError::NotFound)?;
-            if let Some(outcome) = interim {
+            if let Some(outcome) = outcome {
                 self.record_outcome(transaction_id, outcome);
+            } else {
+                self.outcomes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .in_flight
+                    .insert(transaction_id.to_owned());
             }
             self.publish_pending(&pending);
             transaction
@@ -830,7 +868,7 @@ impl CaptureService {
         &self,
         transaction_id: &str,
     ) -> Result<DownloadRequest, CaptureError> {
-        self.take_pending(transaction_id, Some(CaptureOutcome::InFlight))
+        self.take_pending(transaction_id, None)
             .await
             .map(|transaction| transaction.request)
     }
@@ -1172,6 +1210,12 @@ pub enum CaptureError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Platform(#[from] crate::platform::PlatformError),
+}
+
+impl CaptureError {
+    pub(crate) fn delivery_uncertain(&self) -> bool {
+        matches!(self, Self::Daemon(error) if error.reason == Some(ErrorReason::DispatchDeliveryUncertain))
+    }
 }
 
 /// daemon 专用二进制上传端点（`POST /blobs/{torrents|plugins}`）的客户端。
@@ -2109,6 +2153,83 @@ mod tests {
             stop,
             server,
         )
+    }
+
+    #[tokio::test]
+    async fn local_confirmation_remains_pending_even_when_its_ui_disappears() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (capture, mut calls, _daemon_events, stop, server) = daemon_service().await;
+            let id = queued_capture(&capture, get_capture()).await;
+            let confirming = tokio::spawn({
+                let capture = Arc::clone(&capture);
+                let id = id.clone();
+                async move { capture.resolve(&id, true, false, false, None).await }
+            });
+            let (request, reply) = calls.recv().await.unwrap();
+            assert_eq!(request.method, fluxdown_protocol::method::DAEMON_TASK_CREATE);
+            assert!(capture.list().await.is_empty());
+            assert_eq!(capture.statuses(std::slice::from_ref(&id)).await[&id], "pending");
+            confirming.abort();
+            assert!(confirming.await.unwrap_err().is_cancelled());
+            for _ in 0..=super::CAPTURE_OUTCOME_CAPACITY {
+                let other = queued_capture(&capture, get_capture()).await;
+                capture.resolve(&other, false, false, false, None).await.unwrap();
+            }
+            assert_eq!(capture.statuses(std::slice::from_ref(&id)).await[&id], "pending");
+            reply.send(Err(RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false))).unwrap();
+            loop {
+                if capture.statuses(std::slice::from_ref(&id)).await[&id] == "failed" {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(calls.try_recv().is_err());
+            stop.send(()).unwrap();
+            server.await.unwrap();
+        }).await.expect("local confirmation lifecycle");
+    }
+
+    #[tokio::test]
+    async fn unrecognized_daemon_failure_does_not_offer_browser_replay() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (capture, mut calls, _daemon_events, stop, server) = daemon_service().await;
+            let id = queued_capture(&capture, get_capture()).await;
+            let confirming = tokio::spawn({
+                let capture = Arc::clone(&capture);
+                let id = id.clone();
+                async move { capture.resolve(&id, true, false, false, None).await }
+            });
+            let (_, reply) = calls.recv().await.unwrap();
+            reply.send(Err(RpcErrorData::new(ApplicationErrorCode::Internal, false))).unwrap();
+            assert!(confirming.await.unwrap().unwrap_err().delivery_uncertain());
+            assert_eq!(capture.statuses(std::slice::from_ref(&id)).await[&id], "uncertain");
+            stop.send(()).unwrap();
+            server.await.unwrap();
+        }).await.expect("ambiguous local confirmation");
+    }
+
+    #[tokio::test]
+    async fn direct_batch_cannot_be_replayed_when_a_later_item_is_refused() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (capture, mut calls, _daemon_events, stop, server) = daemon_service().await;
+            capture.events.publish(AgentEvent::PreferencesChanged(fluxdown_protocol::AgentPreferencesDto {
+                revision: 1,
+                values: preferences(json!({"download.silent_download": true})),
+            }));
+            let submission = tokio::spawn({
+                let capture = Arc::clone(&capture);
+                async move {
+                    capture.submit_many(vec![get_capture(), get_capture()], CaptureOrigin::External).await
+                }
+            });
+            let (_, reply) = calls.recv().await.unwrap();
+            reply.send(Ok(json!({"taskId": "created"}))).unwrap();
+            let (_, reply) = calls.recv().await.unwrap();
+            reply.send(Err(RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false))).unwrap();
+            assert!(submission.await.unwrap().unwrap_err().delivery_uncertain());
+            stop.send(()).unwrap();
+            server.await.unwrap();
+        }).await.expect("partial direct admission");
     }
 
     #[tokio::test]

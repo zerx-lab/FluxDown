@@ -515,20 +515,19 @@ async function executeFallbackIntercept(
   void eraseWhenSettled(downloadId);
 
   // 再发送到 FluxDown
-  let sendOk = false;
+  let shouldFallback = true;
   try {
-    sendOk = (
-      await sendToFluxDown({
-        url,
-        referrer,
-        filename: cleanFilename,
-        fileSize: itemInfo.fileSize,
-        mimeType: itemInfo.mime,
-        originalUrl,
-        origin: "intercept",
-        downloadId,
-      })
-    ).success;
+    const result = await sendToFluxDown({
+      url,
+      referrer,
+      filename: cleanFilename,
+      fileSize: itemInfo.fileSize,
+      mimeType: itemInfo.mime,
+      originalUrl,
+      origin: "intercept",
+      downloadId,
+    });
+    shouldFallback = !result.success && !result.deliveryUncertain;
   } catch (e) {
     logError(
       "[FluxDown] executeFallbackIntercept: sendToFluxDown threw:",
@@ -536,7 +535,7 @@ async function executeFallbackIntercept(
     );
   }
 
-  if (!sendOk) {
+  if (shouldFallback) {
     // 发送失败，先 ping 确认 App 是否在线再决定是否回退
     logWarn(
       "[FluxDown] executeFallbackIntercept: send failed, checking app status before fallback:",
@@ -657,22 +656,20 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         downloadUrl,
         itemInfo.mime,
       );
-      const sendOk = (
-        await sendToFluxDown({
-          url: downloadUrl,
-          referrer,
-          filename: cleanFilename,
-          fileSize: itemInfo.fileSize,
-          mimeType: itemInfo.mime,
-          // finalUrl is the engine target; original url remains a cache fallback
-          // for request headers and captured form transactions.
-          originalUrl: downloadUrl !== url ? url : undefined,
-          origin: manual ? undefined : "intercept",
-          downloadId: downloadItem.id,
-          channel: manual?.channel,
-        })
-      ).success;
-      if (!sendOk) {
+      const result = await sendToFluxDown({
+        url: downloadUrl,
+        referrer,
+        filename: cleanFilename,
+        fileSize: itemInfo.fileSize,
+        mimeType: itemInfo.mime,
+        // finalUrl is the engine target; original url remains a cache fallback
+        // for request headers and captured form transactions.
+        originalUrl: downloadUrl !== url ? url : undefined,
+        origin: manual ? undefined : "intercept",
+        downloadId: downloadItem.id,
+        channel: manual?.channel,
+      });
+      if (!result.success && !result.deliveryUncertain) {
         await fallbackAfterSendFailure(downloadUrl, cleanFilename, false, manual?.channel).catch(
           (error) =>
             logError(
@@ -1080,17 +1077,15 @@ const onDownloadHeadersBlocking = (
       contentType,
     );
     try {
-      const ok = (
-        await sendToFluxDown({
-          url: details.url,
-          referrer,
-          filename: cleanFilename,
-          fileSize: itemInfo.fileSize,
-          mimeType: itemInfo.mime,
-          origin: "intercept",
-        })
-      ).success;
-      if (!ok) {
+      const result = await sendToFluxDown({
+        url: details.url,
+        referrer,
+        filename: cleanFilename,
+        fileSize: itemInfo.fileSize,
+        mimeType: itemInfo.mime,
+        origin: "intercept",
+      });
+      if (!result.success && !result.deliveryUncertain) {
         logWarn(
           "[FluxDown] Firefox blocking: send failed, falling back to browser download:",
           details.url,
