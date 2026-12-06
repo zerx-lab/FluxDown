@@ -4198,25 +4198,51 @@ fn build_piece_scatter_segments(
 
 /// Compute user-facing BT progress bytes.
 ///
-/// We combine checked bytes (hash-verified) and fetched bytes (network-received)
-/// so early BT activity is visible before any piece is fully verified.
+/// `librqbit`'s `fetched_bytes` is a cumulative session counter of all network
+/// bytes received (used for speed estimation), including retried/discarded
+/// blocks from peer disconnects, chokes, piece stealing, failed hash checks,
+/// and unselected boundary pieces. Using `max(checked, fetched)` inflates
+/// progress by that cumulative overhead and can pin display progress at
+/// `total_bytes - 1` while gigabytes of pieces are still unverified.
 ///
-/// Important: when the torrent is not `finished`, never return `total_bytes`,
-/// otherwise UI would show 100% while librqbit is still verifying/finalizing.
+/// Therefore:
+/// - Once any piece is hash-verified (`checked_progress > 0`), display progress
+///   tracks `checked_progress` directly (matching DB persistence and
+///   `file_progress`).
+/// - While `checked_progress == 0`, we surface `fetched_progress` capped below
+///   one piece (`piece_length - 1`) so early BT activity is visible without
+///   jumping backward when the first piece finishes verification.
+/// - While `!finished`, never return `total_bytes`, so UI does not show 100%
+///   before librqbit marks the torrent finished.
 fn compute_bt_display_progress(
     checked_progress: i64,
     fetched_progress: i64,
     total_bytes: i64,
+    piece_length: i64,
     finished: bool,
 ) -> i64 {
-    let mut progress = checked_progress.max(fetched_progress).max(0);
-    if total_bytes > 0 {
-        progress = progress.min(total_bytes);
-        if !finished && progress >= total_bytes {
-            progress = total_bytes.saturating_sub(1);
-        }
+    let checked = checked_progress.max(0);
+    let fetched = fetched_progress.max(0);
+
+    if total_bytes <= 0 {
+        return if checked > 0 { checked } else { fetched };
     }
-    progress
+
+    if finished {
+        return total_bytes;
+    }
+
+    let max_unfinished = total_bytes.saturating_sub(1);
+    if checked > 0 {
+        return checked.min(max_unfinished);
+    }
+
+    let early_cap = if piece_length > 0 {
+        piece_length.saturating_sub(1).min(max_unfinished)
+    } else {
+        max_unfinished
+    };
+    fetched.min(early_cap)
 }
 
 // ---------------------------------------------------------------------------
@@ -5832,9 +5858,9 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
         total_bytes
     );
 
-    // Extract file layout info and piece count from torrent metadata.
+    // Extract file layout info, piece count, and piece length from torrent metadata.
     // These are immutable after metadata resolution, so we cache them once.
-    let (file_offsets, total_pieces) = handle
+    let (file_offsets, total_pieces, piece_length) = handle
         .with_metadata(|meta| {
             let offsets: Vec<(u64, u64)> = meta
                 .file_infos
@@ -5842,9 +5868,10 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                 .map(|fi| (fi.offset_in_torrent, fi.len))
                 .collect();
             let pieces = meta.lengths().total_pieces();
-            (offsets, pieces)
+            let piece_len = i64::from(meta.lengths().default_piece_length());
+            (offsets, pieces, piece_len)
         })
-        .unwrap_or((Vec::new(), 0));
+        .unwrap_or((Vec::new(), 0, 0));
 
     log_info!(
         "[BT] task={} files={}, total_pieces={}",
@@ -6525,16 +6552,21 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             total_bytes
         };
 
-        // Use fetched_bytes (actual bytes received from network, including
-        // partial pieces) to expose early BT activity before pieces are fully
-        // hash-verified. Keep display progress below 100% until stats.finished.
+        // Surface fetched_bytes only while no piece is verified yet (capped
+        // below one piece); once hash-verified bytes exist, track checked
+        // progress so cumulative network retries never pin progress at ~100%.
         let fetched = stats
             .live
             .as_ref()
             .map(|l| l.snapshot.fetched_bytes as i64)
             .unwrap_or(0);
-        let progress =
-            compute_bt_display_progress(checked_progress, fetched, total, stats.finished);
+        let progress = compute_bt_display_progress(
+            checked_progress,
+            fetched,
+            total,
+            piece_length,
+            stats.finished,
+        );
 
         // Check for error — but ONLY when the torrent is not in Paused state.
         //
@@ -6609,6 +6641,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                 stats.progress_bytes as i64,
                 stats.progress_bytes as i64,
                 total,
+                piece_length,
                 stats.finished,
             );
             let true_selection =
@@ -9737,20 +9770,71 @@ mod tests {
 
     #[test]
     fn display_progress_does_not_reach_total_before_finished() {
-        let progress = compute_bt_display_progress(900, 1000, 1000, false);
+        let progress = compute_bt_display_progress(1000, 1200, 1000, 256, false);
         assert_eq!(progress, 999);
     }
 
     #[test]
     fn display_progress_can_reach_total_when_finished() {
-        let progress = compute_bt_display_progress(900, 1000, 1000, true);
+        let progress = compute_bt_display_progress(900, 1000, 1000, 256, true);
         assert_eq!(progress, 1000);
     }
 
     #[test]
     fn display_progress_handles_unknown_total() {
-        let progress = compute_bt_display_progress(0, 12345, 0, false);
+        let progress = compute_bt_display_progress(0, 12345, 0, 0, false);
         assert_eq!(progress, 12345);
+        let checked = compute_bt_display_progress(4096, 12345, 0, 0, false);
+        assert_eq!(checked, 4096);
+    }
+
+    #[test]
+    fn display_progress_ignores_inflated_fetched_bytes_after_first_piece() {
+        let total = 74_626_587_128_i64;
+        let piece_len = 33_554_432_i64;
+        let checked = 70_632_079_360_i64;
+        let fetched = 74_720_264_192_i64;
+        let progress = compute_bt_display_progress(checked, fetched, total, piece_len, false);
+        assert_eq!(progress, checked);
+    }
+
+    #[test]
+    fn display_progress_caps_early_fetched_bytes_below_one_piece() {
+        let total = 74_626_587_128_i64;
+        let piece_len = 33_554_432_i64;
+        assert_eq!(
+            compute_bt_display_progress(0, 5_000_000, total, piece_len, false),
+            5_000_000
+        );
+        assert_eq!(
+            compute_bt_display_progress(0, 150_000_000, total, piece_len, false),
+            piece_len - 1
+        );
+        assert_eq!(
+            compute_bt_display_progress(piece_len, 150_000_000, total, piece_len, false),
+            piece_len
+        );
+    }
+
+    #[test]
+    fn display_progress_early_fetched_never_reaches_total_on_small_or_single_piece_torrent() {
+        assert_eq!(
+            compute_bt_display_progress(0, 500_000, 500_000, 524_288, false),
+            499_999
+        );
+        assert_eq!(
+            compute_bt_display_progress(0, 20_000, 10_000, 33_554_432, false),
+            9_999
+        );
+        assert_eq!(compute_bt_display_progress(0, 10, 1, 1, false), 0);
+        assert_eq!(compute_bt_display_progress(0, 10, 1, 1, true), 1);
+    }
+
+    #[test]
+    fn display_progress_handles_zero_piece_length_and_negative_inputs() {
+        assert_eq!(compute_bt_display_progress(0, 1000, 1000, 0, false), 999);
+        assert_eq!(compute_bt_display_progress(-50, -10, 1000, 256, false), 0);
+        assert_eq!(compute_bt_display_progress(-50, 128, 1000, 256, false), 128);
     }
 
     // -------------------------------------------------------------------------
