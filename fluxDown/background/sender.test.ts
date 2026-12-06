@@ -147,23 +147,40 @@ test("request header cache prefers the exact URL and restricts cross-origin fall
   expect(dispatched[2].headers?.aCcEpT).toBe("application/final");
 });
 
-test.each([307, 308])("%i 回放保留终点 POST 正文，不回退到同源首跳凭据", async (status) => {
-  const source = new URL("/start", url).href;
+test.each([
+  [307, "同源"],
+  [307, "跨源"],
+  [308, "同源"],
+  [308, "跨源"],
+] as const)("%i %s回放保留终点 POST 正文并按源回退请求头", async (status, scope) => {
+  const sameOrigin = scope === "同源";
+  const source = sameOrigin ? new URL("/start", url).href : "https://source.example/start";
   const body = form("redirected");
   const now = Date.now();
+  const allowedHeaders = { Accept: "application/pdf", "Sec-Fetch-Mode": "navigate" };
+  const authHeaders = { Authorization: "Bearer first", "X-Session": "first" };
   recordCapturedRequest(requestRecordCache, source, "POST", body, now);
   carryAcrossRedirect(requestRecordCache, source, url, status, now);
   requestHeaderCache.set(source, {
     cookies: "session=first",
-    headers: { Accept: "application/pdf", Authorization: "Bearer first", "X-Session": "first" },
+    headers: { ...allowedHeaders, ...authHeaders },
     ts: now,
     navigationPreload: false,
   });
 
   await sendToFluxDown({ url, originalUrl: source, origin: "intercept" });
 
-  expect(dispatched[0]).toMatchObject({ url, method: "POST", body, cookies: "" });
-  expect(dispatched[0].headers).toEqual({ "User-Agent": navigator.userAgent });
+  expect(dispatched[0]).toMatchObject({
+    url,
+    method: "POST",
+    body,
+    cookies: sameOrigin ? "session=first" : "",
+  });
+  expect(dispatched[0].headers).toEqual({
+    ...allowedHeaders,
+    ...(sameOrigin ? authHeaders : {}),
+    "User-Agent": navigator.userAgent,
+  });
 });
 
 test("an empty exact cache record still wins, and an invalid or non-HTTP(S) hop cannot supply fallback", () => {

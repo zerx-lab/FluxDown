@@ -164,19 +164,17 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   if (!channel || channel === "local") warmupNativeHost();
 
   // === 提取认证信息（Cookie / Authorization 等） ===
-  // 策略 1：从 webRequest 缓存获取（最可靠 — 浏览器真正发出的请求头）。
   // 只认终点的 method/body；307/308 已把回放记录移到终点，转 GET 的跳转不会继承正文。
   const reqRecord = lookupRequestRecord(requestRecordCache, url);
-  const requiresReplay = Boolean(reqRecord.method || reqRecord.body);
-  if (requiresReplay) requestRecordCache.delete(url);
-  // 普通下载沿用缓存的跨源白名单；回放请求不从首跳补头。
-  const headerFallbackUrl = requiresReplay ? undefined : originalUrl;
-  const authFromCache = extractAuthFromCache(url, headerFallbackUrl);
+  if (reqRecord.method || reqRecord.body) requestRecordCache.delete(url);
+
+  // 策略 1：优先使用终点的请求头；未命中时由缓存层限制跨源回退。
+  const authFromCache = extractAuthFromCache(url, originalUrl);
   let cookieString = authFromCache.cookies || "";
   let extraHeaders: Record<string, string> = authFromCache.headers || {};
   if (authFromCache.cookies || authFromCache.headers) {
     requestHeaderCache.delete(url);
-    if (headerFallbackUrl && headerFallbackUrl !== url) requestHeaderCache.delete(headerFallbackUrl);
+    if (originalUrl && originalUrl !== url) requestHeaderCache.delete(originalUrl);
   }
 
   // 策略 2：chrome.cookies API（兜底），500ms 超时保护。
