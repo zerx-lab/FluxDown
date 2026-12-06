@@ -1902,7 +1902,8 @@ pub struct DownloadSpec {
     refresh_gate: tokio::sync::Mutex<RefreshLedger>,
     /// 已取得成功响应的最新身份代际 + 1（0 = 尚无）。见 [`Self::confirm`]。
     confirmed_generation: std::sync::atomic::AtomicU64,
-    /// 本次下载直接使用 hint 或预探测元数据：允许已捕获的 UA 在首个数据 403 后换 UA。
+    /// 本次下载跳过了探测（`hint_file_size != 0`）：已捕获的 UA 在首个数据 403 后换中性 UA
+    /// 只在这时发生（站点规则 UA 不受此限）。
     probe_skipped: bool,
     /// 本次运行是否已见到 2xx 数据响应；见到之后 403 不再被当成「UA 被拒」。
     saw_success: std::sync::atomic::AtomicBool,
@@ -1982,7 +1983,7 @@ impl DownloadSpec {
         self
     }
 
-    /// 标记下载阶段直接使用 hint 或预探测元数据，不再另跑探测。
+    /// 标记本次下载跳过了探测（与 `hint_file_size != 0` 同一条件）。
     pub(crate) fn with_probe_skipped(mut self, skipped: bool) -> Self {
         self.probe_skipped = skipped;
         self
@@ -2072,8 +2073,9 @@ impl DownloadSpec {
     /// 还不是中性 UA（所以每个请求最多重发一次）：
     /// - 反机器人质询（`cf-mitigated: challenge`，状态码不限）：立即切换；非站点 UA 才落库。
     /// - 首个数据请求遇到普通 403：仅 GET/HEAD、无 refresh 插件、实际请求带非中性 UA；
-    ///   站点 UA 始终允许切换，已捕获的 UA 仅在 hint 或预探测路径生效，
-    ///   并在重发得到 2xx 后由 [`Self::persist_confirmed_ua`] 落库。
+    ///   站点规则 UA 始终允许切换（仅本次运行，不落库）；已捕获的 UA 仅在 hint 跳过探测时
+    ///   生效（探测阶梯里「403 就剥浏览器 UA」不会跑），重发得到 2xx 后由
+    ///   [`Self::persist_confirmed_ua`] 落库。
     ///
     /// `trace` 记录整条跳转链实际选用的站点 UA，不能仅依据最终响应 URL 判断。
     ///
@@ -4655,7 +4657,6 @@ async fn run_download_inner(
     //   -1   — size unknown but confirmed downloadable (webRequest sniffed),
     //          skip probe to preserve one-time tokens
     //    0   — no hint, run normal probe
-    let probe_skipped = p.hint_file_size != 0 || preprobed.is_some();
     let mut applied_spec = None;
     // 单请求探测保留的首响应（见 [`resolve_file_info_held`]），稍后交给 `DownloadSpec`。
     let mut held_response: Option<reqwest::Response> = None;
@@ -4834,7 +4835,7 @@ async fn run_download_inner(
     let current = applied_spec.unwrap_or_else(|| std::sync::Arc::new(p.spec.clone()));
     let mut spec = DownloadSpec::from_shared(current)
         .with_connection_cap(connection_cap)
-        .with_probe_skipped(probe_skipped)
+        .with_probe_skipped(p.hint_file_size != 0)
         .with_held_response(held_response)
         .with_refresher(crate::intercept::Refresher::for_params(
             p,
