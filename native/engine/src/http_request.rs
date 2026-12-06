@@ -1352,11 +1352,12 @@ mod tests {
                 true,
                 None,
             ),
+            // Refresh permits the same host on a different port, not a different host.
             (
-                r#"{"cookies":"sid=fresh","userAgent":"Plugin-UA","url":"https://cdn.ua.test/file"}"#,
+                r#"{"cookies":"sid=fresh","userAgent":"Plugin-UA","url":"http://refresh.ua.test/file"}"#,
                 "Plugin-UA",
                 false,
-                Some("https://cdn.ua.test/file"),
+                Some("http://refresh.ua.test/file"),
             ),
         ] {
             let script = Arc::new(RefreshScript::new(Duration::from_millis(50), move |_| {
@@ -1386,6 +1387,7 @@ mod tests {
                 },
             );
             let fresh = fresh.unwrap().unwrap();
+            assert_eq!(worker.route_url(&url).as_deref(), rewritten_url);
             let (published, _) = match rewritten_url {
                 Some(rewritten_url) => {
                     assert!(identity.current_for(&source).is_none());
