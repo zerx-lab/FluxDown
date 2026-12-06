@@ -29,6 +29,19 @@ For your privacy, cookies are only forwarded to segment and key requests that sh
 
 Segments download with bounded concurrency (by default up to 8 in parallel, capped at 16, tunable via *Settings → Download → Default Threads* — the same knob used for HTTP downloads) and are decrypted as they arrive, but always written to the output file strictly in playlist order, so the final file is identical to what a plain sequential download would produce. A segment that fails to download is retried up to 3 times with exponential backoff (2s, then 4s) before the whole task fails.
 
+## Output format
+
+When FluxDown finishes an HLS or DASH download into one file, the container comes from **Settings → Download → Files → Video Stream Output Format**. Streams are only repackaged (stream copy), never re-encoded by default; anything other than a plain MP4 needs `ffmpeg`.
+
+| Option | Result |
+|---|---|
+| **MP4** (default) | MP4 for the best compatibility. A separate audio track the MP4 container cannot hold as-is is converted to AAC. |
+| **Auto** | A single-track source that is already MP4 / WebM / MKV keeps its container (only the extension is corrected). TS sources and video + audio pairs are copied into MP4, and into MKV when MP4 cannot hold the streams. |
+| **MKV** | Stream copy into MKV, keeping subtitle tracks of single-track sources. Needs `ffmpeg`; if it is unavailable or fails, FluxDown falls back to MP4 and logs a warning in the task's activity. |
+| **Original** | No remuxing: HLS TS keeps `.ts`, fMP4 is renamed `.mp4`, DASH is renamed to its real container. A separate audio track still has to be merged, which then behaves like **Auto**. |
+
+[Plugins](/docs/en/plugins/interceptors-guide/#the-remux-stage) can override the format per task or produce the final file themselves.
+
 ## DASH support
 
 DASH support is more basic than HLS: FluxDown parses the MPD manifest and downloads the segments for the Representation you selected. DASH streams commonly split audio and video into separate tracks; when that happens, FluxDown automatically merges them into a single file using the system's `ffmpeg` (a fast stream copy — no re-encoding) if it's installed. If `ffmpeg` isn't available on your system, the audio and video are kept as two separate files (for example `video.mp4` and `video.audio.m4a`) that you'll need to merge yourself.

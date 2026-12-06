@@ -3572,17 +3572,58 @@ enum CreationAnnounce {
 
 /// [`DownloadManager::create_task_group`] 的单个组成员条目（清单条目的引擎侧
 /// 投影；`resolver_item` 拼接规则见设计文档 D5/§7.2，由调用方按
-/// `<itemId>` / `<itemId>@<variantId>` 固定规则拼接）。
+/// `<itemId>` / `<itemId>@<variantId>` 固定规则拼接；或调用方直接给出的成员直链）。
 #[derive(Clone, Default)]
 pub struct GroupItemSpec {
-    /// 二段解析标识（不透明字符串）。
+    /// 二段解析标识（不透明字符串）；成员直链时为空。
     pub resolver_item: String,
+    /// 成员直链：非空 = 直接下载该地址（不经插件二段解析、不绑定插件、无人值守）；
+    /// 空 = 组来源地址 + `resolver_item`。
+    pub url: String,
+    /// 只给本成员的额外请求头；与组级 `extra_headers` 同名（不分大小写）时以本值为准。
+    pub extra_headers: std::collections::HashMap<String, String>,
     /// 文件名。
     pub file_name: String,
     /// 相对组根目录的子路径（空 = 组根）。
     pub rel_path: String,
     /// 已知大小（字节，0 = 未知），透传为 [`NewTaskSpec::hint_file_size`]。
     pub size: i64,
+}
+
+impl GroupItemSpec {
+    /// 成员直链：不经插件二段解析。
+    fn is_direct(&self) -> bool {
+        !self.url.is_empty()
+    }
+
+    /// 成员下载地址：直链优先，否则组来源地址（交插件按 `resolver_item` 解析）。
+    fn member_url(&self, spec: &CreateGroupSpec) -> String {
+        if self.is_direct() {
+            self.url.clone()
+        } else {
+            spec.source_url.clone()
+        }
+    }
+
+    /// 组级请求头叠加本成员请求头（同名不分大小写，以成员为准）。
+    fn member_headers(&self, spec: &CreateGroupSpec) -> std::collections::HashMap<String, String> {
+        let mut headers = spec.extra_headers.clone();
+        if self.extra_headers.is_empty() {
+            return headers;
+        }
+        headers.retain(|name, _| {
+            !self
+                .extra_headers
+                .keys()
+                .any(|own| own.eq_ignore_ascii_case(name))
+        });
+        headers.extend(
+            self.extra_headers
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+        headers
+    }
 }
 
 /// [`DownloadManager::create_task_group`] 的建组请求（B3 契约）。
@@ -3619,8 +3660,11 @@ pub struct CreateGroupSpec {
 /// [`DownloadManager::create_task_group`] 的结果：单条目不成组，直接建普通任务。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupCreation {
-    /// 多条目：新组 ID。
-    Group(String),
+    /// 多条目：新组 ID 与成员任务 ID（与清单同序；某条目落库失败时为 `None`）。
+    Group {
+        group_id: String,
+        task_ids: Vec<Option<String>>,
+    },
     /// 单条目：新任务 ID（不建组行）。
     Task(String),
 }
@@ -3629,7 +3673,7 @@ impl GroupCreation {
     /// 新组 ID；单条目建普通任务时为 `None`。
     pub fn group_id(&self) -> Option<&str> {
         match self {
-            Self::Group(id) => Some(id),
+            Self::Group { group_id, .. } => Some(group_id),
             Self::Task(_) => None,
         }
     }
@@ -3637,8 +3681,16 @@ impl GroupCreation {
     /// 新任务 ID；建组时为 `None`。
     pub fn task_id(&self) -> Option<&str> {
         match self {
-            Self::Group(_) => None,
+            Self::Group { .. } => None,
             Self::Task(id) => Some(id),
+        }
+    }
+
+    /// 建组时的成员任务 ID（与清单同序）；单条目时为空。
+    pub fn member_task_ids(&self) -> &[Option<String>] {
+        match self {
+            Self::Group { task_ids, .. } => task_ids,
+            Self::Task(_) => &[],
         }
     }
 }
@@ -5237,6 +5289,34 @@ impl DownloadManager {
         rx
     }
 
+    /// 提交前把链接解析成最终单个来源（`daemon.plugin.resolveSource`，见
+    /// [`crate::plugin::resolve_source`]）：off-actor、只读，不建任务、不写库。没有插件管理器时
+    /// 立即给出 `Unmatched`。本方法立即返回 receiver，不阻塞调用方 actor。
+    #[cfg(feature = "plugins")]
+    pub fn spawn_resolve_source(
+        &self,
+        request: crate::plugin::resolve_source::SourceResolveRequest,
+    ) -> oneshot::Receiver<crate::plugin::resolve_source::SourceResolveOutcome> {
+        let (tx, rx) = oneshot::channel();
+        let Some(pm) = self.plugin_manager.clone() else {
+            if tx
+                .send(crate::plugin::resolve_source::SourceResolveOutcome::Unmatched)
+                .is_err()
+            {
+                tracing::debug!("resolve source receiver closed");
+            }
+            return rx;
+        };
+        let handle = pm.runtime_handle();
+        handle.spawn(async move {
+            let outcome = crate::plugin::resolve_source::resolve_source(pm, request).await;
+            if tx.send(outcome).is_err() {
+                tracing::debug!("resolve source receiver closed");
+            }
+        });
+        rx
+    }
+
     /// off-actor resolve worker：在插件专用 runtime 上 spawn（禁裸 tokio::spawn），
     /// panic 隔离，无条件回流（交 on_resolve_ready 兜底）。
     #[allow(clippy::too_many_arguments)]
@@ -5265,6 +5345,7 @@ impl DownloadManager {
         let second_stage = !req.resolver_item.is_empty();
         let subject_url = req.url.clone();
         let (plan, routes) = routing;
+        let db = self.db.clone();
         handle.spawn(async move {
             let mut identity = identity;
             // 多插件冲突待选：首次 resolve 前定案（站点默认 / 无人值守回退 / 询问用户），
@@ -5349,6 +5430,12 @@ impl DownloadManager {
                 return;
             }
             if let Ok(Some(res)) = &mut result
+                && (!res.variants.is_empty() || res.audio_url.is_some())
+            {
+                let container = crate::media_output::OutputPlan::load(&db).await.container;
+                resolve_route::align_output_container(res, &container);
+            }
+            if let Ok(Some(res)) = &mut result
                 && !res.variants.is_empty()
             {
                 if second_stage || unattended {
@@ -5380,7 +5467,11 @@ impl DownloadManager {
                     } => r,
                     _ = cancel.cancelled() => return,
                 };
-                result = replacement.and_then(|res| {
+                let container = crate::media_output::OutputPlan::load(&db).await.container;
+                result = replacement.and_then(|mut res| {
+                    if let Some(res) = &mut res {
+                        resolve_route::align_output_container(res, &container);
+                    }
                     resolve_route::accept_retry(
                         &subject_url, res, choice.as_ref(), protocol, &routes.overrides,
                     )
@@ -16814,8 +16905,7 @@ impl DownloadManager {
         };
         // parts 边车（完成时写下）：优先用它做种——选中文件按记录的最终
         // 路径打开、未选文件路由到边车 blob，不在 save_dir 重建任何占位
-        // 文件，扁平化/重命名布局也能通过校验。缺失/损坏时回退默认
-        // storage（下面的 output_folder 推断仅在回退路径生效）。
+        // 文件，扁平化/重命名布局也能通过校验。缺失/损坏时回退到种子原路径（下面的 output_folder 推断仅在回退路径生效）。
         let parts_factory = match crate::bt_partfile::load_seed_factory(
             &crate::bt_partfile::sidecar_path(&self.app_data_dir, &task_id),
             std::path::Path::new(&task.save_dir),
@@ -16823,7 +16913,7 @@ impl DownloadManager {
             Ok(f) => f,
             Err(e) => {
                 log_info!(
-                    "[manager] reseed {}: parts sidecar unusable ({}) — falling back to default storage",
+                    "[manager] reseed {}: parts sidecar unusable ({}) — using original torrent paths",
                     task_id,
                     e
                 );
@@ -17646,6 +17736,7 @@ impl DownloadManager {
         // 抑制逐成员广播：N 成员的 create_task 各发一条 TaskProgress + 每次
         // 排队一条全量队列位置（O(N²) 载荷）；尾部快照 + 单次位置广播覆盖。
         self.suppress_bulk_broadcasts = true;
+        let mut task_ids = Vec::with_capacity(spec.items.len());
         for item in &spec.items {
             let rel_path = group_dirs::strip_member_dir(&item.rel_path, common_dir.len());
             let save_dir = if rel_path.is_empty() {
@@ -17656,33 +17747,47 @@ impl DownloadManager {
                     .to_string_lossy()
                     .into_owned()
             };
-            self.create_task(NewTaskSpec {
-                url: spec.source_url.clone(),
-                save_dir,
-                file_name: item.file_name.clone(),
-                segments: spec.segments,
-                cookies: spec.cookies.clone(),
-                referrer: spec.referrer.clone(),
-                hint_file_size: item.size,
-                proxy_url: spec.proxy_url.clone(),
-                user_agent: spec.user_agent.clone(),
-                queue_id: spec.queue_id.clone(),
-                ignore_tls_errors: spec.ignore_tls_errors,
-                extra_headers: spec.extra_headers.clone(),
-                start_paused: spec.start_paused,
-                group_id: group_id.clone(),
-                resolver_item: item.resolver_item.clone(),
-                resolver_plugin_id: spec.resolver_plugin_id.clone(),
-                ..Default::default()
-            })
-            .await;
+            let direct = item.is_direct();
+            let task_id = self
+                .create_task(NewTaskSpec {
+                    url: item.member_url(&spec),
+                    save_dir,
+                    file_name: item.file_name.clone(),
+                    segments: spec.segments,
+                    cookies: spec.cookies.clone(),
+                    referrer: spec.referrer.clone(),
+                    hint_file_size: item.size,
+                    proxy_url: spec.proxy_url.clone(),
+                    user_agent: spec.user_agent.clone(),
+                    queue_id: spec.queue_id.clone(),
+                    ignore_tls_errors: spec.ignore_tls_errors,
+                    extra_headers: item.member_headers(&spec),
+                    start_paused: spec.start_paused,
+                    group_id: group_id.clone(),
+                    resolver_item: if direct {
+                        String::new()
+                    } else {
+                        item.resolver_item.clone()
+                    },
+                    resolver_plugin_id: if direct {
+                        String::new()
+                    } else {
+                        spec.resolver_plugin_id.clone()
+                    },
+                    // 组成员不逐个弹选择框（A1 契约）：清单成员走二段解析的静默收敛，直链成员
+                    // 在这里显式无人值守。
+                    unattended_selection: direct,
+                    ..Default::default()
+                })
+                .await;
+            task_ids.push(task_id);
         }
         self.suppress_bulk_broadcasts = false;
         // 逐成员抑制后统一广播一次队列位置（此前每入队一个成员就全量广播一次）。
         self.broadcast_queue_positions();
         self.send_tasks_snapshot().await;
         self.send_all_groups().await;
-        Some(GroupCreation::Group(group_id))
+        Some(GroupCreation::Group { group_id, task_ids })
     }
 
     /// 清单只选了一个条目：建普通任务，落在 `基础目录/rel_path`。无子路径时沿用分类路由
@@ -17714,18 +17819,25 @@ impl DownloadManager {
                 .into_owned()
         };
         // 清单条目归产出清单的插件：未显式给出时按预览同款规则选 multi resolver（与组成员
-        // 一致），不走普通任务的 `route_resolver`，免得交给不认识该条目标识的插件。
+        // 一致），不走普通任务的 `route_resolver`，免得交给不认识该条目标识的插件。成员直链
+        // 不绑定插件。
+        let direct = item.is_direct();
         #[cfg(feature = "plugins")]
-        let resolver_plugin_id =
-            if spec.resolver_plugin_id.is_empty() && !item.resolver_item.is_empty() {
-                self.plugin_auto_resolver(&spec.source_url, true).await.0
-            } else {
-                spec.resolver_plugin_id.clone()
-            };
+        let resolver_plugin_id = if direct {
+            String::new()
+        } else if spec.resolver_plugin_id.is_empty() && !item.resolver_item.is_empty() {
+            self.plugin_auto_resolver(&spec.source_url, true).await.0
+        } else {
+            spec.resolver_plugin_id.clone()
+        };
         #[cfg(not(feature = "plugins"))]
-        let resolver_plugin_id = spec.resolver_plugin_id.clone();
+        let resolver_plugin_id = if direct {
+            String::new()
+        } else {
+            spec.resolver_plugin_id.clone()
+        };
         self.create_task(NewTaskSpec {
-            url: spec.source_url.clone(),
+            url: item.member_url(spec),
             save_dir,
             file_name: item.file_name.clone(),
             segments: spec.segments,
@@ -17736,10 +17848,15 @@ impl DownloadManager {
             user_agent: spec.user_agent.clone(),
             queue_id: spec.queue_id.clone(),
             ignore_tls_errors: spec.ignore_tls_errors,
-            extra_headers: spec.extra_headers.clone(),
+            extra_headers: item.member_headers(spec),
             start_paused: spec.start_paused,
-            resolver_item: item.resolver_item.clone(),
+            resolver_item: if direct {
+                String::new()
+            } else {
+                item.resolver_item.clone()
+            },
             resolver_plugin_id,
+            unattended_selection: direct,
             category_route,
             ..Default::default()
         })
@@ -18067,7 +18184,14 @@ impl DownloadManager {
     ///   另一个文件，含只差几百 KB 的新版本）即清空进度从头下载，见
     ///   `Db::settle_source_change`；大小完全一致时沿用进度（内容是否相同无从判定）。
     ///   不主动切换任务状态——续传或重试由调用方另行触发。
-    pub async fn change_task_url(&mut self, task_id: &str, new_url: &str) -> Result<(), String> {
+    /// - `new_audio_url`：视频 + 音频轨对任务同时换音频地址（与旧地址同协议分类）；只对已有
+    ///   音轨的任务有效，否则 `audio-unsupported`。`None` = 音轨地址不变。
+    pub async fn change_task_url(
+        &mut self,
+        task_id: &str,
+        new_url: &str,
+        new_audio_url: Option<&str>,
+    ) -> Result<(), String> {
         if self.edit_jobs.is_running(task_id) {
             return Err("edit-busy".into());
         }
@@ -18105,10 +18229,38 @@ impl DownloadManager {
         if old_protocol != new_protocol {
             return Err("protocol-mismatch".to_string());
         }
-        if t.url == decoded_new {
+        let new_audio = match new_audio_url.map(str::trim) {
+            None => None,
+            Some("") => return Err("invalid-url".to_string()),
+            Some(audio) => {
+                if task_url_protocol(audio) != Some(old_protocol) {
+                    return Err("protocol-mismatch".to_string());
+                }
+                let current = self
+                    .db
+                    .load_audio_url(task_id)
+                    .await
+                    .map_err(|e| format!("db: {e}"))?
+                    .ok_or_else(|| "audio-unsupported".to_string())?;
+                (current != audio).then(|| audio.to_owned())
+            }
+        };
+        if t.url == decoded_new && new_audio.is_none() {
             return Ok(());
         }
-        if let Err(e) = self.db.update_task_url(task_id, &decoded_new).await {
+        if let Some(audio) = &new_audio
+            && let Err(e) = self.db.save_audio_url(task_id, audio).await
+        {
+            log_info!(
+                "[manager] change_task_url {} audio db error: {}",
+                task_id,
+                e
+            );
+            return Err(format!("db: {e}"));
+        }
+        if t.url != decoded_new
+            && let Err(e) = self.db.update_task_url(task_id, &decoded_new).await
+        {
             log_info!("[manager] change_task_url {} db error: {}", task_id, e);
             return Err(format!("db: {e}"));
         }
@@ -27042,7 +27194,7 @@ mod tests {
         )
         .expect("construct manager");
 
-        mgr.change_task_url("u-paused", "http://example.com/new.bin")
+        mgr.change_task_url("u-paused", "http://example.com/new.bin", None)
             .await
             .expect("change paused task url");
         let t = db
@@ -27055,7 +27207,7 @@ mod tests {
 
         // thunder:// 新地址：落库的是解出的真实地址，且历史错误信息被清空。
         let thunder_url = "thunder://QUFodHRwOi8vZXhhbXBsZS5jb20vZmlsZS56aXBaWg==";
-        mgr.change_task_url("u-error", thunder_url)
+        mgr.change_task_url("u-error", thunder_url, None)
             .await
             .expect("change error task url via thunder link");
         let t = db
@@ -27125,27 +27277,64 @@ mod tests {
         .expect("construct manager");
 
         assert_eq!(
-            mgr.change_task_url("c-done", "http://example.com/new.bin")
+            mgr.change_task_url("c-done", "http://example.com/new.bin", None)
                 .await,
             Err("task-completed".to_string())
         );
         assert_eq!(
-            mgr.change_task_url("c-bt", "http://example.com/new.bin")
+            mgr.change_task_url("c-bt", "http://example.com/new.bin", None)
                 .await,
             Err("bt-unsupported".to_string())
         );
         assert_eq!(
-            mgr.change_task_url("c1", "ftp://example.com/new.bin").await,
+            mgr.change_task_url("c1", "ftp://example.com/new.bin", None)
+                .await,
             Err("protocol-mismatch".to_string())
         );
         assert_eq!(
-            mgr.change_task_url("c1", "  ").await,
+            mgr.change_task_url("c1", "  ", None).await,
             Err("invalid-url".to_string())
         );
         assert_eq!(
-            mgr.change_task_url("ghost", "http://example.com/new.bin")
+            mgr.change_task_url("ghost", "http://example.com/new.bin", None)
                 .await,
             Err("not-found".to_string())
+        );
+        // 音轨地址：只对已有音轨的任务有效，且须与旧地址同协议分类。
+        assert_eq!(
+            mgr.change_task_url(
+                "c1",
+                "http://example.com/file.bin",
+                Some("http://example.com/a2.m4a")
+            )
+            .await,
+            Err("audio-unsupported".to_string())
+        );
+        db.save_audio_url("c1", "http://example.com/a1.m4a")
+            .await
+            .expect("save audio");
+        assert_eq!(
+            mgr.change_task_url(
+                "c1",
+                "http://example.com/file.bin",
+                Some("ftp://example.com/a2.m4a")
+            )
+            .await,
+            Err("protocol-mismatch".to_string())
+        );
+        // 视频地址不变、只换音轨：写入新音轨地址。
+        assert_eq!(
+            mgr.change_task_url(
+                "c1",
+                "http://example.com/file.bin",
+                Some(" http://example.com/a2.m4a ")
+            )
+            .await,
+            Ok(())
+        );
+        assert_eq!(
+            db.load_audio_url("c1").await.expect("load audio"),
+            Some("http://example.com/a2.m4a".to_string())
         );
         mgr.active_tasks.insert(
             "c1".to_string(),
@@ -27161,7 +27350,7 @@ mod tests {
             },
         );
         assert_eq!(
-            mgr.change_task_url("c1", "http://example.com/new.bin")
+            mgr.change_task_url("c1", "http://example.com/new.bin", None)
                 .await,
             Err("task-active".to_string())
         );

@@ -362,7 +362,7 @@ return jsc;
       options.push({
         preset: String(p),
         height: p,
-        label: `${p}p${fps}${hdr} · ${codecName(v.vcodec)} · ${containerLabel(ext)}${sr}`,
+        label: `${p}p${fps}${hdr} · ${codecName(v.vcodec)}${sr}`,
         video: v,
         audio: a,
         fileName: `${base}.${ext}`,

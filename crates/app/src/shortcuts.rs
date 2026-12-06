@@ -80,14 +80,43 @@ const ACTIONS: &[ActionBinding] = &[
 /// 无上下文的绑定按「最深层」参与优先级比较，单写 `AssistantView` 会输给全局的新建下载
 /// （焦点在输入框时 `Input` 更深）。`AssistantView > !AssistantView` 让附属绑定在面板内任意
 /// 深度都按最深层匹配，同深度时后装入者胜出（附属绑定紧跟原绑定装入）。
-const FOLLOWERS: &[(&str, ActionBinding)] = &[(
-    "new_download",
-    ActionBinding {
-        id: "assistant_new_chat",
-        context: Some(ASSISTANT_PANEL_PREDICATE),
-        make: || Box::new(fluxdown_ui_assistant::actions::NewChat),
-    },
-)];
+///
+/// 离线下载页的全选 / 清空选择 / 删除选中沿用下载列表同名快捷键的键位；两页键位上下文互斥，
+/// 原绑定只在下载页生效。
+const FOLLOWERS: &[(&str, ActionBinding)] = &[
+    (
+        "new_download",
+        ActionBinding {
+            id: "assistant_new_chat",
+            context: Some(ASSISTANT_PANEL_PREDICATE),
+            make: || Box::new(fluxdown_ui_assistant::actions::NewChat),
+        },
+    ),
+    (
+        "select_all",
+        ActionBinding {
+            id: "offline_select_all",
+            context: Some(fluxdown_ui_offline::commands::KEY_CONTEXT),
+            make: || Box::new(fluxdown_ui_offline::commands::SelectAllTasks),
+        },
+    ),
+    (
+        "clear_selection",
+        ActionBinding {
+            id: "offline_clear_selection",
+            context: Some(fluxdown_ui_offline::commands::KEY_CONTEXT),
+            make: || Box::new(fluxdown_ui_offline::commands::ClearSelection),
+        },
+    ),
+    (
+        "delete_selected",
+        ActionBinding {
+            id: "offline_delete_selected",
+            context: Some(fluxdown_ui_offline::commands::KEY_CONTEXT),
+            make: || Box::new(fluxdown_ui_offline::commands::DeleteSelected),
+        },
+    ),
+];
 
 /// 助手面板内的固定按键（不进目录、不可编辑，也没有可跟随的目录键位）：Esc 取消 / 停止 / 退出
 /// 历史视图，历史列表里上下键移动光标、回车打开。键位上下文限定在助手面板内，不抢对话框与

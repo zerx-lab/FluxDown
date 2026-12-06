@@ -176,13 +176,124 @@ pub(crate) fn url_hint_key(preset: &str) -> &'static str {
     }
 }
 
+fn resolve_serverchan_sendkey(raw_key: &str) -> Option<String> {
+    let sendkey = raw_key.trim();
+    if sendkey.is_empty()
+        || sendkey
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    if let Some(rest) = sendkey.strip_prefix("scx-") {
+        let (uid, token) = rest.split_once('-')?;
+        let valid_uid = !uid.is_empty()
+            && uid.len() <= 20
+            && uid
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_digit() && b != b'0')
+            && uid.bytes().all(|b| b.is_ascii_digit());
+        if !valid_uid || token.is_empty() {
+            return None;
+        }
+        return Some(format!("https://{uid}.max.ft07.com/{sendkey}.send"));
+    }
+    if let Some(rest) = sendkey.strip_prefix("sctp") {
+        let (uid, _tail) = rest.split_once('t')?;
+        if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return Some(format!("https://{uid}.push.ft07.com/send/{sendkey}.send"));
+    }
+    Some(format!("https://sctapi.ftqq.com/{sendkey}.send"))
+}
+
+/// 解析并校验 Server酱端点输入（兼容裸 SendKey 与完整 URL），与引擎 `serverchan_endpoint` 对齐。
+pub(crate) fn resolve_serverchan_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let Some((_, rest)) = raw.split_once("://") else {
+        if raw.starts_with("scx-") || raw.starts_with("sctp") {
+            return resolve_serverchan_sendkey(raw);
+        }
+        if raw
+            .chars()
+            .any(|ch| matches!(ch, ':' | '/' | '?' | '#') || ch.is_whitespace() || ch.is_control())
+        {
+            return None;
+        }
+        return resolve_serverchan_sendkey(raw);
+    };
+    let (authority, tail) = match rest.split_once('/') {
+        Some((auth, after_slash)) => (auth, after_slash),
+        None => (rest, ""),
+    };
+    let host_port = authority.split(['?', '#']).next().unwrap_or_default();
+    let host = host_port
+        .rsplit_once('@')
+        .map_or(host_port, |(_, host)| host)
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let tail_no_frag = tail.split_once('#').map_or(tail, |(before, _)| before);
+    let (path, query_suffix) = match tail_no_frag.split_once('?') {
+        Some((p, q)) if !q.is_empty() => (p, Some(q)),
+        Some((p, _)) => (p, None),
+        None => (tail_no_frag, None),
+    };
+    let with_query = |base: String| match query_suffix {
+        Some(q) => format!("{base}?{q}"),
+        None => base,
+    };
+
+    if host == "sctapi.ftqq.com"
+        && let Some(key) = path.strip_suffix(".send")
+        && !key.contains('/')
+        && (key.starts_with("scx-") || key.starts_with("sctp"))
+    {
+        return resolve_serverchan_sendkey(key).map(with_query);
+    }
+    if host.ends_with(".max.ft07.com")
+        && let Some(key) = path.strip_suffix(".send")
+        && !key.contains('/')
+    {
+        if !key.starts_with("scx-") {
+            return None;
+        }
+        return resolve_serverchan_sendkey(key).map(with_query);
+    }
+    if host.ends_with(".push.ft07.com")
+        && let Some(key) = path
+            .strip_prefix("send/")
+            .and_then(|s| s.strip_suffix(".send"))
+        && !key.contains('/')
+        && (key.starts_with("sctp") || key.starts_with("scx-"))
+    {
+        return resolve_serverchan_sendkey(key).map(with_query);
+    }
+    Some(raw.to_owned())
+}
+
 /// URL 内联校验错误的文案键；`None` = 通过。空 URL 由保存按钮禁用兜底。
-pub(crate) fn url_error_key(raw: &str, allow_http: bool) -> Option<&'static str> {
+/// `serverchan` 预设额外接受裸 SendKey，并拒绝非法 `scx-` / `sctp` 密钥。
+pub(crate) fn url_error_key(raw: &str, allow_http: bool, preset: &str) -> Option<&'static str> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
     let Some((scheme, rest)) = raw.split_once("://") else {
+        if preset == "serverchan" {
+            return resolve_serverchan_url(raw)
+                .is_none()
+                .then_some("webhookUrlInvalid");
+        }
         return Some("webhookUrlInvalid");
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -190,11 +301,15 @@ pub(crate) fn url_error_key(raw: &str, allow_http: bool) -> Option<&'static str>
         return Some("webhookUrlInvalid");
     }
     match scheme.to_ascii_lowercase().as_str() {
-        "https" => None,
-        "http" if allow_http => None,
-        "http" => Some("webhookUrlWarnHttp"),
-        _ => Some("webhookUrlInvalid"),
+        "https" => {}
+        "http" if allow_http => {}
+        "http" => return Some("webhookUrlWarnHttp"),
+        _ => return Some("webhookUrlInvalid"),
     }
+    if preset == "serverchan" && resolve_serverchan_url(raw).is_none() {
+        return Some("webhookUrlInvalid");
+    }
+    None
 }
 
 fn random_bytes<const N: usize>() -> [u8; N] {
@@ -479,7 +594,7 @@ impl WebhookDialog {
     }
 
     fn url_error(&self, cx: &App) -> Option<&'static str> {
-        url_error_key(&self.url.read(cx).value(), self.allow_http)
+        url_error_key(&self.url.read(cx).value(), self.allow_http, &self.preset)
     }
 
     fn can_save(&self, cx: &App) -> bool {
@@ -1038,12 +1153,15 @@ impl WebhookDialog {
         let tokens = active_theme(cx).tokens().clone();
         let url = {
             let raw = self.url.read(cx).value();
-            if raw.trim().is_empty() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
                 preset
                     .map(|preset| preset.url_placeholder.clone())
                     .unwrap_or_default()
+            } else if self.preset == "serverchan" {
+                resolve_serverchan_url(trimmed).unwrap_or_else(|| trimmed.to_owned())
             } else {
-                raw.trim().to_owned()
+                trimmed.to_owned()
             }
         };
         let first_event = WEBHOOK_EVENTS
@@ -1278,19 +1396,25 @@ mod tests {
 
     #[test]
     fn url_validation() {
-        assert_eq!(url_error_key("", false), None);
-        assert_eq!(url_error_key("https://ntfy.sh/topic", false), None);
+        assert_eq!(url_error_key("", false, ""), None);
+        assert_eq!(url_error_key("https://ntfy.sh/topic", false, ""), None);
         assert_eq!(
-            url_error_key("http://192.168.1.2:8123/api", false),
+            url_error_key("http://192.168.1.2:8123/api", false, ""),
             Some("webhookUrlWarnHttp")
         );
-        assert_eq!(url_error_key("http://192.168.1.2:8123/api", true), None);
-        assert_eq!(url_error_key("ftp://host", true), Some("webhookUrlInvalid"));
+        assert_eq!(url_error_key("http://192.168.1.2:8123/api", true, ""), None);
         assert_eq!(
-            url_error_key("https:///path", true),
+            url_error_key("ftp://host", true, ""),
             Some("webhookUrlInvalid")
         );
-        assert_eq!(url_error_key("not a url", true), Some("webhookUrlInvalid"));
+        assert_eq!(
+            url_error_key("https:///path", true, ""),
+            Some("webhookUrlInvalid")
+        );
+        assert_eq!(
+            url_error_key("not a url", true, ""),
+            Some("webhookUrlInvalid")
+        );
     }
 
     #[test]
@@ -1306,5 +1430,88 @@ mod tests {
     fn envelope_is_valid_json() {
         let value: Value = serde_json::from_str(&envelope_preview()).expect("json");
         assert_eq!(value["task"]["totalBytes"], json!(6_442_450_944_i64));
+    }
+
+    #[test]
+    fn serverchan_url_routing_and_validation() {
+        // Max / SC3 / Turbo 裸 SendKey，严格区分大小写并保留原样。
+        assert_eq!(
+            resolve_serverchan_url("scx-12345-AbCdEfGhIjKlMnOpQrStUvWx").as_deref(),
+            Some("https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send")
+        );
+        assert_eq!(
+            resolve_serverchan_url("  scx-12345-AbCdEfGhIjKlMnOpQrStUvWx  ").as_deref(),
+            Some("https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send")
+        );
+        assert_eq!(
+            resolve_serverchan_url("sctp12345tAbCdEf").as_deref(),
+            Some("https://12345.push.ft07.com/send/sctp12345tAbCdEf.send")
+        );
+        assert_eq!(
+            resolve_serverchan_url("SCT12345TAbCdEf").as_deref(),
+            Some("https://sctapi.ftqq.com/SCT12345TAbCdEf.send")
+        );
+        assert_eq!(
+            resolve_serverchan_url("SCX-12345-AbCdEf").as_deref(),
+            Some("https://sctapi.ftqq.com/SCX-12345-AbCdEf.send")
+        );
+        // 旧 Turbo URL 模板误填 Max / SC3 SendKey 自动纠正。
+        assert_eq!(
+            resolve_serverchan_url(
+                "https://sctapi.ftqq.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send"
+            )
+            .as_deref(),
+            Some("https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send")
+        );
+        assert_eq!(
+            resolve_serverchan_url("https://sctapi.ftqq.com/sctp12345tAbCdEf.send").as_deref(),
+            Some("https://12345.push.ft07.com/send/sctp12345tAbCdEf.send")
+        );
+
+        // 非法 scx- / sctp 拒绝，不回退 Turbo。
+        for bad in [
+            "scx-0-abc",
+            "scx-01-abc",
+            "scx-abc-def",
+            "scx-1-",
+            "scx-1",
+            "scx-123456789012345678901-abc",
+            "sctpabc",
+            "sctp12345",
+            "sctptAbCdEf",
+            "https://sctapi.ftqq.com/scx-0-abc.send",
+            "https://12345.max.ft07.com/scx-1-.send",
+        ] {
+            assert_eq!(resolve_serverchan_url(bad), None, "{bad}");
+            assert_eq!(
+                url_error_key(bad, false, "serverchan"),
+                Some("webhookUrlInvalid"),
+                "{bad}"
+            );
+        }
+
+        // 仅 serverchan 预设接受裸 SendKey，其余预设仍要求完整 http(s) URL。
+        assert_eq!(
+            url_error_key("scx-12345-AbCdEfGhIjKlMnOpQrStUvWx", false, "serverchan"),
+            None
+        );
+        assert_eq!(url_error_key("sctp12345tAbCdEf", false, "serverchan"), None);
+        assert_eq!(url_error_key("SCT12345TAbCdEf", false, "serverchan"), None);
+        assert_eq!(
+            url_error_key(
+                "https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send",
+                false,
+                "serverchan"
+            ),
+            None
+        );
+        assert_eq!(
+            url_error_key("not a url", false, "serverchan"),
+            Some("webhookUrlInvalid")
+        );
+        assert_eq!(
+            url_error_key("scx-12345-AbCdEfGhIjKlMnOpQrStUvWx", false, "custom"),
+            Some("webhookUrlInvalid")
+        );
     }
 }

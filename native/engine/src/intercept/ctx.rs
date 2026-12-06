@@ -270,6 +270,24 @@ pub struct FinalizeCtx<'a> {
     pub audio_path: Option<String>,
 }
 
+/// `remux` 阶段上下文：媒体字节全部落盘后、引擎合并 / 转封装之前。路径均相对 `save_dir`。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemuxCtx<'a> {
+    pub task: &'a TaskCtx,
+    pub save_dir: String,
+    pub video: String,
+    pub audio: Option<String>,
+    /// 视频文件头嗅探的真实容器（`ts` / `mp4` / `webm` / `mkv` / `unknown`）。
+    pub source_format: &'static str,
+    /// 引擎改容器前的最终文件名。
+    pub file_name: String,
+    pub total_bytes: i64,
+    pub ffmpeg_available: bool,
+    pub scratch_dir: String,
+    pub output: &'a crate::media_output::OutputPlan,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FailedCtx<'a> {
@@ -313,6 +331,19 @@ pub struct SegmentRewrite {
 pub struct FinalizeResult {
     pub fail: Option<String>,
     pub replace_with: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RemuxResult {
+    pub fail: Option<String>,
+    /// 插件自产成品（相对 `save_dir`）。
+    pub output: Option<String>,
+    /// 仅配合 `output`：最终文件名。
+    pub file_name: Option<String>,
+    pub container: Option<String>,
+    pub format: Option<String>,
+    pub ffmpeg_args: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

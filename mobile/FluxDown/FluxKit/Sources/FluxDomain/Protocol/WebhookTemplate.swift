@@ -130,16 +130,91 @@ public enum WebhookTemplate {
     }
 
     /// URL 内联校验错误的文案键；nil = 通过。空 URL 由保存按钮禁用兜底。
-    public static func urlErrorKey(_ rawURL: String, allowHttp: Bool) -> String? {
+    /// `serverchan` 预设额外接受裸 SendKey，并拒绝非法 `scx-` / `sctp` 密钥。
+    public static func urlErrorKey(_ rawURL: String, allowHttp: Bool, preset: String = "") -> String? {
         let raw = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if raw.isEmpty { return nil }
-        guard let sep = raw.range(of: "://") else { return "webhookUrlInvalid" }
+        guard let sep = raw.range(of: "://") else {
+            return preset == serverChan && resolveServerChanURL(raw) != nil ? nil : "webhookUrlInvalid"
+        }
         let scheme = raw[..<sep.lowerBound].lowercased()
         let host = raw[sep.upperBound...].prefix { $0 != "/" && $0 != "?" && $0 != "#" }
         if host.isEmpty { return "webhookUrlInvalid" }
-        if scheme == "https" { return nil }
-        if scheme == "http" { return allowHttp ? nil : "webhookUrlWarnHttp" }
-        return "webhookUrlInvalid"
+        switch scheme {
+        case "https": break
+        case "http": if !allowHttp { return "webhookUrlWarnHttp" }
+        default: return "webhookUrlInvalid"
+        }
+        return preset == serverChan && resolveServerChanURL(raw) == nil ? "webhookUrlInvalid" : nil
+    }
+
+    /// Server酱端点输入（裸 SendKey 或完整 URL）→ 投递地址；非法返回 nil。
+    /// 规则与引擎 `webhook::serverchan_endpoint` 逐条对齐：官方域名路径里的 `scx-` / `sctp` 密钥严格校验并改投正确端点，
+    /// 自定义 / 反代地址原样保留。
+    public static func resolveServerChanURL(_ rawURL: String) -> String? {
+        let raw = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty { return nil }
+        guard let sep = raw.range(of: "://") else {
+            if raw.hasPrefix("scx-") || raw.hasPrefix("sctp") { return resolveServerChanSendKey(raw) }
+            if raw.unicodeScalars.contains(where: { ":/?#".unicodeScalars.contains($0) || isSpaceOrControl($0) }) { return nil }
+            return resolveServerChanSendKey(raw)
+        }
+        let rest = raw[sep.upperBound...]
+        let authority = rest.prefix { $0 != "/" }
+        let tail = rest.dropFirst(authority.count).dropFirst()
+        let hostPort = authority.prefix { $0 != "?" && $0 != "#" }
+        let host = (hostPort.split(separator: "@", omittingEmptySubsequences: false).last ?? "")
+            .prefix { $0 != ":" }
+            .lowercased()
+        if host.isEmpty { return nil }
+        let noFragment = tail.prefix { $0 != "#" }
+        let path = noFragment.prefix { $0 != "?" }
+        let query = noFragment.dropFirst(path.count).dropFirst()
+        func keepQuery(_ base: String?) -> String? { base.map { query.isEmpty ? $0 : "\($0)?\(query)" } }
+
+        if host == "sctapi.ftqq.com", path.hasSuffix(".send") {
+            let key = String(path.dropLast(5))
+            if !key.contains("/"), key.hasPrefix("scx-") || key.hasPrefix("sctp") { return keepQuery(resolveServerChanSendKey(key)) }
+        }
+        if host.hasSuffix(".max.ft07.com"), path.hasSuffix(".send") {
+            let key = String(path.dropLast(5))
+            if !key.contains("/") { return key.hasPrefix("scx-") ? keepQuery(resolveServerChanSendKey(key)) : nil }
+        }
+        if host.hasSuffix(".push.ft07.com"), path.hasPrefix("send/"), path.hasSuffix(".send") {
+            let key = String(path.dropFirst(5).dropLast(5))
+            if !key.contains("/"), key.hasPrefix("sctp") || key.hasPrefix("scx-") { return keepQuery(resolveServerChanSendKey(key)) }
+        }
+        return raw
+    }
+
+    private static let serverChan = "serverchan"
+
+    private static func isSpaceOrControl(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.properties.isWhitespace || scalar.properties.generalCategory == .control
+    }
+
+    /// SendKey 路由（Server酱 SDK 1.2.0，前缀区分大小写）：非法 `scx-` / `sctp` 返回 nil，不回退 Turbo。
+    private static func resolveServerChanSendKey(_ rawKey: String) -> String? {
+        let sendkey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if sendkey.isEmpty || sendkey.unicodeScalars.contains(where: isSpaceOrControl) { return nil }
+        let isDigit: (Character) -> Bool = { ("0" ... "9").contains($0) }
+        if sendkey.hasPrefix("scx-") {
+            let rest = sendkey.dropFirst(4)
+            guard let dash = rest.firstIndex(of: "-") else { return nil }
+            let uid = rest[..<dash]
+            guard (1 ... 20).contains(uid.count), uid.first != "0", uid.allSatisfy(isDigit),
+                  rest.index(after: dash) < rest.endIndex
+            else { return nil }
+            return "https://\(uid).max.ft07.com/\(sendkey).send"
+        }
+        if sendkey.hasPrefix("sctp") {
+            let rest = sendkey.dropFirst(4)
+            guard let t = rest.firstIndex(of: "t") else { return nil }
+            let uid = rest[..<t]
+            guard !uid.isEmpty, uid.allSatisfy(isDigit) else { return nil }
+            return "https://\(uid).push.ft07.com/send/\(sendkey).send"
+        }
+        return "https://sctapi.ftqq.com/\(sendkey).send"
     }
 
     /// HMAC 密钥起点（`whsec_` + 32 位十六进制）。
@@ -163,7 +238,9 @@ public enum WebhookTemplate {
     /// 右栏「实时请求预览」全文；`firstEvent` = 按规范顺序第一个已订阅事件。
     public static func previewRequest(url: String, firstEvent: String?, signEnabled: Bool, template: String, preset: WebhookPreset?) -> String {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        let shownURL = trimmed.isEmpty ? (preset?.urlPlaceholder ?? "") : trimmed
+        let shownURL = trimmed.isEmpty
+            ? (preset?.urlPlaceholder ?? "")
+            : (preset?.id == serverChan ? resolveServerChanURL(trimmed) ?? trimmed : trimmed)
         var lines = [
             "POST \(shownURL)",
             "Content-Type: \(preset?.contentType ?? "application/json")",

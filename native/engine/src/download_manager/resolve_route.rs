@@ -213,10 +213,60 @@ pub(super) fn accept_retry(
         "Resolver changed the download route after switching protocol proxy".to_owned(),
     ))
 }
+
+/// 收尾时由引擎合并 / 转封装的结果（独立音轨、HLS、DASH）按全局输出容器改写展示用容器，
+/// 独立音轨的文件名换成最终扩展名，使选择框与落盘文件一致。格式取决于码流
+/// （`auto` / `original`）时清空容器、不改文件名。重试结果须先经同一改写再做变体匹配。
+pub(super) fn align_output_container(result: &mut ResolveResult, container: &str) {
+    let ext = crate::media_output::predicted_ext(container);
+    let top_pair = result.audio_url.as_deref().is_some_and(|a| !a.is_empty());
+    for variant in &mut result.variants {
+        let pair = match variant.audio_url.as_deref() {
+            Some(audio) => !audio.is_empty(),
+            None => top_pair,
+        };
+        if !pair && !engine_finalized(&variant.url) {
+            continue;
+        }
+        variant.container = ext.unwrap_or_default().to_owned();
+        if pair
+            && let Some(ext) = ext
+            && let Some(name) = &mut variant.file_name
+        {
+            *name = with_extension(name, ext);
+        }
+    }
+    if top_pair
+        && let Some(ext) = ext
+        && let Some(name) = &mut result.file_name
+    {
+        *name = with_extension(name, ext);
+    }
+}
+
+fn engine_finalized(url: &str) -> bool {
+    crate::hls_downloader::is_hls_url(url) || crate::dash_downloader::is_dash_url(url)
+}
+
+/// 换扩展名：末段 `.xxx`（1–5 位字母数字）视为扩展名，否则直接追加。
+fn with_extension(name: &str, ext: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, old))
+            if !stem.is_empty()
+                && (1..=5).contains(&old.len())
+                && old.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            format!("{stem}.{ext}")
+        }
+        _ => format!("{name}.{ext}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ProxyConfig, ResolveResult, ResolveVariant, ResolverRoutes, VariantChoice, accept_retry,
+        align_output_container, with_extension,
     };
     use crate::protocol_proxy::{DownloadProtocol, ProtocolProxies};
     use std::sync::Arc;
@@ -248,6 +298,68 @@ mod tests {
             container: "mp4".to_owned(),
             ..ResolveVariant::default()
         }
+    }
+
+    fn pair_variant(label: &str, audio: Option<&str>, name: &str) -> ResolveVariant {
+        ResolveVariant {
+            label: label.to_owned(),
+            url: format!("https://cdn.test/{label}.mp4"),
+            audio_url: audio.map(str::to_owned),
+            file_name: Some(name.to_owned()),
+            container: "mp4".to_owned(),
+            ..ResolveVariant::default()
+        }
+    }
+
+    #[test]
+    fn merged_variants_follow_output_container() {
+        let mut res = ResolveResult {
+            variants: vec![
+                pair_variant("1080p", Some("https://cdn.test/a.m4a"), "Mix｜開車.mp4"),
+                // 仅音频：显式空音轨 = 普通下载，保持插件给的容器与文件名。
+                pair_variant("audio", Some(""), "Mix｜開車.m4a"),
+                ResolveVariant {
+                    label: "hls".to_owned(),
+                    url: "https://cdn.test/master.m3u8".to_owned(),
+                    file_name: Some("live.mp4".to_owned()),
+                    container: "mp4".to_owned(),
+                    ..ResolveVariant::default()
+                },
+            ],
+            ..ResolveResult::default()
+        };
+        align_output_container(&mut res, "mkv");
+        assert_eq!(res.variants[0].container, "mkv");
+        assert_eq!(res.variants[0].file_name.as_deref(), Some("Mix｜開車.mkv"));
+        assert_eq!(res.variants[1].container, "mp4");
+        assert_eq!(res.variants[1].file_name.as_deref(), Some("Mix｜開車.m4a"));
+        // HLS 的文件名由下载器归一（.ts → 收尾改名），只改展示容器。
+        assert_eq!(res.variants[2].container, "mkv");
+        assert_eq!(res.variants[2].file_name.as_deref(), Some("live.mp4"));
+    }
+
+    #[test]
+    fn undetermined_container_is_cleared_and_top_level_pair_renamed() {
+        let mut res = ResolveResult {
+            audio_url: Some("https://cdn.test/a.m4a".to_owned()),
+            file_name: Some("clip.webm".to_owned()),
+            variants: vec![pair_variant("720p", None, "clip.webm")],
+            ..ResolveResult::default()
+        };
+        align_output_container(&mut res, "auto");
+        assert_eq!(res.variants[0].container, "");
+        assert_eq!(res.variants[0].file_name.as_deref(), Some("clip.webm"));
+        align_output_container(&mut res, "bogus");
+        assert_eq!(res.variants[0].container, "mp4");
+        assert_eq!(res.file_name.as_deref(), Some("clip.mp4"));
+    }
+
+    #[test]
+    fn extension_replacement_keeps_dotted_titles() {
+        assert_eq!(with_extension("a.b.webm", "mkv"), "a.b.mkv");
+        assert_eq!(with_extension("Vol.1 第二集", "mp4"), "Vol.1 第二集.mp4");
+        assert_eq!(with_extension(".hidden", "mp4"), ".hidden.mp4");
+        assert_eq!(with_extension("noext", "mkv"), "noext.mkv");
     }
 
     #[test]

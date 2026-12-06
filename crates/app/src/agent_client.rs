@@ -48,6 +48,8 @@ const TABLE_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 type Socket = WebSocketStream<AgentStream>;
 
 pub enum AgentClientEvent {
+    /// 握手里 agent 通告的能力（`system.hello.capabilities`）：先于同次连接的 `Snapshot` 到达。
+    Capabilities(Vec<String>),
     /// 连接 / 重连后的全量快照（带 `epoch`/`sequence` 游标）。
     Snapshot(Box<Snapshot>),
     Event(Box<EventFrame>),
@@ -567,7 +569,7 @@ async fn run_client(
             no_bearer.reset();
         }
         match result {
-            Ok((socket, snapshot, buffered)) => {
+            Ok((socket, snapshot, buffered, capabilities)) => {
                 attempt = 0;
                 failure_reported = false;
                 next_http_upgrade_launch = Instant::now();
@@ -585,6 +587,13 @@ async fn run_client(
                     ),
                     SnapshotBody::Daemon(_) => (0, None),
                 };
+                if events
+                    .send(AgentClientEvent::Capabilities(capabilities))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 if events
                     .send(AgentClientEvent::Snapshot(Box::new(snapshot)))
                     .await
@@ -1022,7 +1031,7 @@ async fn connect(
     connect_timeout: Duration,
     handshake_timeout: Duration,
     reject_outdated: bool,
-) -> Result<(Socket, Snapshot, Vec<EventFrame>), ConnectError> {
+) -> Result<(Socket, Snapshot, Vec<EventFrame>, Vec<String>), ConnectError> {
     // IPC 端点上的 401 说明对端不是本数据目录的 agent（名字被占或推导不一致）：改走 TCP。
     // 其余结果（含版本不兼容、握手超时）都是本机 agent 的真实应答，原样返回。
     if let Some((request, stream)) = dial_ipc(config).await {
@@ -1062,7 +1071,7 @@ async fn handshake(
     request: Request,
     stream: AgentStream,
     reject_outdated: bool,
-) -> Result<(Socket, Snapshot, Vec<EventFrame>), ConnectError> {
+) -> Result<(Socket, Snapshot, Vec<EventFrame>, Vec<String>), ConnectError> {
     let transport = stream.transport();
     let mut socket = upgrade(request, stream).await?;
     let mut buffered = Vec::new();
@@ -1112,7 +1121,7 @@ async fn handshake(
         return Err(ConnectError::Fatal(protocol_error()));
     }
     log::info!("agent session established over {transport}");
-    Ok((socket, snapshot, buffered))
+    Ok((socket, snapshot, buffered, service.capabilities))
 }
 
 /// 连接正常结束的原因；`Err(())` 表示断线（需重连）。

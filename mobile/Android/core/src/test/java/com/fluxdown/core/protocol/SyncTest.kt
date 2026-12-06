@@ -30,13 +30,25 @@ class SyncTest {
     }
 
     @Test
-    fun pendingGenerationDecodesAndDefaultsToNull() {
-        val pending = SyncStatusDto.fromJson(
-            Json.parse("""{"enabled":true,"revision":1,"dirtyKeys":[],"localOnlyKeys":["proxy.mode"],"pendingGeneration":2}"""),
+    fun outdatedDevicesAndNewerVersionDecodeWithDefaults() {
+        val status = SyncStatusDto.fromJson(
+            Json.parse(
+                """{"enabled":true,"revision":1,"dirtyKeys":[],"newerAppVersion":"0.9.0","outdatedDevices":[{"name":"Pixel","appVersion":"0.7.1"},{"name":"Old PC"}]}""",
+            ),
         )
-        assertEquals(2, pending.pendingGeneration)
-        assertNull(SyncStatusDto.fromJson(Json.parse("""{"enabled":true,"revision":1,"dirtyKeys":[]}""")).pendingGeneration)
-        assertEquals("agent.sync.ackGeneration", HostMethod.agentSyncAckGeneration)
+        assertEquals("0.9.0", status.newerAppVersion)
+        assertEquals(listOf(SyncOutdatedDevice("Pixel", "0.7.1"), SyncOutdatedDevice("Old PC", null)), status.outdatedDevices)
+        // 缺失 → 空 / null。
+        val absent = SyncStatusDto.fromJson(Json.parse("""{"enabled":true,"revision":1,"dirtyKeys":[]}"""))
+        assertTrue(absent.outdatedDevices.isEmpty())
+        assertNull(absent.newerAppVersion)
+        // 类型错误 → 默认，不抛。
+        val malformed = SyncStatusDto.fromJson(
+            Json.parse("""{"enabled":true,"outdatedDevices":[{"name":5},"x",{"appVersion":"1"},{"name":"ok","appVersion":3}],"newerAppVersion":7}"""),
+        )
+        assertEquals(listOf(SyncOutdatedDevice("ok", null)), malformed.outdatedDevices)
+        assertNull(malformed.newerAppVersion)
+        assertTrue(SyncStatusDto.fromJson(Json.parse("""{"enabled":true,"outdatedDevices":"nope"}""")).outdatedDevices.isEmpty())
     }
 
     @Test
@@ -138,7 +150,7 @@ class SyncTest {
           ]},
           {"id":"rss","items":[
             {"key":"rss.sources","kind":"collection","label":"rss.sources","synced":true,"defaultSynced":true,"overridden":false,"state":"synced",
-             "policy":{"incoming":"ask","deletes":"keep","rssAutoDownload":false},
+             "policy":{"incoming":"ask","deletes":"keep","rssAutoDownload":false,"syncCredentials":true},
              "children":[
                {"key":"rss.sources.aaaaaaaaaaaaaaaaaaaaaaaa","kind":"member","label":"Anime feed","synced":true,"defaultSynced":true,"overridden":false,"state":"dirty","lastDevice":"NAS","editedAtUnixMs":1760000000000},
                {"key":"rss.sources.bbbbbbbbbbbbbbbbbbbbbbbb","kind":"member","label":"Private tracker","synced":true,"defaultSynced":true,"overridden":false,"state":"pending","reason":"credentials","hasLocalFields":true}
@@ -162,7 +174,7 @@ class SyncTest {
         assertEquals(listOf("appearance", "proxy", "rss", "plugins", "somethingNew"), scope.groups.map { it.id })
         val rss = group("rss").items.single()
         assertEquals(SyncScopeItemKind.Collection, rss.kind)
-        assertEquals(SyncCollectionPolicy(SyncIncoming.Ask, SyncDeletes.Keep, false), rss.policy)
+        assertEquals(SyncCollectionPolicy(SyncIncoming.Ask, SyncDeletes.Keep, false, true), rss.policy)
         val members = rss.children
         assertEquals(listOf("Anime feed", "Private tracker"), members.map { it.label })
         assertEquals(SyncScopeItemKind.Member, members[0].kind)
@@ -283,29 +295,53 @@ class SyncTest {
     fun collectionPolicyDecodesDefaultsAndEncodesWire() {
         assertEquals(SyncCollectionPolicy(), SyncCollectionPolicy.fromJson(null))
         assertEquals(SyncCollectionPolicy(), SyncCollectionPolicy.fromJson(Json.parse("""{}""")))
+        // 旧主机不下发 syncCredentials：读作 false。
+        assertFalse(SyncCollectionPolicy.fromJson(Json.parse("""{"incoming":"ask","deletes":"keep","rssAutoDownload":false}""")).syncCredentials)
+        assertTrue(SyncCollectionPolicy.fromJson(Json.parse("""{"syncCredentials":true}""")).syncCredentials)
         assertEquals(
-            Json.parse("""{"collection":"rss.sources","policy":{"incoming":"ask","deletes":"follow","rssAutoDownload":true}}"""),
+            Json.parse("""{"collection":"rss.sources","policy":{"incoming":"ask","deletes":"follow","rssAutoDownload":true,"syncCredentials":false}}"""),
             SyncCollectionPolicyParams("rss.sources", SyncCollectionPolicy(incoming = SyncIncoming.Ask)).toJson(),
+        )
+        assertEquals(
+            Json.parse("""{"collection":"rss.sources","policy":{"incoming":"auto","deletes":"follow","rssAutoDownload":true,"syncCredentials":true}}"""),
+            SyncCollectionPolicyParams("rss.sources", SyncCollectionPolicy(syncCredentials = true)).toJson(),
         )
         // 只改一个开关，其余策略字段保持当前值；集合项没有下发策略时按默认。
         val rss = group("rss").items.single()
         assertEquals(
-            SyncCollectionPolicyParams("rss.sources", SyncCollectionPolicy(SyncIncoming.Auto, SyncDeletes.Keep, false)),
+            SyncCollectionPolicyParams("rss.sources", SyncCollectionPolicy(SyncIncoming.Auto, SyncDeletes.Keep, false, true)),
             SyncScopeRules.policyParams(rss, incomingAsk = false),
         )
         assertEquals(
-            SyncCollectionPolicyParams("rss.sources", SyncCollectionPolicy(SyncIncoming.Ask, SyncDeletes.Follow, false)),
+            SyncCollectionPolicyParams("rss.sources", SyncCollectionPolicy(SyncIncoming.Ask, SyncDeletes.Follow, false, true)),
             SyncScopeRules.policyParams(rss, deletesKeep = false),
         )
         assertEquals(
-            SyncCollectionPolicyParams("rss.sources", SyncCollectionPolicy(SyncIncoming.Ask, SyncDeletes.Keep, true)),
+            SyncCollectionPolicyParams("rss.sources", SyncCollectionPolicy(SyncIncoming.Ask, SyncDeletes.Keep, true, true)),
             SyncScopeRules.policyParams(rss, rssAutoDownload = true),
+        )
+        assertEquals(
+            SyncCollectionPolicyParams("rss.sources", SyncCollectionPolicy(SyncIncoming.Ask, SyncDeletes.Keep, false, false)),
+            SyncScopeRules.policyParams(rss, syncCredentials = false),
         )
         val bare = rss.copy(policy = null)
         assertEquals(
             SyncCollectionPolicyParams("rss.sources", SyncCollectionPolicy(deletes = SyncDeletes.Keep)),
             SyncScopeRules.policyParams(bare, deletesKeep = true),
         )
+        assertEquals(
+            SyncCollectionPolicyParams("rss.sources", SyncCollectionPolicy(syncCredentials = true)),
+            SyncScopeRules.policyParams(bare, syncCredentials = true),
+        )
+    }
+
+    @Test
+    fun credentialsToggleOnlyForCredentialCollections() {
+        assertTrue(SyncScopeRules.supportsCredentials("rss.sources"))
+        assertTrue(SyncScopeRules.supportsCredentials("webhooks.endpoints"))
+        assertTrue(SyncScopeRules.supportsCredentials("plugins.settings"))
+        assertFalse(SyncScopeRules.supportsCredentials("plugins.installed"))
+        assertFalse(SyncScopeRules.supportsCredentials("notes.items"))
     }
 
     @Test

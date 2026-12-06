@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use fluxdown_ui_components::segmented_tabs;
 use fluxdown_ui_i18n::Translator;
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, Render,
     SharedString, Styled, Window, div, px,
@@ -186,6 +186,7 @@ impl Render for PushView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = active_theme(cx).tokens().clone();
         let hairline = active_theme(cx).extended().colors.hairline;
+        let surface = active_theme(cx).pane(Pane::Surface);
         let translator = self.translator.read(cx).clone();
         let cloud_on = self.cloud_on(cx);
         let tab = self.effective_tab(cx);
@@ -274,7 +275,7 @@ impl Render for PushView {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .bg(tokens.colors.surface)
+            .bg(surface)
             .text_color(tokens.colors.foreground)
             .child(
                 h_flex()

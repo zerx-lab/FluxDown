@@ -45,6 +45,9 @@ impl CdnWorker {
         let mut report_tick = tokio::time::interval(REPORT_INTERVAL);
         let (mut events, _) = self.events.subscribe_and_snapshot();
         let completion_upload_pending = Arc::new(AtomicBool::new(false));
+        // 延迟上报挂在本循环名下：返回前收回，不让游离任务继续持有云端客户端与状态存储
+        // （嵌入式宿主关停后要靠它释放 agent 数据目录锁）。
+        let mut completion_uploads = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -68,7 +71,7 @@ impl CdnWorker {
                         let worker = self.clone();
                         let trigger_cancel = cancel.clone();
                         let pending = Arc::clone(&completion_upload_pending);
-                        tokio::spawn(async move {
+                        completion_uploads.spawn(async move {
                             tokio::select! {
                                 _ = trigger_cancel.cancelled() => {}
                                 _ = tokio::time::sleep(COMPLETION_DELAY) => {
@@ -81,7 +84,14 @@ impl CdnWorker {
                         });
                     }
                 }
+                Some(joined) = completion_uploads.join_next(), if !completion_uploads.is_empty() => {
+                    log_completion_upload_panic(joined);
+                }
             }
+        }
+        // 取消已送达：等待中的触发随即结束，进行中的上报照常收尾（与主循环里的上报一致）。
+        while let Some(joined) = completion_uploads.join_next().await {
+            log_completion_upload_panic(joined);
         }
     }
 
@@ -193,6 +203,12 @@ fn trace_cloud_error(context: &str, error: &WorkerError) {
             tracing::debug!(%context, "CDN worker skipped without cloud login");
         }
         _ => tracing::warn!(%context, error = %error, "CDN worker failed"),
+    }
+}
+
+fn log_completion_upload_panic(joined: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = joined {
+        tracing::error!(error = %error, "completion CDN report upload task panicked");
     }
 }
 

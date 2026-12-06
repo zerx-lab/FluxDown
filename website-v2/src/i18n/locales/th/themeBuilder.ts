@@ -201,6 +201,7 @@ export default {
       icon: "ไอคอน",
       density: "ความหนาแน่น",
       components: "คอมโพเนนต์",
+      translucency: "Translucency",
     },
     source: { label: "แหล่งค่า", inherit: "สืบทอด", ref: "อ้างอิง", literal: "ค่า" },
     inherited: (value: string) => `สืบทอด · ${value}`,

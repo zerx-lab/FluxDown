@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use fluxdown_ui_components::{
-    ControlExt as _, FluxIcon, IconControlExt as _, form, form_field, form_gap, form_row,
-    option_group,
+    ControlExt as _, FluxIcon, IconControlExt as _, field_hint, form, form_field, form_gap,
+    form_row, option_group,
 };
 use fluxdown_ui_theme::active_theme;
 use gpui::{
@@ -348,13 +348,15 @@ impl NewDownloadView {
             && !self.all_magnet()
             && (filled(&self.http_user) || !self.http_password.read(cx).value().is_empty());
         let strings = &self.strings;
+        // 离线下载只显示请求身份项：线程 / 代理 / 校验和 / TLS 不适用，即使有残留值也不列出。
+        let local = !self.offline;
         [
             (
-                !self.all_magnet() && self.segments(cx) != self.context.segments,
+                local && !self.all_magnet() && self.segments(cx) != self.context.segments,
                 &strings.threads,
             ),
             (
-                self.proxy_choice != ProxyChoice::FollowGlobal,
+                local && self.proxy_choice != ProxyChoice::FollowGlobal,
                 &strings.proxy,
             ),
             (filled(&self.user_agent), &strings.user_agent),
@@ -368,8 +370,8 @@ impl NewDownloadView {
                 &strings.headers,
             ),
             (auth, &strings.http_auth),
-            (filled(&self.checksum), &strings.checksum),
-            (self.ignore_tls_errors, &strings.ignore_tls),
+            (local && filled(&self.checksum), &strings.checksum),
+            (local && self.ignore_tls_errors, &strings.ignore_tls),
         ]
         .into_iter()
         .filter_map(|(set, label)| set.then_some(label.as_ref()))
@@ -479,16 +481,39 @@ impl NewDownloadView {
             .child(risk)
     }
 
-    /// 「高级选项」：默认折叠；本机目标才显示（下发只带链接 / 文件名 / 目录）。
+    /// 「高级选项」：默认折叠；本机目标与云端离线下载显示（设备下发只带链接 / 文件名 / 目录，
+    /// 离线下载只带请求身份）。顶部一条 hairline 把它与上方常用字段分开。
     pub(super) fn render_advanced(&self, cx: &mut Context<Self>) -> Div {
+        let theme = active_theme(cx);
+        let hairline = theme.extended().colors.hairline;
+        let stroke = theme.extended().stroke.thin;
+        let pad = theme.tokens().spacing.sm;
         let section = v_flex()
             .w_full()
             .gap(form_gap(cx))
-            .child(self.render_disclosure(cx));
+            .pt(pad)
+            .border_t(stroke)
+            .border_color(hairline)
+            .child(self.render_disclosure(cx))
+            .when(self.offline, |this| {
+                this.child(field_hint(self.strings.offline_request_hint.clone(), cx))
+            });
         if !self.advanced_open {
             return section;
         }
         let show_auth = !self.is_batch() && !self.all_magnet();
+        if self.offline {
+            // 离线下载：只有云端取源用得上的请求身份；线程 / 代理 / 校验和 / TLS 不适用。
+            let mut fields = form(cx)
+                .child(self.render_user_agent(cx))
+                .child(self.render_referrer(cx))
+                .child(self.render_cookie(cx))
+                .child(self.render_headers(cx));
+            if show_auth {
+                fields = fields.child(self.render_http_auth(cx));
+            }
+            return section.child(fields);
+        }
         let mut options = Vec::with_capacity(2);
         if show_auth {
             options.push(self.toggle(

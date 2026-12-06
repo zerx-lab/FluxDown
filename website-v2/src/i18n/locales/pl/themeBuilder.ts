@@ -201,6 +201,7 @@ export default {
       icon: "Ikona",
       density: "Gęstość",
       components: "Składniki",
+      translucency: "Translucency",
     },
     source: { label: "Źródło wartości", inherit: "Nasleduj", ref: "Odsyłacz", literal: "Wartość" },
     inherited: (value: string) => `Dziedziczone · ${value}`,

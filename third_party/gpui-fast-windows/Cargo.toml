@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "gpui-fast-windows"
-version = "0.1.15"
+version = "0.1.20"
 authors = ["Longbridge"]
 build = "build.rs"
 include = [
@@ -32,7 +32,7 @@ autotests = false
 autobenches = false
 description = "gpui_windows: GPUI with gpui-fast rendering and layout optimizations"
 homepage = "https://github.com/longbridge/gpui-fast"
-documentation = "https://docs.rs/gpui-fast-windows/0.1.15/gpui_windows/"
+documentation = "https://docs.rs/gpui-fast-windows/0.1.20/gpui_windows/"
 readme = "README.md"
 license = "Apache-2.0"
 repository = "https://github.com/longbridge/gpui-fast"
@@ -51,11 +51,6 @@ name = "gpui_windows"
 path = "src/gpui_windows.rs"
 doctest = false
 
-[dependencies.gpui]
-version = "^0.1.15"
-default-features = false
-package = "gpui-fast"
-
 [target.'cfg(target_os = "windows")'.dependencies.accesskit]
 version = "0.24.0"
 features = ["enumn"]
@@ -67,7 +62,7 @@ version = "0.34"
 version = "1.0.86"
 
 [target.'cfg(target_os = "windows")'.dependencies.collections]
-version = "=0.3.12"
+version = "=0.3.15"
 package = "gpui-pre-collections"
 
 [target.'cfg(target_os = "windows")'.dependencies.dunce]
@@ -79,8 +74,13 @@ version = "0.2"
 [target.'cfg(target_os = "windows")'.dependencies.futures]
 version = "0.3.34"
 
+[target.'cfg(target_os = "windows")'.dependencies.gpui]
+version = "^0.1.20"
+default-features = false
+package = "gpui-fast"
+
 [target.'cfg(target_os = "windows")'.dependencies.gpui_util]
-version = "=0.3.12"
+version = "=0.3.15"
 package = "gpui-pre-util"
 
 [target.'cfg(target_os = "windows")'.dependencies.image]
@@ -134,8 +134,8 @@ default-features = false
 package = "zed-scap"
 
 [target.'cfg(target_os = "windows")'.dependencies.scheduler]
-version = "=0.3.12"
-package = "gpui-pre-scheduler"
+version = "^0.1.20"
+package = "gpui-fast-scheduler"
 
 [target.'cfg(target_os = "windows")'.dependencies.smallvec]
 version = "1.6"

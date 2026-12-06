@@ -41,13 +41,17 @@ pub mod bt_task_files;
 /// 已完成 BT 任务的完整性校验（按 piece 表重哈希落盘数据）。
 #[cfg(feature = "bt")]
 pub mod bt_verify;
+/// 离线下载节点的有界窗口 BT 取数（独立会话 + 按上传分片落盘的存储）。仅 `bt-window` feature 下编译。
+#[cfg(feature = "bt-window")]
+pub mod bt_window;
 /// 外部捕获的分类保存目录路由：建任务时选初始目录，完成前按最终文件名复核落点。
 pub mod category_route;
 pub mod cdn;
 pub(crate) mod client_cache;
 pub mod components;
 /// 请求凭据（Cookie / Authorization / Referer）对锚点 URL 的作用域判定（公共后缀表）。
-pub(crate) mod credential_scope;
+/// 离线节点（`fluxdown_offline_worker`）逐跳跟随重定向时复用同一套规则。
+pub mod credential_scope;
 pub mod dash_downloader;
 pub mod data_dir;
 pub mod db;
@@ -60,6 +64,8 @@ pub mod ed2k;
 /// 宿主自身外网请求（应用更新、组件、插件包、订阅列表）的统一出口：全局代理 + 插件改写。
 pub mod egress;
 pub mod events;
+/// 插件提供的 ffmpeg 参数校验（`flux.ffmpeg` 与 `remux` 阶段 `ffmpegArgs` 共用）。
+pub(crate) mod ffmpeg_args;
 pub mod file_exists;
 /// 已完成任务落盘文件的哈希（按需计算 / 下载完成后自动计算）。
 pub mod file_hash;
@@ -74,6 +80,8 @@ pub mod intercept;
 pub mod logger;
 /// 下载来源标记（Windows Zone.Identifier / macOS quarantine）。
 pub mod mark_of_the_web;
+/// HLS / DASH 收尾的输出容器：设置 + 插件 `remux` 方案 → 封装步骤 → 执行。
+pub mod media_output;
 /// 按本机有效内存（物理内存与 cgroup 限额取小）分档的缓冲预算。
 pub(crate) mod mem_budget;
 pub mod meta_prober;

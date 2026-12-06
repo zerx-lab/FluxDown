@@ -139,7 +139,7 @@ fn card(
         } else {
             colors.border
         })
-        .bg(colors.surface)
+        .bg(theme.nested_pane(fluxdown_ui_theme::Pane::Surface))
         .when(!disabled, |this| {
             this.cursor_pointer()
                 .when(!selected, |this| {

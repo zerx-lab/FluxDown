@@ -2,8 +2,8 @@
 //!
 //! 端点存在 daemon 配置 `webhook.endpoints`(JSON 数组)。共享:`id` `name` `preset` `enabled`
 //! `events` `body_template` `allow_http` `use_proxy`;设备:`queue_id`;凭据:`url` `headers`
-//! `sign_secret`(永不上云,新成员进入待补填)。成员合并进本机数组:保持本机顺序,新成员追加,
-//! 经 `daemon.config.patch` 带 `expectedRevision` 写回。
+//! `sign_secret`(只在本机开启「同时同步凭据」时上云,否则新成员进入待补填)。成员合并进本机数组:
+//! 保持本机顺序,新成员追加,经 `daemon.config.patch` 带 `expectedRevision` 写回。
 
 use std::collections::BTreeSet;
 
@@ -15,8 +15,8 @@ use serde_json::{Map, Value};
 
 use super::{
     Collection, CollectionError, Ctx, LocalMember, MemberStatus, NewMember, Observation, Op,
-    Outcome, WIRE_VERSION, credential, failed, host_of, observe_error, overlay, project, rpc_typed,
-    set_needs, text, wire_needs,
+    Outcome, WIRE_VERSION, credential, failed, has_value, host_of, missing_credentials,
+    observe_error, overlay, project, rpc_typed, set_needs, text, withhold,
 };
 
 pub(in crate::sync) struct Webhooks;
@@ -32,6 +32,13 @@ const SHARED: &[(&str, &str)] = &[
     ("body_template", "bodyTemplate"),
     ("allow_http", "allowHttp"),
     ("use_proxy", "useProxy"),
+];
+
+/// 凭据字段:`(线上名 = 补填值名, 本机字段名)`。
+const CREDENTIALS: &[(&str, &str)] = &[
+    ("url", "url"),
+    ("headers", "headers"),
+    ("sign_secret", "signSecret"),
 ];
 
 /// 读配置里的端点数组与 revision。配置不是合法数组一律报错:绝不把读不懂的配置当成「没有端点」。
@@ -51,23 +58,29 @@ async fn read_endpoints(ctx: &Ctx<'_>) -> Result<(u64, Vec<Value>), CollectionEr
     }
 }
 
-fn local_member(endpoint: &Map<String, Value>) -> Option<LocalMember> {
+fn local_member(endpoint: &Map<String, Value>, share_credentials: bool) -> Option<LocalMember> {
     let id = text(endpoint, "id");
     if id.is_empty() {
         return None;
     }
     let mut shared = project(endpoint, SHARED);
     shared.insert("v".to_owned(), Value::from(WIRE_VERSION));
-    let mut needs = BTreeSet::from(["url"]);
-    if endpoint
-        .get("headers")
-        .and_then(Value::as_object)
-        .is_some_and(|headers| !headers.is_empty())
-    {
-        needs.insert("headers");
-    }
-    if !text(endpoint, "signSecret").is_empty() {
-        needs.insert("sign_secret");
+    let mut needs = BTreeSet::new();
+    if share_credentials {
+        // 空值也上传:本机清掉请求头 / 密钥后云端旧值随之清空,接收方遇到空值保留自己的。
+        shared.extend(project(endpoint, CREDENTIALS));
+    } else {
+        needs.insert("url");
+        if endpoint
+            .get("headers")
+            .and_then(Value::as_object)
+            .is_some_and(|headers| !headers.is_empty())
+        {
+            needs.insert("headers");
+        }
+        if !text(endpoint, "signSecret").is_empty() {
+            needs.insert("sign_secret");
+        }
     }
     set_needs(&mut shared, needs);
     let name = text(endpoint, "name");
@@ -81,7 +94,7 @@ fn local_member(endpoint: &Map<String, Value>) -> Option<LocalMember> {
         label,
         shared,
         status: MemberStatus::Syncable,
-        has_local_fields: true,
+        has_local_fields: !share_credentials,
         consent_pending: false,
     })
 }
@@ -111,11 +124,12 @@ impl Collection for Webhooks {
 
     async fn observe(&self, ctx: &Ctx<'_>) -> Result<Observation, CollectionError> {
         let (_, endpoints) = read_endpoints(ctx).await?;
+        let share_credentials = ctx.policy.sync_credentials;
         Ok(Observation {
             members: endpoints
                 .iter()
                 .filter_map(Value::as_object)
-                .filter_map(local_member)
+                .filter_map(|endpoint| local_member(endpoint, share_credentials))
                 .collect(),
             explicit_removals: None,
             providers: BTreeSet::new(),
@@ -124,12 +138,16 @@ impl Collection for Webhooks {
     }
 
     fn classify_new(&self, wire: &Map<String, Value>, _obs: &Observation) -> NewMember {
-        // 端点地址永远是凭据:云端值里没有,新设备必须补填。
-        let mut missing = wire_needs(wire);
-        if !missing.iter().any(|name| name == "url") {
+        // 端点地址是凭据:云端值没带(来源设备未开启「同时同步凭据」)时新设备必须补填。
+        let mut missing = missing_credentials(wire);
+        if !has_value(wire, "url") && !missing.iter().any(|name| name == "url") {
             missing.insert(0, "url".to_owned());
         }
-        NewMember::Credentials { missing }
+        if missing.is_empty() {
+            NewMember::Ready
+        } else {
+            NewMember::Credentials { missing }
+        }
     }
 
     async fn apply(&self, ctx: &Ctx<'_>, op: &Op) -> Outcome {
@@ -173,6 +191,10 @@ impl Collection for Webhooks {
         }
         Outcome::Failed("webhook config revision kept changing".to_owned())
     }
+
+    fn remove_credentials(&self, wire: &mut Map<String, Value>, _url_safe: bool) -> bool {
+        withhold(wire, &["url", "headers", "sign_secret"])
+    }
 }
 
 /// 把变更打到端点数组上(保持本机顺序,新成员追加)。返回是否有实际改动;`Err` 是不可应用的结果。
@@ -193,15 +215,32 @@ fn mutate(endpoints: &mut Vec<Value>, op: &Op) -> Result<bool, Outcome> {
                     let Some(object) = endpoints[index].as_object_mut() else {
                         return Ok(false);
                     };
-                    Ok(overlay(object, SHARED, wire))
+                    // 凭据只在云端带了非空值时写入(别的设备开启了「同时同步凭据」)。
+                    let mut fields = SHARED.to_vec();
+                    fields.extend(
+                        CREDENTIALS
+                            .iter()
+                            .filter(|(name, _)| has_value(wire, name))
+                            .filter(|(name, _)| {
+                                *name != "headers" || shared_headers(wire).is_some()
+                            })
+                            .copied(),
+                    );
+                    Ok(overlay(object, &fields, wire))
                 }
                 None if *existing => Err(Outcome::Deferred),
                 None => {
-                    let Some(url) = credential(credentials, "url") else {
+                    // 用户补填的值优先,其次是别的设备随端点共享的凭据。
+                    let shared =
+                        |name: &str| Some(text(wire, name)).filter(|value| !value.is_empty());
+                    let Some(url) = credential(credentials, "url").or_else(|| shared("url")) else {
                         return Err(Outcome::Deferred);
                     };
                     // 用户填了请求头就必须原样生效:填错是拒绝,不能静默建出一个没有鉴权头的端点。
-                    let headers = headers_from(credentials)?;
+                    let headers = match headers_from(credentials)? {
+                        Some(headers) => Some(headers),
+                        None => shared_headers(wire),
+                    };
                     let mut endpoint = Map::new();
                     for (wire_name, local_name) in SHARED {
                         if let Some(value) = wire.get(*wire_name) {
@@ -210,7 +249,9 @@ fn mutate(endpoints: &mut Vec<Value>, op: &Op) -> Result<bool, Outcome> {
                     }
                     endpoint.insert("id".to_owned(), Value::from(id.as_str()));
                     endpoint.insert("url".to_owned(), Value::from(url));
-                    if let Some(secret) = credential(credentials, "sign_secret") {
+                    if let Some(secret) =
+                        credential(credentials, "sign_secret").or_else(|| shared("sign_secret"))
+                    {
                         endpoint.insert("signSecret".to_owned(), Value::from(secret));
                     }
                     if let Some(headers) = headers {
@@ -247,6 +288,17 @@ fn headers_from(credentials: &Map<String, Value>) -> Result<Option<Map<String, V
         return Err(invalid());
     }
     Ok((!object.is_empty()).then_some(object))
+}
+
+/// 云端共享的请求头(非空的字符串键值对象);形状不对按毒值丢弃,不影响其余字段。
+fn shared_headers(wire: &Map<String, Value>) -> Option<Map<String, Value>> {
+    match headers_from(wire) {
+        Ok(headers) => headers,
+        Err(_) => {
+            tracing::warn!("ignoring malformed synced webhook headers");
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -390,7 +442,7 @@ mod tests {
             "headers": { "Authorization": "Bearer secret-token" },
             "signSecret": "sign-secret", "queueId": "queue-1"
         }));
-        let member = local_member(&endpoint).expect("member");
+        let member = local_member(&endpoint, false).expect("member");
         for withheld in [
             "url",
             "headers",
@@ -409,5 +461,73 @@ mod tests {
         for secret in ["private-path", "secret-token", "sign-secret", "queue-1"] {
             assert!(!pushed.contains(secret), "{secret}");
         }
+    }
+
+    #[test]
+    fn shared_credentials_create_the_endpoint_without_a_draft() {
+        let endpoint = object(json!({
+            "id": "e1", "name": "Hook", "enabled": true, "events": ["task.completed"],
+            "url": "https://hook.example/private-path",
+            "headers": { "Authorization": "Bearer secret-token" },
+            "signSecret": "sign-secret", "queueId": "queue-1"
+        }));
+        let member = local_member(&endpoint, true).expect("member");
+        assert_eq!(member.shared["needs"], json!([]));
+        assert!(!member.has_local_fields);
+        assert!(member.shared.get("queue_id").is_none());
+        assert_eq!(
+            Webhooks.classify_new(&member.shared, &Observation::default()),
+            NewMember::Ready
+        );
+
+        let mut endpoints = Vec::new();
+        let op = Op::Upsert {
+            key: "webhooks.endpoints.test".to_owned(),
+            id: "e1".to_owned(),
+            wire: member.shared.clone(),
+            existing: false,
+            credentials: Map::new(),
+        };
+        assert_eq!(mutate(&mut endpoints, &op), Ok(true));
+        assert_eq!(
+            endpoints,
+            vec![json!({
+                "id": "e1", "name": "Hook", "enabled": true, "events": ["task.completed"],
+                "url": "https://hook.example/private-path", "signSecret": "sign-secret",
+                "headers": { "Authorization": "Bearer secret-token" }
+            })]
+        );
+
+        // 关闭共享时清除云端副本:三项凭据移除并重新记入 `needs`。
+        let mut wire = member.shared;
+        assert!(Webhooks.remove_credentials(&mut wire, false));
+        assert_eq!(wire["needs"], json!(["headers", "sign_secret", "url"]));
+        assert!(wire.get("url").is_none() && wire.get("headers").is_none());
+    }
+
+    #[test]
+    fn an_update_applies_shared_credentials_but_empty_ones_keep_the_local_values() {
+        let mut endpoints = vec![json!({
+            "id": "e1", "name": "Hook", "url": "https://hook.example/old",
+            "headers": { "Authorization": "Bearer mine" }, "signSecret": "mine"
+        })];
+        let op = Op::Upsert {
+            key: "webhooks.endpoints.test".to_owned(),
+            id: "e1".to_owned(),
+            wire: object(json!({
+                "v": 1, "id": "e1", "name": "Hook", "url": "https://hook.example/new",
+                "headers": {}, "sign_secret": "", "needs": []
+            })),
+            existing: true,
+            credentials: Map::new(),
+        };
+        assert_eq!(mutate(&mut endpoints, &op), Ok(true));
+        assert_eq!(
+            endpoints[0],
+            json!({
+                "id": "e1", "name": "Hook", "url": "https://hook.example/new",
+                "headers": { "Authorization": "Bearer mine" }, "signSecret": "mine"
+            })
+        );
     }
 }

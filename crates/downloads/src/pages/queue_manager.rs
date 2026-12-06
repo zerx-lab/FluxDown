@@ -12,7 +12,7 @@ use fluxdown_ui_components::{
     toolbar_action_button, tooltip_view,
 };
 use fluxdown_ui_i18n::Translator;
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     Anchor, App, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
@@ -620,7 +620,7 @@ impl QueueManagerView {
             .min_h_0()
             .px(tokens.spacing.sm)
             .py(tokens.spacing.md)
-            .bg(extended.colors.chrome)
+            .bg(theme.pane(Pane::Chrome))
             .border_r(extended.stroke.thin)
             .border_color(extended.colors.hairline)
             .child(
@@ -1055,7 +1055,7 @@ impl QueueManagerView {
             .py(tokens.spacing.md)
             .items_center()
             .gap(tokens.spacing.sm)
-            .bg(extended.colors.chrome)
+            .bg(theme.pane(Pane::Chrome))
             .border_t(extended.stroke.thin)
             .border_color(extended.colors.hairline);
         if !is_creating && !form.is_builtin() {
@@ -1099,16 +1099,14 @@ impl QueueManagerView {
     }
 
     fn render_content(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let tokens = active_theme(cx).tokens().clone();
-        let column = v_flex()
-            .flex_1()
-            .h_full()
-            .min_w_0()
-            .min_h_0()
-            .bg(tokens.colors.surface);
+        let theme = active_theme(cx);
+        let tokens = theme.tokens().clone();
+        let surface = theme.pane(Pane::Surface);
+        let column = v_flex().flex_1().h_full().min_w_0().min_h_0();
         let Some(form) = &self.form else {
             // 只有断连且快照尚未到达时才会没有表单：给出只读提示而不是空白面板。
             return column
+                .bg(surface)
                 .items_center()
                 .justify_center()
                 .p(tokens.spacing.lg)
@@ -1117,21 +1115,29 @@ impl QueueManagerView {
                 })
                 .into_any_element();
         };
+        // 底栏是独立的 chrome 区域：内容面只铺在它上方，半透明时两块各着色一次。
         column
-            .when(self.stale, |this| {
-                this.child(
-                    div()
-                        .w_full()
-                        .px(tokens.spacing.lg)
-                        .py(tokens.spacing.sm)
-                        .text_size(tokens.typography.xs.size)
-                        .line_height(tokens.typography.xs.line_height)
-                        .text_color(tokens.colors.muted_foreground)
-                        .child(self.t("localServiceDisconnected", cx)),
-                )
-            })
-            .child(self.render_header(form, cx))
-            .child(self.render_body(form, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .bg(surface)
+                    .when(self.stale, |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .px(tokens.spacing.lg)
+                                .py(tokens.spacing.sm)
+                                .text_size(tokens.typography.xs.size)
+                                .line_height(tokens.typography.xs.line_height)
+                                .text_color(tokens.colors.muted_foreground)
+                                .child(self.t("localServiceDisconnected", cx)),
+                        )
+                    })
+                    .child(self.render_header(form, cx))
+                    .child(self.render_body(form, cx)),
+            )
             .child(self.render_footer(form, cx))
             .into_any_element()
     }
@@ -1140,13 +1146,12 @@ impl QueueManagerView {
 impl Render for QueueManagerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_form(window, cx);
-        let tokens = active_theme(cx).tokens().clone();
+        // 左列（chrome）与右列（内容面 + chrome 底栏）各自着色，根不铺底。
         h_flex()
             .size_full()
             .min_h_0()
             // `h_flex` 默认交叉轴居中；两列都要撑满高度。
             .items_stretch()
-            .bg(tokens.colors.surface)
             .child(self.render_list(cx))
             .child(self.render_content(cx))
     }

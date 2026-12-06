@@ -107,18 +107,92 @@ function envelopePreview(): string {
   )
 }
 
+const SERVERCHAN_MAX_KEY_RE = /^scx-([1-9][0-9]{0,19})-(.+)$/
+const SERVERCHAN_SC3_KEY_RE = /^sctp([0-9]+)t/
+
+function resolveServerChanSendKey(rawKey: string): string | null {
+  const sendkey = rawKey.trim()
+  if (sendkey === '' || /[\s\x00-\x1f\x7f]/.test(sendkey)) return null
+  if (sendkey.startsWith('scx-')) {
+    const match = SERVERCHAN_MAX_KEY_RE.exec(sendkey)
+    return match ? `https://${match[1]}.max.ft07.com/${sendkey}.send` : null
+  }
+  if (sendkey.startsWith('sctp')) {
+    const match = SERVERCHAN_SC3_KEY_RE.exec(sendkey)
+    return match ? `https://${match[1]}.push.ft07.com/send/${sendkey}.send` : null
+  }
+  return `https://sctapi.ftqq.com/${sendkey}.send`
+}
+
+/**
+ * 解析并校验 Server酱端点输入（支持直接填 SendKey 或完整 URL），
+ * 规则与引擎 `webhook::serverchan_endpoint` 逐条对齐。合法返回目标 URL，非法返回 `null`。
+ */
+export function resolveServerChanUrl(rawUrl: string): string | null {
+  const raw = rawUrl.trim()
+  if (raw === '') return null
+  if (!raw.includes('://')) {
+    if (raw.startsWith('scx-') || raw.startsWith('sctp')) return resolveServerChanSendKey(raw)
+    if (/[:/?#\s\x00-\x1f\x7f]/.test(raw)) return null
+    return resolveServerChanSendKey(raw)
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch {
+    return null
+  }
+  const host = parsed.hostname.toLowerCase()
+  const path = parsed.pathname
+  const suffix = parsed.search || ''
+
+  if (host === 'sctapi.ftqq.com' && path.startsWith('/') && path.endsWith('.send')) {
+    const key = path.slice(1, -'.send'.length)
+    if (!key.includes('/') && (key.startsWith('scx-') || key.startsWith('sctp'))) {
+      const resolved = resolveServerChanSendKey(key)
+      return resolved ? `${resolved}${suffix}` : null
+    }
+  }
+  if (host.endsWith('.max.ft07.com') && path.startsWith('/') && path.endsWith('.send')) {
+    const key = path.slice(1, -'.send'.length)
+    if (!key.includes('/')) {
+      if (!key.startsWith('scx-')) return null
+      const resolved = resolveServerChanSendKey(key)
+      return resolved ? `${resolved}${suffix}` : null
+    }
+  }
+  if (host.endsWith('.push.ft07.com') && path.startsWith('/send/') && path.endsWith('.send')) {
+    const key = path.slice('/send/'.length, -'.send'.length)
+    if (!key.includes('/') && (key.startsWith('sctp') || key.startsWith('scx-'))) {
+      const resolved = resolveServerChanSendKey(key)
+      return resolved ? `${resolved}${suffix}` : null
+    }
+  }
+  return raw
+}
+
 /** URL 内联校验错误的文案键；`null` = 通过。空 URL 由保存按钮禁用兜底。 */
-export function urlErrorKey(rawUrl: string, allowHttp: boolean): 'webhookUrlInvalid' | 'webhookUrlWarnHttp' | null {
+export function urlErrorKey(
+  rawUrl: string,
+  allowHttp: boolean,
+  preset?: string,
+): 'webhookUrlInvalid' | 'webhookUrlWarnHttp' | null {
   const raw = rawUrl.trim()
   if (raw === '') return null
   const sep = raw.indexOf('://')
-  if (sep < 0) return 'webhookUrlInvalid'
+  if (sep < 0) {
+    if (preset === 'serverchan') {
+      return resolveServerChanUrl(raw) === null ? 'webhookUrlInvalid' : null
+    }
+    return 'webhookUrlInvalid'
+  }
   const scheme = raw.slice(0, sep).toLowerCase()
   const host = raw.slice(sep + 3).split(/[/?#]/, 1)[0]
   if (!host) return 'webhookUrlInvalid'
-  if (scheme === 'https') return null
-  if (scheme === 'http') return allowHttp ? null : 'webhookUrlWarnHttp'
-  return 'webhookUrlInvalid'
+  if (scheme === 'http' && !allowHttp) return 'webhookUrlWarnHttp'
+  if (scheme !== 'https' && scheme !== 'http') return 'webhookUrlInvalid'
+  if (preset === 'serverchan' && resolveServerChanUrl(raw) === null) return 'webhookUrlInvalid'
+  return null
 }
 
 /** URL 字段提示文案键：ntfy 需带主题路径，钉钉需配「自定义关键词」，其余通用。 */
@@ -158,7 +232,9 @@ export function previewRequest(input: {
   preset: WebhookPresetDto | undefined
 }): string {
   const { preset } = input
-  const url = input.url.trim() === '' ? (preset?.urlPlaceholder ?? '') : input.url.trim()
+  const trimmed = input.url.trim()
+  const resolved = trimmed !== '' && preset?.id === 'serverchan' ? resolveServerChanUrl(trimmed) : null
+  const url = trimmed === '' ? (preset?.urlPlaceholder ?? '') : (resolved ?? trimmed)
   const lines = [
     `POST ${url}`,
     `Content-Type: ${preset?.contentType ?? 'application/json'}`,

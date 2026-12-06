@@ -33,7 +33,8 @@ const CHANGELOG_PER_PAGE: u32 = 50;
 pub enum UpdateError {
     #[error("unknown update channel: {0}")]
     InvalidChannel(String),
-    #[error("update API request failed: {0}")]
+    /// 消息带完整来源链：reqwest 的 Display 不含根因。
+    #[error("update API request failed: {}", crate::logging::error_chain(.0))]
     Http(#[from] reqwest::Error),
     #[error("update HTTP client unavailable: {0}")]
     Client(#[from] HttpClientError),

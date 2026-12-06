@@ -366,7 +366,11 @@ impl AgentDownloadsPort {
                 ),
                 DownloadsCommand::ChangeUrl { task_id, url } => (
                     method::DAEMON_TASK_CHANGE_URL,
-                    serialize(fluxdown_protocol::ChangeTaskUrlParams { task_id, url })?,
+                    serialize(fluxdown_protocol::ChangeTaskUrlParams {
+                        task_id,
+                        url,
+                        audio_url: None,
+                    })?,
                 ),
                 DownloadsCommand::SetProxy { task_id, proxy_url } => (
                     method::DAEMON_TASK_SET_PROXY,

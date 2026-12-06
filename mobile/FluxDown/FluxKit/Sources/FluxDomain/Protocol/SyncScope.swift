@@ -157,17 +157,23 @@ public enum SyncDeletes: WireStringEnum {
     }
 }
 
-/// 集合的入站 / 删除策略（设备本地）。`rssAutoDownload` 只对 `rss.sources` 有意义。
+/// 集合的入站 / 删除策略（设备本地）。`rssAutoDownload` 只对 `rss.sources` 有意义；`syncCredentials` 只对带凭据的集合有意义。
 public struct SyncCollectionPolicyDto: Sendable, Hashable, Codable {
     public var incoming: SyncIncoming
     public var deletes: SyncDeletes
     /// 仅 RSS：同步来的订阅在此设备自动下载（关闭后 `autoDownload` 在本机恒为 false 且不回推）。
     public var rssAutoDownload: Bool
+    /// 同时同步凭据（订阅地址令牌 / Cookie / 代理、Webhook 地址 / 请求头 / 签名密钥、插件密码）。缺省关闭。
+    public var syncCredentials: Bool
 
-    public init(incoming: SyncIncoming = .auto, deletes: SyncDeletes = .follow, rssAutoDownload: Bool = true) {
+    public init(
+        incoming: SyncIncoming = .auto, deletes: SyncDeletes = .follow, rssAutoDownload: Bool = true,
+        syncCredentials: Bool = false
+    ) {
         self.incoming = incoming
         self.deletes = deletes
         self.rssAutoDownload = rssAutoDownload
+        self.syncCredentials = syncCredentials
     }
 
     public init(from decoder: any Decoder) throws {
@@ -175,9 +181,10 @@ public struct SyncCollectionPolicyDto: Sendable, Hashable, Codable {
         incoming = try c.decodeIfPresent(SyncIncoming.self, forKey: .incoming) ?? .auto
         deletes = try c.decodeIfPresent(SyncDeletes.self, forKey: .deletes) ?? .follow
         rssAutoDownload = try c.decodeIfPresent(Bool.self, forKey: .rssAutoDownload) ?? true
+        syncCredentials = try c.decodeIfPresent(Bool.self, forKey: .syncCredentials) ?? false
     }
 
-    /// 缺省策略（新成员自动加入、跟随删除、订阅自动下载）。
+    /// 缺省策略（新成员自动加入、跟随删除、订阅自动下载、不同步凭据）。
     public static let `default` = SyncCollectionPolicyDto()
 }
 
@@ -606,14 +613,28 @@ public enum SyncPolicyField: Sendable, Hashable, CaseIterable {
     case deletesKeep
     /// 同步来的订阅在此设备自动下载（仅 `rss.sources`）。
     case rssAutoDownload
+    /// 同时同步凭据（`rss.sources` / `webhooks.endpoints` / `plugins.settings`）；开启前须确认风险。
+    case syncCredentials
 
     public var labelKey: String {
         switch self {
         case .incomingAsk: "syncPolicyIncomingAsk"
         case .deletesKeep: "syncPolicyDeletesKeep"
         case .rssAutoDownload: "syncPolicyRssAutoDownload"
+        case .syncCredentials: "syncPolicyCredentials"
         }
     }
+
+    /// 开关下的说明文案键；没有说明的开关为 nil。
+    public var descriptionKey: String? {
+        switch self {
+        case .syncCredentials: "syncPolicyCredentialsDesc"
+        case .incomingAsk, .deletesKeep, .rssAutoDownload: nil
+        }
+    }
+
+    /// 由关到开前需要用户确认风险。
+    public var needsEnableConfirmation: Bool { self == .syncCredentials }
 }
 
 public extension SyncCollectionPolicyDto {
@@ -622,6 +643,7 @@ public extension SyncCollectionPolicyDto {
         case .incomingAsk: if case .ask = incoming { true } else { false }
         case .deletesKeep: if case .keep = deletes { true } else { false }
         case .rssAutoDownload: rssAutoDownload
+        case .syncCredentials: syncCredentials
         }
     }
 
@@ -631,6 +653,7 @@ public extension SyncCollectionPolicyDto {
         case .incomingAsk: next.incoming = enabled ? .ask : .auto
         case .deletesKeep: next.deletes = enabled ? .keep : .follow
         case .rssAutoDownload: next.rssAutoDownload = enabled
+        case .syncCredentials: next.syncCredentials = enabled
         }
         return next
     }
@@ -926,7 +949,11 @@ public enum SyncScopeRules {
 
     /// 集合可设置的策略开关：全部集合有入站 / 删除策略；自动下载只属于订阅。
     public static func policyFields(forCollection key: String) -> [SyncPolicyField] {
-        key == "rss.sources" ? [.incomingAsk, .deletesKeep, .rssAutoDownload] : [.incomingAsk, .deletesKeep]
+        switch key {
+        case "rss.sources": [.incomingAsk, .deletesKeep, .rssAutoDownload, .syncCredentials]
+        case "webhooks.endpoints", "plugins.settings": [.incomingAsk, .deletesKeep, .syncCredentials]
+        default: [.incomingAsk, .deletesKeep]
+        }
     }
 
     public static func policy(of item: SyncScopeItemDto) -> SyncCollectionPolicyDto {

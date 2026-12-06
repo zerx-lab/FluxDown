@@ -67,6 +67,7 @@ If a call throws, times out or returns something invalid, `onFailure` decides: `
 | `selectPeriod` | DASH MPD with more than one Period (`periods[]`, `manifestText`). Only the selected Period is downloaded. | `{ select?: index }` |
 | `segments` | VOD playlist / MPD, once per track (`track` is `video` or `audio`). | `{ drop?: id[], rewrite?: {id, uri}[] }` |
 | `liveSegments` | Each live playlist refresh (2 s ceiling on `timeoutMs`). | `{ drop?: id[], rewrite?: {id, uri}[] }` |
+| `remux` | HLS / DASH only: all media bytes are on disk, before the engine merges or remuxes them. Context has `saveDir`, `video`, `audio`, `sourceFormat`, `fileName`, `totalBytes`, `ffmpegAvailable`, `scratchDir`, `output` (see [The `remux` stage](#the-remux-stage)). | `{ fail?, output?, fileName?, container?, format?, ffmpegArgs? }` |
 | `finalize` | After download, before the task is marked complete (all protocols except BT / eD2K). The task stays at "downloading 100%". Context has `filePath`, `fileName`, `saveDir`, `totalBytes`, `audioPath`. | `{ fail?, replaceWith? }` |
 | `failed` | After a task fails (context: `errorMessage`, `httpStatus`, `autoRetryCount`). | `{ retry?: { delayMs? } }` |
 
@@ -78,7 +79,50 @@ Notes:
 - `selectVariant` / `selectPeriod`: the first plugin returning a valid index wins; an out-of-range index is an error.
 - `probed.fail` always fails the task, whatever `onFailure` says, as does `finalize.fail`.
 - `finalize.replaceWith` is a file name inside the save directory that must already exist; the old file is removed and the task points at the new one. If the task is paused or cancelled during `finalize`, it completes with the original file.
+- `remux.fail` always fails the task too. See [The `remux` stage](#the-remux-stage) for the rest of `remux`.
 - `failed.retry.delayMs` is clamped to `0..=300000`. The retry goes through the normal resume path, so `prepare` runs again.
+
+## The `remux` stage
+
+`remux` runs for HLS and DASH tasks (VOD and finished live recordings; DASH for the MPD and for video / audio track pairs) once all media bytes are on disk and before FluxDown merges or remuxes them itself. HTTP and FTP tasks never trigger it — use `finalize` there. It runs every time a task reaches its finishing step, including a resumed task that finishes again.
+
+Without a plugin, the container comes from the global **Video Stream Output Format** download setting (`auto`, `mp4`, `mkv`, `original`; default MP4). A `remux` plugin can override that per task, or produce the final file itself.
+
+Context (besides `stage` and `task`):
+
+| Field | Meaning |
+|---|---|
+| `saveDir` | Absolute. Working directory (jail root) of `flux.ffmpeg` / `flux.ffprobe` in this stage; their arguments must be relative paths. |
+| `video` | Relative to `saveDir`: the video (or only) track file. |
+| `audio` | Relative to `saveDir`: the separate audio track file, or `null`. |
+| `sourceFormat` | Real container of `video`, sniffed from the file header: `ts`, `mp4`, `webm`, `mkv` or `unknown`. |
+| `fileName` | Final file name before FluxDown changes the container (HLS e.g. `movie.ts`, DASH e.g. `movie.mp4`). |
+| `totalBytes` | Bytes on disk of video plus audio. |
+| `ffmpegAvailable` | Whether the host ffmpeg is available to FluxDown itself. |
+| `scratchDir` | Relative to `saveDir`: an empty directory created before the call and deleted after the stage ends (success, failure or cancel). Write intermediates and the finished file here. |
+| `output` | The current plan `{ container, format, ffmpegArgs }`: the global setting plus the declarative overrides of earlier plugins. `container` is `auto` / `mp4` / `mkv` / `original` or an explicit extension such as `webm`, `mov`, `m4a`, `mp3`; `format` is the ffmpeg muxer of an explicit extension (`null` = inferred); `ffmpegArgs` is `null` unless a plugin set custom arguments. |
+
+Result (omitted fields are ignored; `null` / `undefined` changes nothing):
+
+| Field | Rule |
+|---|---|
+| `fail` | Fails the task with this message, whatever `onFailure` says. |
+| `output` | Relative to `saveDir`: a finished file the plugin produced. It must be a regular file inside `saveDir` (not reachable through a symlink) and not the `video` / `audio` input. FluxDown claims the final name without overwriting, renames the file to it, and deletes the `video` / `audio` inputs. |
+| `fileName` | Only with `output`: the final file name (no path separators, `..` or control characters). Default: the stem of `ctx.fileName` plus the extension of `output`. |
+| `container` | Declarative: overrides `output.container`. |
+| `format` | Declarative: ffmpeg muxer name (`[a-z0-9_]{1,32}`). Required when `container` is an extension FluxDown does not know. |
+| `ffmpegArgs` | Declarative: replaces FluxDown's default `-map … -c copy`. FluxDown runs `ffmpeg -y -i <video> [-i <audio>] <ffmpegArgs> -f <format> <temp output>` in `saveDir`. Your arguments control stream selection and codecs, so you may transcode. At most 512 entries, with the same rules as `flux.ffmpeg` (no network protocols, absolute paths, `..`, `tee`, options that read from files). Needs the `ffmpeg` permission, otherwise the field is rejected (handled per `onFailure`). There is no wall-clock limit — only pausing or deleting the task cancels it. |
+
+Known extensions and their muxers: `mp4`→`mp4`, `m4v`→`mp4`, `mov`→`mov`, `m4a`→`ipod`, `3gp`→`3gp`, `mkv`→`matroska`, `mka`→`matroska`, `webm`→`webm`, `ts`→`mpegts`, `flv`→`flv`, `avi`→`avi`, `mp3`→`mp3`, `aac`→`adts`, `ogg`→`ogg`, `opus`→`opus`, `flac`→`flac`, `wav`→`wav`. An extension is `[a-z0-9]{1,8}`, case-insensitive.
+
+Rules:
+
+- Several plugins run in identity order. A later plugin sees `ctx.output` after the earlier plugins' declarative overrides. The **first plugin that returns `output`** wins; later plugins are not called.
+- A custom `ffmpegArgs` or an explicit container that fails to mux is recorded in the activity log, and FluxDown falls back to the plan from the global setting.
+- An invalid `output` (unsafe path, outside `saveDir`, not a regular file, or the input itself) is handled per `onFailure`.
+- A plugin with the `ffmpeg` or `ytdlp` permission gets the same long external-tool budget (about 30 minutes wall clock) in `remux` as in `finalize`; other plugins use `interceptors.timeoutMs`.
+- `flux.ffmpeg` / `flux.ffprobe` (permission `ffmpeg`) and `flux.task.recordArtifact` work in `remux`, jailed to `ctx.saveDir`.
+- Pausing or deleting the task during `remux` aborts the plugin call and kills its ffmpeg process; the `video` / `audio` inputs stay for the next run and `scratchDir` is deleted.
 
 ## `RequestPatch`
 
@@ -151,5 +195,26 @@ globalThis.intercept = (ctx) => {
   const ok = ctx.variants.filter((v) => (v.height ?? 0) <= 720);
   if (!ok.length) return null;
   return { select: ok.reduce((a, b) => (b.bandwidth > a.bandwidth ? b : a)).index };
+};
+```
+
+Always save HLS / DASH as MKV, declaratively (stages `["remux"]`, no extra permission):
+
+```js
+globalThis.intercept = (ctx) =>
+  ctx.stage === "remux" ? { container: "mkv" } : null;
+```
+
+Produce the final file with ffmpeg yourself (stages `["remux"]`, permissions `["intercept", "ffmpeg"]`). The file goes into `scratchDir`; returning it as `output` makes FluxDown rename it and delete the inputs. Returning `null` on failure lets FluxDown remux as usual:
+
+```js
+globalThis.intercept = async (ctx) => {
+  if (ctx.stage !== "remux" || !flux.ffmpeg) return null;
+  const out = `${ctx.scratchDir}/out.mp4`;
+  const args = ["-y", "-i", ctx.video];
+  if (ctx.audio) args.push("-i", ctx.audio);
+  args.push("-c", "copy", "-movflags", "+faststart", out);
+  const r = await flux.ffmpeg.run({ args, timeoutMs: 1800000 });
+  return r.code === 0 ? { output: out } : null;
 };
 ```

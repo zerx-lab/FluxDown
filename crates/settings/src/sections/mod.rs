@@ -9,6 +9,7 @@ mod app_icon;
 pub(crate) mod appearance;
 mod aria2_options;
 mod auto_quantity;
+mod backdrop;
 pub(crate) mod bt;
 mod bt_guard;
 mod bt_guard_add_dialog;

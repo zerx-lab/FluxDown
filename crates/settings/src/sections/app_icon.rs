@@ -345,7 +345,7 @@ fn card(
         } else {
             colors.border
         })
-        .bg(colors.surface)
+        .bg(gpui::transparent_black())
         .when(!disabled, |this| {
             this.cursor_pointer()
                 .when(!selected, |this| {

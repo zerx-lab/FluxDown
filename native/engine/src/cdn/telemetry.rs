@@ -7,8 +7,9 @@
 //! 成功后写空值清空（宿主 apply-config 分支转调 [`clear`]）。
 //!
 //! 隐私边界（方案 §5.3 + 2026-11-30 CDN 加速网络口径）：只采
-//! `(host, ip, connect_ms, throughput_bps, ok, origin)`——无 URL path/query/token/
-//! 本机信息；`origin` 只是 IP 的解析来源标签（`sys` / `doh:<端点>`）；`device_hash`
+//! `(host, ip, connect_ms, throughput_bps, ok, origin, role)`——无 URL path/query/token/
+//! 本机信息；`origin` 只是 IP 的解析来源标签（`sys` / `doh:<端点>`），`role` 只是样本
+//! 所在的下载路径（直连 / 聚合节点 / 云端推荐节点，见 [`SampleRole`]）；`device_hash`
 //! 由服务端从鉴权设备派生（客户端不发送）。采样受 config `cdn_crowd_enabled`
 //! 门控（[`super::crowd_enabled`]），关闭时不采样、不出租约并清空待上传数据。
 //!
@@ -35,6 +36,26 @@ const MAX_PENDING: usize = 256;
 /// 持久化去抖（秒）：样本高频（每段一条），逐条落盘无意义。
 const PERSIST_MIN_GAP_SECS: u64 = 30;
 
+/// 样本所在的下载路径。云端据此统计加速使用率、节点相对直连的提速与推荐
+/// 节点贡献；不含任何用户数据。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SampleRole {
+    /// 任务默认直连连接（SYS 槽位，按 hostname 路由、未钉定 IP）。
+    Sys,
+    /// 多节点聚合的钉定节点，IP 不在云端推荐里。
+    Node,
+    /// 多节点聚合的钉定节点，IP 来自云端推荐（hints）。
+    Hint,
+}
+
+impl SampleRole {
+    /// 钉定节点的角色：是否来自云端推荐。
+    pub(crate) fn pinned(hinted: bool) -> Self {
+        if hinted { Self::Hint } else { Self::Node }
+    }
+}
+
 /// 单条遥测样本（与 `POST /api/v1/cdn/report` 的 `samples[]` 元素同构）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CdnSample {
@@ -48,6 +69,9 @@ pub struct CdnSample {
     /// 节点 IP 的解析来源（`sys` / `doh:<端点>`）；旧缓冲反序列化缺省为 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// 样本所在的下载路径；旧缓冲反序列化缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<SampleRole>,
 }
 
 static PENDING: OnceLock<StdMutex<VecDeque<CdnSample>>> = OnceLock::new();
@@ -86,13 +110,14 @@ pub fn record(sample: CdnSample, db: &Db) {
     }
 }
 
-/// connect 预筛观测点的便捷入口。
+/// connect 预筛观测点的便捷入口（只预筛钉定候选，`role` 为 node / hint）。
 pub(crate) fn record_connect(
     host: &str,
     ip: IpAddr,
     connect_ms: u32,
     ok: bool,
     origin: &str,
+    role: SampleRole,
     db: &Db,
 ) {
     record(
@@ -103,6 +128,7 @@ pub(crate) fn record_connect(
             throughput_bps: None,
             ok,
             origin: origin_label(origin),
+            role: Some(role),
         },
         db,
     );
@@ -116,6 +142,7 @@ pub(crate) fn record_segment(
     throughput_bps: Option<u64>,
     ok: bool,
     origin: &str,
+    role: SampleRole,
     db: &Db,
 ) {
     record(
@@ -126,6 +153,7 @@ pub(crate) fn record_segment(
             throughput_bps,
             ok,
             origin: origin_label(origin),
+            role: Some(role),
         },
         db,
     );
@@ -239,7 +267,7 @@ fn persist(db: &Db) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{CdnSample, MAX_PENDING, clear, pending};
+    use super::{CdnSample, MAX_PENDING, SampleRole, clear, pending};
 
     fn sample(n: u32) -> CdnSample {
         CdnSample {
@@ -249,6 +277,7 @@ mod tests {
             throughput_bps: None,
             ok: true,
             origin: None,
+            role: None,
         }
     }
 
@@ -281,10 +310,13 @@ mod tests {
             throughput_bps: Some(1_000_000),
             ok: false,
             origin: None,
+            role: Some(SampleRole::Hint),
         };
         let json = serde_json::to_string(&s).unwrap();
         assert!(!json.contains("connect_ms"), "None 字段不应出现在 JSON");
         assert!(json.contains("throughput_bps"));
+        // 云端契约：role 取值为小写 `sys` / `node` / `hint`。
+        assert!(json.contains(r#""role":"hint""#), "{json}");
         let back: CdnSample = serde_json::from_str(&json).unwrap();
         assert_eq!(back, s);
     }

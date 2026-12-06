@@ -282,6 +282,49 @@ fn upload_slots(configured: u32) -> UploadSlots {
     NonZeroU32::new(configured).map_or(UploadSlots::RateBased, UploadSlots::Fixed)
 }
 
+/// DHT 引导节点：上游默认仅 transmissionbt + libtorrent.org（后者在部分网络反复失败），补主流
+/// 路由器保证纯 DHT 磁力（URL 无 tracker）能可靠引导并发现 seed。
+/// 注：router.bitcomet.net 已废弃（bitcomet.net 域名整体指向 127.0.0.1，官方迁移至
+/// bitcomet.com，且无对应 DHT 子域），已移除。
+pub(crate) fn dht_bootstrap_addrs() -> Vec<String> {
+    vec![
+        "router.bittorrent.com:6881".to_string(),
+        "router.utorrent.com:6881".to_string(),
+        "dht.transmissionbt.com:6881".to_string(),
+        "dht.libtorrent.org:25401".to_string(),
+    ]
+}
+
+/// 对端连接参数（桌面会话与离线节点的窗口会话共用）。
+pub(crate) fn peer_connection_options() -> PeerConnectionOptions {
+    PeerConnectionOptions {
+        // Slightly shorter connect timeout — drop unresponsive
+        // peers faster so we can try others sooner.
+        connect_timeout: Some(Duration::from_secs(10)),
+        // Generous read/write timeout to avoid dropping slow
+        // but otherwise healthy peers.
+        read_write_timeout: Some(Duration::from_secs(20)),
+        // 独立握手超时（BT 握手 + MSE 交换）：静默/无响应 peer 10s
+        // 内出局，不占用连接槽位，swarm 启动爬升更快。
+        handshake_timeout: Some(Duration::from_secs(10)),
+        // 出站连接平滑：每秒最多 30 个尝试，避免对劣质 peer 池
+        // 发起连接风暴（78% 无效连接淹没有效连接）。
+        connect_rate: Some(30),
+        ..Default::default()
+    }
+}
+
+/// 失败 peer 激进淘汰：5s 起步、factor 4、封顶 600s、累计 30 分钟出池（上游默认
+/// 10s/6x/3600s/24h）。更快淘汰僵尸 peer 并让短暂失败的好 peer 更快重试。
+pub(crate) fn peer_backoff() -> librqbit::PeerBackoffConfig {
+    librqbit::PeerBackoffConfig {
+        min_delay: Duration::from_secs(5),
+        factor: 4.0,
+        max_delay: Duration::from_secs(600),
+        total_delay: Some(Duration::from_secs(1800)),
+    }
+}
+
 /// `bt_i2p_*` → librqbit 的 I2P 选项；未启用为 `None`。SAM 地址可以是主机名（如 Docker 里的
 /// I2P 路由容器名），建会话时解析一次；解析不出时记日志并关闭 I2P（`.i2p` tracker 会报
 /// 「未启用 I2P」），不影响明网种子。
@@ -521,7 +564,7 @@ fn torrent_is_private(torrent_bytes: &[u8]) -> bool {
 }
 
 /// 磁力链接自带的 tracker（`tr=` 参数，已解码），保持链接内顺序。
-fn magnet_trackers(magnet: &str) -> Vec<String> {
+pub(crate) fn magnet_trackers(magnet: &str) -> Vec<String> {
     url::Url::parse(magnet)
         .map(|url| {
             url.query_pairs()
@@ -956,17 +999,7 @@ impl SharedBtSession {
             // explicit path makes it work on every platform and keeps DHT
             // state next to session.json.
             dht: dht.then(|| librqbit::DhtSessionConfig {
-                // 多节点 bootstrap：上游默认仅 transmissionbt + libtorrent.org
-                // （后者在部分网络反复失败），补主流路由器保证纯 DHT 磁力
-                // （URL 无 tracker）能可靠引导并发现 seed。
-                // 注：router.bitcomet.net 已废弃（bitcomet.net 域名整体指向
-                // 127.0.0.1，官方迁移至 bitcomet.com，且无对应 DHT 子域），已移除。
-                bootstrap_addrs: Some(vec![
-                    "router.bittorrent.com:6881".to_string(),
-                    "router.utorrent.com:6881".to_string(),
-                    "dht.transmissionbt.com:6881".to_string(),
-                    "dht.libtorrent.org:25401".to_string(),
-                ]),
+                bootstrap_addrs: Some(dht_bootstrap_addrs()),
                 persistence: Some(librqbit::dht::DhtPersistenceConfig {
                     config_filename: Some(dht_config_path.clone()),
                     dump_interval: Some(DHT_PERSIST_DUMP_INTERVAL),
@@ -1012,21 +1045,7 @@ impl SharedBtSession {
                 proxy_url: proxy_url.map(str::to_owned),
                 proxy_peer_connections: bt_config.proxy_peers,
                 // Optimised peer connection parameters.
-                peer_opts: Some(PeerConnectionOptions {
-                    // Slightly shorter connect timeout — drop unresponsive
-                    // peers faster so we can try others sooner.
-                    connect_timeout: Some(Duration::from_secs(10)),
-                    // Generous read/write timeout to avoid dropping slow
-                    // but otherwise healthy peers.
-                    read_write_timeout: Some(Duration::from_secs(20)),
-                    // 独立握手超时（BT 握手 + MSE 交换）：静默/无响应 peer 10s
-                    // 内出局，不占用连接槽位，swarm 启动爬升更快。
-                    handshake_timeout: Some(Duration::from_secs(10)),
-                    // 出站连接平滑：每秒最多 30 个尝试，避免对劣质 peer 池
-                    // 发起连接风暴（78% 无效连接淹没有效连接）。
-                    connect_rate: Some(30),
-                    ..Default::default()
-                }),
+                peer_opts: Some(peer_connection_options()),
             }),
             ratelimits: librqbit::limits::LimitsConfig {
                 download_bps,
@@ -1045,15 +1064,7 @@ impl SharedBtSession {
             // DHT/tracker storms when many BT tasks start at once.
             concurrent_init_limit: Some(3),
             mse_mode: bt_config.mse_mode.into(),
-            // 失败 peer 激进淘汰：5s 起步、factor 4、封顶 600s、累计 30 分钟
-            // 出池（上游默认 10s/6x/3600s/24h）。更快淘汰僵尸 peer 并让短暂
-            // 失败的好 peer 更快重试。
-            peer_backoff: Some(librqbit::PeerBackoffConfig {
-                min_delay: Duration::from_secs(5),
-                factor: 4.0,
-                max_delay: Duration::from_secs(600),
-                total_delay: Some(Duration::from_secs(1800)),
-            }),
+            peer_backoff: Some(peer_backoff()),
             // 连接中与已连接共用此上限，见 `BT_PEER_LIMIT`。
             peer_limit: Some(peer_limit),
             global_peer_limit,
@@ -2286,8 +2297,7 @@ impl SharedBtSession {
     /// 注入为该 torrent 的自定义 storage：选中文件按边车映射的最终路径
     /// 打开（绝不创建新文件），未选文件路由到边车 blob——磁盘上不会
     /// 出现未选文件的 0 字节占位，边界 piece 校验/上传均为真实字节，
-    /// 扁平化/重命名后的布局也能通过校验。为 `None` 时回退 librqbit
-    /// 默认 FilesystemStorage（老任务/边车损坏）。
+    /// 扁平化/重命名后的布局也能通过校验。为 `None` 时使用原路径（Windows 只读，其他平台使用默认存储）（老任务/边车损坏）。
     pub async fn readd_for_seeding(
         &self,
         task_id: &str,
@@ -2300,10 +2310,18 @@ impl SharedBtSession {
         let mut opts = AddTorrentOptions {
             overwrite: true,
             output_folder: Some(output_folder),
+            storage_factory: match parts_factory {
+                Some(factory) => Some(factory.into_boxed()),
+                #[cfg(windows)]
+                None => Some(crate::bt_partfile::original_paths_seed_factory(
+                    only_files.clone(),
+                )),
+                #[cfg(not(windows))]
+                None => None,
+            },
             only_files,
             paused: true,
             ratelimits: task_ratelimits(upload_limit_bps),
-            storage_factory: parts_factory.map(|f| f.into_boxed()),
             ..Default::default()
         };
         self.apply_task_options(task_id, &mut opts).await;
@@ -6669,7 +6687,10 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             let save_path = PathBuf::from(&save_dir);
             let stage_dir = bt_stage_dir(&save_dir, &task_id);
 
-            let (completed_name, all_moves_succeeded) = if !stage_dir.exists() {
+            #[cfg(windows)]
+            let mut wrote_sidecar = false;
+            let has_staging = stage_dir.exists();
+            let (completed_name, all_moves_succeeded) = if !has_staging {
                 // No staging dir at all — resumed download that was already
                 // moved in a previous session, or existing_handle path where
                 // output_folder == save_dir.  The DB file_name is already
@@ -6952,11 +6973,17 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     })
                                     .await;
                                     match result {
-                                        Ok(Ok(n)) => log_info!(
-                                            "[BT] task={} parts sidecar written ({} boundary segment(s))",
-                                            short_id(&task_id),
-                                            n
-                                        ),
+                                        Ok(Ok(n)) => {
+                                            #[cfg(windows)]
+                                            {
+                                                wrote_sidecar = true;
+                                            }
+                                            log_info!(
+                                                "[BT] task={} parts sidecar written ({} boundary segment(s))",
+                                                short_id(&task_id),
+                                                n
+                                            );
+                                        }
                                         Ok(Err(e)) => log_info!(
                                             "[BT] task={} parts sidecar write failed: {} — reseed will fall back",
                                             short_id(&task_id),
@@ -7214,59 +7241,109 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             // 不能再登记为活动做种者：暂停不会被撤销，登记会让 UI 显示
             // 「做种中」而实际不上传。
             let user_paused = cancelled.load(Ordering::SeqCst) || handle.is_paused();
-            let (seeding_status, seeding_message) = if !seed_enabled || user_paused {
-                shared_bt.pause_task(&task_id).await?;
-                let stopped = crate::bt_seeding::SeedingStopReason::UserStopped;
-                db.update_task_seeding_status(&task_id, stopped.as_i32(), stopped.message())
-                    .await?;
-                log_info!(
-                    "[BT] task={} seeding not started (disabled by config or task paused/cancelled during completion) — torrent paused",
-                    short_id(&task_id)
-                );
-                (stopped.as_i32(), stopped.message())
-            } else {
-                // Register the completed torrent as a seeder.  The torrent
-                // stays live so it can upload to peers.  When the
-                // active-seeder cap is reached the torrent is queued and
-                // paused instead; a later reconcile activates it in FIFO
-                // order.
-                let registration = shared_bt
-                    .register_seeder(
-                        &task_id,
-                        handle.clone(),
-                        uploaded_at_completion,
-                        completed_uploaded_bytes,
-                        seed_time_base,
-                    )
-                    .await;
-                match registration {
-                    SeedingRegistration::Activated | SeedingRegistration::AlreadyPresent => {
-                        db.set_task_seeding_active(&task_id, chrono::Local::now().timestamp())
-                            .await?;
-                        (crate::bt_seeding::SEEDING_STATUS_ACTIVE, "")
-                    }
-                    SeedingRegistration::Queued => {
-                        shared_bt.pause_task(&task_id).await?;
-                        if shared_bt.seeding_manager().is_seeding(&task_id).await {
-                            // 与 actor 侧 reconcile 的升级竞争：注册后、暂停前它
-                            // 可能已被提升为活跃做种者。以 SeedingManager 内存态
-                            // 为准，重新解除暂停并落活跃状态，避免三方失配。
-                            if shared_bt.resume_task(&task_id).await?.is_none() {
-                                return Err(DownloadError::Other(
-                                    "BT seeding resume lost its handle".into(),
-                                ));
-                            }
+            let start_seeding = async {
+                #[cfg(windows)]
+                {
+                    let seed_handle = handle.clone();
+                    let sidecar_path = shared_bt.parts_sidecar_path(&task_id);
+                    tokio::task::spawn_blocking(move || {
+                        anyhow::ensure!(
+                            !has_staging || wrote_sidecar,
+                            "completed torrent sidecar unavailable"
+                        );
+                        let factory =
+                            crate::bt_partfile::load_seed_factory(&sidecar_path, &save_path)
+                                .map_err(anyhow::Error::msg)?;
+                        anyhow::ensure!(
+                            !has_staging || factory.is_some(),
+                            "completed torrent sidecar missing"
+                        );
+                        crate::bt_sparse::switch_to_seed_files(&seed_handle, factory)
+                    })
+                    .await
+                    .map_err(|e| DownloadError::Other(format!("{e:#}")))?
+                    .map_err(|e| {
+                        DownloadError::Other(format!("open completed files for seeding: {e:#}"))
+                    })?;
+                }
+                Ok::<_, DownloadError>(if !seed_enabled || user_paused {
+                    shared_bt.pause_task(&task_id).await?;
+                    let stopped = crate::bt_seeding::SeedingStopReason::UserStopped;
+                    db.update_task_seeding_status(&task_id, stopped.as_i32(), stopped.message())
+                        .await?;
+                    log_info!(
+                        "[BT] task={} seeding not started (disabled by config or task paused/cancelled during completion) — torrent paused",
+                        short_id(&task_id)
+                    );
+                    (stopped.as_i32(), stopped.message())
+                } else {
+                    // Register the completed torrent as a seeder.  The torrent
+                    // stays live so it can upload to peers.  When the
+                    // active-seeder cap is reached the torrent is queued and
+                    // paused instead; a later reconcile activates it in FIFO
+                    // order.
+                    let registration = shared_bt
+                        .register_seeder(
+                            &task_id,
+                            handle.clone(),
+                            uploaded_at_completion,
+                            completed_uploaded_bytes,
+                            seed_time_base,
+                        )
+                        .await;
+                    match registration {
+                        SeedingRegistration::Activated | SeedingRegistration::AlreadyPresent => {
                             db.set_task_seeding_active(&task_id, chrono::Local::now().timestamp())
                                 .await?;
                             (crate::bt_seeding::SEEDING_STATUS_ACTIVE, "")
-                        } else {
-                            db.set_task_seeding_queued(&task_id).await?;
-                            (
-                                crate::bt_seeding::SEEDING_STATUS_QUEUED,
-                                crate::bt_seeding::SEEDING_QUEUED_MESSAGE,
-                            )
+                        }
+                        SeedingRegistration::Queued => {
+                            shared_bt.pause_task(&task_id).await?;
+                            if shared_bt.seeding_manager().is_seeding(&task_id).await {
+                                // 与 actor 侧 reconcile 的升级竞争：注册后、暂停前它
+                                // 可能已被提升为活跃做种者。以 SeedingManager 内存态
+                                // 为准，重新解除暂停并落活跃状态，避免三方失配。
+                                if shared_bt.resume_task(&task_id).await?.is_none() {
+                                    return Err(DownloadError::Other(
+                                        "BT seeding resume lost its handle".into(),
+                                    ));
+                                }
+                                db.set_task_seeding_active(
+                                    &task_id,
+                                    chrono::Local::now().timestamp(),
+                                )
+                                .await?;
+                                (crate::bt_seeding::SEEDING_STATUS_ACTIVE, "")
+                            } else {
+                                db.set_task_seeding_queued(&task_id).await?;
+                                (
+                                    crate::bt_seeding::SEEDING_STATUS_QUEUED,
+                                    crate::bt_seeding::SEEDING_QUEUED_MESSAGE,
+                                )
+                            }
                         }
                     }
+                })
+            };
+            let start_error;
+            let (seeding_status, seeding_message) = match start_seeding.await {
+                Ok(state) => state,
+                Err(error) => {
+                    start_error = format!("could not start seeding: {error:#}");
+                    log_info!("[BT] task={} {start_error}", short_id(&task_id));
+                    if shared_bt.unregister_seeder(&task_id).await.is_some() {
+                        tracing::debug!(task_id, "rolled back seeding registration");
+                    }
+                    if let Err(error) = shared_bt.evict(&task_id, false).await {
+                        log_info!(
+                            "[BT] task={} evict after seeding failure: {error:#}",
+                            short_id(&task_id)
+                        );
+                    }
+                    let stopped = crate::bt_seeding::SeedingStopReason::UserStopped.as_i32();
+                    db.update_task_seeding_status(&task_id, stopped, &start_error)
+                        .await?;
+                    (stopped, start_error.as_str())
                 }
             };
             db.update_task_status(&task_id, STATUS_COMPLETED, "")

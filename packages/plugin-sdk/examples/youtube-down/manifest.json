@@ -1,7 +1,7 @@
 {
   "identity": "fluxdown@youtube-down",
   "name": "YouTube 下载 YouTube Down",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "description": "自研解析 YouTube 视频 / Shorts / 直播回放 / 播放列表，无需 yt-dlp 等外部组件（签名求解复用 yt-dlp-ejs，在插件内运行）；直链交回引擎多段下载、音视频自动合并，下载时按清晰度弹框选择。附带浏览器扩展嗅探规则：在 YouTube 播放器上直接出现下载浮钮。",
   "homepage": "https://fluxdown.com/docs/plugins/sdk",
   "resolvers": [
@@ -77,24 +77,24 @@
     {
       "key": "codec",
       "title": "编码偏好",
-      "description": "兼容优先：同一清晰度先选 H.264 视频 + AAC 音频（MP4），老设备与剪辑软件都能直接用；1440p 以上通常只有 VP9 / AV1。画质优先：同一清晰度选码率最高的 AV1 / VP9。",
+      "description": "只决定选哪条视频 / 音频流，文件格式（MP4 / MKV）由 FluxDown 下载设置里的「视频流输出格式」决定，两者可任意组合。兼容优先：同一清晰度先选 H.264 视频 + AAC 音频，老设备与剪辑软件都能直接用；1440p 以上通常只有 VP9 / AV1。画质优先：同一清晰度选码率最高的 AV1 / VP9。",
       "type": "string",
       "widget": "select",
       "options": [
-        { "value": "compat", "label": "兼容优先（H.264 / MP4）" },
+        { "value": "compat", "label": "兼容优先（H.264 / AAC）" },
         { "value": "quality", "label": "画质优先（AV1 / VP9）" }
       ],
       "default": "compat",
       "localizations": {
         "zh": {
           "title": "编码偏好",
-          "description": "兼容优先：同一清晰度先选 H.264 视频 + AAC 音频（MP4），老设备与剪辑软件都能直接用；1440p 以上通常只有 VP9 / AV1。画质优先：同一清晰度选码率最高的 AV1 / VP9。",
-          "options": { "compat": "兼容优先（H.264 / MP4）", "quality": "画质优先（AV1 / VP9）" }
+          "description": "只决定选哪条视频 / 音频流，文件格式（MP4 / MKV）由 FluxDown 下载设置里的「视频流输出格式」决定，两者可任意组合。兼容优先：同一清晰度先选 H.264 视频 + AAC 音频，老设备与剪辑软件都能直接用；1440p 以上通常只有 VP9 / AV1。画质优先：同一清晰度选码率最高的 AV1 / VP9。",
+          "options": { "compat": "兼容优先（H.264 / AAC）", "quality": "画质优先（AV1 / VP9）" }
         },
         "en": {
           "title": "Codec preference",
-          "description": "Compatibility first: at the same resolution, prefer H.264 video + AAC audio (MP4), which works on older devices and in editing software; above 1440p, only VP9 / AV1 is usually available. Quality first: choose the highest-bitrate AV1 / VP9 at the same resolution.",
-          "options": { "compat": "Compatibility first (H.264 / MP4)", "quality": "Quality first (AV1 / VP9)" }
+          "description": "Only picks which video / audio streams to download; the file format (MP4 / MKV) follows “Video Stream Output Format” in FluxDown's download settings, and any combination works. Compatibility first: at the same resolution, prefer H.264 video + AAC audio, which works on older devices and in editing software; above 1440p, only VP9 / AV1 is usually available. Quality first: choose the highest-bitrate AV1 / VP9 at the same resolution.",
+          "options": { "compat": "Compatibility first (H.264 / AAC)", "quality": "Quality first (AV1 / VP9)" }
         }
       }
     },

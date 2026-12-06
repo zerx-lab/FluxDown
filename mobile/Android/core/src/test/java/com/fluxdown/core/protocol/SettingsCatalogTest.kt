@@ -13,13 +13,13 @@ class SettingsCatalogTest {
 
     @Test
     fun syncCatalogMatchesRustSpecCount() {
-        // SYNC_SETTING_SPECS（native/protocol/src/settings.rs，目录代次 2）：92 个 daemon 键（含 20 个 bt.guard.*）+ 39 个偏好键
-        // + 1 个自定义主题范围键 + 4 个集合范围键（SyncMemberKey.scopes）= 136
+        // SYNC_SETTING_SPECS（native/protocol/src/settings.rs，目录代次 2）：92 个 daemon 键（含 20 个 bt.guard.*）+ 40 个偏好键
+        // + 1 个自定义主题范围键 + 4 个集合范围键（SyncMemberKey.scopes）= 137
         assertEquals(92, SettingsCatalog.daemonSyncNames.size)
-        assertEquals(39, SettingsCatalog.syncedPreferenceKeys.size)
+        assertEquals(40, SettingsCatalog.syncedPreferenceKeys.size)
         assertEquals(SettingsCatalog.daemonSyncNames.size, SettingsCatalog.syncNameToDaemonKey.size)
         assertEquals(
-            136,
+            137,
             SettingsCatalog.daemonSyncNames.size + SettingsCatalog.syncedPreferenceKeys.size + 1 + SyncMemberKey.scopes.size,
         )
     }

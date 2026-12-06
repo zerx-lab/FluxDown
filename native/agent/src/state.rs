@@ -148,6 +148,8 @@ pub struct SyncRuntime {
     pub restore: bool,
     /// 下一次对账要执行「以本机覆盖云端」(`overwriteCloud` 执行阶段)。
     pub overwrite: bool,
+    /// 本进程已检查过旧版本留下的空集合基线（见 `sync::seed::repair_collection_baselines`）。
+    pub baselines_checked: bool,
 }
 
 /// 单个账号的同步水位、条目与远程任务接单绑定；账号切换 / 登出时暂存，重新登录同一账号时恢复。
@@ -163,7 +165,26 @@ pub struct AccountSyncData {
     /// 远程任务 → 本机 daemon 任务。设备身份跨登出不变、FluxCloud 登出也不终止任务，所以重新登录同一账号后
     /// 本机仍是这些任务的执行端：恢复绑定才能接着上报进度、执行对端的暂停 / 取消，而不是凭 URL 猜。
     pub remote_bindings: BTreeMap<String, String>,
+    /// 取回到本机的离线文件（本机任务 → 云端任务文件）；与 `remote_bindings` 同理随账号暂存。
+    pub offline_bindings: BTreeMap<String, OfflineBinding>,
     pub collections: SyncCollectionData,
+}
+
+/// 取回到本机的一个离线文件：本机下载任务用的是 FluxCloud 签发的短期地址，地址过期或交付域名
+/// 故障导致任务失败时，agent 据此向云端换发新地址续传（见 `crate::offline`）。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct OfflineBinding {
+    /// 云端离线任务 id。
+    pub task_id: String,
+    /// 任务内文件序号。
+    pub file_idx: u32,
+    /// 视频 + 音频分轨任务：本机任务同时承载的音频文件序号（`file_idx` 为视频）。两个文件共用
+    /// 这一个本机任务，续签时一并换发两个地址；旧状态文件没有该字段，按普通单文件处理。
+    pub audio_file_idx: Option<u32>,
+    /// 最近一次签发所用的交付域名；换发时若是交付侧故障则排除它。
+    pub domain_id: Option<String>,
 }
 
 /// 暂存账号数上限；超出时丢弃最先的账号，避免状态文件无限增长。
@@ -222,6 +243,8 @@ pub struct AgentState {
     pub remote_tasks: Vec<RemoteTaskDto>,
     /// 已接单的远程任务 → 本机 daemon 任务；持久化以防重启后重复建任务，并恢复进度绑定。
     pub remote_bindings: BTreeMap<String, String>,
+    /// 取回到本机的离线文件：本机 daemon 任务 id → 云端任务文件（当前账号）。
+    pub offline_bindings: BTreeMap<String, OfflineBinding>,
     pub link_migration_revision: Option<u64>,
     pub gateway_migration_revision: Option<u64>,
     pub analytics_install_reported: bool,
@@ -232,10 +255,11 @@ pub struct AgentState {
     pub cloud_base_url_override: Option<String>,
     /// 云端推送的设备本地偏好（上报开关 / 隐私字段）；不进配置同步，换号不重置。
     pub cloud_notify: CloudNotifyPrefs,
-    /// 逐项同步选择（范围键 → 是否同步）；未选择的项按目录默认值与代次决定，见 [`sync_key_is_local`]。
+    /// 逐项同步选择（范围键 → 是否同步）；未选择的项按目录默认值决定，见 [`sync_key_is_local`]。
     /// 设备本地，不随账号切换。
     pub sync_choices: BTreeMap<String, bool>,
-    /// 本设备已确认的同步目录代次；0 = 旧状态文件，按第 1 代处理。
+    /// 本设备已整盘拉取过的同步目录代次；低于当前代次时下一轮同步先整盘拉取（见
+    /// [`fluxdown_protocol::SYNC_CATALOG_GENERATION`]）。0 = 旧状态文件，按第 1 代处理。
     pub sync_ack_generation: u32,
     /// 旧 `sync.local_only_keys` 已迁入 `sync_choices`。
     pub sync_choices_migrated: bool,
@@ -255,10 +279,9 @@ pub struct AgentState {
     pub sync_runtime: SyncRuntime,
 }
 
-/// 键（按其范围键）在本设备是否不同步：用户选择优先；否则未确认代次的新项、默认本机专属的项不同步。
-/// 目录外键返回 `true`。
+/// 键（按其范围键）在本设备是否不同步：用户选择优先；否则默认本机专属的项不同步。目录外键返回 `true`。
 #[must_use]
-pub fn sync_key_is_local(choices: &BTreeMap<String, bool>, ack_generation: u32, key: &str) -> bool {
+pub fn sync_key_is_local(choices: &BTreeMap<String, bool>, key: &str) -> bool {
     // 成员选择 > 范围选择 > 目录默认值。
     if let Some(synced) = choices.get(key) {
         return !synced;
@@ -267,8 +290,7 @@ pub fn sync_key_is_local(choices: &BTreeMap<String, bool>, ack_generation: u32, 
     if let Some(synced) = choices.get(scope) {
         return !synced;
     }
-    fluxdown_protocol::setting_spec(scope)
-        .is_none_or(|spec| spec.since_generation > ack_generation.max(1) || !spec.default_synced)
+    fluxdown_protocol::setting_spec(scope).is_none_or(|spec| !spec.default_synced)
 }
 
 impl AgentState {
@@ -332,6 +354,7 @@ impl AgentState {
             entries: std::mem::take(&mut self.sync_entries),
             pulled: self.sync_pulled,
             remote_bindings: std::mem::take(&mut self.remote_bindings),
+            offline_bindings: std::mem::take(&mut self.offline_bindings),
             collections: std::mem::take(&mut self.sync_collections),
         };
         let next = match (self.account_uid.take(), uid) {
@@ -354,6 +377,7 @@ impl AgentState {
                 entries: current.entries,
                 pulled: false,
                 remote_bindings: BTreeMap::new(),
+                offline_bindings: BTreeMap::new(),
                 collections: SyncCollectionData::default(),
             }),
             (None, None) => AccountSyncData::default(),
@@ -363,6 +387,7 @@ impl AgentState {
         self.sync_entries = next.entries;
         self.sync_pulled = next.pulled;
         self.remote_bindings = next.remote_bindings;
+        self.offline_bindings = next.offline_bindings;
         self.sync_collections = next.collections;
         self.sync_runtime = SyncRuntime::default();
         self.account_uid = uid.map(str::to_owned);
@@ -401,22 +426,17 @@ impl AgentState {
             .collect();
         self.sync.local_only_keys = fluxdown_protocol::SYNC_SETTING_SPECS
             .iter()
-            .filter(|spec| {
-                sync_key_is_local(&self.sync_choices, self.sync_ack_generation, spec.key)
-            })
+            .filter(|spec| sync_key_is_local(&self.sync_choices, spec.key))
             .map(|spec| spec.key.to_owned())
             .collect();
         self.sync.pending_count =
             u32::try_from(self.sync_collections.pending.len()).unwrap_or(u32::MAX);
-        self.sync.pending_generation = (self.sync_ack_generation.max(1)
-            < fluxdown_protocol::SYNC_CATALOG_GENERATION)
-            .then_some(fluxdown_protocol::SYNC_CATALOG_GENERATION);
     }
 
     /// 键在本设备是否不同步，见 [`sync_key_is_local`]。
     #[must_use]
     pub fn sync_is_local(&self, key: &str) -> bool {
-        sync_key_is_local(&self.sync_choices, self.sync_ack_generation, key)
+        sync_key_is_local(&self.sync_choices, key)
     }
 
     /// 同步的运行期字段不随进程 / 账号存活。

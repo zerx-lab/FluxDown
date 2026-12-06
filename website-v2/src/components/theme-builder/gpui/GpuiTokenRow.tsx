@@ -104,10 +104,11 @@ function NumberEditor({
   const [draft, setDraft] = useState<string | null>(null);
   const min = spec.range?.min ?? 0;
   const max = spec.range?.max ?? 999;
-  const step = spec.kind === "fontWeight" ? 100 : 1;
-  // radius.full 等上限 9999 的滑块收敛到可控区间，数字框仍可输入到上限。
-  const sliderMax = Math.min(max, Math.max(64, value));
-  const unit = spec.kind === "fontWeight" ? "wt" : "px";
+  const isRatio = spec.kind === "number";
+  const step = spec.kind === "fontWeight" ? 100 : isRatio ? 0.01 : 1;
+  // radius.full 等上限 9999 的滑块收敛到可控区间，数字框仍可输入到上限；0..1 比例 token 滑块用满量程。
+  const sliderMax = isRatio ? max : Math.min(max, Math.max(64, value));
+  const unit = isRatio ? null : spec.kind === "fontWeight" ? "wt" : "px";
   return (
     <div className="grid grid-cols-[minmax(0,1fr)_92px] items-center gap-2">
       <input
@@ -136,7 +137,7 @@ function NumberEditor({
           aria-label={t.numberValue(label)}
           className={MINI_INPUT}
         />
-        <span className="w-4 font-mono text-[9.5px] text-subtle">{unit}</span>
+        {unit && <span className="w-4 font-mono text-[9.5px] text-subtle">{unit}</span>}
       </div>
     </div>
   );

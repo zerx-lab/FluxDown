@@ -4,12 +4,12 @@ use fluxdown_ui_components::{
     FluxIcon, SidebarState, sidebar_toggle_button, toolbar_action_button, tooltip_view,
 };
 use fluxdown_ui_i18n::Translator;
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme, backdrop_image};
 use gpui::{
     AnyElement, AnyView, AnyWindowHandle, App, AppContext as _, Context, DragMoveEvent, Empty,
     Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement as _,
-    Styled, Window, div, img, px,
+    MouseButton, ObjectFit, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, StyledImage as _, Window, div, img, px,
 };
 use gpui_component::{Icon, TitleBar, h_flex, menu::AppMenuBar, v_flex};
 use serde_json::Value;
@@ -362,6 +362,8 @@ pub struct AuxiliaryWindowView {
     /// 窗口是否可由用户调整尺寸；`false` 时 Windows / Linux 自绘只含最小化 + 关闭的标题栏
     /// （系统不会响应最大化，留着只会误导）。macOS 恒用系统交通灯。
     resizable: bool,
+    /// 内容视图是否自行按区域着色（[`Pane`]）；`false` 时外壳给内容区铺一层内容面底色。
+    content_paints_panes: bool,
     /// 已应用到 macOS 交通灯的纵向偏移；标题栏随文字放大撑高时重新居中。
     traffic_light_y: Pixels,
 }
@@ -388,6 +390,7 @@ impl AuxiliaryWindowView {
             content,
             close_requested: None,
             resizable: true,
+            content_paints_panes: false,
             traffic_light_y: crate::initial_traffic_light_y(),
         }
     }
@@ -396,6 +399,14 @@ impl AuxiliaryWindowView {
     #[must_use]
     pub fn resizable(mut self, resizable: bool) -> Self {
         self.resizable = resizable;
+        self
+    }
+
+    /// 声明内容视图自行按区域着色（如设置窗口的侧栏 + 内容面）：外壳不再给内容区铺底色，
+    /// 半透明模式下避免两层底色叠加。内容视图必须用 `pane(..)` 覆盖自己的全部区域。
+    #[must_use]
+    pub fn content_paints_panes(mut self) -> Self {
+        self.content_paints_panes = true;
         self
     }
 
@@ -439,6 +450,7 @@ impl AuxiliaryWindowView {
         let theme = active_theme(cx);
         let tokens = theme.tokens();
         let extended = theme.extended().colors;
+        let chrome = theme.pane(Pane::Chrome);
         let spacing = tokens.spacing;
         let typography = tokens.typography.clone();
         let height = crate::title_bar_height(cx);
@@ -468,7 +480,7 @@ impl AuxiliaryWindowView {
             return CustomTitleBar::fixed_size()
                 .pl(spacing.sm)
                 .h(height)
-                .bg(extended.chrome)
+                .bg(chrome)
                 .border_color(extended.hairline)
                 .child(title_row)
                 .into_any_element();
@@ -481,7 +493,7 @@ impl AuxiliaryWindowView {
         let title_bar = title_bar.pl(spacing.sm);
         title_bar
             .h(height)
-            .bg(extended.chrome)
+            .bg(chrome)
             .border_color(extended.hairline)
             .child(title_row)
             .into_any_element()
@@ -500,11 +512,18 @@ impl Render for AuxiliaryWindowView {
             window.set_window_title(&self.title);
             self.os_title = self.title.clone();
         }
-        let colors = active_theme(cx).tokens().colors;
+        let theme = active_theme(cx);
+        let colors = theme.tokens().colors;
+        // 窗口底只在不透明时铺色；半透明时标题栏与内容区各自着色一次。
+        let content_fill = if self.content_paints_panes {
+            gpui::transparent_black()
+        } else {
+            theme.pane(Pane::Surface)
+        };
         v_flex()
             .size_full()
             .relative()
-            .bg(colors.surface)
+            .bg(theme.nested_pane(Pane::Surface))
             .text_color(colors.foreground)
             .child(self.render_title_bar(cx))
             .child(
@@ -512,7 +531,7 @@ impl Render for AuxiliaryWindowView {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .bg(colors.surface)
+                    .bg(content_fill)
                     .child(self.content.clone()),
             )
     }
@@ -765,6 +784,7 @@ impl ShellView {
         let theme = active_theme(cx);
         let spacing = theme.tokens().spacing;
         let extended = theme.extended().colors;
+        let chrome = theme.pane(Pane::Chrome);
         let is_macos = cfg!(target_os = "macos");
         // macOS 交通灯占据左侧，不渲染 logo；应用菜单走原生菜单栏。
         let leading = (!is_macos).then(|| {
@@ -812,7 +832,7 @@ impl ShellView {
             return CustomTitleBar::without_controls()
                 .pl(spacing.sm)
                 .h(height)
-                .bg(extended.chrome)
+                .bg(chrome)
                 .border_color(extended.hairline)
                 .child(row)
                 .into_any_element();
@@ -822,7 +842,7 @@ impl ShellView {
         let title_bar = title_bar.pl(spacing.sm);
         title_bar
             .h(height)
-            .bg(extended.chrome)
+            .bg(chrome)
             .border_color(extended.hairline)
             .child(row)
             .into_any_element()
@@ -877,7 +897,7 @@ impl ShellView {
             .pl(px(0.))
             .rounded_tl(px(0.))
             .h(crate::title_bar_height(cx))
-            .bg(extended.colors.chrome)
+            .bg(theme.pane(Pane::Chrome))
             .border_color(extended.colors.hairline)
             .child(row);
         let width = clamp_side_panel_width(self.side_panel_width, window.viewport_size().width);
@@ -896,6 +916,8 @@ impl ShellView {
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
+                        // 面板内容不自绘底色；透明模式下窗口底不画，由这里着一次窗口底色。
+                        .bg(theme.pane(Pane::Background))
                         .child(panel.content.clone()),
                 )
                 .child(self.render_side_panel_resizer(cx))
@@ -995,7 +1017,17 @@ impl Render for ShellView {
             crate::title_bar_height(cx),
             &mut self.traffic_light_y,
         );
-        let colors = active_theme(cx).tokens().colors;
+        let theme = active_theme(cx);
+        let colors = theme.tokens().colors;
+        // 透明模式下各区域自带半透明底色，窗口底不再着色（否则与区域底色叠加变实）。
+        let frame_fill = theme.nested_pane(Pane::Background);
+        let backdrop = backdrop_image(cx).map(|image| {
+            img(image)
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+        });
         let title_bar = self.render_title_bar(window, cx);
         let banner = self.render_edit_banner(cx);
         let activity_bar = self.render_activity_bar(window, cx);
@@ -1033,8 +1065,9 @@ impl Render for ShellView {
         let frame = h_flex()
             .size_full()
             .relative()
-            .bg(colors.background)
-            .text_color(colors.foreground);
+            .bg(frame_fill)
+            .text_color(colors.foreground)
+            .children(backdrop);
         // Windows 的自绘标题栏占用原生非客户区的上边线；其余三边仍由系统绘制。
         let frame =
             if cfg!(target_os = "windows") && !window.is_maximized() && !window.is_fullscreen() {

@@ -134,6 +134,7 @@ fun FluxColors.buildTaskMeta(block: TaskMetaBuilder.() -> Unit): AnnotatedString
  * @param meta 元信息（由应用用 [buildTaskMeta] 拼好）。≥150% 字号时允许折成两行。
  * @param flowSegments `null` = 不显示流带（行变单行，row-gap 0）：已完成 / 总大小未知 / 排队且未下载。
  * @param strikethrough 文件已删除：名称 inkMuted + inkFaint 删除线。
+ * @param namePending 引擎尚未给出文件名、[fileName] 为占位文案（同 GPUI / Web「准备中」）：名称 inkMuted。
  * @param selection 选择模式：选中底 accentLo；图块显示勾覆盖层；环钮只切换勾选（转发给 [onTileClick]）。
  * @param horizontalPadding D1「传输中」分区内 18，「历史」20，其余 16。
  * @param contentDescription 整行朗读文案（建议“{名}，{状态}，{p}%，{速度}，剩余 {ETA}，{大小}”）；缺省为 名称 + 元信息。
@@ -162,6 +163,7 @@ fun TaskRow(
     density: TaskRowDensity = TaskRowDensity.Comfortable,
     selection: TaskRowSelection = TaskRowSelection.None,
     strikethrough: Boolean = false,
+    namePending: Boolean = false,
     horizontalPadding: Dp = 16.dp,
     contentDescription: String? = null,
     onClickLabel: String? = null,
@@ -221,7 +223,7 @@ fun TaskRow(
             TaskName(
                 text = fileName,
                 style = nameStyle,
-                color = if (strikethrough) colors.inkMuted else colors.ink,
+                color = if (strikethrough || namePending) colors.inkMuted else colors.ink,
                 strike = strikethrough,
                 lineColor = colors.inkFaint,
             )

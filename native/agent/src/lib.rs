@@ -38,6 +38,7 @@ pub mod log_export;
 pub mod logging;
 pub mod nmh;
 pub mod notification;
+mod offline;
 mod open_association;
 pub mod permission;
 pub mod platform;

@@ -134,6 +134,24 @@ fn setting_syncs(plugin: &PluginDto, key: &str) -> bool {
         .is_some_and(|field| field.sync && !DEVICE_WIDGETS.contains(&field.widget.as_str()))
 }
 
+/// 凭据类配置项:不上云、且不是本机路径(`folder`)的项(`password` 控件、manifest 标 `sync: false` 或
+/// 宿主按凭据词判定的项)。本机开启「同时同步凭据」时随配置上云。
+fn setting_is_secret(plugin: &PluginDto, key: &str) -> bool {
+    plugin
+        .settings
+        .iter()
+        .find(|field| field.key == key)
+        .is_some_and(|field| !setting_syncs(plugin, key) && field.widget != "folder")
+}
+
+/// 线上值里随配置共享的凭据类配置项键(`secret_keys`)。
+fn wire_secret_keys(wire: &Map<String, Value>) -> BTreeSet<&str> {
+    wire.get("secret_keys")
+        .and_then(Value::as_array)
+        .map(|keys| keys.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
 fn plugin_label(plugin: &PluginDto) -> String {
     if plugin.name.is_empty() {
         plugin.identity.clone()
@@ -459,14 +477,21 @@ impl PrivateInstaller for PrivatePluginService {
 
 // ---- 插件配置 ----
 
-/// 一个插件上云的配置值(只含已显式保存、且允许上云的键)。
-fn synced_values(plugin: &PluginDto) -> Map<String, Value> {
-    plugin
-        .settings_values
-        .iter()
-        .filter(|(key, _)| setting_syncs(plugin, key))
-        .map(|(key, value)| (key.clone(), Value::from(value.as_str())))
-        .collect()
+/// 一个插件上云的配置值(只含已显式保存、且允许上云的键)与其中的凭据类键。`share_credentials` 时
+/// 凭据类配置项也上云(空值同样上传:本机清空后云端旧值随之清空,接收方遇到空值保留自己的)。
+fn synced_values(plugin: &PluginDto, share_credentials: bool) -> (Map<String, Value>, Vec<String>) {
+    let mut values = Map::new();
+    let mut secrets = Vec::new();
+    for (key, value) in &plugin.settings_values {
+        if setting_syncs(plugin, key) {
+            values.insert(key.clone(), Value::from(value.as_str()));
+        } else if share_credentials && setting_is_secret(plugin, key) {
+            values.insert(key.clone(), Value::from(value.as_str()));
+            secrets.push(key.clone());
+        }
+    }
+    secrets.sort();
+    (values, secrets)
 }
 
 #[async_trait]
@@ -491,7 +516,7 @@ impl Collection for PluginSettings {
             let (status, shared) = match inventory.classify(plugin) {
                 Class::Syncable => {
                     installed.insert(plugin.identity.clone());
-                    let values = synced_values(plugin);
+                    let (values, secrets) = synced_values(plugin, ctx.policy.sync_credentials);
                     if values.is_empty() {
                         continue;
                     }
@@ -499,6 +524,12 @@ impl Collection for PluginSettings {
                     shared.insert("v".to_owned(), Value::from(WIRE_VERSION));
                     shared.insert("identity".to_owned(), Value::from(plugin.identity.as_str()));
                     shared.insert("values".to_owned(), Value::Object(values));
+                    if !secrets.is_empty() {
+                        shared.insert(
+                            "secret_keys".to_owned(),
+                            Value::Array(secrets.into_iter().map(Value::from).collect()),
+                        );
+                    }
                     (MemberStatus::Syncable, shared)
                 }
                 // 不可同步的插件只在有配置项时显示一行,让引擎保留它的影子、不应用云端值。
@@ -549,6 +580,18 @@ impl Collection for PluginSettings {
             Op::Upsert { id, wire, .. } => apply_settings(ctx, id, wire).await,
         }
     }
+
+    fn remove_credentials(&self, wire: &mut Map<String, Value>, _url_safe: bool) -> bool {
+        let Some(Value::Array(keys)) = wire.remove("secret_keys") else {
+            return false;
+        };
+        if let Some(values) = wire.get_mut("values").and_then(Value::as_object_mut) {
+            for key in keys.iter().filter_map(Value::as_str) {
+                values.remove(key);
+            }
+        }
+        true
+    }
 }
 
 async fn apply_settings(ctx: &Ctx<'_>, identity: &str, wire: &Map<String, Value>) -> Outcome {
@@ -568,11 +611,18 @@ async fn apply_settings(ctx: &Ctx<'_>, identity: &str, wire: &Map<String, Value>
     let Some(values) = wire.get("values").and_then(Value::as_object) else {
         return Outcome::Deferred;
     };
-    // 云端值只写本机 schema 认识、且允许上云的键,并且只写与本机不同的。
+    // 云端值只写本机 schema 认识、且允许上云的键,以及别的设备随配置共享的非空凭据类键;并且只写与
+    // 本机不同的。
+    let secrets = wire_secret_keys(wire);
     let entries: Map<String, Value> = values
         .iter()
-        .filter(|(key, _)| setting_syncs(plugin, key))
         .filter_map(|(key, value)| Some((key, value.as_str()?)))
+        .filter(|(key, value)| {
+            setting_syncs(plugin, key)
+                || (!value.is_empty()
+                    && secrets.contains(key.as_str())
+                    && setting_is_secret(plugin, key))
+        })
         .filter(|(key, value)| {
             plugin.settings_values.get(key.as_str()).map(String::as_str) != Some(*value)
         })
@@ -899,6 +949,68 @@ mod tests {
             daemon.called(method::DAEMON_PLUGIN_UPDATE_SETTINGS).len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn shared_credential_settings_travel_with_their_keys_and_are_applied_only_when_listed() {
+        let daemon = daemon_with(vec![plugin_with_credential_settings()], Vec::new());
+        let url_safe = BTreeSet::new();
+        let sharing = Ctx {
+            policy: SyncCollectionPolicyDto {
+                sync_credentials: true,
+                ..SyncCollectionPolicyDto::default()
+            },
+            ..ctx(&daemon, &url_safe)
+        };
+        let settings = PluginSettings
+            .observe(&sharing)
+            .await
+            .expect("observe settings");
+        let mut shared = settings.members[0].shared.clone();
+        assert_eq!(
+            shared["values"],
+            json!({
+                "token": "hunter2-secret", "private_note": "note-secret",
+                "quality": "1080p", "region": "jp"
+            })
+        );
+        assert_eq!(shared["secret_keys"], json!(["private_note", "token"]));
+
+        // 关闭「同时同步凭据」时清除云端副本:凭据类键连同清单一起移除,其余配置保留。
+        assert!(PluginSettings.remove_credentials(&mut shared, false));
+        assert_eq!(
+            Value::Object(shared),
+            json!({ "v": 1, "identity": "a@b", "values": { "quality": "1080p", "region": "jp" } })
+        );
+
+        // 接收方(未开启)只写清单里列出、且非空的凭据类键;文件夹与未列出的键不写。
+        let cx = ctx(&daemon, &url_safe);
+        let op = |values: Value| Op::Upsert {
+            key: member_key(PLUGIN_SETTINGS_SCOPE, "a@b"),
+            id: "a@b".to_owned(),
+            wire: object(json!({
+                "v": 1, "identity": "a@b", "values": values,
+                "secret_keys": ["token", "download_dir"]
+            })),
+            existing: true,
+            credentials: Map::new(),
+        };
+        let outcome = PluginSettings
+            .apply(
+                &cx,
+                &op(json!({
+                    "token": "cloud-token", "private_note": "cloud-note",
+                    "download_dir": "/cloud/dir", "quality": "1080p"
+                })),
+            )
+            .await;
+        assert_eq!(outcome, Outcome::Applied { changed: true });
+        let updates = daemon.called(method::DAEMON_PLUGIN_UPDATE_SETTINGS);
+        assert_eq!(updates[0]["entries"], json!({ "token": "cloud-token" }));
+
+        // 上传方清空了凭据:空值不清掉接收方自己的。
+        let outcome = PluginSettings.apply(&cx, &op(json!({ "token": "" }))).await;
+        assert_eq!(outcome, Outcome::Applied { changed: false });
     }
 
     // ---- 不可观察 / 不可同步的插件 ----

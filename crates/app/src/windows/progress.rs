@@ -118,6 +118,7 @@ fn open_window(
                 view.clone().into(),
                 cx,
             )
+            .content_paints_panes()
         });
         if let Some(title) = view.read(cx).title() {
             window.set_window_title(&title);

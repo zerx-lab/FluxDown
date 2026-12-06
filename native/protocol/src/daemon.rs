@@ -2624,6 +2624,10 @@ pub struct ChangeTaskUrlParams {
     pub task_id: String,
     /// 新下载地址（http(s)/ftp，或待解封装的 `thunder://` 链接）。
     pub url: String,
+    /// 视频 + 音频轨对任务的新音频地址（与 `url` 同协议）。缺省 = 音轨地址不变；只对已有音轨的
+    /// 任务有效。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_url: Option<String>,
 }
 
 /// `daemon.task.setSegments` 参数：修改未完成任务的线程（分段）数，已下进度保留。
@@ -2911,14 +2915,22 @@ pub struct GroupDto {
 }
 
 /// [`CreateGroupRequest::items`] 的单个组成员条目（客户端在预览响应上
-/// 勾选后的清单条目/规格投影）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 勾选后的清单条目/规格投影，或调用方直接给出的成员直链）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct GroupItemRequest {
     /// 二段解析标识，按 `<itemId>` 或 `<itemId>@<variantId>` 拼接（见
-    /// [`PreviewItemDto::id`]/[`PreviewVariantDto::id`]）。
+    /// [`PreviewItemDto::id`]/[`PreviewVariantDto::id`]）。成员直链（`url` 非空）时留空。
+    #[serde(default)]
     pub resolver_item: String,
+    /// 成员直链：非空 = 直接下载该地址，不经插件二段解析；空 = 组来源地址 + `resolverItem`
+    /// 交插件解析。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    /// 只给本成员的额外请求头；与组级 `extraHeaders` 同名（不分大小写）时以本值为准。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra_headers: HashMap<String, String>,
     pub file_name: String,
     /// 相对组根目录的子路径（空 = 组根）。
     #[serde(default)]
@@ -3008,6 +3020,10 @@ pub struct CreateGroupRequest {
 pub struct CreateGroupResponse {
     pub group_id: String,
     pub task_id: String,
+    /// 建组时的成员任务 ID，与请求 `items` 同序；某条目落库失败时为空串。单条目不建组时为空
+    /// （见 `taskId`）。旧宿主不发送。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub task_ids: Vec<String>,
 }
 
 /// 前置预解析请求（`POST /api/v1/resolve/preview`）。只读、不建任务、
@@ -3051,6 +3067,66 @@ pub struct ResolvePreviewResponse {
     /// Root-level source metadata shared by all preview items.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_metadata: Option<ArchiveMetadataDto>,
+}
+
+/// `daemon.plugin.resolveSource` 的结果：按无人值守规则选插件（不询问、不写站点记录），把链接
+/// 解析成最终的单个来源，交给不在本机下载的场景（云端离线下载）。参数为
+/// [`ResolvePreviewRequest`]。
+///
+/// `matched = false` = 没有插件处理该链接，调用方按原链接继续；`error` 非空 = 插件解析失败；
+/// `unsupported` 非空 = 结果无法脱离本机使用（见 [`ResolveSourceUnsupported`]）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveSourceResponse {
+    pub matched: bool,
+    /// 处理该链接的插件 identity（未命中时为空）。
+    #[serde(default)]
+    pub plugin_id: String,
+    /// 最终下载地址（未命中或失败时为空）。
+    #[serde(default)]
+    pub url: String,
+    /// 视频 + 音频分轨来源的音频地址。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_url: Option<String>,
+    /// 插件给出的文件名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<i64>,
+    /// 取源须带的 Cookie / Referer / User-Agent 与附加请求头：请求参数与插件改写合并后的结果，
+    /// 全是凭据，不进日志。
+    #[serde(default)]
+    pub cookies: String,
+    #[serde(default)]
+    pub referrer: String,
+    #[serde(default)]
+    pub user_agent: String,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported: Option<ResolveSourceUnsupported>,
+    /// 插件解析失败的说明（成功时为空）。
+    #[serde(default)]
+    pub error: String,
+}
+
+/// 插件结果无法交给本机以外的下载方的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum ResolveSourceUnsupported {
+    /// 多文件清单（网盘文件夹等），需要逐项二段解析。
+    Manifest,
+    /// 一次性 / 防探测链接：换一台机器探测或重取即失效。
+    Ephemeral,
+    /// 插件改写了请求方法或请求体。
+    Request,
+    /// 结果仍是 HLS / DASH 分段清单。
+    Segmented,
+    /// 对端发送了本端不认识的原因。
+    #[serde(other)]
+    Unknown,
 }
 
 /// [`ResolvePreviewResponse::items`] 的单个清单条目。

@@ -481,6 +481,13 @@ export interface PowerStatusDto {
   lowSpeedElapsedSecs?: number | null;
 }
 
+/** 同账号下版本低于本机（或从未上报版本）的其他设备。`name` 已是展示用名称。 */
+export interface SyncOutdatedDevice {
+  name: string;
+  /** 缺省 = 从未上报版本。 */
+  appVersion?: string;
+}
+
 export interface SyncStatusDto {
   enabled: boolean;
   revision: number;
@@ -494,8 +501,10 @@ export interface SyncStatusDto {
   lastSyncedAtUnixMs?: number | null;
   /** 本设备当前不参与云同步的同步目录键（显式选择、默认本机专属项与未确认新代次的项）。 */
   localOnlyKeys?: string[];
-  /** 有尚未确认的同步目录新代次时为该代次号；调用 `agent.sync.ackGeneration` 确认。 */
-  pendingGeneration?: number;
+  /** 其他近期活跃设备中版本低于本机或从未上报版本的设备；缺省 = 无。 */
+  outdatedDevices?: SyncOutdatedDevice[];
+  /** 其他近期活跃设备中高于本机的最高版本；缺省 = 无。 */
+  newerAppVersion?: string;
   /** 待处理项数量（见 `agent.sync.pending`）；旧 agent 缺省 = 0。 */
   pendingCount?: number;
 }
@@ -557,6 +566,11 @@ export interface SyncCollectionPolicyDto {
   deletes: SyncDeletes;
   /** 仅 RSS：同步来的订阅在此设备自动下载。 */
   rssAutoDownload: boolean;
+  /**
+   * 同时同步凭据（设备本地，仅 `rss.sources` / `webhooks.endpoints` / `plugins.settings`）：
+   * 开启后本设备把凭据上传云端，其他设备自动应用；关闭后 agent 清除云端凭据。缺省 = false。
+   */
+  syncCredentials: boolean;
 }
 
 export type SyncPendingKind = 'credentials' | 'consent' | 'needsPlugin' | 'incoming' | 'bulkDelete';

@@ -10,8 +10,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::ctx::{
     ConnectionsCtx, FailedCtx, FailedResult, FinalizeCtx, FinalizeResult, PrepareCtx, ProbeCtx,
-    ProbedCtx, ProbedResult, RefreshCtx, RequestCtx, RunMeta, SegmentItem, SegmentsHeader,
-    SegmentsResult, SelectResult, TaskCtx,
+    ProbedCtx, ProbedResult, RefreshCtx, RemuxCtx, RemuxResult, RequestCtx, RunMeta, SegmentItem,
+    SegmentsHeader, SegmentsResult, SelectResult, TaskCtx,
 };
 use super::patch::{
     RequestPatch, RequestTarget, apply_request_patch, check_refresh_patch, request_snapshot,
@@ -630,6 +630,146 @@ pub async fn run_finalize(
     Ok(replaced)
 }
 
+/// `remux` 的输入：媒体文件均为绝对路径（上下文里换成相对 `save_dir`）。
+pub struct RemuxInput<'a> {
+    pub task: &'a TaskCtx,
+    pub save_dir: &'a Path,
+    pub video: &'a Path,
+    pub audio: Option<&'a Path>,
+    pub source: crate::media_output::SourceFormat,
+    pub file_name: &'a str,
+    pub total_bytes: i64,
+    pub ffmpeg_available: bool,
+    /// 相对 `save_dir` 的临时目录（调用方已创建）。
+    pub scratch_dir: &'a str,
+    /// 全局设置的方案。
+    pub plan: crate::media_output::OutputPlan,
+}
+
+/// `remux` 的合并结果。
+pub enum RemuxDecision {
+    /// 引擎按方案封装（全局设置 + 插件声明式覆盖）。
+    Plan(crate::media_output::OutputPlan),
+    /// 插件自产成品：`path` 已校验位于保存目录内，`file_name` 为最终文件名。
+    Product { path: PathBuf, file_name: String },
+    /// 任务被暂停 / 删除。
+    Cancelled,
+}
+
+fn relative_to(save_dir: &Path, path: &Path) -> String {
+    path.strip_prefix(save_dir)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// `remux`：依次执行；后一个插件看到前面声明式覆盖后的方案，首个返回成品的插件胜出。
+pub async fn run_remux(
+    ic: &dyn TaskInterceptor,
+    notes: &ActivityNotes,
+    cancel: &CancellationToken,
+    input: RemuxInput<'_>,
+) -> Result<RemuxDecision, InterceptAbort> {
+    let stage = InterceptStage::Remux;
+    let mut plan = input.plan;
+    let save_dir = input.save_dir.to_string_lossy().into_owned();
+    let video = relative_to(input.save_dir, input.video);
+    let audio = input.audio.map(|a| relative_to(input.save_dir, a));
+    let inputs: Vec<&Path> = std::iter::once(input.video).chain(input.audio).collect();
+    for entry in entries_for(ic, stage) {
+        let ctx = RemuxCtx {
+            task: input.task,
+            save_dir: save_dir.clone(),
+            video: video.clone(),
+            audio: audio.clone(),
+            source_format: input.source.as_str(),
+            file_name: input.file_name.to_string(),
+            total_bytes: input.total_bytes,
+            ffmpeg_available: input.ffmpeg_available,
+            scratch_dir: input.scratch_dir.to_string(),
+            output: &plan,
+        };
+        let arg = match ctx_value(&ctx) {
+            Ok(v) => v,
+            Err(e) => {
+                tolerate(notes, entry, stage, e).await?;
+                continue;
+            }
+        };
+        let result =
+            match invoke::<RemuxResult>(ic, entry, stage, arg, Some(cancel), Some(input.save_dir))
+                .await
+            {
+                Invoke::Value(r) => r,
+                Invoke::Nothing => continue,
+                Invoke::Failed(e) => {
+                    tolerate(notes, entry, stage, e).await?;
+                    continue;
+                }
+                Invoke::Cancelled => return Ok(RemuxDecision::Cancelled),
+            };
+        if let Some(message) = result.fail {
+            return Err(InterceptAbort {
+                identity: entry.identity.clone(),
+                stage,
+                message,
+            });
+        }
+        if let Some(output) = result.output {
+            let product = match crate::media_output::resolve_product(
+                input.save_dir,
+                &output,
+                &inputs,
+            )
+            .await
+            {
+                Ok(path) => path,
+                Err(e) => {
+                    tolerate(notes, entry, stage, e).await?;
+                    continue;
+                }
+            };
+            let file_name = result.file_name.unwrap_or_else(|| {
+                crate::media_output::product_file_name(input.file_name, &product)
+            });
+            if !super::patch::valid_file_name(&file_name) {
+                tolerate(notes, entry, stage, format!("fileName '{file_name}' 非法")).await?;
+                continue;
+            }
+            notes
+                .add(format!(
+                    "插件 {} 产出了成品文件 {file_name}",
+                    entry.identity
+                ))
+                .await;
+            return Ok(RemuxDecision::Product {
+                path: product,
+                file_name,
+            });
+        }
+        match plan.with_override(
+            result.container.as_deref(),
+            result.format.as_deref(),
+            result.ffmpeg_args.as_deref(),
+            entry.ffmpeg_permitted,
+        ) {
+            Ok(Some(next)) => {
+                notes
+                    .add(format!(
+                        "插件 {} 将输出格式改为 {}",
+                        entry.identity,
+                        next.describe()
+                    ))
+                    .await;
+                plan = next;
+            }
+            Ok(None) => {}
+            Err(e) => tolerate(notes, entry, stage, e).await?,
+        }
+    }
+    Ok(RemuxDecision::Plan(plan))
+}
+
 /// `failed`：首个返回 `retry` 的插件胜出，返回重试延迟（毫秒）。
 pub async fn run_failed(
     ic: &dyn TaskInterceptor,
@@ -754,6 +894,7 @@ pub(crate) mod tests {
             identity: identity.to_string(),
             stages: stages.to_vec(),
             fail_task,
+            ffmpeg_permitted: false,
         }
     }
 
@@ -1154,5 +1295,147 @@ pub(crate) mod tests {
         let notes = plugin_notes(&db).await;
         assert!(notes.iter().any(|n| n == "插件 b@b 选择了第 2 个画质"));
         assert!(notes.iter().any(|n| n.ends_with("select 超出范围")));
+    }
+
+    fn remux_input<'a>(task: &'a TaskCtx, save_dir: &'a Path, video: &'a Path) -> RemuxInput<'a> {
+        RemuxInput {
+            task,
+            save_dir,
+            video,
+            audio: None,
+            source: crate::media_output::SourceFormat::Ts,
+            file_name: "a.ts",
+            total_bytes: 1,
+            ffmpeg_available: true,
+            scratch_dir: ".fdremux-t1",
+            plan: crate::media_output::OutputPlan::global("mp4"),
+        }
+    }
+
+    #[tokio::test]
+    async fn remux_overrides_chain_and_ffmpeg_args_need_permission() {
+        let (db, notes) = notes_with_task().await;
+        let mut permitted = entry("c@c", &[InterceptStage::Remux], false);
+        permitted.ffmpeg_permitted = true;
+        let ic = ScriptedInterceptor::new(vec![
+            entry("a@a", &[InterceptStage::Remux], false),
+            entry("b@b", &[InterceptStage::Remux], false),
+            permitted,
+        ])
+        .reply(
+            "a@a",
+            InterceptStage::Remux,
+            Ok(Some(r#"{"container":"mkv"}"#)),
+        )
+        .reply(
+            "b@b",
+            InterceptStage::Remux,
+            Ok(Some(r#"{"ffmpegArgs":["-c","copy"]}"#)),
+        )
+        .reply(
+            "c@c",
+            InterceptStage::Remux,
+            Ok(Some(r#"{"ffmpegArgs":["-c:v","copy","-c:a","aac"]}"#)),
+        );
+        let task = task();
+        let save = Path::new("/tmp");
+        let video = save.join("a.ts");
+        let decision = run_remux(
+            &ic,
+            &notes,
+            &CancellationToken::new(),
+            remux_input(&task, save, &video),
+        )
+        .await
+        .expect("remux");
+        let RemuxDecision::Plan(plan) = decision else {
+            panic!("declarative overrides must yield a plan");
+        };
+        assert_eq!(plan.container, "mkv");
+        assert_eq!(
+            plan.ffmpeg_args,
+            Some(vec![
+                "-c:v".to_string(),
+                "copy".to_string(),
+                "-c:a".to_string(),
+                "aac".to_string()
+            ])
+        );
+        // 后一个插件看到前面覆盖后的方案。
+        let second = ic.seen.lock().expect("seen")[1].2.clone();
+        assert_eq!(second["output"]["container"], "mkv");
+        assert_eq!(second["video"], "a.ts");
+        let notes = plugin_notes(&db).await;
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("ffmpegArgs 需要 ffmpeg 权限"))
+        );
+    }
+
+    #[tokio::test]
+    async fn remux_product_must_stay_inside_save_dir_and_fail_aborts() {
+        let (_db, notes) = notes_with_task().await;
+        let root = std::env::temp_dir().join(format!("fd-drive-remux-{}", std::process::id()));
+        let save = root.join("save");
+        std::fs::create_dir_all(save.join(".fdremux-t1")).expect("create scratch");
+        std::fs::write(save.join("a.ts"), b"v").expect("write video");
+        std::fs::write(save.join(".fdremux-t1/out.mkv"), b"o").expect("write product");
+        std::fs::write(root.join("outside.mkv"), b"x").expect("write outside");
+        let task = task();
+        let video = save.join("a.ts");
+
+        let ic = ScriptedInterceptor::new(vec![
+            entry("a@a", &[InterceptStage::Remux], false),
+            entry("b@b", &[InterceptStage::Remux], false),
+            entry("c@c", &[InterceptStage::Remux], false),
+        ])
+        .reply(
+            "a@a",
+            InterceptStage::Remux,
+            Ok(Some(r#"{"output":"../outside.mkv"}"#)),
+        )
+        .reply(
+            "b@b",
+            InterceptStage::Remux,
+            Ok(Some(r#"{"output":"a.ts"}"#)),
+        )
+        .reply(
+            "c@c",
+            InterceptStage::Remux,
+            Ok(Some(r#"{"output":".fdremux-t1/out.mkv"}"#)),
+        );
+        let decision = run_remux(
+            &ic,
+            &notes,
+            &CancellationToken::new(),
+            remux_input(&task, &save, &video),
+        )
+        .await
+        .expect("remux");
+        let RemuxDecision::Product { path, file_name } = decision else {
+            panic!("valid product must win");
+        };
+        assert_eq!(file_name, "a.mkv");
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("out.mkv"));
+
+        let failing = ScriptedInterceptor::new(vec![entry("f@f", &[InterceptStage::Remux], false)])
+            .reply(
+                "f@f",
+                InterceptStage::Remux,
+                Ok(Some(r#"{"fail":"不支持的编码"}"#)),
+            );
+        let abort = run_remux(
+            &failing,
+            &notes,
+            &CancellationToken::new(),
+            remux_input(&task, &save, &video),
+        )
+        .await
+        .err()
+        .expect("fail must abort");
+        assert_eq!(abort.identity, "f@f");
+        assert_eq!(abort.message, "不支持的编码");
+        std::fs::remove_dir_all(&root).expect("remove fixture");
     }
 }

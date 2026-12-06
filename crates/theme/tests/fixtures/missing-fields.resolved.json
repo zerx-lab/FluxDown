@@ -139,7 +139,10 @@
     "components.checkbox.radius": 4,
     "components.tab.radius": 6,
     "components.menu.radius": 6,
-    "components.tooltip.radius": 6
+    "components.tooltip.radius": 6,
+    "translucency.background": 0.4,
+    "translucency.chrome": 0.25,
+    "translucency.surface": 0.55
   },
   "light": {
     "colors.background": "#f8f9faff",
@@ -280,6 +283,9 @@
     "components.checkbox.radius": 4,
     "components.tab.radius": 6,
     "components.menu.radius": 6,
-    "components.tooltip.radius": 6
+    "components.tooltip.radius": 6,
+    "translucency.background": 0.4,
+    "translucency.chrome": 0.25,
+    "translucency.surface": 0.55
   }
 }

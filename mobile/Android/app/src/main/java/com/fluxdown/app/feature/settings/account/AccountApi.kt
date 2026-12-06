@@ -143,9 +143,6 @@ internal class AccountApi(private val session: HostSession) {
     suspend fun syncSetLocalOnly(params: SyncLocalOnlyParams) =
         session.callUnit(HostMethod.agentSyncSetLocalOnly, params.toJson())
 
-    /** 确认「同步新增内容」：当前目录代次的新项随后按各自默认范围参与同步。 */
-    suspend fun syncAckGeneration() = session.callUnit(HostMethod.agentSyncAckGeneration)
-
     // ── 配置同步 v2（旧主机没有这些方法：`HostErrorCode.Unsupported`，见 [SyncScopeRules.isScopeUnavailable]） ──
 
     /** 同步范围树（不含设置值）。 */

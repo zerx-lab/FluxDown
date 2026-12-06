@@ -142,6 +142,7 @@ public enum HostMethod {
     public static let daemonPluginViewKeepalive = "daemon.plugin.view.keepalive"
     public static let daemonPluginCommand = "daemon.plugin.command"
     public static let daemonPluginInvoke = "daemon.plugin.invoke"
+    public static let daemonPluginResolveSource = "daemon.plugin.resolveSource"
     public static let daemonPluginPageInvoke = "daemon.plugin.pageInvoke"
     public static let daemonComponentGet = "daemon.component.get"
     public static let daemonComponentListVersions = "daemon.component.listVersions"
@@ -240,8 +241,6 @@ public enum HostMethod {
     public static let agentSyncNow = "agent.sync.now"
     /// `SyncLocalOnlyParams` → `SyncStatusDto`：把同步目录键设为本设备专属 / 恢复同步（记为逐键显式选择）。
     public static let agentSyncSetLocalOnly = "agent.sync.setLocalOnly"
-    /// 无参 → `SyncStatusDto`：确认同步目录新代次（「同步新增内容」），第 2 代新项随后按默认范围同步。
-    public static let agentSyncAckGeneration = "agent.sync.ackGeneration"
     /// 无参 → `SyncScopeDto`：同步范围树（组 → 项 → 成员），不含任何设置值。旧主机无此方法（`unsupported`），回退分组开关。
     public static let agentSyncScope = "agent.sync.scope"
     /// `SyncCollectionPolicyParams` → `SyncStatusDto`：集合的入站 / 删除策略。

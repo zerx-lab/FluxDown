@@ -198,7 +198,7 @@ The two exceptions: [`flux.task.requestRetry`](#fluxtaskrequestretryopts) (insid
 
 ### `intercept(ctx)`
 
-The task interceptor entry point, called only when the manifest declares `interceptors.entry` (and `permissions` includes `"intercept"`). One global function handles every subscribed stage; dispatch on `ctx.stage` (`prepare`, `probed`, `refresh`, `selectVariant`, `selectPeriod`, `segments`, `liveSegments`, `finalize`, `failed`). Return `null` / `undefined` for no change. Contexts, results and the `RequestPatch` rules are in the [interceptors guide](/docs/en/plugins/interceptors-guide/); in TypeScript use `defineInterceptors` from `fluxdown-plugin-sdk/runtime`. Calls share the resolve pool and circuit breaker; `finalize` calls from a plugin with the `ffmpeg` or `ytdlp` permission run under the longer post-processing budget.
+The task interceptor entry point, called only when the manifest declares `interceptors.entry` (and `permissions` includes `"intercept"`). One global function handles every subscribed stage; dispatch on `ctx.stage` (`prepare`, `probed`, `refresh`, `selectVariant`, `selectPeriod`, `segments`, `liveSegments`, `remux`, `finalize`, `failed`). Return `null` / `undefined` for no change. Contexts, results and the `RequestPatch` rules are in the [interceptors guide](/docs/en/plugins/interceptors-guide/); in TypeScript use `defineInterceptors` from `fluxdown-plugin-sdk/runtime`. Calls share the resolve pool and circuit breaker; `remux` and `finalize` calls from a plugin with the `ffmpeg` or `ytdlp` permission run under the longer post-processing budget. In `remux`, `flux.ffmpeg` / `flux.ffprobe` and `flux.task.recordArtifact` also work, jailed to `ctx.saveDir`.
 
 ### `authenticate(ctx)`
 
@@ -312,6 +312,8 @@ The injected `flux` object is the same for all entries except where this table s
 ### Image loading (view sessions only)
 
 `ctx.images.load(opts)` is available in a portable view callback and binds the request to that view's session. The resident main script can instead call `flux.images.load({ session: ctx.session, ...opts })`; pass the session ID from the view context. Both return a `Promise<string>` containing a lowercase `flux-image:<uuid>` resource reference. Use that reference as an image node's `src`, just like an existing PNG/JPEG/WebP data URI; the view protocol still carries only a small string, never image bytes. Existing data-URI images continue to work unchanged.
+
+For optional artwork, feature-detect `ctx.images.loadInBackground`. It accepts the same options and a callback `(src, error)`: one argument is a string and the other is `null`. Fetching and thumbnail processing do not hold the plugin event queue. Update the view in the callback and call `ctx.refresh()`; don't wait for this callback from a view handler. Submitting to a full queue throws, and callbacks are not delivered after the view closes.
 
 The host deduplicates identical sanitized PNG content within a session, even with `cache: false` or after source-cache expiry. Authentication is still checked and the source is fetched again when caching is disabled. Different sessions never share references.
 

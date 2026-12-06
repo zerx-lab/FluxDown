@@ -152,6 +152,7 @@ export const METHOD = {
   DAEMON_PLUGIN_VIEW_SET_LOCALE: 'daemon.plugin.view.setLocale',
   DAEMON_PLUGIN_COMMAND: 'daemon.plugin.command',
   DAEMON_PLUGIN_INVOKE: 'daemon.plugin.invoke',
+  DAEMON_PLUGIN_RESOLVE_SOURCE: 'daemon.plugin.resolveSource',
   DAEMON_PLUGIN_PAGE_INVOKE: 'daemon.plugin.pageInvoke',
   DAEMON_COMPONENT_GET: 'daemon.component.get',
   DAEMON_COMPONENT_LIST_VERSIONS: 'daemon.component.listVersions',
@@ -243,7 +244,6 @@ export const METHOD = {
   AGENT_SYNC_DISABLE: 'agent.sync.disable',
   AGENT_SYNC_NOW: 'agent.sync.now',
   AGENT_SYNC_SET_LOCAL_ONLY: 'agent.sync.setLocalOnly',
-  AGENT_SYNC_ACK_GENERATION: 'agent.sync.ackGeneration',
   AGENT_SYNC_SCOPE: 'agent.sync.scope',
   AGENT_SYNC_SET_COLLECTION_POLICY: 'agent.sync.setCollectionPolicy',
   AGENT_SYNC_PENDING: 'agent.sync.pending',
@@ -290,6 +290,12 @@ export const METHOD = {
   AGENT_CLOUD_THEME_GET: 'agent.cloudTheme.get',
   AGENT_CLOUD_THEME_SHARE: 'agent.cloudTheme.share',
   AGENT_CLOUD_THEME_MINE: 'agent.cloudTheme.mine',
+  AGENT_OFFLINE_QUOTA: 'agent.offline.quota',
+  AGENT_OFFLINE_LIST: 'agent.offline.list',
+  AGENT_OFFLINE_CREATE: 'agent.offline.create',
+  AGENT_OFFLINE_GET: 'agent.offline.get',
+  AGENT_OFFLINE_DELETE: 'agent.offline.delete',
+  AGENT_OFFLINE_FETCH: 'agent.offline.fetch',
 
   // 以下方法读写宿主机路径 / 桌面集成，按连接能力门控（多数 Web 不使用）。
   AGENT_PLATFORM_OPEN_TASK: 'agent.platform.openTask',
@@ -392,5 +398,7 @@ export const CAPABILITY_AGENT_OPEN_TASK_FILES = 'agent.openTaskFiles';
  * 只在本机来源 + 桌面构建 + 有图形会话时下发；远程 / NAS 连接没有（浏览器无法把文件写进系统剪贴板）。
  */
 export const CAPABILITY_AGENT_COPY_TASK_FILES = 'agent.copyTaskFiles';
+/** 宿主支持 FluxCloud 离线下载（`agent.offline.*`）。 */
+export const CAPABILITY_AGENT_OFFLINE = 'agent.offline';
 /** 客户端能力：可处理交互选择（HLS/BT/变体），放入握手 capabilities。 */
 export const CAPABILITY_CLIENT_SELECTIONS = 'client.selections';

@@ -139,6 +139,7 @@ A very high thread count shows a risk warning because many servers throttle or b
 |---|---|---|
 | **When file exists** | **Auto rename**, **Overwrite**, **Skip download** or **Ask every time**. Asking needs an open FluxDown window. | Auto rename |
 | **Use Server File Time** | Set the file's modified time from the server. | Off |
+| **Video Stream Output Format** | Container for finished HLS / DASH downloads: **Auto**, **MP4**, **MKV** or **Original**. See [HLS / DASH](/docs/en/protocols/hls-dash/#output-format). | MP4 |
 | **Compute file hash after download** | Hash finished files. | Off |
 | **Hash algorithm** | MD5, SHA-1, SHA-256 or SHA-512. | SHA-256 |
 | **When the file is deleted or moved** | **Keep the task record** or **Delete the task record** when a completed task's file disappears. | Keep |

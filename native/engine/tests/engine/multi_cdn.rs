@@ -248,6 +248,7 @@ async fn run_with_pool(
         "localhost",
         candidates,
         std::collections::HashMap::new(),
+        std::collections::HashSet::new(),
         task_client,
         db.clone(),
         task_id,

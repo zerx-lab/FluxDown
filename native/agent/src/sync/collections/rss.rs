@@ -2,7 +2,8 @@
 //!
 //! 共享:订阅的筛选 / 间隔 / 开关等;设备:`save_dir` / `queue_id` / `position`;凭据:`cookies` /
 //! `proxy_url` / 非内置 provider 的 `provider_config`,以及判定为含凭据的 `url`(见
-//! [`url_may_carry_credentials`])。凭据与设备字段永不上云。
+//! [`url_may_carry_credentials`])。设备字段永不上云;凭据只在本机开启「同时同步凭据」时上云,
+//! 其他设备收到非空值即应用。
 
 use std::collections::BTreeSet;
 
@@ -16,8 +17,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Collection, CollectionError, Ctx, LocalMember, MemberStatus, NewMember, Observation, Op,
-    Outcome, WIRE_VERSION, credential, failed, host_of, is_unsupported, observe_error, overlay,
-    project, rpc_typed, set_needs, text, wire_needs,
+    Outcome, WIRE_VERSION, credential, failed, has_value, host_of, is_unsupported,
+    missing_credentials, observe_error, overlay, project, rpc_typed, set_needs, text, withhold,
 };
 
 pub(in crate::sync) struct Rss;
@@ -99,7 +100,9 @@ fn local_member(ctx: &Ctx<'_>, source: &Map<String, Value>) -> Option<LocalMembe
     }
     let key = member_key(RSS_SOURCES_SCOPE, id);
     let url = text(source, "url");
-    let url_withheld = url_may_carry_credentials(url) && !ctx.url_safe.contains(&key);
+    let share_credentials = ctx.policy.sync_credentials;
+    let url_withheld =
+        !share_credentials && url_may_carry_credentials(url) && !ctx.url_safe.contains(&key);
     let mut shared = project(source, SHARED);
     shared.insert("v".to_owned(), Value::from(WIRE_VERSION));
     let mut needs = BTreeSet::new();
@@ -107,14 +110,20 @@ fn local_member(ctx: &Ctx<'_>, source: &Map<String, Value>) -> Option<LocalMembe
         shared.remove("url");
         needs.insert("url");
     }
-    if !text(source, "cookies").is_empty() {
-        needs.insert("cookies");
-    }
-    if !text(source, "proxyUrl").is_empty() {
-        needs.insert("proxy_url");
-    }
-    if provider_of(source) != BUILTIN_PROVIDER && !text(source, "providerConfig").is_empty() {
-        needs.insert("provider_config");
+    let builtin = provider_of(source) == BUILTIN_PROVIDER;
+    for (wire_name, local_name) in CREDENTIALS.iter().filter(|(name, _)| *name != "url") {
+        // 内置 provider 的配置不是凭据,也不同步。
+        if *wire_name == "provider_config" && builtin {
+            continue;
+        }
+        if share_credentials {
+            // 空值也上传:本机清掉凭据后云端旧值随之清空,接收方遇到空值保留自己的。
+            if let Some(value) = source.get(*local_name) {
+                shared.insert((*wire_name).to_owned(), value.clone());
+            }
+        } else if !text(source, local_name).is_empty() {
+            needs.insert(*wire_name);
+        }
     }
     if !ctx.policy.rss_auto_download {
         // 设备字段:不上云,也不因本机值而产生回推。
@@ -188,8 +197,8 @@ impl Collection for Rss {
         if !obs.providers.contains(provider) {
             return NewMember::NeedsPlugin;
         }
-        let mut missing = wire_needs(wire);
-        if text(wire, "url").is_empty() && !missing.iter().any(|name| name == "url") {
+        let mut missing = missing_credentials(wire);
+        if !has_value(wire, "url") && !missing.iter().any(|name| name == "url") {
             missing.push("url".to_owned());
         }
         if missing.is_empty() {
@@ -217,9 +226,17 @@ impl Collection for Rss {
             Op::Remove { id, .. } => remove(ctx, id).await,
         }
     }
+
+    fn remove_credentials(&self, wire: &mut Map<String, Value>, url_safe: bool) -> bool {
+        let mut names = vec!["cookies", "proxy_url", "provider_config"];
+        if !url_safe && url_may_carry_credentials(text(wire, "url")) {
+            names.push("url");
+        }
+        withhold(wire, &names)
+    }
 }
 
-/// 把云端共享字段写进已有订阅;设备字段与凭据保持本机值。
+/// 把云端共享字段写进已有订阅;设备字段保持本机值。凭据只在云端带了非空值时写入。
 async fn update(ctx: &Ctx<'_>, id: &str, wire: &Map<String, Value>) -> Outcome {
     let sources = match list_sources(ctx).await {
         Ok(sources) => sources,
@@ -238,13 +255,21 @@ async fn update(ctx: &Ctx<'_>, id: &str, wire: &Map<String, Value>) -> Outcome {
     if !ctx.policy.rss_auto_download {
         fields.retain(|(wire_name, _)| *wire_name != "auto_download");
     }
-    // 本机判定含凭据(且用户没标「地址不含凭据」)的地址不被云端值覆盖。
+    // 本机判定含凭据(且用户没标「地址不含凭据」)的地址,不被云端一个不含凭据的地址覆盖;云端地址本身
+    // 带凭据说明是别的设备开启「同时同步凭据」有意共享的,照常应用。
     let local_url = text(&local, "url");
     if url_may_carry_credentials(local_url)
         && !ctx.url_safe.contains(&member_key(RSS_SOURCES_SCOPE, id))
+        && !url_may_carry_credentials(text(wire, "url"))
     {
         fields.retain(|(wire_name, _)| *wire_name != "url");
     }
+    fields.extend(
+        CREDENTIALS
+            .iter()
+            .filter(|(name, _)| *name != "url" && has_value(wire, name))
+            .copied(),
+    );
     if !overlay(&mut local, &fields, wire) {
         return Outcome::Applied { changed: false };
     }
@@ -272,8 +297,11 @@ async fn create(
             source.insert((*local_name).to_owned(), value.clone());
         }
     }
+    // 用户补填的值优先,其次是别的设备随订阅共享的凭据。
     for (name, local_name) in CREDENTIALS {
-        if let Some(value) = credential(credentials, name) {
+        let value = credential(credentials, name)
+            .or_else(|| Some(text(wire, name)).filter(|value| !value.is_empty()));
+        if let Some(value) = value {
             source.insert((*local_name).to_owned(), Value::from(value));
         }
     }
@@ -474,6 +502,207 @@ mod tests {
             json!("https://x.example/feed?token=abcdef0123456789")
         );
         assert_eq!(updated[0]["cookies"], json!("sid=secret-cookie"));
+        assert_eq!(
+            updated[0]["proxyUrl"],
+            json!("socks5://user:pass@proxy.example:1080")
+        );
+    }
+
+    fn sharing_ctx<'a>(daemon: &'a ScriptedDaemon, url_safe: &'a BTreeSet<String>) -> Ctx<'a> {
+        Ctx {
+            policy: SyncCollectionPolicyDto {
+                sync_credentials: true,
+                ..SyncCollectionPolicyDto::default()
+            },
+            ..ctx(daemon, url_safe)
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_credentials_reach_a_new_device_without_a_draft() {
+        let daemon = ScriptedDaemon::default();
+        daemon
+            .sources
+            .lock()
+            .expect("sources lock")
+            .push(credentialed_source());
+        let url_safe = BTreeSet::new();
+        let obs = Rss
+            .observe(&sharing_ctx(&daemon, &url_safe))
+            .await
+            .expect("observe RSS sources");
+        let member = &obs.members[0];
+        assert_eq!(member.shared["needs"], json!([]));
+        assert!(!member.has_local_fields);
+        assert_eq!(
+            member.shared["url"],
+            json!("https://x.example/feed?token=abcdef0123456789")
+        );
+        assert_eq!(member.shared["cookies"], json!("sid=secret-cookie"));
+        assert!(member.shared.get("save_dir").is_none());
+
+        // 另一台设备(未开启)收到即可直接创建,带上全部凭据。
+        let receiver = ScriptedDaemon::default();
+        let available = Observation {
+            providers: BTreeSet::from(["acme".to_owned()]),
+            ..Observation::default()
+        };
+        assert_eq!(
+            Rss.classify_new(&member.shared, &available),
+            NewMember::Ready
+        );
+        let outcome = create(
+            &ctx(&receiver, &url_safe),
+            "s1",
+            &member.shared,
+            &Map::new(),
+        )
+        .await;
+        assert_eq!(outcome, Outcome::Applied { changed: true });
+        let created = receiver.called(method::DAEMON_RSS_CREATE_SOURCE);
+        assert_eq!(created[0]["cookies"], json!("sid=secret-cookie"));
+        assert_eq!(
+            created[0]["proxyUrl"],
+            json!("socks5://user:pass@proxy.example:1080")
+        );
+        assert_eq!(
+            created[0]["providerConfig"],
+            json!("{\"apiKey\":\"secret-key\"}")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_device_that_does_not_share_keeps_credentials_another_device_shared() {
+        let daemon = ScriptedDaemon::default();
+        daemon
+            .sources
+            .lock()
+            .expect("sources lock")
+            .push(credentialed_source());
+        let url_safe = BTreeSet::new();
+        let key = member_key(RSS_SOURCES_SCOPE, "s1");
+        // 云端是开启共享的设备推的值;本机(未开启)已应用过它,影子是本机投影。
+        let shared = Rss
+            .observe(&sharing_ctx(&daemon, &url_safe))
+            .await
+            .expect("observe")
+            .members[0]
+            .shared
+            .clone();
+        let own = Rss
+            .observe(&ctx(&daemon, &url_safe))
+            .await
+            .expect("observe")
+            .members[0]
+            .shared
+            .clone();
+        let mut state = synced_state();
+        state.sync_entries.insert(
+            key.clone(),
+            super::super::test_support::cloud_entry(Value::Object(shared), 3),
+        );
+        state.sync_collections.members.insert(
+            key.clone(),
+            crate::state::SyncMemberRecord {
+                shadow: Value::Object(own),
+                adopt_next: false,
+                applied_version: 3,
+            },
+        );
+
+        // 本机只改了名字。
+        let mut renamed = credentialed_source();
+        renamed["name"] = json!("Renamed");
+        *daemon.sources.lock().expect("sources lock") = vec![renamed];
+        observe_and_plan(&daemon, &mut state).await;
+
+        let entry = &state.sync_entries[&key];
+        assert!(entry.dirty);
+        assert_eq!(entry.value["name"], json!("Renamed"));
+        assert_eq!(
+            entry.value["url"],
+            json!("https://x.example/feed?token=abcdef0123456789")
+        );
+        assert_eq!(entry.value["cookies"], json!("sid=secret-cookie"));
+        assert_eq!(
+            super::super::missing_credentials(entry.value.as_object().expect("object")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn turning_sharing_off_purges_the_cloud_copy() {
+        let daemon = ScriptedDaemon::default();
+        daemon
+            .sources
+            .lock()
+            .expect("sources lock")
+            .push(credentialed_source());
+        let url_safe = BTreeSet::new();
+        let shared = Rss
+            .observe(&sharing_ctx(&daemon, &url_safe))
+            .await
+            .expect("observe")
+            .members[0]
+            .shared
+            .clone();
+        let key = member_key(RSS_SOURCES_SCOPE, "s1");
+        let mut state = synced_state();
+        state.sync_entries.insert(
+            key.clone(),
+            super::super::test_support::cloud_entry(Value::Object(shared), 3),
+        );
+        assert!(super::super::purge_credentials(
+            &mut state,
+            RSS_SOURCES_SCOPE,
+            9
+        ));
+        let entry = &state.sync_entries[&key];
+        assert!(entry.dirty);
+        assert_eq!(entry.edited_at_ms, Some(9));
+        assert_eq!(
+            entry.value["needs"],
+            json!(["cookies", "provider_config", "proxy_url", "url"])
+        );
+        let pushed = entry.value.to_string();
+        for secret in [
+            "abcdef0123456789",
+            "secret-cookie",
+            "user:pass",
+            "secret-key",
+        ] {
+            assert!(!pushed.contains(secret), "{secret}");
+        }
+        assert!(!super::super::purge_credentials(
+            &mut state,
+            RSS_SOURCES_SCOPE,
+            10
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_synced_update_applies_shared_credentials_but_not_empty_ones() {
+        let daemon = ScriptedDaemon::default();
+        daemon
+            .sources
+            .lock()
+            .expect("sources lock")
+            .push(credentialed_source());
+        let wire = json!({
+            "v": 1, "source_id": "s1", "name": "Feed",
+            "url": "https://x.example/feed?token=fedcba9876543210",
+            "cookies": "sid=new-cookie", "proxy_url": "", "needs": []
+        });
+        let wire = wire.as_object().cloned().unwrap_or_default();
+        let url_safe = BTreeSet::new();
+        let outcome = update(&ctx(&daemon, &url_safe), "s1", &wire).await;
+        assert_eq!(outcome, Outcome::Applied { changed: true });
+        let updated = daemon.called(method::DAEMON_RSS_UPDATE_SOURCE);
+        assert_eq!(
+            updated[0]["url"],
+            json!("https://x.example/feed?token=fedcba9876543210")
+        );
+        assert_eq!(updated[0]["cookies"], json!("sid=new-cookie"));
         assert_eq!(
             updated[0]["proxyUrl"],
             json!("socks5://user:pass@proxy.example:1080")

@@ -95,7 +95,7 @@ pub(super) fn apply_pull(
             continue;
         }
         if spec.owner == SyncOwner::Collection {
-            store_collection_item(state, item, spec, &mut report);
+            store_collection_item(state, item, &mut report);
             continue;
         }
         let applied = match prepare_remote_value(spec, &item, state, current_daemon) {
@@ -192,14 +192,9 @@ fn learn_device_name(state: &mut AgentState, item: &SyncItem) {
 }
 
 /// 集合成员条目:只更新云端基线镜像;值形状不合法按毒值记录版本,不阻塞水位。
-fn store_collection_item(
-    state: &mut AgentState,
-    item: SyncItem,
-    spec: &SettingSpec,
-    report: &mut PullReport,
-) {
+fn store_collection_item(state: &mut AgentState, item: SyncItem, report: &mut PullReport) {
     if !item.deleted
-        && let Err(reason) = validate_value(spec.key, &item.value)
+        && let Err(reason) = validate_value(&item.key, &item.value)
     {
         tracing::warn!(key = %item.key, reason = %reason, "skipping unusable synced collection member");
         let entry = state.sync_entries.entry(item.key.clone()).or_default();

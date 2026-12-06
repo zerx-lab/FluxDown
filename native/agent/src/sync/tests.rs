@@ -634,56 +634,38 @@ fn legacy_local_only_keys_migrate_into_the_per_item_choices_once() {
     );
 }
 
-/// 确认代次:新代次引入的项按目录默认值加入同步(代理类仍默认本机专属),并安排一次全量拉取。
+/// 同步目录扩展后新项立即按目录默认值参与同步(代理类仍默认本机专属),下一轮先整盘拉取一次,无需确认。
 #[tokio::test]
-async fn acknowledging_the_generation_adds_the_new_items_and_requests_a_full_pull() {
-    let harness = Harness::new("ack_generation", |state| {
+async fn an_extended_catalog_syncs_new_items_and_pulls_everything_once() {
+    let harness = Harness::new("catalog_generation", |state| {
         state.sync.enabled = true;
         state.sync.revision = 5;
         state.sync_pulled = true;
+        state.sync_ack_generation = 0;
         state.refresh_sync_projection();
     })
     .await;
-    let status = harness.service.status().await;
-    assert_eq!(
-        status.pending_generation,
-        Some(fluxdown_protocol::SYNC_CATALOG_GENERATION)
-    );
-    assert!(
-        status
-            .local_only_keys
-            .iter()
-            .any(|key| key == "desktop.notify_on_fail")
-    );
-
-    let status = harness.service.ack_generation().await.expect("ack");
-    assert_eq!(status.pending_generation, None);
-    assert_eq!(status.revision, 0);
     {
         let state = harness.state.lock().await;
-        assert!(!state.sync_pulled);
-        assert_eq!(state.sync_reset_from, Some(5));
         assert!(!state.sync_is_local("desktop.notify_on_fail"));
         assert!(state.sync_is_local("proxy.mode"));
         assert!(state.sync_is_local("proxy.rules"));
     }
 
-    // 已确认的代次再次确认不重置水位。
-    {
-        let mut state = harness.state.lock().await;
-        state.sync.revision = 9;
-        state.sync_pulled = true;
-    }
-    let status = harness.service.ack_generation().await.expect("ack again");
-    assert_eq!(status.revision, 9);
-    assert!(harness.state.lock().await.sync_pulled);
+    harness.service.sync_once().await.expect("sync once");
+    // 先从旧水位探测删除,再整盘拉取。
+    assert_eq!(*harness.mock.pull_since.lock().await, vec![5, 0]);
+    assert_eq!(
+        harness.state.lock().await.sync_ack_generation,
+        fluxdown_protocol::SYNC_CATALOG_GENERATION
+    );
     harness.finish().await;
 }
 
-/// 确认代次 / 重新加入同步要等进行中的一轮同步收尾:否则它收尾时写回的水位会盖掉这里的重置。
+/// 重新加入同步要等进行中的一轮同步收尾:否则它收尾时写回的水位会盖掉这里的重置。
 #[tokio::test]
-async fn generation_ack_and_rejoin_wait_for_the_round_in_flight() {
-    let harness = Harness::new("ack_gate", |state| {
+async fn rejoin_waits_for_the_round_in_flight() {
+    let harness = Harness::new("rejoin_gate", |state| {
         state.sync.enabled = true;
         state.sync.revision = 5;
         state.sync_pulled = true;
@@ -691,11 +673,6 @@ async fn generation_ack_and_rejoin_wait_for_the_round_in_flight() {
     .await;
     let round = harness.service.gate.lock().await;
     let wait = std::time::Duration::from_millis(100);
-    assert!(
-        tokio::time::timeout(wait, harness.service.ack_generation())
-            .await
-            .is_err()
-    );
     assert!(
         tokio::time::timeout(
             wait,
@@ -714,12 +691,6 @@ async fn generation_ack_and_rejoin_wait_for_the_round_in_flight() {
         assert!(state.sync_pulled);
     }
     drop(round);
-    harness
-        .service
-        .ack_generation()
-        .await
-        .expect("ack after the round");
-    assert_eq!(harness.state.lock().await.sync.revision, 0);
     harness.finish().await;
 }
 
@@ -1039,7 +1010,7 @@ impl Harness {
         Self::build(label, configure, None).await
     }
 
-    /// 带脚本化 daemon 入口的装配:`ready` 为 `false` 时 daemon 快照保持空(revision 0)。
+    /// 带脚本化 daemon 入口的装配:`ready` 为 `false` 时 daemon 快照尚未载入(未连上 daemon)。
     async fn build(
         label: &str,
         configure: impl FnOnce(&mut AgentState),
@@ -1093,10 +1064,11 @@ impl Harness {
             store.clone(),
         )
         .expect("sync cloud client");
-        let mut snapshot = fluxdown_protocol::AgentSnapshot::default();
-        if daemon.as_ref().is_some_and(|(_, ready)| *ready) {
-            snapshot.daemon.config.revision = 1;
-        }
+        // 配置 revision 保持 0:从没改过设置的设备同样已就绪。
+        let snapshot = fluxdown_protocol::AgentSnapshot {
+            daemon_connected: daemon.as_ref().is_some_and(|(_, ready)| *ready),
+            ..fluxdown_protocol::AgentSnapshot::default()
+        };
         let events = crate::event_hub::AgentEventHub::new(snapshot);
         let mut service = SyncService::new(
             crate::cloud::CloudApi::new(cloud_client),
@@ -1749,9 +1721,9 @@ async fn set_local_only_validates_keys_and_stops_pushing_them() {
             .iter()
             .any(|key| key == "general.locale")
     );
-    // 未确认代次的第 2 代项默认不同步。
+    // 第 2 代项无需确认即按目录默认值同步。
     assert!(
-        status
+        !status
             .local_only_keys
             .iter()
             .any(|key| key == "desktop.notify_on_fail")
@@ -2102,6 +2074,61 @@ mod collection_sync {
         assert_eq!(state.sync_collections.history[0].change, "added");
         drop(state);
         harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_pulled_rss_member_is_created_on_this_device() {
+        let daemon = Arc::new(FakeDaemon::default());
+        let harness = harness("rss_pulled", &daemon, true, |_| {}).await;
+        let key = member_key(RSS_SOURCES_SCOPE, "s1");
+        {
+            let mut state = harness.state.lock().await;
+            let wire = rss_wire("s1", Some("https://example.com/feed.xml"), &[]);
+            let report = apply_pull(
+                &mut state,
+                "device-1",
+                vec![item(&key, wire, 3, "device-2")],
+                &BTreeMap::new(),
+            );
+            assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        }
+        reconcile(&harness).await;
+        let created = daemon.called(method::DAEMON_RSS_CREATE_SOURCE);
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0]["sourceId"], json!("s1"));
+        harness.finish().await;
+    }
+
+    #[test]
+    fn empty_member_baselines_from_an_earlier_version_are_dropped_and_re_pulled() {
+        let poisoned = member_key(RSS_SOURCES_SCOPE, "s1");
+        let kept = member_key(RSS_SOURCES_SCOPE, "s2");
+        let mut state = AgentState::default();
+        state.sync.revision = 9;
+        state.sync_pulled = true;
+        state.sync_entries.insert(
+            poisoned.clone(),
+            PersistedSyncEntry {
+                version: 4,
+                ..PersistedSyncEntry::default()
+            },
+        );
+        state.sync_entries.insert(
+            kept.clone(),
+            cloud_entry(rss_wire("s2", Some("https://example.com/feed.xml"), &[]), 5),
+        );
+        assert!(crate::sync::seed::repair_collection_baselines(&mut state));
+        assert!(!state.sync_entries.contains_key(&poisoned));
+        assert!(state.sync_entries.contains_key(&kept));
+        assert_eq!(
+            (
+                state.sync.revision,
+                state.sync_reset_from,
+                state.sync_pulled
+            ),
+            (0, Some(9), false)
+        );
+        assert!(!crate::sync::seed::repair_collection_baselines(&mut state));
     }
 
     #[tokio::test]
@@ -3308,8 +3335,16 @@ mod collection_sync {
         let cancel = CancellationToken::new();
         let observer = tokio::spawn(harness.service.clone().observe_daemon(cancel.clone()));
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        // daemon 快照载入:此前的那一轮同步没有对账集合,载入后必须补一轮。
-        publish_daemon_config(&harness, 1, &[]);
+        // daemon 快照载入:此前的那一轮同步没有对账集合,载入后必须补一轮。配置 revision 为 0
+        // (从没改过设置)也算载入。
+        harness
+            .service
+            .events
+            .replace_daemon_snapshot(fluxdown_protocol::DaemonSnapshot::default());
+        harness
+            .service
+            .events
+            .publish(AgentEvent::DaemonConnectionChanged(true));
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             harness.service.wake.notified(),

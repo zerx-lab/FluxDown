@@ -21,8 +21,8 @@ use crate::{
         selection_bar::TaskCleanup,
         task_table::{
             DownloadTableDelegate, SelectModifiers, SelectionSummary, TableFilter, ToolbarCommand,
-            piece_picking_order_targets, piece_picking_toggle_target, spawn_midnight_refresh,
-            task_menu_facts_for,
+            install_delete_dissolve, piece_picking_order_targets, piece_picking_toggle_target,
+            spawn_midnight_refresh, task_menu_facts_for,
         },
         title_bar::{DownloadSearchBox, DownloadTitleBar, DownloadViewMenu},
     },
@@ -287,6 +287,7 @@ impl DownloadView {
             .col_selectable(false)
         });
         spawn_midnight_refresh(&table_state, cx);
+        install_delete_dissolve(&table_state, cx);
         let weak_self = cx.weak_entity();
         table_state.update(cx, |table, _| {
             table.delegate_mut().set_host(weak_self);
@@ -2589,7 +2590,7 @@ impl DownloadView {
     }
 
     pub(crate) fn render_main(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let surface = fluxdown_ui_theme::active_theme(cx).tokens().colors.surface;
+        let surface = fluxdown_ui_theme::active_theme(cx).pane(fluxdown_ui_theme::Pane::Surface);
         let prefs = self.table_state.read(cx).delegate().prefs().clone();
         let error_strip = self
             .last_error
@@ -2669,6 +2670,7 @@ impl DownloadView {
         let showing_group = group_overview.is_some();
         let theme = fluxdown_ui_theme::active_theme(cx);
         let tokens = theme.tokens().clone();
+        let detail_bg = theme.nested_pane(fluxdown_ui_theme::Pane::Surface);
         let icon_size = theme.extended().icon.md;
         let hairline = theme.extended().colors.hairline;
         let stroke = theme.extended().stroke.thin;
@@ -2726,7 +2728,7 @@ impl DownloadView {
             .size_full()
             .min_h_0()
             .min_w_0()
-            .bg(tokens.colors.surface)
+            .bg(detail_bg)
             .child(
                 h_flex()
                     // 面板头：`density.toolbarButton` 的图标按钮上下各留 spacing.xxs。

@@ -1,4 +1,4 @@
-//! 主窗口:shell + 下载页 + RSS 页 + 推送通知页 + 右侧 AI 助手面板;关闭策略与边界持久化。
+//! 主窗口:shell + 下载页 + RSS 页 + 离线下载页 + 推送通知页 + 右侧 AI 助手面板;关闭策略与边界持久化。
 
 use std::{rc::Rc, sync::Arc};
 
@@ -6,6 +6,7 @@ use fluxdown_ui_account::AccountRailButton;
 use fluxdown_ui_assistant::{AssistantHost, AssistantView};
 use fluxdown_ui_components::FluxIcon;
 use fluxdown_ui_downloads::{DownloadHostActions, DownloadView};
+use fluxdown_ui_offline::{OfflineHost, OfflineView};
 use fluxdown_ui_rss::RssView;
 use fluxdown_ui_settings::{PushHost, PushView, VersionButton, VersionHost};
 use fluxdown_ui_shell::{
@@ -18,7 +19,7 @@ use gpui_component::{Icon, Root};
 use crate::{
     activity::{self, ActivityEntry},
     app::Desktop,
-    capability_ports::{AgentAssistantPort, AgentRssPort},
+    capability_ports::{AgentAssistantPort, AgentOfflinePort, AgentRssPort},
     downloads_port::AgentDownloadsPort,
     session::attach,
     windows::{RememberedWindow, WindowKey, WindowRegistry, confirm_active_tasks},
@@ -53,6 +54,7 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
     WindowRegistry::restore_bounds(RememberedWindow::Main, &mut options, MAIN_WINDOW_SIZE, cx);
 
     let handle = WindowRegistry::open_or_focus(cx, WindowKey::Main, options, move |window, cx| {
+        fluxdown_ui_theme::show_backdrop_image(window, cx);
         let downloads_port = Arc::new(AgentDownloadsPort::new(client.clone()));
         let downloads =
             cx.new(|cx| DownloadView::new(translator.clone(), downloads_port, window, cx));
@@ -67,6 +69,41 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                 AssistantHost {
                     open_account: Rc::new(|_, cx| activity::open_account(cx)),
                     open_plan_purchase: Rc::new(crate::account_host::open_plan_purchase_dialog),
+                },
+                window,
+                cx,
+            )
+        });
+        let offline_port = Arc::new(AgentOfflinePort::new(client.clone()));
+        let offline = cx.new(|cx| {
+            OfflineView::new(
+                translator.clone(),
+                offline_port,
+                OfflineHost {
+                    open_account: Rc::new(|_, cx| activity::open_account(cx)),
+                    open_plan_purchase: Rc::new(crate::account_host::open_plan_purchase_dialog),
+                    open_downloads: Rc::new(|_, cx| {
+                        crate::command_palette::navigate(cx, activity::DOWNLOADS_ROUTE);
+                    }),
+                    open_offline: Rc::new(|_, cx| {
+                        crate::command_palette::navigate(cx, activity::OFFLINE_ROUTE);
+                    }),
+                    page_active: Rc::new(|cx| {
+                        Desktop::global(cx)
+                            .main_shell
+                            .as_ref()
+                            .and_then(gpui::WeakEntity::upgrade)
+                            .is_some_and(|shell| {
+                                shell.read(cx).active_route() == Some(&activity::OFFLINE_ROUTE)
+                            })
+                    }),
+                    set_layout: Rc::new(|layout, cx| {
+                        Desktop::set_pref(
+                            cx,
+                            fluxdown_ui_offline::LAYOUT_PREF,
+                            serde_json::Value::from(layout),
+                        );
+                    }),
                 },
                 window,
                 cx,
@@ -117,6 +154,25 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                         rss.clone().into(),
                     )
                     .with_sidebar(rss_sidebar.clone())
+                    .optional(optional),
+                ),
+                ActivityEntry::Offline => routes.push(
+                    ShellRoute::new(
+                        crate::activity::OFFLINE_ROUTE,
+                        button_id,
+                        "activity-offline-tooltip",
+                        entry.label_key(),
+                        Icon::new(FluxIcon::CloudCog),
+                        offline.clone().into(),
+                    )
+                    .on_activate({
+                        let offline = offline.downgrade();
+                        Rc::new(move |window, cx| {
+                            if let Some(offline) = offline.upgrade() {
+                                offline.update(cx, |offline, cx| offline.on_shown(window, cx));
+                            }
+                        })
+                    })
                     .optional(optional),
                 ),
                 ActivityEntry::Assistant => actions.push(
@@ -298,10 +354,12 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
 
         attach(&session, &downloads, cx);
         attach(&session, &rss, cx);
+        attach(&session, &offline, cx);
         attach(&session, &assistant, cx);
         {
             let desktop = Desktop::global_mut(cx);
             desktop.main_downloads = Some(downloads.downgrade());
+            desktop.main_offline = Some(offline.downgrade());
             desktop.main_shell = Some(shell.downgrade());
             desktop.main_assistant = Some(assistant.downgrade());
         }

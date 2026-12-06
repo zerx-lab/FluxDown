@@ -46,7 +46,7 @@ pub fn patterned(len: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
-fn remove_dir(dir: &Path) {
+pub fn remove_dir(dir: &Path) {
     if let Err(error) = std::fs::remove_dir_all(dir)
         && error.kind() != std::io::ErrorKind::NotFound
     {

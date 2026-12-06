@@ -136,7 +136,7 @@ pub struct TokenSpec {
 }
 
 /// 分组，顺序即规范导出顺序。
-pub const GROUPS: [&str; 10] = [
+pub const GROUPS: [&str; 11] = [
     "colors",
     "radius",
     "spacing",
@@ -147,6 +147,7 @@ pub const GROUPS: [&str; 10] = [
     "icon",
     "density",
     "components",
+    "translucency",
 ];
 
 const RADIUS_RANGE: Option<(f32, f32)> = Some((0., 64.));
@@ -160,6 +161,8 @@ const STROKE_RANGE: Option<(f32, f32)> = Some((0., 4.));
 const ICON_RANGE: Option<(f32, f32)> = Some((8., 32.));
 const DENSITY_RANGE: Option<(f32, f32)> = Some((16., 96.));
 const PROGRESS_HEIGHT_RANGE: Option<(f32, f32)> = Some((1., 16.));
+/// 不透明度系数（0 = 全透明，1 = 不透明）。
+const OPACITY_RANGE: Option<(f32, f32)> = Some((0., 1.));
 
 const fn spec(
     path: &'static str,
@@ -316,6 +319,19 @@ const fn kit_radius(path: &'static str, default: DefaultExpr) -> TokenSpec {
         kit_bound: true,
         ..component_radius(path, default)
     }
+}
+
+/// 窗口半透明时某层底色的层次权重：层不透明度 = `o + w × o × (1 − o)`（`o` 为本机「窗口
+/// 不透明度」）；`o` = 100% 时恒为不透明（与未引入本组的旧版本完全一致），0 = 与窗口同透明。
+const fn translucency(path: &'static str, value: f32) -> TokenSpec {
+    spec(
+        path,
+        "translucency",
+        TokenKind::Number,
+        number(value),
+        OPACITY_RANGE,
+        2,
+    )
 }
 
 /// 全部 token；顺序即规范导出与解析求值顺序。
@@ -564,6 +580,13 @@ pub static TOKENS: &[TokenSpec] = &[
     component_radius("components.tab.radius", DefaultExpr::Ref("radius.md")),
     kit_radius("components.menu.radius", DefaultExpr::Ref("radius.md")),
     kit_radius("components.tooltip.radius", DefaultExpr::Ref("radius.md")),
+    // ── translucency：窗口半透明时各层底色的层次权重 ──
+    // 窗口底色（无内容面覆盖的区域，如 AI 助手面板）。
+    translucency("translucency.background", 0.4),
+    // 标题栏、活动栏、状态栏与侧栏。
+    translucency("translucency.chrome", 0.25),
+    // 内容面（任务列表、RSS 列表、推送页、各辅助窗口内容）。
+    translucency("translucency.surface", 0.55),
 ];
 
 /// 按路径查找 token。

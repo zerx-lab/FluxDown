@@ -90,7 +90,7 @@ See the [Hooks guide](/docs/en/plugins/hooks-guide/).
 
 ### Interceptors
 
-An interceptor is one `intercept(ctx)` entry that FluxDown calls at the stages the manifest lists (`prepare`, `refresh`, `probed`, `selectVariant`, `selectPeriod`, `segments`, `liveSegments`, `finalize`, `failed`). It runs on the daemon for tasks whose URL matches `interceptors.match.urls`, needs the `intercept` permission, and re-runs on every start, resume and retry. A failing call is either skipped with a note in the task's activity log or fails the task, depending on `onFailure`. See the [Interceptors guide](/docs/en/plugins/interceptors-guide/).
+An interceptor is one `intercept(ctx)` entry that FluxDown calls at the stages the manifest lists (`prepare`, `refresh`, `probed`, `selectVariant`, `selectPeriod`, `segments`, `liveSegments`, `remux`, `finalize`, `failed`). It runs on the daemon for tasks whose URL matches `interceptors.match.urls`, needs the `intercept` permission, and re-runs on every start, resume and retry. A failing call is either skipped with a note in the task's activity log or fails the task, depending on `onFailure`. See the [Interceptors guide](/docs/en/plugins/interceptors-guide/).
 
 ### Limits
 
@@ -99,7 +99,7 @@ An interceptor is one `intercept(ctx)` entry that FluxDown calls at the stages t
 | Resolve timeout | 10 s default; the entry's `timeoutMs` can lower or raise it, hard ceiling 120 s (0.6.8 and earlier: 30 s) |
 | Subscription timeout | 10 s default; the entry's `timeoutMs` can lower or raise it, hard ceiling 30 s |
 | Auth timeout | 30 s default; `auth.timeoutMs` can change it, hard ceiling 30 s |
-| Interceptor timeout | 5 s default; `interceptors.timeoutMs` can change it, hard ceiling 30 s. `liveSegments` is capped at 2 s and `refresh` at 5 s. `finalize` of a plugin with the `ffmpeg` or `ytdlp` permission gets the long external-tool budget, like hooks |
+| Interceptor timeout | 5 s default; `interceptors.timeoutMs` can change it, hard ceiling 30 s. `liveSegments` is capped at 2 s and `refresh` at 5 s. `remux` and `finalize` of a plugin with the `ffmpeg` or `ytdlp` permission get the long external-tool budget, like hooks |
 | Resolve, auth, subscription and interceptor memory | 64 MB |
 | Hook timeout / memory | 5 s / 32 MB; a hook with the `ffmpeg` (on `onDone`) or `ytdlp` permission gets a much longer wall-clock budget, see the [Hooks guide](/docs/en/plugins/hooks-guide/) |
 | `main` call | 30 s wall clock, 2 s CPU, 64 MB per call |

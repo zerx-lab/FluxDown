@@ -12,19 +12,18 @@ exclude = ["third_party/reqwest", "third_party/gpui-fast-windows"]
 edition = "2024"
 
 [workspace.dependencies]
-# GPUI 核心 = gpui-fast（Retained Mode + 滚动图层），gpui-kit 组件一律开 `gpui-fast` feature 直接编译到
-# gpui-fast 上（gpui-kit 官方支持的配置；其非可选的 `gpui-pre` 依赖仍会编进依赖图但不被使用）。
+# GPUI 核心 = gpui-fast（Retained Mode + 滚动图层）。组件关闭默认的 gpui-pre，只启用 gpui-fast。
 # 升级时 gpui-kit 各包取同一发布版，gpui-fast 取该版 gpui-kit `Cargo.toml` 锁定的同一版本。
 # 渲染读取的状态须在 entity / global / ListState / ScrollHandle 内，改了要 notify 读者；
 # 排查界面陈旧时用 `GPUI_VIEW_RETENTION=0`（关复用）/ `GPUI_SCROLL_LAYERS=0`（关滚动图层）对照。
-gpui = { package = "gpui-fast", version = "0.1.14" }
-gpui_platform = { package = "gpui-fast-platform", version = "0.1.14", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
-gpui-base = { version = "0.9.1", features = ["gpui-fast"] }
-gpui-component = { version = "0.9.1", features = ["gpui-fast"] }
-gpui-component-assets = { package = "gpui-kit-assets", version = "0.9.1", features = ["gpui-fast"] }
+gpui = { package = "gpui-fast", version = "0.1.20" }
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.20", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
+gpui-base = { version = "0.12.0", default-features = false, features = ["gpui-fast"] }
+gpui-component = { version = "0.12.0", default-features = false, features = ["gpui-fast"] }
+gpui-component-assets = { package = "gpui-kit-assets", version = "0.12.0", default-features = false, features = ["gpui-fast"] }
 # GPUI Shell（gpui-kit 的 JS 插件 UI 运行时）：与上面的 gpui-kit 组件同一发布版。关 `webview`（会引入 wry），
 # 保留 `quickjs` 引擎与 `components` 组件目录。其 QuickJS 走 crates.io `quickjs-jit`（engine 插件运行时同用）。
-gpui-shell = { version = "0.9.1", default-features = false, features = ["quickjs", "components", "gpui-fast"] }
+gpui-shell = { version = "0.12.0", default-features = false, features = ["quickjs", "components", "gpui-fast"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1"
 thiserror = "2.0"
@@ -70,7 +69,9 @@ librqbit-utp = { git = "https://github.com/zerx-lab/librqbit-utp", rev = "f6d509
 librqbit-dualstack-sockets = { path = "third_party/librqbit-dualstack-sockets" }
 # TLS 1.2 CBC 的连接级兼容：保留 reqwest 的 DNS/代理/连接池，仅下载 client 显式开启。
 reqwest = { path = "third_party/reqwest" }
-# Floating windows rise once on Windows without retaining the topmost style.
+# crates.io 原样 + third_party/patches/gpui-fast-windows/*.patch（浮动窗口单次抬升、拖出窗口交给 Shell
+# 原生文件拖拽）。副本不手改：先改副本再 `python3 scripts/vendor-patches.py refresh`，升级走
+# `sync gpui-fast-windows <版本>`；CI `check` 拦漂移。补丁被上游合入后删除对应文件，全部合入后删除本条。
 gpui-fast-windows = { path = "third_party/gpui-fast-windows" }
 
 [profile.dev]

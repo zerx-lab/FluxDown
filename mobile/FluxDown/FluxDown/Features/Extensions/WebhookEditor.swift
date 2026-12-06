@@ -98,7 +98,7 @@ struct WebhookEditorSheet: View {
     }
 
     private var isNew: Bool { existing == nil }
-    private var urlError: String? { WebhookTemplate.urlErrorKey(url, allowHttp: allowHttp) }
+    private var urlError: String? { WebhookTemplate.urlErrorKey(url, allowHttp: allowHttp, preset: preset) }
     private var canSave: Bool {
         !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

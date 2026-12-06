@@ -201,6 +201,12 @@ private fun CollectionGroupSection(model: SyncScopeModel, group: SyncScopeGroup,
                     if (collection.key == RSS_SOURCES_SCOPE) {
                         policyRow(model, collection, SyncPolicyField.RssAutoDownload, R.string.syncPolicyRssAutoDownload, policy.rssAutoDownload, readOnly)
                     }
+                    if (SyncScopeRules.supportsCredentials(collection.key)) {
+                        policyRow(
+                            model, collection, SyncPolicyField.Credentials, R.string.syncPolicyCredentials, policy.syncCredentials, readOnly,
+                            subtitleRes = R.string.syncPolicyCredentialsDesc,
+                        )
+                    }
                 }
                 collection.children.forEach { member -> memberRow(model, member, icon, readOnly) }
             }
@@ -215,11 +221,13 @@ private fun GlassSectionScope.policyRow(
     titleRes: Int,
     checked: Boolean,
     readOnly: Boolean,
+    subtitleRes: Int? = null,
 ) {
     val key = syncPolicyKey(collection, field)
     row {
         FluxSwitchRow(
             title = str(titleRes),
+            subtitle = subtitleRes?.let { str(it) },
             checked = model.optimistic.value(key, checked),
             onCheckedChange = { model.setPolicy(collection, field, it) },
             enabled = !readOnly && !model.optimistic.isPending(key),

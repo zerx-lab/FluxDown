@@ -18,12 +18,12 @@ use crate::state::AgentState;
 
 impl SyncService {
     /// 观察 daemon 配置变化（任何写入路径），把同步目录 daemon 键的本机编辑标脏并唤醒推送。
-    /// 就绪门：daemon 快照未载入（revision 0）时不观察，避免把空快照当成编辑。
+    /// 就绪门：daemon 快照未载入（见 [`daemon_loaded`]）时不观察，避免把空快照当成编辑。
     pub(super) async fn observe_daemon(self: Arc<Self>, cancel: CancellationToken) {
         let mut events = self.events.subscribe();
         let mut last_fingerprint = None::<u64>;
         loop {
-            if daemon_revision(&self.events) > 0 {
+            if daemon_loaded(&self.events) {
                 let values = daemon_config_values(&self.events);
                 let edited_at = self.cloud.server_now_ms();
                 let (dirtied, shadow_changed) = {
@@ -72,7 +72,8 @@ impl SyncService {
     }
 }
 
-/// 等到下一次 daemon 配置可能变化（配置事件 / 快照替换 / 接收端滞后）；事件中心关闭时返回 `false`。
+/// 等到下一次 daemon 配置可能变化（配置事件 / 快照替换 / 连上 daemon / 接收端滞后）；事件中心关闭时
+/// 返回 `false`。
 pub(super) async fn next_daemon_config_change(
     events: &mut broadcast::Receiver<Arc<fluxdown_protocol::EventFrame>>,
 ) -> bool {
@@ -83,6 +84,7 @@ pub(super) async fn next_daemon_config_change(
                     && matches!(
                         event,
                         AgentEvent::DaemonSnapshotReplaced(_)
+                            | AgentEvent::DaemonConnectionChanged(true)
                             | AgentEvent::Daemon(
                                 DaemonEvent::ConfigChanged(_)
                                     | DaemonEvent::PluginsChanged(_)
@@ -166,6 +168,12 @@ pub(super) fn daemon_data_epoch(events: &AgentEventHub) -> Option<String> {
 
 pub(super) fn daemon_config_values(events: &AgentEventHub) -> BTreeMap<String, String> {
     events.inspect(|snapshot| snapshot.daemon.config.values.clone())
+}
+
+/// daemon 快照已载入（连上 daemon 并收到其快照）。配置 `revision` 只计用户配置的写入次数，从没改过
+/// 设置的设备一直是 0，不能当就绪信号。
+pub(super) fn daemon_loaded(events: &AgentEventHub) -> bool {
+    events.inspect(|snapshot| snapshot.daemon_connected)
 }
 
 pub(super) fn daemon_revision(events: &AgentEventHub) -> u64 {

@@ -175,7 +175,6 @@ internal fun AccountPage() {
 
     val optimistic = remember { OptimisticValues<String, Boolean>() }
     var syncingNow by remember { mutableStateOf(false) }
-    var ackingGeneration by remember { mutableStateOf(false) }
     var reconnecting by remember { mutableStateOf(false) }
     var syncError by remember { mutableStateOf<String?>(null) }
     val syncModel = remember(env) { SyncScopeModel(env, scope, haptics, overlays) }
@@ -207,7 +206,7 @@ internal fun AccountPage() {
     LaunchedEffect(sync.localOnlyKeys) { SyncRules.groups.forEach { optimistic.settle(scopeKey(it)) } }
     // 同步范围树（`agent.sync.scope`）：已登录且同步开启时读取，状态 / 待处理计数 / 本机专属键变化后刷新；
     // 旧主机（method-not-found）由 [SyncScopeModel.legacy] 回退内置分组表；同步关闭 / 登出清空。
-    LaunchedEffect(hostRef.id, loggedIn && sync.enabled, hasSync, readOnly, sync.revision, sync.pendingCount, sync.pendingGeneration, sync.localOnlyKeys) {
+    LaunchedEffect(hostRef.id, loggedIn && sync.enabled, hasSync, readOnly, sync.revision, sync.pendingCount, sync.localOnlyKeys) {
         if (loggedIn && sync.enabled && hasSync) {
             if (!readOnly) syncModel.load()
         } else {
@@ -326,23 +325,6 @@ internal fun AccountPage() {
                 haptics.reject()
             } finally {
                 syncingNow = false
-            }
-        }
-    }
-
-    fun ackGeneration() {
-        if (ackingGeneration) return
-        ackingGeneration = true
-        syncError = null
-        scope.launch {
-            try {
-                env.api().syncAckGeneration()
-                haptics.confirm()
-            } catch (e: HostException) {
-                syncError = env.error(e, AccountErrorContext.Sync)
-                haptics.reject()
-            } finally {
-                ackingGeneration = false
             }
         }
     }
@@ -580,21 +562,23 @@ internal fun AccountPage() {
                 }
             }
             if (syncActive) {
-                if (sync.pendingGeneration != null) {
-                    flowItem(index++, gate, "syncNewContent") {
+                if (sync.newerAppVersion != null) {
+                    flowItem(index++, gate, "syncVersionNewer") {
                         FluxBanner(
-                            text = str(R.string.syncNewContentDesc),
-                            title = str(R.string.syncNewContentTitle),
-                            actions = {
-                                FluxButton(
-                                    text = str(R.string.syncNewContentConfirm),
-                                    onClick = ::ackGeneration,
-                                    variant = ButtonVariant.Primary,
-                                    size = ButtonSize.Xs,
-                                    loading = ackingGeneration,
-                                    enabled = !readOnly,
-                                )
-                            },
+                            text = str(R.string.syncVersionNewerDesc, "version" to sync.newerAppVersion),
+                            title = str(R.string.syncVersionNewerTitle),
+                        )
+                    }
+                }
+                if (sync.outdatedDevices.isNotEmpty()) {
+                    flowItem(index++, gate, "syncVersionOutdated") {
+                        val unknown = str(R.string.syncVersionUnknown)
+                        FluxBanner(
+                            text = str(
+                                R.string.syncVersionOutdatedDesc,
+                                "devices" to sync.outdatedDevices.joinToString(", ") { "${it.name} (${it.appVersion ?: unknown})" },
+                            ),
+                            title = str(R.string.syncVersionOutdatedTitle),
                         )
                     }
                 }

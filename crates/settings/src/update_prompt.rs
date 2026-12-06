@@ -9,7 +9,7 @@
 use fluxdown_protocol::{UpdatePhase, UpdateStatusDto, update_prompt};
 use fluxdown_ui_components::{ButtonVariant, button, loading_button};
 use fluxdown_ui_i18n::Translator;
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, ParentElement, Render,
     SharedString, Styled, Window, div,
@@ -187,7 +187,7 @@ impl Render for UpdatePromptView {
             .gap(tokens.spacing.sm)
             .px(tokens.spacing.md)
             .py(tokens.spacing.sm)
-            .bg(extended.colors.chrome)
+            .bg(theme.pane(Pane::Chrome))
             .border_t(extended.stroke.thin)
             .border_color(extended.colors.hairline)
             .child(
@@ -227,13 +227,19 @@ impl Render for UpdatePromptView {
                     ),
             );
 
+        // 底栏是独立的 chrome 区域：内容面只铺在标题与正文下，半透明时各着色一次。
         v_flex()
             .size_full()
             .min_h_0()
-            .bg(tokens.colors.surface)
             .text_color(tokens.colors.foreground)
-            .child(header)
-            .child(body)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(theme.pane(Pane::Surface))
+                    .child(header)
+                    .child(body),
+            )
             .child(footer)
     }
 }

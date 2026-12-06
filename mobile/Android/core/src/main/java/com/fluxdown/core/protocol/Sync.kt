@@ -6,14 +6,28 @@ import java.security.MessageDigest
 import kotlin.math.max
 
 /*
- * 云端配置同步（`agent.sync.get|enable|disable|now|setLocalOnly|ackGeneration` 与 v2 的
+ * 云端配置同步（`agent.sync.get|enable|disable|now|setLocalOnly` 与 v2 的
  * `scope|setCollectionPolicy|pending|acceptPending|dismissPending|overwriteCloud|restoreFromCloud|history|revert`）。
  * 镜像 `native/protocol/src/agent.rs` 的 `SyncStatusDto` / `SyncScopeDto` / `SyncPendingDto` 等（同 iOS `Sync.swift`）；
  * 范围分组与状态优先级镜像 Web `account/syncGroups.ts`
- * （键表 = `settings.rs::SYNC_SETTING_SPECS`（136 项 = 92 个 daemon 键 + 39 个偏好键 + 1 个自定义主题范围键 + 4 个集合范围键；目录代次 2），
+ * （键表 = `settings.rs::SYNC_SETTING_SPECS`（137 项 = 92 个 daemon 键 + 40 个偏好键 + 1 个自定义主题范围键 + 4 个集合范围键；目录代次 2），
  * 分组 = `settings.rs::sync_group`，与 [SettingsCatalog] 的同步目录一一对应）。
  * 内置分组表 [SyncRules.groups] 只服务没有 `agent.sync.scope` 的旧主机，且只含第 1 代键（设计 §2.8）；新主机一律渲染 [SyncScope]。
  */
+
+/** 同账号下版本低于本机（或从未上报版本）的其他设备；[name] 已是展示名，[appVersion] = null 表示从未上报版本。 */
+data class SyncOutdatedDevice(val name: String, val appVersion: String? = null) {
+    companion object {
+        /** 缺 `name` 的项丢弃。 */
+        fun fromJson(v: JsonValue?): SyncOutdatedDevice? {
+            if (v !is JsonValue.Obj) return null
+            val name = v.strOrNull("name") ?: return null
+            return SyncOutdatedDevice(name, v.strOrNull("appVersion"))
+        }
+
+        fun listFromJson(v: JsonValue?): List<SyncOutdatedDevice> = (v.arrayOrNull ?: emptyList()).mapNotNull { fromJson(it) }
+    }
+}
 
 /** `agent.sync` 分区 / `agent.sync.get|setLocalOnly` 结果。 */
 data class SyncStatusDto(
@@ -32,8 +46,10 @@ data class SyncStatusDto(
     val lastSyncedAtUnixMs: Long? = null,
     /** 本设备有效不参与云同步的同步目录键（显式选择、默认本机专属项、未确认的第 2 代新项）。 */
     val localOnlyKeys: List<String> = emptyList(),
-    /** 本设备尚未确认当前目录代次时下发：第 2 代新项暂按本机专属处理，等待用户确认。 */
-    val pendingGeneration: Int? = null,
+    /** 同账号下近期活跃、版本低于本机或从未上报版本的其他设备；旧 agent 缺省 = 空。 */
+    val outdatedDevices: List<SyncOutdatedDevice> = emptyList(),
+    /** 其他近期活跃设备中比本机更新的最高版本；无 = null。 */
+    val newerAppVersion: String? = null,
     /** 待处理项数量（见 `agent.sync.pending`）；旧 agent 缺省 = 0。 */
     val pendingCount: Int = 0,
 ) {
@@ -51,7 +67,8 @@ data class SyncStatusDto(
                 halted = v.bool("halted"),
                 lastSyncedAtUnixMs = v.longOrNull("lastSyncedAtUnixMs"),
                 localOnlyKeys = v.strings("localOnlyKeys"),
-                pendingGeneration = v.longOrNull("pendingGeneration")?.coerceIn(0L, Int.MAX_VALUE.toLong())?.toInt(),
+                outdatedDevices = SyncOutdatedDevice.listFromJson(v["outdatedDevices"]),
+                newerAppVersion = v.strOrNull("newerAppVersion"),
                 pendingCount = v.int("pendingCount").coerceAtLeast(0),
             )
         }
@@ -258,23 +275,33 @@ value class SyncDeletes(val wire: String) {
     }
 }
 
-/** `SyncCollectionPolicyDto`：集合的入站 / 删除策略（设备本地）；[rssAutoDownload] 仅 RSS 集合有意义。 */
+/**
+ * `SyncCollectionPolicyDto`：集合的入站 / 删除策略（设备本地）；[rssAutoDownload] 仅 RSS 集合有意义；
+ * [syncCredentials] 仅 `rss.sources` / `webhooks.endpoints` / `plugins.settings` 有意义（默认关；缺失读作 false）。
+ */
 data class SyncCollectionPolicy(
     val incoming: SyncIncoming = SyncIncoming.Auto,
     val deletes: SyncDeletes = SyncDeletes.Follow,
     val rssAutoDownload: Boolean = true,
+    val syncCredentials: Boolean = false,
 ) {
     fun toJson(): JsonValue =
-        jsonObject("incoming" to incoming.wire, "deletes" to deletes.wire, "rssAutoDownload" to rssAutoDownload)
+        jsonObject(
+            "incoming" to incoming.wire,
+            "deletes" to deletes.wire,
+            "rssAutoDownload" to rssAutoDownload,
+            "syncCredentials" to syncCredentials,
+        )
 
     companion object {
-        /** 缺失 / 非对象 → 全默认（auto / follow / true）。 */
+        /** 缺失 / 非对象 → 全默认（auto / follow / true / false）。 */
         fun fromJson(v: JsonValue?): SyncCollectionPolicy {
             if (v !is JsonValue.Obj) return SyncCollectionPolicy()
             return SyncCollectionPolicy(
                 incoming = SyncIncoming.fromWire(v.strOrNull("incoming")),
                 deletes = SyncDeletes.fromWire(v.strOrNull("deletes")),
                 rssAutoDownload = v.bool("rssAutoDownload", true),
+                syncCredentials = v.bool("syncCredentials", false),
             )
         }
     }
@@ -516,6 +543,7 @@ object SyncScopeRules {
         incomingAsk: Boolean? = null,
         deletesKeep: Boolean? = null,
         rssAutoDownload: Boolean? = null,
+        syncCredentials: Boolean? = null,
     ): SyncCollectionPolicyParams {
         val current = collection.policy ?: SyncCollectionPolicy()
         return SyncCollectionPolicyParams(
@@ -524,9 +552,16 @@ object SyncScopeRules {
                 incoming = incomingAsk?.let { if (it) SyncIncoming.Ask else SyncIncoming.Auto } ?: current.incoming,
                 deletes = deletesKeep?.let { if (it) SyncDeletes.Keep else SyncDeletes.Follow } ?: current.deletes,
                 rssAutoDownload = rssAutoDownload ?: current.rssAutoDownload,
+                syncCredentials = syncCredentials ?: current.syncCredentials,
             ),
         )
     }
+
+    /** 「同时同步凭据」只对带凭据的集合有意义：订阅 / Webhook 端点 / 插件设置（不含 `plugins.installed`）。 */
+    fun supportsCredentials(collectionKey: String): Boolean =
+        collectionKey == SyncMemberKey.RSS_SOURCES_SCOPE ||
+            collectionKey == SyncMemberKey.WEBHOOK_ENDPOINTS_SCOPE ||
+            collectionKey == SyncMemberKey.PLUGIN_SETTINGS_SCOPE
 }
 
 // ───────────────────────────── 待处理（`agent.sync.pending`） ─────────────────────────────
