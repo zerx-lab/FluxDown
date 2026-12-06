@@ -1,7 +1,7 @@
 import { ArrowDown, ArrowUp } from 'lucide-react'
 import { useId, useMemo, useState } from 'react'
 import { useT } from '../../../../i18n'
-import { RpcError, useAgent } from '../../../../lib/rpc'
+import { RpcError, useAgent, useConfigValue } from '../../../../lib/rpc'
 import { rpcErrorText } from '../../../../lib/rpcErrorText'
 import { editSiteUserAgentRules, parseSiteUserAgentRules, SITE_USER_AGENT_RULES_KEY } from '../../../../lib/siteUserAgentRules'
 import type { SiteUserAgentRule } from '../../../../lib/siteUserAgentRules'
@@ -30,7 +30,7 @@ interface RuleEditor {
 
 export function SiteUserAgentRulesRow() {
   const t = useT()
-  const raw = useDaemonValue(SITE_USER_AGENT_RULES_KEY)
+  const raw = useConfigValue(SITE_USER_AGENT_RULES_KEY)
   const rules = useMemo(() => parseSiteUserAgentRules(raw), [raw])
   const readOnly = useSettingsReadOnly()
   const daemonConnected = useAgent((snapshot) => snapshot.daemonConnected, false)
