@@ -34,17 +34,17 @@ const patchRules = createConfigListPatcher(SITE_USER_AGENT_RULES_KEY, (raw) => {
   return rules
 }, (list) => JSON.stringify(list))
 
-/** With no persistent row IDs, never apply an index-based edit to a different list. */
+/** A null baseline appends without depending on indexes; indexed edits require the original list. */
 export async function editSiteUserAgentRules(
-  expected: readonly SiteUserAgentRule[],
+  expected: readonly SiteUserAgentRule[] | null,
   edit: (list: SiteUserAgentRule[]) => SiteUserAgentRule[],
 ): Promise<boolean> {
   let stale = false
   await patchRules((list) => {
-    if (list.length !== expected.length || list.some((rule, index) => {
+    if (expected !== null && (list.length !== expected.length || list.some((rule, index) => {
       const original = expected[index]
       return rule.domain !== original.domain || rule.includeSubdomains !== original.includeSubdomains || rule.userAgent !== original.userAgent
-    })) {
+    }))) {
       stale = true
       return null
     }

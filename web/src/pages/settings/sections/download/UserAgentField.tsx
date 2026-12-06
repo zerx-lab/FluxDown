@@ -39,9 +39,9 @@ export function SiteUserAgentRulesRow() {
   const [error, setError] = useState('')
   const domainId = useId()
   const subdomainsId = useId()
-  const disabled = readOnly || !daemonConnected || busy
+  const disabled = readOnly || !daemonConnected || raw === undefined || busy
 
-  const write = async (baseline: readonly SiteUserAgentRule[], edit: (list: SiteUserAgentRule[]) => SiteUserAgentRule[]) => {
+  const write = async (baseline: readonly SiteUserAgentRule[] | null, edit: (list: SiteUserAgentRule[]) => SiteUserAgentRule[]) => {
     setBusy(true)
     try {
       return await editSiteUserAgentRules(baseline, edit) ? '' : t('localServiceConflict')
@@ -67,7 +67,7 @@ export function SiteUserAgentRulesRow() {
     if (!editor || disabled) return
     setError('')
     const { baseline, index, draft } = editor
-    const failure = await write(baseline, (list) => {
+    const failure = await write(index === null ? null : baseline, (list) => {
       if (index === null) list.push(draft)
       else list[index] = draft
       return list
@@ -92,6 +92,7 @@ export function SiteUserAgentRulesRow() {
 
   const rowKeys = new Map<string, number>()
   const closeEditor = () => { if (!busy) setEditor(null) }
+  if (raw === undefined) return null
   return (
     <SettingsRow title={t('siteUserAgentRules')} description={t('siteUserAgentRulesDesc')} vertical>
       <div className="flex flex-col gap-2">
@@ -147,7 +148,7 @@ export function SiteUserAgentRulesRow() {
               {t('siteUserAgentSubdomains')}
             </label>
             <FormField label={t('userAgent')}>
-              <UserAgentPresetControl value={editor.draft.userAgent} onChange={(userAgent) => changeDraft({ userAgent })} allowDefault={false} allowSave={false} forceDisabled={disabled} inputPlaceholderKey="userAgentPlaceholder" />
+              <UserAgentPresetControl value={editor.draft.userAgent} onChange={(userAgent) => changeDraft({ userAgent })} allowDefault={false} allowSave={false} forceDisabled={disabled} inputPlaceholderKey="userAgent" />
             </FormField>
             {error ? <FieldError>{error}</FieldError> : null}
           </div>

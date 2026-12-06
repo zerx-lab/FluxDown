@@ -2070,6 +2070,8 @@ impl DownloadSpec {
             && used.is_get_like()
             && !self.saw_success.load(std::sync::atomic::Ordering::Relaxed);
         if used.pins.user_agent
+            // Origin headers still win after switching the task UA.
+            || trace.last_origin_user_agent
             || resp.status().is_success()
             || !(challenge || ua_forbidden)
             || has_neutral_ua(used)

@@ -65,6 +65,7 @@ pub(crate) struct RequestTrace {
     pub(crate) site_ua: bool,
     pub(crate) non_neutral_site_ua: bool,
     pub(crate) last_site_browser_ua: bool,
+    pub(crate) last_origin_user_agent: bool,
 }
 
 /// 一个待发送的下载请求。构造见 [`crate::downloader::build_request`]；`header` /
@@ -272,6 +273,7 @@ impl<'s> HttpRequest<'s> {
             None => headers.user_agent(request_ua),
         };
         if let Some(trace) = trace {
+            trace.last_origin_user_agent = matches!(&user_agent, Some(UserAgent::OriginHeader(_)));
             trace.last_site_browser_ua = if let Some(UserAgent::SiteRule(value)) = &user_agent {
                 trace.site_ua = true;
                 trace.non_neutral_site_ua =
@@ -398,6 +400,7 @@ struct HopHeaders<'a> {
 
 enum UserAgent<'a> {
     Header(HeaderValue),
+    OriginHeader(HeaderValue),
     SiteRule(&'a HeaderValue),
     SiteDefault(&'a HeaderValue),
 }
@@ -405,14 +408,14 @@ enum UserAgent<'a> {
 impl UserAgent<'_> {
     fn value(&self) -> &HeaderValue {
         match self {
-            Self::Header(value) => value,
+            Self::Header(value) | Self::OriginHeader(value) => value,
             Self::SiteRule(value) | Self::SiteDefault(value) => value,
         }
     }
 
     fn into_value(self) -> HeaderValue {
         match self {
-            Self::Header(value) => value,
+            Self::Header(value) | Self::OriginHeader(value) => value,
             Self::SiteRule(value) | Self::SiteDefault(value) => value.clone(),
         }
     }
@@ -449,10 +452,11 @@ impl<'a> HopHeaders<'a> {
     fn user_agent(&self, request_ua: bool) -> Option<UserAgent<'a>> {
         // originHeaders replace captured headers, and later matching rules replace earlier ones.
         let mut has_ua_header = false;
-        for headers in self
+        for (headers, scoped) in self
             .origin_headers()
             .rev()
-            .chain([&self.spec.extra_headers])
+            .map(|headers| (headers, true))
+            .chain([(&self.spec.extra_headers, false)])
         {
             let mut ua = None;
             for (name, value) in headers {
@@ -464,7 +468,11 @@ impl<'a> HopHeaders<'a> {
                 }
             }
             if let Some(ua) = ua {
-                return Some(UserAgent::Header(ua));
+                return Some(if scoped {
+                    UserAgent::OriginHeader(ua)
+                } else {
+                    UserAgent::Header(ua)
+                });
             }
         }
         if has_ua_header || request_ua || self.spec.explicit_user_agent || self.spec.pins.user_agent
@@ -1097,6 +1105,35 @@ mod tests {
         crate::downloader::persist_adapted_spec(&db, "t", &adapted).await;
         let (_, _, headers) = db.load_task_request_context("t").await.unwrap().unwrap();
         assert!(headers.contains(r#""User-Agent":"FluxDown/"#));
+
+        captured.site_user_agent_rules = None;
+        captured
+            .extra_headers
+            .insert("User-Agent".into(), "Captured-UA".into());
+        captured
+            .origin_headers
+            .push(crate::downloader::OriginHeaders {
+                origin: format!("http://challenge.ua.test:{port}"),
+                headers: [("User-Agent".into(), "Site-UA".into())].into(),
+            });
+        db.set_task_request_context("t", "", "", r#"{"User-Agent":"Captured-UA"}"#)
+            .await
+            .unwrap();
+        let run = crate::downloader::DownloadSpec::new(captured.clone());
+        let mut trace = super::RequestTrace::default();
+        let rejected = build_request(&client, &url, reqwest::Method::GET, &captured)
+            .send_tracked(&mut trace)
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), reqwest::StatusCode::FORBIDDEN);
+        assert!(
+            run.escape_bot_challenge(&captured, &rejected, &trace, &db, "t")
+                .await
+                .is_none(),
+            "an origin-scoped UA would mask the neutral retry"
+        );
+        let (_, _, headers) = db.load_task_request_context("t").await.unwrap().unwrap();
+        assert_eq!(headers, r#"{"User-Agent":"Captured-UA"}"#);
     }
 
     #[tokio::test]

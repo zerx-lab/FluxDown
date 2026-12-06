@@ -229,8 +229,12 @@ pub(super) fn row(ctx: &SectionContext) -> SettingsRow {
             cx,
             |_, _| ListWrites::default(),
         );
-        let list = parse(&store.read(cx).daemon_str(KEY));
-        let disabled = disabled || !store.read(cx).daemon_connected() || writes.read(cx).pending;
+        let state = store.read(cx);
+        let list = parse(&state.daemon_str(KEY));
+        let disabled = disabled
+            || !state.daemon_connected()
+            || state.daemon_value(KEY).is_none()
+            || writes.read(cx).pending;
         let spacing = active_theme(cx).tokens().spacing;
         let header = v_flex()
             .min_w_0()
