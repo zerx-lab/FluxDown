@@ -10,18 +10,26 @@ nonisolated struct ExternalCapture: Hashable {
     var referrer = ""
     var headers: [String: String] = [:]
     var autoStart: Bool?
-    var unsupported = false
+    private(set) var unsupported = false
+    private var hasUnrecognizedFields = false
     var targetId: String?
 
-    init(_ url: URL) {
-        let query = url.scheme?.lowercased() == "fluxdown"
-            ? URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [] : []
-        let nestedURL = query.first(where: { $0.name == "url" })?.value
-        link = nestedURL.flatMap { $0.isEmpty ? nil : $0 } ?? url.absoluteString
+    init?(_ url: URL) {
+        guard url.scheme?.lowercased() == "fluxdown" else {
+            link = url.absoluteString
+            return
+        }
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.host?.lowercased() == "download", parts.user == nil, parts.port == nil,
+              parts.path.isEmpty || parts.path == "/",
+              let query = parts.queryItems,
+              let nestedURL = query.first(where: { $0.name == "url" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !nestedURL.isEmpty, !nestedURL.contains(where: \.isWhitespace) else { return nil }
+        link = nestedURL
         var seen = Set<String>()
         for field in query {
             let name = field.name == "dir" ? "saveDir" : field.name
-            if !seen.insert(name).inserted { unsupported = true }
+            let duplicate = !seen.insert(name).inserted
             let value = field.value ?? ""
             switch field.name {
             case "url": break
@@ -37,9 +45,30 @@ nonisolated struct ExternalCapture: Hashable {
                         headers = decoded
                     } else { unsupported = true }
                 }
-            default: unsupported = true
+            default:
+                switch name.lowercased() {
+                case "action", "method", "body", "audiourl", "audio_url":
+                    unsupported = true
+                default:
+                    hasUnrecognizedFields = true
+                }
+                continue
             }
+            if duplicate { unsupported = true }
         }
+    }
+
+    var requiresContextReview: Bool { unsupported || hasUnrecognizedFields }
+
+    func confirmationPayload(ruleMatched: Bool) -> ExternalCapture? {
+        if ruleMatched { return self }
+        // Unrecognized metadata was ignored before suffix routing. Request-changing fields
+        // that cannot be replayed still need review, even when no rule matches.
+        guard unsupported || !fileName.isEmpty || !saveDir.isEmpty ||
+                !cookies.isEmpty || !referrer.isEmpty || !headers.isEmpty else { return nil }
+        var capture = self
+        capture.hasUnrecognizedFields = false
+        return capture
     }
 
     private var http: URLComponents? {
@@ -53,7 +82,7 @@ nonisolated struct ExternalCapture: Hashable {
     var portable: Bool {
         guard let parts = http else { return false }
         return parts.user == nil && parts.password == nil && cookies.isEmpty && referrer.isEmpty
-            && headers.isEmpty && !unsupported && saveDir.isEmpty
+            && headers.isEmpty && !requiresContextReview && saveDir.isEmpty
     }
 
     func route(_ wire: String) -> String? {

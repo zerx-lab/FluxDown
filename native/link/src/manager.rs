@@ -1365,8 +1365,8 @@ impl LinkManager {
     /// 把一个下载任务下发给已配对设备（一次性投递）。走传输栈解析可达 base_url，请求体先 AEAD
     /// 加密再对**密文**做 MAC（encrypt-then-MAC），POST 对端 `/api/v1/link/tasks`；响应必须经
     /// 链路密钥解封成功才算成功。返回新任务 ID。对端数据面协议过旧 →
-    /// [`LinkError::PeerOutdated`]（不发请求）；对端已解除配对 / 本机记录已被对端撤销 →
-    /// [`LinkError::NotPaired`] / [`LinkError::Unauthorized`]。
+    /// [`LinkError::PeerOutdated`]（不发请求）。未能确认投递且可能已经建任务 →
+    /// [`LinkError::DispatchDeliveryUncertain`]，不能重试。
     pub async fn dispatch(
         &self,
         fingerprint: &str,
@@ -1395,13 +1395,18 @@ impl LinkManager {
                 Duration::from_secs(15),
             )
             .await?;
-        let json: serde_json::Value = serde_json::from_slice(&reply)
-            .map_err(|_| LinkError::Io("malformed dispatch reply".into()))?;
+        let json: serde_json::Value = serde_json::from_slice(&reply).map_err(|_| {
+            dispatch_delivery_uncertain(LinkError::Io("malformed dispatch reply".into()))
+        })?;
         let task_id = json
             .get("taskId")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| LinkError::Io("missing taskId in dispatch response".into()))?
+            .ok_or_else(|| {
+                dispatch_delivery_uncertain(LinkError::Io(
+                    "missing taskId in dispatch response".into(),
+                ))
+            })?
             .to_string();
         // 到这里响应已经过链路密钥解封校验：对端确实持有配对密钥，才有资格把该地址写进名册。
         self.promote_hinted(fingerprint, &conn.base_url).await;
@@ -1426,6 +1431,13 @@ impl LinkManager {
         if conn.link_protocol < LINK_PROTOCOL_VERSION {
             return Err(LinkError::PeerOutdated);
         }
+        let uncertain = |error| {
+            if path == LINK_TASKS_PATH {
+                dispatch_delivery_uncertain(error)
+            } else {
+                error
+            }
+        };
         let ts = now_unix();
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let me = self.identity.fingerprint();
@@ -1452,20 +1464,39 @@ impl LinkManager {
             .timeout(timeout)
             .send()
             .await
-            .map_err(|e| send_failure(&e))?;
+            .map_err(|error| {
+                let failure = send_failure(&error);
+                if error.is_connect() || error.is_builder() {
+                    failure
+                } else {
+                    uncertain(failure)
+                }
+            })?;
         if !resp.status().is_success() {
-            return Err(classify_failure(resp).await);
+            let status = resp.status();
+            let error = classify_failure(resp).await;
+            // The task endpoint's recognized 401 is an authorization rejection, before creation.
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                && matches!(error, LinkError::Unauthorized | LinkError::ClockSkew)
+            {
+                return Err(error);
+            }
+            return Err(uncertain(error));
         }
         let enc_ok = resp
             .headers()
             .get(HEADER_ENC)
             .and_then(|value| value.to_str().ok())
             == Some(LINK_ENC_V2);
-        let body = resp.bytes().await.map_err(|e| send_failure(&e))?;
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|error| uncertain(send_failure(&error)))?;
         if !enc_ok {
-            return Err(LinkError::Unauthorized);
+            return Err(uncertain(LinkError::Unauthorized));
         }
-        open_link_body(&aead_key, &response_aad(&exchange), &body).ok_or(LinkError::Unauthorized)
+        open_link_body(&aead_key, &response_aad(&exchange), &body)
+            .ok_or_else(|| uncertain(LinkError::Unauthorized))
     }
 
     /// 组装本机经信息交换自报的 [`PeerInfo`]：名称 / 平台 / 版本 / 云设备 ID 取自本机自报信息，
@@ -1921,6 +1952,11 @@ pub struct WireReveal {
 #[derive(Debug, Clone)]
 pub struct WireRevealResponse {
     pub responder_sig: String,
+}
+
+/// Preserve the underlying diagnostic without presenting it as a safe rejection.
+fn dispatch_delivery_uncertain(error: LinkError) -> LinkError {
+    LinkError::DispatchDeliveryUncertain(Box::new(error))
 }
 
 /// 发出 confirm 请求并读回成功响应的 JSON 对象；非 2xx 按 [`crate::wire`] 的规则分类。

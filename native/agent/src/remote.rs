@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::cloud::{CloudApi, CloudError, CloudSocket};
+use crate::cloud::{CloudApi, CloudError, CloudRequestFailure, CloudSocket};
 use crate::daemon_client::DaemonClient;
 use crate::event_hub::AgentEventHub;
 use crate::link::{resolve_receive_dir, valid_file_name};
@@ -2020,16 +2020,32 @@ impl RemoteTaskService {
         let value = self
             .cloud
             .at_epoch(epoch)
-            .dispatch_remote(&json!({
+            .dispatch_remote(json!({
                 "deviceId": local_device,
                 "toDevice": params.to_device,
                 "url": params.url,
                 "fileName": file_name,
                 "saveDir": save_dir,
             }))
-            .await?;
-        let task_value = value.get("task").cloned().unwrap_or(value);
-        let task = serde_json::from_value::<RemoteTaskDto>(task_value)?;
+            .await
+            .map_err(|failure| match failure {
+                CloudRequestFailure::NotDelivered(error) => RemoteError::Cloud(error),
+                CloudRequestFailure::Uncertain(error) => {
+                    RemoteError::Cloud(error).with_uncertain_delivery()
+                }
+            })?;
+        let task_value = match value {
+            Value::Object(mut object) => object.remove("task").unwrap_or(Value::Object(object)),
+            value => value,
+        };
+        let task = serde_json::from_value::<RemoteTaskDto>(task_value)
+            .map_err(|error| RemoteError::Json(error).with_uncertain_delivery())?;
+        if task.id.trim().is_empty() {
+            return Err(
+                RemoteError::Protocol("empty task ID in dispatch receipt".to_owned())
+                    .with_uncertain_delivery(),
+            );
+        }
         // 立即进入投影：UI 不必等云端推送。
         match self.upsert_task(task.clone(), epoch).await {
             Ok(()) => {}
@@ -2037,7 +2053,7 @@ impl RemoteTaskService {
             Err(RemoteError::State(error)) => {
                 tracing::warn!(error = %error, "persisting the dispatched task failed");
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.with_uncertain_delivery()),
         }
         Ok(RemoteDispatchResult { task })
     }
@@ -2525,6 +2541,8 @@ fn parse_list<T: serde::de::DeserializeOwned>(value: &Value, keys: &[&str], what
 pub enum RemoteError {
     #[error(transparent)]
     Cloud(#[from] CloudError),
+    #[error("remote dispatch delivery uncertain: {0}")]
+    DispatchDeliveryUncertain(#[source] Box<Self>),
     #[error("daemon remote command failed: {0:?}")]
     Daemon(RpcErrorData),
     /// 本机被同账号的另一台设备手动下线（`presence.kicked`）。
@@ -2553,6 +2571,10 @@ pub enum RemoteError {
 }
 
 impl RemoteError {
+    fn with_uncertain_delivery(self) -> Self {
+        Self::DispatchDeliveryUncertain(Box::new(self))
+    }
+
     /// 云端以 `online_device_limit` 拒绝（名额已满），或本机被手动下线：不是故障，30 秒后重试即可。
     fn is_online_limit(&self) -> bool {
         match self {
@@ -2567,6 +2589,11 @@ impl RemoteError {
         use fluxdown_protocol::ApplicationErrorCode as Code;
         match self {
             Self::Daemon(error) => error,
+            Self::DispatchDeliveryUncertain(error) => {
+                tracing::warn!(error = %error, "remote dispatch delivery uncertain");
+                RpcErrorData::new(Code::Unavailable, false)
+                    .with_reason(ErrorReason::DispatchDeliveryUncertain)
+            }
             Self::Cloud(error) => {
                 tracing::debug!(status = ?error.status, code = ?error.code, message = %error.message, "FluxCloud request failed");
                 error.to_rpc_error()
@@ -5734,6 +5761,57 @@ mod tests {
                 ..
             })
         ));
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn cloud_dispatch_distinguishes_rejection_from_unverified_delivery() {
+        use fluxdown_protocol::ErrorReason;
+
+        let posts = Arc::new(AtomicUsize::new(0));
+        let request_count = posts.clone();
+        let harness = Harness::new("dispatch_receipt", move |router| {
+            router.route(
+                "/api/v1/tasks/dispatch",
+                post(move |axum::Json(body): axum::Json<Value>| {
+                    let request_count = request_count.clone();
+                    async move {
+                        request_count.fetch_add(1, Ordering::Relaxed);
+                        let status = match body["toDevice"].as_str().expect("target") {
+                            "rejected" => StatusCode::TOO_MANY_REQUESTS,
+                            "timeout" => StatusCode::REQUEST_TIMEOUT,
+                            "gateway" => StatusCode::BAD_GATEWAY,
+                            "missing-id" => StatusCode::OK,
+                            other => panic!("unexpected dispatch target: {other}"),
+                        };
+                        (status, axum::Json(json!({"task": {"id": ""}})))
+                    }
+                }),
+            )
+        })
+        .await;
+
+        for (target, expected) in [
+            ("rejected", ErrorReason::DispatchNotDelivered),
+            ("timeout", ErrorReason::DispatchDeliveryUncertain),
+            ("gateway", ErrorReason::DispatchDeliveryUncertain),
+            ("missing-id", ErrorReason::DispatchDeliveryUncertain),
+        ] {
+            let error = harness
+                .service
+                .dispatch(RemoteDispatchParams {
+                    to_device: target.to_owned(),
+                    url: "https://example.test/file".to_owned(),
+                    file_name: None,
+                    save_dir: None,
+                })
+                .await
+                .expect_err("no verified receipt");
+            let data = error.into_rpc_error().confirm_dispatch_rejection();
+            assert_eq!(data.reason, Some(expected), "{target}");
+        }
+        assert_eq!(posts.load(Ordering::Relaxed), 4);
+        assert!(harness.service.tasks().await.is_empty());
         harness.finish().await;
     }
 

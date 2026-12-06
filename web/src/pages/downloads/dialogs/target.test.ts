@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { RpcError, transportError } from '../../../lib/rpc/error'
 import type { CloudDevice, LinkDeviceInfo, PendingCaptureDto } from '../../../lib/rpc'
 import {
   buildRemoteTargets,
@@ -7,6 +8,8 @@ import {
   checkRemoteSaveDir,
   dispatchRoute,
   dispatchSequentially,
+  inferCaptureTarget,
+  LOCAL_TARGET,
   linkDispatchParams,
   remoteDispatchParams,
   resolveTargetValue,
@@ -33,6 +36,14 @@ function cloud(over: Partial<CloudDevice>): CloudDevice {
   }
 }
 
+function capture(over: Partial<PendingCaptureDto>): PendingCaptureDto {
+  return {
+    transactionId: 'a', url: 'https://host.test/a.zip', fileName: '',
+    createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '', hasCookies: false, headerNames: [],
+    ...over,
+  }
+}
+
 test('routed captures stay bound to their live paired alias and keep browser context local', () => {
   const targets = buildRemoteTargets([cloud({ deviceId: 'dev' })],
     [link({ cloudDeviceId: 'dev' })], { cloud: true, local: true })
@@ -52,10 +63,7 @@ test('routed captures stay bound to their live paired alias and keep browser con
 })
 
 test('capture dialogs defer different rule destinations without taking over manual links', () => {
-  const base: PendingCaptureDto = {
-    transactionId: 'a', url: 'https://host.test/a.zip', fileName: '',
-    createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '', hasCookies: false, headerNames: [],
-  }
+  const base = capture({})
   const a = { ...base, suggestedTarget: 'cloud:a' }
   const b = { ...base, transactionId: 'b', suggestedTarget: 'cloud:b' }
   const plain = { ...base, transactionId: 'plain' }
@@ -63,6 +71,20 @@ test('capture dialogs defer different rule destinations without taking over manu
   expect(captureGroup([b, plain], [a], false)).toEqual([])
   expect(captureGroup([b, plain], [], false)).toEqual([plain])
   expect(captureGroup([b, plain], [], true)).toEqual([b])
+})
+
+test('keeps the inferred destination when any retained capture still suggests it', () => {
+  const first = capture({ suggestedTarget: 'cloud:a' })
+  const second = capture({ transactionId: 'b', url: 'https://host.test/b.zip', suggestedTarget: 'cloud:a' })
+  const manual = { url: 'https://host.test/manual.zip' }
+
+  expect(inferCaptureTarget(undefined, [first, second], [first, second])).toBe('cloud:a')
+  expect(inferCaptureTarget(undefined, [first, second], [second])).toBe('cloud:a')
+  expect(inferCaptureTarget(undefined, [second], [second])).toBe('cloud:a')
+  expect(inferCaptureTarget(undefined, [second], [manual])).toBeUndefined()
+  expect(inferCaptureTarget(undefined, [], [second])).toBeUndefined()
+  expect(inferCaptureTarget(LOCAL_TARGET, [second], [second])).toBeUndefined()
+  expect(inferCaptureTarget('cloud:other', [second], [second])).toBeUndefined()
 })
 
 describe('远端保存目录校验', () => {
@@ -208,10 +230,10 @@ describe('目标列表', () => {
       if (url === urls[127]) throw failure
     }, new AbortController().signal, () => {})
     expect(seen).toEqual(urls)
-    expect(result).toEqual({ ok: 599, failed: [{ item: urls[127], reason: failure }], unsent: [] })
+    expect(result).toEqual({ ok: 599, uncertain: 0, failed: [{ item: urls[127], reason: failure }], unsent: [] })
   })
 
-  test('stops before the next RPC and reports the result of the in-flight request', async () => {
+  test('counts an uncertain in-flight delivery separately after cancellation', async () => {
     const controller = new AbortController()
     const urls = ['first', 'second', 'third']
     const progress: number[] = []
@@ -219,10 +241,30 @@ describe('目标列表', () => {
     const result = await dispatchSequentially(urls, async (url) => {
       sent.push(url)
       await Promise.resolve()
-      if (url === 'second') controller.abort()
+      if (url === 'second') {
+        controller.abort()
+        return 'uncertain'
+      }
     }, controller.signal, (done) => progress.push(done))
     expect(sent).toEqual(['first', 'second'])
     expect(progress).toEqual([1, 2])
-    expect(result).toEqual({ ok: 2, failed: [], unsent: ['third'] })
+    expect(result).toEqual({ ok: 1, uncertain: 1, failed: [], unsent: ['third'] })
+  })
+
+  test('retains only definite failures when some device deliveries are unconfirmed', async () => {
+    const definite = transportError('not connected', 'unavailable')
+    const uncertain = new RpcError({
+      code: -32000,
+      message: 'delivery could not be confirmed',
+      data: { code: 'unavailable', retryable: false, reason: 'dispatchDeliveryUncertain' },
+    })
+    const lostReply = transportError('request timed out', 'timeout', 'agent.capture.resolve', true)
+    const urls = ['sent', 'offline', 'unconfirmed', 'lost reply']
+    const result = await dispatchSequentially(urls, async (url) => {
+      if (url === 'offline') throw definite
+      if (url === 'unconfirmed') throw uncertain
+      if (url === 'lost reply') throw lostReply
+    }, new AbortController().signal, () => {})
+    expect(result).toEqual({ ok: 1, uncertain: 2, failed: [{ item: 'offline', reason: definite }], unsent: [] })
   })
 })

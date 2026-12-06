@@ -5,6 +5,7 @@
  */
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
+import type { DownloadRequest } from "@/utils/native-messaging";
 import { logWarn } from "@/utils/error-log";
 import { carryAcrossRedirect, recordCapturedRequest } from "./request-record";
 import type { CapturedBody, RequestRecordCache } from "./request-record";
@@ -164,16 +165,17 @@ const CROSS_ORIGIN_FALLBACK_HEADERS = [
   "sec-fetch-user",
 ];
 
-/** 缺少 User-Agent 时补上浏览器真实 UA；所有下载路径共用。 */
+/** 缺少 User-Agent 时补上浏览器 UA，并标记来源；旧版宿主仍可直接使用请求头。 */
 export function withBrowserUserAgent(
   headers: Record<string, string>,
-): Record<string, string> | undefined {
-  const merged = Object.keys(headers).some(
-    (k) => k.toLowerCase() === "user-agent",
-  )
-    ? headers
-    : { ...headers, "User-Agent": navigator.userAgent };
-  return Object.keys(merged).length > 0 ? merged : undefined;
+): Pick<DownloadRequest, "headers" | "browserUserAgentFallback"> {
+  if (Object.keys(headers).some((name) => name.toLowerCase() === "user-agent")) {
+    return { headers };
+  }
+  return {
+    headers: { ...headers, "User-Agent": navigator.userAgent },
+    browserUserAgentFallback: true,
+  };
 }
 
 /**

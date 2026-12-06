@@ -106,8 +106,18 @@ impl CloudApi {
             .await
     }
 
-    pub async fn dispatch_remote<P: Serialize>(&self, body: &P) -> Result<Value, CloudError> {
-        self.authed(Method::POST, "/api/v1/tasks/dispatch", Some(body))
+    pub(crate) async fn dispatch_remote(
+        &self,
+        body: Value,
+    ) -> Result<Value, super::client::CloudRequestFailure> {
+        self.client
+            .authenticated_with_delivery(
+                Method::POST,
+                "/api/v1/tasks/dispatch",
+                Some(super::client::RequestBody::Json(body)),
+                self.request_epoch(),
+                None,
+            )
             .await
     }
 

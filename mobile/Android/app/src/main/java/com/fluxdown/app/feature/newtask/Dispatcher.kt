@@ -27,7 +27,7 @@ internal data class DispatchSummary(
 )
 
 /** 下发结果的提示：[toast] 一次性提示；[failure] 非 null = 表单内联失败说明（失败的链接留在文本框里供重试）。 */
-internal data class DispatchOutcome(val toast: String?, val partial: Boolean, val failure: String?)
+internal data class DispatchOutcome(val toast: String?, val failure: String?)
 
 /**
  * 逐条下发并汇总（同 iOS `Dispatcher`）：顺序执行，避免一次性压垮对端。
@@ -40,7 +40,6 @@ internal object Dispatcher {
         saveDir: String?,
         session: HostSession,
         isSessionCurrent: () -> Boolean,
-        preserveUncertainty: Boolean = false,
         progress: (Int) -> Unit,
     ): DispatchSummary {
         var successes = 0
@@ -60,7 +59,7 @@ internal object Dispatcher {
                 dispatch(item, target, saveDir, session)
                 successes++
             } catch (e: HostException) {
-                if (preserveUncertainty && (e.code == HostErrorCode.Unavailable || e.code == HostErrorCode.Timeout || e.code == HostErrorCode.Cancelled || e.code == HostErrorCode.Internal)) {
+                if (e.reason == "dispatchDeliveryUncertain") {
                     uncertain++
                 } else {
                     failed += item.entry
@@ -85,8 +84,9 @@ internal object Dispatcher {
 
     /** 全部成功 → 成功提示；部分失败 → 警告提示 + 内联说明；全部失败 → 只给内联说明。 */
     fun outcome(context: Context, summary: DispatchSummary, target: DispatchTarget): DispatchOutcome {
-        if (summary.failures == 0 && summary.uncertain > 0) {
-            return DispatchOutcome(context.str(R.string.captureRoutingDeliveryUncertain), partial = false, failure = null)
+        val warning = if (summary.uncertain > 0) context.str(R.string.captureRoutingDeliveryUncertain) else null
+        if (summary.failures == 0 && warning != null) {
+            return DispatchOutcome(warning, failure = null)
         }
         val device = target.name
         if (summary.failures == 0) {
@@ -98,7 +98,7 @@ internal object Dispatcher {
                 summary.successes == 1 -> context.str(R.string.dispatchedToDevice, "device" to device)
                 else -> context.str(R.string.downloadToDispatched, "count" to summary.successes, "device" to device)
             }
-            return DispatchOutcome(text, partial = false, failure = null)
+            return DispatchOutcome(text, failure = null)
         }
         val scene = if (target.routesViaLink) AccountErrorContext.Pairing else AccountErrorContext.General
         val reason = summary.firstError?.let { AccountText.error(context, it, scene) } ?: context.str(R.string.dispatchFailed)
@@ -109,8 +109,8 @@ internal object Dispatcher {
                 "failed" to summary.failures,
                 "device" to device,
             )
-            return DispatchOutcome(partial, partial = true, failure = "$partial\n$reason")
+            return DispatchOutcome(warning ?: partial, failure = "$partial\n$reason")
         }
-        return DispatchOutcome(null, partial = false, failure = reason)
+        return DispatchOutcome(warning, failure = reason)
     }
 }

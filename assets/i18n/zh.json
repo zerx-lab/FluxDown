@@ -3516,6 +3516,7 @@
   "captureDeviceRulesDesc": "按文件扩展名下发到其他设备。规则格式为 扩展名=cloud:设备ID 或 扩展名=link:设备指纹，优先使用第一条匹配规则。",
   "captureRoutingContextRequired": "该下载需要无法下发到其他设备的请求设置。",
   "captureRoutingTargetUnavailable": "所选设备已不可用，请选择下载目标后继续。",
+  "captureRoutingNotDelivered": "下载未送达。请重试或选择其他下载目标。",
   "captureRoutingDeliveryUncertain": "无法确认是否送达。重试前请先检查目标设备。",
   "downloadToTorrentLocalOnly": "种子文件无法下发到其他设备，请把「下载到」切回当前主机后再导入。",
   "downloadToRemoteDirHint": "留空则使用目标设备的默认下载目录。",

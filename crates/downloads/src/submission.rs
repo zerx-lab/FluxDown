@@ -22,7 +22,7 @@ use std::{
 use fluxdown_protocol::{
     ApplicationErrorCode, CaptureResolveParams, CategoryRouteDto, CreateTaskItem,
     CreateTaskOutcome, CreateTaskRequest, DaemonCreateTasksParams, DaemonCreateTasksResult,
-    LinkDispatchParams, RemoteDispatchParams, RpcErrorData,
+    ErrorReason, LinkDispatchParams, RemoteDispatchParams, RpcErrorData,
 };
 use fluxdown_ui_i18n::Translator;
 
@@ -200,6 +200,13 @@ impl NewDownloadSubmission {
     #[must_use]
     pub fn exceeds_one_chunk(&self) -> bool {
         matches!(self, Self::Tasks { items, .. } if items.len() > CREATE_CHUNK_SIZE)
+    }
+
+    /// Routed captures alone can be reoffered after the agent proves non-delivery.
+    #[must_use]
+    pub fn has_routed_captures(&self) -> bool {
+        matches!(self, Self::Remote(remote)
+            if remote.items.iter().any(|item| item.capture_route.is_some()))
     }
 
     /// 普通链接（`createMany` 条目）数。
@@ -415,10 +422,10 @@ fn creates_local_task(command: &DownloadsCommand) -> bool {
     matches!(
         command,
         DownloadsCommand::Create(_)
-            | DownloadsCommand::CaptureResolve(_)
             | DownloadsCommand::SubmitTorrentFile { .. }
             | DownloadsCommand::SeedLocal(_)
     )
+        || matches!(command, DownloadsCommand::CaptureResolve(params) if params.route_target.is_none())
 }
 
 /// 结果不确定的错误：服务端可能已处理。
@@ -612,6 +619,7 @@ pub struct SubmissionReport {
     /// 未提交（取消 / 连接中断后放弃）或结果无法确认的条目数。
     not_submitted: usize,
     delivery_uncertain: bool,
+    refused_routed_captures: Vec<String>,
 }
 
 /// 提交完成后给用户的提示。
@@ -630,9 +638,15 @@ impl SubmissionReport {
         &self.created_task_ids
     }
 
+    /// Capture IDs the agent explicitly left pending after a definite remote refusal.
+    #[must_use]
+    pub fn refused_routed_captures(&self) -> &[String] {
+        &self.refused_routed_captures
+    }
+
     #[must_use]
     pub fn failed(&self) -> bool {
-        self.summary.has_failure()
+        self.delivery_uncertain || self.summary.has_failure()
     }
 
     /// 用户取消了导入（已创建的任务保留）。
@@ -731,14 +745,29 @@ struct Run {
     cancelled: bool,
     not_submitted: usize,
     delivery_uncertain: bool,
+    refused_routed_captures: Vec<String>,
 }
 
 impl Run {
-    fn record_command(&mut self, creates: bool, result: Result<DownloadsResult, RpcErrorData>) {
-        self.summary.record(&result);
-        if let Ok(DownloadsResult::Value(value)) = &result {
-            self.delivery_uncertain |= value["deliveryStatus"] == "uncertain";
+    fn record_command(
+        &mut self,
+        creates: bool,
+        routed_capture: Option<String>,
+        result: Result<DownloadsResult, RpcErrorData>,
+    ) {
+        if let Some(id) = routed_capture {
+            match &result {
+                Err(error) if error.reason == Some(ErrorReason::DispatchNotDelivered) => {
+                    self.refused_routed_captures.push(id);
+                }
+                Err(error) if is_uncertain(error) => self.delivery_uncertain = true,
+                Ok(DownloadsResult::Value(value)) if value["deliveryStatus"] == "uncertain" => {
+                    self.delivery_uncertain = true;
+                }
+                _ => {}
+            }
         }
+        self.summary.record(&result);
         if creates && let Ok(result) = &result {
             self.created_task_ids.extend(result.created_task_ids());
         }
@@ -985,14 +1014,25 @@ where
             break;
         }
         let creates = creates_local_task(&command);
-        let rejection = capture_rejection(&command);
+        let routed_capture = match &command {
+            DownloadsCommand::CaptureResolve(params) if params.route_target.is_some() => {
+                Some(params.transaction_id.clone())
+            }
+            _ => None,
+        };
+        // A routed mutation whose reply was lost may already be running; don't reject it.
+        let rejection = if routed_capture.is_none() {
+            capture_rejection(&command)
+        } else {
+            None
+        };
         let mut future = execute(command);
         match settle(&mut future, &cancel, &sleep).await {
-            Settled::Finished(result) => run.record_command(creates, result),
+            Settled::Finished(result) => run.record_command(creates, routed_capture, result),
             Settled::Cancelled(settled) => {
                 run.cancelled = true;
                 match settled {
-                    Some(result) => run.record_command(creates, result),
+                    Some(result) => run.record_command(creates, routed_capture, result),
                     None => {
                         run.not_submitted += 1;
                         best_effort.extend(rejection);
@@ -1030,6 +1070,7 @@ where
         cancelled: run.cancelled,
         not_submitted: run.not_submitted,
         delivery_uncertain: run.delivery_uncertain,
+        refused_routed_captures: run.refused_routed_captures,
     }
 }
 
@@ -1073,6 +1114,63 @@ mod tests {
             save_dir: save_dir.map(str::to_owned),
             captures: vec!["cap-1".to_owned()],
         }
+    }
+
+    #[test]
+    fn routed_dispatch_reoffers_only_positively_refused_transactions() -> Result<(), I18nError> {
+        let catalog = I18nCatalog::load_embedded()?;
+        let translator = catalog.translator("en");
+        let mut remote = remote(
+            DispatchTarget::Cloud("dev-b".to_owned()),
+            &["https://a/1", "https://a/2", "https://a/3", "https://a/4"],
+            Some("/downloads"),
+        );
+        remote.captures.clear();
+        for (item, id) in remote
+            .items
+            .iter_mut()
+            .zip(["refused", "lost", "uncertain", "delivered"])
+        {
+            item.capture_route = Some((id.to_owned(), "cloud:dev-b".to_owned()));
+        }
+        let recorded = RefCell::new(Vec::new());
+        let report = block_on(run_submission(
+            NewDownloadSubmission::Remote(remote),
+            |command| {
+                if let DownloadsCommand::CaptureResolve(params) = &command {
+                    assert!(params.accepted, "submitted capture should not be dismissed");
+                    recorded.borrow_mut().push(params.transaction_id.clone());
+                }
+                Box::pin(async move {
+                    match command {
+                        DownloadsCommand::CaptureResolve(params) => match params.transaction_id.as_str() {
+                            "refused" => Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
+                                .with_reason(ErrorReason::DispatchNotDelivered)),
+                            "lost" => Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true)),
+                            "uncertain" => Ok(DownloadsResult::Value(serde_json::json!({
+                                "accepted": true,
+                                "deliveryStatus": "uncertain"
+                            }))),
+                            "delivered" => Ok(DownloadsResult::Value(serde_json::json!({"accepted": true}))),
+                            other => panic!("unexpected capture transaction {other}"),
+                        },
+                        DownloadsCommand::SetLocalPreference { .. } => Ok(DownloadsResult::Value(serde_json::Value::Null)),
+                        _ => panic!("routed capture must not become an ordinary dispatch"),
+                    }
+                })
+            },
+            hooks(),
+        ));
+        assert_eq!(report.refused_routed_captures(), ["refused"]);
+        assert_eq!(
+            recorded.into_inner(),
+            ["refused", "lost", "uncertain", "delivered"]
+        );
+        assert_eq!(
+            report.notice(&translator).message,
+            translator.text("captureRoutingDeliveryUncertain"),
+        );
+        Ok(())
     }
 
     #[test]

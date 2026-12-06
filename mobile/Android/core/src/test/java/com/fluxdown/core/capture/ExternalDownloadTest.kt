@@ -87,7 +87,7 @@ class ExternalDownloadTest {
     @Test fun protocolDirectoryAndAutoStartRespectUserPreference() {
         val link = "fluxdown://download?url=https%3A%2F%2Fx.test%2Fa.zip"
         val dir = "/storage/emulated/0/下载  📁"
-        val explicit = ExternalIntake.fromView("$link&dir=/ignored&saveDir=${enc(dir)}&autoStart=1&filename=sub%2Ffile.zip")!!
+        val explicit = ExternalIntake.fromView("$link&saveDir=${enc(dir)}&autoStart=1&filename=sub%2Ffile.zip")!!
         val prefs = mapOf(
             SilentCapture.SILENT_PREF to true,
             "download.remember_last_save_dir" to true,
@@ -120,6 +120,31 @@ class ExternalDownloadTest {
         assertEquals("/dl", SilentCapture.plan(emptyDir, state(prefs))!!.request.offeredSaveDir)
     }
 
+    @Test fun duplicateProtocolFieldsRequireConfirmationEvenWhenTheFirstValueIsEmpty() {
+        val link = "fluxdown://download?url=https%3A%2F%2Fx.test%2Fa.zip"
+        val prefs = state(mapOf(SilentCapture.SILENT_PREF to true))
+        for (extra in listOf(
+            "cookies=&coo%6bies=sid%3Dsecret",
+            "referrer=&referrer=https%3A%2F%2Fprivate.test%2F",
+            "headers=&headers=${enc("""{"Authorization":"secret"}""")}",
+            "filename=a.zip&filename=b.zip",
+            "autoStart=1&autoStart=0",
+            "url=https%3A%2F%2Fother.test%2Fb.zip",
+        )) {
+            val captured = ExternalIntake.fromView("$link&$extra")!!
+            assertEquals("https://x.test/a.zip", captured.url)
+            assertEquals("link:desktop", CaptureDeviceRules.targetId("zip=link:desktop", captured))
+            assertFalse(extra, CaptureDeviceRules.canDispatch(captured))
+            assertNull(extra, SilentCapture.plan(captured, prefs))
+        }
+        val aliased = ExternalIntake.fromView("$link&dir=/legacy&saveDir=/selected&autoStart=1")!!
+        assertEquals("/selected", aliased.saveDir)
+        assertNull(SilentCapture.plan(aliased, prefs))
+        val ordinary = ExternalIntake.fromView("$link&headers=${enc("{}")}")!!
+        assertTrue(CaptureDeviceRules.canDispatch(ordinary))
+        assertEquals(ordinary.url, SilentCapture.plan(ordinary, prefs)?.request?.url)
+    }
+
     // ── 分享文本 ──
 
     @Test fun sharedTextExtractsFirstLink() {
@@ -138,15 +163,37 @@ class ExternalDownloadTest {
         fields["k".repeat(ExternalIntake.MAX_HEADER_KEY_LEN + 1)] = "skip"
         fields["Long"] = "v".repeat(ExternalIntake.MAX_HEADER_VALUE_LEN + 5)
         for (i in 0 until 100) fields["H$i"] = "$i"
-        val decoded = ExternalIntake.decodeHeaders(JsonValue.from(fields).toJson())
+        val request = ExternalIntake.fromView("https://x.test/a.zip", headersJson = JsonValue.from(fields).toJson())!!
+        val decoded = request.headers
         assertEquals(ExternalIntake.MAX_HEADERS, decoded.size)
         assertEquals(ExternalIntake.MAX_HEADER_VALUE_LEN, decoded.getValue("Long").length)
         assertFalse("n" in decoded)
         assertEquals("Long", decoded.keys.first())
-        assertEquals(emptyMap<String, String>(), ExternalIntake.decodeHeaders("[1]"))
-        assertEquals(emptyMap<String, String>(), ExternalIntake.decodeHeaders("{broken"))
-        val huge = """{"a":"${"x".repeat(ExternalIntake.MAX_HEADERS_JSON_LEN)}"}"""
-        assertEquals(emptyMap<String, String>(), ExternalIntake.decodeHeaders(huge))
+        val prefs = state(mapOf(SilentCapture.SILENT_PREF to true))
+        assertNull(SilentCapture.plan(request, prefs))
+        for (json in listOf("[1]", "{broken", """{"a":"${"x".repeat(ExternalIntake.MAX_HEADERS_JSON_LEN)}"}""")) {
+            val view = ExternalIntake.fromView("https://x.test/a.zip", headersJson = json)!!
+            val protocol = ExternalIntake.fromView("fluxdown://download?url=${enc(view.url)}&headers=${enc(json)}")!!
+            for (captured in listOf(view, protocol)) {
+                assertTrue(captured.headers.isEmpty())
+                assertFalse(CaptureDeviceRules.canDispatch(captured))
+                assertNull(SilentCapture.plan(captured, prefs))
+            }
+        }
+    }
+
+    @Test fun ignoredHeaderEntriesCannotMakeAnEnvelopePortable() {
+        val url = "https://x.test/a.zip"
+        val prefs = state(mapOf(SilentCapture.SILENT_PREF to true))
+        for (json in listOf("""{"Authorization":42}""", """{"${"k".repeat(ExternalIntake.MAX_HEADER_KEY_LEN + 1)}":"secret"}""")) {
+            val request = ExternalIntake.fromView(url, headersJson = json)!!
+            assertTrue(request.headers.isEmpty())
+            assertFalse(CaptureDeviceRules.canDispatch(request))
+            assertNull(SilentCapture.plan(request, prefs))
+        }
+        val duplicate = ExternalIntake.fromView(url, headersJson = """{"X-Token":"one","X-Token":"two","x-token":"three","X-Keep":"yes"}""")!!
+        assertEquals(mapOf("X-Token" to "two", "X-Keep" to "yes"), duplicate.headers)
+        assertNull(SilentCapture.plan(duplicate, prefs))
     }
 
     @Test fun oversizedFieldsAreTruncated() {
@@ -154,6 +201,15 @@ class ExternalDownloadTest {
         val d = ExternalIntake.fromView(url, cookie = "c".repeat(ExternalIntake.MAX_COOKIES_LEN + 1))!!
         assertEquals(ExternalIntake.MAX_URL_LEN, d.url.length)
         assertEquals(ExternalIntake.MAX_COOKIES_LEN, d.cookies.length)
+        val prefs = state(mapOf(SilentCapture.SILENT_PREF to true))
+        assertNull(SilentCapture.plan(d, prefs))
+        for (truncated in listOf(
+            ExternalIntake.fromView(url)!!,
+            ExternalIntake.fromView("https://x.test/a.zip", fileName = "x".repeat(ExternalIntake.MAX_NAME_LEN + 1))!!,
+        )) {
+            assertFalse(CaptureDeviceRules.canDispatch(truncated))
+            assertNull(SilentCapture.plan(truncated, prefs))
+        }
     }
 
     // ── 免打扰 ──

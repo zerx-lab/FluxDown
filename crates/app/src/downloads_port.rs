@@ -161,7 +161,7 @@ impl SubmissionGate {
 
 /// 失败后结果不确定的提交：服务端可能已落库，重发会造成重复，所以结果不确定时暂停整条导入。
 /// `CreateMany` 按 `batchId` 幂等，调用方可原样重发，不属于此类。
-fn is_non_idempotent_submission(command: &DownloadsCommand) -> bool {
+fn is_non_idempotent_import(command: &DownloadsCommand) -> bool {
     matches!(
         command,
         DownloadsCommand::Create(_)
@@ -169,7 +169,8 @@ fn is_non_idempotent_submission(command: &DownloadsCommand) -> bool {
             | DownloadsCommand::SubmitTorrentFile { .. }
             | DownloadsCommand::SeedLocal(_)
             | DownloadsCommand::Redownload(..)
-    ) || matches!(command, DownloadsCommand::CaptureResolve(params) if params.accepted)
+    ) || matches!(command, DownloadsCommand::CaptureResolve(params)
+        if params.accepted && params.route_target.is_none())
 }
 
 fn queue_fields(fields: &fluxdown_ui_downloads::QueueFields) -> Value {
@@ -186,11 +187,11 @@ fn queue_fields(fields: &fluxdown_ui_downloads::QueueFields) -> Value {
 
 impl DownloadsPort for AgentDownloadsPort {
     fn execute(&self, command: DownloadsCommand) -> PortFuture<DownloadsResult> {
-        let submission = is_non_idempotent_submission(&command);
+        let submission = is_non_idempotent_import(&command);
         let source = match &command {
             DownloadsCommand::Create(params) => Some(params.request.url.clone()),
             DownloadsCommand::CreateGroup { context, .. } => Some(context.url.clone()),
-            DownloadsCommand::CaptureResolve(params) => {
+            DownloadsCommand::CaptureResolve(params) if submission => {
                 params.request.as_ref().map(|request| request.url.clone())
             }
             DownloadsCommand::SubmitTorrentFile { path, .. } => Some(path.clone()),

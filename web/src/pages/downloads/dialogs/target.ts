@@ -1,5 +1,6 @@
 // 新建下载「下载到」目标：本服务器 / 云账号其他设备 / 已配对局域网设备的纯规则（校验、下发参数、汇总）。
 
+import { RpcError } from '../../../lib/rpc/error'
 import { isAbsolutePath } from '../../../lib/rpc/protocol/agent'
 import type {
   CloudDevice,
@@ -83,6 +84,16 @@ export function captureGroup(
     : capture.suggestedTarget === undefined && capture.routingError === undefined)
 }
 
+/** A capture suggestion survives until the last matching link leaves the draft. */
+export function inferCaptureTarget(
+  chosenTarget: string | undefined,
+  captures: readonly PendingCaptureDto[],
+  entries: readonly { url: string }[],
+): string | undefined {
+  if (chosenTarget !== undefined) return undefined
+  return captures.find((capture) => capture.suggestedTarget && entries.some((entry) => entry.url === capture.url))?.suggestedTarget
+}
+
 /** 下发路由：独立直连或挂接且直连在线 → 直连一次性投递；否则走云。 */
 export function dispatchRoute(target: RemoteTarget): { via: 'link'; fingerprint: string } | { via: 'cloud' } {
   if (target.linkFingerprint !== null && (target.kind === 'link' || target.linkOnline === true)) {
@@ -128,23 +139,29 @@ export function linkDispatchParams(fingerprint: string, input: DispatchInput, sa
   return { fingerprint, url: input.url, ...optionalFields(input, saveDir) }
 }
 
+export function isDispatchDeliveryUncertain(error: unknown): boolean {
+  return error instanceof RpcError && (error.replyLost || error.reason === 'dispatchDeliveryUncertain')
+}
+
 /** Each dispatch uses the same serial gateway lane. Await its reply before sending the next. */
 export async function dispatchSequentially<T>(
   items: readonly T[],
-  send: (item: T) => Promise<unknown>,
+  send: (item: T) => Promise<'uncertain' | void>,
   signal: AbortSignal,
   onProgress: (done: number, failed: number) => void,
 ) {
   const failed: { item: T; reason: unknown }[] = []
   let done = 0
+  let uncertain = 0
   for (const item of items) {
     if (signal.aborted) break
     try {
-      await send(item)
+      if (await send(item) === 'uncertain') uncertain += 1
     } catch (reason) {
-      failed.push({ item, reason })
+      if (isDispatchDeliveryUncertain(reason)) uncertain += 1
+      else failed.push({ item, reason })
     }
     onProgress(++done, failed.length)
   }
-  return { ok: done - failed.length, failed, unsent: items.slice(done) }
+  return { ok: done - failed.length - uncertain, uncertain, failed, unsent: items.slice(done) }
 }

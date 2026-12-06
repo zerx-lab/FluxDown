@@ -47,6 +47,7 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<DownloadRequest, String> {
             referrer: str_field(&v, "referrer"),
             cookies: str_field(&v, "cookies"),
             headers,
+            browser_user_agent_fallback: false,
             file_size: v.get("fileSize").and_then(|f| f.as_i64()),
             mime_type: None,
             method: None,
@@ -99,6 +100,8 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<DownloadRequest, String> {
             referrer,
             cookies,
             headers,
+            // 各项上下文被折叠成共享字段，不能把首项头的来源用于整批判断。
+            browser_user_agent_fallback: false,
             file_size: None,
             mime_type: None,
             method: None,

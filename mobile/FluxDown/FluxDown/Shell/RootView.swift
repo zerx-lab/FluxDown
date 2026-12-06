@@ -148,7 +148,7 @@ struct RootView: View {
         }
     }
 
-    /// N4：`fluxdown://…?url=` 唤起 → 预填「新建下载」（full 另接 `magnet:` / `ed2k://`）；
+    /// N4：`fluxdown://download?url=` 唤起 → 预填「新建下载」（full 另接 `magnet:` / `ed2k://`）；
     /// N3：「文件」App 里「用 FluxDown 打开」文件 → full 直接导入 `.torrent`，store 与不支持的文件一律给出提示。
     private func handle(_ url: URL) {
         if url.isFileURL {
@@ -161,19 +161,24 @@ struct RootView: View {
             #endif
             return
         }
-        var capture = ExternalCapture(url)
+        guard var capture = ExternalCapture(url) else {
+            FluxHaptic.warning.play()
+            container.toasts.show(text: L("captureRoutingContextRequired"), tone: .warning)
+            return
+        }
         let state = container.store.state
         let prefs = state.preferences
         let rule = capture.route(prefs.string(ExternalCapture.preferenceKey, default: ""))
-        let live = state.connection == .live
-        let targets = DeviceRules.dispatchTargets(
-            cloud: state.cloudDevices,
-            link: state.linkDevices,
-            cloudPresenceKnown: CloudPresence.isKnown(AgentSections().connection(state), localReady: live),
-            localReady: live
-        )
-        let target = capture.portable && live
-            ? rule.flatMap { DeviceRules.resolveTarget(id: $0, in: targets) } : nil
+        let target: DispatchTarget? = rule.flatMap {
+            guard capture.portable, state.connection == .live else { return nil }
+            let targets = DeviceRules.dispatchTargets(
+                cloud: state.cloudDevices,
+                link: state.linkDevices,
+                cloudPresenceKnown: CloudPresence.isKnown(AgentSections().connection(state), localReady: true),
+                localReady: true
+            )
+            return DeviceRules.resolveTarget(id: $0, in: targets)
+        }
         container.router.tab = .downloads
         if let target, capture.autoStart != false, prefs.bool("download.silent_download", default: false) {
             let hostID = container.host.id
@@ -182,7 +187,7 @@ struct RootView: View {
                                     fileName: capture.fileName.isEmpty ? nil : capture.fileName)
             Task {
                 guard container.host.id == hostID, container.store.state.connection == .live else { return }
-                let summary = await Dispatcher.run([item], to: target, saveDir: nil, agent: agent, preserveUncertainty: true)
+                let summary = await Dispatcher.run([item], to: target, saveDir: nil, agent: agent)
                 if summary.failures > 0, container.host.id == hostID {
                     var confirmation = capture
                     confirmation.targetId = rule
@@ -196,11 +201,10 @@ struct RootView: View {
             return
         }
         capture.targetId = target == nil ? nil : rule
-        if rule == nil, capture.fileName.isEmpty, capture.saveDir.isEmpty,
-           capture.cookies.isEmpty, capture.referrer.isEmpty, capture.headers.isEmpty, !capture.unsupported {
-            container.router.openNewDownload(prefill: capture.link)
+        if let confirmation = capture.confirmationPayload(ruleMatched: rule != nil) {
+            container.router.sheet = .externalDownload(confirmation, UUID())
         } else {
-            container.router.sheet = .externalDownload(capture, UUID())
+            container.router.openNewDownload(prefill: capture.link)
         }
     }
 }

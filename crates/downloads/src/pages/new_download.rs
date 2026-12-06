@@ -44,7 +44,7 @@ use crate::{
             ProxyChoice, SubfolderError, ThreadChoice, UA_PRESET_CUSTOM, UA_PRESET_DEFAULT,
             UrlEntry, append_entries, build_offline_items, build_requests, capture_entry,
             captured_referrer, check_subfolder, checksum_spec, compose_request, custom_segments,
-            detect_ua_preset, manual_proxy_url, parse_entries, parse_manual_input,
+            detect_ua_preset, entries_text, manual_proxy_url, parse_entries, parse_manual_input,
             retain_literal_urls, suggested_subfolder, ua_preset_value,
         },
         save_dir_category::{
@@ -357,11 +357,22 @@ struct AuthAutofill {
     target: Option<String>,
 }
 
+fn routed_capture(capture: &PendingCaptureDto) -> bool {
+    capture.suggested_target.is_some() || capture.routing_error.is_some()
+}
+
+/// Track the rows sent alongside a routed capture so a terminal result cannot turn one
+/// back into an ordinary URL on the next click.
+struct RoutedRemoteSubmission {
+    capture_ids: HashSet<String>,
+    urls: HashSet<String>,
+}
+
 /// 独立窗口承载的「新建下载」表单。
 ///
-/// 提交或取消都会关闭自身所在窗口（「打开种子文件」只提交种子：表单里还有待处理链接时
-/// 窗口保留，链接原样留在表单中）；任务创建失败的提示由宿主展示。视图释放时仍未确认的
-/// 外部捕获由宿主经 [`Self::take_captures`] 取走并忽略。
+/// 普通提交或取消关闭窗口；路由捕获等待结果，仅保留明确未送达的事务供再次确认。
+/// 「打开种子文件」只提交种子，待处理链接原样留在表单中；视图释放时仍未确认的外部捕获
+/// 由宿主经 [`Self::take_captures`] 取走并忽略。
 // 清单预解析与返回保留本表单实体，取消不会触发建任务。
 pub struct NewDownloadView {
     strings: NewDownloadStrings,
@@ -379,6 +390,7 @@ pub struct NewDownloadView {
     literal_urls: HashSet<String>,
     /// 尚未确认 / 忽略的外部捕获；按 URL 与链接行对应。
     captures: Vec<PendingCaptureDto>,
+    routed_remote: Option<RoutedRemoteSubmission>,
     save_dir: Entity<InputState>,
     use_subfolder: bool,
     checking_subfolder: bool,
@@ -537,6 +549,7 @@ impl NewDownloadView {
             ranges: UrlRangeExpansion::default(),
             literal_urls,
             captures: Vec::new(),
+            routed_remote: None,
             save_dir,
             use_subfolder: false,
             checking_subfolder: false,
@@ -759,9 +772,12 @@ impl NewDownloadView {
         let parsed = parse_manual_input(&value, &self.literal_urls);
         self.entries = parsed.entries;
         self.ranges = parsed.ranges;
-        if let Some((id, _, previous)) = &self.inferred_capture_target
-            && !self.captures.iter().any(|capture| capture.transaction_id == *id
-                && self.entries.iter().any(|entry| entry.url == capture.url))
+        if self.routed_remote.is_none()
+            && let Some((id, _, previous)) = &self.inferred_capture_target
+            && !self.captures.iter().any(|capture| {
+                capture.transaction_id == *id
+                    && self.entries.iter().any(|entry| entry.url == capture.url)
+            })
         {
             self.target = previous.clone();
             self.inferred_capture_target = None;
@@ -880,13 +896,19 @@ impl NewDownloadView {
                 .iter()
                 .any(|pending| pending.transaction_id == capture.transaction_id)
         });
-        if self.captures.len() != before {
+        if self.captures.len() != before && self.routed_remote.is_none() {
             self.refresh_entries(window, cx);
         }
     }
 
     fn capture_for(&self, url: &str) -> Option<&PendingCaptureDto> {
         self.captures.iter().find(|capture| capture.url == url)
+    }
+
+    fn has_routed_entries(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| self.capture_for(&entry.url).is_some_and(routed_capture))
     }
 
     /// 「来源页」框只有这一份回填记录：aria2c 命令带 `--referer` / `Referer` 头时用命令的值，
@@ -935,9 +957,7 @@ impl NewDownloadView {
     /// 站点凭据回填目标：单条 http(s) 链接，且不沿用浏览器认证。
     fn site_auth_target(&self) -> Option<String> {
         if self.inferred_capture_target.is_some()
-            || (self.target != DispatchTarget::Local && self.entries.iter().any(|entry|
-                self.capture_for(&entry.url).is_some_and(|capture|
-                    capture.suggested_target.is_some() || capture.routing_error.is_some())))
+            || (self.target != DispatchTarget::Local && self.has_routed_entries())
         {
             return None;
         }
@@ -1028,6 +1048,10 @@ impl NewDownloadView {
     /// 取走仍未确认的外部捕获（宿主在视图释放时忽略它们，agent 不留悬挂事务）。已随下发或
     /// 云端离线下载处理的捕获已从表单摘出，不在其中。
     pub fn take_captures(&mut self) -> Vec<PendingCaptureDto> {
+        if let Some(attempt) = self.routed_remote.take() {
+            self.captures
+                .retain(|capture| !attempt.capture_ids.contains(&capture.transaction_id));
+        }
         std::mem::take(&mut self.captures)
     }
 
@@ -1078,6 +1102,7 @@ impl NewDownloadView {
     fn can_submit(&self, cx: &App) -> bool {
         if self.picking
             || self.checking_subfolder
+            || self.routed_remote.is_some()
             || self.preview_gate.is_active()
             || self.manifest.is_some()
             || self.entries.is_empty()
@@ -1088,9 +1113,11 @@ impl NewDownloadView {
         if self.offline {
             return self.offline_available() && self.offline_unsupported_count() == 0;
         }
+        if self.target != DispatchTarget::Local && self.target_entry().is_none() {
+            return false;
+        }
         if self.target != DispatchTarget::Local
-            && self.entries.iter().any(|entry| self.capture_for(&entry.url)
-                .is_some_and(|capture| capture.suggested_target.is_some() || capture.routing_error.is_some()))
+            && self.has_routed_entries()
             && (!self.cookie.read(cx).value().trim().is_empty()
                 || !self.referrer.read(cx).value().trim().is_empty()
                 || !self.user_agent.read(cx).value().trim().is_empty()
@@ -1200,7 +1227,11 @@ impl NewDownloadView {
         if let Some((_, inferred, _)) = &self.inferred_capture_target {
             self.target = resolve_target(inferred.clone(), &self.context.targets)
                 .unwrap_or_else(|| inferred.clone());
-        } else if self.target != DispatchTarget::Local && self.target_entry().is_none() {
+        } else if self.target != DispatchTarget::Local
+            && self.target_entry().is_none()
+            && self.routed_remote.is_none()
+            && !self.has_routed_entries()
+        {
             self.target = DispatchTarget::Local;
             self.sync_duplicate_hint(window, cx);
         }
@@ -1700,35 +1731,45 @@ impl NewDownloadView {
         .detach();
     }
 
-    /// 下发到其他设备：每条链接一次下发，目录空 = 目标设备默认目录；已随下发处理的外部
-    /// 捕获从表单摘出（宿主忽略 agent 里对应的待确认事务）。
+    /// 下发到其他设备。规则捕获由 agent 确认；其余捕获随普通下发一起从表单摘出。
     fn submit_remote(&mut self, entry: &DeviceEntry, window: &mut Window, cx: &mut Context<Self>) {
         let save_dir = match self.remote_dir_check(entry, cx) {
             RemoteDirCheck::Invalid => return,
             RemoteDirCheck::UseDefault => None,
             RemoteDirCheck::Explicit(dir) => Some(dir),
         };
-        let items = self.remote_items(cx);
+        let mut items = self.remote_items(cx);
         let mut captures = Vec::new();
-        let mut items = items;
-        for item in &mut items {
+        let mut routed_ids = HashSet::new();
+        items.retain_mut(|item| {
             if let Some(index) = self
                 .captures
                 .iter()
                 .position(|capture| capture.url == item.url)
             {
-                let capture = self.captures.remove(index);
-                if capture.suggested_target.is_some() || capture.routing_error.is_some() {
+                let capture = &self.captures[index];
+                if routed_capture(capture) {
+                    if !routed_ids.insert(capture.transaction_id.clone()) {
+                        return false;
+                    }
                     let target = if self.inferred_capture_target.is_some() {
-                        capture.suggested_target.unwrap_or_else(|| entry.target().to_pref())
+                        capture.suggested_target.clone().unwrap_or_else(|| entry.target().to_pref())
                     } else {
                         entry.target().to_pref()
                     };
-                    item.capture_route = Some((capture.transaction_id, target));
+                    item.capture_route = Some((capture.transaction_id.clone(), target));
                 } else {
-                    captures.push(capture.transaction_id);
+                    captures.push(self.captures.remove(index).transaction_id);
                 }
             }
+            true
+        });
+        if !routed_ids.is_empty() {
+            self.routed_remote = Some(RoutedRemoteSubmission {
+                capture_ids: routed_ids,
+                urls: items.iter().map(|item| item.url.clone()).collect(),
+            });
+            cx.notify();
         }
         // 挂接直连且在线 → 局域网直连（一次性投递），否则云端 / 独立直连按条目本身。
         let route = entry.route();
@@ -1745,7 +1786,52 @@ impl NewDownloadView {
             window,
             cx,
         );
-        window.remove_window();
+        if self.routed_remote.is_none() {
+            window.remove_window();
+        }
+    }
+
+    /// Keep a routed capture only when the agent proved it wasn't delivered and it is
+    /// still pending. A stale or lost reply is never an invitation to resend its URL.
+    pub fn finish_routed_remote(
+        &mut self,
+        refused: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(attempt) = self.routed_remote.take() else {
+            return false;
+        };
+        self.captures.retain(|capture| {
+            !attempt.capture_ids.contains(&capture.transaction_id)
+                || refused.contains(&capture.transaction_id)
+        });
+        if let Some((id, inferred, _)) = &mut self.inferred_capture_target
+            && !self.captures.iter().any(|capture| capture.transaction_id == *id)
+        {
+            let target = inferred.to_pref();
+            if let Some(capture) = self.captures.iter().find(|capture| {
+                capture.suggested_target.as_deref() == Some(target.as_str())
+                    && self.entries.iter().any(|entry| entry.url == capture.url)
+            }) {
+                id.clone_from(&capture.transaction_id);
+            }
+        }
+        let keep_entry = |entry: &UrlEntry| {
+            !attempt.urls.contains(&entry.url)
+                || self.captures.iter().any(|capture| capture.url == entry.url)
+        };
+        if self.entries.iter().any(|entry| !keep_entry(entry)) {
+            let remaining = entries_text(self.entries.iter().filter(|entry| keep_entry(entry)));
+            self.urls
+                .update(cx, |input, cx| input.set_value(remaining, window, cx));
+        }
+        self.refresh_entries(window, cx);
+        if self.entries.is_empty() {
+            window.remove_window();
+            return false;
+        }
+        true
     }
 
     /// 只发链接与文件名的条目：单条时用户改过的文件名优先，否则条目自带的（`out=` 等）。
@@ -2221,7 +2307,7 @@ impl NewDownloadView {
     /// 「下载到」目标选择（页脚左侧）：本机 / 云设备 / 已配对设备；没有其他设备或选了云端离线
     /// 下载时不显示。
     fn render_target_picker(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.offline || (self.context.targets.is_empty() && self.inferred_capture_target.is_none()) {
+        if self.offline || (self.context.targets.is_empty() && self.target == DispatchTarget::Local) {
             return None;
         }
         let mut options = vec![(
@@ -2236,7 +2322,7 @@ impl NewDownloadView {
                 .map(|entry| (entry.target(), self.target_label(entry), false)),
         );
         let (icon, label) = match self.target_entry() {
-            None if self.inferred_capture_target.is_some() => (
+            None if self.target != DispatchTarget::Local => (
                 FluxIcon::HardDrive,
                 SharedString::from(self.translator.read(cx).text("captureRoutingTargetUnavailable").to_owned()),
             ),

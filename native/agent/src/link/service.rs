@@ -289,6 +289,11 @@ pub fn rpc_error(error: &LinkOpError, context: ErrorContext) -> RpcErrorData {
             LinkError::Unreachable | LinkError::Io(_) => {
                 (Code::Unavailable, true, unreachable_reason)
             }
+            LinkError::DispatchDeliveryUncertain(_) => (
+                Code::Unavailable,
+                false,
+                Some(ErrorReason::DispatchDeliveryUncertain),
+            ),
             LinkError::BadPayload(_) => (Code::InvalidArgument, false, None),
             LinkError::Store(_) => (Code::Internal, false, None),
             // 本机直连服务没有启动（初始化失败 / 宿主不支持）：与「对端不可达」明确区分。
@@ -338,7 +343,9 @@ fn api_error(error: LinkError) -> ApiError {
         | LinkError::PeerOutdated
         | LinkError::NotFluxDown(_) => ApiError::BadRequest(error.to_string()),
         LinkError::Unreachable | LinkError::Unavailable => ApiError::Unavailable,
-        LinkError::Io(_) | LinkError::Store(_) => ApiError::Internal(error.to_string()),
+        LinkError::Io(_) | LinkError::Store(_) | LinkError::DispatchDeliveryUncertain(_) => {
+            ApiError::Internal(error.to_string())
+        }
     }
 }
 
@@ -1500,6 +1507,7 @@ impl LinkService {
                     .map(|task_id| LinkDispatchResult { task_id }),
                     ErrorContext::Peer,
                 )
+                .map_err(RpcErrorData::confirm_dispatch_rejection)
             }
             _ => Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false)),
         }

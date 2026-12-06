@@ -108,6 +108,10 @@ pub enum ErrorReason {
     RemoteTaskGone,
     /// 保存目录在目标设备上不可用（路径风格不符 / 非绝对路径 / 无法创建）。
     SaveDirUnavailable,
+    /// A dispatch was definitely not delivered and can still be confirmed.
+    DispatchNotDelivered,
+    /// A dispatch may have been applied, but no reliable receipt was available. Do not replay.
+    DispatchDeliveryUncertain,
     /// 删除任务：文件正被其他程序占用，无法删除；任务记录已保留。
     TaskFilesInUse,
     /// 删除任务：任务文件无法删除（权限 / 磁盘 / 清理超时等）；任务记录已保留。
@@ -309,6 +313,33 @@ impl RpcErrorData {
     pub const fn with_reason(mut self, reason: ErrorReason) -> Self {
         self.reason = Some(reason);
         self
+    }
+
+    /// Older hosts used these failures for both pre-send errors and invalid or lost receipts.
+    #[must_use]
+    pub fn is_ambiguous_legacy_dispatch_failure(&self) -> bool {
+        use ApplicationErrorCode as Code;
+        match self.reason {
+            Some(ErrorReason::DispatchNotDelivered | ErrorReason::DispatchDeliveryUncertain) => {
+                false
+            }
+            Some(ErrorReason::PeerNotPaired) if self.code == Code::Unauthorized => true,
+            Some(ErrorReason::PairingNotFluxDown) => true,
+            _ => matches!(
+                self.code,
+                Code::Unavailable | Code::Timeout | Code::Cancelled | Code::Internal
+            ),
+        }
+    }
+
+    /// Disambiguate a proven rejection without hiding validation diagnostics.
+    #[must_use]
+    pub fn confirm_dispatch_rejection(self) -> Self {
+        if self.is_ambiguous_legacy_dispatch_failure() {
+            self.with_reason(ErrorReason::DispatchNotDelivered)
+        } else {
+            self
+        }
     }
 }
 

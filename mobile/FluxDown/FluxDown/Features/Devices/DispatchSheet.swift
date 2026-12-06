@@ -28,7 +28,6 @@ enum Dispatcher {
         to target: DispatchTarget,
         saveDir: String?,
         agent: AgentAPI,
-        preserveUncertainty: Bool = false,
         progress: (Int) -> Void = { _ in }
     ) async -> DispatchSummary {
         var summary = DispatchSummary()
@@ -37,7 +36,7 @@ enum Dispatcher {
                 try await dispatch(item, to: target, saveDir: saveDir, agent: agent)
                 summary.successes += 1
             } catch {
-                if preserveUncertainty && (error.code == .unavailable || error.code == .timeout || error.code == .cancelled || error.code == .internal) {
+                if error.reason == "dispatchDeliveryUncertain" {
                     summary.uncertain += 1
                 } else {
                     summary.failures += 1
@@ -59,11 +58,11 @@ enum Dispatcher {
         let url = item.entry.url
         // 独立直连条目 / 挂接直连在线的云条目走局域网直连（一次性投递），否则走云。
         if let fingerprint = target.dispatchFingerprint {
-            _ = try await agent.linkDispatch(
+            try await agent.linkDispatch(
                 LinkDispatchParams(fingerprint: fingerprint, url: url, fileName: item.fileName, saveDir: saveDir)
             )
         } else {
-            _ = try await agent.remoteDispatch(
+            try await agent.remoteDispatch(
                 RemoteDispatchParams(toDevice: target.deviceId, url: url, fileName: item.fileName, saveDir: saveDir)
             )
         }
@@ -71,9 +70,9 @@ enum Dispatcher {
 
     /// 结果提示：全部成功 → 成功 Toast 并返回 nil；否则返回内联失败说明（部分失败另出警告 Toast）。
     static func announce(_ summary: DispatchSummary, target: DispatchTarget, toasts: ToastCenter) -> String? {
-        if summary.failures == 0, summary.uncertain > 0 {
+        if summary.uncertain > 0 {
             toasts.show(text: L("captureRoutingDeliveryUncertain"), tone: .warning)
-            return nil
+            if summary.failures == 0 { return nil }
         }
         let device = target.name
         if summary.failures == 0 {
@@ -98,7 +97,7 @@ enum Dispatcher {
                 "downloadToPartial",
                 ["ok": summary.successes, "failed": summary.failures, "device": device]
             )
-            toasts.show(text: partial, tone: .warning)
+            if summary.uncertain == 0 { toasts.show(text: partial, tone: .warning) }
             FluxHaptic.warning.play()
             return partial + "\n" + reason
         }
@@ -181,7 +180,7 @@ final class DispatchModel {
         }
         let summary = await Dispatcher.run(items, to: target, saveDir: dir, agent: container.agent) { done = $0 }
         guard let failure = Dispatcher.announce(summary, target: target, toasts: container.toasts) else { return true }
-        // 只保留失败的链接，成功的不会被重复下发。
+        // 只保留确定失败的链接，成功或无法确认的投递均不重发。
         urlText = summary.failedEntries.map { $0.toText() }.joined(separator: "\n")
         self.failure = failure
         return false

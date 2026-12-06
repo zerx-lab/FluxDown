@@ -204,7 +204,7 @@ async function sendBatch(
         referrer: item.referrer || "",
         filename: item.filename,
         cookies: cookieString,
-        headers: withBrowserUserAgent(withRuleHeaders(item.url, item.referrer || "", extraHeaders)),
+        ...withBrowserUserAgent(withRuleHeaders(item.url, item.referrer || "", extraHeaders)),
         fileSize: item.fileSize,
         mimeType: item.mimeType,
         saveDir: await resolveSaveDir({ url: item.url, referrer: item.referrer, pageHost }),

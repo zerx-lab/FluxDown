@@ -384,28 +384,58 @@ impl CloudClient {
         epoch: RequestEpoch,
         timeout: Option<Duration>,
     ) -> Result<R, CloudError> {
-        let attempted = self.fresh_access_token(epoch).await?;
+        self.authenticated_with_delivery(method, path, body, epoch, timeout)
+            .await
+            .map_err(CloudRequestFailure::into_error)
+    }
+
+    pub(crate) async fn authenticated_with_delivery<R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<RequestBody>,
+        epoch: RequestEpoch,
+        timeout: Option<Duration>,
+    ) -> Result<R, CloudRequestFailure> {
+        use CloudRequestFailure::{NotDelivered, Uncertain};
+        let attempted = self.fresh_access_token(epoch).await.map_err(NotDelivered)?;
         let response = self
-            .send_body_once(
-                method.clone(),
-                path,
-                body.clone(),
-                Some(&attempted),
-                timeout,
-            )
+            .send_body_once(method.clone(), path, body.clone(), Some(&attempted), timeout)
             .await?;
-        if response.status() != StatusCode::UNAUTHORIZED {
-            let result = decode(response).await;
-            drop(self.lock_epoch(epoch).await?);
-            return result;
-        }
-        let replay_token = self.refreshed_access_token(&attempted, epoch).await?;
-        drop(self.lock_epoch(epoch).await?);
-        let replay = self
-            .send_body_once(method, path, body, Some(&replay_token), timeout)
-            .await?;
-        let result = decode(replay).await;
-        drop(self.lock_epoch(epoch).await?);
+        let response = if response.status() == StatusCode::UNAUTHORIZED {
+            let replay_token = self
+                .refreshed_access_token(&attempted, epoch)
+                .await
+                .map_err(NotDelivered)?;
+            drop(self.lock_epoch(epoch).await.map_err(NotDelivered)?);
+            self.send_body_once(method, path, body, Some(&replay_token), timeout)
+                .await?
+        } else {
+            response
+        };
+        let status = response.status();
+        // Only explicit rejections mean the mutation did not happen. A timeout,
+        // proxy failure, or invalid success receipt leaves delivery unverified.
+        let classify = if matches!(
+            status,
+            StatusCode::BAD_REQUEST
+                | StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::NOT_FOUND
+                | StatusCode::METHOD_NOT_ALLOWED
+                | StatusCode::CONFLICT
+                | StatusCode::GONE
+                | StatusCode::PAYLOAD_TOO_LARGE
+                | StatusCode::UNSUPPORTED_MEDIA_TYPE
+                | StatusCode::UNPROCESSABLE_ENTITY
+                | StatusCode::TOO_MANY_REQUESTS
+        ) {
+            NotDelivered
+        } else {
+            Uncertain
+        };
+        let result = decode(response).await.map_err(classify);
+        drop(self.lock_epoch(epoch).await.map_err(classify)?);
         result
     }
 
@@ -1148,6 +1178,7 @@ impl CloudClient {
     ) -> Result<reqwest::Response, CloudError> {
         self.send_body_once(method, path, body.map(RequestBody::Json), bearer, None)
             .await
+            .map_err(CloudRequestFailure::into_error)
     }
 
     async fn send_body_once(
@@ -1157,13 +1188,17 @@ impl CloudClient {
         body: Option<RequestBody>,
         bearer: Option<&str>,
         timeout: Option<Duration>,
-    ) -> Result<reqwest::Response, CloudError> {
+    ) -> Result<reqwest::Response, CloudRequestFailure> {
         let (device_id, device_name, platform) = self.device_identity().await;
         let client = self
             .http
             .get()
             .await
-            .map_err(|error| CloudError::local(format!("cloud HTTP client: {error:#}")))?;
+            .map_err(|error| {
+                CloudRequestFailure::NotDelivered(CloudError::local(format!(
+                    "cloud HTTP client: {error:#}"
+                )))
+            })?;
         let mut request = client
             .request(method, format!("{}{}", self.current_base_url(), path))
             .header("X-FluxDown-Device-Id", device_id)
@@ -1192,7 +1227,14 @@ impl CloudClient {
         let response = request
             .send()
             .await
-            .map_err(|error| CloudError::network(error_chain(&error)))?;
+            .map_err(|error| {
+                let failure = CloudError::network(error_chain(&error));
+                if error.is_connect() || error.is_builder() {
+                    CloudRequestFailure::NotDelivered(failure)
+                } else {
+                    CloudRequestFailure::Uncertain(failure)
+                }
+            })?;
         self.observe_server_clock(&response, sent_at, unix_ms());
         Ok(response)
     }
@@ -1467,6 +1509,19 @@ fn same_account_view(
         && a.entitlements == b.entitlements
         && a.current_plan == b.current_plan
         && a.active_subscription == b.active_subscription
+}
+
+pub(crate) enum CloudRequestFailure {
+    NotDelivered(CloudError),
+    Uncertain(CloudError),
+}
+
+impl CloudRequestFailure {
+    fn into_error(self) -> CloudError {
+        match self {
+            Self::NotDelivered(error) | Self::Uncertain(error) => error,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

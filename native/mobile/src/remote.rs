@@ -13,10 +13,12 @@ use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use fluxdown_protocol::method::{SERVICE_EVENT, SYSTEM_PING};
+use fluxdown_protocol::method::{
+    AGENT_LINK_DISPATCH, AGENT_REMOTE_DISPATCH, SERVICE_EVENT, SYSTEM_PING,
+};
 use fluxdown_protocol::{
-    CLOSE_REASON_SERVICE_QUIT, EventFrame, RequestId, RpcErrorObject, RpcRequest, RpcResponse,
-    ServiceHello,
+    ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, ErrorReason, EventFrame, INTERNAL_ERROR_CODE,
+    RequestId, RpcErrorData, RpcErrorObject, RpcRequest, RpcResponse, ServiceHello,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -247,7 +249,7 @@ impl PendingMap {
             .remove(id)
     }
 
-    /// 连接结束：丢弃全部等待者，它们收到 `Closed` 后报告传输错误。
+    /// End the outstanding calls; an enqueued dispatch may already have reached the host.
     fn fail_all(&self) {
         self.inner
             .lock()
@@ -275,8 +277,22 @@ struct RemoteCaller {
     next_id: AtomicI64,
 }
 
+fn is_dispatch(method: &str) -> bool {
+    matches!(method, AGENT_LINK_DISPATCH | AGENT_REMOTE_DISPATCH)
+}
+
+fn uncertain_dispatch(message: String) -> FluxError {
+    RpcErrorObject::application(
+        message,
+        RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
+            .with_reason(ErrorReason::DispatchDeliveryUncertain),
+    )
+    .into()
+}
+
 impl RemoteCaller {
     async fn round_trip(&self, request: RpcRequest) -> Result<RpcResponse, FluxError> {
+        let dispatch = is_dispatch(&request.method);
         let text = serde_json::to_string(&request)
             .map_err(|error| FluxError::internal(format!("encode request failed: {error}")))?;
         let (tx, rx) = oneshot::channel();
@@ -289,8 +305,13 @@ impl RemoteCaller {
             .send(text)
             .await
             .map_err(|_| FluxError::transport("connection closed"))?;
-        rx.await
-            .map_err(|_| FluxError::transport("connection closed"))
+        rx.await.map_err(|_| {
+            if dispatch {
+                uncertain_dispatch("connection closed before the dispatch receipt".to_owned())
+            } else {
+                FluxError::transport("connection closed")
+            }
+        })
     }
 }
 
@@ -300,6 +321,15 @@ impl Caller for RemoteCaller {
         let id = RequestId::Integer(self.next_id.fetch_add(1, Ordering::Relaxed));
         match self.round_trip(RpcRequest::new(id, method, params)).await? {
             RpcResponse::Success(success) => Ok(success.result),
+            RpcResponse::Failure(failure)
+                if is_dispatch(method)
+                    && failure.error.data.as_ref().map_or(
+                        failure.error.code == INTERNAL_ERROR_CODE,
+                        RpcErrorData::is_ambiguous_legacy_dispatch_failure,
+                    ) =>
+            {
+                Err(uncertain_dispatch(failure.error.message))
+            }
             RpcResponse::Failure(failure) => Err(failure.error.into()),
         }
     }
@@ -428,6 +458,8 @@ async fn io_loop(
         }
     };
 
+    // Reject new sends before clearing the waiters for requests already enqueued.
+    drop(out_rx);
     pending.fail_all();
     // 尽力发送关闭帧；连接多半已断，失败无需处理。
     if let Err(error) = socket.close(None).await {
@@ -473,7 +505,78 @@ fn dispatch(
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_endpoint;
+    use super::*;
+
+    #[tokio::test]
+    async fn dispatch_disconnect_before_queueing_is_not_a_lost_receipt() {
+        let (out, mut receiver) = mpsc::channel(1);
+        let caller = RemoteCaller {
+            out,
+            pending: Arc::new(PendingMap::default()),
+            next_id: AtomicI64::new(1),
+        };
+        let dispatch = caller.call(AGENT_LINK_DISPATCH, None);
+        let lose_receipt = async {
+            assert!(receiver.recv().await.is_some());
+            caller.pending.fail_all();
+        };
+        let (after_queueing, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(dispatch, lose_receipt)
+        })
+        .await
+        .expect("dispatch was enqueued");
+        assert!(matches!(
+            after_queueing,
+            Err(FluxError::Rpc { reason: Some(reason), retryable: false, .. })
+                if reason == "dispatchDeliveryUncertain"
+        ));
+
+        drop(receiver);
+        assert!(matches!(
+            caller.call(AGENT_LINK_DISPATCH, None).await,
+            Err(FluxError::Transport { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn legacy_generic_dispatch_failures_do_not_invite_replay() {
+        let (out, mut receiver) = mpsc::channel(1);
+        let caller = RemoteCaller {
+            out,
+            pending: Arc::new(PendingMap::default()),
+            next_id: AtomicI64::new(1),
+        };
+        for (reason, expected) in [
+            (None, "dispatchDeliveryUncertain"),
+            (Some(ErrorReason::DispatchNotDelivered), "dispatchNotDelivered"),
+        ] {
+            let dispatch = caller.call(AGENT_REMOTE_DISPATCH, None);
+            let respond = async {
+                let text = receiver.recv().await.expect("dispatch request");
+                let request: RpcRequest = serde_json::from_str(&text).expect("RPC request");
+                let mut data = RpcErrorData::new(ApplicationErrorCode::Unavailable, false);
+                data.reason = reason;
+                caller
+                    .pending
+                    .take(&request.id)
+                    .expect("pending dispatch")
+                    .send(RpcResponse::failure(
+                        request.id,
+                        RpcErrorObject::application("failed", data),
+                    ))
+                    .expect("dispatch reply");
+            };
+            let (reply, ()) = timeout(Duration::from_secs(2), async {
+                tokio::join!(dispatch, respond)
+            })
+            .await
+            .expect("dispatch RPC completed");
+            assert!(matches!(
+                reply,
+                Err(FluxError::Rpc { reason: Some(reason), .. }) if reason == expected
+            ));
+        }
+    }
 
     fn norm(input: &str) -> String {
         normalize_endpoint(input).expect("valid endpoint")

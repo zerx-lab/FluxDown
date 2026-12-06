@@ -961,7 +961,7 @@ private struct NewDownloadContent: View {
         let agent = container.agent
         let toasts = container.toasts
         Task {
-            let summary = await Dispatcher.run(items, to: target, saveDir: saveDir, agent: agent, preserveUncertainty: form.capture != nil) { done in
+            let summary = await Dispatcher.run(items, to: target, saveDir: saveDir, agent: agent) { done in
                 dispatchProgress = (done, items.count)
             }
             dispatchProgress = nil

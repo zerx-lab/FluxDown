@@ -822,7 +822,11 @@ impl GatewayService {
             method::AGENT_REMOTE_DISPATCH => {
                 let params =
                     parse_params::<fluxdown_protocol::RemoteDispatchParams>(request.params)?;
-                remote_value(self.remote.dispatch(params).await)
+                self.remote
+                    .dispatch(params)
+                    .await
+                    .map_err(|error| error.into_rpc_error().confirm_dispatch_rejection())
+                    .and_then(to_value)
             }
             method::AGENT_REMOTE_COMMAND => {
                 let params =
@@ -1698,6 +1702,7 @@ impl GatewayService {
             referrer: String::new(),
             cookies: String::new(),
             headers: None,
+            browser_user_agent_fallback: false,
             file_size: None,
             mime_type: None,
             method: None,

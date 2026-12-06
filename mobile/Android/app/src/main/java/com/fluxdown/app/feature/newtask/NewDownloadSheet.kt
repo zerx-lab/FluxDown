@@ -348,7 +348,6 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
         container.appScope.launch {
             val summary = Dispatcher.run(items, target, saveDir, session,
                 isSessionCurrent = { container.session === session && container.host.value.id == draftHostId },
-                preserveUncertainty = form.hasRoutedEntries,
             ) { done ->
                 form.dispatchProgress = done to items.size
             }
@@ -363,7 +362,7 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
                 }
                 else -> {
                     haptics.reject()
-                    if (outcome.partial) outcome.toast?.let { overlays.toast(it, FluxToastKind.Warn) }
+                    outcome.toast?.let { overlays.toast(it, FluxToastKind.Warn) }
                     form.retain(summary.failedEntries)
                     form.dispatchFailure = outcome.failure
                 }

@@ -1,7 +1,9 @@
 package com.fluxdown.app.feature.newtask
 
 import com.fluxdown.core.capture.ExternalDownload
+import com.fluxdown.core.capture.ExternalIntake
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -56,5 +58,18 @@ class NewDownloadStateFilenameTest {
         val expected = listOf("one-custom.zip", "two-custom.zip")
         assertEquals(expected, form.buildRequests(false, "", "").map { it.fileName })
         assertEquals(expected, form.dispatchItems().map { it.fileName })
+    }
+
+    @Test fun lossyCaptureCanBeConfirmedLocallyWithoutEnablingRemoteDispatch() {
+        val form = form("")
+        val request = ExternalIntake.fromView(
+            "fluxdown://download?url=https://x.test/a.zip&filename=capture.zip&cookies=sid%3Dfirst&cookies=sid%3Dsecond",
+        )!!
+        form.addExternal(request)
+        assertFalse(form.remoteContextSupported())
+        val local = form.buildRequests(false, "", "").single()
+        assertEquals("https://x.test/a.zip", local.url)
+        assertEquals("capture.zip", local.fileName)
+        assertEquals("sid=first", local.cookies)
     }
 }

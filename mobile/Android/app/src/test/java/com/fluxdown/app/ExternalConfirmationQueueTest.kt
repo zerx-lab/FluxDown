@@ -1,6 +1,7 @@
 package com.fluxdown.app
 
 import com.fluxdown.core.capture.ExternalDownload
+import com.fluxdown.core.capture.ExternalIntake
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -53,5 +54,18 @@ class ExternalConfirmationQueueTest {
         finishExit()
         assertNull(current)
         assertEquals(1, windowCloses)
+    }
+
+    @Test fun lossyCaptureOfTheSameUrlKeepsItsOwnConfirmation() {
+        val queue = ExternalConfirmationQueue()
+        val first = ExternalDownload("https://x.test/archive.zip")
+        val incoming = ExternalConfirmation(ExternalIntake.fromView(
+            "fluxdown://download?url=https://x.test/archive.zip&cookies=sid%3Dfirst&cookies=sid%3Dsecond",
+        )!!)
+        assertNull(queue.offer(first, incoming))
+        queue.beginClosing()
+        val next = queue.afterClosing()
+        assertEquals(first.url, next?.request?.url)
+        assertEquals("sid=first", next?.request?.cookies)
     }
 }

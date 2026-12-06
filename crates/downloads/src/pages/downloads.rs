@@ -44,8 +44,8 @@ use crate::{
     pages::task_detail::TaskDetailView,
     strings::{DownloadStrings, error_text},
     submission::{
-        CancelToken, NewDownloadSubmission, SubmissionHooks, SubmissionProgress, SubmitNotice,
-        run_submission,
+        CancelToken, NewDownloadSubmission, SubmissionHooks, SubmissionProgress, SubmissionReport,
+        SubmitNotice, run_submission,
     },
 };
 use fluxdown_ui_components::toast;
@@ -642,9 +642,10 @@ impl DownloadView {
         &mut self,
         submission: NewDownloadSubmission,
         cx: &mut Context<Self>,
-    ) -> gpui::Task<SubmitNotice> {
+    ) -> gpui::Task<(SubmitNotice, SubmissionReport)> {
         let starts_immediately = submission.starts_immediately();
         let port = Arc::clone(&self.port);
+        let translator = self.translator.clone();
         let on_user_started = self.host.on_user_started.clone();
         let timer = cx.background_executor().clone();
         let cancel = CancelToken::default();
@@ -688,22 +689,17 @@ impl DownloadView {
             {
                 cx.update(|cx| hook(UserStartIntent::Created(task_id.clone()), cx));
             }
-            let fallback = SubmitNotice {
-                ok: !report.failed(),
-                message: String::new(),
-            };
-            this.update(cx, |this, cx| {
+            let notice = cx.update(|cx| report.notice(translator.read(cx)));
+            let _ = this.update(cx, |this, cx| {
                 if let Some(id) = job {
                     this.imports.retain(|import| import.id != id);
                 }
-                let notice = report.notice(this.translator.read(cx));
                 this.last_error = report
                     .failed()
                     .then(|| SharedString::from(notice.message.clone()));
                 cx.notify();
-                notice
-            })
-            .unwrap_or(fallback)
+            });
+            (notice, report)
         })
     }
 

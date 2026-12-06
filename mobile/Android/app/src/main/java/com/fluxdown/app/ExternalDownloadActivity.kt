@@ -229,10 +229,10 @@ class ExternalDownloadActivity : ComponentActivity() {
         val rule = CaptureDeviceRules.targetId(prefs.string(CaptureDeviceRules.PREFERENCE_KEY, ""), request)
         if (rule != null) {
             val routedRequest = request.copy(routingTargetId = rule)
-            val target = rule.takeIf { CaptureDeviceRules.canDispatch(request) }
-                ?.let { CaptureDeviceRules.target(it, state) }
+            val portable = CaptureDeviceRules.canDispatch(request)
+            val target = rule.takeIf { portable }?.let { CaptureDeviceRules.target(it, state) }
             if (target == null) {
-                val message = if (CaptureDeviceRules.canDispatch(request)) R.string.captureRoutingTargetUnavailable
+                val message = if (portable) R.string.captureRoutingTargetUnavailable
                     else R.string.captureRoutingContextRequired
                 android.widget.Toast.makeText(this, getString(message), android.widget.Toast.LENGTH_LONG).show()
             }
@@ -244,7 +244,6 @@ class ExternalDownloadActivity : ComponentActivity() {
                     listOf(DispatchItem(UrlEntry(request.url), request.fileName.takeIf(String::isNotBlank))),
                     target, null, session,
                     { container.session === session && container.host.value == host },
-                    preserveUncertainty = true,
                 ) {}
                 if (summary.failures > 0 && container.session === session && container.host.value == host) {
                     val current = navigator.sheet as? SheetRoute.NewDownload
@@ -264,6 +263,9 @@ class ExternalDownloadActivity : ComponentActivity() {
                 ExternalConfirmation(routedRequest, targetId = rule.takeIf { target != null }, routed = true),
                 current?.external?.routingTargetId != null)?.let(::showConfirmation)
             return
+        }
+        if (request.hasUnusableRoutingContext) {
+            android.widget.Toast.makeText(this, getString(R.string.captureRoutingContextRequired), android.widget.Toast.LENGTH_LONG).show()
         }
         val local = host is HostRef.Local
         val explicitDir = request.saveDir
@@ -388,9 +390,11 @@ internal class ExternalConfirmationQueue {
 
     fun offer(current: ExternalDownload?, incoming: ExternalConfirmation, currentRouted: Boolean = false): ExternalConfirmation? {
         val request = incoming.request
+        // 不把需要独立复核的上下文与已打开的同链接表单合并。
         if (closing || pending.isNotEmpty() ||
             (current != null && (currentRouted || incoming.routed || current.saveDir != null || current.autoStart == true ||
-                request.saveDir != null || request.autoStart == true))
+                request.saveDir != null || request.autoStart == true ||
+                current.hasUnusableRoutingContext || request.hasUnusableRoutingContext))
         ) {
             pending.addLast(incoming)
             return null

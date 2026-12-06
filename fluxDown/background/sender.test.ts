@@ -102,6 +102,22 @@ describe("sendToFluxDown 自动拦截去重接线", () => {
   });
 });
 
+test("synthetic UA keeps the legacy header, but captured UA cannot be dropped for routing", async () => {
+  await sendToFluxDown({ url });
+  requestHeaderCache.set(url, {
+    cookies: "",
+    headers: { "uSeR-aGeNt": navigator.userAgent },
+    ts: Date.now(),
+    navigationPreload: false,
+  });
+  await sendToFluxDown({ url });
+
+  expect(dispatched[0].headers).toEqual({ "User-Agent": navigator.userAgent });
+  expect(dispatched[0].browserUserAgentFallback).toBe(true);
+  expect(dispatched[1].headers).toEqual({ "uSeR-aGeNt": navigator.userAgent });
+  expect(dispatched[1].browserUserAgentFallback).toBeUndefined();
+});
+
 test("request header cache prefers the exact URL and restricts cross-origin fallback", async () => {
   const cacheHeaders = (key: string, token: string) =>
     requestHeaderCache.set(key, {

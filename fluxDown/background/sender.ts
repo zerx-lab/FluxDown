@@ -198,9 +198,6 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   // 策略 4：request 阶段 headers 规则为该 CDN 声明的请求头（Referer / Origin 等）。
   extraHeaders = withRuleHeaders(url, referrer || "", extraHeaders);
 
-  // #610：所有下载路径统一兜底补上浏览器真实 UA。
-  extraHeaders = withBrowserUserAgent(extraHeaders) ?? extraHeaders;
-
   // 反查浏览器原始 method 与 body —— 修复 form-POST 触发的下载（uupdump 等）。
   // 只认下载 URL 自身的记录：307/308 跳转已由 onBeforeRedirect 把事务带到目标
   // URL；301/302/303 后浏览器改发 GET，跳转前的 POST 不属于这次下载。
@@ -215,7 +212,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     filename: filename || "",
     referrer: referrer || "",
     cookies: cookieString,
-    headers: Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
+    ...withBrowserUserAgent(extraHeaders),
     fileSize,
     mimeType,
     method: reqRecord.method,

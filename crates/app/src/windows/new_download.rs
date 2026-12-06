@@ -3,7 +3,7 @@
 //! 外部捕获不单独开确认弹窗：待确认队列里新出现的事务追加进同一个新建下载表单（没有就开
 //! 一个，无主窗口时也可以）。提交时普通链接经主窗口下载页建任务（无主窗口时直接走 agent
 //! 端口），捕获条目经 `agent.capture.resolve` 确认；表单释放时未确认的捕获一并忽略。
-//! 成功后关窗并在主窗口 toast。
+//! 常规提交后关窗；规则捕获仅在确认未送达时原样留在表单中，供用户重新选择或提交。
 
 use std::{collections::HashSet, rc::Rc, sync::Arc};
 
@@ -530,8 +530,8 @@ fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<Pendin
             let submit_port = Arc::clone(&port);
             let offline_port = Arc::clone(&port);
             let on_submit = Rc::new(
-                move |submission, _window: &mut gpui::Window, cx: &mut App| {
-                    submit(submission, &submit_port, cx);
+                move |submission, window: &mut gpui::Window, cx: &mut App| {
+                    submit(submission, &submit_port, window, cx);
                 },
             );
             let form_port: Arc<dyn DownloadsPort> = port.clone();
@@ -677,7 +677,18 @@ fn submit_offline(items: Vec<OfflineItem>, port: &AgentDownloadsPort, cx: &mut A
 /// 执行提交：有主窗口时经下载页（失败进横幅），否则直接走 agent 端口；完成后在主窗口
 /// toast（成功 / 失败 / 下发汇总文案由下载能力按 `reason` 生成）。界面退出前等提交送达
 ///（外部捕获拉起的界面没有主窗口，关表单即最后一个窗口）。
-fn submit(submission: NewDownloadSubmission, port: &Arc<AgentDownloadsPort>, cx: &mut App) {
+fn submit(
+    submission: NewDownloadSubmission,
+    port: &Arc<AgentDownloadsPort>,
+    window: &mut gpui::Window,
+    cx: &mut App,
+) {
+    let routed_form = submission.has_routed_captures().then(|| {
+        (
+            window.window_handle(),
+            cx.global::<CaptureDispatch>().form.clone(),
+        )
+    });
     let mut main = Desktop::global(cx)
         .main_downloads
         .as_ref()
@@ -717,17 +728,53 @@ fn submit(submission: NewDownloadSubmission, port: &Arc<AgentDownloadsPort>, cx:
                         );
                     });
                 }
-                cx.update(|cx| report.notice(translator.read(cx)))
+                let notice = cx.update(|cx| report.notice(translator.read(cx)));
+                (notice, report)
             })
         }
     };
     let task = cx.spawn(async move |cx| {
-        let SubmitNotice { ok, message } = notice.await;
-        // 全部新建成功不提示：任务已在列表中，toast 只会遮挡列表顶部（#884）。
-        if ok && message.is_empty() {
-            return;
-        }
+        let (notice, report) = notice.await;
         cx.update(|cx| {
+            if let Some((handle, form)) = routed_form {
+                let refused = report.refused_routed_captures();
+                let active = form.and_then(|form| form.upgrade()).and_then(|form| {
+                    handle
+                        .update(cx, |_, window, cx| {
+                            let retained = form.update(cx, |form, cx| {
+                                form.finish_routed_remote(refused, window, cx)
+                            });
+                            if retained {
+                                show_submit_notice(&notice, window, cx);
+                            }
+                            retained
+                        })
+                        .ok()
+                });
+                if active == Some(true) {
+                    return;
+                }
+                // The original form was closed during dispatch. Only proven non-delivery
+                // can return its handed transaction to the normal pending-capture flow.
+                if active.is_none() && !refused.is_empty() {
+                    let dispatch = cx.global_mut::<CaptureDispatch>();
+                    for id in refused {
+                        dispatch.handed.remove(id);
+                    }
+                    let pending = Desktop::global(cx)
+                        .session
+                        .read(cx)
+                        .agent_snapshot()
+                        .map(|snapshot| snapshot.pending_captures.clone())
+                        .unwrap_or_default();
+                    sync_captures(cx, &pending);
+                }
+            }
+            // 全部新建成功不提示：任务已在列表中，toast 只会遮挡列表顶部（#884）。
+            if notice.ok && notice.message.is_empty() {
+                return;
+            }
+            let ok = notice.ok;
             let main = match WindowRegistry::handle(cx, &WindowKey::Main) {
                 Some(main) => main,
                 // 成功时静默结束；失败则打开主窗口承载错误提示，否则用户无从得知。
@@ -740,27 +787,32 @@ fn submit(submission: NewDownloadSubmission, port: &Arc<AgentDownloadsPort>, cx:
                     main
                 }
             };
-            let message = if message.is_empty() {
-                translator
-                    .read(cx)
-                    .text("localServiceActionFailed")
-                    .to_owned()
-            } else {
-                message
-            };
-            let notification = if ok {
-                toast::plain(message)
-            } else {
-                toast::error(message)
-            };
             if let Err(error) = main.update(cx, |_, window, cx| {
-                window.push_notification(notification, cx)
+                show_submit_notice(&notice, window, cx);
             }) {
                 log::debug!("view or window released before lifecycle update: {error:#}");
             }
         });
     });
     lifecycle::keep_alive(cx, task).detach();
+}
+
+fn show_submit_notice(notice: &SubmitNotice, window: &mut gpui::Window, cx: &mut App) {
+    let message = if notice.message.is_empty() {
+        Desktop::global(cx)
+            .translator
+            .read(cx)
+            .text("localServiceActionFailed")
+            .to_owned()
+    } else {
+        notice.message.clone()
+    };
+    let notification = if notice.ok {
+        toast::plain(message)
+    } else {
+        toast::error(message)
+    };
+    window.push_notification(notification, cx);
 }
 
 #[cfg(test)]

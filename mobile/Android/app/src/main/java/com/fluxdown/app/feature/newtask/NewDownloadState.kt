@@ -143,9 +143,6 @@ internal class NewDownloadState(
     val hasInferredTarget: Boolean
         get() = inferredCapture?.let { (url, id) -> targetId == id && entries.any { it.url == url } } == true
 
-    val hasRoutedEntries: Boolean
-        get() = entries.any { external[it.url]?.routingTargetId != null }
-
     fun chooseTarget(id: String?) {
         inferredCapture = null
         targetId = id
@@ -212,10 +209,8 @@ internal class NewDownloadState(
 
     fun remoteContextSupported(): Boolean = entries.all { entry ->
         external[entry.url]?.let { request ->
-            if (request.routingTargetId != null &&
-                (request.url.startsWith("http://", true) || request.url.startsWith("https://", true))) {
-                CaptureDeviceRules.canDispatch(request)
-            } else true
+            !request.hasUnusableRoutingContext &&
+                (request.routingTargetId == null || CaptureDeviceRules.canDispatch(request))
         } != false && (!hasInferredTarget || entry.url == inferredCapture?.first)
     }
 

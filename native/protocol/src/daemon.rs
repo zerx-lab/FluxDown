@@ -1874,6 +1874,10 @@ pub struct DownloadRequest {
     /// 由下载引擎在发起请求时附加到请求头中。
     #[serde(default)]
     pub headers: Option<HashMap<String, String>>,
+    /// `headers` 中的 User-Agent 由扩展兜底补充，而非捕获或显式设置。
+    /// 保留请求头供本机和旧版宿主使用；仅 URL 的设备投递可忽略此兜底值。
+    #[serde(rename = "browserUserAgentFallback", default, skip_serializing_if = "is_false")]
+    pub browser_user_agent_fallback: bool,
     /// 文件大小提示（字节）。
     ///   - `>0` = 已知大小，跳过 probe
     ///   - `-1` = 大小未知但确认是下载资源（webRequest 嗅探），跳过 probe

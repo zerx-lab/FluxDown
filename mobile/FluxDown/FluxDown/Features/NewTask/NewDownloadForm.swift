@@ -102,7 +102,8 @@ final class NewDownloadForm {
     var captureTargetEdited = false
 
     var captureUnreadableContext: Bool {
-        capture?.unsupported == true && entries.contains { $0.url == capture?.link }
+        guard let capture, capture.requiresContextReview else { return false }
+        return entries.contains { $0.url == capture.link }
     }
 
     var inferredCaptureTarget: Bool {

@@ -412,6 +412,18 @@ fn push_entry_text(text: &mut String, entry: &UrlEntry) {
     }
 }
 
+/// Reserialize the part of a submitted draft that still needs attention.
+pub(crate) fn entries_text<'a>(entries: impl IntoIterator<Item = &'a UrlEntry>) -> String {
+    let mut text = String::new();
+    for entry in entries {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        push_entry_text(&mut text, entry);
+    }
+    text
+}
+
 /// 追加外部条目并记住新加入的潜在模板：已有文本原样保留，重复 URL 跳过。
 pub(crate) fn append_entries(
     existing_text: &str,

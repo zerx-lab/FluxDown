@@ -350,7 +350,7 @@ impl NewDownloadView {
 
 #[cfg(test)]
 mod tests {
-    use std::{rc::Rc, sync::Arc};
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
 
     use fluxdown_protocol::{
         ApplicationErrorCode, CategoryRouteDto, CategoryRuleDto, LinkProbeResult, LinkProbeVerdict,
@@ -360,10 +360,12 @@ mod tests {
     use gpui::{App, AppContext as _, Context, TestApp, TestAppWindow, Window};
     use gpui_component::input::InputEvent;
 
+    use super::super::{DeviceEntry, DeviceKind, DispatchTarget, NewDownloadSubmit};
     use super::{NewDownloadView, ProbeInfo, ProbePlan, ProbeStatus, probe_plan, status_from};
     use crate::{
         controller::{DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture},
         model::new_download::{UrlEntry, build_requests},
+        submission::NewDownloadSubmission,
     };
 
     fn entry(url: &str) -> UrlEntry {
@@ -427,6 +429,13 @@ mod tests {
     }
 
     fn with_download_view(check: impl FnOnce(&mut TestAppWindow<NewDownloadView>)) {
+        with_download_submit(Rc::new(|_, _, _| {}), check);
+    }
+
+    fn with_download_submit(
+        submit: NewDownloadSubmit,
+        check: impl FnOnce(&mut TestAppWindow<NewDownloadView>),
+    ) {
         let mut app = TestApp::new();
         let translator = app.update(|cx| {
             gpui_component::init(cx);
@@ -439,7 +448,7 @@ mod tests {
                 translator,
                 Default::default(),
                 Arc::new(Offline),
-                Rc::new(|_, _, _| {}),
+                submit,
                 |_| None,
                 window,
                 cx,
@@ -475,6 +484,66 @@ mod tests {
                 assert!(view.inferred_capture_target.is_none());
             });
         });
+    }
+
+    #[test]
+    fn routed_refusal_keeps_exact_capture_and_draft_without_replaying_lost_delivery() {
+        let submissions = Rc::new(RefCell::new(Vec::new()));
+        let output = submissions.clone();
+        with_download_submit(
+            Rc::new(move |submission, _, _| output.borrow_mut().push(submission)),
+            |win| {
+                win.update(|view, window, cx| {
+                    let entry = DeviceEntry {
+                        id: "phone".to_owned(),
+                        kind: DeviceKind::Cloud,
+                        link_fingerprint: None,
+                        link_online: None,
+                        label: "Phone".to_owned(),
+                        online: Some(true),
+                        default_save_dir: None,
+                        path_style: None,
+                    };
+                    view.set_targets(vec![entry], window, cx);
+                    let mut lost = capture(URL, "", 0);
+                    lost.suggested_target = Some("cloud:phone".to_owned());
+                    let mut refused = capture("https://example.com/retry.zip", "chosen.zip", 0);
+                    refused.transaction_id = "refused".to_owned();
+                    refused.suggested_target.clone_from(&lost.suggested_target);
+                    view.add_captures(vec![lost, refused], window, cx);
+                    view.remote_save_dir.update(cx, |input, cx| {
+                        input.set_value("/chosen/folder", window, cx);
+                    });
+                    assert!(view.can_submit(cx));
+                    view.submit(false, None, window, cx);
+                    assert!(!view.can_submit(cx), "routed submission must not overlap");
+
+                    // The last pending snapshot still contains both transactions.
+                    // Only the refusal receipt proves a second attempt is safe.
+                    assert!(view.finish_routed_remote(&["refused".into()], window, cx));
+                    assert_eq!(view.target, DispatchTarget::Cloud("phone".to_owned()));
+                    assert!(view.can_submit(cx));
+                    view.submit(false, None, window, cx);
+                });
+            },
+        );
+        let submissions = submissions.borrow();
+        let [NewDownloadSubmission::Remote(first), NewDownloadSubmission::Remote(retry)] =
+            submissions.as_slice()
+        else {
+            panic!("expected the initial and retried remote submissions");
+        };
+        assert_eq!(first.items.len(), 2);
+        let [retry_item] = retry.items.as_slice() else {
+            panic!("the unresolved delivery must not be dispatched again");
+        };
+        assert_eq!(retry_item.url, "https://example.com/retry.zip");
+        assert_eq!(retry_item.file_name.as_deref(), Some("chosen.zip"));
+        assert_eq!(
+            retry_item.capture_route,
+            Some(("refused".into(), "cloud:phone".into()))
+        );
+        assert_eq!(retry.save_dir.as_deref(), Some("/chosen/folder"));
     }
 
     #[test]

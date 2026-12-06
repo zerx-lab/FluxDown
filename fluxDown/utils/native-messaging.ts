@@ -61,6 +61,8 @@ export interface DownloadRequest {
   referrer?: string;
   cookies?: string;
   headers?: Record<string, string>;
+  /** headers 里的 User-Agent 是扩展兜底补充的，不是捕获或显式设置的。 */
+  browserUserAgentFallback?: true;
   fileSize?: number;
   mimeType?: string;
   /**
@@ -110,6 +112,7 @@ export interface BatchDownloadItem {
   referrer?: string;
   cookies?: string;
   headers?: Record<string, string>;
+  browserUserAgentFallback?: true;
   fileSize?: number;
   mimeType?: string;
   method?: string;
@@ -280,6 +283,7 @@ function toBatchWireItem(item: BatchDownloadItem): Record<string, any> {
   if (item.headers && Object.keys(item.headers).length > 0) {
     wire.headers = item.headers;
   }
+  if (item.browserUserAgentFallback) wire.browserUserAgentFallback = true;
   if (item.fileSize != null) wire.fileSize = item.fileSize;
   if (item.mimeType) wire.mimeType = item.mimeType;
   if (item.method) wire.method = item.method;
@@ -340,6 +344,7 @@ async function nmhSendBatchDownloadLegacy(
         referrer: item.referrer || "",
         cookies: item.cookies,
         headers: item.headers,
+        browserUserAgentFallback: item.browserUserAgentFallback,
         fileSize: item.fileSize,
         mimeType: item.mimeType,
         method: item.method,

@@ -1,6 +1,6 @@
 use super::{CaptureError, CaptureOutcome, CaptureService};
 use fluxdown_protocol::{
-    AgentEvent, AgentSnapshot, ApplicationErrorCode, CreateTaskRequest, DownloadRequest,
+    AgentSnapshot, ApplicationErrorCode, CreateTaskRequest, DownloadRequest, ErrorReason,
     RemoteDispatchParams, RpcErrorData,
 };
 use serde_json::{Value, json};
@@ -11,6 +11,15 @@ pub(super) const RULES_PREF: &str = "download.capture_device_rules";
 pub(super) struct Dispatch {
     pub remote: Arc<crate::remote::RemoteTaskService>,
     pub link: Option<Arc<crate::link::LinkService>>,
+}
+
+pub(super) enum RoutedDelivery {
+    Accepted,
+    Uncertain,
+}
+
+fn not_delivered(error: RpcErrorData) -> CaptureError {
+    CaptureError::Daemon(error.with_reason(ErrorReason::DispatchNotDelivered))
 }
 
 fn http_url(raw: &str) -> Option<reqwest::Url> {
@@ -55,11 +64,19 @@ pub(super) fn target<'a>(rules: &'a str, request: &DownloadRequest) -> Option<&'
     })
 }
 
+pub(super) fn has_only_fallback_ua(request: &DownloadRequest) -> bool {
+    request.browser_user_agent_fallback
+        && request.headers.as_ref().is_some_and(|headers| {
+            headers.len() == 1 && headers.keys().any(|name| name.eq_ignore_ascii_case("user-agent"))
+        })
+}
+
 pub(super) fn portable(request: &DownloadRequest) -> bool {
     http_url(&request.url).is_some_and(|url| url.username().is_empty() && url.password().is_none())
         && request.cookies.trim().is_empty()
         && request.referrer.trim().is_empty()
-        && request.headers.as_ref().is_none_or(std::collections::HashMap::is_empty)
+        && (request.headers.as_ref().is_none_or(std::collections::HashMap::is_empty)
+            || has_only_fallback_ua(request))
         && request.method.as_deref().is_none_or(|method| method.eq_ignore_ascii_case("GET"))
         && request.body.is_none()
         && request.audio_url.as_deref().is_none_or(str::is_empty)
@@ -85,48 +102,58 @@ impl CaptureService {
         })
     }
 
-    /// Errors after handing a mutation to the baseline transport cannot safely invite
-    /// replay: the transport does not always distinguish rejection from lost receipts.
-    pub(super) async fn dispatch_routed(&self, target: &str, request: &DownloadRequest, file_name: &str, save_dir: Option<&str>) -> Result<Value, CaptureError> {
+    pub(super) async fn dispatch_routed(
+        &self,
+        target: &str,
+        request: &DownloadRequest,
+        file_name: &str,
+        save_dir: Option<&str>,
+    ) -> Result<RoutedDelivery, CaptureError> {
         if !portable(request) || !self.route_available(target) {
-            return Err(CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::Unavailable, false)));
+            return Err(not_delivered(RpcErrorData::new(
+                ApplicationErrorCode::Unavailable,
+                false,
+            )));
         }
-        let dispatch = self.dispatch.as_ref().expect("an available route has a dispatcher");
-        let name = if file_name.trim().is_empty() { request.filename.trim() } else { file_name.trim() };
-        let name = (!name.is_empty()).then_some(name);
-        let delivered = if let Some(id) = target.strip_prefix("link:") {
-            match dispatch.link.as_ref().expect("an available link route has a link service")
-                .dispatch(id, request.url.trim(), name, save_dir).await
-            {
-                Ok(_) => true,
-                Err(crate::link::LinkOpError::Invalid(_) | crate::link::LinkOpError::SaveDirUnavailable)
-                | Err(crate::link::LinkOpError::Link(
-                    fluxdown_link::LinkError::NotPaired | fluxdown_link::LinkError::PeerOutdated
-                    | fluxdown_link::LinkError::Unreachable | fluxdown_link::LinkError::Unavailable,
-                )) => return Err(CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::Unavailable, false))),
-                Err(_) => false,
-            }
+        let dispatch = self
+            .dispatch
+            .as_ref()
+            .expect("an available route has a dispatcher");
+        let name = if file_name.trim().is_empty() {
+            request.filename.trim()
         } else {
-            match dispatch.remote.dispatch(RemoteDispatchParams {
-                to_device: target["cloud:".len()..].to_owned(),
-                url: request.url.trim().to_owned(),
-                file_name: name.map(str::to_owned),
-                save_dir: save_dir.map(str::to_owned),
-            }).await {
-                Ok(_) => true,
-                Err(crate::remote::RemoteError::InvalidArgument { .. }) =>
-                    return Err(CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false))),
-                Err(crate::remote::RemoteError::Cloud(error))
-                    if !error.unreachable && error.status.is_some_and(|status| (400..500).contains(&status) && status != 408) =>
-                    return Err(CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::Unavailable, false))),
-                Err(_) => false,
-            }
+            file_name.trim()
         };
-        Ok(if delivered {
-            json!({"taskIds": [], "dispatchedCount": 1})
+        let name = (!name.is_empty()).then_some(name);
+        let result = if let Some(id) = target.strip_prefix("link:") {
+            dispatch
+                .link
+                .as_ref()
+                .expect("an available link route has a link service")
+                .dispatch(id, request.url.trim(), name, save_dir)
+                .await
+                .map(|_| ())
+                .map_err(|error| crate::link::rpc_error(&error, crate::link::ErrorContext::Peer))
         } else {
-            json!({"taskIds": [], "uncertainCount": 1})
-        })
+            dispatch
+                .remote
+                .dispatch(RemoteDispatchParams {
+                    to_device: target["cloud:".len()..].to_owned(),
+                    url: request.url.trim().to_owned(),
+                    file_name: name.map(str::to_owned),
+                    save_dir: save_dir.map(str::to_owned),
+                })
+                .await
+                .map(|_| ())
+                .map_err(crate::remote::RemoteError::into_rpc_error)
+        };
+        match result {
+            Ok(()) => Ok(RoutedDelivery::Accepted),
+            Err(data) if data.reason == Some(ErrorReason::DispatchDeliveryUncertain) => {
+                Ok(RoutedDelivery::Uncertain)
+            }
+            Err(data) => Err(not_delivered(data)),
+        }
     }
 }
 
@@ -148,12 +175,15 @@ impl CaptureService {
                 || form.method.is_some() || form.body.is_some() || form.audio_url.is_some()
                 || form.torrent_b64.is_some()
         }) {
-            return Err(invalid());
+            return Err(not_delivered(RpcErrorData::new(
+                ApplicationErrorCode::InvalidArgument,
+                false,
+            )));
         }
         let (request, claim) = {
             let mut pending = self.pending.lock().await;
             let transaction = pending.iter_mut()
-                .find(|tx| tx.public.transaction_id == transaction_id)
+                .find(|tx| tx.public.transaction_id == transaction_id && tx.is_visible())
                 .ok_or(CaptureError::NotFound)?;
             if (transaction.public.suggested_target.is_none() && transaction.public.routing_error.is_none())
                 || !portable(&transaction.request)
@@ -170,14 +200,12 @@ impl CaptureService {
             let _claim = claim;
             let name = form.as_ref().map_or("", |form| form.file_name.as_str());
             let dir = form.as_ref().map(|form| form.save_dir.trim()).filter(|dir| !dir.is_empty());
-            let receipt = service.dispatch_routed(&target, &request, name, dir).await?;
-            let uncertain = receipt.get("uncertainCount").is_some();
+            let delivery = service.dispatch_routed(&target, &request, name, dir).await?;
+            let uncertain = matches!(delivery, RoutedDelivery::Uncertain);
             let mut pending = service.pending.lock().await;
             pending.retain(|tx| tx.public.transaction_id != id);
             service.record_outcome(&id, if uncertain { CaptureOutcome::Uncertain } else { CaptureOutcome::Accepted });
-            service.events.publish(AgentEvent::PendingCapturesChanged(
-                pending.iter().map(|tx| tx.public.clone()).collect(),
-            ));
+            service.publish_pending(&pending);
             Ok(if uncertain {
                 json!({"accepted": true, "deliveryStatus": "uncertain"})
             } else {
@@ -190,6 +218,36 @@ impl CaptureService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_synthesized_user_agent_is_optional_for_url_only_delivery() {
+        let mut wire = json!({
+            "url": "https://host.test/patch.zip",
+            "headers": { "uSeR-aGeNt": "Browser/1" }
+        });
+        let legacy: DownloadRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert!(!portable(&legacy));
+
+        wire["browserUserAgentFallback"] = json!(true);
+        let mut request: DownloadRequest = serde_json::from_value(wire).unwrap();
+        assert!(portable(&request));
+
+        request.cookies = "session=secret".into();
+        assert!(!portable(&request));
+        request.cookies.clear();
+        request.method = Some("POST".into());
+        assert!(!portable(&request));
+        request.method = None;
+
+        for name in ["Authorization", "Referer", "X-Required", "User-Agent"] {
+            let headers = request.headers.as_mut().unwrap();
+            headers.insert(name.into(), "extra".into());
+            assert!(!portable(&request), "{name}");
+            request.headers.as_mut().unwrap().remove(name);
+        }
+        request.headers = Some([("Authorization".into(), "secret".into())].into());
+        assert!(!portable(&request));
+    }
 
     #[test]
     fn filename_precedes_decoded_path_and_credentials_block_delivery() {
