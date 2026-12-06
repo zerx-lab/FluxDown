@@ -129,7 +129,7 @@ internal data class NewDownloadCompletion(val write: NewDownloadWrite, val canRe
 /** Retained only for external confirmations; RPC completion never calls an Activity's sheet callbacks. */
 internal class NewDownloadDraft(
     private val seed: SheetRoute.NewDownload? = null,
-    private val onWriteStarted: ((List<UrlEntry>, remote: Boolean) -> Unit)? = null,
+    private val onWriteStarted: ((List<UrlEntry>, targetId: String?, destinationConfirmed: Boolean) -> Unit)? = null,
     private val onLocalWriteFinished: ((Set<String>) -> Unit)? = null,
     val onDispatchAttempt: ((UrlEntry, DispatchAttempt) -> Unit)? = null,
 ) {
@@ -145,6 +145,7 @@ internal class NewDownloadDraft(
         val first = seed ?: route
         val form = NewDownloadState.create(
             first.prefill, state, first.external, first.targetId, requiresTargetChoice = first.requiresTargetChoice,
+            destinationConfirmed = first.destinationConfirmed,
         )
         pending.forEach { form.append(it) }
         pending.clear()
@@ -161,12 +162,14 @@ internal class NewDownloadDraft(
         addExternal(requireNotNull(route.external))
     }
 
-    fun write(scope: CoroutineScope, remote: Boolean, send: suspend () -> NewDownloadWrite) {
+    fun write(scope: CoroutineScope, target: DispatchTarget? = null, send: suspend () -> NewDownloadWrite) {
         val form = checkNotNull(initialized).second
         if (form.submitting) return
         form.submitting = true
         val submittedEntries = if (retainsWrites) form.entries else emptyList()
-        onWriteStarted?.invoke(submittedEntries, remote)
+        onWriteStarted?.let { started ->
+            started(submittedEntries, form.confirmSubmissionTarget(target), form.destinationConfirmed)
+        }
         scope.launch {
             val write = send()
             val retry = when (write) {
@@ -390,7 +393,7 @@ private fun NewDownloadSheetImpl(
             return
         }
         // 单块导入：Sheet 内联等待（提交中状态）；全部成功才关闭，失败 + 未提交的条目留在表单里供重试
-        draft.write(container.appScope, remote = false) {
+        draft.write(container.appScope) {
             val summary = container.imports.start(session, batches, startPaused, notify = false).await()
             NewDownloadWrite.Local(summary, session, startPaused)
         }
@@ -436,7 +439,7 @@ private fun NewDownloadSheetImpl(
         val session = container.session
         form.dispatchProgress = 0 to items.size
         form.dispatchFailure = null
-        draft.write(container.appScope, remote = true) {
+        draft.write(container.appScope, target) {
             val summary = Dispatcher.run(items, target, saveDir, session,
                 isSessionCurrent = { container.session === session && container.host.value.id == draftHostId },
                 onAttempt = draft.onDispatchAttempt,
@@ -1065,7 +1068,8 @@ private fun TargetSelect(
                     onClick = { choose(t.id) },
                     icon = if (t.isCloud) FluxIcons.Cloud else FluxIcons.Wifi,
                     hint = detail(t),
-                    checked = t == selected,
+                    checked = selected != null &&
+                        (t.id == selected.id || (t.linkFingerprint != null && t.linkFingerprint == selected.linkRouteFingerprint)),
                 ),
             )
         }

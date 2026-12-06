@@ -29,10 +29,11 @@ import {
   resolveDownloadFilename,
 } from "@/utils/filename";
 import { shouldIntercept } from "@/utils/settings";
+import { t } from "@/utils/i18n";
 import type { DownloadItemInfo } from "@/utils/settings";
 import { hasActiveBypass, isAppKnownDown } from "./breaker";
 import { linkCapture } from "./link-capture";
-import { sleep } from "./notify";
+import { notify, sleep } from "./notify";
 import type { DispatchTarget } from "@/utils/download-dispatch";
 import { sawNetworkRequest } from "./request-cache";
 import { fallbackAfterSendFailure, sendToFluxDown } from "./sender";
@@ -514,10 +515,9 @@ async function executeFallbackIntercept(
   }
   void eraseWhenSettled(downloadId);
 
-  // 再发送到 FluxDown
-  let outcome: Awaited<ReturnType<typeof sendToFluxDown>> | undefined;
+  // The shared send handles browser recovery for automatically intercepted downloads.
   try {
-    outcome = await sendToFluxDown({
+    await sendToFluxDown({
       url,
       referrer,
       filename: cleanFilename,
@@ -532,15 +532,7 @@ async function executeFallbackIntercept(
       "[FluxDown] executeFallbackIntercept: sendToFluxDown threw:",
       e,
     );
-  }
-
-  if (!outcome?.success && !outcome?.deliveryUncertain) {
-    // 发送失败，先 ping 确认 App 是否在线再决定是否回退
-    logWarn(
-      "[FluxDown] executeFallbackIntercept: send failed, checking app status before fallback:",
-      url,
-    );
-    await fallbackAfterSendFailure(url, cleanFilename, false, undefined, outcome);
+    notify(t("notify.sendFailed"), url);
   }
 }
 
@@ -668,8 +660,8 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         downloadId: downloadItem.id,
         channel: manual?.channel,
       });
-      if (!result.success && !result.deliveryUncertain) {
-        await fallbackAfterSendFailure(downloadUrl, cleanFilename, false, manual?.channel, result).catch(
+      if (manual && !result.success && !result.deliveryUncertain) {
+        await fallbackAfterSendFailure(result).catch(
           (error) =>
             logError(
               "[FluxDown] failed to restore browser download after send failure:",
@@ -683,13 +675,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         error,
       );
       if (cancellationSucceeded) {
-        await fallbackAfterSendFailure(downloadUrl, cleanFilename, false, manual?.channel).catch(
-          (fallbackError) =>
-            logError(
-              "[FluxDown] failed to restore browser download after interception error:",
-              fallbackError,
-            ),
-        );
+        notify(t("notify.sendFailed"), downloadUrl);
       } else if (!filenameResolved) {
         handBackToFallback();
       }
@@ -1076,7 +1062,7 @@ const onDownloadHeadersBlocking = (
       contentType,
     );
     try {
-      const result = await sendToFluxDown({
+      await sendToFluxDown({
         url: details.url,
         referrer,
         filename: cleanFilename,
@@ -1084,21 +1070,12 @@ const onDownloadHeadersBlocking = (
         mimeType: itemInfo.mime,
         origin: "intercept",
       });
-      if (!result.success && !result.deliveryUncertain) {
-        logWarn(
-          "[FluxDown] Firefox blocking: send failed, falling back to browser download:",
-          details.url,
-        );
-        await fallbackAfterSendFailure(details.url, cleanFilename, false, undefined, result);
-      }
     } catch (e) {
       logError(
         "[FluxDown] Firefox blocking: sendToFluxDown threw:",
         e,
       );
-      await fallbackAfterSendFailure(details.url, cleanFilename).catch(
-        () => {},
-      );
+      notify(t("notify.sendFailed"), details.url);
     }
   })();
 

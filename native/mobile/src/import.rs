@@ -1,8 +1,7 @@
-//! 批量导入：把一批链接按块（[`CREATE_CHUNK_SIZE`]）经 `daemon.task.createMany` 提交，语义与
-//! GPUI `crates/downloads/src/submission.rs` 一致，供 Android / iOS 共用。
+//! 批量导入：把一批链接按块（[`CREATE_CHUNK_SIZE`]）经 `daemon.task.createMany` 提交，供 Android / iOS 共用。
 //!
-//! - 每块一个全新的幂等键 `batchId`；结果不确定（`Unavailable` / `Timeout` / 连接中断）时用**同一个**
-//!   `batchId` 指数退避（2 s / 4 s / 8 s）重发，最多 [`MAX_RETRIES`] 次；用尽后该块计失败，
+//! - 每块一个全新的幂等键 `batchId`；无法区分发送状态的连接错误用**同一个** `batchId`
+//!   指数退避（2 s / 4 s / 8 s）重发，最多 [`MAX_RETRIES`] 次。明确未发送或回执不确定时停止，
 //!   剩余分块不再发送（计「未提交」）。
 //! - 取消在每块之前检查，并与在途分块竞速：在途块再给 [`CANCEL_GRACE`] 收尾，已落库的结果仍被计入，
 //!   超时则按「未提交」计。已创建的任务保留（不撤销）。
@@ -228,14 +227,34 @@ fn count(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
-/// 结果不确定的错误：服务端可能已处理（连接中断 / 不可达也属此类，幂等键保证重发安全）。
-fn is_uncertain(error: &FluxError) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailureDisposition {
+    NotSent,
+    Rejected,
+    RetrySameBatch,
+    Uncertain,
+}
+
+impl FailureDisposition {
+    fn is_uncertain(self) -> bool {
+        matches!(self, Self::RetrySameBatch | Self::Uncertain)
+    }
+}
+
+fn failure_disposition(error: &FluxError) -> FailureDisposition {
+    use FailureDisposition::{NotSent, Rejected, RetrySameBatch, Uncertain};
     match error {
-        FluxError::Transport { .. } => true,
-        FluxError::Rpc { code, .. } => {
-            matches!(code, ErrorCodeDto::Unavailable | ErrorCodeDto::Timeout)
-        }
-        FluxError::Closed => false,
+        FluxError::Closed => NotSent,
+        FluxError::Transport { .. } => RetrySameBatch,
+        FluxError::Rpc { code, reason, .. } => match reason.as_deref() {
+            Some("dispatchNotDelivered") => NotSent,
+            Some("dispatchDeliveryUncertain") => Uncertain,
+            _ => match code {
+                ErrorCodeDto::Unavailable | ErrorCodeDto::Timeout => RetrySameBatch,
+                ErrorCodeDto::Cancelled | ErrorCodeDto::Internal => Uncertain,
+                _ => Rejected,
+            },
+        },
     }
 }
 
@@ -303,7 +322,10 @@ async fn submit_chunk<S: ChunkSender + ?Sized>(
             Settled::Cancelled(settled) => return ChunkEnd::Cancelled(settled, attempt > 0),
         };
         match result {
-            Err(error) if is_uncertain(&error) && attempt < MAX_RETRIES => {
+            Err(error)
+                if failure_disposition(&error) == FailureDisposition::RetrySameBatch
+                    && attempt < MAX_RETRIES =>
+            {
                 let delay = RETRY_BASE_DELAY * (1_u32 << attempt);
                 attempt += 1;
                 on_retry(Some(ImportRetryDto {
@@ -438,9 +460,9 @@ pub(crate) async fn run_import<S: ChunkSender + ?Sized>(
                     false
                 }
                 ChunkEnd::Settled(Err(error), retried) => {
-                    // 重发用尽仍不确定 / 会话已关闭：后面的块只会重复同样的等待或失败。
-                    let stop = is_uncertain(&error) || matches!(error, FluxError::Closed);
-                    if retried || is_uncertain(&error) {
+                    let disposition = failure_disposition(&error);
+                    let stop = disposition != FailureDisposition::Rejected;
+                    if retried || disposition.is_uncertain() {
                         run.uncertain.extend((start..start + chunk_len).map(count));
                     }
                     run.fail_range(start, chunk_len, error.into());
@@ -450,7 +472,7 @@ pub(crate) async fn run_import<S: ChunkSender + ?Sized>(
                     run.cancelled = true;
                     match settled {
                         Some(Ok(result)) => run.record_outcomes(start, chunk_len, result),
-                        Some(Err(error)) if !is_uncertain(&error) => {
+                        Some(Err(error)) if !failure_disposition(&error).is_uncertain() => {
                             run.fail_range(start, chunk_len, error.into());
                             if retried {
                                 run.uncertain.extend((start..start + chunk_len).map(count));
@@ -858,6 +880,26 @@ mod tests {
             summary.first_error.map(|error| error.code),
             Some(ErrorCodeDto::Unavailable)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_later_pre_send_failure_cannot_clear_an_earlier_uncertain_attempt() {
+        let not_sent = fluxdown_protocol::RpcErrorObject::application(
+            "disconnected",
+            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(ErrorReason::DispatchNotDelivered),
+        )
+        .into();
+        let fake = Fake::new(
+            vec![Reply::Fail(unavailable()), Reply::Fail(not_sent)],
+            &CancellationToken::new(),
+        );
+        let (summary, _) = run(&fake, vec![batch(2), batch_named("later", 1)]).await;
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].batch_id, calls[1].batch_id);
+        assert_eq!(summary.unfinished, [0, 1, 2]);
+        assert_eq!(summary.uncertain, [0, 1]);
     }
 
     #[tokio::test(start_paused = true)]

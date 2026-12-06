@@ -14,9 +14,10 @@ use fluxdown_protocol::method::{
     DAEMON_TASK_RESUME_ALL, DAEMON_TASK_RESUME_MANY, SYSTEM_HELLO,
 };
 use fluxdown_protocol::{
-    APP_VERSION, CategoryRouteDto, ClientHello, CreateTaskRequest, CreatedTask, DaemonConfigPatch,
-    DaemonCreateTaskParams, DaemonCreateTasksParams, DaemonCreateTasksResult, MIN_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, RequestId, RpcRequest, RssSourceDto, ServiceRole,
+    APP_VERSION, ApplicationErrorCode, CategoryRouteDto, ClientHello, CreateTaskRequest,
+    CreatedTask, DaemonConfigPatch, DaemonCreateTaskParams, DaemonCreateTasksParams,
+    DaemonCreateTasksResult, ErrorReason, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, RequestId,
+    RpcErrorData, RpcErrorObject, RpcRequest, RssSourceDto, ServiceRole,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -150,7 +151,17 @@ impl crate::import::ChunkSender for SessionSender {
         &self,
         params: &DaemonCreateTasksParams,
     ) -> Result<DaemonCreateTasksResult, FluxError> {
-        let caller = ready_caller(&self.link, &self.cancel).await?;
+        let caller = ready_caller(&self.link, &self.cancel)
+            .await
+            .map_err(|error| match error {
+                FluxError::Transport { detail } => RpcErrorObject::application(
+                    detail,
+                    RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                        .with_reason(ErrorReason::DispatchNotDelivered),
+                )
+                .into(),
+                other => other,
+            })?;
         let value = caller
             .call(
                 DAEMON_TASK_CREATE_MANY,
@@ -1101,5 +1112,59 @@ mod tests {
         assert_eq!(params["items"][0]["fileName"], "one.bin");
         assert_eq!(params["items"][0]["checksum"], "sha256=ab");
         assert_eq!(params["items"][1]["url"], "bad");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn import_reoffers_only_chunks_proven_not_to_have_been_sent() {
+        use fluxdown_protocol::{ApplicationErrorCode, ErrorReason, RpcErrorData, RpcErrorObject};
+
+        use crate::import::{ImportBatchDto, ImportItemDto, ImportUpdateDto};
+
+        let rpc_failure = |reason| {
+            Err(RpcErrorObject::application(
+                "daemon unavailable",
+                RpcErrorData::new(ApplicationErrorCode::Unavailable, true).with_reason(reason),
+            )
+            .into())
+        };
+        for (reply, uncertain, reason) in [
+            (
+                rpc_failure(ErrorReason::DispatchNotDelivered),
+                &[][..],
+                Some("dispatchNotDelivered"),
+            ),
+            (
+                rpc_failure(ErrorReason::DispatchDeliveryUncertain),
+                &[0][..],
+                Some("dispatchDeliveryUncertain"),
+            ),
+            (Ok(json!({ "wrong": [] })), &[0][..], None),
+        ] {
+            let (session, recorder, _link) = ready().await;
+            recorder.reply("daemon.task.createMany", reply);
+            let batch = |url: &str| ImportBatchDto {
+                common: request(""),
+                items: vec![ImportItemDto {
+                    url: url.to_owned(),
+                    ..ImportItemDto::default()
+                }],
+            };
+            let handle =
+                session.start_import(vec![batch("https://x/first"), batch("https://x/next")]);
+            let summary = loop {
+                if let ImportUpdateDto::Finished { summary } =
+                    handle.next_update().await.expect("update before Finished")
+                {
+                    break summary;
+                }
+            };
+            assert_eq!(summary.unfinished, [0, 1]);
+            assert_eq!(summary.uncertain.as_slice(), uncertain);
+            assert_eq!(
+                summary.first_error.expect("import error").reason.as_deref(),
+                reason
+            );
+            assert_eq!(recorder.calls().len(), 1, "no replay or later batch");
+        }
     }
 }

@@ -834,14 +834,21 @@ mod tests {
     }
 
     #[test]
-    fn routed_settlement_keeps_an_aria2c_url_literal_on_the_next_submit() {
+    fn routed_settlement_keeps_command_hints_and_literal_urls_on_the_next_submit() {
         const SETTLED: &str = "https://example.com/part1.zip";
         const LITERAL: &str = "https://example.com/part[1-2].zip";
-        let command = format!("aria2c -o 'literal.zip' \\\n  '{LITERAL}'");
+        const MANUAL: &str = "https://example.com/other[1-2].zip";
+        const HEADER: &str = "--header \"X-Required: it's required\"";
+        let command = format!("aria2c {HEADER} -o 'literal.zip' \\\n  '{LITERAL}'\n{MANUAL}");
 
         for (edited_draft, standalone) in [
             (format!("{SETTLED}\n  out=old.zip\n{command}"), true),
-            (format!("aria2c -Z '{SETTLED}' '{LITERAL}'\n  out=literal.zip"), false),
+            (
+                format!(
+                    "aria2c -Z {HEADER} '{SETTLED}' \\\n  '{LITERAL}'\n  out=literal.zip\n{MANUAL}"
+                ),
+                false,
+            ),
         ] {
             let submissions = Rc::new(RefCell::new(Vec::new()));
             let output = submissions.clone();
@@ -859,7 +866,7 @@ mod tests {
                             default_save_dir: None,
                             path_style: None,
                         };
-                        view.set_targets(vec![phone.clone()], window, cx);
+                        view.set_targets(vec![phone], window, cx);
                         let mut pending = capture(SETTLED, "old.zip", 0);
                         pending.suggested_target = Some("cloud:phone".into());
                         view.add_captures(vec![pending], window, cx);
@@ -873,31 +880,114 @@ mod tests {
                         if standalone {
                             assert_eq!(&*view.urls.read(cx).value(), command.as_str());
                         }
-                        assert_eq!(
-                            view.entries.iter().map(|entry| entry.url.as_str()).collect::<Vec<_>>(),
-                            [LITERAL]
-                        );
-
+                        assert_eq!(view.ranges.generated_count, 2);
                         view.refresh_entries(window, cx);
-                        view.set_target(phone.target(), window, cx);
+                        view.set_target(DispatchTarget::Local, window, cx);
+                        view.save_dir.update(cx, |input, cx| {
+                            input.set_value("/downloads", window, cx);
+                        });
                         view.submit(false, None, window, cx);
                     });
                 },
             );
             let submissions = submissions.borrow();
-            let [NewDownloadSubmission::Remote(first), NewDownloadSubmission::Remote(next)] =
-                submissions.as_slice()
+            let [
+                NewDownloadSubmission::Remote(first),
+                NewDownloadSubmission::Tasks {
+                    items,
+                    common,
+                    captures,
+                    ..
+                },
+            ] = submissions.as_slice()
             else {
-                panic!("expected the routed capture followed by an ordinary remote submission");
+                panic!("expected the routed capture followed by a local batch");
             };
             assert_eq!(first.items[0].url, SETTLED);
-            let [item] = next.items.as_slice() else {
-                panic!("the next submission must contain only the literal URL");
-            };
-            assert_eq!(item.url, LITERAL);
-            assert_eq!(item.file_name.as_deref(), Some("literal.zip"));
-            assert!(item.capture_route.is_none());
+            assert!(captures.is_empty());
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|item| item.url.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    LITERAL,
+                    "https://example.com/other1.zip",
+                    "https://example.com/other2.zip"
+                ]
+            );
+            assert_eq!(items[0].file_name, "literal.zip");
+            assert_eq!(
+                common
+                    .headers
+                    .as_ref()
+                    .and_then(|headers| headers.get("X-Required"))
+                    .map(String::as_str),
+                Some("it's required")
+            );
         }
+    }
+
+    #[test]
+    fn routed_settlement_removes_an_exact_capture_retyped_while_sending() {
+        const SETTLED: &str = "https://example.com/capture[1-2].zip";
+        const NEXT: &str = "https://example.com/new.zip";
+        let submissions = Rc::new(RefCell::new(Vec::new()));
+        let output = submissions.clone();
+        with_download_submit(
+            Rc::new(move |submission, _, _| output.borrow_mut().push(submission)),
+            |win| {
+                win.update(|view, window, cx| {
+                    let phone = DeviceEntry {
+                        id: "phone".into(),
+                        kind: DeviceKind::Cloud,
+                        link_fingerprint: None,
+                        link_online: None,
+                        label: "Phone".into(),
+                        online: Some(true),
+                        default_save_dir: None,
+                        path_style: None,
+                    };
+                    let target = phone.target();
+                    view.set_targets(vec![phone], window, cx);
+                    let mut pending = capture(SETTLED, "", 0);
+                    pending.suggested_target = Some("cloud:phone".into());
+                    view.add_captures(vec![pending], window, cx);
+                    view.submit(false, None, window, cx);
+
+                    view.urls
+                        .update(cx, |input, cx| input.set_value(NEXT, window, cx));
+                    view.refresh_entries(window, cx);
+                    view.urls.update(cx, |input, cx| {
+                        input.set_value(format!("{SETTLED}\n{NEXT}"), window, cx);
+                    });
+                    view.refresh_entries(window, cx);
+                    assert!(view.finish_routed_remote(&[], window, cx));
+                    assert_eq!(&*view.urls.read(cx).value(), NEXT);
+
+                    view.refresh_entries(window, cx);
+                    view.set_target(target, window, cx);
+                    view.submit(false, None, window, cx);
+                });
+            },
+        );
+        let submissions = submissions.borrow();
+        let [
+            NewDownloadSubmission::Remote(first),
+            NewDownloadSubmission::Remote(next),
+        ] = submissions.as_slice()
+        else {
+            panic!("expected the routed capture and one subsequent dispatch");
+        };
+        let [initial] = first.items.as_slice() else {
+            panic!("expected one literal capture");
+        };
+        assert_eq!(initial.url, SETTLED);
+        let [item] = next.items.as_slice() else {
+            panic!("the settled capture must not be expanded into the next dispatch");
+        };
+        assert_eq!(item.url, NEXT);
+        assert!(item.capture_route.is_none());
     }
 
     #[test]

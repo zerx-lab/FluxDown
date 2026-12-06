@@ -107,6 +107,7 @@ internal class NewDownloadState(
     rememberedMode: String = "auto",
     private val externalSaveDir: String? = null,
     private val captureDestinationUrl: String? = null,
+    destinationConfirmed: Boolean = false,
 ) {
     private var text by mutableStateOf(prefill)
     private var literalUrls by mutableStateOf(emptySet<String>())
@@ -140,21 +141,36 @@ internal class NewDownloadState(
     /** 「下载到」所选远端目标的 [DispatchTarget.id]；null = 当前主机。 */
     var targetId by mutableStateOf(initialTargetId)
         private set
-    private var captureTargetEdited by mutableStateOf(false)
+    private var captureTargetEdited by mutableStateOf(destinationConfirmed)
+    var destinationConfirmed by mutableStateOf(destinationConfirmed)
+        private set
 
     val requiresCaptureDestination: Boolean
-        get() = (!captureTargetEdited || targetId != null) &&
-            captureDestinationUrl?.let { url -> entries.any { it.url == url } } == true
+        get() = (destinationConfirmed && targetId != null) ||
+            ((!captureTargetEdited || targetId != null) &&
+                captureDestinationUrl?.let { url -> entries.any { it.url == url } } == true)
 
     private val inferredCaptureTarget: Boolean
-        get() = !captureTargetEdited && requiresCaptureDestination
+        get() = !destinationConfirmed && !captureTargetEdited && requiresCaptureDestination
 
     private val eligibleTargetId: String?
         get() = targetId.takeUnless { captureDestinationUrl != null && !captureTargetEdited && !inferredCaptureTarget }
 
     fun chooseTarget(id: String?) {
         captureTargetEdited = true
+        destinationConfirmed = false
         targetId = id
+    }
+
+    /** Keep the actual transport for a confirmed retry, including a picker entry with an attached peer. */
+    fun confirmSubmissionTarget(target: DispatchTarget?): String? {
+        val id = target?.let { selected -> selected.linkRouteFingerprint?.let { "link:$it" } ?: selected.id }
+        if (!inferredCaptureTarget && (target != null || captureDestinationUrl != null)) {
+            captureTargetEdited = true
+            destinationConfirmed = true
+            targetId = id
+        }
+        return id
     }
 
     /** 远端保存目录（与 [saveDir] 各自保留，来回切换目标不互相覆盖）；空 = 目标设备默认目录。 */
@@ -213,11 +229,12 @@ internal class NewDownloadState(
     /** An inferred capture keeps its configured transport; manual selection keeps the picker preference. */
     fun target(targets: List<DispatchTarget>): DispatchTarget? =
         eligibleTargetId?.let { id ->
-            if (inferredCaptureTarget) DeviceRules.resolveCaptureTarget(id, targets) else DeviceRules.resolveTarget(id, targets)
+            if (inferredCaptureTarget || destinationConfirmed) DeviceRules.resolveCaptureTarget(id, targets)
+            else DeviceRules.resolveTarget(id, targets)
         }
 
     fun target(state: HostState): DispatchTarget? =
-        eligibleTargetId?.let { id -> CaptureDeviceRules.target(id, state, inferred = inferredCaptureTarget) }
+        eligibleTargetId?.let { id -> CaptureDeviceRules.target(id, state, inferred = inferredCaptureTarget || destinationConfirmed) }
 
     fun remoteContextSupported(): Boolean {
         val entries = entries
@@ -504,6 +521,7 @@ internal class NewDownloadState(
             targetId: String? = null,
             rememberedMode: String = state.preferences.string(LAST_CATEGORY_MODE_KEY, "auto"),
             requiresTargetChoice: Boolean = false,
+            destinationConfirmed: Boolean = false,
         ): NewDownloadState {
             val cfg = state.config
             val offered = cfg["default_save_dir"].orEmpty().trim()
@@ -518,6 +536,7 @@ internal class NewDownloadState(
                 rememberedMode = rememberedMode,
                 externalSaveDir = external?.saveDir,
                 captureDestinationUrl = external?.takeIf { requiresTargetChoice || it.routingTargetId != null }?.url,
+                destinationConfirmed = destinationConfirmed,
             ).also { form ->
                 external?.let(form::addExternal)
                 form.syncAuto()

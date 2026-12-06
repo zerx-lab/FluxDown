@@ -50,8 +50,8 @@ export interface SendInput {
   audioUrl?: string;
   /** 显式通道（绕过 remoteMode 路由）。 */
   channel?: DispatchTarget;
-  /** 发送来源：`intercept` = 浏览器下载拦截（仅此来源才跟踪桌面端取消并可能回退浏览器下载）；缺省为用户手动发送。 */
-  origin?: "intercept";
+  /** 自动接管来源；只有浏览器下载拦截才跟踪确认回执并恢复已取消的下载项。 */
+  origin?: "intercept" | "magnet";
   /** 页面 host：用于查站点配置（保存目录）；缺省取 referrer / URL 的 host。 */
   pageHost?: string;
   /** 触发本次发送的浏览器 download id（仅用于去重命中时的诊断日志）。 */
@@ -103,21 +103,29 @@ export async function openProtocolUrl(
   return openInHandoffTab(protocolUrl);
 }
 
-// 投递失败的表单 POST 下载：原下载已被取消，回退时需要原 method/body 重放。
-const failedPostRecords = new Map<string, { body?: CapturedBody }>();
+interface BrowserReplayContext {
+  readonly headers?: Browser.downloads.DownloadOptions["headers"];
+  readonly method?: string;
+  readonly body?: CapturedBody;
+}
 
-// 被 App/远端明确拒绝（而非不可达）的发送，按 URL 记录供 fallbackAfterSendFailure
-// 区分处理；条目在下次发送同一 URL 或回退消费时清除，数量封顶防泄漏。
-const rejectedSends = new Map<
-  string,
-  { message?: string; notified: boolean }
->();
+interface FailedSend {
+  input: SendInput;
+  rejected: boolean;
+  notified: boolean;
+  // null: a browser request cannot safely reproduce the original context.
+  replay: BrowserReplayContext | null;
+}
+
+// Key recovery by the actual send, not URL: concurrent requests to the same
+// URL can have different credentials or form bodies.
+const failedSends = new WeakMap<SendOutcome, FailedSend>();
 const REJECT_NOTIFY_INTERVAL_MS = 30_000;
 let _lastRejectNotifyAt = 0;
 
 // ===== 自动拦截的短窗去重（#1048） =====
 // 一次点击在部分 Chromium 分支会产生两个 download item，按 id 互斥拦不住；
-// 同 method + URL + 请求体在发送中 / 成功后 3s 内再次自动发送，复用第一次的结果（调用方照常取消多余的下载项）。
+// 同 method + URL + 请求体在发送/恢复中或送达后的短窗口内再次自动发送，复用第一次的结果。
 const INTERCEPT_DEDUPE_WINDOW_MS = 3000;
 const interceptDeduper = createSendDeduper<SendOutcome>(INTERCEPT_DEDUPE_WINDOW_MS);
 
@@ -141,6 +149,7 @@ export function sendToFluxDown(input: SendInput): Promise<SendOutcome> {
 
 async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   const { url, referrer, filename, fileSize, mimeType, originalUrl, storedCookies, storedHeaders, audioUrl, channel } = input;
+  const automatic = input.origin !== undefined && !channel;
   // === fluxdown:// 自定义协议模式 ===
   // 开启后跳过 NMH/远端投递，经协议 URL 唤起 FluxDown 客户端。
   // 限制：不经过 NMH，Cookie/Headers/method/body 无法携带，适用于公开文件。仅桌面：Android 由 Intent 交接（可携带 Cookie / 请求头）取代。
@@ -154,6 +163,8 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
       if (ok && (await shouldNotifyChannel("local"))) {
         const shownName = filename || extractCleanFilename(undefined, url) || url;
         notify(t("notify.downloadSent"), t("notify.sentToFluxDown", { name: shownName }));
+      } else if (!ok && input.origin === "intercept") {
+        notify(t("notify.sendFailed"), url);
       }
       return { success: ok, channel: "local" };
     }
@@ -161,7 +172,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
 
   // === 预热 NMH 链路（fire-and-forget） ===
   // App 冷启动 ~0.7-1s，下方 cookie/认证收集最多 ~500ms。先发 warmup 让两者并行。
-  if (!channel || channel === "local") warmupNativeHost();
+  if (!channel || channel === "local") warmupNativeHost(automatic);
 
   // === 提取认证信息（Cookie / Authorization 等） ===
   // 只认终点的 method/body；307/308 已把回放记录移到终点，转 GET 的跳转不会继承正文。
@@ -172,7 +183,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   const authFromCache = extractAuthFromCache(url, originalUrl);
   let cookieString = authFromCache.cookies || "";
   let extraHeaders: Record<string, string> = authFromCache.headers || {};
-  if (authFromCache.cookies || authFromCache.headers) {
+  if (authFromCache.cookies || authFromCache.headers || authFromCache.rangeHeaders) {
     requestHeaderCache.delete(url);
     if (originalUrl && originalUrl !== url) requestHeaderCache.delete(originalUrl);
   }
@@ -215,9 +226,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     saveDir: await resolveSaveDir(input),
   };
 
-  rejectedSends.delete(url);
-  failedPostRecords.delete(url);
-  const response = await sendDownloadRequest(request, channel);
+  const response = await sendDownloadRequest(request, channel, automatic);
   const outcome: SendOutcome = {
     success: response.success,
     channel: response.channel,
@@ -226,11 +235,17 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     ...(response.message && !response.success ? { message: response.message } : {}),
     ...(response.deliveryUncertain ? { deliveryUncertain: response.deliveryUncertain } : {}),
   };
+  // Only a captured UA matching this browser's default is reproducible without
+  // explicitly restoring it. Keep the original headers intact for the engine.
+  const needsBrowserHeader = (name: string, value: string): boolean =>
+    name.toLowerCase() !== "user-agent" ||
+    value !== navigator.userAgent ||
+    authFromCache.headers?.[name] !== value;
+  const browserReferrer = referrer && /^https?:\/\//i.test(referrer) ? referrer : undefined;
   if (response.data !== undefined) {
-    // 延迟回退只能重发 URL：检查补入浏览器 UA 之前的原请求头。
     const requiresReplay = Boolean(
-      request.method || request.body || request.referrer || request.cookies ||
-      request.audioUrl || Object.keys(extraHeaders).length,
+      request.method || request.body || browserReferrer || request.cookies || request.audioUrl ||
+      authFromCache.rangeHeaders || Object.entries(extraHeaders).some(([name, value]) => needsBrowserHeader(name, value)),
     );
     for (const observer of sendObservers) observer(input, outcome, requiresReplay);
   }
@@ -238,10 +253,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     notify(t("notify.deliveryUncertain"), t("notify.deliveryUncertainDetail"));
     await incrementStat("failed");
     // 探测自动路由只影响后续拦截，不能作为重发这次请求的依据。
-    if (input.origin === "intercept" && !channel) {
-      if (await probeAppReachable()) markAppUp();
-      else markAppDown();
-    }
+    if (automatic) await refreshAutomaticRoute();
     return outcome;
   }
   const notifyOk = await shouldNotifyChannel(response.channel);
@@ -264,13 +276,31 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   if (notifyOk) {
     notify(t("notify.sendFailed"), describeSendError(response.message));
   }
-  if (!isUnreachableFailure(response)) {
-    if (rejectedSends.size >= 64) rejectedSends.clear();
-    rejectedSends.set(url, { message: response.message, notified: notifyOk });
-  }
-  if (reqRecord.method) {
-    if (failedPostRecords.size >= 32) failedPostRecords.clear();
-    failedPostRecords.set(url, { body: reqRecord.body });
+  const rejected = !isUnreachableFailure(response);
+  if (input.origin === "magnet") {
+    if (!rejected) await refreshAutomaticRoute();
+  } else {
+    let replay: BrowserReplayContext | null = null;
+    if (
+      !channel && !request.cookies && !request.audioUrl &&
+      (!request.method ? !request.body : request.method === "POST" && request.body)
+    ) {
+      const headers = authFromCache.rangeHeaders ?? [];
+      let hasReferrer = false;
+      for (const [name, value] of Object.entries(extraHeaders)) {
+        const lower = name.toLowerCase();
+        if (lower === "referer") hasReferrer = true;
+        if ((lower === "range" || lower === "if-range") && headers.some((h) => h.name.toLowerCase() === lower)) continue;
+        if (needsBrowserHeader(name, value)) headers.push({ name, value });
+      }
+      if (browserReferrer && !hasReferrer) headers.push({ name: "Referer", value: browserReferrer });
+      replay = { headers, method: request.method, body: request.body };
+    }
+    const failure = { input, rejected, notified: notifyOk, replay };
+    // Automatic browser recovery is part of the shared send, not a side effect
+    // repeated by each download item waiting on that send.
+    if (input.origin === "intercept" && !channel) await restoreFailedSend(outcome, failure);
+    else failedSends.set(outcome, failure);
   }
   return outcome;
 }
@@ -304,171 +334,117 @@ export async function shouldNotifyChannel(
     : settings.notifyLocalTask === true;
 }
 
-/** 把捕获的 POST 请求体还原为 downloads.download 可用的字符串 body；无法还原返回 null。 */
-function buildPostReplay(
-  url: string,
-  body?: CapturedBody,
-): { body: string; headers: { name: string; value: string }[] } | null {
-  if (!body) return { body: "", headers: [] };
+/** downloads.download accepts text; reconstruct form encoding or exact raw bytes. */
+function buildPostReplay(body: CapturedBody, contentType?: string): string | null {
   if (body.kind === "formData") {
+    if (contentType?.split(";", 1)[0].trim().toLowerCase() !== "application/x-www-form-urlencoded") return null;
     const params = new URLSearchParams();
     for (const [field, values] of Object.entries(body.fields)) {
       for (const value of values) params.append(field, value);
     }
-    return {
-      body: params.toString(),
-      headers: [
-        {
-          name: "Content-Type",
-          value: "application/x-www-form-urlencoded",
-        },
-      ],
-    };
+    return params.toString();
   }
   try {
     const binary = atob(body.bytesB64);
-    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    const cached = extractAuthFromCache(url).headers ?? {};
-    const contentType = Object.entries(cached).find(
-      ([name]) => name.toLowerCase() === "content-type",
-    )?.[1];
-    return {
-      body: text,
-      headers: contentType ? [{ name: "Content-Type", value: contentType }] : [],
-    };
+    // Firefox's download body is a ByteString; Chromium encodes its string as UTF-8.
+    if (import.meta.env.FIREFOX) return binary;
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+      .decode(Uint8Array.from(binary, (c) => c.charCodeAt(0)));
   } catch {
     return null;
   }
 }
 
-/**
- * 回退到浏览器下载：当发送到 FluxDown 失败时，重新发起浏览器下载。
- * 用于 onDeterminingFilename 同步路径中，下载已被 cancel+erase 后需要恢复的场景。
- * 设置 bypassToken 防止新下载被再次拦截。
- *
- * 延迟回退只允许能用 URL 重发的请求，不得借用同 URL 的其他失败请求体。
- */
+/** Restore a canceled download, without dropping required context on failure. */
 export async function fallbackToBrowserDownload(
   url: string,
   filename: string | undefined,
-  source: "capture" | "sendFailure",
+  context: BrowserReplayContext | null = {},
 ) {
-  // 设置 bypass token，15 秒内对该 URL 的下载不拦截
+  const filenameOptions = filename ? { filename } : {};
+  const { method, body, headers } = context ?? {};
+  const text = body && buildPostReplay(body, headers?.find((h) => h.name.toLowerCase() === "content-type")?.value);
+  const canDownload = hasDownloadsApi();
+  if (!context || text === null || (!canDownload && (method || headers?.length))) {
+    notify(t("notify.sendFailed"), url);
+    return;
+  }
   allowBypass(url);
-  // 表单 POST 触发的下载必须以原 method/body 重放，GET 会拿到错误页。
-  const post = source === "sendFailure" ? failedPostRecords.get(url) : undefined;
-  if (post) failedPostRecords.delete(url);
   try {
-    if (!hasDownloadsApi()) {
-      // Firefox for Android 没有 downloads API：在新标签页导航到该链接，交给浏览器自己下载
-      // （上面的 bypass 令牌让 blocking 拦截放行）。POST 事务无法以导航重放。
-      if (post) {
-        notify(t("notify.sendFailed"), url);
-        return;
-      }
+    if (!canDownload) {
+      // Firefox for Android has no downloads API; only a URL-only GET can be restored.
       await browser.tabs.create({ url, active: true });
-      console.log("[FluxDown] Fallback: opened link for browser download:", url);
     } else {
-      const opts: Browser.downloads.DownloadOptions = { url };
-      if (filename) opts.filename = filename;
-      if (post) {
-        const replay = buildPostReplay(url, post.body);
-        if (!replay) {
-          // 多部分/二进制请求体无法无损重建，GET 重发只会落盘一个损坏文件。
-          notify(t("notify.sendFailed"), url);
-          return;
-        }
-        opts.method = "POST";
-        opts.body = replay.body;
-        opts.headers = replay.headers;
-      }
-      await browser.downloads.download(opts);
-      console.log("[FluxDown] Fallback: re-initiated browser download:", url);
+      await browser.downloads.download({
+        url,
+        ...filenameOptions,
+        ...(method === "POST" && text !== undefined ? { method, body: text } : {}),
+        ...(headers?.length ? { headers } : {}),
+      });
     }
   } catch (e) {
     logError(
       "[FluxDown] Fallback: failed to re-initiate browser download:",
       e,
     );
+    // Both browsers reject headers the downloads API cannot set. Never retry by
+    // dropping them: the original server may require them.
+    notify(t("notify.sendFailed"), url);
   }
 }
 
-/**
- * sendToFluxDown 失败后的智能回退。
- *
- * 失败分两类：
- * - 业务拒绝（App/远端明确回了失败：队列满、鉴权失败、建任务失败…）：请求没有
- *   被处理，直接回退浏览器下载，不探活、不动熔断器（App 明明在线）。
- * - 中继未转发（app_not_reached）：按不可达路径探活，但在线也需要回退。
- * - 其他不可达/未知：探活后仅在 App 不在线时回退；明确投递不确定的请求不重放。
- */
-export async function fallbackAfterSendFailure(
-  url: string,
-  filename?: string,
-  silent = false,
-  channel?: DispatchTarget,
-  outcome?: SendResult,
-): Promise<void> {
-  if (outcome?.success || outcome?.deliveryUncertain) return;
-  const rejection = rejectedSends.get(url);
-  rejectedSends.delete(url);
+/** Probe only to choose the route for later captures, not to infer delivery. */
+async function refreshAutomaticRoute(): Promise<boolean> {
+  const available = await probeAppReachable();
+  if (available) markAppUp();
+  else markAppDown();
+  return available;
+}
+
+/** Claim and recover a confirmed failed handoff once. */
+export async function fallbackAfterSendFailure(outcome: SendOutcome): Promise<void> {
+  const failed = failedSends.get(outcome);
+  if (!failed) return;
+  failedSends.delete(outcome);
+  await restoreFailedSend(outcome, failed);
+}
+
+async function restoreFailedSend(outcome: SendOutcome, failed: FailedSend): Promise<void> {
+  const { input: { url, filename, channel }, rejected, notified, replay } = failed;
+  const { message } = outcome;
   // 显式通道（用户手动选「本机 / 远程」）：失败只通知，不探活、不熔断、不回退浏览器下载。
   if (channel) {
-    if (rejection && !rejection.notified) {
-      notify(t("notify.sendFailed"), describeSendError(rejection.message));
+    if (!notified) {
+      notify(t("notify.sendFailed"), describeSendError(message));
     }
     return;
   }
-  if (rejection) {
+  if (rejected) {
     const { fallbackOnReject } = await getCachedSettings();
     const now = Date.now();
     // 回退关闭时只通知：用户明确不希望被拒绝的下载落回浏览器。
-    const mustNotify = !fallbackOnReject && !rejection.notified;
+    const mustNotify = !fallbackOnReject && !notified;
     if (
       mustNotify ||
-      (!silent && !rejection.notified && now - _lastRejectNotifyAt > REJECT_NOTIFY_INTERVAL_MS)
+      (!notified && now - _lastRejectNotifyAt > REJECT_NOTIFY_INTERVAL_MS)
     ) {
       _lastRejectNotifyAt = now;
-      notify(t("notify.sendFailed"), describeSendError(rejection.message));
+      notify(t("notify.sendFailed"), describeSendError(message));
     }
     if (!fallbackOnReject) return;
     logWarn(
       "[FluxDown] Send rejected by FluxDown — falling back to browser download:",
-      rejection.message,
+      message,
       url,
     );
-    await fallbackToBrowserDownload(url, filename, "sendFailure");
+    await fallbackToBrowserDownload(url, filename, replay);
     return;
   }
 
-  try {
-    // 用带重连重试的探测确认 App 状态：给 App 冷启动/瞬时繁忙第二次机会，
-    // 避免单次瞬态 ping 失败把已安装的 App 误判为不可用而误熔断（review 发现 #3）。
-    // 经单航班守卫复用并发探测（review round2 发现 #4）。
-    const appAlive = await probeAppReachable();
-    if (appAlive) {
-      markAppUp();
-      if (outcome?.channel === "local" && outcome.message === "app_not_reached") {
-        await fallbackToBrowserDownload(url, filename, "sendFailure");
-        return;
-      }
-      console.log(
-        "[FluxDown] App is alive after send failure — skipping browser fallback (message likely delivered):",
-        url,
-      );
-      return;
-    }
-  } catch {
-    // ping 本身异常，视为 App 不可达，继续回退
-  }
-
-  // App 二次确认仍不可达 → 启动熔断：冷却期内后续下载直接放行给浏览器，
-  // 不再反复"拦截→失败→回退"。同时"未检测到 App"提示每轮熔断只弹一次，
-  // 替代过去逐次回退都弹"已回退到浏览器下载"造成的弹窗风暴（#308 #346）。
-  markAppDown();
-  if (!silent && claimAppDownNotice()) {
+  // An unreachable result without deliveryUncertain means the handoff was not
+  // sent (e.g. the host did not launch or the relay did not open the App pipe).
+  if (!(await refreshAutomaticRoute()) && claimAppDownNotice()) {
     notify(t("notify.appUnavailable"), t("notify.appUnavailableDetail"));
   }
-  await fallbackToBrowserDownload(url, filename, "sendFailure");
+  await fallbackToBrowserDownload(url, filename, replay);
 }

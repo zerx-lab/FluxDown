@@ -25,8 +25,9 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
 use super::{
-    ErrorContext, LinkNetworkOptions, LinkOpError, LinkService, LinkServiceParts, LinkTaskCreator,
-    lan_base_urls, resolve_receive_dir, rpc_error,
+    DaemonTaskCreator, ErrorContext, LinkNetworkOptions, LinkOpError, LinkService,
+    LinkServiceParts, LinkTaskCreateError, LinkTaskCreator, lan_base_urls, resolve_receive_dir,
+    rpc_error,
 };
 use crate::event_hub::AgentEventHub;
 use crate::state::{AgentState, CloudCredentials, StateStore};
@@ -47,7 +48,7 @@ impl LinkTaskCreator for RecordingTasks {
         &self,
         request: CreateTaskRequest,
         category_route: Option<fluxdown_protocol::CategoryRouteDto>,
-    ) -> Result<String, ApiError> {
+    ) -> Result<String, LinkTaskCreateError> {
         let mut attempts = self.attempts.lock().unwrap();
         let reject = self
             .reject_with_dir
@@ -56,7 +57,7 @@ impl LinkTaskCreator for RecordingTasks {
         attempts.push(request);
         self.routes.lock().unwrap().push(category_route);
         if reject {
-            return Err(ApiError::Internal("daemon reply lost".to_owned()));
+            return Err(LinkTaskCreateError::Unconfirmed(ApiError::Unavailable));
         }
         Ok(format!("task-{}", attempts.len()))
     }
@@ -137,17 +138,17 @@ impl ApiHost for LinkOnlyHost {
 }
 
 /// 一个完整的互联节点：独立状态目录 + 独立身份 + 回环 HTTP 服务。
-struct Node {
+struct Node<T = RecordingTasks> {
     service: Arc<LinkService>,
     events: AgentEventHub,
     state: Arc<Mutex<AgentState>>,
     store: Arc<StateStore>,
-    tasks: Arc<RecordingTasks>,
+    tasks: Arc<T>,
     addr: SocketAddr,
     dir: PathBuf,
 }
 
-impl Drop for Node {
+impl<T> Drop for Node<T> {
     fn drop(&mut self) {
         if let Err(error) = std::fs::remove_dir_all(&self.dir) {
             tracing::warn!(path = %self.dir.display(), %error, "link test node cleanup failed");
@@ -201,6 +202,27 @@ impl Node {
     /// `wildcard`：网关监听通配地址；`advertise`：自报地址覆盖条目。两者独立，才能构造「只监听
     /// 回环、但配置了覆盖地址（反代 / 端口映射）」的节点。
     async fn start_custom(label: &str, wildcard: bool, advertise: Vec<String>) -> Node {
+        Self::start_with_tasks(
+            label,
+            wildcard,
+            advertise,
+            Arc::new(RecordingTasks::default()),
+        )
+        .await
+    }
+
+    fn attempts(&self) -> Vec<CreateTaskRequest> {
+        self.tasks.attempts.lock().unwrap().clone()
+    }
+}
+
+impl<T: LinkTaskCreator + 'static> Node<T> {
+    async fn start_with_tasks(
+        label: &str,
+        wildcard: bool,
+        advertise: Vec<String>,
+        tasks: Arc<T>,
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "fluxdown-link-test-{label}-{}",
             uuid::Uuid::new_v4().simple()
@@ -225,7 +247,6 @@ impl Node {
             },
             ..DaemonSnapshot::default()
         });
-        let tasks = Arc::new(RecordingTasks::default());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let bound = if wildcard {
@@ -260,7 +281,7 @@ impl Node {
             .await
             .expect("serve link test node");
         });
-        Node {
+        Self {
             service,
             events,
             state,
@@ -278,10 +299,6 @@ impl Node {
     fn fingerprint(&self) -> String {
         self.service.api_ping_info().unwrap().fingerprint
     }
-
-    fn attempts(&self) -> Vec<CreateTaskRequest> {
-        self.tasks.attempts.lock().unwrap().clone()
-    }
 }
 
 async fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
@@ -295,7 +312,7 @@ async fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
 }
 
 /// 完整配对：`initiator` 用 `responder` 展示的码配对，响应端批准。
-async fn pair(responder: &Node, initiator: &Node) {
+async fn pair(responder: &Node<impl LinkTaskCreator + 'static>, initiator: &Node) {
     let code = responder.service.pairing_code().await.unwrap();
     let begin = initiator
         .service
@@ -709,6 +726,38 @@ async fn authenticated_link_validation_refusal_proves_no_task_was_created() {
         .await.unwrap_err();
     assert!(matches!(error, LinkError::BadPayload(message) if message == "invalid fileName"));
     assert!(responder.attempts().is_empty());
+}
+
+#[tokio::test]
+async fn paired_receiver_seals_a_disconnected_daemon_refusal() {
+    let daemon = Arc::new(crate::daemon_client::DaemonClient::disconnected());
+    let responder = Node::start_with_tasks(
+        "nas",
+        false,
+        Vec::new(),
+        Arc::new(DaemonTaskCreator::new(daemon)),
+    )
+    .await;
+    let initiator = Node::start("laptop").await;
+    pair(&responder, &initiator).await;
+    let error = initiator
+        .service
+        .dispatch(
+            &responder.fingerprint(),
+            "https://example.com/a.bin",
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        &error,
+        LinkOpError::Link(LinkError::DispatchNotDelivered)
+    ));
+    assert_eq!(
+        rpc_error(&error, ErrorContext::Peer).reason,
+        Some(ErrorReason::DispatchNotDelivered),
+    );
 }
 
 #[tokio::test]

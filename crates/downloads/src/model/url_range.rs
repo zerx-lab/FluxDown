@@ -209,6 +209,7 @@ mod tests {
     use crate::model::new_download::{
         DraftOptions, ParsedInput, UrlEntry, append_entries, build_requests, capture_entry,
         parse_entries, parse_input, parse_manual_input, retain_literal_urls,
+        without_settled_entries,
     };
 
     fn manual(text: &str) -> ParsedInput {
@@ -380,6 +381,23 @@ mod tests {
                 url: "https://a/001.zip".to_owned(),
                 file_name: "one.zip".to_owned(),
                 checksum: "sha-256=one".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn settling_a_generated_url_does_not_reapply_the_ranges_ignored_options() {
+        let text = "https://a/part[1-2].zip\n  out=ignored.zip\n  checksum=md5=ignored";
+        let settled = HashSet::from(["https://a/part1.zip".to_owned()]);
+        let remaining = without_settled_entries(text, &HashSet::new(), &[], &settled, |url| {
+            settled.contains(url)
+        })
+        .expect("the draft contains a settled range member");
+        assert_eq!(
+            manual(&remaining).entries,
+            [UrlEntry {
+                url: "https://a/part2.zip".to_owned(),
+                ..UrlEntry::default()
             }]
         );
     }

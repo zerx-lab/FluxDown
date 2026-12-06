@@ -37,6 +37,8 @@ internal sealed interface CaptureStage {
         val targetId: String?,
         val unwritableDir: String?,
         val requiresTargetChoice: Boolean,
+        /** The target is a chosen transport, or null for a chosen current host, rather than a suggestion. */
+        val destinationConfirmed: Boolean = false,
     ) : CaptureStage
 }
 
@@ -112,7 +114,8 @@ internal class ExternalConfirmationSession(
         onDispatchAttempt = ::recordDispatchAttempt,
     )
 
-    private fun stageSubmission(entries: List<UrlEntry>, remote: Boolean) {
+    private fun stageSubmission(entries: List<UrlEntry>, targetId: String?, destinationConfirmed: Boolean) {
+        val remote = targetId != null
         val originals = shown.entries.associate { (capture, url) -> url to capture }
         queue.update { pending ->
             val index = pending.indexOfFirst(shown::containsKey)
@@ -123,20 +126,18 @@ internal class ExternalConfirmationSession(
                 val capture = originals[entry.url] ?: ExternalCapture(
                     Intent().setData(Uri.parse(entry.url)),
                     requireNotNull(route.sourceHostId),
-                    CaptureStage.Confirm(null, null, null, requiresTargetChoice = remote || route.requiresTargetChoice),
+                    CaptureStage.Confirm(null, null, null, requiresTargetChoice = false),
                 )
                 // The URL alone cannot restore draft-specific out/checksum options.
                 if (entry.fileName.isNotEmpty() || entry.checksum.isNotEmpty()) {
                     capture.payload.putExtra(CAPTURE_DRAFT_ENTRY, entry.toText())
                 } else capture.payload.removeExtra(CAPTURE_DRAFT_ENTRY)
-                val confirmation = capture.stage as CaptureStage.Confirm
+                val previous = capture.stage as CaptureStage.Confirm
+                val confirmation = if (previous.targetId == targetId && previous.destinationConfirmed == destinationConfirmed) {
+                    previous
+                } else previous.copy(targetId = targetId, destinationConfirmed = destinationConfirmed)
                 // The native import accepts the local batch together; remote writes are admitted one at a time.
-                capture.stage = when {
-                    !remote -> CaptureStage.ConfirmedWrite(confirmation, remote = false)
-                    confirmation.routingTargetId == null && !confirmation.requiresTargetChoice ->
-                        confirmation.copy(requiresTargetChoice = true)
-                    else -> confirmation
-                }
+                capture.stage = if (remote) confirmation else CaptureStage.ConfirmedWrite(confirmation, remote = false)
                 shown[capture] = entry.url
                 submitted[entry.url] = capture
                 capture
@@ -248,6 +249,7 @@ internal class ExternalCaptureWork(application: Application) : AndroidViewModel(
             val stage = if (entry.getBoolean("confirm")) CaptureStage.Confirm(
                 entry.getString("routingTarget"), entry.getString("target"),
                 entry.getString("unwritableDir"), entry.getBoolean("chooseTarget"),
+                entry.getBoolean("destinationConfirmed"),
             ) else CaptureStage.Queued
             queue.add(ExternalCapture(intent, source, stage))
         }
@@ -287,6 +289,7 @@ internal class ExternalCaptureWork(application: Application) : AndroidViewModel(
                         entry.putString("target", stage.targetId)
                         entry.putString("unwritableDir", stage.unwritableDir)
                         entry.putBoolean("chooseTarget", stage.requiresTargetChoice)
+                        entry.putBoolean("destinationConfirmed", stage.destinationConfirmed)
                     }
                     captures.add(entry)
                 }

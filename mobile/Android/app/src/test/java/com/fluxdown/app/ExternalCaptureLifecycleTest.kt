@@ -8,6 +8,7 @@ import android.os.Parcel
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.ViewModelProvider
 import com.fluxdown.app.feature.newtask.Dispatcher
+import com.fluxdown.app.feature.newtask.NewDownloadState
 import com.fluxdown.app.feature.newtask.NewDownloadWrite
 import com.fluxdown.app.feature.newtask.UrlEntry
 import com.fluxdown.core.capture.CaptureDeviceRules
@@ -66,6 +67,7 @@ class ExternalCaptureLifecycleTest {
         val form = checkNotNull(draft.initialized).second
         val items = form.dispatchItems()
         val target = DispatchTarget(DispatchTarget.Kind.Cloud, "peer", "Peer", true, null, null)
+        form.chooseTarget(target.id)
         val started = CompletableDeferred<Unit>()
         val releaseReply = CompletableDeferred<Unit>()
         var calls = 0
@@ -83,7 +85,7 @@ class ExternalCaptureLifecycleTest {
                 return "null"
             }
         }
-        draft.write(this, remote = true) {
+        draft.write(this, target) {
             NewDownloadWrite.Remote(Dispatcher.run(items, target, null, session, { true }, draft.onDispatchAttempt) {}, target)
         }
         started.await()
@@ -95,7 +97,7 @@ class ExternalCaptureLifecycleTest {
         assertTrue(replacementDraft.submitting)
         assertNull(replacementDraft.completion)
         assertEquals(listOf(laterCapture), buildList { replacement.work.forEachUnpresented { add(it) } })
-        replacementDraft.write(this, remote = true) { error("in-flight entries were resubmitted") }
+        replacementDraft.write(this, target) { error("in-flight entries were resubmitted") }
 
         releaseReply.complete(Unit)
         yield()
@@ -117,7 +119,11 @@ class ExternalCaptureLifecycleTest {
         val form = checkNotNull(draft.initialized).second
         form.urlText = listOf(first, edited, third).joinToString("\n")
         val items = form.dispatchItems()
-        val target = DispatchTarget(DispatchTarget.Kind.Cloud, "peer", "Peer", true, null, null)
+        val target = DispatchTarget(
+            DispatchTarget.Kind.Cloud, "peer", "Peer", true, null, null,
+            linkFingerprint = "paired", linkOnline = true,
+        )
+        form.chooseTarget(target.id)
         val started = CompletableDeferred<Unit>()
         val releaseReply = CompletableDeferred<Unit>()
         var calls = 0
@@ -130,7 +136,7 @@ class ExternalCaptureLifecycleTest {
                 return "null"
             }
         }
-        draft.write(this, remote = true) {
+        draft.write(this, target) {
             NewDownloadWrite.Remote(Dispatcher.run(items, target, null, session, { true }, draft.onDispatchAttempt) {}, target)
         }
         started.await()
@@ -139,13 +145,85 @@ class ExternalCaptureLifecycleTest {
             assertEquals(1, calls)
             val restored = fresh.get().work.queue.pending
             assertEquals(listOf(edited, third), restored.map { it.payload.dataString })
-            assertTrue(restored.all { (it.stage as? CaptureStage.Confirm)?.requiresTargetChoice == true })
+            for (capture in restored) {
+                val reopened = fresh.get().reopen(capture)
+                assertEquals("paired", reopened.target(listOf(target.copy(linkOnline = false)))?.linkRouteFingerprint)
+                assertNull(reopened.target(emptyList()))
+                assertTrue(reopened.requiresCaptureDestination)
+            }
         } finally {
             releaseReply.complete(Unit)
             yield()
             fresh.pause().stop().destroy()
             controller.destroy()
         }
+    }
+
+    @Test fun rejectedRoutedCaptureRestoresTheChosenDeviceWithoutSwitchingTransport() = runBlocking<Unit> {
+        val controller = activity()
+        val url = url("routed")
+        val suggested = DispatchTarget(DispatchTarget.Kind.Link, "suggested", "Suggested", true, null, null)
+        val chosen = DispatchTarget(
+            DispatchTarget.Kind.Cloud, "other", "Other", true, null, null,
+            linkFingerprint = "paired", linkOnline = false,
+        )
+        val draft = controller.get().confirm(
+            url, stage = CONFIRM.copy(routingTargetId = suggested.id, targetId = suggested.id),
+        ).draft
+        val form = checkNotNull(draft.initialized).second
+        form.chooseTarget(chosen.id)
+        val session = object : HostSession by unusedSession() {
+            override suspend fun call(method: String, paramsJson: String?): String {
+                throw HostException(HostErrorCode.Unavailable, reason = "dispatchNotDelivered")
+            }
+        }
+        draft.write(this, chosen) {
+            NewDownloadWrite.Remote(
+                Dispatcher.run(form.dispatchItems(), chosen, null, session, { true }, draft.onDispatchAttempt) {}, chosen,
+            )
+        }
+        yield()
+        assertTrue(checkNotNull(draft.completion).canRetry)
+
+        val fresh = activity(stopAndSave(controller))
+        val restored = fresh.get()
+        val reopened = restored.reopen(restored.work.queue.pending.single())
+        val retryTarget = checkNotNull(reopened.target(listOf(suggested, chosen.copy(linkOnline = true))))
+        assertEquals(chosen.id, retryTarget.id)
+        assertNull(retryTarget.linkRouteFingerprint)
+        fresh.pause().stop().destroy()
+        controller.destroy()
+    }
+
+    @Test fun provenUnsentImportRestoresAnExplicitCurrentHostChoiceOverTheRule() = runBlocking<Unit> {
+        val controller = activity()
+        val link = url("current-host")
+        val suggestion = DispatchTarget(DispatchTarget.Kind.Link, "suggested", "Suggested", true, null, null)
+        val draft = controller.get().confirm(
+            link, stage = CONFIRM.copy(routingTargetId = suggestion.id, targetId = suggestion.id),
+        ).draft
+        checkNotNull(draft.initialized).second.chooseTarget(null)
+        draft.write(this) {
+            NewDownloadWrite.Local(
+                ImportSummary(
+                    total = 1, succeeded = 0, failed = 1, notSubmitted = 0, cancelled = false,
+                    firstError = HostException(HostErrorCode.Unavailable, reason = "dispatchNotDelivered"),
+                    unfinished = listOf(ImportItem(link)),
+                ),
+                unusedSession(), startPaused = false,
+            )
+        }
+        yield()
+        assertTrue(checkNotNull(draft.completion).canRetry)
+
+        val fresh = activity(stopAndSave(controller))
+        val restored = fresh.get()
+        val reopened = restored.reopen(restored.work.queue.pending.single())
+        assertEquals(listOf(link), reopened.entries.map { it.url })
+        assertNull(reopened.target(listOf(suggestion)))
+        assertFalse(reopened.requiresCaptureDestination)
+        fresh.pause().stop().destroy()
+        controller.destroy()
     }
 
     @Test fun localWriteFinishingAfterSaveRestoresOnlySafeRetriesFromTheDiskCheckpoint() = runBlocking<Unit> {
@@ -158,7 +236,7 @@ class ExternalCaptureLifecycleTest {
         old.work.queue.add(capture(later))
         val started = CompletableDeferred<Unit>()
         val releaseReply = CompletableDeferred<Unit>()
-        draft.write(this, remote = false) {
+        draft.write(this) {
             started.complete(Unit)
             releaseReply.await()
             val ambiguous = ImportItem(uncertain)
@@ -185,10 +263,7 @@ class ExternalCaptureLifecycleTest {
         assertEquals(listOf(rejected, later), restored.work.queue.pending.map { it.payload.dataString })
         assertEquals(listOf(CONFIRM, CaptureStage.Queued), restored.work.queue.pending.map { it.stage })
         val retryCapture = restored.work.queue.pending.first()
-        val retried = ExternalConfirmation(ExternalDownload(rejected), retryCapture.sourceHostId, capture = retryCapture)
-        val reopened = ExternalConfirmationSession(retried, restored.work.queue)
-        reopened.draft.initialize(reopened.route, retryCapture.sourceHostId, HostState())
-        assertEquals(listOf(UrlEntry(rejected, fileName = "edited.zip")), checkNotNull(reopened.draft.initialized).second.entries)
+        assertEquals(listOf(UrlEntry(rejected, fileName = "edited.zip")), restored.reopen(retryCapture).entries)
         fresh.pause().stop().destroy()
         controller.destroy()
     }
@@ -278,16 +353,24 @@ class ExternalCaptureLifecycleTest {
         }
     }
 
-    private fun CaptureActivity.confirm(vararg urls: String): ExternalConfirmationSession {
+    private fun CaptureActivity.confirm(vararg urls: String, stage: CaptureStage.Confirm = CONFIRM): ExternalConfirmationSession {
         val confirmations = urls.map { link ->
-            val capture = capture(link, CONFIRM).also(work.queue::add)
-            ExternalConfirmation(ExternalDownload(link), capture.sourceHostId, capture = capture)
+            val capture = capture(link, stage).also(work.queue::add)
+            ExternalConfirmation.from(capture, ExternalDownload(link), stage)
         }
         return ExternalConfirmationSession(confirmations.first(), work.queue).also { active ->
             confirmations.drop(1).forEach(active::append)
             work.confirmation = active
             active.draft.initialize(active.route, "source", HostState())
         }
+    }
+
+    private fun CaptureActivity.reopen(capture: ExternalCapture<Intent>): NewDownloadState {
+        val request = ExternalDownload(requireNotNull(capture.payload.dataString))
+        val confirmation = ExternalConfirmation.from(capture, request, capture.stage as CaptureStage.Confirm)
+        val reopened = ExternalConfirmationSession(confirmation, work.queue)
+        reopened.draft.initialize(reopened.route, capture.sourceHostId, HostState())
+        return checkNotNull(reopened.draft.initialized).second
     }
 
     private fun capture(url: String, stage: CaptureStage = CaptureStage.Queued) =

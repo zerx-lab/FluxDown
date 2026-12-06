@@ -7,7 +7,7 @@ use fluxdown_protocol::{AgentSnapshot, UpdateInstallKind, UpdatePhase};
 use tokio_util::sync::CancellationToken;
 
 use super::{PREF_AUTO_CHECK, UpdateService, restart};
-use crate::shell::ShellState;
+use crate::shell::{CaptureIdle, ShellState};
 
 const PREF_SILENT_UPDATE: &str = "general.silent_auto_update";
 const IDLE_INTERVAL: Duration = Duration::from_secs(30);
@@ -78,6 +78,15 @@ impl UpdateService {
     }
 
     pub(super) fn silent_update_allowed(&self, shell: &ShellState) -> bool {
+        shell.capture_work_idle() && self.silent_update_conditions(shell)
+    }
+
+    pub(super) fn claim_install_idle<'a>(&self, shell: &'a ShellState) -> Option<CaptureIdle<'a>> {
+        let idle = shell.claim_capture_idle()?;
+        self.silent_update_conditions(shell).then_some(idle)
+    }
+
+    fn silent_update_conditions(&self, shell: &ShellState) -> bool {
         let core = self.lock();
         let status = &core.status;
         if !matches!(status.phase, UpdatePhase::Ready | UpdatePhase::Installing)
@@ -113,11 +122,12 @@ impl UpdateService {
             })
     }
 
-    pub(super) fn background_idle(&self, shell: &ShellState) -> bool {
+    fn claim_restart_idle<'a>(&self, shell: &'a ShellState) -> Option<CaptureIdle<'a>> {
         let super::Host::Agent { events, .. } = &self.host else {
-            return false;
+            return None;
         };
-        shell.ui_clients() == 0 && events.inspect(engine_idle)
+        let idle = shell.claim_capture_idle()?;
+        (shell.ui_clients() == 0 && events.inspect(engine_idle)).then_some(idle)
     }
 }
 
@@ -150,16 +160,25 @@ fn engine_idle(snapshot: &AgentSnapshot) -> bool {
 }
 
 impl AutomaticInstall {
+    pub(super) fn claim_idle(&self, service: &UpdateService) -> Option<CaptureIdle<'_>> {
+        if self.cancel.is_cancelled() {
+            return None;
+        }
+        service.claim_restart_idle(&self.shell)
+    }
+
     // A capture or remote task can arrive while files are being staged. Recheck before
     // replacement; after replacement, defer shutdown again instead of interrupting it.
-    pub(super) async fn wait_for_idle(&self, service: &UpdateService) -> bool {
-        while !service.background_idle(&self.shell) {
+    pub(super) async fn wait_for_idle(&self, service: &UpdateService) -> Option<CaptureIdle<'_>> {
+        loop {
+            if let Some(idle) = self.claim_idle(service) {
+                return Some(idle);
+            }
             tokio::select! {
-                () = self.cancel.cancelled() => return false,
+                () = self.cancel.cancelled() => return None,
                 () = tokio::time::sleep(IDLE_INTERVAL) => {}
             }
         }
-        !self.cancel.is_cancelled()
     }
 }
 
@@ -282,6 +301,18 @@ mod tests {
         );
         shell.ui_disconnected(false).await;
         assert!(service.silent_update_allowed(&shell));
+        let work = shell.hold_capture_work().expect("capture admission");
+        assert!(
+            !service.silent_update_allowed(&shell),
+            "hidden capture prevents installation"
+        );
+        assert!(
+            service.claim_restart_idle(&shell).is_none(),
+            "hidden capture prevents restart"
+        );
+        drop(work);
+        assert!(service.silent_update_allowed(&shell));
+        assert!(service.claim_restart_idle(&shell).is_some());
         for values in [
             serde_json::json!({PREF_SILENT_UPDATE: true, PREF_AUTO_CHECK: false}),
             serde_json::json!({PREF_SILENT_UPDATE: true, (super::super::PREF_CHANNEL): "frontier"}),

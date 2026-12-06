@@ -44,8 +44,8 @@ use crate::{
             ProxyChoice, SubfolderError, ThreadChoice, UA_PRESET_CUSTOM, UA_PRESET_DEFAULT,
             UrlEntry, append_entries, build_offline_items, build_requests, capture_entry,
             captured_referrer, check_subfolder, checksum_spec, compose_request, custom_segments,
-            detect_ua_preset, entries_text, manual_proxy_url, parse_capture_draft, parse_entries,
-            retain_literal_urls, suggested_subfolder, ua_preset_value, without_link_lines,
+            detect_ua_preset, manual_proxy_url, parse_capture_draft, parse_entries,
+            retain_literal_urls, suggested_subfolder, ua_preset_value, without_settled_entries,
         },
         save_dir_category::{
             CategoryMode, NewDownloadCategory, category_mode_preference, category_options,
@@ -392,7 +392,7 @@ pub struct NewDownloadView {
     captures: Vec<PendingCaptureDto>,
     stale_capture_ids: HashSet<String>,
     routed_remote: Option<RoutedRemoteSubmission>,
-    // Keep settled rows out of the next parse if a range temporarily hides them.
+    // Treat submitted literals as exact URLs until an unblocked parse removes their rows.
     settled_remote_urls: HashSet<String>,
     save_dir: Entity<InputState>,
     use_subfolder: bool,
@@ -779,36 +779,33 @@ impl NewDownloadView {
     fn refresh_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.urls.read(cx).value();
         retain_literal_urls(&value, &mut self.literal_urls);
-        let mut parsed = parse_capture_draft(&value, &self.literal_urls, &self.captures);
+        let mut parsed = parse_capture_draft(
+            &value,
+            &self.literal_urls,
+            &self.captures,
+            &self.settled_remote_urls,
+        );
         if !parsed.ranges.limit_exceeded && !self.settled_remote_urls.is_empty() {
             let settled = std::mem::take(&mut self.settled_remote_urls);
-            let before = parsed.entries.len();
             let was_settled = |url: &str| {
                 settled.contains(url) && !self.captures.iter().any(|capture| capture.url == url)
             };
-            parsed.entries.retain(|entry| !was_settled(&entry.url));
-            if parsed.entries.len() != before {
-                let trimmed = without_link_lines(&value, &was_settled)
-                    .and_then(|remaining| {
-                        let candidate =
-                            parse_capture_draft(&remaining, &self.literal_urls, &self.captures);
-                        // Commands and ranges can span or share rows. Only keep the surgical edit
-                        // when it removes exactly the intended entries and preserves request hints.
-                        (!candidate.ranges.limit_exceeded
-                            && candidate.entries == parsed.entries
-                            && candidate.hints == parsed.hints)
-                            .then_some((remaining, candidate))
-                    });
-                let remaining = if let Some((remaining, candidate)) = trimmed {
-                    parsed = candidate;
-                    remaining
-                } else {
-                    // The serialized survivors are all literal entries, with no command hints.
-                    parsed.ranges = UrlRangeExpansion::default();
-                    parsed.hints = Default::default();
-                    entries_text(&parsed.entries)
-                };
-                self.literal_urls.retain(|url| !was_settled(url));
+            if parsed.entries.iter().any(|entry| was_settled(&entry.url))
+                && let Some(remaining) = without_settled_entries(
+                    &value,
+                    &self.literal_urls,
+                    &self.captures,
+                    &settled,
+                    was_settled,
+                )
+            {
+                retain_literal_urls(&remaining, &mut self.literal_urls);
+                parsed = parse_capture_draft(
+                    &remaining,
+                    &self.literal_urls,
+                    &self.captures,
+                    &self.settled_remote_urls,
+                );
                 self.urls
                     .update(cx, |input, cx| input.set_value(remaining, window, cx));
             }

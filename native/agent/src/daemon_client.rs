@@ -346,7 +346,7 @@ pub(crate) enum DaemonCallFailure {
 }
 
 impl DaemonCallFailure {
-    fn into_object(self) -> RpcErrorObject {
+    pub(crate) fn into_object(self) -> RpcErrorObject {
         match self {
             Self::NotSent(error) | Self::Rejected(error) | Self::Uncertain(error) => error,
         }

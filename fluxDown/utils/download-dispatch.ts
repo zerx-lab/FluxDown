@@ -12,7 +12,7 @@
  *   - "always"：直透远程 HTTP；warmupNativeHost 变为 no-op（远程通道无冷启动
  *     问题，无需预热），checkFluxDownAvailable* 改为 remotePing。
  *   - "fallback"：优先 NMH；仅确认请求还未送达或 Android Intent 无法承载时改投远程。
- *     已发送但没有回执时不重放。
+ *     已发送但没有回执时不重放；探测确认只有远程可达时，后续自动接管直接走远程。
  *     可用性探测取 "NMH ping 或 remote ping 任一成功"。
  *
  * remoteUrl 未配置或当前地址/token 未验证时，远程通道视为不可用，路由退化为
@@ -63,12 +63,20 @@ import {
   androidSendDownloadRequest,
 } from "@/background/android-handoff";
 
+// In fallback mode a fresh automatic capture can use a healthy remote directly
+// after the local retry probe failed. This never changes an in-flight send or a manual choice.
+const LOCAL_RETRY_COOLDOWN_MS = 30_000;
+let preferRemoteUntil = 0;
 // ──────────────────────────────────────────────────────────────
 // 本机通道：桌面 = NMH；Android（浏览器没有 Native Messaging）= Intent 唤起 FluxDown App。
 // ──────────────────────────────────────────────────────────────
 
 async function localSend(request: DownloadRequest): Promise<ApiResponse> {
-  return (await isAndroidPlatform()) ? androidSendDownloadRequest(request) : nmh.nmhSendDownloadRequest(request);
+  const response = (await isAndroidPlatform())
+    ? await androidSendDownloadRequest(request)
+    : await nmh.nmhSendDownloadRequest(request);
+  if (response.success) preferRemoteUntil = 0;
+  return response;
 }
 
 async function localSendBatch(items: BatchDownloadItem[]): Promise<ApiResponse> {
@@ -188,6 +196,7 @@ export type DispatchTarget = DispatchChannel | RemoteDispatchTarget;
 export async function sendDownloadRequest(
   request: DownloadRequest,
   channel?: DispatchTarget,
+  automatic = false,
 ): Promise<ApiResponse> {
   if (channel === "local") {
     return stamp(await localSend(request), "local");
@@ -206,7 +215,7 @@ export async function sendDownloadRequest(
   if (mode === "off") {
     return stamp(await localSend(request), "local");
   }
-  if (mode === "always") {
+  if (mode === "always" || (automatic && Date.now() < preferRemoteUntil)) {
     return stampRemote(await remoteSendDownloadRequest(request, cfg.remote), cfg.remote);
   }
 
@@ -375,13 +384,14 @@ export async function sendBatchDownloadRequest(
 
 /**
  * 预热链路（同步 fire-and-forget，见文件头缓存策略说明）。
- * 远程 HTTP 通道无冷启动问题，仅当已确认 "always" 模式时才 no-op；
- * 缓存未命中或 "off"/"fallback" 一律照常预热 NMH。
+ * 选择远程 HTTP 通道时无需预热本机。
+ * 缓存未命中直接预热；fallback 自动接管如果已确认应先走远程则跳过。
  */
-export function warmupNativeHost(): void {
+export function warmupNativeHost(automatic = false): void {
   const cached = peekCachedSettings();
   const cfg = cached ? toRoutingConfig(cached) : null;
-  if (cfg && effectiveMode(cfg) === "always") return;
+  const mode = cfg ? effectiveMode(cfg) : "off";
+  if (mode === "always" || (automatic && mode === "fallback" && Date.now() < preferRemoteUntil)) return;
   // Android 没有 Native Messaging，本机通道是 Intent，无需预热。
   if (peekAndroidPlatform() === true) return;
 
@@ -444,5 +454,6 @@ export async function checkFluxDownAvailableWithRetry(): Promise<boolean> {
       .then((r) => r.success === true)
       .catch(() => false),
   ]);
+  preferRemoteUntil = !nmhUp && remoteUp ? Date.now() + LOCAL_RETRY_COOLDOWN_MS : 0;
   return nmhUp || remoteUp;
 }

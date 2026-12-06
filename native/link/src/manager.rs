@@ -58,7 +58,7 @@ pub const LINK_TASKS_PATH: &str = "/api/v1/link/tasks";
 /// 数据面：通知对端解除配对的路径（与 `fluxdown_api::routes::API_LINK_UNPAIR` 一致）。
 pub const LINK_UNPAIR_PATH: &str = "/api/v1/link/unpair";
 
-/// Authenticated evidence that task validation stopped before any creation attempt.
+/// Authenticated evidence that task creation did not reach the receiving daemon.
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LinkTaskRefusal {
@@ -66,16 +66,19 @@ pub enum LinkTaskRefusal {
     InvalidUrl,
     InvalidFileName,
     InvalidSaveDir,
+    DaemonNotSent,
 }
 
 impl LinkTaskRefusal {
-    fn message(self) -> &'static str {
-        match self {
+    fn into_error(self) -> LinkError {
+        let message = match self {
             Self::InvalidPayload => "invalid link task payload",
             Self::InvalidUrl => "invalid url",
             Self::InvalidFileName => "invalid fileName",
             Self::InvalidSaveDir => "invalid saveDir",
-        }
+            Self::DaemonNotSent => return LinkError::DispatchNotDelivered,
+        };
+        LinkError::BadPayload(message.into())
     }
 }
 
@@ -1424,7 +1427,7 @@ impl LinkManager {
             && let Some(refusal) = json.get("validationError")
             && let Ok(refusal) = LinkTaskRefusal::deserialize(refusal)
         {
-            return Err(LinkError::BadPayload(refusal.message().into()));
+            return Err(refusal.into_error());
         }
         let task_id = json
             .get("taskId")

@@ -132,7 +132,7 @@ export function createSharedChannel(options: SharedChannelOptions): SharedChanne
       if (reason) logError("[FluxDown NMH] port disconnected, reason:", reason);
       else logWarn("[FluxDown NMH] port disconnected (no error reason)");
       const notOpened = reason !== undefined &&
-        /^(Specified native messaging host not found\.?|No such native application(?:\s.*)?|Access to the specified native messaging host is forbidden\.?)$/.test(reason);
+        /^(Specified native messaging host not found\.?|No such native application(?:\s.*)?|Access to the specified native messaging host is forbidden\.?|Failed to start native messaging host\.)$/.test(reason);
       close(opened, reason || "port disconnected (no error reason)",
         notOpened ? "native_messaging_unavailable" : "port disconnected");
     });

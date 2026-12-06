@@ -919,7 +919,31 @@ async fn an_unsealed_validation_error_does_not_prove_non_delivery() {
     )
     .await;
     let result = mgr.dispatch(&fp, "https://example.com/f", None, None).await;
-    assert!(matches!(result, Err(LinkError::DispatchDeliveryUncertain(_))));
+    assert!(matches!(
+        result,
+        Err(LinkError::DispatchDeliveryUncertain(_))
+    ));
+    assert_eq!(peer.posts().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unsigned_daemon_refusal_is_uncertain() {
+    let peer = FakePeer::start(
+        peer_fp(),
+        Some(2),
+        Arc::new(|_| status_reply(503, r#"{"validationError":"daemonNotSent"}"#)),
+    )
+    .await;
+    let (mgr, fp, _rx) = mgr_with_events(
+        vec![7u8; 32],
+        Arc::new(MemoryLinkStorage::default()),
+        vec![peer.candidate()],
+    )
+    .await;
+    assert!(matches!(
+        mgr.dispatch(&fp, "https://example.com/f", None, None).await,
+        Err(LinkError::DispatchDeliveryUncertain(_))
+    ));
     assert_eq!(peer.posts().len(), 1);
 }
 

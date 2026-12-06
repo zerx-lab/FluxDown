@@ -913,33 +913,48 @@ impl UpdateService {
                     self.fail(UpdateFailure::Storage, format!("{error:#}"));
                     return;
                 }
-                if let Some(automatic) = &automatic
-                    && (automatic.cancel.is_cancelled()
-                        || !self.silent_update_allowed(&automatic.shell))
-                {
-                    self.remove_pending().await;
-                    self.mutate(|core| core.status.phase = UpdatePhase::Ready);
-                    return;
-                }
-                match install::apply(&self.target, &package, &work_dir).await {
+                let applied = {
+                    let _idle = if let Some(automatic) = &automatic {
+                        // Close the admission race between the last idle check and
+                        // replacement. Staging above does not hold the gate.
+                        let idle = if !automatic.cancel.is_cancelled() {
+                            self.claim_install_idle(&automatic.shell)
+                        } else {
+                            None
+                        };
+                        let Some(idle) = idle else {
+                            self.remove_pending().await;
+                            self.mutate(|core| core.status.phase = UpdatePhase::Ready);
+                            return;
+                        };
+                        Some(idle)
+                    } else {
+                        None
+                    };
+                    install::apply(&self.target, &package, &work_dir).await
+                };
+                match applied {
                     Ok(plan) => {
                         let plan = if let Some(automatic) = automatic {
                             // The portable worker already holds the startup gate. If
                             // staging raced with new activity, drop its commit pipe
                             // and retry on a later idle tick rather than block launches.
-                            if self.target.kind
-                                == fluxdown_protocol::UpdateInstallKind::WindowsPortable
-                            {
-                                if automatic.cancel.is_cancelled()
-                                    || !self.background_idle(&automatic.shell)
-                                {
-                                    drop(plan);
-                                    self.remove_pending().await;
-                                    self.mutate(|core| core.status.phase = UpdatePhase::Ready);
+                            let portable = self.target.kind
+                                == fluxdown_protocol::UpdateInstallKind::WindowsPortable;
+                            match if portable {
+                                automatic.claim_idle(&self)
+                            } else {
+                                automatic.wait_for_idle(&self).await
+                            } {
+                                Some(idle) => idle.stop_admitting(),
+                                None => {
+                                    if portable {
+                                        drop(plan);
+                                        self.remove_pending().await;
+                                        self.mutate(|core| core.status.phase = UpdatePhase::Ready);
+                                    }
                                     return;
                                 }
-                            } else if !automatic.wait_for_idle(&self).await {
-                                return;
                             }
                             plan.in_background(automatic.restart)
                         } else {

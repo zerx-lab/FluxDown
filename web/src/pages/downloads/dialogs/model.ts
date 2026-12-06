@@ -103,6 +103,14 @@ function trimUrlTail(url: string): string {
 /** 零宽字符与 BOM（U+200B/C/D、U+2060、U+FEFF）：不可见且不属于链接，解析前剔除。 */
 const INVISIBLE = /[\u200B\u200C\u200D\u2060\uFEFF]/g
 
+function embeddedSpecialUrl(text: string): string | undefined {
+  const lower = asciiLower(text)
+  const magnet = lower.indexOf('magnet:?')
+  if (magnet >= 0) return text.slice(magnet)
+  const ed2k = lower.indexOf('ed2k://')
+  if (ed2k >= 0) return text.slice(ed2k)
+}
+
 /**
  * 解析多行文本为下载条目。
  * - 原始行以空格 / Tab 开头且不以链接开头 = 选项行，附着到上一条（`out=` / `checksum=`）；
@@ -125,7 +133,12 @@ export function parseInput(text: string, loose: boolean): ParsedInput {
   return parseLines(text, loose)
 }
 
-function parseLines(text: string, loose: boolean, manualEntries?: Set<UrlEntry>): ParsedInput {
+function parseLines(
+  text: string,
+  loose: boolean,
+  manualEntries?: Set<UrlEntry>,
+  isLiteral?: (url: string) => boolean,
+): ParsedInput {
   const joined = joinContinuations(text.replace(INVISIBLE, ''))
   const entries: UrlEntry[] = []
   let hints: RequestHints | null = null
@@ -150,25 +163,30 @@ function parseLines(text: string, loose: boolean, manualEntries?: Set<UrlEntry>)
       entries.push(...produced)
       continue
     }
-    const lower = asciiLower(trimmed)
-    const magnet = lower.indexOf('magnet:?')
-    const ed2k = lower.indexOf('ed2k://')
-    if (magnet >= 0) {
-      current = entry(trimmed.slice(magnet))
-    } else if (ed2k >= 0) {
-      current = entry(trimmed.slice(ed2k))
+    // Known URLs must match before searching for a nested magnet or eD2k marker.
+    const leading = loose ? undefined : LEADING_URL.exec(trimmed)?.[0]
+    let literal: string | undefined
+    if (isLiteral) {
+      if (isLiteral(line)) literal = line
+      else if (trimmed !== line && isLiteral(trimmed)) literal = trimmed
+      else if (leading !== undefined && leading !== trimmed && isLiteral(leading)) literal = leading
+    }
+    if (literal !== undefined) {
+      current = entry(literal)
+      continue
+    }
+    const special = embeddedSpecialUrl(trimmed)
+    if (special !== undefined) {
+      current = entry(special)
     } else if (loose) {
       const found = INLINE_URL.exec(trimmed)
       if (found) {
         const url = trimUrlTail(found[0])
         if (url !== '') current = entry(url)
       }
-    } else {
-      const found = LEADING_URL.exec(trimmed)
-      if (found) {
-        current = entry(found[0])
-        manualEntries?.add(current)
-      }
+    } else if (leading !== undefined) {
+      current = entry(leading)
+      manualEntries?.add(current)
     }
   }
   if (current) entries.push(current)
@@ -190,7 +208,8 @@ export function parseManualInput(
   captures?: readonly { url: string }[],
 ): ManualInput {
   const manualEntries = new Set<UrlEntry>()
-  const parsed = parseLines(text, false, manualEntries)
+  const parsed = parseLines(text, false, manualEntries, (url) =>
+    literalUrls?.has(url) === true || captures?.some((capture) => capture.url === url) === true)
   const entries: UrlEntry[] = []
   const seen = new Set<string>()
   const append = (item: UrlEntry) => {
@@ -202,8 +221,7 @@ export function parseManualInput(
   let firstRangeUrl: string | undefined
   let lastRangeUrl: string | undefined
   for (const item of parsed.entries) {
-    const filename = manualEntries.has(item) && !literalUrls?.has(item.url) && isHttpUrl(item.url) &&
-      !(item.url.includes('[') && captures?.some((capture) => capture.url === item.url))
+    const filename = manualEntries.has(item) && isHttpUrl(item.url)
       ? urlFileSegment(item.url)
       : null
     const range = filename?.match(/^([^[\]]*)\[([0-9]+)-([0-9]+)\]([^[\]]*)$/)
@@ -242,8 +260,8 @@ export function parseManualInput(
   return { ...parsed, entries, rangeCount, rangeLimitExceeded: false, rangePreview }
 }
 
-/** 条目 → aria2 风格文本（含 `out=` / `checksum=` 选项行）。 */
-export function entryToText(item: UrlEntry): string {
+/** Resolved aria2-style entry, with per-entry output and checksum options. */
+function entryToText(item: UrlEntry): string {
   let text = item.url
   if (item.fileName !== '') text += `\n  out=${item.fileName}`
   if (item.checksum !== '') text += `\n  checksum=${item.checksum}`
@@ -255,24 +273,36 @@ export interface UrlDraft {
   literalUrls: ReadonlySet<string>
 }
 
+const EMPTY_URL_DRAFT: UrlDraft = { text: '', literalUrls: new Set() }
+
+export function literalUrlDraft(entries: Iterable<UrlEntry>): UrlDraft {
+  return appendLiteralEntries(EMPTY_URL_DRAFT, entries)
+}
+
 export function editUrlDraft(draft: UrlDraft, text: string): UrlDraft {
   if (draft.literalUrls.size === 0) return { ...draft, text }
-  const present = new Set(parseEntries(text, false).map((item) => item.url))
-  return { text, literalUrls: new Set([...draft.literalUrls].filter((url) => present.has(url))) }
+  const literalUrls = new Set<string>()
+  for (const { url } of parseLines(text, false, undefined, (url) => draft.literalUrls.has(url)).entries) {
+    if (draft.literalUrls.has(url)) literalUrls.add(url)
+  }
+  return { text, literalUrls }
 }
 
 /** Only newly inserted entries become literal; a skipped duplicate does not change a manual range. */
 export function appendLiteralEntries(draft: UrlDraft, entries: Iterable<UrlEntry>): UrlDraft {
   let literalUrls: Set<string> | undefined
-  const seen = new Set(parseEntries(draft.text, false).map((item) => item.url))
+  const seen = new Set<string>()
+  if (draft.text !== '') {
+    for (const item of parseLines(draft.text, false, undefined, (url) => draft.literalUrls.has(url)).entries) {
+      seen.add(item.url)
+    }
+  }
   let text = draft.text.replace(/\s+$/, '')
   for (const item of entries) {
     if (seen.has(item.url)) continue
     seen.add(item.url)
-    if (item.url.includes('[')) {
-      literalUrls ??= new Set(draft.literalUrls)
-      literalUrls.add(item.url)
-    }
+    literalUrls ??= new Set(draft.literalUrls)
+    literalUrls.add(item.url)
     if (text !== '') text += '\n'
     text += entryToText(item)
   }

@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { RpcError, transportError } from '../../../lib/rpc/error'
 import type { CloudDevice, LinkDeviceInfo, PendingCaptureDto } from '../../../lib/rpc'
+import { editUrlDraft, literalUrlDraft, parseManualInput } from './model'
 import {
   buildRemoteTargets,
   captureAllowsRemote,
@@ -134,10 +135,22 @@ test('a rule with no available device ID requires choosing the server or another
   expect(needsCaptureTargetOverride(undefined, [missing], [])).toBe(false)
 })
 
-test('retry keeps the original capture identity even if the same URL is offered again', () => {
-  const original = capture({ suggestedTarget: 'cloud:dev' })
+test('a refused command capture retries its exact nested-magnet URL with the original binding', async () => {
+  const original = capture({ url: 'https://host.test/file.zip?next=magnet:?example', suggestedTarget: 'cloud:dev' })
   const replacement = { ...original, transactionId: 'replacement' }
-  const retry = [{ url: original.url }]
+  const command = parseManualInput(`aria2c -o retry.zip '${original.url}'`)
+  const refused = transportError('destination refused', 'unavailable')
+  const summary = await dispatchSequentially(command.entries, async () => {
+    throw refused
+  }, new AbortController().signal, () => {})
+  const draft = literalUrlDraft([...summary.failed.map(({ item }) => item), ...summary.unsent])
+  const edited = editUrlDraft(draft, `${draft.text}\n# keep for retry`)
+  const retry = parseManualInput(edited.text, edited.literalUrls).entries
+  expect(retry).toEqual([{ url: original.url, fileName: 'retry.zip', checksum: '' }])
+  const { bound, fresh } = reconcileCaptureBindings([original], [original, replacement], retry, false, new Set([original.transactionId]))
+  expect(bound).toEqual([original])
+  expect(fresh).toEqual([])
+  expect(bound.find((item) => item.url === retry[0]?.url)?.transactionId).toBe(original.transactionId)
   expect(findUnavailableCapture([original], [original], retry)).toBeUndefined()
   expect(findUnavailableCapture([original], [], retry)).toBe(original)
   expect(findUnavailableCapture([original], [replacement], retry)).toBe(original)

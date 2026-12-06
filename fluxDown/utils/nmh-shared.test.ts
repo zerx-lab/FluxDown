@@ -91,10 +91,14 @@ describe("shared NMH channel", () => {
     expect(await fresh).toMatchObject({ success: true });
   });
 
-  test("an explicit browser refusal to open NMH is distinguishable from a lost reply", async () => {
-    const { ports, channel } = harness("Specified native messaging host not found.");
+  test.each([
+    ["Specified native messaging host not found.", "native_messaging_unavailable"],
+    ["Failed to start native messaging host.", "native_messaging_unavailable"],
+    ["Native host has exited.", "port disconnected"],
+  ])("distinguishes browser disconnect %s from prelaunch failures", async (reason, message) => {
+    const { ports, channel } = harness(reason);
     const send = channel.send("download", {}, 1_000);
     ports[0].drop();
-    expect(await send).toMatchObject({ success: false, message: "native_messaging_unavailable" });
+    expect(await send).toMatchObject({ success: false, message });
   });
 });

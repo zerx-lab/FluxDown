@@ -10,7 +10,7 @@ use fluxdown_protocol::{
 
 use crate::submission::OfflineItem;
 
-use super::aria2c::{RequestHints, join_continuations, parse_command};
+use super::aria2c::{Aria2cCommand, RequestHints, draft_lines, parse_command};
 use super::series_title::series_title;
 use super::url_range::{UrlRangeExpansion, parse_decimal_bounds};
 
@@ -251,11 +251,57 @@ pub(crate) fn parse_capture_draft(
     text: &str,
     literal_urls: &HashSet<String>,
     captures: &[PendingCaptureDto],
+    settled_urls: &HashSet<String>,
 ) -> ParsedInput {
-    parse_input_impl(text, false, Some(&|url| {
-        literal_urls.contains(url)
-            || (url.contains('[') && captures.iter().any(|capture| capture.url == url))
-    }))
+    parse_input_impl(
+        text,
+        false,
+        Some(&|url| draft_url_is_literal(url, literal_urls, captures, settled_urls)),
+    )
+}
+
+fn draft_url_is_literal(
+    url: &str,
+    literal_urls: &HashSet<String>,
+    captures: &[PendingCaptureDto],
+    settled_urls: &HashSet<String>,
+) -> bool {
+    url.contains('[')
+        && (literal_urls.contains(url)
+            || settled_urls.contains(url)
+            || captures.iter().any(|capture| capture.url == url))
+}
+
+enum DraftLine<'a> {
+    Option(&'a str),
+    Skip,
+    Command(Aria2cCommand),
+    Link(&'a str, bool),
+    Other,
+}
+
+fn draft_line(line: &str, loose: bool) -> DraftLine<'_> {
+    let trimmed = line.trim();
+    if line.starts_with([' ', '\t']) && !starts_with_link(trimmed) {
+        return DraftLine::Option(trimmed);
+    }
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return DraftLine::Skip;
+    }
+    if let Some(command) = parse_command(trimmed) {
+        return DraftLine::Command(command);
+    }
+    if let Some(url) = embedded_special_url(trimmed) {
+        return DraftLine::Link(url, false);
+    }
+    let url = if loose {
+        find_url(trimmed)
+            .map(trim_url_tail)
+            .filter(|url| !url.is_empty())
+    } else {
+        leading_manual_url(trimmed)
+    };
+    url.map_or(DraftLine::Other, |url| DraftLine::Link(url, !loose))
 }
 
 fn parse_input_impl(
@@ -264,29 +310,26 @@ fn parse_input_impl(
     is_literal: Option<&dyn Fn(&str) -> bool>,
 ) -> ParsedInput {
     let visible = strip_invisible(text);
-    let text = join_continuations(&visible);
     let mut entries = Vec::new();
     let mut hints: Option<RequestHints> = None;
     let mut current: Option<UrlEntry> = None;
     let mut current_manual = false;
     let mut ranges = UrlRangeExpansion::default();
-    for line in text.split('\n') {
-        if (line.starts_with(' ') || line.starts_with('\t')) && !starts_with_link(line.trim()) {
-            let Some(entry) = current.as_mut() else {
+    for (_, line) in draft_lines(&visible) {
+        let line = match draft_line(&line, loose) {
+            DraftLine::Skip => continue,
+            DraftLine::Option(option) => {
+                if let Some(entry) = current.as_mut() {
+                    if let Some(name) = option.strip_prefix("out=") {
+                        entry.file_name = name.to_owned();
+                    } else if let Some(checksum) = option.strip_prefix("checksum=") {
+                        entry.checksum = checksum.to_owned();
+                    }
+                }
                 continue;
-            };
-            let trimmed = line.trim();
-            if let Some(name) = trimmed.strip_prefix("out=") {
-                entry.file_name = name.to_owned();
-            } else if let Some(checksum) = trimmed.strip_prefix("checksum=") {
-                entry.checksum = checksum.to_owned();
             }
-            continue;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
+            line => line,
+        };
         if let Some(entry) = current.take() {
             ranges.push(&mut entries, entry, current_manual);
             if ranges.limit_exceeded {
@@ -294,27 +337,19 @@ fn parse_input_impl(
             }
         }
         current_manual = false;
-        if let Some(command) = parse_command(trimmed) {
-            let mut produced = command.entries;
-            if !produced.is_empty() && hints.is_none() {
-                hints = Some(command.hints);
-            }
-            current = produced.pop();
-            entries.extend(produced);
-            continue;
-        }
-        if let Some(url) = embedded_special_url(trimmed) {
-            current = Some(UrlEntry::with_url(url));
-        } else if loose {
-            if let Some(url) = find_url(trimmed) {
-                let url = trim_url_tail(url);
-                if !url.is_empty() {
-                    current = Some(UrlEntry::with_url(url));
+        match line {
+            DraftLine::Command(mut command) => {
+                if !command.entries.is_empty() && hints.is_none() {
+                    hints = Some(command.hints);
                 }
+                current = command.entries.pop();
+                entries.extend(command.entries);
             }
-        } else if let Some(url) = leading_manual_url(trimmed) {
-            current = Some(UrlEntry::with_url(url));
-            current_manual = is_literal.is_some_and(|is_literal| !is_literal(url));
+            DraftLine::Link(url, manual) => {
+                current = Some(UrlEntry::with_url(url));
+                current_manual = manual && is_literal.is_some_and(|is_literal| !is_literal(url));
+            }
+            _ => {}
         }
     }
     if let Some(entry) = current {
@@ -434,58 +469,122 @@ fn push_entry_options(text: &mut String, entry: &UrlEntry) {
     }
 }
 
-/// Reserialize the part of a submitted draft that still needs attention.
-pub(crate) fn entries_text<'a>(entries: impl IntoIterator<Item = &'a UrlEntry>) -> String {
-    let mut text = String::new();
-    for entry in entries {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        let url = &entry.url;
-        if url.trim() == url.as_str()
-            && !url.contains('[')
-            && embedded_special_url(url).or_else(|| leading_manual_url(url)) == Some(url.as_str())
-        {
-            push_entry_text(&mut text, entry);
-        } else {
-            // A surviving command URL must not become a range or be truncated as a bare link.
-            text.push_str("aria2c '");
-            for (index, part) in url.split('\'').enumerate() {
-                if index != 0 {
-                    text.push_str("'\\''");
-                }
-                text.push_str(part);
-            }
-            text.push('\'');
-            push_entry_options(&mut text, entry);
-        }
-    }
-    text
-}
-
-/// Try removing settled standalone links without rewriting any surviving draft rows.
-pub(crate) fn without_link_lines(text: &str, remove: impl Fn(&str) -> bool) -> Option<String> {
+/// Remove settled inputs in place, preserving untouched rows and the surviving commands' hints.
+/// Affected ranges are materialized so the removed URLs cannot be regenerated on the next parse.
+pub(crate) fn without_settled_entries(
+    text: &str,
+    literal_urls: &HashSet<String>,
+    captures: &[PendingCaptureDto],
+    settled_urls: &HashSet<String>,
+    remove: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let text = strip_invisible(text);
     let mut remaining = None;
     let mut offset = 0;
-    let mut removed_link = false;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim();
-        let drop_line = if line.starts_with([' ', '\t']) && !starts_with_link(trimmed) {
-            removed_link && (trimmed.starts_with("out=") || trimmed.starts_with("checksum="))
-        } else if trimmed.is_empty() || trimmed.starts_with('#') {
-            false
-        } else {
-            removed_link = remove(trimmed);
-            removed_link
+    let mut removed_last = false;
+    let mut expanded = Vec::new();
+    for (raw, line) in draft_lines(&text) {
+        let changed = match draft_line(&line, false) {
+            DraftLine::Option(option) => {
+                removed_last && (option.starts_with("out=") || option.starts_with("checksum="))
+            }
+            DraftLine::Skip => false,
+            DraftLine::Command(mut command) => {
+                removed_last = command
+                    .entries
+                    .last()
+                    .is_some_and(|entry| remove(&entry.url));
+                let before = command.entries.len();
+                command.entries.retain(|entry| !remove(&entry.url));
+                if command.entries.len() == before {
+                    false
+                } else {
+                    if !command.entries.is_empty() {
+                        let result = remaining.get_or_insert_with(|| text[..offset].to_owned());
+                        push_command(result, &command);
+                        if raw.ends_with('\n') {
+                            result.push('\n');
+                        }
+                    }
+                    true
+                }
+            }
+            DraftLine::Link(url, manual)
+                if manual
+                    && url.contains('[')
+                    && !draft_url_is_literal(url, literal_urls, captures, settled_urls) =>
+            {
+                UrlRangeExpansion::default().push(&mut expanded, UrlEntry::with_url(url), true);
+                let before = expanded.len();
+                expanded.retain(|entry| !remove(&entry.url));
+                let changed = expanded.len() != before;
+                // A singleton's options are removed with it; a series never used them.
+                removed_last = changed;
+                if changed && !expanded.is_empty() {
+                    let result = remaining.get_or_insert_with(|| text[..offset].to_owned());
+                    for entry in &expanded {
+                        push_entry_text(result, entry);
+                        result.push('\n');
+                    }
+                }
+                expanded.clear();
+                changed
+            }
+            DraftLine::Link(url, _) => {
+                removed_last = remove(url);
+                removed_last
+            }
+            DraftLine::Other => {
+                removed_last = false;
+                false
+            }
         };
-        if drop_line {
+        if changed {
             remaining.get_or_insert_with(|| text[..offset].to_owned());
         } else if let Some(remaining) = &mut remaining {
-            remaining.push_str(line);
+            remaining.push_str(raw);
         }
-        offset += line.len();
+        offset += raw.len();
     }
     remaining
+}
+
+fn push_command(text: &mut String, command: &Aria2cCommand) {
+    text.push_str("aria2c -Z");
+    let hints = &command.hints;
+    for (name, value) in [
+        ("Cookie", hints.cookie.as_str()),
+        ("User-Agent", hints.user_agent.as_str()),
+        ("Referer", hints.referrer.as_str()),
+    ]
+    .into_iter()
+    .chain(
+        hints
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    ) {
+        if !value.is_empty() {
+            text.push_str(" --header");
+            push_quoted_arg(text, [name, ": ", value]);
+        }
+    }
+    for entry in &command.entries {
+        push_quoted_arg(text, [entry.url.as_str()]);
+    }
+}
+
+fn push_quoted_arg<'a>(text: &mut String, parts: impl IntoIterator<Item = &'a str>) {
+    text.push_str(" '");
+    for part in parts {
+        for (index, piece) in part.split('\'').enumerate() {
+            if index != 0 {
+                text.push_str("'\\''");
+            }
+            text.push_str(piece);
+        }
+    }
+    text.push('\'');
 }
 
 /// 追加外部条目并记住新加入的潜在模板：已有文本原样保留，重复 URL 跳过。

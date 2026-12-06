@@ -27,7 +27,7 @@ import { ManifestSelectDialog } from './ManifestSelectDialog'
 import type { ManifestBaseOptions } from './ManifestSelectDialog'
 import { DEFAULT_HASH_ALGORITHM, HASH_ALGORITHMS, MAX_THREADS, PROXY_CHOICES, THREAD_PRESETS } from './model'
 import type { DraftOptions, ProxyChoice, ThreadChoice, UrlDraft, UrlEntry } from './model'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, checksumSpec, customSegments, downloadFileName, editUrlDraft, entryToText, isHttpUrl, isMagnetUrl, manualProxyUrl, parseEntries, parseManualInput, proxyWire, threadChoiceFromSegments } from './model'
+import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, checksumSpec, customSegments, downloadFileName, editUrlDraft, isHttpUrl, isMagnetUrl, literalUrlDraft, manualProxyUrl, parseEntries, parseManualInput, proxyWire, threadChoiceFromSegments } from './model'
 import { applyHints, emptyHints, emptyTracking, hintsEqual, planFieldFill } from './aria2c'
 import type { FillTracking, RequestHints } from './aria2c'
 import { IMPORT_CHUNK_SIZE, importNotice, runImport } from './importRunner'
@@ -530,17 +530,14 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     void rpc.agent.preferences.patch({ values: { [LAST_CATEGORY_MODE_PREF]: categoryModePreference(categoryMode) }, sync: false }).catch(() => undefined)
   }
 
-  // Retry entries are already resolved: a command or captured URL with brackets must stay literal.
+  // Retry entries are already resolved and must retain their exact URLs.
   const retryEntries = (retained: readonly UrlEntry[]) => {
     if (batch) {
       // A batch shrinking to one failed entry must not revive unused single-file overrides.
       setRenameDraft(null)
       setChecksum('')
     }
-    setUrlDraft({
-      text: retained.map(entryToText).join('\n'),
-      literalUrls: new Set(retained.map((entry) => entry.url)),
-    })
+    setUrlDraft(literalUrlDraft(retained))
   }
 
   /** 逐条下发到云账号设备 / 已配对设备；成功的从文本框移除，失败的保留并逐条显示原因。 */

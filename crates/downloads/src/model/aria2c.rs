@@ -10,8 +10,6 @@
 //! - 其余选项（含带值的 `-d` / `-x` / `-s` / `-k` / `--load-cookies` 等）安全忽略，其值不会被当成链接；
 //! - `-i` / `--input-file` 读取本地文件，无法处理 → 该命令不产出条目。
 
-use std::borrow::Cow;
-
 use super::new_download::{UrlEntry, starts_with_link};
 
 /// 命令里能映射到表单高级字段的请求信息。
@@ -241,42 +239,42 @@ fn strip_continuation(line: &str) -> Option<&str> {
     (run % 2 == 1).then(|| &line[..line.len() - 1])
 }
 
-/// 合并 aria2c 命令的续行（`\`+换行、Windows `^`+换行），只作用于 aria2c 命令内部；
-/// 其余行逐字保留。必须先于按行解析进行：续行后的缩进行否则会被当作选项行丢弃。
-pub(crate) fn join_continuations(text: &str) -> Cow<'_, str> {
-    let needs_join = text
-        .split('\n')
-        .any(|line| command_args(line).is_some() && strip_continuation(line.trim_end()).is_some());
-    if !needs_join {
-        return Cow::Borrowed(text);
+/// Each logical line and its original text, including any physical line endings.
+pub(super) fn draft_lines(
+    mut rest: &str,
+) -> impl Iterator<Item = (&str, std::borrow::Cow<'_, str>)> {
+    fn take_line<'a>(rest: &mut &'a str) -> &'a str {
+        let end = rest.find('\n').map_or(rest.len(), |index| index + 1);
+        let (line, tail) = rest.split_at(end);
+        *rest = tail;
+        line.strip_suffix('\n').unwrap_or(line)
     }
-    let mut out = String::with_capacity(text.len());
-    let mut lines = text.split('\n');
-    let mut first = true;
-    while let Some(line) = lines.next() {
-        if !first {
-            out.push('\n');
+
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
         }
-        first = false;
-        if command_args(line).is_none() {
-            out.push_str(line);
-            continue;
-        }
-        let mut piece = line;
-        loop {
-            let trimmed = piece.trim_end();
-            let Some(stripped) = strip_continuation(trimmed) else {
-                out.push_str(trimmed);
-                break;
-            };
-            out.push_str(stripped);
-            match lines.next() {
-                Some(next) => piece = next,
-                None => break,
+        let start = rest;
+        let line = take_line(&mut rest);
+        let joined = if let Some(first) =
+            strip_continuation(line.trim_end()).filter(|_| command_args(line).is_some())
+        {
+            let mut joined = first.to_owned();
+            while !rest.is_empty() {
+                let piece = take_line(&mut rest).trim_end();
+                if let Some(stripped) = strip_continuation(piece) {
+                    joined.push_str(stripped);
+                } else {
+                    joined.push_str(piece);
+                    break;
+                }
             }
-        }
-    }
-    Cow::Owned(out)
+            std::borrow::Cow::Owned(joined)
+        } else {
+            std::borrow::Cow::Borrowed(line)
+        };
+        Some((&start[..start.len() - rest.len()], joined))
+    })
 }
 
 /// 切词结果；`literal` = 含引号 / 转义（此时 `&&` 等不是 shell 运算符）。
@@ -569,7 +567,7 @@ pub(crate) fn plan_field_fill(current: &str, filled: Option<&str>, hint: &str) -
 
 #[cfg(test)]
 mod tests {
-    use super::{RequestHints, join_continuations, parse_command};
+    use super::{RequestHints, draft_lines, parse_command};
     use crate::model::new_download::{UrlEntry, parse_entries};
 
     fn urls(command: &str) -> Vec<String> {
@@ -784,6 +782,12 @@ mod tests {
 
     #[test]
     fn continuations_merge_only_inside_aria2c_commands() {
+        let join_continuations = |text| {
+            draft_lines(text)
+                .map(|(_, line)| line)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         let text = "aria2c -x16 \\\n  -o a.zip \\\r\n  https://a.example/x\nhttps://b.example/y\n  out=b.zip";
         assert_eq!(
             join_continuations(text),

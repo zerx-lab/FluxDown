@@ -44,6 +44,7 @@ sealed interface SheetRoute {
         val targetId: String? = null,
         val sourceHostId: String? = null,
         val requiresTargetChoice: Boolean = false,
+        val destinationConfirmed: Boolean = false,
     ) : SheetRoute
     /** R3：新建（[sourceId] = null，[prefillUrl] 预填地址）/ 编辑订阅。 */
     data class RssEditor(val sourceId: String? = null, val prefillUrl: String = "") : SheetRoute

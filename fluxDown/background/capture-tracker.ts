@@ -73,7 +73,7 @@ async function loadStats(): Promise<CancelStats> {
 
 async function applyAction(action: CaptureAction): Promise<void> {
   if (action.kind === "fallback") {
-    await fallbackToBrowserDownload(action.capture.url, action.capture.filename, "capture");
+    await fallbackToBrowserDownload(action.capture.url, action.capture.filename);
   } else if (action.kind === "notifyCannotReplay") {
     notify(t("notify.sendFailed"), action.url);
   } else if (action.kind === "notifyUncertain") {

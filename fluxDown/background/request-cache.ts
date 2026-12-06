@@ -64,8 +64,8 @@ function captureBody(
     }
     return { kind: "formData", fields };
   }
-  if (body.raw && body.raw.length > 0) {
-    // 只取首块 raw bytes——多块拼接对常见 form-urlencoded / JSON POST 不必要
+  if (body.raw?.length === 1) {
+    // A partial raw body cannot stand in for a multipart upload.
     const part = body.raw[0];
     if (part?.bytes && part.bytes.byteLength <= MAX_CAPTURED_RAW_BODY_BYTES) {
       return {
@@ -188,6 +188,7 @@ export function extractAuthFromCache(
 ): {
   cookies: string | undefined;
   headers: Record<string, string> | undefined;
+  rangeHeaders?: { name: string; value: string }[];
 } {
   let cached = requestHeaderCache.get(url);
   let crossOriginFallback = false;
@@ -210,6 +211,7 @@ export function extractAuthFromCache(
 
   const cookies = crossOriginFallback ? undefined : cached.cookies || undefined;
   const filtered: Record<string, string> = {};
+  let rangeHeaders: { name: string; value: string }[] | undefined;
   for (const [name, value] of Object.entries(cached.headers)) {
     const lowerName = name.toLowerCase();
     if (
@@ -218,10 +220,13 @@ export function extractAuthFromCache(
         : !SKIP_HEADERS.has(lowerName)
     ) {
       filtered[name] = value;
+    } else if (!crossOriginFallback && (lowerName === "range" || lowerName === "if-range")) {
+      // FluxDown handles its own ranges; browser recovery needs the original ones.
+      (rangeHeaders ??= []).push({ name, value });
     }
   }
   const headers = Object.keys(filtered).length > 0 ? filtered : undefined;
-  return { cookies, headers };
+  return { cookies, headers, ...(rangeHeaders ? { rangeHeaders } : {}) };
 }
 
 /** 同步注册 webRequest 监听与周期清理；由 startBackground 调用一次。 */

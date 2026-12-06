@@ -430,11 +430,7 @@ class ExternalDownloadActivity : ComponentActivity() {
     }
 
     private fun presentConfirmation(capture: ExternalCapture<Intent>, request: ExternalDownload, stage: CaptureStage.Confirm) {
-        val routed = if (request.routingTargetId == stage.routingTargetId) request else request.copy(routingTargetId = stage.routingTargetId)
-        val confirmation = ExternalConfirmation(
-            routed, capture.sourceHostId, stage.unwritableDir, stage.targetId, stage.requiresTargetChoice,
-            capture = capture,
-        )
+        val confirmation = ExternalConfirmation.from(capture, request, stage)
         val writing = work.confirmation?.draft?.submitting == true
         confirmations.offer(navigator.sheet as? SheetRoute.NewDownload, confirmation, writing)?.let(::showConfirmation)
     }
@@ -519,6 +515,7 @@ internal data class ExternalConfirmation(
     val targetId: String? = null,
     val requiresTargetChoice: Boolean = false,
     val capture: ExternalCapture<Intent>? = null,
+    val destinationConfirmed: Boolean = false,
 ) {
     fun route() = SheetRoute.NewDownload(
         prefill = capture?.payload?.getStringExtra(CAPTURE_DRAFT_ENTRY).orEmpty(),
@@ -526,7 +523,18 @@ internal data class ExternalConfirmation(
         targetId = targetId,
         sourceHostId = sourceHostId,
         requiresTargetChoice = requiresTargetChoice,
+        destinationConfirmed = destinationConfirmed,
     )
+
+    companion object {
+        fun from(capture: ExternalCapture<Intent>, request: ExternalDownload, stage: CaptureStage.Confirm): ExternalConfirmation {
+            val routed = if (request.routingTargetId == stage.routingTargetId) request else request.copy(routingTargetId = stage.routingTargetId)
+            return ExternalConfirmation(
+                routed, capture.sourceHostId, stage.unwritableDir, stage.targetId, stage.requiresTargetChoice,
+                capture, stage.destinationConfirmed,
+            )
+        }
+    }
 }
 
 internal class ExternalConfirmationQueue {
@@ -542,6 +550,7 @@ internal class ExternalConfirmationQueue {
         if (writing || closing || pending.isNotEmpty() ||
             (current != null && (previous == null || current.sourceHostId != incoming.sourceHostId ||
                 current.requiresTargetChoice || incoming.requiresTargetChoice ||
+                current.targetId != incoming.targetId || current.destinationConfirmed != incoming.destinationConfirmed ||
                 previous.routingTargetId != null || request.routingTargetId != null ||
                 previous.saveDir != null || previous.autoStart == true || request.saveDir != null || request.autoStart == true ||
                 previous.hasUnusableRoutingContext || request.hasUnusableRoutingContext))

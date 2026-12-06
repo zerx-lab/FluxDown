@@ -24,8 +24,8 @@ use axum::routing::get;
 use fluxdown_protocol::error::RSS_IMAGE_PROXY_UNVERIFIABLE_HEADER;
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
-    ApplicationErrorCode, ClientHello, EventFrame, RpcErrorData, RpcErrorObject, RpcRequest,
-    RpcResponse, ServiceHello, ServiceRole, validate_first_request,
+    ApplicationErrorCode, ClientHello, ErrorReason, EventFrame, RpcErrorData, RpcErrorObject,
+    RpcRequest, RpcResponse, ServiceHello, ServiceRole, validate_first_request,
 };
 use futures_util::StreamExt;
 use reqwest::Method;
@@ -38,7 +38,7 @@ use crate::assistant::{AssistantError, AssistantService};
 use crate::capture::{BlobError, BlobKind, CaptureError, CaptureService, DaemonBlobClient};
 use crate::cloud::{CloudApi, CloudAuthService, CloudError};
 use crate::cloud_notify::CloudNotifyService;
-use crate::daemon_client::DaemonClient;
+use crate::daemon_client::{DaemonCallFailure, DaemonClient};
 use crate::diagnostics::{DiagnosticsError, DiagnosticsService};
 use crate::event_hub::AgentEventHub;
 use crate::event_pump::{
@@ -1034,6 +1034,22 @@ impl GatewayService {
                 .map_err(update_error)
                 .and_then(to_value),
             method::AGENT_UPDATE_CANCEL => to_value(self.update.cancel()),
+            method::DAEMON_TASK_CREATE_MANY => self
+                .daemon
+                .call_classified(method::DAEMON_TASK_CREATE_MANY, request.params)
+                .await
+                .map_err(|failure| {
+                    let reason = match &failure {
+                        DaemonCallFailure::NotSent(_) => ErrorReason::DispatchNotDelivered,
+                        DaemonCallFailure::Uncertain(_) => ErrorReason::DispatchDeliveryUncertain,
+                        DaemonCallFailure::Rejected(_) => return failure.into_data(),
+                    };
+                    let mut data = failure.into_data().with_reason(reason);
+                    if reason == ErrorReason::DispatchDeliveryUncertain {
+                        data.retryable = false;
+                    }
+                    data
+                }),
             name if name.starts_with("daemon.") => {
                 self.daemon
                     .call::<serde_json::Value, serde_json::Value>(name, request.params)
@@ -5091,6 +5107,23 @@ mod tests {
         harness.finish().await;
         shutdown.cancel();
         cloud_server.await.expect("join cloud fixture");
+    }
+
+    #[tokio::test]
+    async fn create_many_reports_when_the_daemon_never_received_the_request() {
+        use fluxdown_protocol::{ErrorReason, method};
+
+        let harness = TestGateway::new("create_many_not_sent").await;
+        let response = harness
+            .call(method::DAEMON_TASK_CREATE_MANY, serde_json::json!({}))
+            .await;
+        let RpcResponse::Failure(failure) = response else {
+            panic!("disconnected daemon unexpectedly accepted createMany");
+        };
+        let error = failure.error.data.expect("createMany error data");
+        assert_eq!(error.code, ApplicationErrorCode::Unavailable);
+        assert_eq!(error.reason, Some(ErrorReason::DispatchNotDelivered));
+        harness.finish().await;
     }
 
     /// `daemon.bt.guard.cloud.apply` 携带「agent 已验签」的云名单、`daemon.bt.guard.evidence.drain` 弹出

@@ -361,16 +361,46 @@ impl CaptureService {
             })
         };
         if let Some(rules) = rules {
-            let suggestions: Vec<_> = requests.iter().map(|request| self.suggest_route(&rules, request)).collect();
-            if suggestions.iter().any(|suggestion| suggestion.target.is_some() || suggestion.error.is_some()) {
-                let (ids, silent_ids) = self.enqueue_routed(
-                    requests, route.as_ref(), suggestions.into_iter(), policy.silent,
-                ).await?;
-                if !silent_ids.is_empty() {
+            let suggestions: Vec<_> = requests
+                .iter()
+                .map(|request| self.suggest_route(&rules, request))
+                .collect();
+            if suggestions
+                .iter()
+                .any(|suggestion| suggestion.target.is_some() || suggestion.error.is_some())
+            {
+                // Acquire before admitting the batch. Once a receipt is returned, every
+                // hidden transaction must be allowed to finish before automatic maintenance.
+                let work = if policy.silent
+                    && suggestions
+                        .iter()
+                        .any(|suggestion| suggestion.error.is_none())
+                {
+                    Some(self.shell.hold_capture_work().ok_or_else(|| {
+                        CaptureError::Daemon(
+                            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                                .with_reason(ErrorReason::DispatchNotDelivered),
+                        )
+                    })?)
+                } else {
+                    None
+                };
+                let (ids, silent_ids) = self
+                    .enqueue_routed(
+                        requests,
+                        route.as_ref(),
+                        suggestions.into_iter(),
+                        policy.silent,
+                    )
+                    .await?;
+                if let Some(work) = work {
                     let service = Arc::clone(self);
                     let single = ids.len() == 1;
                     tokio::spawn(async move {
-                        service.finish_routed(silent_ids, origin, policy, route, single).await;
+                        let _work = work;
+                        service
+                            .finish_routed(silent_ids, origin, policy, route, single)
+                            .await;
                     });
                 }
                 return Ok(json!({ "transactionIds": ids }));
@@ -2314,8 +2344,21 @@ mod tests {
                 serde_json::from_value(json!({"url": url})).unwrap()
             }).collect();
             requests[4].cookies = "sid=secret".to_owned();
+            // An automatic install or shutdown that claimed idle first may not
+            // acknowledge work it cannot safely finish.
+            let idle = capture.shell.claim_capture_idle().expect("idle shell");
+            assert!(matches!(
+                capture.submit(requests[0].clone(), CaptureOrigin::External).await,
+                Err(CaptureError::Daemon(data))
+                    if data.reason == Some(fluxdown_protocol::ErrorReason::DispatchNotDelivered)
+            ));
+            drop(idle);
             // No response is released until after the submit future has returned.
             let receipt = capture.submit_many(requests, CaptureOrigin::External).await.unwrap();
+            assert!(
+                !capture.shell.capture_work_idle(),
+                "the receipt holds the agent before delivery"
+            );
             let ids: Vec<String> = serde_json::from_value(receipt["transactionIds"].clone()).unwrap();
             assert_eq!(ids.len(), urls.len());
             let (request, accepted) = cloud_calls.recv().await.expect("first dispatch");
@@ -2367,6 +2410,10 @@ mod tests {
                 }
             }
             let (request, lost_reply) = daemon_calls.recv().await.expect("local create before disconnect");
+            assert!(
+                !capture.shell.capture_work_idle(),
+                "the hold covers later batch entries"
+            );
             assert_eq!(request.params.unwrap()["request"]["url"], urls[5]);
             // A request the daemon already read must never be offered for replay.
             drop(lost_reply);
@@ -2381,6 +2428,10 @@ mod tests {
             assert!(rows[2].suggested_target.is_none());
             assert!(rows[2].routing_error.is_none());
             let statuses = capture.statuses(&ids).await;
+            assert!(
+                capture.shell.capture_work_idle(),
+                "settlement releases the work hold"
+            );
             for (id, status) in ids.iter().zip(["accepted", "uncertain", "accepted", "pending", "pending", "uncertain", "pending"]) {
                 assert_eq!(statuses[id], status);
             }

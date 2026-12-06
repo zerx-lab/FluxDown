@@ -3,8 +3,8 @@ package com.fluxdown.core.host
 import kotlinx.coroutines.flow.Flow
 
 /**
- * 批量导入（Rust `native/mobile/src/import.rs`，与 GPUI `submission.rs` 同一套语义）：
- * 按 [CHUNK_SIZE] 条分块调用 `daemon.task.createMany`，结果不确定时同一幂等键退避重发，可取消。
+ * 批量导入（Rust `native/mobile/src/import.rs`）：按 [CHUNK_SIZE] 条分块调用 `daemon.task.createMany`，
+ * 未分类的连接错误用同一幂等键退避重发，明确未发送或回执不确定时停止，可取消。
  * 这里只放端口模型与纯规则，分块 / 重发 / 取消都在 Rust 侧。
  */
 object ImportRules {

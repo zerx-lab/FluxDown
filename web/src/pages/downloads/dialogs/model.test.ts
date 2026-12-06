@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, downloadFileName, editUrlDraft, entryToText, parseEntries, parseManualInput } from './model'
+import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, downloadFileName, editUrlDraft, literalUrlDraft, parseEntries, parseManualInput } from './model'
 import type { DraftOptions } from './model'
 
 describe('captureEntry', () => {
@@ -234,7 +234,8 @@ describe('manual HTTP filename ranges', () => {
     const command = parseManualInput(`aria2c -o retry.zip '${url}'`)
     expect(command.entries).toEqual([{ url, fileName: 'retry.zip', checksum: '' }])
     expect(command.rangeLimitExceeded).toBe(false)
-    const retry = parseManualInput(command.entries.map(entryToText).join('\n'), new Set([url]))
+    const draft = literalUrlDraft(command.entries)
+    const retry = parseManualInput(draft.text, draft.literalUrls)
     expect(retry.entries).toEqual(command.entries)
     expect(retry.rangeLimitExceeded).toBe(false)
   })

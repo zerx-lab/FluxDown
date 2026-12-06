@@ -208,6 +208,8 @@ pub struct ShellState {
     ready_ui_clients: AtomicUsize,
     resident: AtomicBool,
     tray_visible: AtomicBool,
+    /// Shared by hidden capture work; automatic maintenance takes exclusive ownership.
+    capture_activity: Mutex<CaptureActivity>,
     /// 为待确认交互 / 下载提示窗口拉起的桌面进程及待交付意图；回收线程在进程退出时更新。
     launches: Arc<Mutex<UiLaunches>>,
     /// 托盘「显示窗口」的单飞拉起；双击 / 成批点击只拉起一个桌面进程。
@@ -220,6 +222,40 @@ pub struct ShellState {
     /// 「最后一个官方 UI 已断开」的代数，每次断开 +1；应用图标服务记录待办时的代数，等更大的代数再重试
     /// （不用 `Notify`：它会在无人等待时存下许可，让之后才出现的待办立刻误重试）。
     ui_left: tokio::sync::watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct CaptureActivity {
+    batches: usize,
+    reserved: bool,
+}
+
+pub(crate) struct CaptureWork(Arc<ShellState>);
+
+impl Drop for CaptureWork {
+    fn drop(&mut self) {
+        self.0.capture_activity().batches -= 1;
+    }
+}
+
+pub(crate) struct CaptureIdle<'a> {
+    shell: &'a ShellState,
+    committed: bool,
+}
+
+impl CaptureIdle<'_> {
+    /// Keep admission closed through the rest of the process lifetime.
+    pub(crate) fn stop_admitting(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for CaptureIdle<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.shell.capture_activity().reserved = false;
+        }
+    }
 }
 
 impl ShellState {
@@ -236,6 +272,7 @@ impl ShellState {
             ready_ui_clients: AtomicUsize::new(0),
             resident: AtomicBool::new(status.resident),
             tray_visible: AtomicBool::new(status.tray_available && status.resident),
+            capture_activity: Mutex::default(),
             launches: Arc::new(Mutex::new(UiLaunches::default())),
             show_window: Arc::new(Mutex::new(ShowWindowGuard::default())),
             selection_subscribed: tokio::sync::Mutex::new(false),
@@ -254,6 +291,38 @@ impl ShellState {
     #[must_use]
     pub fn ui_clients(&self) -> usize {
         self.ui_clients.load(Ordering::Acquire)
+    }
+
+    fn capture_activity(&self) -> MutexGuard<'_, CaptureActivity> {
+        self.capture_activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn hold_capture_work(self: &Arc<Self>) -> Option<CaptureWork> {
+        let mut activity = self.capture_activity();
+        if activity.reserved {
+            return None;
+        }
+        activity.batches += 1;
+        Some(CaptureWork(Arc::clone(self)))
+    }
+
+    pub(crate) fn capture_work_idle(&self) -> bool {
+        let activity = self.capture_activity();
+        activity.batches == 0 && !activity.reserved
+    }
+
+    pub(crate) fn claim_capture_idle(&self) -> Option<CaptureIdle<'_>> {
+        let mut activity = self.capture_activity();
+        if activity.batches != 0 || activity.reserved {
+            return None;
+        }
+        activity.reserved = true;
+        Some(CaptureIdle {
+            shell: self,
+            committed: false,
+        })
     }
 
     /// 当前「最后一个官方 UI 已断开」的代数。
@@ -597,7 +666,11 @@ pub async fn run_controller(
                 }
             }
             _ = tick.tick() => {
-                if should_idle_exit(&state, &events, &mut idle_since, Instant::now()) {
+                if should_idle_exit(&state, &events, &mut idle_since, Instant::now())
+                    && let Some(idle) = state.claim_capture_idle()
+                    && events.inspect(snapshot_is_idle)
+                {
+                    idle.stop_admitting();
                     tracing::info!("no UI and no pending work outside tray residency: quitting");
                     lifecycle.request_quit();
                 }
@@ -790,6 +863,7 @@ fn should_idle_exit(
         != TrayAvailability::Unavailable(TrayUnavailableReason::NotBuilt)
         && !state.resident()
         && state.ui_clients() == 0
+        && state.capture_work_idle()
         && events.inspect(snapshot_is_idle);
     if !eligible {
         *idle_since = None;
@@ -1026,7 +1100,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_exit_waits_for_grace_and_resets_on_ui() {
+    async fn idle_exit_waits_for_grace_and_resets_on_ui_or_hidden_capture() {
         let events = AgentEventHub::new(AgentSnapshot {
             shell: shell_status(
                 TrayAvailability::Unavailable(TrayUnavailableReason::NoHost),
@@ -1057,6 +1131,22 @@ mod tests {
         ));
         state.ui_disconnected(false).await;
         let reconnect = start + IDLE_EXIT_GRACE;
+        assert!(!should_idle_exit(
+            &state,
+            &events,
+            &mut idle_since,
+            reconnect
+        ));
+        let work = state.hold_capture_work().expect("capture admission");
+        assert!(!should_idle_exit(
+            &state,
+            &events,
+            &mut idle_since,
+            reconnect + IDLE_EXIT_GRACE
+        ));
+        assert!(!events.inspect(|snapshot| needs_prompt_ui(snapshot, false)));
+        drop(work);
+        let reconnect = reconnect + IDLE_EXIT_GRACE;
         assert!(!should_idle_exit(
             &state,
             &events,
