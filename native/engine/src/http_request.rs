@@ -475,13 +475,16 @@ impl<'a> HopHeaders<'a> {
                 });
             }
         }
-        if has_ua_header || request_ua || self.spec.explicit_user_agent || self.spec.pins.user_agent
-        {
+        if has_ua_header || request_ua || self.spec.explicit_user_agent {
             return None;
         }
         // A site request header is scoped to one exact origin, so it outranks a domain rule.
+        // A plugin pin (`removeHeaders: ["User-Agent"]`) never blocked it, only domain rules.
         if let Some(ua) = self.defaults.and_then(|headers| headers.get(USER_AGENT)) {
             return Some(UserAgent::SiteDefault(ua));
+        }
+        if self.spec.pins.user_agent {
+            return None;
         }
         self.spec
             .site_user_agent_rules
@@ -1013,10 +1016,17 @@ mod tests {
                 .iter()
                 .all(|r| r.header("user-agent") == Some("Explicit-UA"))
         );
-        assert!(
+        // A plugin pin keeps domain rules away but, as before them, not exact-origin site headers.
+        assert_eq!(
             seen[9..12]
                 .iter()
-                .all(|r| r.header("user-agent") == Some("Queue-UA"))
+                .map(|r| r.header("user-agent"))
+                .collect::<Vec<_>>(),
+            [
+                Some("Origin-Default-UA"),
+                Some("Queue-UA"),
+                Some("Fallback-UA")
+            ],
         );
     }
 

@@ -639,9 +639,9 @@ export interface InterceptRequest {
   referrer: string;
   /**
    * The User-Agent this request sends: an `originHeaders` UA for this origin, else the task header
-   * UA, else (unless the task UA is explicit or pinned) the exact-origin site request header UA or
-   * the first matching site User-Agent rule, else the task/queue/global resolved UA
-   * (built-in `FluxDown/<version>` when none is set).
+   * UA, else (unless the task UA is explicit) the exact-origin site request header UA, else (unless
+   * a plugin also removed `User-Agent`) the first matching site User-Agent rule, else the
+   * task/queue/global resolved UA (built-in `FluxDown/<version>` when none is set).
    */
   userAgent: string;
   headers: Record<string, string>;
