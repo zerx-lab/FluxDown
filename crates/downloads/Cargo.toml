@@ -14,6 +14,7 @@ fluxdown_ui_i18n = { path = "../i18n" }
 fluxdown_ui_icon_pack = { path = "../icon_pack" }
 fluxdown_ui_theme = { path = "../theme" }
 gpui.workspace = true
+gpui-base.workspace = true
 gpui-component.workspace = true
 regex = "1.13.1"
 serde = { workspace = true, features = ["derive"] }
