@@ -3802,6 +3802,7 @@ mod tests {
             "invalid draft must not yield a partial patch"
         );
         assert_eq!(events.inspect(|snapshot| snapshot.config.clone()), config);
+        service.db.close().await;
         drop(service);
         tokio::fs::remove_dir_all(dir)
             .await
@@ -3879,6 +3880,7 @@ mod tests {
         assert_eq!(bad["issues"][0]["code"], json!("invalidRegex"), "{bad}");
         assert_eq!(bad["reason"], json!(""), "{bad}");
 
+        service.db.close().await;
         drop(service);
         tokio::fs::remove_dir_all(&dir)
             .await
@@ -3988,6 +3990,7 @@ mod tests {
                 );
             }
         }
+        service.db.close().await;
         drop(service);
         if let Err(error) = tokio::fs::remove_dir_all(dir).await {
             eprintln!("daemon dispatch test directory removal failed: {error}");
