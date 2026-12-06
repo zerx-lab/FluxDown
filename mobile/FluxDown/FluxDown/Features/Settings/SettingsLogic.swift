@@ -1,3 +1,4 @@
+import CoreFoundation
 import FluxDomain
 import Foundation
 
@@ -266,7 +267,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
     case defaultSegments, autoMaxConnections, cdnCrowd, cdnMulti, cdnMaxNodes, multiNic, maxConcurrent
     case speedLimit, uploadLimit
     case autoRetryCount, autoRetryDelay, autoResumeOnStart
-    case userAgent, siteRequestHeaders
+    case userAgent, siteRequestHeaders, siteUserAgentRules
 
     var id: String { "download.\(rawValue)" }
 
@@ -278,7 +279,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .defaultSegments, .autoMaxConnections, .cdnCrowd, .cdnMulti, .cdnMaxNodes, .multiNic, .maxConcurrent,
              .speedLimit, .uploadLimit: .connection
         case .autoRetryCount, .autoRetryDelay, .autoResumeOnStart: .retry
-        case .userAgent, .siteRequestHeaders: .advanced
+        case .userAgent, .siteRequestHeaders, .siteUserAgentRules: .advanced
         }
     }
 
@@ -311,6 +312,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .autoResumeOnStart: "auto_resume_on_start"
         case .userAgent: "global_user_agent"
         case .siteRequestHeaders: "site_request_headers"
+        case .siteUserAgentRules: "site_user_agent_rules"
         }
     }
 
@@ -342,6 +344,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .autoResumeOnStart: "autoResumeOnStart"
         case .userAgent: "userAgent"
         case .siteRequestHeaders: "siteRequestHeadersTitle"
+        case .siteUserAgentRules: "siteUserAgentRules"
         }
     }
 
@@ -373,6 +376,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .autoResumeOnStart: "autoResumeOnStartDesc"
         case .userAgent: "userAgentDesc"
         case .siteRequestHeaders: "siteRequestHeadersDesc"
+        case .siteUserAgentRules: "siteUserAgentRulesDesc"
         }
     }
 
@@ -395,7 +399,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
                 && f.int(SettingsDownloadRow.defaultSegments.configKey, default: 0) == 0
         case .cdnMaxNodes:
             return f.has(configKey) && f.has(SettingsDownloadRow.cdnMulti.configKey) && f.bool(SettingsDownloadRow.cdnMulti.configKey)
-        case .siteRequestHeaders:
+        case .siteRequestHeaders, .siteUserAgentRules:
             return f.host[configKey] != nil
         default:
             return f.has(configKey)
@@ -404,6 +408,60 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
 
     static func visible(in group: SettingsDownloadSection, _ ctx: SettingsDownloadContext) -> [SettingsDownloadRow] {
         allCases.filter { $0.group == group && $0.isVisible(in: ctx) }
+    }
+}
+
+nonisolated struct SiteUserAgentRule: Codable, Equatable {
+    var domain = ""
+    var includeSubdomains = false
+    var userAgent = ""
+
+    static let maxCount = 200
+
+    static func decodeList(_ raw: String) throws -> [Self] {
+        if raw.isEmpty { return [] }
+        // Legacy hosts used the last value of a repeated key. Parse into dictionaries
+        // before building the typed rules so an edit writes those effective values.
+        guard let objects = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [[String: Any]] else {
+            throw CocoaError(.propertyListReadCorrupt)
+        }
+        return try objects.map { fields in
+            guard let domain = fields["domain"] as? String,
+                  let includeSubdomains = fields["includeSubdomains"] as? NSNumber,
+                  CFGetTypeID(includeSubdomains) == CFBooleanGetTypeID(),
+                  let userAgent = fields["userAgent"] as? String else {
+                throw CocoaError(.propertyListReadCorrupt)
+            }
+            return Self(domain: domain, includeSubdomains: includeSubdomains.boolValue, userAgent: userAgent)
+        }
+    }
+
+    static func encodeList(_ rules: [Self]) throws -> String {
+        String(decoding: try ProtocolJSON.makeEncoder().encode(rules), as: UTF8.self)
+    }
+
+    @MainActor
+    static func replaceList(
+        _ rules: [Self],
+        replacing raw: String,
+        on port: any DaemonConfigPort,
+        isSessionCurrent: () -> Bool
+    ) async throws(HostError) {
+        let key = SettingsDownloadRow.siteUserAgentRules.configKey
+        guard !Task.isCancelled, isSessionCurrent() else { throw HostError(.unavailable) }
+        let config = try await port.fetchConfig()
+        guard !Task.isCancelled, isSessionCurrent() else { throw HostError(.unavailable) }
+        guard let current = config.values[key], current.utf8.elementsEqual(raw.utf8) else {
+            throw HostError(.conflict)
+        }
+        let wire: String
+        do {
+            wire = try encodeList(rules)
+        } catch {
+            throw HostError(.invalidArgument)
+        }
+        // A positional edit cannot be replayed against a different list.
+        try await port.patchConfig(expectedRevision: config.revision, values: [key: wire])
     }
 }
 

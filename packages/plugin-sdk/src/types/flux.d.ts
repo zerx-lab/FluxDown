@@ -637,7 +637,12 @@ export interface InterceptRequest {
   method: string;
   cookies: string;
   referrer: string;
-  /** Effective UA: the one in request headers, else the task/queue/global resolved UA. */
+  /**
+   * The User-Agent this request sends: an `originHeaders` UA for this origin, else the task header
+   * UA, else (unless the task UA is explicit or pinned) the exact-origin site request header UA or
+   * the first matching site User-Agent rule, else the task/queue/global resolved UA
+   * (built-in `FluxDown/<version>` when none is set).
+   */
   userAgent: string;
   headers: Record<string, string>;
   body: CapturedBody | null;

@@ -11,6 +11,7 @@ use crate::downloader::{
 };
 use crate::events::EventSink;
 use crate::hls_downloader::{SEGMENT_HEADER_TIMEOUT, SEGMENT_IDLE_TIMEOUT, SMALL_REQUEST_TIMEOUT};
+use crate::http_request::RequestTrace;
 use crate::logger::log_info;
 use crate::model::HlsQualityOption;
 use crate::naming::{extract_from_url, sanitize_filename};
@@ -122,6 +123,12 @@ fn dash_get<'s>(
     }
 }
 
+enum DashRequest {
+    Manifest,
+    TrackProbe,
+    Segment,
+}
+
 /// 一次 DASH 运行内发请求用的上下文。请求身份（Cookie / Referer / 请求头 / 按站点
 /// 请求头）全部取自运行级共享的 [`DownloadSpec`]，凭据刷新后其后的请求立即换用新身份。
 struct SegmentDownloadContext<'a> {
@@ -148,6 +155,7 @@ impl SegmentDownloadContext<'_> {
         header_timeout: std::time::Duration,
         url: &str,
         range: Option<&str>,
+        trace: &mut RequestTrace,
     ) -> Result<reqwest::Response, SendFailure> {
         // 刷新改写了任务 URL 时，发往起跑 URL 的请求改走新地址。
         let routed = self.spec.route_url(url);
@@ -160,7 +168,7 @@ impl SegmentDownloadContext<'_> {
         );
         tokio::select! {
             _ = self.cancel_token.cancelled() => Err(SendFailure::Abort(DownloadError::Cancelled)),
-            sent = tokio::time::timeout(header_timeout, req.send()) => match sent {
+            sent = tokio::time::timeout(header_timeout, req.send_tracked(trace)) => match sent {
                 Ok(Ok(resp)) => Ok(resp),
                 Ok(Err(e)) => Err(SendFailure::Transient(e)),
                 Err(_) => Err(SendFailure::Transient(DownloadError::Other(format!(
@@ -170,41 +178,59 @@ impl SegmentDownloadContext<'_> {
         }
     }
 
-    /// 发请求并返回响应（不判定状态码）。被拒（401 / 403 / 410）且有插件声明
-    /// `refresh` 阶段时，用换发后的身份重发一次（同一请求至多一次）；无刷新器时
-    /// 与直接发送完全一致。
+    /// 发请求并返回响应（不判定状态码）。中性 UA 脱困与插件凭据刷新各至多重发一次。
     async fn send(
         &self,
-        what: &str,
-        header_timeout: std::time::Duration,
+        kind: DashRequest,
         url: &str,
         range: Option<&str>,
     ) -> Result<reqwest::Response, SendFailure> {
-        let used = self.spec.current();
-        let resp = self
-            .send_once(&used, what, header_timeout, url, range)
-            .await?;
-        if resp.status().is_success() {
-            self.spec.confirm(&used);
-            return Ok(resp);
-        }
-        match self
-            .spec
-            .refresh_after_rejection(&used, resp.status())
-            .await
-            .map_err(SendFailure::Abort)?
-        {
-            Some(fresh) => {
-                drop(resp);
-                let resp = self
-                    .send_once(&fresh, what, header_timeout, url, range)
-                    .await?;
-                if resp.status().is_success() {
-                    self.spec.confirm(&fresh);
+        let (what, header_timeout) = match kind {
+            DashRequest::Manifest => ("DASH manifest", SMALL_REQUEST_TIMEOUT),
+            DashRequest::TrackProbe => ("DASH probe", SMALL_REQUEST_TIMEOUT),
+            DashRequest::Segment => ("DASH segment", SEGMENT_HEADER_TIMEOUT),
+        };
+        let mut used = self.spec.current();
+        let mut retried_ua = false;
+        let mut refreshed = false;
+        loop {
+            let mut trace = RequestTrace::default();
+            let resp = self
+                .send_once(&used, what, header_timeout, url, range, &mut trace)
+                .await?;
+            if resp.status().is_success() {
+                match kind {
+                    DashRequest::Segment => self.spec.confirm(&used),
+                    // 证明当前凭据有效，但首个数据请求仍可在普通 403 时切换 UA。
+                    DashRequest::Manifest | DashRequest::TrackProbe => {
+                        self.spec.confirm_metadata(&used);
+                    }
                 }
-                Ok(resp)
+                self.spec
+                    .persist_confirmed_ua(&used, self.db, self.task_id)
+                    .await;
+                return Ok(resp);
             }
-            None => Ok(resp),
+            if !retried_ua
+                && let Some(neutral) = self
+                    .spec
+                    .escape_bot_challenge(&used, &resp, &trace, self.db, self.task_id)
+                    .await
+            {
+                retried_ua = true;
+                used = neutral;
+            } else if !refreshed
+                && let Some(fresh) = self
+                    .spec
+                    .refresh_after_rejection(&used, resp.status())
+                    .await
+                    .map_err(SendFailure::Abort)?
+            {
+                refreshed = true;
+                used = fresh;
+            } else {
+                return Ok(resp);
+            }
         }
     }
 }
@@ -227,8 +253,15 @@ fn request_ctx<'a>(
 }
 
 pub async fn run_dash_download(params: DownloadParams) {
+    run_dash_download_with_identity(params, None).await;
+}
+
+pub(crate) async fn run_dash_download_with_identity(
+    params: DownloadParams,
+    active_identity: Option<&std::sync::Arc<crate::downloader::ActiveRequestIdentity>>,
+) {
     let task_id_log = params.task_id.clone();
-    let result = match run_dash_download_inner(&params).await {
+    let result = match run_dash_download_inner(&params, active_identity).await {
         Ok(total) => {
             // 插件后处理与分类目录复核：成功写状态 3 前执行；替换文件时只更新 total
             // （文件名与目录随后从 DB 读取）。
@@ -551,7 +584,10 @@ async fn remove_file_logged(path: &Path) {
     }
 }
 
-async fn run_dash_download_inner(p: &DownloadParams) -> Result<i64, DownloadError> {
+async fn run_dash_download_inner(
+    p: &DownloadParams,
+    active_identity: Option<&std::sync::Arc<crate::downloader::ActiveRequestIdentity>>,
+) -> Result<i64, DownloadError> {
     tracing::info!(task_id = %p.task_id, resume = p.is_resume, "DASH task starting");
 
     p.db.update_task_status(&p.task_id, 5, "").await?;
@@ -580,7 +616,8 @@ async fn run_dash_download_inner(p: &DownloadParams) -> Result<i64, DownloadErro
             .with_refresher(crate::intercept::Refresher::for_params(
                 p,
                 crate::intercept::ProtocolKind::Dash,
-            )),
+            ))
+            .with_active_identity(active_identity),
     );
 
     // 离散音视频轨对旁路：调用方已直接给出视频轨(p.url)+音频轨(p.audio_url)两条
@@ -915,8 +952,8 @@ struct TrackProbe {
 }
 
 /// 用 `Range: bytes=0-0` 探测轨道全长（解析 `Content-Range: bytes 0-0/N` 的 N）
-/// 并顺带记下 `Last-Modified`。单次尝试、失败返回空结果（调用方退化为未知大小 /
-/// 无服务器时间），绝不阻塞下载主流程。
+/// 并顺带记下 `Last-Modified`。除身份切换外不重试，失败返回空结果（调用方退化为
+/// 未知大小 / 无服务器时间）。
 async fn probe_track(
     p: &DownloadParams,
     spec: &DownloadSpec,
@@ -924,10 +961,7 @@ async fn probe_track(
 ) -> Result<TrackProbe, DownloadError> {
     // 轨自身即同源基准：探测按该轨的请求身份发出，不做跨源凭据过滤。
     let ctx = request_ctx(p, spec, url);
-    match ctx
-        .send("DASH probe", SMALL_REQUEST_TIMEOUT, url, Some("0-0"))
-        .await
-    {
+    match ctx.send(DashRequest::TrackProbe, url, Some("0-0")).await {
         Ok(resp) => Ok(track_probe_from_headers(resp.headers())),
         // 取消由调用方随后的取消检查甄别；插件要求中止的错误须传播为任务失败。
         Err(SendFailure::Abort(DownloadError::Cancelled)) | Err(SendFailure::Transient(_)) => {
@@ -1796,7 +1830,7 @@ async fn fetch_and_parse_mpd(
     // 请求的就是用户提交的清单 URL 本身：它同时是同源判定基准。
     let ctx = request_ctx(p, spec, &p.url);
     let resp = ctx
-        .send("DASH manifest", SMALL_REQUEST_TIMEOUT, &p.url, None)
+        .send(DashRequest::Manifest, &p.url, None)
         .await
         .map_err(SendFailure::into_error)?
         .error_for_status()?;
@@ -3030,14 +3064,14 @@ async fn download_segment_with_retry(
     }
 }
 
-/// 发出分片请求并取得 2xx 响应（被拒时先经插件刷新凭据重发一次）。
+/// 发出分片请求并取得成功响应（身份脱困由共享发送路径处理）。
 async fn open_segment(
     ctx: &SegmentDownloadContext<'_>,
     url: &str,
     range: Option<&str>,
 ) -> Result<reqwest::Response, SendFailure> {
     // 等待响应头设上限:挂起的连接按 stalled 报错,复用段重试与 auto-retry。
-    ctx.send("DASH segment", SEGMENT_HEADER_TIMEOUT, url, range)
+    ctx.send(DashRequest::Segment, url, range)
         .await?
         .error_for_status()
         .map_err(|e| SendFailure::Transient(DownloadError::from(e)))
@@ -3839,6 +3873,93 @@ mod tests {
             ScriptedInterceptor::new(vec![entry("a@b", &[InterceptStage::Refresh], fail_task)])
                 .reply("a@b", InterceptStage::Refresh, reply),
         )
+    }
+
+    #[tokio::test]
+    async fn dash_site_ua_can_fall_back_on_metadata_or_first_segment() {
+        let uses_site_ua = |request: &str| {
+            request
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("user-agent: Site-UA"))
+        };
+        for rejected_path in ["/m.mpd", "/track", "/s0.m4s"] {
+            let (address, hits) = serve(std::sync::Arc::new(move |request| {
+                let path = request_target(request);
+                if path == rejected_path && uses_site_ua(request) {
+                    (403, Vec::new())
+                } else if path == "/m.mpd" {
+                    (200, b"<MPD><Period/></MPD>".to_vec())
+                } else {
+                    (200, b"data".to_vec())
+                }
+            }))
+            .await;
+            let dir = scratch_dir("site_ua_fallback");
+            let db = dash_db(&dir).await;
+            let origin = format!("http://dash-ua.test:{}", address.port());
+            let mut p = dash_params(
+                &format!("{origin}/m.mpd"),
+                &dir,
+                &db,
+                crate::intercept::noop(),
+                false,
+            );
+            p.client = reqwest::Client::builder()
+                .no_proxy()
+                .resolve("dash-ua.test", address)
+                .build()
+                .expect("client");
+            p.spec.site_user_agent_rules = crate::site_user_agent::Rules::parse(
+                r#"[{"domain":"dash-ua.test","includeSubdomains":false,"userAgent":"Site-UA"}]"#,
+            )
+            .expect("site UA rules");
+            let original = db
+                .load_task_request_context(&p.task_id)
+                .await
+                .expect("context");
+            let spec = run_spec(&p);
+
+            super::fetch_and_parse_mpd(&p, &spec)
+                .await
+                .expect("manifest");
+            super::probe_track(&p, &spec, &format!("{origin}/track"))
+                .await
+                .expect("track probe");
+            let ctx = super::request_ctx(&p, &spec, &p.url);
+            for path in ["/s0.m4s", "/s1.m4s"] {
+                super::open_segment(&ctx, &format!("{origin}{path}"), None)
+                    .await
+                    .map_err(super::SendFailure::into_error)
+                    .expect("segment");
+            }
+
+            let mut expected = vec!["/m.mpd", "/track", "/s0.m4s", "/s1.m4s"];
+            let retry_at = expected
+                .iter()
+                .position(|&path| path == rejected_path)
+                .unwrap();
+            expected.insert(retry_at, rejected_path);
+            assert_eq!(hit_targets(&hits), expected);
+            assert_eq!(
+                db.load_task_request_context(&p.task_id)
+                    .await
+                    .expect("context"),
+                original,
+            );
+            {
+                let raw = hits.lock().expect("hits lock");
+                assert!(raw[..=retry_at].iter().all(|request| uses_site_ua(request)));
+                assert!(
+                    raw[retry_at + 1..]
+                        .iter()
+                        .all(|request| request.lines().any(|line| line
+                            .to_ascii_lowercase()
+                            .starts_with("user-agent: fluxdown/")))
+                );
+            }
+            db.close().await;
+            std::fs::remove_dir_all(&dir).expect("remove DASH fixture directory");
+        }
     }
 
     #[tokio::test]

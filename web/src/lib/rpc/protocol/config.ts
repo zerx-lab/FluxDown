@@ -277,6 +277,7 @@ export const DAEMON_CONFIG_FIELDS: readonly DaemonConfigField[] = [
   oneOf('media_output_container', 'mp4', MEDIA_OUTPUT_CONTAINERS),
   text('global_user_agent'),
   text('site_request_headers'),
+  text('site_user_agent_rules'),
   text('default_queue_id'),
   readOnly('domain_conn_caps'),
   readOnly('data_epoch'),

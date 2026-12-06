@@ -36,6 +36,7 @@ import com.fluxdown.app.ui.label
 import com.fluxdown.app.ui.publicDownloadSaveDir
 import com.fluxdown.app.ui.rememberLocalDirectoryPicker
 import com.fluxdown.core.host.HostException
+import com.fluxdown.core.host.HostSession
 import com.fluxdown.core.protocol.ConnPolicySummary
 import com.fluxdown.core.protocol.HostMethod
 import com.fluxdown.core.protocol.SettingsForm
@@ -196,6 +197,11 @@ private val DlRows: List<DlRow> = listOf(
         R.string.siteRequestHeadersTitle, R.string.siteRequestHeadersDesc,
         visible = { f, _ -> SITE_REQUEST_HEADERS_KEY in f.host },
     ),
+    DlRow(
+        SITE_USER_AGENT_RULES_ROW, SITE_USER_AGENT_RULES_KEY, DlSection.Advanced,
+        R.string.siteUserAgentRules, R.string.siteUserAgentRulesDesc,
+        visible = { f, _ -> SITE_USER_AGENT_RULES_KEY in f.host },
+    ),
 )
 
 private fun visibleDlRows(form: SettingsForm, isLocalHost: Boolean): List<DlRow> =
@@ -248,6 +254,9 @@ internal fun DownloadPage() {
     var connClearing by remember { mutableStateOf(false) }
 
     val ctx = rememberSettingsCtx { picker = it }
+    val siteUserAgentWire = ctx.form.host[SITE_USER_AGENT_RULES_KEY]
+    val ruleHostSession = container.session
+    var siteUserAgentSession by remember(hostRef, ruleHostSession, siteUserAgentWire != null) { mutableStateOf<HostSession?>(null) }
     var siteHeaderTarget by remember(hostRef.id) { mutableStateOf<SiteHeaderTarget?>(null) }
     val gate = rememberFlowInGate()
     val animateSize = Modifier.animateContentSize(motion.of(motion.fluid))
@@ -444,7 +453,26 @@ internal fun DownloadPage() {
                             )
                             DlSection.Retry -> retryRows(ctx, shown)
                             DlSection.Advanced -> {
-                                advancedRows(ctx, shown, uaForceCustom) { uaForceCustom = it }
+                                if ("download.userAgent" in shown) {
+                                    advancedRows(ctx, uaForceCustom) { uaForceCustom = it }
+                                }
+                                if (SITE_USER_AGENT_RULES_ROW in shown) {
+                                    row {
+                                        SettingRowBox(ctx, SITE_USER_AGENT_RULES_ROW, SITE_USER_AGENT_RULES_KEY) {
+                                            FluxListRow(
+                                                title = str(R.string.siteUserAgentRules),
+                                                subtitle = str(R.string.siteUserAgentRulesDesc),
+                                                chevron = true,
+                                                enabled = !ctx.readOnly,
+                                                onClick = {
+                                                    if (container.host.value == hostRef && container.session === ruleHostSession) {
+                                                        siteUserAgentSession = ruleHostSession
+                                                    }
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
                                 if (SITE_REQUEST_HEADERS_ROW in shown) {
                                     siteRequestHeadersRows(ctx) { rule ->
                                         if (container.host.value.id == hostRef.id) {
@@ -459,6 +487,18 @@ internal fun DownloadPage() {
             }
         }
         PickerSheetHost(picker = picker, onDismiss = { picker = null })
+        if (siteUserAgentWire != null) {
+            siteUserAgentSession?.let { session ->
+                SiteUserAgentRulesSheet(
+                    wire = siteUserAgentWire,
+                    session = session,
+                    isSessionCurrent = { container.session === session },
+                    readOnly = readOnly,
+                    presets = UaPresets.map { SelectOption(it.ua, str(it.label)) },
+                    onDismiss = { siteUserAgentSession = null },
+                )
+            }
+        }
         NicHelpSheet(visible = showNicHelp, onDismiss = { showNicHelp = false })
         if (SITE_REQUEST_HEADERS_ROW in shown) {
             siteHeaderTarget?.let { target ->
@@ -837,11 +877,9 @@ private fun GlassSectionScope.retryRows(ctx: SettingsCtx, shown: Set<String>) {
 
 private fun GlassSectionScope.advancedRows(
     ctx: SettingsCtx,
-    shown: Set<String>,
     uaForceCustom: Boolean,
     setUaForceCustom: (Boolean) -> Unit,
 ) {
-    if ("download.userAgent" !in shown) return
     val key = "global_user_agent"
     val current = ctx.form.string(key)
     val matched = UaPresets.firstOrNull { it.ua == current }?.id ?: if (current.isEmpty()) UA_DEFAULT else UA_CUSTOM

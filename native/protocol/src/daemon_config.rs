@@ -165,6 +165,7 @@ pub const DAEMON_CONFIG_FIELDS: &[DaemonConfigField] = &[
         "mp4",
     ),
     field("global_user_agent", DaemonConfigKind::Text, ""),
+    field("site_user_agent_rules", DaemonConfigKind::Text, ""),
     field("default_queue_id", DaemonConfigKind::Text, ""),
     field("domain_conn_caps", DaemonConfigKind::ReadOnly, ""),
     // 数据纪元：建库时生成的随机 id，换库 / 重置数据目录后改变；云同步据此丢弃旧观察基线。

@@ -3328,6 +3328,11 @@ async fn patch_config(
         .map(|raw| fluxdown_engine::site_request_headers::SiteRequestHeaders::parse(raw))
         .transpose()
         .map_err(ActorError::InvalidArgument)?;
+    let site_user_agent_rules = values
+        .get(fluxdown_engine::site_user_agent::CONFIG_KEY)
+        .map(|raw| fluxdown_engine::site_user_agent::Rules::parse_update(raw))
+        .transpose()
+        .map_err(ActorError::InvalidArgument)?;
     for (key, value) in &values {
         if fluxdown_engine::protocol_proxy::is_key(key) {
             fluxdown_engine::protocol_proxy::validate(key, value)
@@ -3360,6 +3365,9 @@ async fn patch_config(
         })?;
     if let Some(rules) = site_request_headers {
         engine.manager.set_site_request_headers(rules);
+    }
+    if let Some(rules) = site_user_agent_rules {
+        engine.manager.set_site_user_agent_rules(rules);
     }
     // DB 与 revision 已提交：即便在线应用失败，也必须广播已提交快照，
     // 否则事件快照与 DB revision 分叉，后续 patch 会一直冲突。
