@@ -162,6 +162,19 @@ struct SettingsRowVisibilityTests {
         #expect(SettingsDownloadRow.siteRequestHeaders.isVisible(in: context(["site_request_headers": ""])))
     }
 
+    @Test func siteUserAgentRulesRequireSupportFromTheConnectedHost() {
+        let row = SettingsDownloadRow.siteUserAgentRules
+        let unsupported = SettingsConfigForm(
+            host: ["max_concurrent_tasks": "5"], optimistic: [row.configKey: "[]"]
+        )
+        #expect(!row.isVisible(in: SettingsDownloadContext(form: unsupported, isLocalHost: false)))
+
+        let supported = context([row.configKey: ""])
+        #expect(row.isVisible(in: supported))
+        let search = SettingsSearchContext(form: supported.form, isLocalHost: false, capabilities: [])
+        #expect(DownloadPage.searchEntries(search).contains { $0.id == row.id })
+    }
+
     @Test func preferenceRowsAreAlwaysAvailableWithCatalogDefaults() {
         let ctx = context([:])
         #expect(SettingsDownloadRow.rememberLastSaveDir.isVisible(in: ctx))
@@ -224,6 +237,85 @@ struct SettingsRowVisibilityTests {
         #expect(!row.isVisible(in: context([:])))
     }
 
+    @Test func siteUserAgentRulesRoundTripInPriorityOrder() throws {
+        let raw = """
+            [{"domain":"dl.example.com","includeSubdomains":false,"userAgent":"App/1"},
+             {"domain":"example.com","includeSubdomains":true,"userAgent":"App/2"}]
+            """
+        let rules = try SiteUserAgentRule.decodeList(raw)
+        #expect(rules == [
+            SiteUserAgentRule(domain: "dl.example.com", includeSubdomains: false, userAgent: "App/1"),
+            SiteUserAgentRule(domain: "example.com", includeSubdomains: true, userAgent: "App/2"),
+        ])
+        let reversed = Array(rules.reversed())
+        let wire = try SiteUserAgentRule.encodeList(reversed)
+        #expect(try SiteUserAgentRule.decodeList(wire) == reversed)
+        #expect(try SiteUserAgentRule.decodeList("").isEmpty)
+        #expect(try SiteUserAgentRule.encodeList([]) == "[]")
+        #expect(throws: (any Error).self) { try SiteUserAgentRule.decodeList("{}") }
+    }
+
+    @Test func unrelatedSiteUserAgentEditPreservesLegacyLastValues() async throws {
+        let raw = #"""
+            [{"domain":"old.example.com","includeSubdomains":false,"userAgent":"Old/1",
+              "domain":"effective.example.com","includeSubdomains":true,"user\u0041gent":"Effective/2"},
+             {"domain":"other.example.com","includeSubdomains":false,"userAgent":"Other/1"}]
+            """#
+        let effective = SiteUserAgentRule(domain: "effective.example.com", includeSubdomains: true, userAgent: "Effective/2")
+        var rules = try SiteUserAgentRule.decodeList(raw)
+        try #require(rules.count == 2)
+        #expect(rules[0] == effective)
+        rules[1].userAgent = "Other/2"
+
+        let key = SettingsDownloadRow.siteUserAgentRules.configKey
+        let port = FakeConfigTransport(config: [key: raw])
+        try await SiteUserAgentRule.replaceList(rules, replacing: raw, on: port) { true }
+        let wire = try #require(port.patches.first?.values[key])
+        #expect(wire ==
+            #"[{"domain":"effective.example.com","includeSubdomains":true,"userAgent":"Effective/2"},"# +
+            #"{"domain":"other.example.com","includeSubdomains":false,"userAgent":"Other/2"}]"#)
+    }
+
+    @Test func siteUserAgentRulesRejectANumericBoolean() {
+        let raw = #"[{"domain":"example.com","includeSubdomains":true,"includeSubdomains":1,"userAgent":"App/1"}]"#
+        #expect(throws: (any Error).self) { try SiteUserAgentRule.decodeList(raw) }
+    }
+
+    @Test func siteUserAgentRulesRequireTheAdvertisedWireBytes() async throws {
+        let key = SettingsDownloadRow.siteUserAgentRules.configKey
+        let raw = #"[{"domain":"example.com","includeSubdomains":false,"userAgent":"Caf"# + "\u{e9}" + #""}]"#
+        let equivalent = raw.replacingOccurrences(of: "\u{e9}", with: "e\u{301}")
+        #expect(raw == equivalent)
+        #expect(!raw.utf8.elementsEqual(equivalent.utf8))
+
+        let port = FakeConfigTransport(config: [key: equivalent])
+        await #expect(throws: HostError(.conflict)) {
+            try await SiteUserAgentRule.replaceList([], replacing: raw, on: port) { true }
+        }
+        port.config = [:]
+        await #expect(throws: HostError(.conflict)) {
+            try await SiteUserAgentRule.replaceList([], replacing: "", on: port) { true }
+        }
+        #expect(port.patches.isEmpty)
+
+        port.config = [key: ""]
+        try await SiteUserAgentRule.replaceList([], replacing: "", on: port) { true }
+        #expect(port.patches.count == 1)
+        #expect(port.patches.first?.values == [key: "[]"])
+    }
+
+    @Test func siteUserAgentRulesDoNotPatchAfterSessionChangesDuringFetch() async {
+        let key = SettingsDownloadRow.siteUserAgentRules.configKey
+        let port = FakeConfigTransport(config: [key: "[]"])
+        var isCurrent = true
+        port.onFetchConfig = { isCurrent = false }
+        await #expect(throws: HostError(.unavailable)) {
+            try await SiteUserAgentRule.replaceList([], replacing: "[]", on: port) { isCurrent }
+        }
+        #expect(!isCurrent)
+        #expect(port.patches.isEmpty)
+    }
+
     @Test func rowIdsAreUniqueAndKeysAreInTheCatalog() {
         let ids = SettingsDownloadRow.allCases.map(\.id)
         #expect(Set(ids).count == ids.count)
@@ -239,6 +331,7 @@ struct SettingsRowVisibilityTests {
         #expect(!SettingsDownloadRow.silentAutoCategory.item.isSynced)
         #expect(!SettingsDownloadRow.silentSkipSelection.item.isSynced)
         #expect(!SettingsDownloadRow.saveDir.item.isSynced)
+        #expect(!SettingsDownloadRow.siteUserAgentRules.item.isSynced)
     }
 
     @Test func searchRanksTitleBeforeDetailAndIgnoresCase() {
@@ -263,6 +356,7 @@ struct SettingsRowVisibilityTests {
         )
         let ids = DownloadPage.searchEntries(ctx).map(\.id)
         #expect(ids.contains("download.maxConcurrent"))
+        #expect(!ids.contains(SettingsDownloadRow.siteUserAgentRules.id))
         #expect(!ids.contains("download.autoMaxConnections")) // 线程数 ≠ 0
         #expect(!ids.contains("download.idleFileScan")) // 本机隐藏
         #expect(!ids.contains("download.silentAutoCategory")) // 免打扰关
@@ -273,7 +367,7 @@ struct SettingsRowVisibilityTests {
 // MARK: - ConfigEditor
 
 @MainActor
-final class FakeConfigTransport: ConfigTransport {
+final class FakeConfigTransport: ConfigTransport, DaemonConfigPort {
     var hostID = "local"
     var config: [String: String]
     var configRevision: UInt64 = 1
@@ -285,10 +379,23 @@ final class FakeConfigTransport: ConfigTransport {
     /// 依次抛出的错误；空 = 成功。`.conflict` 模拟「主机已推进 revision」。
     var pendingErrors: [HostError] = []
     var pendingPrefErrors: [HostError] = []
+    var onFetchConfig: (() -> Void)?
 
     init(config: [String: String], prefs: [String: JSONValue] = [:]) {
         self.config = config
         preferences.values = prefs
+    }
+
+    var cachedConfig: DaemonConfigSnapshotDto? {
+        isReadOnly ? nil : DaemonConfigSnapshotDto(revision: configRevision, values: config)
+    }
+
+    func usesLegacySyncCatalog() async -> Bool { false }
+
+    func fetchConfig() async throws(HostError) -> DaemonConfigSnapshotDto {
+        guard let cachedConfig else { throw HostError(.unavailable) }
+        onFetchConfig?()
+        return cachedConfig
     }
 
     func patchConfig(expectedRevision: UInt64, values: [String: String]) async throws(HostError) {
@@ -300,6 +407,10 @@ final class FakeConfigTransport: ConfigTransport {
         }
         config.merge(values) { _, new in new }
         configRevision += 1
+    }
+
+    func patchSyncedPreference(name: String, value: JSONValue) async throws(HostError) {
+        _ = try await patchPreferences([name: value], sync: true)
     }
 
     /// 镜像 agent：同步的 daemon 键由 agent 代写 daemon（`mark_local` → `patch_daemon`）。
@@ -407,6 +518,39 @@ struct ConfigEditorTests {
         #expect(editor.form.value("bt_port_start") == "6881")
         #expect(editor.failures["bt_port_start"] == "failed:invalidArgument")
         #expect(transport.reports == ["failed:invalidArgument"])
+    }
+
+    @Test func siteUserAgentSaveReportsRejectionAndAllowsCorrection() async throws {
+        let key = "site_user_agent_rules"
+        let transport = FakeConfigTransport(config: [key: ""])
+        var draft = SiteUserAgentRule(domain: "https://example.com", userAgent: "App/1")
+        transport.pendingErrors = [HostError(.invalidArgument)]
+        await #expect(throws: HostError(.invalidArgument)) {
+            try await SiteUserAgentRule.replaceList([draft], replacing: "", on: transport) { true }
+        }
+        #expect(transport.config[key] == "")
+
+        draft.domain = "example.com"
+        try await SiteUserAgentRule.replaceList([draft], replacing: "", on: transport) { true }
+        let raw = try #require(transport.config[key])
+        #expect(try SiteUserAgentRule.decodeList(raw) == [draft])
+    }
+
+    @Test func siteUserAgentSaveDoesNotReplayPositionalEditsAfterConflict() async {
+        let key = "site_user_agent_rules"
+        let transport = FakeConfigTransport(config: [key: ""])
+        let draft = SiteUserAgentRule(domain: "example.com", userAgent: "App/1")
+        transport.pendingErrors = [HostError(.conflict)]
+        await #expect(throws: HostError(.conflict)) {
+            try await SiteUserAgentRule.replaceList([draft], replacing: "", on: transport) { true }
+        }
+        let other = #"[{"domain":"other.example","includeSubdomains":false,"userAgent":"Other/1"}]"#
+        transport.config[key] = other
+        await #expect(throws: HostError(.conflict)) {
+            try await SiteUserAgentRule.replaceList([draft], replacing: "", on: transport) { true }
+        }
+        #expect(transport.config[key] == other)
+        #expect(transport.patches.count == 1)
     }
 
     // MARK: agent.preferences.patch（同步 daemon 键 / 偏好键）

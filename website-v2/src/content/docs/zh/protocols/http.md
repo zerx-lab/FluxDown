@@ -3,7 +3,7 @@ title: HTTP / HTTPS
 description: 多线程分段 HTTP/HTTPS 下载,支持运行时动态拆分、断点续传与文件校验。
 section: protocols
 order: 1
-sourceHash: "71f4fd53a52c"
+sourceHash: "deddaf886e89"
 ---
 
 HTTP 和 HTTPS 是 FluxDown 的默认协议——只要不是 magnet 链接、`.torrent` 文件或 `.m3u8`/`.mpd` 流媒体地址,都会走这条路径下载。引擎会把大文件拆到多个连接并行下载,下载过程中动态调整连接数,并在暂停、崩溃或重启后从断点精确续传。
@@ -48,7 +48,7 @@ FluxDown 不会把分段数在开始时就锁死。下载过程中,任何一个�
 |---|---|
 | Cookie | 原样发送,格式为 `name=value; name2=value2`。留空则不发送任何 Cookie。 |
 | 自定义请求头 | 任意额外的键值对 HTTP 请求头(Cookie 请用上面的独立入口,不要塞进请求头列表)。 |
-| 用户代理(User-Agent) | 提供 Chrome(默认)、Firefox、Edge 预设,或自定义字符串。留空则使用*设置 → 下载 → 用户代理*里的全局默认值。 |
+| 用户代理(User-Agent) | 可选择浏览器预设或输入自定义值。任务没有显式指定或捕获的 User-Agent 时，FluxDown 先用**设置 → 下载 → 站点请求头**里为同一来源设置的 User-Agent，再匹配**站点用户代理规则**，都未命中时使用队列或全局默认值。 |
 
 FluxDown 内置的默认 User-Agent 是中性的 `FluxDown/1.0`,而不是伪装成 Chrome——Cloudflare 的机器人检测会比对声明的浏览器身份与 TLS 指纹,非 Chrome 的 TLS 协议栈配上 Chrome UA,在部分 CDN 上会被判定为机器人流量。当下载是由浏览器扩展捕获的,会优先使用真实捕获到的 User-Agent;若服务器拒绝该请求,FluxDown 会自动去掉它重试一次。
 

@@ -3,7 +3,7 @@ title: 拦截器指南
 description: 读取并修改运行中的下载——改写请求、设置连接数、选择流媒体画质、过滤分片、在完成前处理文件并决定是否重试。
 section: plugins
 order: 4.5
-sourceHash: "fbe0305c35ec"
+sourceHash: "02de9209d86d"
 ---
 
 拦截器让插件能够“深入”引擎的任务流水线。[事件钩子](/docs/zh/plugins/hooks-guide/)只能在事后做出反应，而拦截器可以看到引擎持有的任务信息，并在引擎使用之前修改它：请求（URL、method、body、请求头、Cookie、Referer、User-Agent、按站点请求头）、连接数、流媒体画质、单个分片、已下载完成的文件，以及失败任务是否重试。
@@ -151,7 +151,7 @@ defineInterceptors({
 - **FTP** 任务只接受 `url`、`segments`、`maxConnections` 与 `fileName`；请求头、Cookie、method、body 类字段会被拒绝。
 - 补丁是**原子**的：任一字段非法则整份补丁被拒绝，任务保持不变。`onFailure: "continue"` 时该插件被跳过并记一条说明。
 - 代理地址与“忽略 TLS 错误”可在 `ctx.request`（`proxyUrl`、`ignoreTlsErrors`）里看到，但只读。
-- `ctx.request.userAgent` 是有效 UA（有请求头 UA 则取它，否则取解析后的任务 / 队列 / 全局 UA）。
+- `ctx.request.userAgent` 是请求实际发送的 User-Agent，依次取：该来源的 `originHeaders` 里的 User-Agent、任务请求头里的 User-Agent；任务 User-Agent 未显式指定时，再取**站点请求头**里为同一来源设置的 User-Agent；插件未移除 `User-Agent` 时，再取第一条命中的**站点用户代理规则**；都没有时取解析后的任务 / 队列 / 全局 UA，均未设置则为内置的 `FluxDown/<版本>`。
 - 活动日志只记录*改了哪些东西*（字段名、文件名），绝不记录请求头的值、Cookie 或请求体。
 
 ## 一次性鉴权

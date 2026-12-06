@@ -61,11 +61,19 @@ use crate::{
 mod groups;
 use groups::GroupRow;
 
+#[path = "task_table_grouped_body.rs"]
+mod grouped_body;
+#[path = "task_table_grouped_header.rs"]
+mod grouped_header;
+
 #[path = "task_table_directories.rs"]
 mod directories;
 
 #[path = "task_table_dissolve.rs"]
 mod dissolve;
+#[cfg(test)]
+#[path = "task_table_narrow_test.rs"]
+mod narrow_tests;
 pub(crate) use dissolve::install_delete_dissolve;
 
 /// 固定左侧选择列的最小宽（含表格左侧留白）：平时显示文件类型图标，行悬停 / 已选中 /
@@ -1042,9 +1050,21 @@ fn group_menu_item_windowed(
     })
 }
 
+struct GroupedList {
+    state: gpui::ListState,
+    metrics: Option<(GroupedRowHeights, f32)>,
+    /// List width the rows last got a height hint at (written after the list's prepaint).
+    /// The list forgets every hint when it lays out at a new width, its first layout
+    /// included; without them the scrollbar counts only rows already laid out.
+    hinted_width: Rc<Cell<Option<Pixels>>>,
+    resize: Option<grouped_header::ResizePreview>,
+    horizontal: gpui::ScrollHandle,
+}
+
 pub(crate) struct DownloadTableDelegate {
     pub(crate) strings: DownloadStrings,
     pub(crate) columns: Vec<DownloadColumn>,
+    grouped_list: GroupedList,
     store: Rc<TaskStore>,
     categories: Rc<CategoryIndex>,
     visible: Vec<VisibleRow>,
@@ -1151,6 +1171,13 @@ impl DownloadTableDelegate {
                 .into_iter()
                 .map(DownloadColumn::new)
                 .collect(),
+            grouped_list: GroupedList {
+                state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(200.)),
+                metrics: None,
+                hinted_width: Rc::new(Cell::new(None)),
+                resize: None,
+                horizontal: gpui::ScrollHandle::new(),
+            },
             store,
             categories: Rc::new(CategoryIndex::default()),
             visible: Vec::new(),
@@ -1588,6 +1615,7 @@ impl DownloadTableDelegate {
             self.finish_row_sweep();
         }
         self.revalidate_selection(&change);
+        self.grouped_list.metrics = None;
         true
     }
 
@@ -3995,7 +4023,6 @@ impl DownloadTableDelegate {
                 return div()
                     .id(("download-group-row", row_ix))
                     .relative()
-                    .h(row_height)
                     .child(div().absolute().inset_0().child(header));
             }
             None => return div().id(("download-group-row", row_ix)).h(row_height),
@@ -4318,9 +4345,7 @@ impl TableDelegate for DownloadTableDelegate {
         div().id("header")
     }
 
-    /// 行高按密度覆盖 DataTable 的统一尺寸（DataTable 用 `refine_style` 合并本样式，
-    /// 高度以这里为准）；分组头行与任务行等高（uniform_list 要求）。删除留下的空档未收拢
-    /// 时，下方各行按相对定位下移（见 `task_table_dissolve.rs`）。
+    /// 下方各行随删除留下的空档收拢；行高由各自的表体设置。
     fn render_tr(
         &mut self,
         row_ix: usize,
@@ -4891,6 +4916,140 @@ fn meta_cell(text: impl Into<SharedString>, color: Hsla, numeric: bool, cx: &App
         .into_any_element()
 }
 
+#[derive(gpui::IntoElement)]
+struct GroupedDownloadTable(Entity<TableState<DownloadTableDelegate>>);
+
+impl gpui::RenderOnce for GroupedDownloadTable {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.0.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            delegate.dissolve_frame(window, cx);
+            let heights = GroupedRowHeights::new(delegate, cx);
+            let mut widths = (0..delegate.columns_count(cx))
+                .map(|col| delegate.column(col, cx).width)
+                .collect::<Vec<_>>();
+            grouped_header::apply_resize_preview(delegate, &mut widths);
+            let widths = Rc::new(widths);
+            let group = &mut delegate.grouped_list;
+            let count = delegate.visible.len();
+            let old_count = group.state.item_count();
+            let viewport_width = delegate.viewport_width;
+            let metrics = (heights, viewport_width);
+            // Rows not laid out yet count as zero height, which shrinks the scrollbar's content
+            // to the rows seen so far; hint them at the task row height (group headings are few,
+            // so the estimate stays close until they are measured).
+            if group
+                .metrics
+                .is_some_and(|(old, _)| old.task != heights.task)
+            {
+                // Hints only fill rows that have none, so a new task height replaces them all,
+                // keeping the row at the top in place.
+                let top = group.state.logical_scroll_top();
+                group.state.reset_with_uniform_height(count, heights.task);
+                group.state.scroll_to(gpui::ListOffset {
+                    item_ix: top.item_ix.min(count.saturating_sub(1)),
+                    offset_in_item: px(0.),
+                });
+                group.metrics = Some(metrics);
+            } else {
+                let mut rehint = false;
+                if old_count != count {
+                    group.state.splice(
+                        count.min(old_count)..old_count,
+                        count.saturating_sub(old_count),
+                    );
+                    rehint = true;
+                }
+                if group.metrics != Some(metrics) {
+                    group.state.remeasure();
+                    group.metrics = Some(metrics);
+                    rehint = true;
+                }
+                if rehint {
+                    group.state.clone().with_uniform_item_height(heights.task);
+                }
+            }
+            // The list forgets every hint when it lays out at a new width (its first layout
+            // included); restore them right after its prepaint, before the scrollbar reads it.
+            let restore_hints = {
+                let list = group.state.clone();
+                let hinted = group.hinted_width.clone();
+                let task = heights.task;
+                gpui::canvas(
+                    move |_, _, _| {
+                        let width = list.viewport_bounds().size.width;
+                        if hinted.get() != Some(width) {
+                            list.with_uniform_item_height(task);
+                            hinted.set(Some(width));
+                        }
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0()
+            };
+            let list = group.state.clone();
+            let horizontal = group.horizontal.clone();
+            let content_width = widths.iter().copied().sum::<Pixels>() + px(TABLE_TRAILING_GUTTER);
+            let header = grouped_header::render_header(table, &widths, heights.heading, window, cx);
+            let body = grouped_body::render_body(table, &list, widths, heights, window, cx);
+            let inspector = window.is_inspector_picking(cx);
+            div()
+                .id("grouped-download-table")
+                .size_full()
+                .relative()
+                .flex()
+                .flex_col()
+                .role(gpui::Role::Table)
+                .track_focus(&gpui::Focusable::focus_handle(table, cx))
+                .aria_row_count(count + 1)
+                .aria_column_count(table.delegate().columns_count(cx))
+                .child(
+                    div()
+                        .id("grouped-download-header-scroll")
+                        .w_full()
+                        .h(heights.heading)
+                        .flex_shrink_0()
+                        .overflow_x_scroll()
+                        .track_scroll(&horizontal)
+                        .child(
+                            div()
+                                .h_full()
+                                .min_w(px(viewport_width))
+                                .w(content_width)
+                                .child(header),
+                        ),
+                )
+                .child(body)
+                .child(restore_hints)
+                .when(!inspector && count > 0, |root| {
+                    root.child(
+                        div()
+                            .absolute()
+                            .top(heights.heading)
+                            .right_0()
+                            .bottom_0()
+                            .w(Scrollbar::width())
+                            .child(
+                                Scrollbar::vertical(&list)
+                                    .viewport_from_layout()
+                                    .max_fps(60),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(Scrollbar::width())
+                            .child(Scrollbar::horizontal(&horizontal).viewport_from_layout()),
+                    )
+                })
+        })
+    }
+}
+
 /// 下载任务表（主窗口与任务组详情共用）：表头高取 `density.control`、行高按密度、表格底色 surface。
 ///
 /// 文件名列吸收剩余宽度：prepaint 测得容器宽后只做比较，确需更新时用
@@ -4939,18 +5098,22 @@ pub(crate) fn render_download_table(
         .on_mouse_up_out(MouseButton::Left, move |event, _, cx| {
             release_table_sweep(&sweep_release_outside, event, cx);
         })
-        .child(
-            div().absolute().inset_0().child(
-                // 表格整块获焦时 gpui-component 会在键盘输入后描一圈 ring 色边线
-                // （Cmd+A / Esc 后闪现，鼠标一动又消失）；行选中高亮已表达焦点位置。
+        .child(div().absolute().inset_0().child(
+            if table_state.read(cx).delegate().prefs.group_by != ViewGroupBy::None {
+                GroupedDownloadTable(table_state.clone()).into_any_element()
+            } else {
+                let density = table_state.read(cx).delegate().prefs.density;
                 DataTable::new(table_state)
-                    .with_size(Size::Size(table_header_height(cx)))
+                    .with_size(Size::Size(density.row_height(active_theme(cx).density())))
+                    .header_row_height(table_header_height(cx))
                     .stripe(false)
                     .bordered(false)
+                    // 行选中高亮已表达焦点，不再给整个表格描边。
                     .focus_ring(false)
-                    .scrollbar_visible(true, true),
-            ),
-        )
+                    .scrollbar_visible(true, true)
+                    .into_any_element()
+            },
+        ))
         // 删除灰飞的尘埃浮层（下载页表格才有），画在表格之上。
         .children(table_state.read(cx).delegate().dissolve_overlay())
         .on_prepaint(move |bounds, window, cx| {
@@ -4992,6 +5155,68 @@ pub(crate) fn render_download_table(
         })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct GroupedRowHeights {
+    heading: Pixels,
+    task: Pixels,
+}
+
+impl GroupedRowHeights {
+    fn new(delegate: &DownloadTableDelegate, cx: &App) -> Self {
+        Self {
+            heading: table_header_height(cx),
+            task: delegate
+                .prefs
+                .density
+                .row_height(active_theme(cx).density()),
+        }
+    }
+
+    fn for_row(self, heading: bool) -> Pixels {
+        if heading { self.heading } else { self.task }
+    }
+}
+
+/// Count rows intersecting the laid-out viewport, not the virtual list's overdraw.
+fn grouped_visible_rows(delegate: &DownloadTableDelegate, cx: &App) -> std::ops::Range<usize> {
+    let list = &delegate.grouped_list.state;
+    let viewport_height = list.viewport_bounds().size.height;
+    let scroll = list.logical_scroll_top();
+    let start = scroll.item_ix.min(delegate.visible.len());
+    if viewport_height <= px(0.) {
+        return start..start;
+    }
+    let heights = GroupedRowHeights::new(delegate, cx);
+    let mut top = -scroll.offset_in_item;
+    let mut first = start;
+    let mut end = start;
+    for row in &delegate.visible[start..] {
+        if top >= viewport_height {
+            break;
+        }
+        top += heights.for_row(matches!(row, VisibleRow::GroupHeader { .. }));
+        end += 1;
+        if top <= px(0.) {
+            first = end;
+        }
+    }
+    first..end
+}
+
+fn scroll_table_to_top(table: &TableState<DownloadTableDelegate>, row: usize) {
+    let delegate = table.delegate();
+    if delegate.prefs.group_by == ViewGroupBy::None {
+        table
+            .vertical_scroll_handle
+            .scroll_to_item_strict(row, ScrollStrategy::Top);
+    } else {
+        delegate.grouped_list.state.scroll_to(gpui::ListOffset {
+            item_ix: row,
+            offset_in_item: px(0.),
+        });
+    }
+}
+
 fn visible_failed_tasks_change(
     table: &TableState<DownloadTableDelegate>,
     window: &Window,
@@ -5008,6 +5233,8 @@ fn visible_failed_tasks_change(
     let rows = delegate.visible.len();
     let range = if rows == 0 {
         0..0
+    } else if delegate.prefs.group_by != ViewGroupBy::None {
+        grouped_visible_rows(delegate, cx)
     } else {
         let scroll = table.vertical_scroll_handle.0.borrow();
         let size = scroll.last_item_size?;
@@ -5051,6 +5278,15 @@ fn note_pointer<E: 'static>(
 /// The empty body below the final row is a sweep anchor just after that row.
 fn sweep_blank(delegate: &DownloadTableDelegate, position: Point<Pixels>, cx: &App) -> bool {
     let bounds = delegate.sweep_bounds.get();
+    if delegate.prefs.group_by != ViewGroupBy::None {
+        return position.y < bounds.bottom() - Scrollbar::width()
+            && delegate
+                .visible
+                .len()
+                .checked_sub(1)
+                .and_then(|last| delegate.grouped_list.state.bounds_for_item(last))
+                .is_some_and(|last| position.y > last.bottom());
+    }
     let height = delegate
         .prefs
         .density
@@ -5117,9 +5353,7 @@ fn start_sweep_scroll(
                     table.delegate_mut().sweep_to(end);
                     table.delegate().interaction_hold().note(Instant::now());
                     // The new top row is usually already visible.
-                    table
-                        .vertical_scroll_handle
-                        .scroll_to_item_strict(top, ScrollStrategy::Top);
+                    scroll_table_to_top(table, top);
                     cx.notify();
                     true
                 } else {
@@ -5176,7 +5410,11 @@ fn sweep_scroll_step(
     {
         return None;
     }
-    let rows = table.visible_range().rows();
+    let rows = if delegate.prefs.group_by == ViewGroupBy::None {
+        table.visible_range().rows().clone()
+    } else {
+        grouped_visible_rows(delegate, cx)
+    };
     if position.y < top + edge && rows.start > 0 {
         let step = 1 + (3. * ((top + edge - position.y) / edge)) as usize;
         let next = rows.start.saturating_sub(step);
@@ -6174,6 +6412,16 @@ mod tests {
 
     #[test]
     fn watched_failed_rows_follow_scroll_and_stationary_status_changes() -> Result<(), I18nError> {
+        verify_watched_failed_rows(ViewGroupBy::None)
+    }
+
+    #[test]
+    fn grouped_watched_failed_rows_follow_scroll_and_stationary_status_changes()
+    -> Result<(), I18nError> {
+        verify_watched_failed_rows(ViewGroupBy::Directory)
+    }
+
+    fn verify_watched_failed_rows(group_by: ViewGroupBy) -> Result<(), I18nError> {
         use gpui::{
             AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, ScrollDelta,
             ScrollEvent, Styled as _, TestApp, Window, div, point, px,
@@ -6200,6 +6448,7 @@ mod tests {
         statuses[79] = 4;
         let mut delegate = delegate(&statuses)?;
         delegate.set_prefs(ViewPrefs {
+            group_by,
             sort_key: ViewSortKey::Created,
             sort_dir: SortDir::Desc,
             ..ViewPrefs::default()
@@ -6225,12 +6474,26 @@ mod tests {
         }
         win.read(|host, cx| assert_eq!(host.failed.read(cx), &["t0"]));
 
-        win.update(|host, _, cx| {
-            host.table
-                .update(cx, |table, cx| table.scroll_to_row(79, cx));
-        });
-        win.draw();
-        app.run_until_parked();
+        if group_by == ViewGroupBy::None {
+            win.update(|host, _, cx| {
+                host.table
+                    .update(cx, |table, cx| table.scroll_to_row(79, cx));
+            });
+            win.draw();
+            app.run_until_parked();
+        } else {
+            // Advance in wheel-sized steps so the virtual list can measure
+            // newly revealed rows before the next scroll.
+            for _ in 0..16 {
+                win.simulate_event(ScrollEvent {
+                    position: point(px(100.), px(100.)),
+                    delta: ScrollDelta::Lines(point(0., -10.)),
+                    ..ScrollEvent::default()
+                });
+                win.draw();
+                app.run_until_parked();
+            }
+        }
         win.read(|host, cx| assert_eq!(host.failed.read(cx), &["t79"]));
 
         win.update(|host, _, cx| {
@@ -6491,14 +6754,216 @@ mod tests {
         Ok(())
     }
 
-    /// 删除落定后行位先空着：下方的行停在原位，空档收拢后才补上来。
+    #[test]
+    fn compact_group_heading_keeps_adjacent_task_clickable() -> Result<(), I18nError> {
+        use gpui::{
+            AppContext as _, Context, Entity, IntoElement, MouseButton, ParentElement as _, Render,
+            Styled as _, TestApp, Window, div, point, px,
+        };
+        use gpui_component::table::TableState;
+
+        struct Host(Entity<TableState<DownloadTableDelegate>>);
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().flex().child(render_download_table(
+                    "compact-group-heading-test",
+                    &self.0,
+                    cx,
+                ))
+            }
+        }
+
+        let mut delegate = delegate(&[3, 3, 3])?;
+        delegate.set_prefs(ViewPrefs {
+            group_by: ViewGroupBy::Status,
+            ..ViewPrefs::default()
+        });
+        delegate.refresh_view();
+        let first = delegate.row_key_at(1).expect("first task");
+        let second = delegate.row_key_at(2).expect("second task");
+        let mut app = TestApp::new();
+        app.update(|cx| {
+            gpui_component::init(cx);
+            fluxdown_ui_theme::init(cx);
+        });
+        let mut win = app.open_window(move |window, cx| {
+            Host(cx.new(|cx| {
+                TableState::new(delegate, window, cx)
+                    .row_selectable(false)
+                    .col_selectable(false)
+            }))
+        });
+        let redraw = |win: &mut gpui::TestAppWindow<Host>| {
+            for _ in 0..3 {
+                win.draw();
+                app.run_until_parked();
+            }
+        };
+        redraw(&mut win);
+        let (heading_end, task_height) = win.read(|host, cx| {
+            let density = host.0.read(cx).delegate().prefs.density;
+            (
+                table_header_height(cx) * 2.,
+                density.row_height(super::active_theme(cx).density()),
+            )
+        });
+        let heading = point(px(100.), heading_end - px(2.));
+        let task = point(px(100.), heading_end + px(3.));
+
+        win.simulate_mouse_move(heading);
+        win.simulate_click(heading, MouseButton::Left);
+        redraw(&mut win);
+        assert_eq!(
+            win.read(|host, cx| host.0.read(cx).delegate().visible.len()),
+            1
+        );
+        win.simulate_click(heading, MouseButton::Left);
+        redraw(&mut win);
+        assert_eq!(
+            win.read(|host, cx| host.0.read(cx).delegate().visible.len()),
+            4
+        );
+
+        for (pos, expected) in [
+            (task, first.clone()),
+            (point(px(100.), heading_end + task_height - px(3.)), first),
+            (point(px(100.), heading_end + task_height + px(3.)), second),
+        ] {
+            win.simulate_mouse_move(pos);
+            win.simulate_click(pos, MouseButton::Left);
+            assert_eq!(
+                win.read(|host, cx| host.0.read(cx).delegate().selected_keys()),
+                [expected]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_scrollbar_counts_rows_not_laid_out_yet() -> Result<(), I18nError> {
+        use gpui::{
+            AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
+            TestApp, Window, div, px,
+        };
+        use gpui_component::table::TableState;
+
+        struct Host(Entity<TableState<DownloadTableDelegate>>);
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().flex().child(render_download_table(
+                    "grouped-scrollbar-test",
+                    &self.0,
+                    cx,
+                ))
+            }
+        }
+
+        // The fixture's `createdAt` counts down from 100.
+        const TASKS: usize = 100;
+        let mut delegate = delegate(&[3; TASKS])?;
+        delegate.set_prefs(ViewPrefs {
+            group_by: ViewGroupBy::Status,
+            ..ViewPrefs::default()
+        });
+        delegate.refresh_view();
+        let mut app = TestApp::new();
+        app.update(|cx| {
+            gpui_component::init(cx);
+            fluxdown_ui_theme::init(cx);
+        });
+        let mut win = app.open_window(move |window, cx| {
+            Host(cx.new(|cx| {
+                TableState::new(delegate, window, cx)
+                    .row_selectable(false)
+                    .col_selectable(false)
+            }))
+        });
+        let assert_spans_all_rows = |win: &mut gpui::TestAppWindow<Host>| {
+            for _ in 0..3 {
+                win.draw();
+                app.run_until_parked();
+            }
+            let (max_offset, viewport, content, heading_estimate) = win.read(|host, cx| {
+                let delegate = host.0.read(cx).delegate();
+                let list = &delegate.grouped_list.state;
+                let task = delegate
+                    .prefs
+                    .density
+                    .row_height(super::active_theme(cx).density());
+                let heading = table_header_height(cx);
+                (
+                    list.max_offset_for_scrollbar().y,
+                    list.viewport_bounds().size.height,
+                    heading + task * TASKS as f32,
+                    task - heading,
+                )
+            });
+            assert!(
+                viewport > px(0.) && viewport < content,
+                "{viewport:?} vs {content:?}"
+            );
+            // Only one screen is laid out; the scrollbar must still span every row. The one
+            // group heading counts at the task row height until it is laid out.
+            let max_offset = max_offset - (content - viewport);
+            assert!(
+                max_offset > px(-1.) && max_offset < heading_estimate + px(1.),
+                "max offset off by {max_offset:?}"
+            );
+        };
+        assert_spans_all_rows(&mut win);
+        // A layout at a new width forgets the list's height hints; they must come back.
+        win.simulate_resize(gpui::size(px(640.), px(480.)));
+        assert_spans_all_rows(&mut win);
+        // A new row height replaces the hints left at the old one, keeping the top row.
+        let top_row = |win: &mut gpui::TestAppWindow<Host>| {
+            win.read(|host, cx| {
+                host.0
+                    .read(cx)
+                    .delegate()
+                    .grouped_list
+                    .state
+                    .logical_scroll_top()
+                    .item_ix
+            })
+        };
+        win.update(|host, _, cx| {
+            host.0
+                .read(cx)
+                .delegate()
+                .grouped_list
+                .state
+                .scroll_to(gpui::ListOffset {
+                    item_ix: 40,
+                    offset_in_item: px(0.),
+                });
+        });
+        win.draw();
+        app.run_until_parked();
+        assert_eq!(top_row(&mut win), 40);
+        win.update(|host, _, cx| {
+            host.0.update(cx, |table, cx| {
+                let delegate = table.delegate_mut();
+                delegate.set_prefs(ViewPrefs {
+                    density: super::ViewDensity::Relaxed,
+                    ..delegate.prefs.clone()
+                });
+                cx.notify();
+            });
+        });
+        assert_spans_all_rows(&mut win);
+        assert_eq!(top_row(&mut win), 40);
+        Ok(())
+    }
+
     #[test]
     fn deleted_row_leaves_a_gap_until_the_rows_below_close_it() -> Result<(), I18nError> {
         use super::install_delete_dissolve;
         use fluxdown_ui_theme::active_theme;
         use gpui::{
-            AppContext as _, Context, Entity, IntoElement, MouseButton, ParentElement as _, Pixels,
-            Point, Render, Styled as _, TestApp, Window, div, point, px,
+            AppContext as _, Context, Entity, IntoElement, MouseButton, ParentElement as _, Render,
+            Styled as _, TestApp, Window, div, point, px,
         };
         use gpui_component::table::TableState;
 
@@ -6516,81 +6981,108 @@ mod tests {
             }
         }
 
-        let delegate = delegate(&[3, 3, 3, 3])?;
-        let keys = delegate.visible_task_keys();
-        let mut app = TestApp::new();
-        app.update(|cx| {
-            gpui_component::init(cx);
-            fluxdown_ui_theme::init(cx);
-        });
-        let mut win = app.open_window(move |window, cx| {
-            let table = cx.new(|cx| {
-                TableState::new(delegate, window, cx)
-                    .row_selectable(false)
-                    .col_selectable(false)
+        for grouped in [false, true] {
+            let mut delegate = delegate(&[3; 40])?;
+            if grouped {
+                delegate.set_prefs(ViewPrefs {
+                    group_by: ViewGroupBy::Status,
+                    ..ViewPrefs::default()
+                });
+                delegate.refresh_view();
+            }
+            let keys = delegate.visible_task_keys();
+            let mut app = TestApp::new();
+            app.update(|cx| {
+                gpui_component::init(cx);
+                fluxdown_ui_theme::init(cx);
             });
-            install_delete_dissolve(&table, cx);
-            Host { table }
-        });
-        for _ in 0..3 {
-            win.draw();
-            app.run_until_parked();
-        }
-        let (header, row, name_x) = win.read(|host, cx| {
-            let delegate = host.table.read(cx).delegate();
-            (
-                f32::from(table_header_height(cx)),
-                f32::from(
-                    delegate
-                        .prefs
-                        .density
-                        .row_height(active_theme(cx).density()),
-                ),
-                delegate.selection_column_width() + 24.,
-            )
-        });
-        let at = |row_ix: usize| -> Point<Pixels> {
-            point(px(name_x), px(header + row * (row_ix as f32 + 0.5)))
-        };
-        let click = |win: &mut gpui::TestAppWindow<Host>, row_ix: usize| {
-            win.simulate_mouse_move(at(row_ix));
-            win.simulate_click(at(row_ix), MouseButton::Left);
-            win.read(|host, cx| host.table.read(cx).delegate().selected_keys())
-        };
-        let restart = |win: &mut gpui::TestAppWindow<Host>, start: Instant| {
+            let mut win = app.open_window(move |window, cx| {
+                let table = cx.new(|cx| {
+                    TableState::new(delegate, window, cx)
+                        .row_selectable(false)
+                        .col_selectable(false)
+                });
+                install_delete_dissolve(&table, cx);
+                Host { table }
+            });
+            let draw = |win: &mut gpui::TestAppWindow<Host>| {
+                for _ in 0..3 {
+                    win.draw();
+                    app.run_until_parked();
+                }
+            };
+            draw(&mut win);
+            if grouped {
+                win.update(|host, _, cx| {
+                    host.table.update(cx, |table, cx| {
+                        table
+                            .delegate()
+                            .grouped_list
+                            .state
+                            .scroll_to(gpui::ListOffset {
+                                item_ix: 0,
+                                offset_in_item: px(5.),
+                            });
+                        cx.notify();
+                    });
+                });
+                draw(&mut win);
+            }
+            let at = win.read(|host, cx| {
+                let delegate = host.table.read(cx).delegate();
+                let task = delegate
+                    .prefs
+                    .density
+                    .row_height(active_theme(cx).density());
+                let y = if grouped {
+                    let list = &delegate.grouped_list.state;
+                    assert_eq!(list.logical_scroll_top().offset_in_item, px(5.));
+                    list.bounds_for_item(3).expect("third task bounds").top() + task / 2.
+                } else {
+                    table_header_height(cx) + task * 2.5
+                };
+                point(px(delegate.selection_column_width() + 24.), y)
+            });
+            let click = |win: &mut gpui::TestAppWindow<Host>| {
+                win.simulate_mouse_move(at);
+                win.simulate_click(at, MouseButton::Left);
+                win.read(|host, cx| host.table.read(cx).delegate().selected_keys())
+            };
+            let restart = |win: &mut gpui::TestAppWindow<Host>, start: Instant| {
+                win.update(|host, _, cx| {
+                    host.table.update(cx, |table, cx| {
+                        table
+                            .delegate()
+                            .dissolve
+                            .as_ref()
+                            .expect("dissolve")
+                            .fx
+                            .restart_for_test(start);
+                        cx.notify();
+                    });
+                });
+                win.draw();
+                app.run_until_parked();
+            };
+            let deleted = keys[1].task_id().to_owned();
             win.update(|host, _, cx| {
                 host.table.update(cx, |table, cx| {
-                    let dissolve = table.delegate().dissolve.as_ref().expect("dissolve");
-                    dissolve.fx.restart_for_test(start);
+                    let delegate = table.delegate_mut();
+                    delegate.begin_delete(vec![deleted.clone()]);
+                    let ix = delegate.store.find_local(&deleted).expect("deleted row");
+                    delegate.store.swap_remove_local(ix);
+                    delegate.refresh_view();
                     cx.notify();
                 });
             });
-            win.draw();
-            app.run_until_parked();
-        };
+            restart(&mut win, Instant::now() + Duration::from_secs(3600));
+            assert_eq!(click(&mut win), [keys[2].clone()], "grouped: {grouped}");
 
-        let deleted = keys[1].task_id().to_owned();
-        win.update(|host, _, cx| {
-            host.table.update(cx, |table, cx| {
-                let delegate = table.delegate_mut();
-                delegate.begin_delete(vec![deleted.clone()]);
-                let ix = delegate.store.find_local(&deleted).expect("deleted row");
-                delegate.store.swap_remove_local(ix);
-                delegate.refresh_view();
-                cx.notify();
-            });
-        });
-        // 定格在刚落定：被删行下方那一行仍在原第 3 行的位置。
-        restart(&mut win, Instant::now() + Duration::from_secs(3600));
-        assert_eq!(click(&mut win, 2), [keys[2].clone()]);
-
-        // 扫完：替身行换成空档（帧外推进），再让空档收拢完；同一位置换成再下一行。
-        let past = Instant::now()
-            .checked_sub(Duration::from_secs(10))
-            .expect("past instant");
-        restart(&mut win, past);
-        restart(&mut win, past);
-        assert_eq!(click(&mut win, 2), [keys[3].clone()]);
+            let past = Instant::now() - Duration::from_secs(10);
+            restart(&mut win, past);
+            restart(&mut win, past);
+            assert_eq!(click(&mut win), [keys[3].clone()], "grouped: {grouped}");
+        }
         Ok(())
     }
 
@@ -6713,7 +7205,38 @@ mod tests {
         expected.sort();
         assert_eq!(selected(&win), expected);
 
+        verify_edge_sweep(&mut app, other_x, ViewGroupBy::None)?;
+        verify_edge_sweep(&mut app, other_x, ViewGroupBy::Status)
+    }
+
+    fn verify_edge_sweep(
+        app: &mut gpui::TestApp,
+        other_x: f32,
+        group_by: ViewGroupBy,
+    ) -> Result<(), I18nError> {
+        use gpui::{
+            AppContext as _, Context, Entity, IntoElement, Modifiers, MouseButton, MouseMoveEvent,
+            ParentElement as _, Render, Styled as _, Window, div, point, px,
+        };
+        use gpui_component::table::TableState;
+
+        struct Host {
+            table: Entity<TableState<DownloadTableDelegate>>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().flex().child(render_download_table(
+                    "edge-sweep-test",
+                    &self.table,
+                    cx,
+                ))
+            }
+        }
         let mut long_delegate = self::delegate(&[3; 100])?;
+        long_delegate.set_prefs(ViewPrefs {
+            group_by,
+            ..ViewPrefs::default()
+        });
         long_delegate.set_filter(TableFilter::Download(DownloadFilter::status(
             DownloadStatusFilter::Completed,
         )));
@@ -6729,18 +7252,36 @@ mod tests {
             long.draw();
             app.run_until_parked();
         }
-        let (edge, viewport_end) = long.read(|host, cx| {
+        let (start, edge, first_hidden_task) = long.read(|host, cx| {
             let table = host.table.read(cx);
-            let bounds = table.delegate().sweep_bounds.get();
-            let bottom = bounds.bottom() - gpui_component::scroll::Scrollbar::width();
+            let delegate = table.delegate();
+            let bounds = delegate.sweep_bounds.get();
+            let heading = table_header_height(cx);
+            let grouped = group_by != ViewGroupBy::None;
+            let first_task_y = bounds.top() + heading * if grouped { 2. } else { 1. };
+            let viewport_end = if grouped {
+                super::grouped_visible_rows(delegate, cx).end
+            } else {
+                table.visible_range().rows().end
+            };
             (
-                point(px(other_x), bottom - px(2.)),
-                table.visible_range().rows().end,
+                point(px(other_x), first_task_y + px(3.)),
+                point(
+                    px(other_x),
+                    bounds.bottom() - gpui_component::scroll::Scrollbar::width() - px(2.),
+                ),
+                delegate
+                    .row_key_at(viewport_end)
+                    .expect("task below viewport"),
             )
         });
-        long.simulate_mouse_move(at(other_x, 0));
-        long.simulate_mouse_down(at(other_x, 0), MouseButton::Left);
-        drag_to(&mut long, edge);
+        long.simulate_mouse_move(start);
+        long.simulate_mouse_down(start, MouseButton::Left);
+        long.simulate_event(MouseMoveEvent {
+            position: edge,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
         app.run_until_parked();
         let table = long.read(|host, _| host.table.clone());
         app.update(|cx| {
@@ -6760,7 +7301,20 @@ mod tests {
             app.run_until_parked();
         }
         long.simulate_mouse_up(edge, MouseButton::Left);
-        assert!(selected(&long).len() > viewport_end);
+        long.read(|host, cx| {
+            let table = host.table.read(cx);
+            let delegate = table.delegate();
+            assert!(delegate.selected_keys().contains(&first_hidden_task));
+            let first_visible = if group_by == ViewGroupBy::None {
+                table.visible_range().rows().start
+            } else {
+                super::grouped_visible_rows(delegate, cx).start
+            };
+            assert!(
+                first_visible > 0,
+                "edge sweep must scroll the rendered list"
+            );
+        });
 
         // Force the restart into the same effect cycle as the old timer's deferred
         // cleanup instead of depending on input/timer dispatch order.

@@ -40,6 +40,7 @@ mod retention;
 pub(crate) mod shortcuts;
 pub(crate) mod site_auth;
 mod site_request_headers;
+mod site_user_agent_rules;
 mod sound;
 pub(crate) mod subscription;
 mod sync_mark;

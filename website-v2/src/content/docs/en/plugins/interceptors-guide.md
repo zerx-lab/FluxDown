@@ -150,7 +150,7 @@ Rules for all fields:
 - **FTP** tasks accept only `url`, `segments`, `maxConnections` and `fileName`; header, cookie, method and body fields are rejected.
 - A patch is **atomic**: if any field is invalid the whole patch is rejected and nothing changes. With `onFailure: "continue"` the plugin is skipped with a note.
 - Proxy URL and "ignore TLS errors" are visible in `ctx.request` (`proxyUrl`, `ignoreTlsErrors`) but read-only.
-- `ctx.request.userAgent` is the effective UA (header value if present, else the resolved task / queue / global UA).
+- `ctx.request.userAgent` is the User-Agent the request sends, in this order: an `originHeaders` User-Agent for the request's origin, the task's header User-Agent, then (unless the task User-Agent is explicit) the **Site request headers** User-Agent for that exact origin, then (unless a plugin removed `User-Agent`) the first matching **Site User-Agent rule**; otherwise the resolved task / queue / global UA, or the built-in `FluxDown/<version>` when none is set.
 - The activity log records only *which* things changed (field names, file names), never header values, cookies or bodies.
 
 ## One-time credentials
