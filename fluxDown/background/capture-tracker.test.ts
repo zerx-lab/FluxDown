@@ -68,6 +68,14 @@ describe("nextCaptureActions", () => {
     expect(done.keep).toEqual([]);
   });
 
+  test("uncertain device delivery never falls back or counts as user rejection", () => {
+    const c = capture("uncertain");
+    const outcome = nextCaptureActions([c], { uncertain: "uncertain" },
+      { ...settings, fallbackOnCancel: true, fallbackOnReject: true }, {}, NOW);
+    expect(outcome.actions).toEqual([]);
+    expect(outcome.keep).toEqual([]);
+  });
+
   test("pending 与无状态保留；超时丢弃", () => {
     const p = capture("p");
     const stale = capture("s", { createdAt: NOW - PENDING_MAX_AGE_MS - 1 });

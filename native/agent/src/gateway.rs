@@ -1614,6 +1614,11 @@ impl GatewayService {
                 tracing::debug!(error = %error, "rejected capture resolve params");
                 RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
             })?;
+        if params.accepted && let Some(target) = params.route_target {
+            return capture_value(self.capture.resolve_routed(
+                &params.transaction_id, target, params.request,
+            ).await);
+        }
         capture_value(
             self.capture
                 .resolve(

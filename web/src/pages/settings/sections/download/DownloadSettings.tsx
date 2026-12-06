@@ -7,7 +7,7 @@ import { LATER_QUEUE_ID, MAIN_QUEUE_ID, rpc, useDaemon } from '../../../../lib/r
 import type { QueueDto } from '../../../../lib/rpc'
 import { rpcErrorText } from '../../../../lib/rpcErrorText'
 import { ThreadsRiskCallout } from '../../../../lib/ThreadsRiskCallout'
-import { Button, Switch, toast } from '../../../../ui'
+import { Button, Switch, Textarea, toast } from '../../../../ui'
 import {
   DaemonEnumRow,
   DaemonNumberRow,
@@ -26,6 +26,7 @@ import {
   useDaemonBool,
   usePrefBoolean,
   usePrefRaw,
+  usePrefString,
   setPref,
   useSettingsReadOnly,
   daemonSyncKey,
@@ -45,6 +46,7 @@ const NO_QUEUES: readonly QueueDto[] = []
 const selectQueues = (daemon: { queues: readonly QueueDto[] }) => daemon.queues
 /** Radix Select 不允许空值项：用哨兵表示「默认队列」（`default_queue_id` = ''）。 */
 const DEFAULT_QUEUE = '__default__'
+const CAPTURE_DEVICE_RULES_PREF = 'download.capture_device_rules'
 
 export function DownloadSettings() {
   const t = useT()
@@ -164,6 +166,29 @@ function DefaultQueueRow() {
   )
 }
 
+function CaptureDeviceRulesRow() {
+  const t = useT()
+  const title = t('captureDeviceRules')
+  const value = usePrefString(CAPTURE_DEVICE_RULES_PREF, '')
+  const readOnly = useSettingsReadOnly()
+  return (
+    <SettingsRow title={title} description={optionalText(t, 'captureDeviceRulesDesc')} vertical>
+      <Textarea
+        aria-label={title}
+        className="font-mono"
+        rows={5}
+        placeholder={'zip=cloud:device-id\npdf=link:fingerprint'}
+        autoCapitalize="off"
+        autoCorrect="off"
+        spellCheck={false}
+        disabled={readOnly}
+        value={value}
+        onChange={(event) => setPref(CAPTURE_DEVICE_RULES_PREF, event.target.value)}
+      />
+    </SettingsRow>
+  )
+}
+
 function BehaviorSection() {
   const t = useT()
   const silent = usePrefBoolean('download.silent_download', false)
@@ -177,6 +202,7 @@ function BehaviorSection() {
         </>
       ) : null}
       <DefaultQueueRow />
+      <CaptureDeviceRulesRow />
     </SettingsSection>
   )
 }

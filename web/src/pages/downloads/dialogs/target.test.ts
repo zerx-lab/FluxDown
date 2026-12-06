@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test'
-import type { CloudDevice, LinkDeviceInfo } from '../../../lib/rpc'
+import type { CloudDevice, LinkDeviceInfo, PendingCaptureDto } from '../../../lib/rpc'
 import {
   buildRemoteTargets,
+  captureAllowsRemote,
+  captureGroup,
   checkRemoteSaveDir,
   dispatchRoute,
   dispatchSequentially,
@@ -30,6 +32,38 @@ function cloud(over: Partial<CloudDevice>): CloudDevice {
     ...over,
   }
 }
+
+test('routed captures stay bound to their live paired alias and keep browser context local', () => {
+  const targets = buildRemoteTargets([cloud({ deviceId: 'dev' })],
+    [link({ cloudDeviceId: 'dev' })], { cloud: true, local: true })
+  const target = targets[0]!
+  const capture: PendingCaptureDto = {
+    transactionId: 'capture', url: 'https://host.test/a.zip', fileName: '',
+    createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '',
+    hasCookies: false, headerNames: [], suggestedTarget: 'link:fp',
+  }
+  expect(captureAllowsRemote(capture, target, targets)).toBe(true)
+  const removed = buildRemoteTargets([cloud({ deviceId: 'dev' })], [], { cloud: true, local: true })
+  expect(captureAllowsRemote(capture, removed[0]!, removed)).toBe(false)
+  expect(captureAllowsRemote(capture, removed[0]!, removed, true)).toBe(true)
+  expect(captureAllowsRemote({ ...capture, hasCookies: true }, target, targets)).toBe(false)
+  expect(captureAllowsRemote({ ...capture, headerNames: ['Authorization'] }, target, targets)).toBe(false)
+  expect(captureAllowsRemote({ ...capture, routingError: 'captureRoutingContextRequired' }, target, targets)).toBe(false)
+})
+
+test('capture dialogs defer different rule destinations without taking over manual links', () => {
+  const base: PendingCaptureDto = {
+    transactionId: 'a', url: 'https://host.test/a.zip', fileName: '',
+    createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '', hasCookies: false, headerNames: [],
+  }
+  const a = { ...base, suggestedTarget: 'cloud:a' }
+  const b = { ...base, transactionId: 'b', suggestedTarget: 'cloud:b' }
+  const plain = { ...base, transactionId: 'plain' }
+  expect(captureGroup([a, b, plain], [], true)).toEqual([a])
+  expect(captureGroup([b, plain], [a], false)).toEqual([])
+  expect(captureGroup([b, plain], [], false)).toEqual([plain])
+  expect(captureGroup([b, plain], [], true)).toEqual([b])
+})
 
 describe('远端保存目录校验', () => {
   test('空目录 = 目标默认目录，任何风格都合法', () => {

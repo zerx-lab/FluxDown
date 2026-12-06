@@ -45,6 +45,7 @@ struct CaptureDispatch {
     /// 不带配置 / 队列 / 运行时目录），daemon 连上后需补投影一次。
     provisional: bool,
     handed: HashSet<String>,
+    capture_routing: Option<(Option<String>, Option<String>)>,
     cloud_devices: Vec<CloudDevice>,
     cloud_user: Option<String>,
     cloud_connected: bool,
@@ -440,12 +441,25 @@ fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
                 .iter()
                 .any(|capture| &capture.transaction_id == transaction_id)
         });
+        let form = dispatch.form.as_ref().and_then(WeakEntity::upgrade);
+        let first = pending.iter().find(|capture| !dispatch.handed.contains(&capture.transaction_id));
+        let routing = if form.is_some() {
+            dispatch.capture_routing.clone()
+        } else {
+            first.map(|capture| (capture.suggested_target.clone(), capture.routing_error.clone()))
+        };
         let fresh = pending
             .iter()
-            .filter(|capture| dispatch.handed.insert(capture.transaction_id.clone()))
+            .filter(|capture| {
+                let compatible = match &routing {
+                    Some((target, error)) => capture.suggested_target == *target && capture.routing_error == *error,
+                    None => capture.suggested_target.is_none() && capture.routing_error.is_none(),
+                };
+                compatible && dispatch.handed.insert(capture.transaction_id.clone())
+            })
             .cloned()
             .collect::<Vec<_>>();
-        (dispatch.form.as_ref().and_then(WeakEntity::upgrade), fresh)
+        (form, fresh)
     };
     let mut fresh = Some(fresh);
     if let (Some(form), Some(handle)) = (form, WindowRegistry::handle(cx, &WindowKey::NewDownload))
@@ -481,6 +495,8 @@ fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
 }
 
 fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<PendingCaptureDto>) {
+    let capture_routing = captures.first()
+        .map(|capture| (capture.suggested_target.clone(), capture.routing_error.clone()));
     context.offline_available = offline_available(cx);
     let initial_urls = context.initial_urls.clone();
     let desktop = Desktop::global(cx);
@@ -541,11 +557,17 @@ fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<Pendin
             }
             cx.observe_release(&form, move |form, cx| {
                 ignore_captures(form.take_captures(), &port, cx);
+                cx.defer(|cx| {
+                    let pending = Desktop::global(cx).session.read(cx).agent_snapshot()
+                        .map(|snapshot| snapshot.pending_captures.clone()).unwrap_or_default();
+                    sync_captures(cx, &pending);
+                });
             })
             .detach();
             let dispatch = cx.default_global::<CaptureDispatch>();
             dispatch.form = Some(form.downgrade());
             dispatch.provisional = provisional;
+            dispatch.capture_routing = capture_routing;
             let window_view = cx.new(|cx| {
                 AuxiliaryWindowView::new(translator, keys::NEW_DOWNLOAD, form.into(), cx)
                     .content_paints_panes()
@@ -603,6 +625,7 @@ fn ignore_transactions(
                 accepted: false,
                 failed,
                 disable_category_route: true,
+                route_target: None,
                 request: None,
             },
         )));

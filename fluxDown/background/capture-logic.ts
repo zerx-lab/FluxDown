@@ -14,7 +14,7 @@ export interface PendingCapture {
   createdAt: number;
 }
 
-export type CaptureState = "pending" | "accepted" | "rejected" | "failed" | "unknown";
+export type CaptureState = "pending" | "accepted" | "rejected" | "failed" | "uncertain" | "unknown";
 
 /** host → 被拒时间戳（只保留 7 天内）。 */
 export type CancelStats = Record<string, number[]>;
@@ -92,7 +92,7 @@ export function nextCaptureActions(
     } else if (state === "failed") {
       if (settings.fallbackOnReject) actions.push({ kind: "fallback", capture });
     }
-    // accepted / unknown：不再跟踪
+    // accepted / unknown / uncertain：不再跟踪；不确定的投递绝不能触发浏览器重放。
   }
   return { actions, keep };
 }

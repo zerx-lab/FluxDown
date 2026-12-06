@@ -413,6 +413,8 @@ pub struct NewDownloadView {
     picking: bool,
     /// 「下载到」当前目标；非本机时必然存在于 `context.targets`（设备消失即回退本机）。
     target: DispatchTarget,
+    inferred_capture_target: Option<(String, DispatchTarget, DispatchTarget)>,
+    target_edited: bool,
     /// 下载方式选了云端离线下载（此时 `target` 保留设备选择，切回直接下载时沿用）。
     offline: bool,
     on_offline_submit: Option<NewDownloadOfflineSubmit>,
@@ -553,6 +555,8 @@ impl NewDownloadView {
             header_seq: 0,
             picking: false,
             target,
+            inferred_capture_target: None,
+            target_edited: false,
             offline: false,
             on_offline_submit: None,
             remote_save_dir,
@@ -755,6 +759,14 @@ impl NewDownloadView {
         let parsed = parse_manual_input(&value, &self.literal_urls);
         self.entries = parsed.entries;
         self.ranges = parsed.ranges;
+        if let Some((id, _, previous)) = &self.inferred_capture_target
+            && !self.captures.iter().any(|capture| capture.transaction_id == *id
+                && self.entries.iter().any(|entry| entry.url == capture.url))
+        {
+            self.target = previous.clone();
+            self.inferred_capture_target = None;
+            self.refresh_remote_placeholder(window, cx);
+        }
         self.sync_site_auth(window, cx);
         self.sync_referrer(&parsed.hints.referrer, window, cx);
         self.sync_hints(parsed.hints, window, cx);
@@ -783,6 +795,18 @@ impl NewDownloadView {
             return;
         }
         let current = self.urls.read(cx).value().to_string();
+        if current.trim().is_empty() && !self.target_edited
+            && let Some(first) = fresh.first()
+            && let Some(raw_target) = first.suggested_target.as_deref()
+            && fresh.iter().all(|capture| capture.suggested_target.as_deref() == Some(raw_target))
+            && let Some(target) = DispatchTarget::from_pref(raw_target)
+        {
+            let previous = self.inferred_capture_target.take()
+                .map_or_else(|| self.target.clone(), |(_, _, previous)| previous);
+            self.target = resolve_target(target.clone(), &self.context.targets).unwrap_or_else(|| target.clone());
+            self.inferred_capture_target = Some((first.transaction_id.clone(), target, previous));
+            self.refresh_remote_placeholder(window, cx);
+        }
         if current.trim().is_empty()
             && let Some(save_dir) = fresh
                 .iter()
@@ -910,6 +934,13 @@ impl NewDownloadView {
 
     /// 站点凭据回填目标：单条 http(s) 链接，且不沿用浏览器认证。
     fn site_auth_target(&self) -> Option<String> {
+        if self.inferred_capture_target.is_some()
+            || (self.target != DispatchTarget::Local && self.entries.iter().any(|entry|
+                self.capture_for(&entry.url).is_some_and(|capture|
+                    capture.suggested_target.is_some() || capture.routing_error.is_some())))
+        {
+            return None;
+        }
         let [entry] = self.entries.as_slice() else {
             return None;
         };
@@ -1057,8 +1088,40 @@ impl NewDownloadView {
         if self.offline {
             return self.offline_available() && self.offline_unsupported_count() == 0;
         }
+        if self.target != DispatchTarget::Local
+            && self.entries.iter().any(|entry| self.capture_for(&entry.url)
+                .is_some_and(|capture| capture.suggested_target.is_some() || capture.routing_error.is_some()))
+            && (!self.cookie.read(cx).value().trim().is_empty()
+                || !self.referrer.read(cx).value().trim().is_empty()
+                || !self.user_agent.read(cx).value().trim().is_empty()
+                || !self.http_user.read(cx).value().is_empty()
+                || !self.http_password.read(cx).value().is_empty()
+                || !self.checksum.read(cx).value().trim().is_empty()
+                || self.headers.iter().any(|row| !row.key.read(cx).value().trim().is_empty())
+                || self.proxy_choice != ProxyChoice::FollowGlobal
+                || self.ignore_tls_errors || self.save_site_auth
+                || self.entries.iter().any(|entry| !entry.checksum.is_empty()))
+        {
+            return false;
+        }
+        if let Some((_, inferred, _)) = &self.inferred_capture_target {
+            let raw = inferred.to_pref();
+            if self.target_entry().is_none() || self.entries.iter().any(|entry| {
+                self.capture_for(&entry.url).and_then(|capture| capture.suggested_target.as_deref())
+                    != Some(raw.as_str())
+            }) {
+                return false;
+            }
+        }
         match self.target_entry() {
-            Some(entry) => self.remote_dir_check(entry, cx) != RemoteDirCheck::Invalid,
+            Some(entry) => self.remote_dir_check(entry, cx) != RemoteDirCheck::Invalid
+                && self.entries.iter().all(|item| self.capture_for(&item.url).is_none_or(|capture| {
+                    capture.routing_error.as_deref() != Some("captureRoutingContextRequired")
+                        && (self.target_edited || capture.suggested_target.as_deref().is_none_or(|raw| {
+                            DispatchTarget::from_pref(raw).and_then(|target| resolve_target(target, &self.context.targets)).as_ref()
+                                == Some(&entry.target())
+                        }))
+                })),
             None => !self.save_dir.read(cx).value().trim().is_empty(),
         }
     }
@@ -1090,9 +1153,13 @@ impl NewDownloadView {
         {
             return;
         }
+        self.target_edited = true;
+        self.inferred_capture_target = None;
         self.target = target;
         self.refresh_remote_placeholder(window, cx);
         self.sync_duplicate_hint(window, cx);
+        self.sync_site_auth(window, cx);
+        self.sync_probe(window, cx);
         cx.notify();
     }
 
@@ -1130,7 +1197,10 @@ impl NewDownloadView {
             return;
         }
         self.context.targets = targets;
-        if self.target != DispatchTarget::Local && self.target_entry().is_none() {
+        if let Some((_, inferred, _)) = &self.inferred_capture_target {
+            self.target = resolve_target(inferred.clone(), &self.context.targets)
+                .unwrap_or_else(|| inferred.clone());
+        } else if self.target != DispatchTarget::Local && self.target_entry().is_none() {
             self.target = DispatchTarget::Local;
             self.sync_duplicate_hint(window, cx);
         }
@@ -1640,13 +1710,24 @@ impl NewDownloadView {
         };
         let items = self.remote_items(cx);
         let mut captures = Vec::new();
-        for item in &items {
+        let mut items = items;
+        for item in &mut items {
             if let Some(index) = self
                 .captures
                 .iter()
                 .position(|capture| capture.url == item.url)
             {
-                captures.push(self.captures.remove(index).transaction_id);
+                let capture = self.captures.remove(index);
+                if capture.suggested_target.is_some() || capture.routing_error.is_some() {
+                    let target = if self.inferred_capture_target.is_some() {
+                        capture.suggested_target.unwrap_or_else(|| entry.target().to_pref())
+                    } else {
+                        entry.target().to_pref()
+                    };
+                    item.capture_route = Some((capture.transaction_id, target));
+                } else {
+                    captures.push(capture.transaction_id);
+                }
             }
         }
         // 挂接直连且在线 → 局域网直连（一次性投递），否则云端 / 独立直连按条目本身。
@@ -1680,6 +1761,7 @@ impl NewDownloadView {
                 } else {
                     Some(item.file_name.clone()).filter(|name| !name.is_empty())
                 },
+                capture_route: None,
             })
             .collect()
     }
@@ -2139,7 +2221,7 @@ impl NewDownloadView {
     /// 「下载到」目标选择（页脚左侧）：本机 / 云设备 / 已配对设备；没有其他设备或选了云端离线
     /// 下载时不显示。
     fn render_target_picker(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.offline || self.context.targets.is_empty() {
+        if self.offline || (self.context.targets.is_empty() && self.inferred_capture_target.is_none()) {
             return None;
         }
         let mut options = vec![(
@@ -2154,6 +2236,10 @@ impl NewDownloadView {
                 .map(|entry| (entry.target(), self.target_label(entry), false)),
         );
         let (icon, label) = match self.target_entry() {
+            None if self.inferred_capture_target.is_some() => (
+                FluxIcon::HardDrive,
+                SharedString::from(self.translator.read(cx).text("captureRoutingTargetUnavailable").to_owned()),
+            ),
             None => (FluxIcon::HardDrive, self.strings.this_device.clone()),
             Some(entry) => (
                 match entry.kind {

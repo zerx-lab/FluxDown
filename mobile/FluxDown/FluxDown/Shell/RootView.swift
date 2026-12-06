@@ -104,6 +104,7 @@ struct RootView: View {
     private func sheetContent(_ route: SheetRoute) -> some View {
         switch route {
         case let .newDownload(prefill): NewDownloadSheet(prefill: prefill)
+        case let .externalDownload(capture, _): NewDownloadSheet(prefill: capture.link, capture: capture)
         case .activity: ActivitySheet()
         case .addHost: AddHostSheet()
         case let .moveToQueue(ids): MoveToQueueSheet(taskIds: ids)
@@ -160,14 +161,47 @@ struct RootView: View {
             #endif
             return
         }
-        var link = url.absoluteString
-        if url.scheme?.lowercased() == "fluxdown",
-           let item = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "url" }),
-           let value = item.value, !value.isEmpty {
-            link = value
-        }
+        var capture = ExternalCapture(url)
+        let state = container.store.state
+        let prefs = state.preferences
+        let rule = capture.route(prefs.string(ExternalCapture.preferenceKey, default: ""))
+        let live = state.connection == .live
+        let targets = DeviceRules.dispatchTargets(
+            cloud: state.cloudDevices,
+            link: state.linkDevices,
+            cloudPresenceKnown: CloudPresence.isKnown(AgentSections().connection(state), localReady: live),
+            localReady: live
+        )
+        let target = capture.portable && live
+            ? rule.flatMap { DeviceRules.resolveTarget(id: $0, in: targets) } : nil
         container.router.tab = .downloads
-        container.router.openNewDownload(prefill: link)
+        if let target, capture.autoStart != false, prefs.bool("download.silent_download", default: false) {
+            let hostID = container.host.id
+            let agent = container.agent
+            let item = DispatchItem(entry: UrlEntry(url: capture.link),
+                                    fileName: capture.fileName.isEmpty ? nil : capture.fileName)
+            Task {
+                guard container.host.id == hostID, container.store.state.connection == .live else { return }
+                let summary = await Dispatcher.run([item], to: target, saveDir: nil, agent: agent, preserveUncertainty: true)
+                if summary.failures > 0, container.host.id == hostID {
+                    var confirmation = capture
+                    confirmation.targetId = rule
+                    container.router.sheet = .externalDownload(confirmation, UUID())
+                    return
+                }
+                if summary.uncertain > 0 || summary.failures > 0 {
+                    container.toasts.show(text: L("captureRoutingDeliveryUncertain"), tone: .warning)
+                }
+            }
+            return
+        }
+        capture.targetId = target == nil ? nil : rule
+        if rule == nil, capture.fileName.isEmpty, capture.saveDir.isEmpty,
+           capture.cookies.isEmpty, capture.referrer.isEmpty, capture.headers.isEmpty, !capture.unsupported {
+            container.router.openNewDownload(prefill: capture.link)
+        } else {
+            container.router.sheet = .externalDownload(capture, UUID())
+        }
     }
 }
 

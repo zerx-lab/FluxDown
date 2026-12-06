@@ -1,11 +1,12 @@
 // 新建下载「下载到」目标：本服务器 / 云账号其他设备 / 已配对局域网设备的纯规则（校验、下发参数、汇总）。
 
-import { isAbsolutePath } from '../../../lib/rpc'
+import { isAbsolutePath } from '../../../lib/rpc/protocol/agent'
 import type {
   CloudDevice,
   LinkDeviceInfo,
   LinkDispatchParams,
   PathStyle,
+  PendingCaptureDto,
   RemoteDispatchParams,
 } from '../../../lib/rpc'
 import { mergeDevices } from '../model/devices'
@@ -51,6 +52,35 @@ export function resolveTargetValue(value: string, targets: readonly RemoteTarget
   if (!value.startsWith('link:')) return null
   const fingerprint = value.slice('link:'.length)
   return targets.find((item) => item.kind === 'cloud' && item.linkFingerprint === fingerprint) ?? null
+}
+
+/** A device dispatch carries no browser request context. Resolve the live alias,
+ * not merely its prefix, so roster removal cannot silently redirect a capture. */
+export function captureAllowsRemote(
+  capture: PendingCaptureDto,
+  target: RemoteTarget,
+  targets: readonly RemoteTarget[],
+  explicitChoice = false,
+): boolean {
+  if (capture.suggestedTarget === undefined && capture.routingError === undefined) return true
+  if (capture.routingError === 'captureRoutingContextRequired' ||
+    (!explicitChoice && capture.routingError) || capture.hasCookies || capture.referrer.trim() ||
+    capture.headerNames.length > 0 || capture.fileSize !== 0) return false
+  return explicitChoice || !capture.suggestedTarget ||
+    resolveTargetValue(capture.suggestedTarget, targets)?.value === target.value
+}
+
+/** Different rule destinations use successive openings of the existing dialog.
+ * Do not put an automatic route onto an unrelated manual draft. */
+export function captureGroup(
+  fresh: readonly PendingCaptureDto[],
+  current: readonly PendingCaptureDto[],
+  emptyDraft: boolean,
+): PendingCaptureDto[] {
+  const anchor = current[0] ?? (emptyDraft ? fresh[0] : undefined)
+  return fresh.filter((capture) => anchor
+    ? capture.suggestedTarget === anchor.suggestedTarget && capture.routingError === anchor.routingError
+    : capture.suggestedTarget === undefined && capture.routingError === undefined)
 }
 
 /** 下发路由：独立直连或挂接且直连在线 → 直连一次性投递；否则走云。 */

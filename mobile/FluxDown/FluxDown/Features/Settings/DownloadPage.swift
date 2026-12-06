@@ -31,6 +31,13 @@ private let uaPresets: [UAPreset] = [
 private let uaDefault = "default"
 private let uaCustom = "custom"
 
+private let captureDeviceRulesItem = SettingsItem(
+    id: "download.captureDeviceRules",
+    key: ExternalCapture.preferenceKey,
+    titleKey: "captureDeviceRules",
+    detailKey: "captureDeviceRulesDesc"
+)
+
 /// S5 · 下载设置。字段绑定主机 `config`（仅展示 config 中存在的键）；
 /// 写入：本地乐观 → 250ms 防抖 → `patchConfig`；Conflict 重放一次；失败回滚 + 行内说明 + toast。
 /// 断线（只读）时各分组整体置灰，顶部出现只读横幅。
@@ -137,6 +144,10 @@ struct DownloadPage: View {
             ConfigToggleRow(row: .silentSkipSelection)
                 .transition(.opacity.combined(with: .move(edge: .top)))
         }
+        ConfigLinesRow(
+            item: captureDeviceRulesItem,
+            placeholder: "zip=cloud:device-id\npdf=link:fingerprint"
+        )
         if SettingsDownloadRow.useServerTime.isVisible(in: ctx) { ConfigToggleRow(row: .useServerTime) }
         if SettingsDownloadRow.fileExistsBehavior.isVisible(in: ctx) {
             ConfigPickerRow(
@@ -510,11 +521,16 @@ extension DownloadPage {
                 symbol: "arrow.down.circle.fill"
             )
         }
+        let captureRules = SettingsEntry(
+            item: captureDeviceRulesItem, route: .download,
+            breadcrumb: "\(name) › \(L(SettingsDownloadSection.behavior.titleKey))",
+            symbol: "arrow.down.circle.fill"
+        )
         // 「自定义分类」位于下载页最底部。
         let categories = SettingsEntry(
             id: CategoriesRow.id, route: .download, title: L(CategoriesRow.titleKey), detail: L(CategoriesRow.detailKey),
             breadcrumb: "\(name) › \(L(CategoriesRow.titleKey))", symbol: "folder.fill"
         )
-        return visible.map(entry) + [categories]
+        return visible.map(entry) + [captureRules, categories]
     }
 }

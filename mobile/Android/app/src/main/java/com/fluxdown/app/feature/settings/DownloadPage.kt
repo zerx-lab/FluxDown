@@ -35,6 +35,7 @@ import com.fluxdown.app.ui.defaultLocalSaveDir
 import com.fluxdown.app.ui.label
 import com.fluxdown.app.ui.publicDownloadSaveDir
 import com.fluxdown.app.ui.rememberLocalDirectoryPicker
+import com.fluxdown.core.capture.CaptureDeviceRules
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.protocol.ConnPolicySummary
 import com.fluxdown.core.protocol.HostMethod
@@ -147,6 +148,10 @@ private val DlRows: List<DlRow> = listOf(
         "download.silentSkipSelection", "download.silent_skip_selection", DlSection.Behavior,
         R.string.silentSkipSelection, R.string.silentSkipSelectionDesc,
         visible = { f, _ -> f.has("download.silent_skip_selection") && f.bool("download.silent_download") },
+    ),
+    DlRow(
+        "download.captureDeviceRules", CaptureDeviceRules.PREFERENCE_KEY, DlSection.Behavior,
+        R.string.captureDeviceRules, R.string.captureDeviceRulesDesc,
     ),
     DlRow("download.useServerTime", "use_server_time", DlSection.Behavior, R.string.useServerTime, R.string.useServerTimeDesc),
     DlRow(
@@ -612,6 +617,12 @@ private fun GlassSectionScope.behaviorRows(
         settingSwitch(
             ctx, "download.silent_skip_selection", R.string.silentSkipSelection, R.string.silentSkipSelectionDesc,
             id = "download.silentSkipSelection",
+        )
+    }
+    if ("download.captureDeviceRules" in shown) {
+        settingText(
+            ctx, CaptureDeviceRules.PREFERENCE_KEY, R.string.captureDeviceRules, R.string.captureDeviceRulesDesc,
+            id = "download.captureDeviceRules", multiline = true,
         )
     }
     if ("download.useServerTime" in shown) {

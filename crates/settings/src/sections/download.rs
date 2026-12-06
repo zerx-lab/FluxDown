@@ -5,9 +5,16 @@ use fluxdown_ui_components::{
     ButtonVariant, CalloutTone, FluxIcon, RevealCallout, button, loading_button, tabular_numbers,
 };
 use fluxdown_ui_i18n::Translator;
-use fluxdown_ui_theme::active_theme;
-use gpui::{App, ParentElement, SharedString, Styled, Window, prelude::FluentBuilder as _};
-use gpui_component::{Disableable as _, h_flex, switch::Switch};
+use fluxdown_ui_theme::{CONTROL_HEIGHT, active_theme};
+use gpui::{
+    App, AppContext as _, Entity, IntoElement as _, ParentElement, SharedString, Styled,
+    Subscription, Window, prelude::FluentBuilder as _, px,
+};
+use gpui_component::{
+    Disableable as _, h_flex,
+    input::{InputEvent, Textarea, TextareaState},
+    switch::Switch,
+};
 
 use super::{
     SectionContext, aria2_options, auto_quantity, categories, rate_limit, retention,
@@ -95,6 +102,7 @@ const SAVE_DIR_HISTORY_ENABLED_PREF: &str = "download.save_dir_history_enabled";
 /// 新建下载是否恢复上次「下载到」目标设备（设备本地偏好，与 `fluxdown_ui_downloads` 的
 /// `REMEMBER_LAST_TARGET_PREF` 同键；缺省关闭 = 默认本机）。
 const REMEMBER_LAST_TARGET_PREF: &str = "download.remember_last_target";
+const CAPTURE_DEVICE_RULES_PREF: &str = "download.capture_device_rules";
 
 /// 「记住历史保存路径」：开关 + 有记录时才出现的「清空历史记录」（含分类目录记忆，
 /// 两个键各写墓碑移除偏好）。清空与开关无关：关掉开关后旧记录仍可清空。
@@ -209,6 +217,70 @@ fn save_dir_control(ctx: &SectionContext) -> Control {
     })
 }
 
+struct CaptureDeviceRulesEditor {
+    state: Entity<TextareaState>,
+    last_synced: String,
+    _subscription: Subscription,
+}
+
+fn capture_device_rules_control(ctx: &SectionContext) -> Control {
+    let store = ctx.store();
+    Control::custom(
+        move |disabled, _row_key: &SharedString, window: &mut Window, cx: &mut App| {
+            let current = store.read(cx).pref_str(CAPTURE_DEVICE_RULES_PREF, "");
+            let editor = window.use_keyed_state(CAPTURE_DEVICE_RULES_PREF, cx, {
+                let store = store.clone();
+                let current = current.clone();
+                move |window, cx| {
+                    let state = cx.new(|cx| {
+                        TextareaState::new(window, cx)
+                            .default_value(current.clone())
+                            .placeholder("zip=cloud:device-id\npdf=link:fingerprint")
+                    });
+                    let _subscription = cx.subscribe(
+                        &state,
+                        move |editor: &mut CaptureDeviceRulesEditor, state, event: &InputEvent, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                let value = state.read(cx).value();
+                                let value: &str = value.as_ref();
+                                if value != editor.last_synced.as_str() {
+                                    editor.last_synced = value.to_string();
+                                    store.update(cx, |store, cx| {
+                                        store.set_pref_str(
+                                            CAPTURE_DEVICE_RULES_PREF,
+                                            value,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }
+                        },
+                    );
+                    CaptureDeviceRulesEditor {
+                        state,
+                        last_synced: current,
+                        _subscription,
+                    }
+                }
+            });
+            if editor.read(cx).last_synced != current {
+                editor.update(cx, |editor, cx| {
+                    let text = SharedString::from(current.clone());
+                    editor.last_synced = current;
+                    editor
+                        .state
+                        .update(cx, |state, cx| state.set_value(text, window, cx));
+                });
+            }
+            Textarea::new(&editor.read(cx).state)
+                .h(px(120.) + (active_theme(cx).density().control - CONTROL_HEIGHT) * 6.)
+                .w_full()
+                .disabled(disabled)
+                .into_any_element()
+        },
+    )
+}
+
 fn behavior_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
     let silent = ctx
         .store
@@ -234,11 +306,20 @@ fn behavior_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
                 ctx.pref_switch("download.silent_skip_selection", false),
             ));
     }
-    section.row(ctx.item(
-        "defaultQueueSetting",
-        Some("defaultQueueSettingDesc"),
-        default_queue_control(ctx, cx),
-    ))
+    section
+        .row(ctx.item(
+            "defaultQueueSetting",
+            Some("defaultQueueSettingDesc"),
+            default_queue_control(ctx, cx),
+        ))
+        .row(
+            ctx.item(
+                "captureDeviceRules",
+                Some("captureDeviceRulesDesc"),
+                capture_device_rules_control(ctx),
+            )
+            .vertical(),
+        )
 }
 
 /// 「文件」Tab：落盘冲突、文件时间与校验 + 已完成任务记录的保留与清理。

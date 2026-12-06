@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.fluxdown.core.capture.ExternalDownload
+import com.fluxdown.core.capture.CaptureDeviceRules
 import com.fluxdown.core.host.CreateTaskRequest
 import com.fluxdown.core.model.TaskProtocol
 import com.fluxdown.core.protocol.CategoryRules
@@ -137,6 +138,18 @@ internal class NewDownloadState(
 
     /** 「下载到」所选远端目标的 [DispatchTarget.id]；null = 当前主机。 */
     var targetId by mutableStateOf(initialTargetId)
+    private var inferredCapture by mutableStateOf<Pair<String, String>?>(null)
+
+    val hasInferredTarget: Boolean
+        get() = inferredCapture?.let { (url, id) -> targetId == id && entries.any { it.url == url } } == true
+
+    val hasRoutedEntries: Boolean
+        get() = entries.any { external[it.url]?.routingTargetId != null }
+
+    fun chooseTarget(id: String?) {
+        inferredCapture = null
+        targetId = id
+    }
 
     /** 远端保存目录（与 [saveDir] 各自保留，来回切换目标不互相覆盖）；空 = 目标设备默认目录。 */
     var remoteSaveDir by mutableStateOf("")
@@ -192,7 +205,19 @@ internal class NewDownloadState(
             advanced.modified(single = true, singleHttp = true).isNotEmpty()
 
     /** 当前选中的远端目标；目标已不在候选里（登出 / 解除配对 / 对方解除）时回落到当前主机；`link:<fp>` 已挂接时解析为云条目。 */
-    fun target(targets: List<DispatchTarget>): DispatchTarget? = targetId?.let { id -> DeviceRules.resolveTarget(id, targets) }
+    fun target(targets: List<DispatchTarget>): DispatchTarget? {
+        if (inferredCapture != null && !hasInferredTarget) return null
+        return targetId?.let { id -> DeviceRules.resolveTarget(id, targets) }
+    }
+
+    fun remoteContextSupported(): Boolean = entries.all { entry ->
+        external[entry.url]?.let { request ->
+            if (request.routingTargetId != null &&
+                (request.url.startsWith("http://", true) || request.url.startsWith("https://", true))) {
+                CaptureDeviceRules.canDispatch(request)
+            } else true
+        } != false && (!hasInferredTarget || entry.url == inferredCapture?.first)
+    }
 
     /**
      * 下发条目：单条链接时重命名优先于 `out=`；空名交给目标设备推断。
@@ -473,6 +498,9 @@ internal class NewDownloadState(
                 externalSaveDir = external?.saveDir,
             ).also { form ->
                 external?.let(form::addExternal)
+                if (external?.routingTargetId != null && targetId != null) {
+                    form.inferredCapture = external.url to targetId
+                }
                 form.syncAuto()
             }
         }

@@ -239,6 +239,11 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
     }
     fun submit(startPaused: Boolean, queueId: String) {
         if (form.submitting || form.rangeLimitExceeded) return
+        if (form.hasInferredTarget) {
+            haptics.reject()
+            overlays.toast(context.str(R.string.captureRoutingTargetUnavailable), FluxToastKind.Warn)
+            return
+        }
         val state = container.store.state.value
         if (container.host.value.id != draftHostId) {
             haptics.reject()
@@ -307,6 +312,11 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
     /** 「下载到」其他设备：逐条下发链接 / 文件名 / 保存目录；全部成功关闭，有失败时只把失败的链接留在文本框里。 */
     fun submitRemote(target: DispatchTarget) {
         if (form.submitting || form.rangeLimitExceeded) return
+        if (!form.remoteContextSupported()) {
+            haptics.reject()
+            form.dispatchFailure = context.str(R.string.captureRoutingContextRequired)
+            return
+        }
         if (container.store.state.value.isReadOnly) {
             haptics.reject()
             overlays.toast(s.readOnly, FluxToastKind.Error, FluxIcons.WifiOff)
@@ -336,7 +346,10 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
         form.dispatchFailure = null
         form.dispatchProgress = 0 to items.size
         container.appScope.launch {
-            val summary = Dispatcher.run(items, target, saveDir, session, isSessionCurrent = { container.session === session }) { done ->
+            val summary = Dispatcher.run(items, target, saveDir, session,
+                isSessionCurrent = { container.session === session && container.host.value.id == draftHostId },
+                preserveUncertainty = form.hasRoutedEntries,
+            ) { done ->
                 form.dispatchProgress = done to items.size
             }
             form.dispatchProgress = null
@@ -345,7 +358,7 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
             when {
                 outcome.failure == null -> {
                     haptics.confirm()
-                    outcome.toast?.let { overlays.toast(it, FluxToastKind.Success, FluxIcons.Send) }
+                    outcome.toast?.let { overlays.toast(it, if (summary.uncertain > 0) FluxToastKind.Warn else FluxToastKind.Success, FluxIcons.Send) }
                     dismiss()
                 }
                 else -> {
@@ -711,7 +724,7 @@ private fun NewDownloadContent(
         }
 
         // 下载到：当前主机 / 云账号其他设备 / 局域网已配对设备
-        if (targets.isNotEmpty()) {
+        if (targets.isNotEmpty() || form.hasInferredTarget) {
             TargetSelect(form, targets, target, hostRef, enabled = !busy)
         }
         if (target != null) {
@@ -859,7 +872,7 @@ private fun TargetSelect(
     fun detail(t: DispatchTarget): String = if (t.isCloud) status(t) else "$localTag · ${status(t)}"
 
     fun choose(id: String?) {
-        form.targetId = id
+        form.chooseTarget(id)
         form.dispatchFailure = null
     }
 
@@ -897,7 +910,8 @@ private fun TargetSelect(
         listOfNotNull(presence, optionsIgnored).joinToString("\n")
     }
     MenuSelect(
-        value = selected?.let { "${it.name} · ${detail(it)}" } ?: hostLabel,
+        value = selected?.let { "${it.name} · ${detail(it)}" }
+            ?: if (form.hasInferredTarget) str(R.string.captureRoutingTargetUnavailable) else hostLabel,
         label = str(R.string.downloadTo),
         hint = hint,
         leadingIcon = when {
