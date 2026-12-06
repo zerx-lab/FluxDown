@@ -152,7 +152,7 @@ final class NewDownloadForm {
             saveDir = restoredDir
         }
         if let capture, !capture.saveDir.isEmpty {
-            _ = categoryState.select(.none, offered: dir, options: options, predicted: nil)
+            _ = categoryState.select(.noCategory, offered: dir, options: options, predicted: nil)
             saveDir = capture.saveDir
         }
     }
