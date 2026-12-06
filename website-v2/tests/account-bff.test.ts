@@ -226,6 +226,26 @@ test("me/password: exactly one of currentPassword or code is required", async ()
   expect(seen).toHaveLength(0);
 });
 
+test("me/email: the three-step change forwards camelCase fields and requires every code", async () => {
+  reply = (c) => (c.url.endsWith("/api/v1/me/email") ? Response.json({ ...ME, email: "b@example.com" }) : Response.json({ ttlSeconds: 600 }));
+  const jar = signedIn();
+  expect(await (await call("me/email/code", { method: "POST", jar })).json()).toEqual({ ttlSeconds: 600 });
+  const sent = await call("me/email/code/new", { method: "POST", jar, body: { email: " b@example.com ", code: "123456" } });
+  expect(await sent.json()).toEqual({ ttlSeconds: 600 });
+  const done = await call("me/email", { method: "POST", jar, body: { email: "b@example.com", oldCode: "123456", newCode: "654321" } });
+  expect((await done.json()).email).toBe("b@example.com");
+  expect(seen.map((s) => [new URL(s.url).pathname, s.body])).toEqual([
+    ["/api/v1/me/email/code", undefined],
+    ["/api/v1/me/email/code/new", { email: "b@example.com", code: "123456" }],
+    ["/api/v1/me/email", { email: "b@example.com", oldCode: "123456", newCode: "654321" }],
+  ]);
+
+  seen = [];
+  const missing = await call("me/email", { method: "POST", jar, body: { email: "b@example.com", oldCode: "123456" } });
+  expect(missing.status).toBe(400);
+  expect(seen).toHaveLength(0);
+});
+
 test("logout: revokes upstream then clears; an unreachable upstream keeps the session for a retry", async () => {
   reply = () => new Response(null, { status: 204 });
   const jar = signedIn();

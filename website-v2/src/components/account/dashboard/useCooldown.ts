@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 
-/** 发码冷却倒计时(秒):`start(n)` 开始,`left` 为剩余整秒,归零后可再次发送。 */
-export function useCooldown() {
+/** 发码冷却倒计时:`left` 为剩余整秒,`start(n)` 开始 n 秒冷却,归零后可再次发送。 */
+export interface Cooldown {
+  left: number;
+  start: (seconds: number) => void;
+}
+
+export function useCooldown(): Cooldown {
   const [until, setUntil] = useState(0);
   const [now, setNow] = useState(0);
 
