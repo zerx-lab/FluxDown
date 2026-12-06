@@ -13,6 +13,7 @@ import { allowBypass, claimAppDownNotice, markAppDown, markAppUp, probeAppReacha
 import { notify } from "./notify";
 import type { SendResult } from "./protocol";
 import { extractAuthFromCache, requestHeaderCache, requestRecordCache, withBrowserUserAgent } from "./request-cache";
+import { sameOrigin } from "./tab-state";
 import { lookupRequestRecord } from "./request-record";
 import type { CapturedBody } from "./request-record";
 import { getCachedProfiles, getCachedSettings } from "./settings-cache";
@@ -165,13 +166,21 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
 
   // === 提取认证信息（Cookie / Authorization 等） ===
   // 策略 1：从 webRequest 缓存获取（最可靠 — 浏览器真正发出的请求头）。
-  // 重定向修复：传入的 url 可能是 302 之后的 finalUrl，cache miss 时用 originalUrl 再查。
-  const authFromCache = extractAuthFromCache(url, originalUrl);
+  // 只认终点的 method/body；307/308 已把回放记录移到终点，转 GET 的跳转不会继承正文。
+  const reqRecord = lookupRequestRecord(requestRecordCache, url);
+  const requiresReplay = Boolean(reqRecord.method || reqRecord.body);
+  if (requiresReplay) requestRecordCache.delete(url);
+  // 普通下载可回退到同源首跳；回放请求只使用终点的请求头缓存。
+  const headerFallbackUrl =
+    !requiresReplay && originalUrl && originalUrl !== url && sameOrigin(url, originalUrl)
+      ? originalUrl
+      : undefined;
+  const authFromCache = extractAuthFromCache(url, headerFallbackUrl);
   let cookieString = authFromCache.cookies || "";
   let extraHeaders: Record<string, string> = authFromCache.headers || {};
   if (authFromCache.cookies || authFromCache.headers) {
     requestHeaderCache.delete(url);
-    if (originalUrl && originalUrl !== url) requestHeaderCache.delete(originalUrl);
+    if (headerFallbackUrl) requestHeaderCache.delete(headerFallbackUrl);
   }
 
   // 策略 2：chrome.cookies API（兜底），500ms 超时保护。
@@ -200,15 +209,6 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
 
   // #610：所有下载路径统一兜底补上浏览器真实 UA。
   extraHeaders = withBrowserUserAgent(extraHeaders) ?? extraHeaders;
-
-  // 反查浏览器原始 method 与 body —— 修复 form-POST 触发的下载（uupdump 等）。
-  // 只认下载 URL 自身的记录：307/308 跳转已由 onBeforeRedirect 把事务带到目标
-  // URL；301/302/303 后浏览器改发 GET，跳转前的 POST 不属于这次下载。
-  const reqRecord = lookupRequestRecord(requestRecordCache, url);
-  if (reqRecord.method || reqRecord.body) {
-    // 用过即清——避免下次同 URL 复用旧 record
-    requestRecordCache.delete(url);
-  }
 
   const request: DownloadRequest = {
     url,
