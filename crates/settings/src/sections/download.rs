@@ -45,7 +45,7 @@ pub(crate) fn page(ctx: &SectionContext, cx: &mut App) -> SettingsPage {
     .tab(SettingsTab::new("files", ctx.t("settingsTabFiles")).sections(files_sections(ctx)))
     .tab(
         SettingsTab::new("advanced", ctx.t("settingsGroupAdvanced")).sections(
-            std::iter::once(advanced_section(ctx)).chain(site_request_headers::group(ctx, cx)),
+            std::iter::once(advanced_section(ctx, cx)).chain(site_request_headers::group(ctx, cx)),
         ),
     )
     .tab(
@@ -505,18 +505,21 @@ fn retry_section(ctx: &SectionContext) -> SettingsSection {
         ))
 }
 
-fn advanced_section(ctx: &SectionContext) -> SettingsSection {
-    SettingsSection::new()
+fn advanced_section(ctx: &SectionContext, cx: &App) -> SettingsSection {
+    let section = SettingsSection::new()
         .title(ctx.t("settingsGroupAdvanced"))
-        .row(user_agent::row(ctx))
-        .row(site_user_agent_rules::row(ctx))
-        .row(
-            ctx.item(
-                "revealFileCmdLabel",
-                Some("revealFileCmdShortDesc"),
-                ctx.pref_input("reveal_file_cmd", ""),
-            )
-            .help(ctx.t("revealFileCmdDesc")),
+        .row(user_agent::row(ctx));
+    match site_user_agent_rules::row(ctx, cx) {
+        Some(rules) => section.row(rules),
+        None => section,
+    }
+    .row(
+        ctx.item(
+            "revealFileCmdLabel",
+            Some("revealFileCmdShortDesc"),
+            ctx.pref_input("reveal_file_cmd", ""),
         )
-        .row(aria2_options::row(ctx))
+        .help(ctx.t("revealFileCmdDesc")),
+    )
+    .row(aria2_options::row(ctx))
 }

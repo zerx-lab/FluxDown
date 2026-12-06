@@ -216,7 +216,9 @@ impl ListWrites {
     }
 }
 
-pub(super) fn row(ctx: &SectionContext) -> SettingsRow {
+/// `None` on hosts that predate the setting, matching how site request headers hide there.
+pub(super) fn row(ctx: &SectionContext, cx: &App) -> Option<SettingsRow> {
+    ctx.store.read(cx).daemon_value(KEY)?;
     let store = ctx.store();
     let translator = ctx.translator.clone();
     let title = ctx.t("siteUserAgentRules");
@@ -287,7 +289,7 @@ pub(super) fn row(ctx: &SectionContext) -> SettingsRow {
             )
     });
     row.title = title;
-    row.description(desc)
+    Some(row.description(desc))
 }
 
 struct RuleRow<'a> {
