@@ -152,6 +152,8 @@ A very high thread count shows a risk warning because many servers throttle or b
 - **File manager command** - custom command used to reveal files; empty uses the platform default.
 - **Aria2 advanced options** - a draft editor for aria2-style options. Size values use 1024-based K/M/G suffixes, `split=0` means automatic, and omitted keys stay unchanged. Changes take effect only after you apply them.
 
+For HTTP and DASH downloads, if a request using a site rule receives a plain HTTP 403 before any data request succeeds, FluxDown can retry with its built-in neutral `FluxDown/<version>` User-Agent. This change lasts only for the current run; it does not change the saved rule or task User-Agent. HLS uses site rules but does not switch to the neutral User-Agent on a 403.
+
 ### Custom Categories tab
 
 Built-in categories (Video, Audio, Document, Image, Programs, Archive, Other) can be reordered and given their own save folder. **Add Category** creates a custom one: name, icon, save directory (empty = global default), and a match rule **By Extension**, **By URL** or **By Regex**. Custom categories take priority over built-in ones; drag rows to reorder. **Reset Defaults** restores the built-in list, and **Auto Category Folders** turns on per-category folders. You can also create or edit categories from the right-click menu of a category under **All** in the sidebar.
