@@ -130,14 +130,17 @@ function isForbiddenDownloadHeader(name: string, value: string): boolean {
 }
 
 const browserMetadataHeaders = new Set([
-  "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site", "sec-fetch-user",
+  "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-user",
   "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
 ]);
 
 function isCapturedBrowserDefault(name: string, value: string, capturedHeaders?: Record<string, string>): boolean {
   const lower = name.toLowerCase();
   return capturedHeaders?.[name] === value &&
-    (browserMetadataHeaders.has(lower) || (lower === "user-agent" && value === navigator.userAgent));
+    (browserMetadataHeaders.has(lower) ||
+      // A download started by the extension cannot inherit the original page's site relation.
+      (lower === "sec-fetch-site" && value === "none") ||
+      (lower === "user-agent" && value === navigator.userAgent));
 }
 
 function browserReplayHeaders(

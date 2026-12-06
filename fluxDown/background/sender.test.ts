@@ -202,7 +202,7 @@ test("confirmed non-delivery notifies instead of replacing a credentialed reques
 test("a source page and captured browser defaults do not block public GET recovery", async () => {
   const referrer = "https://oa.example.com/source";
   const headers = {
-    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-Site": "none",
     "Sec-Fetch-Mode": "navigate",
     "Sec-CH-UA-Mobile": "?0",
     "User-Agent": navigator.userAgent,
@@ -215,7 +215,12 @@ test("a source page and captured browser defaults do not block public GET recove
   expect(browserDownload.mock.calls).toEqual([[{ url }]]);
 });
 
-test("Chromium leaves the native download intact when an actual Referer cannot be restored", async () => {
+test.each([
+  ["Referer", "https://oa.example.com/auth"],
+  ["Sec-Fetch-Site", "same-origin"],
+  ["Sec-Fetch-Site", "same-site"],
+  ["Sec-Fetch-Site", "cross-site"],
+])("Chromium leaves the native download intact when %s: %s cannot be restored", async (name, value) => {
   const { setInterceptListenersActive } = await import("./intercept");
   const { getCachedProfiles, getCachedSettings } = await import("./settings-cache");
   const { loadServiceWorkerScopes } = await import("./sw-scopes");
@@ -227,7 +232,7 @@ test("Chromium leaves the native download intact when an actual Referer cannot b
   setInterceptListenersActive(false);
 
   requestHeaderCache.set(url, {
-    headers: { Referer: "https://oa.example.com/auth", "Sec-Fetch-Mode": "navigate" },
+    headers: { [name]: value, "Sec-Fetch-Mode": "navigate" },
     cookies: "", ts: Date.now(), navigationPreload: false,
   });
   const item = {
