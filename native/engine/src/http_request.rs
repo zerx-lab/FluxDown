@@ -479,15 +479,15 @@ impl<'a> HopHeaders<'a> {
         {
             return None;
         }
-        if let Some(ua) = self
-            .spec
+        // A site request header is scoped to one exact origin, so it outranks a domain rule.
+        if let Some(ua) = self.defaults.and_then(|headers| headers.get(USER_AGENT)) {
+            return Some(UserAgent::SiteDefault(ua));
+        }
+        self.spec
             .site_user_agent_rules
             .as_ref()
             .and_then(|rules| rules.for_url(self.url))
-        {
-            return Some(UserAgent::SiteRule(ua));
-        }
-        self.defaults?.get(USER_AGENT).map(UserAgent::SiteDefault)
+            .map(UserAgent::SiteRule)
     }
 }
 
@@ -987,13 +987,19 @@ mod tests {
             .unwrap();
 
         let seen = hops(&log);
+        // The exact-origin site header wins over the source domain rule; the CDN hop has only a
+        // domain rule, and the unmatched hop falls back to its exact-origin header.
         for triplet in [&seen[0..3], &seen[3..6]] {
             assert_eq!(
                 triplet
                     .iter()
                     .map(|r| r.header("user-agent"))
                     .collect::<Vec<_>>(),
-                [Some("Source-UA"), Some("CDN-UA"), Some("Fallback-UA")],
+                [
+                    Some("Origin-Default-UA"),
+                    Some("CDN-UA"),
+                    Some("Fallback-UA")
+                ],
             );
         }
         assert!(seen[0..3].iter().all(|r| r.method == "HEAD"));
