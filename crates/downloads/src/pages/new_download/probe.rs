@@ -791,9 +791,23 @@ mod tests {
                     view.submit(false, None, window, cx);
                     assert!(!view.can_submit(cx), "routed submission must not overlap");
 
+                    let submitted_draft = view.urls.read(cx).value();
+                    let oversized = format!("{submitted_draft}\nhttps://example.com/part[1-1001].zip");
+                    view.urls.update(cx, |input, cx| {
+                        input.set_value(oversized.clone(), window, cx);
+                    });
+                    view.refresh_entries(window, cx);
+                    assert!(view.ranges.limit_exceeded);
+
                     // The last pending snapshot still contains both transactions.
                     // Only the refusal receipt proves a second attempt is safe.
                     assert!(view.finish_routed_remote(&["refused".into()], window, cx));
+                    assert_eq!(&*view.urls.read(cx).value(), oversized.as_str());
+                    assert!(!view.can_submit(cx), "the range still needs editing");
+                    view.urls.update(cx, |input, cx| {
+                        input.set_value(submitted_draft, window, cx);
+                    });
+                    view.refresh_entries(window, cx);
                     assert_eq!(view.target, DispatchTarget::Cloud("phone".to_owned()));
                     assert!(view.can_submit(cx));
                     view.submit(false, None, window, cx);

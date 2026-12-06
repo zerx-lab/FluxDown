@@ -43,7 +43,10 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::capture::CaptureOutcome;
-use crate::cloud::{CloudApi, CloudError, RequestEpoch, encode_path_segment};
+use crate::cloud::{
+    CloudApi, CloudError, CloudRequestFailure, OFFLINE_TASKS_PATH as TASKS_PATH, RequestEpoch,
+    encode_path_segment,
+};
 use crate::daemon_client::DaemonClient;
 use crate::event_hub::AgentEventHub;
 use crate::state::{AgentState, OfflineBinding, StateStore};
@@ -121,7 +124,6 @@ impl Drop for Settle<'_> {
     }
 }
 
-const TASKS_PATH: &str = "/api/v1/offline/tasks";
 const QUOTA_PATH: &str = "/api/v1/offline/quota";
 /// 与云端来源规范化的上限一致：超限的直接本地拒绝，不浪费一次往返。
 const MAX_SOURCE_URL_BYTES: usize = 4096;
@@ -467,10 +469,12 @@ impl OfflineService {
                 }
                 created
             }
-            Err(error) => {
-                // A normal client-error response refuses the create. A timeout, server
-                // error, or unreadable success response cannot rule out a committed task.
-                let refused = matches!(error.status, Some(400..=407 | 409..=499));
+            Err(failure) => {
+                let not_delivered = matches!(&failure, CloudRequestFailure::NotDelivered(_));
+                let error = failure.into_error();
+                // A pre-send failure or an explicit client rejection allows fallback.
+                // A timeout, server error, or unreadable receipt may follow a committed task.
+                let refused = not_delivered || matches!(error.status, Some(400..=407 | 409..=499));
                 let mut data = cloud_error(error);
                 if let Some(outcome) = outcome {
                     if refused {
@@ -1273,7 +1277,7 @@ impl OfflineService {
         self.cloud
             .offline_request(method, path, body, epoch, timeout)
             .await
-            .map_err(cloud_error)
+            .map_err(|failure| cloud_error(failure.into_error()))
     }
 }
 

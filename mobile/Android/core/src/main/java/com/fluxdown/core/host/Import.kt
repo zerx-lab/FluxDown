@@ -39,6 +39,8 @@ data class ImportSummary(
     val firstError: HostException?,
     /** 失败 + 未提交的条目（按提交顺序）：新建表单据此只保留它们供重试，已创建的不会重复。 */
     val unfinished: List<ImportItem> = emptyList(),
+    /** Subset of [unfinished] that may already have been delivered. */
+    val uncertain: List<ImportItem> = emptyList(),
 )
 
 sealed interface ImportUpdate {

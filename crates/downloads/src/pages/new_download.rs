@@ -392,6 +392,8 @@ pub struct NewDownloadView {
     captures: Vec<PendingCaptureDto>,
     stale_capture_ids: HashSet<String>,
     routed_remote: Option<RoutedRemoteSubmission>,
+    // Keep settled rows out of the next parse if a range temporarily hides them.
+    settled_remote_urls: HashSet<String>,
     save_dir: Entity<InputState>,
     use_subfolder: bool,
     checking_subfolder: bool,
@@ -557,6 +559,7 @@ impl NewDownloadView {
             captures: Vec::new(),
             stale_capture_ids: HashSet::new(),
             routed_remote: None,
+            settled_remote_urls: HashSet::new(),
             save_dir,
             use_subfolder: false,
             checking_subfolder: false,
@@ -776,7 +779,21 @@ impl NewDownloadView {
     fn refresh_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.urls.read(cx).value();
         retain_literal_urls(&value, &mut self.literal_urls);
-        let parsed = parse_capture_draft(&value, &self.literal_urls, &self.captures);
+        let mut parsed = parse_capture_draft(&value, &self.literal_urls, &self.captures);
+        if !parsed.ranges.limit_exceeded && !self.settled_remote_urls.is_empty() {
+            let settled = std::mem::take(&mut self.settled_remote_urls);
+            let before = parsed.entries.len();
+            parsed.entries.retain(|entry| {
+                !settled.contains(&entry.url)
+                    || self.captures.iter().any(|capture| capture.url == entry.url)
+            });
+            if parsed.entries.len() != before {
+                let remaining = entries_text(&parsed.entries);
+                parsed = parse_capture_draft(&remaining, &self.literal_urls, &self.captures);
+                self.urls
+                    .update(cx, |input, cx| input.set_value(remaining, window, cx));
+            }
+        }
         self.entries = parsed.entries;
         self.ranges = parsed.ranges;
         let capture_count = self.captures.len();
@@ -1861,7 +1878,7 @@ impl NewDownloadView {
             DispatchTarget::Paired(_) => self.target.clone(),
             _ => entry.route(),
         };
-        let target_offline = matches!(route, DispatchTarget::Cloud(_)) && entry.online == Some(false);
+        let target_offline = entry.online == Some(false);
         (self.on_submit)(
             NewDownloadSubmission::Remote(RemoteSubmission {
                 target: route,
@@ -1900,17 +1917,9 @@ impl NewDownloadView {
                 true
             }
         });
-        let keep_entry = |entry: &UrlEntry| {
-            !attempt.urls.contains(&entry.url)
-                || self.captures.iter().any(|capture| capture.url == entry.url)
-        };
-        if self.entries.iter().any(|entry| !keep_entry(entry)) {
-            let remaining = entries_text(self.entries.iter().filter(|entry| keep_entry(entry)));
-            self.urls
-                .update(cx, |input, cx| input.set_value(remaining, window, cx));
-        }
+        self.settled_remote_urls = attempt.urls;
         self.refresh_entries(window, cx);
-        if self.entries.is_empty() {
+        if self.entries.is_empty() && self.urls.read(cx).value().trim().is_empty() {
             window.remove_window();
             return false;
         }

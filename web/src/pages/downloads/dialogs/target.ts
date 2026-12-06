@@ -97,12 +97,16 @@ export function reconcileCaptureBindings(
     entries !== undefined && !entries.some((entry) => entry.url === capture.url) &&
     !pending.some((item) => item.transactionId === capture.transactionId)
   const bound = captures.some(shouldRelease) ? captures.filter((capture) => !shouldRelease(capture)) : captures
+  const urls = new Set(bound.map((item) => item.url))
   const fresh = captureGroup(
-    pending.filter((capture) => !shown.has(capture.transactionId) &&
-      !bound.some((item) => item.url === capture.url)),
+    pending.filter((capture) => !shown.has(capture.transactionId) && !urls.has(capture.url)),
     bound,
     emptyDraft,
-  )
+  ).filter((capture) => {
+    if (urls.has(capture.url)) return false
+    urls.add(capture.url)
+    return true
+  })
   return { bound, fresh }
 }
 
@@ -174,6 +178,11 @@ export function dispatchRoute(target: RemoteTarget, selectedValue = target.value
   return { via: 'cloud' }
 }
 
+/** CaptureResolve uses the exact target, without preferring an attached link. */
+export function captureDispatchVia(routeTarget: string): 'cloud' | 'link' {
+  return routeTarget.startsWith('link:') ? 'link' : 'cloud'
+}
+
 /** An untouched form may display one capture's directory; that isn't a batch override. */
 export function localCaptureSaveDir(capture: PendingCaptureDto, override: string | undefined): string {
   return override ?? capture.saveDir
@@ -223,22 +232,25 @@ export function isDispatchDeliveryUncertain(error: unknown): boolean {
 /** Each dispatch uses the same serial gateway lane. Await its reply before sending the next. */
 export async function dispatchSequentially<T>(
   items: readonly T[],
-  send: (item: T) => Promise<'uncertain' | void>,
+  send: (item: T) => Promise<'cloud' | 'link' | 'uncertain'>,
   signal: AbortSignal,
   onProgress: (done: number, failed: number) => void,
 ) {
   const failed: { item: T; reason: unknown }[] = []
   let done = 0
   let uncertain = 0
+  let link = 0
   for (const item of items) {
     if (signal.aborted) break
     try {
-      if (await send(item) === 'uncertain') uncertain += 1
+      const delivery = await send(item)
+      if (delivery === 'uncertain') uncertain += 1
+      else if (delivery === 'link') link += 1
     } catch (reason) {
       if (isDispatchDeliveryUncertain(reason)) uncertain += 1
       else failed.push({ item, reason })
     }
     onProgress(++done, failed.length)
   }
-  return { ok: done - failed.length - uncertain, uncertain, failed, unsent: items.slice(done) }
+  return { ok: done - failed.length - uncertain, link, uncertain, failed, unsent: items.slice(done) }
 }

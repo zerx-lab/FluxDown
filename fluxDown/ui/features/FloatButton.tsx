@@ -416,6 +416,9 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
       if (res?.cancelled) {
         setState("idle");
         showToast(t("remote.manualCancelled"));
+      } else if (res?.deliveryUncertain) {
+        setState("idle");
+        showToast(t("notify.deliveryUncertainDetail"));
       } else if (res?.success) flash("done");
       else flash("error", res?.message);
     } catch (e) {

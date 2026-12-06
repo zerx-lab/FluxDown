@@ -87,6 +87,7 @@ export async function downloadCandidate(
     success: result.success,
     message: result.success ? undefined : result.message ?? t("notify.sendFailed"),
     channel: result.channel,
+    deliveryUncertain: result.deliveryUncertain,
   };
 }
 
@@ -111,7 +112,9 @@ export async function downloadPlayingMedia(): Promise<void> {
     return;
   }
   const result = await downloadCandidate(tab.id, row.candidate.id, row.playingVariantId ?? undefined, channel);
-  if (!result.success) notify(t("shortcut.downloadTitle"), result.message ?? t("notify.sendFailed"));
+  if (!result.success && !result.deliveryUncertain) {
+    notify(t("shortcut.downloadTitle"), result.message ?? t("notify.sendFailed"));
+  }
 }
 
 interface BatchInput {
@@ -266,7 +269,7 @@ export async function downloadResources(
       channel,
       pageHost,
     });
-    return { success: result.success, message: result.message, channel: result.channel };
+    return { success: result.success, message: result.message, channel: result.channel, deliveryUncertain: result.deliveryUncertain };
   }
   return sendBatch(
     resources.map((r) => ({
@@ -366,6 +369,7 @@ export async function handoffPage(tabId: number): Promise<SendResult> {
     success: result.success,
     message: result.message,
     channel: result.channel,
+    deliveryUncertain: result.deliveryUncertain,
     taskId: result.channel === "local" ? createdTaskId(result.data) : undefined,
   };
 }

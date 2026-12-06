@@ -8,6 +8,7 @@ composeBom = "2026.09.00"
 datastore = "1.2.1"
 coroutines = "1.11.0"
 junit = "4.13.2"
+robolectric = "4.16.1"
 jna = "5.19.1"
 commonmark = "0.30.1"
 
@@ -32,6 +33,7 @@ kotlinx-coroutines-core = { group = "org.jetbrains.kotlinx", name = "kotlinx-cor
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "coroutines" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
+robolectric = { group = "org.robolectric", name = "robolectric", version.ref = "robolectric" }
 jna = { group = "net.java.dev.jna", name = "jna", version.ref = "jna" }
 commonmark = { group = "org.commonmark", name = "commonmark", version.ref = "commonmark" }
 

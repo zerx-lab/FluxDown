@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{CloudClient, CloudError};
+use super::client::CloudRequestFailure;
 
 /// 分享嗅探规则的请求总超时：略小于扩展侧等待的 60 s。
 const SNIFF_SHARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(55);
@@ -868,19 +869,10 @@ impl CloudApi {
         body: Option<&P>,
         epoch: super::client::RequestEpoch,
         timeout: Option<std::time::Duration>,
-    ) -> Result<R, CloudError> {
-        match timeout {
-            Some(timeout) => {
-                self.client
-                    .authenticated_timeout_epoch(method, path, body, epoch, timeout)
-                    .await
-            }
-            None => {
-                self.client
-                    .authenticated_epoch(method, path, body, epoch)
-                    .await
-            }
-        }
+    ) -> Result<R, CloudRequestFailure> {
+        self.client
+            .authenticated_json_with_delivery(method, path, body, epoch, timeout)
+            .await
     }
 }
 

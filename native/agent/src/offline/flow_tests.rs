@@ -6,8 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use fluxdown_protocol::{
@@ -46,7 +48,7 @@ struct Mock {
     gone: AtomicBool,
     /// `POST tasks` 收到的正文。
     created: std::sync::Mutex<Vec<Value>>,
-    create_reply: std::sync::Mutex<Option<(StatusCode, Value)>>,
+    create_reply: std::sync::Mutex<Option<Response>>,
     /// 任务视图是视频 + 音频分轨任务（0 号文件 = 视频、1 号文件 = 音频）。
     track_pair: AtomicBool,
 }
@@ -108,15 +110,15 @@ async fn list(State(mock): State<Arc<Mock>>) -> Json<Value> {
 async fn create_task(
     State(mock): State<Arc<Mock>>,
     Json(body): Json<Value>,
-) -> (StatusCode, Json<Value>) {
+) -> Response {
     mock.calls.fetch_add(1, Ordering::SeqCst);
     mock.created.lock().unwrap().push(body);
-    if let Some((status, reply)) = mock.create_reply.lock().unwrap().take() {
-        return (status, Json(reply));
+    if let Some(reply) = mock.create_reply.lock().unwrap().take() {
+        return reply;
     }
     let mut task = task_json(false, false);
     task["created"] = json!(true);
-    (StatusCode::OK, Json(task))
+    Json(task).into_response()
 }
 
 async fn task(State(mock): State<Arc<Mock>>, Path(id): Path<String>) -> (StatusCode, Json<Value>) {
@@ -292,6 +294,7 @@ struct Fixture {
     events: AgentEventHub,
     state: Arc<Mutex<AgentState>>,
     mock: Arc<Mock>,
+    server: tokio::task::JoinHandle<()>,
     cancel: CancellationToken,
     dir: std::path::PathBuf,
     save_dir: std::path::PathBuf,
@@ -319,7 +322,7 @@ impl Fixture {
             )
             .route("/api/v1/offline/tasks/{id}/url", get(file_url))
             .with_state(mock.clone());
-        tokio::spawn(async move {
+        let server = tokio::spawn(async move {
             if let Err(error) = axum::serve(listener, router).await {
                 tracing::debug!(%error, "mock cloud stopped");
             }
@@ -366,6 +369,7 @@ impl Fixture {
             events,
             state,
             mock,
+            server,
             cancel,
             dir,
             save_dir,
@@ -418,6 +422,7 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.cancel.cancel();
+        self.server.abort();
         if let Err(error) = std::fs::remove_dir_all(&self.dir) {
             tracing::debug!(%error, "removing offline test dir failed");
         }
@@ -843,12 +848,30 @@ async fn captures_are_kept_when_signed_out_and_failed_when_unusable() {
 async fn captured_create_does_not_allow_replay_after_an_ambiguous_reply() {
     let fixture = Fixture::start(true).await;
     let url = "https://example.com/report.pdf";
-    for (status, outcome) in [
-        (StatusCode::BAD_GATEWAY, CaptureOutcome::Uncertain),
-        (StatusCode::OK, CaptureOutcome::Uncertain),
-        (StatusCode::BAD_REQUEST, CaptureOutcome::Failed),
+    for (reply, outcome) in [
+        (
+            StatusCode::BAD_GATEWAY.into_response(),
+            CaptureOutcome::Uncertain,
+        ),
+        (
+            Json(json!({ "message": "no receipt" })).into_response(),
+            CaptureOutcome::Uncertain,
+        ),
+        (
+            StatusCode::BAD_REQUEST.into_response(),
+            CaptureOutcome::Failed,
+        ),
+        (
+            Response::builder()
+                .status(StatusCode::TEMPORARY_REDIRECT)
+                .header("location", "/api/v1/offline/tasks")
+                .body(Body::empty())
+                .unwrap(),
+            CaptureOutcome::Uncertain,
+        ),
     ] {
-        *fixture.mock.create_reply.lock().unwrap() = Some((status, json!({"message": "no receipt"})));
+        let status = reply.status();
+        *fixture.mock.create_reply.lock().unwrap() = Some(reply);
         let captures = FakeCaptures::with("tx", json!({ "url": url }));
         let mut params = http_params(url);
         params.capture_id = Some("tx".to_owned());
@@ -859,7 +882,48 @@ async fn captured_create_does_not_allow_replay_after_an_ambiguous_reply() {
             assert!(!error.retryable);
         }
     }
-    assert_eq!(fixture.mock.created.lock().unwrap().len(), 3);
+    assert_eq!(fixture.mock.created.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn captured_create_distinguishes_connection_refusal_from_a_lost_reply() {
+    for (lost_reply, expected) in [
+        (false, CaptureOutcome::Failed),
+        (true, CaptureOutcome::Uncertain),
+    ] {
+        let mut fixture = Fixture::start(true).await;
+        if lost_reply {
+            // The handler records the POST before emitting this response.
+            let broken = futures_util::stream::once(async {
+                Err::<axum::body::Bytes, _>(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                ))
+            });
+            *fixture.mock.create_reply.lock().unwrap() =
+                Some(Body::from_stream(broken).into_response());
+        } else {
+            fixture.server.abort();
+            assert!((&mut fixture.server).await.unwrap_err().is_cancelled());
+        }
+
+        let url = "https://example.com/report.pdf";
+        let captures = FakeCaptures::with("tx", json!({ "url": url }));
+        let mut params = http_params(url);
+        params.capture_id = Some("tx".to_owned());
+        let error = fixture.service.create(params, &captures).await.unwrap_err();
+
+        assert_eq!(
+            fixture.mock.created.lock().unwrap().len(),
+            if lost_reply { 1 } else { 0 }
+        );
+        assert_eq!(captures.settled(), [("tx".to_owned(), expected)]);
+        if lost_reply {
+            assert_eq!(error.reason, Some(ErrorReason::DispatchDeliveryUncertain));
+            assert!(!error.retryable);
+        } else {
+            assert_ne!(error.reason, Some(ErrorReason::DispatchDeliveryUncertain));
+        }
+    }
 }
 
 #[tokio::test]

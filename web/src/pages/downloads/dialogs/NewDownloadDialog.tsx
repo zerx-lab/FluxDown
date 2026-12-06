@@ -49,7 +49,7 @@ import {
   saveDirChoices,
 } from '../../../lib/saveDirHistory'
 import { accountErrorKey } from '../../settings/sections/account/errorText'
-import { buildRemoteTargets, captureAllowsRemote, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, findUnavailableCapture, isDispatchDeliveryUncertain, LOCAL_TARGET, linkDispatchParams, localCaptureSaveDir, pathExample, reconcileCaptureBindings, remoteDispatchParams, resolveDraftDownloadTarget } from './target'
+import { buildRemoteTargets, captureAllowsRemote, captureDispatchVia, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, findUnavailableCapture, isDispatchDeliveryUncertain, LOCAL_TARGET, linkDispatchParams, localCaptureSaveDir, pathExample, reconcileCaptureBindings, remoteDispatchParams, resolveDraftDownloadTarget } from './target'
 import type { RemoteTarget } from './target'
 import { queueLabel } from './utils'
 
@@ -572,7 +572,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         })
         capturesRef.current = capturesRef.current.filter((item) => item.transactionId !== capture.transactionId)
         setCaptures(capturesRef.current)
-        return 'deliveryStatus' in receipt ? receipt.deliveryStatus : undefined
+        return 'deliveryStatus' in receipt && receipt.deliveryStatus === 'uncertain'
+          ? 'uncertain'
+          : captureDispatchVia(targetValue)
       }
       if (inferredTarget && !capture) throw new Error('Choose a target for the added links')
       if (capture && !rpcStore.peek().snapshot?.pendingCaptures.some((item) => item.transactionId === capture.transactionId)) {
@@ -581,6 +583,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       await (route.via === 'cloud'
         ? rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir))
         : rpc.agent.link.dispatch(linkDispatchParams(route.fingerprint, input, remoteSaveDir)))
+      return route.via
     }, controller.signal, (done, failed) => {
       if (remoteAbort.current === controller) setProgress({ total: entries.length, done, failed, retry: null })
     })
@@ -593,8 +596,8 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     }
     if (summary.failed.length === 0 && summary.unsent.length === 0) {
       if (summary.uncertain === 0) {
-        if (route.via === 'link') toast.key('linkDispatchedToDevice', 'success', { device: remote.name })
-        else toast.key(remote.online === false ? 'downloadToDispatchedOffline' : 'downloadToDispatched', 'success', { count: summary.ok, device: remote.name })
+        if (summary.link === summary.ok) toast.key('linkDispatchedToDevice', 'success', { device: remote.name })
+        else toast.key(summary.link === 0 && remote.online === false ? 'downloadToDispatchedOffline' : 'downloadToDispatched', 'success', { count: summary.ok, device: remote.name })
       }
       closeNewDownload()
       return

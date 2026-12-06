@@ -4,6 +4,7 @@ import type { CloudDevice, LinkDeviceInfo, PendingCaptureDto } from '../../../li
 import {
   buildRemoteTargets,
   captureAllowsRemote,
+  captureDispatchVia,
   captureGroup,
   checkRemoteSaveDir,
   dispatchRoute,
@@ -143,6 +144,18 @@ test('retry keeps the original capture identity even if the same URL is offered 
   expect(inferCaptureTarget(undefined, [original], retry)).toBe('cloud:dev')
   expect(findUnavailableCapture([original], [original, replacement], retry)).toBeUndefined()
   expect(findUnavailableCapture([original], [replacement], [{ url: 'https://host.test/manual.zip' }])).toBeUndefined()
+})
+
+test('same-URL captures in one snapshot are reviewed in successive dialogs', () => {
+  const first = capture({ suggestedTarget: 'cloud:dev' })
+  const second = { ...first, transactionId: 'second' }
+  const snapshot = [first, second]
+  const initial = reconcileCaptureBindings([], snapshot, [], true, new Set())
+  expect(initial.fresh).toEqual([first])
+  const shown = new Set(initial.fresh.map((item) => item.transactionId))
+  expect(reconcileCaptureBindings(initial.fresh, snapshot, [first], false, shown).fresh).toEqual([])
+  // The next dialog can open before the agent's snapshot removes the first capture.
+  expect(reconcileCaptureBindings([], snapshot, [], true, shown).fresh).toEqual([second])
 })
 
 test('removing a stale row releases its URL and its routing group', () => {
@@ -315,9 +328,10 @@ describe('目标列表', () => {
       busy = false
       seen.push(url)
       if (url === urls[127]) throw failure
+      return 'cloud'
     }, new AbortController().signal, () => {})
     expect(seen).toEqual(urls)
-    expect(result).toEqual({ ok: 599, uncertain: 0, failed: [{ item: urls[127], reason: failure }], unsent: [] })
+    expect(result).toEqual({ ok: 599, link: 0, uncertain: 0, failed: [{ item: urls[127], reason: failure }], unsent: [] })
   })
 
   test('counts an uncertain in-flight delivery separately after cancellation', async () => {
@@ -332,10 +346,11 @@ describe('目标列表', () => {
         controller.abort()
         return 'uncertain'
       }
+      return 'link'
     }, controller.signal, (done) => progress.push(done))
     expect(sent).toEqual(['first', 'second'])
     expect(progress).toEqual([1, 2])
-    expect(result).toEqual({ ok: 1, uncertain: 1, failed: [], unsent: ['third'] })
+    expect(result).toEqual({ ok: 1, link: 1, uncertain: 1, failed: [], unsent: ['third'] })
   })
 
   test('retains only definite failures when some device deliveries are unconfirmed', async () => {
@@ -351,7 +366,20 @@ describe('目标列表', () => {
       if (url === 'offline') throw definite
       if (url === 'unconfirmed') throw uncertain
       if (url === 'lost reply') throw lostReply
+      return 'cloud'
     }, new AbortController().signal, () => {})
-    expect(result).toEqual({ ok: 1, uncertain: 2, failed: [{ item: 'offline', reason: definite }], unsent: [] })
+    expect(result).toEqual({ ok: 1, link: 0, uncertain: 2, failed: [{ item: 'offline', reason: definite }], unsent: [] })
+  })
+
+  test('cloud capture deliveries are not counted as direct even when ordinary rows use an online link', async () => {
+    const targets = buildRemoteTargets([cloud({ deviceId: 'dev' })],
+      [link({ cloudDeviceId: 'dev' })], { cloud: true, local: true })
+    const target = targets[0]!
+    const send = async (item: 'capture' | 'manual') =>
+      item === 'capture' ? captureDispatchVia(target.value) : dispatchRoute(target).via
+    const run = (items: readonly ('capture' | 'manual')[]) =>
+      dispatchSequentially(items, send, new AbortController().signal, () => {})
+    expect(await run(['capture'])).toMatchObject({ ok: 1, link: 0 })
+    expect(await run(['capture', 'manual'])).toMatchObject({ ok: 2, link: 1 })
   })
 })

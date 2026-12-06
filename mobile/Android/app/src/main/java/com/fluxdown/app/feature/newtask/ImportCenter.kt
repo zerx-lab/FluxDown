@@ -141,6 +141,7 @@ class ImportCenter(private val scope: CoroutineScope) {
     /** 更新流没有给出最终结果就结束了（引擎关闭等）：按最后一次进度汇总，其余按未提交计。 */
     private fun interrupted(run: ImportRun, failure: HostException?): ImportSummary {
         val progress = run.progress
+        val remaining = run.items.drop(progress.done)
         return ImportSummary(
             total = run.total,
             succeeded = (progress.done - progress.failed).coerceAtLeast(0),
@@ -148,8 +149,9 @@ class ImportCenter(private val scope: CoroutineScope) {
             notSubmitted = (run.total - progress.done).coerceAtLeast(0),
             cancelled = run.cancelling,
             firstError = failure ?: HostException(HostErrorCode.Internal, message = "import ended unexpectedly"),
-            // 结果未知：只能保证还没轮到的条目（已有结论的不重发）
-            unfinished = run.items.drop(progress.done),
+            unfinished = remaining,
+            // Without the final receipt we cannot identify which remaining entries reached the host.
+            uncertain = remaining,
         )
     }
 }

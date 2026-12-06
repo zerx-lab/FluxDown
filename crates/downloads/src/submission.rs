@@ -349,7 +349,15 @@ impl NewDownloadSubmission {
                     save_dir,
                     captures,
                 } = remote;
-                let direct = matches!(target, DispatchTarget::Paired(_));
+                // CaptureResolve uses the exact target; ordinary dispatch may prefer an
+                // online paired alias. Only use transport-specific feedback for a uniform batch.
+                let (has_link, has_cloud) = items.iter().fold((false, false), |(link, cloud), item| {
+                    let direct = item.capture_route.as_ref().map_or_else(
+                        || matches!(target, DispatchTarget::Paired(_)),
+                        |(_, route)| route.starts_with("link:"),
+                    );
+                    (link || direct, cloud || !direct)
+                });
                 let commands = items
                     .into_iter()
                     .filter_map(|item| {
@@ -407,8 +415,8 @@ impl NewDownloadSubmission {
                     last_category_mode: None,
                     remote: Some(RemoteInfo {
                         device: device_label,
-                        offline: target_offline,
-                        direct,
+                        offline: has_cloud && !has_link && target_offline,
+                        direct: has_link && !has_cloud,
                     }),
                 }
             }
@@ -1363,6 +1371,42 @@ mod tests {
             notice.message,
             translator.text_with("linkDispatchedToDevice", &[("device", "Mac")])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cloud_capture_feedback_is_not_attributed_to_the_online_paired_alias() -> Result<(), I18nError> {
+        let catalog = I18nCatalog::load_embedded()?;
+        let translator = catalog.translator("en");
+        for urls in [&["https://a/capture"][..], &["https://a/capture", "https://a/manual"][..]] {
+            let mut submission = remote(DispatchTarget::Paired("fp1".into()), urls, None);
+            submission.captures.clear();
+            submission.items[0].capture_route = Some(("capture".into(), "cloud:dev-b".into()));
+            let report = block_on(run_submission(
+                NewDownloadSubmission::Remote(submission),
+                |command| {
+                    match command {
+                        DownloadsCommand::CaptureResolve(params) => {
+                            assert_eq!(params.route_target.as_deref(), Some("cloud:dev-b"));
+                        }
+                        DownloadsCommand::LinkDispatch(params) => assert_eq!(params.fingerprint, "fp1"),
+                        DownloadsCommand::SetLocalPreference { .. } => {}
+                        _ => panic!("unexpected transport"),
+                    }
+                    Box::pin(async { Ok(DownloadsResult::Unit) })
+                },
+                hooks(),
+            ));
+            let notice = report.notice(&translator);
+            assert!(notice.ok);
+            assert_eq!(
+                notice.message,
+                translator.text_with(
+                    "downloadToDispatched",
+                    &[("count", &urls.len().to_string()), ("device", "Mac")],
+                )
+            );
+        }
         Ok(())
     }
 

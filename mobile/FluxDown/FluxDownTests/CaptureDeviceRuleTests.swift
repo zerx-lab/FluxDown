@@ -135,6 +135,30 @@ struct CaptureDeviceRuleTests {
         #expect(requests.map(\.headers) == [["X-Token": "secret"], [:]])
     }
 
+    @Test @MainActor func capturedHTTPQueryDoesNotBecomeANestedDownloadLink() throws {
+        for nested in ["magnet:?xt=urn:btih:abc", "ed2k://nested.test/file"] {
+            let link = "https://host.test/file.zip?next=\(nested)&token=a%2Bb"
+            var capture = try parse(link)
+            capture.cookies = "sid=secret"
+            capture.referrer = "https://origin.test/"
+            capture.headers = ["X-Token": "secret"]
+            let rule = try #require(capture.route("zip=link:desktop"))
+            capture.applyRule(rule, target: nil)
+            let form = NewDownloadForm(prefill: capture.link, state: HostState(), capture: capture)
+
+            #expect(form.entries.map(\.url) == [link])
+            #expect(form.requiresCaptureDestination)
+            #expect(form.blocksRemoteDispatch)
+            form.chooseTarget(nil)
+            #expect(!form.requiresCaptureDestination)
+            let request = try #require(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first)
+            #expect(request.url == link)
+            #expect(request.cookies == capture.cookies)
+            #expect(request.referrer == capture.referrer)
+            #expect(request.headers == capture.headers)
+        }
+    }
+
     @Test @MainActor func unavailableRuleTargetRequiresAnExplicitChoiceEvenIfItReappears() throws {
         var capture = try parse("https://host.test/file.zip")
         let rule = capture.route("zip=link:desktop")

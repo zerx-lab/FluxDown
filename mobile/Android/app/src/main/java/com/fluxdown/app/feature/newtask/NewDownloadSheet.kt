@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import com.fluxdown.app.R
 import com.fluxdown.app.actions.LocalTaskActions
 import com.fluxdown.app.data.DeviceSettings
+import com.fluxdown.core.capture.ExternalDownload
 import com.fluxdown.core.capture.TorrentFile
 import com.fluxdown.app.feature.devices.hostErrorText
 import com.fluxdown.app.feature.settings.general.categoryDisplayName
@@ -65,7 +66,7 @@ import com.fluxdown.app.ui.tileIcon
 import com.fluxdown.core.host.HostSession
 import com.fluxdown.core.host.ImportRules
 import com.fluxdown.core.host.groupImportBatches
-import com.fluxdown.core.host.isError
+import com.fluxdown.core.host.ImportSummary
 import com.fluxdown.core.host.notice
 import com.fluxdown.core.model.CategoryIndex
 import com.fluxdown.core.model.HostRef
@@ -80,6 +81,7 @@ import com.fluxdown.core.protocol.JsonValue
 import com.fluxdown.core.protocol.patchPreferences
 import com.fluxdown.core.protocol.PathStyle
 import com.fluxdown.core.store.Connection
+import com.fluxdown.core.store.HostState
 import com.fluxdown.fluxui.controls.ButtonSize
 import com.fluxdown.fluxui.controls.ButtonVariant
 import com.fluxdown.fluxui.controls.FluxButton
@@ -113,15 +115,86 @@ import com.fluxdown.fluxui.overlay.FluxToastKind
 import com.fluxdown.fluxui.overlay.LocalFluxOverlays
 import com.fluxdown.fluxui.theme.FluxText
 import com.fluxdown.fluxui.theme.FluxTheme
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+internal sealed interface NewDownloadWrite {
+    data class Local(val summary: ImportSummary, val session: HostSession, val startPaused: Boolean) : NewDownloadWrite
+    data class Remote(val summary: DispatchSummary, val target: DispatchTarget) : NewDownloadWrite
+}
+
+internal data class NewDownloadCompletion(val write: NewDownloadWrite, val canRetry: Boolean)
+
+/** Retained only for external confirmations; RPC completion never calls an Activity's sheet callbacks. */
+internal class NewDownloadDraft(
+    private val seed: SheetRoute.NewDownload? = null,
+    private val onWriteStarted: ((remote: Boolean) -> Unit)? = null,
+    private val onWriteFinished: ((Set<String>) -> Unit)? = null,
+) {
+    var initialized by mutableStateOf<Pair<String, NewDownloadState>?>(null)
+        private set
+    var completion by mutableStateOf<NewDownloadCompletion?>(null)
+        private set
+    private val pending = ArrayList<ExternalDownload>()
+    val retainsWrites: Boolean get() = seed != null
+    val submitting: Boolean get() = initialized?.second?.submitting == true
+
+    fun initialize(route: SheetRoute.NewDownload, hostId: String, state: HostState) {
+        val first = seed ?: route
+        val form = NewDownloadState.create(
+            first.prefill, state, first.external, first.targetId, requiresTargetChoice = first.requiresTargetChoice,
+        )
+        pending.forEach(form::addExternal)
+        pending.clear()
+        initialized = hostId to form
+    }
+
+    fun appendExternal(request: ExternalDownload) {
+        val form = initialized?.second
+        if (form == null) pending.add(request) else form.addExternal(request)
+    }
+
+    fun write(scope: CoroutineScope, remote: Boolean, send: suspend () -> NewDownloadWrite) {
+        val form = checkNotNull(initialized).second
+        if (form.submitting) return
+        form.submitting = true
+        val submittedEntries = if (retainsWrites && !remote) form.entries else emptyList()
+        onWriteStarted?.invoke(remote)
+        scope.launch {
+            val write = send()
+            val retry = when (write) {
+                is NewDownloadWrite.Local -> {
+                    val uncertain = if (retainsWrites && write.summary.uncertain.isNotEmpty())
+                        write.summary.uncertain.mapTo(HashSet()) { it.url } else emptySet()
+                    write.summary.unfinished.mapNotNullTo(HashSet()) { it.url.takeUnless(uncertain::contains) }.also {
+                        if (retainsWrites) form.retain(submittedEntries.filter { entry -> entry.url in it })
+                        else if (it.isNotEmpty()) form.keepOnly(it)
+                    }
+                }
+                is NewDownloadWrite.Remote -> write.summary.failedEntries.let { failed ->
+                    if (retainsWrites || failed.isNotEmpty()) form.retain(failed)
+                    failed.mapTo(HashSet()) { it.url }
+                }
+            }
+            onWriteFinished?.invoke(retry)
+            completion = NewDownloadCompletion(write, retry.isNotEmpty())
+        }
+    }
+
+    fun consumeCompletion() {
+        completion = null
+        initialized?.second?.submitting = false
+    }
+}
 
 /** 打开计数：每次从关闭到打开新建一份表单；退场动画期间沿用同一份。 */
 private class OpenTracker {
     var wasOpen = false
     var generation = 0
     var route = SheetRoute.NewDownload()
+    var retainedDraft: NewDownloadDraft? = null
 }
 
 /**
@@ -130,47 +203,58 @@ private class OpenTracker {
  * [onSubmitted]：任务已全部建成、Sheet 即将关闭（外部唤起入口据此保活本机下载）。
  */
 @Composable
-fun NewDownloadSheet(route: SheetRoute.NewDownload?, onDismiss: () -> Unit, onSubmitted: () -> Unit = {}) {
+internal fun NewDownloadSheet(
+    route: SheetRoute.NewDownload?,
+    onDismiss: () -> Unit,
+    onSubmitted: () -> Unit = {},
+    retainedDraft: NewDownloadDraft? = null,
+) {
     val tracker = remember { OpenTracker() }
     if (route != null && !tracker.wasOpen) tracker.generation++
     tracker.wasOpen = route != null
-    if (route != null) tracker.route = route
+    if (route != null) {
+        tracker.route = route
+        tracker.retainedDraft = retainedDraft
+    }
     if (tracker.generation == 0) return
     key(tracker.generation) {
-        NewDownloadSheetImpl(visible = route != null, route = tracker.route, onDismiss = onDismiss, onSubmitted = onSubmitted)
+        val draft = tracker.retainedDraft ?: remember { NewDownloadDraft() }
+        NewDownloadSheetImpl(visible = route != null, route = tracker.route, draft = draft, onDismiss = onDismiss, onSubmitted = onSubmitted)
     }
 }
 
 @Composable
-private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload, onDismiss: () -> Unit, onSubmitted: () -> Unit) {
+private fun NewDownloadSheetImpl(
+    visible: Boolean,
+    route: SheetRoute.NewDownload,
+    draft: NewDownloadDraft,
+    onDismiss: () -> Unit,
+    onSubmitted: () -> Unit,
+) {
     val container = LocalAppContainer.current
     val overlays = LocalFluxOverlays.current
     val actions = LocalTaskActions.current
     val haptics = FluxTheme.haptics
     val context = LocalContext.current
     var appliedRoute by remember { mutableStateOf(route) }
-    var draft by remember { mutableStateOf<Pair<String, NewDownloadState>?>(null) }
     val hostRef by container.host.collectAsStateWithLifecycle()
     val host = hostState()
     val sourceHostId = route.sourceHostId
     val sourceHostChanged = sourceHostId != null && sourceHostId != hostRef.id
     val connecting by remember { derivedStateOf { host.value.connection == Connection.Connecting } }
     LaunchedEffect(container, visible, sourceHostId, hostRef.id, connecting) {
-        if (!visible || draft != null) return@LaunchedEffect
+        if (!visible || draft.initialized != null) return@LaunchedEffect
         val state = container.store.state.value
         if (sourceHostId != null &&
             (sourceHostId != container.host.value.id || state.connection == Connection.Connecting)
         ) return@LaunchedEffect
         val draftHostId = sourceHostId ?: container.hostSelection.hostForNewDownloadDraft().id
         appliedRoute = route
-        draft = draftHostId to NewDownloadState.create(
-            route.prefill, state, route.external, route.targetId, requiresTargetChoice = route.requiresTargetChoice,
-        )
+        draft.initialize(route, draftHostId, state)
     }
-    val initialized = draft
-    if (sourceHostId != null && (initialized == null || sourceHostChanged)) {
+    val initialized = draft.initialized
+    if (sourceHostId != null && initialized == null) {
         NewDownloadSourceSheet(visible, sourceHostId, sourceHostChanged, onDismiss)
-        return
     }
     val (draftHostId, form) = initialized ?: return
     val requestedLocalDir = form.saveDir.takeIf { form.hasExternalSaveDir && hostRef is HostRef.Local }
@@ -186,7 +270,7 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
         if (route == appliedRoute) return@LaunchedEffect
         appliedRoute = route
         // 打开期间的后续唤起追加进同一表单（批量协议唤起逐条到达）
-        route.external?.let(form::addExternal)
+        if (!draft.retainsWrites) route.external?.let(form::addExternal)
         val existing = form.urlText.lineSequence().map(String::trim).toHashSet()
         val extra = route.prefill.trim().lineSequence()
             .filter { it.isNotBlank() && existing.add(it.trim()) }
@@ -291,7 +375,7 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
         }
         val requests = form.buildRequests(startPaused, queueId, manualProxyUrl(state.config), saveDir)
         val batches = groupImportBatches(requests)
-        if (requests.size > ImportRules.CHUNK_SIZE) {
+        if (!draft.retainsWrites && requests.size > ImportRules.CHUNK_SIZE) {
             // 多块导入：交给进程级导入中心，进度 / 取消在下载页顶部，关闭本 Sheet 不影响它；汇总提示由 ImportEffects 给出
             rememberMode(session)
             container.imports.start(session, batches, startPaused, notify = true)
@@ -301,25 +385,9 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
             return
         }
         // 单块导入：Sheet 内联等待（提交中状态）；全部成功才关闭，失败 + 未提交的条目留在表单里供重试
-        form.submitting = true
-        container.appScope.launch {
+        draft.write(container.appScope, remote = false) {
             val summary = container.imports.start(session, batches, startPaused, notify = false).await()
-            form.submitting = false
-            val notice = summary.notice()
-            val text = importNoticeText(context.resources, notice, summary.succeeded, startPaused) { actions.errorText(it) }
-            if (summary.succeeded > 0) {
-                rememberMode(session)
-                submitted()
-            }
-            if (summary.unfinished.isEmpty()) {
-                haptics.confirm()
-                overlays.toast(text, FluxToastKind.Accent, if (startPaused) FluxIcons.Clock else FluxIcons.ArrowDown)
-                dismiss()
-            } else {
-                haptics.reject()
-                overlays.toast(text, FluxToastKind.Error)
-                form.keepOnly(summary.unfinished.mapTo(HashSet()) { it.url })
-            }
+            NewDownloadWrite.Local(summary, session, startPaused)
         }
     }
 
@@ -361,32 +429,62 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
         }
         val items = form.dispatchItems()
         val session = container.session
-        form.submitting = true
-        form.dispatchFailure = null
         form.dispatchProgress = 0 to items.size
-        container.appScope.launch {
+        form.dispatchFailure = null
+        draft.write(container.appScope, remote = true) {
             val summary = Dispatcher.run(items, target, saveDir, session,
                 isSessionCurrent = { container.session === session && container.host.value.id == draftHostId },
             ) { done ->
                 form.dispatchProgress = done to items.size
             }
             form.dispatchProgress = null
-            form.submitting = false
-            val outcome = Dispatcher.outcome(context, summary, target)
-            when {
-                outcome.failure == null -> {
+            NewDownloadWrite.Remote(summary, target)
+        }
+    }
+
+    val completion = draft.completion
+    LaunchedEffect(visible, completion) {
+        if (!visible || completion == null) return@LaunchedEffect
+        draft.consumeCompletion()
+        when (val write = completion.write) {
+            is NewDownloadWrite.Local -> {
+                val (summary, session, startPaused) = write
+                val text = importNoticeText(context.resources, summary.notice(), summary.succeeded, startPaused) { actions.errorText(it) }
+                if (summary.succeeded > 0) {
+                    rememberMode(session)
+                    submitted()
+                }
+                if (draft.retainsWrites && summary.uncertain.isNotEmpty()) {
+                    haptics.reject()
+                    overlays.toast(context.str(R.string.captureRoutingDeliveryUncertain), FluxToastKind.Warn)
+                } else if (completion.canRetry) {
+                    haptics.reject()
+                    overlays.toast(text, FluxToastKind.Error)
+                } else {
+                    haptics.confirm()
+                    overlays.toast(text, FluxToastKind.Accent, if (startPaused) FluxIcons.Clock else FluxIcons.ArrowDown)
+                }
+                if (!completion.canRetry) dismiss()
+            }
+            is NewDownloadWrite.Remote -> {
+                val (summary, target) = write
+                val outcome = Dispatcher.outcome(context, summary, target)
+                if (outcome.failure == null) {
                     haptics.confirm()
                     outcome.toast?.let { overlays.toast(it, if (summary.uncertain > 0) FluxToastKind.Warn else FluxToastKind.Success, FluxIcons.Send) }
                     dismiss()
-                }
-                else -> {
+                } else {
                     haptics.reject()
                     outcome.toast?.let { overlays.toast(it, FluxToastKind.Warn) }
-                    form.retain(summary.failedEntries)
                     form.dispatchFailure = outcome.failure
                 }
             }
         }
+    }
+
+    if (sourceHostId != null && sourceHostChanged) {
+        NewDownloadSourceSheet(visible, sourceHostId, sourceHostChanged) { if (!draft.submitting) onDismiss() }
+        return
     }
 
     FluxSheet(

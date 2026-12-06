@@ -488,6 +488,7 @@ internal fun ImportSummaryDto.toCore(items: List<ImportItem>) = ImportSummary(
     cancelled = cancelled,
     firstError = firstError?.toImportError(),
     unfinished = unfinished.mapNotNull { items.getOrNull(it.toInt()) },
+    uncertain = uncertain.mapNotNull { items.getOrNull(it.toInt()) },
 )
 
 internal fun ImportUpdateDto.toCore(items: List<ImportItem>): ImportUpdate = when (this) {

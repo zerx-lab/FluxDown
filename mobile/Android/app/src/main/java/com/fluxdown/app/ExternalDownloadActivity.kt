@@ -39,6 +39,7 @@ import com.fluxdown.app.feature.newtask.DispatchItem
 import com.fluxdown.app.feature.newtask.Dispatcher
 import com.fluxdown.app.feature.newtask.UrlEntry
 import com.fluxdown.app.feature.newtask.NewDownloadSheet
+import com.fluxdown.app.feature.newtask.NewDownloadDraft
 import com.fluxdown.app.feature.newtask.PublicDownloadGuide
 import com.fluxdown.app.feature.newtask.TorrentImport
 import com.fluxdown.app.feature.newtask.needsPublicDownloadGuide
@@ -157,7 +158,6 @@ class ExternalDownloadActivity : ComponentActivity() {
     private val intents = Channel<ExternalCapture<Intent>>(Channel.UNLIMITED)
     private var waitingIntents = 0
     private val confirmations = ExternalConfirmationQueue()
-    private val shownConfirmations = ArrayList<ExternalConfirmation>()
 
     private val torrents = ExternalTorrentQueue<PendingTorrent>(
         closeNow = ::finishAndRemoveTask,
@@ -175,9 +175,10 @@ class ExternalDownloadActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        work.initialize(savedInstanceState) { work.queue.add(pin(intent)) }
-        val interruptedDispatch = work.queue.removeInterruptedWrites()
-        work.queue.pending.forEach(::schedule)
+        val interruptedDispatch = work.attach(this, restoring = savedInstanceState != null) { work.queue.add(pin(intent)) }
+        val confirmation = work.confirmation
+        if (confirmation != null) navigator.openSheet(confirmation.route)
+        work.forEachUnpresented(::schedule)
         lifecycleScope.launch {
             if (interruptedDispatch) showDeliveryUncertain()
             torrents.closeIfIdle()
@@ -205,11 +206,13 @@ class ExternalDownloadActivity : ComponentActivity() {
                     unwritableDir = unwritableDir,
                     onUnwritableShown = { unwritableDir = null },
                     torrents = torrents,
+                    onTorrentCreating = { work.queue.setStage(it.capture, CaptureStage.Creating) },
+                    draft = work.confirmation?.draft,
                     onFailureShown = { silentFailure = null },
                     onSubmitted = { keepLocalDownloadsAlive(container) },
                     onDismiss = {
-                        shownConfirmations.forEach { it.onDismiss() }
-                        shownConfirmations.clear()
+                        work.confirmation?.dismiss()
+                        work.confirmation = null
                         confirmations.beginClosing()
                         navigator.closeSheet()
                     },
@@ -227,11 +230,6 @@ class ExternalDownloadActivity : ComponentActivity() {
         schedule(capture)
     }
 
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        work.save(outState)
-    }
-
     private fun pin(intent: Intent): ExternalCapture<Intent> {
         // Pin the current host before parsing or waiting; a background restore may still be in flight.
         val sourceHostId = container.host.value.id
@@ -239,7 +237,20 @@ class ExternalDownloadActivity : ComponentActivity() {
         if (intent.action != Intent.ACTION_VIEW || scheme != "content" && scheme != "file") {
             container.hostSelection.supersedeHostRestore()
         }
-        return ExternalCapture(intent, sourceHostId)
+        // Don't retain arbitrary Parcelable extras, ClipData, or file descriptors supplied by the caller.
+        val payload = Intent(intent.action).apply {
+            setDataAndType(intent.data, intent.type)
+            when (intent.action) {
+                Intent.ACTION_VIEW -> {
+                    for (key in VIEW_EXTRAS) intent.getStringExtra(key)?.let { putExtra(key, it) }
+                }
+                Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> {
+                    val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() } ?: clipText(intent)
+                    if (text != null) putExtra(Intent.EXTRA_TEXT, text)
+                }
+            }
+        }
+        return ExternalCapture(payload, sourceHostId)
     }
 
     private fun schedule(capture: ExternalCapture<Intent>) {
@@ -349,7 +360,7 @@ class ExternalDownloadActivity : ComponentActivity() {
                     state.sections[HostSection.agentPreferences] == latest.sections[HostSection.agentPreferences]))
             ) {
                 try {
-                    capture.stage = CaptureStage.Creating
+                    work.queue.setStage(capture, CaptureStage.Creating)
                     session.createTask(silentRequest)
                     work.queue.finish(capture)
                     keepLocalDownloadsAlive(container)
@@ -376,7 +387,7 @@ class ExternalDownloadActivity : ComponentActivity() {
         requiresTargetChoice: Boolean = false,
     ) {
         val stage = CaptureStage.Confirm(routingTargetId, targetId, unwritableDir, requiresTargetChoice)
-        capture.stage = stage
+        work.queue.setStage(capture, stage)
         presentConfirmation(capture, request, stage)
     }
 
@@ -384,13 +395,16 @@ class ExternalDownloadActivity : ComponentActivity() {
         val routed = if (request.routingTargetId == stage.routingTargetId) request else request.copy(routingTargetId = stage.routingTargetId)
         val confirmation = ExternalConfirmation(
             routed, capture.sourceHostId, stage.unwritableDir, stage.targetId, stage.requiresTargetChoice,
-            onDismiss = { work.queue.finish(capture) },
+            capture = capture,
         )
-        confirmations.offer(navigator.sheet as? SheetRoute.NewDownload, confirmation)?.let(::showConfirmation)
+        val writing = work.confirmation?.draft?.submitting == true
+        confirmations.offer(navigator.sheet as? SheetRoute.NewDownload, confirmation, writing)?.let(::showConfirmation)
     }
 
     private fun showConfirmation(confirmation: ExternalConfirmation) {
-        shownConfirmations.add(confirmation)
+        val active = work.confirmation
+        if (active == null) work.confirmation = ExternalConfirmationSession(confirmation, work.queue)
+        else active.append(confirmation)
         unwritableDir = confirmation.unwritableDir
         navigator.openSheet(confirmation.route())
     }
@@ -409,7 +423,7 @@ class ExternalDownloadActivity : ComponentActivity() {
     /** 分享取文本，VIEW 取 data 与浏览器 extra。 */
     private fun parse(intent: Intent?): ExternalDownload? = when (intent?.action) {
         Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE ->
-            ExternalIntake.fromSharedText(intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() } ?: clipText(intent))
+            ExternalIntake.fromSharedText(intent.getStringExtra(Intent.EXTRA_TEXT))
         Intent.ACTION_VIEW -> ExternalIntake.fromView(
             data = intent.dataString,
             userAgent = intent.getStringExtra(EXTRA_USER_AGENT),
@@ -442,6 +456,9 @@ class ExternalDownloadActivity : ComponentActivity() {
         const val EXTRA_FILE_NAME = "com.fluxdown.extra.FILE_NAME"
         const val EXTRA_HEADERS = "com.fluxdown.extra.HEADERS"
         const val EXTRA_BROWSER_USER_AGENT_FALLBACK = "com.fluxdown.extra.BROWSER_USER_AGENT_FALLBACK"
+        val VIEW_EXTRAS = arrayOf(
+            EXTRA_USER_AGENT, EXTRA_COOKIE, EXTRA_REFERER, EXTRA_FILE_NAME, EXTRA_HEADERS, EXTRA_BROWSER_USER_AGENT_FALLBACK,
+        )
     }
 }
 
@@ -463,7 +480,7 @@ internal data class ExternalConfirmation(
     val unwritableDir: String? = null,
     val targetId: String? = null,
     val requiresTargetChoice: Boolean = false,
-    val onDismiss: () -> Unit = {},
+    val capture: ExternalCapture<Intent>? = null,
 ) {
     fun route() = SheetRoute.NewDownload(
         external = request,
@@ -479,11 +496,11 @@ internal class ExternalConfirmationQueue {
 
     fun hasOtherSheet(sheetOpen: Boolean): Boolean = sheetOpen || closing
 
-    fun offer(current: SheetRoute.NewDownload?, incoming: ExternalConfirmation): ExternalConfirmation? {
+    fun offer(current: SheetRoute.NewDownload?, incoming: ExternalConfirmation, writing: Boolean = false): ExternalConfirmation? {
         val previous = current?.external
         val request = incoming.request
         // Separate different sources and requests that require independent review, even for the same URL.
-        if (closing || pending.isNotEmpty() ||
+        if (writing || closing || pending.isNotEmpty() ||
             (current != null && (previous == null || current.sourceHostId != incoming.sourceHostId ||
                 current.requiresTargetChoice || incoming.requiresTargetChoice ||
                 previous.routingTargetId != null || request.routingTargetId != null ||
@@ -659,7 +676,9 @@ private fun ExternalDownloadStage(
     unwritableDir: String?,
     onUnwritableShown: () -> Unit,
     torrents: ExternalTorrentQueue<PendingTorrent>,
+    onTorrentCreating: (PendingTorrent) -> Unit,
     onFailureShown: () -> Unit,
+    draft: NewDownloadDraft?,
     onSubmitted: () -> Unit,
     onDismiss: () -> Unit,
     onClosed: () -> Unit,
@@ -691,7 +710,7 @@ private fun ExternalDownloadStage(
         LocalFluxPortal provides portal,
     ) {
         Box(Modifier.fillMaxSize()) {
-            NewDownloadSheet(route = nav.sheet as? SheetRoute.NewDownload, onDismiss = onDismiss, onSubmitted = onSubmitted)
+            NewDownloadSheet(route = nav.sheet as? SheetRoute.NewDownload, onDismiss = onDismiss, onSubmitted = onSubmitted, retainedDraft = draft)
             val activeGuide = guide
             if (head != null && !creating && state.value.connection !is Connection.Failed) key(head) {
                 ExternalTorrentGuideSheet(
@@ -765,7 +784,7 @@ private fun ExternalDownloadStage(
                 beforeCreate = {
                     if (awaitWritable() == null) false
                     else lifecycle.withResumed {
-                        head.capture.stage = CaptureStage.Creating
+                        onTorrentCreating(head)
                         creating = true
                         true
                     }

@@ -515,9 +515,9 @@ async function executeFallbackIntercept(
   void eraseWhenSettled(downloadId);
 
   // 再发送到 FluxDown
-  let shouldFallback = true;
+  let outcome: Awaited<ReturnType<typeof sendToFluxDown>> | undefined;
   try {
-    const result = await sendToFluxDown({
+    outcome = await sendToFluxDown({
       url,
       referrer,
       filename: cleanFilename,
@@ -527,7 +527,6 @@ async function executeFallbackIntercept(
       origin: "intercept",
       downloadId,
     });
-    shouldFallback = !result.success && !result.deliveryUncertain;
   } catch (e) {
     logError(
       "[FluxDown] executeFallbackIntercept: sendToFluxDown threw:",
@@ -535,13 +534,13 @@ async function executeFallbackIntercept(
     );
   }
 
-  if (shouldFallback) {
+  if (!outcome?.success && !outcome?.deliveryUncertain) {
     // 发送失败，先 ping 确认 App 是否在线再决定是否回退
     logWarn(
       "[FluxDown] executeFallbackIntercept: send failed, checking app status before fallback:",
       url,
     );
-    await fallbackAfterSendFailure(url, cleanFilename);
+    await fallbackAfterSendFailure(url, cleanFilename, false, undefined, outcome);
   }
 }
 
@@ -670,7 +669,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         channel: manual?.channel,
       });
       if (!result.success && !result.deliveryUncertain) {
-        await fallbackAfterSendFailure(downloadUrl, cleanFilename, false, manual?.channel).catch(
+        await fallbackAfterSendFailure(downloadUrl, cleanFilename, false, manual?.channel, result).catch(
           (error) =>
             logError(
               "[FluxDown] failed to restore browser download after send failure:",
@@ -1090,7 +1089,7 @@ const onDownloadHeadersBlocking = (
           "[FluxDown] Firefox blocking: send failed, falling back to browser download:",
           details.url,
         );
-        await fallbackAfterSendFailure(details.url, cleanFilename);
+        await fallbackAfterSendFailure(details.url, cleanFilename, false, undefined, result);
       }
     } catch (e) {
       logError(

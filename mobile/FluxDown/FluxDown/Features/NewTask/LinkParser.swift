@@ -17,8 +17,8 @@ private nonisolated let trailingPunctuation: Set<Character> = [".", ",", ";", ":
 /// 解析多行文本为下载条目。
 /// - 以空格 / Tab 开头的行是选项行，附着到上一条（`out=` / `checksum=`）；
 /// - `#` 开头为注释，空行跳过；
-/// - 含 `magnet:?` / `ed2k://` 时从该位置截取到行尾；
-/// - 其余行：`loose`（TXT 导入）取行内首个 `http(s)/ftp` 链接并去尾部标点，否则要求链接位于行首。
+/// - 严格模式优先保留行首的 `http(s)/ftp` 链接；
+/// - 否则含 `magnet:?` / `ed2k://` 时从该位置截取到行尾，`loose`（TXT 导入）也查找行内的 `http(s)/ftp` 链接。
 nonisolated func parseEntries(_ text: String, loose: Bool = false) -> [UrlEntry] {
     var entries: [UrlEntry] = []
     var current: UrlEntry?
@@ -38,7 +38,9 @@ nonisolated func parseEntries(_ text: String, loose: Bool = false) -> [UrlEntry]
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
         if let done = current { entries.append(done) }
-        if let magnet = trimmed.range(of: "magnet:?", options: .caseInsensitive) {
+        if !loose, let leading = leadingHttpUrl(trimmed) {
+            current = UrlEntry(url: leading)
+        } else if let magnet = trimmed.range(of: "magnet:?", options: .caseInsensitive) {
             current = UrlEntry(url: String(trimmed[magnet.lowerBound...]))
         } else if let ed2k = trimmed.range(of: "ed2k://", options: .caseInsensitive) {
             current = UrlEntry(url: String(trimmed[ed2k.lowerBound...]))
@@ -50,7 +52,7 @@ nonisolated func parseEntries(_ text: String, loose: Bool = false) -> [UrlEntry]
                 current = nil
             }
         } else {
-            current = leadingHttpUrl(trimmed).map { UrlEntry(url: $0) }
+            current = nil
         }
     }
     if let done = current { entries.append(done) }

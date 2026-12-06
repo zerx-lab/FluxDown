@@ -96,6 +96,8 @@ pub struct ImportSummaryDto {
     /// 失败与未提交条目的序号（升序）：序号 = 传入的各组 `items` 按给定顺序拼接后的位置，
     /// 客户端据此把它们放回表单重试（已创建的不在其中）。
     pub unfinished: Vec<u32>,
+    /// Subset of `unfinished` for which the current batch may already have committed.
+    pub uncertain: Vec<u32>,
 }
 
 /// 导入更新（拉取式）：先若干 `Progress`，最后一个必为 `Finished`。
@@ -281,9 +283,9 @@ async fn settle<F: Future>(
 /// 一块的最终结局。
 enum ChunkEnd {
     /// 重发用尽（仍是不确定错误）也算已结算，由调用方放弃剩余分块。
-    Settled(Result<DaemonCreateTasksResult, FluxError>),
+    Settled(Result<DaemonCreateTasksResult, FluxError>, bool),
     /// 被取消：收尾时间内拿到结果则带上，否则该块是否落库未知。
-    Cancelled(Option<Result<DaemonCreateTasksResult, FluxError>>),
+    Cancelled(Option<Result<DaemonCreateTasksResult, FluxError>>, bool),
 }
 
 /// 提交一块并在结果不确定时用**同一个** `batchId` 指数退避重发（服务端按它幂等）。
@@ -298,7 +300,7 @@ async fn submit_chunk<S: ChunkSender + ?Sized>(
         let mut call = pin!(sender.send(params));
         let result = match settle(call.as_mut(), cancel).await {
             Settled::Finished(result) => result,
-            Settled::Cancelled(settled) => return ChunkEnd::Cancelled(settled),
+            Settled::Cancelled(settled) => return ChunkEnd::Cancelled(settled, attempt > 0),
         };
         match result {
             Err(error) if is_uncertain(&error) && attempt < MAX_RETRIES => {
@@ -312,11 +314,11 @@ async fn submit_chunk<S: ChunkSender + ?Sized>(
                 tokio::select! {
                     biased;
                     () = sleep(delay) => {}
-                    () = cancel.cancelled() => return ChunkEnd::Cancelled(None),
+                    () = cancel.cancelled() => return ChunkEnd::Cancelled(None, true),
                 }
                 on_retry(None);
             }
-            other => return ChunkEnd::Settled(other),
+            other => return ChunkEnd::Settled(other, attempt > 0),
         }
     }
 }
@@ -331,6 +333,7 @@ struct Run {
     first_error: Option<HostErrorDto>,
     /// 失败与未提交条目的序号（升序）。
     unfinished: Vec<u32>,
+    uncertain: Vec<u32>,
 }
 
 impl Run {
@@ -366,7 +369,10 @@ impl Run {
                 Some(CreateTaskOutcome {
                     error: Some(error), ..
                 }) => self.fail_range(start + offset, 1, error.into()),
-                _ => self.fail_range(start + offset, 1, internal_error().into()),
+                _ => {
+                    self.fail_range(start + offset, 1, internal_error().into());
+                    self.uncertain.push(count(start + offset));
+                }
             }
         }
     }
@@ -380,6 +386,7 @@ impl Run {
             cancelled: self.cancelled,
             first_error: self.first_error,
             unfinished: self.unfinished,
+            uncertain: self.uncertain,
         }
     }
 }
@@ -426,24 +433,33 @@ pub(crate) async fn run_import<S: ChunkSender + ?Sized>(
             })
             .await;
             let stop = match end {
-                ChunkEnd::Settled(Ok(result)) => {
+                ChunkEnd::Settled(Ok(result), _) => {
                     run.record_outcomes(start, chunk_len, result);
                     false
                 }
-                ChunkEnd::Settled(Err(error)) => {
+                ChunkEnd::Settled(Err(error), retried) => {
                     // 重发用尽仍不确定 / 会话已关闭：后面的块只会重复同样的等待或失败。
                     let stop = is_uncertain(&error) || matches!(error, FluxError::Closed);
+                    if retried || is_uncertain(&error) {
+                        run.uncertain.extend((start..start + chunk_len).map(count));
+                    }
                     run.fail_range(start, chunk_len, error.into());
                     stop
                 }
-                ChunkEnd::Cancelled(settled) => {
+                ChunkEnd::Cancelled(settled, retried) => {
                     run.cancelled = true;
                     match settled {
                         Some(Ok(result)) => run.record_outcomes(start, chunk_len, result),
                         Some(Err(error)) if !is_uncertain(&error) => {
                             run.fail_range(start, chunk_len, error.into());
+                            if retried {
+                                run.uncertain.extend((start..start + chunk_len).map(count));
+                            }
                         }
-                        Some(Err(_)) | None => run.skip_range(start, chunk_len),
+                        Some(Err(_)) | None => {
+                            run.skip_range(start, chunk_len);
+                            run.uncertain.extend((start..start + chunk_len).map(count));
+                        }
                     }
                     true
                 }
@@ -731,6 +747,7 @@ mod tests {
         assert_eq!((summary.succeeded, summary.failed), (2, 1));
         assert_eq!(summary.not_submitted, 0);
         assert_eq!(summary.unfinished, [1]);
+        assert!(summary.uncertain.is_empty());
         assert!(!summary.cancelled);
         let error = summary.first_error.expect("first error");
         assert_eq!(error.code, ErrorCodeDto::InvalidArgument);
@@ -835,6 +852,7 @@ mod tests {
         assert_eq!(summary.not_submitted, 600 - 256);
         // 失败的第一块 + 放弃的其余分块：全部 600 条都还没完成。
         assert_eq!(summary.unfinished, (0..600).collect::<Vec<u32>>());
+        assert_eq!(summary.uncertain, (0..256).collect::<Vec<u32>>());
         assert!(!summary.cancelled);
         assert_eq!(
             summary.first_error.map(|error| error.code),

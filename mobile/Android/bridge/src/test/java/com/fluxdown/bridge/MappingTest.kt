@@ -306,7 +306,7 @@ class MappingTest {
     fun importSummaryMapsFirstErrorWithoutEmptyMessage() {
         val rejected = HostErrorDto(ErrorCodeDto.INVALID_ARGUMENT, "invalidChecksum", false, "", null)
         val summary = (
-            ImportUpdateDto.Finished(ImportSummaryDto(300u, 299u, 1u, 0u, false, rejected, listOf(7u))).toCore(emptyList())
+            ImportUpdateDto.Finished(ImportSummaryDto(300u, 299u, 1u, 0u, false, rejected, listOf(7u), emptyList())).toCore(emptyList())
                 as ImportUpdate.Finished
             ).summary
         assertEquals(300, summary.total)
@@ -320,7 +320,7 @@ class MappingTest {
         assertEquals("invalidChecksum", error.message)
 
         val clean = (
-            ImportUpdateDto.Finished(ImportSummaryDto(5u, 0u, 0u, 5u, true, null, emptyList())).toCore(emptyList())
+            ImportUpdateDto.Finished(ImportSummaryDto(5u, 0u, 0u, 5u, true, null, emptyList(), emptyList())).toCore(emptyList())
                 as ImportUpdate.Finished
             ).summary
         assertTrue(clean.cancelled)
@@ -333,11 +333,12 @@ class MappingTest {
     fun importSummaryResolvesUnfinishedIndicesAgainstTheSubmittedItems() {
         val items = listOf(ImportItem("https://a/0"), ImportItem("https://a/1", "one.bin", "sha256=ab"), ImportItem("https://b/2"))
         val summary = (
-            ImportUpdateDto.Finished(ImportSummaryDto(3u, 1u, 1u, 1u, true, null, listOf(1u, 2u, 99u))).toCore(items)
+            ImportUpdateDto.Finished(ImportSummaryDto(3u, 1u, 1u, 1u, true, null, listOf(1u, 2u, 99u), listOf(1u))).toCore(items)
                 as ImportUpdate.Finished
             ).summary
         // 按序号还原为条目（保留文件名 / 校验值）；越界序号被忽略而不是崩溃
         assertEquals(listOf(items[1], items[2]), summary.unfinished)
+        assertEquals(listOf(items[1]), summary.uncertain)
     }
 
     @Test

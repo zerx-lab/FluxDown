@@ -164,8 +164,11 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   if (!channel || channel === "local") warmupNativeHost();
 
   // === 提取认证信息（Cookie / Authorization 等） ===
-  // 策略 1：从 webRequest 缓存获取（最可靠 — 浏览器真正发出的请求头）。
-  // 重定向修复：传入的 url 可能是 302 之后的 finalUrl，cache miss 时用 originalUrl 再查。
+  // 只认终点的 method/body；307/308 已把回放记录移到终点，转 GET 的跳转不会继承正文。
+  const reqRecord = lookupRequestRecord(requestRecordCache, url);
+  if (reqRecord.method || reqRecord.body) requestRecordCache.delete(url);
+
+  // 策略 1：优先使用终点的请求头；未命中时由缓存层限制跨源回退。
   const authFromCache = extractAuthFromCache(url, originalUrl);
   let cookieString = authFromCache.cookies || "";
   let extraHeaders: Record<string, string> = authFromCache.headers || {};
@@ -197,15 +200,6 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
 
   // 策略 4：request 阶段 headers 规则为该 CDN 声明的请求头（Referer / Origin 等）。
   extraHeaders = withRuleHeaders(url, referrer || "", extraHeaders);
-
-  // 反查浏览器原始 method 与 body —— 修复 form-POST 触发的下载（uupdump 等）。
-  // 只认下载 URL 自身的记录：307/308 跳转已由 onBeforeRedirect 把事务带到目标
-  // URL；301/302/303 后浏览器改发 GET，跳转前的 POST 不属于这次下载。
-  const reqRecord = lookupRequestRecord(requestRecordCache, url);
-  if (reqRecord.method || reqRecord.body) {
-    // 用过即清——避免下次同 URL 复用旧 record
-    requestRecordCache.delete(url);
-  }
 
   const request: DownloadRequest = {
     url,
@@ -397,16 +391,17 @@ export async function fallbackToBrowserDownload(
  * 失败分两类：
  * - 业务拒绝（App/远端明确回了失败：队列满、鉴权失败、建任务失败…）：请求没有
  *   被处理，直接回退浏览器下载，不探活、不动熔断器（App 明明在线）。
- * - 不可达/超时/未知：NMH 通信存在瞬态失败，消息可能已送达 App 但响应丢失，
- *   直接回退会导致"双下载"。此时先 ping：在线 → 视为已送达，跳过回退；
- *   不可达 → 回退并启动熔断。
+ * - 中继未转发（app_not_reached）：按不可达路径探活，但在线也需要回退。
+ * - 其他不可达/未知：探活后仅在 App 不在线时回退；明确投递不确定的请求不重放。
  */
 export async function fallbackAfterSendFailure(
   url: string,
   filename?: string,
   silent = false,
   channel?: DispatchTarget,
+  outcome?: SendResult,
 ): Promise<void> {
+  if (outcome?.success || outcome?.deliveryUncertain) return;
   const rejection = rejectedSends.get(url);
   rejectedSends.delete(url);
   // 显式通道（用户手动选「本机 / 远程」）：失败只通知，不探活、不熔断、不回退浏览器下载。
@@ -444,8 +439,11 @@ export async function fallbackAfterSendFailure(
     // 经单航班守卫复用并发探测（review round2 发现 #4）。
     const appAlive = await probeAppReachable();
     if (appAlive) {
-      // App 在线（消息大概率已送达）→ 解除熔断，跳过回退避免双下载。
       markAppUp();
+      if (outcome?.channel === "local" && outcome.message === "app_not_reached") {
+        await fallbackToBrowserDownload(url, filename, "sendFailure");
+        return;
+      }
       console.log(
         "[FluxDown] App is alive after send failure — skipping browser fallback (message likely delivered):",
         url,

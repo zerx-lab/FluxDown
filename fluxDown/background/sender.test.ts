@@ -1,14 +1,17 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
 import { createStorageArea } from "@/utils/storage-mock.test-util";
-import type { DownloadRequest } from "@/utils/native-messaging";
+import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
 
 const local = createStorageArea();
 const sync = createStorageArea();
+const browserDownload = mock(async (_options: { url: string }) => 1);
+const probeAppReachable = mock(async () => true);
 mock.module("wxt/browser", () => ({
   browser: {
     storage: { local, sync },
     runtime: { getPlatformInfo: async () => ({ os: "linux" }) },
     cookies: { getAll: async () => [] },
+    downloads: { download: browserDownload },
     alarms: { get: async () => undefined, create: async () => {}, clear: async () => {} },
   },
 }));
@@ -16,17 +19,18 @@ mock.module("wxt/browser", () => ({
 // 显式列出 download-dispatch 的全部导出：bun 的 mock.module 进程内共享，其它测试文件
 // （host-page-scripts.test.ts）也会替换它，所以不能依赖「真实模块」的导出。
 const dispatched: DownloadRequest[] = [];
+let response: ApiResponse;
 mock.module("@/utils/download-dispatch", () => ({
   checkFluxDownAvailable: async () => true,
   checkFluxDownAvailableWithRetry: async () => true,
   checkRemoteAvailable: async () => false,
   effectiveRemoteMode: async () => "off",
-  isUnreachableFailure: () => false,
+  isUnreachableFailure: ({ message }: ApiResponse) => message === "app_not_reached" || message === "timeout",
   sendBatchDownloadRequest: async () => ({ success: true, channel: "local" }),
   warmupNativeHost: () => {},
   sendDownloadRequest: async (request: DownloadRequest) => {
     dispatched.push(request);
-    return { success: true, channel: "local" };
+    return response;
   },
 }));
 // breaker / tasks 只在发送成败后做熔断与轮询登记，与去重接线无关；mock 掉可避免把
@@ -36,12 +40,12 @@ mock.module("./breaker", () => ({
   claimAppDownNotice: () => true,
   markAppDown: () => {},
   markAppUp: () => {},
-  probeAppReachable: async () => true,
+  probeAppReachable,
 }));
 mock.module("./tasks", () => ({ maybeArmTaskPollForChannel: () => {} }));
 
 // 必须先 mock 再加载被测模块（与 host-page-scripts.test.ts 同一约定），故此处动态导入。
-const { sendToFluxDown } = await import("./sender");
+const { fallbackAfterSendFailure, sendToFluxDown } = await import("./sender");
 const { extractAuthFromCache, requestHeaderCache, requestRecordCache } = await import("./request-cache");
 const { recordCapturedRequest } = await import("./request-record");
 
@@ -54,6 +58,9 @@ const post = (id: string) => recordCapturedRequest(requestRecordCache, url, "POS
 beforeEach(() => {
   url = `https://oa.example.com/api/export?case=${(seq += 1)}`;
   dispatched.length = 0;
+  response = { success: true, channel: "local" };
+  browserDownload.mockClear();
+  probeAppReachable.mockClear();
   requestRecordCache.clear();
   requestHeaderCache.clear();
 });
@@ -100,6 +107,54 @@ describe("sendToFluxDown 自动拦截去重接线", () => {
     await sendToFluxDown({ url, origin: "intercept", channel: "local" });
     expect(dispatched).toHaveLength(4);
   });
+});
+
+test("confirmed non-delivery replays an intercepted download even if the app is now reachable", async () => {
+  response = { success: false, channel: "local", message: "app_not_reached" };
+  const result = await sendToFluxDown({ url, origin: "intercept" });
+  await fallbackAfterSendFailure(url, undefined, false, undefined, result);
+
+  expect(probeAppReachable).toHaveBeenCalledTimes(1);
+  expect(browserDownload.mock.calls).toEqual([[{ url }]]);
+
+  await fallbackAfterSendFailure(url, undefined, false, "local", result);
+  expect(browserDownload).toHaveBeenCalledTimes(1);
+});
+
+test("uncertain intercepted delivery is not replayed", async () => {
+  response = { success: false, channel: "local", message: "timeout", deliveryUncertain: true };
+  const result = await sendToFluxDown({ url, origin: "intercept" });
+  await fallbackAfterSendFailure(url, undefined, false, undefined, result);
+
+  expect(probeAppReachable).not.toHaveBeenCalled();
+  expect(browserDownload).not.toHaveBeenCalled();
+});
+
+test("candidate, single resource, and page handoff preserve uncertain delivery", async () => {
+  const { downloadCandidate, downloadResources, handoffPage } = await import("./downloads");
+  const { getResources, ingestResources, removeTab, syncTabPageUrl } = await import("./tab-state");
+  const { buildTabView } = await import("./tab-view");
+  const { allRows } = await import("./view-model");
+  const tabId = 1293;
+  const page = "https://example.org/watch";
+  const video = "https://example.org/video.mp4";
+  response = { success: false, channel: "local", message: "timeout", deliveryUncertain: true };
+  syncTabPageUrl(tabId, page, "document");
+  try {
+    ingestResources(tabId, page, [{
+      url: video, type: "video", mimeType: "video/mp4", detectedBy: "webRequest", size: 9_000_000,
+    }]);
+    const [resource] = getResources(tabId);
+    const [row] = allRows(await buildTabView(tabId, { withHandoff: false }));
+
+    const uncertain = { success: false, channel: "local", deliveryUncertain: true };
+    expect(await downloadCandidate(tabId, row.candidate.id, undefined, undefined)).toMatchObject(uncertain);
+    expect(await downloadResources(tabId, [resource.id], undefined)).toMatchObject(uncertain);
+    expect(await handoffPage(tabId)).toMatchObject(uncertain);
+    expect(dispatched.map((request) => request.url)).toEqual([video, video, page]);
+  } finally {
+    removeTab(tabId);
+  }
 });
 
 test("synthetic UA keeps the legacy header, but captured UA cannot be dropped for routing", async () => {

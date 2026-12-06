@@ -41,6 +41,7 @@ pub(crate) type CloudSocket = tokio_tungstenite::WebSocketStream<reqwest::Upgrad
 const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
 pub(super) const DISPATCH_PATH: &str = "/api/v1/tasks/dispatch";
+pub(crate) const OFFLINE_TASKS_PATH: &str = "/api/v1/offline/tasks";
 
 /// 提问 SSE 等响应头的基础时限。
 const STREAM_HEADERS_TIMEOUT: Duration = Duration::from_secs(15);
@@ -91,7 +92,7 @@ pub struct CloudClient {
     default_base_url: String,
     base_url: Arc<RwLock<String>>,
     http: Arc<LazyHttpClient>,
-    dispatch_http: Arc<LazyHttpClient>,
+    no_redirect_http: Arc<LazyHttpClient>,
     stream_http: Arc<LazyHttpClient>,
     /// WebSocket 握手专用：Upgrade 只存在于 HTTP/1.1，禁用 ALPN 协商 h2。
     ws_http: Arc<LazyHttpClient>,
@@ -153,7 +154,7 @@ impl CloudClient {
                 .tcp_keepalive(Some(TCP_KEEPALIVE))
         };
         let http = LazyHttpClient::new(request_client);
-        let dispatch_http = LazyHttpClient::new(move || {
+        let no_redirect_http = LazyHttpClient::new(move || {
             request_client().redirect(reqwest::redirect::Policy::none())
         });
         // SSE 长连接：TCP keepalive 让内核尽早发现半开连接（合盖唤醒 / NAT 静默断流），
@@ -179,7 +180,7 @@ impl CloudClient {
             base_url: Arc::new(RwLock::new(default_base_url.clone())),
             default_base_url,
             http: Arc::new(http),
-            dispatch_http: Arc::new(dispatch_http),
+            no_redirect_http: Arc::new(no_redirect_http),
             stream_http: Arc::new(stream_http),
             ws_http: Arc::new(ws_http),
             state,
@@ -340,12 +341,9 @@ impl CloudClient {
         body: Option<&P>,
         epoch: RequestEpoch,
     ) -> Result<R, CloudError> {
-        let body = body
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|error| CloudError::invalid(error.to_string()))?;
-        self.authenticated_body_epoch(method, path, body.map(RequestBody::Json), epoch)
+        self.authenticated_json_with_delivery(method, path, body, epoch, None)
             .await
+            .map_err(CloudRequestFailure::into_error)
     }
 
     /// 同 [`Self::authenticated_epoch`]，请求体可以是 JSON 或原始字节。
@@ -370,17 +368,26 @@ impl CloudClient {
         epoch: RequestEpoch,
         timeout: Duration,
     ) -> Result<R, CloudError> {
+        self.authenticated_json_with_delivery(method, path, body, epoch, Some(timeout))
+            .await
+            .map_err(CloudRequestFailure::into_error)
+    }
+
+    pub(super) async fn authenticated_json_with_delivery<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&P>,
+        epoch: RequestEpoch,
+        timeout: Option<Duration>,
+    ) -> Result<R, CloudRequestFailure> {
         let body = body
             .map(serde_json::to_value)
             .transpose()
-            .map_err(|error| CloudError::invalid(error.to_string()))?;
-        self.authenticated_body_timeout_epoch(
-            method,
-            path,
-            body.map(RequestBody::Json),
-            epoch,
-            Some(timeout),
-        )
+            .map_err(|error| {
+                CloudRequestFailure::NotDelivered(CloudError::invalid(error.to_string()))
+            })?;
+        self.authenticated_with_delivery(method, path, body.map(RequestBody::Json), epoch, timeout)
         .await
     }
 
@@ -1198,8 +1205,10 @@ impl CloudClient {
         timeout: Option<Duration>,
     ) -> Result<reqwest::Response, CloudRequestFailure> {
         let (device_id, device_name, platform) = self.device_identity().await;
-        let http = if path == DISPATCH_PATH {
-            &self.dispatch_http
+        let receipt_required =
+            path == DISPATCH_PATH || (path == OFFLINE_TASKS_PATH && method == Method::POST);
+        let http = if receipt_required {
+            &self.no_redirect_http
         } else {
             &self.http
         };
@@ -1248,9 +1257,9 @@ impl CloudClient {
                 }
             })?;
         self.observe_server_clock(&response, sent_at, unix_ms());
-        // A redirect can follow a committed dispatch, so never interpret its
+        // A redirect can follow a committed mutation, so never interpret its
         // destination's response (including a 401) as permission to replay.
-        if path == DISPATCH_PATH && response.status().is_redirection() {
+        if receipt_required && response.status().is_redirection() {
             return Err(CloudRequestFailure::Uncertain(response_error(response).await));
         }
         Ok(response)
@@ -1534,7 +1543,7 @@ pub(crate) enum CloudRequestFailure {
 }
 
 impl CloudRequestFailure {
-    fn into_error(self) -> CloudError {
+    pub(crate) fn into_error(self) -> CloudError {
         match self {
             Self::NotDelivered(error) | Self::Uncertain(error) => error,
         }
