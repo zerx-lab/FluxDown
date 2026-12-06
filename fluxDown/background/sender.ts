@@ -13,7 +13,6 @@ import { allowBypass, claimAppDownNotice, markAppDown, markAppUp, probeAppReacha
 import { notify } from "./notify";
 import type { SendResult } from "./protocol";
 import { extractAuthFromCache, requestHeaderCache, requestRecordCache, withBrowserUserAgent } from "./request-cache";
-import { sameOrigin } from "./tab-state";
 import { lookupRequestRecord } from "./request-record";
 import type { CapturedBody } from "./request-record";
 import { getCachedProfiles, getCachedSettings } from "./settings-cache";
@@ -170,17 +169,14 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   const reqRecord = lookupRequestRecord(requestRecordCache, url);
   const requiresReplay = Boolean(reqRecord.method || reqRecord.body);
   if (requiresReplay) requestRecordCache.delete(url);
-  // 普通下载可回退到同源首跳；回放请求只使用终点的请求头缓存。
-  const headerFallbackUrl =
-    !requiresReplay && originalUrl && originalUrl !== url && sameOrigin(url, originalUrl)
-      ? originalUrl
-      : undefined;
+  // 普通下载沿用缓存的跨源白名单；回放请求不从首跳补头。
+  const headerFallbackUrl = requiresReplay ? undefined : originalUrl;
   const authFromCache = extractAuthFromCache(url, headerFallbackUrl);
   let cookieString = authFromCache.cookies || "";
   let extraHeaders: Record<string, string> = authFromCache.headers || {};
   if (authFromCache.cookies || authFromCache.headers) {
     requestHeaderCache.delete(url);
-    if (headerFallbackUrl) requestHeaderCache.delete(headerFallbackUrl);
+    if (headerFallbackUrl && headerFallbackUrl !== url) requestHeaderCache.delete(headerFallbackUrl);
   }
 
   // 策略 2：chrome.cookies API（兜底），500ms 超时保护。

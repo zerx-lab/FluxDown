@@ -133,7 +133,12 @@ test("request header cache prefers the exact URL and restricts cross-origin fall
   await sendToFluxDown({ url, originalUrl: sameOrigin });
 
   expect(dispatched[0].cookies).toBe("");
-  expect(dispatched[0].headers).toEqual({ "User-Agent": navigator.userAgent });
+  expect(dispatched[0].headers).toEqual({
+    aCcEpT: "application/other",
+    "Accept-Language": "en",
+    "Sec-Fetch-Mode": "navigate",
+    "User-Agent": navigator.userAgent,
+  });
   expect(dispatched[1].cookies).toBe("session=same");
   expect(dispatched[1].headers?.Authorization).toBe("Bearer same");
   expect(dispatched[1].headers?.["X-Session"]).toBe("same");
@@ -150,7 +155,7 @@ test.each([307, 308])("%i 回放保留终点 POST 正文，不回退到同源首
   carryAcrossRedirect(requestRecordCache, source, url, status, now);
   requestHeaderCache.set(source, {
     cookies: "session=first",
-    headers: { Authorization: "Bearer first", "X-Session": "first" },
+    headers: { Accept: "application/pdf", Authorization: "Bearer first", "X-Session": "first" },
     ts: now,
     navigationPreload: false,
   });
