@@ -277,6 +277,15 @@ async fn ask_without_subscriber_renames_without_parking() {
 async fn ask_parks_task_and_releases_slot_for_queued_task() {
     let (selector, _answers) = FakeSelector::new(true);
     let mut fx = fixture("slot", 1, selector.clone(), FileExistsBehavior::Ask).await;
+    fx.base_url = fx.base_url.replace("127.0.0.1", "localhost");
+    let rules = |ua| {
+        crate::site_user_agent::Rules::parse(
+            &serde_json::json!([{"domain": "localhost", "includeSubdomains": false, "userAgent": ua}])
+                .to_string(),
+        )
+        .expect("site User-Agent rules")
+    };
+    fx.mgr.set_site_user_agent_rules(rules("Before-UA"));
     fx.write_existing("a.bin", b"old");
     let a = fx
         .mgr
@@ -300,6 +309,25 @@ async fn ask_parks_task_and_releases_slot_for_queued_task() {
     assert_eq!(asked[0].rename_preview, "a (1).bin");
     assert_eq!(asked[0].existing_size, Some(3));
     assert!(asked[0].allow_skip);
+    fx.mgr.set_site_user_agent_rules(rules("After-UA"));
+    let probe_url = reqwest::Url::parse(&fx.base_url).expect("probe URL");
+    assert!(fx.mgr.probe_active_identity(&a).is_none());
+    assert!(
+        fx.mgr
+            .probe_active_identity(&b)
+            .and_then(|identity| identity.current_for(&probe_url))
+            .is_some()
+    );
+    for (task_id, expected) in [(&a, "After-UA"), (&b, "Before-UA")] {
+        let snapshot = fx
+            .mgr
+            .probe_site_user_agent_rules(Some(task_id))
+            .expect("rule snapshot");
+        assert_eq!(
+            snapshot.for_url(&probe_url).and_then(|ua| ua.to_str().ok()),
+            Some(expected)
+        );
+    }
 }
 
 #[tokio::test]

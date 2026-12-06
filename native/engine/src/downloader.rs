@@ -1820,36 +1820,59 @@ fn has_unlocked_non_neutral_ua(spec: &RequestSpec) -> bool {
 #[derive(Debug)]
 pub(crate) struct ActiveRequestIdentity {
     client_user_agent: String,
-    current: std::sync::RwLock<std::sync::Arc<RequestSpec>>,
+    current: std::sync::RwLock<ActiveRequestSnapshot>,
+}
+
+#[derive(Debug)]
+struct ActiveRequestSnapshot {
+    origin: Option<url::Origin>,
+    spec: std::sync::Arc<RequestSpec>,
 }
 
 impl ActiveRequestIdentity {
-    pub(crate) fn new(user_agent: &str, spec: &RequestSpec) -> Self {
+    pub(crate) fn new(url: &str, user_agent: &str, spec: &RequestSpec) -> Self {
         Self {
             client_user_agent: client_user_agent(user_agent).to_owned(),
-            current: std::sync::RwLock::new(std::sync::Arc::new(spec.clone())),
+            current: std::sync::RwLock::new(ActiveRequestSnapshot {
+                origin: request_origin(url),
+                spec: std::sync::Arc::new(spec.clone()),
+            }),
         }
     }
 
-    pub(crate) fn current(&self) -> (std::sync::Arc<RequestSpec>, &str) {
-        let spec = self
+    pub(crate) fn current_for(
+        &self,
+        url: &reqwest::Url,
+    ) -> Option<(std::sync::Arc<RequestSpec>, &str)> {
+        let origin = url.origin();
+        let current = self
             .current
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        (spec, self.client_user_agent.as_str())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (current.origin.as_ref() == Some(&origin))
+            .then(|| (current.spec.clone(), self.client_user_agent.as_str()))
     }
 
-    pub(crate) fn publish_spec(&self, spec: &RequestSpec) {
-        self.publish(std::sync::Arc::new(spec.clone()));
+    /// `url` is present when the worker may have changed its request origin.
+    pub(crate) fn publish_spec(&self, spec: &RequestSpec, url: Option<&str>) {
+        self.publish(std::sync::Arc::new(spec.clone()), url);
     }
 
-    fn publish(&self, spec: std::sync::Arc<RequestSpec>) {
-        *self
+    fn publish(&self, spec: std::sync::Arc<RequestSpec>, url: Option<&str>) {
+        let origin = url.map(request_origin);
+        let mut current = self
             .current
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = spec;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(origin) = origin {
+            current.origin = origin;
+        }
+        current.spec = spec;
     }
+}
+
+fn request_origin(url: &str) -> Option<url::Origin> {
+    reqwest::Url::parse(url).ok().map(|url| url.origin())
 }
 
 /// 一次下载运行内共享的请求身份（HTTP 分段 / 单流，以及 HLS / DASH 的分片请求）。
@@ -1953,7 +1976,7 @@ impl DownloadSpec {
                 .state
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            identity.publish(state.current.clone());
+            identity.publish(state.current.clone(), None);
             self.active_identity = Some(identity.clone());
         }
         self
@@ -2021,11 +2044,11 @@ impl DownloadSpec {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn replace_current(&self, state: &mut SpecState, spec: RequestSpec) {
+    fn replace_current(&self, state: &mut SpecState, spec: RequestSpec, url: Option<&str>) {
         state.current = std::sync::Arc::new(spec);
         state.generation += 1;
         if let Some(identity) = &self.active_identity {
-            identity.publish(state.current.clone());
+            identity.publish(state.current.clone(), url);
         }
     }
 
@@ -2093,7 +2116,7 @@ impl DownloadSpec {
                 adapted.temporary_adapted_user_agent |=
                     used.temporary_adapted_user_agent || trace.site_ua;
                 let persist_on_success = !challenge && !adapted.temporary_adapted_user_agent;
-                self.replace_current(&mut state, adapted);
+                self.replace_current(&mut state, adapted, None);
                 state.neutral = true;
                 if persist_on_success {
                     state.unpersisted_ua = Some(state.current.clone());
@@ -2224,8 +2247,8 @@ impl DownloadSpec {
             spec.site_user_agent_rules = None;
             spec.temporary_adapted_user_agent = state.current.temporary_adapted_user_agent;
         }
+        self.replace_current(&mut state, spec, Some(&url));
         state.url = (url != refresher.origin_url()).then_some(url);
-        self.replace_current(&mut state, spec);
         Ok(Some(state.current.clone()))
     }
 }
@@ -4743,7 +4766,7 @@ async fn run_download_inner(
         };
         if let Some(adapted) = &applied_spec {
             if let Some(identity) = active_identity {
-                identity.publish(adapted.clone());
+                identity.publish(adapted.clone(), None);
             }
             if persist_probe_adaptation {
                 persist_adapted_spec(&p.db, &p.task_id, adapted).await;

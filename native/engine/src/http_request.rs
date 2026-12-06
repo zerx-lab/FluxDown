@@ -617,7 +617,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{MAX_REDIRECTS, configure_download_client};
+    use super::{MAX_REDIRECTS, Url, configure_download_client};
     use crate::downloader::{RequestBodyDecoded, RequestSpec, build_request};
 
     /// 服务端看到的一次请求（头名小写）。
@@ -877,10 +877,13 @@ mod tests {
             ..RequestSpec::empty_get()
         };
         worker.pins.user_agent = true;
-        let identity = Arc::new(ActiveRequestIdentity::new("Queue-UA", &worker));
-        assert!(identity.current().0.pins.user_agent);
+        let identity = Arc::new(ActiveRequestIdentity::new(
+            &format!("http://measure.ua.test:{port}/worker"),
+            "Queue-UA",
+            &worker,
+        ));
         let worker = DownloadSpec::new(worker).with_active_identity(Some(&identity));
-        let (ua, client_ua) = identity.current();
+        let (ua, client_ua) = identity.current_for(&Url::parse(&url).unwrap()).unwrap();
         assert!(Arc::ptr_eq(&ua, &worker.current()));
         assert_eq!(client_ua, "Queue-UA");
         let stored = RequestSpec {
@@ -1341,19 +1344,26 @@ mod tests {
             .unwrap(),
             ..RequestSpec::empty_get()
         };
-        for (reply, expected_ua, temporary) in [
-            (r#"{"cookies":"sid=fresh"}"#, client_user_agent(""), true),
+        let source = Url::parse(&url).unwrap();
+        for (reply, expected_ua, temporary, rewritten_url) in [
             (
-                r#"{"cookies":"sid=fresh","userAgent":"Plugin-UA"}"#,
+                r#"{"cookies":"sid=fresh"}"#,
+                client_user_agent(""),
+                true,
+                None,
+            ),
+            (
+                r#"{"cookies":"sid=fresh","userAgent":"Plugin-UA","url":"https://cdn.ua.test/file"}"#,
                 "Plugin-UA",
                 false,
+                Some("https://cdn.ua.test/file"),
             ),
         ] {
             let script = Arc::new(RefreshScript::new(Duration::from_millis(50), move |_| {
                 Some(reply.to_owned())
             }));
             let params = params_with_interceptor(&url, script.clone()).await.unwrap();
-            let identity = Arc::new(ActiveRequestIdentity::new("", &base));
+            let identity = Arc::new(ActiveRequestIdentity::new(&url, "", &base));
             let worker = DownloadSpec::new(base.clone())
                 .with_refresher(Refresher::for_params(&params, ProtocolKind::Http))
                 .with_active_identity(Some(&identity));
@@ -1376,7 +1386,14 @@ mod tests {
                 },
             );
             let fresh = fresh.unwrap().unwrap();
-            let (published, _) = identity.current();
+            let (published, _) = match rewritten_url {
+                Some(rewritten_url) => {
+                    assert!(identity.current_for(&source).is_none());
+                    identity.current_for(&Url::parse(rewritten_url).unwrap())
+                }
+                None => identity.current_for(&source),
+            }
+            .unwrap();
             assert!(Arc::ptr_eq(&fresh, &worker.current()));
             assert!(Arc::ptr_eq(&fresh, &published));
             assert_eq!(fresh.extra_headers["User-Agent"], expected_ua);
@@ -1797,7 +1814,20 @@ mod tests {
         // A worker's generation is still active until the actor processes its completion.
         set(&mut engine, "New-Default-UA");
         let download_hops = hops(&log);
-        for expected in ["After-UA", "New-Default-UA"] {
+        let source = Url::parse(&format!("http://localhost:{port}/file.bin")).unwrap();
+        for (expected, rewritten_url) in [
+            ("After-UA", None),
+            ("After-UA", Some("https://cdn.ua.test/file")),
+            ("New-Default-UA", None),
+        ] {
+            if let Some(rewritten_url) = rewritten_url {
+                let identity = engine.manager.probe_active_identity(&id).unwrap();
+                let (spec, _) = identity.current_for(&source).unwrap();
+                let mut spec = (*spec).clone();
+                spec.extra_headers
+                    .insert("User-Agent".into(), "CDN-only-UA".into());
+                identity.publish_spec(&spec, Some(rewritten_url));
+            }
             let measured = measure_ua(&engine, &id, &log)
                 .await
                 .unwrap_or_else(|error| panic!("measurement failed: {error}"));
@@ -1811,7 +1841,7 @@ mod tests {
                 ("127.0.0.1", Some("Global-UA")),
             ];
             assert_eq!(uas, route.repeat(2));
-            if expected == "After-UA" {
+            if rewritten_url.is_some() {
                 engine.manager.on_task_done(&event).await;
             }
         }

@@ -184,7 +184,7 @@ struct Source {
     url: Url,
     task_id: Option<String>,
     spec: RequestSpec,
-    /// Only UA selection uses the active worker's snapshot; credentials still come from the task.
+    /// Reuse the worker's UA only for a source with the same origin; keep stored credentials.
     active_ua: Option<Arc<RequestSpec>>,
     proxy_url: String,
     task_user_agent: String,
@@ -227,7 +227,7 @@ impl DownloadManager {
             .task_id
             .as_deref()
             .and_then(|id| self.probe_active_identity(id))
-            .map(|identity| identity.current())
+            .and_then(|identity| identity.current_for(&source.url))
         {
             source.active_ua = Some(spec);
             Some(ua)

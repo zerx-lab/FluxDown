@@ -2057,7 +2057,7 @@ async fn probe_start_meta(
             );
             if let Some(adapted_spec) = &adapted {
                 if let Some(identity) = active_identity {
-                    identity.publish_spec(adapted_spec);
+                    identity.publish_spec(adapted_spec, None);
                 }
                 downloader::persist_adapted_spec(&params.db, &params.task_id, adapted_spec).await;
             }
@@ -2771,7 +2771,7 @@ async fn prepare_request(
         if let Some((identity, patch)) = &resolver_patch {
             drive::apply_resolver_patch(&notes, identity, patch, &mut target).await?;
             if let Some(identity) = active_identity {
-                identity.publish_spec(target.spec);
+                identity.publish_spec(target.spec, Some(target.url.as_str()));
             }
         }
         if run_prepare {
@@ -2787,7 +2787,7 @@ async fn prepare_request(
             .await
             .map_err(|abort| abort.to_string())?;
             if let Some(identity) = active_identity {
-                identity.publish_spec(target.spec);
+                identity.publish_spec(target.spec, Some(target.url.as_str()));
             }
         }
         params.sync_request_mirrors();
@@ -2967,7 +2967,8 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                 match hls_result {
                     Ok(Some(mut fallback_params)) => {
                         if let Some(identity) = active_identity.as_deref() {
-                            identity.publish_spec(&fallback_params.spec);
+                            identity
+                                .publish_spec(&fallback_params.spec, Some(&fallback_params.url));
                         }
                         match reserve_non_hls_file_name(&mut fallback_params, &reserved_set).await {
                             Ok(fallback_reservation) => {
@@ -12184,7 +12185,7 @@ impl DownloadManager {
 
     pub(crate) fn probe_site_user_agent_rules(&self, task_id: Option<&str>) -> SiteUserAgentRules {
         task_id
-            .and_then(|id| self.active_tasks.get(id))
+            .and_then(|id| self.probe_active_task(id))
             .map_or(&self.site_user_agent_rules, |entry| {
                 &entry.site_user_agent_rules
             })
@@ -12192,7 +12193,13 @@ impl DownloadManager {
     }
 
     pub(crate) fn probe_active_identity(&self, task_id: &str) -> Option<&ActiveRequestIdentity> {
-        self.active_tasks.get(task_id)?.active_identity.as_deref()
+        self.probe_active_task(task_id)?.active_identity.as_deref()
+    }
+
+    fn probe_active_task(&self, task_id: &str) -> Option<&ActiveTaskEntry> {
+        self.active_tasks
+            .get(task_id)
+            .filter(|entry| !self.is_awaiting_decision(task_id, entry.generation))
     }
 
     fn track_active_identity(
@@ -12201,6 +12208,7 @@ impl DownloadManager {
     ) -> Option<Arc<ActiveRequestIdentity>> {
         let entry = self.active_tasks.get_mut(&params.task_id)?;
         let identity = Arc::new(ActiveRequestIdentity::new(
+            &params.url,
             &params.run_meta.user_agent,
             &params.spec,
         ));
