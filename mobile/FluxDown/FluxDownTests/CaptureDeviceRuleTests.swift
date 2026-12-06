@@ -53,7 +53,7 @@ struct CaptureDeviceRuleTests {
 
         let matched = capture.route("zip=link:desktop")
         #expect(matched == "link:desktop")
-        let protected = try #require(capture.confirmationPayload(ruleMatched: matched != nil))
+        let protected = capture.confirmationPayload(ruleMatched: matched != nil)
         let matchedForm = NewDownloadForm(prefill: protected.link, state: HostState(), capture: protected)
         #expect(!capture.portable)
         #expect(matchedForm.captureUnreadableContext)
@@ -68,7 +68,7 @@ struct CaptureDeviceRuleTests {
         }
         for field in ["action=remove", "method=POST", "body=data", "audioUrl=https://host.test/audio"] {
             let capture = try parse("fluxdown://download?\(link)&\(field)")
-            let confirmation = try #require(capture.confirmationPayload(ruleMatched: false))
+            let confirmation = capture.confirmationPayload(ruleMatched: false)
             let form = NewDownloadForm(prefill: capture.link, state: HostState(), capture: confirmation)
             #expect(form.captureUnreadableContext)
             #expect(form.captureBlocksRemote)
@@ -80,7 +80,7 @@ struct CaptureDeviceRuleTests {
         let rule = capture.route("zip=link:desktop")
         #expect(rule == "link:desktop")
         #expect(!capture.portable)
-        let confirmation = try #require(capture.confirmationPayload(ruleMatched: rule != nil))
+        let confirmation = capture.confirmationPayload(ruleMatched: rule != nil)
         let form = NewDownloadForm(prefill: capture.link, state: HostState(), capture: confirmation)
         #expect(!form.captureUnreadableContext)
         #expect(form.captureBlocksRemote)
@@ -90,5 +90,84 @@ struct CaptureDeviceRuleTests {
         #expect(requests.map(\.cookies) == ["sid=secret", ""])
         #expect(requests.map(\.referrer) == ["https://origin.test/", ""])
         #expect(requests.map(\.headers) == [["X-Token": "secret"], [:]])
+    }
+
+    @Test @MainActor func unavailableRuleTargetRequiresAnExplicitChoiceEvenIfItReappears() throws {
+        var capture = try parse("https://host.test/file.zip")
+        let rule = capture.route("zip=link:desktop")
+        capture.applyRule(rule, target: nil)
+        let target = DispatchTarget(kind: .link, deviceId: "desktop", name: "Desktop",
+                                    online: true, defaultSaveDir: nil, pathStyle: nil)
+        let form = NewDownloadForm(prefill: capture.link, state: HostState(), capture: capture)
+
+        #expect(form.targetId == target.id)
+        #expect(form.inferredCaptureTarget)
+        #expect(form.target(in: [target]) == nil)
+        form.chooseTarget(target.id)
+        #expect(form.target(in: [target]) == target)
+        #expect(form.target(in: []) == nil)
+        #expect(form.requiresCaptureDestination)
+        form.chooseTarget(nil)
+        #expect(!form.inferredCaptureTarget)
+        #expect(form.target(in: [target]) == nil)
+    }
+
+    @Test func captureDuringStartupWaitsForItsOwnHostSnapshot() throws {
+        let capture = try parse("https://host.test/file.zip")
+        var state = HostState()
+        guard case .waiting = CaptureRoutingSource(sourceHostID: "source", currentHostID: "source", state: state) else {
+            Issue.record("Capture was ready before the source snapshot")
+            return
+        }
+        state.connection = .live
+        state.info = HostInfo(serviceName: "source", serviceVersion: "1", protocolVersion: 1, capabilities: [])
+        guard case .unavailable = CaptureRoutingSource(sourceHostID: "source", currentHostID: "other", state: state) else {
+            Issue.record("Capture accepted a replacement host's snapshot")
+            return
+        }
+        let preferences = AgentPreferencesDto(revision: 1, values: [ExternalCapture.preferenceKey: .string("zip=link:desktop")])
+        state.sections[HostSection.agentPreferences] = try ProtocolJSON.makeEncoder().encode(preferences)
+        guard case let .snapshot(sourceState) = CaptureRoutingSource(sourceHostID: "source", currentHostID: "source", state: state) else {
+            Issue.record("Capture did not use the source snapshot")
+            return
+        }
+        #expect(capture.route(sourceState.preferences.string(ExternalCapture.preferenceKey, default: "")) == "link:desktop")
+    }
+
+    @Test func silentDispatchDoesNotUseUnknownPresenceOrAnOfflineDirectPeer() throws {
+        let capture = try parse("https://host.test/file.zip")
+        for kind in [DispatchTarget.Kind.cloud, .link] {
+            var target = DispatchTarget(kind: kind, deviceId: "desktop", name: "Desktop",
+                                        online: nil, defaultSaveDir: nil, pathStyle: nil)
+            #expect(capture.automaticTarget(target, silent: true) == nil)
+            target.online = false
+            #expect(capture.automaticTarget(target, silent: true) == (kind == .cloud ? target : nil))
+            target.online = true
+            #expect(capture.automaticTarget(target, silent: true) == target)
+        }
+    }
+
+    @Test @MainActor func failedConfirmationsWaitBehindDraftAndKeepSourceOrder() throws {
+        let first = try parse("https://host.test/first.zip")
+        let second = try parse("https://host.test/second.zip")
+        let router = AppRouter()
+        router.openNewDownload(prefill: "https://host.test/open.zip")
+        let draft = router.sheet
+
+        router.enqueueExternalDownload(first, sourceHostID: "source-a")
+        router.enqueueExternalDownload(second, sourceHostID: "source-b")
+        #expect(!router.presentNextExternalDownload())
+        #expect(router.sheet == draft)
+
+        for (capture, source) in [(first, "source-a"), (second, "source-b")] {
+            router.sheet = nil
+            #expect(router.presentNextExternalDownload())
+            guard case let .externalDownload(received, sourceHostID, _)? = router.sheet else {
+                Issue.record("Expected a queued confirmation")
+                return
+            }
+            #expect(received == capture)
+            #expect(sourceHostID == source)
+        }
     }
 }

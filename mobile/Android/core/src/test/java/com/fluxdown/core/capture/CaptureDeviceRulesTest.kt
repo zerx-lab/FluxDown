@@ -3,6 +3,7 @@ package com.fluxdown.core.capture
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CaptureDeviceRulesTest {
@@ -24,6 +25,23 @@ class CaptureDeviceRulesTest {
             request.copy(url = "https://user:secret@host.test/a.zip"),
             request.copy(url = "https://host.test\\other/a.zip"),
         )) assertFalse(CaptureDeviceRules.canDispatch(protected))
+    }
+
+    @Test fun onlyMarkedAndUnambiguousLoneFallbackUserAgentAllowsRouting() {
+        val url = "https://host.test/a.zip"
+        val headers = """{"uSeR-aGeNt":"UA/1"}"""
+        val fallback = ExternalIntake.fromView(url, "UA/1", headersJson = headers, browserUserAgentFallback = true)!!
+        assertTrue(CaptureDeviceRules.canDispatch(fallback))
+        assertEquals(mapOf("uSeR-aGeNt" to "UA/1"), fallback.headers)
+        assertFalse(CaptureDeviceRules.canDispatch(fallback.copy(cookies = "sid=secret")))
+        assertFalse(CaptureDeviceRules.canDispatch(fallback.copy(referrer = "https://host.test/")))
+        assertFalse(CaptureDeviceRules.canDispatch(ExternalIntake.fromView(url, "UA/1", headersJson = headers)!!))
+        for (json in listOf(null, "{}", "{broken", """{"User-Agent":"UA/2"}""",
+            """{"User-Agent":"UA/1","Authorization":"secret"}""")) {
+            assertFalse(CaptureDeviceRules.canDispatch(
+                ExternalIntake.fromView(url, "UA/1", headersJson = json, browserUserAgentFallback = true)!!,
+            ))
+        }
     }
 
     @Test fun malformedOrUnsupportedEnvelopeContextIsNotReclassifiedAsPortable() {

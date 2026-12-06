@@ -94,6 +94,24 @@ export function inferCaptureTarget(
   return captures.find((capture) => capture.suggestedTarget && entries.some((entry) => entry.url === capture.url))?.suggestedTarget
 }
 
+/** Keep a selected device distinct from local even if its roster entry disappears. */
+export function resolveDownloadTarget(value: string, targets: readonly RemoteTarget[]) {
+  const remoteSelected = value !== LOCAL_TARGET
+  const target = remoteSelected ? resolveTargetValue(value, targets) : null
+  return { target, remoteSelected, targetUnavailable: remoteSelected && !target }
+}
+
+/** A pending snapshot is not the source of the draft's URL-to-transaction bindings. */
+export function findUnavailableCapture(
+  captures: readonly PendingCaptureDto[],
+  pending: readonly PendingCaptureDto[],
+  entries: readonly { url: string }[],
+): PendingCaptureDto | undefined {
+  return captures.find((capture) =>
+    !pending.some((item) => item.transactionId === capture.transactionId) &&
+    entries.some((entry) => entry.url === capture.url))
+}
+
 /** 下发路由：独立直连或挂接且直连在线 → 直连一次性投递；否则走云。 */
 export function dispatchRoute(target: RemoteTarget): { via: 'link'; fingerprint: string } | { via: 'cloud' } {
   if (target.linkFingerprint !== null && (target.kind === 'link' || target.linkOnline === true)) {

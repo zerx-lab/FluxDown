@@ -67,6 +67,8 @@ async function loadStats(): Promise<CancelStats> {
 async function applyAction(action: CaptureAction): Promise<void> {
   if (action.kind === "fallback") {
     await fallbackToBrowserDownload(action.capture.url, action.capture.filename, true);
+  } else if (action.kind === "notifyUncertain") {
+    notify(t("notify.deliveryUncertain"), t("notify.deliveryUncertainDetail"));
   } else if (action.kind === "recordReject") {
     const now = Date.now();
     const stats = pruneCancelStats(await loadStats(), now);
@@ -137,6 +139,7 @@ async function poll(): Promise<void> {
 export function trackCaptures(
   ids: string[],
   metas: { url: string; filename?: string; referrer?: string; pageHost?: string }[],
+  mode: "intercept" | "manual",
 ): void {
   if (ids.length === 0 || metas.length === 0) return;
   chain = chain.then(async () => {
@@ -150,6 +153,7 @@ export function trackCaptures(
         filename: meta.filename,
         host: meta.pageHost || hostOfUrl(meta.referrer) || hostOfUrl(meta.url),
         createdAt: now,
+        notifyOnly: mode === "manual",
       });
     });
     persistPending();
@@ -167,10 +171,9 @@ export function transactionIdsOf(data: unknown): string[] {
 /** 同步注册通知监听、接入 sender 的发送成功事件，并恢复未完成的跟踪。 */
 export function installCaptureTracker(): void {
   addSendObserver((input, outcome) => {
-    // 只跟踪拦截来源：手动发送后在桌面端取消不应触发回退或计入「排除此站」统计。
-    if (outcome.channel !== "local" || input.origin !== "intercept") return;
+    if (outcome.channel !== "local") return;
     const ids = transactionIdsOf(outcome.data);
-    trackCaptures(ids, [input]);
+    trackCaptures(ids, [input], input.origin === "intercept" ? "intercept" : "manual");
   });
 
   browser.notifications?.onButtonClicked?.addListener((notificationId, buttonIndex) => {

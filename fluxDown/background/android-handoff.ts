@@ -67,6 +67,7 @@ async function handOff(item: DownloadRequest | BatchDownloadItem): Promise<ApiRe
     cookies: item.cookies,
     referrer: item.referrer,
     headers: item.headers,
+    browserUserAgentFallback: item.browserUserAgentFallback,
   });
   if (!intentUrl) return { success: false, message: "android_scheme_unsupported" };
   return (await openIntent(intentUrl)) ? { success: true } : { success: false, message: "android_handoff_failed" };

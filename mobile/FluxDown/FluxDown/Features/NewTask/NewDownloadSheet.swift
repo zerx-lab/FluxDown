@@ -12,27 +12,65 @@ struct NewDownloadSheet: View {
     let prefill: String
 
     var capture: ExternalCapture? = nil
+    var sourceHostID: String? = nil
 
     @Environment(AppContainer.self) private var container
     @Environment(\.dismiss) private var dismiss
     @State private var draft: (hostID: String, form: NewDownloadForm)?
 
+    private var canInitializeDraft: Bool {
+        guard let sourceHostID else { return true }
+        return sourceHostID == container.host.id && container.store.state.connection != .connecting
+    }
+
     var body: some View {
         Group {
             if let draft {
                 NewDownloadContent(form: draft.form, hostID: draft.hostID, close: { dismiss() })
+            } else if let sourceHostID, sourceHostID != container.host.id {
+                sourceHostPrompt(sourceHostID)
             } else {
                 Color.clear
             }
         }
-        .task {
-            if draft == nil {
+        .task(id: canInitializeDraft) {
+            if draft == nil, canInitializeDraft {
                 container.supersedeHostRestore()
                 draft = (container.host.id, NewDownloadForm(prefill: prefill, state: container.store.state, capture: capture))
             }
         }
         // 关闭 Sheet 即取消进行中的清单预解析（在途 RPC 的晚到结果被忽略）。
         .onDisappear { draft?.form.cancelProbe() }
+    }
+
+    private func sourceHostPrompt(_ sourceHostID: String) -> some View {
+        let source = container.hosts.first { $0.id == sourceHostID }
+        let action: BannerAction? = source.flatMap { source in
+            container.isSwitching ? nil : BannerAction(title: L("mobileDispatchReturnToSourceHost")) {
+                Task {
+                    if case let .failure(error) = await container.switchHost(source, remember: false) {
+                        let paired = HostFlow.needsRepair(error, ref: source, container: container)
+                        container.toasts.show(text: L("mobileHostSwitchFailed", [
+                            "name": source.localizedName,
+                            "reason": HostFlow.errorText(error, paired: paired),
+                        ]), tone: .warning)
+                    }
+                }
+            }
+        }
+        return NavigationStack {
+            Form {
+                Banner(
+                    text: L(source == nil ? "mobileDispatchSourceHostMissing" : "mobileDownloadDraftHostChanged"),
+                    tone: .warning, slim: true, action: action
+                )
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L("close")) { dismiss() }
+                }
+            }
+        }
     }
 }
 
@@ -94,11 +132,11 @@ private struct NewDownloadContent: View {
                     linksSection(entries, remote: target != nil)
                     if form.captureUnreadableContext || form.captureBlocksRemote {
                         Banner(text: L("captureRoutingContextRequired"), tone: .warning, slim: true)
-                    } else if form.inferredCaptureTarget && target == nil {
+                    } else if form.requiresCaptureDestination && target == nil {
                         Banner(text: L("captureRoutingTargetUnavailable"), tone: .warning, slim: true)
                     }
                     if !entries.isEmpty { previewSection(entries) }
-                    if !targets.isEmpty || form.inferredCaptureTarget { targetSection(targets, selected: target) }
+                    if !targets.isEmpty || form.requiresCaptureDestination { targetSection(targets, selected: target) }
                     if let target {
                         remoteDestinationSection(entries, target: target)
                         dispatchStatusSection
@@ -372,7 +410,7 @@ private struct NewDownloadContent: View {
     private func targetSection(_ targets: [DispatchTarget], selected: DispatchTarget?) -> some View {
         Section {
             Picker(L("downloadTo"), selection: targetChoice(selected)) {
-                if form.inferredCaptureTarget && selected == nil {
+                if form.requiresCaptureDestination && selected == nil {
                     Text(L("captureRoutingTargetUnavailable")).tag("unavailable").disabled(true)
                 }
                 Text(hostTargetLabel).tag(Self.hostTargetTag)
@@ -422,13 +460,13 @@ private struct NewDownloadContent: View {
         }
     }
 
-    /// 所选目标消失（登出 / 解除配对）时读作当前主机。
+    /// A missing rule target must not be represented as an implicit current-host selection.
     private func targetChoice(_ selected: DispatchTarget?) -> Binding<String> {
         Binding(
-            get: { selected?.id ?? (form.inferredCaptureTarget ? "unavailable" : Self.hostTargetTag) },
+            get: { selected?.id ?? (form.requiresCaptureDestination ? "unavailable" : Self.hostTargetTag) },
             set: { value in
-                form.targetId = value == Self.hostTargetTag ? nil : value
-                form.captureTargetEdited = true
+                guard value != "unavailable" else { return }
+                form.chooseTarget(value == Self.hostTargetTag ? nil : value)
                 dispatchFailure = nil
             }
         )
@@ -704,7 +742,8 @@ private struct NewDownloadContent: View {
             : L("startDownload")
         let inferred = form.inferredCaptureTarget
         let canSubmit = !form.submitting && form.probe == nil && !entries.isEmpty
-            && (!inferred || (target != nil && entries.count == 1))
+            && (target != nil || !form.requiresCaptureDestination)
+            && (!inferred || entries.count == 1)
             && (target == nil || !form.captureBlocksRemote)
             && !form.captureUnreadableContext
         if let target {
@@ -790,7 +829,7 @@ private struct NewDownloadContent: View {
     private func reject() { FluxHaptic.error.play() }
 
     private func submit(startPaused: Bool, queueId: String) {
-        guard !form.captureUnreadableContext, !form.inferredCaptureTarget else {
+        guard !form.captureUnreadableContext, !form.requiresCaptureDestination else {
             reject()
             container.toasts.show(text: L(form.captureUnreadableContext ? "captureRoutingContextRequired" : "captureRoutingTargetUnavailable"), tone: .warning)
             return

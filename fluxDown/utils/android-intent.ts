@@ -25,6 +25,7 @@ export const ANDROID_EXTRA = {
   fileName: "com.fluxdown.extra.FILE_NAME",
   /** 完整请求头，JSON 对象（`{"名字":"值"}`）。 */
   headers: "com.fluxdown.extra.HEADERS",
+  browserUserAgentFallback: "com.fluxdown.extra.BROWSER_USER_AGENT_FALLBACK",
 } as const;
 
 export interface AndroidHandoffRequest {
@@ -33,6 +34,7 @@ export interface AndroidHandoffRequest {
   cookies?: string;
   referrer?: string;
   headers?: Record<string, string>;
+  browserUserAgentFallback?: true;
 }
 
 /** App 的 VIEW 过滤器接收的 scheme（ftp 等其余 scheme 没有过滤器，不能经 Intent 投递）。 */
@@ -79,5 +81,8 @@ export function buildAndroidIntentUrl(request: AndroidHandoffRequest): string | 
   const userAgent = findHeader(headers, "User-Agent");
   if (userAgent) parts.push(extra(ANDROID_EXTRA.userAgent, userAgent));
   if (Object.keys(headers).length > 0) parts.push(extra(ANDROID_EXTRA.headers, JSON.stringify(headers)));
+  if (request.browserUserAgentFallback && userAgent) {
+    parts.push(extra(ANDROID_EXTRA.browserUserAgentFallback, "1"));
+  }
   return `intent:${rest}#Intent;${parts.join(";")};end`;
 }

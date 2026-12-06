@@ -119,13 +119,9 @@ impl ClientCommand {
             | method::DAEMON_GROUP_CREATE
             | method::AGENT_CAPTURE_CREATE_GROUP
             | method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE => true,
-            method::AGENT_CAPTURE_RESOLVE => {
-                self.params
-                    .as_ref()
-                    .and_then(|params| params.get("accepted"))
-                    .and_then(Value::as_bool)
-                    == Some(true)
-            }
+            method::AGENT_CAPTURE_RESOLVE => self.params.as_ref().is_some_and(|params| {
+                params["accepted"].as_bool() == Some(true) && params["routeTarget"].is_null()
+            }),
             _ => false,
         }
     }

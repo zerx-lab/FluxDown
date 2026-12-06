@@ -3516,6 +3516,7 @@
   "captureDeviceRulesDesc": "Send matching filename extensions to other devices. Each rule is extension=cloud:device-id or extension=link:fingerprint; the first match wins.",
   "captureRoutingContextRequired": "This download needs request settings that cannot be sent to another device.",
   "captureRoutingTargetUnavailable": "The selected device is no longer available. Choose a destination to continue.",
+  "webDownloadCaptureUnavailable": "This browser capture is no longer pending. Remove its link to continue: {url}",
   "captureRoutingNotDelivered": "The download was not delivered. Try again or choose another destination.",
   "captureRoutingDeliveryUncertain": "Delivery could not be confirmed. Check the destination before trying again.",
   "downloadToTorrentLocalOnly": "Torrent files can't be sent to another device. Switch \"Download to\" back to start them here.",

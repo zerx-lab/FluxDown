@@ -97,9 +97,14 @@ final class NewDownloadForm {
     /// 进行中的清单预解析（N5）：非 nil 时禁用提交，关闭 Sheet 时取消。
     var probe: ManifestProbe?
     /// 「下载到」所选远端目标的 ``DispatchTarget/id``；nil = 当前主机。
-    var targetId: String?
+    private(set) var targetId: String?
     let capture: ExternalCapture?
-    var captureTargetEdited = false
+    private var captureTargetEdited = false
+
+    func chooseTarget(_ id: String?) {
+        targetId = id
+        captureTargetEdited = true
+    }
 
     var captureUnreadableContext: Bool {
         guard let capture, capture.requiresContextReview else { return false }
@@ -107,7 +112,11 @@ final class NewDownloadForm {
     }
 
     var inferredCaptureTarget: Bool {
-        guard !captureTargetEdited, let capture, targetId != nil, targetId == capture.targetId else { return false }
+        !captureTargetEdited && requiresCaptureDestination
+    }
+
+    var requiresCaptureDestination: Bool {
+        guard let capture, targetId != nil || (!captureTargetEdited && capture.requiresTargetChoice) else { return false }
         return entries.contains { $0.url == capture.link }
     }
 
@@ -240,10 +249,10 @@ final class NewDownloadForm {
             || !advanced.modified(single: true, singleHttp: true).isEmpty
     }
 
-    /// 当前选中的远端目标；目标已不在候选里（登出 / 解除配对）时回落到当前主机。
+    /// An unavailable inferred route stays unresolved until the user chooses a destination.
     func target(in targets: [DispatchTarget]) -> DispatchTarget? {
         guard let targetId else { return nil }
-        if !captureTargetEdited, let capture, targetId == capture.targetId, !inferredCaptureTarget { return nil }
+        if !captureTargetEdited, let capture, capture.requiresTargetChoice || !inferredCaptureTarget { return nil }
         return DeviceRules.resolveTarget(id: targetId, in: targets)
     }
 

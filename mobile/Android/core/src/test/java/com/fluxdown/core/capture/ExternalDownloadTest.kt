@@ -145,6 +145,26 @@ class ExternalDownloadTest {
         assertEquals(ordinary.url, SilentCapture.plan(ordinary, prefs)?.request?.url)
     }
 
+    @Test fun noncanonicalEnvelopesRemainLocalAndLegacyMetadataOnlyBlocksRouting() {
+        val url = "https://x.test/a.zip"
+        val query = "?url=${enc(url)}"
+        val prefs = state(mapOf(SilentCapture.SILENT_PREF to true))
+        val rules = "zip=link:desktop"
+        for (authorityAndPath in listOf("user@download", "download:80", "download/delete", "download//")) {
+            val captured = ExternalIntake.fromView("fluxdown://$authorityAndPath$query")!!
+            assertNull(CaptureDeviceRules.targetId(rules, captured))
+            assertFalse(CaptureDeviceRules.canDispatch(captured))
+            assertEquals(url, SilentCapture.plan(captured, prefs)?.request?.url)
+        }
+        val canonical = ExternalIntake.fromView("fluxdown://DOWNLOAD/$query")!!
+        assertEquals("link:desktop", CaptureDeviceRules.targetId(rules, canonical))
+        assertTrue(CaptureDeviceRules.canDispatch(canonical))
+        val metadata = ExternalIntake.fromView("fluxdown://download$query&source=browser&source=extension")!!
+        assertEquals("link:desktop", CaptureDeviceRules.targetId(rules, metadata))
+        assertFalse(CaptureDeviceRules.canDispatch(metadata))
+        assertEquals(url, SilentCapture.plan(metadata, prefs)?.request?.url)
+    }
+
     // ── 分享文本 ──
 
     @Test fun sharedTextExtractsFirstLink() {

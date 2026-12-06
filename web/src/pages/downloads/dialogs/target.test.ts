@@ -8,10 +8,12 @@ import {
   checkRemoteSaveDir,
   dispatchRoute,
   dispatchSequentially,
+  findUnavailableCapture,
   inferCaptureTarget,
   LOCAL_TARGET,
   linkDispatchParams,
   remoteDispatchParams,
+  resolveDownloadTarget,
   resolveTargetValue,
 } from './target'
 import { mergeDevices } from '../model/devices'
@@ -85,6 +87,33 @@ test('keeps the inferred destination when any retained capture still suggests it
   expect(inferCaptureTarget(undefined, [], [second])).toBeUndefined()
   expect(inferCaptureTarget(LOCAL_TARGET, [second], [second])).toBeUndefined()
   expect(inferCaptureTarget('cloud:other', [second], [second])).toBeUndefined()
+})
+
+test('a vanished explicit destination stays selected until the user switches to local', () => {
+  const targets = buildRemoteTargets([cloud({ deviceId: 'dev' })],
+    [link({ cloudDeviceId: 'dev' })], { cloud: true, local: true })
+  expect(resolveDownloadTarget('link:fp', targets)).toEqual({
+    target: targets[0], remoteSelected: true, targetUnavailable: false,
+  })
+  const remaining = buildRemoteTargets([cloud({ deviceId: 'dev' })], [], { cloud: true, local: true })
+  expect(resolveDownloadTarget('link:fp', remaining)).toEqual({
+    target: null, remoteSelected: true, targetUnavailable: true,
+  })
+  expect(resolveDownloadTarget(LOCAL_TARGET, remaining)).toEqual({
+    target: null, remoteSelected: false, targetUnavailable: false,
+  })
+})
+
+test('retry keeps the original capture identity even if the same URL is offered again', () => {
+  const original = capture({ suggestedTarget: 'cloud:dev' })
+  const replacement = { ...original, transactionId: 'replacement' }
+  const retry = [{ url: original.url }]
+  expect(findUnavailableCapture([original], [original], retry)).toBeUndefined()
+  expect(findUnavailableCapture([original], [], retry)).toBe(original)
+  expect(findUnavailableCapture([original], [replacement], retry)).toBe(original)
+  expect(inferCaptureTarget(undefined, [original], retry)).toBe('cloud:dev')
+  expect(findUnavailableCapture([original], [original, replacement], retry)).toBeUndefined()
+  expect(findUnavailableCapture([original], [replacement], [{ url: 'https://host.test/manual.zip' }])).toBeUndefined()
 })
 
 describe('远端保存目录校验', () => {

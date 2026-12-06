@@ -145,6 +145,21 @@ fn rpc_import_pause_failure_disconnect_and_resume_preserve_unsent_order() {
             .await
             .expect("pause failure reply");
             assert!(pause.await.expect("pause task").is_err());
+            // A capture routed to another device is not a local queued create.
+            let routed = tokio::spawn(port.execute(DownloadsCommand::CaptureResolve(Box::new(
+                fluxdown_protocol::CaptureResolveParams {
+                    transaction_id: "routed".to_owned(),
+                    accepted: true,
+                    failed: false,
+                    route_target: Some("cloud:phone".to_owned()),
+                    disable_category_route: true,
+                    request: None,
+                },
+            ))));
+            let routed_request = request(&mut peer, method::AGENT_CAPTURE_RESOLVE).await;
+            assert_eq!(routed_request["params"]["routeTarget"], "cloud:phone");
+            reply(&mut peer, &routed_request, json!({"accepted": true})).await;
+            assert!(routed.await.expect("remote capture resolve task").is_ok());
             assert_no_request(&mut peer).await;
             // A failed pause leaves the gate closed; successful ResumeAll reopens it.
             let resume = tokio::spawn(port.execute(DownloadsCommand::ResumeAll));

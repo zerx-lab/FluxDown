@@ -10,6 +10,7 @@ import { t } from "@/utils/i18n";
 import { candidateFilename, defaultCandidateVariant } from "@/utils/media-candidates";
 import type { BatchDownloadItem } from "@/utils/native-messaging";
 import { isAndroidPlatform } from "@/utils/platform";
+import { trackCaptures, transactionIdsOf } from "./capture-tracker";
 import { getCachedSettings } from "./settings-cache";
 import { notify, sleep } from "./notify";
 import { CANCELLED_SELECTION, createManualBatches } from "./manual-batches";
@@ -215,6 +216,9 @@ async function sendBatch(
   const response = await sendBatchDownloadRequest(batchItems, channel);
   const notifyOk = await shouldNotifyChannel(response.channel);
   if (response.success) {
+    if (response.channel === "local") {
+      trackCaptures(transactionIdsOf(response.data), items, "manual");
+    }
     await incrementStat("sent");
     maybeArmTaskPollForChannel(response.channel);
     if (notifyOk) {

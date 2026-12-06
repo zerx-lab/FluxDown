@@ -209,7 +209,7 @@ internal class NewDownloadState(
 
     fun remoteContextSupported(): Boolean = entries.all { entry ->
         external[entry.url]?.let { request ->
-            !request.hasUnusableRoutingContext &&
+            request.isCanonicalRoutingEnvelope && !request.hasUnusableRoutingContext &&
                 (request.routingTargetId == null || CaptureDeviceRules.canDispatch(request))
         } != false && (!hasInferredTarget || entry.url == inferredCapture?.first)
     }

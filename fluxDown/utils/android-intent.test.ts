@@ -57,6 +57,19 @@ describe("buildAndroidIntentUrl", () => {
   test("user agent extra is found case-insensitively", () => {
     const parsed = parseIntentUri(buildAndroidIntentUrl({ url: "https://h/x", headers: { "user-agent": "UA/1" } })!);
     expect(parsed.extras.get(ANDROID_EXTRA.userAgent)).toBe("UA/1");
+    expect(parsed.extras.has(ANDROID_EXTRA.browserUserAgentFallback)).toBe(false);
+  });
+
+  test("fallback marker preserves both legacy User-Agent representations", () => {
+    const headers = { "User-Agent": "UA/fallback" };
+    const parsed = parseIntentUri(buildAndroidIntentUrl({
+      url: "https://h/x",
+      headers,
+      browserUserAgentFallback: true,
+    })!);
+    expect(parsed.extras.get(ANDROID_EXTRA.browserUserAgentFallback)).toBe("1");
+    expect(parsed.extras.get(ANDROID_EXTRA.userAgent)).toBe("UA/fallback");
+    expect(JSON.parse(parsed.extras.get(ANDROID_EXTRA.headers)!)).toEqual(headers);
   });
 
   test("magnet and ed2k keep their scheme and escape '#'", () => {

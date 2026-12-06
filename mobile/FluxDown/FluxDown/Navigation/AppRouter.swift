@@ -47,7 +47,7 @@ nonisolated enum AppIntent: Hashable {
 nonisolated enum SheetRoute: Identifiable, Hashable {
     /// N1：`prefill` = 预填链接（粘贴 / 分享 / magnet:// 唤起）。
     case newDownload(prefill: String)
-    case externalDownload(ExternalCapture, UUID)
+    case externalDownload(ExternalCapture, sourceHostID: String, id: UUID)
     /// D9：全局活动面板。
     case activity
     /// V2：添加远程（`--server`）主机。
@@ -68,7 +68,7 @@ nonisolated enum SheetRoute: Identifiable, Hashable {
     var id: String {
         switch self {
         case let .newDownload(prefill): "new:\(prefill)"
-        case let .externalDownload(_, id): "external:\(id)"
+        case let .externalDownload(_, _, id): "external:\(id)"
         case .activity: "activity"
         case .addHost: "addHost"
         case let .moveToQueue(ids): "move:\(ids.joined(separator: ","))"
@@ -89,6 +89,7 @@ final class AppRouter {
     var downloadsPath: [DownloadsRoute] = []
     var settingsPath: [SettingsRoute] = []
     var sheet: SheetRoute?
+    private var externalDownloads: [SheetRoute] = []
     /// 正在显示底部工具栏 / 隐藏标签栏的页面登记的键；非空时壳层隐藏底部活动附件，避免盖住页面自己的底栏。
     var bottomAccessorySuppressors: Set<String> = []
     var isBottomAccessorySuppressed: Bool { !bottomAccessorySuppressors.isEmpty }
@@ -141,6 +142,17 @@ final class AppRouter {
     /// 打开「新建下载」：已有 Sheet 时先替换为新建（链接唤起优先）。
     func openNewDownload(prefill: String = "") {
         sheet = .newDownload(prefill: prefill)
+    }
+
+    func enqueueExternalDownload(_ capture: ExternalCapture, sourceHostID: String) {
+        externalDownloads.append(.externalDownload(capture, sourceHostID: sourceHostID, id: UUID()))
+    }
+
+    @discardableResult
+    func presentNextExternalDownload() -> Bool {
+        guard sheet == nil, !externalDownloads.isEmpty else { return false }
+        sheet = externalDownloads.removeFirst()
+        return true
     }
 
     /// 打开任务详情（全局搜索 / 通知 / 选择请求跳转）。

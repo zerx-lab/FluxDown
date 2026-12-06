@@ -12,6 +12,8 @@ export interface PendingCapture {
   filename?: string;
   host: string;
   createdAt: number;
+  /** 手动发送只跟踪投递不确定，不重放或记录取消。 */
+  notifyOnly?: boolean;
 }
 
 export type CaptureState = "pending" | "accepted" | "rejected" | "failed" | "uncertain" | "unknown";
@@ -30,6 +32,8 @@ export type CaptureAction =
   | { kind: "fallback"; capture: PendingCapture }
   /** 记录一次被拒。 */
   | { kind: "recordReject"; host: string }
+  /** 提醒用户检查任务，不重放可能已投递的下载。 */
+  | { kind: "notifyUncertain" }
   /** 询问是否对该站点不再接管。 */
   | { kind: "askExclude"; host: string };
 
@@ -51,7 +55,9 @@ export function pruneCancelStats(stats: CancelStats, now: number): CancelStats {
  * 根据最新状态决定动作，并给出仍需继续轮询的条目。
  * - rejected：记入被拒统计；`fallbackOnCancel` 为真则回退；达到阈值且无站点配置时询问；
  * - failed：`fallbackOnReject` 为真则回退；
+ * - uncertain：提示检查任务，不回退；
  * - accepted / unknown：移除；pending 或没有状态：保留；超过 30 min：丢弃。
+ * - 手动发送只提示 uncertain。
  */
 export function nextCaptureActions(
   pending: PendingCapture[],
@@ -75,6 +81,11 @@ export function nextCaptureActions(
       keep.push(capture);
       continue;
     }
+    if (state === "uncertain") {
+      actions.push({ kind: "notifyUncertain" });
+      continue;
+    }
+    if (capture.notifyOnly) continue;
     if (state === "rejected") {
       actions.push({ kind: "recordReject", host: capture.host });
       const count = (counts.get(capture.host) ?? 0) + 1;
@@ -92,7 +103,7 @@ export function nextCaptureActions(
     } else if (state === "failed") {
       if (settings.fallbackOnReject) actions.push({ kind: "fallback", capture });
     }
-    // accepted / unknown / uncertain：不再跟踪；不确定的投递绝不能触发浏览器重放。
+    // accepted / unknown：不再跟踪。
   }
   return { actions, keep };
 }

@@ -458,6 +458,57 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_rule_target_requires_explicit_destination_even_without_other_devices() {
+        with_download_view(|win| {
+            win.update(|view, window, cx| {
+                let mut pending = capture(URL, "", 0);
+                pending.save_dir = "/downloads".to_owned();
+                pending.routing_error = Some("captureRoutingTargetUnavailable".to_owned());
+                view.add_captures(vec![pending], window, cx);
+
+                assert!(!view.can_submit(cx));
+                assert!(view.render_target_picker(cx).is_some());
+                view.set_target(super::super::DispatchTarget::Local, window, cx);
+                assert!(view.can_submit(cx));
+            });
+        });
+    }
+
+    #[test]
+    fn removing_first_capture_keeps_the_matching_rule_target() {
+        with_download_view(|win| {
+            win.update(|view, window, cx| {
+                let second_url = "https://example.com/second.zip";
+                view.set_targets(
+                    vec![DeviceEntry {
+                        id: "phone".to_owned(),
+                        kind: DeviceKind::Cloud,
+                        link_fingerprint: None,
+                        link_online: None,
+                        label: "Phone".to_owned(),
+                        online: Some(true),
+                        default_save_dir: None,
+                        path_style: None,
+                    }],
+                    window,
+                    cx,
+                );
+                let mut first = capture(URL, "", 0);
+                first.suggested_target = Some("cloud:phone".to_owned());
+                let mut second = capture(second_url, "", 0);
+                second.transaction_id = "second".to_owned();
+                second.suggested_target.clone_from(&first.suggested_target);
+                view.add_captures(vec![first, second], window, cx);
+
+                view.urls.update(cx, |input, cx| input.set_value(second_url, window, cx));
+                view.refresh_entries(window, cx);
+                assert_eq!(view.target_entry().map(|entry| entry.id.as_str()), Some("phone"));
+                assert!(view.can_submit(cx));
+            });
+        });
+    }
+
+    #[test]
     fn inferred_capture_target_does_not_leak_to_replacement_links() {
         with_download_view(|win| {
             win.update(|view, window, cx| {

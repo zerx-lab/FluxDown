@@ -752,15 +752,22 @@ impl Run {
     fn record_command(
         &mut self,
         creates: bool,
+        remote: bool,
         routed_capture: Option<String>,
         result: Result<DownloadsResult, RpcErrorData>,
     ) {
-        if let Some(id) = routed_capture {
+        if remote {
             match &result {
                 Err(error) if error.reason == Some(ErrorReason::DispatchNotDelivered) => {
-                    self.refused_routed_captures.push(id);
+                    self.refused_routed_captures.extend(routed_capture);
                 }
-                Err(error) if is_uncertain(error) => self.delivery_uncertain = true,
+                Err(error)
+                    if error.reason == Some(ErrorReason::DispatchDeliveryUncertain)
+                        || (error.reason.is_none() && error.is_ambiguous_legacy_dispatch_failure())
+                        || (routed_capture.is_some() && is_uncertain(error)) =>
+                {
+                    self.delivery_uncertain = true;
+                }
                 Ok(DownloadsResult::Value(value)) if value["deliveryStatus"] == "uncertain" => {
                     self.delivery_uncertain = true;
                 }
@@ -1028,13 +1035,14 @@ where
         };
         let mut future = execute(command);
         match settle(&mut future, &cancel, &sleep).await {
-            Settled::Finished(result) => run.record_command(creates, routed_capture, result),
+            Settled::Finished(result) => run.record_command(creates, remote.is_some(), routed_capture, result),
             Settled::Cancelled(settled) => {
                 run.cancelled = true;
                 match settled {
-                    Some(result) => run.record_command(creates, routed_capture, result),
+                    Some(result) => run.record_command(creates, remote.is_some(), routed_capture, result),
                     None => {
                         run.not_submitted += 1;
+                        run.delivery_uncertain |= remote.is_some();
                         best_effort.extend(rejection);
                     }
                 }
@@ -1170,6 +1178,49 @@ mod tests {
             report.notice(&translator).message,
             translator.text("captureRoutingDeliveryUncertain"),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_remote_dispatch_distinguishes_uncertain_delivery_from_refusal()
+    -> Result<(), I18nError> {
+        let catalog = I18nCatalog::load_embedded()?;
+        let translator = catalog.translator("en");
+        let uncertain_notice = translator.text("captureRoutingDeliveryUncertain");
+        for (target, reason, uncertain) in [
+            (
+                DispatchTarget::Cloud("dev-b".to_owned()),
+                ErrorReason::DispatchDeliveryUncertain,
+                true,
+            ),
+            (
+                DispatchTarget::Paired("peer".to_owned()),
+                ErrorReason::DispatchDeliveryUncertain,
+                true,
+            ),
+            (
+                DispatchTarget::Cloud("dev-b".to_owned()),
+                ErrorReason::DispatchNotDelivered,
+                false,
+            ),
+        ] {
+            let report = block_on(run_submission(
+                NewDownloadSubmission::Remote(remote(target, &["https://a/file.zip"], None)),
+                |command| Box::pin(async move {
+                    match command {
+                        DownloadsCommand::RemoteDispatch(_) | DownloadsCommand::LinkDispatch(_) => {
+                            Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
+                                .with_reason(reason))
+                            }
+                            _ => Ok(DownloadsResult::Unit),
+                    }
+                }),
+                hooks(),
+            ));
+            let notice = report.notice(&translator);
+            assert!(!notice.ok);
+            assert_eq!(notice.message == uncertain_notice, uncertain);
+        }
         Ok(())
     }
 

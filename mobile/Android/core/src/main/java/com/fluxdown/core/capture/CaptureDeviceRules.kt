@@ -18,7 +18,9 @@ object CaptureDeviceRules {
     }?.lowercase()
 
     fun targetId(wire: String, download: ExternalDownload): String? {
-        if (!download.saveDir.isNullOrBlank() || authority(download.url) == null || wire.isBlank()) return null
+        if (!download.isCanonicalRoutingEnvelope || !download.saveDir.isNullOrBlank() ||
+            authority(download.url) == null || wire.isBlank()
+        ) return null
         val name = download.fileName.trim().ifEmpty {
             UrlText.percentDecode(UrlText.lastPathSegment(download.url) ?: return null)
         }
@@ -37,8 +39,11 @@ object CaptureDeviceRules {
     }
 
     fun canDispatch(download: ExternalDownload): Boolean =
+        download.isCanonicalRoutingEnvelope && !download.hasUnrecognizedRoutingMetadata &&
         authority(download.url)?.none { it == '@' || it == '\\' || it.isWhitespace() || it.isISOControl() } == true &&
-            download.cookies.isBlank() && download.referrer.isBlank() && download.headers.isEmpty() &&
+            download.cookies.isBlank() && download.referrer.isBlank() &&
+            (download.headers.isEmpty() || (download.browserUserAgentFallback &&
+                download.headers.keys.singleOrNull()?.equals("User-Agent", ignoreCase = true) == true)) &&
             !download.hasUnusableRoutingContext && download.saveDir.isNullOrBlank()
 
     fun target(id: String, state: HostState): DispatchTarget? {

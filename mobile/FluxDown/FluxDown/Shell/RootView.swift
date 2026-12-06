@@ -19,6 +19,7 @@ struct RootView: View {
     @State private var previousTab: AppTab = .downloads
     /// 最近一次呈现的 Sheet（`onDismiss` 时判断是否为被划走的选择请求）。
     @State private var presented: SheetRoute?
+    @State private var waitingCaptures: [(capture: ExternalCapture, sourceHostID: String)] = []
 
     var body: some View {
         if let actions {
@@ -53,8 +54,10 @@ struct RootView: View {
                     previousTab = new
                 }
             }
-            .onChange(of: state.selections.presentable.map(\.requestId), initial: true) { presentNextSelection() }
-            .onChange(of: router.sheet == nil) { presentNextSelection() }
+            .onChange(of: state.selections.presentable.map(\.requestId), initial: true) { presentNextSheet() }
+            .onChange(of: router.sheet == nil) { presentNextSheet() }
+            .onChange(of: state.connection) { routeWaitingCaptures() }
+            .onChange(of: container.host.id) { routeWaitingCaptures() }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { container.rescanOnForeground() }
             }
@@ -104,7 +107,8 @@ struct RootView: View {
     private func sheetContent(_ route: SheetRoute) -> some View {
         switch route {
         case let .newDownload(prefill): NewDownloadSheet(prefill: prefill)
-        case let .externalDownload(capture, _): NewDownloadSheet(prefill: capture.link, capture: capture)
+        case let .externalDownload(capture, sourceHostID, _):
+            NewDownloadSheet(prefill: capture.link, capture: capture, sourceHostID: sourceHostID)
         case .activity: ActivitySheet()
         case .addHost: AddHostSheet()
         case let .moveToQueue(ids): MoveToQueueSheet(taskIds: ids)
@@ -122,9 +126,9 @@ struct RootView: View {
     }
 
     /// 选择请求（X1–X3）排队：无其他 Sheet 时呈现第一个未被用户划走、且本构建可处理的请求。
-    private func presentNextSelection() {
+    private func presentNextSheet() {
         let router = container.router
-        guard router.sheet == nil else { return }
+        guard presented == nil, router.sheet == nil, !router.presentNextExternalDownload() else { return }
         let pending = container.store.state.selections.presentable
         router.dismissedSelections.formIntersection(pending.map(\.requestId))
         if let next = pending.first(where: { !router.dismissedSelections.contains($0.requestId) }) {
@@ -134,7 +138,10 @@ struct RootView: View {
 
     /// 选择请求 Sheet 被划走而主机仍在等待：不再自动弹出（下载页横幅可重新打开；到期按默认处理）。
     private func sheetDismissed() {
-        defer { presented = nil }
+        defer {
+            presented = nil
+            presentNextSheet()
+        }
         let pending = container.store.state.selections
         switch presented {
         case let .selection(requestId)?:
@@ -161,51 +168,78 @@ struct RootView: View {
             #endif
             return
         }
-        guard var capture = ExternalCapture(url) else {
+        guard let capture = ExternalCapture(url) else {
             FluxHaptic.warning.play()
             container.toasts.show(text: L("captureRoutingContextRequired"), tone: .warning)
             return
         }
+        // Pin the source before waiting, and don't let background host restoration supersede it.
+        container.supersedeHostRestore()
+        container.router.tab = .downloads
+        waitingCaptures.append((capture, container.host.id))
+        routeWaitingCaptures()
+    }
+
+    private func routeWaitingCaptures() {
+        guard !waitingCaptures.isEmpty else { return }
+        let sourceHostID = container.host.id
         let state = container.store.state
+        let waiting = waitingCaptures
+        waitingCaptures.removeAll()
+        for item in waiting {
+            switch CaptureRoutingSource(sourceHostID: item.sourceHostID, currentHostID: sourceHostID, state: state) {
+            case .waiting:
+                waitingCaptures.append(item)
+            case .unavailable:
+                var confirmation = item.capture
+                confirmation.requiresTargetChoice = true
+                enqueueConfirmation(confirmation, sourceHostID: item.sourceHostID)
+            case let .snapshot(sourceState):
+                let session = container.session
+                Task {
+                    let sameSession = container.host.id == item.sourceHostID && container.session === session
+                    let current = container.store.state
+                    let canSend = sameSession && !container.isSwitching && current.connection == .live
+                    await route(item.capture, sourceHostID: item.sourceHostID,
+                                state: canSend ? current : sourceState, canSend: canSend, agent: AgentAPI(session: session))
+                }
+            }
+        }
+    }
+
+    private func route(_ incoming: ExternalCapture, sourceHostID: String, state: HostState,
+                       canSend: Bool, agent: AgentAPI) async {
+        var capture = incoming
         let prefs = state.preferences
         let rule = capture.route(prefs.string(ExternalCapture.preferenceKey, default: ""))
-        let target: DispatchTarget? = rule.flatMap {
-            guard capture.portable, state.connection == .live else { return nil }
+        let target: DispatchTarget? = rule.flatMap { id in
+            guard state.connection == .live, capture.portable else { return nil }
             let targets = DeviceRules.dispatchTargets(
                 cloud: state.cloudDevices,
                 link: state.linkDevices,
-                cloudPresenceKnown: CloudPresence.isKnown(AgentSections().connection(state), localReady: true),
+                cloudPresenceKnown: CloudPresence.isKnown(container.accountSections.connection(state), localReady: true),
                 localReady: true
             )
-            return DeviceRules.resolveTarget(id: $0, in: targets)
+            return DeviceRules.resolveTarget(id: id, in: targets)
         }
-        container.router.tab = .downloads
-        if let target, capture.autoStart != false, prefs.bool("download.silent_download", default: false) {
-            let hostID = container.host.id
-            let agent = container.agent
+        capture.applyRule(rule, target: target)
+        if canSend, let target = capture.automaticTarget(target, silent: prefs.bool("download.silent_download", default: false)) {
             let item = DispatchItem(entry: UrlEntry(url: capture.link),
                                     fileName: capture.fileName.isEmpty ? nil : capture.fileName)
-            Task {
-                guard container.host.id == hostID, container.store.state.connection == .live else { return }
-                let summary = await Dispatcher.run([item], to: target, saveDir: nil, agent: agent)
-                if summary.failures > 0, container.host.id == hostID {
-                    var confirmation = capture
-                    confirmation.targetId = rule
-                    container.router.sheet = .externalDownload(confirmation, UUID())
-                    return
-                }
-                if summary.uncertain > 0 || summary.failures > 0 {
-                    container.toasts.show(text: L("captureRoutingDeliveryUncertain"), tone: .warning)
-                }
+            let summary = await Dispatcher.run([item], to: target, saveDir: nil, agent: agent)
+            if summary.uncertain > 0 {
+                container.toasts.show(text: L("captureRoutingDeliveryUncertain"), tone: .warning)
+            } else if summary.failures > 0 {
+                enqueueConfirmation(capture, sourceHostID: sourceHostID)
             }
-            return
-        }
-        capture.targetId = target == nil ? nil : rule
-        if let confirmation = capture.confirmationPayload(ruleMatched: rule != nil) {
-            container.router.sheet = .externalDownload(confirmation, UUID())
         } else {
-            container.router.openNewDownload(prefill: capture.link)
+            enqueueConfirmation(capture.confirmationPayload(ruleMatched: rule != nil), sourceHostID: sourceHostID)
         }
+    }
+
+    private func enqueueConfirmation(_ capture: ExternalCapture, sourceHostID: String) {
+        container.router.enqueueExternalDownload(capture, sourceHostID: sourceHostID)
+        presentNextSheet()
     }
 }
 

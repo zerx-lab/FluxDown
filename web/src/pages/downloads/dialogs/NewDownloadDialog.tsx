@@ -49,7 +49,7 @@ import {
   saveDirChoices,
 } from '../../../lib/saveDirHistory'
 import { accountErrorKey } from '../../settings/sections/account/errorText'
-import { buildRemoteTargets, captureAllowsRemote, captureGroup, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, inferCaptureTarget, isDispatchDeliveryUncertain, LOCAL_TARGET, linkDispatchParams, pathExample, remoteDispatchParams, resolveTargetValue } from './target'
+import { buildRemoteTargets, captureAllowsRemote, captureGroup, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, findUnavailableCapture, inferCaptureTarget, isDispatchDeliveryUncertain, LOCAL_TARGET, linkDispatchParams, pathExample, remoteDispatchParams, resolveDownloadTarget } from './target'
 import type { RemoteTarget } from './target'
 import { queueLabel } from './utils'
 
@@ -159,7 +159,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const entries = parsed.entries
   const inferredTarget = inferCaptureTarget(chosenTarget, captures, entries)
   const targetValue = chosenTarget ?? inferredTarget ?? LOCAL_TARGET
-  const target = resolveTargetValue(targetValue, remoteTargets)
+  const { target, remoteSelected, targetUnavailable } = resolveDownloadTarget(targetValue, remoteTargets)
 
   // aria2c 命令带出的 Cookie / UA / 请求头回填到高级字段（规则同桌面端，见 `aria2c.ts`）：
   // 与上次处理的 hints 相同则不处理；用户编辑过的字段 / 行不再覆盖。
@@ -207,10 +207,11 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const allMagnet = count > 0 && entries.every((entry) => isMagnetUrl(entry.url))
   const busy = phase !== 'idle' || busyFiles
   const remoteDirCheck = target ? checkRemoteSaveDir(remoteSaveDir, target.pathStyle) : 'ok'
-  const routingBlocked = Boolean(inferredTarget && (!target || entries.some((entry) => {
+  const unavailableCapture = findUnavailableCapture(captures, pendingCaptures, entries)
+  const routingBlocked = targetUnavailable || Boolean(inferredTarget && target && entries.some((entry) => {
     const capture = captures.find((item) => item.url === entry.url)
     return !capture || !captureAllowsRemote(capture, target, remoteTargets)
-  })))
+  }))
   const remoteContextBlocked = Boolean(target && captures.some((capture) =>
     entries.some((entry) => entry.url === capture.url) && !captureAllowsRemote(capture, target, remoteTargets, targetEdited)))
   const hasRoutedCapture = captures.some((capture) =>
@@ -219,12 +220,12 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     (cookie.trim() || referrer.trim() || userAgent.trim() || httpUser || httpPassword ||
       saveSiteAuth || ignoreTls || checksum.trim() || proxyChoice !== 'follow' ||
       headers.some((row) => row.key.trim()) || entries.some((entry) => entry.checksum)))
-  const canSubmit = !routedFormContext && !routingBlocked && !remoteContextBlocked && !busy && !parsed.rangeLimitExceeded && count > 0 && (target ? remoteDirCheck === 'ok' : saveDir.trim() !== '')
+  const canSubmit = !unavailableCapture && !routedFormContext && !routingBlocked && !remoteContextBlocked && !busy && !parsed.rangeLimitExceeded && count > 0 && (target ? remoteDirCheck === 'ok' : saveDir.trim() !== '')
 
   const firstEntry = entries[0]
   const captureFileName = firstEntry ? captures.find((capture) => capture.url === firstEntry.url)?.fileName.trim() ?? '' : ''
   const explicitFileName = firstEntry?.fileName.trim() || captureFileName
-  const probeUrl = localReady && !target && !inferredTarget && count === 1 && !explicitFileName && isHttpUrl(firstEntry.url) ? firstEntry.url : ''
+  const probeUrl = localReady && !remoteSelected && !unavailableCapture && count === 1 && !explicitFileName && isHttpUrl(firstEntry.url) ? firstEntry.url : ''
   const [fileProbe, setFileProbe] = useState<{ url: string; fileName: string } | null>(null)
   useEffect(() => {
     if (!probeUrl) return
@@ -244,7 +245,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
 
   // Task matches take precedence, using the complete host table rather than the visible download rows.
   const tasksLoading = useTasksLoading()
-  const duplicateUrl = localReady && !target && !tasksLoading ? entries[0]?.url : undefined
+  const duplicateUrl = localReady && !remoteSelected && !tasksLoading ? entries[0]?.url : undefined
   const duplicateTaskName = useDaemon((daemon) => {
     if (duplicateUrl === undefined) return null
     const task = daemon.tasks.find((item) => item.url === duplicateUrl || item.originUrl === duplicateUrl)
@@ -296,7 +297,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const lastWrittenDir = useRef<string | null>(null)
   /** 用户直接编辑/浏览选择后明确优先于自动路由，包括目录恰为默认或分类目录。 */
   const saveDirManuallyChosen = useRef(false)
-  const categoryShown = !target
+  const categoryShown = !remoteSelected
   const predictedUrl = entries[0]?.url ?? ''
   useEffect(() => {
     if (!categoryShown || categoryModeInitialized.current) return
@@ -350,8 +351,10 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   textRef.current = text
 
   useEffect(() => {
+    if (busy) return
     const fresh = captureGroup(
-      pendingCaptures.filter((capture) => !capturesShown.has(capture.transactionId)),
+      pendingCaptures.filter((capture) => !capturesShown.has(capture.transactionId) &&
+        !capturesRef.current.some((bound) => bound.url === capture.url)),
       capturesRef.current,
       textRef.current.trim() === '',
     )
@@ -379,12 +382,8 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       })
       setCaptures((prev) => [...prev, ...fresh])
     }
-    // 只保留 agent 仍在等待确认的捕获（其余已在别处处理 / agent 重启丢失）；对应链接行保留为普通链接。
-    setCaptures((prev) => {
-      const kept = prev.filter((capture) => pendingCaptures.some((pending) => pending.transactionId === capture.transactionId))
-      return kept.length === prev.length ? prev : kept
-    })
-  }, [pendingCaptures, categoryRoute, context.saveDir])
+    // Keep bindings for vanished transactions: their lines must never become ordinary URLs.
+  }, [pendingCaptures, categoryRoute, context.saveDir, busy])
 
   // 关闭 / 取消时，仍未确认的捕获一并忽略（agent 不留悬挂事务）。
   useEffect(
@@ -415,13 +414,13 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         pendingTorrentInjections.current.push(injection.torrentFiles)
       }
     }
-    if (parsed.rangeLimitExceeded || target !== null || busy) return
+    if (parsed.rangeLimitExceeded || remoteSelected || busy) return
     const pending = pendingTorrentInjections.current
     pendingTorrentInjections.current = []
     for (const files of pending) {
       void submitTorrentFiles(files, { saveDir: saveDir.trim(), queueId: context.queueId })
     }
-  }, [session.injections, saveDir, context.queueId, parsed.rangeLimitExceeded, target, busy])
+  }, [session.injections, saveDir, context.queueId, parsed.rangeLimitExceeded, remoteSelected, busy])
 
   // ── 站点凭据自动回填 ──
   const authDirty = useRef(false)
@@ -429,7 +428,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const usesBrowserAuth =
     count === 1 && captures.some((capture) => capture.url === entries[0].url && capture.headerNames.some((name) => name.toLowerCase() === 'authorization'))
   const siteTarget = count === 1 && isHttpUrl(entries[0].url) && !usesBrowserAuth &&
-    !inferredTarget && !(target && hasRoutedCapture) ? entries[0].url : null
+    !remoteSelected && !unavailableCapture ? entries[0].url : null
 
   useEffect(() => {
     if (authDirty.current) return
@@ -564,7 +563,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     setProgress({ total: entries.length, done: 0, failed: 0, retry: null })
     const summary = await dispatchSequentially(entries, async (entry) => {
       const input = { url: entry.url, fileName: rename || entry.fileName }
-      const capture = capturesRef.current.find((item) => item.url === entry.url)
+      const capture = captures.find((item) => item.url === entry.url)
       if (capture && !captureAllowsRemote(capture, remote, remoteTargets, targetEdited)) {
         throw new Error('The capture requires local confirmation')
       }
@@ -583,6 +582,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         return 'deliveryStatus' in receipt ? receipt.deliveryStatus : undefined
       }
       if (inferredTarget && !capture) throw new Error('Choose a target for the added links')
+      if (capture && !rpcStore.peek().snapshot?.pendingCaptures.some((item) => item.transactionId === capture.transactionId)) {
+        throw new RpcError({ code: -32000, message: '', data: { code: 'notFound', retryable: false } })
+      }
       await (route.via === 'cloud'
         ? rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir))
         : rpc.agent.link.dispatch(linkDispatchParams(route.fingerprint, input, remoteSaveDir)))
@@ -774,7 +776,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const pickTorrents = async (event: ChangeEvent<HTMLInputElement>) => {
     const files = [...(event.target.files ?? [])].filter(isTorrentFile)
     event.target.value = ''
-    if (files.length === 0 || parsed.rangeLimitExceeded) return
+    if (files.length === 0 || parsed.rangeLimitExceeded || remoteSelected) return
     setBusyFiles(true)
     try {
       const created = await submitTorrentFiles(files, { saveDir: saveDir.trim(), queueId: context.queueId })
@@ -875,7 +877,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               toast.key('torrentDropBusy', 'warning')
               return
             }
-            if (target !== null) {
+            if (remoteSelected) {
               toast.key('downloadToTorrentLocalOnly', 'warning')
               return
             }
@@ -931,12 +933,12 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               <Button variant="outline" className="mobile:hidden" disabled={phase === 'submitting'} onClick={closeNewDownload}>
                 {t('cancel')}
               </Button>
-              {target ? (
+              {remoteSelected ? (
                 <Button variant="primary" disabled={!canSubmit} loading={phase === 'submitting'} onClick={() => void submit(false)}>
                   {startLabel}
                 </Button>
               ) : null}
-              {target ? null : <SplitButton
+              {remoteSelected ? null : <SplitButton
                 label={t('downloadLater')}
                 tooltip={laterQueue ? t('laterIntoQueueTooltip', { name: queueLabel(t, laterQueue) }) : undefined}
                 disabled={!canSubmit}
@@ -945,7 +947,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                 menuLabel={t('downloadLater')}
                 onClick={() => void submit(true)}
               />}
-              {target ? null : <SplitButton
+              {remoteSelected ? null : <SplitButton
                 variant="primary"
                 label={startLabel}
                 tooltip={startQueue ? t('startIntoQueueTooltip', { name: queueLabel(t, startQueue) }) : undefined}
@@ -964,6 +966,11 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
           {routingBlocked || remoteContextBlocked || routedFormContext ? (
             <p role="status" className="text-sm text-amber-600">
               {t(remoteContextBlocked || routedFormContext ? 'captureRoutingContextRequired' : 'captureRoutingTargetUnavailable')}
+            </p>
+          ) : null}
+          {!busy && unavailableCapture ? (
+            <p role="status" className="break-all text-sm text-amber-600">
+              {t('webDownloadCaptureUnavailable', { url: unavailableCapture.url })}
             </p>
           ) : null}
           {/* 链接 */}
@@ -1025,13 +1032,13 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
             ))}
             {failureOverflow > 0 ? <FieldHint>… +{failureOverflow.toLocaleString()}</FieldHint> : null}
             <div className="flex flex-wrap gap-2">
-              <Button variant="ghost" icon={FolderOpen} disabled={busy || parsed.rangeLimitExceeded || target !== null} onClick={() => torrentInput.current?.click()}>
+              <Button variant="ghost" icon={FolderOpen} disabled={busy || parsed.rangeLimitExceeded || remoteSelected} onClick={() => torrentInput.current?.click()}>
                 {t('openTorrentFile')}
               </Button>
               <Button
                 variant="ghost"
                 icon={Sprout}
-                disabled={busy || target !== null}
+                disabled={busy || remoteSelected}
                 onClick={() => {
                   closeNewDownload()
                   openSeedLocal()
@@ -1048,7 +1055,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
           </div>
 
           {/* 下载到：本服务器 / 云账号其他设备 / 已配对设备 */}
-          {remoteTargets.length > 0 || inferredTarget !== undefined ? (
+          {remoteTargets.length > 0 || remoteSelected ? (
             <FormField
               label={t('downloadTo')}
               htmlFor="new-download-target"
@@ -1058,9 +1065,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
             >
               <Select
                 id="new-download-target"
-                value={target?.value ?? inferredTarget ?? LOCAL_TARGET}
+                value={target?.value ?? targetValue}
                 options={[
-                  ...(!target && inferredTarget ? [{ value: inferredTarget, label: t('captureRoutingTargetUnavailable') }] : []),
+                  ...(targetUnavailable ? [{ value: targetValue, label: t('captureRoutingTargetUnavailable') }] : []),
                   { value: LOCAL_TARGET, label: t('webDownloadToServer') },
                   ...remoteTargets.map((item) => ({
                     value: item.value,
@@ -1099,7 +1106,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                 }
               />
             </FormField>
-          ) : (
+          ) : !remoteSelected ? (
             <FormField label={t('saveDir')} htmlFor="new-download-save-dir">
               <InputWithAction
                 input={
@@ -1124,7 +1131,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                 }
               />
             </FormField>
-          )}
+          ) : null}
 
           {/* 文件名：独占一行（与保存目录同宽），批量隐藏 */}
           {!batch ? (

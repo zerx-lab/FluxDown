@@ -423,9 +423,9 @@ pub struct NewDownloadView {
     headers: Vec<HeaderRow>,
     header_seq: usize,
     picking: bool,
-    /// 「下载到」当前目标；非本机时必然存在于 `context.targets`（设备消失即回退本机）。
+    /// 「下载到」当前目标；规则建议的设备暂不可用时仍保留该目标。
     target: DispatchTarget,
-    inferred_capture_target: Option<(String, DispatchTarget, DispatchTarget)>,
+    inferred_capture_target: Option<(DispatchTarget, DispatchTarget)>,
     target_edited: bool,
     /// 下载方式选了云端离线下载（此时 `target` 保留设备选择，切回直接下载时沿用）。
     offline: bool,
@@ -773,10 +773,12 @@ impl NewDownloadView {
         self.entries = parsed.entries;
         self.ranges = parsed.ranges;
         if self.routed_remote.is_none()
-            && let Some((id, _, previous)) = &self.inferred_capture_target
-            && !self.captures.iter().any(|capture| {
-                capture.transaction_id == *id
-                    && self.entries.iter().any(|entry| entry.url == capture.url)
+            && let Some((inferred, previous)) = &self.inferred_capture_target
+            && !self.entries.iter().any(|entry| {
+                self.capture_for(&entry.url)
+                    .and_then(|capture| capture.suggested_target.as_deref())
+                    .and_then(DispatchTarget::from_pref)
+                    .as_ref() == Some(inferred)
             })
         {
             self.target = previous.clone();
@@ -818,9 +820,9 @@ impl NewDownloadView {
             && let Some(target) = DispatchTarget::from_pref(raw_target)
         {
             let previous = self.inferred_capture_target.take()
-                .map_or_else(|| self.target.clone(), |(_, _, previous)| previous);
+                .map_or_else(|| self.target.clone(), |(_, previous)| previous);
             self.target = resolve_target(target.clone(), &self.context.targets).unwrap_or_else(|| target.clone());
-            self.inferred_capture_target = Some((first.transaction_id.clone(), target, previous));
+            self.inferred_capture_target = Some((target, previous));
             self.refresh_remote_placeholder(window, cx);
         }
         if current.trim().is_empty()
@@ -909,6 +911,19 @@ impl NewDownloadView {
         self.entries
             .iter()
             .any(|entry| self.capture_for(&entry.url).is_some_and(routed_capture))
+    }
+
+    fn needs_capture_target_override(&self) -> bool {
+        !self.target_edited && self.entries.iter().any(|entry| {
+            self.capture_for(&entry.url).is_some_and(|capture| {
+                capture.routing_error.as_deref() == Some("captureRoutingTargetUnavailable")
+                    || capture.suggested_target.as_deref().is_some_and(|raw| {
+                        DispatchTarget::from_pref(raw)
+                            .and_then(|target| resolve_target(target, &self.context.targets))
+                            .is_none()
+                    })
+            })
+        })
     }
 
     /// 「来源页」框只有这一份回填记录：aria2c 命令带 `--referer` / `Referer` 头时用命令的值，
@@ -1107,6 +1122,7 @@ impl NewDownloadView {
             || self.manifest.is_some()
             || self.entries.is_empty()
             || self.ranges.limit_exceeded
+            || self.needs_capture_target_override()
         {
             return false;
         }
@@ -1131,7 +1147,7 @@ impl NewDownloadView {
         {
             return false;
         }
-        if let Some((_, inferred, _)) = &self.inferred_capture_target {
+        if let Some((inferred, _)) = &self.inferred_capture_target {
             let raw = inferred.to_pref();
             if self.target_entry().is_none() || self.entries.iter().any(|entry| {
                 self.capture_for(&entry.url).and_then(|capture| capture.suggested_target.as_deref())
@@ -1224,7 +1240,7 @@ impl NewDownloadView {
             return;
         }
         self.context.targets = targets;
-        if let Some((_, inferred, _)) = &self.inferred_capture_target {
+        if let Some((inferred, _)) = &self.inferred_capture_target {
             self.target = resolve_target(inferred.clone(), &self.context.targets)
                 .unwrap_or_else(|| inferred.clone());
         } else if self.target != DispatchTarget::Local
@@ -1806,17 +1822,6 @@ impl NewDownloadView {
             !attempt.capture_ids.contains(&capture.transaction_id)
                 || refused.contains(&capture.transaction_id)
         });
-        if let Some((id, inferred, _)) = &mut self.inferred_capture_target
-            && !self.captures.iter().any(|capture| capture.transaction_id == *id)
-        {
-            let target = inferred.to_pref();
-            if let Some(capture) = self.captures.iter().find(|capture| {
-                capture.suggested_target.as_deref() == Some(target.as_str())
-                    && self.entries.iter().any(|entry| entry.url == capture.url)
-            }) {
-                id.clone_from(&capture.transaction_id);
-            }
-        }
         let keep_entry = |entry: &UrlEntry| {
             !attempt.urls.contains(&entry.url)
                 || self.captures.iter().any(|capture| capture.url == entry.url)
@@ -2307,7 +2312,10 @@ impl NewDownloadView {
     /// 「下载到」目标选择（页脚左侧）：本机 / 云设备 / 已配对设备；没有其他设备或选了云端离线
     /// 下载时不显示。
     fn render_target_picker(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.offline || (self.context.targets.is_empty() && self.target == DispatchTarget::Local) {
+        let needs_override = self.needs_capture_target_override();
+        if self.offline
+            || (self.context.targets.is_empty() && self.target == DispatchTarget::Local && !needs_override)
+        {
             return None;
         }
         let mut options = vec![(
@@ -2322,9 +2330,11 @@ impl NewDownloadView {
                 .map(|entry| (entry.target(), self.target_label(entry), false)),
         );
         let (icon, label) = match self.target_entry() {
-            None if self.target != DispatchTarget::Local => (
+            entry if needs_override || (entry.is_none() && self.target != DispatchTarget::Local) => (
                 FluxIcon::HardDrive,
-                SharedString::from(self.translator.read(cx).text("captureRoutingTargetUnavailable").to_owned()),
+                SharedString::from(
+                    self.translator.read(cx).text("captureRoutingTargetUnavailable").to_owned(),
+                ),
             ),
             None => (FluxIcon::HardDrive, self.strings.this_device.clone()),
             Some(entry) => (

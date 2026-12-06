@@ -1,4 +1,28 @@
 import Foundation
+import FluxDomain
+
+nonisolated enum CaptureRoutingSource {
+    case waiting
+    case unavailable
+    case snapshot(HostState)
+
+    init(sourceHostID: String, currentHostID: String, state: HostState) {
+        guard sourceHostID == currentHostID else {
+            self = .unavailable
+            return
+        }
+        switch state.connection {
+        case .connecting:
+            self = .waiting
+        case .stale where state.info == nil:
+            self = .waiting
+        case .failed where state.info == nil:
+            self = .unavailable
+        default:
+            self = .snapshot(state)
+        }
+    }
+}
 
 nonisolated struct ExternalCapture: Hashable {
     static let preferenceKey = "download.capture_device_rules"
@@ -13,6 +37,7 @@ nonisolated struct ExternalCapture: Hashable {
     private(set) var unsupported = false
     private var hasUnrecognizedFields = false
     var targetId: String?
+    var requiresTargetChoice = false
 
     init?(_ url: URL) {
         guard url.scheme?.lowercased() == "fluxdown" else {
@@ -60,12 +85,22 @@ nonisolated struct ExternalCapture: Hashable {
 
     var requiresContextReview: Bool { unsupported || hasUnrecognizedFields }
 
-    func confirmationPayload(ruleMatched: Bool) -> ExternalCapture? {
+    /// An offline cloud device can receive queued work; an unknown or offline direct peer cannot be auto-selected.
+    func automaticTarget(_ target: DispatchTarget?, silent: Bool) -> DispatchTarget? {
+        guard portable, silent, autoStart != false, let target, let online = target.online,
+              online || !target.routesViaLink else { return nil }
+        return target
+    }
+
+    mutating func applyRule(_ rule: String?, target: DispatchTarget?) {
+        targetId = rule
+        requiresTargetChoice = rule != nil && target == nil
+    }
+
+    func confirmationPayload(ruleMatched: Bool) -> ExternalCapture {
         if ruleMatched { return self }
         // Unrecognized metadata was ignored before suffix routing. Request-changing fields
         // that cannot be replayed still need review, even when no rule matches.
-        guard unsupported || !fileName.isEmpty || !saveDir.isEmpty ||
-                !cookies.isEmpty || !referrer.isEmpty || !headers.isEmpty else { return nil }
         var capture = self
         capture.hasUnrecognizedFields = false
         return capture

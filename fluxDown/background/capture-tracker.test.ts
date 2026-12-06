@@ -68,11 +68,20 @@ describe("nextCaptureActions", () => {
     expect(done.keep).toEqual([]);
   });
 
-  test("uncertain device delivery never falls back or counts as user rejection", () => {
+  test("uncertain delivery only notifies, without replay or rejection statistics", () => {
     const c = capture("uncertain");
     const outcome = nextCaptureActions([c], { uncertain: "uncertain" },
       { ...settings, fallbackOnCancel: true, fallbackOnReject: true }, {}, NOW);
-    expect(outcome.actions).toEqual([]);
+    expect(outcome.actions).toEqual([{ kind: "notifyUncertain" }]);
+    expect(outcome.keep).toEqual([]);
+  });
+
+  test("manually sent captures notify but do not fall back on failure or cancellation", () => {
+    const captures = ["failed", "rejected", "uncertain"].map((id) => capture(id, { notifyOnly: true }));
+    const outcome = nextCaptureActions(captures,
+      { failed: "failed", rejected: "rejected", uncertain: "uncertain" },
+      { ...settings, fallbackOnCancel: true, fallbackOnReject: true }, {}, NOW);
+    expect(outcome.actions).toEqual([{ kind: "notifyUncertain" }]);
     expect(outcome.keep).toEqual([]);
   });
 

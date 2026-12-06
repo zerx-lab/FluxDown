@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::daemon_client::DaemonClient;
+use crate::daemon_client::{DaemonCallFailure, DaemonClient};
 use crate::event_hub::AgentEventHub;
 use crate::shell::ShellState;
 
@@ -348,7 +348,8 @@ impl CaptureService {
         if origin == CaptureOrigin::SystemOpen && policy.silent {
             return self
                 .create_all(requests, None, policy.skip_selection, None, true)
-                .await;
+                .await
+                .map_err(|error| CaptureError::Daemon(error.into_data()));
         }
         if origin == CaptureOrigin::External && policy.silent {
             let save_dir = policy.remembered_save_dir.as_deref();
@@ -360,7 +361,8 @@ impl CaptureService {
                     route.as_ref().filter(|_| policy.auto_category),
                     true,
                 )
-                .await;
+                .await
+                .map_err(|error| CaptureError::Daemon(error.into_data()));
         }
         self.enqueue(requests, route.as_ref()).await
     }
@@ -392,9 +394,13 @@ impl CaptureService {
                     Err(_) => None,
                 }
             } else {
-                // The baseline daemon call cannot distinguish rejection from a lost reply.
-                let result = self.create_all(vec![request], dir, policy.skip_selection, local_route, single).await;
-                Some(if result.is_ok() { CaptureOutcome::Accepted } else { CaptureOutcome::Uncertain })
+                match self.create_all(vec![request], dir, policy.skip_selection, local_route, single).await {
+                    Ok(created) if created["taskIds"][0].as_str().is_some_and(|id| !id.is_empty()) => {
+                        Some(CaptureOutcome::Accepted)
+                    }
+                    Err(DaemonCallFailure::NotSent(_)) => None,
+                    _ => Some(CaptureOutcome::Uncertain),
+                }
             };
             let mut pending = self.pending.lock().await;
             let index = pending.iter().position(|tx| tx.public.transaction_id == id)
@@ -404,8 +410,9 @@ impl CaptureService {
                 self.record_outcome(&id, outcome);
             } else {
                 let transaction = &mut pending[index];
-                transaction.public.suggested_target = None;
-                transaction.public.routing_error = Some("captureRoutingTargetUnavailable".to_owned());
+                if transaction.public.suggested_target.take().is_some() {
+                    transaction.public.routing_error = Some("captureRoutingTargetUnavailable".to_owned());
+                }
                 transaction.silent_in_flight = false;
                 self.publish_pending(&pending);
             }
@@ -421,7 +428,7 @@ impl CaptureService {
         unattended: bool,
         route: Option<&CategoryRouteDto>,
         notify_single: bool,
-    ) -> Result<Value, CaptureError> {
+    ) -> Result<Value, DaemonCallFailure> {
         let single_request = notify_single && requests.len() == 1;
         let mut task_ids = Vec::with_capacity(requests.len());
         let mut started = Vec::with_capacity(requests.len());
@@ -550,7 +557,9 @@ impl CaptureService {
                 let policy = ExternalPolicy::from_preferences(&snapshot.preferences.values);
                 policy.silent && policy.skip_selection
             });
-        self.create(spec, Some(torrent_blob_id), unattended).await
+        self.create(spec, Some(torrent_blob_id), unattended)
+            .await
+            .map_err(|error| CaptureError::Daemon(error.into_data()))
     }
 
     pub async fn list(&self) -> Vec<PendingCaptureDto> {
@@ -737,8 +746,13 @@ impl CaptureService {
                 Ok(created)
             }
             Err(error) => {
-                self.record_outcome(transaction_id, CaptureOutcome::Failed);
-                Err(error)
+                let outcome = if matches!(error, DaemonCallFailure::Uncertain(_)) {
+                    CaptureOutcome::Uncertain
+                } else {
+                    CaptureOutcome::Failed
+                };
+                self.record_outcome(transaction_id, outcome);
+                Err(CaptureError::Daemon(error.into_data()))
             }
         }
     }
@@ -748,9 +762,9 @@ impl CaptureService {
         spec: CaptureCreate,
         torrent_blob_id: Option<String>,
         unattended: bool,
-    ) -> Result<Value, CaptureError> {
+    ) -> Result<Value, DaemonCallFailure> {
         self.daemon
-            .call(
+            .call_classified(
                 fluxdown_protocol::method::DAEMON_TASK_CREATE,
                 Some(DaemonCreateTaskParams {
                     request: spec.request,
@@ -762,7 +776,6 @@ impl CaptureService {
                 }),
             )
             .await
-            .map_err(CaptureError::Daemon)
     }
 
     fn publish_pending(&self, pending: &VecDeque<CaptureTransaction>) {
@@ -2060,11 +2073,12 @@ mod tests {
                     .send((request, reply))
                     .await
                     .expect("deliver daemon call");
-                let response = match response.await.expect("test daemon outcome") {
-                    Ok(value) => RpcResponse::success(id, value),
-                    Err(error) => {
+                let response = match response.await {
+                    Ok(Ok(value)) => RpcResponse::success(id, value),
+                    Ok(Err(error)) => {
                         RpcResponse::failure(id, RpcErrorObject::application("rejected", error))
                     }
+                    Err(_) => break,
                 };
                 socket_response(&mut socket, response).await;
             }
@@ -2156,11 +2170,13 @@ mod tests {
                 "https://example.test/local.txt",
                 "https://example.test/rejected.zip",
                 "https://example.test/context.zip",
+                "https://example.test/lost-reply.txt",
+                "https://example.test/offline.txt",
             ];
             let mut requests: Vec<DownloadRequest> = urls.iter().map(|url| {
                 serde_json::from_value(json!({"url": url})).unwrap()
             }).collect();
-            requests.last_mut().unwrap().cookies = "sid=secret".to_owned();
+            requests[4].cookies = "sid=secret".to_owned();
             // No response is released until after the submit future has returned.
             let receipt = capture.submit_many(requests, CaptureOrigin::External).await.unwrap();
             let ids: Vec<String> = serde_json::from_value(receipt["transactionIds"].clone()).unwrap();
@@ -2178,7 +2194,7 @@ mod tests {
             let admission = events.recv().await.unwrap();
             assert!(matches!(&admission.event, ServiceEvent::Agent(AgentEvent::PendingCapturesChanged(rows))
                 if rows.len() == 1 && rows[0].transaction_id == ids[4]));
-            for id in &ids[..4] {
+            for id in ids[..4].iter().chain(&ids[5..]) {
                 assert!(matches!(capture.resolve(id, false, false, false, None).await, Err(CaptureError::NotFound)));
                 assert!(matches!(capture.take_for_offline(id).await, Err(CaptureError::NotFound)));
                 assert!(matches!(capture.preview(id, form(json!({"url": urls[0]}))).await, Err(CaptureError::NotFound)));
@@ -2213,18 +2229,33 @@ mod tests {
                     break;
                 }
             }
+            let (request, lost_reply) = daemon_calls.recv().await.expect("local create before disconnect");
+            assert_eq!(request.params.unwrap()["request"]["url"], urls[5]);
+            // A request the daemon already read must never be offered for replay.
+            drop(lost_reply);
+            daemon_server.await.unwrap();
+            let ServiceEvent::Agent(AgentEvent::PendingCapturesChanged(rows)) = &events.recv().await.unwrap().event else {
+                panic!("the pre-send failure should return to confirmation");
+            };
+            assert_eq!(
+                rows.iter().map(|row| row.transaction_id.as_str()).collect::<Vec<_>>(),
+                [ids[3].as_str(), ids[4].as_str(), ids[6].as_str()],
+            );
+            assert!(rows[2].suggested_target.is_none());
+            assert!(rows[2].routing_error.is_none());
             let statuses = capture.statuses(&ids).await;
-            for (id, status) in ids.iter().zip(["accepted", "uncertain", "accepted", "pending", "pending"]) {
+            for (id, status) in ids.iter().zip(["accepted", "uncertain", "accepted", "pending", "pending", "uncertain", "pending"]) {
                 assert_eq!(statuses[id], status);
             }
-            for id in &ids[..3] {
+            for id in ids[..3].iter().chain(&ids[5..6]) {
                 assert!(matches!(capture.resolve(id, true, false, false, None).await, Err(CaptureError::NotFound)));
             }
             assert!(capture.resolve(&ids[3], false, false, false, None).await.is_ok());
+            assert!(capture.resolve(&ids[6], false, false, false, None).await.is_ok());
+            assert_eq!(capture.statuses(&ids).await[&ids[6]], "rejected");
             assert!(cloud_calls.try_recv().is_err());
             assert!(daemon_calls.try_recv().is_err());
-            stop.send(()).unwrap();
-            daemon_server.await.unwrap();
+            drop(stop);
             cloud_server.abort();
             let _ = cloud_server.await;
             tokio::fs::remove_dir_all(dir).await.unwrap();

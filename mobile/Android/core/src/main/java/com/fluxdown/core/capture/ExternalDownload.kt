@@ -25,6 +25,9 @@ data class ExternalDownload(
     val autoStart: Boolean? = null,
     val hasUnusableRoutingContext: Boolean = false,
     val routingTargetId: String? = null,
+    val browserUserAgentFallback: Boolean = false,
+    val isCanonicalRoutingEnvelope: Boolean = true,
+    val hasUnrecognizedRoutingMetadata: Boolean = false,
 ) {
     /**
      * 命中分类（且该分类配置了目录）的保存目录，规则同 agent `capture.rs::with_category_dir`：
@@ -55,6 +58,7 @@ object ExternalIntake {
     private const val PROTOCOL_PREFIX = "fluxdown://"
 
     private val ROUTING_FIELDS = setOf("url", "filename", "saveDir", "dir", "cookies", "referrer", "headers", "autoStart")
+    private val UNSUPPORTED_REQUEST_FIELDS = setOf("action", "method", "body", "audiourl", "audio_url")
     /** 首个可下载链接：magnet / ed2k / http(s) / ftp（空白含 Unicode 空格）。 */
     private val urlPattern = Regex(
         """(magnet:\?[^\s\p{Z}\uFEFF]+|ed2k://[^\s\p{Z}\uFEFF]+|(?:https?|ftp)://[^\s\p{Z}\uFEFF]+)""",
@@ -77,12 +81,13 @@ object ExternalIntake {
         referer: String? = null,
         fileName: String? = null,
         headersJson: String? = null,
+        browserUserAgentFallback: Boolean = false,
     ): ExternalDownload? {
         val raw = data?.trim().orEmpty()
         if (raw.isEmpty()) return null
         if (raw.startsWith(PROTOCOL_PREFIX, ignoreCase = true)) return fromProtocol(raw)
         return normalize(raw, fileName.orEmpty(), cookie.orEmpty(), referer.orEmpty(),
-            headersJson, userAgent, requireExactUrl = true)
+            headersJson, userAgent, requireExactUrl = true, browserUserAgentFallback = browserUserAgentFallback)
     }
 
     /** 从文本中提取首个可下载链接；无匹配返回 null。 */
@@ -92,11 +97,15 @@ object ExternalIntake {
         return urlPattern.find(text)?.value
     }
 
-    private data class HeaderContext(val headers: Map<String, String>, val lossy: Boolean = false)
+    private data class HeaderContext(
+        val headers: Map<String, String>,
+        val lossy: Boolean = false,
+        val browserUserAgentFallback: Boolean = false,
+    )
 
     private val noHeaders = HeaderContext(emptyMap())
 
-    private fun decodeHeaders(json: String?, userAgent: String?): HeaderContext {
+    private fun decodeHeaders(json: String?, userAgent: String?, fallback: Boolean): HeaderContext {
         val ua = userAgent?.trim().orEmpty()
         if (json.isNullOrEmpty() && ua.isEmpty()) return noHeaders
         var lossy = (json?.length ?: 0) > MAX_HEADERS_JSON_LEN
@@ -119,22 +128,30 @@ object ExternalIntake {
             if (text.length > MAX_HEADER_VALUE_LEN) lossy = true
             out[key] = text.take(MAX_HEADER_VALUE_LEN)
         }
+        // A legacy standalone UA extra is explicit unless it mirrors the marked JSON header.
+        val markedFallback = fallback && !lossy && !userAgent.isNullOrBlank() &&
+            out.entries.singleOrNull()?.let { (key, value) ->
+                key.equals("User-Agent", ignoreCase = true) && value == userAgent
+            } == true
         if (ua.isNotEmpty() && out.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
             if (ua.length > MAX_HEADER_VALUE_LEN || out.size == MAX_HEADERS) lossy = true
             if (out.size < MAX_HEADERS) out["User-Agent"] = ua.take(MAX_HEADER_VALUE_LEN)
         }
-        return HeaderContext(out, lossy)
+        return HeaderContext(out, lossy, markedFallback)
     }
 
     /** `fluxdown://download?…`：主机必须是 `download`，`url` 必填。 */
     private fun fromProtocol(raw: String): ExternalDownload? {
         val rest = raw.substring(PROTOCOL_PREFIX.length)
         val authorityEnd = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }.let { if (it < 0) rest.length else it }
-        val host = rest.substring(0, authorityEnd).substringAfterLast('@').substringBefore(':')
+        val authority = rest.substring(0, authorityEnd)
+        val host = authority.substringAfterLast('@').substringBefore(':')
         if (!host.equals("download", ignoreCase = true)) return null
-        val query = rest.substring(authorityEnd).substringBefore('#').substringAfter('?', "")
+        val actionAndQuery = rest.substring(authorityEnd).substringBefore('#')
+        val actionPath = actionAndQuery.substringBefore('?')
+        val query = actionAndQuery.substringAfter('?', "")
         var duplicate = false
-        val params = UrlText.queryParameters(query) { duplicate = true }
+        val params = UrlText.queryParameters(query) { if (it in ROUTING_FIELDS) duplicate = true }
         val url = params["url"]?.trim().orEmpty()
         if (url.isEmpty()) return null
         val saveDir = (params["saveDir"] ?: params["dir"])?.trim()?.takeIf { it.isNotEmpty() }
@@ -148,11 +165,14 @@ object ExternalIntake {
             headersJson = params["headers"],
             requireExactUrl = true,
             unusableContext = duplicate || ("dir" in params && "saveDir" in params) ||
-                params.keys.any { it !in ROUTING_FIELDS },
+                params.keys.any { it.lowercase() in UNSUPPORTED_REQUEST_FIELDS },
         )
             ?.copy(
                 saveDir = saveDir,
                 autoStart = params["autoStart"]?.let { it == "1" },
+                isCanonicalRoutingEnvelope = authority.equals("download", ignoreCase = true) &&
+                    (actionPath.isEmpty() || actionPath == "/"),
+                hasUnrecognizedRoutingMetadata = params.keys.any { it !in ROUTING_FIELDS },
             )
     }
 
@@ -165,11 +185,12 @@ object ExternalIntake {
         userAgent: String? = null,
         requireExactUrl: Boolean = false,
         unusableContext: Boolean = false,
+        browserUserAgentFallback: Boolean = false,
     ): ExternalDownload? {
         val url = extractUrl(text) ?: return null
         val name = fileName.trim()
         val referer = referrer.trim()
-        val headerContext = decodeHeaders(headersJson, userAgent)
+        val headerContext = decodeHeaders(headersJson, userAgent, browserUserAgentFallback)
         return ExternalDownload(
             url = url.take(MAX_URL_LEN),
             fileName = name.take(MAX_NAME_LEN),
@@ -180,6 +201,7 @@ object ExternalIntake {
                 (requireExactUrl && url != text) || url.length > MAX_URL_LEN ||
                 name.length > MAX_NAME_LEN || cookies.length > MAX_COOKIES_LEN ||
                 referer.length > MAX_REFERRER_LEN,
+            browserUserAgentFallback = headerContext.browserUserAgentFallback,
         )
     }
 }
