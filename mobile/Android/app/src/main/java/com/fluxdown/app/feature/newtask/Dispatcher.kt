@@ -17,6 +17,8 @@ import com.fluxdown.core.protocol.callUnit
 /** 下发的一条链接；[fileName] 为 null 时由目标设备按 URL 推断。 */
 internal data class DispatchItem(val entry: UrlEntry, val fileName: String?)
 
+internal enum class DispatchAttempt { Started, NotDelivered, Finished }
+
 /** 一次下发（可能多条链接）的结果汇总（对齐 GPUI `DispatchSummary` / iOS `DispatchSummary`）。 */
 internal data class DispatchSummary(
     val successes: Int,
@@ -40,6 +42,7 @@ internal object Dispatcher {
         saveDir: String?,
         session: HostSession,
         isSessionCurrent: () -> Boolean,
+        onAttempt: ((UrlEntry, DispatchAttempt) -> Unit)? = null,
         progress: (Int) -> Unit,
     ): DispatchSummary {
         var successes = 0
@@ -55,6 +58,8 @@ internal object Dispatcher {
                 for (remaining in index until items.size) failed += items[remaining].entry
                 break
             }
+            onAttempt?.invoke(item.entry, DispatchAttempt.Started)
+            var retry = false
             try {
                 dispatch(item, target, saveDir, session)
                 successes++
@@ -62,10 +67,12 @@ internal object Dispatcher {
                 if (e.reason == "dispatchDeliveryUncertain") {
                     uncertain++
                 } else {
+                    retry = true
                     failed += item.entry
                     if (firstError == null) firstError = e
                 }
             }
+            onAttempt?.invoke(item.entry, if (retry) DispatchAttempt.NotDelivered else DispatchAttempt.Finished)
             progress(index + 1)
         }
         return DispatchSummary(successes, failed.size, firstError, failed, uncertain)

@@ -471,13 +471,9 @@ impl OfflineService {
             }
             Err(failure) => {
                 let not_delivered = matches!(&failure, CloudRequestFailure::NotDelivered(_));
-                let error = failure.into_error();
-                // A pre-send failure or an explicit client rejection allows fallback.
-                // A timeout, server error, or unreadable receipt may follow a committed task.
-                let refused = not_delivered || matches!(error.status, Some(400..=407 | 409..=499));
-                let mut data = cloud_error(error);
+                let mut data = cloud_error(failure.into_error());
                 if let Some(outcome) = outcome {
-                    if refused {
+                    if not_delivered {
                         *outcome = CaptureOutcome::Failed;
                     } else {
                         data.reason = Some(ErrorReason::DispatchDeliveryUncertain);

@@ -1,17 +1,32 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { createStorageArea } from "@/utils/storage-mock.test-util";
 import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
+import type { Browser } from "wxt/browser";
 
 const local = createStorageArea();
 const sync = createStorageArea();
 const browserDownload = mock(async (_options: { url: string }) => 1);
-const probeAppReachable = mock(async () => true);
+const checkFluxDownAvailableWithRetry = mock(async () => true);
+const notification = mock((_options: { message: string }) => {});
+const remoteUrl = "https://handoff.example.com";
+const cancel = mock(async (_id: number) => {});
+type DetermineFilename = Parameters<NonNullable<typeof import("wxt/browser").browser.downloads.onDeterminingFilename>["addListener"]>[0];
+const addFilenameListener = mock((_listener: DetermineFilename) => {});
+await local.set({ remoteSettings: { remoteUrl } });
+await sync.set({ settings: { enabled: true, interceptMode: "all", fallbackOnReject: true, notifyRemoteTask: false } });
 mock.module("wxt/browser", () => ({
   browser: {
     storage: { local, sync },
     runtime: { getPlatformInfo: async () => ({ os: "linux" }) },
     cookies: { getAll: async () => [] },
-    downloads: { download: browserDownload },
+    downloads: {
+      download: browserDownload,
+      cancel,
+      onCreated: { addListener: () => {}, removeListener: () => {} },
+      onDeterminingFilename: { addListener: addFilenameListener, removeListener: () => {} },
+    },
+    notifications: { create: notification },
+    webRequest: { onHeadersReceived: {} },
     alarms: { get: async () => undefined, create: async () => {}, clear: async () => {} },
   },
 }));
@@ -22,7 +37,7 @@ const dispatched: DownloadRequest[] = [];
 let response: ApiResponse;
 mock.module("@/utils/download-dispatch", () => ({
   checkFluxDownAvailable: async () => true,
-  checkFluxDownAvailableWithRetry: async () => true,
+  checkFluxDownAvailableWithRetry,
   checkRemoteAvailable: async () => false,
   effectiveRemoteMode: async () => "off",
   isUnreachableFailure: ({ message }: ApiResponse) => message === "app_not_reached" || message === "timeout",
@@ -33,21 +48,13 @@ mock.module("@/utils/download-dispatch", () => ({
     return response;
   },
 }));
-// breaker / tasks 只在发送成败后做熔断与轮询登记，与去重接线无关；mock 掉可避免把
-// native-messaging 等被其它测试文件局部 mock 的模块拉进链接图。
-mock.module("./breaker", () => ({
-  allowBypass: () => {},
-  claimAppDownNotice: () => true,
-  markAppDown: () => {},
-  markAppUp: () => {},
-  probeAppReachable,
-}));
 mock.module("./tasks", () => ({ maybeArmTaskPollForChannel: () => {} }));
 
 // 必须先 mock 再加载被测模块（与 host-page-scripts.test.ts 同一约定），故此处动态导入。
 const { fallbackAfterSendFailure, sendToFluxDown } = await import("./sender");
 const { extractAuthFromCache, requestHeaderCache, requestRecordCache } = await import("./request-cache");
 const { carryAcrossRedirect, recordCapturedRequest } = await import("./request-record");
+const { isAppKnownDown, markAppUp } = await import("./breaker");
 
 // 去重状态是模块级的（3s 窗口），每个用例用独立 URL 隔离。
 let seq = 0;
@@ -60,7 +67,9 @@ beforeEach(() => {
   dispatched.length = 0;
   response = { success: true, channel: "local" };
   browserDownload.mockClear();
-  probeAppReachable.mockClear();
+  checkFluxDownAvailableWithRetry.mockClear();
+  notification.mockClear();
+  markAppUp();
   requestRecordCache.clear();
   requestHeaderCache.clear();
 });
@@ -114,20 +123,113 @@ test("confirmed non-delivery replays an intercepted download even if the app is 
   const result = await sendToFluxDown({ url, origin: "intercept" });
   await fallbackAfterSendFailure(url, undefined, false, undefined, result);
 
-  expect(probeAppReachable).toHaveBeenCalledTimes(1);
+  expect(checkFluxDownAvailableWithRetry).toHaveBeenCalledTimes(1);
   expect(browserDownload.mock.calls).toEqual([[{ url }]]);
 
   await fallbackAfterSendFailure(url, undefined, false, "local", result);
   expect(browserDownload).toHaveBeenCalledTimes(1);
 });
 
-test("uncertain intercepted delivery is not replayed", async () => {
+test("an unavailable automatic route opens the breaker without replaying the uncertain download", async () => {
+  const { setInterceptListenersActive } = await import("./intercept");
+  setInterceptListenersActive(true);
+  const [[onFilename]] = addFilenameListener.mock.calls;
+  setInterceptListenersActive(false);
+  cancel.mockClear();
+  checkFluxDownAvailableWithRetry.mockResolvedValueOnce(false);
   response = { success: false, channel: "local", message: "timeout", deliveryUncertain: true };
   const result = await sendToFluxDown({ url, origin: "intercept" });
   await fallbackAfterSendFailure(url, undefined, false, undefined, result);
 
-  expect(probeAppReachable).not.toHaveBeenCalled();
+  expect(checkFluxDownAvailableWithRetry).toHaveBeenCalledTimes(1);
+  expect(isAppKnownDown()).toBe(true);
+  const nextDownload = {
+    id: 129301, url: `${url}&next`, filename: "next.zip", mime: "application/zip", fileSize: 10_000_000,
+  } as Browser.downloads.DownloadItem;
+  await new Promise<void>((suggest) => { onFilename(nextDownload, () => suggest()); });
+
+  expect(cancel).not.toHaveBeenCalled();
+  expect(dispatched).toHaveLength(1);
   expect(browserDownload).not.toHaveBeenCalled();
+});
+
+test("a reachable automatic route stays available after an uncertain remote delivery", async () => {
+  response = { success: false, channel: "remote", message: "remote_unreachable", deliveryUncertain: true };
+  expect(await sendToFluxDown({ url, origin: "intercept" })).toMatchObject({ deliveryUncertain: true });
+
+  expect(checkFluxDownAvailableWithRetry).toHaveBeenCalledTimes(1);
+  expect(isAppKnownDown()).toBe(false);
+  expect(browserDownload).not.toHaveBeenCalled();
+});
+
+test("uncertain explicit or manual sends do not probe or open the automatic breaker", async () => {
+  response = { success: false, channel: "local", message: "timeout", deliveryUncertain: true };
+  const manual = await sendToFluxDown({ url });
+  await fallbackAfterSendFailure(url, undefined, false, undefined, manual);
+  const explicit = await sendToFluxDown({ url, origin: "intercept", channel: "local" });
+  await fallbackAfterSendFailure(url, undefined, false, "local", explicit);
+
+  expect(checkFluxDownAvailableWithRetry).not.toHaveBeenCalled();
+  expect(isAppKnownDown()).toBe(false);
+  expect(browserDownload).not.toHaveBeenCalled();
+});
+
+test("failed remote captures notify for GETs with original request context and replay only the public GET", async () => {
+  const { installCaptureTracker } = await import("./capture-tracker");
+  installCaptureTracker();
+  const auth = `${url}&auth`;
+  const referrer = `${url}&referrer`;
+  const cookie = `${url}&cookie`;
+  const capturedUA = `${url}&ua`;
+  const plain = `${url}&plain`;
+  for (const [target, headers, cookies] of [
+    [auth, { Authorization: "Bearer session" }, ""],
+    [cookie, {}, "session=abc"],
+    [capturedUA, { "User-Agent": "Captured agent" }, ""],
+  ] as const) {
+    requestHeaderCache.set(target, { headers, cookies, ts: Date.now(), navigationPreload: false });
+  }
+  const contexts = [
+    { url: auth },
+    { url: referrer, referrer: "https://oa.example.com/export" },
+    { url: cookie },
+    { url: capturedUA },
+    { url: plain },
+  ];
+  const failed = Object.fromEntries(contexts.map(({ url }) => [url, "failed"]));
+  const statusFetch = spyOn(globalThis, "fetch").mockImplementation(async () =>
+    Response.json({ success: true, data: { statuses: failed } }),
+  );
+  let finish!: () => void;
+  const replayed = new Promise<void>((resolve) => { finish = resolve; });
+  browserDownload.mockImplementation(async (options) => {
+    if (options.url === plain) finish();
+    return 1;
+  });
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    for (const context of contexts) {
+      response = {
+        success: true, channel: "remote", captureTarget: { remoteUrl },
+        data: { transactionIds: [context.url] },
+      };
+      await sendToFluxDown({ ...context, origin: "intercept" });
+    }
+    await Promise.race([
+      replayed,
+      new Promise<never>((_, reject) => {
+        deadline = setTimeout(() => reject(new Error("Public capture was not replayed")), 3_500);
+      }),
+    ]);
+
+    expect(statusFetch.mock.calls.map(([target]) => target)).toEqual([`${remoteUrl}/download/status`]);
+    expect(notification.mock.calls.map(([options]) => options.message)).toEqual([auth, referrer, cookie, capturedUA]);
+    expect(browserDownload.mock.calls).toEqual([[{ url: plain }]]);
+  } finally {
+    clearTimeout(deadline);
+    statusFetch.mockRestore();
+    browserDownload.mockImplementation(async () => 1);
+  }
 });
 
 test("candidate, single resource, and page handoff preserve uncertain delivery", async () => {

@@ -848,9 +848,13 @@ async fn captures_are_kept_when_signed_out_and_failed_when_unusable() {
 async fn captured_create_does_not_allow_replay_after_an_ambiguous_reply() {
     let fixture = Fixture::start(true).await;
     let url = "https://example.com/report.pdf";
-    for (reply, outcome) in [
+    for (index, (reply, outcome)) in [
         (
             StatusCode::BAD_GATEWAY.into_response(),
+            CaptureOutcome::Uncertain,
+        ),
+        (
+            StatusCode::from_u16(499).unwrap().into_response(),
             CaptureOutcome::Uncertain,
         ),
         (
@@ -869,20 +873,25 @@ async fn captured_create_does_not_allow_replay_after_an_ambiguous_reply() {
                 .unwrap(),
             CaptureOutcome::Uncertain,
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let status = reply.status();
         *fixture.mock.create_reply.lock().unwrap() = Some(reply);
         let captures = FakeCaptures::with("tx", json!({ "url": url }));
         let mut params = http_params(url);
         params.capture_id = Some("tx".to_owned());
         let error = fixture.service.create(params, &captures).await.unwrap_err();
+        assert_eq!(fixture.mock.created.lock().unwrap().len(), index + 1, "{status}");
         assert_eq!(captures.settled(), [("tx".to_owned(), outcome)], "{status}");
         if outcome == CaptureOutcome::Uncertain {
             assert_eq!(error.reason, Some(ErrorReason::DispatchDeliveryUncertain));
             assert!(!error.retryable);
+        } else {
+            assert_ne!(error.reason, Some(ErrorReason::DispatchDeliveryUncertain));
         }
     }
-    assert_eq!(fixture.mock.created.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]

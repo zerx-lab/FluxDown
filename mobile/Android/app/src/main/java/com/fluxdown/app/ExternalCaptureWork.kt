@@ -2,6 +2,7 @@ package com.fluxdown.app
 
 import android.app.Application
 import android.content.Intent
+import android.net.Uri
 import android.os.BadParcelableException
 import android.os.Bundle
 import android.os.Parcel
@@ -15,11 +16,16 @@ import androidx.core.os.BundleCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import com.fluxdown.app.feature.newtask.DispatchAttempt
 import com.fluxdown.app.feature.newtask.DispatchSummary
 import com.fluxdown.app.feature.newtask.NewDownloadDraft
+import com.fluxdown.app.feature.newtask.UrlEntry
+import com.fluxdown.app.feature.newtask.toText
 import java.io.File
 import java.io.IOException
 import java.util.UUID
+
+internal const val CAPTURE_DRAFT_ENTRY = "com.fluxdown.capture.DRAFT_ENTRY"
 
 internal sealed interface CaptureStage {
     data object Queued : CaptureStage
@@ -96,36 +102,83 @@ internal class ExternalConfirmationSession(
     private val queue: ExternalCaptureQueue<Intent>,
 ) {
     private val shown = mutableMapOf(requireNotNull(first.capture) to first.request.url)
+    private val submitted = HashMap<String, ExternalCapture<Intent>>()
     var route = first.route()
         private set
     val draft = NewDownloadDraft(
         seed = route,
-        onWriteStarted = { remote ->
-            queue.update {
-                for (capture in shown.keys) {
-                    capture.stage = CaptureStage.ConfirmedWrite(capture.stage as CaptureStage.Confirm, remote)
-                }
-            }
-        },
-        onWriteFinished = { retry ->
-            queue.update { pending ->
-                shown.entries.removeAll { (capture, url) ->
-                    if (url in retry) {
-                        capture.stage = (capture.stage as CaptureStage.ConfirmedWrite).previous
-                        false
-                    } else {
-                        pending.remove(capture)
-                        true
-                    }
-                }
-            }
-        },
+        onWriteStarted = ::stageSubmission,
+        onLocalWriteFinished = ::finishLocalSubmission,
+        onDispatchAttempt = ::recordDispatchAttempt,
     )
+
+    private fun stageSubmission(entries: List<UrlEntry>, remote: Boolean) {
+        val originals = shown.entries.associate { (capture, url) -> url to capture }
+        queue.update { pending ->
+            val index = pending.indexOfFirst(shown::containsKey)
+            pending.removeAll(shown.keys)
+            shown.clear()
+            submitted.clear()
+            val replacements = entries.map { entry ->
+                val capture = originals[entry.url] ?: ExternalCapture(
+                    Intent().setData(Uri.parse(entry.url)),
+                    requireNotNull(route.sourceHostId),
+                    CaptureStage.Confirm(null, null, null, requiresTargetChoice = remote || route.requiresTargetChoice),
+                )
+                // The URL alone cannot restore draft-specific out/checksum options.
+                if (entry.fileName.isNotEmpty() || entry.checksum.isNotEmpty()) {
+                    capture.payload.putExtra(CAPTURE_DRAFT_ENTRY, entry.toText())
+                } else capture.payload.removeExtra(CAPTURE_DRAFT_ENTRY)
+                val confirmation = capture.stage as CaptureStage.Confirm
+                // The native import accepts the local batch together; remote writes are admitted one at a time.
+                capture.stage = when {
+                    !remote -> CaptureStage.ConfirmedWrite(confirmation, remote = false)
+                    confirmation.routingTargetId == null && !confirmation.requiresTargetChoice ->
+                        confirmation.copy(requiresTargetChoice = true)
+                    else -> confirmation
+                }
+                shown[capture] = entry.url
+                submitted[entry.url] = capture
+                capture
+            }
+            pending.addAll(index.coerceAtLeast(0), replacements)
+        }
+    }
+
+    private fun recordDispatchAttempt(entry: UrlEntry, attempt: DispatchAttempt) {
+        val capture = submitted.getValue(entry.url)
+        when (attempt) {
+            DispatchAttempt.Started ->
+                queue.setStage(capture, CaptureStage.ConfirmedWrite(capture.stage as CaptureStage.Confirm, remote = true))
+            DispatchAttempt.NotDelivered ->
+                queue.setStage(capture, (capture.stage as CaptureStage.ConfirmedWrite).previous)
+            DispatchAttempt.Finished -> {
+                submitted.remove(entry.url)
+                shown.remove(capture)
+                queue.finish(capture)
+            }
+        }
+    }
+
+    private fun finishLocalSubmission(retry: Set<String>) {
+        queue.update { pending ->
+            shown.entries.removeAll { (capture, url) ->
+                if (url in retry) {
+                    capture.stage = (capture.stage as CaptureStage.ConfirmedWrite).previous
+                    false
+                } else {
+                    pending.remove(capture)
+                    true
+                }
+            }
+        }
+        submitted.clear()
+    }
 
     fun append(confirmation: ExternalConfirmation) {
         shown[requireNotNull(confirmation.capture)] = confirmation.request.url
-        draft.appendExternal(confirmation.request)
         route = confirmation.route()
+        draft.appendExternal(route)
     }
 
     fun owns(capture: ExternalCapture<Intent>): Boolean = capture in shown

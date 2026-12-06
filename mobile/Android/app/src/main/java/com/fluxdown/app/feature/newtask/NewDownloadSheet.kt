@@ -44,7 +44,6 @@ import androidx.compose.ui.unit.dp
 import com.fluxdown.app.R
 import com.fluxdown.app.actions.LocalTaskActions
 import com.fluxdown.app.data.DeviceSettings
-import com.fluxdown.core.capture.ExternalDownload
 import com.fluxdown.core.capture.TorrentFile
 import com.fluxdown.app.feature.devices.hostErrorText
 import com.fluxdown.app.feature.settings.general.categoryDisplayName
@@ -130,14 +129,15 @@ internal data class NewDownloadCompletion(val write: NewDownloadWrite, val canRe
 /** Retained only for external confirmations; RPC completion never calls an Activity's sheet callbacks. */
 internal class NewDownloadDraft(
     private val seed: SheetRoute.NewDownload? = null,
-    private val onWriteStarted: ((remote: Boolean) -> Unit)? = null,
-    private val onWriteFinished: ((Set<String>) -> Unit)? = null,
+    private val onWriteStarted: ((List<UrlEntry>, remote: Boolean) -> Unit)? = null,
+    private val onLocalWriteFinished: ((Set<String>) -> Unit)? = null,
+    val onDispatchAttempt: ((UrlEntry, DispatchAttempt) -> Unit)? = null,
 ) {
     var initialized by mutableStateOf<Pair<String, NewDownloadState>?>(null)
         private set
     var completion by mutableStateOf<NewDownloadCompletion?>(null)
         private set
-    private val pending = ArrayList<ExternalDownload>()
+    private val pending = ArrayList<SheetRoute.NewDownload>()
     val retainsWrites: Boolean get() = seed != null
     val submitting: Boolean get() = initialized?.second?.submitting == true
 
@@ -146,22 +146,27 @@ internal class NewDownloadDraft(
         val form = NewDownloadState.create(
             first.prefill, state, first.external, first.targetId, requiresTargetChoice = first.requiresTargetChoice,
         )
-        pending.forEach(form::addExternal)
+        pending.forEach { form.append(it) }
         pending.clear()
         initialized = hostId to form
     }
 
-    fun appendExternal(request: ExternalDownload) {
+    fun appendExternal(route: SheetRoute.NewDownload) {
         val form = initialized?.second
-        if (form == null) pending.add(request) else form.addExternal(request)
+        if (form == null) pending.add(route) else form.append(route)
+    }
+
+    private fun NewDownloadState.append(route: SheetRoute.NewDownload) {
+        appendText(route.prefill)
+        addExternal(requireNotNull(route.external))
     }
 
     fun write(scope: CoroutineScope, remote: Boolean, send: suspend () -> NewDownloadWrite) {
         val form = checkNotNull(initialized).second
         if (form.submitting) return
         form.submitting = true
-        val submittedEntries = if (retainsWrites && !remote) form.entries else emptyList()
-        onWriteStarted?.invoke(remote)
+        val submittedEntries = if (retainsWrites) form.entries else emptyList()
+        onWriteStarted?.invoke(submittedEntries, remote)
         scope.launch {
             val write = send()
             val retry = when (write) {
@@ -171,15 +176,15 @@ internal class NewDownloadDraft(
                     write.summary.unfinished.mapNotNullTo(HashSet()) { it.url.takeUnless(uncertain::contains) }.also {
                         if (retainsWrites) form.retain(submittedEntries.filter { entry -> entry.url in it })
                         else if (it.isNotEmpty()) form.keepOnly(it)
-                    }
+                        onLocalWriteFinished?.invoke(it)
+                    }.isNotEmpty()
                 }
                 is NewDownloadWrite.Remote -> write.summary.failedEntries.let { failed ->
                     if (retainsWrites || failed.isNotEmpty()) form.retain(failed)
-                    failed.mapTo(HashSet()) { it.url }
+                    failed.isNotEmpty()
                 }
             }
-            onWriteFinished?.invoke(retry)
-            completion = NewDownloadCompletion(write, retry.isNotEmpty())
+            completion = NewDownloadCompletion(write, retry)
         }
     }
 
@@ -434,6 +439,7 @@ private fun NewDownloadSheetImpl(
         draft.write(container.appScope, remote = true) {
             val summary = Dispatcher.run(items, target, saveDir, session,
                 isSessionCurrent = { container.session === session && container.host.value.id == draftHostId },
+                onAttempt = draft.onDispatchAttempt,
             ) { done ->
                 form.dispatchProgress = done to items.size
             }

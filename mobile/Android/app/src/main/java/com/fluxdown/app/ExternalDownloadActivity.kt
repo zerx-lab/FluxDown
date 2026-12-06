@@ -27,6 +27,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
@@ -63,6 +64,7 @@ import com.fluxdown.core.capture.TorrentFile
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.model.HostRef
 import com.fluxdown.core.protocol.CustomCategoryDto
+import com.fluxdown.core.protocol.DispatchTarget
 import com.fluxdown.core.protocol.HostSection
 import com.fluxdown.core.protocol.preferences
 import com.fluxdown.core.store.Connection
@@ -131,6 +133,33 @@ internal suspend fun StateFlow<HostState>.awaitCaptureSource(
     return value.takeIf { host.value.id == sourceHostId && (it.info != null || !it.isReadOnly) }
 }
 
+/** An Activity can wait for resume while the same host publishes a different capture policy. */
+internal suspend fun Lifecycle.resumedCaptureSource(
+    state: StateFlow<HostState>,
+    isCurrent: () -> Boolean,
+): HostState? {
+    withResumed { }
+    return state.value.takeIf { isCurrent() && (it.info != null || !it.isReadOnly) }
+}
+
+internal data class SuffixCaptureRoute(
+    val id: String,
+    val target: DispatchTarget?,
+    val portable: Boolean,
+    val silentTarget: DispatchTarget?,
+)
+
+internal fun HostState.suffixCaptureRoute(request: ExternalDownload): SuffixCaptureRoute? {
+    val prefs = preferences
+    val id = CaptureDeviceRules.targetId(prefs.string(CaptureDeviceRules.PREFERENCE_KEY, ""), request) ?: return null
+    val portable = CaptureDeviceRules.canDispatch(request)
+    val target = id.takeIf { portable }?.let { CaptureDeviceRules.target(it, this, inferred = true) }
+    val silent = target?.takeIf {
+        prefs.bool(SilentCapture.SILENT_PREF, false) && CaptureDeviceRules.readyForSilentDispatch(it) && request.autoStart != false
+    }
+    return SuffixCaptureRoute(id, target, portable, silent)
+}
+
 /** Sheet 退场动画（`FluxMotion.snap` 弹簧）走完再结束任务，避免弹窗被直接截断。 */
 private const val SHEET_EXIT_MS = 250L
 
@@ -188,7 +217,9 @@ class ExternalDownloadActivity : ComponentActivity() {
                 if (stage == CaptureStage.Queued && withContext(Dispatchers.IO) { isTorrentView(next) }) {
                     torrents.enqueue(PendingTorrent(requireNotNull(next.data), capture))
                 } else {
-                    val request = withContext(Dispatchers.Default) { parse(next) }
+                    val request = if (stage is CaptureStage.Confirm && next.action == null) {
+                        next.dataString?.let { ExternalDownload(it) }
+                    } else withContext(Dispatchers.Default) { parse(next) }
                     when {
                         request == null -> work.queue.finish(capture)
                         stage is CaptureStage.Confirm -> presentConfirmation(capture, request, stage)
@@ -281,53 +312,50 @@ class ExternalDownloadActivity : ComponentActivity() {
     /** 免打扰优先；否则打开表单，有独立目录的请求逐条确认。 */
     private suspend fun dispatch(request: ExternalDownload, capture: ExternalCapture<Intent>) {
         val sourceHostId = capture.sourceHostId
-        val state = container.store.state.awaitCaptureSource(sourceHostId, container.host)
-        if (state == null) {
+        if (container.store.state.awaitCaptureSource(sourceHostId, container.host) == null) {
             offerConfirmation(capture, request, requiresTargetChoice = true)
             return
         }
         val host = container.host.value
         val session = container.session
-        val plan = SilentCapture.plan(request, state)?.request
-        val prefs = state.preferences
-        val rule = CaptureDeviceRules.targetId(prefs.string(CaptureDeviceRules.PREFERENCE_KEY, ""), request)
-        if (rule != null) {
-            val portable = CaptureDeviceRules.canDispatch(request)
-            val target = rule.takeIf { portable }?.let { CaptureDeviceRules.target(it, state, inferred = true) }
-            if (target == null) {
-                val message = if (portable) R.string.captureRoutingTargetUnavailable
+        val isCurrent = { container.session === session && container.host.value == host }
+        // Don't choose a silent route or start a write using the pre-resume settings.
+        val state = lifecycle.resumedCaptureSource(container.store.state, isCurrent)
+        if (state == null) {
+            offerConfirmation(capture, request, requiresTargetChoice = true)
+            return
+        }
+        val routing = state.suffixCaptureRoute(request)
+        if (routing != null) {
+            val rule = routing.id
+            if (routing.target == null) {
+                val message = if (routing.portable) R.string.captureRoutingTargetUnavailable
                     else R.string.captureRoutingContextRequired
                 android.widget.Toast.makeText(this, getString(message), android.widget.Toast.LENGTH_LONG).show()
             }
-            if (target != null && prefs.bool(SilentCapture.SILENT_PREF, false) &&
-                CaptureDeviceRules.readyForSilentDispatch(target) && request.autoStart != false && torrents.pending.isEmpty()
-            ) {
-                // Do not start a write after the Activity's saved-state snapshot.
-                lifecycle.withResumed { }
-                if (torrents.pending.isEmpty() && container.session === session && container.host.value == host) {
-                    val uncertain = work.queue.dispatchSilently(
-                        capture,
-                        send = {
-                            Dispatcher.run(
-                                listOf(DispatchItem(UrlEntry(request.url), request.fileName.takeIf(String::isNotBlank))),
-                                target, null, session,
-                                { container.session === session && container.host.value == host },
-                            ) {}
-                        },
-                        onNotDelivered = {
-                            val retryTargetId = rule.takeIf { container.session === session && container.host.value == host }
-                            CaptureStage.Confirm(rule, retryTargetId, unwritableDir = null, requiresTargetChoice = false)
-                        },
-                    )
-                    (capture.stage as? CaptureStage.Confirm)?.let { presentConfirmation(capture, request, it) }
-                    if (uncertain) showDeliveryUncertain()
-                    return
-                }
+            val target = routing.silentTarget
+            if (target != null && torrents.pending.isEmpty()) {
+                val uncertain = work.queue.dispatchSilently(
+                    capture,
+                    send = {
+                        Dispatcher.run(
+                            listOf(DispatchItem(UrlEntry(request.url), request.fileName.takeIf(String::isNotBlank))),
+                            target, null, session, isCurrent,
+                        ) {}
+                    },
+                    onNotDelivered = {
+                        val retryTargetId = rule.takeIf { isCurrent() }
+                        CaptureStage.Confirm(rule, retryTargetId, unwritableDir = null, requiresTargetChoice = false)
+                    },
+                )
+                (capture.stage as? CaptureStage.Confirm)?.let { presentConfirmation(capture, request, it) }
+                if (uncertain) showDeliveryUncertain()
+                return
             }
-            val targetId = rule.takeIf { target != null && container.session === session && container.host.value == host }
-            offerConfirmation(capture, request, routingTargetId = rule, targetId = targetId)
+            offerConfirmation(capture, request, routingTargetId = rule, targetId = routing.target?.id)
             return
         }
+        val plan = SilentCapture.plan(request, state)?.request
         if (request.hasUnusableRoutingContext) {
             android.widget.Toast.makeText(this, getString(R.string.captureRoutingContextRequired), android.widget.Toast.LENGTH_LONG).show()
         }
@@ -354,8 +382,18 @@ class ExternalDownloadActivity : ComponentActivity() {
             }
             if (silentRequest != null) lifecycle.withResumed { }
             val latest = container.store.state.value
+            if (!isCurrent()) {
+                offerConfirmation(capture, request, requiresTargetChoice = true)
+                return
+            }
+            val latestRouting = if (latest === state) null else latest.suffixCaptureRoute(request)
+            if (latestRouting != null) {
+                offerConfirmation(capture, request, routingTargetId = latestRouting.id, targetId = latestRouting.target?.id)
+                return
+            }
             if (silentRequest != null && torrents.pending.isEmpty() &&
-                container.session === session && container.host.value == host && !latest.isReadOnly &&
+                !latest.isReadOnly &&
+                (latest === state || SilentCapture.plan(request, latest)?.request == plan) &&
                 (explicitDir == null || (state.config["default_save_dir"] == latest.config["default_save_dir"] &&
                     state.sections[HostSection.agentPreferences] == latest.sections[HostSection.agentPreferences]))
             ) {
@@ -483,6 +521,7 @@ internal data class ExternalConfirmation(
     val capture: ExternalCapture<Intent>? = null,
 ) {
     fun route() = SheetRoute.NewDownload(
+        prefill = capture?.payload?.getStringExtra(CAPTURE_DRAFT_ENTRY).orEmpty(),
         external = request,
         targetId = targetId,
         sourceHostId = sourceHostId,

@@ -303,11 +303,8 @@ fn parse_input_impl(
             entries.extend(produced);
             continue;
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if let Some(index) = lower.find("magnet:?") {
-            current = Some(UrlEntry::with_url(&trimmed[index..]));
-        } else if let Some(index) = lower.find("ed2k://") {
-            current = Some(UrlEntry::with_url(&trimmed[index..]));
+        if let Some(url) = embedded_special_url(trimmed) {
+            current = Some(UrlEntry::with_url(url));
         } else if loose {
             if let Some(url) = find_url(trimmed) {
                 let url = trim_url_tail(url);
@@ -341,6 +338,14 @@ fn strip_invisible(text: &str) -> std::borrow::Cow<'_, str> {
     } else {
         std::borrow::Cow::Borrowed(text)
     }
+}
+
+fn embedded_special_url(text: &str) -> Option<&str> {
+    let lower = text.to_ascii_lowercase();
+    lower
+        .find("magnet:?")
+        .or_else(|| lower.find("ed2k://"))
+        .map(|index| &text[index..])
 }
 
 /// `^(https?|ftp|thunder)://\S+`（忽略大小写）。
@@ -415,6 +420,10 @@ fn trim_url_tail(url: &str) -> &str {
 /// 条目 → aria2 风格文本（含 `out=` / `checksum=` 选项行）。
 fn push_entry_text(text: &mut String, entry: &UrlEntry) {
     text.push_str(&entry.url);
+    push_entry_options(text, entry);
+}
+
+fn push_entry_options(text: &mut String, entry: &UrlEntry) {
     if !entry.file_name.is_empty() {
         text.push_str("\n  out=");
         text.push_str(&entry.file_name);
@@ -432,9 +441,51 @@ pub(crate) fn entries_text<'a>(entries: impl IntoIterator<Item = &'a UrlEntry>) 
         if !text.is_empty() {
             text.push('\n');
         }
-        push_entry_text(&mut text, entry);
+        let url = &entry.url;
+        if url.trim() == url.as_str()
+            && !url.contains('[')
+            && embedded_special_url(url).or_else(|| leading_manual_url(url)) == Some(url.as_str())
+        {
+            push_entry_text(&mut text, entry);
+        } else {
+            // A surviving command URL must not become a range or be truncated as a bare link.
+            text.push_str("aria2c '");
+            for (index, part) in url.split('\'').enumerate() {
+                if index != 0 {
+                    text.push_str("'\\''");
+                }
+                text.push_str(part);
+            }
+            text.push('\'');
+            push_entry_options(&mut text, entry);
+        }
     }
     text
+}
+
+/// Try removing settled standalone links without rewriting any surviving draft rows.
+pub(crate) fn without_link_lines(text: &str, remove: impl Fn(&str) -> bool) -> Option<String> {
+    let mut remaining = None;
+    let mut offset = 0;
+    let mut removed_link = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let drop_line = if line.starts_with([' ', '\t']) && !starts_with_link(trimmed) {
+            removed_link && (trimmed.starts_with("out=") || trimmed.starts_with("checksum="))
+        } else if trimmed.is_empty() || trimmed.starts_with('#') {
+            false
+        } else {
+            removed_link = remove(trimmed);
+            removed_link
+        };
+        if drop_line {
+            remaining.get_or_insert_with(|| text[..offset].to_owned());
+        } else if let Some(remaining) = &mut remaining {
+            remaining.push_str(line);
+        }
+        offset += line.len();
+    }
+    remaining
 }
 
 /// 追加外部条目并记住新加入的潜在模板：已有文本原样保留，重复 URL 跳过。

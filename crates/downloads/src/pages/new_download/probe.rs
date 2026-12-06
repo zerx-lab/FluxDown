@@ -834,6 +834,73 @@ mod tests {
     }
 
     #[test]
+    fn routed_settlement_keeps_an_aria2c_url_literal_on_the_next_submit() {
+        const SETTLED: &str = "https://example.com/part1.zip";
+        const LITERAL: &str = "https://example.com/part[1-2].zip";
+        let command = format!("aria2c -o 'literal.zip' \\\n  '{LITERAL}'");
+
+        for (edited_draft, standalone) in [
+            (format!("{SETTLED}\n  out=old.zip\n{command}"), true),
+            (format!("aria2c -Z '{SETTLED}' '{LITERAL}'\n  out=literal.zip"), false),
+        ] {
+            let submissions = Rc::new(RefCell::new(Vec::new()));
+            let output = submissions.clone();
+            with_download_submit(
+                Rc::new(move |submission, _, _| output.borrow_mut().push(submission)),
+                |win| {
+                    win.update(|view, window, cx| {
+                        let phone = DeviceEntry {
+                            id: "phone".into(),
+                            kind: DeviceKind::Cloud,
+                            link_fingerprint: None,
+                            link_online: None,
+                            label: "Phone".into(),
+                            online: Some(true),
+                            default_save_dir: None,
+                            path_style: None,
+                        };
+                        view.set_targets(vec![phone.clone()], window, cx);
+                        let mut pending = capture(SETTLED, "old.zip", 0);
+                        pending.suggested_target = Some("cloud:phone".into());
+                        view.add_captures(vec![pending], window, cx);
+                        view.submit(false, None, window, cx);
+
+                        view.urls.update(cx, |input, cx| {
+                            input.set_value(edited_draft, window, cx);
+                        });
+                        view.refresh_entries(window, cx);
+                        assert!(view.finish_routed_remote(&[], window, cx));
+                        if standalone {
+                            assert_eq!(&*view.urls.read(cx).value(), command.as_str());
+                        }
+                        assert_eq!(
+                            view.entries.iter().map(|entry| entry.url.as_str()).collect::<Vec<_>>(),
+                            [LITERAL]
+                        );
+
+                        view.refresh_entries(window, cx);
+                        view.set_target(phone.target(), window, cx);
+                        view.submit(false, None, window, cx);
+                    });
+                },
+            );
+            let submissions = submissions.borrow();
+            let [NewDownloadSubmission::Remote(first), NewDownloadSubmission::Remote(next)] =
+                submissions.as_slice()
+            else {
+                panic!("expected the routed capture followed by an ordinary remote submission");
+            };
+            assert_eq!(first.items[0].url, SETTLED);
+            let [item] = next.items.as_slice() else {
+                panic!("the next submission must contain only the literal URL");
+            };
+            assert_eq!(item.url, LITERAL);
+            assert_eq!(item.file_name.as_deref(), Some("literal.zip"));
+            assert!(item.capture_route.is_none());
+        }
+    }
+
+    #[test]
     fn offline_mode_never_probes_and_direct_mode_resumes() {
         with_download_view(|win| {
             win.update(|view, window, cx| {

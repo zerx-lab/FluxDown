@@ -20,7 +20,7 @@ export interface PendingCapture {
   createdAt: number;
   /** 手动发送只跟踪投递不确定，不重放或记录取消。 */
   notifyOnly?: boolean;
-  /** 原请求是否需要重放；旧回执未记录，不能假定为 GET。 */
+  /** 原请求是否需要 URL 以外的上下文；旧回执未记录，不能假定可安全回退。 */
   requiresReplay?: boolean;
   /** Saved destination identity only; access keys stay in their settings store. */
   remote?: RemoteCaptureTarget;

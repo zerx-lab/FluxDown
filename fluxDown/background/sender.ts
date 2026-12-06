@@ -227,12 +227,21 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     ...(response.deliveryUncertain ? { deliveryUncertain: response.deliveryUncertain } : {}),
   };
   if (response.data !== undefined) {
-    const requiresReplay = Boolean(request.method || request.body);
+    // 延迟回退只能重发 URL：检查补入浏览器 UA 之前的原请求头。
+    const requiresReplay = Boolean(
+      request.method || request.body || request.referrer || request.cookies ||
+      request.audioUrl || Object.keys(extraHeaders).length,
+    );
     for (const observer of sendObservers) observer(input, outcome, requiresReplay);
   }
   if (response.deliveryUncertain) {
     notify(t("notify.deliveryUncertain"), t("notify.deliveryUncertainDetail"));
     await incrementStat("failed");
+    // 探测自动路由只影响后续拦截，不能作为重发这次请求的依据。
+    if (input.origin === "intercept" && !channel) {
+      if (await probeAppReachable()) markAppUp();
+      else markAppDown();
+    }
     return outcome;
   }
   const notifyOk = await shouldNotifyChannel(response.channel);
@@ -338,7 +347,7 @@ function buildPostReplay(
  * 用于 onDeterminingFilename 同步路径中，下载已被 cancel+erase 后需要恢复的场景。
  * 设置 bypassToken 防止新下载被再次拦截。
  *
- * 延迟回退只允许普通 GET，不得借用同 URL 的其他失败请求体。
+ * 延迟回退只允许能用 URL 重发的请求，不得借用同 URL 的其他失败请求体。
  */
 export async function fallbackToBrowserDownload(
   url: string,

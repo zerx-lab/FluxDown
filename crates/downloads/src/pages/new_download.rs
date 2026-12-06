@@ -45,7 +45,7 @@ use crate::{
             UrlEntry, append_entries, build_offline_items, build_requests, capture_entry,
             captured_referrer, check_subfolder, checksum_spec, compose_request, custom_segments,
             detect_ua_preset, entries_text, manual_proxy_url, parse_capture_draft, parse_entries,
-            retain_literal_urls, suggested_subfolder, ua_preset_value,
+            retain_literal_urls, suggested_subfolder, ua_preset_value, without_link_lines,
         },
         save_dir_category::{
             CategoryMode, NewDownloadCategory, category_mode_preference, category_options,
@@ -783,13 +783,32 @@ impl NewDownloadView {
         if !parsed.ranges.limit_exceeded && !self.settled_remote_urls.is_empty() {
             let settled = std::mem::take(&mut self.settled_remote_urls);
             let before = parsed.entries.len();
-            parsed.entries.retain(|entry| {
-                !settled.contains(&entry.url)
-                    || self.captures.iter().any(|capture| capture.url == entry.url)
-            });
+            let was_settled = |url: &str| {
+                settled.contains(url) && !self.captures.iter().any(|capture| capture.url == url)
+            };
+            parsed.entries.retain(|entry| !was_settled(&entry.url));
             if parsed.entries.len() != before {
-                let remaining = entries_text(&parsed.entries);
-                parsed = parse_capture_draft(&remaining, &self.literal_urls, &self.captures);
+                let trimmed = without_link_lines(&value, &was_settled)
+                    .and_then(|remaining| {
+                        let candidate =
+                            parse_capture_draft(&remaining, &self.literal_urls, &self.captures);
+                        // Commands and ranges can span or share rows. Only keep the surgical edit
+                        // when it removes exactly the intended entries and preserves request hints.
+                        (!candidate.ranges.limit_exceeded
+                            && candidate.entries == parsed.entries
+                            && candidate.hints == parsed.hints)
+                            .then_some((remaining, candidate))
+                    });
+                let remaining = if let Some((remaining, candidate)) = trimmed {
+                    parsed = candidate;
+                    remaining
+                } else {
+                    // The serialized survivors are all literal entries, with no command hints.
+                    parsed.ranges = UrlRangeExpansion::default();
+                    parsed.hints = Default::default();
+                    entries_text(&parsed.entries)
+                };
+                self.literal_urls.retain(|url| !was_settled(url));
                 self.urls
                     .update(cx, |input, cx| input.set_value(remaining, window, cx));
             }

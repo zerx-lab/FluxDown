@@ -19,7 +19,7 @@ internal data class UrlEntry(val url: String, val fileName: String = "", val che
  * 解析多行文本为下载条目。
  * - 以空格 / Tab 开头的行是选项行，附着到上一条（`out=` / `checksum=`）；
  * - `#` 开头为注释，空行跳过；
- * - 含 `magnet:?` / `ed2k://` 时从该位置截取到行尾；
+ * - 严格模式优先保留行首的 `http(s)/ftp` 链接；否则含 `magnet:?` / `ed2k://` 时从该位置截取到行尾；
  * - 其余行：[loose] = true（TXT 导入）取行内首个 `http(s)/ftp` 链接并去尾部标点，否则要求链接位于行首。
  */
 internal fun parseEntries(text: String, loose: Boolean = false): List<UrlEntry> = buildList {
@@ -71,10 +71,11 @@ private inline fun forEachEntry(text: String, loose: Boolean, emit: (UrlEntry, f
         val magnet = trimmed.indexOf("magnet:?", ignoreCase = true)
         val ed2k = trimmed.indexOf("ed2k://", ignoreCase = true)
         current = when {
+            leadingUrl != null -> UrlEntry(leadingUrl)
             magnet >= 0 -> UrlEntry(trimmed.substring(magnet))
             ed2k >= 0 -> UrlEntry(trimmed.substring(ed2k))
             loose -> findHttpUrl(trimmed)?.let { UrlEntry(trimImportedUrl(it)) }
-            else -> leadingUrl?.let { UrlEntry(it) }
+            else -> null
         }
     }
     current?.let { emit(it, currentFromCommand) }
