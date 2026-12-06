@@ -266,10 +266,9 @@ fn draft_url_is_literal(
     captures: &[PendingCaptureDto],
     settled_urls: &HashSet<String>,
 ) -> bool {
-    url.contains('[')
-        && (literal_urls.contains(url)
-            || settled_urls.contains(url)
-            || captures.iter().any(|capture| capture.url == url))
+    literal_urls.contains(url)
+        || settled_urls.contains(url)
+        || captures.iter().any(|capture| capture.url == url)
 }
 
 enum DraftLine<'a> {
@@ -280,7 +279,11 @@ enum DraftLine<'a> {
     Other,
 }
 
-fn draft_line(line: &str, loose: bool) -> DraftLine<'_> {
+fn draft_line<'a>(
+    line: &'a str,
+    loose: bool,
+    is_literal: Option<&dyn Fn(&str) -> bool>,
+) -> DraftLine<'a> {
     let trimmed = line.trim();
     if line.starts_with([' ', '\t']) && !starts_with_link(trimmed) {
         return DraftLine::Option(trimmed);
@@ -292,6 +295,12 @@ fn draft_line(line: &str, loose: bool) -> DraftLine<'_> {
         return DraftLine::Command(command);
     }
     if let Some(url) = embedded_special_url(trimmed) {
+        // A known request may have another scheme inside its query string.
+        let url = if url != trimmed && is_literal.is_some_and(|known| known(trimmed)) {
+            trimmed
+        } else {
+            url
+        };
         return DraftLine::Link(url, false);
     }
     let url = if loose {
@@ -301,7 +310,10 @@ fn draft_line(line: &str, loose: bool) -> DraftLine<'_> {
     } else {
         leading_manual_url(trimmed)
     };
-    url.map_or(DraftLine::Other, |url| DraftLine::Link(url, !loose))
+    url.map_or(DraftLine::Other, |url| {
+        let expand = !loose && url.contains('[') && is_literal.is_some_and(|known| !known(url));
+        DraftLine::Link(url, expand)
+    })
 }
 
 fn parse_input_impl(
@@ -316,7 +328,7 @@ fn parse_input_impl(
     let mut current_manual = false;
     let mut ranges = UrlRangeExpansion::default();
     for (_, line) in draft_lines(&visible) {
-        let line = match draft_line(&line, loose) {
+        let line = match draft_line(&line, loose, is_literal) {
             DraftLine::Skip => continue,
             DraftLine::Option(option) => {
                 if let Some(entry) = current.as_mut() {
@@ -345,9 +357,9 @@ fn parse_input_impl(
                 current = command.entries.pop();
                 entries.extend(command.entries);
             }
-            DraftLine::Link(url, manual) => {
+            DraftLine::Link(url, expand) => {
                 current = Some(UrlEntry::with_url(url));
-                current_manual = manual && is_literal.is_some_and(|is_literal| !is_literal(url));
+                current_manual = expand;
             }
             _ => {}
         }
@@ -483,8 +495,9 @@ pub(crate) fn without_settled_entries(
     let mut offset = 0;
     let mut removed_last = false;
     let mut expanded = Vec::new();
+    let is_literal = |url: &str| draft_url_is_literal(url, literal_urls, captures, settled_urls);
     for (raw, line) in draft_lines(&text) {
-        let changed = match draft_line(&line, false) {
+        let changed = match draft_line(&line, false, Some(&is_literal)) {
             DraftLine::Option(option) => {
                 removed_last && (option.starts_with("out=") || option.starts_with("checksum="))
             }
@@ -509,11 +522,7 @@ pub(crate) fn without_settled_entries(
                     true
                 }
             }
-            DraftLine::Link(url, manual)
-                if manual
-                    && url.contains('[')
-                    && !draft_url_is_literal(url, literal_urls, captures, settled_urls) =>
-            {
+            DraftLine::Link(url, true) => {
                 UrlRangeExpansion::default().push(&mut expanded, UrlEntry::with_url(url), true);
                 let before = expanded.len();
                 expanded.retain(|entry| !remove(&entry.url));

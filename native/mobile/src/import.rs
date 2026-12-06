@@ -884,14 +884,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_later_pre_send_failure_cannot_clear_an_earlier_uncertain_attempt() {
-        let not_sent = fluxdown_protocol::RpcErrorObject::application(
-            "disconnected",
-            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
-                .with_reason(ErrorReason::DispatchNotDelivered),
-        )
-        .into();
         let fake = Fake::new(
-            vec![Reply::Fail(unavailable()), Reply::Fail(not_sent)],
+            vec![
+                Reply::Fail(FluxError::transport("receipt lost")),
+                Reply::Fail(FluxError::not_delivered("queue closed")),
+            ],
             &CancellationToken::new(),
         );
         let (summary, _) = run(&fake, vec![batch(2), batch_named("later", 1)]).await;

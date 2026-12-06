@@ -930,7 +930,16 @@ mod tests {
 
     #[test]
     fn routed_settlement_removes_an_exact_capture_retyped_while_sending() {
-        const SETTLED: &str = "https://example.com/capture[1-2].zip";
+        for url in [
+            "https://example.com/capture[1-2].zip",
+            "https://example.com/capture.zip?next=magnet:?example",
+            "https://example.com/capture.zip?next=ed2k://example",
+        ] {
+            assert_retyped_capture_is_settled(url);
+        }
+    }
+
+    fn assert_retyped_capture_is_settled(settled: &str) {
         const NEXT: &str = "https://example.com/new.zip";
         let submissions = Rc::new(RefCell::new(Vec::new()));
         let output = submissions.clone();
@@ -950,7 +959,7 @@ mod tests {
                     };
                     let target = phone.target();
                     view.set_targets(vec![phone], window, cx);
-                    let mut pending = capture(SETTLED, "", 0);
+                    let mut pending = capture(settled, "", 0);
                     pending.suggested_target = Some("cloud:phone".into());
                     view.add_captures(vec![pending], window, cx);
                     view.submit(false, None, window, cx);
@@ -959,7 +968,7 @@ mod tests {
                         .update(cx, |input, cx| input.set_value(NEXT, window, cx));
                     view.refresh_entries(window, cx);
                     view.urls.update(cx, |input, cx| {
-                        input.set_value(format!("{SETTLED}\n{NEXT}"), window, cx);
+                        input.set_value(format!("{settled}\n{NEXT}"), window, cx);
                     });
                     view.refresh_entries(window, cx);
                     assert!(view.finish_routed_remote(&[], window, cx));
@@ -982,9 +991,9 @@ mod tests {
         let [initial] = first.items.as_slice() else {
             panic!("expected one literal capture");
         };
-        assert_eq!(initial.url, SETTLED);
+        assert_eq!(initial.url, settled);
         let [item] = next.items.as_slice() else {
-            panic!("the settled capture must not be expanded into the next dispatch");
+            panic!("the settled capture must not reappear in the next dispatch");
         };
         assert_eq!(item.url, NEXT);
         assert!(item.capture_route.is_none());

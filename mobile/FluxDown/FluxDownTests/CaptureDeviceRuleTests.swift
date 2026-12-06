@@ -243,6 +243,48 @@ struct CaptureDeviceRuleTests {
         }
     }
 
+    @Test @MainActor func unsentCaptureRowsKeepTheAttemptedTransportUntilAnExplicitSelection() throws {
+        let capture = try parse("https://host.test/captured.zip")
+        let retryURL = "https://host.test/retry.zip"
+        func pickerTarget(linkOnline: Bool) -> DispatchTarget {
+            DispatchTarget(kind: .cloud, deviceId: "desktop", name: "Desktop", online: true,
+                           defaultSaveDir: nil, pathStyle: nil, linkFingerprint: "peer", linkOnline: linkOnline)
+        }
+
+        for linkOnline in [false, true] {
+            let initial = pickerTarget(linkOnline: linkOnline)
+            let changed = pickerTarget(linkOnline: !linkOnline)
+            let form = NewDownloadForm(prefill: "\(capture.link)\n\(retryURL)\n  out=retry-name.zip",
+                                       state: HostState(), capture: capture)
+            form.chooseTarget(initial.id)
+            let attempted = try #require(form.target(in: [initial]))
+            let failedEntry = try #require(form.entries.last)
+            #expect(attempted.dispatchFingerprint == (linkOnline ? "peer" : nil))
+
+            form.retainAfterDispatch([failedEntry], to: attempted)
+
+            #expect(form.entries.map(\.url) == [retryURL])
+            #expect(form.dispatchItems().first?.fileName == "retry-name.zip")
+            let retry = try #require(form.target(in: [changed]))
+            #expect(retry.id == (linkOnline ? "link:peer" : initial.id))
+            #expect(retry.dispatchFingerprint == attempted.dispatchFingerprint)
+            #expect(form.target(in: []) == nil)
+            #expect(form.requiresCaptureDestination)
+            if linkOnline {
+                var cloudOnly = changed
+                cloudOnly.linkFingerprint = nil
+                cloudOnly.linkOnline = nil
+                #expect(form.target(in: [cloudOnly]) == nil)
+            }
+
+            form.chooseTarget(changed.id)
+            #expect(form.target(in: [changed])?.dispatchFingerprint == (!linkOnline ? "peer" : nil))
+            form.chooseTarget(nil)
+            #expect(form.target(in: [changed]) == nil)
+            #expect(!form.requiresCaptureDestination)
+        }
+    }
+
     @Test @MainActor func failedConfirmationsWaitBehindDraftAndKeepSourceOrder() throws {
         let first = try parse("https://host.test/first.zip")
         let second = try parse("https://host.test/second.zip")

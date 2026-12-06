@@ -44,6 +44,7 @@ mock.module("wxt/browser", () => ({
       },
     },
     cookies: { getAll: async () => [] },
+    tabs: { create: async () => { throw new Error("Browser refused protocol navigation"); } },
     downloads: {
       download: browserDownload,
       cancel,
@@ -198,15 +199,72 @@ test("confirmed non-delivery notifies instead of replacing a credentialed reques
   expect(notification.mock.calls.map(([options]) => options.message)).toContain(url);
 });
 
-test("confirmed non-delivery never drops an original referrer the browser cannot set", async () => {
-  const referrer = "https://oa.example.com/auth";
-  browserDownload.mockRejectedValueOnce(new Error("Unsafe request header"));
+test("a source page and captured browser defaults do not block public GET recovery", async () => {
+  const referrer = "https://oa.example.com/source";
+  const headers = {
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-CH-UA-Mobile": "?0",
+    "User-Agent": navigator.userAgent,
+  };
+  requestHeaderCache.set(url, { headers, cookies: "", ts: Date.now(), navigationPreload: false });
   response = { success: false, channel: "local", message: "app_not_reached" };
   await sendToFluxDown({ url, referrer, origin: "intercept" });
 
-  expect(browserDownload.mock.calls).toEqual([[{ url, headers: [{ name: "Referer", value: referrer }] }]]);
-  expect(notification.mock.calls.map(([options]) => options.message)).toContain(url);
+  expect(dispatched[0]).toMatchObject({ referrer, headers });
+  expect(browserDownload.mock.calls).toEqual([[{ url }]]);
 });
+
+test("Chromium leaves the native download intact when an actual Referer cannot be restored", async () => {
+  const { setInterceptListenersActive } = await import("./intercept");
+  const { getCachedProfiles, getCachedSettings } = await import("./settings-cache");
+  const { loadServiceWorkerScopes } = await import("./sw-scopes");
+  await Promise.all([getCachedSettings(), getCachedProfiles(), loadServiceWorkerScopes()]);
+  addFilenameListener.mockClear();
+  cancel.mockClear();
+  setInterceptListenersActive(true);
+  const [[onFilename]] = addFilenameListener.mock.calls;
+  setInterceptListenersActive(false);
+
+  requestHeaderCache.set(url, {
+    headers: { Referer: "https://oa.example.com/auth", "Sec-Fetch-Mode": "navigate" },
+    cookies: "", ts: Date.now(), navigationPreload: false,
+  });
+  const item = {
+    id: 129302, url, filename: "archive.zip", mime: "application/zip", fileSize: 10_000_000,
+  } as Browser.downloads.DownloadItem;
+  const suggest = mock(() => {});
+  onFilename(item, suggest);
+
+  expect(suggest).toHaveBeenCalledTimes(1);
+  expect(cancel).not.toHaveBeenCalled();
+  expect(dispatched).toEqual([]);
+});
+
+test.each(["manual", "intercept"] as const)(
+  "refused protocol navigation restores an eligible %s send exactly once",
+  async (mode) => {
+    const { getCachedSettings } = await import("./settings-cache");
+    const settings = await getCachedSettings();
+    const previous = settings.enableFluxdownProtocol;
+    settings.enableFluxdownProtocol = true;
+    try {
+      const origin = mode === "intercept" ? mode : undefined;
+      const input = { url, origin, filename: "archive.zip" };
+      const send = sendToFluxDown(input);
+      const [first] = await Promise.all(origin ? [send, sendToFluxDown(input)] : [send]);
+      expect(first.success).toBe(false);
+      expect(first.deliveryUncertain).toBeUndefined();
+      await fallbackAfterSendFailure(first);
+      await fallbackAfterSendFailure(first);
+      expect(dispatched).toEqual([]);
+      expect(checkFluxDownAvailableWithRetry).not.toHaveBeenCalled();
+      expect(browserDownload.mock.calls).toEqual([[{ url, filename: input.filename }]]);
+    } finally {
+      settings.enableFluxdownProtocol = previous;
+    }
+  },
+);
 
 test("an explicit channel does not restore confirmed non-delivery", async () => {
   response = { success: false, channel: "local", message: "app_not_reached" };
@@ -305,18 +363,19 @@ test("canceled remote captures replay a public GET with only the default UA but 
   const plain = `${url}&plain`;
   for (const [target, headers, cookies] of [
     [auth, { Authorization: "Bearer session" }, ""],
+    [referrer, { Referer: "https://oa.example.com/export" }, ""],
     [cookie, {}, "session=abc"],
     [capturedUA, { "User-Agent": "Captured agent" }, ""],
-    [plain, { "User-Agent": navigator.userAgent }, ""],
+    [plain, { "User-Agent": navigator.userAgent, "Sec-Fetch-Mode": "navigate" }, ""],
   ] as const) {
     requestHeaderCache.set(target, { headers, cookies, ts: Date.now(), navigationPreload: false });
   }
   const contexts = [
     { url: auth },
-    { url: referrer, referrer: "https://oa.example.com/export" },
+    { url: referrer },
     { url: cookie },
     { url: capturedUA },
-    { url: plain },
+    { url: plain, referrer: "https://oa.example.com/source" },
   ];
   const rejected = Object.fromEntries(contexts.map(({ url }) => [url, "rejected"]));
   const statusFetch = spyOn(globalThis, "fetch").mockImplementation(async () =>

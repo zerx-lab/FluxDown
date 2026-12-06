@@ -134,6 +134,15 @@ impl FluxError {
         }
     }
 
+    pub(crate) fn not_delivered(detail: impl Into<String>) -> Self {
+        RpcErrorObject::application(
+            detail,
+            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(ErrorReason::DispatchNotDelivered),
+        )
+        .into()
+    }
+
     pub(crate) fn rpc(code: ErrorCodeDto, detail: impl Into<String>) -> Self {
         Self::Rpc {
             code,

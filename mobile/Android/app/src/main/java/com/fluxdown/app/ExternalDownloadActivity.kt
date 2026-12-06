@@ -516,6 +516,7 @@ internal data class ExternalConfirmation(
     val requiresTargetChoice: Boolean = false,
     val capture: ExternalCapture<Intent>? = null,
     val destinationConfirmed: Boolean = false,
+    val remoteSaveDir: String? = null,
 ) {
     fun route() = SheetRoute.NewDownload(
         prefill = capture?.payload?.getStringExtra(CAPTURE_DRAFT_ENTRY).orEmpty(),
@@ -524,6 +525,7 @@ internal data class ExternalConfirmation(
         sourceHostId = sourceHostId,
         requiresTargetChoice = requiresTargetChoice,
         destinationConfirmed = destinationConfirmed,
+        remoteSaveDir = remoteSaveDir,
     )
 
     companion object {
@@ -531,7 +533,7 @@ internal data class ExternalConfirmation(
             val routed = if (request.routingTargetId == stage.routingTargetId) request else request.copy(routingTargetId = stage.routingTargetId)
             return ExternalConfirmation(
                 routed, capture.sourceHostId, stage.unwritableDir, stage.targetId, stage.requiresTargetChoice,
-                capture, stage.destinationConfirmed,
+                capture, stage.destinationConfirmed, stage.remoteSaveDir,
             )
         }
     }
@@ -551,6 +553,7 @@ internal class ExternalConfirmationQueue {
             (current != null && (previous == null || current.sourceHostId != incoming.sourceHostId ||
                 current.requiresTargetChoice || incoming.requiresTargetChoice ||
                 current.targetId != incoming.targetId || current.destinationConfirmed != incoming.destinationConfirmed ||
+                current.remoteSaveDir != incoming.remoteSaveDir ||
                 previous.routingTargetId != null || request.routingTargetId != null ||
                 previous.saveDir != null || previous.autoStart == true || request.saveDir != null || request.autoStart == true ||
                 previous.hasUnusableRoutingContext || request.hasUnusableRoutingContext))

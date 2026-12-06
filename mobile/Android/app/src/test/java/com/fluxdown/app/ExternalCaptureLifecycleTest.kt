@@ -117,7 +117,9 @@ class ExternalCaptureLifecycleTest {
         val edited = url("unsent-edit")
         val draft = old.confirm(first, replaced, third).draft
         val form = checkNotNull(draft.initialized).second
-        form.urlText = listOf(first, edited, third).joinToString("\n")
+        val saveDir = "/mnt/inbox"
+        form.urlText = "$first\n$edited\n  out=edited-name.zip\n$third\n  out=third-name.zip"
+        form.remoteSaveDir = saveDir
         val items = form.dispatchItems()
         val target = DispatchTarget(
             DispatchTarget.Kind.Cloud, "peer", "Peer", true, null, null,
@@ -136,8 +138,8 @@ class ExternalCaptureLifecycleTest {
                 return "null"
             }
         }
-        draft.write(this, target) {
-            NewDownloadWrite.Remote(Dispatcher.run(items, target, null, session, { true }, draft.onDispatchAttempt) {}, target)
+        draft.write(this, target, saveDir) {
+            NewDownloadWrite.Remote(Dispatcher.run(items, target, saveDir, session, { true }, draft.onDispatchAttempt) {}, target)
         }
         started.await()
         val fresh = activity(stopAndSave(controller))
@@ -145,8 +147,10 @@ class ExternalCaptureLifecycleTest {
             assertEquals(1, calls)
             val restored = fresh.get().work.queue.pending
             assertEquals(listOf(edited, third), restored.map { it.payload.dataString })
-            for (capture in restored) {
+            for ((capture, expectedName) in restored.zip(listOf("edited-name.zip", "third-name.zip"))) {
                 val reopened = fresh.get().reopen(capture)
+                assertEquals(expectedName, reopened.dispatchItems().single().fileName)
+                assertEquals(saveDir, reopened.remoteSaveDir)
                 assertEquals("paired", reopened.target(listOf(target.copy(linkOnline = false)))?.linkRouteFingerprint)
                 assertNull(reopened.target(emptyList()))
                 assertTrue(reopened.requiresCaptureDestination)
@@ -159,7 +163,7 @@ class ExternalCaptureLifecycleTest {
         }
     }
 
-    @Test fun rejectedRoutedCaptureRestoresTheChosenDeviceWithoutSwitchingTransport() = runBlocking<Unit> {
+    @Test fun rejectedRoutedCaptureRestoresTheEditedFilenameDirectoryAndExactTransport() = runBlocking<Unit> {
         val controller = activity()
         val url = url("routed")
         val suggested = DispatchTarget(DispatchTarget.Kind.Link, "suggested", "Suggested", true, null, null)
@@ -172,14 +176,18 @@ class ExternalCaptureLifecycleTest {
         ).draft
         val form = checkNotNull(draft.initialized).second
         form.chooseTarget(chosen.id)
+        val saveDir = "/mnt/explicit"
+        form.urlText = "$url\n  out=inline.zip"
+        form.rename = "renamed.zip"
+        form.remoteSaveDir = saveDir
         val session = object : HostSession by unusedSession() {
             override suspend fun call(method: String, paramsJson: String?): String {
                 throw HostException(HostErrorCode.Unavailable, reason = "dispatchNotDelivered")
             }
         }
-        draft.write(this, chosen) {
+        draft.write(this, chosen, saveDir) {
             NewDownloadWrite.Remote(
-                Dispatcher.run(form.dispatchItems(), chosen, null, session, { true }, draft.onDispatchAttempt) {}, chosen,
+                Dispatcher.run(form.dispatchItems(), chosen, saveDir, session, { true }, draft.onDispatchAttempt) {}, chosen,
             )
         }
         yield()
@@ -191,6 +199,8 @@ class ExternalCaptureLifecycleTest {
         val retryTarget = checkNotNull(reopened.target(listOf(suggested, chosen.copy(linkOnline = true))))
         assertEquals(chosen.id, retryTarget.id)
         assertNull(retryTarget.linkRouteFingerprint)
+        assertEquals("renamed.zip", reopened.dispatchItems().single().fileName)
+        assertEquals(saveDir, reopened.remoteSaveDir)
         fresh.pause().stop().destroy()
         controller.destroy()
     }
@@ -202,7 +212,9 @@ class ExternalCaptureLifecycleTest {
         val draft = controller.get().confirm(
             link, stage = CONFIRM.copy(routingTargetId = suggestion.id, targetId = suggestion.id),
         ).draft
-        checkNotNull(draft.initialized).second.chooseTarget(null)
+        val form = checkNotNull(draft.initialized).second
+        form.chooseTarget(null)
+        form.rename = "local-retry.zip"
         draft.write(this) {
             NewDownloadWrite.Local(
                 ImportSummary(
@@ -220,6 +232,7 @@ class ExternalCaptureLifecycleTest {
         val restored = fresh.get()
         val reopened = restored.reopen(restored.work.queue.pending.single())
         assertEquals(listOf(link), reopened.entries.map { it.url })
+        assertEquals("local-retry.zip", reopened.buildRequests(false, "", "").single().fileName)
         assertNull(reopened.target(listOf(suggestion)))
         assertFalse(reopened.requiresCaptureDestination)
         fresh.pause().stop().destroy()

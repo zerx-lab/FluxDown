@@ -100,10 +100,12 @@ final class NewDownloadForm {
     private(set) var targetId: String?
     let capture: ExternalCapture?
     private var captureTargetEdited = false
+    private var attemptedCaptureTargetId: String?
 
     func chooseTarget(_ id: String?) {
         targetId = id
         captureTargetEdited = true
+        attemptedCaptureTargetId = nil
     }
 
     var captureUnreadableContext: Bool {
@@ -112,10 +114,18 @@ final class NewDownloadForm {
     }
 
     var inferredCaptureTarget: Bool {
-        !captureTargetEdited && requiresCaptureDestination
+        !captureTargetEdited && captureDestinationApplies
+    }
+
+    var usesExactCaptureTransport: Bool {
+        inferredCaptureTarget || attemptedCaptureTargetId != nil
     }
 
     var requiresCaptureDestination: Bool {
+        attemptedCaptureTargetId != nil || captureDestinationApplies
+    }
+
+    private var captureDestinationApplies: Bool {
         guard let capture, targetId != nil || (!captureTargetEdited && capture.requiresTargetChoice) else { return false }
         return entries.contains { $0.url == capture.link }
     }
@@ -270,6 +280,10 @@ final class NewDownloadForm {
 
     /// An unavailable inferred route stays unresolved until the user chooses a destination.
     func target(in targets: [DispatchTarget]) -> DispatchTarget? {
+        if let attemptedCaptureTargetId {
+            guard captureTargetEdited || inferredCaptureTarget else { return nil }
+            return DeviceRules.resolveCaptureTarget(id: attemptedCaptureTargetId, in: targets)
+        }
         guard let targetId else { return nil }
         if !captureTargetEdited, let capture {
             guard !capture.requiresTargetChoice, inferredCaptureTarget else { return nil }
@@ -289,7 +303,11 @@ final class NewDownloadForm {
     }
 
     /// 只保留这些链接（下发部分失败时留下失败项以便重试，成功的不会被重复下发）。
-    func retain(_ entries: [UrlEntry]) {
+    func retainAfterDispatch(_ entries: [UrlEntry], to target: DispatchTarget) {
+        if capture != nil, !entries.isEmpty {
+            // A paired cloud picker entry can switch transports as presence changes.
+            attemptedCaptureTargetId = target.dispatchFingerprint.map { "link:\($0)" } ?? target.id
+        }
         urlText = entries.map { $0.toText() }.joined(separator: "\n")
     }
 

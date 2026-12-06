@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use fluxdown_protocol::method::{
-    AGENT_LINK_DISPATCH, AGENT_REMOTE_DISPATCH, SERVICE_EVENT, SYSTEM_PING,
+    AGENT_LINK_DISPATCH, AGENT_REMOTE_DISPATCH, DAEMON_TASK_CREATE_MANY, SERVICE_EVENT, SYSTEM_PING,
 };
 use fluxdown_protocol::{
     ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, ErrorReason, EventFrame, INTERNAL_ERROR_CODE,
@@ -304,7 +304,13 @@ impl RemoteCaller {
         self.out
             .send(text)
             .await
-            .map_err(|_| FluxError::transport("connection closed"))?;
+            .map_err(|_| {
+                if request.method == DAEMON_TASK_CREATE_MANY {
+                    FluxError::not_delivered("connection closed")
+                } else {
+                    FluxError::transport("connection closed")
+                }
+            })?;
         rx.await.map_err(|_| {
             if dispatch {
                 uncertain_dispatch("connection closed before the dispatch receipt".to_owned())
@@ -535,6 +541,35 @@ mod tests {
         assert!(matches!(
             caller.call(AGENT_LINK_DISPATCH, None).await,
             Err(FluxError::Transport { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn create_many_queue_rejection_is_distinct_from_a_lost_receipt() {
+        let (out, mut receiver) = mpsc::channel(1);
+        let caller = RemoteCaller {
+            out,
+            pending: Arc::new(PendingMap::default()),
+            next_id: AtomicI64::new(1),
+        };
+        let send = caller.call(DAEMON_TASK_CREATE_MANY, None);
+        let disconnect = async {
+            let text = receiver.recv().await.expect("queued createMany request");
+            let request: RpcRequest = serde_json::from_str(&text).expect("RPC request");
+            assert_eq!(request.method, DAEMON_TASK_CREATE_MANY);
+            drop(receiver);
+            caller.pending.fail_all();
+        };
+        let (lost_receipt, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(send, disconnect)
+        })
+        .await
+        .expect("createMany completed");
+        assert!(matches!(lost_receipt, Err(FluxError::Transport { .. })));
+        assert!(matches!(
+            caller.call(DAEMON_TASK_CREATE_MANY, None).await,
+            Err(FluxError::Rpc { reason: Some(reason), retryable: true, .. })
+                if reason == "dispatchNotDelivered"
         ));
     }
 

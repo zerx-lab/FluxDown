@@ -89,9 +89,9 @@ function captureFallback(capture: PendingCapture): CaptureAction {
  * 根据最新状态决定动作，并给出仍需继续轮询的条目。
  * - rejected：记入被拒统计；`fallbackOnCancel` 为真则回退；达到阈值且无站点配置时询问；
  * - failed：`fallbackOnReject` 为真则回退；
- * - uncertain：提示检查任务，不回退；
- * - accepted / unknown：移除；pending 或没有状态：保留；超过 30 min：丢弃。
- * - 手动发送只提示 uncertain。
+ * - uncertain / unknown：提示检查任务，不回退；
+ * - accepted：移除；pending 或没有状态：保留；超过 30 min：丢弃。
+ * - 手动发送只提示未确认的投递。
  */
 export function nextCaptureActions(
   pending: PendingCapture[],
@@ -115,7 +115,7 @@ export function nextCaptureActions(
       keep.push(capture);
       continue;
     }
-    if (state === "uncertain") {
+    if (state === "uncertain" || state === "unknown") {
       actions.push({ kind: "notifyUncertain" });
       continue;
     }
@@ -137,7 +137,7 @@ export function nextCaptureActions(
     } else if (state === "failed") {
       if (settings.fallbackOnReject) actions.push(captureFallback(capture));
     }
-    // accepted / unknown：不再跟踪。
+    // accepted：不再跟踪。
   }
   return { actions, keep };
 }

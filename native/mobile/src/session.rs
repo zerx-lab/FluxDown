@@ -14,10 +14,9 @@ use fluxdown_protocol::method::{
     DAEMON_TASK_RESUME_ALL, DAEMON_TASK_RESUME_MANY, SYSTEM_HELLO,
 };
 use fluxdown_protocol::{
-    APP_VERSION, ApplicationErrorCode, CategoryRouteDto, ClientHello, CreateTaskRequest,
-    CreatedTask, DaemonConfigPatch, DaemonCreateTaskParams, DaemonCreateTasksParams,
-    DaemonCreateTasksResult, ErrorReason, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, RequestId,
-    RpcErrorData, RpcErrorObject, RpcRequest, RssSourceDto, ServiceRole,
+    APP_VERSION, CategoryRouteDto, ClientHello, CreateTaskRequest, CreatedTask, DaemonConfigPatch,
+    DaemonCreateTaskParams, DaemonCreateTasksParams, DaemonCreateTasksResult, MIN_PROTOCOL_VERSION,
+    PROTOCOL_VERSION, RequestId, RpcRequest, RssSourceDto, ServiceRole,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -154,12 +153,7 @@ impl crate::import::ChunkSender for SessionSender {
         let caller = ready_caller(&self.link, &self.cancel)
             .await
             .map_err(|error| match error {
-                FluxError::Transport { detail } => RpcErrorObject::application(
-                    detail,
-                    RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
-                        .with_reason(ErrorReason::DispatchNotDelivered),
-                )
-                .into(),
+                FluxError::Transport { detail } => FluxError::not_delivered(detail),
                 other => other,
             })?;
         let value = caller

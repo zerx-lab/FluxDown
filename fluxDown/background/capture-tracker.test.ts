@@ -59,11 +59,11 @@ describe("nextCaptureActions", () => {
     ).toBe(false);
   });
 
-  test("failed 按 fallbackOnReject 回退；accepted / unknown 直接移除", () => {
+  test("failed 按 fallbackOnReject 回退；accepted 直接移除", () => {
     const f = capture("f");
     expect(nextCaptureActions([f], { f: "failed" }, settings, {}, NOW).actions).toEqual([{ kind: "fallback", capture: f }]);
     expect(nextCaptureActions([f], { f: "failed" }, { ...settings, fallbackOnReject: false }, {}, NOW).actions).toEqual([]);
-    const done = nextCaptureActions([capture("a"), capture("u")], { a: "accepted", u: "unknown" }, settings, {}, NOW);
+    const done = nextCaptureActions([capture("a")], { a: "accepted" }, settings, {}, NOW);
     expect(done.actions).toEqual([]);
     expect(done.keep).toEqual([]);
   });
@@ -87,18 +87,19 @@ describe("nextCaptureActions", () => {
       .toEqual([{ kind: "notifyCannotReplay", url: legacy.url }]);
   });
 
-  test("uncertain delivery only notifies, without replay or rejection statistics", () => {
-    const c = capture("uncertain");
-    const outcome = nextCaptureActions([c], { uncertain: "uncertain" },
+  test.each(["uncertain", "unknown"] as const)("%s delivery warns once without replay or rejection statistics", (state) => {
+    const c = capture("receipt");
+    const outcome = nextCaptureActions([c], { receipt: state },
       { ...settings, fallbackOnCancel: true, fallbackOnReject: true }, {}, NOW);
     expect(outcome.actions).toEqual([{ kind: "notifyUncertain" }]);
     expect(outcome.keep).toEqual([]);
+    expect(nextCaptureActions(outcome.keep, { receipt: state }, settings, {}, NOW).actions).toEqual([]);
   });
 
-  test("manually sent captures notify but do not fall back on failure or cancellation", () => {
-    const captures = ["failed", "rejected", "uncertain"].map((id) => capture(id, { notifyOnly: true }));
+  test("manual captures warn about an unknown receipt but never fall back", () => {
+    const captures = ["failed", "rejected", "unknown"].map((id) => capture(id, { notifyOnly: true }));
     const outcome = nextCaptureActions(captures,
-      { failed: "failed", rejected: "rejected", uncertain: "uncertain" },
+      { failed: "failed", rejected: "rejected", unknown: "unknown" },
       { ...settings, fallbackOnCancel: true, fallbackOnReject: true }, {}, NOW);
     expect(outcome.actions).toEqual([{ kind: "notifyUncertain" }]);
     expect(outcome.keep).toEqual([]);

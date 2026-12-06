@@ -129,7 +129,7 @@ internal data class NewDownloadCompletion(val write: NewDownloadWrite, val canRe
 /** Retained only for external confirmations; RPC completion never calls an Activity's sheet callbacks. */
 internal class NewDownloadDraft(
     private val seed: SheetRoute.NewDownload? = null,
-    private val onWriteStarted: ((List<UrlEntry>, targetId: String?, destinationConfirmed: Boolean) -> Unit)? = null,
+    private val onWriteStarted: ((List<UrlEntry>, targetId: String?, destinationConfirmed: Boolean, remoteSaveDir: String?) -> Unit)? = null,
     private val onLocalWriteFinished: ((Set<String>) -> Unit)? = null,
     val onDispatchAttempt: ((UrlEntry, DispatchAttempt) -> Unit)? = null,
 ) {
@@ -147,6 +147,7 @@ internal class NewDownloadDraft(
             first.prefill, state, first.external, first.targetId, requiresTargetChoice = first.requiresTargetChoice,
             destinationConfirmed = first.destinationConfirmed,
         )
+        first.remoteSaveDir?.let { form.remoteSaveDir = it }
         pending.forEach { form.append(it) }
         pending.clear()
         initialized = hostId to form
@@ -162,13 +163,18 @@ internal class NewDownloadDraft(
         addExternal(requireNotNull(route.external))
     }
 
-    fun write(scope: CoroutineScope, target: DispatchTarget? = null, send: suspend () -> NewDownloadWrite) {
+    fun write(
+        scope: CoroutineScope,
+        target: DispatchTarget? = null,
+        remoteSaveDir: String? = null,
+        send: suspend () -> NewDownloadWrite,
+    ) {
         val form = checkNotNull(initialized).second
         if (form.submitting) return
         form.submitting = true
         val submittedEntries = if (retainsWrites) form.entries else emptyList()
         onWriteStarted?.let { started ->
-            started(submittedEntries, form.confirmSubmissionTarget(target), form.destinationConfirmed)
+            started(form.checkpointEntries(), form.confirmSubmissionTarget(target), form.destinationConfirmed, remoteSaveDir)
         }
         scope.launch {
             val write = send()
@@ -439,7 +445,7 @@ private fun NewDownloadSheetImpl(
         val session = container.session
         form.dispatchProgress = 0 to items.size
         form.dispatchFailure = null
-        draft.write(container.appScope, target) {
+        draft.write(container.appScope, target, saveDir) {
             val summary = Dispatcher.run(items, target, saveDir, session,
                 isSessionCurrent = { container.session === session && container.host.value.id == draftHostId },
                 onAttempt = draft.onDispatchAttempt,

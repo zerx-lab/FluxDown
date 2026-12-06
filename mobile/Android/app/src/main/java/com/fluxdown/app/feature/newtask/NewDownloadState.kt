@@ -262,10 +262,18 @@ internal class NewDownloadState(
      */
     fun dispatchItems(): List<DispatchItem> {
         val list = entries
-        val renamed = if (list.size == 1) rename.trim() else ""
-        return list.map { e ->
-            val name = renamed.ifEmpty { entryFileName(e) }
-            DispatchItem(e, name.ifEmpty { null })
+        val renamed = renameOverride(list)
+        return list.map { entry ->
+            DispatchItem(entry, effectiveFileName(entry, renamed).ifEmpty { null })
+        }
+    }
+
+    fun checkpointEntries(): List<UrlEntry> {
+        val list = entries
+        val renamed = renameOverride(list)
+        return list.map { entry ->
+            val name = effectiveFileName(entry, renamed)
+            if (entry.fileName == name) entry else entry.copy(fileName = name)
         }
     }
 
@@ -311,6 +319,12 @@ internal class NewDownloadState(
 
     private fun entryFileName(entry: UrlEntry): String =
         entry.fileName.ifEmpty { external[entry.url]?.fileName.orEmpty() }
+
+    private fun renameOverride(entries: List<UrlEntry>): String =
+        if (entries.size == 1) rename.trim() else ""
+
+    private fun effectiveFileName(entry: UrlEntry, renamed: String): String =
+        renamed.ifEmpty { entryFileName(entry) }
     private val automaticFileName by derivedStateOf {
         entries.singleOrNull()?.let { entry -> entryFileName(entry).ifEmpty { entry.batchExportName() } }.orEmpty()
     }
@@ -459,7 +473,7 @@ internal class NewDownloadState(
     ): List<CreateTaskRequest> {
         val list = entries
         val single = list.size == 1
-        val renamed = if (single) rename.trim() else ""
+        val renamed = renameOverride(list)
         val adv = advanced
         val proxy = adv.proxyChoice.wire(manualProxy, adv.proxyCustom)
         val headers = adv.headerMap()
@@ -471,7 +485,7 @@ internal class NewDownloadState(
             val userAgent = adv.userAgent.trim()
             CreateTaskRequest(
                 url = e.url,
-                fileName = renamed.ifEmpty { entryFileName(e) },
+                fileName = effectiveFileName(e, renamed),
                 saveDir = resolvedSaveDir,
                 segments = if (threadsApplicable) segments else 0,
                 queueId = queue,

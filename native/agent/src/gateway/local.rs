@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::session_auth::SessionContext;
-use super::{GatewayService, RequestLanes, declares_selection_ui};
+use super::{GatewayService, RequestLanes, declares_selection_ui, rejected_request};
 use crate::event_pump::{EventPump, EventReader, MAX_PENDING_FRAMES, PumpEnd};
 
 type Waiters = Mutex<HashMap<RequestId, oneshot::Sender<RpcResponse>>>;
@@ -103,7 +103,7 @@ impl LocalConnection {
         lock(&self.waiters).insert(wire_id.clone(), waiter);
         let rejected = match &self.lanes {
             Some(lanes) => lanes.submit(request),
-            None => Some(unavailable(wire_id.clone())),
+            None => Some(rejected_request(request)),
         };
         if let Some(rejected) = rejected {
             lock(&self.waiters).remove(&wire_id);

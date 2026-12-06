@@ -3186,21 +3186,25 @@ impl RequestLanes {
             Lane::Slow => &self.slow,
             Lane::Repair => &self.repair,
         };
-        let id = request.id.clone();
         match sender.try_send(request) {
             Ok(()) => None,
             Err(error) => {
                 tracing::warn!(error = %error, "RPC request lane rejected a request");
-                Some(RpcResponse::failure(
-                    id,
-                    RpcErrorObject::application(
-                        "agent RPC failed",
-                        RpcErrorData::new(ApplicationErrorCode::Unavailable, true),
-                    ),
-                ))
+                Some(rejected_request(error.into_inner()))
             }
         }
     }
+}
+
+fn rejected_request(request: RpcRequest) -> RpcResponse {
+    let mut data = RpcErrorData::new(ApplicationErrorCode::Unavailable, true);
+    if request.method == method::DAEMON_TASK_CREATE_MANY {
+        data = data.with_reason(ErrorReason::DispatchNotDelivered);
+    }
+    RpcResponse::failure(
+        request.id,
+        RpcErrorObject::application("agent RPC failed", data),
+    )
 }
 
 async fn receive_lane_exit(
@@ -5124,6 +5128,53 @@ mod tests {
         assert_eq!(error.code, ApplicationErrorCode::Unavailable);
         assert_eq!(error.reason, Some(ErrorReason::DispatchNotDelivered));
         harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn create_many_rejected_by_an_agent_lane_is_proven_unsent() {
+        use fluxdown_protocol::{ErrorReason, method};
+        use tokio::sync::mpsc;
+
+        let (daemon, queue) = mpsc::channel(1);
+        let (other, _unused) = mpsc::channel(1);
+        let lanes = super::RequestLanes {
+            cloud: other.clone(),
+            daemon,
+            daemon_slow: other.clone(),
+            local: other.clone(),
+            icon: other.clone(),
+            slow: other.clone(),
+            repair: other,
+            tasks: tokio::task::JoinSet::new(),
+        };
+        let request = |id, method| RpcRequest::new(RequestId::Integer(id), method, None);
+        assert!(lanes.submit(request(1, method::DAEMON_TASK_CREATE_MANY)).is_none());
+
+        let rejection = |id, name, reason| {
+            let RpcResponse::Failure(failure) = lanes
+                .submit(request(id, name))
+                .expect("lane rejects the request")
+            else {
+                panic!("expected an RPC failure");
+            };
+            assert_eq!(failure.id, Some(RequestId::Integer(id)));
+            let data = failure.error.data.expect("application error");
+            assert_eq!(data.code, ApplicationErrorCode::Unavailable);
+            assert_eq!(data.reason, reason);
+        };
+        rejection(
+            2,
+            method::DAEMON_TASK_CREATE_MANY,
+            Some(ErrorReason::DispatchNotDelivered),
+        );
+        rejection(3, method::DAEMON_TASK_PAUSE, None);
+
+        drop(queue);
+        rejection(
+            4,
+            method::DAEMON_TASK_CREATE_MANY,
+            Some(ErrorReason::DispatchNotDelivered),
+        );
     }
 
     /// `daemon.bt.guard.cloud.apply` 携带「agent 已验签」的云名单、`daemon.bt.guard.evidence.drain` 弹出

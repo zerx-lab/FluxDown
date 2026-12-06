@@ -109,9 +109,65 @@ interface BrowserReplayContext {
   readonly body?: CapturedBody;
 }
 
+// The downloads APIs reject an entire request when a supplied header is unsafe.
+// Firefox specifically permits Referer and User-Agent; Chromium does not.
+const forbiddenDownloadHeaders = new Set([
+  "accept-charset", "accept-encoding", "access-control-request-headers",
+  "access-control-request-method", "connection", "content-length", "cookie",
+  "cookie2", "date", "dnt", "expect", "host", "keep-alive", "origin", "te",
+  "trailer", "transfer-encoding", "upgrade", "via",
+]);
+
+function isForbiddenDownloadHeader(name: string, value: string): boolean {
+  const lower = name.toLowerCase();
+  return forbiddenDownloadHeaders.has(lower) || lower.startsWith("proxy-") ||
+    lower.startsWith("sec-") ||
+    (!import.meta.env.FIREFOX && (
+      lower === "referer" || lower === "user-agent" || lower === "set-cookie" ||
+      (/^x-(?:http-method(?:-override)?|method-override)$/.test(lower) &&
+        value.split(",").some((method) => /^(?:CONNECT|TRACE|TRACK)$/i.test(method.trim())))
+    ));
+}
+
+const browserMetadataHeaders = new Set([
+  "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site", "sec-fetch-user",
+  "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
+]);
+
+function isCapturedBrowserDefault(name: string, value: string, capturedHeaders?: Record<string, string>): boolean {
+  const lower = name.toLowerCase();
+  return capturedHeaders?.[name] === value &&
+    (browserMetadataHeaders.has(lower) || (lower === "user-agent" && value === navigator.userAgent));
+}
+
+function browserReplayHeaders(
+  extraHeaders: Record<string, string>,
+  captured: ReturnType<typeof extractAuthFromCache>,
+): NonNullable<BrowserReplayContext["headers"]> | null {
+  const headers = captured.rangeHeaders ?? [];
+  for (const [name, value] of Object.entries(extraHeaders)) {
+    const lower = name.toLowerCase();
+    if (isCapturedBrowserDefault(name, value, captured.headers)) continue;
+    if (isForbiddenDownloadHeader(name, value)) return null;
+    if ((lower === "range" || lower === "if-range") &&
+      headers.some((header) => header.name.toLowerCase() === lower)) continue;
+    headers.push({ name, value });
+  }
+  return headers;
+}
+
+/** Required headers the downloads API refuses must not be lost by taking over. */
+export function hasUnreplayableDownloadHeaders(url: string, originalUrl?: string, referrer?: string): boolean {
+  const captured = extractAuthFromCache(url, originalUrl);
+  return Object.entries(withRuleHeaders(url, referrer || "", captured.headers ?? {})).some(
+    ([name, value]) => !isCapturedBrowserDefault(name, value, captured.headers) && isForbiddenDownloadHeader(name, value),
+  );
+}
+
 interface FailedSend {
   input: SendInput;
   rejected: boolean;
+  protocolLaunchFailed: boolean;
   notified: boolean;
   // null: a browser request cannot safely reproduce the original context.
   replay: BrowserReplayContext | null;
@@ -150,6 +206,7 @@ export function sendToFluxDown(input: SendInput): Promise<SendOutcome> {
 async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   const { url, referrer, filename, fileSize, mimeType, originalUrl, storedCookies, storedHeaders, audioUrl, channel } = input;
   const automatic = input.origin !== undefined && !channel;
+  let protocolLaunchFailed = false;
   // === fluxdown:// 自定义协议模式 ===
   // 开启后跳过 NMH/远端投递，经协议 URL 唤起 FluxDown 客户端。
   // 限制：不经过 NMH，Cookie/Headers/method/body 无法携带，适用于公开文件。仅桌面：Android 由 Intent 交接（可携带 Cookie / 请求头）取代。
@@ -159,20 +216,22 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     // 否则音频轨会被静默丢弃，最终得到无声视频。
     if (protocolSettings.enableFluxdownProtocol && !audioUrl && !channel && !(await isAndroidPlatform())) {
       const ok = await openProtocolUrl(url, filename);
-      await incrementStat(ok ? "sent" : "failed");
-      if (ok && (await shouldNotifyChannel("local"))) {
-        const shownName = filename || extractCleanFilename(undefined, url) || url;
-        notify(t("notify.downloadSent"), t("notify.sentToFluxDown", { name: shownName }));
-      } else if (!ok && input.origin === "intercept") {
-        notify(t("notify.sendFailed"), url);
+      if (ok) {
+        await incrementStat("sent");
+        if (await shouldNotifyChannel("local")) {
+          const shownName = filename || extractCleanFilename(undefined, url) || url;
+          notify(t("notify.downloadSent"), t("notify.sentToFluxDown", { name: shownName }));
+        }
+        return { success: true, channel: "local" };
       }
-      return { success: ok, channel: "local" };
+      // The browser declined navigation; nothing was submitted to the app.
+      protocolLaunchFailed = true;
     }
   }
 
   // === 预热 NMH 链路（fire-and-forget） ===
   // App 冷启动 ~0.7-1s，下方 cookie/认证收集最多 ~500ms。先发 warmup 让两者并行。
-  if (!channel || channel === "local") warmupNativeHost(automatic);
+  if (!protocolLaunchFailed && (!channel || channel === "local")) warmupNativeHost(automatic);
 
   // === 提取认证信息（Cookie / Authorization 等） ===
   // 只认终点的 method/body；307/308 已把回放记录移到终点，转 GET 的跳转不会继承正文。
@@ -226,7 +285,9 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     saveDir: await resolveSaveDir(input),
   };
 
-  const response = await sendDownloadRequest(request, channel, automatic);
+  const response: ApiResponse = protocolLaunchFailed
+    ? { success: false, channel: "local" }
+    : await sendDownloadRequest(request, channel, automatic);
   const outcome: SendOutcome = {
     success: response.success,
     channel: response.channel,
@@ -235,17 +296,13 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     ...(response.message && !response.success ? { message: response.message } : {}),
     ...(response.deliveryUncertain ? { deliveryUncertain: response.deliveryUncertain } : {}),
   };
-  // Only a captured UA matching this browser's default is reproducible without
-  // explicitly restoring it. Keep the original headers intact for the engine.
-  const needsBrowserHeader = (name: string, value: string): boolean =>
-    name.toLowerCase() !== "user-agent" ||
-    value !== navigator.userAgent ||
-    authFromCache.headers?.[name] !== value;
-  const browserReferrer = referrer && /^https?:\/\//i.test(referrer) ? referrer : undefined;
+  // The source page URL is useful to FluxDown/rules, but is not a captured
+  // Referer header. Only use headers actually captured or explicitly supplied.
+  const headers = browserReplayHeaders(extraHeaders, authFromCache);
   if (response.data !== undefined) {
     const requiresReplay = Boolean(
-      request.method || request.body || browserReferrer || request.cookies || request.audioUrl ||
-      authFromCache.rangeHeaders || Object.entries(extraHeaders).some(([name, value]) => needsBrowserHeader(name, value)),
+      request.method || request.body || request.cookies || request.audioUrl ||
+      headers === null || headers.length,
     );
     for (const observer of sendObservers) observer(input, outcome, requiresReplay);
   }
@@ -276,27 +333,19 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   if (notifyOk) {
     notify(t("notify.sendFailed"), describeSendError(response.message));
   }
-  const rejected = !isUnreachableFailure(response);
+  const rejected = !protocolLaunchFailed && !isUnreachableFailure(response);
   if (input.origin === "magnet") {
-    if (!rejected) await refreshAutomaticRoute();
+    if (!rejected && !protocolLaunchFailed) await refreshAutomaticRoute();
   } else {
     let replay: BrowserReplayContext | null = null;
     if (
-      !channel && !request.cookies && !request.audioUrl &&
+      !channel && !request.cookies && !request.audioUrl && headers !== null &&
       (!request.method ? !request.body : request.method === "POST" && request.body)
     ) {
-      const headers = authFromCache.rangeHeaders ?? [];
-      let hasReferrer = false;
-      for (const [name, value] of Object.entries(extraHeaders)) {
-        const lower = name.toLowerCase();
-        if (lower === "referer") hasReferrer = true;
-        if ((lower === "range" || lower === "if-range") && headers.some((h) => h.name.toLowerCase() === lower)) continue;
-        if (needsBrowserHeader(name, value)) headers.push({ name, value });
-      }
-      if (browserReferrer && !hasReferrer) headers.push({ name: "Referer", value: browserReferrer });
+      // Required headers are all settable; never retry by dropping any.
       replay = { headers, method: request.method, body: request.body };
     }
-    const failure = { input, rejected, notified: notifyOk, replay };
+    const failure = { input, rejected, protocolLaunchFailed, notified: notifyOk, replay };
     // Automatic browser recovery is part of the shared send, not a side effect
     // repeated by each download item waiting on that send.
     if (input.origin === "intercept" && !channel) await restoreFailedSend(outcome, failure);
@@ -410,7 +459,7 @@ export async function fallbackAfterSendFailure(outcome: SendOutcome): Promise<vo
 }
 
 async function restoreFailedSend(outcome: SendOutcome, failed: FailedSend): Promise<void> {
-  const { input: { url, filename, channel }, rejected, notified, replay } = failed;
+  const { input: { url, filename, channel }, rejected, protocolLaunchFailed, notified, replay } = failed;
   const { message } = outcome;
   // 显式通道（用户手动选「本机 / 远程」）：失败只通知，不探活、不熔断、不回退浏览器下载。
   if (channel) {
@@ -443,7 +492,7 @@ async function restoreFailedSend(outcome: SendOutcome, failed: FailedSend): Prom
 
   // An unreachable result without deliveryUncertain means the handoff was not
   // sent (e.g. the host did not launch or the relay did not open the App pipe).
-  if (!(await refreshAutomaticRoute()) && claimAppDownNotice()) {
+  if (!protocolLaunchFailed && !(await refreshAutomaticRoute()) && claimAppDownNotice()) {
     notify(t("notify.appUnavailable"), t("notify.appUnavailableDetail"));
   }
   await fallbackToBrowserDownload(url, filename, replay);

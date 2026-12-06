@@ -408,15 +408,15 @@ private struct NewDownloadContent: View {
     // MARK: 下载到
 
     private func targetSection(_ targets: [DispatchTarget], selected: DispatchTarget?) -> some View {
-        let inferred = selected.flatMap { form.inferredCaptureTarget && !targets.contains($0) ? $0 : nil }
-        let selection = inferred != nil ? "inferred" : selected?.id
+        let exact = selected.flatMap { form.usesExactCaptureTransport && !targets.contains($0) ? $0 : nil }
+        let selection = exact != nil ? "exact" : selected?.id
         return Section {
             Picker(L("downloadTo"), selection: targetChoice(selection)) {
                 if form.requiresCaptureDestination && selected == nil {
                     Text(L("captureRoutingTargetUnavailable")).tag("unavailable").disabled(true)
                 }
-                if let inferred {
-                    Text(targetLabel(inferred)).tag("inferred").disabled(true)
+                if let exact {
+                    Text(targetLabel(exact)).tag("exact").disabled(true)
                 }
                 Text(hostTargetLabel).tag(Self.hostTargetTag)
                 ForEach(targets) { target in
@@ -470,7 +470,7 @@ private struct NewDownloadContent: View {
         Binding(
             get: { selected ?? (form.requiresCaptureDestination ? "unavailable" : Self.hostTargetTag) },
             set: { value in
-                guard value != "unavailable", value != "inferred" else { return }
+                guard value != "unavailable", value != "exact" else { return }
                 form.chooseTarget(value == Self.hostTargetTag ? nil : value)
                 dispatchFailure = nil
             }
@@ -1013,7 +1013,7 @@ private struct NewDownloadContent: View {
                 close()
                 return
             }
-            form.retain(summary.failedEntries)
+            form.retainAfterDispatch(summary.failedEntries, to: target)
             dispatchFailure = failure
         }
     }
