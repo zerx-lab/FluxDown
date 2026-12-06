@@ -1053,6 +1053,10 @@ fn group_menu_item_windowed(
 struct GroupedList {
     state: gpui::ListState,
     metrics: Option<(GroupedRowHeights, f32)>,
+    /// List width the rows last got a height hint at (written after the list's prepaint).
+    /// The list forgets every hint when it lays out at a new width, its first layout
+    /// included; without them the scrollbar counts only rows already laid out.
+    hinted_width: Rc<Cell<Option<Pixels>>>,
     resize: Option<grouped_header::ResizePreview>,
     horizontal: gpui::ScrollHandle,
 }
@@ -1170,6 +1174,7 @@ impl DownloadTableDelegate {
             grouped_list: GroupedList {
                 state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(200.)),
                 metrics: None,
+                hinted_width: Rc::new(Cell::new(None)),
                 resize: None,
                 horizontal: gpui::ScrollHandle::new(),
             },
@@ -4928,18 +4933,61 @@ impl gpui::RenderOnce for GroupedDownloadTable {
             let group = &mut delegate.grouped_list;
             let count = delegate.visible.len();
             let old_count = group.state.item_count();
-            if old_count != count {
-                group.state.splice(
-                    count.min(old_count)..old_count,
-                    count.saturating_sub(old_count),
-                );
-            }
             let viewport_width = delegate.viewport_width;
             let metrics = (heights, viewport_width);
-            if group.metrics != Some(metrics) {
-                group.state.remeasure();
+            // Rows not laid out yet count as zero height, which shrinks the scrollbar's content
+            // to the rows seen so far; hint them at the task row height (group headings are few,
+            // so the estimate stays close until they are measured).
+            if group
+                .metrics
+                .is_some_and(|(old, _)| old.task != heights.task)
+            {
+                // Hints only fill rows that have none, so a new task height replaces them all,
+                // keeping the row at the top in place.
+                let top = group.state.logical_scroll_top();
+                group.state.reset_with_uniform_height(count, heights.task);
+                group.state.scroll_to(gpui::ListOffset {
+                    item_ix: top.item_ix.min(count.saturating_sub(1)),
+                    offset_in_item: px(0.),
+                });
                 group.metrics = Some(metrics);
+            } else {
+                let mut rehint = false;
+                if old_count != count {
+                    group.state.splice(
+                        count.min(old_count)..old_count,
+                        count.saturating_sub(old_count),
+                    );
+                    rehint = true;
+                }
+                if group.metrics != Some(metrics) {
+                    group.state.remeasure();
+                    group.metrics = Some(metrics);
+                    rehint = true;
+                }
+                if rehint {
+                    group.state.clone().with_uniform_item_height(heights.task);
+                }
             }
+            // The list forgets every hint when it lays out at a new width (its first layout
+            // included); restore them right after its prepaint, before the scrollbar reads it.
+            let restore_hints = {
+                let list = group.state.clone();
+                let hinted = group.hinted_width.clone();
+                let task = heights.task;
+                gpui::canvas(
+                    move |_, _, _| {
+                        let width = list.viewport_bounds().size.width;
+                        if hinted.get() != Some(width) {
+                            list.with_uniform_item_height(task);
+                            hinted.set(Some(width));
+                        }
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0()
+            };
             let list = group.state.clone();
             let horizontal = group.horizontal.clone();
             let content_width = widths.iter().copied().sum::<Pixels>() + px(TABLE_TRAILING_GUTTER);
@@ -4973,6 +5021,7 @@ impl gpui::RenderOnce for GroupedDownloadTable {
                         ),
                 )
                 .child(body)
+                .child(restore_hints)
                 .when(!inspector && count > 0, |root| {
                     root.child(
                         div()
@@ -6788,6 +6837,123 @@ mod tests {
                 [expected]
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_scrollbar_counts_rows_not_laid_out_yet() -> Result<(), I18nError> {
+        use gpui::{
+            AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
+            TestApp, Window, div, px,
+        };
+        use gpui_component::table::TableState;
+
+        struct Host(Entity<TableState<DownloadTableDelegate>>);
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().flex().child(render_download_table(
+                    "grouped-scrollbar-test",
+                    &self.0,
+                    cx,
+                ))
+            }
+        }
+
+        // The fixture's `createdAt` counts down from 100.
+        const TASKS: usize = 100;
+        let mut delegate = delegate(&[3; TASKS])?;
+        delegate.set_prefs(ViewPrefs {
+            group_by: ViewGroupBy::Status,
+            ..ViewPrefs::default()
+        });
+        delegate.refresh_view();
+        let mut app = TestApp::new();
+        app.update(|cx| {
+            gpui_component::init(cx);
+            fluxdown_ui_theme::init(cx);
+        });
+        let mut win = app.open_window(move |window, cx| {
+            Host(cx.new(|cx| {
+                TableState::new(delegate, window, cx)
+                    .row_selectable(false)
+                    .col_selectable(false)
+            }))
+        });
+        let assert_spans_all_rows = |win: &mut gpui::TestAppWindow<Host>| {
+            for _ in 0..3 {
+                win.draw();
+                app.run_until_parked();
+            }
+            let (max_offset, viewport, content, heading_estimate) = win.read(|host, cx| {
+                let delegate = host.0.read(cx).delegate();
+                let list = &delegate.grouped_list.state;
+                let task = delegate
+                    .prefs
+                    .density
+                    .row_height(super::active_theme(cx).density());
+                let heading = table_header_height(cx);
+                (
+                    list.max_offset_for_scrollbar().y,
+                    list.viewport_bounds().size.height,
+                    heading + task * TASKS as f32,
+                    task - heading,
+                )
+            });
+            assert!(
+                viewport > px(0.) && viewport < content,
+                "{viewport:?} vs {content:?}"
+            );
+            // Only one screen is laid out; the scrollbar must still span every row. The one
+            // group heading counts at the task row height until it is laid out.
+            let max_offset = max_offset - (content - viewport);
+            assert!(
+                max_offset > px(-1.) && max_offset < heading_estimate + px(1.),
+                "max offset off by {max_offset:?}"
+            );
+        };
+        assert_spans_all_rows(&mut win);
+        // A layout at a new width forgets the list's height hints; they must come back.
+        win.simulate_resize(gpui::size(px(640.), px(480.)));
+        assert_spans_all_rows(&mut win);
+        // A new row height replaces the hints left at the old one, keeping the top row.
+        let top_row = |win: &mut gpui::TestAppWindow<Host>| {
+            win.read(|host, cx| {
+                host.0
+                    .read(cx)
+                    .delegate()
+                    .grouped_list
+                    .state
+                    .logical_scroll_top()
+                    .item_ix
+            })
+        };
+        win.update(|host, _, cx| {
+            host.0
+                .read(cx)
+                .delegate()
+                .grouped_list
+                .state
+                .scroll_to(gpui::ListOffset {
+                    item_ix: 40,
+                    offset_in_item: px(0.),
+                });
+        });
+        win.draw();
+        app.run_until_parked();
+        assert_eq!(top_row(&mut win), 40);
+        win.update(|host, _, cx| {
+            host.0.update(cx, |table, cx| {
+                let delegate = table.delegate_mut();
+                delegate.set_prefs(ViewPrefs {
+                    density: super::ViewDensity::Relaxed,
+                    ..delegate.prefs.clone()
+                });
+                cx.notify();
+            });
+        });
+        assert_spans_all_rows(&mut win);
+        assert_eq!(top_row(&mut win), 40);
         Ok(())
     }
 
