@@ -507,6 +507,8 @@ macro_rules! paint {
 ///
 /// 窗口半透明时，库控件自绘的整块底色（表格、表头、标题栏窗口按钮）取透明，
 /// 由所在区域的半透明底色着色一次；表格整行悬停色也取透明（下载列表本就用内缩的悬停块）。
+/// 对话框 / 抽屉面板保持不透明：GPUI 不能模糊窗口内部内容，系统模糊只作用于窗口后方，
+/// 半透明浮层会透出下层页面文字。
 fn project_onto_kit(
     kit: &mut ComponentTheme,
     theme: &ResolvedTheme,
@@ -594,13 +596,8 @@ fn project_onto_kit(
     );
     if translucent {
         // 输入框 / 下拉框 / 默认按钮 / 复选框经 `input_background()` 读 legacy `background`，
-        // 取窗口不透明度；对话框读 `tokens.background`，按内容面层权重取稍实一档，
-        // 叠在遮罩与下层内容上仍能看清对话框内文字。
+        // 取窗口不透明度；对话框 / 抽屉读 `tokens.background`，保持上面写入的不透明内容面色。
         kit.background = colors.surface.opacity(f32::from(backdrop.opacity) / 100.);
-        kit.tokens.background = colors
-            .surface
-            .opacity(backdrop.pane_alpha(theme.translucency.surface))
-            .into();
     }
 }
 
@@ -690,6 +687,31 @@ mod tests {
             assert_eq!(
                 gpui_base::Theme::global(cx).tokens.colors.primary,
                 active_theme(cx).tokens().colors.primary
+            );
+        });
+    }
+
+    #[test]
+    fn translucent_window_keeps_dialog_surface_opaque() {
+        let mut app = app();
+        let values = BTreeMap::from([(crate::BACKDROP_OPACITY_KEY.to_owned(), Value::from(60))]);
+        app.update(|cx| apply_appearance_preferences(&values, cx));
+        app.read(|cx| {
+            let kit = ComponentTheme::global(cx);
+            // 对话框 / 抽屉读 `tokens.background`：GPUI 不模糊窗口内内容，必须不透明。
+            assert_eq!(
+                kit.tokens
+                    .background
+                    .background
+                    .as_solid()
+                    .map(|color| color.a),
+                Some(1.)
+            );
+            // 输入框等读 legacy `background`，随窗口不透明度。
+            assert!(
+                (kit.background.a - 0.6).abs() < 0.01,
+                "{}",
+                kit.background.a
             );
         });
     }
