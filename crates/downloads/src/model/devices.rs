@@ -232,19 +232,16 @@ pub(crate) fn other_devices(
     entries
 }
 
-/// 把持久化 / 旧选择解析到当前存在的目标：`link:<fp>` 已挂接到云条目时解析为该云条目；
-/// 目标已不存在返回 `None`（调用方回退本机）。
+/// Validate the saved route without replacing a paired fingerprint with its cloud row's ID.
 #[must_use]
 pub(crate) fn resolve_target(
     target: DispatchTarget,
     entries: &[DeviceEntry],
 ) -> Option<DispatchTarget> {
-    match &target {
-        DispatchTarget::Local => Some(target),
-        _ => entries
-            .iter()
-            .find(|entry| entry.matches_target(&target))
-            .map(DeviceEntry::target),
+    if target == DispatchTarget::Local || entries.iter().any(|entry| entry.matches_target(&target)) {
+        Some(target)
+    } else {
+        None
     }
 }
 
@@ -501,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn link_pref_resolves_to_the_attached_cloud_entry() {
+    fn link_pref_keeps_its_fingerprint_when_attached_to_cloud() {
         let cloud_devices = [cloud(json!({"id":"1","deviceId":"dev-a"}))];
         let paired = [
             link_for("fp1", Some("dev-a"), true),
@@ -510,7 +507,7 @@ mod tests {
         let entries = other_devices(&cloud_devices, &paired, true, true);
         assert_eq!(
             resolve_target(DispatchTarget::Paired("fp1".to_owned()), &entries),
-            Some(DispatchTarget::Cloud("dev-a".to_owned()))
+            Some(DispatchTarget::Paired("fp1".to_owned()))
         );
         assert_eq!(
             resolve_target(DispatchTarget::Paired("fp2".to_owned()), &entries),

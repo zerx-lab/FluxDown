@@ -49,7 +49,7 @@ import {
   saveDirChoices,
 } from '../../../lib/saveDirHistory'
 import { accountErrorKey } from '../../settings/sections/account/errorText'
-import { buildRemoteTargets, captureAllowsRemote, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, findUnavailableCapture, inferCaptureTarget, isDispatchDeliveryUncertain, LOCAL_TARGET, linkDispatchParams, needsCaptureTargetOverride, pathExample, reconcileCaptureBindings, remoteDispatchParams, resolveDownloadTarget } from './target'
+import { buildRemoteTargets, captureAllowsRemote, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, findUnavailableCapture, inferCaptureTarget, isDispatchDeliveryUncertain, LOCAL_TARGET, linkDispatchParams, localCaptureSaveDir, needsCaptureTargetOverride, pathExample, reconcileCaptureBindings, remoteDispatchParams, resolveDownloadTarget } from './target'
 import type { RemoteTarget } from './target'
 import { queueLabel } from './utils'
 
@@ -298,6 +298,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const lastWrittenDir = useRef<string | null>(null)
   /** 用户直接编辑/浏览选择后明确优先于自动路由，包括目录恰为默认或分类目录。 */
   const saveDirManuallyChosen = useRef(false)
+  const captureDirectoryOverridden = useRef(false)
   const categoryShown = !remoteSelected
   const predictedUrl = entries[0]?.url ?? ''
   useEffect(() => {
@@ -327,11 +328,13 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     if (categoryMode.kind !== 'category' || categoryOptions.some((category) => category.id === categoryMode.id)) return
     setCategoryMode({ kind: 'auto' })
     saveDirManuallyChosen.current = false
+    captureDirectoryOverridden.current = false
     const next = modeDir({ kind: 'auto' }, categoryOptions, context.saveDir, predictedDir)
     lastWrittenDir.current = next
     setSaveDir(next)
   }, [categoryMode, categoryOptions, context.saveDir, predictedDir])
   const pickCategory = (mode: CategoryPickMode) => {
+    captureDirectoryOverridden.current = mode.kind !== 'auto'
     saveDirManuallyChosen.current = false
     setCategoryMode(mode)
     const next = modeDir(mode, categoryOptions, context.saveDir, predictedDir)
@@ -339,6 +342,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     setSaveDir(next)
   }
   const chooseSaveDir = (dir: string) => {
+    captureDirectoryOverridden.current = true
     saveDirManuallyChosen.current = true
     setSaveDir(dir)
   }
@@ -357,7 +361,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     )
     if (fresh.length > 0) {
       for (const capture of fresh) capturesShown.add(capture.transactionId)
-      if (emptyDraft) {
+      if (emptyDraft && !captureDirectoryOverridden.current) {
         const dir = fresh.map((capture) => capture.saveDir.trim()).find((value) => value !== '')
         if (dir) {
           // 非默认 / 分类目录的捕获目录是显式选择；不得再被 Auto 路由覆盖。
@@ -553,7 +557,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     setFailureOverflow(0)
     setFailures([])
     setPhase('submitting')
-    const route = dispatchRoute(remote)
+    const route = dispatchRoute(remote, targetValue)
     const controller = new AbortController()
     remoteAbort.current = controller
     setCancelling(false)
@@ -568,7 +572,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         const receipt = await rpc.agent.capture.resolve({
           transactionId: capture.transactionId,
           accepted: true,
-          routeTarget: targetEdited ? remote.value : capture.suggestedTarget,
+          routeTarget: targetValue,
           request: { ...input, saveDir: remoteSaveDir },
         }).catch((error: unknown) => {
           if (!isDispatchDeliveryUncertain(error)) throw error
@@ -679,6 +683,10 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     const retained: { index: number; error: unknown }[] = []
     const consumed = new Set<string>()
     const plain: number[] = []
+    const captureSaveDirOverride = captureDirectoryOverridden.current ? options.saveDir : undefined
+    const disableCaptureCategoryRoute = eligibleRoute(
+      categoryRoute, categoryMode, saveDirManuallyChosen.current, options.saveDir, context.saveDir,
+    ) === null
     for (const [index, request] of requests.entries()) {
       const capture = captures.find((item) => item.url === request.url)
       if (!capture) {
@@ -689,8 +697,8 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         await rpc.agent.capture.resolve({
           transactionId: capture.transactionId,
           accepted: true,
-          disableCategoryRoute: eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen.current, options.saveDir, context.saveDir) === null,
-          request,
+          disableCategoryRoute: disableCaptureCategoryRoute,
+          request: { ...request, saveDir: localCaptureSaveDir(capture, captureSaveDirOverride) },
         })
         consumed.add(capture.transactionId)
       } catch (error) {

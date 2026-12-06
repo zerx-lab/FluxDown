@@ -254,14 +254,14 @@ class ExternalDownloadActivity : ComponentActivity() {
         if (rule != null) {
             val routedRequest = request.copy(routingTargetId = rule)
             val portable = CaptureDeviceRules.canDispatch(request)
-            val target = rule.takeIf { portable }?.let { CaptureDeviceRules.target(it, state) }
+            val target = rule.takeIf { portable }?.let { CaptureDeviceRules.target(it, state, inferred = true) }
             if (target == null) {
                 val message = if (portable) R.string.captureRoutingTargetUnavailable
                     else R.string.captureRoutingContextRequired
                 android.widget.Toast.makeText(this, getString(message), android.widget.Toast.LENGTH_LONG).show()
             }
             if (target != null && prefs.bool(SilentCapture.SILENT_PREF, false) &&
-                request.autoStart != false && torrents.pending.isEmpty() &&
+                CaptureDeviceRules.readyForSilentDispatch(target) && request.autoStart != false && torrents.pending.isEmpty() &&
                 container.session === session && container.host.value == host
             ) {
                 val summary = Dispatcher.run(

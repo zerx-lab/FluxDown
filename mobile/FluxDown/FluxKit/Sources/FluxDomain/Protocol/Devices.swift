@@ -244,6 +244,8 @@ public struct DispatchTarget: Sendable, Hashable, Identifiable {
     public var linkFingerprint: String?
     /// 挂接直连设备的在线状态；nil = 未知（本地服务未就绪）。
     public var linkOnline: Bool?
+    /// Cloud presence before merging in the attached peer's presence.
+    fileprivate var cloudOnline: Bool?
 
     public init(
         kind: Kind, deviceId: String, name: String, online: Bool?, defaultSaveDir: String?, pathStyle: PathStyle?,
@@ -258,6 +260,7 @@ public struct DispatchTarget: Sendable, Hashable, Identifiable {
         self.pathStyle = pathStyle
         self.linkFingerprint = linkFingerprint
         self.linkOnline = linkOnline
+        self.cloudOnline = online
     }
 
     /// 云端完整记录（设备页）；presence 不可信时在线状态记为未知。`link` = 挂接的直连记录（同账号同机）。
@@ -274,6 +277,7 @@ public struct DispatchTarget: Sendable, Hashable, Identifiable {
             linkFingerprint: attached?.fingerprint,
             linkOnline: attached?.online
         )
+        self.cloudOnline = cloudOnline
     }
 
     /// 局域网已配对设备完整信息（设备页）。
@@ -400,6 +404,23 @@ extension DeviceRules {
         guard id.hasPrefix("link:") else { return nil }
         let fingerprint = String(id.dropFirst("link:".count))
         return targets.first { $0.linkFingerprint == fingerprint }
+    }
+
+    /// A capture rule selects a transport, not just a device.
+    public static func resolveCaptureTarget(id: String, in targets: [DispatchTarget]) -> DispatchTarget? {
+        guard var target = resolveTarget(id: id, in: targets) else { return nil }
+        guard let fingerprint = target.linkFingerprint else { return target }
+        if id == target.id {
+            target.online = target.cloudOnline
+        } else {
+            target.kind = .link
+            target.deviceId = fingerprint
+            target.online = target.linkOnline
+            target.cloudOnline = nil
+        }
+        target.linkFingerprint = nil
+        target.linkOnline = nil
+        return target
     }
 
     /// 设备 id 的短码（末 4 位 ASCII 字母数字），用于同名设备消歧。

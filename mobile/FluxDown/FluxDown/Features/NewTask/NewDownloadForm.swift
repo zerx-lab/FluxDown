@@ -252,7 +252,10 @@ final class NewDownloadForm {
     /// An unavailable inferred route stays unresolved until the user chooses a destination.
     func target(in targets: [DispatchTarget]) -> DispatchTarget? {
         guard let targetId else { return nil }
-        if !captureTargetEdited, let capture, capture.requiresTargetChoice || !inferredCaptureTarget { return nil }
+        if !captureTargetEdited, let capture {
+            guard !capture.requiresTargetChoice, inferredCaptureTarget else { return nil }
+            return DeviceRules.resolveCaptureTarget(id: targetId, in: targets)
+        }
         return DeviceRules.resolveTarget(id: targetId, in: targets)
     }
 

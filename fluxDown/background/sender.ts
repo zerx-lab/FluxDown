@@ -60,7 +60,7 @@ export interface SendInput {
 
 export type SendOutcome = SendResult & Pick<ApiResponse, "data" | "captureTarget">;
 
-type SendObserver = (input: SendInput, outcome: SendOutcome) => void;
+type SendObserver = (input: SendInput, outcome: SendOutcome, requiresReplay: boolean) => void;
 const sendObservers: SendObserver[] = [];
 
 /** 订阅发送回执（capture 跟踪等），避免 sender 反向依赖上层模块。 */
@@ -233,7 +233,8 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     ...(response.deliveryUncertain ? { deliveryUncertain: response.deliveryUncertain } : {}),
   };
   if (response.data !== undefined) {
-    for (const observer of sendObservers) observer(input, outcome);
+    const requiresReplay = Boolean(request.method || request.body);
+    for (const observer of sendObservers) observer(input, outcome, requiresReplay);
   }
   if (response.deliveryUncertain) {
     notify(t("notify.deliveryUncertain"), t("notify.deliveryUncertainDetail"));
@@ -343,20 +344,18 @@ function buildPostReplay(
  * 用于 onDeterminingFilename 同步路径中，下载已被 cancel+erase 后需要恢复的场景。
  * 设置 bypassToken 防止新下载被再次拦截。
  *
- * @param silent - 静默模式，不弹出通知。默认 true：所有现有调用方都显式静默，
- *                 失败通知统一由 fallbackAfterSendFailure 的一次性提示接管。
- *                 默认静默可避免未来新增调用方误触发逐次回退弹窗（#308 #346）。
+ * 延迟回退只允许普通 GET，不得借用同 URL 的其他失败请求体。
  */
 export async function fallbackToBrowserDownload(
   url: string,
-  filename?: string,
-  silent = true,
+  filename: string | undefined,
+  source: "capture" | "sendFailure",
 ) {
   // 设置 bypass token，15 秒内对该 URL 的下载不拦截
   allowBypass(url);
   // 表单 POST 触发的下载必须以原 method/body 重放，GET 会拿到错误页。
-  const post = failedPostRecords.get(url);
-  failedPostRecords.delete(url);
+  const post = source === "sendFailure" ? failedPostRecords.get(url) : undefined;
+  if (post) failedPostRecords.delete(url);
   try {
     if (!hasDownloadsApi()) {
       // Firefox for Android 没有 downloads API：在新标签页导航到该链接，交给浏览器自己下载
@@ -388,12 +387,6 @@ export async function fallbackToBrowserDownload(
     logError(
       "[FluxDown] Fallback: failed to re-initiate browser download:",
       e,
-    );
-  }
-  if (!silent) {
-    notify(
-      t("notify.fallbackBrowser"),
-      t("notify.fallbackBrowserDetail", { url }),
     );
   }
 }
@@ -441,7 +434,7 @@ export async function fallbackAfterSendFailure(
       rejection.message,
       url,
     );
-    await fallbackToBrowserDownload(url, filename, true);
+    await fallbackToBrowserDownload(url, filename, "sendFailure");
     return;
   }
 
@@ -470,6 +463,5 @@ export async function fallbackAfterSendFailure(
   if (!silent && claimAppDownNotice()) {
     notify(t("notify.appUnavailable"), t("notify.appUnavailableDetail"));
   }
-  // 内层回退强制 silent：通知已由上面的一次性提示统一接管。
-  await fallbackToBrowserDownload(url, filename, true);
+  await fallbackToBrowserDownload(url, filename, "sendFailure");
 }

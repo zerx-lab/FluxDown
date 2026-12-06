@@ -220,7 +220,7 @@ struct RootView: View {
                 cloudPresenceKnown: CloudPresence.isKnown(container.accountSections.connection(state), localReady: true),
                 localReady: true
             )
-            return DeviceRules.resolveTarget(id: id, in: targets)
+            return DeviceRules.resolveCaptureTarget(id: id, in: targets)
         }
         capture.applyRule(rule, target: target)
         if canSend, let target = capture.automaticTarget(target, silent: prefs.bool("download.silent_download", default: false)) {

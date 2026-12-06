@@ -741,7 +741,7 @@ fn capture_error(error: CaptureError) -> ApiError {
             "daemon capture create failed",
             data,
         )),
-        CaptureError::Full => ApiError::Unavailable,
+        CaptureError::Full => ApiError::CaptureQueueFull,
         other => ApiError::Internal(other.to_string()),
     }
 }

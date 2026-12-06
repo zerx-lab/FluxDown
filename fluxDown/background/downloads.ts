@@ -322,7 +322,7 @@ async function sendUrlChunk(
       channel,
       pageHost,
     });
-    return { success: result.success, message: result.message, channel: result.channel };
+    return { success: result.success, message: result.message, channel: result.channel, deliveryUncertain: result.deliveryUncertain };
   }
 
   return sendBatch(

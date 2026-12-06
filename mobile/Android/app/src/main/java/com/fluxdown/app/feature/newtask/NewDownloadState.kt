@@ -210,18 +210,32 @@ internal class NewDownloadState(
             targetId != initialTargetId || remoteSaveDir.isNotBlank() ||
             advanced.modified(single = true, singleHttp = true).isNotEmpty()
 
-    /** 已失效的自动路由不能回落到当前主机；`link:<fp>` 已挂接时解析为云条目。 */
+    /** An inferred capture keeps its configured transport; manual selection keeps the picker preference. */
     fun target(targets: List<DispatchTarget>): DispatchTarget? =
-        eligibleTargetId?.let { id -> DeviceRules.resolveTarget(id, targets) }
+        eligibleTargetId?.let { id ->
+            if (inferredCaptureTarget) DeviceRules.resolveCaptureTarget(id, targets) else DeviceRules.resolveTarget(id, targets)
+        }
 
     fun target(state: HostState): DispatchTarget? =
-        eligibleTargetId?.let { id -> CaptureDeviceRules.target(id, state) }
+        eligibleTargetId?.let { id -> CaptureDeviceRules.target(id, state, inferred = inferredCaptureTarget) }
 
-    fun remoteContextSupported(): Boolean = entries.all { entry ->
-        external[entry.url]?.let { request ->
-            request.isCanonicalRoutingEnvelope && !request.hasUnusableRoutingContext &&
-                (entry.url != captureDestinationUrl || CaptureDeviceRules.canDispatch(request))
-        } != false && (!inferredCaptureTarget || entry.url == captureDestinationUrl)
+    fun remoteContextSupported(): Boolean {
+        val entries = entries
+        val routed = captureDestinationUrl?.takeIf { url -> entries.any { it.url == url } }?.let { external[it] }
+        if (routed != null) {
+            val fallbackUserAgent = routed.takeIf { it.browserUserAgentFallback && it.url == primaryUrl }
+                ?.headers?.entries?.singleOrNull()?.takeIf { it.key.equals(USER_AGENT, ignoreCase = true) }?.value
+            if (advanced.modified(single = entries.size == 1, singleHttp = true).any {
+                    it != AdvancedItem.UserAgent || advanced.userAgent != fallbackUserAgent
+                }
+            ) return false
+        }
+        return entries.all { entry ->
+            external[entry.url]?.let { request ->
+                request.isCanonicalRoutingEnvelope && !request.hasUnusableRoutingContext &&
+                    (entry.url != captureDestinationUrl || CaptureDeviceRules.canDispatch(request))
+            } != false && (!inferredCaptureTarget || entry.url == captureDestinationUrl)
+        }
     }
 
     /**

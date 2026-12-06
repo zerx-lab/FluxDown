@@ -40,6 +40,8 @@ pub(crate) type CloudSocket = tokio_tungstenite::WebSocketStream<reqwest::Upgrad
 /// 云端连接的 TCP keepalive 探测间隔。
 const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
+pub(super) const DISPATCH_PATH: &str = "/api/v1/tasks/dispatch";
+
 /// 提问 SSE 等响应头的基础时限。
 const STREAM_HEADERS_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -89,6 +91,7 @@ pub struct CloudClient {
     default_base_url: String,
     base_url: Arc<RwLock<String>>,
     http: Arc<LazyHttpClient>,
+    dispatch_http: Arc<LazyHttpClient>,
     stream_http: Arc<LazyHttpClient>,
     /// WebSocket 握手专用：Upgrade 只存在于 HTTP/1.1，禁用 ALPN 协商 h2。
     ws_http: Arc<LazyHttpClient>,
@@ -141,13 +144,17 @@ impl CloudClient {
         store: Arc<StateStore>,
     ) -> Result<Self, CloudError> {
         validate_base_url(&base_url)?;
-        let http = LazyHttpClient::new(|| {
+        let request_client = || {
             crate::tls::client_builder(crate::tls::HttpVersion::Any)
                 .user_agent(format!("FluxDown/{}", fluxdown_protocol::APP_VERSION))
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(15))
                 .pool_idle_timeout(Duration::from_secs(15))
                 .tcp_keepalive(Some(TCP_KEEPALIVE))
+        };
+        let http = LazyHttpClient::new(request_client);
+        let dispatch_http = LazyHttpClient::new(move || {
+            request_client().redirect(reqwest::redirect::Policy::none())
         });
         // SSE 长连接：TCP keepalive 让内核尽早发现半开连接（合盖唤醒 / NAT 静默断流），
         // 与应用层空闲看门狗互为补充。
@@ -172,6 +179,7 @@ impl CloudClient {
             base_url: Arc::new(RwLock::new(default_base_url.clone())),
             default_base_url,
             http: Arc::new(http),
+            dispatch_http: Arc::new(dispatch_http),
             stream_http: Arc::new(stream_http),
             ws_http: Arc::new(ws_http),
             state,
@@ -1190,8 +1198,12 @@ impl CloudClient {
         timeout: Option<Duration>,
     ) -> Result<reqwest::Response, CloudRequestFailure> {
         let (device_id, device_name, platform) = self.device_identity().await;
-        let client = self
-            .http
+        let http = if path == DISPATCH_PATH {
+            &self.dispatch_http
+        } else {
+            &self.http
+        };
+        let client = http
             .get()
             .await
             .map_err(|error| {
@@ -1236,6 +1248,11 @@ impl CloudClient {
                 }
             })?;
         self.observe_server_clock(&response, sent_at, unix_ms());
+        // A redirect can follow a committed dispatch, so never interpret its
+        // destination's response (including a 401) as permission to replay.
+        if path == DISPATCH_PATH && response.status().is_redirection() {
+            return Err(CloudRequestFailure::Uncertain(response_error(response).await));
+        }
         Ok(response)
     }
 }
@@ -2478,6 +2495,66 @@ mod tests {
         let client =
             CloudClient::new(base_url, state.clone(), store.clone()).expect("cloud client");
         (client, state, store, dir)
+    }
+
+    #[tokio::test]
+    async fn dispatch_redirect_is_uncertain_without_following_or_auth_replay() {
+        use super::super::CloudApi;
+        use super::CloudRequestFailure;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let destination_hits = Arc::new(AtomicUsize::new(0));
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/prefix/api/v1/tasks/dispatch",
+                post(|| async {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(header::LOCATION, "/redirected")],
+                    )
+                }),
+            )
+            .route("/redirected", post({
+                let hits = destination_hits.clone();
+                move || async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::UNAUTHORIZED
+                }
+            }))
+            .route("/prefix/api/v1/auth/refresh", post(refresh))
+            .with_state(MockState { refreshes: refreshes.clone() });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let (client, _state, store, dir) = temp_client(
+            "dispatch_redirect",
+            format!("http://{address}/prefix"),
+            Some(CloudCredentials {
+                access_token: "old-access".to_owned(),
+                refresh_token: "refresh".to_owned(),
+                expires_at_unix: 0,
+                session: None,
+                issuer: String::new(),
+            }),
+        )
+        .await;
+        let result = CloudApi::new(client)
+            .dispatch_remote(json!({"url": "https://example.com/archive.zip"}))
+            .await;
+        assert!(matches!(
+            result,
+            Err(CloudRequestFailure::Uncertain(error))
+                if error.status == Some(StatusCode::TEMPORARY_REDIRECT.as_u16())
+        ));
+        assert_eq!(destination_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(refreshes.load(Ordering::SeqCst), 0);
+        server.abort();
+        drop(store);
+        tokio::fs::remove_dir_all(dir)
+            .await
+            .expect("remove state directory");
     }
 
     #[tokio::test]

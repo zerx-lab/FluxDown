@@ -146,11 +146,19 @@ export function findUnavailableCapture(
 }
 
 /** 下发路由：独立直连或挂接且直连在线 → 直连一次性投递；否则走云。 */
-export function dispatchRoute(target: RemoteTarget): { via: 'link'; fingerprint: string } | { via: 'cloud' } {
+export function dispatchRoute(target: RemoteTarget, selectedValue = target.value): { via: 'link'; fingerprint: string } | { via: 'cloud' } {
+  if (selectedValue.startsWith('link:')) {
+    return { via: 'link', fingerprint: selectedValue.slice('link:'.length) }
+  }
   if (target.linkFingerprint !== null && (target.kind === 'link' || target.linkOnline === true)) {
     return { via: 'link', fingerprint: target.linkFingerprint }
   }
   return { via: 'cloud' }
+}
+
+/** An untouched form may display one capture's directory; that isn't a batch override. */
+export function localCaptureSaveDir(capture: PendingCaptureDto, override: string | undefined): string {
+  return override ?? capture.saveDir
 }
 
 export type SaveDirCheck = 'ok' | 'notAbsolute'

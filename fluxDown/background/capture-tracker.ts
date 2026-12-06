@@ -73,7 +73,9 @@ async function loadStats(): Promise<CancelStats> {
 
 async function applyAction(action: CaptureAction): Promise<void> {
   if (action.kind === "fallback") {
-    await fallbackToBrowserDownload(action.capture.url, action.capture.filename, true);
+    await fallbackToBrowserDownload(action.capture.url, action.capture.filename, "capture");
+  } else if (action.kind === "notifyCannotReplay") {
+    notify(t("notify.sendFailed"), action.url);
   } else if (action.kind === "notifyUncertain") {
     notify(t("notify.deliveryUncertain"), t("notify.deliveryUncertainDetail"));
   } else if (action.kind === "recordReject") {
@@ -207,6 +209,7 @@ export function trackCaptureResponse(
   response: Pick<ApiResponse, "channel" | "data" | "captureTarget">,
   metas: { url: string; filename?: string; referrer?: string; pageHost?: string }[],
   mode: "intercept" | "manual",
+  requiresReplay = false,
 ): void {
   const { channel, captureTarget } = response;
   if (channel !== "local" && !(channel === "remote" && captureTarget)) return;
@@ -225,6 +228,7 @@ export function trackCaptureResponse(
         host: meta.pageHost || hostOfUrl(meta.referrer) || hostOfUrl(meta.url),
         createdAt: now,
         notifyOnly: mode === "manual",
+        requiresReplay,
         remote: captureTarget,
       });
     }
@@ -235,8 +239,8 @@ export function trackCaptureResponse(
 
 /** 同步注册通知监听、接入 sender 的回执事件，并恢复未完成的跟踪。 */
 export function installCaptureTracker(): void {
-  addSendObserver((input, outcome) => {
-    trackCaptureResponse(outcome, [input], input.origin === "intercept" ? "intercept" : "manual");
+  addSendObserver((input, outcome, requiresReplay) => {
+    trackCaptureResponse(outcome, [input], input.origin === "intercept" ? "intercept" : "manual", requiresReplay);
   });
 
   browser.notifications?.onButtonClicked?.addListener((notificationId, buttonIndex) => {

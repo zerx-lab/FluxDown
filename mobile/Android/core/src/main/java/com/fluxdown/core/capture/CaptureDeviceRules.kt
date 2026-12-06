@@ -46,13 +46,17 @@ object CaptureDeviceRules {
                 download.headers.keys.singleOrNull()?.equals("User-Agent", ignoreCase = true) == true)) &&
             !download.hasUnusableRoutingContext && download.saveDir.isNullOrBlank()
 
-    fun target(id: String, state: HostState): DispatchTarget? {
+    fun target(id: String, state: HostState, inferred: Boolean): DispatchTarget? {
         val live = state.connection == Connection.Live
         if (!live) return null
         val cloud = CloudConnectionDto.fromJson(Json.parseOrNull(state.sections[HostSection.agentCloudConnection]))
         val targets = DeviceRules.dispatchTargets(state.cloudDevices, state.linkDevices, CloudPresence.isKnown(cloud, live), live)
-        return DeviceRules.resolveTarget(id, targets)
+        return if (inferred) DeviceRules.resolveCaptureTarget(id, targets) else DeviceRules.resolveTarget(id, targets)
     }
+
+    /** Unknown presence requires confirmation; known-offline cloud devices can receive queued work. */
+    fun readyForSilentDispatch(target: DispatchTarget): Boolean =
+        target.online == true || (target.online == false && target.isCloud)
 
     private fun authority(url: String): String? {
         val start = when {

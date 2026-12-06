@@ -73,6 +73,23 @@ test("remote admission distinguishes ambiguous delivery from a definite refusal"
   }
 });
 
+test("only an explicit queue-full marker makes a 503 a definite admission refusal", async () => {
+  const request = { url: "https://downloads.invalid/report" };
+  const fetch = spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(new Response("Service unavailable", { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ success: false, message: "queue full" }, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ code: "queue_full" }, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ code: "queue_full" }, { status: 503 }));
+  try {
+    expect(await remoteSendDownloadRequest(request, config)).toMatchObject({ success: false, deliveryUncertain: true });
+    expect(await remoteSendDownloadRequest(request, config)).toMatchObject({ success: false, deliveryUncertain: true });
+    expect(await remoteSendDownloadRequest(request, config)).toEqual({ success: false, message: "HTTP 503" });
+    expect(await remoteSendBatchDownloadRequest([request], config)).toEqual({ success: false, message: "HTTP 503" });
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
 test("remote task polling exposes current progress but not unrelated server fields", async () => {
   const task = {
     taskId: "task-1", fileName: "example.bin", status: 1, createdAt: "1",

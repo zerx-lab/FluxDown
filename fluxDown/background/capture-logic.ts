@@ -20,6 +20,8 @@ export interface PendingCapture {
   createdAt: number;
   /** 手动发送只跟踪投递不确定，不重放或记录取消。 */
   notifyOnly?: boolean;
+  /** 原请求是否需要重放；旧回执未记录，不能假定为 GET。 */
+  requiresReplay?: boolean;
   /** Saved destination identity only; access keys stay in their settings store. */
   remote?: RemoteCaptureTarget;
 }
@@ -55,6 +57,7 @@ export interface CaptureSettings {
 export type CaptureAction =
   /** 回退浏览器下载。 */
   | { kind: "fallback"; capture: PendingCapture }
+  | { kind: "notifyCannotReplay"; url: string }
   /** 记录一次被拒。 */
   | { kind: "recordReject"; host: string }
   /** 提醒用户检查任务，不重放可能已投递的下载。 */
@@ -74,6 +77,12 @@ export function pruneCancelStats(stats: CancelStats, now: number): CancelStats {
     if (recent.length > 0) out[host] = recent;
   }
   return out;
+}
+
+function captureFallback(capture: PendingCapture): CaptureAction {
+  return capture.requiresReplay === false
+    ? { kind: "fallback", capture }
+    : { kind: "notifyCannotReplay", url: capture.url };
 }
 
 /**
@@ -115,7 +124,7 @@ export function nextCaptureActions(
       actions.push({ kind: "recordReject", host: capture.host });
       const count = (counts.get(capture.host) ?? 0) + 1;
       counts.set(capture.host, count);
-      if (settings.fallbackOnCancel) actions.push({ kind: "fallback", capture });
+      if (settings.fallbackOnCancel) actions.push(captureFallback(capture));
       if (
         settings.askExcludeAfterCancels &&
         count >= ASK_EXCLUDE_THRESHOLD &&
@@ -126,7 +135,7 @@ export function nextCaptureActions(
         actions.push({ kind: "askExclude", host: capture.host });
       }
     } else if (state === "failed") {
-      if (settings.fallbackOnReject) actions.push({ kind: "fallback", capture });
+      if (settings.fallbackOnReject) actions.push(captureFallback(capture));
     }
     // accepted / unknown：不再跟踪。
   }

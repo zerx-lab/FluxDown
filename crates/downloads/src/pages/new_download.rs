@@ -73,7 +73,7 @@ use fluxdown_ui_components::{
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, Entity,
+    Anchor, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, Entity, EventEmitter,
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
     Render, SharedString, StatefulInteractiveElement as _, Styled, Window, canvas, deferred, div,
     prelude::FluentBuilder as _, px,
@@ -226,7 +226,7 @@ pub(crate) fn build_new_download_context(
     let category_save_dir_history = history_enabled
         .then(|| read_category_save_dir_history(preferences.get(CATEGORY_SAVE_DIR_HISTORY_PREF)));
     // 「下载到」初值：侧栏选中设备 > 上次目标记忆（仅 `download.remember_last_target` 开启时，
-    // 缺省关闭）> 本机。`link:<fp>` 已挂接到云条目时解析为该云条目；目标已不存在则回退本机。
+    // 缺省关闭）> 本机。已挂接的直连指纹保持原路由；目标已不存在则回退本机。
     let remember_target = preferences
         .get(REMEMBER_LAST_TARGET_PREF)
         .and_then(serde_json::Value::as_bool)
@@ -453,6 +453,11 @@ pub struct NewDownloadView {
     category_predicted: Option<String>,
 }
 
+/// A stale transaction no longer owns its URL in the draft.
+pub struct CaptureBindingReleased;
+
+impl EventEmitter<CaptureBindingReleased> for NewDownloadView {}
+
 type DuplicateScope = fn(&App) -> Option<(&[fluxdown_protocol::TaskDto], &str)>;
 
 impl NewDownloadView {
@@ -497,7 +502,7 @@ impl NewDownloadView {
         let target = if context
             .targets
             .iter()
-            .any(|entry| entry.target() == context.target)
+            .any(|entry| entry.matches_target(&context.target))
         {
             context.target.clone()
         } else {
@@ -506,7 +511,7 @@ impl NewDownloadView {
         let remote_placeholder = context
             .targets
             .iter()
-            .find(|entry| entry.target() == target)
+            .find(|entry| entry.matches_target(&target))
             .map_or_else(
                 || strings.remote_dir_placeholder(None),
                 |entry| strings.remote_dir_placeholder(entry.default_save_dir.as_deref()),
@@ -774,6 +779,7 @@ impl NewDownloadView {
         let parsed = parse_manual_input(&value, &self.literal_urls);
         self.entries = parsed.entries;
         self.ranges = parsed.ranges;
+        let capture_count = self.captures.len();
         // An oversized range clears the parsed entries, not the underlying draft rows.
         if !self.ranges.limit_exceeded && !self.stale_capture_ids.is_empty() {
             self.captures.retain(|capture| {
@@ -781,19 +787,25 @@ impl NewDownloadView {
                     || !self.stale_capture_ids.remove(&capture.transaction_id)
             });
         }
-        if self.routed_remote.is_none()
-            && !self.ranges.limit_exceeded
-            && let Some((inferred, previous)) = &self.inferred_capture_target
-            && !self.entries.iter().any(|entry| {
-                self.capture_for(&entry.url)
-                    .and_then(|capture| capture.suggested_target.as_deref())
-                    .and_then(DispatchTarget::from_pref)
-                    .as_ref() == Some(inferred)
-            })
-        {
-            self.target = previous.clone();
-            self.inferred_capture_target = None;
-            self.refresh_remote_placeholder(window, cx);
+        if self.routed_remote.is_none() && !self.ranges.limit_exceeded && !self.target_edited {
+            let suggested = self
+                .entries
+                .iter()
+                .find_map(|entry| self.capture_for(&entry.url)?.suggested_target.as_deref())
+                .and_then(DispatchTarget::from_pref);
+            if suggested.as_ref() != self.inferred_capture_target.as_ref().map(|(target, _)| target) {
+                if let Some((_, previous)) = self.inferred_capture_target.take() {
+                    self.target = previous;
+                }
+                if let Some(target) = suggested {
+                    let previous = std::mem::replace(&mut self.target, target.clone());
+                    self.inferred_capture_target = Some((target, previous));
+                }
+                self.refresh_remote_placeholder(window, cx);
+            }
+        }
+        if capture_count != self.captures.len() {
+            cx.emit(CaptureBindingReleased);
         }
         self.sync_site_auth(window, cx);
         self.sync_referrer(&parsed.hints.referrer, window, cx);
@@ -802,40 +814,56 @@ impl NewDownloadView {
         cx.notify();
     }
 
+    /// Select compatible unhanded captures without reusing a retained capture's URL.
+    pub fn fresh_captures(
+        &self,
+        pending: &[PendingCaptureDto],
+        handed: &HashSet<String>,
+        cx: &App,
+    ) -> Vec<PendingCaptureDto> {
+        if self.routed_remote.is_some() {
+            return Vec::new();
+        }
+        let mut urls: HashSet<&str> = self.captures.iter().map(|capture| capture.url.as_str()).collect();
+        let anchor = self.captures.first().or_else(|| {
+            if self.urls.read(cx).value().trim().is_empty() {
+                pending.iter().find(|capture| !handed.contains(&capture.transaction_id))
+            } else {
+                None
+            }
+        });
+        pending
+            .iter()
+            .filter(|capture| {
+                let compatible = anchor.map_or_else(
+                    || !routed_capture(capture),
+                    |anchor| {
+                        capture.suggested_target == anchor.suggested_target
+                            && capture.routing_error == anchor.routing_error
+                    },
+                );
+                compatible
+                    && !handed.contains(&capture.transaction_id)
+                    && urls.insert(capture.url.as_str())
+            })
+            .cloned()
+            .collect()
+    }
+
     /// 追加外部捕获：未见过的事务按链接行（含 `out=` 文件名）追加到链接框末尾，不改动
     /// 已有文本；表单原本为空时沿用捕获方指定的保存目录。
     pub fn add_captures(
         &mut self,
-        captures: Vec<PendingCaptureDto>,
+        fresh: Vec<PendingCaptureDto>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let fresh = captures
-            .into_iter()
-            .filter(|capture| {
-                !self
-                    .captures
-                    .iter()
-                    .any(|known| known.transaction_id == capture.transaction_id)
-            })
-            .collect::<Vec<_>>();
         if fresh.is_empty() {
             return;
         }
-        let current = self.urls.read(cx).value().to_string();
-        if current.trim().is_empty() && !self.target_edited
-            && let Some(first) = fresh.first()
-            && let Some(raw_target) = first.suggested_target.as_deref()
-            && fresh.iter().all(|capture| capture.suggested_target.as_deref() == Some(raw_target))
-            && let Some(target) = DispatchTarget::from_pref(raw_target)
-        {
-            let previous = self.inferred_capture_target.take()
-                .map_or_else(|| self.target.clone(), |(_, previous)| previous);
-            self.target = target.clone();
-            self.inferred_capture_target = Some((target, previous));
-            self.refresh_remote_placeholder(window, cx);
-        }
+        let current = self.urls.read(cx).value();
         if current.trim().is_empty()
+            && !self.capture_directory_overridden()
             && let Some(save_dir) = fresh
                 .iter()
                 .map(|capture| capture.save_dir.trim())
@@ -1464,6 +1492,11 @@ impl NewDownloadView {
         map
     }
 
+    fn capture_directory_overridden(&self) -> bool {
+        self.category_dir_manually_edited
+            || (self.category_mode_touched && self.category_mode != CategoryMode::Auto)
+    }
+
     /// 草稿 → 请求选项。
     fn draft_options(&self, later: bool, queue_override: Option<String>, cx: &App) -> DraftOptions {
         let queue_id = queue_override.unwrap_or_else(|| {
@@ -1521,7 +1554,13 @@ impl NewDownloadView {
         let options = self.draft_options(later, queue_override, cx);
         let built = build_requests(&self.entries, &options);
         if let [item] = built.items.as_slice() {
-            let request = built.request_for(item);
+            let mut request = built.request_for(item);
+            if !self.use_subfolder && !self.capture_directory_overridden()
+                && let Some(capture) = self.capture_for(&request.url)
+                && !capture.save_dir.trim().is_empty()
+            {
+                request.save_dir.clone_from(&capture.save_dir);
+            }
             if crate::model::preview::previewable(&request) {
                 self.start_preview(request, window, cx);
                 return;
@@ -1634,10 +1673,17 @@ impl NewDownloadView {
                 .iter()
                 .position(|capture| capture.url == item.url)
             {
-                Some(index) => captures.push(CapturedTask {
-                    transaction_id: self.captures.remove(index).transaction_id,
-                    request: compose_request(&common, item),
-                }),
+                Some(index) => {
+                    let capture = self.captures.remove(index);
+                    let mut request = compose_request(&common, item);
+                    if subfolder_base.is_none() && !self.capture_directory_overridden() {
+                        request.save_dir = capture.save_dir;
+                    }
+                    captures.push(CapturedTask {
+                        transaction_id: capture.transaction_id,
+                        request,
+                    });
+                }
                 None => tasks.push(item),
             }
         }

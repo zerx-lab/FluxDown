@@ -541,8 +541,71 @@ mod tests {
                 view.refresh_entries(window, cx);
                 assert_eq!(view.target, super::super::DispatchTarget::Local);
                 assert!(view.inferred_capture_target.is_none());
+                view.urls.update(cx, |input, cx| input.set_value(URL, window, cx));
+                view.refresh_entries(window, cx);
+                assert_eq!(view.target, super::super::DispatchTarget::Cloud("phone".to_owned()));
+                assert!(!view.can_submit(cx), "restoring the link restores its missing route");
             });
         });
+    }
+
+    #[test]
+    fn replacement_capture_waits_for_the_stale_url_to_be_removed() {
+        with_download_view(|win| {
+            win.update(|view, window, cx| {
+                let mut original = capture(URL, "first.zip", 0);
+                original.suggested_target = Some("cloud:phone".into());
+                let mut replacement = original.clone();
+                replacement.transaction_id = "replacement".into();
+                view.add_captures(vec![original], window, cx);
+                let pending = [replacement];
+                let handed = Default::default();
+                view.retain_captures(&pending, window, cx);
+                assert!(view.fresh_captures(&pending, &handed, cx).is_empty());
+
+                view.urls.update(cx, |input, cx| input.set_value("", window, cx));
+                view.refresh_entries(window, cx);
+                let fresh = view.fresh_captures(&pending, &handed, cx);
+                assert_eq!(fresh.first().map(|capture| capture.transaction_id.as_str()), Some("replacement"));
+                view.add_captures(fresh, window, cx);
+                assert!(view.unavailable_capture().is_none());
+                assert_eq!(view.capture_for(URL).unwrap().transaction_id, "replacement");
+            });
+        });
+    }
+
+    #[test]
+    fn capture_batch_keeps_item_directories_unless_overridden() {
+        for override_dir in [None, Some("/chosen")] {
+            let submissions = Rc::new(RefCell::new(Vec::new()));
+            let output = Rc::clone(&submissions);
+            with_download_submit(
+                Rc::new(move |submission, _, _| output.borrow_mut().push(submission)),
+                |win| {
+                    win.update(|view, window, cx| {
+                        let mut first = capture(URL, "", 0);
+                        first.save_dir = "/first".into();
+                        let mut second = capture("https://example.com/other.zip", "", 0);
+                        second.transaction_id = "second".into();
+                        second.save_dir = "/second".into();
+                        view.add_captures(vec![first, second], window, cx);
+                        if let Some(dir) = override_dir {
+                            view.category_dir_manually_edited = true;
+                            view.save_dir.update(cx, |input, cx| input.set_value(dir, window, cx));
+                        }
+                        view.submit(false, None, window, cx);
+                    });
+                },
+            );
+            let submissions = submissions.borrow();
+            let [NewDownloadSubmission::Tasks { captures, .. }] = submissions.as_slice() else {
+                panic!("expected one local capture submission");
+            };
+            assert_eq!(
+                captures.iter().map(|capture| capture.request.save_dir.as_str()).collect::<Vec<_>>(),
+                [override_dir.unwrap_or("/first"), override_dir.unwrap_or("/second")],
+            );
+        }
     }
 
     #[test]

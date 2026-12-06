@@ -742,14 +742,23 @@ fn result_response(status: StatusCode, success: bool, message: &str) -> Response
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        if let ApiError::LinkAuth(reason) = &self {
-            return link_auth_failure(*reason);
+        match &self {
+            ApiError::LinkAuth(reason) => return link_auth_failure(*reason),
+            ApiError::CaptureQueueFull => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({"success": false, "message": self.to_string(), "code": "queue_full"})),
+                )
+                    .into_response();
+            }
+            _ => {}
         }
         let status = match &self {
             ApiError::NotFound => StatusCode::NOT_FOUND,
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
-            ApiError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::Unavailable | ApiError::CaptureQueueFull => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Unauthorized | ApiError::LinkAuth(_) => StatusCode::UNAUTHORIZED,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -763,6 +772,7 @@ impl IntoResponse for ApiError {
             ApiError::NotFound
             | ApiError::BadRequest(_)
             | ApiError::Conflict(_)
+            | ApiError::CaptureQueueFull
             | ApiError::Unauthorized
             | ApiError::LinkAuth(_) => {}
         }
@@ -1447,6 +1457,7 @@ pub(crate) async fn api_link_device_tasks(
         (status = 400, description = "载荷非法或缺少 url", body = fluxdown_protocol::daemon::ResultMessage),
         (status = 401, description = "token 无效", body = fluxdown_protocol::daemon::ResultMessage),
         (status = 403, description = "缺少 X-FluxDown-Client 头", body = fluxdown_protocol::daemon::ResultMessage),
+        (status = 503, description = "确认队列容量不足时，整批未受理且返回 code: queue_full"),
     ),
     security(("tokenHeader" = []))
 )]
@@ -1482,6 +1493,7 @@ pub(crate) async fn takeover_download(
     responses(
         (status = 200, description = "已受理，返回接管事务或任务 ID", body = TakeoverReply),
         (status = 400, description = "载荷非法", body = fluxdown_protocol::daemon::ResultMessage),
+        (status = 503, description = "确认队列容量不足时，整批未受理且返回 code: queue_full"),
     ),
     security(("tokenHeader" = []))
 )]

@@ -83,6 +83,8 @@ data class DispatchTarget(
     val linkFingerprint: String? = null,
     /** 挂接直连记录的在线状态；null = 未知（本地服务未就绪）。 */
     val linkOnline: Boolean? = null,
+    /** Cloud presence before merging in the attached peer's presence. */
+    val cloudOnline: Boolean? = online,
 ) {
     enum class Kind { Cloud, Link }
 
@@ -234,6 +236,20 @@ object DeviceRules {
         if (!id.startsWith("link:")) return null
         val fingerprint = id.removePrefix("link:")
         return targets.firstOrNull { it.linkFingerprint == fingerprint }
+    }
+
+    /** A capture rule selects a transport, not just a device. */
+    fun resolveCaptureTarget(id: String, targets: List<DispatchTarget>): DispatchTarget? {
+        val target = resolveTarget(id, targets) ?: return null
+        val fingerprint = target.linkFingerprint ?: return target
+        return if (id == target.id) {
+            target.copy(online = target.cloudOnline, linkFingerprint = null, linkOnline = null)
+        } else {
+            target.copy(
+                kind = DispatchTarget.Kind.Link, deviceId = fingerprint, online = target.linkOnline,
+                linkFingerprint = null, linkOnline = null, cloudOnline = null,
+            )
+        }
     }
 
     /** 与同账号云设备合并为一条的直连记录指纹（账户页已配对列表据此显示「同一账号」标签；revoked 不挂接）。 */

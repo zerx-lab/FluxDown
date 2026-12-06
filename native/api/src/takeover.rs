@@ -56,16 +56,22 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<Vec<DownloadRequest>, String> {
     }
 
     if let Some(items) = v.get_mut("items").filter(|items| items.is_array()) {
-        let parsed: Vec<DownloadRequest> = serde_json::from_value(items.take())
+        let mut parsed: Vec<DownloadRequest> = serde_json::from_value(items.take())
             .map_err(|e| format!("invalid download items: {e}"))?;
         if parsed.is_empty() {
             return Err("items is empty".to_string());
         }
-        if let Some(index) = parsed.iter().position(|item| {
-            let url = item.url.trim();
-            url.is_empty() || url.contains('\n')
-        }) {
-            return Err(format!("item {} must contain one URL", index + 1));
+        for (index, item) in parsed.iter_mut().enumerate() {
+            let trimmed_start = item.url.trim_start();
+            let start = item.url.len() - trimmed_start.len();
+            let url = trimmed_start.trim_end();
+            if url.is_empty() || url.contains(['\r', '\n']) {
+                return Err(format!("item {} must contain one URL", index + 1));
+            }
+            item.url.truncate(start + url.len());
+            if start != 0 {
+                drop(item.url.drain(..start));
+            }
         }
         return Ok(parsed);
     }
@@ -106,6 +112,7 @@ mod tests {
             br#"{"items":[{"url":"https://a/one.zip"},{}]}"#,
             br#"{"items":[{"url":" "}]}"#,
             br#"{"items":[{"url":"https://a/one.zip\nhttps://a/two.zip"}]}"#,
+            br#"{"items":[{"url":"https://a/one.zip\rhttps://a/two.zip"}]}"#,
             br#"{}"#,
             b"not json",
         ];

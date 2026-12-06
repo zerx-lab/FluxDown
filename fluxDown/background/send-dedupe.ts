@@ -5,22 +5,27 @@
  * 重发），按 download id 的互斥拦不住，于是同一 URL 被投递两次：第二个任务只剩默认 UA，
  * 对需要来源页鉴权的站点会下到错误页。
  *
- * 同一 key 在「发送进行中」或「成功后窗口期内」再次发送，直接复用第一次的结果：调用方
- * 照常取消这个多余的下载项，不再发第二个请求。失败结果不缓存，后续发送可以重试。
+ * 同一 key 在「发送进行中」或「成功 / 投递不确定后的窗口期内」再次发送，直接复用第一次的结果。
+ * 明确失败的结果不缓存，后续发送可以重试。
  */
 
 interface Entry<T> {
   promise: Promise<T>;
-  /** 成功落定的时间；undefined = 仍在发送中。 */
+  /** 发送落定的时间；undefined = 仍在发送中。 */
   settledAt?: number;
 }
 
-export interface SendDeduper<T extends { success: boolean }> {
+interface DedupeOutcome {
+  success: boolean;
+  deliveryUncertain?: true;
+}
+
+export interface SendDeduper<T extends DedupeOutcome> {
   /** 复用窗口内的发送结果，否则调用 `send`。`reused` 表示命中了去重。 */
   run(key: string, send: () => Promise<T>): { promise: Promise<T>; reused: boolean };
 }
 
-export function createSendDeduper<T extends { success: boolean }>(
+export function createSendDeduper<T extends DedupeOutcome>(
   windowMs: number,
   now: () => number = Date.now,
 ): SendDeduper<T> {
@@ -46,7 +51,7 @@ export function createSendDeduper<T extends { success: boolean }>(
       // send() 同步段内就占位：onCreated / onDeterminingFilename 同一 tick 到达的第二次调用也能命中。
       entry.promise = send().then(
         (outcome) => {
-          if (outcome.success) entry.settledAt = now();
+          if (outcome.success || outcome.deliveryUncertain) entry.settledAt = now();
           else forget();
           return outcome;
         },

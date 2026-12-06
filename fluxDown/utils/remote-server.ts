@@ -110,9 +110,10 @@ async function postJson(
   > | null;
 
   if (!resp.ok) {
+    const queueRefused = resp.status === 503 && reply?.code === "queue_full";
     return postFailure(
       typeof reply?.message === "string" ? reply.message : `HTTP ${resp.status}`,
-      isAdmission && (resp.status < 400 || resp.status === 408 || resp.status >= 500),
+      isAdmission && !queueRefused && (resp.status < 400 || resp.status === 408 || resp.status >= 500),
     );
   }
 

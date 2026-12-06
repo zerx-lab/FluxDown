@@ -408,10 +408,15 @@ private struct NewDownloadContent: View {
     // MARK: 下载到
 
     private func targetSection(_ targets: [DispatchTarget], selected: DispatchTarget?) -> some View {
-        Section {
-            Picker(L("downloadTo"), selection: targetChoice(selected)) {
+        let inferred = selected.flatMap { form.inferredCaptureTarget && !targets.contains($0) ? $0 : nil }
+        let selection = inferred != nil ? "inferred" : selected?.id
+        return Section {
+            Picker(L("downloadTo"), selection: targetChoice(selection)) {
                 if form.requiresCaptureDestination && selected == nil {
                     Text(L("captureRoutingTargetUnavailable")).tag("unavailable").disabled(true)
+                }
+                if let inferred {
+                    Text(targetLabel(inferred)).tag("inferred").disabled(true)
                 }
                 Text(hostTargetLabel).tag(Self.hostTargetTag)
                 ForEach(targets) { target in
@@ -461,11 +466,11 @@ private struct NewDownloadContent: View {
     }
 
     /// A missing rule target must not be represented as an implicit current-host selection.
-    private func targetChoice(_ selected: DispatchTarget?) -> Binding<String> {
+    private func targetChoice(_ selected: String?) -> Binding<String> {
         Binding(
-            get: { selected?.id ?? (form.requiresCaptureDestination ? "unavailable" : Self.hostTargetTag) },
+            get: { selected ?? (form.requiresCaptureDestination ? "unavailable" : Self.hostTargetTag) },
             set: { value in
-                guard value != "unavailable" else { return }
+                guard value != "unavailable", value != "inferred" else { return }
                 form.chooseTarget(value == Self.hostTargetTag ? nil : value)
                 dispatchFailure = nil
             }
@@ -746,11 +751,11 @@ private struct NewDownloadContent: View {
             && (!inferred || entries.count == 1)
             && (target == nil || !form.captureBlocksRemote)
             && !form.captureUnreadableContext
-        if let target {
+        if target != nil {
             // 下发只有「立即开始」：没有队列，也没有稍后下载（同 GPUI）。
             ToolbarSpacer(.flexible, placement: .bottomBar)
             ToolbarItem(placement: .bottomBar) {
-                startButton(startLabel, action: { submitRemote(target) })
+                startButton(startLabel, action: submitRemote)
                     .disabled(!canSubmit)
             }
         } else {
@@ -960,7 +965,7 @@ private struct NewDownloadContent: View {
 
     /// 「下载到」其他设备：逐条下发链接 / 文件名 / 保存目录；不探测插件清单（由目标设备解析）。
     /// 全部成功关闭表单；有失败时只把失败的链接留在文本框里，成功的不会被重复下发。
-    private func submitRemote(_ target: DispatchTarget) {
+    private func submitRemote() {
         guard !form.submitting, form.probe == nil else { return }
         guard !form.captureBlocksRemote, !form.captureUnreadableContext,
               !form.inferredCaptureTarget || form.entries.count == 1 else {
@@ -976,6 +981,11 @@ private struct NewDownloadContent: View {
         if state.isReadOnly {
             reject()
             container.toasts.show(text: L("localServiceDisconnected"), tone: .error, systemImage: FluxSymbol.offline)
+            return
+        }
+        guard let target = form.target(in: dispatchTargets) else {
+            reject()
+            container.toasts.show(text: L("captureRoutingTargetUnavailable"), tone: .warning)
             return
         }
         if form.entries.isEmpty {

@@ -113,7 +113,7 @@ impl CloudApi {
         self.client
             .authenticated_with_delivery(
                 Method::POST,
-                "/api/v1/tasks/dispatch",
+                super::client::DISPATCH_PATH,
                 Some(super::client::RequestBody::Json(body)),
                 self.request_epoch(),
                 None,

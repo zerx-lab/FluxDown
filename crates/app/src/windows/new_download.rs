@@ -13,9 +13,9 @@ use fluxdown_protocol::{
 };
 use fluxdown_ui_components::toast;
 use fluxdown_ui_downloads::{
-    DownloadsCommand, DownloadsPort, NewDownloadContext, NewDownloadSubmission, NewDownloadView,
-    OfflineItem, SubmissionHooks, SubmitNotice, new_download_context_from_snapshot,
-    new_download_targets, run_submission,
+    CaptureBindingReleased, DownloadsCommand, DownloadsPort, NewDownloadContext,
+    NewDownloadSubmission, NewDownloadView, OfflineItem, SubmissionHooks, SubmitNotice,
+    new_download_context_from_snapshot, new_download_targets, run_submission,
 };
 use fluxdown_ui_i18n::keys;
 use fluxdown_ui_offline::OfflineLink;
@@ -45,7 +45,6 @@ struct CaptureDispatch {
     /// 不带配置 / 队列 / 运行时目录），daemon 连上后需补投影一次。
     provisional: bool,
     handed: HashSet<String>,
-    capture_routing: Option<(Option<String>, Option<String>)>,
     cloud_devices: Vec<CloudDevice>,
     cloud_user: Option<String>,
     cloud_connected: bool,
@@ -434,44 +433,29 @@ fn refresh_provisional_context(cx: &mut App, snapshot: &AgentSnapshot) {
 /// 对齐 agent 的待确认列表：保留已失效事务的链接行与原绑定；新事务追加进现有表单并置前，
 /// 没有表单时以快照投影的环境开一个。
 fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
-    let (form, fresh) = {
+    let form = {
         let dispatch = cx.global_mut::<CaptureDispatch>();
         dispatch.handed.retain(|transaction_id| {
             pending
                 .iter()
                 .any(|capture| &capture.transaction_id == transaction_id)
         });
-        let form = dispatch.form.as_ref().and_then(WeakEntity::upgrade);
-        let first = pending.iter().find(|capture| !dispatch.handed.contains(&capture.transaction_id));
-        let routing = if form.is_some() {
-            dispatch.capture_routing.clone()
-        } else {
-            first.map(|capture| (capture.suggested_target.clone(), capture.routing_error.clone()))
-        };
-        let fresh = pending
-            .iter()
-            .filter(|capture| {
-                let compatible = match &routing {
-                    Some((target, error)) => capture.suggested_target == *target && capture.routing_error == *error,
-                    None => capture.suggested_target.is_none() && capture.routing_error.is_none(),
-                };
-                compatible && dispatch.handed.insert(capture.transaction_id.clone())
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        (form, fresh)
+        dispatch.form.as_ref().and_then(WeakEntity::upgrade)
     };
-    let mut fresh = Some(fresh);
     if let (Some(form), Some(handle)) = (form, WindowRegistry::handle(cx, &WindowKey::NewDownload))
     {
         let delivered = handle.update(cx, |_, window, cx| {
-            let fresh = fresh.take().unwrap_or_default();
-            let arrived = !fresh.is_empty();
-            form.update(cx, |form, cx| {
+            let arrived = form.update(cx, |form, cx| {
                 form.retain_captures(pending, window, cx);
-                if arrived {
-                    form.add_captures(fresh, window, cx);
+                let fresh = form.fresh_captures(pending, &cx.global::<CaptureDispatch>().handed, cx);
+                if fresh.is_empty() {
+                    return false;
                 }
+                cx.global_mut::<CaptureDispatch>()
+                    .handed
+                    .extend(fresh.iter().map(|capture| capture.transaction_id.clone()));
+                form.add_captures(fresh, window, cx);
+                true
             });
             if arrived {
                 crate::windows::bring_to_front(window, cx);
@@ -481,10 +465,20 @@ fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
             return;
         }
     }
-    let fresh = fresh.unwrap_or_default();
-    if fresh.is_empty() {
+    let handed = &cx.global::<CaptureDispatch>().handed;
+    let mut pending = pending.iter().filter(|capture| !handed.contains(&capture.transaction_id));
+    let Some(first) = pending.next() else {
         return;
-    }
+    };
+    let mut urls = HashSet::from([first.url.as_str()]);
+    let fresh = std::iter::once(first)
+        .chain(pending.filter(|capture| {
+            capture.suggested_target == first.suggested_target
+                && capture.routing_error == first.routing_error
+                && urls.insert(capture.url.as_str())
+        }))
+        .cloned()
+        .collect();
     let context = Desktop::global(cx)
         .session
         .read(cx)
@@ -494,9 +488,17 @@ fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
     open_with(cx, context, fresh);
 }
 
+fn sync_latest_captures(cx: &mut App) {
+    let pending = Desktop::global(cx)
+        .session
+        .read(cx)
+        .agent_snapshot()
+        .map(|snapshot| snapshot.pending_captures.clone())
+        .unwrap_or_default();
+    sync_captures(cx, &pending);
+}
+
 fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<PendingCaptureDto>) {
-    let capture_routing = captures.first()
-        .map(|capture| (capture.suggested_target.clone(), capture.routing_error.clone()));
     context.offline_available = offline_available(cx);
     let initial_urls = context.initial_urls.clone();
     let desktop = Desktop::global(cx);
@@ -553,21 +555,23 @@ fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<Pendin
                 .with_offline_submit(on_offline_submit)
             });
             if !captures.is_empty() {
+                cx.global_mut::<CaptureDispatch>()
+                    .handed
+                    .extend(captures.iter().map(|capture| capture.transaction_id.clone()));
                 form.update(cx, |form, cx| form.add_captures(captures, window, cx));
             }
+            cx.subscribe(&form, |_, _: &CaptureBindingReleased, cx| {
+                sync_latest_captures(cx);
+            })
+            .detach();
             cx.observe_release(&form, move |form, cx| {
                 ignore_captures(form.take_captures(), &port, cx);
-                cx.defer(|cx| {
-                    let pending = Desktop::global(cx).session.read(cx).agent_snapshot()
-                        .map(|snapshot| snapshot.pending_captures.clone()).unwrap_or_default();
-                    sync_captures(cx, &pending);
-                });
+                cx.defer(sync_latest_captures);
             })
             .detach();
             let dispatch = cx.default_global::<CaptureDispatch>();
             dispatch.form = Some(form.downgrade());
             dispatch.provisional = provisional;
-            dispatch.capture_routing = capture_routing;
             let window_view = cx.new(|cx| {
                 AuxiliaryWindowView::new(translator, keys::NEW_DOWNLOAD, form.into(), cx)
                     .content_paints_panes()
@@ -752,6 +756,7 @@ fn submit(
                         .ok()
                 });
                 if active == Some(true) {
+                    cx.defer(sync_latest_captures);
                     return;
                 }
                 // The original form was closed during dispatch. Only proven non-delivery
@@ -761,13 +766,7 @@ fn submit(
                     for id in refused {
                         dispatch.handed.remove(id);
                     }
-                    let pending = Desktop::global(cx)
-                        .session
-                        .read(cx)
-                        .agent_snapshot()
-                        .map(|snapshot| snapshot.pending_captures.clone())
-                        .unwrap_or_default();
-                    sync_captures(cx, &pending);
+                    sync_latest_captures(cx);
                 }
             }
             // 全部新建成功不提示：任务已在列表中，toast 只会遮挡列表顶部（#884）。

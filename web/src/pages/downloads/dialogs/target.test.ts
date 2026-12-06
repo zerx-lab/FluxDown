@@ -12,6 +12,7 @@ import {
   inferCaptureTarget,
   LOCAL_TARGET,
   linkDispatchParams,
+  localCaptureSaveDir,
   needsCaptureTargetOverride,
   reconcileCaptureBindings,
   remoteDispatchParams,
@@ -149,6 +150,12 @@ test('removing a stale row releases its URL and its routing group', () => {
   expect(inferCaptureTarget(undefined, after.fresh, [sameUrl, differentUrl])).toBe('cloud:other')
 })
 
+test('a local capture batch retains each original directory until the user sets a batch override', () => {
+  const captures = [capture({ saveDir: '/first' }), capture({ saveDir: '/second' }), capture({ saveDir: '' })]
+  expect(captures.map((item) => localCaptureSaveDir(item, undefined))).toEqual(['/first', '/second', ''])
+  expect(captures.map((item) => localCaptureSaveDir(item, '/chosen'))).toEqual(['/chosen', '/chosen', '/chosen'])
+})
+
 describe('远端保存目录校验', () => {
   test('空目录 = 目标默认目录，任何风格都合法', () => {
     expect(checkRemoteSaveDir('  ', 'windows')).toBe('ok')
@@ -257,6 +264,7 @@ describe('目标列表', () => {
     const standalone = buildRemoteTargets([], [link({})], presence)[0]
     expect(attachedOnline && dispatchRoute(attachedOnline)).toEqual({ via: 'link', fingerprint: 'fp' })
     expect(attachedOffline && dispatchRoute(attachedOffline)).toEqual({ via: 'cloud' })
+    expect(attachedOffline && dispatchRoute(attachedOffline, 'link:fp')).toEqual({ via: 'link', fingerprint: 'fp' })
     expect(standalone && dispatchRoute(standalone)).toEqual({ via: 'link', fingerprint: 'fp' })
   })
 

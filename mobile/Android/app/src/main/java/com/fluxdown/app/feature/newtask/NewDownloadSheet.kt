@@ -961,7 +961,7 @@ private fun TargetSelect(
                     onClick = { choose(t.id) },
                     icon = if (t.isCloud) FluxIcons.Cloud else FluxIcons.Wifi,
                     hint = detail(t),
-                    checked = t.id == selected?.id,
+                    checked = t == selected,
                 ),
             )
         }

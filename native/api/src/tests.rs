@@ -46,6 +46,7 @@ struct MockHostInner {
     tasks: Vec<TaskDto>,
     queues: Vec<QueueDto>,
     submitted: Vec<DownloadRequest>,
+    submit_error: Option<ApiError>,
     created: Vec<CreateTaskRequest>,
     next_task_id: String,
     deleted: Vec<(String, bool)>,
@@ -402,6 +403,9 @@ impl ApiHost for MockHost {
 
     async fn submit_external(&self, requests: Vec<DownloadRequest>) -> Result<Value, ApiError> {
         let mut inner = self.inner.lock().unwrap();
+        if let Some(error) = inner.submit_error.take() {
+            return Err(error);
+        }
         let first = inner.submitted.len() + 1;
         inner.submitted.extend(requests);
         let ids: Vec<_> = (first..=inner.submitted.len())
@@ -827,6 +831,33 @@ async fn download_wrong_token_returns_401() {
 }
 
 #[tokio::test]
+async fn takeover_503_only_marks_explicit_queue_refusal() {
+    let server = TestServer::start(MockHost::new(), |_| {}).await;
+    for (path, body) in [
+        (routes::DOWNLOAD, json!({"url": "https://example.com/file.zip"})),
+        (routes::DOWNLOAD_BATCH, json!({"items": [{"url": "https://example.com/file.zip"}]})),
+    ] {
+        for (error, expected_code) in [
+            (ApiError::CaptureQueueFull, json!("queue_full")),
+            (ApiError::Unavailable, Value::Null),
+        ] {
+            server.host.inner.lock().unwrap().submit_error = Some(error);
+            let resp = server
+                .send(&request(
+                    "POST",
+                    path,
+                    &[("X-FluxDown-Client", "extension")],
+                    &body.to_string(),
+                ))
+                .await;
+            assert_eq!(resp.status, 503);
+            assert_eq!(resp.json()["code"], expected_code);
+        }
+    }
+    assert!(server.host.submitted().is_empty());
+}
+
+#[tokio::test]
 async fn download_batch_joins_urls_and_submits() {
     let server = TestServer::start(MockHost::new(), |_| {}).await;
     let body = json!({
@@ -876,12 +907,14 @@ async fn download_batch_preserves_each_items_context_and_admission_order() {
             "audioUrl": "https://b/audio",
         },
     ]);
+    let mut payload = items.clone();
+    payload[0]["url"] = json!(" \r\nhttps://a/1.zip\t\n ");
     let resp = server
         .send(&request(
             "POST",
             routes::DOWNLOAD_BATCH,
             &[("X-FluxDown-Client", "extension")],
-            &json!({ "items": items }).to_string(),
+            &json!({ "items": payload }).to_string(),
         ))
         .await;
     assert_eq!(resp.status, 200);

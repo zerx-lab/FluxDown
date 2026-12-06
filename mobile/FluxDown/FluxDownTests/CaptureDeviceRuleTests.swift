@@ -183,6 +183,35 @@ struct CaptureDeviceRuleTests {
         }
     }
 
+    @Test @MainActor func inferredPairedDeviceUsesTheRuleTransportInSilentAndConfirmation() throws {
+        for linkOnline in [false, true] {
+            let targets = DeviceRules.dispatchTargets(
+                cloud: [CloudDevice(deviceId: "desktop", name: "Desktop", platform: nil,
+                                    isOnline: !linkOnline, isCurrent: false, appVersion: nil)],
+                link: [LinkDevice(fingerprint: "peer", name: "Desktop", platform: nil,
+                                  online: linkOnline, cloudDeviceId: "desktop")],
+                cloudPresenceKnown: true,
+                localReady: true
+            )
+            for id in ["link:peer", "cloud:desktop"] {
+                var capture = try parse("https://host.test/file.zip")
+                let target = try #require(DeviceRules.resolveCaptureTarget(id: id, in: targets))
+                let usesLink = id.hasPrefix("link:")
+                #expect(target.dispatchFingerprint == (usesLink ? "peer" : nil))
+                #expect(target.online == (usesLink ? linkOnline : !linkOnline))
+                #expect(capture.automaticTarget(target, silent: true) == (!usesLink || linkOnline ? target : nil))
+
+                capture.applyRule(id, target: target)
+                let form = NewDownloadForm(prefill: capture.link, state: HostState(), capture: capture)
+                #expect(form.target(in: targets) == target)
+                form.chooseTarget(id)
+                let manual = try #require(form.target(in: targets))
+                #expect(manual.id == "cloud:desktop")
+                #expect(manual.dispatchFingerprint == (linkOnline ? "peer" : nil))
+            }
+        }
+    }
+
     @Test @MainActor func failedConfirmationsWaitBehindDraftAndKeepSourceOrder() throws {
         let first = try parse("https://host.test/first.zip")
         let second = try parse("https://host.test/second.zip")
