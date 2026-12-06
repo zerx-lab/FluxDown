@@ -10,6 +10,7 @@ pub(crate) mod layout;
 pub(crate) mod list;
 pub(crate) mod phase;
 pub(crate) mod progress;
+pub(crate) mod selection;
 pub(crate) mod source;
 pub(crate) mod text;
 pub(crate) mod torrent;

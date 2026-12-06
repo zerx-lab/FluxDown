@@ -28,12 +28,13 @@ use crate::{
 /// 内容区最大宽度(随文字缩放)。
 const CONTENT_MAX_WIDTH: f32 = 1120.;
 
-/// 阶段颜色语义 -> 下载页同一套状态色。
+/// 阶段颜色语义:完成绿、进行中蓝、失败红、排队 / 等待黄,取消用暂停色。
+/// 下载页的「已完成」是中性灰,离线页要一眼区分终态,所以完成与排队改用语义色。
 pub(super) fn tone_color(tone: PhaseTone, colors: &ExtendedColors) -> Hsla {
     match tone {
-        PhaseTone::Queued => colors.status_queued,
+        PhaseTone::Queued => colors.warning,
         PhaseTone::Active => colors.status_downloading,
-        PhaseTone::Done => colors.status_completed,
+        PhaseTone::Done => colors.success,
         PhaseTone::Failed => colors.status_failed,
         PhaseTone::Stopped => colors.status_paused,
     }
@@ -77,6 +78,11 @@ impl Render for OfflineView {
             .child(self.render_heading(cx))
             .children(body);
         v_flex()
+            .key_context(crate::commands::KEY_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_select_all))
+            .on_action(cx.listener(Self::on_clear_selection))
+            .on_action(cx.listener(Self::on_delete_selected))
             .size_full()
             .min_w_0()
             .min_h_0()

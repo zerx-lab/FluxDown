@@ -36,6 +36,8 @@ pub(crate) const SPEED_WIDTH: f32 = 88.;
 pub(crate) const ETA_WIDTH: f32 = 96.;
 pub(crate) const RETENTION_WIDTH: f32 = 148.;
 pub(crate) const ACTIONS_WIDTH: f32 = 128.;
+/// 行首选择勾选框占的宽度。
+const SELECT_WIDTH: f32 = 16.;
 /// 名称列至少要留出的宽度。
 const NAME_MIN_WIDTH: f32 = 240.;
 /// 列与列之间的间距（基准 px，与视图的 `spacing.md` 对齐，只用于估算能放下几列）。
@@ -85,7 +87,8 @@ impl Columns {
             (self.eta, ETA_WIDTH),
             (self.retention, RETENTION_WIDTH),
         ];
-        let mut width = NAME_MIN_WIDTH + STATUS_WIDTH + ACTIONS_WIDTH + 2. * COLUMN_GAP;
+        let mut width =
+            SELECT_WIDTH + NAME_MIN_WIDTH + STATUS_WIDTH + ACTIONS_WIDTH + 3. * COLUMN_GAP;
         for (shown, column) in optional {
             if shown {
                 width += column + COLUMN_GAP;

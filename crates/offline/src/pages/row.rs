@@ -18,6 +18,7 @@ use gpui::{
 use gpui_component::{
     Disableable as _, Icon,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
@@ -684,6 +685,9 @@ impl OfflineView {
             _ => ext.colors.text_tertiary,
         };
         let deleting = view.deleting;
+        let selected = self.selection.contains(&id);
+        let selected_bg = tokens.colors.primary.opacity(0.08);
+        let checkbox = self.task_checkbox(&view, cx);
         h_flex()
             .id(SharedString::from(format!("offline-task-{id}")))
             .w_full()
@@ -696,11 +700,13 @@ impl OfflineView {
                 row.border_t(ext.stroke.thin)
                     .border_color(ext.colors.hairline)
             })
-            .hover(move |style| style.bg(hover))
+            .when(selected, |row| row.bg(selected_bg))
+            .hover(move |style| style.bg(if selected { selected_bg } else { hover }))
             .when(deleting, |row| row.opacity(0.6))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.open_files(open_id.clone(), FilesMode::Details, window, cx);
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.task_clicked(open_id.clone(), event, window, cx);
             }))
+            .child(checkbox)
             .child(name_cell)
             .when(columns.size, |row| {
                 row.child(text_cell(
@@ -738,6 +744,30 @@ impl OfflineView {
                     .justify_end()
                     .w(theme.text_extent(ACTIONS_WIDTH))
                     .child(actions),
+            )
+            .into_any_element()
+    }
+
+    /// 行 / 卡片上的选择勾选框。外层吞掉左键按下,勾选不会触发整行 / 整卡的「打开详情」。
+    pub(super) fn task_checkbox(&self, view: &TaskView, cx: &Context<Self>) -> AnyElement {
+        let id = view.id.clone();
+        let handle = cx.weak_entity();
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Checkbox::new(SharedString::from(format!("offline-select-{id}")))
+                    .checked(self.selection.contains(&id))
+                    .accessibility_label(view.title.clone())
+                    .on_click(move |_, _, cx| {
+                        let Ok(()) = handle.update(cx, |this, cx| this.toggle_selected(&id, cx))
+                        else {
+                            // 页面已释放,不再切换选择。
+                            return;
+                        };
+                    }),
             )
             .into_any_element()
     }
@@ -860,6 +890,7 @@ impl OfflineView {
             .px(tokens.spacing.md)
             .py(tokens.spacing.xs)
             .bg(tokens.colors.muted.opacity(0.5))
+            .child(self.select_all_checkbox("offline-select-all", cx))
             .child(label(None, strings::COL_NAME))
             .when(columns.size, |row| {
                 row.child(label(Some(SIZE_WIDTH), strings::COL_SIZE))

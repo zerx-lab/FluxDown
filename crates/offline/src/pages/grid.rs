@@ -11,7 +11,7 @@ use gpui::{
 };
 use gpui_component::{h_flex, v_flex};
 
-use crate::{dialogs::fetch::FilesMode, strings, view::OfflineView};
+use crate::{strings, view::OfflineView};
 
 /// 卡片图标底块与文件格式图标边长(随文字缩放)。
 const ICON_TILE: f32 = 44.;
@@ -38,7 +38,14 @@ impl OfflineView {
         let id = view.id.clone();
         let open_id = id.clone();
         let deleting = view.deleting;
-        let hover = ext.colors.row_hover;
+        let selected = self.selection.contains(&id);
+        let selected_bg = tokens.colors.primary.opacity(0.08);
+        let checkbox = self.task_checkbox(&view, cx);
+        let hover = if selected {
+            selected_bg
+        } else {
+            ext.colors.row_hover
+        };
         let muted = tokens.colors.muted_foreground;
         let dash = SharedString::from("-");
 
@@ -147,10 +154,13 @@ impl OfflineView {
             .flex_col()
             .overflow_hidden()
             .cursor_pointer()
+            .when(selected, |card| {
+                card.bg(selected_bg).border_color(tokens.colors.primary)
+            })
             .hover(move |style| style.bg(hover))
             .when(deleting, |card| card.opacity(0.6))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.open_files(open_id.clone(), FilesMode::Details, window, cx);
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.task_clicked(open_id.clone(), event, window, cx);
             }))
             .child(
                 v_flex()
@@ -169,9 +179,11 @@ impl OfflineView {
                             .child(
                                 h_flex()
                                     .flex_wrap()
+                                    .items_center()
                                     .justify_end()
                                     .gap(tokens.spacing.xs)
-                                    .children(badges),
+                                    .children(badges)
+                                    .child(checkbox),
                             ),
                     )
                     .child(

@@ -107,6 +107,15 @@ impl TaskList {
             .collect()
     }
 
+    /// 满足筛选的任务 id（列表顺序）：多选的「可见顺序」。
+    pub(crate) fn visible_ids(&self, filter: TaskFilter) -> Vec<&str> {
+        self.items
+            .iter()
+            .filter(|task| filter.matches(task))
+            .map(|task| task.id.as_str())
+            .collect()
+    }
+
     pub(crate) fn find(&self, id: &str) -> Option<&OfflineTaskDto> {
         self.items.iter().find(|task| task.id == id)
     }

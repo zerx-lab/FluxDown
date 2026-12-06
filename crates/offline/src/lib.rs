@@ -3,6 +3,8 @@
 //! 数据全部来自本机 agent（`agent.offline.*`），本 crate 只依赖能力端口与 `fluxdown_protocol`。
 
 mod actions;
+mod batch;
+pub mod commands;
 mod dialogs;
 mod model;
 mod pages;
