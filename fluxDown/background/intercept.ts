@@ -778,7 +778,9 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       fileSize: itemInfo.fileSize,
     });
     // The menu's browser probe is a GET, not a cached navigation transaction.
-    void interceptAfterCancellation(itemInfo, linkClaim.request.referrer || undefined, undefined, {
+    const probe = requestRecordCache.getForDownload(downloadUrl);
+    const captured = probe?.method === "GET" && claimRequest(probe) ? probe : undefined;
+    void interceptAfterCancellation(itemInfo, linkClaim.request.referrer || undefined, captured, {
       channel: linkClaim.request.channel,
     }).finally(() => downloadItemCache.delete(downloadItem.id));
     return true;

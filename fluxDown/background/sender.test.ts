@@ -454,6 +454,11 @@ test("a default-channel menu link is handed off even when a header rule supplies
   setInterceptListenersActive(false);
   try {
     const claimed = linkCapture.capture({ url, referrer });
+    const { onBeforeRequest, onSendHeaders } = listenForRequests();
+    const probe = { url, requestId: "menu-probe", method: "GET", type: "main_frame", tabId: 1,
+      frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
+    onBeforeRequest(probe);
+    onSendHeaders({ ...probe, requestHeaders: [] });
     onFilename({
       id: 1, url, filename: "archive.zip", mime: "application/zip", fileSize: 10_000_000,
     } as Browser.downloads.DownloadItem, () => {});
@@ -463,6 +468,10 @@ test("a default-channel menu link is handed off even when a header rule supplies
     expect(cancel.mock.calls).toEqual([[1]]);
     expect(dispatched).toHaveLength(1);
     expect(dispatched[0]).toMatchObject({ url, referrer, headers: { Referer: referrer } });
+    onFilename(downloadItem(129344), () => {});
+    await Bun.sleep(0);
+    expect(cancel.mock.calls).toEqual([[1]]);
+    expect(dispatched).toHaveLength(1);
   } finally {
     headers.mockRestore();
   }
