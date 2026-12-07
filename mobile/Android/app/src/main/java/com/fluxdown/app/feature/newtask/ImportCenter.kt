@@ -205,6 +205,7 @@ internal fun importNoticeText(
     errorText: (HostException) -> String,
 ): String = when (notice) {
     ImportNotice.Created -> createdMessage(resources, count, startPaused)
+    ImportNotice.DeliveryUncertain -> resources.getString(R.string.captureRoutingDeliveryUncertain)
     is ImportNotice.Cancelled -> resources.getString(R.string.importCancelled)
         .fill("added" to formatCount(notice.added), "total" to formatCount(notice.total))
         .withReason(notice.reason, errorText)
@@ -218,7 +219,7 @@ private fun String.withReason(reason: HostException?, errorText: (HostException)
     if (reason == null) this else "$this: ${errorText(reason)}"
 
 /**
- * 导入结束的汇总提示（壳层根部挂一次）：全部成功 → 已创建提示；取消 → `importCancelled`；有失败 → `importPartial`。
+ * 导入结束的汇总提示（壳层根部挂一次）：回执不确定时先提示检查目标设备。
  */
 @Composable
 internal fun ImportEffects() {
@@ -237,7 +238,10 @@ internal fun ImportEffects() {
             val text = importNoticeText(
                 latestResources, notice, done.summary.succeeded, done.startPaused,
             ) { latestActions.errorText(it) }
-            if (notice.isError) {
+            if (notice == ImportNotice.DeliveryUncertain) {
+                latestHaptics.reject()
+                latestOverlays.toast(text, FluxToastKind.Warn)
+            } else if (notice.isError) {
                 latestHaptics.reject()
                 latestOverlays.toast(text, FluxToastKind.Error)
             } else {

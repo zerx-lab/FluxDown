@@ -1,20 +1,17 @@
 /**
  * 第一层：webRequest 缓存。
- * - 请求头（Cookie / Authorization 等）按 URL 缓存 60 s，供发送时携带认证信息；
- * - 导航请求的 method + body（form-POST 触发的下载）按请求 ID 缓存，供一比一回放。
+ * - 请求头按 URL 缓存，供手动发送和嗅探。
+ * - 自动接管使用同一个请求 ID 下的 method、body 和实际发送的请求头。
  */
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import type { DownloadRequest } from "@/utils/native-messaging";
 import { logWarn } from "@/utils/error-log";
 import { RequestRecordCache } from "./request-record";
-import type { CapturedBody } from "./request-record";
+import type { CapturedBody, CapturedRequestHeaders } from "./request-record";
 
 // 请求头缓存（Cookie / Authorization）；兼作「该 URL 确有网络请求」的证据（见 sawNetworkRequest）。
-export const requestHeaderCache = new Map<
-  string,
-  { cookies: string; headers: Record<string, string>; ts: number; navigationPreload: boolean }
->();
+export const requestHeaderCache = new Map<string, CapturedRequestHeaders>();
 
 export const requestRecordCache = new RequestRecordCache();
 // ArrayBuffer → base64 字符串（chrome.webRequest 抓到的 raw body 是 ArrayBuffer）。
@@ -33,11 +30,7 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
 // 仅当 method 非 GET 或带有 body 时才有捕获价值——单纯的 GET 请求与现有
 // URL 重发逻辑等价，缓存它会无谓占用内存。
 //
-// OPTIONS 必须排除：跨域下载 API（飞书云盘等）的浏览器 CORS 预检会先对
-// 同一 URL 发一个 OPTIONS，紧随其后的真实 GET 因"无捕获价值"不会写缓存，
-// 于是 OPTIONS 记录留存下来被发送层命中，App 端一比一回放 OPTIONS →
-// 服务器返回 404/HTML，且非 GET 请求被引擎强制单线程下载。
-// 预检请求本身永远不可能触发下载，捕获它只有害处。
+// 预检请求不产生下载；GET/HEAD 通常不需要捕获正文。
 function shouldCaptureRequest(
   details: Browser.webRequest.OnBeforeRequestDetails,
 ): boolean {
@@ -84,11 +77,10 @@ function captureBody(
 function onBeforeRequestHandler(
   details: Browser.webRequest.OnBeforeRequestDetails,
 ): Browser.webRequest.BlockingResponse | undefined {
-  if (!shouldCaptureRequest(details)) {
-    if (details.method === "GET") requestRecordCache.clearDownload(details.url);
-    return undefined;
+  if (details.method !== "OPTIONS") {
+    const body = shouldCaptureRequest(details) ? captureBody(details) : undefined;
+    requestRecordCache.record(details.requestId, details.url, details.method, body, Date.now());
   }
-  requestRecordCache.record(details.requestId, details.url, details.method, captureBody(details), Date.now());
   return undefined;
 }
 
@@ -111,7 +103,7 @@ function onSendHeadersHandler(
   let cookies = "";
   let navigationPreload = false;
   for (const h of details.requestHeaders) {
-    if (h.name && h.value) {
+    if (h.name && h.value !== undefined) {
       headers[h.name] = h.value;
       const name = h.name.toLowerCase();
       if (name === "cookie") {
@@ -121,7 +113,11 @@ function onSendHeadersHandler(
       }
     }
   }
-  requestHeaderCache.set(details.url, { cookies, headers, ts: Date.now(), navigationPreload });
+  const entry = { cookies, headers, ts: Date.now(), navigationPreload };
+  requestHeaderCache.set(details.url, entry);
+  if (details.method !== "OPTIONS") {
+    requestRecordCache.recordHeaders(details.requestId, details.url, details.method, entry);
+  }
 }
 
 /**
@@ -184,11 +180,7 @@ export function withBrowserUserAgent(
 export function extractAuthFromCache(
   url: string,
   fallbackUrl?: string,
-): {
-  cookies: string | undefined;
-  headers: Record<string, string> | undefined;
-  rangeHeaders?: { name: string; value: string }[];
-} {
+) {
   let cached = requestHeaderCache.get(url);
   let crossOriginFallback = false;
   if (!cached && fallbackUrl && fallbackUrl !== url) {
@@ -206,6 +198,17 @@ export function extractAuthFromCache(
       // 无效 URL 不参与回退。
     }
   }
+  return extractCapturedAuth(cached, crossOriginFallback);
+}
+
+export function extractCapturedAuth(
+  cached: CapturedRequestHeaders | undefined,
+  crossOriginFallback = false,
+): {
+  cookies: string | undefined;
+  headers: Record<string, string> | undefined;
+  rangeHeaders?: { name: string; value: string }[];
+} {
   if (!cached) return { cookies: undefined, headers: undefined };
 
   const cookies = crossOriginFallback ? undefined : cached.cookies || undefined;
@@ -231,8 +234,8 @@ export function extractAuthFromCache(
 /** 同步注册 webRequest 监听与周期清理；由 startBackground 调用一次。 */
 export function installRequestCache(): void {
   try {
-    // 只有导航（表单 POST 触发下载）才可能产生下载项；XHR/fetch 的请求体
-    // （上传分块、埋点）捕获后永远用不上，却要做 O(body) 的复制与 base64。
+    // Capture bodies only for navigation. Other request types still contribute
+    // their method and headers through onSendHeaders.
     browser.webRequest.onBeforeRequest.addListener(
       onBeforeRequestHandler as any,
       { urls: ["<all_urls>"], types: ["main_frame", "sub_frame"] },

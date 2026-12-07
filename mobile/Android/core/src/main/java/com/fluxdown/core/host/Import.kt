@@ -37,7 +37,7 @@ data class ImportSummary(
     val cancelled: Boolean,
     /** 首个失败原因（单条拒绝 / 整块失败）。 */
     val firstError: HostException?,
-    /** 失败 + 未提交的条目（按提交顺序）：新建表单据此只保留它们供重试，已创建的不会重复。 */
+    /** 失败 + 未提交的条目（按提交顺序）；供重试时须排除 [uncertain]。 */
     val unfinished: List<ImportItem> = emptyList(),
     /** Subset of [unfinished] that may already have been delivered. */
     val uncertain: List<ImportItem> = emptyList(),
@@ -62,6 +62,9 @@ sealed interface ImportNotice {
     /** 全部成功：沿用「已创建」提示。 */
     data object Created : ImportNotice
 
+    /** At least one item may have been delivered without a confirmed receipt. */
+    data object DeliveryUncertain : ImportNotice
+
     /** 用户取消（[reason] 非 null = 取消前已有失败）。 */
     data class Cancelled(val added: Int, val total: Int, val reason: HostException?) : ImportNotice
 
@@ -75,7 +78,7 @@ sealed interface ImportNotice {
 /** 提示是否按错误样式展示。 */
 val ImportNotice.isError: Boolean
     get() = when (this) {
-        ImportNotice.Created -> false
+        ImportNotice.Created, ImportNotice.DeliveryUncertain -> false
         is ImportNotice.Cancelled -> reason != null
         is ImportNotice.Failed, is ImportNotice.Partial -> true
     }
@@ -85,6 +88,7 @@ fun ImportSummary.notice(): ImportNotice {
     val total = succeeded + failed + notSubmitted
     val reason = firstError
     return when {
+        uncertain.isNotEmpty() -> ImportNotice.DeliveryUncertain
         cancelled -> ImportNotice.Cancelled(succeeded, total, reason)
         reason == null -> ImportNotice.Created
         succeeded == 0 -> ImportNotice.Failed(reason)

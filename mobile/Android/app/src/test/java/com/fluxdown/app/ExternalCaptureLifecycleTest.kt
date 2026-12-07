@@ -9,9 +9,11 @@ import androidx.activity.ComponentActivity
 import androidx.lifecycle.ViewModelProvider
 import com.fluxdown.app.feature.newtask.Dispatcher
 import com.fluxdown.app.feature.newtask.ImportCenter
+import com.fluxdown.app.feature.newtask.NewDownloadDraft
 import com.fluxdown.app.feature.newtask.NewDownloadState
 import com.fluxdown.app.feature.newtask.NewDownloadWrite
 import com.fluxdown.app.feature.newtask.UrlEntry
+import com.fluxdown.app.nav.SheetRoute
 import com.fluxdown.core.capture.CaptureDeviceRules
 import com.fluxdown.core.capture.ExternalDownload
 import com.fluxdown.core.capture.ExternalIntake
@@ -22,11 +24,13 @@ import com.fluxdown.core.host.HostSession
 import com.fluxdown.core.host.ImportBatch
 import com.fluxdown.core.host.ImportCheckpoint
 import com.fluxdown.core.host.ImportItem
+import com.fluxdown.core.host.ImportNotice
 import com.fluxdown.core.host.ImportJob
 import com.fluxdown.core.host.ImportRules
 import com.fluxdown.core.host.ImportSummary
 import com.fluxdown.core.host.ImportUpdate
 import com.fluxdown.core.host.groupImportBatches
+import com.fluxdown.core.host.notice
 import com.fluxdown.core.model.LinkDevice
 import com.fluxdown.core.protocol.DispatchTarget
 import com.fluxdown.core.protocol.HostSection
@@ -101,7 +105,8 @@ class ExternalCaptureLifecycleTest {
         controller.recreate()
         val replacement = controller.get()
         assertNotSame(old, replacement)
-        val replacementDraft = checkNotNull(replacement.work.confirmation).draft
+        val active = checkNotNull(replacement.work.confirmation)
+        val replacementDraft = active.draft
         assertTrue(replacementDraft.submitting)
         assertNull(replacementDraft.completion)
         assertEquals(listOf(laterCapture), buildList { replacement.work.forEachUnpresented { add(it) } })
@@ -115,6 +120,14 @@ class ExternalCaptureLifecycleTest {
         assertFalse(replacementDraft.submitting)
         assertEquals(listOf(rejected), checkNotNull(replacementDraft.initialized).second.entries.map { it.url })
         assertEquals(listOf(rejected, later), replacement.work.queue.pending.map { it.payload.dataString })
+
+        replacement.work.queue.setStage(laterCapture, CONFIRM)
+        val incoming = ExternalConfirmation.from(laterCapture, ExternalDownload(later), CONFIRM)
+        val confirmations = ExternalConfirmationQueue()
+        assertNull(confirmations.offer(active.route, incoming, submitted = active.hasSubmitted))
+        assertEquals(listOf(rejected), form.entries.map { it.url })
+        confirmations.beginClosing()
+        assertEquals(incoming, confirmations.afterClosing())
         controller.pause().stop().destroy()
     }
 
@@ -370,6 +383,47 @@ class ExternalCaptureLifecycleTest {
         assertEquals(listOf(UrlEntry(rejected, fileName = "edited.zip")), restored.reopen(retryCapture).entries)
         fresh.pause().stop().destroy()
         controller.destroy()
+    }
+
+    @Test fun ordinaryInlineImportKeepsOnlyDefiniteRejectionsAndWarnsAboutUnconfirmedDelivery() = runBlocking<Unit> {
+        val (accepted, rejected, uncertain) = listOf("accepted", "rejected", "uncertain").map(::url)
+        val draft = NewDownloadDraft()
+        val route = SheetRoute.NewDownload(prefill = "$accepted\n$rejected\n  out=retry.zip\n$uncertain")
+        draft.initialize(route, "source", HostState())
+        val form = checkNotNull(draft.initialized).second
+        val ambiguous = ImportItem(uncertain)
+        draft.write(this) {
+            NewDownloadWrite.Local(
+                ImportSummary(
+                    total = 3, succeeded = 1, failed = 1, notSubmitted = 1, cancelled = false,
+                    firstError = HostException(HostErrorCode.InvalidArgument),
+                    unfinished = listOf(ImportItem(rejected, "retry.zip"), ambiguous),
+                    uncertain = listOf(ambiguous),
+                ),
+                unusedSession(), startPaused = false,
+            )
+        }
+        yield()
+        val first = checkNotNull(draft.completion)
+        assertTrue(first.canRetry)
+        assertEquals(ImportNotice.DeliveryUncertain, (first.write as NewDownloadWrite.Local).summary.notice())
+        assertEquals(listOf(UrlEntry(rejected, fileName = "retry.zip")), form.entries)
+
+        draft.consumeCompletion()
+        draft.write(this) {
+            val item = ImportItem(rejected, "retry.zip")
+            NewDownloadWrite.Local(
+                ImportSummary(
+                    total = 1, succeeded = 0, failed = 0, notSubmitted = 1, cancelled = false,
+                    firstError = HostException(HostErrorCode.Unavailable, reason = "dispatchDeliveryUncertain"),
+                    unfinished = listOf(item), uncertain = listOf(item),
+                ),
+                unusedSession(), startPaused = false,
+            )
+        }
+        yield()
+        assertFalse(checkNotNull(draft.completion).canRetry)
+        assertTrue(form.entries.isEmpty())
     }
 
     @Test fun disablingSilentWhileWaitingForResumeLeavesMatchedNestedUrlsForConfirmation() = runBlocking<Unit> {

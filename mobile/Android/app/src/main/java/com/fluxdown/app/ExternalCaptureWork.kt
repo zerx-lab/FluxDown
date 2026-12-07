@@ -111,6 +111,8 @@ internal class ExternalConfirmationSession(
     private val submitted = HashMap<String, ExternalCapture<Intent>>()
     var route = first.route()
         private set
+    var hasSubmitted = false
+        private set
     val draft = NewDownloadDraft(
         seed = route,
         onWriteStarted = ::stageSubmission,
@@ -127,6 +129,7 @@ internal class ExternalConfirmationSession(
         remoteSaveDir: String?,
         localRequests: List<CreateTaskRequest>,
     ) {
+        hasSubmitted = true
         val originals = shown.entries.associate { (capture, url) -> url to capture }
         val requestsByUrl = localRequests.associateBy { it.url }
         queue.update { pending ->

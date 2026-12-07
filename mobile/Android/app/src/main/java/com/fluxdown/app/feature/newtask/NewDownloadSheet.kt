@@ -67,6 +67,7 @@ import com.fluxdown.core.host.CreateTaskRequest
 import com.fluxdown.core.host.ImportItem
 import com.fluxdown.core.host.ImportRules
 import com.fluxdown.core.host.groupImportBatches
+import com.fluxdown.core.host.ImportNotice
 import com.fluxdown.core.host.ImportSummary
 import com.fluxdown.core.host.notice
 import com.fluxdown.core.model.CategoryIndex
@@ -192,13 +193,12 @@ internal class NewDownloadDraft(
             val write = send()
             val retry = when (write) {
                 is NewDownloadWrite.Local -> {
-                    val uncertain = if (retainsWrites && write.summary.uncertain.isNotEmpty())
-                        write.summary.uncertain.mapTo(HashSet()) { it.url } else emptySet()
-                    write.summary.unfinished.mapNotNullTo(HashSet()) { it.url.takeUnless(uncertain::contains) }.also {
-                        if (retainsWrites) form.retain(submittedEntries.filter { entry -> entry.url in it })
-                        else if (it.isNotEmpty()) form.keepOnly(it)
-                        onLocalWriteFinished?.invoke(it)
-                    }.isNotEmpty()
+                    val retryUrls = write.summary.unfinished.mapTo(HashSet()) { it.url }
+                    write.summary.uncertain.forEach { retryUrls.remove(it.url) }
+                    if (retainsWrites) form.retain(submittedEntries.filter { it.url in retryUrls })
+                    else form.keepOnly(retryUrls)
+                    onLocalWriteFinished?.invoke(retryUrls)
+                    retryUrls.isNotEmpty()
                 }
                 is NewDownloadWrite.Remote -> write.summary.failedEntries.let { failed ->
                     if (retainsWrites || failed.isNotEmpty()) form.retain(failed)
@@ -479,14 +479,15 @@ private fun NewDownloadSheetImpl(
         when (val write = completion.write) {
             is NewDownloadWrite.Local -> {
                 val (summary, session, startPaused) = write
-                val text = importNoticeText(context.resources, summary.notice(), summary.succeeded, startPaused) { actions.errorText(it) }
+                val notice = summary.notice()
+                val text = importNoticeText(context.resources, notice, summary.succeeded, startPaused) { actions.errorText(it) }
                 if (summary.succeeded > 0) {
                     rememberMode(session)
                     submitted()
                 }
-                if (draft.retainsWrites && summary.uncertain.isNotEmpty()) {
+                if (notice == ImportNotice.DeliveryUncertain) {
                     haptics.reject()
-                    overlays.toast(context.str(R.string.captureRoutingDeliveryUncertain), FluxToastKind.Warn)
+                    overlays.toast(text, FluxToastKind.Warn)
                 } else if (completion.canRetry) {
                     haptics.reject()
                     overlays.toast(text, FluxToastKind.Error)

@@ -66,11 +66,11 @@ export function createSendDeduper<T extends DedupeOutcome>(
   };
 }
 
-/**
- * 去重键 = 方法 + URL + 请求体。同一端点（OA / 导出接口）的不同表单 POST 是不同下载，
- * 只按 URL 去重会把第二个下载当成重复、复用第一次的成功结果，调用方随即取消浏览器下载项，
- * 用户的第二个下载被静默丢弃。
- */
-export function interceptDedupeKey(url: string, record?: { method?: string; body?: unknown }): string {
-  return `${record?.method ?? "GET"} ${url} ${JSON.stringify(record?.body ?? null)}`;
+/** Distinct bodies or request headers can produce distinct downloads at the same endpoint. */
+export function interceptDedupeKey(url: string, record?: {
+  method?: string;
+  body?: unknown;
+  sentHeaders?: { headers: Record<string, string> };
+}): string {
+  return JSON.stringify([record?.method ?? "GET", url, record?.body ?? null, record?.sentHeaders?.headers ?? null]);
 }

@@ -13,7 +13,7 @@ use fluxdown_protocol::{
 };
 use fluxdown_ui_components::toast;
 use fluxdown_ui_downloads::{
-    CaptureBindingReleased, DownloadsCommand, DownloadsPort, NewDownloadContext,
+    CaptureQueueWakeup, DownloadsCommand, DownloadsPort, NewDownloadContext,
     NewDownloadSubmission, NewDownloadView, OfflineItem, SubmissionHooks, SubmitNotice,
     new_download_context_from_snapshot, new_download_targets, run_submission,
 };
@@ -560,7 +560,7 @@ fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<Pendin
                     .extend(captures.iter().map(|capture| capture.transaction_id.clone()));
                 form.update(cx, |form, cx| form.add_captures(captures, window, cx));
             }
-            cx.subscribe(&form, |_, _: &CaptureBindingReleased, cx| {
+            cx.subscribe(&form, |_, _: &CaptureQueueWakeup, cx| {
                 sync_latest_captures(cx);
             })
             .detach();

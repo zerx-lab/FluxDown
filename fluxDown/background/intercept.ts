@@ -36,7 +36,7 @@ import { linkCapture } from "./link-capture";
 import { notify, sleep } from "./notify";
 import type { DispatchTarget } from "@/utils/download-dispatch";
 import { requestRecordCache, sawNetworkRequest } from "./request-cache";
-import { fallbackAfterSendFailure, hasUnreplayableDownloadHeaders, sendToFluxDown } from "./sender";
+import { canTakeOverDownload, fallbackAfterSendFailure, sendToFluxDown } from "./sender";
 import { getCachedProfiles, getCachedSettings, peekCachedProfiles, peekCachedSettings } from "./settings-cache";
 import { loadServiceWorkerScopes, peekServiceWorkerScopes } from "./sw-scopes";
 import { getTabPageUrl, whenRestored } from "./tab-state";
@@ -402,8 +402,6 @@ async function handleResponseCacheHit(
       fallbackAUrl,
       originalItem.referrer,
       itemInfo,
-      // 重定向场景：传入原始 URL，让 sendToFluxDown 可回退查找 headers 缓存
-      fallbackAUrl !== url ? url : undefined,
     );
   } finally {
     responseDownloadCache.delete(url);
@@ -479,8 +477,6 @@ async function handleDownloadMetaHit(
     fallbackDownloadUrl,
     freshItem.referrer || originalItem.referrer,
     itemInfo,
-    // 重定向场景：传入原始 URL，让 sendToFluxDown 可回退查找 headers 缓存
-    fallbackDownloadUrl !== url ? url : undefined,
   );
 }
 
@@ -497,11 +493,9 @@ async function executeFallbackIntercept(
   url: string,
   referrer: string | undefined,
   itemInfo: DownloadItemInfo,
-  originalUrl?: string,
 ) {
   const capturedRequest = requestRecordCache.getForDownload(url);
-  if (capturedRequest === null || capturedRequest?.body === null ||
-      hasUnreplayableDownloadHeaders(url, originalUrl, referrer)) {
+  if (!canTakeOverDownload(capturedRequest)) {
     handledDownloads.set(downloadId, "released");
     return;
   }
@@ -530,7 +524,6 @@ async function executeFallbackIntercept(
       filename: cleanFilename,
       fileSize: itemInfo.fileSize,
       mimeType: itemInfo.mime,
-      originalUrl,
       capturedRequest,
       origin: "intercept",
       downloadId,
@@ -626,11 +619,9 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     referrer: string | undefined,
     manual?: { channel?: DispatchTarget },
   ) => {
-    const originalUrl = downloadUrl !== url ? url : undefined;
     // The menu's browser probe is a GET, not a cached navigation transaction.
     const capturedRequest = manual ? undefined : requestRecordCache.getForDownload(downloadUrl);
-    if (capturedRequest === null || capturedRequest?.body === null ||
-        (!manual && hasUnreplayableDownloadHeaders(downloadUrl, originalUrl, referrer))) {
+    if (!manual && !canTakeOverDownload(capturedRequest)) {
       // Taking over would lose required request context; keep the actual download.
       releaseToBrowser();
       return;
@@ -670,9 +661,8 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         filename: cleanFilename,
         fileSize: itemInfo.fileSize,
         mimeType: itemInfo.mime,
-        // finalUrl is the engine target; original url remains a fallback for request headers.
-        originalUrl,
-        capturedRequest,
+        originalUrl: manual && downloadUrl !== url ? url : undefined,
+        capturedRequest: capturedRequest ?? undefined,
         origin: manual ? undefined : "intercept",
         downloadId: downloadItem.id,
         channel: manual?.channel,
@@ -1045,9 +1035,7 @@ const onDownloadHeadersBlocking = (
   };
   if (!shouldIntercept(itemInfo, settings, profiles)) return undefined;
   const capturedRequest = requestRecordCache.getForRequest(details.url, details.requestId);
-  if (capturedRequest?.body === null ||
-      (!capturedRequest && details.method !== "GET" && details.method !== "HEAD") ||
-      hasUnreplayableDownloadHeaders(details.url, undefined, referrer)) return undefined;
+  if (!canTakeOverDownload(capturedRequest)) return undefined;
 
   // SW 作用域内的响应既无服务器 IP 又非缓存：由页面 SW 在浏览器内合成，引擎无法重放。
   // 记下判定，兜底层看到同一 URL 的下载项时同样放行。

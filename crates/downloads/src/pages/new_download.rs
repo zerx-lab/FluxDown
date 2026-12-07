@@ -384,6 +384,7 @@ pub struct NewDownloadView {
     port: Arc<dyn DownloadsPort>,
     on_submit: NewDownloadSubmit,
     urls: Entity<TextareaState>,
+    draft_has_text: bool,
     entries: Vec<UrlEntry>,
     ranges: UrlRangeExpansion,
     /// 可能被误识别成模板的外部链接（捕获、TXT 或拖入），只按字面提交。
@@ -455,10 +456,10 @@ pub struct NewDownloadView {
     category_predicted: Option<String>,
 }
 
-/// A stale transaction no longer owns its URL in the draft.
-pub struct CaptureBindingReleased;
+/// A draft change may allow the host to deliver another pending capture.
+pub struct CaptureQueueWakeup;
 
-impl EventEmitter<CaptureBindingReleased> for NewDownloadView {}
+impl EventEmitter<CaptureQueueWakeup> for NewDownloadView {}
 
 type DuplicateScope = fn(&App) -> Option<(&[fluxdown_protocol::TaskDto], &str)>;
 
@@ -553,6 +554,7 @@ impl NewDownloadView {
             port,
             on_submit,
             urls,
+            draft_has_text: false,
             entries: Vec::new(),
             ranges: UrlRangeExpansion::default(),
             literal_urls,
@@ -778,6 +780,10 @@ impl NewDownloadView {
 
     fn refresh_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.urls.read(cx).value();
+        let has_text = !value.trim().is_empty();
+        // A remote settlement can remove rows while closing the form. Only wake
+        // for cleared input here; the host already handles the close.
+        let draft_cleared = std::mem::replace(&mut self.draft_has_text, has_text) && !has_text;
         retain_literal_urls(&value, &mut self.literal_urls);
         let mut parsed = parse_capture_draft(
             &value,
@@ -806,6 +812,7 @@ impl NewDownloadView {
                     &self.captures,
                     &self.settled_remote_urls,
                 );
+                self.draft_has_text = !remaining.trim().is_empty();
                 self.urls
                     .update(cx, |input, cx| input.set_value(remaining, window, cx));
             }
@@ -837,8 +844,8 @@ impl NewDownloadView {
                 self.refresh_remote_placeholder(window, cx);
             }
         }
-        if capture_count != self.captures.len() {
-            cx.emit(CaptureBindingReleased);
+        if draft_cleared || capture_count != self.captures.len() {
+            cx.emit(CaptureQueueWakeup);
         }
         self.sync_site_auth(window, cx);
         self.sync_referrer(&parsed.hints.referrer, window, cx);

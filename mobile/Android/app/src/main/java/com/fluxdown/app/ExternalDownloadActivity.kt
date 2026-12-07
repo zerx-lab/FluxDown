@@ -173,7 +173,7 @@ private const val TOAST_LINGER_MS = 1_800L
  *
  * 来源：浏览器「外部下载器」（X / Via 等的 http(s) VIEW，extra `User-Agent` / `Cookie` / `Referer`）、浏览器扩展
  * （Android 浏览器经 `intent:` URI 显式唤起 http(s) / magnet / ed2k VIEW，另带文件名与请求头 extra；桌面协议
- * `fluxdown://download?…`）、系统分享、`magnet:` / `ed2k://` 链接。弹窗打开期间的后续唤起追加进同一表单。
+ * `fluxdown://download?…`）、系统分享、`magnet:` / `ed2k://` 链接。兼容的后续唤起只在首次提交前追加进同一表单。
  * 「免打扰下载」开启时不弹窗，按默认设置直接建任务后返回；算不出保存目录、本机目录不可写或建任务失败时退回弹窗。
  * 与主界面共用进程级 [AppContainer]（同一主机会话）。
  */
@@ -431,8 +431,8 @@ class ExternalDownloadActivity : ComponentActivity() {
 
     private fun presentConfirmation(capture: ExternalCapture<Intent>, request: ExternalDownload, stage: CaptureStage.Confirm) {
         val confirmation = ExternalConfirmation.from(capture, request, stage)
-        val writing = work.confirmation?.draft?.submitting == true
-        confirmations.offer(navigator.sheet as? SheetRoute.NewDownload, confirmation, writing)?.let(::showConfirmation)
+        val active = work.confirmation
+        confirmations.offer(active?.route, confirmation, submitted = active?.hasSubmitted == true)?.let(::showConfirmation)
     }
 
     private fun showConfirmation(confirmation: ExternalConfirmation) {
@@ -547,11 +547,11 @@ internal class ExternalConfirmationQueue {
 
     fun hasOtherSheet(sheetOpen: Boolean): Boolean = sheetOpen || closing
 
-    fun offer(current: SheetRoute.NewDownload?, incoming: ExternalConfirmation, writing: Boolean = false): ExternalConfirmation? {
+    fun offer(current: SheetRoute.NewDownload?, incoming: ExternalConfirmation, submitted: Boolean = false): ExternalConfirmation? {
         val previous = current?.external
         val request = incoming.request
-        // Separate different sources and requests that require independent review, even for the same URL.
-        if (writing || closing || pending.isNotEmpty() ||
+        // Retries keep their own destination and options; only unsubmitted drafts can accept new captures.
+        if (submitted || closing || pending.isNotEmpty() ||
             (current != null && (previous == null || current.sourceHostId != incoming.sourceHostId ||
                 current.requiresTargetChoice || incoming.requiresTargetChoice ||
                 current.targetId != incoming.targetId || current.destinationConfirmed != incoming.destinationConfirmed ||

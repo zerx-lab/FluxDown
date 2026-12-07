@@ -12,7 +12,7 @@ import { t } from "@/utils/i18n";
 import { allowBypass, claimAppDownNotice, markAppDown, markAppUp, probeAppReachable } from "./breaker";
 import { notify } from "./notify";
 import type { SendResult } from "./protocol";
-import { extractAuthFromCache, requestHeaderCache, requestRecordCache, withBrowserUserAgent } from "./request-cache";
+import { extractAuthFromCache, extractCapturedAuth, requestHeaderCache, SKIP_HEADERS, withBrowserUserAgent } from "./request-cache";
 import type { CapturedBody, RequestRecord } from "./request-record";
 import { getCachedProfiles, getCachedSettings } from "./settings-cache";
 import { incrementStat } from "./stats";
@@ -59,7 +59,7 @@ export interface SendInput {
   downloadId?: number;
 }
 
-export type SendOutcome = SendResult & Pick<ApiResponse, "data" | "captureTarget">;
+export type SendOutcome = SendResult & Pick<ApiResponse, "data" | "captureTarget" | "deliveryNotSent">;
 
 type SendObserver = (input: SendInput, outcome: SendOutcome, requiresReplay: boolean) => void;
 const sendObservers: SendObserver[] = [];
@@ -131,7 +131,6 @@ function isForbiddenDownloadHeader(name: string, value: string): boolean {
 }
 
 const browserMetadataHeaders = new Set([
-  "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-user",
   "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
 ]);
 
@@ -139,6 +138,8 @@ function isCapturedBrowserDefault(name: string, value: string, capturedHeaders?:
   const lower = name.toLowerCase();
   return capturedHeaders?.[name] === value &&
     (browserMetadataHeaders.has(lower) ||
+      (lower === "sec-fetch-dest" && value === "empty") ||
+      (lower === "sec-fetch-mode" && value === "navigate") ||
       // A download started by the extension cannot inherit the original page's site relation.
       (lower === "sec-fetch-site" && value === "none") ||
       (lower === "user-agent" && value === navigator.userAgent));
@@ -160,11 +161,14 @@ function browserReplayHeaders(
   return headers;
 }
 
-/** Required headers the downloads API refuses must not be lost by taking over. */
-export function hasUnreplayableDownloadHeaders(url: string, originalUrl?: string, referrer?: string): boolean {
-  const captured = extractAuthFromCache(url, originalUrl);
-  return Object.entries(withRuleHeaders(url, referrer || "", captured.headers ?? {})).some(
-    ([name, value]) => !isCapturedBrowserDefault(name, value, captured.headers) && isForbiddenDownloadHeader(name, value),
+/** Verify request identity, body capture, and restricted headers before canceling. */
+export function canTakeOverDownload(request: RequestRecord | null | undefined): request is RequestRecord {
+  const sent = request?.sentHeaders;
+  if (!request || !sent || sent.navigationPreload || request.body === null ||
+      (request.method !== "GET" && (request.method !== "POST" || !request.body))) return false;
+  return !Object.entries(sent.headers).some(([name, value]) =>
+    !SKIP_HEADERS.has(name.toLowerCase()) &&
+    !isCapturedBrowserDefault(name, value, sent.headers) && isForbiddenDownloadHeader(name, value),
   );
 }
 
@@ -235,21 +239,20 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   // App 冷启动 ~0.7-1s，下方 cookie/认证收集最多 ~500ms。先发 warmup 让两者并行。
   if (!protocolLaunchFailed && (!channel || channel === "local")) warmupNativeHost(automatic);
 
-  // A newer request may have replaced the record while the browser was canceling.
   const { capturedRequest } = input;
-  if (capturedRequest) requestRecordCache.delete(capturedRequest);
 
-  // 策略 1：优先使用终点的请求头；未命中时由缓存层限制跨源回退。
-  const authFromCache = extractAuthFromCache(url, originalUrl);
+  const authFromCache = capturedRequest
+    ? extractCapturedAuth(capturedRequest.sentHeaders)
+    : extractAuthFromCache(url, originalUrl);
   let cookieString = authFromCache.cookies || "";
   let extraHeaders: Record<string, string> = authFromCache.headers || {};
-  if (authFromCache.cookies || authFromCache.headers || authFromCache.rangeHeaders) {
+  if (!capturedRequest && (authFromCache.cookies || authFromCache.headers || authFromCache.rangeHeaders)) {
     requestHeaderCache.delete(url);
     if (originalUrl && originalUrl !== url) requestHeaderCache.delete(originalUrl);
   }
 
   // 策略 2：chrome.cookies API（兜底），500ms 超时保护。
-  if (!cookieString) {
+  if (!capturedRequest && !cookieString) {
     try {
       const cookiesResult = await Promise.race([
         browser.cookies.getAll({ url }),
@@ -269,15 +272,15 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     extraHeaders = storedHeaders;
   }
 
-  // 策略 4：request 阶段 headers 规则为该 CDN 声明的请求头（Referer / Origin 等）。
-  extraHeaders = withRuleHeaders(url, referrer || "", extraHeaders);
+  // Headers synthesized for the app are not part of the browser request.
+  const appHeaders = withRuleHeaders(url, referrer || "", extraHeaders);
 
   const request: DownloadRequest = {
     url,
     filename: filename || "",
     referrer: referrer || "",
     cookies: cookieString,
-    ...withBrowserUserAgent(extraHeaders),
+    ...withBrowserUserAgent(appHeaders),
     fileSize,
     mimeType,
     method: capturedRequest?.method === "GET" ? undefined : capturedRequest?.method,
@@ -296,6 +299,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     captureTarget: response.captureTarget,
     ...(response.message && !response.success ? { message: response.message } : {}),
     ...(response.deliveryUncertain ? { deliveryUncertain: response.deliveryUncertain } : {}),
+    ...(response.deliveryNotSent ? { deliveryNotSent: response.deliveryNotSent } : {}),
   };
   // The source page URL is useful to FluxDown/rules, but is not a captured
   // Referer header. Only use headers actually captured or explicitly supplied.

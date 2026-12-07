@@ -85,7 +85,9 @@ test("only explicit refusal markers make a 503 a definite admission refusal", as
     expect(await remoteSendDownloadRequest(request, config)).toMatchObject({ success: false, deliveryUncertain: true });
     expect(await remoteSendDownloadRequest(request, config)).toMatchObject({ success: false, deliveryUncertain: true });
     expect(await remoteSendDownloadRequest(request, config)).toEqual({ success: false, message: "HTTP 503" });
-    expect(await remoteSendBatchDownloadRequest([request], config)).toEqual({ success: false, message: "HTTP 503" });
+    expect(await remoteSendBatchDownloadRequest([request], config)).toEqual({
+      success: false, message: "HTTP 503", deliveryNotSent: true,
+    });
     expect(await remoteSendBatchDownloadRequest([request], config)).toMatchObject({ success: false, deliveryUncertain: true });
   } finally {
     fetch.mockRestore();

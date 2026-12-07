@@ -362,7 +362,7 @@ mod tests {
     use gpui::{App, AppContext as _, Context, TestApp, TestAppWindow, Window};
     use gpui_component::input::InputEvent;
 
-    use super::super::{DeviceEntry, DeviceKind, DispatchTarget, NewDownloadSubmit};
+    use super::super::{CaptureQueueWakeup, DeviceEntry, DeviceKind, DispatchTarget, NewDownloadSubmit};
     use super::{NewDownloadView, ProbeInfo, ProbePlan, ProbeStatus, probe_plan, status_from};
     use crate::{
         controller::{DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture},
@@ -606,6 +606,39 @@ mod tests {
                 view.add_captures(fresh, window, cx);
                 assert!(view.unavailable_capture().is_none());
                 assert_eq!(view.capture_for(URL).unwrap().transaction_id, "replacement");
+            });
+        });
+    }
+
+    #[test]
+    fn deferred_rule_capture_appears_when_manual_draft_is_cleared() {
+        with_download_view(|win| {
+            win.update(|view, window, cx| {
+                view.append_urls(vec!["https://example.com/manual.zip".into()], window, cx);
+                let mut waiting = capture(URL, "", 0);
+                waiting.suggested_target = Some("cloud:phone".into());
+                let pending = [waiting];
+                let handed = Default::default();
+                assert!(view.fresh_captures(&pending, &handed, cx).is_empty());
+
+                cx.subscribe_in(
+                    &cx.entity(),
+                    window,
+                    move |view, _, _: &CaptureQueueWakeup, window, cx| {
+                        let fresh = view.fresh_captures(&pending, &handed, cx);
+                        view.add_captures(fresh, window, cx);
+                    },
+                )
+                .detach();
+
+                view.urls.update(cx, |input, cx| {
+                    input.set_value(" \n", window, cx);
+                    cx.emit(InputEvent::Change);
+                });
+            });
+            win.update(|view, _, _| {
+                assert_eq!(view.capture_for(URL).map(|item| item.transaction_id.as_str()), Some("t"));
+                assert_eq!(view.entries[0].url, URL);
             });
         });
     }

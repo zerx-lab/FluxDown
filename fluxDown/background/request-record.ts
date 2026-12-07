@@ -7,12 +7,20 @@ export type CapturedBody =
   | { kind: "formData"; fields: Record<string, string[]> }
   | { kind: "raw"; bytesB64: string; contentType?: string };
 
+export interface CapturedRequestHeaders {
+  cookies: string;
+  headers: Record<string, string>;
+  ts: number;
+  navigationPreload: boolean;
+}
+
 export interface RequestRecord {
   requestId: string;
   url: string;
   method: string;
   /** null: the body cannot be reconstructed. */
   body?: CapturedBody | null;
+  sentHeaders?: CapturedRequestHeaders;
   pendingRedirect?: true;
   ts: number;
 }
@@ -26,7 +34,7 @@ export class RequestRecordCache {
     return record?.url === url ? record : undefined;
   }
 
-  /** The downloads API has no request ID. Never guess between competing bodies. */
+  /** The downloads API has no request ID. Never guess between competing requests. */
   getForDownload(url: string): RequestRecord | null | undefined {
     const records = this.byUrl.get(url);
     if (!records) return undefined;
@@ -47,6 +55,12 @@ export class RequestRecordCache {
       body = previous.method === method ? previous.body : null;
     }
     this.set({ requestId, url, method, body, ts: now });
+  }
+
+  recordHeaders(requestId: string, url: string, method: string, sentHeaders: CapturedRequestHeaders): void {
+    const previous = this.getForRequest(url, requestId);
+    const body = previous?.method === method ? previous.body : undefined;
+    this.set({ requestId, url, method, body, sentHeaders, ts: sentHeaders.ts });
   }
 
   redirect(
@@ -70,12 +84,7 @@ export class RequestRecordCache {
     this.set({ requestId, url: toUrl, method, body, pendingRedirect: true, ts: now });
   }
 
-  clearDownload(url: string): void {
-    // A fresh GET invalidates the URL lookup, not another request's redirect state.
-    this.byUrl.delete(url);
-  }
-
-  delete(record: RequestRecord): void {
+  private delete(record: RequestRecord): void {
     if (this.byId.get(record.requestId) !== record) return;
     this.byId.delete(record.requestId);
     const records = this.byUrl.get(record.url);
@@ -91,10 +100,12 @@ export class RequestRecordCache {
     for (const record of this.byId.values()) {
       if (now - record.ts > 60_000) this.delete(record);
     }
-    if (this.byId.size > 500) {
-      for (const record of this.byId.values()) {
-        if (this.byId.size <= 400) break;
-        this.delete(record);
+    if (this.byId.size > 1000) {
+      // Evict all candidates for a URL together rather than making an
+      // ambiguous match look unique just because we ran out of cache space.
+      for (const records of this.byUrl.values()) {
+        if (this.byId.size <= 800) break;
+        for (const record of records) this.delete(record);
       }
     }
   }
