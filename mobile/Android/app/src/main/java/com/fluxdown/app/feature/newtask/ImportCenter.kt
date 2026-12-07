@@ -20,6 +20,7 @@ import com.fluxdown.core.host.HostErrorCode
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.host.HostSession
 import com.fluxdown.core.host.ImportBatch
+import com.fluxdown.core.host.ImportCheckpoint
 import com.fluxdown.core.host.ImportItem
 import com.fluxdown.core.host.ImportJob
 import com.fluxdown.core.host.ImportNotice
@@ -117,19 +118,33 @@ class ImportCenter(private val scope: CoroutineScope) {
         startPaused: Boolean,
         notify: Boolean,
         beforeChunk: ((List<ImportItem>) -> Unit)? = null,
+        afterChunk: ((List<ImportItem>, Set<String>) -> Unit)? = null,
     ): ImportRun {
         val items = batches.flatMap { it.items }
         var started = if (beforeChunk == null) items.size else 0
-        val checkpoint: (suspend (Int, Int) -> Unit)? = if (beforeChunk == null) null else { start, count ->
-            withContext(Dispatchers.Main.immediate) {
-                beforeChunk(items.subList(start, start + count))
-                started = start + count
+        var settled = 0
+        val rejected = ArrayList<ImportItem>()
+        val onReceipt = afterChunk
+        val checkpoint = beforeChunk?.let { onStart ->
+            object : ImportCheckpoint {
+                override suspend fun beforeChunk(start: Int, count: Int) = withContext(Dispatchers.Main.immediate) {
+                    onStart(items.subList(start, start + count))
+                    started = start + count
+                }
+
+                override suspend fun afterChunk(start: Int, count: Int, retry: List<Int>) =
+                    withContext(Dispatchers.Main.immediate) {
+                        val retryItems = retry.map(items::get)
+                        onReceipt?.invoke(items.subList(start, start + count), retryItems.mapTo(HashSet()) { it.url })
+                        rejected.addAll(retryItems)
+                        settled = start + count
+                    }
             }
         }
         val run = ImportRun(nextId++, items.size, startPaused, session.startImport(batches, checkpoint), items)
         active += run
         scope.launch {
-            val summary = collect(run) { started }
+            val summary = collect(run) { failure -> interrupted(run, failure, started, settled, rejected) }
             active.remove(run)
             run.result.complete(summary)
             if (notify) notices.trySend(ImportFinished(startPaused, summary))
@@ -137,7 +152,7 @@ class ImportCenter(private val scope: CoroutineScope) {
         return run
     }
 
-    private suspend fun collect(run: ImportRun, started: () -> Int): ImportSummary {
+    private suspend fun collect(run: ImportRun, interrupted: (HostException?) -> ImportSummary): ImportSummary {
         var summary: ImportSummary? = null
         var failure: HostException? = null
         try {
@@ -150,23 +165,23 @@ class ImportCenter(private val scope: CoroutineScope) {
         } catch (e: HostException) {
             failure = e
         }
-        return summary ?: interrupted(run, failure, started())
+        return summary ?: interrupted(failure)
     }
 
     /** 更新流没有给出最终结果就结束了（引擎关闭等）：按最后一次进度汇总，其余按未提交计。 */
-    private fun interrupted(run: ImportRun, failure: HostException?, started: Int): ImportSummary {
+    private fun interrupted(run: ImportRun, failure: HostException?, started: Int, settled: Int, rejected: List<ImportItem>): ImportSummary {
         val progress = run.progress
-        val remaining = run.items.subList(progress.done, run.total)
+        val remaining = run.items.subList(maxOf(progress.done, settled), run.total)
         return ImportSummary(
             total = run.total,
             succeeded = (progress.done - progress.failed).coerceAtLeast(0),
             failed = progress.failed,
-            notSubmitted = (run.total - progress.done).coerceAtLeast(0),
+            notSubmitted = remaining.size,
             cancelled = run.cancelling,
             firstError = failure ?: HostException(HostErrorCode.Internal, message = "import ended unexpectedly"),
-            unfinished = remaining,
+            unfinished = rejected + remaining,
             // With checkpoints, items beyond the last started chunk never reached the host.
-            uncertain = remaining.subList(0, (started - progress.done).coerceAtLeast(0)),
+            uncertain = remaining.subList(0, (started - maxOf(progress.done, settled)).coerceAtLeast(0)),
         )
     }
 }

@@ -188,6 +188,9 @@ internal class NewDownloadState(
     /** 表单最近一次由程序写入目录框的值（自动跟随 / 切换模式）；null = 尚未写过。 */
     private var lastWritten: String? = null
     private var manuallySelectedSaveDir = false
+    private var restoredSaveDir = false
+    // Restored rows only share a sheet when their exact effective options match.
+    private var restoredSharedContext = false
     val hasExternalSaveDir: Boolean get() = externalSaveDir != null
 
     /** 分类选择模式；默认自动。 */
@@ -373,7 +376,7 @@ internal class NewDownloadState(
         return categoryOptions.firstOrNull { it.saveDir == dir }
     }
     fun rememberedMode(): String? {
-        if (hasExternalSaveDir && mode == SaveDirMode.None) return null
+        if (restoredSaveDir || (hasExternalSaveDir && mode == SaveDirMode.None)) return null
         return when (val selected = mode) {
             SaveDirMode.Auto -> "auto"
             SaveDirMode.None -> "none"
@@ -394,6 +397,7 @@ internal class NewDownloadState(
      * [force] = 从其他模式切回时无条件重算。
      */
     fun syncAuto(force: Boolean = false) {
+        if (restoredSaveDir && !force) return
         if (mode != SaveDirMode.Auto || manuallySelectedSaveDir || categoryOptions.isEmpty()) return
         if (!force && !untouched()) return
         val target = predictedDir() ?: offeredSaveDir.trim()
@@ -415,12 +419,14 @@ internal class NewDownloadState(
     /** 保存目录由用户键入或浏览选择；其值不再被自动预测覆盖，也不触发自动分类路由。 */
     fun setSaveDirManually(dir: String) {
         saveDir = dir
+        restoredSaveDir = false
         manuallySelectedSaveDir = true
     }
 
 
     fun selectMode(next: SaveDirMode) {
         if (hasExternalSaveDir && mode == SaveDirMode.None && next == SaveDirMode.None) return
+        restoredSaveDir = false
         when (next) {
             SaveDirMode.Auto -> {
                 manuallySelectedSaveDir = false
@@ -438,6 +444,49 @@ internal class NewDownloadState(
                 mode = next
                 saveDir = dir
                 lastWritten = dir
+            }
+        }
+    }
+
+    fun restoreLocalOptions(options: CreateTaskRequest) {
+        saveDir = options.saveDir
+        restoredSharedContext = true
+        restoredSaveDir = true
+        manuallySelectedSaveDir = options.offeredSaveDir == null
+        mode = if (manuallySelectedSaveDir) SaveDirMode.None else SaveDirMode.Auto
+        lastWritten = saveDir.trim()
+        options.offeredSaveDir?.let { offeredSaveDir = it }
+        queueId = options.queueId
+        threadMode = when (options.segments) {
+            0 -> ThreadMode.Auto
+            in ThreadPresets -> ThreadMode.Preset
+            else -> ThreadMode.Custom
+        }
+        if (threadMode == ThreadMode.Preset) presetThreads = options.segments
+        if (threadMode == ThreadMode.Custom) customThreads = options.segments
+        advanced.apply {
+            cookie = options.cookies
+            referrer = options.referrer
+            userAgent = options.userAgent
+            uaPreset = detectUaPreset(userAgent)
+            proxyChoice = when (options.proxyUrl) {
+                "" -> ProxyChoice.Follow
+                ProxyChoice.Direct.wire("", "") -> ProxyChoice.Direct
+                ProxyChoice.System.wire("", "") -> ProxyChoice.System
+                else -> ProxyChoice.Custom
+            }
+            proxyCustom = options.proxyUrl.takeIf { proxyChoice == ProxyChoice.Custom }.orEmpty()
+            ignoreTls = options.ignoreTlsErrors
+            httpUser = options.httpUser
+            httpPassword = options.httpPassword
+            saveSiteAuth = options.saveSiteAuth
+            headers.clear()
+            for ((name, value) in options.headers) {
+                addHeader()
+                headers.last().let {
+                    it.key = name
+                    it.value = value
+                }
             }
         }
     }
@@ -486,7 +535,7 @@ internal class NewDownloadState(
         return list.map { e ->
             val authOk = single && singleHttp
             // 追加进来的外部链接带自己的请求上下文；首条与手输链接用面板值
-            val own = external[e.url]?.takeIf { e.url != primaryUrl }
+            val own = external[e.url]?.takeIf { !restoredSharedContext && e.url != primaryUrl }
             val userAgent = adv.userAgent.trim()
             CreateTaskRequest(
                 url = e.url,

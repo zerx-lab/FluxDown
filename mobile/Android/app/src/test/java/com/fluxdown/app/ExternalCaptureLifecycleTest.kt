@@ -20,6 +20,7 @@ import com.fluxdown.core.host.HostErrorCode
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.host.HostSession
 import com.fluxdown.core.host.ImportBatch
+import com.fluxdown.core.host.ImportCheckpoint
 import com.fluxdown.core.host.ImportItem
 import com.fluxdown.core.host.ImportJob
 import com.fluxdown.core.host.ImportRules
@@ -227,7 +228,7 @@ class ExternalCaptureLifecycleTest {
         val digest = "cd".repeat(64)
         form.advanced.checksumHex = digest
         val submitted = form.buildRequests(false, "", "").single()
-        draft.write(this) {
+        draft.write(this, localRequests = listOf(submitted)) {
             val item = ImportItem(submitted.url, submitted.fileName, submitted.checksum)
             checkNotNull(draft.onLocalChunkStarted)(listOf(item))
             NewDownloadWrite.Local(
@@ -255,20 +256,35 @@ class ExternalCaptureLifecycleTest {
         controller.destroy()
     }
 
-    @Test fun processRestoreWhileTheFirstLocalChunkIsBlockedKeepsOnlyUnsentEntries() = runBlocking<Unit> {
+    @Test fun processRestoreDuringSecondChunkKeepsRejectedAndUnsentEntriesWithSubmittedOptions() = runBlocking<Unit> {
         val controller = activity()
-        val links = (0..ImportRules.CHUNK_SIZE).map { url("chunk-$it") }
+        val links = (0..2 * ImportRules.CHUNK_SIZE).map { url("chunk-$it") }
         val draft = controller.get().confirm(links.first()).draft
         val form = checkNotNull(draft.initialized).second
         form.urlText = links.joinToString("\n") + "\n  out=unsent.zip"
+        form.setSaveDirManually("/storage/edited")
+        form.advanced.cookie = "edited=1"
+        form.advanced.addHeader()
+        form.advanced.headers.single().apply {
+            key = "X-Test"
+            value = "edited-header"
+        }
+        val requests = form.buildRequests(false, "queue-edited", "")
+        val firstStarted = CompletableDeferred<Unit>()
         val started = CompletableDeferred<Unit>()
+        val receipt = CompletableDeferred<Unit>()
         val releaseReply = CompletableDeferred<Unit>()
         val session = object : HostSession by unusedSession() {
-            override fun startImport(batches: List<ImportBatch>, beforeChunk: (suspend (Int, Int) -> Unit)?): ImportJob {
+            override fun startImport(batches: List<ImportBatch>, checkpoint: ImportCheckpoint?): ImportJob {
                 assertEquals(links, batches.single().items.map { it.url })
                 return object : ImportJob {
                     override val updates = flow<ImportUpdate> {
-                        checkNotNull(beforeChunk)(0, ImportRules.CHUNK_SIZE)
+                        val journal = checkNotNull(checkpoint)
+                        journal.beforeChunk(0, ImportRules.CHUNK_SIZE)
+                        firstStarted.complete(Unit)
+                        receipt.await()
+                        journal.afterChunk(0, ImportRules.CHUNK_SIZE, listOf(0))
+                        journal.beforeChunk(ImportRules.CHUNK_SIZE, ImportRules.CHUNK_SIZE)
                         started.complete(Unit)
                         releaseReply.await()
                         // The update stream closes without a final receipt for this chunk.
@@ -279,23 +295,32 @@ class ExternalCaptureLifecycleTest {
             }
         }
         val imports = ImportCenter(this)
-        draft.write(this) {
-            val batches = groupImportBatches(form.buildRequests(false, "", ""))
-            val run = imports.start(session, batches, false, notify = false, beforeChunk = draft.onLocalChunkStarted)
+        draft.write(this, localRequests = requests) {
+            val batches = groupImportBatches(requests)
+            val run = imports.start(
+                session, batches, false, notify = false,
+                beforeChunk = draft.onLocalChunkStarted, afterChunk = draft.onLocalChunkFinished,
+            )
             NewDownloadWrite.Local(run.await(), session, startPaused = false)
         }
+        firstStarted.await()
+        val saved = stopAndSave(controller)
+        receipt.complete(Unit)
         started.await()
-
-        val fresh = activity(stopAndSave(controller))
-        val unsent = UrlEntry(links.last(), fileName = "unsent.zip")
+        val fresh = activity(saved)
         try {
             val restored = fresh.get()
-            assertEquals(listOf(unsent), restored.reopen(restored.work.queue.pending.single()).entries)
+            assertEquals(listOf(links.first(), links.last()), restored.work.queue.pending.map { it.payload.dataString })
+            for ((capture, expected) in restored.work.queue.pending.zip(listOf(requests.first(), requests.last()))) {
+                val reopened = restored.reopen(capture)
+                assertEquals(expected.queueId, reopened.queueId)
+                assertEquals(expected, reopened.buildRequests(false, reopened.queueId, "").single())
+            }
             val run = imports.runs.single()
             releaseReply.complete(Unit)
             run.await()
             yield()
-            assertEquals(listOf(unsent), form.entries)
+            assertEquals(listOf(UrlEntry(links.first()), UrlEntry(links.last(), fileName = "unsent.zip")), form.entries)
         } finally {
             releaseReply.complete(Unit)
             yield()

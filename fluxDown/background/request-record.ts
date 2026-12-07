@@ -1,5 +1,5 @@
 /**
- * 导航请求事务（method + body）记录的纯逻辑：按 URL 缓存、跨重定向传递、发送时查找。
+ * 导航请求事务（method + body）按请求 ID 跨跳转保存，按最终 URL 匹配下载项。
  * webRequest 监听接线见 `request-cache.ts`。
  */
 
@@ -9,51 +9,102 @@ export type CapturedBody =
 
 export interface RequestRecord {
   requestId: string;
+  url: string;
   method: string;
-  /** null: the browser reported a body that cannot be reconstructed. */
+  /** null: the body cannot be reconstructed. */
   body?: CapturedBody | null;
   pendingRedirect?: true;
   ts: number;
 }
 
-export type RequestRecordCache = Map<string, RequestRecord>;
+export class RequestRecordCache {
+  private readonly byId = new Map<string, RequestRecord>();
+  private readonly byUrl = new Map<string, Set<RequestRecord>>();
 
-/**
- * 记录一次非 GET（或带体）的导航请求。307/308 跳转后的下一跳浏览器可能不再给出
- * requestBody，此时沿用 [`carryAcrossRedirect`] 带过来的同方法请求体。
- */
-export function recordCapturedRequest(
-  cache: RequestRecordCache,
-  requestId: string,
-  url: string,
-  method: string,
-  body: CapturedBody | null | undefined,
-  now: number,
-): void {
-  if (body === undefined) {
-    const previous = cache.get(url);
-    if (previous?.pendingRedirect && previous.requestId === requestId && previous.method === method) {
-      body = previous.body;
+  getForRequest(url: string, requestId: string): RequestRecord | undefined {
+    const record = this.byId.get(requestId);
+    return record?.url === url ? record : undefined;
+  }
+
+  /** The downloads API has no request ID. Never guess between competing bodies. */
+  getForDownload(url: string): RequestRecord | null | undefined {
+    const records = this.byUrl.get(url);
+    if (!records) return undefined;
+    if (records.size > 1) return null;
+    return records.values().next().value;
+  }
+
+  record(
+    requestId: string,
+    url: string,
+    method: string,
+    body: CapturedBody | null | undefined,
+    now: number,
+  ): void {
+    const previous = this.getForRequest(url, requestId);
+    if (body === undefined && previous?.pendingRedirect) {
+      // Browsers may omit requestBody on the next hop of a 307/308.
+      body = previous.method === method ? previous.body : null;
+    }
+    this.set({ requestId, url, method, body, ts: now });
+  }
+
+  redirect(
+    requestId: string,
+    fromUrl: string,
+    toUrl: string,
+    method: string,
+    statusCode: number,
+    now: number,
+  ): void {
+    const previous = this.getForRequest(fromUrl, requestId);
+    if (statusCode !== 307 && statusCode !== 308) {
+      // Do not attach a POST to a redirect whose follow-up will be a GET.
+      if (previous) this.delete(previous);
+      return;
+    }
+    if (!previous && (method === "GET" || method === "HEAD")) return;
+    // An observed body-preserving redirect with no usable body is not a
+    // bodyless POST. Keep the original download unless the next hop supplies it.
+    const body = previous?.method === method ? previous.body ?? null : null;
+    this.set({ requestId, url: toUrl, method, body, pendingRedirect: true, ts: now });
+  }
+
+  clearDownload(url: string): void {
+    // A fresh GET invalidates the URL lookup, not another request's redirect state.
+    this.byUrl.delete(url);
+  }
+
+  delete(record: RequestRecord): void {
+    if (this.byId.get(record.requestId) !== record) return;
+    this.byId.delete(record.requestId);
+    const records = this.byUrl.get(record.url);
+    if (records?.delete(record) && records.size === 0) this.byUrl.delete(record.url);
+  }
+
+  clear(): void {
+    this.byId.clear();
+    this.byUrl.clear();
+  }
+
+  prune(now: number): void {
+    for (const record of this.byId.values()) {
+      if (now - record.ts > 60_000) this.delete(record);
+    }
+    if (this.byId.size > 500) {
+      for (const record of this.byId.values()) {
+        if (this.byId.size <= 400) break;
+        this.delete(record);
+      }
     }
   }
-  cache.set(url, { requestId, method, body, ts: now });
-}
 
-/**
- * 重定向时传递请求事务：只有 307 / 308 保持原方法与请求体；301 / 302 / 303 后
- * 浏览器改发 GET（Fetch 规范），目标 URL 不能继承跳转前的 POST——否则引擎会对
- * 只收 GET 的直链（如 file.xiecdn.com）发 POST 而被断开连接，且 POST 任务不可恢复。
- */
-export function carryAcrossRedirect(
-  cache: RequestRecordCache,
-  requestId: string,
-  fromUrl: string,
-  toUrl: string,
-  statusCode: number,
-  now: number,
-): void {
-  if (statusCode !== 307 && statusCode !== 308) return;
-  const record = cache.get(fromUrl);
-  if (record?.requestId !== requestId) return;
-  cache.set(toUrl, { ...record, pendingRedirect: true, ts: now });
+  private set(record: RequestRecord): void {
+    const previous = this.byId.get(record.requestId);
+    if (previous) this.delete(previous);
+    this.byId.set(record.requestId, record);
+    const records = this.byUrl.get(record.url);
+    if (records) records.add(record);
+    else this.byUrl.set(record.url, new Set([record]));
+  }
 }

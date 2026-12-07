@@ -20,6 +20,8 @@ type DetermineFilename = Parameters<NonNullable<typeof import("wxt/browser").bro
 const addFilenameListener = mock((_listener: DetermineFilename) => {});
 type BeforeRequest = Parameters<typeof import("wxt/browser").browser.webRequest.onBeforeRequest.addListener>[0];
 const addBeforeRequest = mock((_listener: BeforeRequest) => {});
+type BeforeRedirect = Parameters<typeof import("wxt/browser").browser.webRequest.onBeforeRedirect.addListener>[0];
+const addBeforeRedirect = mock((_listener: BeforeRedirect) => {});
 const remoteVerified = new Bun.CryptoHasher("sha256")
   .update(JSON.stringify([remoteUrl, remoteToken])).digest("hex");
 await local.set({ remoteSettings: { remoteUrl, remoteToken, remoteMode: "fallback", remoteVerified } });
@@ -60,7 +62,7 @@ mock.module("wxt/browser", () => ({
     notifications: { create: notification },
     webRequest: {
       onBeforeRequest: { addListener: addBeforeRequest },
-      onBeforeRedirect: { addListener: () => {} },
+      onBeforeRedirect: { addListener: addBeforeRedirect },
       onSendHeaders: { addListener: () => {} },
       onHeadersReceived: {},
     },
@@ -99,14 +101,16 @@ mock.module("./tasks", () => ({ maybeArmTaskPollForChannel: () => {} }));
 // 必须先 mock 再加载被测模块（与 host-page-scripts.test.ts 同一约定），故此处动态导入。
 const { fallbackAfterSendFailure, sendToFluxDown } = await import("./sender");
 const { extractAuthFromCache, installRequestCache, requestHeaderCache, requestRecordCache } = await import("./request-cache");
-const { carryAcrossRedirect, recordCapturedRequest } = await import("./request-record");
 const { isAppKnownDown, markAppUp } = await import("./breaker");
 
 // 去重状态是模块级的（3s 窗口），每个用例用独立 URL 隔离。
 let seq = 0;
 let url = "";
 const form = (id: string) => ({ kind: "formData" as const, fields: { id: [id] } });
-const post = (id: string) => recordCapturedRequest(requestRecordCache, id, url, "POST", form(id), Date.now());
+const post = (id: string) => {
+  requestRecordCache.record(id, url, "POST", form(id), Date.now());
+  return requestRecordCache.getForRequest(url, id);
+};
 
 beforeEach(() => {
   url = `https://oa.example.com/api/export?case=${(seq += 1)}`;
@@ -131,10 +135,8 @@ describe("sendToFluxDown 自动拦截去重接线", () => {
   });
 
   test("同 URL、不同 POST body 的两次自动拦截都要送达（不得静默丢弃第二个）", async () => {
-    post("1");
-    const first = sendToFluxDown({ url, origin: "intercept", capturedRequest: requestRecordCache.get(url) });
-    post("2");
-    const second = await sendToFluxDown({ url, origin: "intercept", capturedRequest: requestRecordCache.get(url) });
+    const first = sendToFluxDown({ url, origin: "intercept", capturedRequest: post("1") });
+    const second = await sendToFluxDown({ url, origin: "intercept", capturedRequest: post("2") });
     expect((await first).success).toBe(true);
     expect(second.success).toBe(true);
     expect(dispatched.map((r) => r.method)).toEqual(["POST", "POST"]);
@@ -142,17 +144,14 @@ describe("sendToFluxDown 自动拦截去重接线", () => {
   });
 
   test("同 URL、同 POST body 的重复自动拦截仍只送达一次", async () => {
-    post("1");
-    await sendToFluxDown({ url, origin: "intercept", capturedRequest: requestRecordCache.get(url) });
-    post("1");
-    await sendToFluxDown({ url, origin: "intercept", capturedRequest: requestRecordCache.get(url) });
+    await sendToFluxDown({ url, origin: "intercept", capturedRequest: post("1") });
+    await sendToFluxDown({ url, origin: "intercept", capturedRequest: post("1") });
     expect(dispatched).toHaveLength(1);
   });
 
   test("同 URL 的 GET 与 POST 互不去重", async () => {
     await sendToFluxDown({ url, origin: "intercept" });
-    post("1");
-    await sendToFluxDown({ url, origin: "intercept", capturedRequest: requestRecordCache.get(url) });
+    await sendToFluxDown({ url, origin: "intercept", capturedRequest: post("1") });
     expect(dispatched.map((r) => r.method)).toEqual([undefined, "POST"]);
   });
 
@@ -188,16 +187,35 @@ test("confirmed non-delivery restores an authenticated download once for duplica
 test("confirmed non-delivery restores captured POST body and its original content type", async () => {
   const json = '{"export":42}';
   const contentType = "application/json";
-  recordCapturedRequest(requestRecordCache, "raw", url, "POST", { kind: "raw", bytesB64: btoa(json) }, Date.now());
+  requestRecordCache.record("raw", url, "POST", { kind: "raw", bytesB64: btoa(json) }, Date.now());
   requestHeaderCache.set(url, {
     headers: { "Content-Type": contentType }, cookies: "", ts: Date.now(), navigationPreload: false,
   });
   response = { success: false, channel: "local", message: "app_not_reached" };
-  await sendToFluxDown({ url, origin: "intercept", capturedRequest: requestRecordCache.get(url) });
+  await sendToFluxDown({ url, origin: "intercept", capturedRequest: requestRecordCache.getForRequest(url, "raw") });
 
   expect(browserDownload.mock.calls).toEqual([[{
     url, method: "POST", body: json, headers: [{ name: "Content-Type", value: contentType }],
   }]]);
+});
+
+test.each([
+  ["not sent", { deliveryNotSent: true }, true],
+  ["business rejection", {}, false],
+  ["uncertain", { deliveryUncertain: true }, false],
+] as const)("automatic local %s respects the distinction from a rejection", async (_label, flags, restores) => {
+  const { getCachedSettings } = await import("./settings-cache");
+  const settings = await getCachedSettings();
+  const previous = settings.fallbackOnReject;
+  settings.fallbackOnReject = false;
+  try {
+    response = { success: false, channel: "local", message: "capture unavailable", ...flags };
+    await sendToFluxDown({ url, origin: "intercept" });
+
+    expect(browserDownload.mock.calls).toEqual(restores ? [[{ url }]] : []);
+  } finally {
+    settings.fallbackOnReject = previous;
+  }
 });
 
 test("confirmed non-delivery notifies instead of replacing a credentialed request with a context-free GET", async () => {
@@ -320,6 +338,53 @@ test("Chromium leaves a fresh multipart POST in the browser instead of sending a
   expect(suggest).toHaveBeenCalledTimes(1);
   expect(cancel).not.toHaveBeenCalled();
   expect(dispatched).toEqual([]);
+});
+
+test.each([true, false])("Chromium preserves an overlapping redirected POST when the body is available: %s", async (available) => {
+  const { setInterceptListenersActive } = await import("./intercept");
+  const { getCachedProfiles, getCachedSettings } = await import("./settings-cache");
+  const { loadServiceWorkerScopes } = await import("./sw-scopes");
+  await Promise.all([getCachedSettings(), getCachedProfiles(), loadServiceWorkerScopes()]);
+  const intervals = spyOn(globalThis, "setInterval");
+  addBeforeRequest.mockClear();
+  addBeforeRedirect.mockClear();
+  try {
+    installRequestCache();
+  } finally {
+    for (const result of intervals.mock.results) {
+      if (result.type === "return") clearInterval(result.value);
+    }
+    intervals.mockRestore();
+  }
+  const [[onBeforeRequest]] = addBeforeRequest.mock.calls;
+  const [[onBeforeRedirect]] = addBeforeRedirect.mock.calls;
+  const source = new URL("/start", url).href;
+  const nav = { method: "POST", type: "main_frame", tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
+  onBeforeRequest({
+    ...nav, url: source, requestId: "first",
+    ...(available ? { requestBody: { formData: { id: ["first"] } } } : {}),
+  });
+  onBeforeRequest({ ...nav, url: source, requestId: "second", requestBody: { formData: { id: ["second"] } } });
+  onBeforeRedirect({
+    ...nav, url: source, redirectUrl: url, requestId: "first",
+    statusCode: 307, statusLine: "HTTP/1.1 307 Temporary Redirect", fromCache: false,
+  });
+  onBeforeRequest({ ...nav, url, requestId: "first" });
+
+  addFilenameListener.mockClear();
+  cancel.mockClear();
+  setInterceptListenersActive(true);
+  const [[onFilename]] = addFilenameListener.mock.calls;
+  setInterceptListenersActive(false);
+  const id = available ? 129305 : 129306;
+  onFilename({
+    id, url: source, finalUrl: url, filename: "archive.zip", mime: "application/zip", fileSize: 10_000_000,
+  } as Browser.downloads.DownloadItem, () => {});
+  await Bun.sleep(0);
+
+  expect(cancel.mock.calls).toEqual(available ? [[id]] : []);
+  if (available) expect(dispatched[0]).toMatchObject({ url, method: "POST", body: form("first") });
+  else expect(dispatched).toEqual([]);
 });
 
 test.each(["manual", "intercept"] as const)(
@@ -638,8 +703,8 @@ test.each([
   const now = Date.now();
   const allowedHeaders = { Accept: "application/pdf", "Sec-Fetch-Mode": "navigate" };
   const authHeaders = { Authorization: "Bearer first", "X-Session": "first" };
-  recordCapturedRequest(requestRecordCache, "redirected", source, "POST", body, now);
-  carryAcrossRedirect(requestRecordCache, "redirected", source, url, status, now);
+  requestRecordCache.record("redirected", source, "POST", body, now);
+  requestRecordCache.redirect("redirected", source, url, "POST", status, now);
   requestHeaderCache.set(source, {
     cookies: "session=first",
     headers: { ...allowedHeaders, ...authHeaders },
@@ -648,7 +713,7 @@ test.each([
   });
 
   await sendToFluxDown({
-    url, originalUrl: source, origin: "intercept", capturedRequest: requestRecordCache.get(url),
+    url, originalUrl: source, origin: "intercept", capturedRequest: requestRecordCache.getForRequest(url, "redirected"),
   });
 
   expect(dispatched[0]).toMatchObject({

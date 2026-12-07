@@ -499,8 +499,9 @@ async function executeFallbackIntercept(
   itemInfo: DownloadItemInfo,
   originalUrl?: string,
 ) {
-  const capturedRequest = requestRecordCache.get(url);
-  if (capturedRequest?.body === null || hasUnreplayableDownloadHeaders(url, originalUrl, referrer)) {
+  const capturedRequest = requestRecordCache.getForDownload(url);
+  if (capturedRequest === null || capturedRequest?.body === null ||
+      hasUnreplayableDownloadHeaders(url, originalUrl, referrer)) {
     handledDownloads.set(downloadId, "released");
     return;
   }
@@ -627,8 +628,9 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
   ) => {
     const originalUrl = downloadUrl !== url ? url : undefined;
     // The menu's browser probe is a GET, not a cached navigation transaction.
-    const capturedRequest = manual ? undefined : requestRecordCache.get(downloadUrl);
-    if (!manual && (capturedRequest?.body === null || hasUnreplayableDownloadHeaders(downloadUrl, originalUrl, referrer))) {
+    const capturedRequest = manual ? undefined : requestRecordCache.getForDownload(downloadUrl);
+    if (capturedRequest === null || capturedRequest?.body === null ||
+        (!manual && hasUnreplayableDownloadHeaders(downloadUrl, originalUrl, referrer))) {
       // Taking over would lose required request context; keep the actual download.
       releaseToBrowser();
       return;
@@ -1042,8 +1044,10 @@ const onDownloadHeadersBlocking = (
     pageUrl: getTabPageUrl(details.tabId) || undefined,
   };
   if (!shouldIntercept(itemInfo, settings, profiles)) return undefined;
-  const capturedRequest = requestRecordCache.get(details.url);
-  if (capturedRequest?.body === null || hasUnreplayableDownloadHeaders(details.url, undefined, referrer)) return undefined;
+  const capturedRequest = requestRecordCache.getForRequest(details.url, details.requestId);
+  if (capturedRequest?.body === null ||
+      (!capturedRequest && details.method !== "GET" && details.method !== "HEAD") ||
+      hasUnreplayableDownloadHeaders(details.url, undefined, referrer)) return undefined;
 
   // SW 作用域内的响应既无服务器 IP 又非缓存：由页面 SW 在浏览器内合成，引擎无法重放。
   // 记下判定，兜底层看到同一 URL 的下载项时同样放行。

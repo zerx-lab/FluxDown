@@ -46,6 +46,7 @@ sealed interface SheetRoute {
         val requiresTargetChoice: Boolean = false,
         val destinationConfirmed: Boolean = false,
         val remoteSaveDir: String? = null,
+        val localOptions: com.fluxdown.core.host.CreateTaskRequest? = null,
     ) : SheetRoute
     /** R3：新建（[sourceId] = null，[prefillUrl] 预填地址）/ 编辑订阅。 */
     data class RssEditor(val sourceId: String? = null, val prefillUrl: String = "") : SheetRoute

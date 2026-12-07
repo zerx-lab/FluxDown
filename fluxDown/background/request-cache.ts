@@ -1,14 +1,14 @@
 /**
  * 第一层：webRequest 缓存。
  * - 请求头（Cookie / Authorization 等）按 URL 缓存 60 s，供发送时携带认证信息；
- * - 导航请求的 method + body（form-POST 触发的下载）按 URL 缓存，供一比一回放。
+ * - 导航请求的 method + body（form-POST 触发的下载）按请求 ID 缓存，供一比一回放。
  */
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import type { DownloadRequest } from "@/utils/native-messaging";
 import { logWarn } from "@/utils/error-log";
-import { carryAcrossRedirect, recordCapturedRequest } from "./request-record";
-import type { CapturedBody, RequestRecordCache } from "./request-record";
+import { RequestRecordCache } from "./request-record";
+import type { CapturedBody } from "./request-record";
 
 // 请求头缓存（Cookie / Authorization）；兼作「该 URL 确有网络请求」的证据（见 sawNetworkRequest）。
 export const requestHeaderCache = new Map<
@@ -16,7 +16,7 @@ export const requestHeaderCache = new Map<
   { cookies: string; headers: Record<string, string>; ts: number; navigationPreload: boolean }
 >();
 
-export const requestRecordCache: RequestRecordCache = new Map();
+export const requestRecordCache = new RequestRecordCache();
 // ArrayBuffer → base64 字符串（chrome.webRequest 抓到的 raw body 是 ArrayBuffer）。
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -85,24 +85,19 @@ function onBeforeRequestHandler(
   details: Browser.webRequest.OnBeforeRequestDetails,
 ): Browser.webRequest.BlockingResponse | undefined {
   if (!shouldCaptureRequest(details)) {
-    // 无 body 的 GET 是该 URL 的最新真实事务——清除同 URL 的陈旧非 GET
-    // 记录（如先前的 CORS 预检 OPTIONS 或已过期的 form POST），确保
-    // 发送层不会把旧事务误配给这次 GET 触发的下载。
-    if (details.method === "GET" && requestRecordCache.has(details.url)) {
-      requestRecordCache.delete(details.url);
-    }
+    if (details.method === "GET") requestRecordCache.clearDownload(details.url);
     return undefined;
   }
-  recordCapturedRequest(requestRecordCache, details.requestId, details.url, details.method, captureBody(details), Date.now());
+  requestRecordCache.record(details.requestId, details.url, details.method, captureBody(details), Date.now());
   return undefined;
 }
 
 function onBeforeRedirectHandler(details: Browser.webRequest.OnBeforeRedirectDetails): void {
-  carryAcrossRedirect(
-    requestRecordCache,
+  requestRecordCache.redirect(
     details.requestId,
     details.url,
     details.redirectUrl,
+    details.method,
     details.statusCode,
     Date.now(),
   );
@@ -262,24 +257,7 @@ export function installRequestCache(): void {
     logWarn("[FluxDown] Failed to register onBeforeRedirect listener:", e);
   }
 
-  // requestRecordCache 周期清理（与 requestHeaderCache 同步策略）
-  setInterval(() => {
-    const now = Date.now();
-    for (const [k, rec] of requestRecordCache) {
-      if (now - rec.ts > 60_000) {
-        requestRecordCache.delete(k);
-      }
-    }
-    if (requestRecordCache.size > 500) {
-      const excess = requestRecordCache.size - 400;
-      let deleted = 0;
-      for (const k of requestRecordCache.keys()) {
-        if (deleted >= excess) break;
-        requestRecordCache.delete(k);
-        deleted++;
-      }
-    }
-  }, 30_000);
+  setInterval(() => requestRecordCache.prune(Date.now()), 30_000);
 
   // 只缓存可能产生下载 / 嗅探资源的请求类型：图片、脚本、样式、字体等占页面请求的绝大多数，
   // 带 extraHeaders 的监听会让浏览器为每个命中的请求多走一次请求头回调，且下载从不经由这些类型。

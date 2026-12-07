@@ -48,9 +48,9 @@ interface HostSession {
     /**
      * 批量导入：分块 `daemon.task.createMany`（本机进程内 / 远端 `/rpc` 同一路径），立即返回；
      * 进度与汇总经 [ImportJob.updates]。会话关闭时在途导入随之失败并放弃剩余分块。
-     * [beforeChunk] must complete before the chunk can be sent. Its start index is in the concatenated batch items.
+     * The optional [checkpoint] brackets each transmitted chunk before starting the next one.
      */
-    fun startImport(batches: List<ImportBatch>, beforeChunk: (suspend (start: Int, count: Int) -> Unit)? = null): ImportJob
+    fun startImport(batches: List<ImportBatch>, checkpoint: ImportCheckpoint? = null): ImportJob
 
     // daemon.queue.*
     suspend fun moveToQueue(taskId: String, queueId: String)
@@ -69,6 +69,12 @@ interface HostSession {
     // 通用通道：任意 `daemon.*` / `agent.*` 方法（其它前缀抛 InvalidArgument）。
     /** [paramsJson] 与返回值都是协议 serde wire 的 JSON 文本（camelCase）；无结果时返回 `"null"`。 */
     suspend fun call(method: String, paramsJson: String? = null): String
+}
+
+/** Indices are relative to all batches concatenated in submit order. */
+interface ImportCheckpoint {
+    suspend fun beforeChunk(start: Int, count: Int)
+    suspend fun afterChunk(start: Int, count: Int, retry: List<Int>)
 }
 
 /** `CreateTaskRequest` 的移动端子集（N1 / N2）；空串 = 由引擎推断 / 跟随全局。 */

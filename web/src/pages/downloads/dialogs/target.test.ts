@@ -18,6 +18,7 @@ import {
   needsCaptureTargetOverride,
   reconcileCaptureBindings,
   remoteDispatchParams,
+  remoteTargetOptionValue,
   resolveDownloadTarget,
   resolveDraftDownloadTarget,
   resolveTargetValue,
@@ -95,20 +96,26 @@ test('keeps the inferred destination when any retained capture still suggests it
   expect(inferCaptureTarget('cloud:other', [second], [second])).toBeUndefined()
 })
 
-test('directly picking the displayed inferred device makes it an explicit destination', () => {
-  const captured = capture({ suggestedTarget: 'cloud:dev' })
-  const targets = buildRemoteTargets([cloud({ deviceId: 'dev' })], [], { cloud: true, local: true })
-  const untouched = resolveDraftDownloadTarget(undefined, [captured], [captured], targets)
+test('confirming the merged device for a mixed draft keeps the exact paired target', () => {
+  const captured = capture({ suggestedTarget: 'link:fp' })
+  const devices = [cloud({ deviceId: 'dev' })]
+  const targets = buildRemoteTargets(devices, [link({ cloudDeviceId: 'dev' })], { cloud: true, local: true })
+  const mixed = [captured, { url: 'https://host.test/manual.zip' }]
+  const untouched = resolveDraftDownloadTarget(undefined, [captured], mixed, targets)
+  expect(untouched.routingTargetWarning).toBe('captureRoutingConfirmTarget')
+  expect(resolveDraftDownloadTarget(undefined, [captured], [captured], targets).routingTargetWarning).toBeUndefined()
   expect(untouched.target).toBe(targets[0]!)
-  const displayedOption = untouched.target!.value
+  const displayedOption = remoteTargetOptionValue(targets[0]!, untouched)
   expect(untouched.pickerValue).not.toBe(displayedOption)
 
-  const manual = { url: 'https://host.test/manual.zip' }
-  const confirmed = resolveDraftDownloadTarget(displayedOption, [captured], [manual], targets)
-  expect(confirmed.pickerValue).toBe(displayedOption)
-  expect(confirmed.target).toBe(targets[0]!)
-  expect(confirmed.inferredTarget).toBeUndefined()
-  expect(resolveDraftDownloadTarget(undefined, [captured], [manual], targets).target).toBeNull()
+  const confirmed = resolveDraftDownloadTarget(displayedOption, [captured], mixed, targets)
+  expect(confirmed.pickerValue).toBe('link:fp')
+  expect(confirmed.targetValue).toBe('link:fp')
+  expect(confirmed.routingTargetWarning).toBeUndefined()
+
+  const withoutPairing = buildRemoteTargets(devices, [], { cloud: true, local: true })
+  expect(resolveDraftDownloadTarget(undefined, [captured], mixed, withoutPairing).routingTargetWarning)
+    .toBe('captureRoutingTargetUnavailable')
 })
 
 test('a vanished explicit destination stays selected until the user switches to local', () => {

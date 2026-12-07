@@ -331,14 +331,17 @@ final class NewDownloadForm {
         let adv = advanced
         let proxy = adv.proxyChoice.wire(manualUrl: manualProxy, customUrl: adv.proxyCustom)
         let headers = adv.headerMap()
-        let editedHeaderNames = Set(headers.keys.map { $0.lowercased() })
+        var editedHeaderNames = Set(headers.keys.map { $0.lowercased() })
+        if !adv.cookie.isEmpty { editedHeaderNames.insert("cookie") }
+        if !adv.referrer.isEmpty { editedHeaderNames.insert("referer") }
+        if !adv.userAgent.isEmpty { editedHeaderNames.insert("user-agent") }
         let panelChecksum = single ? checksumSpec(algorithm: adv.checksumAlgo, hash: adv.checksumHex) : ""
         let authOk = single && Self.isHttpLike(list[0].url)
         let threadsOk = Self.threadsApplicable(list)
         return list.map { e in
             let external = capture.flatMap { $0.link == e.url ? $0 : nil }
             var requestHeaders = external?.headers ?? [:]
-            if !headers.isEmpty {
+            if !editedHeaderNames.isEmpty {
                 requestHeaders = requestHeaders.filter { !editedHeaderNames.contains($0.key.lowercased()) }
                 requestHeaders.merge(headers) { _, edited in edited }
             }

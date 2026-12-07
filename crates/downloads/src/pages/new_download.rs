@@ -2424,6 +2424,24 @@ impl NewDownloadView {
             })
     }
 
+    fn target_picker_options(&self) -> Vec<(DispatchTarget, SharedString, bool)> {
+        std::iter::once((
+            DispatchTarget::Local,
+            self.strings.this_device.clone(),
+            false,
+        ))
+        .chain(self.context.targets.iter().map(|entry| {
+            // A merged roster row can represent the current paired route.
+            let target = if entry.matches_target(&self.target) {
+                self.target.clone()
+            } else {
+                entry.target()
+            };
+            (target, self.target_label(entry), false)
+        }))
+        .collect()
+    }
+
     /// 「下载到」目标选择（页脚左侧）：本机 / 云设备 / 已配对设备；没有其他设备或选了云端离线
     /// 下载时不显示。
     fn render_target_picker(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -2433,17 +2451,6 @@ impl NewDownloadView {
         {
             return None;
         }
-        let mut options = vec![(
-            DispatchTarget::Local,
-            self.strings.this_device.clone(),
-            false,
-        )];
-        options.extend(
-            self.context
-                .targets
-                .iter()
-                .map(|entry| (entry.target(), self.target_label(entry), false)),
-        );
         let (icon, label) = match self.target_entry() {
             entry if needs_override || (entry.is_none() && self.target != DispatchTarget::Local) => (
                 FluxIcon::HardDrive,
@@ -2478,8 +2485,8 @@ impl NewDownloadView {
                 .child(field_hint(self.strings.download_to.clone(), cx).flex_none())
                 .child(Self::pick_menu(
                     button,
-                    self.target_entry().map_or_else(|| self.target.clone(), DeviceEntry::target),
-                    options,
+                    self.target.clone(),
+                    self.target_picker_options(),
                     |this, target, window, cx| this.set_target(target, window, cx),
                     cx,
                 )),

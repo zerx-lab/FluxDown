@@ -517,6 +517,7 @@ internal data class ExternalConfirmation(
     val capture: ExternalCapture<Intent>? = null,
     val destinationConfirmed: Boolean = false,
     val remoteSaveDir: String? = null,
+    val localOptions: com.fluxdown.core.host.CreateTaskRequest? = null,
 ) {
     fun route() = SheetRoute.NewDownload(
         prefill = capture?.payload?.getStringExtra(CAPTURE_DRAFT_ENTRY).orEmpty(),
@@ -526,6 +527,7 @@ internal data class ExternalConfirmation(
         requiresTargetChoice = requiresTargetChoice,
         destinationConfirmed = destinationConfirmed,
         remoteSaveDir = remoteSaveDir,
+        localOptions = localOptions,
     )
 
     companion object {
@@ -533,7 +535,7 @@ internal data class ExternalConfirmation(
             val routed = if (request.routingTargetId == stage.routingTargetId) request else request.copy(routingTargetId = stage.routingTargetId)
             return ExternalConfirmation(
                 routed, capture.sourceHostId, stage.unwritableDir, stage.targetId, stage.requiresTargetChoice,
-                capture, stage.destinationConfirmed, stage.remoteSaveDir,
+                capture, stage.destinationConfirmed, stage.remoteSaveDir, stage.localOptions,
             )
         }
     }
@@ -554,6 +556,7 @@ internal class ExternalConfirmationQueue {
                 current.requiresTargetChoice || incoming.requiresTargetChoice ||
                 current.targetId != incoming.targetId || current.destinationConfirmed != incoming.destinationConfirmed ||
                 current.remoteSaveDir != incoming.remoteSaveDir ||
+                current.localOptions != incoming.localOptions ||
                 previous.routingTargetId != null || request.routingTargetId != null ||
                 previous.saveDir != null || previous.autoStart == true || request.saveDir != null || request.autoStart == true ||
                 previous.hasUnusableRoutingContext || request.hasUnusableRoutingContext))

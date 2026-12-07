@@ -709,6 +709,55 @@ mod tests {
     }
 
     #[test]
+    fn confirming_the_merged_device_for_a_mixed_draft_keeps_the_paired_route() {
+        let submissions = Rc::new(RefCell::new(Vec::new()));
+        let output = Rc::clone(&submissions);
+        with_download_submit(
+            Rc::new(move |submission, _, _| output.borrow_mut().push(submission)),
+            |win| {
+                win.update(|view, window, cx| {
+                    view.set_targets(
+                        vec![DeviceEntry {
+                            id: "cloud-id".into(),
+                            kind: DeviceKind::Cloud,
+                            link_fingerprint: Some("fingerprint".into()),
+                            link_online: Some(false),
+                            label: "Phone".into(),
+                            online: Some(true),
+                            default_save_dir: None,
+                            path_style: None,
+                        }],
+                        window,
+                        cx,
+                    );
+                    let mut pending = capture(URL, "", 0);
+                    pending.suggested_target = Some("link:fingerprint".into());
+                    view.add_captures(vec![pending], window, cx);
+                    let mixed = format!("{URL}\nhttps://example.com/manual.zip");
+                    view.urls.update(cx, |input, cx| input.set_value(mixed, window, cx));
+                    view.refresh_entries(window, cx);
+                    assert!(!view.can_submit(cx), "added links require a destination choice");
+
+                    let (target, _, _) = view.target_picker_options().pop().expect("Phone option");
+                    view.set_target(target, window, cx);
+                    assert!(view.can_submit(cx));
+                    view.submit(false, None, window, cx);
+                });
+            },
+        );
+        let submissions = submissions.borrow();
+        let [NewDownloadSubmission::Remote(submission)] = submissions.as_slice() else {
+            panic!("expected one mixed remote submission");
+        };
+        assert_eq!(submission.target, DispatchTarget::Paired("fingerprint".into()));
+        assert_eq!(
+            submission.items.iter().find(|item| item.url == URL).unwrap().capture_route,
+            Some(("t".into(), "link:fingerprint".into()))
+        );
+        assert!(submission.items.iter().any(|item| item.url == "https://example.com/manual.zip"));
+    }
+
+    #[test]
     fn vanished_capture_blocks_submission_until_its_link_is_removed() {
         let submissions = Rc::new(RefCell::new(Vec::new()));
         let output = submissions.clone();

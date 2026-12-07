@@ -46,13 +46,15 @@ internal class RustHostSession(private val session: HostSession) : HostPort {
     override suspend fun changeUrl(taskId: String, url: String) = guarded { session.changeUrl(taskId, url) }
     override suspend fun rescan() = guarded { session.rescan() }
 
-    override fun startImport(batches: List<ImportBatch>, beforeChunk: (suspend (Int, Int) -> Unit)?): ImportJob {
-        val checkpoint = beforeChunk?.let { callback ->
+    override fun startImport(batches: List<ImportBatch>, checkpoint: com.fluxdown.core.host.ImportCheckpoint?): ImportJob {
+        val nativeCheckpoint = checkpoint?.let { callback ->
             object : ImportCheckpoint {
-                override suspend fun beforeChunk(start: UInt, len: UInt) = callback(start.toInt(), len.toInt())
+                override suspend fun beforeChunk(start: UInt, len: UInt) = callback.beforeChunk(start.toInt(), len.toInt())
+                override suspend fun afterChunk(start: UInt, len: UInt, retry: List<UInt>) =
+                    callback.afterChunk(start.toInt(), len.toInt(), retry.map(UInt::toInt))
             }
         }
-        return RustImportJob(session.startImport(batches.map { it.toDto() }, checkpoint), batches.flatMap { it.items })
+        return RustImportJob(session.startImport(batches.map { it.toDto() }, nativeCheckpoint), batches.flatMap { it.items })
     }
 
     override suspend fun moveToQueue(taskId: String, queueId: String) =

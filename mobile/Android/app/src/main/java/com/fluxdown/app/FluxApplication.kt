@@ -504,7 +504,7 @@ private class UnavailableSession(private val error: HostException) : HostSession
     override suspend fun changeUrl(taskId: String, url: String): Unit = throw error
     override suspend fun rescan(): Unit = throw error
 
-    override fun startImport(batches: List<ImportBatch>, beforeChunk: (suspend (Int, Int) -> Unit)?): ImportJob {
+    override fun startImport(batches: List<ImportBatch>, checkpoint: com.fluxdown.core.host.ImportCheckpoint?): ImportJob {
         val total = batches.sumOf { it.items.size }
         return object : ImportJob {
             // 没有连接：整批失败（原因即会话不可用的原因），不产生进度；条目全部留给重试。

@@ -21,6 +21,7 @@ import com.fluxdown.app.feature.newtask.DispatchSummary
 import com.fluxdown.app.feature.newtask.NewDownloadDraft
 import com.fluxdown.app.feature.newtask.UrlEntry
 import com.fluxdown.app.feature.newtask.toText
+import com.fluxdown.core.host.CreateTaskRequest
 import com.fluxdown.core.host.ImportItem
 import java.io.File
 import java.io.IOException
@@ -41,6 +42,7 @@ internal sealed interface CaptureStage {
         /** The target is a chosen transport, or null for a chosen current host, rather than a suggestion. */
         val destinationConfirmed: Boolean = false,
         val remoteSaveDir: String? = null,
+        val localOptions: CreateTaskRequest? = null,
     ) : CaptureStage
 }
 
@@ -113,6 +115,7 @@ internal class ExternalConfirmationSession(
         seed = route,
         onWriteStarted = ::stageSubmission,
         onLocalChunkStarted = ::stageLocalChunk,
+        onLocalChunkFinished = ::finishLocalChunk,
         onLocalWriteFinished = ::finishLocalSubmission,
         onDispatchAttempt = ::recordDispatchAttempt,
     )
@@ -122,8 +125,10 @@ internal class ExternalConfirmationSession(
         targetId: String?,
         destinationConfirmed: Boolean,
         remoteSaveDir: String?,
+        localRequests: List<CreateTaskRequest>,
     ) {
         val originals = shown.entries.associate { (capture, url) -> url to capture }
+        val requestsByUrl = localRequests.associateBy { it.url }
         queue.update { pending ->
             val index = pending.indexOfFirst(shown::containsKey)
             pending.removeAll(shown.keys)
@@ -144,6 +149,9 @@ internal class ExternalConfirmationSession(
                     targetId = targetId,
                     destinationConfirmed = destinationConfirmed,
                     remoteSaveDir = remoteSaveDir,
+                    localOptions = requestsByUrl[entry.url]?.copy(
+                        url = "", fileName = "", checksum = "", startPaused = false,
+                    ),
                 )
                 shown[capture] = entry.url
                 submitted[entry.url] = capture
@@ -158,6 +166,21 @@ internal class ExternalConfirmationSession(
             for (item in items) {
                 val capture = submitted.getValue(item.url)
                 capture.stage = CaptureStage.ConfirmedWrite(capture.stage as CaptureStage.Confirm, remote = false)
+            }
+        }
+    }
+
+    private fun finishLocalChunk(items: List<ImportItem>, retry: Set<String>) {
+        queue.update { pending ->
+            for (item in items) {
+                val capture = submitted.getValue(item.url)
+                if (item.url in retry) {
+                    capture.stage = (capture.stage as CaptureStage.ConfirmedWrite).previous
+                } else {
+                    submitted.remove(item.url)
+                    shown.remove(capture)
+                    pending.remove(capture)
+                }
             }
         }
     }
@@ -267,6 +290,7 @@ internal class ExternalCaptureWork(application: Application) : AndroidViewModel(
                 entry.getString("unwritableDir"), entry.getBoolean("chooseTarget"),
                 entry.getBoolean("destinationConfirmed"),
                 entry.getString("remoteSaveDir"),
+                entry.getBundle("localOptions")?.toLocalOptions(),
             ) else CaptureStage.Queued
             queue.add(ExternalCapture(intent, source, stage))
         }
@@ -308,6 +332,7 @@ internal class ExternalCaptureWork(application: Application) : AndroidViewModel(
                         entry.putBoolean("chooseTarget", stage.requiresTargetChoice)
                         entry.putBoolean("destinationConfirmed", stage.destinationConfirmed)
                         entry.putString("remoteSaveDir", stage.remoteSaveDir)
+                        stage.localOptions?.let { entry.putBundle("localOptions", it.toSnapshot()) }
                     }
                     captures.add(entry)
                 }
@@ -347,3 +372,36 @@ internal class ExternalCaptureWork(application: Application) : AndroidViewModel(
         const val SNAPSHOT_KEY = "externalCaptureSnapshot"
     }
 }
+
+private fun CreateTaskRequest.toSnapshot() = Bundle().apply {
+    putString("saveDir", saveDir)
+    putString("offeredSaveDir", offeredSaveDir)
+    putString("queueId", queueId)
+    putInt("segments", segments)
+    putString("cookies", cookies)
+    putString("referrer", referrer)
+    putString("userAgent", userAgent)
+    putString("proxyUrl", proxyUrl)
+    putBoolean("ignoreTlsErrors", ignoreTlsErrors)
+    putBundle("headers", Bundle().apply { for ((name, value) in headers) putString(name, value) })
+    putString("httpUser", httpUser)
+    putString("httpPassword", httpPassword)
+    putBoolean("saveSiteAuth", saveSiteAuth)
+}
+
+private fun Bundle.toLocalOptions() = CreateTaskRequest(
+    url = "",
+    saveDir = getString("saveDir").orEmpty(),
+    offeredSaveDir = getString("offeredSaveDir"),
+    queueId = getString("queueId").orEmpty(),
+    segments = getInt("segments"),
+    cookies = getString("cookies").orEmpty(),
+    referrer = getString("referrer").orEmpty(),
+    userAgent = getString("userAgent").orEmpty(),
+    proxyUrl = getString("proxyUrl").orEmpty(),
+    ignoreTlsErrors = getBoolean("ignoreTlsErrors"),
+    headers = getBundle("headers")?.let { headers -> headers.keySet().associateWith { headers.getString(it).orEmpty() } }.orEmpty(),
+    httpUser = getString("httpUser").orEmpty(),
+    httpPassword = getString("httpPassword").orEmpty(),
+    saveSiteAuth = getBoolean("saveSiteAuth"),
+)

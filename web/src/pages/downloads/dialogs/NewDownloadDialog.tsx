@@ -49,7 +49,7 @@ import {
   saveDirChoices,
 } from '../../../lib/saveDirHistory'
 import { accountErrorKey } from '../../settings/sections/account/errorText'
-import { buildRemoteTargets, captureAllowsRemote, captureDispatchVia, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, findUnavailableCapture, isDispatchDeliveryUncertain, LOCAL_TARGET, linkDispatchParams, localCaptureSaveDir, pathExample, reconcileCaptureBindings, remoteDispatchParams, resolveDraftDownloadTarget } from './target'
+import { buildRemoteTargets, captureAllowsRemote, captureDispatchVia, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, findUnavailableCapture, isDispatchDeliveryUncertain, LOCAL_TARGET, linkDispatchParams, localCaptureSaveDir, pathExample, reconcileCaptureBindings, remoteDispatchParams, remoteTargetOptionValue, resolveDraftDownloadTarget } from './target'
 import type { RemoteTarget } from './target'
 import { queueLabel } from './utils'
 
@@ -157,8 +157,8 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
 
   const parsed = useMemo(() => parseManualInput(text, literalUrls, captures), [text, literalUrls, captures])
   const entries = parsed.entries
-  const { inferredTarget, targetValue, target, remoteSelected, targetUnavailable, needsTargetOverride, pickerValue } =
-    resolveDraftDownloadTarget(chosenTarget, captures, entries, remoteTargets)
+  const draftTarget = resolveDraftDownloadTarget(chosenTarget, captures, entries, remoteTargets)
+  const { inferredTarget, targetValue, target, remoteSelected, targetUnavailable, needsTargetOverride, pickerValue, routingTargetWarning } = draftTarget
   const targetLabel = (item: RemoteTarget) =>
     `${item.name} · ${item.kind === 'link' ? `${t('deviceLocalTag')} · ` : ''}${t(item.online === null ? 'devicePresenceUnknown' : item.online ? 'deviceOnline' : 'deviceOffline')}`
 
@@ -209,10 +209,6 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const busy = phase !== 'idle' || busyFiles
   const remoteDirCheck = target ? checkRemoteSaveDir(remoteSaveDir, target.pathStyle) : 'ok'
   const unavailableCapture = findUnavailableCapture(captures, pendingCaptures, entries)
-  const routingBlocked = needsTargetOverride || targetUnavailable || Boolean(inferredTarget && target && entries.some((entry) => {
-    const capture = captures.find((item) => item.url === entry.url)
-    return !capture || !captureAllowsRemote(capture, target, remoteTargets)
-  }))
   const remoteContextBlocked = Boolean(target && captures.some((capture) =>
     entries.some((entry) => entry.url === capture.url) && !captureAllowsRemote(capture, target, remoteTargets, targetEdited)))
   const hasRoutedCapture = captures.some((capture) =>
@@ -221,7 +217,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     (cookie.trim() || referrer.trim() || userAgent.trim() || httpUser || httpPassword ||
       saveSiteAuth || ignoreTls || checksum.trim() || proxyChoice !== 'follow' ||
       headers.some((row) => row.key.trim()) || entries.some((entry) => entry.checksum)))
-  const canSubmit = !unavailableCapture && !routedFormContext && !routingBlocked && !remoteContextBlocked && !busy && !parsed.rangeLimitExceeded && count > 0 && (target ? remoteDirCheck === 'ok' : saveDir.trim() !== '')
+  const canSubmit = !unavailableCapture && !routedFormContext && !routingTargetWarning && !remoteContextBlocked && !busy && !parsed.rangeLimitExceeded && count > 0 && (target ? remoteDirCheck === 'ok' : saveDir.trim() !== '')
 
   const firstEntry = entries[0]
   const captureFileName = firstEntry ? captures.find((capture) => capture.url === firstEntry.url)?.fileName.trim() ?? '' : ''
@@ -960,10 +956,10 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         }
       >
         <Form onSubmit={() => void submit(false)} className="pb-2">
-          {routingBlocked || remoteContextBlocked || routedFormContext ? (
-            <p role="status" className="text-sm text-amber-600">
-              {t(remoteContextBlocked || routedFormContext ? 'captureRoutingContextRequired' : 'captureRoutingTargetUnavailable')}
-            </p>
+          {remoteContextBlocked || routedFormContext ? (
+            <p role="status" className="text-sm text-amber-600">{t('captureRoutingContextRequired')}</p>
+          ) : routingTargetWarning ? (
+            <p role="status" className="text-sm text-amber-600">{t(routingTargetWarning)}</p>
           ) : null}
           {!busy && unavailableCapture ? (
             <p role="status" className="break-all text-sm text-amber-600">
@@ -1065,7 +1061,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                   ...(targetUnavailable ? [{ value: targetValue, label: t('captureRoutingTargetUnavailable'), disabled: true }] : []),
                   { value: LOCAL_TARGET, label: t('webDownloadToServer') },
                   ...remoteTargets.map((item) => ({
-                    value: item.value,
+                    value: remoteTargetOptionValue(item, draftTarget),
                     label: targetLabel(item),
                   })),
                 ]}

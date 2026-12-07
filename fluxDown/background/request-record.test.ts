@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { carryAcrossRedirect, recordCapturedRequest } from "./request-record";
-import type { CapturedBody, RequestRecordCache } from "./request-record";
+import { RequestRecordCache } from "./request-record";
+import type { CapturedBody } from "./request-record";
 
 const FORM = "https://site.example/download";
 const CDN = "https://cdn.example/file.rar?token=1";
@@ -8,8 +8,8 @@ const BODY: CapturedBody = { kind: "formData", fields: { id: ["42"] } };
 const ID = "request-1";
 
 function postedForm(): RequestRecordCache {
-  const cache: RequestRecordCache = new Map();
-  recordCapturedRequest(cache, ID, FORM, "POST", BODY, 1);
+  const cache = new RequestRecordCache();
+  cache.record(ID, FORM, "POST", BODY, 1);
   return cache;
 }
 
@@ -17,44 +17,52 @@ describe("request record across redirects", () => {
   for (const status of [301, 302, 303]) {
     test(`${status} turns the follow-up into GET: target carries no POST`, () => {
       const cache = postedForm();
-      carryAcrossRedirect(cache, ID, FORM, CDN, status, 2);
-      expect(cache.has(CDN)).toBe(false);
+      cache.redirect(ID, FORM, CDN, "POST", status, 2);
+      expect(cache.getForDownload(CDN)).toBeUndefined();
     });
   }
 
   for (const status of [307, 308]) {
     test(`${status} preserves method and body on the target`, () => {
       const cache = postedForm();
-      carryAcrossRedirect(cache, ID, FORM, CDN, status, 2);
+      cache.redirect(ID, FORM, CDN, "POST", status, 2);
       // 下一跳浏览器不再给出 requestBody 时沿用带过来的体。
-      recordCapturedRequest(cache, ID, CDN, "POST", undefined, 3);
-      expect(cache.get(CDN)).toMatchObject({ method: "POST", body: BODY });
+      cache.record(ID, CDN, "POST", undefined, 3);
+      expect(cache.getForDownload(CDN)).toMatchObject({ method: "POST", body: BODY });
     });
   }
 
-  test("a distinct POST without a body does not inherit the last POST to the same URL", () => {
+  test("two overlapping POSTs keep their own bodies across the same 307/308 targets", () => {
+    const secondBody: CapturedBody = { kind: "formData", fields: { id: ["99"] } };
     const cache = postedForm();
-    recordCapturedRequest(cache, "request-2", FORM, "POST", undefined, 2);
-    expect(cache.get(FORM)?.body).toBeUndefined();
+    cache.record("request-2", FORM, "POST", secondBody, 2);
+    cache.redirect(ID, FORM, CDN, "POST", 307, 3);
+    cache.redirect("request-2", FORM, CDN, "POST", 308, 4);
+    cache.record("request-2", CDN, "POST", undefined, 5);
+    cache.record(ID, CDN, "POST", undefined, 6);
+    expect(cache.getForRequest(CDN, ID)?.body).toEqual(BODY);
+    expect(cache.getForRequest(CDN, "request-2")?.body).toEqual(secondBody);
+    expect(cache.getForDownload(CDN)).toBeNull();
   });
 
   test("a new request to the redirect target does not inherit its pending body", () => {
     const cache = postedForm();
-    carryAcrossRedirect(cache, ID, FORM, CDN, 307, 2);
-    recordCapturedRequest(cache, "request-2", CDN, "POST", undefined, 3);
-    expect(cache.get(CDN)?.body).toBeUndefined();
+    cache.redirect(ID, FORM, CDN, "POST", 307, 2);
+    cache.record("request-2", CDN, "POST", undefined, 3);
+    expect(cache.getForRequest(CDN, "request-2")?.body).toBeUndefined();
   });
 
-  test("a redirect for another request does not copy the last POST from the same URL", () => {
+  test("an observed 307 with no captured source leaves the target unsafe instead of borrowing another body", () => {
     const cache = postedForm();
-    carryAcrossRedirect(cache, "request-2", FORM, CDN, 307, 2);
-    expect(cache.has(CDN)).toBe(false);
+    cache.redirect("request-2", FORM, CDN, "POST", 307, 2);
+    cache.record("request-2", CDN, "POST", undefined, 3);
+    expect(cache.getForDownload(CDN)?.body).toBeNull();
   });
 
   test("a reported but unrepresentable redirect body overrides an earlier captured body", () => {
     const cache = postedForm();
-    carryAcrossRedirect(cache, ID, FORM, CDN, 308, 2);
-    recordCapturedRequest(cache, ID, CDN, "POST", null, 3);
-    expect(cache.get(CDN)?.body).toBeNull();
+    cache.redirect(ID, FORM, CDN, "POST", 308, 2);
+    cache.record(ID, CDN, "POST", null, 3);
+    expect(cache.getForDownload(CDN)?.body).toBeNull();
   });
 });

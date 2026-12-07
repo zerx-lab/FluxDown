@@ -314,6 +314,31 @@ struct NewDownloadFilenameTests {
 
 @MainActor
 struct NewDownloadRequestContextTests {
+    @Test func dedicatedHeaderEditsOverrideCapturedHeadersWithoutMaskingCustomRows() throws {
+        let link = "https://example.com/file.zip"
+        let url = try #require(URL(string: link))
+        var capture = try #require(ExternalCapture(url))
+        capture.headers = ["cOoKiE": "captured=1", "REFERER": "https://captured.example",
+                           "user-agent": "captured-agent", "X-Keep": "value"]
+        let form = NewDownloadForm(prefill: link, state: HostState(), capture: capture)
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first?.headers == capture.headers)
+
+        form.advanced.cookie = "edited=1"
+        form.advanced.referrer = "https://edited.example"
+        form.advanced.userAgent = "edited-agent"
+        let edited = try #require(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first)
+        #expect(edited.headers == ["X-Keep": "value"])
+        #expect(edited.cookies == "edited=1")
+        #expect(edited.referrer == "https://edited.example")
+        #expect(edited.userAgent == "edited-agent")
+
+        form.advanced.addHeader()
+        form.advanced.headers[0].key = "Cookie"
+        form.advanced.headers[0].value = "custom=1"
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first?.headers
+                == ["Cookie": "custom=1", "X-Keep": "value"])
+    }
+
     @Test func aBatchWithAnyPerLinkChecksumCannotBeDispatchedRemotely() {
         let form = NewDownloadForm(prefill: """
         https://example.com/first.zip

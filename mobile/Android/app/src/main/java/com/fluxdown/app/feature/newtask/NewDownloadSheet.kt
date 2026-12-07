@@ -63,6 +63,7 @@ import com.fluxdown.app.ui.rememberTaskInfoExport
 import com.fluxdown.app.ui.rememberLocalDirectoryPicker
 import com.fluxdown.app.ui.tileIcon
 import com.fluxdown.core.host.HostSession
+import com.fluxdown.core.host.CreateTaskRequest
 import com.fluxdown.core.host.ImportItem
 import com.fluxdown.core.host.ImportRules
 import com.fluxdown.core.host.groupImportBatches
@@ -130,8 +131,12 @@ internal data class NewDownloadCompletion(val write: NewDownloadWrite, val canRe
 /** Retained only for external confirmations; RPC completion never calls an Activity's sheet callbacks. */
 internal class NewDownloadDraft(
     private val seed: SheetRoute.NewDownload? = null,
-    private val onWriteStarted: ((List<UrlEntry>, targetId: String?, destinationConfirmed: Boolean, remoteSaveDir: String?) -> Unit)? = null,
+    private val onWriteStarted: ((
+        entries: List<UrlEntry>, targetId: String?, destinationConfirmed: Boolean, remoteSaveDir: String?,
+        localRequests: List<CreateTaskRequest>,
+    ) -> Unit)? = null,
     val onLocalChunkStarted: ((List<ImportItem>) -> Unit)? = null,
+    val onLocalChunkFinished: ((List<ImportItem>, Set<String>) -> Unit)? = null,
     private val onLocalWriteFinished: ((Set<String>) -> Unit)? = null,
     val onDispatchAttempt: ((UrlEntry, DispatchAttempt) -> Unit)? = null,
 ) {
@@ -150,6 +155,7 @@ internal class NewDownloadDraft(
             destinationConfirmed = first.destinationConfirmed,
         )
         first.remoteSaveDir?.let { form.remoteSaveDir = it }
+        first.localOptions?.let(form::restoreLocalOptions)
         pending.forEach { form.append(it) }
         pending.clear()
         initialized = hostId to form
@@ -169,6 +175,7 @@ internal class NewDownloadDraft(
         scope: CoroutineScope,
         target: DispatchTarget? = null,
         remoteSaveDir: String? = null,
+        localRequests: List<CreateTaskRequest> = emptyList(),
         send: suspend () -> NewDownloadWrite,
     ) {
         val form = checkNotNull(initialized).second
@@ -176,7 +183,10 @@ internal class NewDownloadDraft(
         form.submitting = true
         val submittedEntries = if (retainsWrites) form.entries else emptyList()
         onWriteStarted?.let { started ->
-            started(form.checkpointEntries(local = target == null), form.confirmSubmissionTarget(target), form.destinationConfirmed, remoteSaveDir)
+            started(
+                form.checkpointEntries(local = target == null), form.confirmSubmissionTarget(target),
+                form.destinationConfirmed, remoteSaveDir, localRequests,
+            )
         }
         scope.launch {
             val write = send()
@@ -401,9 +411,10 @@ private fun NewDownloadSheetImpl(
             return
         }
         // 外部确认保留在 Sheet 中，并在发送每一块之前记录在途条目。
-        draft.write(container.appScope) {
+        draft.write(container.appScope, localRequests = requests) {
             val summary = container.imports.start(
-                session, batches, startPaused, notify = false, beforeChunk = draft.onLocalChunkStarted,
+                session, batches, startPaused, notify = false,
+                beforeChunk = draft.onLocalChunkStarted, afterChunk = draft.onLocalChunkFinished,
             ).await()
             NewDownloadWrite.Local(summary, session, startPaused)
         }

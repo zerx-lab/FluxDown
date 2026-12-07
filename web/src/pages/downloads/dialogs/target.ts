@@ -138,6 +138,11 @@ export function resolveDownloadTarget(value: string, targets: readonly RemoteTar
   return { target, remoteSelected, targetUnavailable: remoteSelected && !target }
 }
 
+/** Confirming a merged row must not replace the current paired alias with its cloud ID. */
+export function remoteTargetOptionValue(item: RemoteTarget, current: { target: RemoteTarget | null; targetValue: string }): string {
+  return item === current.target ? current.targetValue : item.value
+}
+
 export function resolveDraftDownloadTarget(
   chosenTarget: string | undefined,
   captures: readonly PendingCaptureDto[],
@@ -150,10 +155,13 @@ export function resolveDraftDownloadTarget(
   const needsTargetOverride = needsCaptureTargetOverride(chosenTarget, captures, entries)
   // Display the suggestion as a placeholder, not a selected option: Radix only
   // reports changed selections, including when the user confirms the suggestion.
-  const pickerValue = needsTargetOverride || inferredTarget !== undefined
-    ? ''
-    : resolved.target?.value ?? targetValue
-  return { ...resolved, inferredTarget, targetValue, needsTargetOverride, pickerValue }
+  const pickerValue = needsTargetOverride || inferredTarget !== undefined ? '' : targetValue
+  const routingTargetWarning = needsTargetOverride || resolved.targetUnavailable
+    ? 'captureRoutingTargetUnavailable'
+    : inferredTarget !== undefined && entries.some((entry) => !captures.some((capture) => capture.url === entry.url))
+      ? 'captureRoutingConfirmTarget'
+      : undefined
+  return { ...resolved, inferredTarget, targetValue, needsTargetOverride, pickerValue, routingTargetWarning }
 }
 
 /** A pending snapshot is not the source of the draft's URL-to-transaction bindings. */

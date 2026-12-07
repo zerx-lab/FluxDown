@@ -3200,7 +3200,10 @@ fn rejected_request(request: RpcRequest) -> RpcResponse {
     let mut data = RpcErrorData::new(ApplicationErrorCode::Unavailable, true);
     if matches!(
         request.method.as_str(),
-        method::DAEMON_TASK_CREATE_MANY | method::AGENT_LINK_DISPATCH | method::AGENT_REMOTE_DISPATCH
+        method::DAEMON_TASK_CREATE_MANY
+            | method::AGENT_LINK_DISPATCH
+            | method::AGENT_REMOTE_DISPATCH
+            | method::AGENT_CAPTURE_RESOLVE
     ) {
         data = data.with_reason(ErrorReason::DispatchNotDelivered);
     }
@@ -5141,12 +5144,13 @@ mod tests {
         let (cloud, cloud_queue) = mpsc::channel(1);
         let (slow, slow_queue) = mpsc::channel(1);
         let (daemon, queue) = mpsc::channel(1);
+        let (local, local_queue) = mpsc::channel(1);
         let (other, _unused) = mpsc::channel(1);
         let lanes = super::RequestLanes {
             cloud,
             daemon,
             daemon_slow: other.clone(),
-            local: other.clone(),
+            local,
             icon: other.clone(),
             slow,
             repair: other,
@@ -5157,6 +5161,7 @@ mod tests {
             method::DAEMON_TASK_CREATE_MANY,
             method::AGENT_LINK_DISPATCH,
             method::AGENT_REMOTE_DISPATCH,
+            method::AGENT_CAPTURE_RESOLVE,
         ];
         for name in dispatches {
             assert!(lanes.submit(request(1, name)).is_none());
@@ -5179,7 +5184,7 @@ mod tests {
         }
         rejection(3, method::DAEMON_TASK_PAUSE, None);
 
-        drop((queue, slow_queue, cloud_queue));
+        drop((queue, slow_queue, cloud_queue, local_queue));
         for name in dispatches {
             rejection(4, name, Some(ErrorReason::DispatchNotDelivered));
         }

@@ -183,12 +183,15 @@ pub(crate) trait ChunkSender: Send + Sync {
     ) -> Result<DaemonCreateTasksResult, FluxError>;
 }
 
-/// Persists a chunk's in-flight status before the transport can send it.
+/// Persists a chunk's in-flight status and its definitive rejections.
 #[uniffi::export(with_foreign)]
 #[async_trait::async_trait]
 pub trait ImportCheckpoint: Send + Sync {
     /// `start` indexes the concatenated batch items, just like the summary.
     async fn before_chunk(&self, start: u32, len: u32);
+    /// `retry` contains absolute indices of rows known not to have been written.
+    /// This callback completes before another chunk is started.
+    async fn after_chunk(&self, start: u32, len: u32, retry: Vec<u32>);
 }
 
 /// 转成线协议的一组：`common` 的 `url` / `fileName` / `checksum` 必须为空。
@@ -474,6 +477,8 @@ pub(crate) async fn run_import<S: ChunkSender + ?Sized>(
                 progress(ImportProgressDto { retry, ..base });
             })
             .await;
+            let unfinished_before = run.unfinished.len();
+            let uncertain_before = run.uncertain.len();
             let stop = match end {
                 ChunkEnd::Settled(Ok(result), _) => {
                     run.record_outcomes(start, chunk_len, result);
@@ -506,6 +511,15 @@ pub(crate) async fn run_import<S: ChunkSender + ?Sized>(
                     true
                 }
             };
+            if let Some(checkpoint) = checkpoint {
+                let uncertain = &run.uncertain[uncertain_before..];
+                let retry = run.unfinished[unfinished_before..]
+                    .iter()
+                    .copied()
+                    .filter(|index| uncertain.binary_search(index).is_err())
+                    .collect();
+                checkpoint.after_chunk(count(start), count(chunk_len), retry).await;
+            }
             progress(ImportProgressDto {
                 total: count(total),
                 done: count(run.done()),
@@ -1093,6 +1107,13 @@ mod tests {
                 self.pending.send((start, len)).unwrap();
                 self.release.acquire().await.unwrap().forget();
             }
+
+            async fn after_chunk(&self, start: u32, len: u32, retry: Vec<u32>) {
+                assert_eq!((start, len), (0, count(CREATE_CHUNK_SIZE)));
+                assert_eq!(retry, [1]);
+                self.pending.send((start, len)).unwrap();
+                self.release.acquire().await.unwrap().forget();
+            }
         }
 
         let (pending, mut requests) = tokio::sync::mpsc::unbounded_channel();
@@ -1100,7 +1121,28 @@ mod tests {
             pending,
             release: tokio::sync::Semaphore::new(0),
         });
-        let fake = Arc::new(Fake::new(Vec::new(), &CancellationToken::new()));
+        let outcomes = (0..CREATE_CHUNK_SIZE - 1)
+            .map(|index| {
+                if index == 1 {
+                    CreateTaskOutcome {
+                        task_id: None,
+                        error: Some(RpcErrorData::new(
+                            ApplicationErrorCode::InvalidArgument,
+                            false,
+                        )),
+                    }
+                } else {
+                    CreateTaskOutcome {
+                        task_id: Some(format!("t{index}")),
+                        error: None,
+                    }
+                }
+            })
+            .collect();
+        let fake = Arc::new(Fake::new(
+            vec![Reply::Items(outcomes)],
+            &CancellationToken::new(),
+        ));
         let items = (0..CREATE_CHUNK_SIZE + 1)
             .map(|index| ImportItemDto {
                 url: format!("https://x/{index}"),
@@ -1129,6 +1171,14 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), requests.recv())
                 .await
                 .unwrap(),
+            Some((0, count(CREATE_CHUNK_SIZE)))
+        );
+        assert_eq!(fake.calls().len(), 1);
+        checkpoint.release.add_permits(1);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), requests.recv())
+                .await
+                .unwrap(),
             Some((count(CREATE_CHUNK_SIZE), 1))
         );
         handle.cancel();
@@ -1141,9 +1191,12 @@ mod tests {
         };
         assert_eq!(fake.calls().len(), 1);
         assert!(summary.cancelled);
-        assert_eq!(summary.succeeded, count(CREATE_CHUNK_SIZE));
-        assert_eq!(summary.unfinished, [count(CREATE_CHUNK_SIZE)]);
-        assert!(summary.uncertain.is_empty());
+        assert_eq!(summary.succeeded, count(CREATE_CHUNK_SIZE - 2));
+        assert_eq!(
+            summary.unfinished,
+            [1, count(CREATE_CHUNK_SIZE - 1), count(CREATE_CHUNK_SIZE)]
+        );
+        assert_eq!(summary.uncertain, [count(CREATE_CHUNK_SIZE - 1)]);
     }
 
     #[tokio::test(start_paused = true)]

@@ -237,7 +237,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
 
   // A newer request may have replaced the record while the browser was canceling.
   const { capturedRequest } = input;
-  if (capturedRequest && requestRecordCache.get(url) === capturedRequest) requestRecordCache.delete(url);
+  if (capturedRequest) requestRecordCache.delete(capturedRequest);
 
   // 策略 1：优先使用终点的请求头；未命中时由缓存层限制跨源回退。
   const authFromCache = extractAuthFromCache(url, originalUrl);
@@ -334,7 +334,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   if (notifyOk) {
     notify(t("notify.sendFailed"), describeSendError(response.message));
   }
-  const rejected = !protocolLaunchFailed && !isUnreachableFailure(response);
+  const rejected = !protocolLaunchFailed && !response.deliveryNotSent && !isUnreachableFailure(response);
   if (input.origin === "magnet") {
     if (!rejected && !protocolLaunchFailed) await refreshAutomaticRoute();
   } else {
@@ -491,8 +491,8 @@ async function restoreFailedSend(outcome: SendOutcome, failed: FailedSend): Prom
     return;
   }
 
-  // An unreachable result without deliveryUncertain means the handoff was not
-  // sent (e.g. the host did not launch or the relay did not open the App pipe).
+  // Delivery uncertainty is handled before recovery. An unreachable result
+  // or a structured native non-delivery receipt is not a business rejection.
   if (!protocolLaunchFailed && !(await refreshAutomaticRoute()) && claimAppDownNotice()) {
     notify(t("notify.appUnavailable"), t("notify.appUnavailableDetail"));
   }
