@@ -1,9 +1,8 @@
 /**
  * 自动拦截发送的短窗去重（#1048）。
  *
- * 部分 Chromium 分支对一次点击会产生两个 download item（第二个是无 Referer 的 `Sec-Fetch-Dest: empty`
- * 重发），按 download id 的互斥拦不住，于是同一 URL 被投递两次：第二个任务只剩默认 UA，
- * 对需要来源页鉴权的站点会下到错误页。
+ * Chromium 分支可能为同一网络事务产生多个 download item；以网络请求 ID 区分独立事务。
+ * 未捕获网络事务的自动发送仍按 URL 去重。
  *
  * 同一 key 在「发送进行中」或「成功 / 投递不确定后的窗口期内」再次发送，直接复用第一次的结果。
  * 明确失败的结果不缓存，后续发送可以重试。
@@ -66,11 +65,7 @@ export function createSendDeduper<T extends DedupeOutcome>(
   };
 }
 
-/** Distinct bodies or request headers can produce distinct downloads at the same endpoint. */
-export function interceptDedupeKey(url: string, record?: {
-  method?: string;
-  body?: unknown;
-  sentHeaders?: { headers: Record<string, string> };
-}): string {
-  return JSON.stringify([record?.method ?? "GET", url, record?.body ?? null, record?.sentHeaders?.headers ?? null]);
+/** Separate network transactions can yield distinct downloads even with identical inputs. */
+export function interceptDedupeKey(url: string, record?: { requestId: string }): string {
+  return JSON.stringify([url, record?.requestId]);
 }

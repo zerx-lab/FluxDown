@@ -141,6 +141,20 @@ pub struct NewDownloadContext {
     pub offline_available: bool,
 }
 
+impl NewDownloadContext {
+    fn initial_target(&self) -> DispatchTarget {
+        if self
+            .targets
+            .iter()
+            .any(|entry| entry.matches_target(&self.target))
+        {
+            self.target.clone()
+        } else {
+            DispatchTarget::Local
+        }
+    }
+}
+
 /// 从 agent 快照投影「新建下载」环境（无主窗口时的外部捕获确认、菜单入口共用规则）。
 #[must_use]
 pub fn new_download_context_from_snapshot(snapshot: &AgentSnapshot) -> NewDownloadContext {
@@ -502,15 +516,7 @@ impl NewDownloadView {
         let rename = cx
             .new(|cx| InputState::new(window, cx).placeholder(strings.rename_placeholder.clone()));
         urls.update(cx, |input, cx| input.focus(window, cx));
-        let target = if context
-            .targets
-            .iter()
-            .any(|entry| entry.matches_target(&context.target))
-        {
-            context.target.clone()
-        } else {
-            DispatchTarget::Local
-        };
+        let target = context.initial_target();
         let remote_placeholder = context
             .targets
             .iter()
@@ -902,7 +908,18 @@ impl NewDownloadView {
             return;
         }
         let current = self.urls.read(cx).value();
-        if current.trim().is_empty()
+        let empty_draft = current.trim().is_empty();
+        let reset_destination = empty_draft && fresh.iter().any(routed_capture);
+        if reset_destination {
+            // A queued capture replacing a cleared draft needs its own destination.
+            self.target = self.context.initial_target();
+            self.inferred_capture_target = None;
+            self.target_edited = false;
+            self.offline = false;
+            self.remote_save_dir
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if empty_draft
             && !self.capture_directory_overridden()
             && let Some(save_dir) = fresh
                 .iter()
@@ -934,6 +951,9 @@ impl NewDownloadView {
             .update(cx, |input, cx| input.set_value(text, window, cx));
         self.captures.extend(fresh);
         self.refresh_entries(window, cx);
+        if reset_destination && self.inferred_capture_target.is_none() {
+            self.refresh_remote_placeholder(window, cx);
+        }
     }
 
     /// 宿主在窗口已打开时追加链接（如拖入链接文件）：原文逐字保留，已存在的 URL 跳过。

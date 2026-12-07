@@ -42,6 +42,11 @@ export class RequestRecordCache {
     return records.values().next().value;
   }
 
+  /** Retire this transaction without evicting another request at the same URL. */
+  claim(record: RequestRecord): boolean {
+    return this.delete(record);
+  }
+
   record(
     requestId: string,
     url: string,
@@ -84,11 +89,12 @@ export class RequestRecordCache {
     this.set({ requestId, url: toUrl, method, body, pendingRedirect: true, ts: now });
   }
 
-  private delete(record: RequestRecord): void {
-    if (this.byId.get(record.requestId) !== record) return;
+  private delete(record: RequestRecord): boolean {
+    if (this.byId.get(record.requestId) !== record) return false;
     this.byId.delete(record.requestId);
     const records = this.byUrl.get(record.url);
     if (records?.delete(record) && records.size === 0) this.byUrl.delete(record.url);
+    return true;
   }
 
   clear(): void {

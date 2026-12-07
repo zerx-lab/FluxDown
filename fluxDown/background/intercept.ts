@@ -20,7 +20,7 @@ import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { cancelBeforeFilenameResolution } from "@/utils/download-cancellation";
 import { browserOnlyReason, isReplayableUrl } from "@/utils/download-source";
-import type { NetworkEvidence, ServiceWorkerScopes } from "@/utils/download-source";
+import type { ServiceWorkerScopes } from "@/utils/download-source";
 import {
   dispositionNeedsPageCharset,
   extractCleanFilename,
@@ -35,7 +35,8 @@ import { hasActiveBypass, isAppKnownDown } from "./breaker";
 import { linkCapture } from "./link-capture";
 import { notify, sleep } from "./notify";
 import type { DispatchTarget } from "@/utils/download-dispatch";
-import { requestRecordCache, sawNetworkRequest } from "./request-cache";
+import { claimRequest, requestRecordCache } from "./request-cache";
+import type { RequestRecord } from "./request-record";
 import { canTakeOverDownload, fallbackAfterSendFailure, sendToFluxDown } from "./sender";
 import { getCachedProfiles, getCachedSettings, peekCachedProfiles, peekCachedSettings } from "./settings-cache";
 import { loadServiceWorkerScopes, peekServiceWorkerScopes } from "./sw-scopes";
@@ -174,16 +175,20 @@ function markSynthetic(url: string): void {
   setTimeout(() => syntheticResponses.delete(url), SYNTHETIC_TTL_MS);
 }
 
-function evidenceOf(url: string): NetworkEvidence {
-  if ((syntheticResponses.get(url) ?? 0) > Date.now()) return "synthetic";
-  return sawNetworkRequest(url) ? "network" : "none";
-}
-
-/** 下载只能由浏览器完成（本地 scheme / SW 合成）时返回 true 并记录原因。 */
-function isBrowserOnly(urls: readonly (string | undefined)[], scopes: ServiceWorkerScopes): boolean {
-  const reason = browserOnlyReason(urls, scopes, evidenceOf);
-  if (reason) console.log("[FluxDown] leaving download to the browser:", reason, urls);
-  return reason !== null;
+function claimDownloadRequest(originalUrl: string, url: string, scopes: ServiceWorkerScopes): RequestRecord | undefined {
+  const request = requestRecordCache.getForDownload(url);
+  if (!canTakeOverDownload(request)) return undefined;
+  const urls = [originalUrl, url];
+  // Only the matched final request proves network delivery for this download.
+  const reason = browserOnlyReason(urls, scopes, (candidate) => {
+    if ((syntheticResponses.get(candidate) ?? 0) > Date.now()) return "synthetic";
+    return candidate === url ? "network" : "none";
+  });
+  if (reason) {
+    console.log("[FluxDown] leaving download to the browser:", reason, urls);
+    return undefined;
+  }
+  return claimRequest(request) ? request : undefined;
 }
 
 // Firefox 不支持 onDeterminingFilename，兜底层是唯一拦截路径，
@@ -365,13 +370,12 @@ async function handleResponseCacheHit(
 
   // App 熔断期内跳过拦截，让浏览器原生下载，避免反复"发送失败→回退"弹窗。
   if (isAppKnownDown()) {
-    responseDownloadCache.delete(url);
+    if (responseDownloadCache.get(rc.url) === rc) responseDownloadCache.delete(rc.url);
     return;
   }
 
   // 优先使用 finalUrl（重定向后的真实 URL）
   const fallbackAUrl = (originalItem as any).finalUrl || url;
-  if (isBrowserOnly([url, fallbackAUrl], await loadServiceWorkerScopes())) return;
 
   const dispositionFilename = await resolveResponseDispositionFilename(rc);
   const itemInfo: DownloadItemInfo = {
@@ -392,6 +396,7 @@ async function handleResponseCacheHit(
   const intercept = shouldIntercept(itemInfo, settings, await getCachedProfiles());
   console.log("[FluxDown] Path A shouldIntercept:", intercept, itemInfo);
   if (!intercept) return;
+  const scopes = await loadServiceWorkerScopes();
   if (handledDownloads.has(downloadId)) return;
 
   // Bug R2-5 修复：用 try/finally 确保无论 executeFallbackIntercept 是否抛出，
@@ -399,13 +404,14 @@ async function handleResponseCacheHit(
   try {
     await executeFallbackIntercept(
       downloadId,
+      url,
       fallbackAUrl,
       originalItem.referrer,
       itemInfo,
+      scopes,
     );
   } finally {
-    responseDownloadCache.delete(url);
-    responseDownloadCache.delete(rc.url);
+    if (responseDownloadCache.get(rc.url) === rc) responseDownloadCache.delete(rc.url);
   }
 }
 
@@ -465,18 +471,20 @@ async function handleDownloadMetaHit(
     (freshItem as any).finalUrl ||
     (originalItem as any).finalUrl ||
     itemInfo.url;
-  if (isBrowserOnly([url, fallbackDownloadUrl], await loadServiceWorkerScopes())) return;
 
   const intercept = shouldIntercept(itemInfo, settings, await getCachedProfiles());
   console.log("[FluxDown] Path B shouldIntercept:", intercept, itemInfo);
   if (!intercept) return;
+  const scopes = await loadServiceWorkerScopes();
   if (handledDownloads.has(downloadId)) return;
 
   await executeFallbackIntercept(
     downloadId,
+    url,
     fallbackDownloadUrl,
     freshItem.referrer || originalItem.referrer,
     itemInfo,
+    scopes,
   );
 }
 
@@ -490,12 +498,14 @@ async function handleDownloadMetaHit(
  */
 async function executeFallbackIntercept(
   downloadId: number,
+  originalUrl: string,
   url: string,
   referrer: string | undefined,
   itemInfo: DownloadItemInfo,
+  scopes: ServiceWorkerScopes,
 ) {
-  const capturedRequest = requestRecordCache.getForDownload(url);
-  if (!canTakeOverDownload(capturedRequest)) {
+  const capturedRequest = claimDownloadRequest(originalUrl, url, scopes);
+  if (!capturedRequest) {
     handledDownloads.set(downloadId, "released");
     return;
   }
@@ -617,15 +627,9 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
   const interceptAfterCancellation = async (
     itemInfo: DownloadItemInfo,
     referrer: string | undefined,
+    capturedRequest: RequestRecord | undefined,
     manual?: { channel?: DispatchTarget },
   ) => {
-    // The menu's browser probe is a GET, not a cached navigation transaction.
-    const capturedRequest = manual ? undefined : requestRecordCache.getForDownload(downloadUrl);
-    if (!manual && !canTakeOverDownload(capturedRequest)) {
-      // Taking over would lose required request context; keep the actual download.
-      releaseToBrowser();
-      return;
-    }
     let cancellationSucceeded = false;
     let cleanFilename: string | undefined;
     try {
@@ -689,6 +693,20 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     }
   };
 
+  const interceptAutomatically = async (
+    itemInfo: DownloadItemInfo,
+    referrer: string | undefined,
+    scopes: ServiceWorkerScopes,
+  ) => {
+    const capturedRequest = claimDownloadRequest(url, downloadUrl, scopes);
+    if (!capturedRequest) {
+      // Taking over would lose required request context; keep the actual download.
+      releaseToBrowser();
+      return;
+    }
+    await interceptAfterCancellation(itemInfo, referrer, capturedRequest);
+  };
+
   const resolveWithLoadedSettings = async () => {
     try {
       // 冷启动：tab-state 快照恢复前页面 URL 为空
@@ -697,8 +715,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       if (
         !settings.enabled ||
         hasActiveBypass(url) ||
-        isAppKnownDown() ||
-        isBrowserOnly([url, downloadUrl], await loadServiceWorkerScopes())
+        isAppKnownDown()
       ) {
         releaseToBrowser();
         return;
@@ -720,7 +737,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         fileSize: itemInfo.fileSize,
         mode: settings.interceptMode,
       });
-      await interceptAfterCancellation(itemInfo, referrer);
+      await interceptAutomatically(itemInfo, referrer, await loadServiceWorkerScopes());
     } catch (error) {
       logError(
         "[FluxDown] failed while resolving interception settings:",
@@ -760,7 +777,8 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       filename: itemInfo.filename,
       fileSize: itemInfo.fileSize,
     });
-    void interceptAfterCancellation(itemInfo, linkClaim.request.referrer || undefined, {
+    // The menu's browser probe is a GET, not a cached navigation transaction.
+    void interceptAfterCancellation(itemInfo, linkClaim.request.referrer || undefined, undefined, {
       channel: linkClaim.request.channel,
     }).finally(() => downloadItemCache.delete(downloadItem.id));
     return true;
@@ -768,7 +786,8 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
 
   // The onCreated fallback already owns this item. Cancel first here as well,
   // otherwise suggest could launch Save As while that capture is in flight.
-  if (handledDownloads.get(downloadItem.id) === "fallback") {
+  const handled = handledDownloads.get(downloadItem.id);
+  if (handled === "fallback") {
     console.log(
       "[FluxDown] onDeterminingFilename: already handled by fallback, cancelling:",
       downloadItem.id,
@@ -782,6 +801,10 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       }
     });
     return true;
+  }
+  if (handled) {
+    resolveFilename();
+    return;
   }
 
   // One-time transit URLs must first execute their page script. Direct URLs and
@@ -813,8 +836,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     if (
       !cachedSettings.enabled ||
       hasActiveBypass(url) ||
-      isAppKnownDown() ||
-      isBrowserOnly([url, downloadUrl], cachedScopes)
+      isAppKnownDown()
     ) {
       releaseToBrowser();
       downloadItemCache.delete(downloadItem.id);
@@ -831,7 +853,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         fileSize: itemInfo.fileSize,
         mode: cachedSettings.interceptMode,
       });
-      void interceptAfterCancellation(itemInfo, referrer).finally(() => {
+      void interceptAutomatically(itemInfo, referrer, cachedScopes).finally(() => {
         downloadItemCache.delete(downloadItem.id);
       });
       return true;
@@ -1044,6 +1066,7 @@ const onDownloadHeadersBlocking = (
     console.log("[FluxDown] Firefox blocking: service-worker response, leaving to browser:", details.url);
     return undefined;
   }
+  if (!claimRequest(capturedRequest)) return undefined;
 
   // 命中：同步取消该请求（浏览器不创建下载项），异步发送到 FluxDown
   console.log("[FluxDown] Firefox blocking intercept (cancel at source):", {

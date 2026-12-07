@@ -102,7 +102,7 @@ mock.module("./tasks", () => ({ maybeArmTaskPollForChannel: () => {} }));
 
 // 必须先 mock 再加载被测模块（与 host-page-scripts.test.ts 同一约定），故此处动态导入。
 const { fallbackAfterSendFailure, sendToFluxDown } = await import("./sender");
-const { extractAuthFromCache, installRequestCache, requestHeaderCache, requestRecordCache } = await import("./request-cache");
+const { extractAuthFromCache, installRequestCache, requestHeaderCache, requestRecordCache, sawNetworkRequest } = await import("./request-cache");
 const { isAppKnownDown, markAppUp } = await import("./breaker");
 
 // 去重状态是模块级的（3s 窗口），每个用例用独立 URL 隔离。
@@ -378,6 +378,48 @@ test("Chromium binds a POST and its headers before cancellation, even when anoth
       { name: "Authorization", value: "Bearer first" },
     ],
   }]]);
+});
+
+test("Chromium cannot take over a service-worker download using a previous transfer's network evidence", async () => {
+  const onFilename = await listenForFilenames();
+  const { rememberServiceWorkerScope } = await import("./sw-scopes");
+  url = new URL(`/transfer-${seq}`, url).href;
+  rememberServiceWorkerScope(url);
+  const { onSendHeaders } = listenForRequests();
+  const observeRequest = (requestId: string) => onSendHeaders({
+    url, requestId, method: "GET", type: "main_frame",
+    tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0,
+    requestHeaders: [{ name: "Authorization", value: "Bearer session" }],
+  });
+
+  observeRequest("first");
+  const first = downloadItem(129310);
+  const synthetic = downloadItem(129311);
+  const suggestSynthetic = mock(() => {});
+  let oldNetworkEvidence: boolean | undefined;
+  cancel.mockImplementationOnce(async () => {
+    // The original cancel is still pending, and the worker has sent no new request.
+    oldNetworkEvidence = sawNetworkRequest(url);
+    onFilename(synthetic, suggestSynthetic);
+    observeRequest("second");
+  });
+  onFilename(first, () => {});
+  await Bun.sleep(0);
+
+  expect(oldNetworkEvidence).toBe(false);
+  expect(sawNetworkRequest(url)).toBe(true);
+  expect(suggestSynthetic).toHaveBeenCalledTimes(1);
+  expect(cancel.mock.calls).toEqual([[first.id]]);
+  expect(dispatched.map((request) => request.url)).toEqual([url]);
+
+  // A repeated callback for the old item cannot claim the newly observed request.
+  onFilename(first, () => {});
+  const second = downloadItem(129312);
+  onFilename(second, () => {});
+  await Bun.sleep(0);
+
+  expect(cancel.mock.calls).toEqual([[first.id], [second.id]]);
+  expect(dispatched.map((request) => request.headers?.Authorization)).toEqual(["Bearer session", "Bearer session"]);
 });
 
 test("an overlapping GET cannot replace the headers of a same-URL POST in Chromium", async () => {

@@ -611,36 +611,79 @@ mod tests {
     }
 
     #[test]
-    fn deferred_rule_capture_appears_when_manual_draft_is_cleared() {
-        with_download_view(|win| {
-            win.update(|view, window, cx| {
-                view.append_urls(vec!["https://example.com/manual.zip".into()], window, cx);
-                let mut waiting = capture(URL, "", 0);
-                waiting.suggested_target = Some("cloud:phone".into());
-                let pending = [waiting];
-                let handed = Default::default();
-                assert!(view.fresh_captures(&pending, &handed, cx).is_empty());
+    fn deferred_rule_capture_submits_to_its_own_destination_after_manual_draft_is_cleared() {
+        for offline in [false, true] {
+            let submissions = Rc::new(RefCell::new(Vec::new()));
+            let output = Rc::clone(&submissions);
+            with_download_submit(
+                Rc::new(move |submission, _, _| output.borrow_mut().push(submission)),
+                |win| {
+                    win.update(|view, window, cx| {
+                        view.set_targets(
+                            ["desktop", "phone"]
+                                .into_iter()
+                                .map(|id| DeviceEntry {
+                                    id: id.into(),
+                                    kind: DeviceKind::Cloud,
+                                    link_fingerprint: None,
+                                    link_online: None,
+                                    label: id.into(),
+                                    online: Some(true),
+                                    default_save_dir: None,
+                                    path_style: None,
+                                })
+                                .collect(),
+                            window,
+                            cx,
+                        );
+                        view.append_urls(vec!["https://example.com/manual.zip".into()], window, cx);
+                        view.set_target(DispatchTarget::Cloud("desktop".into()), window, cx);
+                        view.remote_save_dir.update(cx, |input, cx| {
+                            input.set_value("/desktop-only", window, cx)
+                        });
+                        if offline {
+                            view.on_offline_submit = Some(Rc::new(|_, _, _| {
+                                panic!("a routed capture must not inherit the offline destination")
+                            }));
+                            view.set_offline_available(true, window, cx);
+                            view.set_offline(true, window, cx);
+                        }
+                        let mut waiting = capture(URL, "", 0);
+                        waiting.suggested_target = Some("cloud:phone".into());
+                        let pending = [waiting];
+                        let handed = Default::default();
+                        assert!(view.fresh_captures(&pending, &handed, cx).is_empty());
 
-                cx.subscribe_in(
-                    &cx.entity(),
-                    window,
-                    move |view, _, _: &CaptureQueueWakeup, window, cx| {
-                        let fresh = view.fresh_captures(&pending, &handed, cx);
-                        view.add_captures(fresh, window, cx);
-                    },
-                )
-                .detach();
+                        cx.subscribe_in(
+                            &cx.entity(),
+                            window,
+                            move |view, _, _: &CaptureQueueWakeup, window, cx| {
+                                let fresh = view.fresh_captures(&pending, &handed, cx);
+                                view.add_captures(fresh, window, cx);
+                            },
+                        )
+                        .detach();
 
-                view.urls.update(cx, |input, cx| {
-                    input.set_value(" \n", window, cx);
-                    cx.emit(InputEvent::Change);
-                });
-            });
-            win.update(|view, _, _| {
-                assert_eq!(view.capture_for(URL).map(|item| item.transaction_id.as_str()), Some("t"));
-                assert_eq!(view.entries[0].url, URL);
-            });
-        });
+                        view.urls.update(cx, |input, cx| {
+                            input.set_value(" \n", window, cx);
+                            cx.emit(InputEvent::Change);
+                        });
+                    });
+                    win.update(|view, window, cx| view.submit(false, None, window, cx));
+                },
+            );
+            let submissions = submissions.borrow();
+            let [NewDownloadSubmission::Remote(submission)] = submissions.as_slice() else {
+                panic!("expected one routed remote submission after clearing the manual draft");
+            };
+            assert_eq!(submission.target, DispatchTarget::Cloud("phone".into()));
+            assert_eq!(submission.save_dir, None);
+            let [item] = submission.items.as_slice() else {
+                panic!("expected only the deferred capture to be submitted");
+            };
+            assert_eq!(item.url, URL);
+            assert_eq!(item.capture_route, Some(("t".into(), "cloud:phone".into())));
+        }
     }
 
     #[test]

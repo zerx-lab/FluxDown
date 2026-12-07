@@ -8,7 +8,7 @@ import type { Browser } from "wxt/browser";
 import type { DownloadRequest } from "@/utils/native-messaging";
 import { logWarn } from "@/utils/error-log";
 import { RequestRecordCache } from "./request-record";
-import type { CapturedBody, CapturedRequestHeaders } from "./request-record";
+import type { CapturedBody, CapturedRequestHeaders, RequestRecord } from "./request-record";
 
 // 请求头缓存（Cookie / Authorization）；兼作「该 URL 确有网络请求」的证据（见 sawNetworkRequest）。
 export const requestHeaderCache = new Map<string, CapturedRequestHeaders>();
@@ -127,6 +127,15 @@ function onSendHeadersHandler(
 export function sawNetworkRequest(url: string): boolean {
   const entry = requestHeaderCache.get(url);
   return entry !== undefined && !entry.navigationPreload;
+}
+
+/** Consume the request and its network evidence before cancellation can yield. */
+export function claimRequest(record: RequestRecord): boolean {
+  if (!requestRecordCache.claim(record)) return false;
+  if (requestHeaderCache.get(record.url) === record.sentHeaders) {
+    requestHeaderCache.delete(record.url);
+  }
+  return true;
 }
 
 // === 认证信息提取辅助 ===

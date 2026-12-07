@@ -188,8 +188,8 @@ const REJECT_NOTIFY_INTERVAL_MS = 30_000;
 let _lastRejectNotifyAt = 0;
 
 // ===== 自动拦截的短窗去重（#1048） =====
-// 一次点击在部分 Chromium 分支会产生两个 download item，按 id 互斥拦不住；
-// 同 method + URL + 请求体在发送/恢复中或送达后的短窗口内再次自动发送，复用第一次的结果。
+// 同一网络事务（或无事务的同一 URL）在发送/恢复中或送达后的短窗口内再次自动发送时，
+// 复用第一次的结果；同 URL 的独立网络请求不能共享发送回执。
 const INTERCEPT_DEDUPE_WINDOW_MS = 3000;
 const interceptDeduper = createSendDeduper<SendOutcome>(INTERCEPT_DEDUPE_WINDOW_MS);
 
