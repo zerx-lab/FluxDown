@@ -13,8 +13,7 @@ import { allowBypass, claimAppDownNotice, markAppDown, markAppUp, probeAppReacha
 import { notify } from "./notify";
 import type { SendResult } from "./protocol";
 import { extractAuthFromCache, requestHeaderCache, requestRecordCache, withBrowserUserAgent } from "./request-cache";
-import { lookupRequestRecord } from "./request-record";
-import type { CapturedBody } from "./request-record";
+import type { CapturedBody, RequestRecord } from "./request-record";
 import { getCachedProfiles, getCachedSettings } from "./settings-cache";
 import { incrementStat } from "./stats";
 import { maybeArmTaskPollForChannel } from "./tasks";
@@ -42,8 +41,10 @@ export interface SendInput {
   filename?: string;
   fileSize?: number;
   mimeType?: string;
-  /** 重定向前的 URL：用于回退查找 headers / 请求事务缓存。 */
+  /** 重定向前的 URL：用于回退查找 headers。 */
   originalUrl?: string;
+  /** Download URL's transaction, snapshotted before canceling the browser request. */
+  capturedRequest?: RequestRecord;
   storedCookies?: string;
   storedHeaders?: Record<string, string>;
   /** 离散音视频轨对的音频轨 URL；非空 = 视频轨 + 音频轨配对，引擎分别下载后 mux。 */
@@ -192,9 +193,7 @@ const interceptDeduper = createSendDeduper<SendOutcome>(INTERCEPT_DEDUPE_WINDOW_
 export function sendToFluxDown(input: SendInput): Promise<SendOutcome> {
   // 只对自动拦截去重：用户从菜单 / 弹窗 / 面板显式发起的发送，重复点击就是想要两份。
   if (input.origin !== "intercept" || input.channel) return deliverToFluxDown(input);
-  // 键必须在同步段（任何 await 之前）算出：deliverToFluxDown 之后会消费并清掉该 URL 的请求记录。
-  // 与 deliverToFluxDown 一致只认下载 URL 自身的记录，键才对应真正送出的 method / body。
-  const key = interceptDedupeKey(input.url, lookupRequestRecord(requestRecordCache, input.url));
+  const key = interceptDedupeKey(input.url, input.capturedRequest);
   const { promise, reused } = interceptDeduper.run(key, () => deliverToFluxDown(input));
   if (reused) {
     console.info(
@@ -236,10 +235,9 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   // App 冷启动 ~0.7-1s，下方 cookie/认证收集最多 ~500ms。先发 warmup 让两者并行。
   if (!protocolLaunchFailed && (!channel || channel === "local")) warmupNativeHost(automatic);
 
-  // === 提取认证信息（Cookie / Authorization 等） ===
-  // 只认终点的 method/body；307/308 已把回放记录移到终点，转 GET 的跳转不会继承正文。
-  const reqRecord = lookupRequestRecord(requestRecordCache, url);
-  if (reqRecord.method || reqRecord.body) requestRecordCache.delete(url);
+  // A newer request may have replaced the record while the browser was canceling.
+  const { capturedRequest } = input;
+  if (capturedRequest && requestRecordCache.get(url) === capturedRequest) requestRecordCache.delete(url);
 
   // 策略 1：优先使用终点的请求头；未命中时由缓存层限制跨源回退。
   const authFromCache = extractAuthFromCache(url, originalUrl);
@@ -282,8 +280,8 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     ...withBrowserUserAgent(extraHeaders),
     fileSize,
     mimeType,
-    method: reqRecord.method,
-    body: reqRecord.body,
+    method: capturedRequest?.method === "GET" ? undefined : capturedRequest?.method,
+    body: capturedRequest?.body ?? undefined,
     audioUrl: audioUrl || undefined,
     saveDir: await resolveSaveDir(input),
   };

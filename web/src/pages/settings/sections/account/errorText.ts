@@ -46,6 +46,7 @@ export const REASON_KEYS: Partial<Record<ErrorReason, string>> = {
   peerOffline: 'errReasonPeerOffline',
   peerOutdated: 'errReasonPeerOutdated',
   linkUnavailable: 'errReasonLinkUnavailable',
+  dispatchNotDelivered: 'captureRoutingNotDelivered',
   subscriptionConflict: 'errReasonSubscriptionConflict',
   paymentDisabled: 'accountPlanErrorPaymentDisabled',
   paymentGatewayFailed: 'accountPlanErrorGateway',

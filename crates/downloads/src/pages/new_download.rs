@@ -1702,7 +1702,10 @@ impl NewDownloadView {
                 Some(index) => {
                     let capture = self.captures.remove(index);
                     let mut request = compose_request(&common, item);
-                    if subfolder_base.is_none() && !self.capture_directory_overridden() {
+                    if subfolder_base.is_none()
+                        && !self.capture_directory_overridden()
+                        && !capture.save_dir.trim().is_empty()
+                    {
                         request.save_dir = capture.save_dir;
                     }
                     captures.push(CapturedTask {

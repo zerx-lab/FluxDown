@@ -37,8 +37,8 @@ pub use dto::{
 pub use error::{ErrorCodeDto, FluxError, HostErrorDto, PluginDiagnosticDto};
 pub use flux_core::FluxCore;
 pub use import::{
-    CREATE_CHUNK_SIZE, ImportBatchDto, ImportHandle, ImportItemDto, ImportProgressDto,
-    ImportRetryDto, ImportSummaryDto, ImportUpdateDto, import_chunk_size,
+    CREATE_CHUNK_SIZE, ImportBatchDto, ImportCheckpoint, ImportHandle, ImportItemDto,
+    ImportProgressDto, ImportRetryDto, ImportSummaryDto, ImportUpdateDto, import_chunk_size,
 };
 pub use local::LocalHostConfig;
 pub use session::HostSession;

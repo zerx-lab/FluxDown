@@ -46,8 +46,14 @@ internal class RustHostSession(private val session: HostSession) : HostPort {
     override suspend fun changeUrl(taskId: String, url: String) = guarded { session.changeUrl(taskId, url) }
     override suspend fun rescan() = guarded { session.rescan() }
 
-    override fun startImport(batches: List<ImportBatch>): ImportJob =
-        RustImportJob(session.startImport(batches.map { it.toDto() }), batches.flatMap { it.items })
+    override fun startImport(batches: List<ImportBatch>, beforeChunk: (suspend (Int, Int) -> Unit)?): ImportJob {
+        val checkpoint = beforeChunk?.let { callback ->
+            object : ImportCheckpoint {
+                override suspend fun beforeChunk(start: UInt, len: UInt) = callback(start.toInt(), len.toInt())
+            }
+        }
+        return RustImportJob(session.startImport(batches.map { it.toDto() }, checkpoint), batches.flatMap { it.items })
+    }
 
     override suspend fun moveToQueue(taskId: String, queueId: String) =
         guarded { session.moveToQueue(taskId, queueId) }

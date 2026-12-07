@@ -268,12 +268,14 @@ internal class NewDownloadState(
         }
     }
 
-    fun checkpointEntries(): List<UrlEntry> {
+    fun checkpointEntries(local: Boolean): List<UrlEntry> {
         val list = entries
         val renamed = renameOverride(list)
+        val panelChecksum = panelChecksum(local && list.size == 1)
         return list.map { entry ->
             val name = effectiveFileName(entry, renamed)
-            if (entry.fileName == name) entry else entry.copy(fileName = name)
+            val checksum = panelChecksum.ifEmpty { entry.checksum }
+            if (entry.fileName == name && entry.checksum == checksum) entry else entry.copy(fileName = name, checksum = checksum)
         }
     }
 
@@ -325,6 +327,9 @@ internal class NewDownloadState(
 
     private fun effectiveFileName(entry: UrlEntry, renamed: String): String =
         renamed.ifEmpty { entryFileName(entry) }
+
+    private fun panelChecksum(single: Boolean): String =
+        if (single) checksumSpec(advanced.checksumAlgo, advanced.checksumHex) else ""
     private val automaticFileName by derivedStateOf {
         entries.singleOrNull()?.let { entry -> entryFileName(entry).ifEmpty { entry.batchExportName() } }.orEmpty()
     }
@@ -477,7 +482,7 @@ internal class NewDownloadState(
         val adv = advanced
         val proxy = adv.proxyChoice.wire(manualProxy, adv.proxyCustom)
         val headers = adv.headerMap()
-        val panelChecksum = if (single) checksumSpec(adv.checksumAlgo, adv.checksumHex) else ""
+        val panelChecksum = panelChecksum(single)
         return list.map { e ->
             val authOk = single && singleHttp
             // 追加进来的外部链接带自己的请求上下文；首条与手输链接用面板值

@@ -80,7 +80,6 @@ pub(super) fn portable(request: &DownloadRequest) -> bool {
         && request.method.as_deref().is_none_or(|method| method.eq_ignore_ascii_case("GET"))
         && request.body.is_none()
         && request.audio_url.as_deref().is_none_or(str::is_empty)
-        && matches!(request.file_size, None | Some(-1 | 0))
 }
 
 pub(super) fn available(snapshot: &AgentSnapshot, target: &str) -> bool {
@@ -250,15 +249,14 @@ mod tests {
     }
 
     #[test]
-    fn unknown_size_hint_remains_portable() {
+    fn size_hints_remain_portable() {
         let mut request: DownloadRequest = serde_json::from_value(json!({
             "url": "https://host.test/patch.zip",
             "fileSize": -1,
         })).unwrap();
-        assert_eq!(request.file_size, Some(-1));
         assert!(portable(&request));
         request.file_size = Some(1);
-        assert!(!portable(&request));
+        assert!(portable(&request));
     }
 
     #[test]

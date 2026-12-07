@@ -2343,6 +2343,7 @@ mod tests {
             let mut requests: Vec<DownloadRequest> = urls.iter().map(|url| {
                 serde_json::from_value(json!({"url": url})).unwrap()
             }).collect();
+            requests[0].file_size = Some(10_000_000);
             requests[4].cookies = "sid=secret".to_owned();
             // An automatic install or shutdown that claimed idle first may not
             // acknowledge work it cannot safely finish.

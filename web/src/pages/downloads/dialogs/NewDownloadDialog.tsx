@@ -690,7 +690,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
           transactionId: capture.transactionId,
           accepted: true,
           disableCategoryRoute: disableCaptureCategoryRoute,
-          request: { ...request, saveDir: localCaptureSaveDir(capture, captureSaveDirOverride) },
+          request: { ...request, saveDir: localCaptureSaveDir(capture, options.saveDir, captureSaveDirOverride) },
         })
         consumed.add(capture.transactionId)
       } catch (error) {

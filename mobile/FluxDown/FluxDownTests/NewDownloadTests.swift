@@ -326,6 +326,19 @@ struct NewDownloadRequestContextTests {
         #expect(!form.blocksRemoteDispatch)
     }
 
+    @Test func editedHeadersReplaceCapturedNamesRegardlessOfCase() throws {
+        let url = try #require(URL(string: "https://example.com/file.zip"))
+        var capture = try #require(ExternalCapture(url))
+        capture.headers = ["x-token": "stale", "X-TOKEN": "also stale", "X-Source": "browser"]
+        let form = NewDownloadForm(prefill: capture.link, state: HostState(), capture: capture)
+        form.advanced.addHeader()
+        form.advanced.headers[0].key = "X-Token"
+        form.advanced.headers[0].value = "edited"
+
+        let request = try #require(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first)
+        #expect(request.headers == ["X-Token": "edited", "X-Source": "browser"])
+    }
+
     #if FULL_FLAVOR
     @Test func manifestPreviewAndGroupCarryEffectiveCaptureAndFormContext() throws {
         let link = "https://example.com/archive"

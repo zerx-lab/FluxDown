@@ -611,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn capture_batch_keeps_item_directories_unless_overridden() {
+    fn capture_batch_uses_form_directory_only_when_missing_or_overridden() {
         for override_dir in [None, Some("/chosen")] {
             let submissions = Rc::new(RefCell::new(Vec::new()));
             let output = Rc::clone(&submissions);
@@ -624,7 +624,9 @@ mod tests {
                         let mut second = capture("https://example.com/other.zip", "", 0);
                         second.transaction_id = "second".into();
                         second.save_dir = "/second".into();
-                        view.add_captures(vec![first, second], window, cx);
+                        let mut third = capture("https://example.com/no-directory.zip", "", 0);
+                        third.transaction_id = "third".into();
+                        view.add_captures(vec![first, second, third], window, cx);
                         if let Some(dir) = override_dir {
                             view.category_dir_manually_edited = true;
                             view.save_dir.update(cx, |input, cx| input.set_value(dir, window, cx));
@@ -638,8 +640,15 @@ mod tests {
                 panic!("expected one local capture submission");
             };
             assert_eq!(
-                captures.iter().map(|capture| capture.request.save_dir.as_str()).collect::<Vec<_>>(),
-                [override_dir.unwrap_or("/first"), override_dir.unwrap_or("/second")],
+                captures
+                    .iter()
+                    .map(|capture| capture.request.save_dir.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    override_dir.unwrap_or("/first"),
+                    override_dir.unwrap_or("/second"),
+                    override_dir.unwrap_or("/first"),
+                ],
             );
         }
     }

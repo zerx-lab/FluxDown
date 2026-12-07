@@ -23,12 +23,13 @@ export async function sendNmhBatch<T>(
       if (sentChunks > 0 || receipts.length > 0) {
         return {
           ...result,
+          deliveryNotSent: undefined,
           ...(deliveryUncertain ? { deliveryUncertain } : {}),
           message: `partial batch: ${sentChunks}/${chunks.length} chunks sent, then: ${result.message}`,
           data: captureReceiptData(receipts),
         };
       }
-      if (!result.deliveryUncertain && (
+      if (!result.deliveryUncertain && !result.deliveryNotSent && (
         result.message === "unknown action" || result.message === "unknown action: batch_download"
       )) {
         return sendLegacy();

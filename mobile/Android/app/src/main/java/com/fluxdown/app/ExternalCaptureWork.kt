@@ -21,6 +21,7 @@ import com.fluxdown.app.feature.newtask.DispatchSummary
 import com.fluxdown.app.feature.newtask.NewDownloadDraft
 import com.fluxdown.app.feature.newtask.UrlEntry
 import com.fluxdown.app.feature.newtask.toText
+import com.fluxdown.core.host.ImportItem
 import java.io.File
 import java.io.IOException
 import java.util.UUID
@@ -111,6 +112,7 @@ internal class ExternalConfirmationSession(
     val draft = NewDownloadDraft(
         seed = route,
         onWriteStarted = ::stageSubmission,
+        onLocalChunkStarted = ::stageLocalChunk,
         onLocalWriteFinished = ::finishLocalSubmission,
         onDispatchAttempt = ::recordDispatchAttempt,
     )
@@ -121,7 +123,6 @@ internal class ExternalConfirmationSession(
         destinationConfirmed: Boolean,
         remoteSaveDir: String?,
     ) {
-        val remote = targetId != null
         val originals = shown.entries.associate { (capture, url) -> url to capture }
         queue.update { pending ->
             val index = pending.indexOfFirst(shown::containsKey)
@@ -134,23 +135,30 @@ internal class ExternalConfirmationSession(
                     requireNotNull(route.sourceHostId),
                     CaptureStage.Confirm(null, null, null, requiresTargetChoice = false),
                 )
-                // The URL alone cannot restore a row's effective filename or inline checksum.
+                // The URL alone cannot restore a row's effective filename or checksum.
                 if (entry.fileName.isNotEmpty() || entry.checksum.isNotEmpty()) {
                     capture.payload.putExtra(CAPTURE_DRAFT_ENTRY, entry.toText())
                 } else capture.payload.removeExtra(CAPTURE_DRAFT_ENTRY)
                 val previous = capture.stage as CaptureStage.Confirm
-                val confirmation = previous.copy(
+                capture.stage = previous.copy(
                     targetId = targetId,
                     destinationConfirmed = destinationConfirmed,
                     remoteSaveDir = remoteSaveDir,
                 )
-                // The native import accepts the local batch together; remote writes are admitted one at a time.
-                capture.stage = if (remote) confirmation else CaptureStage.ConfirmedWrite(confirmation, remote = false)
                 shown[capture] = entry.url
                 submitted[entry.url] = capture
                 capture
             }
             pending.addAll(index.coerceAtLeast(0), replacements)
+        }
+    }
+
+    private fun stageLocalChunk(items: List<ImportItem>) {
+        queue.update {
+            for (item in items) {
+                val capture = submitted.getValue(item.url)
+                capture.stage = CaptureStage.ConfirmedWrite(capture.stage as CaptureStage.Confirm, remote = false)
+            }
         }
     }
 
@@ -173,7 +181,7 @@ internal class ExternalConfirmationSession(
         queue.update { pending ->
             shown.entries.removeAll { (capture, url) ->
                 if (url in retry) {
-                    capture.stage = (capture.stage as CaptureStage.ConfirmedWrite).previous
+                    (capture.stage as? CaptureStage.ConfirmedWrite)?.let { capture.stage = it.previous }
                     false
                 } else {
                     pending.remove(capture)

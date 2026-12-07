@@ -35,7 +35,7 @@ import { hasActiveBypass, isAppKnownDown } from "./breaker";
 import { linkCapture } from "./link-capture";
 import { notify, sleep } from "./notify";
 import type { DispatchTarget } from "@/utils/download-dispatch";
-import { sawNetworkRequest } from "./request-cache";
+import { requestRecordCache, sawNetworkRequest } from "./request-cache";
 import { fallbackAfterSendFailure, hasUnreplayableDownloadHeaders, sendToFluxDown } from "./sender";
 import { getCachedProfiles, getCachedSettings, peekCachedProfiles, peekCachedSettings } from "./settings-cache";
 import { loadServiceWorkerScopes, peekServiceWorkerScopes } from "./sw-scopes";
@@ -499,7 +499,8 @@ async function executeFallbackIntercept(
   itemInfo: DownloadItemInfo,
   originalUrl?: string,
 ) {
-  if (hasUnreplayableDownloadHeaders(url, originalUrl, referrer)) {
+  const capturedRequest = requestRecordCache.get(url);
+  if (capturedRequest?.body === null || hasUnreplayableDownloadHeaders(url, originalUrl, referrer)) {
     handledDownloads.set(downloadId, "released");
     return;
   }
@@ -529,6 +530,7 @@ async function executeFallbackIntercept(
       fileSize: itemInfo.fileSize,
       mimeType: itemInfo.mime,
       originalUrl,
+      capturedRequest,
       origin: "intercept",
       downloadId,
     });
@@ -624,8 +626,10 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     manual?: { channel?: DispatchTarget },
   ) => {
     const originalUrl = downloadUrl !== url ? url : undefined;
-    if (!manual?.channel && hasUnreplayableDownloadHeaders(downloadUrl, originalUrl, referrer)) {
-      // A reduced retry would lose a required header; keep the actual download.
+    // The menu's browser probe is a GET, not a cached navigation transaction.
+    const capturedRequest = manual ? undefined : requestRecordCache.get(downloadUrl);
+    if (!manual && (capturedRequest?.body === null || hasUnreplayableDownloadHeaders(downloadUrl, originalUrl, referrer))) {
+      // Taking over would lose required request context; keep the actual download.
       releaseToBrowser();
       return;
     }
@@ -664,9 +668,9 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         filename: cleanFilename,
         fileSize: itemInfo.fileSize,
         mimeType: itemInfo.mime,
-        // finalUrl is the engine target; original url remains a cache fallback
-        // for request headers and captured form transactions.
+        // finalUrl is the engine target; original url remains a fallback for request headers.
         originalUrl,
+        capturedRequest,
         origin: manual ? undefined : "intercept",
         downloadId: downloadItem.id,
         channel: manual?.channel,
@@ -1038,7 +1042,8 @@ const onDownloadHeadersBlocking = (
     pageUrl: getTabPageUrl(details.tabId) || undefined,
   };
   if (!shouldIntercept(itemInfo, settings, profiles)) return undefined;
-  if (hasUnreplayableDownloadHeaders(details.url, undefined, referrer)) return undefined;
+  const capturedRequest = requestRecordCache.get(details.url);
+  if (capturedRequest?.body === null || hasUnreplayableDownloadHeaders(details.url, undefined, referrer)) return undefined;
 
   // SW 作用域内的响应既无服务器 IP 又非缓存：由页面 SW 在浏览器内合成，引擎无法重放。
   // 记下判定，兜底层看到同一 URL 的下载项时同样放行。
@@ -1080,6 +1085,7 @@ const onDownloadHeadersBlocking = (
         filename: cleanFilename,
         fileSize: itemInfo.fileSize,
         mimeType: itemInfo.mime,
+        capturedRequest,
         origin: "intercept",
       });
     } catch (e) {

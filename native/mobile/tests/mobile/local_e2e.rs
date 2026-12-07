@@ -533,7 +533,7 @@ async fn local_host_imports_chunked_batches_with_per_item_rejection() {
             },
         })
         .collect();
-    let handle = session.start_import(vec![ImportBatchDto { common, items }]);
+    let handle = session.start_import(vec![ImportBatchDto { common, items }], None);
     let summary = tokio::time::timeout(STEP, async {
         loop {
             match handle.next_update().await.expect("update before Finished") {

@@ -66,7 +66,7 @@ export function captureAllowsRemote(
   if (capture.suggestedTarget === undefined && capture.routingError === undefined) return true
   if (capture.routingError === 'captureRoutingContextRequired' ||
     (!explicitChoice && capture.routingError) || capture.hasCookies || capture.referrer.trim() ||
-    capture.headerNames.length > 0 || capture.fileSize !== 0) return false
+    capture.headerNames.length > 0) return false
   return explicitChoice || !capture.suggestedTarget ||
     resolveTargetValue(capture.suggestedTarget, targets)?.value === target.value
 }
@@ -183,9 +183,9 @@ export function captureDispatchVia(routeTarget: string): 'cloud' | 'link' {
   return routeTarget.startsWith('link:') ? 'link' : 'cloud'
 }
 
-/** An untouched form may display one capture's directory; that isn't a batch override. */
-export function localCaptureSaveDir(capture: PendingCaptureDto, override: string | undefined): string {
-  return override ?? capture.saveDir
+/** An explicit edit overrides every capture; a blank capture directory falls back to the form. */
+export function localCaptureSaveDir(capture: PendingCaptureDto, fallback: string, override: string | undefined): string {
+  return override ?? (capture.saveDir.trim() ? capture.saveDir : fallback)
 }
 
 export type SaveDirCheck = 'ok' | 'notAbsolute'

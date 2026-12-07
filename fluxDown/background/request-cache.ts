@@ -35,8 +35,8 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
 //
 // OPTIONS 必须排除：跨域下载 API（飞书云盘等）的浏览器 CORS 预检会先对
 // 同一 URL 发一个 OPTIONS，紧随其后的真实 GET 因"无捕获价值"不会写缓存，
-// 于是 OPTIONS 记录留存下来被 lookupRequestRecord 命中，App 端一比一回放
-// OPTIONS → 服务器返回 404/HTML，且非 GET 请求被引擎强制单线程下载。
+// 于是 OPTIONS 记录留存下来被发送层命中，App 端一比一回放 OPTIONS →
+// 服务器返回 404/HTML，且非 GET 请求被引擎强制单线程下载。
 // 预检请求本身永远不可能触发下载，捕获它只有害处。
 function shouldCaptureRequest(
   details: Browser.webRequest.OnBeforeRequestDetails,
@@ -54,20 +54,23 @@ const MAX_CAPTURED_RAW_BODY_BYTES = 1024 * 1024;
 
 function captureBody(
   details: Browser.webRequest.OnBeforeRequestDetails,
-): CapturedBody | undefined {
+): CapturedBody | null | undefined {
   const body = details.requestBody;
   if (!body) return undefined;
-  if (body.formData && Object.keys(body.formData).length > 0) {
-    const fields: Record<string, string[]> = {};
-    for (const [name, values] of Object.entries(body.formData)) {
-      fields[name] = values.filter((v): v is string => typeof v === "string");
+  if (body.error) return null;
+  if (body.formData) {
+    const fields: Record<string, string[]> = Object.create(null);
+    const form = Object.entries(body.formData);
+    for (const [name, entries] of form) {
+      if (!entries.every((value): value is string => typeof value === "string")) return null;
+      fields[name] = entries;
     }
-    return { kind: "formData", fields };
+    if (form.length > 0) return { kind: "formData", fields };
   }
   if (body.raw?.length === 1) {
     // A partial raw body cannot stand in for a multipart upload.
     const part = body.raw[0];
-    if (part?.bytes && part.bytes.byteLength <= MAX_CAPTURED_RAW_BODY_BYTES) {
+    if (part?.bytes && !part.file && part.bytes.byteLength <= MAX_CAPTURED_RAW_BODY_BYTES) {
       return {
         kind: "raw",
         bytesB64: arrayBufferToBase64(part.bytes),
@@ -75,7 +78,7 @@ function captureBody(
       };
     }
   }
-  return undefined;
+  return null;
 }
 
 function onBeforeRequestHandler(
@@ -84,19 +87,20 @@ function onBeforeRequestHandler(
   if (!shouldCaptureRequest(details)) {
     // 无 body 的 GET 是该 URL 的最新真实事务——清除同 URL 的陈旧非 GET
     // 记录（如先前的 CORS 预检 OPTIONS 或已过期的 form POST），确保
-    // lookupRequestRecord 不会把旧事务误配给这次 GET 触发的下载。
+    // 发送层不会把旧事务误配给这次 GET 触发的下载。
     if (details.method === "GET" && requestRecordCache.has(details.url)) {
       requestRecordCache.delete(details.url);
     }
     return undefined;
   }
-  recordCapturedRequest(requestRecordCache, details.url, details.method, captureBody(details), Date.now());
+  recordCapturedRequest(requestRecordCache, details.requestId, details.url, details.method, captureBody(details), Date.now());
   return undefined;
 }
 
 function onBeforeRedirectHandler(details: Browser.webRequest.OnBeforeRedirectDetails): void {
   carryAcrossRedirect(
     requestRecordCache,
+    details.requestId,
     details.url,
     details.redirectUrl,
     details.statusCode,

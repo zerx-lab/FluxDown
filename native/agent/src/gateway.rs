@@ -3198,7 +3198,10 @@ impl RequestLanes {
 
 fn rejected_request(request: RpcRequest) -> RpcResponse {
     let mut data = RpcErrorData::new(ApplicationErrorCode::Unavailable, true);
-    if request.method == method::DAEMON_TASK_CREATE_MANY {
+    if matches!(
+        request.method.as_str(),
+        method::DAEMON_TASK_CREATE_MANY | method::AGENT_LINK_DISPATCH | method::AGENT_REMOTE_DISPATCH
+    ) {
         data = data.with_reason(ErrorReason::DispatchNotDelivered);
     }
     RpcResponse::failure(
@@ -5131,24 +5134,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_many_rejected_by_an_agent_lane_is_proven_unsent() {
+    async fn dispatches_rejected_by_an_agent_lane_are_proven_unsent() {
         use fluxdown_protocol::{ErrorReason, method};
         use tokio::sync::mpsc;
 
+        let (cloud, cloud_queue) = mpsc::channel(1);
+        let (slow, slow_queue) = mpsc::channel(1);
         let (daemon, queue) = mpsc::channel(1);
         let (other, _unused) = mpsc::channel(1);
         let lanes = super::RequestLanes {
-            cloud: other.clone(),
+            cloud,
             daemon,
             daemon_slow: other.clone(),
             local: other.clone(),
             icon: other.clone(),
-            slow: other.clone(),
+            slow,
             repair: other,
             tasks: tokio::task::JoinSet::new(),
         };
         let request = |id, method| RpcRequest::new(RequestId::Integer(id), method, None);
-        assert!(lanes.submit(request(1, method::DAEMON_TASK_CREATE_MANY)).is_none());
+        let dispatches = [
+            method::DAEMON_TASK_CREATE_MANY,
+            method::AGENT_LINK_DISPATCH,
+            method::AGENT_REMOTE_DISPATCH,
+        ];
+        for name in dispatches {
+            assert!(lanes.submit(request(1, name)).is_none());
+        }
 
         let rejection = |id, name, reason| {
             let RpcResponse::Failure(failure) = lanes
@@ -5162,19 +5174,15 @@ mod tests {
             assert_eq!(data.code, ApplicationErrorCode::Unavailable);
             assert_eq!(data.reason, reason);
         };
-        rejection(
-            2,
-            method::DAEMON_TASK_CREATE_MANY,
-            Some(ErrorReason::DispatchNotDelivered),
-        );
+        for name in dispatches {
+            rejection(2, name, Some(ErrorReason::DispatchNotDelivered));
+        }
         rejection(3, method::DAEMON_TASK_PAUSE, None);
 
-        drop(queue);
-        rejection(
-            4,
-            method::DAEMON_TASK_CREATE_MANY,
-            Some(ErrorReason::DispatchNotDelivered),
-        );
+        drop((queue, slow_queue, cloud_queue));
+        for name in dispatches {
+            rejection(4, name, Some(ErrorReason::DispatchNotDelivered));
+        }
     }
 
     /// `daemon.bt.guard.cloud.apply` 携带「agent 已验签」的云名单、`daemon.bt.guard.evidence.drain` 弹出

@@ -63,6 +63,7 @@ import com.fluxdown.app.ui.rememberTaskInfoExport
 import com.fluxdown.app.ui.rememberLocalDirectoryPicker
 import com.fluxdown.app.ui.tileIcon
 import com.fluxdown.core.host.HostSession
+import com.fluxdown.core.host.ImportItem
 import com.fluxdown.core.host.ImportRules
 import com.fluxdown.core.host.groupImportBatches
 import com.fluxdown.core.host.ImportSummary
@@ -130,6 +131,7 @@ internal data class NewDownloadCompletion(val write: NewDownloadWrite, val canRe
 internal class NewDownloadDraft(
     private val seed: SheetRoute.NewDownload? = null,
     private val onWriteStarted: ((List<UrlEntry>, targetId: String?, destinationConfirmed: Boolean, remoteSaveDir: String?) -> Unit)? = null,
+    val onLocalChunkStarted: ((List<ImportItem>) -> Unit)? = null,
     private val onLocalWriteFinished: ((Set<String>) -> Unit)? = null,
     val onDispatchAttempt: ((UrlEntry, DispatchAttempt) -> Unit)? = null,
 ) {
@@ -174,7 +176,7 @@ internal class NewDownloadDraft(
         form.submitting = true
         val submittedEntries = if (retainsWrites) form.entries else emptyList()
         onWriteStarted?.let { started ->
-            started(form.checkpointEntries(), form.confirmSubmissionTarget(target), form.destinationConfirmed, remoteSaveDir)
+            started(form.checkpointEntries(local = target == null), form.confirmSubmissionTarget(target), form.destinationConfirmed, remoteSaveDir)
         }
         scope.launch {
             val write = send()
@@ -398,9 +400,11 @@ private fun NewDownloadSheetImpl(
             dismiss()
             return
         }
-        // 单块导入：Sheet 内联等待（提交中状态）；全部成功才关闭，失败 + 未提交的条目留在表单里供重试
+        // 外部确认保留在 Sheet 中，并在发送每一块之前记录在途条目。
         draft.write(container.appScope) {
-            val summary = container.imports.start(session, batches, startPaused, notify = false).await()
+            val summary = container.imports.start(
+                session, batches, startPaused, notify = false, beforeChunk = draft.onLocalChunkStarted,
+            ).await()
             NewDownloadWrite.Local(summary, session, startPaused)
         }
     }

@@ -101,6 +101,8 @@ export interface ApiResponse {
   captureTarget?: RemoteCaptureTarget;
   /** The request may already have been admitted. Never replay automatically. */
   deliveryUncertain?: true;
+  /** The native host explicitly refused the request before sending it. */
+  deliveryNotSent?: true;
   /**
    * action:"tasks" 响应携带的任务列表（仅 "tasks" action 使用，其余 action 不设置）。
    */
@@ -189,6 +191,7 @@ async function sendMessage(
     tasks: Array.isArray(reply.tasks) ? (reply.tasks as TaskBrief[]) : undefined,
     data: reply.data,
     ...(malformedDownload || uncertain ? { deliveryUncertain: true } as const : {}),
+    ...(reply.success === false && !uncertain && reply.not_sent === true ? { deliveryNotSent: true } as const : {}),
   };
 }
 
@@ -254,13 +257,13 @@ async function sendDownloadAction(
   payload: Record<string, unknown>,
 ): Promise<ApiResponse> {
   let result = await sendMessage(action, payload);
-  if (!result.success && !result.deliveryUncertain && result.message === "postMessage failed") {
+  if (!result.success && !result.deliveryUncertain && !result.deliveryNotSent && result.message === "postMessage failed") {
     // The browser never wrote this message. Any failure after a successful write is
     // ambiguous: probe availability separately, never use it to infer admission.
     recordConnectionDiagnostic({ event: "native.retry", action, detail: result.message });
     result = await sendMessage(action, payload);
   }
-  if (!result.success && (
+  if (!result.success && !result.deliveryNotSent && (
     result.message === undefined ||
     result.message === "port disconnected" ||
     result.message === "timeout" ||

@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use crate::driver::{Driver, LinkState, Timing};
 use crate::dto::{CreateTaskRequestDto, HostSignalDto, SelectionOutcomeDto};
 use crate::error::FluxError;
-use crate::import::{ImportBatchDto, ImportHandle};
+use crate::import::{ImportBatchDto, ImportCheckpoint, ImportHandle};
 use crate::link::{Caller, Connector};
 
 /// 向 UI 的信号队列容量。
@@ -531,13 +531,18 @@ impl HostSession {
     /// 批量导入（GPUI 同一套语义，见 `import.rs`）：按 256 条分块调用 `daemon.task.createMany`，
     /// 结果不确定时同一 `batchId` 退避重发，可取消。立即返回句柄；经句柄拉取进度与最终汇总。
     /// 本机主机与远端 `/rpc` 走同一路径。丢弃句柄不会取消导入。
-    pub fn start_import(&self, batches: Vec<ImportBatchDto>) -> Arc<ImportHandle> {
+    pub fn start_import(
+        &self,
+        batches: Vec<ImportBatchDto>,
+        checkpoint: Option<Arc<dyn ImportCheckpoint>>,
+    ) -> Arc<ImportHandle> {
         let route = self.routes.borrow().clone();
         crate::import::start(
             &self.runtime,
             Arc::new(self.chunk_sender()),
             batches,
             route.as_ref(),
+            checkpoint,
         )
     }
 }
@@ -1067,20 +1072,23 @@ mod tests {
                 { "error": { "code": "invalidArgument", "retryable": false, "field": "url" } },
             ] })),
         );
-        let handle = session.start_import(vec![ImportBatchDto {
-            common: request(""),
-            items: vec![
-                ImportItemDto {
-                    url: "https://x/1".to_owned(),
-                    file_name: "one.bin".to_owned(),
-                    checksum: "sha256=ab".to_owned(),
-                },
-                ImportItemDto {
-                    url: "bad".to_owned(),
-                    ..ImportItemDto::default()
-                },
-            ],
-        }]);
+        let handle = session.start_import(
+            vec![ImportBatchDto {
+                common: request(""),
+                items: vec![
+                    ImportItemDto {
+                        url: "https://x/1".to_owned(),
+                        file_name: "one.bin".to_owned(),
+                        checksum: "sha256=ab".to_owned(),
+                    },
+                    ImportItemDto {
+                        url: "bad".to_owned(),
+                        ..ImportItemDto::default()
+                    },
+                ],
+            }],
+            None,
+        );
         let summary = loop {
             if let ImportUpdateDto::Finished { summary } =
                 handle.next_update().await.expect("update before Finished")
@@ -1144,7 +1152,7 @@ mod tests {
                 }],
             };
             let handle =
-                session.start_import(vec![batch("https://x/first"), batch("https://x/next")]);
+                session.start_import(vec![batch("https://x/first"), batch("https://x/next")], None);
             let summary = loop {
                 if let ImportUpdateDto::Finished { summary } =
                     handle.next_update().await.expect("update before Finished")

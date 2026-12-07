@@ -183,6 +183,14 @@ pub(crate) trait ChunkSender: Send + Sync {
     ) -> Result<DaemonCreateTasksResult, FluxError>;
 }
 
+/// Persists a chunk's in-flight status before the transport can send it.
+#[uniffi::export(with_foreign)]
+#[async_trait::async_trait]
+pub trait ImportCheckpoint: Send + Sync {
+    /// `start` indexes the concatenated batch items, just like the summary.
+    async fn before_chunk(&self, start: u32, len: u32);
+}
+
 /// 转成线协议的一组：`common` 的 `url` / `fileName` / `checksum` 必须为空。
 pub(crate) struct ImportBatch {
     common: CreateTaskRequest,
@@ -418,6 +426,7 @@ pub(crate) async fn run_import<S: ChunkSender + ?Sized>(
     sender: &S,
     batches: Vec<ImportBatch>,
     cancel: &CancellationToken,
+    checkpoint: Option<&dyn ImportCheckpoint>,
     progress: impl Fn(ImportProgressDto),
 ) -> ImportSummaryDto {
     let total: usize = batches.iter().map(ImportBatch::len).sum();
@@ -430,14 +439,25 @@ pub(crate) async fn run_import<S: ChunkSender + ?Sized>(
             category_route,
         } = batch;
         for chunk in items.chunks(CREATE_CHUNK_SIZE) {
-            if cancel.is_cancelled() {
+            let start = total - remaining;
+            let chunk_len = chunk.len();
+            let ready = if cancel.is_cancelled() {
+                false
+            } else if let Some(checkpoint) = checkpoint {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => false,
+                    () = checkpoint.before_chunk(count(start), count(chunk_len)) => true,
+                }
+            } else {
+                true
+            };
+            if !ready {
                 run.cancelled = true;
-                run.skip_range(total - remaining, remaining);
+                run.skip_range(start, remaining);
                 break 'batches;
             }
-            let chunk_len = chunk.len();
-            let start = total - remaining;
-            remaining = remaining.saturating_sub(chunk_len);
+            remaining -= chunk_len;
             let params = DaemonCreateTasksParams {
                 batch_id: new_batch_id(),
                 common: common.clone(),
@@ -508,6 +528,7 @@ pub(crate) fn start(
     sender: Arc<dyn ChunkSender>,
     batches: Vec<ImportBatchDto>,
     route: Option<&CategoryRouteDto>,
+    checkpoint: Option<Arc<dyn ImportCheckpoint>>,
 ) -> Arc<ImportHandle> {
     let batches: Vec<ImportBatch> = batches
         .into_iter()
@@ -518,9 +539,15 @@ pub(crate) fn start(
     let cancel = CancellationToken::new();
     let (handle, updates) = ImportHandle::new(total, cancel.clone());
     runtime.spawn(async move {
-        let summary = run_import(sender.as_ref(), batches, &cancel, |progress| {
-            updates.send_replace(ImportUpdateDto::Progress { progress });
-        })
+        let summary = run_import(
+            sender.as_ref(),
+            batches,
+            &cancel,
+            checkpoint.as_deref(),
+            |progress| {
+                updates.send_replace(ImportUpdateDto::Progress { progress });
+            },
+        )
         .await;
         updates.send_replace(ImportUpdateDto::Finished { summary });
     });
@@ -668,7 +695,7 @@ mod tests {
         batches: Vec<ImportBatch>,
     ) -> (ImportSummaryDto, Vec<ImportProgressDto>) {
         let seen = StdMutex::new(Vec::new());
-        let summary = run_import(fake, batches, &fake.cancel, |progress| {
+        let summary = run_import(fake, batches, &fake.cancel, None, |progress| {
             seen.lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(progress);
@@ -954,7 +981,7 @@ mod tests {
     async fn cancel_between_chunks_keeps_confirmed_tasks_and_stops_further_chunks() {
         let cancel = CancellationToken::new();
         let fake = Fake::new(Vec::new(), &cancel);
-        let summary = run_import(&fake, vec![batch(700)], &cancel, |progress| {
+        let summary = run_import(&fake, vec![batch(700)], &cancel, None, |progress| {
             if progress.done >= 256 {
                 cancel.cancel();
             }
@@ -1005,7 +1032,7 @@ mod tests {
             vec![Reply::Fail(unavailable()), Reply::Fail(unavailable())],
             &cancel,
         );
-        let summary = run_import(&fake, vec![batch(10)], &cancel, |progress| {
+        let summary = run_import(&fake, vec![batch(10)], &cancel, None, |progress| {
             if progress.retry.is_some() {
                 cancel.cancel();
             }
@@ -1036,6 +1063,7 @@ mod tests {
                     .collect(),
             }],
             None,
+            None,
         );
         let mut last_done = 0;
         let summary = loop {
@@ -1050,6 +1078,72 @@ mod tests {
         };
         assert_eq!(summary.succeeded, 300);
         assert_eq!(handle.next_update().await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checkpointed_import_waits_before_each_chunk_and_can_cancel_while_waiting() {
+        struct Checkpoint {
+            pending: tokio::sync::mpsc::UnboundedSender<(u32, u32)>,
+            release: tokio::sync::Semaphore,
+        }
+
+        #[async_trait]
+        impl ImportCheckpoint for Checkpoint {
+            async fn before_chunk(&self, start: u32, len: u32) {
+                self.pending.send((start, len)).unwrap();
+                self.release.acquire().await.unwrap().forget();
+            }
+        }
+
+        let (pending, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let checkpoint = Arc::new(Checkpoint {
+            pending,
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let fake = Arc::new(Fake::new(Vec::new(), &CancellationToken::new()));
+        let items = (0..CREATE_CHUNK_SIZE + 1)
+            .map(|index| ImportItemDto {
+                url: format!("https://x/{index}"),
+                ..ImportItemDto::default()
+            })
+            .collect();
+        let handle = start(
+            &tokio::runtime::Handle::current(),
+            fake.clone(),
+            vec![ImportBatchDto {
+                common: request("/downloads"),
+                items,
+            }],
+            None,
+            Some(checkpoint.clone()),
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), requests.recv())
+                .await
+                .unwrap(),
+            Some((0, count(CREATE_CHUNK_SIZE)))
+        );
+        assert!(fake.calls().is_empty());
+        checkpoint.release.add_permits(1);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), requests.recv())
+                .await
+                .unwrap(),
+            Some((count(CREATE_CHUNK_SIZE), 1))
+        );
+        handle.cancel();
+        let summary = loop {
+            if let ImportUpdateDto::Finished { summary } =
+                handle.next_update().await.expect("update before Finished")
+            {
+                break summary;
+            }
+        };
+        assert_eq!(fake.calls().len(), 1);
+        assert!(summary.cancelled);
+        assert_eq!(summary.succeeded, count(CREATE_CHUNK_SIZE));
+        assert_eq!(summary.unfinished, [count(CREATE_CHUNK_SIZE)]);
+        assert!(summary.uncertain.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1068,6 +1162,7 @@ mod tests {
                     })
                     .collect(),
             }],
+            None,
             None,
         );
         handle.cancel();
@@ -1096,6 +1191,7 @@ mod tests {
                 common: request("/d"),
                 items: Vec::new(),
             }],
+            None,
             None,
         );
         // 首个更新可能是占位进度，随后必为 Finished（全 0）。

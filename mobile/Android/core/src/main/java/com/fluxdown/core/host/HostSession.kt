@@ -48,8 +48,9 @@ interface HostSession {
     /**
      * 批量导入：分块 `daemon.task.createMany`（本机进程内 / 远端 `/rpc` 同一路径），立即返回；
      * 进度与汇总经 [ImportJob.updates]。会话关闭时在途导入随之失败并放弃剩余分块。
+     * [beforeChunk] must complete before the chunk can be sent. Its start index is in the concatenated batch items.
      */
-    fun startImport(batches: List<ImportBatch>): ImportJob
+    fun startImport(batches: List<ImportBatch>, beforeChunk: (suspend (start: Int, count: Int) -> Unit)? = null): ImportJob
 
     // daemon.queue.*
     suspend fun moveToQueue(taskId: String, queueId: String)

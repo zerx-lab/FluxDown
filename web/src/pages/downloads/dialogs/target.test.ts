@@ -58,7 +58,7 @@ test('routed captures stay bound to their live paired alias and keep browser con
   const target = targets[0]!
   const capture: PendingCaptureDto = {
     transactionId: 'capture', url: 'https://host.test/a.zip', fileName: '',
-    createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '',
+    createdAtUnixMs: 0, fileSize: 1048576, referrer: '', saveDir: '',
     hasCookies: false, headerNames: [], suggestedTarget: 'link:fp',
   }
   expect(captureAllowsRemote(capture, target, targets)).toBe(true)
@@ -193,10 +193,12 @@ test('removing a stale row releases its URL and its routing group', () => {
   expect(inferCaptureTarget(undefined, after.fresh, [sameUrl, differentUrl])).toBe('cloud:other')
 })
 
-test('a local capture batch retains each original directory until the user sets a batch override', () => {
-  const captures = [capture({ saveDir: '/first' }), capture({ saveDir: '/second' }), capture({ saveDir: '' })]
-  expect(captures.map((item) => localCaptureSaveDir(item, undefined))).toEqual(['/first', '/second', ''])
-  expect(captures.map((item) => localCaptureSaveDir(item, '/chosen'))).toEqual(['/chosen', '/chosen', '/chosen'])
+test('a local capture batch uses the form directory only when missing or overridden', () => {
+  const captures = [capture({ saveDir: '/first' }), capture({ saveDir: '/second' }), capture({ saveDir: '' }), capture({ saveDir: '  ' })]
+  const fallback = '/remembered'
+  expect(captures.map((item) => localCaptureSaveDir(item, fallback, undefined))).toEqual(['/first', '/second', fallback, fallback])
+  expect(captures.map((item) => localCaptureSaveDir(item, fallback, '/chosen'))).toEqual(['/chosen', '/chosen', '/chosen', '/chosen'])
+  expect(localCaptureSaveDir(captures[0]!, fallback, '')).toBe('')
 })
 
 describe('远端保存目录校验', () => {

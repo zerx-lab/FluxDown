@@ -94,6 +94,7 @@ async function localAvailable(withRetry: boolean): Promise<boolean> {
 /** fallback 模式下本机结果是否应改投远程：本机不可达，或 Android Intent 承载不了该请求。 */
 function shouldTryRemote(response: ApiResponse): boolean {
   return !response.success && !response.deliveryUncertain && (
+    response.deliveryNotSent === true ||
     response.message === "native_messaging_unavailable" ||
     response.message === "postMessage failed" ||
     response.message === "app_not_reached" ||

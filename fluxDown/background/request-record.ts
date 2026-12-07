@@ -8,9 +8,11 @@ export type CapturedBody =
   | { kind: "raw"; bytesB64: string; contentType?: string };
 
 export interface RequestRecord {
-  url: string;
+  requestId: string;
   method: string;
-  body?: CapturedBody;
+  /** null: the browser reported a body that cannot be reconstructed. */
+  body?: CapturedBody | null;
+  pendingRedirect?: true;
   ts: number;
 }
 
@@ -22,14 +24,19 @@ export type RequestRecordCache = Map<string, RequestRecord>;
  */
 export function recordCapturedRequest(
   cache: RequestRecordCache,
+  requestId: string,
   url: string,
   method: string,
-  body: CapturedBody | undefined,
+  body: CapturedBody | null | undefined,
   now: number,
 ): void {
-  const previous = cache.get(url);
-  const keptBody = body ?? (previous?.method === method ? previous.body : undefined);
-  cache.set(url, { url, method, body: keptBody, ts: now });
+  if (body === undefined) {
+    const previous = cache.get(url);
+    if (previous?.pendingRedirect && previous.requestId === requestId && previous.method === method) {
+      body = previous.body;
+    }
+  }
+  cache.set(url, { requestId, method, body, ts: now });
 }
 
 /**
@@ -39,6 +46,7 @@ export function recordCapturedRequest(
  */
 export function carryAcrossRedirect(
   cache: RequestRecordCache,
+  requestId: string,
   fromUrl: string,
   toUrl: string,
   statusCode: number,
@@ -46,17 +54,6 @@ export function carryAcrossRedirect(
 ): void {
   if (statusCode !== 307 && statusCode !== 308) return;
   const record = cache.get(fromUrl);
-  if (!record) return;
-  cache.set(toUrl, { ...record, url: toUrl, ts: now });
-}
-
-/** 取出下载 URL 自身的 (method, body)；GET 不回传（默认值，节省 NM 协议字节）。 */
-export function lookupRequestRecord(
-  cache: RequestRecordCache,
-  url: string,
-): { method?: string; body?: CapturedBody } {
-  const record = cache.get(url);
-  if (!record) return {};
-  const method = record.method !== "GET" ? record.method : undefined;
-  return { method, body: record.body };
+  if (record?.requestId !== requestId) return;
+  cache.set(toUrl, { ...record, pendingRedirect: true, ts: now });
 }

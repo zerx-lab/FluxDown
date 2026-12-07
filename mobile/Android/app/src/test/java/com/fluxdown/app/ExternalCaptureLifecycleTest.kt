@@ -8,6 +8,7 @@ import android.os.Parcel
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.ViewModelProvider
 import com.fluxdown.app.feature.newtask.Dispatcher
+import com.fluxdown.app.feature.newtask.ImportCenter
 import com.fluxdown.app.feature.newtask.NewDownloadState
 import com.fluxdown.app.feature.newtask.NewDownloadWrite
 import com.fluxdown.app.feature.newtask.UrlEntry
@@ -18,8 +19,13 @@ import com.fluxdown.core.capture.SilentCapture
 import com.fluxdown.core.host.HostErrorCode
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.host.HostSession
+import com.fluxdown.core.host.ImportBatch
 import com.fluxdown.core.host.ImportItem
+import com.fluxdown.core.host.ImportJob
+import com.fluxdown.core.host.ImportRules
 import com.fluxdown.core.host.ImportSummary
+import com.fluxdown.core.host.ImportUpdate
+import com.fluxdown.core.host.groupImportBatches
 import com.fluxdown.core.model.LinkDevice
 import com.fluxdown.core.protocol.DispatchTarget
 import com.fluxdown.core.protocol.HostSection
@@ -30,6 +36,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
@@ -215,12 +222,19 @@ class ExternalCaptureLifecycleTest {
         val form = checkNotNull(draft.initialized).second
         form.chooseTarget(null)
         form.rename = "local-retry.zip"
+        form.urlText = "$link\n  checksum=sha-256=${"ab".repeat(32)}"
+        form.advanced.checksumAlgo = "sha-512"
+        val digest = "cd".repeat(64)
+        form.advanced.checksumHex = digest
+        val submitted = form.buildRequests(false, "", "").single()
         draft.write(this) {
+            val item = ImportItem(submitted.url, submitted.fileName, submitted.checksum)
+            checkNotNull(draft.onLocalChunkStarted)(listOf(item))
             NewDownloadWrite.Local(
                 ImportSummary(
                     total = 1, succeeded = 0, failed = 1, notSubmitted = 0, cancelled = false,
                     firstError = HostException(HostErrorCode.Unavailable, reason = "dispatchNotDelivered"),
-                    unfinished = listOf(ImportItem(link)),
+                    unfinished = listOf(item),
                 ),
                 unusedSession(), startPaused = false,
             )
@@ -232,11 +246,62 @@ class ExternalCaptureLifecycleTest {
         val restored = fresh.get()
         val reopened = restored.reopen(restored.work.queue.pending.single())
         assertEquals(listOf(link), reopened.entries.map { it.url })
-        assertEquals("local-retry.zip", reopened.buildRequests(false, "", "").single().fileName)
+        val request = reopened.buildRequests(false, "", "").single()
+        assertEquals("local-retry.zip", request.fileName)
+        assertEquals("sha-512=$digest", request.checksum)
         assertNull(reopened.target(listOf(suggestion)))
         assertFalse(reopened.requiresCaptureDestination)
         fresh.pause().stop().destroy()
         controller.destroy()
+    }
+
+    @Test fun processRestoreWhileTheFirstLocalChunkIsBlockedKeepsOnlyUnsentEntries() = runBlocking<Unit> {
+        val controller = activity()
+        val links = (0..ImportRules.CHUNK_SIZE).map { url("chunk-$it") }
+        val draft = controller.get().confirm(links.first()).draft
+        val form = checkNotNull(draft.initialized).second
+        form.urlText = links.joinToString("\n") + "\n  out=unsent.zip"
+        val started = CompletableDeferred<Unit>()
+        val releaseReply = CompletableDeferred<Unit>()
+        val session = object : HostSession by unusedSession() {
+            override fun startImport(batches: List<ImportBatch>, beforeChunk: (suspend (Int, Int) -> Unit)?): ImportJob {
+                assertEquals(links, batches.single().items.map { it.url })
+                return object : ImportJob {
+                    override val updates = flow<ImportUpdate> {
+                        checkNotNull(beforeChunk)(0, ImportRules.CHUNK_SIZE)
+                        started.complete(Unit)
+                        releaseReply.await()
+                        // The update stream closes without a final receipt for this chunk.
+                    }
+
+                    override fun cancel() = Unit
+                }
+            }
+        }
+        val imports = ImportCenter(this)
+        draft.write(this) {
+            val batches = groupImportBatches(form.buildRequests(false, "", ""))
+            val run = imports.start(session, batches, false, notify = false, beforeChunk = draft.onLocalChunkStarted)
+            NewDownloadWrite.Local(run.await(), session, startPaused = false)
+        }
+        started.await()
+
+        val fresh = activity(stopAndSave(controller))
+        val unsent = UrlEntry(links.last(), fileName = "unsent.zip")
+        try {
+            val restored = fresh.get()
+            assertEquals(listOf(unsent), restored.reopen(restored.work.queue.pending.single()).entries)
+            val run = imports.runs.single()
+            releaseReply.complete(Unit)
+            run.await()
+            yield()
+            assertEquals(listOf(unsent), form.entries)
+        } finally {
+            releaseReply.complete(Unit)
+            yield()
+            fresh.pause().stop().destroy()
+            controller.destroy()
+        }
     }
 
     @Test fun localWriteFinishingAfterSaveRestoresOnlySafeRetriesFromTheDiskCheckpoint() = runBlocking<Unit> {
@@ -250,6 +315,7 @@ class ExternalCaptureLifecycleTest {
         val started = CompletableDeferred<Unit>()
         val releaseReply = CompletableDeferred<Unit>()
         draft.write(this) {
+            checkNotNull(draft.onLocalChunkStarted)(listOf(accepted, rejected, uncertain).map { ImportItem(it) })
             started.complete(Unit)
             releaseReply.await()
             val ambiguous = ImportItem(uncertain)

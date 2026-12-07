@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use fluxdown_api::service::LiveSpeed;
-use fluxdown_protocol::{ApplicationErrorCode, DownloadRequest, PluginDto, TaskDto};
+use fluxdown_protocol::{ApplicationErrorCode, DownloadRequest, ErrorReason, PluginDto, TaskDto};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -124,6 +124,8 @@ struct PipeResponse {
     tasks: Option<Vec<TaskBrief>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     data: Option<Value>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    not_sent: bool,
 }
 
 impl PipeResponse {
@@ -134,6 +136,7 @@ impl PipeResponse {
             msg_id,
             tasks: None,
             data: None,
+            not_sent: false,
         }
     }
 
@@ -144,6 +147,7 @@ impl PipeResponse {
             msg_id,
             tasks: None,
             data: None,
+            not_sent: false,
         }
     }
 
@@ -155,18 +159,22 @@ impl PipeResponse {
                 serde_json::json!({ "deliveryStatus": "uncertain" }),
             )
         } else {
-            Self::error(msg_id, error.to_string())
+            Self {
+                not_sent: matches!(
+                    &error,
+                    crate::capture::CaptureError::Daemon(data)
+                        if data.reason == Some(ErrorReason::DispatchNotDelivered)
+                ),
+                ..Self::error(msg_id, error.to_string())
+            }
         }
     }
 
     /// 失败应答带结构化 `data`（如嗅探规则分享的 `{ code, issues? }`）。
     fn error_with_data(msg_id: u64, message: impl Into<String>, data: Value) -> Self {
         Self {
-            success: false,
-            message: Some(message.into()),
-            msg_id,
-            tasks: None,
             data: Some(data),
+            ..Self::error(msg_id, message)
         }
     }
 
@@ -177,16 +185,14 @@ impl PipeResponse {
             msg_id,
             tasks: Some(tasks),
             data: None,
+            not_sent: false,
         }
     }
 
     fn ok_data(msg_id: u64, message: impl Into<String>, data: Value) -> Self {
         Self {
-            success: true,
-            message: Some(message.into()),
-            msg_id,
-            tasks: None,
             data: Some(data),
+            ..Self::ok(msg_id, message)
         }
     }
 }
@@ -3119,8 +3125,14 @@ mod tests {
     fn service_with(
         daemon: Arc<crate::daemon_client::DaemonClient>,
     ) -> (NmhService, Arc<crate::capture::CaptureService>) {
-        let events =
-            crate::event_hub::AgentEventHub::new(fluxdown_protocol::AgentSnapshot::default());
+        service_with_snapshot(daemon, fluxdown_protocol::AgentSnapshot::default())
+    }
+
+    fn service_with_snapshot(
+        daemon: Arc<crate::daemon_client::DaemonClient>,
+        snapshot: fluxdown_protocol::AgentSnapshot,
+    ) -> (NmhService, Arc<crate::capture::CaptureService>) {
+        let events = crate::event_hub::AgentEventHub::new(snapshot);
         let shell = crate::shell::ShellState::new(
             crate::shell::TrayAvailability::Unavailable(
                 fluxdown_protocol::TrayUnavailableReason::NotBuilt,
@@ -3207,6 +3219,45 @@ mod tests {
             .await
             .expect("join")
             .expect("clean client EOF closes NMH stream");
+    }
+
+    #[tokio::test]
+    async fn download_reply_marks_only_proven_non_delivery_as_not_sent() {
+        use crate::daemon_client::DaemonClient;
+        use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, RpcErrorObject};
+
+        let mut snapshot = fluxdown_protocol::AgentSnapshot::default();
+        snapshot
+            .preferences
+            .values
+            .insert(crate::capture::SILENT_DOWNLOAD_PREF.into(), json!(true));
+        let ambiguous = DaemonClient::answering(|_| {
+            Err(RpcErrorObject::application(
+                "daemon cannot confirm creation",
+                RpcErrorData::new(ApplicationErrorCode::Unavailable, true),
+            ))
+        });
+
+        for (daemon, not_sent) in [(DaemonClient::disconnected(), true), (ambiguous, false)] {
+            let (service, _) = service_with_snapshot(Arc::new(daemon), snapshot.clone());
+            let (mut client, server) = tokio::io::duplex(4096);
+            let server_task = tokio::spawn(handle_stream(server, service));
+            let reply = exchange(
+                &mut client,
+                json!({"action": "download", "msg_id": 1, "url": "https://example.test/a.zip"}),
+            )
+            .await;
+            assert_eq!(reply["success"], false);
+            if not_sent {
+                assert_eq!(reply["not_sent"], true);
+                assert!(reply.get("data").is_none());
+            } else {
+                assert!(reply.get("not_sent").is_none());
+                assert_eq!(reply["data"]["deliveryStatus"], "uncertain");
+            }
+            drop(client);
+            server_task.await.expect("join").expect("serve response");
+        }
     }
 
     #[tokio::test]

@@ -41,11 +41,13 @@ import com.fluxdown.fluxui.overlay.LocalFluxOverlays
 import com.fluxdown.fluxui.theme.FluxTheme
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.NumberFormat
 
 /**
@@ -109,12 +111,25 @@ class ImportCenter(private val scope: CoroutineScope) {
     /**
      * 在 [session] 上启动导入。[notify] = false 时由调用方 [ImportRun.await] 自行处理结果（新建 Sheet 内联等待小导入）。
      */
-    fun start(session: HostSession, batches: List<ImportBatch>, startPaused: Boolean, notify: Boolean): ImportRun {
-        val total = batches.sumOf { it.items.size }
-        val run = ImportRun(nextId++, total, startPaused, session.startImport(batches), batches.flatMap { it.items })
+    fun start(
+        session: HostSession,
+        batches: List<ImportBatch>,
+        startPaused: Boolean,
+        notify: Boolean,
+        beforeChunk: ((List<ImportItem>) -> Unit)? = null,
+    ): ImportRun {
+        val items = batches.flatMap { it.items }
+        var started = if (beforeChunk == null) items.size else 0
+        val checkpoint: (suspend (Int, Int) -> Unit)? = if (beforeChunk == null) null else { start, count ->
+            withContext(Dispatchers.Main.immediate) {
+                beforeChunk(items.subList(start, start + count))
+                started = start + count
+            }
+        }
+        val run = ImportRun(nextId++, items.size, startPaused, session.startImport(batches, checkpoint), items)
         active += run
         scope.launch {
-            val summary = collect(run)
+            val summary = collect(run) { started }
             active.remove(run)
             run.result.complete(summary)
             if (notify) notices.trySend(ImportFinished(startPaused, summary))
@@ -122,7 +137,7 @@ class ImportCenter(private val scope: CoroutineScope) {
         return run
     }
 
-    private suspend fun collect(run: ImportRun): ImportSummary {
+    private suspend fun collect(run: ImportRun, started: () -> Int): ImportSummary {
         var summary: ImportSummary? = null
         var failure: HostException? = null
         try {
@@ -135,13 +150,13 @@ class ImportCenter(private val scope: CoroutineScope) {
         } catch (e: HostException) {
             failure = e
         }
-        return summary ?: interrupted(run, failure)
+        return summary ?: interrupted(run, failure, started())
     }
 
     /** 更新流没有给出最终结果就结束了（引擎关闭等）：按最后一次进度汇总，其余按未提交计。 */
-    private fun interrupted(run: ImportRun, failure: HostException?): ImportSummary {
+    private fun interrupted(run: ImportRun, failure: HostException?, started: Int): ImportSummary {
         val progress = run.progress
-        val remaining = run.items.drop(progress.done)
+        val remaining = run.items.subList(progress.done, run.total)
         return ImportSummary(
             total = run.total,
             succeeded = (progress.done - progress.failed).coerceAtLeast(0),
@@ -150,8 +165,8 @@ class ImportCenter(private val scope: CoroutineScope) {
             cancelled = run.cancelling,
             firstError = failure ?: HostException(HostErrorCode.Internal, message = "import ended unexpectedly"),
             unfinished = remaining,
-            // Without the final receipt we cannot identify which remaining entries reached the host.
-            uncertain = remaining,
+            // With checkpoints, items beyond the last started chunk never reached the host.
+            uncertain = remaining.subList(0, (started - progress.done).coerceAtLeast(0)),
         )
     }
 }

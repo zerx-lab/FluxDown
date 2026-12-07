@@ -23,6 +23,10 @@ describe('错误 → 文案键', () => {
     expect(accountErrorKey(err('notFound', 'remoteTaskGone'))).toBe('errReasonRemoteTaskGone')
   })
 
+  test('a definite remote refusal shows a delivery error, not a local connection error', () => {
+    expect(accountErrorKey(err('unavailable', 'dispatchNotDelivered'))).toBe('captureRoutingNotDelivered')
+  })
+
   test('云同步补填原因映射到本地化键，并指向出错字段', () => {
     expect(accountErrorKey(err('invalidArgument', 'syncInvalidHeaders'))).toBe('errReasonSyncInvalidHeaders')
     expect(accountErrorKey(err('invalidArgument', 'syncCredentialRequired'))).toBe('errReasonSyncCredentialRequired')
