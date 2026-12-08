@@ -76,7 +76,8 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
         });
         let offline_port = Arc::new(AgentOfflinePort::new(client.clone()));
         let offline = cx.new(|cx| {
-            OfflineView::new(
+            let visible = Desktop::global(cx).offline_supported;
+            let mut view = OfflineView::new(
                 translator.clone(),
                 offline_port,
                 OfflineHost {
@@ -89,6 +90,9 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                         crate::command_palette::navigate(cx, activity::OFFLINE_ROUTE);
                     }),
                     page_active: Rc::new(|cx| {
+                        if !Desktop::global(cx).offline_supported {
+                            return false;
+                        }
                         Desktop::global(cx)
                             .main_shell
                             .as_ref()
@@ -107,7 +111,9 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                 },
                 window,
                 cx,
-            )
+            );
+            view.set_feature_visible(visible, cx);
+            view
         });
         let push = cx.new(|cx| {
             PushView::new(
@@ -168,7 +174,9 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                     .on_activate({
                         let offline = offline.downgrade();
                         Rc::new(move |window, cx| {
-                            if let Some(offline) = offline.upgrade() {
+                            if Desktop::global(cx).offline_supported
+                                && let Some(offline) = offline.upgrade()
+                            {
                                 offline.update(cx, |offline, cx| offline.on_shown(window, cx));
                             }
                         })

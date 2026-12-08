@@ -56,6 +56,7 @@ pub(crate) enum FilesMode {
 
 pub(crate) struct Init {
     pub(crate) view: WeakEntity<OfflineView>,
+    pub(crate) account_epoch: u64,
     pub(crate) translator: Entity<Translator>,
     pub(crate) port: Arc<dyn OfflinePort>,
     pub(crate) task_id: String,
@@ -89,6 +90,7 @@ pub(crate) fn open(init: Init, window: &mut Window, cx: &mut gpui::App) {
 
 struct FetchDialog {
     view: WeakEntity<OfflineView>,
+    account_epoch: u64,
     translator: Entity<Translator>,
     port: Arc<dyn OfflinePort>,
     task_id: String,
@@ -125,6 +127,7 @@ impl FetchDialog {
         let items = tree.visible(&collapsed);
         Self {
             view: init.view,
+            account_epoch: init.account_epoch,
             translator: init.translator,
             port: init.port,
             task_id: init.task_id,
@@ -227,7 +230,12 @@ impl FetchDialog {
     }
 
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy
+            || !self.view.upgrade().is_some_and(|view| {
+                let view = view.read(cx);
+                view.can_request() && view.account_epoch == self.account_epoch
+            })
+        {
             return;
         }
         let params = fetch::fetch_params(
@@ -244,16 +252,20 @@ impl FetchDialog {
         let future = self.port.fetch(params);
         let view = self.view.clone();
         let task_id = self.task_id.clone();
+        let epoch = self.account_epoch;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = future.await;
             // 先交给页面处理（提示、徽标刷新），与对话框是否还开着无关。
-            let outcome = view.update(cx, |view, cx| view.finish_fetch(&task_id, result, cx));
+            let outcome = view.update(cx, |view, cx| {
+                (view.account_epoch == epoch).then(|| view.finish_fetch(&task_id, result, cx))
+            });
             let Ok(()) = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match outcome {
-                    Ok(Ok(())) | Err(_) => window.close_dialog(cx),
-                    Ok(Err(key)) => this.error = Some(this.t(key, cx)),
+                    Ok(Some(Ok(()))) => window.close_dialog(cx),
+                    Ok(Some(Err(key))) => this.error = Some(this.t(key, cx)),
+                    Ok(None) | Err(_) => return,
                 }
                 cx.notify();
             }) else {

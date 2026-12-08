@@ -461,6 +461,14 @@ impl CloudApi {
             .await
     }
 
+    pub(crate) async fn offline_visibility(
+        &self,
+    ) -> Result<fluxdown_protocol::OfflineVisibilityDto, CloudError> {
+        self.client
+            .public(Method::GET, "/api/v1/offline/visibility", None::<&Value>)
+            .await
+    }
+
     /// `GET /api/v1/ai/status`（免鉴权）：未登录时的 AI 助手入口可见性。
     pub(crate) async fn ai_status<R: serde::de::DeserializeOwned>(&self) -> Result<R, CloudError> {
         self.client

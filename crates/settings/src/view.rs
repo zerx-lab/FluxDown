@@ -188,6 +188,14 @@ impl SettingsView {
         }
     }
 
+    /// 以宿主当前可用的活动栏入口更新设置项与搜索结果。
+    pub fn set_activity_bar(&mut self, toggles: Vec<ActivityBarToggle>, cx: &mut Context<Self>) {
+        if self.slots.activity_bar != toggles {
+            self.slots.activity_bar = toggles;
+            cx.notify();
+        }
+    }
+
     #[must_use]
     pub fn store(&self) -> Entity<SettingsStore> {
         self.store.clone()

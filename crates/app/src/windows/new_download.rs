@@ -368,8 +368,7 @@ fn sync_duplicate_hint(cx: &mut App, event: Option<&DaemonEvent>) {
     }
 }
 
-/// 「下载到」可选云端离线下载：agent 通告了离线能力且已登录 FluxCloud（套餐是否开通由云端在
-/// 提交时判定，失败原因在离线下载页的提示里）。
+/// 「下载到」可选云端离线下载：当前构建的离线下载入口已开放且已登录 FluxCloud。
 fn offline_available(cx: &App) -> bool {
     Desktop::global(cx).offline_supported
         && cx
@@ -620,6 +619,11 @@ fn ignore_transactions(
 /// 「下载到 → 云端离线下载」：交给主窗口离线下载页新建（结果与失败原因在主窗口提示）；
 /// 没有主窗口时先打开它。主窗口始终打不开时，条目带的外部捕获不会再有人处理，这里忽略它们。
 fn submit_offline(items: Vec<OfflineItem>, port: &AgentDownloadsPort, cx: &mut App) {
+    if !offline_available(cx) {
+        let captures = items.into_iter().filter_map(|item| item.capture_id);
+        ignore_transactions(captures.collect(), true, port, cx);
+        return;
+    }
     let offline = |cx: &App| {
         Desktop::global(cx)
             .main_offline

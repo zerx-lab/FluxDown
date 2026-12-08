@@ -548,6 +548,7 @@ impl GatewayService {
                 cloud_value(self.cloud.share_cloud_theme(&request).await)
             }
             method::AGENT_CLOUD_THEME_MINE => cloud_value(self.cloud.cloud_theme_mine().await),
+            method::AGENT_OFFLINE_VISIBILITY => cloud_value(self.cloud.offline_visibility().await),
             method::AGENT_OFFLINE_QUOTA => self.offline()?.quota().await.and_then(to_value),
             method::AGENT_OFFLINE_LIST => {
                 let params = parse_params::<fluxdown_protocol::OfflineListParams>(request.params)?;

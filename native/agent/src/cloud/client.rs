@@ -2689,6 +2689,22 @@ mod tests {
         format!("http://{address}")
     }
 
+    #[tokio::test]
+    async fn offline_visibility_is_available_before_login() {
+        let base = serve_mock(Router::new().route(
+            "/api/v1/offline/visibility",
+            get(|| async { axum::Json(json!({"release": false, "development": true})) }),
+        ))
+        .await;
+        let (client, _state, _store, dir) = temp_client("offline_visibility", base, None).await;
+        let visibility = crate::cloud::CloudApi::new(client)
+            .offline_visibility()
+            .await
+            .expect("anonymous visibility");
+        assert!(!visibility.release && visibility.development);
+        tokio::fs::remove_dir_all(dir).await.expect("clean fixture");
+    }
+
     /// 单次请求的超时只作用于带它的调用：同一处理慢的端点，默认调用照常成功，
     /// 带短超时的调用被判为网络类失败。
     #[tokio::test]

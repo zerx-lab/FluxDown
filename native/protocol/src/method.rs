@@ -424,6 +424,8 @@ pub const AGENT_CLOUD_THEME_SHARE: &str = "agent.cloudTheme.share";
 /// 本人的分享与审核状态 → `CloudThemeMineDto`（未登录不发云请求）。
 pub const AGENT_CLOUD_THEME_MINE: &str = "agent.cloudTheme.mine";
 
+/// `{}` → `OfflineVisibilityDto`：匿名读取各类构建的离线下载入口开关。
+pub const AGENT_OFFLINE_VISIBILITY: &str = "agent.offline.visibility";
 /// FluxCloud 离线下载：本账号额度 → `OfflineQuotaDto`（未登录不发云请求，`signedIn: false`）。
 pub const AGENT_OFFLINE_QUOTA: &str = "agent.offline.quota";
 /// `OfflineListParams` → `OfflineTaskPageDto`：本人的离线任务，最近创建在前（未登录返回空页）。
@@ -839,6 +841,7 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_CLOUD_THEME_GET,
     AGENT_CLOUD_THEME_SHARE,
     AGENT_CLOUD_THEME_MINE,
+    AGENT_OFFLINE_VISIBILITY,
     AGENT_OFFLINE_QUOTA,
     AGENT_OFFLINE_LIST,
     AGENT_OFFLINE_CREATE,

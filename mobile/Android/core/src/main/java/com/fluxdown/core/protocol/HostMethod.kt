@@ -246,6 +246,7 @@ object HostMethod {
     const val agentSyncHistory = "agent.sync.history"
     /** `SyncHistoryRevertParams` → `SyncStatusDto`：撤销一条变更记录。 */
     const val agentSyncRevert = "agent.sync.revert"
+    const val agentOfflineVisibility = "agent.offline.visibility"
     /** FluxCloud 服务地址读取；正式构建 `editable=false`，地址恒为构建期固定值。 */
     const val agentCloudEndpointGet = "agent.cloud.endpointGet"
     /** 仅调试构建可用：覆盖/恢复 FluxCloud 服务地址，立即生效。 */

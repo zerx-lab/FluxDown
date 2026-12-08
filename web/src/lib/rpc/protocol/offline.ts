@@ -2,6 +2,11 @@
 
 import type { ErrorReason } from './error';
 
+export interface OfflineVisibilityDto {
+  release: boolean;
+  development: boolean;
+}
+
 /** 来源种类；`unknown` 为对端发送了本端不认识的种类。 */
 export type OfflineSourceKind = 'http' | 'magnet' | 'torrent' | 'unknown';
 

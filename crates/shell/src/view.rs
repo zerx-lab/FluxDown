@@ -648,9 +648,10 @@ impl ShellView {
         self.set_side_panel_open(!self.side_panel_open, cx);
     }
 
-    /// 切换到指定路由（宿主导航入口）；路由不存在时忽略。
+    /// 切换到指定路由（宿主导航入口）；不可见或不存在的路由忽略。
     pub fn navigate(&mut self, route: RouteId, cx: &mut Context<Self>) {
-        if self.active_route.as_ref() == Some(&route) || !self.routes.iter().any(|r| r.id == route)
+        if self.active_route.as_ref() == Some(&route)
+            || !self.routes.iter().any(|r| r.visible && r.id == route)
         {
             return;
         }
@@ -1229,6 +1230,33 @@ mod tests {
             });
         });
         assert_eq!(activated.get(), 1);
+    }
+
+    #[test]
+    fn hidden_route_drops_active_page_and_blocks_navigation() {
+        let mut app = TestApp::new();
+        let mut win = open(&mut app);
+        win.update(|host, _, cx| {
+            host.shell.update(cx, |shell, cx| {
+                let id = RouteId::new("plugin:a:one");
+                let button_id = "activity-plugin:a:one";
+                let fallback = RouteId::new("downloads");
+                let optional = route(cx, "plugin:a:one");
+                shell.set_dynamic_routes(vec![optional], cx);
+                shell.navigate(id.clone(), cx);
+                assert_eq!(shell.active_route(), Some(&id));
+
+                shell.set_entry_visible(button_id, false, cx);
+                assert_eq!(shell.active_route(), Some(&fallback));
+                shell.navigate(id.clone(), cx);
+                assert_eq!(shell.active_route(), Some(&fallback));
+
+                shell.set_entry_visible(button_id, true, cx);
+                assert_eq!(shell.active_route(), Some(&fallback));
+                shell.navigate(id.clone(), cx);
+                assert_eq!(shell.active_route(), Some(&id));
+            });
+        });
     }
 
     #[test]

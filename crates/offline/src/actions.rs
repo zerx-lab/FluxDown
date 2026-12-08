@@ -26,7 +26,7 @@ use crate::{
         torrent::{self, TorrentError, TorrentFile},
     },
     strings,
-    view::{Gate, OfflineView, Refresh, WindowAction},
+    view::{Gate, OfflineNavNotice, OfflineView, Refresh, WindowAction},
 };
 
 /// 一次提交的结果。
@@ -46,14 +46,14 @@ impl OfflineView {
 
     pub(crate) fn can_submit(&self) -> bool {
         !self.creating
-            && !self.stale
+            && self.can_request()
             && self.gate == Gate::Ready
             && (!self.analysis.sources.is_empty() || !self.torrents.is_empty())
     }
 
     /// 打开新建对话框（草稿保留在页面里，关闭对话框不会丢）。
     pub(crate) fn open_create_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.stale || self.gate != Gate::Ready {
+        if !self.can_request() || self.gate != Gate::Ready {
             return;
         }
         create_dialog::open(self, window, cx);
@@ -74,7 +74,7 @@ impl OfflineView {
     }
 
     pub(crate) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.creating || self.stale || self.gate != Gate::Ready {
+        if self.creating || !self.can_request() || self.gate != Gate::Ready {
             return;
         }
         // 以提交那一刻的输入为准，不依赖最后一次 Change 事件。
@@ -220,7 +220,8 @@ impl OfflineView {
                     "offline-view-tasks",
                     self.t(strings::VIEW_TASKS, cx),
                     self.host.open_offline.clone(),
-                );
+                )
+                .id::<OfflineNavNotice>();
             }
             self.toast(note, cx);
         }
@@ -239,11 +240,12 @@ impl OfflineView {
     // ───────────────────────── 种子文件 ─────────────────────────
 
     pub(crate) fn pick_torrent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.picking_torrent {
+        if !self.can_request() || self.picking_torrent {
             return;
         }
         self.picking_torrent = true;
         cx.notify();
+        let epoch = self.account_epoch;
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -281,6 +283,9 @@ impl OfflineView {
                 results.push(read.await);
             }
             let Ok(()) = this.update(cx, |this, cx| {
+                if this.account_epoch != epoch {
+                    return;
+                }
                 this.picking_torrent = false;
                 this.add_torrents(results, !ignored.is_empty(), cx);
             }) else {
@@ -355,7 +360,7 @@ impl OfflineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.stale || self.deleting.contains(task_id) {
+        if !self.can_request() || self.deleting.contains(task_id) {
             return;
         }
         let Some(task) = self.list.find(task_id) else {
@@ -367,6 +372,7 @@ impl OfflineView {
         let cancel = self.t(strings::CANCEL, cx);
         let confirm = self.t(strings::DELETE, cx);
         let view = cx.weak_entity();
+        let epoch = self.account_epoch;
         let task_id = task_id.to_owned();
         window.open_alert_dialog(cx, move |alert, _, cx| {
             let view = view.clone();
@@ -383,7 +389,10 @@ impl OfflineView {
                 .on_ok(move |_, _, cx| {
                     // 页面已释放或此刻不能删除时，确认框不能报告成功。
                     view.update(cx, |this, cx| {
-                        if this.stale || this.deleting.contains(&task_id) {
+                        if !this.can_request()
+                            || this.account_epoch != epoch
+                            || this.deleting.contains(&task_id)
+                        {
                             return false;
                         }
                         this.delete(task_id.clone(), cx);
@@ -392,6 +401,7 @@ impl OfflineView {
                     .unwrap_or(false)
                 })
         });
+        self.track_dialog(window, cx);
     }
 
     fn delete(&mut self, task_id: String, cx: &mut Context<Self>) {
@@ -453,7 +463,7 @@ impl OfflineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.stale || !self.fetching.insert(task_id.clone()) {
+        if !self.can_request() || !self.fetching.insert(task_id.clone()) {
             return;
         }
         let epoch = self.account_epoch;
@@ -509,6 +519,7 @@ impl OfflineView {
         fetch_dialog::open(
             fetch_dialog::Init {
                 view: cx.weak_entity(),
+                account_epoch: self.account_epoch,
                 translator: self.translator.clone(),
                 port: Arc::clone(&self.port),
                 task_id: task.id.clone(),
@@ -520,6 +531,7 @@ impl OfflineView {
             window,
             cx,
         );
+        self.track_dialog(window, cx);
     }
 
     /// 单文件任务：按默认保存目录直接取回。

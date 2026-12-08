@@ -290,6 +290,7 @@ export const METHOD = {
   AGENT_CLOUD_THEME_GET: 'agent.cloudTheme.get',
   AGENT_CLOUD_THEME_SHARE: 'agent.cloudTheme.share',
   AGENT_CLOUD_THEME_MINE: 'agent.cloudTheme.mine',
+  AGENT_OFFLINE_VISIBILITY: 'agent.offline.visibility',
   AGENT_OFFLINE_QUOTA: 'agent.offline.quota',
   AGENT_OFFLINE_LIST: 'agent.offline.list',
   AGENT_OFFLINE_CREATE: 'agent.offline.create',

@@ -103,7 +103,7 @@ pub use cloud_offline::{
     OfflineCreateParams, OfflineCreateResultDto, OfflineFetchParams, OfflineFetchResultDto,
     OfflineFileDto, OfflineHttpRequestDto, OfflineListParams, OfflinePhase, OfflineQuotaDto,
     OfflineSourceDto, OfflineSourceKind, OfflineTaskDto, OfflineTaskErrorDto, OfflineTaskIdParams,
-    OfflineTaskPageDto,
+    OfflineTaskPageDto, OfflineVisibilityDto,
 };
 pub use cloud_theme::{
     CloudThemeContentDto, CloudThemeDto, CloudThemeGetParams, CloudThemeListDto, CloudThemeMineDto,

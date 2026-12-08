@@ -69,6 +69,7 @@ pub(crate) fn open(view: &mut OfflineView, window: &mut Window, cx: &mut Context
             .w(active_theme(cx).text_extent(DIALOG_WIDTH))
             .content(move |content, _, _| content.min_h_0().child(dialog.clone()))
     });
+    view.track_dialog(window, cx);
 }
 
 impl CreateDialog {
