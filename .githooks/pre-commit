@@ -12,6 +12,13 @@ fi
 bad=()
 # 注意：rustfmt 从 stdin 读入时 --check 发现差异仍返回 0，只能以是否输出 diff 判定。
 while IFS= read -r -d '' file; do
+  # 补丁副本由 CI 逐字节校验，保留 crates.io 原版及补丁中的格式。
+  if [[ "$file" == third_party/*/* ]]; then
+    crate=${file#third_party/}
+    if [[ -d "third_party/patches/${crate%%/*}" ]]; then
+      continue
+    fi
+  fi
   edition=2024
   # Preserve upstream formatting for the vendored reqwest 2021 crate.
   case "$file" in third_party/reqwest/*) edition=2021 ;; esac

@@ -107,6 +107,8 @@ def init_workdir(crate: str, version: str) -> Path:
     tree = work / crate
     fetch_pristine(crate, version, tree)
     git(tree, "init", "-q")
+    # This repository is disposable; background maintenance races its removal.
+    git(tree, "config", "maintenance.auto", "false")
     git(tree, "add", "-A")
     git(tree, "commit", "-q", "-m", f"{crate} {version} (crates.io)")
     return tree
@@ -139,12 +141,14 @@ def export(tree: Path, crate: str, names: list[str]) -> None:
     commits = git(tree, "rev-list", "--reverse", "HEAD").stdout.split()[1:]
     if len(commits) != len(names):
         sys.exit(f"vendor-patches: 提交数 {len(commits)} 与补丁数 {len(names)} 不一致")
+    patch_dir(crate).mkdir(parents=True, exist_ok=True)
     for name, commit in zip(names, commits):
         body = git(tree, "log", "-1", "--format=%B", commit).stdout.strip()
         diff = git(tree, "diff", "--binary", "--full-index", f"{commit}~1", commit).stdout
         (patch_dir(crate) / name).write_text(f"Subject: {body}\n\n{diff}", encoding="utf-8")
     target = vendored(crate)
-    shutil.rmtree(target)
+    if target.exists():
+        shutil.rmtree(target)
     shutil.copytree(tree, target, ignore=shutil.ignore_patterns(".git", *IGNORED))
     print(f"vendor-patches: 已写回 {target.relative_to(ROOT)} 与 {len(names)} 个补丁")
 
