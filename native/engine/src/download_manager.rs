@@ -1149,6 +1149,25 @@ fn is_safe_file_name(name: &str) -> bool {
         })
 }
 
+/// 归一化 BT 自定义落盘名（`tasks.bt_custom_name`）：
+/// - 必须先通过 [`is_safe_file_name`]，排除绝对路径 / `..` / `.` / 盘符前缀；
+/// - 再经 [`naming::sanitize_filename`] 清洗为跨平台合法的单路径组件；
+/// - 最后与已清洗的 magnet `dn` 回显（`dn_echo`）比较：相等说明只是外部入口把未清洗
+///   `dn` 原样传了进来，并非用户显式改名，返回空串交由种子元数据定名（#1349）。
+#[cfg(any(feature = "bt", test))]
+fn resolve_bt_custom_name(raw_name: &str, dn_echo: &str) -> String {
+    let trimmed = raw_name.trim();
+    if !is_safe_file_name(trimmed) {
+        return String::new();
+    }
+    let sanitized = naming::sanitize_filename(trimmed);
+    if !dn_echo.is_empty() && sanitized == dn_echo {
+        String::new()
+    } else {
+        sanitized
+    }
+}
+
 /// aria2 `out` 语义：`file_name` 可带相对 `save_dir` 的子目录（`folder/file.zip`）。
 /// 目录部分逐段经 [`naming::sanitize_filename`] 清洗后并入 `save_dir`，返回的
 /// `file_name` 只剩末段。空段、`.`、`..` 直接丢弃，根 / 盘符前缀（`C:`）被清洗成普通
@@ -13134,11 +13153,8 @@ impl DownloadManager {
                 let custom_name = if is_torrent_file_task {
                     // Task created from a .torrent file — ignore file_name.
                     String::new()
-                } else if is_safe_file_name(&file_name) && file_name != dn_echo {
-                    // Magnet task with a user-supplied name.
-                    file_name.clone()
                 } else {
-                    String::new()
+                    resolve_bt_custom_name(&file_name, &dn_echo)
                 };
                 if !custom_name.is_empty()
                     && let Err(error) = self.db.save_bt_custom_name(&task_id, &custom_name).await
@@ -14983,11 +14999,7 @@ impl DownloadManager {
                         .await
                         .unwrap_or_default();
                     let dn_echo = torrent_source.display_name().unwrap_or_default();
-                    if !loaded.is_empty() && loaded == dn_echo {
-                        String::new()
-                    } else {
-                        loaded
-                    }
+                    resolve_bt_custom_name(&loaded, &dn_echo)
                 };
 
                 let upload_limit_bps = self
@@ -20659,6 +20671,30 @@ mod tests {
         assert!(is_safe_file_name("name_without_ext"));
         // BT 单顶层目录名（无分隔符）仍是合法的直接子项。
         assert!(is_safe_file_name("My Torrent Folder"));
+    }
+
+    #[test]
+    fn resolve_bt_custom_name_ignores_unsanitized_dn_echo_and_sanitizes_custom() {
+        let raw_dn = "Resident Evil Requiem: Deluxe Edition (Build 22277314 + 3 DLCs/Bonuses, MULTi14) [FitGirl Repack, Selective Download - from 55 GB]";
+        let dn_echo = naming::sanitize_filename(raw_dn);
+
+        // #1349：外部入口把未清洗的 magnet dn 原样传进 file_name，清洗后与 dn_echo
+        // 一致，必须判定为「未改名」返回空串，绝不误存为 bt_custom_name。
+        assert_eq!(resolve_bt_custom_name(raw_dn, &dn_echo), "");
+        assert_eq!(resolve_bt_custom_name(&dn_echo, &dn_echo), "");
+
+        // 用户确实显式改名且含 Windows 非法字符时，落库前清洗为单段合法名。
+        assert_eq!(
+            resolve_bt_custom_name("My:Custom/Pack?", &dn_echo),
+            "My_Custom_Pack_"
+        );
+        assert_eq!(resolve_bt_custom_name("CON", ""), "_CON");
+
+        // 路径穿越 / 绝对路径依然被拒绝。
+        assert_eq!(resolve_bt_custom_name("../escape", ""), "");
+        assert_eq!(resolve_bt_custom_name(".", ""), "");
+        #[cfg(unix)]
+        assert_eq!(resolve_bt_custom_name("/etc/passwd", ""), "");
     }
 
     #[test]
