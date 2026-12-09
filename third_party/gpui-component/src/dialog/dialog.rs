@@ -22,7 +22,7 @@ use crate::{
     v_flex,
 };
 
-pub static ANIMATION_DURATION: LazyLock<Duration> = LazyLock::new(|| Duration::from_secs_f64(0.25));
+pub static ANIMATION_DURATION: LazyLock<Duration> = LazyLock::new(|| Duration::from_secs_f64(0.18));
 pub use gpui_base::actions::{Cancel, Confirm};
 
 type OkHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static>;
@@ -726,8 +726,14 @@ impl RenderOnce for Dialog {
         let visibility = self
             .motion
             .map_or(1.0, |motion| motion.visibility.clamp(0., 1.));
+        // GPUI has no offscreen group compositing: linear opacity keeps the panel
+        // background translucent mid-transition so underlying content bleeds through.
+        // Ramping surface opacity quickly (ease-out cubic) while delaying shadow by
+        // visibility^3 keeps the surface solid and avoids ghosting.
+        let surface_opacity = 1. - (1. - visibility).powi(3);
+        let shadow_opacity = visibility.powi(3);
         let fade_overlay = closing && self.props.overlay_visible;
-        let travel = motion.distance_short.to_pixels(window.rem_size());
+        let travel = motion.distance_medium.to_pixels(window.rem_size());
         let width = self
             .props
             .width
@@ -957,8 +963,8 @@ impl RenderOnce for Dialog {
                                         })
                                         // Base paints its popup in a deferred pass; the
                                         // surface must apply opacity itself.
-                                        .opacity(visibility)
-                                        .shadow(dialog_shadow(visibility))
+                                        .opacity(surface_opacity)
+                                        .shadow(dialog_shadow(shadow_opacity))
                                         .text_selection_scope(selection_scope)
                                         .map(|surface| {
                                             if entrance == DialogEntrance::FadeSlide {
@@ -1233,7 +1239,7 @@ pub(crate) mod tests {
     fn test_dialog_entrance_builder(cx: &mut TestAppContext) {
         cx.update(crate::init);
         cx.update(|cx| {
-            assert_eq!(Dialog::new(cx).props.entrance, DialogEntrance::SlideDown);
+            assert_eq!(Dialog::new(cx).props.entrance, DialogEntrance::FadeSlide);
             for entrance in [
                 DialogEntrance::SlideDown,
                 DialogEntrance::Fade,

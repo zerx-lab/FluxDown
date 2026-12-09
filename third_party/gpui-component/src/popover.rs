@@ -23,15 +23,12 @@ pub(crate) fn init(_: &mut App) {}
 ///
 /// This is shadcn/ui's figure: its popup surfaces carry `animate-in`, whose
 /// duration is 150ms.
-const DROPDOWN_ENTER_DURATION: Duration = Duration::from_millis(150);
+const DROPDOWN_ENTER_DURATION: Duration = Duration::from_millis(120);
 
 /// Where a dropdown starts out, relative to where it comes to rest.
 ///
-/// Negative is above, so the surface slides *down* out of the trigger's edge —
-/// what shadcn/ui expresses as `data-[side=bottom]:slide-in-from-top-2`. Its
-/// `2` is `0.5rem`, which is 8px at the default root size.
-const DROPDOWN_ENTER_OFFSET: Pixels = px(-8.);
-
+/// Negative is above, so the surface slides *down* out of the trigger's edge.
+const DROPDOWN_ENTER_OFFSET: Pixels = px(-6.);
 fn dropdown_positioner(bounds: Bounds<Pixels>) -> gpui_base::Positioner {
     gpui_base::Positioner::side(bounds)
         .placement(gpui_base::Placement::Bottom)
@@ -95,9 +92,10 @@ pub(crate) fn dropdown_popup(
         id,
         Animation::new(DROPDOWN_ENTER_DURATION).with_easing(ease_out_cubic),
         move |surface, delta| {
+            let surface_opacity = 1. - (1. - delta).powi(3);
             surface
                 .top(px(travel * (1. - delta)))
-                .opacity(delta)
+                .opacity(surface_opacity)
                 .shadow(popover_shadow(ring, delta * delta * delta))
         },
     ))

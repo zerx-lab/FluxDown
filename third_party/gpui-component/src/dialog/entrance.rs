@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 #[non_exhaustive]
 pub enum DialogEntrance {
     /// Slide down from the window top while fading in, preserving the legacy entrance.
-    #[default]
     SlideDown,
     /// Fade in at the final position without movement.
     Fade,
@@ -21,6 +20,7 @@ pub enum DialogEntrance {
     ///
     /// Travel comes from the theme's short motion distance and is limited by
     /// the space above the resolved surface inside the window.
+    #[default]
     FadeSlide,
     /// Show the surface and backdrop immediately without entrance animation.
     None,

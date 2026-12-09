@@ -185,8 +185,13 @@ impl RenderOnce for Sheet {
             .occlude()
             .w(size.width)
             .h(size.height)
-            .bg(overlay_color(self.overlay, cx));
-
+            .bg(overlay_color(self.overlay, cx))
+            .with_animation(
+                "sheet-overlay",
+                Animation::new(Duration::from_millis(180))
+                    .with_easing(crate::animation::ease_out_cubic),
+                |this, delta| this.opacity(delta),
+            );
         let surface = v_flex()
             .id("sheet-content")
             .test_support()
@@ -256,14 +261,15 @@ impl RenderOnce for Sheet {
             })
             .with_animation(
                 "slide",
-                Animation::new(Duration::from_secs_f64(0.15)),
+                Animation::new(Duration::from_millis(180))
+                    .with_easing(crate::animation::ease_out_cubic),
                 move |this, delta| {
-                    let y = px(-100.) + delta * px(100.);
+                    let offset = px(-120.) * (1. - delta);
                     this.map(|this| match placement {
-                        Placement::Top => this.top(top + y),
-                        Placement::Right => this.right(y),
-                        Placement::Bottom => this.bottom(y),
-                        Placement::Left => this.left(y),
+                        Placement::Top => this.top(top + offset),
+                        Placement::Right => this.right(offset),
+                        Placement::Bottom => this.bottom(offset),
+                        Placement::Left => this.left(offset),
                     })
                 },
             );
