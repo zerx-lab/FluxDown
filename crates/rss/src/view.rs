@@ -29,6 +29,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
     spinner::Spinner,
     v_flex,
@@ -942,6 +943,61 @@ impl RssView {
             }))
     }
 
+    fn source_menu(
+        source_id: Option<SharedString>,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let view = cx.weak_entity();
+        move |menu, window, cx| {
+            let Some(view) = view.upgrade() else {
+                return menu;
+            };
+            let this = view.read(cx);
+            let stale = this.controller.stale;
+            let menu = menu.item(
+                PopupMenuItem::new(this.t("rssAddSource", cx))
+                    .icon(FluxIcon::Plus)
+                    .disabled(stale)
+                    .on_click(window.listener_for(&view, |this, _, window, cx| {
+                        this.open_editor(None, window, cx);
+                    })),
+            );
+            let Some(id) = source_id.as_ref() else {
+                return menu;
+            };
+            let for_source =
+                |action: fn(&mut Self, RssSourceDto, &mut Window, &mut Context<Self>)| {
+                    let id = id.clone();
+                    window.listener_for(&view, move |this, _, window, cx| {
+                        if let Some(source) = this
+                            .controller
+                            .sources
+                            .iter()
+                            .find(|s| s.source_id == id.as_ref())
+                        {
+                            action(this, source.clone(), window, cx);
+                        }
+                    })
+                };
+            menu.item(
+                PopupMenuItem::new(this.t("rssManageTitle", cx))
+                    .icon(FluxIcon::Settings)
+                    .disabled(stale)
+                    .on_click(for_source(|this, source, window, cx| {
+                        this.open_editor(Some(source), window, cx);
+                    })),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(this.t("rssDeleteSource", cx))
+                    .icon(FluxIcon::Trash2)
+                    .danger()
+                    .disabled(stale || this.controller.delete_busy)
+                    .on_click(for_source(Self::confirm_delete)),
+            )
+        }
+    }
+
     fn render_source(
         &self,
         index: usize,
@@ -1090,13 +1146,14 @@ impl RssView {
                     cx,
                 ))
                 .child(Self::source_drop_zone(
-                    id,
+                    id.clone(),
                     sources.get(index + 1),
                     SourceDrop::After,
                     accent,
                     cx,
                 ))
             })
+            .context_menu(Self::source_menu(Some(id), cx))
     }
 
     fn render_item(&self, item: RssItemDto, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1384,7 +1441,7 @@ impl RssView {
             .into_any_element()
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = active_theme(cx);
         let spacing = theme.tokens().spacing;
         let caption = theme.extended().caption;
@@ -1464,6 +1521,7 @@ impl RssView {
                     )
                     .overflow_y_scrollbar(),
             )
+            .context_menu(Self::source_menu(None, cx))
     }
 }
 
