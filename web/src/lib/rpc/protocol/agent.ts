@@ -481,6 +481,21 @@ export interface PowerStatusDto {
   lowSpeedElapsedSecs?: number | null;
 }
 
+/** 游戏模式当前触发原因。 */
+export type GameModeReason = 'inactive' | 'manual' | 'autoCpu' | 'autoMemory';
+
+/** 游戏模式运行状态（仅桌面独立宿主支持）。 */
+export interface GameModeStatusDto {
+  available?: boolean;
+  active?: boolean;
+  reason?: GameModeReason;
+  manualOverride?: boolean | null;
+  effectiveDownloadLimitBytes?: number;
+  effectiveUploadLimitBytes?: number;
+  currentCpuPercent?: number | null;
+  currentMemoryPercent?: number | null;
+}
+
 /** 同账号下版本低于本机（或从未上报版本）的其他设备。`name` 已是展示用名称。 */
 export interface SyncOutdatedDevice {
   name: string;

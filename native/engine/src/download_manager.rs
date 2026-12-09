@@ -4484,9 +4484,14 @@ pub struct DownloadManager {
     queue_order: QueueOrderPublisher,
     /// Global speed limiter shared with all HTTP/FTP download tasks.
     speed_limiter: SpeedLimiter,
-    /// 全局 BT 上传限速（B/s，0 = 不限）。会话已存在时热同步到
-    /// `SharedBtSession`；会话惰性创建时作为初始值传入。
-    upload_limit_bps: u64,
+    /// 持久化配置中的常规全局下载限速（B/s，0 = 不限）。
+    base_speed_limit_bps: u64,
+    /// 持久化配置中的常规全局 BT 上传限速（B/s，0 = 不限）。
+    base_upload_limit_bps: u64,
+    /// 纯内存临时下载限速上限（如游戏模式，不持久化；与常规限速取更严格者）。
+    throttle_download_limit_bps: Option<u64>,
+    /// 纯内存临时上传限速上限（如游戏模式，不持久化；与常规限速取更严格者）。
+    throttle_upload_limit_bps: Option<u64>,
     /// Shared BT session — lazily initialised on first BT download.
     /// All BT tasks share a single `librqbit::Session` (DHT, trackers,
     /// listening port, speed limits) to avoid per-task resource waste.
@@ -4848,7 +4853,10 @@ impl DownloadManager {
             queue_positions_dirty: false,
             queue_order: QueueOrderPublisher::default(),
             speed_limiter: limiter,
-            upload_limit_bps,
+            base_speed_limit_bps: speed_limit_bps,
+            base_upload_limit_bps: upload_limit_bps,
+            throttle_download_limit_bps: None,
+            throttle_upload_limit_bps: None,
             #[cfg(feature = "bt")]
             bt_session: None,
             #[cfg(feature = "bt")]
@@ -6876,32 +6884,74 @@ impl DownloadManager {
         self.last_retention_purge = None;
     }
 
+    /// 计算常规限速与临时上限叠加后的生效限速（B/s，0 = 不限）。
+    ///
+    /// 临时上限为 `None` 或 `Some(0)` 时不覆盖；常规为 0 时直接取临时上限；
+    /// 两者皆非零时取更严格者（`min`），不会因进入游戏模式而放宽用户常规限速。
+    #[must_use]
+    pub const fn effective_capped_limit(base: u64, cap: Option<u64>) -> u64 {
+        match cap {
+            Some(limit) if limit > 0 => {
+                if base == 0 || limit < base {
+                    limit
+                } else {
+                    base
+                }
+            }
+            _ => base,
+        }
+    }
+
+    /// 当前生效的全局下载限速（B/s，0 = 不限）。
+    #[must_use]
+    pub const fn effective_download_limit_bps(&self) -> u64 {
+        Self::effective_capped_limit(self.base_speed_limit_bps, self.throttle_download_limit_bps)
+    }
+
+    /// 当前生效的全局 BT 上传限速（B/s，0 = 不限）。
+    #[must_use]
+    pub const fn effective_upload_limit_bps(&self) -> u64 {
+        Self::effective_capped_limit(self.base_upload_limit_bps, self.throttle_upload_limit_bps)
+    }
+
+    fn apply_effective_speed_limits(&mut self) {
+        let effective_dl = self.effective_download_limit_bps();
+        self.speed_limiter.set_limit(effective_dl);
+        // 全部队列 limiter（含独立限速队列）均受全局临时上限夹紧；
+        // 队列自身未设限速（≤0）时跟随全局生效限速。
+        for (qid, limiter) in &self.queue_limiters {
+            let queue_kbps = self.queues.get(qid).map_or(0, |q| q.speed_limit_kbps);
+            limiter.set_limit(self.queue_limit_bps(queue_kbps));
+        }
+        #[cfg(feature = "bt")]
+        if let Some(bt) = &self.bt_session {
+            bt.set_speed_limit(effective_dl);
+            bt.set_upload_speed_limit(self.effective_upload_limit_bps());
+        }
+    }
+
     /// Update global speed limit (bytes/sec).  Takes effect immediately on
     /// all active and future HTTP/FTP/BT downloads.  0 = unlimited.
     pub fn set_speed_limit(&mut self, bps: u64) {
-        self.speed_limiter.set_limit(bps);
-        // 队列限速为 0 的队列 limiter（在跑任务仍持有）跟随全局限速。
-        for (qid, limiter) in &self.queue_limiters {
-            if self.queues.get(qid).is_none_or(|q| q.speed_limit_kbps <= 0) {
-                limiter.set_limit(bps);
-            }
-        }
-        // Synchronise the download limit to the shared BT session (if initialised).
-        #[cfg(feature = "bt")]
-        if let Some(ref bt) = self.bt_session {
-            bt.set_speed_limit(bps);
-        }
+        self.base_speed_limit_bps = bps;
+        self.apply_effective_speed_limits();
     }
 
     /// Update global BT upload speed limit (bytes/sec)，覆盖下载期上传与
     /// 做种。已创建的共享 BT 会话立即热生效；未创建时记住取值，供
     /// [`Self::ensure_bt_session`] 惰性创建会话时使用。0 = 不限。
     pub fn set_upload_speed_limit(&mut self, bps: u64) {
-        self.upload_limit_bps = bps;
-        #[cfg(feature = "bt")]
-        if let Some(ref bt) = self.bt_session {
-            bt.set_upload_speed_limit(bps);
-        }
+        self.base_upload_limit_bps = bps;
+        self.apply_effective_speed_limits();
+    }
+
+    /// 设置或清除纯内存临时限速上限（如游戏模式），不写入持久化配置。
+    ///
+    /// 传入 `None` 或 `Some(0)` 表示该方向不施加临时上限；热生效到所有在跑任务与 BT 会话。
+    pub fn set_throttle_override(&mut self, download_bps: Option<u64>, upload_bps: Option<u64>) {
+        self.throttle_download_limit_bps = download_bps.filter(|&v| v > 0);
+        self.throttle_upload_limit_bps = upload_bps.filter(|&v| v > 0);
+        self.apply_effective_speed_limits();
     }
 
     fn invalidate_system_client(&self) {
@@ -7482,8 +7532,8 @@ impl DownloadManager {
             // 任务保活」的空闲期，下一次空闲重新起算完整宽限。
             self.bt_paused_idle_since = None;
             if self.bt_session.is_none() {
-                let speed_limit = self.speed_limiter.limit();
-                let upload_limit = self.upload_limit_bps;
+                let speed_limit = self.effective_download_limit_bps();
+                let upload_limit = self.effective_upload_limit_bps();
                 let save_dir = self.default_save_dir.clone();
                 let data_dir = self.app_data_dir.clone();
                 let mut config = self.bt_config.clone();
@@ -8737,9 +8787,12 @@ impl DownloadManager {
     /// 队列 limiter 热更新时必须遵循同一语义，否则会绕过全局限速。
     fn queue_limit_bps(&self, speed_limit_kbps: i64) -> u64 {
         if speed_limit_kbps > 0 {
-            (speed_limit_kbps as u64) * 1024
+            Self::effective_capped_limit(
+                (speed_limit_kbps as u64).saturating_mul(1024),
+                self.throttle_download_limit_bps,
+            )
         } else {
-            self.speed_limiter.limit()
+            self.effective_download_limit_bps()
         }
     }
 
@@ -8749,15 +8802,16 @@ impl DownloadManager {
     /// `SpeedLimiter` is returned (creating and starting it on first use).
     /// Otherwise the global limiter is used.
     fn queue_limiter_for(&mut self, queue_id: &str) -> SpeedLimiter {
-        let limit_bps = if queue_id.is_empty() {
-            0u64
+        let queue_kbps = if queue_id.is_empty() {
+            0i64
         } else {
             self.queues
                 .get(queue_id)
-                .map(|q| (q.speed_limit_kbps.max(0) as u64) * 1024)
+                .map(|q| q.speed_limit_kbps.max(0))
                 .unwrap_or(0)
         };
-        if limit_bps > 0 {
+        if queue_kbps > 0 {
+            let limit_bps = self.queue_limit_bps(queue_kbps);
             self.queue_limiters
                 .entry(queue_id.to_string())
                 .or_insert_with(|| {
@@ -29814,5 +29868,31 @@ mod tests {
             }
         );
         assert_eq!(since, None);
+    }
+
+    #[test]
+    fn effective_capped_limit_respects_stricter_bound() {
+        assert_eq!(DownloadManager::effective_capped_limit(0, None), 0);
+        assert_eq!(DownloadManager::effective_capped_limit(0, Some(0)), 0);
+        assert_eq!(
+            DownloadManager::effective_capped_limit(0, Some(2_000_000)),
+            2_000_000
+        );
+        assert_eq!(
+            DownloadManager::effective_capped_limit(5_000_000, None),
+            5_000_000
+        );
+        assert_eq!(
+            DownloadManager::effective_capped_limit(5_000_000, Some(0)),
+            5_000_000
+        );
+        assert_eq!(
+            DownloadManager::effective_capped_limit(5_000_000, Some(2_000_000)),
+            2_000_000
+        );
+        assert_eq!(
+            DownloadManager::effective_capped_limit(1_000_000, Some(2_000_000)),
+            1_000_000
+        );
     }
 }

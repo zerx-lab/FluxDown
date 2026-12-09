@@ -44,6 +44,7 @@ use crate::event_hub::AgentEventHub;
 use crate::event_pump::{
     EventPump, MAX_PENDING_FRAMES, OUTBOX_CAPACITY, finish_writer, run_writer,
 };
+use crate::game_mode::GameModeService;
 use crate::lifecycle::Lifecycle;
 use crate::link::LinkService;
 use crate::platform::PlatformError;
@@ -62,6 +63,7 @@ const BLOB_UPLOAD_LIMIT: u64 = 4 * 1024 * 1024;
 pub struct GatewayShell {
     pub shell: Arc<ShellState>,
     pub power: Arc<PowerService>,
+    pub game_mode: Arc<GameModeService>,
     pub lifecycle: Arc<Lifecycle>,
     pub notifier: Arc<crate::notification::Notifier>,
 }
@@ -346,6 +348,13 @@ impl GatewayService {
             method::AGENT_POWER_DISARM => {
                 self.local.power.disarm();
                 Ok(serde_json::json!({ "ok": true }))
+            }
+            method::AGENT_GAME_MODE_SET_MANUAL => {
+                let params =
+                    parse_params::<fluxdown_protocol::GameModeSetManualParams>(request.params)?;
+                let status = self.local.game_mode.set_manual(params.active);
+                serde_json::to_value(status)
+                    .map_err(|error| internal_error("game mode status", error))
             }
             method::AGENT_SESSION_GET => {
                 let session = self.events.inspect(|snapshot| snapshot.session.clone());
@@ -3575,6 +3584,7 @@ mod tests {
             let local = GatewayShell {
                 shell,
                 power: Arc::new(crate::power::PowerService::new(events.clone())),
+                game_mode: Arc::new(crate::game_mode::GameModeService::disabled(events.clone())),
                 lifecycle: Arc::new(crate::lifecycle::Lifecycle::new(
                     tokio_util::sync::CancellationToken::new(),
                     daemon.clone(),

@@ -4756,3 +4756,17 @@ pub struct WebhookSimulateResponse {
     /// 前端该直说而不是干等投递记录。
     pub dispatched: i32,
 }
+
+/// `daemon.throttle.set` 参数：纯内存临时限速上限（不持久化、不触发云同步）。
+///
+/// 两个字段均为 `None` 时清除本连接施加的临时上限；任一字段为 `Some(v)` 且 `v > 0` 时，
+/// 生效限速取 `min(常规限速, v)`（常规限速为 0 表示不限，直接取 `v`）。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ThrottleOverrideParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_limit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_limit_bytes: Option<u64>,
+}

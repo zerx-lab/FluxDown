@@ -155,6 +155,10 @@ pub struct DownloadHostActions {
     pub shutdown_status: Option<crate::model::shutdown::SharedShutdownStatus>,
     /// 状态栏发起关机请求的端口。
     pub shutdown: Option<crate::model::shutdown::ShutdownPort>,
+    /// 游戏模式的只读状态投影（`None` = 非桌面宿主或未装配）。
+    pub game_mode_status: Option<crate::model::game_mode::SharedGameModeStatus>,
+    /// 状态栏发起游戏模式手动切换的端口。
+    pub game_mode: Option<crate::model::game_mode::GameModePort>,
     /// 单任务交互式开始回调（批量操作不回调）。
     pub on_user_started: Option<UserStartHook>,
     /// 点击插件任务右键命令：`(插件 identity, 命令 id, 任务 id 列表)`。

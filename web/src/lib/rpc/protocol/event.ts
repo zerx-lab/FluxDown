@@ -5,6 +5,7 @@ import type {
   AgentSessionDto,
   CloudConnectionDto,
   CloudDevice,
+  GameModeStatusDto,
   GatewayStatusDto,
   LinkDeviceInfo,
   LinkDiscoveredPeer,
@@ -77,6 +78,7 @@ export interface AgentSnapshot {
   linkDiscovered?: LinkDiscoveredPeer[];
   shell: ShellStatusDto;
   power: PowerStatusDto;
+  gameMode?: GameModeStatusDto;
   /** 旧快照缺失时视为默认（上报关、无概览）。 */
   cloudNotify?: CloudNotifyStateDto;
   /** AI 助手配置与进行中 / 最近结束的执行；旧快照缺失时视为空状态（`EMPTY_ASSISTANT_STATE`）。 */
@@ -161,6 +163,7 @@ export type AgentEvent =
   | { type: 'pendingCapturesChanged'; data: PendingCaptureDto[] }
   | { type: 'shellChanged'; data: ShellStatusDto }
   | { type: 'powerChanged'; data: PowerStatusDto }
+  | { type: 'gameModeChanged'; data: GameModeStatusDto }
   /** 外部来源未经确认直接建成的任务 ID（含插件页面脚本新建；一次性通知，不进快照）。 */
   | { type: 'captureTasksStarted'; data: string[] }
   /** 外部来源恢复的已有任务 ID（插件页面脚本恢复；一次性通知，不进快照）。 */

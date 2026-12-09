@@ -294,6 +294,10 @@ pub enum ActorOperation {
         expected_revision: u64,
         values: BTreeMap<String, String>,
     },
+    SetThrottleOverride {
+        download_limit_bytes: Option<u64>,
+        upload_limit_bytes: Option<u64>,
+    },
     ClearConnPolicy,
     SiteAuthDelete {
         site: String,
@@ -2104,6 +2108,14 @@ async fn execute_operation(
         } => {
             let snapshot = patch_config(engine, events, expected_revision, values).await?;
             return Ok(ActorResult::Config(snapshot));
+        }
+        ActorOperation::SetThrottleOverride {
+            download_limit_bytes,
+            upload_limit_bytes,
+        } => {
+            engine
+                .manager
+                .set_throttle_override(download_limit_bytes, upload_limit_bytes);
         }
         ActorOperation::ClearConnPolicy => {
             return Ok(ActorResult::ConnPolicy(

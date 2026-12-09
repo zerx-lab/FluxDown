@@ -33,6 +33,7 @@ mod macos_default_app;
 #[cfg(windows)]
 pub mod pipe_security;
 mod protocol_registry;
+pub(crate) mod system_load;
 #[cfg(windows)]
 mod windows_com;
 

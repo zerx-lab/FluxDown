@@ -413,6 +413,7 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
 
         // 常驻能力归 agent（托盘 / 剪贴板监听 / 完成后关机执行）；这里只装界面投影。
         crate::power::install(cx);
+        crate::game_mode::install(cx);
         // 引擎选择请求窗口 / 外部捕获确认（并入新建下载窗口）：跟随会话事件独立开关，
         // 不依赖主窗口存在。
         crate::windows::selection::install(cx);

@@ -234,6 +234,7 @@ impl Projection {
             | AgentEvent::PendingCapturesChanged(_)
             | AgentEvent::ShellChanged(_)
             | AgentEvent::PowerChanged(_)
+            | AgentEvent::GameModeChanged(_)
             | AgentEvent::CloudNotifyChanged(_)
             | AgentEvent::AssistantChanged(_)
             | AgentEvent::UpdateChanged(_)

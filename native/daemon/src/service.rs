@@ -1,11 +1,10 @@
 //! daemon RPC 方法分发与 actor 命令桥接。
 
-#[cfg(feature = "plugins")]
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 #[cfg(feature = "components")]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use fluxdown_engine::download_manager::{CreateGroupSpec, GroupItemSpec};
 use fluxdown_engine::log_info;
@@ -17,7 +16,7 @@ use fluxdown_protocol::{
     DaemonCreateTasksResult, DaemonDeleteTasksParams, DaemonTaskIdsParams, MigrationAckParams,
     RpcErrorData, RpcErrorObject, RpcRequest, RpcResponse, SelectionResolutionDto, ServiceHello,
     SiteAuthCredentialDto, SiteAuthDeleteParams, SiteAuthMatchParams, SnapshotBody,
-    TaskActivityQuery, TaskSpeedHistoryQuery,
+    TaskActivityQuery, TaskSpeedHistoryQuery, ThrottleOverrideParams,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -94,6 +93,8 @@ pub struct DaemonService {
     /// BT 防吸血宿主（`daemon.bt.guard.*`）；未接线时这些方法答 `unavailable`。
     #[cfg(feature = "bt")]
     bt_guard: Option<Arc<fluxdown_engine::bt_guard::BtGuardHost>>,
+    /// 各连接施加的纯内存临时限速租约（连接断开时自动清除）。
+    throttle_overrides: Mutex<HashMap<String, ThrottleOverrideParams>>,
 }
 
 impl DaemonService {
@@ -138,6 +139,7 @@ impl DaemonService {
             demo_url: None,
             #[cfg(feature = "bt")]
             bt_guard: None,
+            throttle_overrides: Mutex::new(HashMap::new()),
         }
     }
 
@@ -146,6 +148,49 @@ impl DaemonService {
     pub fn with_demo_url(mut self, demo_url: Option<String>) -> Self {
         self.demo_url = demo_url;
         self
+    }
+
+    /// 合并所有活跃连接施加的临时限速（各方向取最小正值）。
+    fn merged_throttle_override(
+        overrides: &HashMap<String, ThrottleOverrideParams>,
+    ) -> (Option<u64>, Option<u64>) {
+        let mut dl: Option<u64> = None;
+        let mut ul: Option<u64> = None;
+        for entry in overrides.values() {
+            if let Some(v) = entry.download_limit_bytes.filter(|&v| v > 0) {
+                dl = Some(dl.map_or(v, |cur| cur.min(v)));
+            }
+            if let Some(v) = entry.upload_limit_bytes.filter(|&v| v > 0) {
+                ul = Some(ul.map_or(v, |cur| cur.min(v)));
+            }
+        }
+        (dl, ul)
+    }
+
+    /// 连接断开时清理该连接持有的临时限速租约，避免 agent 异常退出导致 daemon 永久限速。
+    pub fn clear_connection_throttle(&self, connection_id: &str) {
+        let next = {
+            let mut guard = self
+                .throttle_overrides
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.remove(connection_id).is_none() {
+                return;
+            }
+            Self::merged_throttle_override(&guard)
+        };
+        let actor = self.actor.clone();
+        tokio::spawn(async move {
+            if let Err(error) = actor
+                .execute(ActorOperation::SetThrottleOverride {
+                    download_limit_bytes: next.0,
+                    upload_limit_bytes: next.1,
+                })
+                .await
+            {
+                tracing::debug!(%error, "clearing disconnected throttle override skipped");
+            }
+        });
     }
 
     /// 接入 BT 防吸血宿主（`daemon.bt.guard.*` 的数据面）。
@@ -907,6 +952,33 @@ impl DaemonService {
                     Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
                     Err(error) => Err(actor_error(error)),
                 }
+            }
+            method::DAEMON_THROTTLE_SET => {
+                require_local_agent(is_local_agent)?;
+                let override_params = parse_params::<ThrottleOverrideParams>(params)?;
+                let normalized = ThrottleOverrideParams {
+                    download_limit_bytes: override_params.download_limit_bytes.filter(|&v| v > 0),
+                    upload_limit_bytes: override_params.upload_limit_bytes.filter(|&v| v > 0),
+                };
+                let merged = {
+                    let mut guard = self
+                        .throttle_overrides
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if normalized.download_limit_bytes.is_none()
+                        && normalized.upload_limit_bytes.is_none()
+                    {
+                        guard.remove(connection_id);
+                    } else {
+                        guard.insert(connection_id.to_owned(), normalized);
+                    }
+                    Self::merged_throttle_override(&guard)
+                };
+                self.execute_unit(ActorOperation::SetThrottleOverride {
+                    download_limit_bytes: merged.0,
+                    upload_limit_bytes: merged.1,
+                })
+                .await
             }
             method::DAEMON_CONFIG_PROXY_TEST => {
                 let params = parse_params::<ProxyTestParams>(params)?;

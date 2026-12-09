@@ -18,6 +18,7 @@ mod chrome_layout;
 mod command_palette;
 mod completion_windows;
 mod downloads_port;
+mod game_mode;
 mod instance_ipc;
 mod launch;
 mod legacy_themes;

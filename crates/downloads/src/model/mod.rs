@@ -10,6 +10,7 @@ pub(crate) mod dispatch;
 pub(crate) mod file_conflict;
 pub(crate) mod file_hash;
 pub(crate) mod file_rescan;
+pub(crate) mod game_mode;
 pub(crate) mod group_tree;
 pub(crate) mod manifest;
 pub(crate) mod new_download;

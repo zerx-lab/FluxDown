@@ -321,6 +321,8 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
         let translator_for_categories = translator.clone();
         let shutdown_status = crate::power::status(cx);
         let shutdown_port = crate::power::shutdown_port(cx);
+        let game_mode_status = crate::game_mode::status(cx);
+        let game_mode_port = crate::game_mode::port(cx);
         downloads.update(cx, |downloads, _| {
             let host = DownloadHostActions {
                 open_new_download: Some(Rc::new(|context, _, cx| {
@@ -353,6 +355,8 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                 })),
                 shutdown_status,
                 shutdown: shutdown_port,
+                game_mode_status,
+                game_mode: game_mode_port,
                 on_user_started: Some(Rc::new(crate::progress_windows::user_started)),
                 run_plugin_command: Some(crate::plugin_contributions::command_runner()),
                 plugin_tab_view: Some(crate::plugin_contributions::tab_view_factory()),

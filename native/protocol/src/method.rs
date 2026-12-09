@@ -129,6 +129,8 @@ pub const DAEMON_GROUP_DELETE: &str = "daemon.group.delete";
 
 pub const DAEMON_CONFIG_GET: &str = "daemon.config.get";
 pub const DAEMON_CONFIG_PATCH: &str = "daemon.config.patch";
+/// `ThrottleOverrideParams`：设置 / 清除纯内存临时限速上限（不写 `config` 表，断连自动清除）。
+pub const DAEMON_THROTTLE_SET: &str = "daemon.throttle.set";
 /// Preview/import text or export supported aria2-style native defaults (read-only).
 pub const DAEMON_CONFIG_ARIA2_OPTIONS: &str = "daemon.config.aria2Options";
 pub const DAEMON_CONFIG_PROXY_TEST: &str = "daemon.config.proxyTest";
@@ -557,6 +559,9 @@ pub const AGENT_UPDATE_CANCEL: &str = "agent.update.cancel";
 /// 达标后固定 30 秒可取消倒计时，不使用 `delaySecs`。
 pub const AGENT_POWER_ARM: &str = "agent.power.arm";
 pub const AGENT_POWER_DISARM: &str = "agent.power.disarm";
+/// 游戏模式手动覆盖：`{active: true|false|null}` → `GameModeStatusDto`。
+/// `true` = 强制开启，`false` = 暂停自动触发，`null` = 恢复自动检测。
+pub const AGENT_GAME_MODE_SET_MANUAL: &str = "agent.gameMode.setManual";
 
 pub const SERVICE_EVENT: &str = "service.event";
 
@@ -660,6 +665,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_GROUP_DELETE,
     DAEMON_CONFIG_GET,
     DAEMON_CONFIG_PATCH,
+    DAEMON_THROTTLE_SET,
     DAEMON_CONFIG_ARIA2_OPTIONS,
     DAEMON_CONFIG_PROXY_TEST,
     DAEMON_CONFIG_PROXY_ROUTE,
@@ -912,6 +918,7 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_UPDATE_CANCEL,
     AGENT_POWER_ARM,
     AGENT_POWER_DISARM,
+    AGENT_GAME_MODE_SET_MANUAL,
     SERVICE_EVENT,
 ];
 

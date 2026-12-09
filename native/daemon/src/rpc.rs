@@ -459,6 +459,7 @@ impl RpcSession {
     /// 连接断开时释放连接所有权选择订阅。
     pub fn disconnect(&self) {
         self.service.selections().unsubscribe(&self.connection_id);
+        self.service.clear_connection_throttle(&self.connection_id);
     }
 
     fn handle_hello(&mut self, request: RpcRequest) -> SessionReply {
