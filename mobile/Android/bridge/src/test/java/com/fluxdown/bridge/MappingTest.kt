@@ -402,5 +402,6 @@ class MappingTest {
         seedingMessage = "", seedingTimeSecs = 0,
         btSequential = btSequential, btFirstLastPiecesFirst = btFirstLastPiecesFirst,
         btDownloadLimitBps = btDownloadLimitBps, seedUploadLimitBps = seedUploadLimitBps, btSuperSeeding = btSuperSeeding,
+        requestMethod = "",
     )
 }
