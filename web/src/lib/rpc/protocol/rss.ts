@@ -61,6 +61,8 @@ export interface RssSourceDto {
   /** 只读：首轮抓取是否已完成。 */
   seeded: boolean;
   position: number;
+  /** 只读：上次修改配置的 Unix 秒（0 = 未记录；抓取与排序不刷新）。 */
+  updatedAt: number;
   /** 只读：未处理条目数。 */
   unreadCount: number;
 }

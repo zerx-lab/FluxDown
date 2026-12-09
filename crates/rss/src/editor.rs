@@ -455,6 +455,7 @@ impl Editor {
             fail_count: 0,
             seeded: false,
             position: 0,
+            updated_at: 0,
             unread_count: 0,
         });
         source.provider_id = self.provider_id.clone();

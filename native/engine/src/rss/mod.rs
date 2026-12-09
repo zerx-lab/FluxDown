@@ -395,6 +395,7 @@ impl RssManager {
         };
         source.last_fetch_at = 0;
         source.seeded = false;
+        source.updated_at = unix_now();
         if let Err(e) = self.db.insert_rss_source(&source).await {
             log_error!("[rss] insert source failed: {}", e);
             return None;
@@ -415,6 +416,7 @@ impl RssManager {
         let Some(old) = self.source(&source.source_id).cloned() else {
             return false;
         };
+        source.updated_at = unix_now();
 
         if let Err(e) = self.db.update_rss_source(&source, synced_position).await {
             log_error!("[rss] update source failed: {}", e);
@@ -2564,5 +2566,65 @@ mod tests {
             .await;
         assert_eq!(outcome.error, "subscription provider not installed: ghost");
         assert!(outcome.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn updated_at_tracks_config_changes_without_runtime_or_reorder_noise() {
+        let mut m = manager().await;
+        let id_a = m
+            .create_source(
+                RssSourceInfo {
+                    url: "https://feed.test/a.xml".to_string(),
+                    name: "Alpha".to_string(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("create source a");
+        let id_b = m
+            .create_source(
+                RssSourceInfo {
+                    url: "https://feed.test/b.xml".to_string(),
+                    name: "Beta".to_string(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("create source b");
+
+        let created_a = m.source(&id_a).expect("source a").updated_at;
+        assert!(created_a > 0);
+
+        // 模拟老数据或较早的修改时间，确保运行态写入与重排不会覆写它。
+        let mut a = m.source(&id_a).expect("source a").clone();
+        a.updated_at = 1_700_000_000;
+        m.db.update_rss_source(&a, None)
+            .await
+            .expect("backdate updated_at");
+        m.broadcast_sources().await;
+        assert_eq!(m.source(&id_a).expect("source a").updated_at, 1_700_000_000);
+
+        // 运行态回写不应改变 updated_at。
+        m.db.set_rss_source_runtime(&id_a, 1_700_000_500, 1_700_000_500, "", 0, true, "Alpha")
+            .await
+            .expect("set runtime");
+        m.broadcast_sources().await;
+        assert_eq!(m.source(&id_a).expect("source a").updated_at, 1_700_000_000);
+
+        // 拖拽重排不应改变 updated_at。
+        assert!(
+            m.reorder_sources(&[id_b.clone(), id_a.clone()])
+                .await
+                .expect("reorder")
+        );
+        assert_eq!(m.source(&id_a).expect("source a").updated_at, 1_700_000_000);
+
+        // 用户编辑配置应刷新 updated_at。
+        let mut edited = m.source(&id_a).expect("source a").clone();
+        edited.name = "Alpha Edited".to_string();
+        assert!(m.update_source(edited, None).await);
+        assert!(m.source(&id_a).expect("source a").updated_at > 1_700_000_000);
     }
 }

@@ -6508,6 +6508,11 @@
             "format": "int32",
             "description": "只读：未处理条目数（侧边栏 badge）。"
           },
+          "updatedAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "只读：上次修改配置的 Unix 秒（0 = 未记录；抓取与排序不刷新）。"
+          },
           "url": {
             "type": "string"
           },

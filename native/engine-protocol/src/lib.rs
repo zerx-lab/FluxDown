@@ -344,6 +344,7 @@ pub fn rss_source_info_to_dto(source: RssSourceInfo) -> RssSourceDto {
         fail_count: source.fail_count,
         seeded: source.seeded,
         position: source.position,
+        updated_at: source.updated_at,
         unread_count: source.unread_count,
     }
 }

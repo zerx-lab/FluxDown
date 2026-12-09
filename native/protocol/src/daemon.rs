@@ -3644,6 +3644,9 @@ pub struct RssSourceDto {
     pub seeded: bool,
     #[serde(default)]
     pub position: i32,
+    /// 只读：上次修改配置的 Unix 秒（0 = 未记录；抓取与排序不刷新）。
+    #[serde(default)]
+    pub updated_at: i64,
     /// 只读：未处理条目数（侧边栏 badge）。
     #[serde(default)]
     pub unread_count: i32,
