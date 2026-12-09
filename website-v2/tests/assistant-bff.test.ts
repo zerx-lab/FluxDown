@@ -559,3 +559,27 @@ test("sessions: detail keeps assistant_step messages and the interrupted flag", 
     { id: "m3", runId: "r1", seq: 3, role: "assistant", content: "Partial", interrupted: true, createdAt: "t", images: [] },
   ]);
 });
+
+test("issues: lists user issues with whitelisted fields and validates status filter", async () => {
+  const issue = {
+    id: "i1", sessionId: SESSION_ID, kind: "feature", title: "Add dark mode", body: "details",
+    labels: ["enhancement", "user-feedback"], status: "pending_review",
+    githubNumber: null, githubUrl: null, error: "internal-secret", reviewNote: null,
+    createdAt: "2026-12-09T01:00:00Z", updatedAt: "2026-12-09T01:00:00Z", extra: 1,
+  };
+  reply = () => Response.json({ total: 1, items: [issue] });
+
+  const res = await call("ai/issues?limit=10&offset=5&status=pending_review");
+  expect(res.status).toBe(200);
+  expect(seen[0]?.url).toBe("http://cloud.test/api/v1/ai/issues?limit=10&offset=5&status=pending_review");
+  const data = (await res.json()) as { total: number; items: Record<string, unknown>[] };
+  expect(data.total).toBe(1);
+  expect(data.items[0]).not.toHaveProperty("error");
+  expect(data.items[0]).not.toHaveProperty("extra");
+  expect(data.items[0]?.status).toBe("pending_review");
+
+  seen = [];
+  const bad = await call("ai/issues?status=invalid");
+  expect(bad.status).toBe(400);
+  expect(seen).toHaveLength(0);
+});

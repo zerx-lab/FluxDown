@@ -38,6 +38,8 @@ export const assistant = defineMessages("assistant", {
     chat: {
       greetingTitle: "How can I help?",
       greetingDesc: "Ask about installing, configuring or troubleshooting FluxDown.",
+      greetingFeedbackTitle: "Report a bug or suggest a feature",
+      greetingFeedbackDesc: "Describe what happened or what you'd like to see. I'll check known issues and draft a structured report for review before it's published to GitHub.",
       kindLabel: "Conversation type",
       kindAsk: "Ask a question",
       kindFeedback: "Report a problem or idea",
@@ -45,6 +47,11 @@ export const assistant = defineMessages("assistant", {
         "How do I make the browser extension hand downloads to FluxDown?",
         "Why is my BitTorrent download stuck at 0 peers?",
         "How do I run FluxDown on a NAS with Docker?",
+      ],
+      feedbackSuggestions: [
+        "I ran into a download bug — help me organize the details and draft an issue.",
+        "I'd like to suggest a new feature for FluxDown.",
+        "The browser extension isn't capturing downloads on a site — help me report it.",
       ],
       placeholder: "Ask anything about FluxDown…",
       placeholderFeedback: "Describe the problem or idea…",
@@ -211,6 +218,8 @@ export const assistant = defineMessages("assistant", {
     chat: {
       greetingTitle: "有什么可以帮你？",
       greetingDesc: "可以问我 FluxDown 的安装、配置与故障排查问题。",
+      greetingFeedbackTitle: "反馈 Bug 或功能建议",
+      greetingFeedbackDesc: "描述你遇到的问题或想法。我会先检索已知问题，为你整理并起草结构化问题单；确认提交后经审核发布到 GitHub。",
       kindLabel: "对话类型",
       kindAsk: "提问",
       kindFeedback: "反馈问题或建议",
@@ -218,6 +227,11 @@ export const assistant = defineMessages("assistant", {
         "怎样让浏览器扩展把下载交给 FluxDown？",
         "BT 任务一直 0 个连接是什么原因？",
         "怎样用 Docker 在 NAS 上运行 FluxDown？",
+      ],
+      feedbackSuggestions: [
+        "我遇到了一个下载相关的 Bug，帮我整理信息并起草问题单。",
+        "我想给 FluxDown 提一个新功能建议。",
+        "浏览器扩展在某个站点无法接管下载，帮我整理反馈。",
       ],
       placeholder: "问点关于 FluxDown 的问题…",
       placeholderFeedback: "描述遇到的问题或你的建议…",

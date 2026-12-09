@@ -3,7 +3,7 @@ import { TriangleAlert } from "lucide-react";
 import type { Lang } from "@/i18n/config";
 import { assistant, type AssistantMessages } from "@/i18n/messages/assistant";
 import { accountApi, accountErrorText, accountHref, currentPath } from "@/lib/account/client";
-import type { AiConfig } from "@/lib/account/types";
+import type { AiConfig, AiSessionKind } from "@/lib/account/types";
 import type { Failure } from "@/components/account/dashboard/resource";
 import { DisabledState } from "@/components/account/dashboard/states";
 import { Panel, Skeleton } from "@/components/account/dashboard/ui";
@@ -27,7 +27,14 @@ function sessionFromUrl(): string | null {
   return id !== null && /^[A-Za-z0-9-]{1,64}$/.test(id) ? id : null;
 }
 
+/** `?kind=feedback`：从反馈页等入口跳来时，新对话默认进入反馈模式。 */
+function kindFromUrl(): AiSessionKind {
+  if (typeof location === "undefined") return "ask";
+  return new URLSearchParams(location.search).get("kind") === "feedback" ? "feedback" : "ask";
+}
+
 function Workspace({ lang, t, guard, config }: { lang: Lang; t: AssistantMessages; guard: (f: Failure) => boolean; config: AiConfig }) {
+  const initialKind = kindFromUrl();
   const s = useAssistant(lang, guard, config, sessionFromUrl());
   /** 每次「新对话」递增：已在新对话上再按一次也要把焦点送回输入框。 */
   const [newChatNonce, setNewChatNonce] = useState(0);
@@ -56,7 +63,7 @@ function Workspace({ lang, t, guard, config }: { lang: Lang; t: AssistantMessage
       />
       <Panel className="flex h-[calc(100dvh-var(--header-h)-7rem)] min-h-[560px] flex-col">
         <ChatHeader lang={lang} t={t} session={session} config={s.config} onDelete={s.remove} onRename={s.rename} onExport={s.exportSession} />
-        <ChatArea lang={lang} t={t} guard={guard} s={s} newChatNonce={newChatNonce} onNewChat={newChat} />
+        <ChatArea lang={lang} t={t} guard={guard} s={s} defaultKind={initialKind} newChatNonce={newChatNonce} onNewChat={newChat} />
       </Panel>
     </div>
   );
