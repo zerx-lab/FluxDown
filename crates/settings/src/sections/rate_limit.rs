@@ -223,17 +223,7 @@ pub(crate) fn pref_control(
         NUMBER_WIDTH,
         move |disabled, row_key, width, window: &mut Window, cx: &mut App| {
             let gap = active_theme(cx).tokens().spacing.sm;
-            let read_bytes = |store: &crate::store::SettingsStore| {
-                store
-                    .pref(key)
-                    .and_then(|v| {
-                        v.as_i64()
-                            .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
-                    })
-                    .unwrap_or(default_bytes)
-                    .max(0)
-            };
-            let bytes = read_bytes(store.read(cx));
+            let bytes = read_pref_bytes(store.read(cx), key, default_bytes);
             let chosen = store
                 .read(cx)
                 .transient(unit_key)
@@ -243,8 +233,12 @@ pub(crate) fn pref_control(
 
             let get_store = store.clone();
             let set_store = store.clone();
-            let get: Getter<f64> =
-                Rc::new(move |cx: &App| to_display(read_bytes(get_store.read(cx)), unit));
+            let get: Getter<f64> = Rc::new(move |cx: &App| {
+                to_display(
+                    read_pref_bytes(get_store.read(cx), key, default_bytes),
+                    unit,
+                )
+            });
             let set: Setter<f64> = Rc::new(move |value: f64, cx: &mut App| {
                 set_store.update(cx, |store, cx| {
                     store.set_pref(key, serde_json::json!(to_bytes(value, unit)), cx);
@@ -281,7 +275,8 @@ pub(crate) fn pref_control(
                         return;
                     }
                     unit_store.update(cx, |store, cx| {
-                        let target = switch_target(read_bytes(store), unit, next);
+                        let target =
+                            switch_target(read_pref_bytes(store, key, default_bytes), unit, next);
                         store.set_pref(key, serde_json::json!(target), cx);
                         store.set_transient(unit_key, serde_json::json!(next.id()), cx);
                     });
@@ -301,6 +296,17 @@ pub(crate) fn pref_control(
                 .into_any_element()
         },
     )
+}
+
+fn read_pref_bytes(store: &crate::store::SettingsStore, key: &str, default_bytes: i64) -> i64 {
+    store
+        .pref(key)
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+        })
+        .unwrap_or(default_bytes)
+        .max(0)
 }
 
 #[cfg(test)]
