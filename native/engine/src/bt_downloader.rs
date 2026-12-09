@@ -4185,53 +4185,93 @@ fn build_piece_scatter_segments(
     segs
 }
 
-/// Compute user-facing BT progress bytes.
+/// Tracks user-facing BT progress bytes across polls in a download session.
 ///
-/// `librqbit`'s `fetched_bytes` is a cumulative session counter of all network
+/// `librqbit`'s `fetched_bytes` is a monotonic cumulative counter of all wire
 /// bytes received (used for speed estimation), including retried/discarded
 /// blocks from peer disconnects, chokes, piece stealing, failed hash checks,
-/// and unselected boundary pieces. Using `max(checked, fetched)` inflates
+/// and unselected boundary pieces. Taking `max(checked, fetched)` inflates
 /// progress by that cumulative overhead and can pin display progress at
-/// `total_bytes - 1` while gigabytes of pieces are still unverified.
+/// `total_bytes - 1` while gigabytes of pieces remain unverified.
 ///
-/// Therefore:
-/// - Once any piece is hash-verified (`checked_progress > 0`), display progress
-///   tracks `checked_progress` directly (matching DB persistence and
+/// Policy:
+/// - Before any piece verifies (`checked_progress == 0`), surface provisional
+///   network progress (`fetched_progress`) capped below one default piece
+///   (`piece_length - 1`) so early BT activity is visible.
+/// - Hold `provisional_peak` as a monotonic floor until `checked_progress`
+///   catches up to it. This avoids a backward jump when a shorter tail piece
+///   or a small partially-selected file verifies before a full-sized piece.
+/// - Once `checked_progress > 0`, ignore `fetched_progress` completely; once
+///   `checked_progress >= provisional_peak`, clear the provisional floor and
+///   track `checked_progress` directly (matching DB persistence and
 ///   `file_progress`).
-/// - While `checked_progress == 0`, we surface `fetched_progress` capped below
-///   one piece (`piece_length - 1`) so early BT activity is visible without
-///   jumping backward when the first piece finishes verification.
-/// - While `!finished`, never return `total_bytes`, so UI does not show 100%
-///   before librqbit marks the torrent finished.
-fn compute_bt_display_progress(
-    checked_progress: i64,
-    fetched_progress: i64,
-    total_bytes: i64,
-    piece_length: i64,
-    finished: bool,
-) -> i64 {
-    let checked = checked_progress.max(0);
-    let fetched = fetched_progress.max(0);
+/// - If `total_bytes` changes mid-session (e.g. live file-selection update),
+///   reset `provisional_peak` so the new selection is reflected immediately.
+/// - While `!finished`, clamp strictly below `total_bytes` (`total_bytes - 1`)
+///   to uphold the integer invariant `progress < total_bytes` until librqbit
+///   marks the torrent finished. Clients projecting `downloaded / total` into
+///   `f32` or rounding percentages for display must still handle near-1.0
+///   rounding on their side.
+#[derive(Debug, Default)]
+struct BtDisplayProgress {
+    provisional_peak: i64,
+    last_total_bytes: i64,
+}
 
-    if total_bytes <= 0 {
-        return if checked > 0 { checked } else { fetched };
+impl BtDisplayProgress {
+    fn update(
+        &mut self,
+        checked_progress: i64,
+        fetched_progress: i64,
+        total_bytes: i64,
+        piece_length: i64,
+        finished: bool,
+    ) -> i64 {
+        let checked = checked_progress.max(0);
+        let fetched = fetched_progress.max(0);
+
+        if total_bytes != self.last_total_bytes {
+            if self.last_total_bytes > 0 {
+                self.provisional_peak = 0;
+            }
+            self.last_total_bytes = total_bytes;
+        }
+
+        if total_bytes <= 0 {
+            if checked > 0 {
+                if checked >= self.provisional_peak {
+                    self.provisional_peak = 0;
+                    return checked;
+                }
+                return self.provisional_peak;
+            }
+            self.provisional_peak = self.provisional_peak.max(fetched);
+            return self.provisional_peak;
+        }
+
+        if finished {
+            self.provisional_peak = 0;
+            return total_bytes;
+        }
+
+        let max_unfinished = total_bytes.saturating_sub(1);
+        if checked > 0 {
+            if checked >= self.provisional_peak {
+                self.provisional_peak = 0;
+                return checked.min(max_unfinished);
+            }
+            return self.provisional_peak.min(max_unfinished);
+        }
+
+        let early_cap = if piece_length > 0 {
+            piece_length.saturating_sub(1).min(max_unfinished)
+        } else {
+            max_unfinished
+        };
+        let provisional = fetched.min(early_cap);
+        self.provisional_peak = self.provisional_peak.max(provisional).min(early_cap);
+        self.provisional_peak
     }
-
-    if finished {
-        return total_bytes;
-    }
-
-    let max_unfinished = total_bytes.saturating_sub(1);
-    if checked > 0 {
-        return checked.min(max_unfinished);
-    }
-
-    let early_cap = if piece_length > 0 {
-        piece_length.saturating_sub(1).min(max_unfinished)
-    } else {
-        max_unfinished
-    };
-    fetched.min(early_cap)
 }
 
 // ---------------------------------------------------------------------------
@@ -6484,6 +6524,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
 
     let mut last_report = Instant::now();
     let mut last_db_save = Instant::now();
+    let mut display_progress = BtDisplayProgress::default();
     // Throttle the verbose progress log line: logging on every 500ms poll
     // floods the log file with megabytes of near-identical lines on long
     // downloads.  Log immediately on state transitions, otherwise emit a
@@ -6542,14 +6583,15 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
         };
 
         // Surface fetched_bytes only while no piece is verified yet (capped
-        // below one piece); once hash-verified bytes exist, track checked
-        // progress so cumulative network retries never pin progress at ~100%.
+        // below one piece), holding that provisional floor until checked
+        // progress catches up so a short tail piece verifying first cannot
+        // jump progress backward.
         let fetched = stats
             .live
             .as_ref()
             .map(|l| l.snapshot.fetched_bytes as i64)
             .unwrap_or(0);
-        let progress = compute_bt_display_progress(
+        let progress = display_progress.update(
             checked_progress,
             fetched,
             total,
@@ -6626,7 +6668,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             } else {
                 total_bytes
             };
-            let progress = compute_bt_display_progress(
+            let progress = display_progress.update(
                 stats.progress_bytes as i64,
                 stats.progress_bytes as i64,
                 total,
@@ -7729,7 +7771,7 @@ pub fn probe_torrent_meta(probe_id: String, torrent_bytes: Vec<u8>) -> TorrentMe
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::compute_bt_display_progress;
+    use super::BtDisplayProgress;
     use std::collections::{HashMap, HashSet};
 
     fn completion_files(paths: &[&str]) -> Vec<super::CompletionFileSpec> {
@@ -9759,71 +9801,130 @@ mod tests {
 
     #[test]
     fn display_progress_does_not_reach_total_before_finished() {
-        let progress = compute_bt_display_progress(1000, 1200, 1000, 256, false);
+        let mut tracker = BtDisplayProgress::default();
+        let progress = tracker.update(1000, 1200, 1000, 256, false);
         assert_eq!(progress, 999);
     }
 
     #[test]
     fn display_progress_can_reach_total_when_finished() {
-        let progress = compute_bt_display_progress(900, 1000, 1000, 256, true);
+        let mut tracker = BtDisplayProgress::default();
+        let progress = tracker.update(900, 1000, 1000, 256, true);
         assert_eq!(progress, 1000);
     }
 
     #[test]
     fn display_progress_handles_unknown_total() {
-        let progress = compute_bt_display_progress(0, 12345, 0, 0, false);
-        assert_eq!(progress, 12345);
-        let checked = compute_bt_display_progress(4096, 12345, 0, 0, false);
-        assert_eq!(checked, 4096);
+        let mut tracker = BtDisplayProgress::default();
+        assert_eq!(tracker.update(0, 12345, 0, 0, false), 12345);
+        // Verified bytes below provisional peak stay monotonic; once verified
+        // catches up, further progress tracks verified bytes directly.
+        assert_eq!(tracker.update(4096, 20000, 0, 0, false), 12345);
+        assert_eq!(tracker.update(16384, 50000, 0, 0, false), 16384);
     }
 
     #[test]
     fn display_progress_ignores_inflated_fetched_bytes_after_first_piece() {
+        let mut tracker = BtDisplayProgress::default();
         let total = 74_626_587_128_i64;
         let piece_len = 33_554_432_i64;
         let checked = 70_632_079_360_i64;
         let fetched = 74_720_264_192_i64;
-        let progress = compute_bt_display_progress(checked, fetched, total, piece_len, false);
+        let progress = tracker.update(checked, fetched, total, piece_len, false);
         assert_eq!(progress, checked);
     }
 
     #[test]
+    fn display_progress_stays_monotonic_when_short_tail_verifies_first() {
+        let mut tracker = BtDisplayProgress::default();
+        let piece_len = 32 * 1024 * 1024_i64;
+        let tail_len = 1024 * 1024_i64;
+        let total = 2 * piece_len + tail_len; // 65 MiB: two 32 MiB pieces + 1 MiB tail
+
+        // Provisional activity reaches one piece cap while nothing is verified yet.
+        let p0 = tracker.update(0, 10 * 1024 * 1024, total, piece_len, false);
+        assert_eq!(p0, 10 * 1024 * 1024);
+        let p1 = tracker.update(0, piece_len, total, piece_len, false);
+        assert_eq!(p1, piece_len - 1);
+
+        // Short 1 MiB tail verifies first: progress must not jump backward to 1 MiB,
+        // and inflated fetched_bytes must not push it past the provisional floor.
+        let p2 = tracker.update(tail_len, piece_len + tail_len, total, piece_len, false);
+        assert_eq!(p2, piece_len - 1);
+        let p3 = tracker.update(tail_len, total + 10 * 1024 * 1024, total, piece_len, false);
+        assert_eq!(p3, piece_len - 1);
+
+        // Once the first full piece verifies too (33 MiB checked), tracking hands
+        // off monotonically to verified bytes and ignores further fetched inflation.
+        let p4 = tracker.update(piece_len + tail_len, total * 2, total, piece_len, false);
+        assert_eq!(p4, piece_len + tail_len);
+
+        // Completion reaches exact total_bytes.
+        let p5 = tracker.update(total, total * 2, total, piece_len, true);
+        assert_eq!(p5, total);
+
+        assert!(p0 <= p1 && p1 <= p2 && p2 <= p3 && p3 <= p4 && p4 <= p5);
+    }
+
+    #[test]
+    fn display_progress_resets_provisional_floor_when_selection_total_changes() {
+        let mut tracker = BtDisplayProgress::default();
+        let piece_len = 32 * 1024 * 1024_i64;
+        let initial_total = 65 * 1024 * 1024_i64;
+        assert_eq!(
+            tracker.update(0, piece_len, initial_total, piece_len, false),
+            piece_len - 1
+        );
+
+        // User narrows file selection to a 10 MiB subset with 2 MiB already verified.
+        let new_total = 10 * 1024 * 1024_i64;
+        let verified = 2 * 1024 * 1024_i64;
+        assert_eq!(
+            tracker.update(verified, piece_len * 2, new_total, piece_len, false),
+            verified
+        );
+    }
+
+    #[test]
     fn display_progress_caps_early_fetched_bytes_below_one_piece() {
+        let mut tracker = BtDisplayProgress::default();
         let total = 74_626_587_128_i64;
         let piece_len = 33_554_432_i64;
         assert_eq!(
-            compute_bt_display_progress(0, 5_000_000, total, piece_len, false),
+            tracker.update(0, 5_000_000, total, piece_len, false),
             5_000_000
         );
         assert_eq!(
-            compute_bt_display_progress(0, 150_000_000, total, piece_len, false),
+            tracker.update(0, 150_000_000, total, piece_len, false),
             piece_len - 1
         );
         assert_eq!(
-            compute_bt_display_progress(piece_len, 150_000_000, total, piece_len, false),
+            tracker.update(piece_len, 150_000_000, total, piece_len, false),
             piece_len
         );
     }
 
     #[test]
     fn display_progress_early_fetched_never_reaches_total_on_small_or_single_piece_torrent() {
-        assert_eq!(
-            compute_bt_display_progress(0, 500_000, 500_000, 524_288, false),
-            499_999
-        );
-        assert_eq!(
-            compute_bt_display_progress(0, 20_000, 10_000, 33_554_432, false),
-            9_999
-        );
-        assert_eq!(compute_bt_display_progress(0, 10, 1, 1, false), 0);
-        assert_eq!(compute_bt_display_progress(0, 10, 1, 1, true), 1);
+        let mut single = BtDisplayProgress::default();
+        assert_eq!(single.update(0, 500_000, 500_000, 524_288, false), 499_999);
+
+        let mut subset = BtDisplayProgress::default();
+        assert_eq!(subset.update(0, 20_000, 10_000, 33_554_432, false), 9_999);
+
+        let mut one_byte = BtDisplayProgress::default();
+        assert_eq!(one_byte.update(0, 10, 1, 1, false), 0);
+        assert_eq!(one_byte.update(0, 10, 1, 1, true), 1);
     }
 
     #[test]
     fn display_progress_handles_zero_piece_length_and_negative_inputs() {
-        assert_eq!(compute_bt_display_progress(0, 1000, 1000, 0, false), 999);
-        assert_eq!(compute_bt_display_progress(-50, -10, 1000, 256, false), 0);
-        assert_eq!(compute_bt_display_progress(-50, 128, 1000, 256, false), 128);
+        let mut zero_piece = BtDisplayProgress::default();
+        assert_eq!(zero_piece.update(0, 1000, 1000, 0, false), 999);
+
+        let mut negative = BtDisplayProgress::default();
+        assert_eq!(negative.update(-50, -10, 1000, 256, false), 0);
+        assert_eq!(negative.update(-50, 128, 1000, 256, false), 128);
     }
 
     // -------------------------------------------------------------------------
