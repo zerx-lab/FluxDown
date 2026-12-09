@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use fluxdown_engine::bt_config::BtConfig;
+use fluxdown_engine::events::{EngineEvent, EventSink};
 use fluxdown_engine::proxy_config::ProxyConfig;
 use fluxdown_engine::rss::RssRefreshOutcome;
 use fluxdown_engine::rss::model::{RssItemStatus, RssSourceInfo};
@@ -192,6 +193,10 @@ fn uniq() -> String {
 }
 
 async fn make_engine(work: &std::path::Path) -> Engine {
+    make_engine_with_sink(work, Arc::new(NoopSink)).await
+}
+
+async fn make_engine_with_sink(work: &std::path::Path, sink: Arc<dyn EventSink>) -> Engine {
     let cfg = EngineConfig {
         max_concurrent: 4,
         speed_limit_bps: 0,
@@ -204,7 +209,7 @@ async fn make_engine(work: &std::path::Path) -> Engine {
         data_dir_override: Some(work.to_path_buf()),
         database_url: None,
     };
-    Engine::new(cfg, Arc::new(NoopSink), Arc::new(NoopSelection))
+    Engine::new(cfg, sink, Arc::new(NoopSelection))
         .await
         .expect("engine")
 }
@@ -380,7 +385,23 @@ async fn subscribing_fetches_immediately_without_waiting_for_a_tick() {
     let work = std::env::temp_dir().join(format!("fluxdown-rss-now-{}", uniq()));
     tokio::fs::create_dir_all(&work).await.expect("mkdir");
     let (port, feed_hits) = spawn_feed_server(|host| vec![FEED_ROUND1.replace("HOST", host)]);
-    let mut engine = make_engine(&work).await;
+    #[derive(Default)]
+    struct AddedCounts(std::sync::Mutex<Vec<(String, u64)>>);
+    impl EventSink for AddedCounts {
+        fn emit(&self, event: EngineEvent) {
+            if let EngineEvent::RssItemsChanged {
+                source_id,
+                added_count,
+                ..
+            } = event
+                && added_count > 0
+            {
+                self.0.lock().unwrap().push((source_id, added_count));
+            }
+        }
+    }
+    let counts = Arc::new(AddedCounts::default());
+    let mut engine = make_engine_with_sink(&work, counts.clone()).await;
     let mut rss_rx = engine.manager.rss.take_event_rx().expect("rss receiver");
 
     let source_id = engine
@@ -418,6 +439,17 @@ async fn subscribing_fetches_immediately_without_waiting_for_a_tick() {
             .seeded,
         "首轮抓完即播种完成"
     );
+    assert!(engine.manager.rss.delete_source(&source_id).await);
+    let readded = engine
+        .manager
+        .create_rss_source(RssSourceInfo {
+            url: format!("http://127.0.0.1:{port}/feed.xml"),
+            ..Default::default()
+        })
+        .await
+        .expect("resubscribe");
+    drain_one_rss_event(&mut engine, &mut rss_rx).await;
+    assert_eq!(*counts.0.lock().unwrap(), [(source_id, 2), (readded, 2)]);
 
     if let Err(error) = tokio::fs::remove_dir_all(&work).await
         && error.kind() != std::io::ErrorKind::NotFound

@@ -3991,6 +3991,8 @@ pub enum WsServerMsg {
     RssItemsChanged {
         source_id: String,
         items: Vec<RssItemDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        added_count: Option<u64>,
         notify_titles: Vec<String>,
     },
     /// 新建订阅向导的 feed 验证结果。`error` 非空即验证失败——这是诊断

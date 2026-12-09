@@ -111,6 +111,7 @@ pub struct RssView {
     retry_hold: BusyHold,
     last_error: Option<String>,
     feedback: Option<String>,
+    pending_new_items: u64,
     load_error: bool,
     /// 与 shell 顶栏共享，切换页面后仍保留独立宽度与手动收起状态。
     sidebar: Entity<SidebarState>,
@@ -154,6 +155,7 @@ impl RssView {
             retry_hold: BusyHold::default(),
             last_error: None,
             feedback: None,
+            pending_new_items: 0,
             load_error: false,
             sidebar,
         }
@@ -227,6 +229,13 @@ impl RssView {
         let item_event = match event {
             ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::Engine(
                 WsServerMsg::RssItemsChanged {
+                    added_count: Some(count),
+                    ..
+                },
+            ))) => Some(*count),
+            // 旧 daemon 没有新增计数，只能对当前订阅的条目快照作差。
+            ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::Engine(
+                WsServerMsg::RssItemsChanged {
                     source_id, items, ..
                 },
             ))) if before.as_deref() == Some(source_id) => {
@@ -240,7 +249,7 @@ impl RssView {
                     items
                         .iter()
                         .filter(|item| !before_items.contains(item.guid.as_str()))
-                        .count(),
+                        .count() as u64,
                 )
             }
             _ => None,
@@ -251,10 +260,10 @@ impl RssView {
             self.fetch_items(cx);
         }
         if let Some(count) = item_event.filter(|n| *n > 0) {
-            self.feedback = Some(self.with("rssItemsUpdated", &[("n", &count.to_string())], cx));
+            self.pending_new_items += count;
         }
         // 无关事件（如其它任务的下载进度帧）不重绘，保住 retained 渲染的复用。
-        if state_changed || refetch || item_event.is_some() {
+        if state_changed || refetch || item_event.is_some_and(|count| count > 0) {
             cx.notify();
         }
     }
@@ -1357,6 +1366,13 @@ fn transparent(color: Hsla) -> Hsla {
 impl Render for RssView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_sync(cx);
+        let count = std::mem::take(&mut self.pending_new_items);
+        if count > 0 {
+            let message = self.with("rssItemsUpdated", &[("n", &count.to_string())], cx);
+            window.defer(cx, move |window, cx| {
+                window.push_notification(toast::info(message), cx);
+            });
+        }
         // 语言切换后同步搜索框 placeholder。
         let placeholder = self.t("rssSearchHint", cx);
         if placeholder != self.search_placeholder {

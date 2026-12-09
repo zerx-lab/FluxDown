@@ -759,6 +759,7 @@ mod tests {
             DaemonEvent::Engine(WsServerMsg::RssItemsChanged {
                 source_id: "b".into(),
                 items: vec![newer],
+                added_count: Some(1),
                 notify_titles: vec![],
             }),
         )));

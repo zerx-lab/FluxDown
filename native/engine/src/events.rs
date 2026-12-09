@@ -299,6 +299,8 @@ pub enum EngineEvent {
         source_id: String,
         /// 该源的条目流（新→旧，上限 `rss::MAX_ITEMS_PER_SOURCE`）。
         items: Vec<RssItemInfo>,
+        /// 本轮抓取实际新增的条目数；纯状态更新为零。
+        added_count: u64,
         /// 本轮自动创建任务的条目标题；订阅关闭通知或本轮无自动下载时为空。
         /// 宿主据此弹一条**合批**通知（AutoBangumi #64），引擎不做通知。
         notify_titles: Vec<String>,

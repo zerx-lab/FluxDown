@@ -340,6 +340,16 @@ impl RssManager {
 
     /// 广播某订阅的条目流快照。
     pub async fn broadcast_items(&self, source_id: &str, notify_titles: Vec<String>) {
+        self.broadcast_item_changes(source_id, 0, notify_titles)
+            .await;
+    }
+
+    async fn broadcast_item_changes(
+        &self,
+        source_id: &str,
+        added_count: u64,
+        notify_titles: Vec<String>,
+    ) {
         let items = self
             .db
             .load_rss_items(source_id, MAX_ITEMS_PER_SOURCE)
@@ -348,6 +358,7 @@ impl RssManager {
         self.sink.emit(EngineEvent::RssItemsChanged {
             source_id: source_id.to_string(),
             items,
+            added_count,
             notify_titles,
         });
     }
@@ -976,10 +987,13 @@ impl RssManager {
             }
         };
 
-        let fresh = rows.len();
-        if let Err(e) = self.db.insert_rss_items(&rows).await {
-            log_error!("[rss] persist items failed: {}", e);
-        }
+        let fresh = match self.db.insert_rss_items(&rows).await {
+            Ok(inserted) => inserted,
+            Err(e) => {
+                log_error!("[rss] persist items failed: {e:#}");
+                0
+            }
+        };
         // 没有新条目就不会超量，省掉一次空 DELETE（仍要扫 rss_items 索引）。
         if fresh > 0
             && let Err(e) = self
@@ -1038,7 +1052,8 @@ impl RssManager {
             || images_backfilled
             || !plans.is_empty()
         {
-            self.broadcast_items(&source.source_id, Vec::new()).await;
+            self.broadcast_item_changes(&source.source_id, fresh, Vec::new())
+                .await;
         }
         if persisted || fresh > 0 || backfilled > 0 || resolver_backfilled > 0 || !plans.is_empty()
         {

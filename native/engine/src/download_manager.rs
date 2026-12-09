@@ -26482,7 +26482,9 @@ mod tests {
                     source_id,
                     items,
                     notify_titles,
+                    added_count,
                 } => {
+                    assert_eq!(*added_count, 0);
                     assert!(notify_titles.is_empty());
                     assert_eq!(items[0].status, RssItemStatus::Ignored);
                     assert_eq!(items[0].reason, "task_removed");
