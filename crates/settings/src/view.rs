@@ -604,3 +604,68 @@ impl Render for SettingsView {
             )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui::{
+        Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollDelta,
+        ScrollEvent, Styled as _, TestAppContext, Window, div, point, px,
+    };
+    use gpui_component::{scroll::ScrollableElement as _, v_flex};
+
+    struct Panels;
+
+    impl Render for Panels {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                v_flex()
+                    .w(px(400.))
+                    .h(px(300.))
+                    .child(
+                        v_flex()
+                            .w(px(150.))
+                            .h(px(80.))
+                            .flex_shrink_0()
+                            .child(div().h(px(400.)).debug_selector(|| "inner-content".into()))
+                            .overflow_y_scrollbar()
+                            .scroll_bounce(false),
+                    )
+                    .child(
+                        div()
+                            .h(px(900.))
+                            .flex_shrink_0()
+                            .debug_selector(|| "outer-content".into()),
+                    )
+                    .overflow_y_scrollbar()
+                    .scroll_bounce(false),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn page_wheel_uses_the_hovered_settings_panel(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (_, cx) = cx.add_window_view(|_, _| Panels);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let inner = cx.debug_bounds("inner-content").unwrap().top();
+        let outer = cx.debug_bounds("outer-content").unwrap().top();
+        for (x, expected_inner, expected_outer) in [(60., 80., 0.), (260., 380., 300.)] {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(x), px(40.)),
+                delta: ScrollDelta::Pages(point(0., -1.)),
+                ..Default::default()
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(
+                cx.debug_bounds("outer-content").unwrap().top(),
+                outer - px(expected_outer)
+            );
+            if expected_outer == 0. {
+                assert_eq!(
+                    cx.debug_bounds("inner-content").unwrap().top(),
+                    inner - px(expected_inner)
+                );
+            }
+        }
+    }
+}

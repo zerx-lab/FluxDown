@@ -4818,8 +4818,6 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0296d93e971b951da67b429d718f38aee2779e14d0dd400fe40ee52e69475d90"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4862,8 +4860,6 @@ dependencies = [
 [[package]]
 name = "gpui-component"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c69c8be4a5f947c555bbd89867529d54166f644831898c27bfe561207633a5c7"
 dependencies = [
  "anyhow",
  "core-text",
@@ -4923,8 +4919,6 @@ dependencies = [
 [[package]]
 name = "gpui-fast"
 version = "0.1.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d98b09cda49731ea8371d5fd64bf56483637fd226aa38d3c68fcbc7d327e112"
 dependencies = [
  "accesskit 0.24.1",
  "anyhow",
@@ -5811,8 +5805,6 @@ checksum = "59b763457f77f231e128f9cd5d29b34a41905f13b6ea8293e4763b479f5b156c"
 [[package]]
 name = "gpui-shell"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84601b4f89c61195dc5898fffa8c8a53182a10d11ab2c24064fb509cfb4a6fcc"
 dependencies = [
  "anyhow",
  "async-channel",

@@ -6411,6 +6411,76 @@ mod tests {
     }
 
     #[test]
+    fn page_wheel_moves_one_download_table_body() -> Result<(), I18nError> {
+        use gpui::{
+            AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, ScrollDelta,
+            ScrollEvent, Styled as _, TestApp, Window, div, point, px,
+        };
+        use gpui_component::table::TableState;
+
+        struct Host(Entity<TableState<DownloadTableDelegate>>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w_full()
+                    .h(px(240.))
+                    .flex()
+                    .child(render_download_table("page-wheel-table", &self.0, cx))
+            }
+        }
+
+        for group_by in [ViewGroupBy::None, ViewGroupBy::Directory] {
+            let mut delegate = delegate(&[3; 80])?;
+            delegate.set_prefs(ViewPrefs {
+                group_by,
+                ..ViewPrefs::default()
+            });
+            delegate.refresh_view();
+            let mut app = TestApp::new();
+            app.update(|cx| {
+                gpui_component::init(cx);
+                fluxdown_ui_theme::init(cx);
+            });
+            let mut win = app.open_window(move |window, cx| {
+                Host(cx.new(|cx| TableState::new(delegate, window, cx)))
+            });
+            win.simulate_resize(gpui::size(px(800.), px(720.)));
+            win.draw();
+
+            let geometry = |host: &Host, cx: &gpui::App| {
+                let table = host.0.read(cx);
+                if group_by == ViewGroupBy::None {
+                    let state = table.vertical_scroll_handle.0.borrow();
+                    (state.base_handle.bounds(), state.base_handle.offset().y)
+                } else {
+                    let list = &table.delegate().grouped_list.state;
+                    (
+                        list.viewport_bounds(),
+                        list.scroll_px_offset_for_scrollbar().y,
+                    )
+                }
+            };
+            let (bounds, start) = win.read(geometry);
+            let page = bounds.size.height;
+            assert!(page > px(0.) && page < px(240.));
+            for (pages, expected) in [(-1., -1.), (-0.5, -1.5), (-0.5, -2.), (1., -1.), (2., 0.)] {
+                win.simulate_event(ScrollEvent {
+                    position: bounds.center(),
+                    delta: ScrollDelta::Pages(point(0., pages)),
+                    ..Default::default()
+                });
+                win.draw();
+                assert_eq!(
+                    win.read(geometry).1,
+                    start + page * expected,
+                    "{group_by:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn watched_failed_rows_follow_scroll_and_stationary_status_changes() -> Result<(), I18nError> {
         verify_watched_failed_rows(ViewGroupBy::None)
     }

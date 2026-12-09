@@ -6,7 +6,7 @@
 [workspace]
 resolver = "3"
 members = ["native/*", "crates/*", "scripts/desktop-dev"]
-exclude = ["third_party/reqwest", "third_party/gpui-fast-windows"]
+exclude = ["third_party/*"]
 
 [workspace.package]
 edition = "2024"
@@ -69,9 +69,13 @@ librqbit-utp = { git = "https://github.com/zerx-lab/librqbit-utp", rev = "f6d509
 librqbit-dualstack-sockets = { path = "third_party/librqbit-dualstack-sockets" }
 # TLS 1.2 CBC 的连接级兼容：保留 reqwest 的 DNS/代理/连接池，仅下载 client 显式开启。
 reqwest = { path = "third_party/reqwest" }
-# crates.io 原样 + third_party/patches/gpui-fast-windows/*.patch（浮动窗口单次抬升、拖出窗口交给 Shell
-# 原生文件拖拽）。副本不手改：先改副本再 `python3 scripts/vendor-patches.py refresh`，升级走
-# `sync gpui-fast-windows <版本>`；CI `check` 拦漂移。补丁被上游合入后删除对应文件，全部合入后删除本条。
+# GPUI 补丁基于上述锁定的发布版；每个副本由 scripts/vendor-patches.py 对照补丁序列校验。
+# 按页滚轮的输入单位与各控件的视口换算须同步升级（#1382）。
+# 上游跟踪：https://github.com/longbridge/gpui-fast/pull/248 和 https://github.com/longbridge/gpui-kit/pull/4476
+gpui-fast = { path = "third_party/gpui-fast" }
+gpui-base = { path = "third_party/gpui-base" }
+gpui-component = { path = "third_party/gpui-component" }
+gpui-shell = { path = "third_party/gpui-shell" }
 gpui-fast-windows = { path = "third_party/gpui-fast-windows" }
 
 [profile.dev]

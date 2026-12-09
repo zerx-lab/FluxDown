@@ -18,6 +18,7 @@ use windows::{
     core::PCWSTR,
 };
 
+use crate::mouse_wheel::{MouseWheelDelta, mouse_wheel_delta};
 use crate::*;
 use gpui::*;
 
@@ -564,21 +565,17 @@ impl WindowsWindowInner {
             return Some(1);
         };
         let scale_factor = self.state.scale_factor.get();
-        let wheel_scroll_amount = match modifiers.shift {
-            true => self
-                .system_settings()
-                .mouse_wheel_settings
-                .wheel_scroll_chars
-                .get(),
-            false => self
-                .system_settings()
-                .mouse_wheel_settings
-                .wheel_scroll_lines
-                .get(),
+        let settings = &self.system_settings().mouse_wheel_settings;
+        let delta = match mouse_wheel_delta(
+            wparam.signed_hiword(),
+            settings.wheel_scroll_lines.get(),
+            settings.wheel_scroll_chars.get(),
+            modifiers.shift,
+        ) {
+            MouseWheelDelta::VerticalLines(y) => ScrollDelta::Lines(Point { x: 0.0, y }),
+            MouseWheelDelta::HorizontalLines(x) => ScrollDelta::Lines(Point { x, y: 0.0 }),
+            MouseWheelDelta::VerticalPages(y) => ScrollDelta::Pages(Point { x: 0.0, y }),
         };
-
-        let wheel_distance =
-            (wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_amount as f32;
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -586,16 +583,7 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let input = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            delta: ScrollDelta::Lines(match modifiers.shift {
-                true => Point {
-                    x: wheel_distance,
-                    y: 0.0,
-                },
-                false => Point {
-                    y: wheel_distance,
-                    x: 0.0,
-                },
-            }),
+            delta,
             modifiers,
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,

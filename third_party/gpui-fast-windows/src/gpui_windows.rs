@@ -15,6 +15,7 @@ mod drag_source;
 mod events;
 mod fast;
 mod keyboard;
+mod mouse_wheel;
 mod platform;
 mod system_notifications;
 mod system_settings;
