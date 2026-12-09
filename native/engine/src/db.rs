@@ -5987,13 +5987,17 @@ impl Db {
     /// 更新订阅的**用户可编辑字段**（运行态 `last_*`/`fail_count`/`seeded`
     /// 不在此列，由 [`Self::set_rss_source_runtime`] 单独维护——否则一次
     /// UI 保存会把正在进行的退避账本抹掉）。
-    pub async fn update_rss_source(&self, source: &RssSourceInfo) -> Result<(), DbError> {
+    pub async fn update_rss_source(
+        &self,
+        source: &RssSourceInfo,
+        synced_position: Option<i32>,
+    ) -> Result<(), DbError> {
         sqlx::query(
             "UPDATE rss_sources SET provider_id = $1, provider_config = $2, url = $3, name = $4, enabled = $5, auto_download = $6, start_paused = $7, \
              queue_id = $8, save_dir = $9, interval_minutes = $10, include_pattern = $11, exclude_pattern = $12, \
              use_regex = $13, smart_episode = $14, size_min_bytes = $15, size_max_bytes = $16, send_referer = $17, \
-             notify_on_download = $18, max_per_fetch = $19, cookies = $20, user_agent = $21, proxy_url = $22 \
-             WHERE id = $23",
+             notify_on_download = $18, max_per_fetch = $19, cookies = $20, user_agent = $21, proxy_url = $22, position = COALESCE($23, position) \
+             WHERE id = $24",
         )
         .bind(&source.provider_id)
         .bind(&source.provider_config)
@@ -6017,6 +6021,7 @@ impl Db {
         .bind(&source.cookies)
         .bind(&source.user_agent)
         .bind(&source.proxy_url)
+        .bind(synced_position)
         .bind(&source.source_id)
         .execute(&self.pool)
         .await?;
@@ -6125,14 +6130,27 @@ impl Db {
         Ok(sources)
     }
 
+    pub(crate) async fn set_rss_positions(&self, changes: &[(&str, i32)]) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        for &(id, position) in changes {
+            sqlx::query("UPDATE rss_sources SET position = $1 WHERE id = $2")
+                .bind(position)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// 新订阅的排序位（现有最大值 +1）。
     pub async fn next_rss_position(&self) -> Result<i32, DbError> {
         let next: i64 = sqlx::query_scalar(
-            "SELECT CAST(COALESCE(MAX(position), -1) + 1 AS BIGINT) FROM rss_sources",
+            "SELECT COALESCE(MAX(CAST(position AS BIGINT)), -1) + 1 FROM rss_sources",
         )
         .fetch_one(&self.pool)
         .await?;
-        Ok(next as i32)
+        i32::try_from(next).map_err(|_| DbError::InvalidConfig("RSS position overflow".into()))
     }
 
     /// 一个订阅中**待派发**的条目：`status = New` 且不在种子抓取退避期内

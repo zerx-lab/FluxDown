@@ -1,7 +1,9 @@
 //! RSS 工作区：订阅列表、条目流和批量操作。
 
 use crate::{
-    RssController, RssPort, editor, images,
+    RssController, RssPort,
+    controller::SourceDrop,
+    editor, images,
     sync::{URL_FIELD, URL_NO_CREDENTIALS_ACTION, field_label},
 };
 use fluxdown_protocol::{
@@ -17,10 +19,10 @@ use fluxdown_ui_components::{
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight, Hsla,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, EntityId, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement, Pixels, Render, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
-    uniform_list,
+    relative, uniform_list,
 };
 use gpui_component::{
     Disableable as _, Icon, Sizable as _, WindowExt as _,
@@ -54,6 +56,34 @@ const STATUS_COLUMN_WIDTH: f32 = 120.;
 const SEARCH_WIDTH: f32 = 200.;
 /// 「上次抓取 N 分钟前」的最长复查间隔（没有可显示的抓取时间，或时间点可能被新抓取改写时）。
 const FETCH_AGE_RECHECK: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+struct DraggedSource {
+    view: EntityId,
+    id: SharedString,
+    name: SharedString,
+}
+
+impl Render for DraggedSource {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = active_theme(cx);
+        let tokens = theme.tokens();
+        h_flex()
+            .max_w(px(SOURCE_COLUMN_MAX_WIDTH))
+            .items_center()
+            .gap(tokens.spacing.xs)
+            .px(tokens.spacing.sm)
+            .py(tokens.spacing.xs)
+            .rounded(tokens.radius.sm)
+            .border_1()
+            .border_color(tokens.colors.border)
+            .bg(tokens.colors.surface)
+            .shadow_sm()
+            .text_color(tokens.colors.surface_foreground)
+            .child(Icon::new(FluxIcon::Rss).size(theme.extended().icon.md))
+            .child(div().min_w_0().truncate().child(self.name.clone()))
+    }
+}
 
 fn now_unix_secs() -> i64 {
     SystemTime::now()
@@ -321,6 +351,35 @@ impl RssView {
                 cx,
             );
         }
+    }
+
+    fn reorder_sources(
+        &mut self,
+        source_id: &str,
+        target_id: &str,
+        drop: SourceDrop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(future) = self.controller.reorder_sources(source_id, target_id, drop) else {
+            return;
+        };
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = future.await;
+            let Ok(()) = view.update_in(cx, |this, window, cx| {
+                this.controller.finish_reorder_sources();
+                if result.is_err() {
+                    window
+                        .push_notification(toast::error(this.t("rssReorderSourcesFailed", cx)), cx);
+                }
+                cx.notify();
+            }) else {
+                // 窗口已关闭，结束排序回调。
+                return;
+            };
+        })
+        .detach();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -847,9 +906,46 @@ impl RssView {
         );
     }
 
+    fn source_drop_zone(
+        id: SharedString,
+        neighbor: Option<&RssSourceDto>,
+        drop: SourceDrop,
+        accent: Hsla,
+        cx: &Context<Self>,
+    ) -> Div {
+        let view = cx.entity_id();
+        let neighbor = neighbor.map(|source| SharedString::from(source.source_id.as_str()));
+        let target = id.clone();
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .h(relative(0.5))
+            .map(|zone| match drop {
+                SourceDrop::Before => zone.top_0(),
+                SourceDrop::After => zone.bottom_0(),
+            })
+            .drag_over::<DraggedSource>(move |style, drag, _, _| {
+                if drag.view != view || drag.id == target || neighbor.as_ref() == Some(&drag.id) {
+                    return style;
+                }
+                let style = style.border_color(accent);
+                match drop {
+                    SourceDrop::Before => style.border_t_2(),
+                    SourceDrop::After => style.border_b_2(),
+                }
+            })
+            .on_drop(cx.listener(move |this, drag: &DraggedSource, window, cx| {
+                if drag.view == view {
+                    this.reorder_sources(drag.id.as_ref(), id.as_ref(), drop, window, cx);
+                }
+            }))
+    }
+
     fn render_source(
         &self,
-        source: RssSourceDto,
+        index: usize,
+        source: &RssSourceDto,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = active_theme(cx);
@@ -858,9 +954,12 @@ impl RssView {
         let colors = tokens.colors;
         let selected = self.controller.selected_source.as_deref() == Some(&source.source_id);
         let unhealthy = !source.last_error.is_empty();
-        let name = display_name(&source);
-        let status = self.status_line(&source, cx);
-        let id = source.source_id.clone();
+        let name = SharedString::from(display_name(source));
+        let status = self.status_line(source, cx);
+        let id = SharedString::from(source.source_id.as_str());
+        let selected_id = id.clone();
+        let show_grip = self.controller.sources.len() > 1;
+        let draggable = show_grip && !self.controller.stale && !self.controller.reorder_busy;
         let count = source.unread_count;
         let unread =
             SharedString::from(self.with("rssUnreadCount", &[("n", &count.to_string())], cx));
@@ -877,6 +976,8 @@ impl RssView {
         };
         div()
             .id(SharedString::from(format!("rss-source-{id}")))
+            .relative()
+            .flex_none()
             .w_full()
             .px(tokens.spacing.sm)
             .py(tokens.spacing.xs + tokens.spacing.xxs)
@@ -885,7 +986,7 @@ impl RssView {
             .bg(background)
             .hover(move |style| style.bg(hover))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if this.controller.select_source(&id) {
+                if this.controller.select_source(selected_id.as_ref()) {
                     this.fetch_items(cx);
                     cx.notify();
                 }
@@ -894,6 +995,34 @@ impl RssView {
                 h_flex()
                     .items_center()
                     .gap(tokens.spacing.sm)
+                    .when(show_grip, |row| {
+                        let hint = self.t("rssReorderSourceHint", cx);
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("rss-source-grip-{id}")))
+                                .flex_none()
+                                .rounded(tokens.radius.sm)
+                                .py(tokens.spacing.xxs)
+                                .text_color(extended.colors.text_tertiary)
+                                .when(draggable, |grip| {
+                                    grip.cursor_grab()
+                                        .hover(|style| style.text_color(colors.foreground))
+                                        .aria_label(hint.clone())
+                                        .tooltip(move |window, cx| {
+                                            tooltip_view(hint.clone(), window, cx)
+                                        })
+                                        .on_drag(
+                                            DraggedSource {
+                                                view: cx.entity_id(),
+                                                id: id.clone(),
+                                                name: name.clone(),
+                                            },
+                                            |drag, _, _, cx| cx.new(|_| drag.clone()),
+                                        )
+                                })
+                                .child(Icon::new(FluxIcon::GripVertical).size(extended.icon.sm)),
+                        )
+                    })
                     .child(Icon::new(FluxIcon::Rss).size(extended.icon.lg).text_color(
                         if unhealthy {
                             colors.destructive
@@ -950,6 +1079,24 @@ impl RssView {
                         )
                     }),
             )
+            .when(draggable, |row| {
+                let sources = &self.controller.sources;
+                let accent = extended.colors.drag_border;
+                row.child(Self::source_drop_zone(
+                    id.clone(),
+                    index.checked_sub(1).and_then(|index| sources.get(index)),
+                    SourceDrop::Before,
+                    accent,
+                    cx,
+                ))
+                .child(Self::source_drop_zone(
+                    id,
+                    sources.get(index + 1),
+                    SourceDrop::After,
+                    accent,
+                    cx,
+                ))
+            })
     }
 
     fn render_item(&self, item: RssItemDto, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1312,8 +1459,8 @@ impl RssView {
                         self.controller
                             .sources
                             .iter()
-                            .cloned()
-                            .map(|source| self.render_source(source, cx)),
+                            .enumerate()
+                            .map(|(index, source)| self.render_source(index, source, cx)),
                     )
                     .overflow_y_scrollbar(),
             )

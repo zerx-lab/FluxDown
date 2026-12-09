@@ -159,6 +159,8 @@ pub const DAEMON_RSS_GET_ITEMS: &str = "daemon.rss.getItems";
 pub const DAEMON_RSS_GET_IMAGE: &str = "daemon.rss.getImage";
 pub const DAEMON_RSS_CREATE_SOURCE: &str = "daemon.rss.createSource";
 pub const DAEMON_RSS_UPDATE_SOURCE: &str = "daemon.rss.updateSource";
+/// `{ sourceIds: [...] }`：按完整 ID 列表原子替换侧栏顺序。
+pub const DAEMON_RSS_REORDER_SOURCES: &str = "daemon.rss.reorderSources";
 pub const DAEMON_RSS_DELETE_SOURCE: &str = "daemon.rss.deleteSource";
 pub const DAEMON_RSS_REFRESH_SOURCE: &str = "daemon.rss.refreshSource";
 pub const DAEMON_RSS_ITEM_ACTION: &str = "daemon.rss.itemAction";
@@ -680,6 +682,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_RSS_GET_IMAGE,
     DAEMON_RSS_CREATE_SOURCE,
     DAEMON_RSS_UPDATE_SOURCE,
+    DAEMON_RSS_REORDER_SOURCES,
     DAEMON_RSS_DELETE_SOURCE,
     DAEMON_RSS_REFRESH_SOURCE,
     DAEMON_RSS_ITEM_ACTION,

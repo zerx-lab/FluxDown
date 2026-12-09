@@ -18567,8 +18567,9 @@ impl DownloadManager {
     pub async fn create_rss_source(
         &mut self,
         source: crate::rss::model::RssSourceInfo,
+        synced_position: Option<i32>,
     ) -> Option<String> {
-        let id = self.rss.create_source(source).await?;
+        let id = self.rss.create_source(source, synced_position).await?;
         let (proxy, ua) = (self.proxy_config.clone(), self.global_user_agent.clone());
         self.rss.refresh_now(&id, &proxy, &ua);
         Some(id)

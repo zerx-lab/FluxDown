@@ -371,7 +371,11 @@ impl RssManager {
     ///
     /// 新订阅的 `last_fetch_at = 0`，因此下一次 tick 立刻抓取——首轮的全部
     /// 历史条目只标记 [`RssItemStatus::SeedSkipped`] 不下载（§2.2）。
-    pub async fn create_source(&mut self, mut source: RssSourceInfo) -> Option<String> {
+    pub async fn create_source(
+        &mut self,
+        mut source: RssSourceInfo,
+        synced_position: Option<i32>,
+    ) -> Option<String> {
         source.normalize();
         if source.url.is_empty() {
             return None;
@@ -379,7 +383,16 @@ impl RssManager {
         if source.source_id.is_empty() {
             source.source_id = uuid::Uuid::new_v4().to_string();
         }
-        source.position = self.db.next_rss_position().await.unwrap_or(0);
+        source.position = match synced_position {
+            Some(position) => position,
+            None => match self.db.next_rss_position().await {
+                Ok(next) => next,
+                Err(error) => {
+                    log_error!("[rss] failed to append source: {error:#}");
+                    return None;
+                }
+            },
+        };
         source.last_fetch_at = 0;
         source.seeded = false;
         if let Err(e) = self.db.insert_rss_source(&source).await {
@@ -393,13 +406,17 @@ impl RssManager {
     }
 
     /// 更新订阅的用户可编辑字段。运行态（退避账本/首轮标记）不受影响。
-    pub async fn update_source(&mut self, mut source: RssSourceInfo) -> bool {
+    pub async fn update_source(
+        &mut self,
+        mut source: RssSourceInfo,
+        synced_position: Option<i32>,
+    ) -> bool {
         source.normalize();
         let Some(old) = self.source(&source.source_id).cloned() else {
             return false;
         };
 
-        if let Err(e) = self.db.update_rss_source(&source).await {
+        if let Err(e) = self.db.update_rss_source(&source, synced_position).await {
             log_error!("[rss] update source failed: {}", e);
             return false;
         }
@@ -421,6 +438,32 @@ impl RssManager {
         }
         self.broadcast_sources().await;
         true
+    }
+
+    /// 原子重排全部订阅源。成员缺失、重复或列表已过期返回 `false`。
+    pub async fn reorder_sources(&mut self, ids: &[String]) -> Result<bool, crate::db::DbError> {
+        if ids.len() != self.sources.len() || i32::try_from(ids.len()).is_err() {
+            return Ok(false);
+        }
+        let positions: HashMap<_, _> = ids.iter().map(String::as_str).zip(0_i32..).collect();
+        let mut changes = Vec::new();
+        for source in &self.sources {
+            let Some(&position) = positions.get(source.source_id.as_str()) else {
+                return Ok(false);
+            };
+            if position != source.position {
+                changes.push((source.source_id.as_str(), position));
+            }
+        }
+        if !changes.is_empty() {
+            self.db.set_rss_positions(&changes).await?;
+            for source in &mut self.sources {
+                source.position = positions[source.source_id.as_str()];
+            }
+            self.sources.sort_unstable_by_key(|source| source.position);
+            self.emit_sources_snapshot();
+        }
+        Ok(true)
     }
 
     /// 删除订阅（级联条目；已创建的下载任务保留）。
@@ -1910,7 +1953,51 @@ mod tests {
     }
 
     async fn subscribe(m: &mut RssManager, source: RssSourceInfo) -> String {
-        m.create_source(source).await.expect("create source")
+        m.create_source(source, None).await.expect("create source")
+    }
+
+    #[tokio::test]
+    async fn source_order_survives_reload_edits_and_stale_reorders() {
+        let mut m = manager().await;
+        for id in ["a", "b", "c"] {
+            subscribe(&mut m, source(id, 30, 0)).await;
+        }
+        let stale_editor = m.source("a").unwrap().clone();
+        let reordered = ["c", "a", "b"].map(str::to_owned);
+        assert!(m.reorder_sources(&reordered).await.unwrap());
+        assert!(m.update_source(stale_editor, None).await);
+        for stale in [vec!["b", "a"], vec!["a", "a", "c"], vec!["b", "c", "d"]] {
+            let ids = stale.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert!(!m.reorder_sources(&ids).await.unwrap());
+        }
+        subscribe(&mut m, source("d", 30, 0)).await;
+        let mut restored = RssManager::new(m.db.clone(), Arc::new(crate::NoopSink));
+        restored.load().await;
+        let order: Vec<_> = restored
+            .sources()
+            .iter()
+            .map(|s| s.source_id.as_str())
+            .collect();
+        assert_eq!(order, ["c", "a", "b", "d"]);
+    }
+
+    #[tokio::test]
+    async fn source_order_from_cloud_is_independent_of_delivery_order() {
+        let mut m = manager().await;
+        for (id, position) in [("a", 2), ("b", 0), ("c", 1)] {
+            assert!(
+                m.create_source(source(id, 30, 0), Some(position))
+                    .await
+                    .is_some()
+            );
+        }
+        assert!(m.update_source(source("b", 30, 0), Some(3)).await);
+        let persisted = m.db.load_all_rss_sources().await.unwrap();
+        let order: Vec<_> = persisted
+            .iter()
+            .map(|s| (s.source_id.as_str(), s.position))
+            .collect();
+        assert_eq!(order, [("c", 1), ("a", 2), ("b", 3)]);
     }
 
     #[tokio::test]

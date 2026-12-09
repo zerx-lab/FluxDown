@@ -251,14 +251,17 @@ async fn rss_pipeline_seeds_then_downloads_only_matching_new_items() {
     let source_id = engine
         .manager
         .rss
-        .create_source(RssSourceInfo {
-            url: feed_url.clone(),
-            exclude_pattern: "720P".to_string(),
-            start_paused: true,
-            interval_minutes: 1,
-            max_per_fetch: 10,
-            ..Default::default()
-        })
+        .create_source(
+            RssSourceInfo {
+                url: feed_url.clone(),
+                exclude_pattern: "720P".to_string(),
+                start_paused: true,
+                interval_minutes: 1,
+                max_per_fetch: 10,
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .expect("subscribe");
 
@@ -406,13 +409,16 @@ async fn subscribing_fetches_immediately_without_waiting_for_a_tick() {
 
     let source_id = engine
         .manager
-        .create_rss_source(RssSourceInfo {
-            url: format!("http://127.0.0.1:{port}/feed.xml"),
-            start_paused: true,
-            // 30 分钟：如果抓取只靠 due 判定，这条订阅这辈子都等不到本测试结束。
-            interval_minutes: 30,
-            ..Default::default()
-        })
+        .create_rss_source(
+            RssSourceInfo {
+                url: format!("http://127.0.0.1:{port}/feed.xml"),
+                start_paused: true,
+                // 30 分钟：如果抓取只靠 due 判定，这条订阅这辈子都等不到本测试结束。
+                interval_minutes: 30,
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .expect("subscribe");
 
@@ -442,10 +448,13 @@ async fn subscribing_fetches_immediately_without_waiting_for_a_tick() {
     assert!(engine.manager.rss.delete_source(&source_id).await);
     let readded = engine
         .manager
-        .create_rss_source(RssSourceInfo {
-            url: format!("http://127.0.0.1:{port}/feed.xml"),
-            ..Default::default()
-        })
+        .create_rss_source(
+            RssSourceInfo {
+                url: format!("http://127.0.0.1:{port}/feed.xml"),
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .expect("resubscribe");
     drain_one_rss_event(&mut engine, &mut rss_rx).await;
@@ -473,11 +482,14 @@ async fn rss_fetch_failure_is_recorded_and_backs_off_without_disabling() {
     let source_id = engine
         .manager
         .rss
-        .create_source(RssSourceInfo {
-            url: format!("http://127.0.0.1:{port}/feed.xml"),
-            interval_minutes: 30,
-            ..Default::default()
-        })
+        .create_source(
+            RssSourceInfo {
+                url: format!("http://127.0.0.1:{port}/feed.xml"),
+                interval_minutes: 30,
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .expect("subscribe");
 
@@ -541,12 +553,15 @@ async fn torrent_enclosures_become_real_bt_tasks_without_a_bogus_size_hint() {
     let source_id = engine
         .manager
         .rss
-        .create_source(RssSourceInfo {
-            url: feed_url,
-            start_paused: true,
-            interval_minutes: 1,
-            ..Default::default()
-        })
+        .create_source(
+            RssSourceInfo {
+                url: feed_url,
+                start_paused: true,
+                interval_minutes: 1,
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .expect("subscribe");
 
@@ -634,11 +649,14 @@ async fn refresh_while_fetching_is_idempotent_and_unknown_source_is_not_found() 
     let source_id = engine
         .manager
         .rss
-        .create_source(RssSourceInfo {
-            url: format!("http://127.0.0.1:{port}/feed.xml"),
-            start_paused: true,
-            ..Default::default()
-        })
+        .create_source(
+            RssSourceInfo {
+                url: format!("http://127.0.0.1:{port}/feed.xml"),
+                start_paused: true,
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .expect("subscribe");
 

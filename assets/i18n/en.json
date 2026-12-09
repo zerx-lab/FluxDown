@@ -2702,6 +2702,8 @@
   "rssSidebarEmptyHint": "No subscriptions yet — click + and paste a feed URL.",
   "rssAddSource": "New subscription",
   "rssSubscriptions": "Subscriptions",
+  "rssReorderSourceHint": "Drag to reorder subscriptions",
+  "rssReorderSourcesFailed": "Could not reorder subscriptions. Try again.",
   "rssUnreadCount": "{n} unread",
   "rssSelectedCount": "{n} selected",
   "rssDownloadSelected": "Download selected",

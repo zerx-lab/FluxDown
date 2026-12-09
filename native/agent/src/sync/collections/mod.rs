@@ -549,8 +549,7 @@ pub(super) fn plan_scope(state: &mut AgentState, input: &PlanInput<'_>) -> Plan 
                 );
             }
             Mode::Normal => {
-                let record = state.sync_collections.members.get(key).cloned();
-                match record {
+                match state.sync_collections.members.get_mut(key) {
                     None => {
                         let in_cloud = state
                             .sync_entries
@@ -574,28 +573,44 @@ pub(super) fn plan_scope(state: &mut AgentState, input: &PlanInput<'_>) -> Plan 
                         }
                     }
                     Some(record) => {
-                        if record.adopt_next {
-                            if let Some(stored) = state.sync_collections.members.get_mut(key) {
-                                stored.shadow = cur;
-                                stored.adopt_next = false;
-                            }
-                        } else if local_changed(&record.shadow, &cur) {
-                            let base = state
-                                .sync_entries
-                                .get(key)
-                                .filter(|entry| !entry.deleted)
-                                .map_or(Value::Null, |entry| entry.value.clone());
-                            let mut merged = merge3(&base, &record.shadow, &cur);
+                        let cloud = state.sync_entries.get(key).filter(|entry| !entry.deleted);
+                        let backfill_position = if scope == RSS_SOURCES_SCOPE {
+                            rss::reconcile_position(record, cloud, &member.shared)
+                        } else {
+                            None
+                        };
+                        let local_edit = !record.adopt_next && local_changed(&record.shadow, &cur);
+                        let merged = if local_edit {
+                            let base = cloud.map_or(&Value::Null, |entry| &entry.value);
+                            let mut merged = merge3(base, &record.shadow, &cur);
                             strip_withheld(&mut merged, &record.shadow, &cur);
+                            Some(merged)
+                        } else if let Some(position) = backfill_position
+                            && let Some(mut wire) =
+                                cloud.and_then(|entry| entry.value.as_object()).cloned()
+                        {
+                            wire.insert("position".to_owned(), Value::from(position));
+                            Some(Value::Object(wire))
+                        } else {
+                            None
+                        };
+                        let dirtied = merged.is_some();
+                        if let Some(merged) = merged {
                             let entry = state.sync_entries.entry(key.clone()).or_default();
                             entry.value = merged;
                             entry.deleted = false;
-                            entry.dirty = true;
-                            entry.edited_at_ms = Some(input.edited_at);
-                            if let Some(stored) = state.sync_collections.members.get_mut(key) {
-                                stored.shadow = cur;
+                            if local_edit {
+                                entry.edited_at_ms = Some(input.edited_at);
+                            } else if !entry.dirty {
+                                // 补齐顺序不能在并发时盖掉其他设备的真实编辑。
+                                entry.edited_at_ms = None;
                             }
+                            entry.dirty = true;
                             plan.dirtied = true;
+                        }
+                        if dirtied || record.adopt_next {
+                            record.shadow = cur;
+                            record.adopt_next = false;
                         }
                     }
                 }
@@ -954,6 +969,11 @@ pub(super) fn plan_scope(state: &mut AgentState, input: &PlanInput<'_>) -> Plan 
         .sync_collections
         .keep_local
         .retain(|key| key != scope && !in_scope(key));
+
+    if scope == RSS_SOURCES_SCOPE {
+        // 先应用已知位置，再把缺位置的旧订阅追加到列表末尾。
+        plan.ops.sort_by_key(rss::creates_without_position);
+    }
 
     state.refresh_sync_projection();
     plan

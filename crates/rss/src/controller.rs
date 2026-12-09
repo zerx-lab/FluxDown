@@ -18,6 +18,20 @@ pub(crate) struct ItemLoad {
     pub(crate) future: PortFuture<serde_json::Value>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SourceDrop {
+    Before,
+    After,
+}
+
+impl SourceDrop {
+    fn insertion_index(self, from: usize, target: usize) -> Option<usize> {
+        let gap = target + usize::from(matches!(self, Self::After));
+        let to = gap - usize::from(from < gap);
+        (from != to).then_some(to)
+    }
+}
+
 pub struct RssController {
     pub(crate) port: Arc<dyn RssPort>,
     pub(crate) sources: Vec<RssSourceDto>,
@@ -37,6 +51,7 @@ pub struct RssController {
     pub(crate) refresh_busy: bool,
     pub(crate) read_busy: bool,
     pub(crate) delete_busy: bool,
+    pub(crate) reorder_busy: bool,
     pub(crate) stale: bool,
     /// 云同步在订阅上的呈现：已同步标记与待补填草稿。
     pub(crate) sync: SyncProjection,
@@ -61,6 +76,7 @@ impl RssController {
             refresh_busy: false,
             read_busy: false,
             delete_busy: false,
+            reorder_busy: false,
             stale: true,
             sync: SyncProjection::default(),
         }
@@ -88,7 +104,11 @@ impl RssController {
     fn absorb_sources(&mut self, sources: &[RssSourceDto]) {
         self.sources.clear();
         self.sources.extend_from_slice(sources);
-        self.sources.sort_by_key(|source| source.position);
+        self.sources.sort_unstable_by(|left, right| {
+            left.position
+                .cmp(&right.position)
+                .then_with(|| left.source_id.cmp(&right.source_id))
+        });
         let selected_exists = self
             .selected_source
             .as_ref()
@@ -281,6 +301,46 @@ impl RssController {
             method::DAEMON_RSS_REFRESH_SOURCE,
             serde_json::json!({"sourceId": source_id}),
         )
+    }
+
+    pub(crate) fn reorder_sources(
+        &mut self,
+        source_id: &str,
+        target_id: &str,
+        drop: SourceDrop,
+    ) -> Option<PortFuture<serde_json::Value>> {
+        if self.stale || self.reorder_busy {
+            return None;
+        }
+        let from = self
+            .sources
+            .iter()
+            .position(|row| row.source_id == source_id)?;
+        let target = self
+            .sources
+            .iter()
+            .position(|row| row.source_id == target_id)?;
+        let to = drop.insertion_index(from, target)?;
+        let mut source_ids: Vec<_> = self
+            .sources
+            .iter()
+            .map(|row| row.source_id.as_str())
+            .collect();
+        if from < to {
+            source_ids[from..=to].rotate_left(1);
+        } else {
+            source_ids[to..=from].rotate_right(1);
+        }
+        // 源列表只消费 daemon 的事件；失败时无需回滚，也不会覆盖其他设备的新顺序。
+        self.reorder_busy = true;
+        Some(self.port.call(
+            method::DAEMON_RSS_REORDER_SOURCES,
+            serde_json::json!({"sourceIds": source_ids}),
+        ))
+    }
+
+    pub(crate) fn finish_reorder_sources(&mut self) {
+        self.reorder_busy = false;
     }
 
     pub(crate) fn item_action(
@@ -513,7 +573,7 @@ mod tests {
     };
     use serde_json::json;
 
-    use super::{RssController, RssPort};
+    use super::{RssController, RssPort, SourceDrop};
     use crate::PortFuture;
 
     struct Port;
@@ -534,6 +594,82 @@ mod tests {
 
     fn source(id: &str) -> Result<RssSourceDto, serde_json::Error> {
         serde_json::from_value(json!({"sourceId": id, "url": format!("https://example.org/{id}")}))
+    }
+
+    #[test]
+    fn source_reorder_drop_resolves_edges_and_skips_unchanged_gaps() {
+        use SourceDrop::{After, Before};
+
+        assert_eq!(Before.insertion_index(2, 0), Some(0));
+        assert_eq!(After.insertion_index(0, 2), Some(2));
+        assert_eq!(Before.insertion_index(0, 2), Some(1));
+        assert_eq!(After.insertion_index(2, 0), Some(1));
+        assert_eq!(Before.insertion_index(1, 0), Some(0));
+        assert_eq!(After.insertion_index(0, 1), Some(1));
+        assert_eq!(Before.insertion_index(0, 1), None);
+        assert_eq!(After.insertion_index(1, 0), None);
+        assert_eq!(Before.insertion_index(1, 1), None);
+        assert_eq!(After.insertion_index(1, 1), None);
+    }
+
+    #[test]
+    fn source_reorder_waits_for_daemon_and_keeps_source_and_item_selection()
+    -> Result<(), serde_json::Error> {
+        let mut controller = RssController::new(Arc::new(Port));
+        let mut initial = snapshot()?;
+        // Tied positions can arrive while a different device is syncing subscriptions.
+        initial.daemon.rss_sources.reverse();
+        controller.replace_snapshot(&initial);
+        assert_eq!(controller.selected_source.as_deref(), Some("a"));
+        controller.items.push(item("a", "guid", "title", 0, 0, ""));
+        controller.selected.insert("guid".to_owned());
+
+        assert!(
+            controller
+                .reorder_sources("a", "missing", SourceDrop::After)
+                .is_none()
+        );
+        assert!(
+            controller
+                .reorder_sources("missing", "b", SourceDrop::Before)
+                .is_none()
+        );
+        assert!(
+            controller
+                .reorder_sources("a", "b", SourceDrop::Before)
+                .is_none()
+        );
+        assert!(
+            controller
+                .reorder_sources("a", "b", SourceDrop::After)
+                .is_some()
+        );
+        assert_eq!(controller.sources[0].source_id, "a");
+        assert!(
+            controller
+                .reorder_sources("b", "a", SourceDrop::Before)
+                .is_none()
+        );
+
+        // A failed request produces no source event, leaving the old order available for retry.
+        controller.finish_reorder_sources();
+        assert_eq!(controller.sources[0].source_id, "a");
+        assert!(
+            controller
+                .reorder_sources("a", "b", SourceDrop::After)
+                .is_some()
+        );
+
+        let mut sources = initial.daemon.rss_sources;
+        sources[1].position = 1;
+        controller.apply_event(&ServiceEvent::Agent(AgentEvent::Daemon(
+            DaemonEvent::Engine(WsServerMsg::RssSourcesChanged { sources }),
+        )));
+        assert_eq!(controller.sources[0].source_id, "b");
+        assert_eq!(controller.selected_source.as_deref(), Some("a"));
+        assert_eq!(controller.items[0].guid, "guid");
+        assert!(controller.selected.contains("guid"));
+        Ok(())
     }
 
     fn item(

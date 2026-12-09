@@ -356,10 +356,13 @@ pub enum ActorOperation {
     ResolveSource(fluxdown_engine::plugin::resolve_source::SourceResolveRequest),
     RssCreate {
         source: Box<RssSourceInfo>,
+        synced_position: Option<i32>,
     },
     RssUpdate {
         source: Box<RssSourceInfo>,
+        synced_position: Option<i32>,
     },
+    RssReorder(Vec<String>),
     RssDelete {
         source_id: String,
     },
@@ -2194,18 +2197,41 @@ async fn execute_operation(
                 engine.manager.rss.sources().to_vec(),
             ));
         }
-        ActorOperation::RssCreate { source } => {
+        ActorOperation::RssCreate {
+            source,
+            synced_position,
+        } => {
             let id = engine
                 .manager
-                .create_rss_source(*source)
+                .create_rss_source(*source, synced_position)
                 .await
                 .ok_or_else(|| ActorError::InvalidArgument("RSS URL is required".to_owned()))?;
             return Ok(ActorResult::Created(id));
         }
-        ActorOperation::RssUpdate { source } => {
+        ActorOperation::RssUpdate {
+            source,
+            synced_position,
+        } => {
             return Ok(ActorResult::Boolean(
-                engine.manager.rss.update_source(*source).await,
+                engine
+                    .manager
+                    .rss
+                    .update_source(*source, synced_position)
+                    .await,
             ));
+        }
+        ActorOperation::RssReorder(source_ids) => {
+            if !engine
+                .manager
+                .rss
+                .reorder_sources(&source_ids)
+                .await
+                .map_err(|error| ActorError::Operation(format!("{error:#}")))?
+            {
+                return Err(ActorError::Conflict(
+                    "RSS source list has changed".to_owned(),
+                ));
+            }
         }
         ActorOperation::RssDelete { source_id } => {
             return Ok(ActorResult::Boolean(

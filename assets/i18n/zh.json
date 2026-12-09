@@ -2702,6 +2702,8 @@
   "rssSidebarEmptyHint": "还没有订阅 —— 点 + 粘贴一个 feed 链接。",
   "rssAddSource": "新建订阅",
   "rssSubscriptions": "订阅源",
+  "rssReorderSourceHint": "拖动调整订阅顺序",
+  "rssReorderSourcesFailed": "无法调整订阅顺序，请重试。",
   "rssUnreadCount": "{n} 条未读",
   "rssSelectedCount": "已选 {n} 项",
   "rssDownloadSelected": "下载所选",

@@ -1137,13 +1137,14 @@ impl DaemonService {
             }
             method::DAEMON_RSS_CREATE_SOURCE => {
                 self.demo_forbid("RSS sources")?;
-                let source = parse_params::<fluxdown_protocol::RssSourceDto>(params)?;
+                let (source, synced_position) = rss_write_params(params)?;
                 match self
                     .actor
                     .execute(ActorOperation::RssCreate {
                         source: Box::new(fluxdown_engine_protocol::rss_source_dto_to_engine(
                             source,
                         )),
+                        synced_position,
                     })
                     .await
                 {
@@ -1156,7 +1157,7 @@ impl DaemonService {
             }
             method::DAEMON_RSS_UPDATE_SOURCE => {
                 self.demo_forbid("RSS sources")?;
-                let source = parse_params::<fluxdown_protocol::RssSourceDto>(params)?;
+                let (source, synced_position) = rss_write_params(params)?;
                 let source_id = source.source_id.clone();
                 if source_id.trim().is_empty() {
                     return Err(invalid_argument("sourceId", "sourceId is required"));
@@ -1167,6 +1168,7 @@ impl DaemonService {
                         source: Box::new(fluxdown_engine_protocol::rss_source_dto_to_engine(
                             source,
                         )),
+                        synced_position,
                     })
                     .await
                 {
@@ -1175,6 +1177,12 @@ impl DaemonService {
                     Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
                     Err(error) => Err(actor_error(error)),
                 }
+            }
+            method::DAEMON_RSS_REORDER_SOURCES => {
+                self.demo_forbid("RSS sources")?;
+                let params = parse_params::<RssReorderParams>(params)?;
+                self.execute_unit(ActorOperation::RssReorder(params.source_ids))
+                    .await
             }
             method::DAEMON_RSS_DELETE_SOURCE => {
                 let params = parse_params::<RssSourceIdParams>(params)?;
@@ -2900,6 +2908,29 @@ struct RssSourceIdParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RssReorderParams {
+    source_ids: Vec<String>,
+}
+
+fn rss_write_params(
+    params: Option<Value>,
+) -> Result<(fluxdown_protocol::RssSourceDto, Option<i32>), RpcErrorObject> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WriteParams {
+        #[serde(flatten)]
+        source: fluxdown_protocol::RssSourceDto,
+        synced_position: Option<i32>,
+    }
+    let write = parse_params::<WriteParams>(params)?;
+    if write.synced_position.is_some_and(|position| position < 0) {
+        return Err(invalid_argument("syncedPosition", "negative RSS position"));
+    }
+    Ok((write.source, write.synced_position))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RssImageParams {
     source_id: String,
     guid: String,
@@ -3423,6 +3454,21 @@ mod tests {
         DaemonService, QueueScheduleParams, match_site_auth, validate_create_tasks,
         validate_queue_schedule, validate_queue_stop,
     };
+
+    #[test]
+    fn rss_order_only_uses_explicit_synced_position() {
+        let legacy = json!({"url": "https://feed.test", "position": 0});
+        assert_eq!(super::rss_write_params(Some(legacy)).unwrap().1, None);
+        for position in [0, 7] {
+            let params = json!({"url": "https://feed.test", "syncedPosition": position});
+            assert_eq!(
+                super::rss_write_params(Some(params)).unwrap().1,
+                Some(position)
+            );
+        }
+        let invalid = json!({"url": "https://feed.test", "syncedPosition": -1});
+        assert!(super::rss_write_params(Some(invalid)).is_err());
+    }
 
     #[cfg(feature = "plugins")]
     #[test]
