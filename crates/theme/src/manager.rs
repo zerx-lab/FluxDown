@@ -357,6 +357,37 @@ pub fn reinstall_current(cx: &mut App) {
     );
 }
 
+/// 当外部（插件脚本 `set_theme` 或 `gpui_component::Theme::sync_base`）覆盖了
+/// `gpui_base::Theme` 时，把当前已解析的 FluxDown 主题投影写回 `gpui_base::Theme`。
+///
+/// 不调用 `ComponentTheme::change`，因此不会重新入队 `gpui-component` 的延后字体解析，
+/// 避免与 `gpui_base::Theme` 监听形成重装循环。
+pub fn restore_base_theme(cx: &mut App) {
+    if !cx.has_global::<FluxThemeState>() {
+        return;
+    }
+    let state = active_theme(cx);
+    let mode = state.mode();
+    let theme = state.resolved().clone();
+    apply_base_projection(cx, mode, &theme);
+    for handle in cx.windows() {
+        if handle.update(cx, |_, window, _| window.refresh()).is_err() {
+            continue;
+        }
+    }
+}
+
+fn apply_base_projection(cx: &mut App, mode: ThemeMode, theme: &ResolvedTheme) {
+    let base_theme = gpui_base::Theme::global_mut(cx);
+    base_theme.appearance = match mode {
+        ThemeMode::Light => gpui_base::ThemeAppearance::Light,
+        ThemeMode::Dark => gpui_base::ThemeAppearance::Dark,
+    };
+    base_theme.tokens = theme.base.clone();
+    // 面板分隔把手（侧栏|内容、详情面板）与其他结构线一致用 hairline。
+    base_theme.resizable.handle = Some(theme.extended.colors.hairline);
+}
+
 /// 系统辅助功能「文本大小」倍率（Windows `UISettings.TextScaleFactor`）；由宿主读取后经
 /// [`set_system_text_scale`] 写入，未写入时为 1。与显示缩放（DPI）无关：后者由 GPUI 按显示器处理。
 #[derive(Clone, Copy)]
@@ -434,6 +465,7 @@ fn install(
     if let Some(primary) = han_fonts.primary {
         theme.base.typography.sans = primary;
     }
+    crate::fonts::resolve_system_ui_font(&mut theme, cx);
     crate::fonts::apply_font_weight(&mut theme, appearance.font_weight);
     // 取常规无衬线、实际正文和等宽字体中最高的自然行高，避免显式常规文字被较矮字重裁切。
     let typography = &theme.base.typography;
@@ -453,18 +485,10 @@ fn install(
     crate::fonts::fit_text(&mut theme, font_scale, line_ratio);
     let dark_backdrop = ThemePreference::System.resolve(cx) == ThemeMode::Dark;
     crate::backdrop::adapt_for_backdrop(&mut theme, &backdrop, dark_backdrop);
-    let tokens = &theme.base;
-    let extended = &theme.extended;
-
     ComponentTheme::change(mode, None, cx);
     project_onto_kit(ComponentTheme::global_mut(cx), &theme, &backdrop);
     ComponentTheme::sync_base(cx);
-    {
-        let base_theme = gpui_base::Theme::global_mut(cx);
-        base_theme.tokens = tokens.clone();
-        // 面板分隔把手（侧栏|内容、详情面板）与其他结构线一致用 hairline。
-        base_theme.resizable.handle = Some(extended.colors.hairline);
-    }
+    apply_base_projection(cx, mode, &theme);
     cx.set_global(FluxThemeState {
         documents,
         appearance,
@@ -748,5 +772,32 @@ mod tests {
         assert!((size_after(&mut app, 0.5) - body).abs() < 0.01);
         assert!((size_after(&mut app, 2.) - body * 2.).abs() < 0.01);
         assert!((size_after(&mut app, f64::NAN) - body).abs() < 0.01);
+    }
+
+    #[test]
+    fn restore_base_theme_restores_overridden_base_without_reinstalling_kit() {
+        let mut app = app();
+        app.update(|cx| {
+            ComponentTheme::global_mut(cx).font_family = "Resolved Fallback".into();
+            let base = gpui_base::Theme::global_mut(cx);
+            base.appearance = gpui_base::ThemeAppearance::Dark;
+            base.tokens.colors.primary = gpui::red();
+            base.resizable.handle = Some(gpui::red());
+            restore_base_theme(cx);
+        });
+        app.read(|cx| {
+            let active = active_theme(cx);
+            let base = gpui_base::Theme::global(cx);
+            assert_eq!(base.tokens.colors, active.tokens().colors);
+            assert_eq!(base.appearance, gpui_base::ThemeAppearance::Light);
+            assert_eq!(
+                base.resizable.handle,
+                Some(active.extended().colors.hairline)
+            );
+            assert_eq!(
+                ComponentTheme::global(cx).font_family.as_ref(),
+                "Resolved Fallback"
+            );
+        });
     }
 }
