@@ -1821,7 +1821,11 @@ impl DownloadView {
             .store()
             .local()
             .iter()
-            .filter(|task| task.group_id == group_id && task.state == TaskState::Failed)
+            .filter(|task| {
+                task.group_id == group_id
+                    && task.state == TaskState::Failed
+                    && task.request_method.is_empty()
+            })
             .map(|task| DownloadsCommand::Resume {
                 task_id: task.key.task_id().to_owned(),
             })

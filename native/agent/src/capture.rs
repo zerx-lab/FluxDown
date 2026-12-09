@@ -359,6 +359,19 @@ impl CaptureService {
         self.events.publish(event);
     }
 
+    /// 浏览器代管下载（POST / `blob:` / `data:`）使用的静默默认目录与分类路由，
+    /// 与外部静默捕获遵循同一套用户偏好（跟随上次保存位置 + `download.silent_auto_category`）。
+    pub(crate) fn silent_save_dir_and_category_route(&self) -> (String, Option<CategoryRouteDto>) {
+        self.events.inspect(|snapshot| {
+            let preferences = &snapshot.preferences.values;
+            let policy = ExternalPolicy::from_preferences(preferences);
+            let route =
+                crate::category_dir::category_route(preferences).filter(|_| policy.auto_category);
+            let save_dir = policy.remembered_save_dir.unwrap_or_default();
+            (save_dir, route)
+        })
+    }
+
     async fn enqueue(
         &self,
         requests: Vec<DownloadRequest>,

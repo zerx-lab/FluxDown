@@ -349,12 +349,20 @@ impl<'s> HttpRequest<'s> {
         }
 
         let authorized = anchor.is_some_and(|a| credential_scope::authorization_applies(a, url));
+        let form_encoded_body = keeps_body
+            && *method != Method::GET
+            && *method != Method::HEAD
+            && matches!(
+                spec.body,
+                Some(RequestBodyDecoded::Form(_) | RequestBodyDecoded::Urlencoded(_))
+            );
         req = crate::downloader::apply_extra_headers_where(req, &spec.extra_headers, |name| {
             is_not_user_agent(name)
                 && !name.eq_ignore_ascii_case("cookie")
                 && !name.eq_ignore_ascii_case("referer")
                 && (authorized || !credential_scope::is_authorization_header(name))
                 && (keeps_body || !is_body_header(name))
+                && (!form_encoded_body || !name.eq_ignore_ascii_case("content-type"))
         });
         for origin in headers.origin_headers() {
             req = crate::downloader::apply_extra_headers_where(req, origin, is_not_user_agent);

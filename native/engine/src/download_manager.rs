@@ -3749,6 +3749,34 @@ struct ReplayableRequest {
     body: Option<downloader::CapturedRequestBody>,
 }
 
+/// 浏览器代管下载（POST / `blob:` / `data:`）的创建参数。
+/// 浏览器用已收到的响应流或内存数据直接落盘，引擎只负责建任务、镜像进度、
+/// 落盘后原子归档与发布标准完成/失败事件，绝不二次提交请求。
+#[derive(Debug, Clone)]
+pub struct BrowserDownloadStartSpec {
+    pub url: String,
+    pub file_name: String,
+    pub save_dir: String,
+    pub queue_id: String,
+    pub referrer: String,
+    pub total_bytes: i64,
+    /// 非 GET 方法名（如 `"POST"`）；空串 = `blob:`/`data:` 等无 HTTP 方法来源。
+    pub request_method: String,
+    pub category_route: Option<crate::category_route::CategoryRoute>,
+}
+
+struct BrowserHostedTask {
+    base_dir: String,
+    category_route: Option<crate::category_route::CategoryRoute>,
+    last_bytes: i64,
+    last_tick: std::time::Instant,
+}
+
+fn is_browser_only_scheme(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    lower.starts_with("blob:") || lower.starts_with("data:")
+}
+
 /// Information needed to start a queued task later.
 struct QueuedTask {
     task_id: String,
@@ -4619,6 +4647,9 @@ pub struct DownloadManager {
     /// Process-local browser non-GET requests for resuming unfinished tasks.
     /// Removed on completion, deletion, or URL replacement; never persisted.
     replayable_requests: HashMap<String, ReplayableRequest>,
+    /// 浏览器代管下载（POST / blob: / data:）：浏览器用已收到的响应流/内存数据
+    /// 落盘，引擎镜像进度并在落盘后原子移入保存目录（不二次提交请求）。
+    browser_hosted_tasks: HashMap<String, BrowserHostedTask>,
     /// An unlink that timed out may still be running; do not probe its path yet.
     pending_file_unlinks: HashMap<String, JoinHandle<std::io::Result<()>>>,
     /// 拦截器 failed 阶段插件重试的独立额度账本（与 `auto_retry_counts` 互不影响）。
@@ -4900,6 +4931,7 @@ impl DownloadManager {
             auto_paused_ids: Vec::new(),
             auto_retry_counts: HashMap::new(),
             replayable_requests: HashMap::new(),
+            browser_hosted_tasks: HashMap::new(),
             pending_file_unlinks: HashMap::new(),
             #[cfg(feature = "plugins")]
             intercept_retry_counts: HashMap::new(),
@@ -9260,6 +9292,7 @@ impl DownloadManager {
             let manual_resume = requires_manual_resume(&task.error_message);
             if task.status == 4
                 && !manual_resume
+                && task.request_method.is_empty()
                 && self.proxy_config.mode == ProxyMode::Auto
                 && task.proxy_url.is_empty()
                 // 站点规则与协议固定出口不参与 Auto 换路：否则会把其失败归因到 Auto，
@@ -9378,6 +9411,7 @@ impl DownloadManager {
             if !retry_pending
                 && max_retries != 0
                 && task.status == 4
+                && task.request_method.is_empty()
                 && is_retriable_error(&task.error_message)
             {
                 let count = self
@@ -10870,6 +10904,322 @@ impl DownloadManager {
                 None
             }
         }
+    }
+
+    /// 登记一条由浏览器直接落盘的下载任务（POST 表单响应 / `blob:` / `data:`）。
+    /// 初始状态为 `Downloading(1)`，发布 `TaskChanged` + `TaskCreated`，以便进度窗与
+    /// 系统完成通知按 `1 → 3` 标准状态机原生生效。
+    pub async fn start_browser_download(
+        &mut self,
+        spec: BrowserDownloadStartSpec,
+    ) -> Result<String, String> {
+        let db_error = |error: DbError| format!("db: {error:#}");
+        let raw_name = spec.file_name.trim();
+        let clean_name = if raw_name.is_empty() {
+            "download".to_owned()
+        } else {
+            let sanitized = crate::naming::sanitize_filename(raw_name);
+            if sanitized.is_empty() {
+                "download".to_owned()
+            } else {
+                sanitized
+            }
+        };
+        let mut route = spec.category_route;
+        let initial_dir = if let Some(route_ref) = &mut route {
+            route_ref.base_dir.clone_from(&spec.save_dir);
+            route_ref
+                .save_dir_for(&clean_name, &spec.url, &spec.url)
+                .map_or_else(|| spec.save_dir.clone(), str::to_owned)
+        } else {
+            spec.save_dir.clone()
+        };
+        let route_col = route
+            .as_ref()
+            .and_then(|r| r.to_column().ok())
+            .unwrap_or_default();
+        let method_norm = downloader::persisted_request_method(Some(&spec.request_method));
+        let task_id = uuid::Uuid::new_v4().to_string();
+        let row = crate::db::NewTaskRow {
+            id: &task_id,
+            url: &spec.url,
+            file_name: &clean_name,
+            name_inferred: false,
+            save_dir: &initial_dir,
+            segments: 1,
+            status: 1,
+            queue_id: &spec.queue_id,
+            referrer: &spec.referrer,
+            category_route: &route_col,
+            request_method: &method_norm,
+            ..Default::default()
+        };
+        let inserted = self
+            .db
+            .insert_new_tasks(&[row], None)
+            .await
+            .map_err(db_error)?;
+        let mut task = inserted
+            .into_iter()
+            .next()
+            .ok_or_else(|| "browser download task insert returned no row".to_owned())?;
+        if spec.total_bytes > 0 {
+            self.db
+                .update_task_total_bytes(&task_id, spec.total_bytes)
+                .await
+                .map_err(db_error)?;
+            task.total_bytes = spec.total_bytes;
+        }
+        self.browser_hosted_tasks.insert(
+            task_id.clone(),
+            BrowserHostedTask {
+                base_dir: spec.save_dir,
+                category_route: route,
+                last_bytes: 0,
+                last_tick: std::time::Instant::now(),
+            },
+        );
+        self.sink
+            .emit(EngineEvent::TaskChanged(Box::new(task.clone())));
+        let created =
+            self.webhook_event_from_task(crate::webhook::WebhookEventKind::TaskCreated, &task);
+        self.emit_task_event(created);
+        log_info!(
+            "[manager] browser-hosted download started: {} ({}, method={})",
+            task_id,
+            task.file_name,
+            if method_norm.is_empty() {
+                "browser"
+            } else {
+                &method_norm
+            }
+        );
+        Ok(task_id)
+    }
+
+    /// 镜像浏览器代管下载的实时进度。返回 `false` 表示该任务已被用户在 FluxDown 侧
+    /// 删除/取消，调用方（扩展）应立即取消对应的浏览器下载。
+    pub async fn report_browser_download_progress(
+        &mut self,
+        task_id: &str,
+        downloaded_bytes: i64,
+        total_bytes: i64,
+        speed: Option<i64>,
+    ) -> bool {
+        let Some(hosted) = self.browser_hosted_tasks.get_mut(task_id) else {
+            return false;
+        };
+        let downloaded = downloaded_bytes.max(0);
+        let total = total_bytes.max(0);
+        let now = std::time::Instant::now();
+        let computed_speed = speed.unwrap_or_else(|| {
+            let dt = now.duration_since(hosted.last_tick).as_secs_f64();
+            let delta = downloaded.saturating_sub(hosted.last_bytes);
+            if dt > 0.05 && delta > 0 {
+                (delta as f64 / dt) as i64
+            } else {
+                0
+            }
+        });
+        hosted.last_bytes = downloaded;
+        hosted.last_tick = now;
+
+        let Ok(Some(task)) = self.db.load_task_by_id(task_id).await else {
+            self.browser_hosted_tasks.remove(task_id);
+            return false;
+        };
+        let effective_total = if total > 0 { total } else { task.total_bytes };
+        self.sink.emit(EngineEvent::TaskProgress {
+            task_id: task_id.to_owned(),
+            status: 1,
+            downloaded_bytes: downloaded,
+            total_bytes: effective_total,
+            speed: computed_speed.max(0),
+            file_name: task.file_name,
+            save_dir: task.save_dir,
+            url: task.url,
+            error_message: String::new(),
+            upload_speed_bps: 0,
+            uploaded_bytes: 0,
+            seeding_status: 0,
+            seeding_message: String::new(),
+            seeding_time_secs: 0,
+        });
+        true
+    }
+
+    /// 浏览器落盘完成后将文件原子移入 FluxDown 目标/分类目录并推进任务到 `Completed(3)`。
+    /// 仅接受本进程 `browser_hosted_tasks` 中登记的任务且拒绝符号链接，防止任意路径搬移。
+    pub async fn complete_browser_download(
+        &mut self,
+        task_id: &str,
+        source_path: &Path,
+        final_file_name: Option<&str>,
+    ) -> Result<TaskInfo, String> {
+        let db_error = |error: DbError| format!("db: {error:#}");
+        let Some(hosted) = self.browser_hosted_tasks.remove(task_id) else {
+            return Err(format!(
+                "unknown or inactive browser-hosted task: {task_id}"
+            ));
+        };
+        let meta = tokio::fs::symlink_metadata(source_path)
+            .await
+            .map_err(|error| format!("stat browser download file: {error:#}"))?;
+        if !meta.file_type().is_file() {
+            return Err("browser download source must be a regular file".to_owned());
+        }
+        let task = self
+            .db
+            .load_task_by_id(task_id)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| format!("task not found: {task_id}"))?;
+
+        let candidate_name = final_file_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                source_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| task.file_name.clone());
+        let clean_name = {
+            let sanitized = crate::naming::sanitize_filename(&candidate_name);
+            if sanitized.is_empty() {
+                task.file_name.clone()
+            } else {
+                sanitized
+            }
+        };
+
+        let target_dir = hosted
+            .category_route
+            .as_ref()
+            .and_then(|route| route.save_dir_for(&clean_name, &task.url, &task.url))
+            .map_or_else(
+                || {
+                    if !hosted.base_dir.is_empty() {
+                        hosted.base_dir.clone()
+                    } else {
+                        task.save_dir.clone()
+                    }
+                },
+                str::to_owned,
+            );
+
+        let target_dir_path = Path::new(&target_dir);
+        let desired_path = target_dir_path.join(&clean_name);
+        let already_in_place = match (
+            tokio::fs::canonicalize(source_path).await,
+            tokio::fs::canonicalize(&desired_path).await,
+        ) {
+            (Ok(src_c), Ok(dst_c)) => src_c == dst_c,
+            _ => false,
+        };
+
+        let final_name = if already_in_place {
+            clean_name
+        } else {
+            let overwrite = crate::file_exists::OverwritePolicy::Never;
+            let uncancellable = CancellationToken::new();
+            crate::category_route::move_into(
+                source_path,
+                target_dir_path,
+                &clean_name,
+                &overwrite,
+                &uncancellable,
+            )
+            .await
+            .map_err(|error| format!("move browser download file: {error:#}"))?
+        };
+
+        let final_path = target_dir_path.join(&final_name);
+        let size = tokio::fs::metadata(&final_path)
+            .await
+            .map(|m| i64::try_from(m.len()).unwrap_or(i64::MAX))
+            .unwrap_or_else(|_| i64::try_from(meta.len()).unwrap_or(i64::MAX));
+
+        self.db
+            .set_task_location(task_id, &target_dir, &final_name)
+            .await
+            .map_err(db_error)?;
+        self.db
+            .update_task_total_bytes(task_id, size)
+            .await
+            .map_err(db_error)?;
+        self.db
+            .update_task_progress(task_id, size)
+            .await
+            .map_err(db_error)?;
+        self.db
+            .update_task_status(task_id, 3, "")
+            .await
+            .map_err(db_error)?;
+
+        let done = self
+            .db
+            .load_task_by_id(task_id)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| format!("completed task missing: {task_id}"))?;
+        self.sink
+            .emit(EngineEvent::TaskChanged(Box::new(done.clone())));
+        let completed =
+            self.webhook_event_from_task(crate::webhook::WebhookEventKind::TaskCompleted, &done);
+        self.emit_task_event(completed);
+        log_info!(
+            "[manager] browser-hosted download completed: {} → {}/{} ({} bytes)",
+            task_id,
+            done.save_dir,
+            done.file_name,
+            size
+        );
+        Ok(done)
+    }
+
+    /// 浏览器代管下载中断或失败。若 `cancelled == true`（用户在浏览器侧主动取消），
+    /// 清理任务记录而不触发失败系统通知，避免骚扰用户。
+    pub async fn fail_browser_download(
+        &mut self,
+        task_id: &str,
+        error: &str,
+        cancelled: bool,
+    ) -> Result<(), String> {
+        let db_error = |error: DbError| format!("db: {error:#}");
+        if self.browser_hosted_tasks.remove(task_id).is_none() {
+            return Ok(());
+        }
+        if cancelled {
+            if let Err(err) = self.db.delete_task(task_id).await {
+                crate::logger::report_warning(
+                    "download-manager",
+                    "delete cancelled browser-hosted task",
+                    &err,
+                );
+            }
+            self.send_tasks_snapshot().await;
+            return Ok(());
+        }
+        let msg = if error.trim().is_empty() {
+            "browser download failed"
+        } else {
+            error.trim()
+        };
+        self.db
+            .update_task_status(task_id, 4, msg)
+            .await
+            .map_err(db_error)?;
+        if let Ok(Some(failed)) = self.db.load_task_by_id(task_id).await {
+            self.sink
+                .emit(EngineEvent::TaskChanged(Box::new(failed.clone())));
+            let event =
+                self.webhook_event_from_task(crate::webhook::WebhookEventKind::TaskFailed, &failed);
+            self.emit_task_event(event);
+        }
+        Ok(())
     }
 
     /// Save the page from a failed HTTP download as a separate, HTML-only task.
@@ -13246,6 +13596,13 @@ impl DownloadManager {
             self.edit_jobs.cancel(task_id);
             return;
         }
+        if self.browser_hosted_tasks.contains_key(task_id) {
+            log_info!(
+                "[manager] pause_task {}: ignoring pause for browser-hosted download",
+                task_id
+            );
+            return;
+        }
         self.pause_task_inner(task_id, true, true, false).await;
     }
 
@@ -14101,6 +14458,13 @@ impl DownloadManager {
 
     /// Internal: actually spawn the resume (no concurrency check).
     async fn do_resume_task(&mut self, task_id: &str) {
+        if self.browser_hosted_tasks.contains_key(task_id) {
+            log_info!(
+                "[manager] do_resume_task {}: task is actively hosted by browser",
+                task_id
+            );
+            return;
+        }
         #[cfg(feature = "plugins")]
         self.pending_failure_diagnostics.remove(task_id);
         // 插件惰性解析守卫（体首，协议判定前）：命中 resolver 且非再入 → off-actor
@@ -14241,6 +14605,15 @@ impl DownloadManager {
         #[cfg(not(feature = "plugins"))]
         let request_replaced = false;
         let mut replay: Option<ReplayableRequest> = None;
+        if is_browser_only_scheme(&task.url) {
+            log_info!(
+                "[manager] resume_task {}: browser-only URL ({}) cannot be fetched by engine",
+                task_id,
+                task.url
+            );
+            self.fail_post_only_resume(task_id, &task).await;
+            return;
+        }
         if !request_replaced {
             match self.db.load_task_request_method(task_id).await {
                 Ok(method) if !method.is_empty() => {
@@ -15517,6 +15890,7 @@ impl DownloadManager {
         }
         self.checksum_preludes.remove(task_id);
         self.replayable_requests.remove(task_id);
+        self.browser_hosted_tasks.remove(task_id);
         #[cfg(feature = "plugins")]
         self.pending_failure_diagnostics.remove(task_id);
         #[cfg(feature = "bt")]
@@ -15766,6 +16140,7 @@ impl DownloadManager {
                     for task_id in &deleted {
                         self.checksum_preludes.remove(task_id);
                         self.replayable_requests.remove(task_id);
+                        self.browser_hosted_tasks.remove(task_id);
                         #[cfg(feature = "plugins")]
                         self.pending_failure_diagnostics.remove(task_id);
                         #[cfg(feature = "bt")]
@@ -16029,10 +16404,20 @@ impl DownloadManager {
         // 收集进入 pending_queue 排队的任务，循环后统一落库/广播。
         let mut queued: Vec<String> = Vec::new();
         for tid in task_ids {
-            if let Some(task_row) = task_map.get(tid.as_str())
-                && self.resume_task_with_row(tid, task_row.clone()).await
-            {
-                queued.push(tid.clone());
+            if let Some(task_row) = task_map.get(tid.as_str()) {
+                // 批量恢复 / 全部恢复不得静默重放非 GET 表单请求，避免耗尽一次性/限次配额；
+                // 用户需单条确认后再手动重试。
+                if !task_row.request_method.is_empty() {
+                    log_info!(
+                        "[manager] batch_resume: skipping non-GET ({}) task {}",
+                        task_row.request_method,
+                        tid
+                    );
+                    continue;
+                }
+                if self.resume_task_with_row(tid, task_row.clone()).await {
+                    queued.push(tid.clone());
+                }
             }
         }
         if !queued.is_empty() {

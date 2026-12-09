@@ -353,6 +353,59 @@ impl DaemonService {
                 }))
             }
             method::DAEMON_TASK_CREATE => self.create_task(params).await,
+            method::DAEMON_TASK_BROWSER_START => {
+                let params =
+                    parse_params::<fluxdown_protocol::DaemonBrowserDownloadStartParams>(params)?;
+                match self
+                    .actor
+                    .execute(ActorOperation::BrowserDownloadStart {
+                        params: Box::new(params),
+                    })
+                    .await
+                {
+                    Ok(ActorResult::Created(task_id)) => {
+                        to_value(fluxdown_protocol::CreatedTask { task_id })
+                    }
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
+            }
+            method::DAEMON_TASK_BROWSER_PROGRESS => {
+                let params =
+                    parse_params::<fluxdown_protocol::DaemonBrowserDownloadProgressParams>(params)?;
+                match self
+                    .actor
+                    .execute(ActorOperation::BrowserDownloadProgress { params })
+                    .await
+                {
+                    Ok(ActorResult::Boolean(cancelled)) => {
+                        to_value(fluxdown_protocol::DaemonBrowserDownloadProgressResult {
+                            cancelled,
+                        })
+                    }
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
+            }
+            method::DAEMON_TASK_BROWSER_COMPLETE => {
+                let params =
+                    parse_params::<fluxdown_protocol::DaemonBrowserDownloadCompleteParams>(params)?;
+                match self
+                    .actor
+                    .execute(ActorOperation::BrowserDownloadComplete { params })
+                    .await
+                {
+                    Ok(ActorResult::Task(task)) => to_value(*task),
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
+            }
+            method::DAEMON_TASK_BROWSER_FAIL => {
+                let params =
+                    parse_params::<fluxdown_protocol::DaemonBrowserDownloadFailParams>(params)?;
+                self.execute_unit(ActorOperation::BrowserDownloadFail { params })
+                    .await
+            }
             method::DAEMON_TASK_SEED_LOCAL => self.seed_local(params).await,
             method::DAEMON_TASK_BT_STATUS => {
                 let params = parse_params::<fluxdown_protocol::DaemonBtStatusParams>(params)?;

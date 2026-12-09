@@ -1442,6 +1442,7 @@ mod tests {
             source_bytes: Default::default(),
             properties: Default::default(),
             html_only: false,
+            request_method: String::new(),
         }
     }
 

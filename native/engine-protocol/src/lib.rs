@@ -275,6 +275,7 @@ pub fn task_info_to_dto(task: TaskInfo) -> TaskDto {
         bt_download_limit_bps: task.bt_download_limit_bps,
         bt_super_seeding: task.bt_super_seeding,
         properties: task_properties_to_dto(task.properties),
+        request_method: task.request_method,
     }
 }
 

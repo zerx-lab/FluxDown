@@ -865,11 +865,12 @@ impl TaskDetailView {
         );
     }
 
-    fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+    fn toggle_pause(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.store.get(&RowKey::Local(self.task_id.clone())) else {
             return;
         };
         let active = matches!(row.state, TaskState::Downloading | TaskState::Pending);
+        let request_method = row.request_method.clone();
         drop(row);
         if active {
             self.run_command(
@@ -880,6 +881,43 @@ impl TaskDetailView {
             );
             return;
         }
+        if !request_method.is_empty() {
+            let translator = self.translator.read(cx);
+            let title = SharedString::from(
+                translator
+                    .text("postReplayConfirmTitle")
+                    .replace("{method}", &request_method),
+            );
+            let description = SharedString::from(
+                translator
+                    .text("postReplayConfirmDesc")
+                    .replace("{method}", &request_method),
+            );
+            let ok_label =
+                SharedString::from(translator.text("postReplayConfirmAction").to_owned());
+            let cancel = SharedString::from(translator.text("cancel").to_owned());
+            let view = cx.entity().downgrade();
+            window.open_alert_dialog(cx, move |dialog, _, cx| {
+                let view = view.clone();
+                dialog
+                    .title(fluxdown_ui_components::dialog_title(title.clone(), cx))
+                    .description(description.clone())
+                    .footer(fluxdown_ui_components::dialog_footer(
+                        Some(cancel.clone()),
+                        ok_label.clone(),
+                        fluxdown_ui_components::DialogIntent::Confirm,
+                        cx,
+                    ))
+                    .on_ok(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.resume_task_now(cx)).is_ok()
+                    })
+            });
+            return;
+        }
+        self.resume_task_now(cx);
+    }
+
+    fn resume_task_now(&mut self, cx: &mut Context<Self>) {
         let task_id = self.task_id.clone();
         let on_user_started = self.host.on_user_started.clone();
         if let Some(hook) = &on_user_started {
@@ -981,8 +1019,20 @@ impl TaskDetailView {
     }
 
     fn confirm_save_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let request_method = self
+            .store
+            .get(&RowKey::Local(self.task_id.clone()))
+            .map(|row| row.request_method.clone())
+            .unwrap_or_default();
         let title = self.t(cx, "taskSaveHtml");
-        let description = self.t(cx, "taskSaveHtmlConfirm");
+        let description: SharedString = if request_method.is_empty() {
+            self.t(cx, "taskSaveHtmlConfirm")
+        } else {
+            SharedString::from(
+                self.t(cx, "taskSaveHtmlPostConfirm")
+                    .replace("{method}", &request_method),
+            )
+        };
         let cancel = self.t(cx, "cancel");
         let view = cx.entity().downgrade();
         let task_id = self.task_id.clone();
@@ -1449,7 +1499,9 @@ impl TaskDetailView {
                             } else {
                                 self.strings.resume.clone()
                             })
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_pause(window, cx)),
+                            ),
                     )
                     .child(
                         Button::new("detail-open-folder")

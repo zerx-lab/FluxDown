@@ -2436,7 +2436,12 @@ pub(crate) async fn adapt_probe_request(
     let mut current_adapted: Option<RequestSpec> = None;
     let mut temporary_ua = spec.temporary_adapted_user_agent;
 
-    for attempt in 0..PROBE_MAX_RETRIES {
+    let max_attempts = if spec.is_get_like() {
+        PROBE_MAX_RETRIES
+    } else {
+        1
+    };
+    for attempt in 0..max_attempts {
         let attempt_spec = if attempt == 0 {
             spec
         } else if let Some(ref adapted) = current_adapted {
@@ -2445,7 +2450,7 @@ pub(crate) async fn adapt_probe_request(
             spec
         };
 
-        let final_attempt = attempt + 1 == PROBE_MAX_RETRIES;
+        let final_attempt = attempt + 1 == max_attempts;
         let mut rejected = ProbeRejections::default();
         let attempted = match kind {
             ProbeKind::HeadAndRange => {
@@ -2465,7 +2470,7 @@ pub(crate) async fn adapt_probe_request(
                 log_info!(
                     "[resolve] probe attempt {}/{} failed: {}",
                     attempt + 1,
-                    PROBE_MAX_RETRIES,
+                    max_attempts,
                     e
                 );
                 if let Some(signal) = path_signal {
@@ -2487,7 +2492,7 @@ pub(crate) async fn adapt_probe_request(
                     )
                 });
 
-                if attempt + 1 < PROBE_MAX_RETRIES {
+                if attempt + 1 < max_attempts {
                     if rejection == Some(ProbeRejection::BotChallenge) {
                         // 反机器人质询（Cloudflare）：浏览器 UA × rustls 指纹冲突，无论 UA
                         // 来自扩展请求头还是任务 / 队列 / 全局设置，都换成中性 UA。
@@ -2538,7 +2543,7 @@ pub(crate) async fn adapt_probe_request(
                                 current_adapted = Some(fallback);
                             }
                         }
-                    } else if has_browser_ua && attempt + 2 == PROBE_MAX_RETRIES {
+                    } else if has_browser_ua && attempt + 2 == max_attempts {
                         // 最后一轮重试前的兜底降级（即便不是明确 403）：尝试剥离浏览器 UA（保留可能已设置的 Referer）
                         let base = current_adapted.as_ref().unwrap_or(spec);
                         current_adapted = Some(spec_without_browser_ua(base));

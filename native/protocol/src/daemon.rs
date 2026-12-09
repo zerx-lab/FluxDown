@@ -2036,6 +2036,10 @@ pub struct TaskDto {
     /// 超级做种（`daemon.task.setSuperSeeding`）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub bt_super_seeding: bool,
+    /// 浏览器捕获的非 GET HTTP 方法（如 `"POST"`）；空串 = 普通 GET。
+    /// 前端据此在重试 / 恢复前提示用户可能重复提交表单。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_method: String,
 }
 
 // `TaskDto` 默认值字段不上线：二十万任务的全表传输里它们占了约三分之一字节。反序列化端
@@ -2060,6 +2064,68 @@ fn is_default_source_bytes(value: &crate::TaskSourceBytesDto) -> bool {
     *value == crate::TaskSourceBytesDto::default()
 }
 
+/// `daemon.task.browserStart` 参数：登记浏览器直接落盘的 POST / `blob:` / `data:` 下载。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonBrowserDownloadStartParams {
+    pub url: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub save_dir: String,
+    #[serde(default)]
+    pub queue_id: String,
+    #[serde(default)]
+    pub referrer: String,
+    #[serde(default)]
+    pub total_bytes: i64,
+    #[serde(default)]
+    pub request_method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_route: Option<crate::CategoryRouteDto>,
+}
+
+/// `daemon.task.browserProgress` 参数：镜像浏览器下载的实时字节数与速率。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonBrowserDownloadProgressParams {
+    pub task_id: String,
+    #[serde(default)]
+    pub downloaded_bytes: i64,
+    #[serde(default)]
+    pub total_bytes: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<i64>,
+}
+
+/// `daemon.task.browserProgress` 应答：`cancelled == true` 表示用户已在 FluxDown 侧取消，
+/// 扩展应立即取消对应的浏览器下载。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonBrowserDownloadProgressResult {
+    pub cancelled: bool,
+}
+
+/// `daemon.task.browserComplete` 参数：浏览器落盘完成后由 daemon 原子移入目标目录。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonBrowserDownloadCompleteParams {
+    pub task_id: String,
+    pub source_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+}
+
+/// `daemon.task.browserFail` 参数：浏览器下载失败或用户在浏览器侧取消。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonBrowserDownloadFailParams {
+    pub task_id: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub cancelled: bool,
+}
 /// 命名队列信息（`GET /api/v1/queues` 响应）。
 ///
 /// # Examples

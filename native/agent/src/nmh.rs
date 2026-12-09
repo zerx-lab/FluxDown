@@ -44,6 +44,10 @@ const SUPPORTED_ACTIONS: &[&str] = &[
     "page_scripts",
     "page_script_source",
     "plugin_invoke",
+    "browser_download_start",
+    "browser_download_progress",
+    "browser_download_complete",
+    "browser_download_fail",
 ];
 const MAX_CAPTURE_STATUS_IDS: usize = 256;
 
@@ -303,6 +307,22 @@ impl NmhService {
                 self.sniff_rule_withdraw(message.msg_id, message.payload)
                     .await
             }
+            "browser_download_start" => {
+                self.browser_download_start(message.msg_id, message.payload)
+                    .await
+            }
+            "browser_download_progress" => {
+                self.browser_download_progress(message.msg_id, message.payload)
+                    .await
+            }
+            "browser_download_complete" => {
+                self.browser_download_complete(message.msg_id, message.payload)
+                    .await
+            }
+            "browser_download_fail" => {
+                self.browser_download_fail(message.msg_id, message.payload)
+                    .await
+            }
             other => PipeResponse::error(message.msg_id, format!("unknown action: {other}")),
         }
     }
@@ -442,6 +462,127 @@ impl NmhService {
                     .announce_page_started(&result.created_task_ids, &result.resumed_task_ids);
                 PipeResponse::ok_data(msg_id, "ok", serde_json::json!({ "value": result.value }))
             }
+            Err(error) => PipeResponse::error(msg_id, error.message),
+        }
+    }
+
+    async fn browser_download_start(&self, msg_id: u64, payload: Value) -> PipeResponse {
+        let mut params = match serde_json::from_value::<
+            fluxdown_protocol::DaemonBrowserDownloadStartParams,
+        >(payload)
+        {
+            Ok(params) if !params.url.trim().is_empty() => params,
+            Ok(_) => return PipeResponse::error(msg_id, "missing url"),
+            Err(error) => return PipeResponse::error(msg_id, error.to_string()),
+        };
+        if params.save_dir.trim().is_empty() || params.category_route.is_none() {
+            let (default_dir, route) = self.capture.silent_save_dir_and_category_route();
+            if params.save_dir.trim().is_empty() {
+                params.save_dir = default_dir;
+            }
+            if params.category_route.is_none() {
+                params.category_route = route;
+            }
+        }
+        match self
+            .daemon
+            .call_detailed::<_, fluxdown_protocol::CreatedTask>(
+                fluxdown_protocol::method::DAEMON_TASK_BROWSER_START,
+                Some(params),
+            )
+            .await
+        {
+            Ok(created) => {
+                self.capture
+                    .announce_page_started(std::slice::from_ref(&created.task_id), &[]);
+                PipeResponse::ok_data(
+                    msg_id,
+                    "browser download started",
+                    serde_json::json!({ "taskId": created.task_id }),
+                )
+            }
+            Err(error) => PipeResponse::error(msg_id, error.message),
+        }
+    }
+
+    async fn browser_download_progress(&self, msg_id: u64, payload: Value) -> PipeResponse {
+        let params = match serde_json::from_value::<
+            fluxdown_protocol::DaemonBrowserDownloadProgressParams,
+        >(payload)
+        {
+            Ok(params) if !params.task_id.trim().is_empty() => params,
+            Ok(_) => return PipeResponse::error(msg_id, "missing taskId"),
+            Err(error) => return PipeResponse::error(msg_id, error.to_string()),
+        };
+        match self
+            .daemon
+            .call_detailed::<_, fluxdown_protocol::DaemonBrowserDownloadProgressResult>(
+                fluxdown_protocol::method::DAEMON_TASK_BROWSER_PROGRESS,
+                Some(params),
+            )
+            .await
+        {
+            Ok(result) => PipeResponse::ok_data(
+                msg_id,
+                "ok",
+                serde_json::json!({ "cancelled": result.cancelled }),
+            ),
+            Err(error) => PipeResponse::error(msg_id, error.message),
+        }
+    }
+
+    async fn browser_download_complete(&self, msg_id: u64, payload: Value) -> PipeResponse {
+        let params = match serde_json::from_value::<
+            fluxdown_protocol::DaemonBrowserDownloadCompleteParams,
+        >(payload)
+        {
+            Ok(params)
+                if !params.task_id.trim().is_empty() && !params.source_path.trim().is_empty() =>
+            {
+                params
+            }
+            Ok(_) => return PipeResponse::error(msg_id, "missing taskId or sourcePath"),
+            Err(error) => return PipeResponse::error(msg_id, error.to_string()),
+        };
+        match self
+            .daemon
+            .call_detailed::<_, fluxdown_protocol::TaskDto>(
+                fluxdown_protocol::method::DAEMON_TASK_BROWSER_COMPLETE,
+                Some(params),
+            )
+            .await
+        {
+            Ok(task) => PipeResponse::ok_data(
+                msg_id,
+                "browser download completed",
+                serde_json::json!({
+                    "taskId": task.task_id,
+                    "saveDir": task.save_dir,
+                    "fileName": task.file_name,
+                }),
+            ),
+            Err(error) => PipeResponse::error(msg_id, error.message),
+        }
+    }
+
+    async fn browser_download_fail(&self, msg_id: u64, payload: Value) -> PipeResponse {
+        let params = match serde_json::from_value::<
+            fluxdown_protocol::DaemonBrowserDownloadFailParams,
+        >(payload)
+        {
+            Ok(params) if !params.task_id.trim().is_empty() => params,
+            Ok(_) => return PipeResponse::error(msg_id, "missing taskId"),
+            Err(error) => return PipeResponse::error(msg_id, error.to_string()),
+        };
+        match self
+            .daemon
+            .call_detailed::<_, serde_json::Value>(
+                fluxdown_protocol::method::DAEMON_TASK_BROWSER_FAIL,
+                Some(params),
+            )
+            .await
+        {
+            Ok(_) => PipeResponse::ok(msg_id, "browser download failed"),
             Err(error) => PipeResponse::error(msg_id, error.message),
         }
     }

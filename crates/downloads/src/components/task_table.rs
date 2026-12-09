@@ -1,3 +1,4 @@
+use gpui_component::WindowExt as _;
 use std::collections::BTreeMap;
 use std::{
     cell::{Cell, Ref, RefCell},
@@ -5310,6 +5311,88 @@ impl DownloadView {
     /// 单任务「继续」/「重新下载」在命令前登记旧状态、成功后确认开始；
     /// 批量选择不逐个弹进度窗口。
     pub(crate) fn execute_commands(
+        &mut self,
+        commands: Vec<DownloadsCommand>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(method) = self.non_get_resume_method(&commands)
+            && let Some(window_handle) = cx.active_window()
+        {
+            let translator = self.translator.read(cx);
+            let title = SharedString::from(
+                translator
+                    .text("postReplayConfirmTitle")
+                    .replace("{method}", &method),
+            );
+            let description = SharedString::from(
+                translator
+                    .text("postReplayConfirmDesc")
+                    .replace("{method}", &method),
+            );
+            let ok_label =
+                SharedString::from(translator.text("postReplayConfirmAction").to_owned());
+            let cancel = SharedString::from(translator.text("cancel").to_owned());
+            let view = cx.entity().downgrade();
+            let pending = std::rc::Rc::new(std::cell::RefCell::new(Some(commands)));
+            if let Err(error) = window_handle.update(cx, |_, window, cx| {
+                let pending = std::rc::Rc::clone(&pending);
+                window.open_alert_dialog(cx, move |dialog, _, cx| {
+                    let view = view.clone();
+                    let pending = std::rc::Rc::clone(&pending);
+                    dialog
+                        .title(fluxdown_ui_components::dialog_title(title.clone(), cx))
+                        .description(description.clone())
+                        .footer(fluxdown_ui_components::dialog_footer(
+                            Some(cancel.clone()),
+                            ok_label.clone(),
+                            fluxdown_ui_components::DialogIntent::Confirm,
+                            cx,
+                        ))
+                        .on_ok(move |_, _, cx| {
+                            let Some(cmds) = pending.borrow_mut().take() else {
+                                return true;
+                            };
+                            view.update(cx, |this, cx| {
+                                this.execute_commands_confirmed(cmds, cx);
+                            })
+                            .is_ok()
+                        })
+                });
+            }) {
+                eprintln!("download view window released before POST confirm dialog: {error:#}");
+            }
+            return;
+        }
+        self.execute_commands_confirmed(commands, cx);
+    }
+
+    fn non_get_resume_method(&self, commands: &[DownloadsCommand]) -> Option<String> {
+        let store = self.controller.store();
+        for command in commands {
+            match command {
+                DownloadsCommand::Resume { task_id } => {
+                    if let Some(row) = store.get(&RowKey::Local(task_id.clone()))
+                        && !row.request_method.is_empty()
+                    {
+                        return Some(row.request_method.clone());
+                    }
+                }
+                DownloadsCommand::ResumeMany { task_ids } => {
+                    for task_id in task_ids {
+                        if let Some(row) = store.get(&RowKey::Local(task_id.clone()))
+                            && !row.request_method.is_empty()
+                        {
+                            return Some(row.request_method.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn execute_commands_confirmed(
         &mut self,
         commands: Vec<DownloadsCommand>,
         cx: &mut Context<Self>,

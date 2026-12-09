@@ -351,19 +351,14 @@ export async function fallbackToBrowserDownload(
       await browser.tabs.create({ url, active: true });
       console.log("[FluxDown] Fallback: opened link for browser download:", url);
     } else {
+      if (post) {
+        // 非幂等 POST 绝不再次通过 browser.downloads.download 重放，避免二次提交消耗
+        // 一次性/限次配额（#1381）；提示用户在原页面重新发起。
+        notify(t("notify.sendFailed"), url);
+        return;
+      }
       const opts: Browser.downloads.DownloadOptions = { url };
       if (filename) opts.filename = filename;
-      if (post) {
-        const replay = buildPostReplay(url, post.body);
-        if (!replay) {
-          // 多部分/二进制请求体无法无损重建，GET 重发只会落盘一个损坏文件。
-          notify(t("notify.sendFailed"), url);
-          return;
-        }
-        opts.method = "POST";
-        opts.body = replay.body;
-        opts.headers = replay.headers;
-      }
       await browser.downloads.download(opts);
       console.log("[FluxDown] Fallback: re-initiated browser download:", url);
     }

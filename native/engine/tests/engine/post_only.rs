@@ -896,3 +896,175 @@ async fn save_html_replays_post_and_refuses_to_guess_after_restart() {
     assert_eq!(h.engine.db.load_all_tasks().await.unwrap().len(), 2);
     h.cleanup().await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn browser_hosted_post_and_blob_archive_end_to_end() {
+    let mut h = Harness::new("browser_hosted_e2e").await;
+    let browser_dir = h.work_dir.join("browser_downloads");
+    tokio::fs::create_dir_all(&browser_dir).await.unwrap();
+    let source_pdf = browser_dir.join("B3_record.pdf");
+    let payload = b"%PDF-1.7 one-time B3 criminal record";
+    tokio::fs::write(&source_pdf, payload).await.unwrap();
+
+    let task_id = h
+        .engine
+        .manager
+        .start_browser_download(
+            fluxdown_engine::download_manager::BrowserDownloadStartSpec {
+                url: "https://casier-judiciaire.example/recuperationB3.xhtml?cid=5".to_owned(),
+                file_name: "B3_record.pdf".to_owned(),
+                save_dir: h.work_dir.to_string_lossy().into_owned(),
+                queue_id: "default".to_owned(),
+                referrer: "https://casier-judiciaire.example/".to_owned(),
+                total_bytes: payload.len() as i64,
+                request_method: "POST".to_owned(),
+                category_route: None,
+            },
+        )
+        .await
+        .unwrap();
+    let started = h
+        .engine
+        .db
+        .load_task_by_id(&task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(started.status, 1);
+    assert_eq!(started.request_method, "POST");
+
+    assert!(
+        h.engine
+            .manager
+            .report_browser_download_progress(&task_id, 16, payload.len() as i64, None)
+            .await
+    );
+
+    let done = h
+        .engine
+        .manager
+        .complete_browser_download(&task_id, &source_pdf, Some("B3_record.pdf"))
+        .await
+        .unwrap();
+    assert_eq!(done.status, 3);
+    assert_eq!(done.request_method, "POST");
+    assert_eq!(done.downloaded_bytes, payload.len() as i64);
+    assert!(
+        !source_pdf.exists(),
+        "source file must be moved out of browser dir"
+    );
+    assert_eq!(h.output(&done).await, payload);
+
+    // Reject symlink as archive source to prevent arbitrary file exfiltration.
+    #[cfg(unix)]
+    {
+        let blob_task_id = h
+            .engine
+            .manager
+            .start_browser_download(
+                fluxdown_engine::download_manager::BrowserDownloadStartSpec {
+                    url: "blob:https://app.example/1234-5678".to_owned(),
+                    file_name: "export.csv".to_owned(),
+                    save_dir: h.work_dir.to_string_lossy().into_owned(),
+                    queue_id: "default".to_owned(),
+                    referrer: String::new(),
+                    total_bytes: 12,
+                    request_method: String::new(),
+                    category_route: None,
+                },
+            )
+            .await
+            .unwrap();
+        let secret = browser_dir.join("real.txt");
+        let link = browser_dir.join("link.txt");
+        tokio::fs::write(&secret, b"secret").await.unwrap();
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let err = h
+            .engine
+            .manager
+            .complete_browser_download(&blob_task_id, &link, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("regular file"), "unexpected error: {err}");
+    }
+
+    h.cleanup().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn browser_hosted_blob_fail_refuses_resume() {
+    let mut h = Harness::new("browser_hosted_blob_fail").await;
+    let task_id = h
+        .engine
+        .manager
+        .start_browser_download(
+            fluxdown_engine::download_manager::BrowserDownloadStartSpec {
+                url: "blob:https://app.example/deadbeef".to_owned(),
+                file_name: "export.zip".to_owned(),
+                save_dir: h.work_dir.to_string_lossy().into_owned(),
+                queue_id: "default".to_owned(),
+                referrer: String::new(),
+                total_bytes: 0,
+                request_method: String::new(),
+                category_route: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    h.engine
+        .manager
+        .fail_browser_download(&task_id, "NETWORK_FAILED", false)
+        .await
+        .unwrap();
+    let failed = h
+        .engine
+        .db
+        .load_task_by_id(&task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.status, 4);
+
+    // Manual resume of a blob:/data: task must fail immediately without network I/O.
+    h.engine.manager.resume_task(&task_id).await;
+    let after = h
+        .engine
+        .db
+        .load_task_by_id(&task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.status, 4);
+    assert!(after.error_message.contains("browser"));
+    assert!(h.requests().is_empty());
+    h.cleanup().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn resume_all_eligible_skips_non_get_post_tasks() {
+    let mut h = Harness::new("resume_all_skips_post").await;
+    let mut spec = h.share_spec(Some("POST"));
+    spec.start_paused = true;
+    spec.hint_file_size = 1024;
+    let post_id = h.engine.manager.create_task(spec).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    h.clear_requests();
+
+    let resumed = h.engine.manager.resume_all_eligible().await;
+    assert_eq!(
+        resumed, 0,
+        "resume_all_eligible must not replay paused POST tasks"
+    );
+    assert!(h.requests().is_empty());
+    let row = h
+        .engine
+        .db
+        .load_task_by_id(&post_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, 2);
+    assert_eq!(row.request_method, "POST");
+    h.cleanup().await;
+}

@@ -158,6 +158,8 @@ export interface TaskDto {
   btDownloadLimitBps: number;
   /** 超级做种（`daemon.task.setSuperSeeding`；缺省 false）。 */
   btSuperSeeding: boolean;
+  /** 浏览器捕获的非 GET HTTP 方法（如 `"POST"`；普通 GET 为空串）。 */
+  requestMethod: string;
   /** 持久化的加速路径字节。 */
   sourceBytes: TaskSourceBytesDto;
 }

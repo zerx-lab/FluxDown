@@ -27,6 +27,11 @@ pub const DAEMON_TASK_SPEED_HISTORY: &str = "daemon.task.speedHistory";
 pub const DAEMON_TASK_CREATE: &str = "daemon.task.create";
 /// Replay a failed HTML response as a new task (`{taskId}` → `CreatedTask`).
 pub const DAEMON_TASK_SAVE_HTML: &str = "daemon.task.saveHtml";
+/// 浏览器代管下载（POST / `blob:` / `data:`）生命周期：建任务 / 镜像进度 / 落盘归档 / 中断失败。
+pub const DAEMON_TASK_BROWSER_START: &str = "daemon.task.browserStart";
+pub const DAEMON_TASK_BROWSER_PROGRESS: &str = "daemon.task.browserProgress";
+pub const DAEMON_TASK_BROWSER_COMPLETE: &str = "daemon.task.browserComplete";
+pub const DAEMON_TASK_BROWSER_FAIL: &str = "daemon.task.browserFail";
 pub const DAEMON_TASK_PAUSE: &str = "daemon.task.pause";
 pub const DAEMON_TASK_RESUME: &str = "daemon.task.resume";
 pub const DAEMON_TASK_RENAME: &str = "daemon.task.rename";

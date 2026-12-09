@@ -25,6 +25,42 @@ export function isReplayableUrl(url: string): boolean {
   }
 }
 
+/** 仅在浏览器内存中产出字节、需通过浏览器代管归档的本地 scheme（`blob:` / `data:`）。 */
+export function isBrowserOnlyScheme(url: string): boolean {
+  const lower = url.trim().toLowerCase();
+  return lower.startsWith("blob:") || lower.startsWith("data:");
+}
+
+/**
+ * 浏览器代管下载是否已确认落盘（可以安全通知桌面端建任务并弹进度窗）。
+ *
+ * - Chrome 开启「下载前询问保存位置」时，`onDeterminingFilename` 放行后下载项处于
+ *   `state: "in_progress"`、`filename: ""`、`bytesReceived: 0`；此时用户仍在系统
+ *   Save As 对话框里尚未确认，返回 false，避免 FD 抢焦点弹窗或用户取消后残留任务。
+ * - Chrome 未开启询问位置、用户在 Save As 点了保存、或 Firefox（用户确认后才触发
+ *   `onCreated`）时，`filename` 非空 / 已有写入字节 / 已完成，返回 true。
+ */
+export function isBrowserDownloadReadyToStart(item: {
+  state?: string;
+  filename?: string;
+  bytesReceived?: number;
+}): boolean {
+  if (item.state === "complete") return true;
+  if (item.state === "interrupted") return false;
+  // Chrome 在 Save As 对话框打开期间后台会提前缓冲下载流（对 blob: 往往瞬间
+  // bytesReceived == totalBytes），但用户点「保存」前 filename 严格为空串。
+  // 因此绝不能以 bytesReceived > 0 判定就绪，只认非空 filename（或已 complete）。
+  return typeof item.filename === "string" && item.filename.trim().length > 0;
+}
+
+/** 从浏览器返回的本机完整路径（支持 `/` 与 Windows `\`）提取文件名。 */
+export function basenameFromBrowserPath(fullPath: string): string {
+  const trimmed = fullPath.trim();
+  if (!trimmed) return "";
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] ?? "";
+}
+
 /** 规范化 SW 作用域：仅接受 http(s)，去掉 query / hash。非法返回 null。 */
 export function normalizeScope(scope: string): string | null {
   let parsed: URL;

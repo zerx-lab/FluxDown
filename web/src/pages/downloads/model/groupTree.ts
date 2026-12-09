@@ -271,6 +271,7 @@ export function groupSortView(
     btSequential: false,
     btFirstLastPiecesFirst: false,
     btSuperSeeding: false,
+    requestMethod: '',
     fileHash: '',
     seedingStatus: 0,
     uploadedBytes: 0,
