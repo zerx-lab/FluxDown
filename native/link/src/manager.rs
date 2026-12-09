@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -256,6 +256,8 @@ pub struct LinkManager {
     browser: Mutex<Option<MdnsBrowser>>,
     /// 用户界面是否开着发现：开着才把未配对设备汇入发现快照 / 事件；自愈浏览只收集回连线索。
     ui_discovery: Arc<AtomicBool>,
+    /// 当前正在进行的自愈短时浏览（[`LinkManager::browse_for`]）数量。
+    heal_browses: AtomicUsize,
     pending: Mutex<HashMap<String, PendingInit>>,
     /// 数据面防重放：已见过的 `device:nonce` → 过期时刻（Unix 秒）。过期时刻取
     /// `max(请求 ts, 当前时间) + LINK_AUTH_SKEW_SECS`：发送方时钟超前时，同一份请求在整个
@@ -349,6 +351,7 @@ impl LinkManager {
             forced_advertising: AtomicBool::new(false),
             browser: Mutex::new(None),
             ui_discovery: Arc::new(AtomicBool::new(false)),
+            heal_browses: AtomicUsize::new(0),
             pending: Mutex::new(HashMap::new()),
             seen_nonces: Mutex::new(HashMap::new()),
             started_at: AtomicI64::new(now_unix()),
@@ -748,17 +751,22 @@ impl LinkManager {
         if !self.advertise {
             return Ok(());
         }
-        self.ui_discovery.store(true, Ordering::Relaxed);
+        self.ui_discovery.store(true, Ordering::Release);
         self.ensure_browser()
     }
 
-    /// 浏览器已在运行则什么都不做；否则启动，并起转发任务处理发现结果。
+    /// 浏览器已在浏览则什么都不做；否则复用常驻 daemon（首次按需创建）启动订阅与转发任务。
     fn ensure_browser(&self) -> LinkResult<()> {
         let mut guard = self.browser.lock().map_err(|_| LinkError::Unavailable)?;
-        if guard.is_some() {
+        if guard.as_ref().is_some_and(MdnsBrowser::is_browsing) {
             return Ok(());
         }
+        let browser = match guard.as_mut() {
+            Some(browser) => browser,
+            None => guard.insert(MdnsBrowser::new()?),
+        };
         let (tx, mut rx) = mpsc::channel::<BrowseEvent>(64);
+        browser.start_browse(tx)?;
         let out = self.events.clone();
         let hinted = Arc::clone(&self.hinted);
         let self_fp = self.identity.fingerprint().to_string();
@@ -821,16 +829,24 @@ impl LinkManager {
                 }
             }
         });
-        *guard = Some(MdnsBrowser::start(tx)?);
         Ok(())
     }
 
-    /// 停止 mDNS 浏览。
-    pub fn stop_discovery(&self) {
-        self.ui_discovery.store(false, Ordering::Relaxed);
-        if let Ok(mut guard) = self.browser.lock() {
-            *guard = None; // Drop → daemon.shutdown()
+    /// 若既无用户界面发现也无自愈浏览在进行，则停止当前浏览订阅（保留常驻 daemon 供复用）。
+    fn stop_browser_if_idle(&self) {
+        if let Ok(mut guard) = self.browser.lock()
+            && !self.ui_discovery.load(Ordering::Acquire)
+            && self.heal_browses.load(Ordering::Acquire) == 0
+            && let Some(browser) = guard.as_mut()
+        {
+            browser.stop_browse();
         }
+    }
+
+    /// 停止 mDNS 浏览（仅停订阅，保留常驻 daemon）。
+    pub fn stop_discovery(&self) {
+        self.ui_discovery.store(false, Ordering::Release);
+        self.stop_browser_if_idle();
     }
 
     /// 短时 mDNS 浏览 `duration`，只为收集已配对设备的回连线索（设备换 IP / 端口后重新
@@ -838,16 +854,13 @@ impl LinkManager {
     /// mDNS 被禁用（[`LinkOptions::advertise`] 为 `false`）时什么都不做。期间用户打开发现，
     /// 浏览器归用户界面所有，到期不会被关掉。
     pub async fn browse_for(&self, duration: Duration) -> LinkResult<()> {
-        if !self.advertise || self.ui_discovery.load(Ordering::Relaxed) {
+        if !self.advertise || self.ui_discovery.load(Ordering::Acquire) {
             return Ok(());
         }
+        self.heal_browses.fetch_add(1, Ordering::AcqRel);
+        let _guard = HealBrowseGuard { manager: self };
         self.ensure_browser()?;
         tokio::time::sleep(duration).await;
-        if !self.ui_discovery.load(Ordering::Relaxed)
-            && let Ok(mut guard) = self.browser.lock()
-        {
-            *guard = None;
-        }
         Ok(())
     }
 
@@ -1734,6 +1747,18 @@ impl LinkManager {
             probed.retain(|_, (_, at)| at.elapsed() < PROBED_FINGERPRINT_TTL);
         }
         self.responder.prune_expired();
+    }
+}
+
+/// 自愈浏览的 RAII 守卫：无论正常到期、启动失败还是 Future 被取消，都准确归还计数并在空闲时停浏览。
+struct HealBrowseGuard<'a> {
+    manager: &'a LinkManager,
+}
+
+impl Drop for HealBrowseGuard<'_> {
+    fn drop(&mut self) {
+        self.manager.heal_browses.fetch_sub(1, Ordering::AcqRel);
+        self.manager.stop_browser_if_idle();
     }
 }
 

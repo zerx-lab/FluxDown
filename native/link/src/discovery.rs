@@ -138,17 +138,51 @@ fn browse_event(event: ServiceEvent) -> Option<BrowseEvent> {
 }
 
 /// mDNS 浏览器：发现局域网内的 fluxdown 设备，解析后经 `sink` 汇出
-/// [`BrowseEvent`]。持有 daemon 句柄，`Drop` 时优雅关闭。
+/// [`BrowseEvent`]。
+///
+/// 底层 `ServiceDaemon` 常驻到 `Drop`（进程退出），反复启停浏览仅通过
+/// [`Self::start_browse`] / [`Self::stop_browse`] 切换订阅与转发任务，避免在
+/// Windows 上每轮重建/销毁 `ServiceDaemon` 遗留系统堆内存。
 pub struct MdnsBrowser {
     daemon: ServiceDaemon,
+    forward_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl MdnsBrowser {
-    /// 开始浏览，把解析出的设备 / 消失的实例推送到 `sink`（满时丢弃，关闭后退出，不阻塞）。
-    pub fn start(sink: mpsc::Sender<BrowseEvent>) -> LinkResult<Self> {
+    /// 创建常驻 mDNS 浏览器（仅启动底层 daemon，尚未开始浏览）。
+    pub fn new() -> LinkResult<Self> {
         let daemon = ServiceDaemon::new().map_err(map_mdns_err)?;
-        let receiver = daemon.browse(SERVICE_TYPE).map_err(map_mdns_err)?;
-        tokio::spawn(async move {
+        Ok(Self {
+            daemon,
+            forward_task: None,
+        })
+    }
+
+    /// 当前是否处于活跃浏览状态。
+    #[must_use]
+    pub fn is_browsing(&self) -> bool {
+        self.forward_task
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+    }
+
+    /// 开始浏览，把解析出的设备 / 消失的实例推送到 `sink`（满时丢弃，关闭后退出，不阻塞）。
+    ///
+    /// 若已有活跃浏览会先停止旧订阅；若底层 daemon 意外退出则自动重建一次。
+    pub fn start_browse(&mut self, sink: mpsc::Sender<BrowseEvent>) -> LinkResult<()> {
+        if self.forward_task.is_some() {
+            self.stop_browse();
+        }
+        let receiver = match self.daemon.browse(SERVICE_TYPE) {
+            Ok(rx) => rx,
+            Err(mdns_sd::Error::DaemonShutdown) => {
+                tracing::warn!("mDNS browser daemon exited unexpectedly; recreating");
+                self.daemon = ServiceDaemon::new().map_err(map_mdns_err)?;
+                self.daemon.browse(SERVICE_TYPE).map_err(map_mdns_err)?
+            }
+            Err(error) => return Err(map_mdns_err(error)),
+        };
+        let handle = tokio::spawn(async move {
             let mut full_reported = false;
             while let Ok(event) = receiver.recv_async().await {
                 if let Some(event) = browse_event(event) {
@@ -170,12 +204,29 @@ impl MdnsBrowser {
                 }
             }
         });
-        Ok(Self { daemon })
+        self.forward_task = Some(handle);
+        Ok(())
+    }
+
+    /// 停止当前浏览订阅并终止转发任务，保留底层 daemon 供后续复用。
+    pub fn stop_browse(&mut self) {
+        if let Some(handle) = self.forward_task.take() {
+            handle.abort();
+        }
+        match self.daemon.stop_browse(SERVICE_TYPE) {
+            Ok(()) | Err(mdns_sd::Error::DaemonShutdown) => {}
+            Err(error) => {
+                tracing::warn!(%error, "mDNS stop_browse failed");
+            }
+        }
     }
 }
 
 impl Drop for MdnsBrowser {
     fn drop(&mut self) {
+        if let Some(handle) = self.forward_task.take() {
+            handle.abort();
+        }
         if let Err(error) = self.daemon.shutdown() {
             tracing::warn!(%error, "mDNS shutdown failed");
         }
@@ -456,5 +507,33 @@ mod tests {
             .is_none()
         );
         assert!(browse_event(ServiceEvent::SearchStopped(SERVICE_TYPE.to_owned())).is_none());
+    }
+
+    #[tokio::test]
+    async fn mdns_browser_reuses_daemon_across_browse_cycles() {
+        let mut browser = MdnsBrowser::new().unwrap();
+        assert!(!browser.is_browsing());
+
+        let (tx1, mut rx1) = mpsc::channel(8);
+        browser.start_browse(tx1).unwrap();
+        assert!(browser.is_browsing());
+
+        browser.stop_browse();
+        assert!(!browser.is_browsing());
+        // 转发任务已中止并释放 sink，消费端会立刻看到通道关闭。
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while rx1.recv().await.is_some() {}
+            })
+            .await
+            .is_ok()
+        );
+
+        // 同一常驻 daemon 可再次启停浏览。
+        let (tx2, _rx2) = mpsc::channel(8);
+        browser.start_browse(tx2).unwrap();
+        assert!(browser.is_browsing());
+        browser.stop_browse();
+        assert!(!browser.is_browsing());
     }
 }
