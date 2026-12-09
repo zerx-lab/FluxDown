@@ -239,7 +239,7 @@ export function TaskCards() {
   const ctx = useDownloads()
   const conflictTaskIds = useConflictTaskIds()
   const pluginCommands = usePluginTaskCommands()
-  const { rows, selected, selectedViews, queues } = ctx
+  const { rows, selected, selectedViews } = ctx
   const scrollRef = useRef<HTMLDivElement>(null)
   // 行数据随进度帧每帧换新，键序列不变时回调保持引用稳定，虚拟化器不重算全部行位置。
   const { getItemKey, estimateSize } = useRowAccessors(rows, 36, 84)
@@ -263,12 +263,10 @@ export function TaskCards() {
       buildTaskMenu({
         t,
         views: selected.has(view.key) ? selectedViews : [view],
-        queues,
-        queueName: ctx.queueName,
         showDetail: ctx.showDetail,
         pluginCommands,
       }),
-    [t, selected, selectedViews, queues, ctx.queueName, ctx.showDetail, pluginCommands],
+    [t, selected, selectedViews, ctx.showDetail, pluginCommands],
   )
   const getGroupMenu = (row: GroupFolderRow) =>
     buildGroupMenu(t, row.group, row.name, ctx.groupTotals(row.groupId)?.counts, ctx.allViews)

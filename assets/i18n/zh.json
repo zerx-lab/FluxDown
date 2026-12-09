@@ -2527,7 +2527,7 @@
   "seedLocalStarted": "已开始做种",
   "seedLocalErrPathRequired": "请选择要做种的文件或文件夹",
   "btCopyMagnet": "复制磁力链接",
-  "btExportTorrent": "导出 .torrent 文件…",
+  "btExportTorrent": "导出种子文件",
   "btMagnetCopied": "磁力链接已复制",
   "btTorrentExported": "种子文件已导出",
   "btNoTorrentFile": "该任务没有 .torrent 文件（仅磁力任务），请复制磁力链接。",

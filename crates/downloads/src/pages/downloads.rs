@@ -1802,23 +1802,6 @@ impl DownloadView {
         });
     }
 
-    /// 将当前选中的本地任务批量移动到目标队列（右键菜单「移动到队列」）。
-    pub(crate) fn move_selected_to_queue(&mut self, queue_id: String, cx: &mut Context<Self>) {
-        let commands: Vec<DownloadsCommand> = self
-            .table_state
-            .read(cx)
-            .delegate()
-            .selected_keys()
-            .into_iter()
-            .filter(RowKey::is_local)
-            .map(|key| DownloadsCommand::MoveToQueue {
-                task_id: key.task_id().to_owned(),
-                queue_id: queue_id.clone(),
-            })
-            .collect();
-        self.execute_commands(commands, cx);
-    }
-
     pub(crate) fn group_pause_all(&mut self, group_id: String, cx: &mut Context<Self>) {
         self.execute_commands(vec![DownloadsCommand::GroupPause { group_id }], cx);
     }

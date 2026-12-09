@@ -2527,7 +2527,7 @@
   "seedLocalStarted": "Seeding started",
   "seedLocalErrPathRequired": "Choose the file or folder to seed",
   "btCopyMagnet": "Copy magnet link",
-  "btExportTorrent": "Export .torrent file…",
+  "btExportTorrent": "Export torrent file",
   "btMagnetCopied": "Magnet link copied",
   "btTorrentExported": "Torrent file exported",
   "btNoTorrentFile": "This task has no .torrent file (magnet-only task). Copy the magnet link instead.",
