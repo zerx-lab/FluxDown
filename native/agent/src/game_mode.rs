@@ -292,7 +292,7 @@ impl GameModeEngine {
             current_memory_percent: self.last_sample.memory_percent,
         }
     }
-    fn throttle_override(&self) -> ThrottleOverrideParams {
+    fn desired_throttle(&self) -> ThrottleOverrideParams {
         let status = self.status();
         if !status.active {
             return ThrottleOverrideParams::default();
@@ -438,10 +438,10 @@ impl GameModeService {
             }
 
             let desired = self.lock().desired_throttle();
-            if need_replay_daemon || desired != applied_throttle {
-                if self.push_throttle(desired).await {
-                    applied_throttle = desired;
-                }
+            if (need_replay_daemon || desired != applied_throttle)
+                && self.push_throttle(desired).await
+            {
+                applied_throttle = desired;
             }
         }
 

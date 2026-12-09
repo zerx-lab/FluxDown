@@ -248,6 +248,7 @@ mod tests {
                     action,
                     ..PowerStatusDto::default()
                 },
+                game_mode_active: false,
                 icon: AppIconChoice::Default,
             };
             for locale in ["en", "zh"] {
@@ -256,6 +257,7 @@ mod tests {
                     (model.show_window.as_str(), "trayShowWindow"),
                     (model.pause_all.as_str(), "pauseAll"),
                     (model.resume_all.as_str(), "resumeAll"),
+                    (model.game_mode.as_str(), "gameMode"),
                     (model.restart.as_str(), "trayRestart"),
                     (model.quit.as_str(), "trayExit"),
                     (
