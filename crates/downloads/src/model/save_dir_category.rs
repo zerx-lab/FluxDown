@@ -66,19 +66,19 @@ pub(crate) fn category_mode_preference(mode: &CategoryMode) -> String {
 }
 
 /// Directory written when a mode is selected; `None` means the category is no longer selectable.
-pub(crate) fn category_mode_save_dir(
+pub(crate) fn category_mode_save_dir<'a>(
     mode: &CategoryMode,
-    options: &[NewDownloadCategory],
-    offered: &str,
-    predicted: Option<&str>,
-) -> Option<String> {
+    options: &'a [NewDownloadCategory],
+    offered: &'a str,
+    predicted: Option<&'a str>,
+) -> Option<&'a str> {
     match mode {
-        CategoryMode::Auto => Some(predicted.unwrap_or(offered).to_owned()),
-        CategoryMode::NoCategory => Some(offered.to_owned()),
+        CategoryMode::Auto => Some(predicted.unwrap_or(offered)),
+        CategoryMode::NoCategory => Some(offered),
         CategoryMode::Category(id) => options
             .iter()
             .find(|option| option.id == *id)
-            .map(|option| option.save_dir.clone()),
+            .map(|option| option.save_dir.as_str()),
     }
 }
 
@@ -641,8 +641,7 @@ mod tests {
                 &options,
                 "/downloads",
                 Some("/downloads/video"),
-            )
-            .as_deref(),
+            ),
             Some("/downloads/video")
         );
         assert_eq!(
@@ -651,8 +650,7 @@ mod tests {
                 &options,
                 "/downloads",
                 Some("/downloads/video"),
-            )
-            .as_deref(),
+            ),
             Some("/downloads")
         );
         assert_eq!(
@@ -661,8 +659,7 @@ mod tests {
                 &options,
                 "/downloads",
                 None,
-            )
-            .as_deref(),
+            ),
             Some("/downloads/video")
         );
     }

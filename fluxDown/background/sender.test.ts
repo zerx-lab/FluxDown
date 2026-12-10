@@ -11,12 +11,14 @@ const remoteUrl = "https://handoff.example.com";
 const remoteToken = "connection-for-routing-test";
 const nativeDownloadUrls: string[] = [];
 let nativeDownloadReply: Record<string, unknown> | undefined;
+let heldNativeDownload: { url: string; reply?: () => void } | undefined;
 const cancel = mock(async (_id: number) => {});
 const availableDownloads = new Map<number, Browser.downloads.DownloadItem>();
-const search = mock(async ({ id }: Browser.downloads.DownloadQuery) => {
+async function searchAvailableDownloads({ id }: Browser.downloads.DownloadQuery) {
   const item = id === undefined ? undefined : availableDownloads.get(id);
   return [item ?? { state: "in_progress" } as Browser.downloads.DownloadItem];
-});
+}
+const search = mock(searchAvailableDownloads);
 const addCreatedListener = mock((_listener: (item: Browser.downloads.DownloadItem) => void) => {});
 type DetermineFilename = Parameters<NonNullable<typeof import("wxt/browser").browser.downloads.onDeterminingFilename>["addListener"]>[0];
 const addFilenameListener = mock((_listener: DetermineFilename) => {});
@@ -26,6 +28,8 @@ type BeforeRedirect = Parameters<typeof import("wxt/browser").browser.webRequest
 const addBeforeRedirect = mock((_listener: BeforeRedirect) => {});
 type SendHeaders = Parameters<typeof import("wxt/browser").browser.webRequest.onSendHeaders.addListener>[0];
 const addSendHeaders = mock((_listener: SendHeaders) => {});
+type HeadersReceived = Parameters<typeof import("wxt/browser").browser.webRequest.onHeadersReceived.addListener>[0];
+const addHeadersReceived = mock((_listener: HeadersReceived) => {});
 type Completed = Parameters<typeof import("wxt/browser").browser.webRequest.onCompleted.addListener>[0];
 const addCompleted = mock((_listener: Completed) => {});
 const remoteVerified = new Bun.CryptoHasher("sha256")
@@ -42,15 +46,23 @@ mock.module("wxt/browser", () => ({
       getPlatformInfo: async () => ({ os: "linux" }),
       connectNative: () => {
         let onMessage: (reply: object) => void;
+        let connected = true;
         return {
           onMessage: { addListener: (listener: typeof onMessage) => { onMessage = listener; } },
           onDisconnect: { addListener: () => {} },
-          disconnect: () => {},
+          disconnect: () => { connected = false; },
           postMessage: ({ action, url, msg_id }: { action: string; url?: string; msg_id: number }) => {
             if (action === "download" && url) nativeDownloadUrls.push(url);
             // A timeout after the host received the download, and two failed ping attempts.
             const reply = action === "download" ? nativeDownloadReply : undefined;
-            queueMicrotask(() => onMessage({ success: false, message: "timeout", ...reply, msg_id }));
+            const receive = () => {
+              if (connected) onMessage({ success: false, message: "timeout", ...reply, msg_id });
+            };
+            if (action === "download" && heldNativeDownload && url === heldNativeDownload.url) {
+              heldNativeDownload.reply = () => { if (connected) onMessage({ success: true, msg_id }); };
+            } else {
+              queueMicrotask(receive);
+            }
           },
         };
       },
@@ -72,7 +84,7 @@ mock.module("wxt/browser", () => ({
       onBeforeRedirect: { addListener: addBeforeRedirect },
       onSendHeaders: { addListener: addSendHeaders },
       onCompleted: { addListener: addCompleted },
-      onHeadersReceived: {},
+      onHeadersReceived: { addListener: addHeadersReceived },
     },
     alarms: { get: async () => undefined, create: async () => {}, clear: async () => {} },
   },
@@ -98,6 +110,7 @@ let restoreSettings: () => void;
 // 去重状态是模块级的（3s 窗口），每个用例用独立 URL 隔离。
 let seq = 0;
 let url = "";
+let responseTime = 0;
 
 const sentHeaders = (headers: Record<string, string>, cookies = "") =>
   ({ headers, cookies, ts: Date.now(), navigationPreload: false });
@@ -107,6 +120,7 @@ function listenForRequests() {
   addBeforeRequest.mockClear();
   addBeforeRedirect.mockClear();
   addSendHeaders.mockClear();
+  addHeadersReceived.mockClear();
   addCompleted.mockClear();
   try {
     installRequestCache();
@@ -121,6 +135,17 @@ function listenForRequests() {
     onBeforeRedirect: addBeforeRedirect.mock.calls[0][0],
     onSendHeaders: addSendHeaders.mock.calls[0][0],
     onCompleted: addCompleted.mock.calls[0][0],
+    respond(
+      request: Pick<Parameters<HeadersReceived>[0], "url" | "requestId" | "method" | "type" | "tabId" | "frameId" | "parentFrameId">,
+      mime = "application/zip",
+      timeStamp = responseTime,
+      statusCode = 200,
+    ) {
+      addHeadersReceived.mock.calls[0][0]({
+        ...request, timeStamp, statusCode, statusLine: `HTTP/1.1 ${statusCode}`,
+        responseHeaders: [{ name: "Content-Type", value: mime }],
+      });
+    },
   };
 }
 
@@ -143,10 +168,15 @@ async function listenForFilenames() {
   return (await listenForDownloadEvents()).onFilename;
 }
 
-const downloadItem = (id: number, downloadUrl = url, finalUrl?: string) => ({
-  id, url: downloadUrl, finalUrl, filename: "archive.zip",
+const downloadItem = (id: number, downloadUrl = url, finalUrl?: string, startedAt = responseTime + 1) => ({
+  id, url: downloadUrl, finalUrl, filename: "archive.zip", startTime: new Date(startedAt).toISOString(),
   mime: "application/zip", fileSize: 10_000_000, state: "in_progress",
 } as Browser.downloads.DownloadItem);
+
+function observeGet(id: string, headers: Record<string, string>, cookies = "", time = responseTime) {
+  requestRecordCache.recordHeaders(id, url, "GET", sentHeaders(headers, cookies));
+  requestRecordCache.recordResponse(id, url, "GET", time, "application/zip", Date.now());
+}
 
 function authorizedGet(id: string, credential: string) {
   requestRecordCache.recordHeaders(id, url, "GET", sentHeaders({ Authorization: credential }));
@@ -169,6 +199,7 @@ beforeEach(async () => {
   restoreSettings = () => Object.assign(settings, previous);
   url = `https://oa.example.com/api/export?case=${(seq += 1)}`;
   dispatched.length = 0;
+  responseTime = Date.now();
   response = { success: true, channel: "local" };
   browserDownload.mockClear();
   search.mockClear();
@@ -312,9 +343,7 @@ test.each([
   ["Sec-Fetch-User", "?1"],
 ])("Chromium leaves the native download intact when %s: %s cannot be restored", async (name, value) => {
   const onFilename = await listenForFilenames();
-  requestRecordCache.recordHeaders("get", url, "GET", sentHeaders({
-    [name]: value, "Sec-Fetch-Mode": "navigate",
-  }));
+  observeGet("get", { [name]: value, "Sec-Fetch-Mode": "navigate" });
   const suggest = mock(() => {});
   onFilename(downloadItem(130000 + seq), suggest);
 
@@ -329,7 +358,7 @@ test("a rule supplies Referer to FluxDown without preventing takeover or changin
   const referer = "https://oa.example.com/source";
   const headers = spyOn(getEngine(), "requestHeaders").mockReturnValue({ Referer: referer });
   const item = downloadItem(129307);
-  requestRecordCache.recordHeaders("get", url, "GET", sentHeaders({ "Sec-Fetch-Dest": "empty" }));
+  observeGet("get", { "Sec-Fetch-Dest": "empty" });
   response = { success: false, channel: "local", message: "app_not_reached" };
   try {
     onFilename(item, () => {});
@@ -345,11 +374,13 @@ test("a rule supplies Referer to FluxDown without preventing takeover or changin
 
 test("Chromium binds GET headers before cancellation and restores only that transaction on non-delivery", async () => {
   const onFilename = await listenForFilenames();
-  const { onSendHeaders } = listenForRequests();
+  const { onSendHeaders, respond } = listenForRequests();
   const nav = { url, method: "GET", type: "main_frame", tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
-  const observe = (requestId: string) => onSendHeaders({ ...nav, requestId, requestHeaders: [
-    { name: "Authorization", value: `Bearer ${requestId}` },
-  ] });
+  const observe = (requestId: string) => {
+    const request = { ...nav, requestId };
+    onSendHeaders({ ...request, requestHeaders: [{ name: "Authorization", value: `Bearer ${requestId}` }] });
+    respond(request);
+  };
   observe("first");
   cancel.mockImplementationOnce(async () => observe("second"));
   response = { success: false, channel: "local", deliveryNotSent: true };
@@ -363,51 +394,187 @@ test("Chromium binds GET headers before cancellation and restores only that tran
   }]]);
 });
 
-test("Chromium cannot take over a service-worker download using a previous transfer's network evidence", async () => {
-  const onFilename = await listenForFilenames();
-  const { rememberServiceWorkerScope } = await import("./sw-scopes");
-  url = new URL(`/transfer-${seq}`, url).href;
-  rememberServiceWorkerScope(url);
-  const { onSendHeaders } = listenForRequests();
-  const observeRequest = (requestId: string) => onSendHeaders({
-    url, requestId, method: "GET", type: "main_frame",
-    tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0,
-    requestHeaders: [{ name: "Authorization", value: "Bearer session" }],
-  });
+test.each(["filename", "created"] as const)(
+  "%s listener leaves a service-worker download intact despite a same-URL network response",
+  async (event) => {
+    const { onFilename, onCreated } = await listenForDownloadEvents();
+    const { rememberServiceWorkerScope } = await import("./sw-scopes");
+    url = new URL(`/transfer-${seq}`, url).href;
+    rememberServiceWorkerScope(url);
+    observeGet("unrelated", { Authorization: "Bearer unrelated" });
+    const item = downloadItem(135000 + seq);
+    availableDownloads.set(item.id, item);
+    const suggest = mock(() => {});
 
-  observeRequest("first");
-  const first = downloadItem(129310);
-  const synthetic = downloadItem(129311);
-  const suggestSynthetic = mock(() => {});
-  let oldNetworkEvidence: boolean | undefined;
-  cancel.mockImplementationOnce(async () => {
-    // The original cancel is still pending, and the worker has sent no new request.
-    oldNetworkEvidence = sawNetworkRequest(url);
-    onFilename(synthetic, suggestSynthetic);
-    observeRequest("second");
-  });
-  onFilename(first, () => {});
-  await Bun.sleep(0);
+    if (event === "filename") onFilename(item, suggest);
+    else onCreated(item);
+    await Bun.sleep(event === "filename" ? 0 : 180);
 
-  expect(oldNetworkEvidence).toBe(false);
-  expect(sawNetworkRequest(url)).toBe(true);
-  expect(suggestSynthetic).toHaveBeenCalledTimes(1);
-  expect(cancel.mock.calls).toEqual([[first.id]]);
-  expect(dispatched.map((request) => request.url)).toEqual([url]);
+    if (event === "filename") expect(suggest).toHaveBeenCalledTimes(1);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(dispatched).toEqual([]);
+  },
+);
 
-  // A repeated callback for the old item cannot claim the newly observed request.
-  onFilename(first, () => {});
-  const second = downloadItem(129312);
-  onFilename(second, () => {});
-  await Bun.sleep(0);
+test.each(["filename", "created"] as const)("%s listener does not discard a live Cookie-bearing GET", async (event) => {
+  const { onFilename, onCreated } = await listenForDownloadEvents();
+  observeGet("session", { Cookie: "session=private" }, "session=private");
+  response = { success: false, channel: "local", deliveryNotSent: true };
+  const item = downloadItem(136000 + seq);
+  availableDownloads.set(item.id, item);
+  const suggest = mock(() => {});
 
-  expect(cancel.mock.calls).toEqual([[first.id], [second.id]]);
-  expect(dispatched.map((request) => request.headers?.Authorization)).toEqual(["Bearer session", "Bearer session"]);
+  if (event === "filename") onFilename(item, suggest);
+  else onCreated(item);
+  await Bun.sleep(event === "filename" ? 0 : 180);
+
+  if (event === "filename") expect(suggest).toHaveBeenCalledTimes(1);
+  expect(cancel).not.toHaveBeenCalled();
+  expect(browserDownload).not.toHaveBeenCalled();
+  expect(dispatched).toEqual([]);
 });
+
+test.each(["filename", "created"] as const)(
+  "a second %s item for the same response is canceled, but an independent GET is sent separately",
+  async (event) => {
+    const { onFilename, onCreated } = await listenForDownloadEvents();
+    observeGet("first", { Authorization: "Bearer first" });
+    const first = downloadItem(137000 + seq);
+    const duplicate = downloadItem(138000 + seq);
+    let releaseDuplicate!: () => void;
+    cancel.mockResolvedValueOnce(undefined).mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { releaseDuplicate = resolve; });
+      availableDownloads.set(duplicate.id, { ...duplicate, state: "interrupted" });
+    });
+    onFilename(first, () => {});
+    if (event === "filename") onFilename(duplicate, () => {});
+    else onCreated(duplicate);
+    await Bun.sleep(0);
+
+    expect(dispatched).toEqual([]);
+    expect(cancel.mock.calls).toEqual([[first.id], [duplicate.id]]);
+    releaseDuplicate();
+    await Bun.sleep(0);
+
+    expect(dispatched.map((request) => request.headers?.Authorization)).toEqual(["Bearer first"]);
+    const next = downloadItem(139000 + seq, url, undefined, responseTime + 501);
+    observeGet("second", { Authorization: "Bearer second" }, "", responseTime + 500);
+    onFilename(next, () => {});
+    await Bun.sleep(0);
+
+    expect(cancel.mock.calls).toEqual([[first.id], [duplicate.id], [next.id]]);
+    expect(dispatched.map((request) => request.headers?.Authorization)).toEqual(["Bearer first", "Bearer second"]);
+  },
+);
+
+test("a duplicate that finishes before cancellation prevents automatic admission", async () => {
+  const { onFilename, onCreated } = await listenForDownloadEvents();
+  observeGet("first", {});
+  const first = downloadItem(140000 + seq);
+  const complete = { ...downloadItem(141000 + seq), state: "complete" as const };
+  onFilename(first, () => {});
+  onCreated(complete);
+  await Bun.sleep(0);
+
+  expect(cancel.mock.calls).toEqual([[first.id]]);
+  expect(dispatched).toEqual([]);
+  expect(browserDownload).not.toHaveBeenCalled();
+});
+
+test.each(["interrupted", "complete"] as const)(
+  "onCreated enrolls an already-observed sibling before admission, including when it is now %s",
+  async (state) => {
+    const { onCreated } = await listenForDownloadEvents();
+    observeGet("same-response", { Authorization: "Bearer original" });
+    const first = downloadItem(142000 + seq);
+    const sibling = downloadItem(143000 + seq);
+    availableDownloads.set(first.id, first);
+    const firstCanceled = Promise.withResolvers<void>();
+    const releaseSibling = Promise.withResolvers<void>();
+    const delayedLookup = Promise.withResolvers<Browser.downloads.DownloadItem[]>();
+    let siblingCancelStarted = false;
+    // The second item's own fallback timer cannot make progress. The owner
+    // must enroll it from the two earlier onCreated observations.
+    search.mockImplementation((query) =>
+      query.id === sibling.id && !siblingCancelStarted ? delayedLookup.promise : searchAvailableDownloads(query));
+    cancel.mockImplementationOnce(async (id) => {
+      availableDownloads.set(id, { ...first, state: "interrupted" });
+      firstCanceled.resolve();
+    }).mockImplementationOnce(async (id) => {
+      siblingCancelStarted = true;
+      await releaseSibling.promise;
+      availableDownloads.set(id, { ...sibling, state });
+    });
+    try {
+      onCreated(first);
+      onCreated(sibling);
+      await firstCanceled.promise;
+      await Bun.sleep(0);
+
+      expect(cancel.mock.calls).toEqual([[first.id], [sibling.id]]);
+      expect(dispatched).toEqual([]);
+      releaseSibling.resolve();
+      await Bun.sleep(0);
+
+      expect(dispatched.map((request) => request.url)).toEqual(state === "complete" ? [] : [url]);
+      expect(browserDownload).not.toHaveBeenCalled();
+    } finally {
+      releaseSibling.resolve();
+      delayedLookup.resolve([]);
+      search.mockImplementation(searchAvailableDownloads);
+    }
+  },
+);
+
+test("a prior onCreated observation of an independent same-URL GET does not join a takeover", async () => {
+  const { onFilename, onCreated } = await listenForDownloadEvents();
+  observeGet("first", { Authorization: "Bearer first" });
+  observeGet("next", { Authorization: "Bearer next" }, "", responseTime + 500);
+  const first = downloadItem(144000 + seq);
+  const next = downloadItem(145000 + seq, url, undefined, responseTime + 501);
+  onCreated(first);
+  onCreated(next);
+  onFilename(first, () => {});
+  await Bun.sleep(0);
+
+  expect(cancel.mock.calls).toEqual([[first.id]]);
+  expect(dispatched.map((request) => request.headers?.Authorization)).toEqual(["Bearer first"]);
+
+  onFilename(next, () => {});
+  await Bun.sleep(0);
+  expect(cancel.mock.calls).toEqual([[first.id], [next.id]]);
+  expect(dispatched.map((request) => request.headers?.Authorization)).toEqual(["Bearer first", "Bearer next"]);
+});
+
+test.each(["filename", "created"] as const)(
+  "%s listener does not use an unrelated 200 for a same-URL request with unavailable response evidence",
+  async (event) => {
+    const { onFilename, onCreated } = await listenForDownloadEvents();
+    const { onSendHeaders, respond } = listenForRequests();
+    const nav = { url, method: "GET", type: "main_frame", tabId: 1, frameId: 0,
+      parentFrameId: -1, timeStamp: responseTime - 1 } as const;
+    const unrelated = { ...nav, requestId: "successful" };
+    onSendHeaders({ ...unrelated, requestHeaders: [{ name: "Authorization", value: "Bearer unrelated" }] });
+    respond(unrelated);
+    const revalidated = { ...nav, requestId: "revalidated" };
+    onSendHeaders({ ...revalidated, requestHeaders: [] });
+    respond(revalidated, "application/zip", responseTime, 304);
+    const item = downloadItem(146000 + seq);
+    availableDownloads.set(item.id, item);
+    const suggest = mock(() => {});
+    if (event === "filename") onFilename(item, suggest);
+    else onCreated(item);
+    await Bun.sleep(event === "filename" ? 0 : 180);
+
+    if (event === "filename") expect(suggest).toHaveBeenCalledTimes(1);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(dispatched).toEqual([]);
+  },
+);
 
 test("Chromium leaves an ambiguous same-URL POST and GET in the browser without guessing which to archive", async () => {
   const onFilename = await listenForFilenames();
-  const { onBeforeRequest, onSendHeaders } = listenForRequests();
+  const { onBeforeRequest, onSendHeaders, respond } = listenForRequests();
   const navigation = { url, type: "main_frame", tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
   const post = { ...navigation, method: "POST", requestId: "post" };
   onBeforeRequest({ ...post, requestBody: { formData: { id: ["42"] } } });
@@ -415,6 +582,8 @@ test("Chromium leaves an ambiguous same-URL POST and GET in the browser without 
   const get = { ...navigation, method: "GET", requestId: "get" };
   onBeforeRequest(get);
   onSendHeaders({ ...get, requestHeaders: [{ name: "Authorization", value: "Bearer get" }] });
+  respond(post);
+  respond(get);
   const suggest = mock(() => {});
   const item = downloadItem(129309);
   availableDownloads.set(item.id, item);
@@ -434,7 +603,7 @@ test("Chromium leaves an ambiguous same-URL POST and GET in the browser without 
 
 test("a completed validation page stops obscuring a same-URL POST attachment", async () => {
   const onFilename = await listenForFilenames();
-  const { onBeforeRequest, onSendHeaders, onCompleted } = listenForRequests();
+  const { onBeforeRequest, onSendHeaders, onCompleted, respond } = listenForRequests();
   const nav = { url, method: "POST", type: "main_frame", tabId: 1,
     frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
   const invalid = { ...nav, requestId: "invalid" };
@@ -442,9 +611,10 @@ test("a completed validation page stops obscuring a same-URL POST attachment", a
   for (const request of [invalid, corrected]) {
     onBeforeRequest(request);
     onSendHeaders({ ...request, requestHeaders: [] });
+    respond(request, "text/html");
   }
   const html = { name: "Content-Type", value: "text/html; charset=utf-8" };
-  onCompleted({ ...invalid, statusCode: 422, statusLine: "HTTP/1.1 422 Unprocessable Content",
+  onCompleted({ ...invalid, statusCode: 200, statusLine: "HTTP/1.1 200 OK",
     fromCache: false, responseHeaders: [html, { name: "Content-Disposition", value: 'inline; filename="error.html"' }] });
   onCompleted({ ...corrected, statusCode: 200, statusLine: "HTTP/1.1 200 OK", fromCache: false,
     responseHeaders: [html, { name: "Content-Disposition", value: 'attachment; filename="report.html"' }] });
@@ -464,10 +634,11 @@ test("a completed validation page stops obscuring a same-URL POST attachment", a
 
 test("completion does not discard a GET whose browser download contains HTML without attachment headers", async () => {
   const onFilename = await listenForFilenames();
-  const { onSendHeaders, onCompleted } = listenForRequests();
+  const { onSendHeaders, onCompleted, respond } = listenForRequests();
   const nav = { url, requestId: "download-link", method: "GET", type: "main_frame",
     tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
   onSendHeaders({ ...nav, requestHeaders: [{ name: "Sec-Fetch-Dest", value: "empty" }] });
+  respond(nav, "text/html");
   onCompleted({ ...nav, statusCode: 200, statusLine: "HTTP/1.1 200 OK", fromCache: false,
     responseHeaders: [{ name: "Content-Type", value: "text/html" }] });
   const item = { ...downloadItem(129902), filename: "report.html", mime: "text/html" };
@@ -515,13 +686,14 @@ test("a default-channel menu link is handed off even when a header rule supplies
 
 test("Chromium archives the original POST stream once without canceling or resubmitting it", async () => {
   const onFilename = await listenForFilenames();
-  const { onBeforeRequest, onSendHeaders } = listenForRequests();
+  const { onBeforeRequest, onSendHeaders, respond } = listenForRequests();
   const nav = { url, requestId: "post", method: "POST", type: "main_frame", tabId: 1,
     frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
   onBeforeRequest({ ...nav, requestBody: { raw: [{ bytes: new ArrayBuffer(1) }, { bytes: new ArrayBuffer(2) }] } });
   onSendHeaders({ ...nav, requestHeaders: [
     { name: "Content-Type", value: "multipart/form-data; boundary=example" },
   ] });
+  respond(nav);
   const item = downloadItem(129303);
   const duplicate = downloadItem(129304);
   availableDownloads.set(item.id, item);
@@ -546,17 +718,21 @@ test("Chromium archives the original POST stream once without canceling or resub
 
 test.each([307, 308])("Chromium archives the final POST stream after a %i redirect", async (statusCode) => {
   const onFilename = await listenForFilenames();
-  const { onBeforeRequest, onBeforeRedirect, onSendHeaders } = listenForRequests();
+  const { onBeforeRequest, onBeforeRedirect, onSendHeaders, respond } = listenForRequests();
   const source = new URL("/start", url).href;
   const nav = { method: "POST", type: "main_frame", tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
   onBeforeRequest({ ...nav, url: source, requestId: "first" });
   onBeforeRequest({ ...nav, url: source, requestId: "second", requestBody: { formData: { id: ["second"] } } });
+  const second = { ...nav, url: source, requestId: "second" };
+  onSendHeaders({ ...second, requestHeaders: [] });
+  respond(second, "text/html");
   onBeforeRedirect({
     ...nav, url: source, redirectUrl: url, requestId: "first",
     statusCode, statusLine: `HTTP/1.1 ${statusCode} Redirect`, fromCache: false,
   });
   onBeforeRequest({ ...nav, url, requestId: "first" });
   onSendHeaders({ ...nav, url, requestId: "first", requestHeaders: [] });
+  respond({ ...nav, url, requestId: "first" });
 
   const item = downloadItem(129400 + seq, source, url);
   availableDownloads.set(item.id, item);
@@ -601,9 +777,11 @@ test.each(["blob:https://oa.example.com/archive", "data:application/zip;base64,Y
 
 test("onCreated archives a freshly completed POST even without a filename interception event", async () => {
   const { onCreated } = await listenForDownloadEvents();
-  const { onSendHeaders } = listenForRequests();
-  onSendHeaders({ url, requestId: "post", method: "POST", type: "main_frame",
-    tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0, requestHeaders: [] });
+  const { onSendHeaders, respond } = listenForRequests();
+  const request = { url, requestId: "post", method: "POST", type: "main_frame",
+    tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
+  onSendHeaders({ ...request, requestHeaders: [] });
+  respond(request);
   const item = { ...downloadItem(129700 + seq), state: "complete" as const, exists: true };
   availableDownloads.set(item.id, item);
   const start = observeBrowserHandoff();
@@ -683,6 +861,30 @@ test("a reachable automatic route stays available after an uncertain remote deli
   expect(checkFluxDownAvailableWithRetry).toHaveBeenCalledTimes(1);
   expect(isAppKnownDown()).toBe(false);
   expect(browserDownload).not.toHaveBeenCalled();
+});
+
+test("an uncertain automatic reply can refresh routes without disconnecting another admission", async () => {
+  const settings = await getCachedSettings();
+  settings.remoteMode = "off";
+  sendDownloadRequest.mockImplementation(sendViaLiveRoutes);
+  checkFluxDownAvailableWithRetry.mockImplementation(probeLiveRoutes);
+  const held = { url: `${url}&in-flight`, reply: undefined as (() => void) | undefined };
+  heldNativeDownload = held;
+  nativeDownloadReply = { message: "admission uncertain", data: { deliveryStatus: "uncertain" } };
+  const pending = sendToFluxDown({ url: held.url, channel: "local" });
+  try {
+    await Bun.sleep(0);
+    expect(typeof held.reply).toBe("function");
+    expect(await sendToFluxDown({ url, origin: "intercept" })).toMatchObject({ deliveryUncertain: true });
+    held.reply!();
+
+    expect(await pending).toMatchObject({ success: true, channel: "local" });
+    expect(browserDownload).not.toHaveBeenCalled();
+  } finally {
+    held.reply?.();
+    heldNativeDownload = undefined;
+    nativeDownloadReply = undefined;
+  }
 });
 
 test("only a definite native pre-send refusal can fall back to the configured remote", async () => {
@@ -993,7 +1195,7 @@ test("request header cache prefers the exact URL and restricts cross-origin fall
 
 test("a POST-to-GET redirect can be taken over using only the final request's own headers", async () => {
   const onFilename = await listenForFilenames();
-  const { onBeforeRequest, onBeforeRedirect, onSendHeaders } = listenForRequests();
+  const { onBeforeRequest, onBeforeRedirect, onSendHeaders, respond } = listenForRequests();
   const source = "https://source.example/start";
   const nav = { requestId: "redirected", type: "main_frame", tabId: 1, frameId: 0,
     parentFrameId: -1, timeStamp: 0 } as const;
@@ -1003,6 +1205,7 @@ test("a POST-to-GET redirect can be taken over using only the final request's ow
     statusCode: 303, statusLine: "HTTP/1.1 303 See Other", fromCache: false });
   onBeforeRequest({ ...nav, url, method: "GET" });
   onSendHeaders({ ...nav, url, method: "GET", requestHeaders: [{ name: "Authorization", value: "Bearer final" }] });
+  respond({ ...nav, url, method: "GET" });
   const item = downloadItem(129800 + seq, source, url);
   onFilename(item, () => {});
   await Bun.sleep(0);

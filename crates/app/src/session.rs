@@ -27,10 +27,17 @@ const OFFLINE_NOTICE_GRACE: Duration = Duration::from_millis(800);
 /// 到期仍未连上才按离线呈现。
 const COLD_START_GRACE: Duration = Duration::from_secs(5);
 
+/// Distinguishes an Agent baseline from a local task-table refresh.
+#[derive(Clone, Copy)]
+pub enum SnapshotSource {
+    Agent,
+    TablesLoaded,
+}
+
 /// 会话向订阅者广播的信号。
 pub enum SessionSignal {
-    /// 连接 / 重连后的全量快照。
-    Snapshot(Arc<Snapshot>),
+    /// An Agent baseline or the same projection refreshed with paginated tables.
+    Snapshot(Arc<Snapshot>, SnapshotSource),
     /// 单个事件帧。
     Event(Arc<EventFrame>),
     /// 连接断开超过宽限仍未恢复，视图进入只读的「正在连接」态。
@@ -157,7 +164,7 @@ impl AgentSession {
                     self.stale = false;
                     self.offline_notified = false;
                     self.offline_generation = self.offline_generation.wrapping_add(1);
-                    cx.emit(SessionSignal::Snapshot(snapshot));
+                    cx.emit(SessionSignal::Snapshot(snapshot, SnapshotSource::Agent));
                 }
                 AgentClientEvent::Event(mut frame) => {
                     let tray_changed = cfg!(windows)
@@ -198,7 +205,10 @@ impl AgentSession {
                     match self.latest.as_ref() {
                         Some(snapshot) if installed => {
                             if !self.stale {
-                                cx.emit(SessionSignal::Snapshot(Arc::clone(snapshot)));
+                                cx.emit(SessionSignal::Snapshot(
+                                    Arc::clone(snapshot),
+                                    SnapshotSource::TablesLoaded,
+                                ));
                             }
                         }
                         // 载入的表与会话投影对不上（epoch / 游标不符）：投影不可信，等重连。
@@ -301,7 +311,7 @@ pub fn attach<V: SessionConsumer>(session: &Entity<AgentSession>, view: &Entity<
     view.update(cx, |_, cx| {
         cx.subscribe(session, move |view, _, signal, cx| match signal {
             SessionSignal::Event(frame) => view.apply_event(&frame.event, cx),
-            SessionSignal::Snapshot(snapshot) => {
+            SessionSignal::Snapshot(snapshot, _) => {
                 if let Some(body) = agent_body(snapshot) {
                     view.replace_snapshot(body, cx);
                 }

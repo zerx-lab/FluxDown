@@ -913,26 +913,15 @@ impl UpdateService {
                     self.fail(UpdateFailure::Storage, format!("{error:#}"));
                     return;
                 }
-                let applied = {
-                    let _idle = if let Some(automatic) = &automatic {
-                        // Close the admission race between the last idle check and
-                        // replacement. Staging above does not hold the gate.
-                        let idle = if !automatic.cancel.is_cancelled() {
-                            self.claim_install_idle(&automatic.shell)
-                        } else {
-                            None
-                        };
-                        let Some(idle) = idle else {
-                            self.remove_pending().await;
-                            self.mutate(|core| core.status.phase = UpdatePhase::Ready);
-                            return;
-                        };
-                        Some(idle)
-                    } else {
-                        None
-                    };
-                    install::apply(&self.target, &package, &work_dir).await
-                };
+                let applied = install::apply(
+                    &self.target,
+                    &package,
+                    &work_dir,
+                    automatic
+                        .as_ref()
+                        .map(|automatic| (self.as_ref(), automatic)),
+                )
+                .await;
                 match applied {
                     Ok(plan) => {
                         let plan = if let Some(automatic) = automatic {
@@ -941,20 +930,17 @@ impl UpdateService {
                             // and retry on a later idle tick rather than block launches.
                             let portable = self.target.kind
                                 == fluxdown_protocol::UpdateInstallKind::WindowsPortable;
-                            match if portable {
-                                automatic.claim_idle(&self)
+                            let reserved = if portable {
+                                automatic.reserve_restart(&self)
                             } else {
-                                automatic.wait_for_idle(&self).await
-                            } {
-                                Some(idle) => idle.stop_admitting(),
-                                None => {
-                                    if portable {
-                                        drop(plan);
-                                        self.remove_pending().await;
-                                        self.mutate(|core| core.status.phase = UpdatePhase::Ready);
-                                    }
-                                    return;
+                                automatic.wait_to_reserve_restart(&self).await
+                            };
+                            if !reserved {
+                                if portable {
+                                    drop(plan);
+                                    self.defer_install().await;
                                 }
+                                return;
                             }
                             plan.in_background(automatic.restart)
                         } else {
@@ -963,6 +949,7 @@ impl UpdateService {
                         restart::schedule(plan);
                         request_restart();
                     }
+                    Err(install::InstallError::Deferred) => self.defer_install().await,
                     Err(error) => {
                         tracing::warn!(error = %error, "update install failed");
                         self.remove_pending().await;
@@ -978,6 +965,11 @@ impl UpdateService {
                 delegate.install_package(&package, &candidate.version);
             }
         }
+    }
+
+    async fn defer_install(&self) {
+        self.remove_pending().await;
+        self.mutate(|core| core.status.phase = UpdatePhase::Ready);
     }
 
     /// 委托宿主回报安装失败或用户取消；`Installing` 之外的回报忽略。校验类失败（签名 /

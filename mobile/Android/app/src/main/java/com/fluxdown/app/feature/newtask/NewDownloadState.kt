@@ -111,12 +111,14 @@ internal class NewDownloadState(
 ) {
     private var text by mutableStateOf(prefill)
     private var literalUrls by mutableStateOf(emptySet<String>())
+    private var rowDefaults by mutableStateOf(emptyMap<String, UrlEntry>())
     var urlText: String
         get() = text
         set(value) {
-            if (literalUrls.isNotEmpty()) {
-                val previous = literalUrls
-                literalUrls = parseEntries(value).mapNotNullTo(HashSet()) { it.url.takeIf(previous::contains) }
+            if (literalUrls.isNotEmpty() || rowDefaults.isNotEmpty()) {
+                val urls = parseEntries(value).mapTo(HashSet()) { it.url }
+                if (literalUrls.isNotEmpty()) literalUrls = literalUrls.intersect(urls)
+                if (rowDefaults.keys.any { it !in urls }) rowDefaults = rowDefaults.filterKeys(urls::contains)
             }
             text = value
         }
@@ -198,7 +200,7 @@ internal class NewDownloadState(
     private val initialQueueId = defaultQueueId
     private val initialMode: SaveDirMode
 
-    private val parsed by derivedStateOf { parseManualEntries(text, literalUrls) }
+    private val parsed by derivedStateOf { parseManualEntries(text, literalUrls, rowDefaults) }
     val entries: List<UrlEntry> get() = parsed.entries
     val hasUrlRanges: Boolean get() = parsed.generatedCount > 0
     val rangePreview: List<UrlEntry> get() = parsed.rangePreview
@@ -290,16 +292,28 @@ internal class NewDownloadState(
         }
     }
 
+    fun restoreEntry(entry: UrlEntry) {
+        rowDefaults = mapOf(entry.url to entry)
+        syncAuto()
+    }
+
     /** 只保留这些链接（下发部分失败时留下失败项以便重试，成功的不会被重复下发）。 */
-    fun retain(kept: List<UrlEntry>) {
-        if (hasUrlRanges && !single) {
-            // These overrides were not used by the batch. Do not attach them to a lone retry.
+    fun retain(kept: List<UrlEntry>, effectiveOptions: Boolean = false) {
+        if (effectiveOptions || hasUrlRanges && !single) {
+            // Effective options already include any applied overrides. Unused batch overrides must not become active on retry.
             rename = ""
             advanced.checksumHex = ""
         }
-        // Command continuations are rendered as plain URLs on retry; keep those filenames literal.
+        // Keep literal URLs, including those originally recognized within command continuations.
         literalUrls = kept.mapNotNullTo(HashSet()) { it.url.takeIf { url -> '[' in url } }
-        text = kept.joinToString("\n") { it.toText() }
+        // Render only URLs. Inline edits can override the retained options, but a filename
+        // or checksum must never become editable batch syntax.
+        rowDefaults = buildMap {
+            for (entry in kept) {
+                if (entry.fileName.isNotEmpty() || entry.checksum.isNotEmpty()) put(entry.url, entry)
+            }
+        }
+        text = kept.joinToString("\n") { it.url }
     }
 
     /** 追加手工粘贴的内容。 */

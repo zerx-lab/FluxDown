@@ -10,6 +10,7 @@ import android.util.AtomicFile
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.os.BundleCompat
@@ -20,20 +21,19 @@ import com.fluxdown.app.feature.newtask.DispatchAttempt
 import com.fluxdown.app.feature.newtask.DispatchSummary
 import com.fluxdown.app.feature.newtask.NewDownloadDraft
 import com.fluxdown.app.feature.newtask.UrlEntry
-import com.fluxdown.app.feature.newtask.toText
 import com.fluxdown.core.host.CreateTaskRequest
 import com.fluxdown.core.host.ImportItem
 import java.io.File
 import java.io.IOException
 import java.util.UUID
 
-internal const val CAPTURE_DRAFT_ENTRY = "com.fluxdown.capture.DRAFT_ENTRY"
+private const val LEGACY_DRAFT_ENTRY = "com.fluxdown.capture.DRAFT_ENTRY"
 
 internal sealed interface CaptureStage {
     data object Queued : CaptureStage
     data object Dispatching : CaptureStage
     data object Creating : CaptureStage
-    data class ConfirmedWrite(val previous: Confirm, val remote: Boolean) : CaptureStage
+    data class ConfirmedWrite(val previous: Confirm) : CaptureStage
     data class Confirm(
         val routingTargetId: String?,
         val targetId: String?,
@@ -49,22 +49,33 @@ internal sealed interface CaptureStage {
 }
 
 // Identity matters: two separate intents may request the very same URL.
-internal class ExternalCapture<T>(val payload: T, val sourceHostId: String, var stage: CaptureStage = CaptureStage.Queued)
+internal class ExternalCapture<T>(val payload: T, val sourceHostId: String, var stage: CaptureStage = CaptureStage.Queued) {
+    var draftEntry: UrlEntry? = null
+}
 
 internal class ExternalCaptureQueue<T>(private val checkpoint: () -> Unit = {}) {
     private val entries = ArrayList<ExternalCapture<T>>()
     val pending: List<ExternalCapture<T>> get() = entries
+    private var warningGeneration by mutableLongStateOf(0L)
+    private var shownWarningGeneration by mutableLongStateOf(0L)
+    val pendingDeliveryWarning: Long?
+        get() = warningGeneration.takeUnless { it == shownWarningGeneration }
+    val deliveryWarningPending: Boolean
+        get() = pendingDeliveryWarning != null
+    // A chunk receipt lists safe retries, but only the final summary distinguishes success from uncertainty.
+    var awaitingLocalSummary = false
 
     suspend fun dispatchSilently(
         capture: ExternalCapture<T>,
         send: suspend () -> DispatchSummary,
         onNotDelivered: () -> CaptureStage.Confirm,
-    ): Boolean {
+    ) {
         setStage(capture, CaptureStage.Dispatching)
         val summary = send()
-        if (summary.failures > 0) setStage(capture, onNotDelivered().copy(retry = true))
-        else finish(capture)
-        return summary.uncertain > 0
+        update(deliveryUncertain = summary.uncertain > 0) { pending ->
+            if (summary.failures > 0) capture.stage = onNotDelivered().copy(retry = true)
+            else pending.remove(capture)
+        }
     }
 
     fun add(capture: ExternalCapture<T>) {
@@ -72,8 +83,10 @@ internal class ExternalCaptureQueue<T>(private val checkpoint: () -> Unit = {}) 
         checkpoint()
     }
 
-    fun finish(capture: ExternalCapture<T>) {
-        if (entries.remove(capture)) checkpoint()
+    fun finish(capture: ExternalCapture<T>, deliveryUncertain: Boolean = false) {
+        val removed = entries.remove(capture)
+        if (deliveryUncertain) warningGeneration++
+        if (removed || deliveryUncertain) checkpoint()
     }
 
     fun setStage(capture: ExternalCapture<T>, stage: CaptureStage) {
@@ -81,13 +94,21 @@ internal class ExternalCaptureQueue<T>(private val checkpoint: () -> Unit = {}) 
         checkpoint()
     }
 
-    fun update(change: (MutableList<ExternalCapture<T>>) -> Unit) {
+    fun update(deliveryUncertain: Boolean = false, change: (MutableList<ExternalCapture<T>>) -> Unit) {
         change(entries)
+        if (deliveryUncertain) warningGeneration++
         checkpoint()
     }
 
-    /** An interrupted write may already have committed; only queued work and confirmations are safe to resume. */
-    fun removeInterruptedWrites(): Boolean {
+    fun showDeliveryWarning(show: () -> Unit) {
+        val displayed = pendingDeliveryWarning ?: return
+        show()
+        shownWarningGeneration = displayed
+        checkpoint()
+    }
+
+    /** An interrupted Activity-owned write may already have committed; retained confirmations keep running. */
+    fun removeInterruptedWrites() {
         var interruptedDispatch = false
         val removed = entries.removeAll {
             when (it.stage) {
@@ -99,8 +120,8 @@ internal class ExternalCaptureQueue<T>(private val checkpoint: () -> Unit = {}) 
                 else -> false
             }
         }
+        if (interruptedDispatch) warningGeneration++
         if (removed) checkpoint()
-        return interruptedDispatch
     }
 }
 
@@ -115,6 +136,7 @@ internal class ExternalConfirmationSession(
     private var hasSubmitted = false
     val draft = NewDownloadDraft(
         seed = route,
+        restoredEntry = first.capture?.draftEntry,
         onWriteStarted = ::stageSubmission,
         onLocalChunkStarted = ::stageLocalChunk,
         onLocalChunkFinished = ::finishLocalChunk,
@@ -143,10 +165,7 @@ internal class ExternalConfirmationSession(
                     requireNotNull(route.sourceHostId),
                     CaptureStage.Confirm(null, null, null, requiresTargetChoice = false),
                 )
-                // The URL alone cannot restore a row's effective filename or checksum.
-                if (entry.fileName.isNotEmpty() || entry.checksum.isNotEmpty()) {
-                    capture.payload.putExtra(CAPTURE_DRAFT_ENTRY, entry.toText())
-                } else capture.payload.removeExtra(CAPTURE_DRAFT_ENTRY)
+                capture.draftEntry = entry.takeIf { it.fileName.isNotEmpty() || it.checksum.isNotEmpty() }
                 val previous = capture.stage as CaptureStage.Confirm
                 capture.stage = previous.copy(
                     targetId = targetId,
@@ -167,9 +186,10 @@ internal class ExternalConfirmationSession(
 
     private fun stageLocalChunk(items: List<ImportItem>) {
         queue.update {
+            queue.awaitingLocalSummary = true
             for (item in items) {
                 val capture = submitted.getValue(item.url)
-                capture.stage = CaptureStage.ConfirmedWrite(capture.stage as CaptureStage.Confirm, remote = false)
+                capture.stage = CaptureStage.ConfirmedWrite(capture.stage as CaptureStage.Confirm)
             }
         }
     }
@@ -193,19 +213,20 @@ internal class ExternalConfirmationSession(
         val capture = submitted.getValue(entry.url)
         when (attempt) {
             DispatchAttempt.Started ->
-                queue.setStage(capture, CaptureStage.ConfirmedWrite(capture.stage as CaptureStage.Confirm, remote = true))
+                queue.setStage(capture, CaptureStage.ConfirmedWrite(capture.stage as CaptureStage.Confirm))
             DispatchAttempt.NotDelivered ->
                 queue.setStage(capture, (capture.stage as CaptureStage.ConfirmedWrite).previous)
-            DispatchAttempt.Finished -> {
+            DispatchAttempt.Finished, DispatchAttempt.DeliveryUncertain -> {
                 submitted.remove(entry.url)
                 shown.remove(capture)
-                queue.finish(capture)
+                queue.finish(capture, deliveryUncertain = attempt == DispatchAttempt.DeliveryUncertain)
             }
         }
     }
 
-    private fun finishLocalSubmission(retry: Set<String>) {
-        queue.update { pending ->
+    private fun finishLocalSubmission(retry: Set<String>, deliveryUncertain: Boolean) {
+        queue.update(deliveryUncertain) { pending ->
+            queue.awaitingLocalSummary = false
             shown.entries.removeAll { (capture, url) ->
                 if (url in retry) {
                     (capture.stage as? CaptureStage.ConfirmedWrite)?.let { capture.stage = it.previous }
@@ -236,22 +257,23 @@ internal class ExternalConfirmationSession(
 
 /** Live state wins over the saved snapshot when the Activity is replaced within the same process. */
 internal class ExternalCaptureWork(application: Application) : AndroidViewModel(application) {
-    private val key = UUID.randomUUID().toString()
-    private val snapshot by lazy { snapshotFile(key) }
-    private var hasSnapshot = false
+    private var key = UUID.randomUUID().toString()
+    private var snapshot: AtomicFile? = null
     val queue = ExternalCaptureQueue<Intent>(::checkpoint)
     var confirmation by mutableStateOf<ExternalConfirmationSession?>(null)
     private var initialized = false
 
-    fun attach(owner: ComponentActivity, restoring: Boolean, launch: () -> Unit): Boolean {
+    fun attach(owner: ComponentActivity, restoring: Boolean, launch: () -> Unit) {
         val registry = owner.savedStateRegistry
         val saved = registry.consumeRestoredStateForKey(SNAPSHOT_KEY)
-        val interrupted = initialize(saved, restoring, launch)
+        initialize(saved, restoring, launch)
+        queue.removeInterruptedWrites()
         registry.registerSavedStateProvider(SNAPSHOT_KEY) { Bundle().also(::save) }
         owner.lifecycle.addObserver(object : DefaultLifecycleObserver {
-            override fun onResume(owner: LifecycleOwner) = resumed()
+            override fun onResume(owner: LifecycleOwner) {
+                if (!queue.deliveryWarningPending) discardSnapshot()
+            }
         })
-        return queue.removeInterruptedWrites() || interrupted
     }
 
     fun forEachUnpresented(action: (ExternalCapture<Intent>) -> Unit) {
@@ -259,15 +281,20 @@ internal class ExternalCaptureWork(application: Application) : AndroidViewModel(
         for (capture in queue.pending) if (active?.owns(capture) != true) action(capture)
     }
 
-    private fun initialize(saved: Bundle?, restoring: Boolean, launch: () -> Unit): Boolean {
-        if (initialized) return false
+    fun showDeliveryWarning(show: () -> Unit) {
+        queue.showDeliveryWarning(show)
+        if (!queue.deliveryWarningPending) discardSnapshot()
+    }
+
+    private fun initialize(saved: Bundle?, restoring: Boolean, launch: () -> Unit) {
+        if (initialized) return
         initialized = true
         if (!restoring) {
             launch()
-            return false
+            return
         }
         val id = saved?.getString(SNAPSHOT_KEY)?.let { runCatching { UUID.fromString(it).toString() }.getOrNull() }
-            ?: return false
+            ?: return
         val file = snapshotFile(id)
         val state = try {
             val bytes = file.readFully()
@@ -285,9 +312,10 @@ internal class ExternalCaptureWork(application: Application) : AndroidViewModel(
         } catch (e: BadParcelableException) {
             Log.w("FluxExternal", "Invalid capture snapshot", e)
             null
-        } finally {
+        } ?: run {
             file.delete()
-        } ?: return false
+            return
+        }
         for (entry in BundleCompat.getParcelableArrayList(state, "captures", Bundle::class.java).orEmpty()) {
             val intent = BundleCompat.getParcelable(entry, "intent", Intent::class.java) ?: continue
             val source = entry.getString("source") ?: continue
@@ -299,33 +327,41 @@ internal class ExternalCaptureWork(application: Application) : AndroidViewModel(
                 entry.getBundle("localOptions")?.toLocalOptions(),
                 entry.getBoolean("retry"),
             ) else CaptureStage.Queued
-            queue.add(ExternalCapture(intent, source, stage))
+            // Old snapshots embedded a batch script in the Intent. Its options cannot be
+            // distinguished from embedded line breaks in a browser filename; keep only the capture.
+            intent.removeExtra(LEGACY_DRAFT_ENTRY)
+            queue.add(ExternalCapture(intent, source, stage).apply {
+                draftEntry = entry.getBundle("draftEntry")?.let { row ->
+                    row.getString("url")?.let { UrlEntry(it, row.getString("fileName").orEmpty(), row.getString("checksum").orEmpty()) }
+                }
+            })
         }
-        return state.getBoolean("interruptedDispatch")
+        queue.update(deliveryUncertain = state.getBoolean("deliveryWarningPending") || state.getBoolean("interruptedDispatch")) {}
+        key = id
+        snapshot = file
     }
 
     private fun save(out: Bundle) {
-        hasSnapshot = true
+        if (snapshot == null) snapshot = snapshotFile(key)
         checkpoint()
-        if (hasSnapshot) out.putString(SNAPSHOT_KEY, key)
+        if (snapshot != null) out.putString(SNAPSHOT_KEY, key)
     }
 
-    private fun resumed() {
-        // Android needs a checkpoint only while stopped; the next save replaces it.
-        if (hasSnapshot) snapshot.delete()
-        hasSnapshot = false
+    private fun discardSnapshot() {
+        snapshot?.delete()
+        snapshot = null
     }
 
     private fun checkpoint() {
-        if (!hasSnapshot) return
+        val file = snapshot ?: return
         val captures = ArrayList<Bundle>()
-        var interruptedDispatch = false
+        var interruptedDispatch = queue.awaitingLocalSummary
         for (capture in queue.pending) {
             val stage = capture.stage
             when (stage) {
                 CaptureStage.Dispatching -> interruptedDispatch = true
                 CaptureStage.Creating -> Unit
-                is CaptureStage.ConfirmedWrite -> interruptedDispatch = interruptedDispatch || stage.remote
+                is CaptureStage.ConfirmedWrite -> interruptedDispatch = true
                 CaptureStage.Queued, is CaptureStage.Confirm -> {
                     val entry = Bundle().apply {
                         putParcelable("intent", capture.payload)
@@ -341,6 +377,13 @@ internal class ExternalCaptureWork(application: Application) : AndroidViewModel(
                         entry.putString("remoteSaveDir", stage.remoteSaveDir)
                         stage.localOptions?.let { entry.putBundle("localOptions", it.toSnapshot()) }
                         entry.putBoolean("retry", stage.retry)
+                        capture.draftEntry?.let { row ->
+                            entry.putBundle("draftEntry", Bundle().apply {
+                                putString("url", row.url)
+                                putString("fileName", row.fileName)
+                                putString("checksum", row.checksum)
+                            })
+                        }
                     }
                     captures.add(entry)
                 }
@@ -352,27 +395,27 @@ internal class ExternalCaptureWork(application: Application) : AndroidViewModel(
             parcel.writeBundle(Bundle().apply {
                 putParcelableArrayList("captures", captures)
                 putBoolean("interruptedDispatch", interruptedDispatch)
+                putBoolean("deliveryWarningPending", queue.deliveryWarningPending)
             })
             val bytes = parcel.marshall()
-            val output = snapshot.startWrite()
+            val output = file.startWrite()
             try {
                 output.write(bytes)
-                snapshot.finishWrite(output)
+                file.finishWrite(output)
             } catch (e: IOException) {
-                snapshot.failWrite(output)
+                file.failWrite(output)
                 throw e
             }
         } catch (e: IOException) {
             // A stale snapshot must not resurrect a capture that has since started a write.
-            snapshot.delete()
-            hasSnapshot = false
+            discardSnapshot()
             Log.w("FluxExternal", "Could not save capture snapshot", e)
         } finally {
             parcel.recycle()
         }
     }
 
-    override fun onCleared() = resumed()
+    override fun onCleared() = discardSnapshot()
 
     private fun snapshotFile(id: String) = AtomicFile(File(getApplication<Application>().cacheDir, "external-captures-$id"))
 

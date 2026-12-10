@@ -364,7 +364,8 @@ mod tests {
     use gpui_component::input::InputEvent;
 
     use super::super::{
-        CaptureQueueWakeup, DeviceEntry, DeviceKind, DispatchTarget, NewDownloadSubmit,
+        CaptureQueueWakeup, DeviceEntry, DeviceKind, DispatchTarget, NewDownloadContext,
+        NewDownloadSubmit,
     };
     use super::{NewDownloadView, ProbeInfo, ProbePlan, ProbeStatus, probe_plan, status_from};
     use crate::{
@@ -389,6 +390,7 @@ mod tests {
             file_size,
             referrer: String::new(),
             save_dir: String::new(),
+            save_dir_is_category: None,
             has_cookies: false,
             header_names: Vec::new(),
             suggested_target: None,
@@ -441,6 +443,14 @@ mod tests {
         submit: NewDownloadSubmit,
         check: impl FnOnce(&mut TestAppWindow<NewDownloadView>),
     ) {
+        with_download_context_submit(NewDownloadContext::default(), submit, check);
+    }
+
+    fn with_download_context_submit(
+        context: NewDownloadContext,
+        submit: NewDownloadSubmit,
+        check: impl FnOnce(&mut TestAppWindow<NewDownloadView>),
+    ) {
         let mut app = TestApp::new();
         let translator = app.update(|cx| {
             gpui_component::init(cx);
@@ -451,7 +461,7 @@ mod tests {
         let mut win = app.open_window(|window, cx| {
             NewDownloadView::new(
                 translator,
-                Default::default(),
+                context,
                 Arc::new(Offline),
                 submit,
                 |_| None,
@@ -659,6 +669,38 @@ mod tests {
     }
 
     #[test]
+    fn deleted_capture_does_not_anchor_the_next_draft_but_can_still_be_retried() {
+        with_download_view(|win| {
+            win.update(|view, window, cx| {
+                let mut first = capture(URL, "", 0);
+                first.suggested_target = Some("cloud:phone".into());
+                let mut next = capture("https://example.com/next.zip", "", 0);
+                next.transaction_id = "next".into();
+                next.suggested_target = Some("cloud:tablet".into());
+                let handed = std::collections::HashSet::from([first.transaction_id.clone()]);
+                let pending = [first.clone(), next];
+                view.add_captures(vec![first], window, cx);
+                assert!(view.fresh_captures(&pending, &handed, cx).is_empty());
+
+                view.urls
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                view.refresh_entries(window, cx);
+                view.retain_captures(&pending, window, cx);
+                let fresh = view.fresh_captures(&pending, &handed, cx);
+                assert_eq!(fresh.as_slice(), &pending[1..]);
+                view.add_captures(fresh, window, cx);
+                assert_eq!(view.target, DispatchTarget::Cloud("tablet".into()));
+
+                view.urls
+                    .update(cx, |input, cx| input.set_value(URL, window, cx));
+                view.refresh_entries(window, cx);
+                assert_eq!(view.target, DispatchTarget::Cloud("phone".into()));
+                assert_eq!(view.capture_for(URL).unwrap().transaction_id, "t");
+            });
+        });
+    }
+
+    #[test]
     fn deferred_rule_capture_submits_to_its_own_destination_after_manual_draft_is_cleared() {
         for offline in [false, true] {
             let submissions = Rc::new(RefCell::new(Vec::new()));
@@ -731,6 +773,205 @@ mod tests {
             assert_eq!(item.url, URL);
             assert_eq!(item.capture_id.as_deref(), Some("t"));
         }
+    }
+
+    #[test]
+    fn deferred_capture_on_this_device_does_not_inherit_the_previous_drafts_credentials() {
+        const MANUAL_URL: &str = "https://private.example.test/old.zip";
+        const CAPTURE_REFERRER: &str = "https://example.com/new-source";
+        with_download_context_submit(
+            NewDownloadContext {
+                save_dir: "/downloads".into(),
+                initial_urls: vec![MANUAL_URL.into()],
+                ..Default::default()
+            },
+            Rc::new(|_, _, _| {}),
+            |win| {
+                win.update(|view, window, cx| {
+                    for (field, value) in [
+                        (&view.http_user, "old-user"),
+                        (&view.http_password, "old-password"),
+                        (&view.referrer, MANUAL_URL),
+                        (&view.user_agent, "old-user-agent"),
+                    ] {
+                        field.update(cx, |input, cx| input.set_value(value, window, cx));
+                    }
+                    view.auth_autofill.dirty = true;
+                    view.save_site_auth = true;
+                    view.cookie
+                        .update(cx, |input, cx| input.set_value("session=old", window, cx));
+                    view.add_header_row(window, cx);
+                    let header = view.headers.last().unwrap();
+                    header
+                        .key
+                        .update(cx, |input, cx| input.set_value("Authorization", window, cx));
+                    header.value.update(cx, |input, cx| {
+                        input.set_value("Bearer old-token", window, cx)
+                    });
+
+                    let mut waiting = capture(URL, "captured.zip", 0);
+                    waiting.routing_error = Some("captureRoutingTargetUnavailable".into());
+                    waiting.referrer = CAPTURE_REFERRER.into();
+                    let pending = [waiting];
+                    let handed = Default::default();
+                    assert!(view.fresh_captures(&pending, &handed, cx).is_empty());
+                    view.urls
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    view.refresh_entries(window, cx);
+                    let fresh = view.fresh_captures(&pending, &handed, cx);
+                    view.add_captures(fresh, window, cx);
+                    view.set_target(DispatchTarget::Local, window, cx);
+                    view.submit(false, None, window, cx);
+
+                    let (request, transaction_id) = view.preview_request.as_ref().unwrap();
+                    assert_eq!(transaction_id.as_deref(), Some("t"));
+                    assert_eq!(request.url, URL);
+                    assert_eq!(request.referrer, CAPTURE_REFERRER);
+                    assert_eq!(request.cookies, "");
+                    assert_eq!(request.http_user, "");
+                    assert_eq!(request.http_password, "");
+                    assert_eq!(request.user_agent, "");
+                    assert!(!request.save_site_auth);
+                    assert!(request.headers.is_none());
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn remembered_no_category_keeps_explicit_capture_directories_but_not_category_prefills() {
+        const BASE: &str = "/downloads";
+        const CLASSIFIED: &str = "/classified";
+        for manual in [false, true] {
+            let submissions = Rc::new(RefCell::new(Vec::new()));
+            let output = Rc::clone(&submissions);
+            with_download_context_submit(
+                NewDownloadContext {
+                    save_dir: BASE.into(),
+                    initial_urls: manual
+                        .then(|| "https://example.com/manual.zip".to_owned())
+                        .into_iter()
+                        .collect(),
+                    initial_category_mode: Some("none".into()),
+                    category_route: Some(CategoryRouteDto {
+                        rules: vec![CategoryRuleDto {
+                            match_mode: "extension".into(),
+                            extensions: vec!["zip".into()],
+                            save_dir: CLASSIFIED.into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                Rc::new(move |submission, _, _| output.borrow_mut().push(submission)),
+                |win| {
+                    win.update(|view, window, cx| {
+                        let mut derived = capture(URL, "", 0);
+                        derived.save_dir = CLASSIFIED.into();
+                        derived.save_dir_is_category = Some(true);
+                        let mut explicit = capture("https://example.com/explicit.zip", "", 0);
+                        explicit.transaction_id = "explicit".into();
+                        explicit.save_dir = CLASSIFIED.into();
+                        explicit.save_dir_is_category = Some(false);
+                        let mut legacy = capture("https://example.com/legacy.zip", "", 0);
+                        legacy.transaction_id = "legacy".into();
+                        legacy.save_dir = CLASSIFIED.into();
+                        view.add_captures(vec![explicit, derived, legacy], window, cx);
+                        view.submit(false, None, window, cx);
+                    });
+                },
+            );
+            let submissions = submissions.borrow();
+            let [
+                NewDownloadSubmission::Tasks {
+                    common,
+                    captures,
+                    category_route,
+                    ..
+                },
+            ] = submissions.as_slice()
+            else {
+                panic!("expected one local capture submission");
+            };
+            assert_eq!(common.save_dir, BASE);
+            assert!(category_route.is_none());
+            assert_eq!(
+                captures
+                    .iter()
+                    .map(|capture| (
+                        capture.transaction_id.as_str(),
+                        capture.request.save_dir.as_str()
+                    ))
+                    .collect::<Vec<_>>(),
+                [("explicit", CLASSIFIED), ("t", BASE), ("legacy", BASE)],
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_capture_directory_does_not_disable_auto_for_manual_rows() {
+        const SHARED_CATEGORY: &str = "/zip";
+        let submissions = Rc::new(RefCell::new(Vec::new()));
+        let output = Rc::clone(&submissions);
+        with_download_context_submit(
+            NewDownloadContext {
+                save_dir: "/downloads".into(),
+                category_route: Some(CategoryRouteDto {
+                    rules: vec![
+                        CategoryRuleDto {
+                            match_mode: "extension".into(),
+                            extensions: vec!["zip".into()],
+                            save_dir: SHARED_CATEGORY.into(),
+                            ..Default::default()
+                        },
+                        CategoryRuleDto {
+                            match_mode: "extension".into(),
+                            extensions: vec!["bin".into()],
+                            save_dir: "/bin".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Rc::new(move |submission, _, _| output.borrow_mut().push(submission)),
+            |win| {
+                win.update(|view, window, cx| {
+                    let mut explicit = capture(URL, "", 0);
+                    explicit.save_dir = SHARED_CATEGORY.into();
+                    explicit.save_dir_is_category = Some(false);
+                    view.add_captures(vec![explicit], window, cx);
+                    view.append_urls(vec!["https://example.com/manual.bin".into()], window, cx);
+                    view.submit(false, None, window, cx);
+                });
+            },
+        );
+        let submissions = submissions.borrow();
+        let [
+            NewDownloadSubmission::Tasks {
+                captures,
+                items,
+                category_route: Some(route),
+                ..
+            },
+        ] = submissions.as_slice()
+        else {
+            panic!("expected automatic category routing for the manual row");
+        };
+        assert_eq!(captures[0].request.save_dir, SHARED_CATEGORY);
+        let [manual] = items.as_slice() else {
+            panic!("expected the manual row alongside the capture");
+        };
+        assert_eq!(
+            crate::model::save_dir_category::predict_save_dir(
+                route,
+                &manual.file_name,
+                &manual.url
+            ),
+            Some("/bin")
+        );
     }
 
     #[test]

@@ -28,6 +28,7 @@ export interface NewDownloadSession {
 
 export interface DialogsState {
   newDownload: NewDownloadSession | null
+  captureReoffers: ReadonlySet<string>
   queueManager: { queueId?: string; nonce: number } | null
   groupDetail: string | null
   rename: string | null
@@ -44,6 +45,7 @@ export interface DialogsState {
 
 let state: DialogsState = {
   newDownload: null,
+  captureReoffers: new Set(),
   queueManager: null,
   groupDetail: null,
   rename: null,
@@ -108,6 +110,22 @@ export function openNewDownload(options: NewDownloadOptions = {}): void {
 
 export function closeNewDownload(): void {
   publish({ newDownload: null })
+}
+
+/** A lost resolve reply isn't a decline. Only a fresh Agent offer can release the handoff. */
+export function awaitCaptureReoffer(id: string): void {
+  if (!state.captureReoffers.has(id)) {
+    publish({ captureReoffers: new Set([...state.captureReoffers, id]) })
+  }
+}
+
+export function releaseCaptureReoffers(ids: readonly string[]): void {
+  if (ids.length === 0) return
+  const waiting = new Set(state.captureReoffers)
+  for (const id of ids) {
+    if (waiting.delete(id)) capturesShown.delete(id)
+  }
+  publish({ captureReoffers: waiting })
 }
 
 export function openQueueManager(queueId?: string): void {

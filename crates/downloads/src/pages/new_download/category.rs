@@ -188,7 +188,35 @@ impl NewDownloadView {
             self.category_predicted.clone_from(&predicted);
             cx.notify();
         }
-        if self.category_mode != CategoryMode::Auto || self.category_dir_manually_edited {
+        if self.category_dir_manually_edited {
+            return;
+        }
+        if self.category_mode != CategoryMode::Auto {
+            if !self.category_mode_touched {
+                // A single capture can display its caller-supplied directory.
+                // In a mixed draft that directory applies to its own row only.
+                let dir = match self.entries.as_slice() {
+                    [entry] => self
+                        .capture_for(&entry.url)
+                        .and_then(|capture| self.capture_save_dir(capture)),
+                    _ => None,
+                }
+                .or_else(|| {
+                    category_mode_save_dir(
+                        &self.category_mode,
+                        &self.context.category_options,
+                        self.context.save_dir.trim(),
+                        None,
+                    )
+                });
+                if let Some(dir) = dir
+                    && self.save_dir.read(cx).value().as_ref() != dir
+                {
+                    let dir = dir.to_owned();
+                    self.set_save_dir_text(&dir, window, cx);
+                    self.category_written_dir = Some(dir);
+                }
+            }
             return;
         }
         let current = self.save_dir.read(cx).value().to_string();
@@ -214,18 +242,19 @@ impl NewDownloadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let offered = self.context.save_dir.trim().to_owned();
+        let offered = self.context.save_dir.trim();
         let predicted = (mode == CategoryMode::Auto)
             .then(|| self.predict_category_dir(cx))
             .flatten();
         let Some(target) = category_mode_save_dir(
             &mode,
             &self.context.category_options,
-            &offered,
+            offered,
             predicted.as_deref(),
         ) else {
             return;
         };
+        let target = target.to_owned();
         if mode == CategoryMode::Auto {
             self.category_predicted = predicted;
         }

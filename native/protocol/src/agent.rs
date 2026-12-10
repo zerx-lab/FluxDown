@@ -1436,9 +1436,12 @@ pub struct PendingCaptureDto {
     /// 来源页面。
     #[serde(default)]
     pub referrer: String,
-    /// 捕获方指定的保存目录（空 = 未指定）。
+    /// 捕获方指定的保存目录或确认表单的分类预填目录（空 = 未指定）。
     #[serde(default)]
     pub save_dir: String,
+    /// `save_dir` 是否仅为分类预填；旧 agent 不提供来源。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_dir_is_category: Option<bool>,
     /// 是否携带浏览器 Cookie。
     #[serde(default)]
     pub has_cookies: bool,
@@ -2287,6 +2290,7 @@ mod capture_dto_tests {
         assert_eq!(capture.transaction_id, "tx-2");
         assert_eq!(capture.file_size, 0);
         assert_eq!(capture.referrer, "");
+        assert!(capture.save_dir_is_category.is_none());
         assert!(!capture.has_cookies);
         assert!(!capture.has_authorization());
     }

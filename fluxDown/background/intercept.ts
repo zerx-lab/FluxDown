@@ -19,7 +19,7 @@
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { cancelBeforeFilenameResolution } from "@/utils/download-cancellation";
-import { browserOnlyReason, isBrowserOnlyScheme, isDownloadHistoryItem, isReplayableUrl } from "@/utils/download-source";
+import { isBrowserOnlyScheme, isDownloadHistoryItem, isReplayableUrl } from "@/utils/download-source";
 import type { ServiceWorkerScopes } from "@/utils/download-source";
 import {
   dispositionNeedsPageCharset,
@@ -36,7 +36,7 @@ import { linkCapture } from "./link-capture";
 import { notify, sleep } from "./notify";
 import type { DispatchTarget } from "@/utils/download-dispatch";
 import { canUseBrowserHandoff, isHandoffOwnedDownload, trackBrowserDownload } from "./browser-handoff";
-import { claimRequest, requestRecordCache } from "./request-cache";
+import { claimRequest, forgetRequestHeaders, requestRecordCache } from "./request-cache";
 import { isBodylessGet } from "./request-record";
 import type { CapturedGetRequest, RequestRecord } from "./request-record";
 import { canTakeOverDownload, fallbackAfterSendFailure, sendToFluxDown } from "./sender";
@@ -151,7 +151,7 @@ export function resolveResponseDispositionFilename(
   );
 }
 
-const downloadItemCache = new Map<number, Browser.downloads.DownloadItem>();
+const observedDownloads = new Map<string, Map<number, Browser.downloads.DownloadItem>>();
 // primary / fallback：该层已接管；released：主拦截已按完整信息放行，兜底层不再重判。
 // 投递失败也保留已取消下载的认领：浏览器回退会创建新 ID，另一层不能重新接管旧 ID。
 const handledDownloads = new Map<number, "primary" | "fallback" | "released">();
@@ -168,33 +168,88 @@ export function markPreempted(url: string): void {
   }, 30_000);
 }
 
-// Firefox 判为浏览器内合成的导航响应（SW 作用域内、无服务器 IP、非缓存）：URL → 过期时间。
-const syntheticResponses = new Map<string, number>();
-const SYNTHETIC_TTL_MS = 60_000;
-
-function markSynthetic(url: string): void {
-  syntheticResponses.set(url, Date.now() + SYNTHETIC_TTL_MS);
-  setTimeout(() => syntheticResponses.delete(url), SYNTHETIC_TTL_MS);
-}
-
-function claimReplayableDownloadRequest(
-  request: RequestRecord | null | undefined,
-  originalUrl: string,
+function matchDownloadRequest(
+  item: Browser.downloads.DownloadItem,
   url: string,
   scopes: ServiceWorkerScopes,
-): CapturedGetRequest | undefined {
-  if (!canTakeOverDownload(request)) return undefined;
-  const urls = [originalUrl, url];
-  // Only the matched final request proves network delivery for this download.
-  const reason = browserOnlyReason(urls, scopes, (candidate) => {
-    if ((syntheticResponses.get(candidate) ?? 0) > Date.now()) return "synthetic";
-    return candidate === url ? "network" : "none";
+): RequestRecord | undefined {
+  // DownloadItem does not expose a webRequest ID or its response source. In
+  // a known SW scope even a matching network response could be a separate
+  // fetch the worker discarded, so keep the original browser download.
+  if (scopes.covers(item.url) || scopes.covers(url) ||
+      (item.referrer && scopes.covers(item.referrer))) return undefined;
+  return requestRecordCache.matchDownload(item, url);
+}
+
+interface Takeover {
+  cancellations: Promise<boolean>[];
+  failed: boolean;
+}
+const takeovers = new WeakMap<RequestRecord, Takeover>();
+
+function trackCancellation(takeover: Takeover, cancel: () => Promise<boolean>): Promise<boolean> {
+  const cancellation = cancel().then((canceled) => {
+    if (!canceled) takeover.failed = true;
+    return canceled;
   });
-  if (reason) {
-    console.log("[FluxDown] leaving download to the browser:", reason, urls);
-    return undefined;
+  takeover.cancellations.push(cancellation);
+  return cancellation;
+}
+
+function enrollObservedSiblings(takeover: Takeover, request: CapturedGetRequest, ownerId: number, scopes: ServiceWorkerScopes): void {
+  // onCreated may have already started fallback timers for several items.
+  // Enroll siblings now: admission must not depend on which timer resumes first.
+  const siblings = observedDownloads.get(request.originalUrl);
+  if (!siblings) return;
+  for (const item of siblings.values()) {
+    if (item.id === ownerId || item.state === "interrupted") continue;
+    const url = (item as any).finalUrl || item.url;
+    if (matchDownloadRequest(item, url, scopes) !== request || linkCapture.owns(item)) continue;
+    if (item.state === "complete" || handledDownloads.has(item.id)) {
+      // The browser has completed or independently kept this copy. Let it
+      // finish rather than either replacing it or also creating an app task.
+      takeover.failed = true;
+      return;
+    }
+    handledDownloads.set(item.id, "fallback");
+    // Enroll synchronously but let the owner queue its cancellation before
+    // touching siblings, so Chrome's filename decision can be released.
+    void trackCancellation(takeover, async () => {
+      await Promise.resolve();
+      const canceled = !takeover.failed && await cancelFallbackDownload(item);
+      if (!canceled) handledDownloads.set(item.id, "released");
+      return canceled;
+    });
   }
-  return claimRequest(request) ? request : undefined;
+}
+
+/**
+ * Retain the response match after claiming it so any other item from this
+ * request is also canceled. Only the first item may send or recover the
+ * app task, and not while a known sibling can still finish in the browser.
+ */
+async function cancelForTakeover(
+  request: CapturedGetRequest,
+  downloadId: number,
+  scopes: ServiceWorkerScopes,
+  cancel: () => Promise<boolean>,
+): Promise<Takeover | "canceled" | "released"> {
+  const previous = takeovers.get(request);
+  if (previous?.failed) return "released";
+  const takeover = previous ?? { cancellations: [], failed: false };
+  if (!previous) {
+    takeovers.set(request, takeover);
+    enrollObservedSiblings(takeover, request, downloadId, scopes);
+    if (takeover.failed) return "released";
+    forgetRequestHeaders(request);
+  }
+  if (!(await trackCancellation(takeover, cancel))) return "released";
+  return previous ? "canceled" : takeover;
+}
+
+async function readyToSend(takeover: Takeover): Promise<boolean> {
+  for (const pending of takeover.cancellations) await pending;
+  return !takeover.failed;
 }
 
 /** The browser already has the response stream; never cancel and resubmit it. */
@@ -446,14 +501,12 @@ async function handleResponseCacheHit(
   // responseDownloadCache 中对应 URL 的条目都会被清理，防止再次下载同 URL 命中旧缓存
   try {
     await executeFallbackIntercept(
-      downloadId,
-      url,
+      originalItem,
       fallbackAUrl,
       originalItem.referrer,
       itemInfo,
       scopes,
       settings,
-      originalItem.state,
     );
   } finally {
     if (responseDownloadCache.get(rc.url) === rc) responseDownloadCache.delete(rc.url);
@@ -516,14 +569,12 @@ async function handleDownloadMetaHit(
   if (handledDownloads.has(downloadId)) return;
 
   await executeFallbackIntercept(
-    downloadId,
-    url,
+    freshItem,
     fallbackDownloadUrl,
     freshItem.referrer || originalItem.referrer,
     itemInfo,
     scopes,
     settings,
-    freshItem.state,
   );
 }
 
@@ -536,47 +587,37 @@ async function handleDownloadMetaHit(
  * 若发送失败，通过 fallbackToBrowserDownload 重新发起浏览器下载。
  */
 async function executeFallbackIntercept(
-  downloadId: number,
-  originalUrl: string,
+  item: Browser.downloads.DownloadItem,
   url: string,
   referrer: string | undefined,
   itemInfo: DownloadItemInfo,
   scopes: ServiceWorkerScopes,
   settings: FluxDownSettings,
-  state: Browser.downloads.DownloadItem["state"],
 ) {
+  const { id: downloadId, state } = item;
   if (state === "interrupted") return;
-  const request = requestRecordCache.getForDownload(url);
+  const request = matchDownloadRequest(item, url, scopes);
   const method = claimBrowserManagedMethod(request);
   if (method) {
     handledDownloads.set(downloadId, "released");
     trackBrowserManagedDownload(settings, downloadId, url, itemInfo, method);
     return;
   }
-  if (state === "complete") return;
 
-  const capturedRequest = claimReplayableDownloadRequest(request, originalUrl, url, scopes);
-  if (!capturedRequest) {
+  if (!canTakeOverDownload(request) || (state === "complete" && !takeovers.has(request))) {
     handledDownloads.set(downloadId, "released");
     return;
   }
-  // 标记为 fallback 已处理，阻止其他层重复拦截
   handledDownloads.set(downloadId, "fallback");
+  const cancellation = await cancelForTakeover(request, downloadId, scopes, () => cancelFallbackDownload(item));
+  if (cancellation === "released") handledDownloads.set(downloadId, "released");
+  if (typeof cancellation === "string" || !(await readyToSend(cancellation))) return;
 
   const cleanFilename = extractCleanFilename(
     itemInfo.filename,
     url,
     itemInfo.mime,
   );
-
-  try {
-    await browser.downloads.cancel(downloadId);
-  } catch (e) {
-    logWarn("[FluxDown] executeFallbackIntercept: cancel failed:", e);
-    handledDownloads.set(downloadId, "released");
-    return;
-  }
-  void eraseWhenSettled(downloadId);
 
   // The shared send handles browser recovery for automatically intercepted downloads.
   try {
@@ -586,7 +627,7 @@ async function executeFallbackIntercept(
       filename: cleanFilename,
       fileSize: itemInfo.fileSize,
       mimeType: itemInfo.mime,
-      capturedRequest,
+      capturedRequest: request,
       origin: "intercept",
       downloadId,
     });
@@ -597,6 +638,21 @@ async function executeFallbackIntercept(
     );
     notify(t("notify.sendFailed"), url);
   }
+}
+
+async function cancelFallbackDownload(item: Browser.downloads.DownloadItem): Promise<boolean> {
+  if (item.state !== "in_progress") return false;
+  try {
+    await browser.downloads.cancel(item.id);
+  } catch (e) {
+    logWarn("[FluxDown] executeFallbackIntercept: cancel failed:", e);
+    return false;
+  }
+  // Some browsers resolve cancel without error when the item just completed.
+  const state = await browser.downloads.search({ id: item.id }).then(([found]) => found?.state, () => undefined);
+  if (state === "complete") return false;
+  void eraseWhenSettled(item.id);
+  return true;
 }
 
 // === 第二层：onDeterminingFilename（主拦截） ===
@@ -655,7 +711,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     itemInfo: DownloadItemInfo;
     referrer: string | undefined;
   } => {
-    const cached = downloadItemCache.get(downloadItem.id);
+    const cached = observedDownloads.get(url)?.get(downloadItem.id);
     const mime = downloadItem.mime || cached?.mime || undefined;
     const fileSize =
       (downloadItem.fileSize > 0 ? downloadItem.fileSize : undefined) ??
@@ -684,23 +740,25 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     itemInfo: DownloadItemInfo,
     referrer: string | undefined,
     capturedRequest: CapturedGetRequest | undefined,
-    manual?: { channel?: DispatchTarget },
+    options: { scopes?: ServiceWorkerScopes; channel?: DispatchTarget },
   ) => {
+    const { scopes, channel } = options;
+    const manual = scopes === undefined;
     let cancellationSucceeded = false;
-    let cleanFilename: string | undefined;
+    let takeover: Takeover | undefined;
     try {
       // Chrome only settles downloads.cancel after this listener advances. The
       // helper requests cancel first, then releases suggest immediately.
-      cancellationSucceeded = await cancelBeforeResolvingFilename();
-      if (!cancellationSucceeded) {
-        // Browser cancellation did not happen: retain its native download and
-        // do not also create a FluxDown capture window.
-        console.debug(
-          "[FluxDown] onDeterminingFilename: cancellation did not complete; leaving browser download intact:",
-          downloadItem.id,
-        );
+      if (scopes && capturedRequest) {
+        const cancellation = await cancelForTakeover(capturedRequest, downloadItem.id, scopes, () =>
+          downloadItem.state === "in_progress" ? cancelBeforeResolvingFilename() : Promise.resolve(false));
+        if (cancellation === "released") releaseToBrowser();
+        if (typeof cancellation === "string") return;
+        takeover = cancellation;
+      } else if (!(await cancelBeforeResolvingFilename())) {
         return;
       }
+      cancellationSucceeded = true;
 
       const cachedResponse =
         [downloadUrl, url]
@@ -709,12 +767,13 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       const dispositionFilename = cachedResponse
         ? await resolveResponseDispositionFilename(cachedResponse)
         : "";
-      cleanFilename = resolveDownloadFilename(
+      const cleanFilename = resolveDownloadFilename(
         dispositionFilename,
         itemInfo.filename,
         downloadUrl,
         itemInfo.mime,
       );
+      if (takeover && !(await readyToSend(takeover))) return;
       const result = await sendToFluxDown({
         url: downloadUrl,
         referrer,
@@ -725,7 +784,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         capturedRequest,
         origin: manual ? undefined : "intercept",
         downloadId: downloadItem.id,
-        channel: manual?.channel,
+        channel,
       });
       if (manual && !result.success && !result.deliveryUncertain) {
         await fallbackAfterSendFailure(result).catch(
@@ -755,20 +814,19 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     scopes: ServiceWorkerScopes,
     settings: FluxDownSettings,
   ) => {
-    const request = requestRecordCache.getForDownload(downloadUrl);
+    const request = matchDownloadRequest(downloadItem, downloadUrl, scopes);
     const method = claimBrowserManagedMethod(request);
     if (method) {
       releaseToBrowser();
       trackBrowserManagedDownload(settings, downloadItem.id, downloadUrl, itemInfo, method);
       return;
     }
-    const capturedRequest = claimReplayableDownloadRequest(request, url, downloadUrl, scopes);
-    if (!capturedRequest) {
+    if (!canTakeOverDownload(request)) {
       // Taking over would lose required request context; keep the actual download.
       releaseToBrowser();
       return;
     }
-    await interceptAfterCancellation(itemInfo, referrer, capturedRequest);
+    await interceptAfterCancellation(itemInfo, referrer, request, { scopes });
   };
 
   const resolveWithLoadedSettings = async () => {
@@ -808,8 +866,6 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         error,
       );
       if (!filenameResolved) handBackToFallback();
-    } finally {
-      downloadItemCache.delete(downloadItem.id);
     }
   };
 
@@ -833,7 +889,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     const isPage = mime.startsWith("text/html") || mime.startsWith("application/xhtml+xml");
     const linkClaim = linkCapture.claim(downloadItem, !isPage);
     if (linkClaim?.kind !== "claimed") {
-      void cancelBeforeResolvingFilename().finally(() => downloadItemCache.delete(downloadItem.id));
+      void cancelBeforeResolvingFilename();
       return true;
     }
     console.log("[FluxDown] Intercepting context-menu link capture:", {
@@ -844,11 +900,11 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       fileSize: itemInfo.fileSize,
     });
     // The menu's browser probe is a GET, not a cached navigation transaction.
-    const probe = requestRecordCache.getForDownload(downloadUrl);
+    const probe = requestRecordCache.matchDownload(downloadItem, downloadUrl);
     const captured = isBodylessGet(probe) && claimRequest(probe) ? probe : undefined;
     void interceptAfterCancellation(itemInfo, linkClaim.request.referrer || undefined, captured, {
       channel: linkClaim.request.channel,
-    }).finally(() => downloadItemCache.delete(downloadItem.id));
+    });
     return true;
   }
 
@@ -875,6 +931,19 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     return;
   }
 
+  const cachedScopes = peekServiceWorkerScopes();
+  const matchingRequest = cachedScopes && matchDownloadRequest(downloadItem, downloadUrl, cachedScopes);
+  if (cachedScopes && matchingRequest && isBodylessGet(matchingRequest) && takeovers.has(matchingRequest)) {
+    // An existing takeover owns this response even if the duplicate item's
+    // incomplete metadata would no longer pass the ordinary capture filters.
+    handledDownloads.set(downloadItem.id, "primary");
+    void cancelForTakeover(matchingRequest, downloadItem.id, cachedScopes, () => downloadItem.state === "in_progress"
+      ? cancelBeforeResolvingFilename() : Promise.resolve(false)).then((cancellation) => {
+      if (cancellation === "released") releaseToBrowser();
+    });
+    return true;
+  }
+
   // One-time transit URLs must first execute their page script. Direct URLs and
   // all ordinary redirects take the generic cancellation path below.
   const preemptEntry = preemptedUrls.get(url);
@@ -899,7 +968,6 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
 
   const cachedSettings = peekCachedSettings();
   const cachedProfiles = peekCachedProfiles();
-  const cachedScopes = peekServiceWorkerScopes();
   if (cachedSettings !== null && cachedProfiles !== null && cachedScopes !== null) {
     if (
       !cachedSettings.enabled ||
@@ -907,7 +975,6 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       isAppKnownDown()
     ) {
       releaseToBrowser();
-      downloadItemCache.delete(downloadItem.id);
       return;
     }
 
@@ -921,9 +988,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         fileSize: itemInfo.fileSize,
         mode: cachedSettings.interceptMode,
       });
-      void interceptAutomatically(itemInfo, referrer, cachedScopes, cachedSettings).finally(() => {
-        downloadItemCache.delete(downloadItem.id);
-      });
+      void interceptAutomatically(itemInfo, referrer, cachedScopes, cachedSettings);
       return true;
     }
 
@@ -931,7 +996,6 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     // Otherwise wait for the same metadata/settings path used during cold start.
     if (itemInfo.mime || itemInfo.filename) {
       releaseToBrowser();
-      downloadItemCache.delete(downloadItem.id);
       return;
     }
   }
@@ -1126,15 +1190,13 @@ const onDownloadHeadersBlocking = (
     pageUrl: getTabPageUrl(details.tabId) || undefined,
   };
   if (!shouldIntercept(itemInfo, settings, profiles)) return undefined;
-  // SW 作用域内的响应既无服务器 IP 又非缓存：由页面 SW 在浏览器内合成，引擎无法重放。
-  // 记下判定，兜底层看到同一 URL 的下载项时同样放行。
-  if (scopes.covers(details.url) && !details.ip && !details.fromCache) {
-    markSynthetic(details.url);
-    console.log("[FluxDown] Firefox blocking: service-worker response, leaving to browser:", details.url);
-    return undefined;
-  }
   const capturedRequest = requestRecordCache.getForRequest(details.url, details.requestId);
-  if (!canTakeOverDownload(capturedRequest) || !claimRequest(capturedRequest)) return undefined;
+  if (!canTakeOverDownload(capturedRequest)) return undefined;
+  // Only a source-level listener can identify the exact response in a SW
+  // scope. With no server IP it may still be synthetic, even if cached.
+  if ((scopes.covers(details.url) || scopes.covers(capturedRequest.originalUrl) ||
+      (referrer && scopes.covers(referrer))) && !details.ip) return undefined;
+  if (!claimRequest(capturedRequest)) return undefined;
 
   // 命中：同步取消该请求（浏览器不创建下载项），异步发送到 FluxDown
   console.log("[FluxDown] Firefox blocking intercept (cancel at source):", {
@@ -1217,8 +1279,28 @@ const handleDownloadCreated = (downloadItem: Browser.downloads.DownloadItem): vo
     return;
   }
 
-  // 缓存 downloadItem 信息，onDeterminingFilename 会用到
-  downloadItemCache.set(downloadId, downloadItem);
+  setTimeout(() => {
+    const items = observedDownloads.get(url);
+    if (items?.delete(downloadId) && items.size === 0) observedDownloads.delete(url);
+    handledDownloads.delete(downloadId);
+  }, 30_000);
+
+  // Do not wait for the fallback timer when another item already owns this
+  // response. A small duplicate could finish before the timer fires.
+  const scopes = peekServiceWorkerScopes();
+  const linkOwned = linkCapture.owns(downloadItem);
+  const request = scopes && !linkOwned && matchDownloadRequest(downloadItem, finalUrl, scopes);
+  if (scopes && !handledDownloads.has(downloadId) && request && isBodylessGet(request) && takeovers.has(request)) {
+    handledDownloads.set(downloadId, "fallback");
+    void cancelForTakeover(request, downloadId, scopes, () => cancelFallbackDownload(downloadItem)).then((cancellation) => {
+      if (cancellation === "released") handledDownloads.set(downloadId, "released");
+    });
+    return;
+  }
+
+  let observed = observedDownloads.get(url);
+  if (!observed) observedDownloads.set(url, observed = new Map());
+  observed.set(downloadId, downloadItem);
 
   // 启动兜底计时器
   // 给 onDeterminingFilename 一个处理窗口，超时后由 onCreated 兜底
@@ -1231,7 +1313,7 @@ const handleDownloadCreated = (downloadItem: Browser.downloads.DownloadItem): vo
   // 字段被填充（说明浏览器已解析完响应头），就可以做出更准确的判断。
   //
   // R6-8 修复：加 .catch() 防止内部未捕获异常成为 unhandled rejection 噪音
-  if (linkCapture.owns(downloadItem)) {
+  if (linkOwned) {
     // 右键链接事务只由 onDeterminingFilename 认领；响应前已中断的交还直接发送。
     if (downloadItem.state === "interrupted") linkCapture.interrupted(downloadItem);
   } else {
@@ -1242,12 +1324,6 @@ const handleDownloadCreated = (downloadItem: Browser.downloads.DownloadItem): vo
       );
     });
   }
-
-  // 30 秒后全面清理
-  setTimeout(() => {
-    downloadItemCache.delete(downloadId);
-    handledDownloads.delete(downloadId);
-  }, 30_000);
 };
 
 // #527/#609/#199/#293：拦截关闭后必须真正 removeListener，把事件让给其他扩展

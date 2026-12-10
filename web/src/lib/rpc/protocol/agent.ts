@@ -703,6 +703,8 @@ export interface PendingCaptureDto {
   referrer: string;
   /** 空 = 未指定。 */
   saveDir: string;
+  /** Whether saveDir is a category suggestion rather than a supplied directory. */
+  saveDirIsCategory?: boolean;
   hasCookies: boolean;
   /** 携带的请求头名（不含值）。 */
   headerNames: string[];

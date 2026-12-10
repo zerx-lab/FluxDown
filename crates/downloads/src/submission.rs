@@ -798,7 +798,7 @@ impl Run {
         } else if remote
             && let Err(error) = &result
             && (error.reason == Some(ErrorReason::DispatchDeliveryUncertain)
-                || (error.reason.is_none() && error.is_ambiguous_legacy_dispatch_failure()))
+                || error.is_ambiguous_legacy_dispatch_failure())
         {
             self.delivery_uncertain = true;
         }
@@ -1304,20 +1304,35 @@ mod tests {
         let catalog = I18nCatalog::load_embedded()?;
         let translator = catalog.translator("en");
         let uncertain_notice = translator.text("captureRoutingDeliveryUncertain");
-        for (target, reason, uncertain) in [
+        for (target, code, reason, uncertain) in [
             (
                 DispatchTarget::Cloud("dev-b".to_owned()),
+                ApplicationErrorCode::Unavailable,
                 ErrorReason::DispatchDeliveryUncertain,
                 true,
             ),
             (
                 DispatchTarget::Paired("peer".to_owned()),
+                ApplicationErrorCode::Unavailable,
                 ErrorReason::DispatchDeliveryUncertain,
                 true,
             ),
             (
                 DispatchTarget::Cloud("dev-b".to_owned()),
+                ApplicationErrorCode::Unavailable,
                 ErrorReason::DispatchNotDelivered,
+                false,
+            ),
+            (
+                DispatchTarget::Paired("peer".to_owned()),
+                ApplicationErrorCode::Unavailable,
+                ErrorReason::PeerOffline,
+                true,
+            ),
+            (
+                DispatchTarget::Paired("peer".to_owned()),
+                ApplicationErrorCode::Conflict,
+                ErrorReason::PeerOffline,
                 false,
             ),
         ] {
@@ -1328,8 +1343,7 @@ mod tests {
                         match command {
                             DownloadsCommand::RemoteDispatch(_)
                             | DownloadsCommand::LinkDispatch(_) => {
-                                Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
-                                    .with_reason(reason))
+                                Err(RpcErrorData::new(code, false).with_reason(reason))
                             }
                             _ => Ok(DownloadsResult::Unit),
                         }

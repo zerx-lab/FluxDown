@@ -198,7 +198,7 @@ pub(crate) fn install(cx: &mut App) {
     cx.set_global(state);
     fluxdown_ui_plugin_ui::set_navigator(cx, Rc::new(navigate_for_plugin));
     cx.subscribe(&session, |_, signal, cx| match signal {
-        SessionSignal::Snapshot(snapshot) => {
+        SessionSignal::Snapshot(snapshot, _) => {
             if let Some(body) = agent_body(snapshot) {
                 plugins_updated(&body.daemon.plugins, cx);
             }

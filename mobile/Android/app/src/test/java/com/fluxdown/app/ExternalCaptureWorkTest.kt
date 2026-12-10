@@ -29,11 +29,14 @@ class ExternalCaptureWorkTest {
         }
         oldActivity.cancelAndJoin()
 
-        assertTrue(queue.removeInterruptedWrites())
+        queue.removeInterruptedWrites()
+        assertTrue(queue.deliveryWarningPending)
         assertEquals(listOf(duplicate, following), queue.pending)
         assertEquals(CaptureStage.Queued, duplicate.stage)
         assertEquals("secondHost", duplicate.sourceHostId)
-        assertFalse(queue.removeInterruptedWrites())
+        queue.showDeliveryWarning {}
+        queue.removeInterruptedWrites()
+        assertFalse(queue.deliveryWarningPending)
     }
 
     @Test fun recreationKeepsDefiniteFailureAsConfirmationButNeverReplaysSuccessOrUncertainty() = runBlocking {
@@ -44,12 +47,35 @@ class ExternalCaptureWorkTest {
         for (capture in listOf(delivered, uncertain, rejected)) queue.add(capture)
         val confirmation = CaptureStage.Confirm("link:peer", "link:peer", null, false)
 
-        assertFalse(queue.dispatchSilently(delivered, { DispatchSummary(1, 0, null, emptyList()) }) { error("delivered") })
-        assertTrue(queue.dispatchSilently(uncertain, { DispatchSummary(0, 0, null, emptyList(), uncertain = 1) }) { error("uncertain") })
+        queue.dispatchSilently(delivered, { DispatchSummary(1, 0, null, emptyList()) }) { error("delivered") }
+        assertFalse(queue.deliveryWarningPending)
+        queue.dispatchSilently(uncertain, { DispatchSummary(0, 0, null, emptyList(), uncertain = 1) }) { error("uncertain") }
         val error = HostException(HostErrorCode.Unavailable, reason = "dispatchNotDelivered")
-        assertFalse(queue.dispatchSilently(rejected, { DispatchSummary(0, 1, error, listOf(UrlEntry(rejected.payload))) }) { confirmation })
-        assertFalse(queue.removeInterruptedWrites())
+        queue.dispatchSilently(rejected, { DispatchSummary(0, 1, error, listOf(UrlEntry(rejected.payload))) }) { confirmation }
+        queue.removeInterruptedWrites()
+        assertTrue(queue.deliveryWarningPending)
         assertEquals(listOf(rejected), queue.pending)
         assertEquals(confirmation.copy(retry = true), rejected.stage)
+    }
+
+    @Test fun consecutiveUncertaintiesRemainObservableAcrossAcknowledgement() {
+        val queue = ExternalCaptureQueue<String>()
+        val first = ExternalCapture("first", "source")
+        val second = ExternalCapture("second", "source")
+        queue.add(first)
+        queue.add(second)
+        queue.finish(first, deliveryUncertain = true)
+        val firstWarning = checkNotNull(queue.pendingDeliveryWarning)
+
+        var displayed = 0
+        queue.showDeliveryWarning {
+            displayed++
+            queue.finish(second, deliveryUncertain = true)
+        }
+        assertTrue(checkNotNull(queue.pendingDeliveryWarning) > firstWarning)
+        queue.showDeliveryWarning { displayed++ }
+        assertEquals(2, displayed)
+        assertFalse(queue.deliveryWarningPending)
+        assertTrue(queue.pending.isEmpty())
     }
 }

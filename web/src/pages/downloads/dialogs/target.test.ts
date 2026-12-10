@@ -7,6 +7,7 @@ import {
   captureAllowsRemote,
   captureGroup,
   checkRemoteSaveDir,
+  confirmedCaptureReoffers,
   dispatchRoute,
   dispatchSequentially,
   findUnavailableCapture,
@@ -199,12 +200,30 @@ test('removing a stale row releases its URL and its routing group', () => {
   expect(inferCaptureTarget(undefined, after.fresh, [sameUrl, differentUrl])).toBe('cloud:other')
 })
 
+test('lost replies reoffer only the same IDs that the Agent currently offers', () => {
+  const unconfirmed = capture({ transactionId: 'original' })
+  const unrelated = capture({ transactionId: 'replacement' })
+  const waiting = new Set([unconfirmed.transactionId])
+  expect(confirmedCaptureReoffers(waiting, [unconfirmed], [])).toEqual([])
+  expect(confirmedCaptureReoffers(waiting, [unconfirmed], [unrelated])).toEqual([])
+  expect(confirmedCaptureReoffers(waiting, [], [unconfirmed])).toEqual([])
+  expect(confirmedCaptureReoffers(waiting, [unconfirmed, unrelated], [unconfirmed, unrelated]))
+    .toEqual(['original'])
+})
+
 test('a local capture batch uses the form directory only when missing or overridden', () => {
   const captures = [capture({ saveDir: '/first' }), capture({ saveDir: '/second' }), capture({ saveDir: '' }), capture({ saveDir: '  ' })]
   const fallback = '/remembered'
   expect(captures.map((item) => localCaptureSaveDir(item, fallback, undefined))).toEqual(['/first', '/second', fallback, fallback])
   expect(captures.map((item) => localCaptureSaveDir(item, fallback, '/chosen'))).toEqual(['/chosen', '/chosen', '/chosen', '/chosen'])
   expect(localCaptureSaveDir(captures[0]!, fallback, '')).toBe('')
+})
+
+test('a remembered mode ignores a category prefill but preserves the same explicit path', () => {
+  const category = capture({ saveDir: '/category', saveDirIsCategory: true })
+  const explicit = { ...category, saveDirIsCategory: false }
+  expect(localCaptureSaveDir(category, '/remembered', undefined, false)).toBe('/remembered')
+  expect(localCaptureSaveDir(explicit, '/remembered', undefined, false)).toBe('/category')
 })
 
 describe('远端保存目录校验', () => {

@@ -214,6 +214,7 @@ pub struct ShellState {
     tray_visible: AtomicBool,
     /// Shared by hidden capture work; automatic maintenance takes exclusive ownership.
     capture_activity: Mutex<CaptureActivity>,
+    capture_resumed: Notify,
     /// 为待确认交互 / 下载提示窗口拉起的桌面进程及待交付意图；回收线程在进程退出时更新。
     launches: Arc<Mutex<UiLaunches>>,
     /// 托盘「显示窗口」的单飞拉起；双击 / 成批点击只拉起一个桌面进程。
@@ -231,7 +232,15 @@ pub struct ShellState {
 #[derive(Default)]
 struct CaptureActivity {
     batches: usize,
-    reserved: bool,
+    admission: CaptureAdmission,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum CaptureAdmission {
+    #[default]
+    Open,
+    Reserved,
+    Closed,
 }
 
 pub(crate) struct CaptureWork(Arc<ShellState>);
@@ -248,16 +257,27 @@ pub(crate) struct CaptureIdle<'a> {
 }
 
 impl CaptureIdle<'_> {
-    /// Keep admission closed through the rest of the process lifetime.
-    pub(crate) fn stop_admitting(mut self) {
-        self.committed = true;
+    /// Commit shutdown only if no capture arrived during the final idle checks.
+    pub(crate) fn stop_admitting(mut self) -> bool {
+        self.committed = {
+            let mut activity = self.shell.capture_activity();
+            if activity.batches == 0 {
+                activity.admission = CaptureAdmission::Closed;
+                true
+            } else {
+                false
+            }
+        };
+        self.committed
     }
 }
 
 impl Drop for CaptureIdle<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            self.shell.capture_activity().reserved = false;
+            let mut activity = self.shell.capture_activity();
+            activity.admission = CaptureAdmission::Open;
+            self.shell.capture_resumed.notify_waiters();
         }
     }
 }
@@ -277,6 +297,7 @@ impl ShellState {
             resident: AtomicBool::new(status.resident),
             tray_visible: AtomicBool::new(status.tray_available && status.resident),
             capture_activity: Mutex::default(),
+            capture_resumed: Notify::new(),
             launches: Arc::new(Mutex::new(UiLaunches::default())),
             show_window: Arc::new(Mutex::new(ShowWindowGuard::default())),
             selection_subscribed: tokio::sync::Mutex::new(false),
@@ -303,26 +324,35 @@ impl ShellState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn hold_capture_work(self: &Arc<Self>) -> Option<CaptureWork> {
-        let mut activity = self.capture_activity();
-        if activity.reserved {
-            return None;
+    pub(crate) async fn hold_capture_work(self: &Arc<Self>) -> Option<CaptureWork> {
+        let (work, resume) = {
+            let mut activity = self.capture_activity();
+            if activity.admission == CaptureAdmission::Closed {
+                return None;
+            }
+            // Count the waiter before unlocking so a restart cannot overtake it.
+            activity.batches += 1;
+            let resume = (activity.admission == CaptureAdmission::Reserved)
+                .then(|| self.capture_resumed.notified());
+            (CaptureWork(Arc::clone(self)), resume)
+        };
+        if let Some(resume) = resume {
+            resume.await;
         }
-        activity.batches += 1;
-        Some(CaptureWork(Arc::clone(self)))
+        Some(work)
     }
 
     pub(crate) fn capture_work_idle(&self) -> bool {
         let activity = self.capture_activity();
-        activity.batches == 0 && !activity.reserved
+        activity.batches == 0 && activity.admission == CaptureAdmission::Open
     }
 
     pub(crate) fn claim_capture_idle(&self) -> Option<CaptureIdle<'_>> {
         let mut activity = self.capture_activity();
-        if activity.batches != 0 || activity.reserved {
+        if activity.batches != 0 || activity.admission != CaptureAdmission::Open {
             return None;
         }
-        activity.reserved = true;
+        activity.admission = CaptureAdmission::Reserved;
         Some(CaptureIdle {
             shell: self,
             committed: false,
@@ -675,8 +705,8 @@ pub async fn run_controller(
                 if should_idle_exit(&state, &events, &mut idle_since, Instant::now())
                     && let Some(idle) = state.claim_capture_idle()
                     && events.inspect(snapshot_is_idle)
+                    && idle.stop_admitting()
                 {
-                    idle.stop_admitting();
                     tracing::info!("no UI and no pending work outside tray residency: quitting");
                     lifecycle.request_quit();
                 }
@@ -1147,7 +1177,7 @@ mod tests {
             &mut idle_since,
             reconnect
         ));
-        let work = state.hold_capture_work().expect("capture admission");
+        let work = state.hold_capture_work().await.expect("capture admission");
         assert!(!should_idle_exit(
             &state,
             &events,
@@ -1169,6 +1199,35 @@ mod tests {
             &mut idle_since,
             reconnect + IDLE_EXIT_GRACE
         ));
+    }
+
+    #[tokio::test]
+    async fn a_capture_arriving_during_reservation_prevents_shutdown() {
+        let state = ShellState::new(
+            TrayAvailability::Unavailable(TrayUnavailableReason::NoHost),
+            Arc::new(DaemonClient::disconnected()),
+            AgentEventHub::new(AgentSnapshot::default()),
+        );
+        let idle = state.claim_capture_idle().expect("idle reservation");
+        let capture = state.hold_capture_work();
+        tokio::pin!(capture);
+        assert!(futures_util::poll!(&mut capture).is_pending());
+        assert!(!idle.stop_admitting(), "shutdown must yield to the capture");
+        assert!(
+            state.claim_capture_idle().is_none(),
+            "cannot overtake the waiter"
+        );
+        let std::task::Poll::Ready(Some(work)) = futures_util::poll!(&mut capture) else {
+            panic!("capture must resume without being resubmitted");
+        };
+        drop(work);
+        assert!(
+            state
+                .claim_capture_idle()
+                .expect("idle again")
+                .stop_admitting()
+        );
+        assert!(state.hold_capture_work().await.is_none());
     }
 
     #[tokio::test]

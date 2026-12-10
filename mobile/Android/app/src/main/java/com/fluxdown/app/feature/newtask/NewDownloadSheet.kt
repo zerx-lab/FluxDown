@@ -137,13 +137,14 @@ internal data class NewDownloadCompletion(val write: NewDownloadWrite, val canRe
 /** Retained only for external confirmations; RPC completion never calls an Activity's sheet callbacks. */
 internal class NewDownloadDraft(
     private val seed: SheetRoute.NewDownload? = null,
+    private val restoredEntry: UrlEntry? = null,
     private val onWriteStarted: ((
         entries: List<UrlEntry>, targetId: String?, destinationConfirmed: Boolean, remoteSaveDir: String?,
         localRequests: List<CreateTaskRequest>,
     ) -> Unit)? = null,
     val onLocalChunkStarted: ((List<ImportItem>) -> Unit)? = null,
     val onLocalChunkFinished: ((List<ImportItem>, Set<String>) -> Unit)? = null,
-    private val onLocalWriteFinished: ((Set<String>) -> Unit)? = null,
+    private val onLocalWriteFinished: ((Set<String>, Boolean) -> Unit)? = null,
     val onDispatchAttempt: ((UrlEntry, DispatchAttempt) -> Unit)? = null,
 ) {
     var initialized by mutableStateOf<Pair<String, NewDownloadState>?>(null)
@@ -160,6 +161,7 @@ internal class NewDownloadDraft(
             first.prefill, state, first.external, first.targetId, requiresTargetChoice = first.requiresTargetChoice,
             destinationConfirmed = first.destinationConfirmed,
         )
+        restoredEntry?.takeIf { it.url == first.external?.url }?.let(form::restoreEntry)
         first.remoteSaveDir?.let { form.remoteSaveDir = it }
         first.localOptions?.let(form::restoreLocalOptions)
         pending.forEach { form.append(it) }
@@ -199,10 +201,10 @@ internal class NewDownloadDraft(
         val form = checkNotNull(initialized).second
         if (form.submitting) return
         form.submitting = true
-        val submittedEntries = if (retainsWrites) form.entries else emptyList()
+        val submittedEntries = if (retainsWrites) form.checkpointEntries(local = target == null) else emptyList()
         onWriteStarted?.let { started ->
             started(
-                form.checkpointEntries(local = target == null), form.confirmSubmissionTarget(target),
+                submittedEntries, form.confirmSubmissionTarget(target),
                 form.destinationConfirmed, remoteSaveDir, localRequests,
             )
         }
@@ -212,13 +214,16 @@ internal class NewDownloadDraft(
                 is NewDownloadWrite.Local -> {
                     val retryUrls = write.summary.unfinished.mapTo(HashSet()) { it.url }
                     write.summary.uncertain.forEach { retryUrls.remove(it.url) }
-                    if (retainsWrites) form.retain(submittedEntries.filter { it.url in retryUrls })
+                    if (retainsWrites) form.retain(submittedEntries.filter { it.url in retryUrls }, effectiveOptions = true)
                     else form.keepOnly(retryUrls)
-                    onLocalWriteFinished?.invoke(retryUrls)
+                    onLocalWriteFinished?.invoke(retryUrls, write.summary.uncertain.isNotEmpty())
                     retryUrls.isNotEmpty()
                 }
                 is NewDownloadWrite.Remote -> write.summary.failedEntries.let { failed ->
-                    if (retainsWrites || failed.isNotEmpty()) form.retain(failed)
+                    if (retainsWrites) {
+                        val retryUrls = failed.mapTo(HashSet()) { it.url }
+                        form.retain(submittedEntries.filter { it.url in retryUrls }, effectiveOptions = true)
+                    } else if (failed.isNotEmpty()) form.retain(failed)
                     failed.isNotEmpty()
                 }
             }
@@ -534,7 +539,7 @@ private fun NewDownloadSheetImpl(
                 }
                 if (notice == ImportNotice.DeliveryUncertain) {
                     haptics.reject()
-                    overlays.toast(text, FluxToastKind.Warn)
+                    if (!draft.retainsWrites) overlays.toast(text, FluxToastKind.Warn)
                 } else if (completion.canRetry) {
                     haptics.reject()
                     overlays.toast(text, FluxToastKind.Error)
@@ -547,13 +552,15 @@ private fun NewDownloadSheetImpl(
             is NewDownloadWrite.Remote -> {
                 val (summary, target) = write
                 val outcome = Dispatcher.outcome(context, summary, target)
+                // External captures have a lifecycle-aware warning backed by their checkpoint.
+                val toast = outcome.toast.takeUnless { draft.retainsWrites && summary.uncertain > 0 }
                 if (outcome.failure == null) {
                     haptics.confirm()
-                    outcome.toast?.let { overlays.toast(it, if (summary.uncertain > 0) FluxToastKind.Warn else FluxToastKind.Success, FluxIcons.Send) }
+                    toast?.let { overlays.toast(it, if (summary.uncertain > 0) FluxToastKind.Warn else FluxToastKind.Success, FluxIcons.Send) }
                     dismiss()
                 } else {
                     haptics.reject()
-                    outcome.toast?.let { overlays.toast(it, FluxToastKind.Warn) }
+                    toast?.let { overlays.toast(it, FluxToastKind.Warn) }
                     form.dispatchFailure = outcome.failure
                 }
             }

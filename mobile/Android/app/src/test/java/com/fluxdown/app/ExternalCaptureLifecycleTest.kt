@@ -288,6 +288,62 @@ class ExternalCaptureLifecycleTest {
         }
     }
 
+    @Test fun settledUncertainDispatchKeepsTheWarningButNeverRestoresTheLink() = runBlocking<Unit> {
+        val controller = activity()
+        val old = controller.get()
+        val (uncertain, rejected, later) = listOf("unconfirmed", "rejected", "later").map(::url)
+        val draft = old.confirm(uncertain, rejected).draft
+        old.work.queue.add(capture(later))
+        val form = checkNotNull(draft.initialized).second
+        val target = DispatchTarget(DispatchTarget.Kind.Cloud, "peer", "Peer", true, null, null)
+        form.chooseTarget(target.id)
+        val started = CompletableDeferred<Unit>()
+        val releaseReply = CompletableDeferred<Unit>()
+        var calls = 0
+        val session = object : HostSession by unusedSession() {
+            override suspend fun call(method: String, paramsJson: String?): String {
+                when (++calls) {
+                    1 -> {
+                        started.complete(Unit)
+                        releaseReply.await()
+                        throw HostException(HostErrorCode.Unavailable, reason = "dispatchDeliveryUncertain")
+                    }
+                    2 -> throw HostException(HostErrorCode.Unavailable, reason = "dispatchNotDelivered")
+                    else -> error("duplicate dispatch")
+                }
+            }
+        }
+        draft.write(this, target) {
+            NewDownloadWrite.Remote(Dispatcher.run(form.dispatchItems(), target, null, session, { true }, draft.onDispatchAttempt) {}, target)
+        }
+        started.await()
+        val saved = stopAndSave(controller)
+        releaseReply.complete(Unit)
+        yield()
+        assertTrue(checkNotNull(draft.completion).canRetry)
+        assertEquals(2, calls)
+
+        val restored = activity(saved)
+        assertEquals(listOf(rejected, later), restored.get().work.queue.pending.map { it.payload.dataString })
+        assertNull(restored.get().work.confirmation)
+        assertTrue(restored.get().work.queue.deliveryWarningPending)
+
+        val fresh = activity(stopAndSave(restored))
+        val work = fresh.get().work
+        var warnings = 0
+        work.showDeliveryWarning { warnings++ }
+        work.showDeliveryWarning { warnings++ }
+        assertEquals(1, warnings)
+        assertEquals(listOf(rejected, later), work.queue.pending.map { it.payload.dataString })
+
+        val acknowledged = activity(stopAndSave(fresh))
+        acknowledged.get().work.showDeliveryWarning { error("the displayed warning was restored") }
+        acknowledged.pause().stop().destroy()
+        fresh.destroy()
+        restored.destroy()
+        controller.destroy()
+    }
+
     @Test fun rejectedRoutedCaptureRestoresTheEditedFilenameDirectoryAndExactTransport() = runBlocking<Unit> {
         val controller = activity()
         val url = url("routed")
@@ -369,6 +425,84 @@ class ExternalCaptureLifecycleTest {
         assertEquals("sha-512=$digest", request.checksum)
         assertNull(reopened.target(listOf(suggestion)))
         assertFalse(reopened.requiresCaptureDestination)
+        fresh.pause().stop().destroy()
+        controller.destroy()
+    }
+
+    @Test fun liveAndRestoredPartialRetryKeepMultilineFilenameAndChecksumWithoutAddingAnotherUrl() = runBlocking<Unit> {
+        val controller = activity()
+        val owner = controller.get()
+        val link = url("intended")
+        val fileName = "original.zip\nhttps://another.example/extra.zip"
+        val checksum = "sha-256=${"ab".repeat(32)}"
+        val capture = capture(link, CONFIRM).also(owner.work.queue::add)
+        capture.payload
+            .putExtra("com.fluxdown.extra.FILE_NAME", fileName)
+            .putExtra("Cookie", "sid=1")
+            .putExtra("com.fluxdown.extra.HEADERS", """{"X-Test":"capture"}""")
+        val confirmation = ExternalConfirmation.from(capture, request(capture), CONFIRM)
+        val active = ExternalConfirmationSession(confirmation, owner.work.queue)
+        owner.work.confirmation = active
+        val accepted = url("accepted")
+        val acceptedCapture = capture(accepted, CONFIRM).also(owner.work.queue::add)
+        active.append(ExternalConfirmation.from(acceptedCapture, request(acceptedCapture), CONFIRM))
+        val draft = active.draft
+        draft.initialize(active.route, capture.sourceHostId, HostState())
+        val form = checkNotNull(draft.initialized).second
+        form.urlText = "$link\n  checksum=$checksum\n$accepted"
+        val requests = form.buildRequests(false, "", "")
+        val item = ImportItem(link, fileName, checksum)
+        draft.write(this, localRequests = requests) {
+            checkNotNull(draft.onLocalChunkStarted)(listOf(item, ImportItem(accepted)))
+            NewDownloadWrite.Local(
+                ImportSummary(
+                    total = 2, succeeded = 1, failed = 1, notSubmitted = 0, cancelled = false,
+                    firstError = HostException(HostErrorCode.InvalidArgument), unfinished = listOf(item),
+                ),
+                unusedSession(), startPaused = false,
+            )
+        }
+        yield()
+        assertTrue(checkNotNull(draft.completion).canRetry)
+        val liveRetry = form.buildRequests(false, "", "").single()
+        assertEquals(requests.first(), liveRetry)
+        draft.consumeCompletion()
+        form.urlText = "$link\n  out=edited.zip\n  checksum="
+        assertEquals(liveRetry.copy(fileName = "edited.zip", checksum = ""), form.buildRequests(false, "", "").single())
+        form.urlText = link
+        assertEquals(liveRetry, form.buildRequests(false, "", "").single())
+
+        val fresh = activity(stopAndSave(controller))
+        val restored = fresh.get()
+        val reopened = restored.reopen(restored.work.queue.pending.single())
+        val retry = reopened.buildRequests(false, "", "").single()
+        assertEquals(link, retry.url)
+        assertEquals(fileName, retry.fileName)
+        assertEquals(checksum, retry.checksum)
+        assertEquals("sid=1", retry.cookies)
+        assertEquals(mapOf("X-Test" to "capture"), retry.headers)
+        fresh.pause().stop().destroy()
+        controller.destroy()
+    }
+
+    @Test fun legacyTextCheckpointKeepsTheOriginalCaptureWithoutInterpretingItsDraftText() {
+        val controller = activity()
+        val link = url("legacy")
+        val capture = capture(link, CONFIRM.copy(retry = true))
+        capture.payload
+            .putExtra("com.fluxdown.capture.DRAFT_ENTRY", "$link\n  out=legacy.zip\nhttps://another.example/extra.zip")
+            .putExtra("Cookie", "sid=1")
+            .putExtra("com.fluxdown.extra.FILE_NAME", "browser.zip")
+        controller.get().work.queue.add(capture)
+
+        val fresh = activity(stopAndSave(controller))
+        val restored = fresh.get()
+        val pending = restored.work.queue.pending.single()
+        assertEquals(CONFIRM.copy(retry = true), pending.stage)
+        val retry = restored.reopen(pending).buildRequests(false, "", "").single()
+        assertEquals(link, retry.url)
+        assertEquals("browser.zip", retry.fileName)
+        assertEquals("sid=1", retry.cookies)
         fresh.pause().stop().destroy()
         controller.destroy()
     }
@@ -482,7 +616,8 @@ class ExternalCaptureLifecycleTest {
         assertNull(restored.work.confirmation)
         assertEquals(0, restored.launches)
         assertEquals(listOf(rejected, later), restored.work.queue.pending.map { it.payload.dataString })
-        assertEquals(listOf(CONFIRM, CaptureStage.Queued), restored.work.queue.pending.map { it.stage })
+        assertEquals(listOf(CONFIRM.copy(retry = true), CaptureStage.Queued), restored.work.queue.pending.map { it.stage })
+        assertTrue(restored.work.queue.deliveryWarningPending)
         val retryCapture = restored.work.queue.pending.first()
         assertEquals(listOf(UrlEntry(rejected, fileName = "edited.zip")), restored.reopen(retryCapture).entries)
         fresh.pause().stop().destroy()
@@ -680,11 +815,21 @@ class ExternalCaptureLifecycleTest {
     }
 
     private fun CaptureActivity.reopen(capture: ExternalCapture<Intent>): NewDownloadState {
-        val request = ExternalDownload(requireNotNull(capture.payload.dataString))
-        val confirmation = ExternalConfirmation.from(capture, request, capture.stage as CaptureStage.Confirm)
+        val confirmation = ExternalConfirmation.from(capture, request(capture), capture.stage as CaptureStage.Confirm)
         val reopened = ExternalConfirmationSession(confirmation, work.queue)
         reopened.draft.initialize(reopened.route, capture.sourceHostId, HostState())
         return checkNotNull(reopened.draft.initialized).second
+    }
+
+    private fun request(capture: ExternalCapture<Intent>): ExternalDownload {
+        val intent = capture.payload
+        val url = requireNotNull(intent.dataString)
+        return if (intent.action == null) ExternalDownload(url) else checkNotNull(ExternalIntake.fromView(
+            url,
+            fileName = intent.getStringExtra("com.fluxdown.extra.FILE_NAME"),
+            cookie = intent.getStringExtra("Cookie"),
+            headersJson = intent.getStringExtra("com.fluxdown.extra.HEADERS"),
+        ))
     }
 
     private fun capture(url: String, stage: CaptureStage = CaptureStage.Queued) =

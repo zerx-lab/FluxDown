@@ -164,11 +164,12 @@ function disconnectReason(port: NmhPortLike): string | undefined {
   return undefined;
 }
 
-const shared = createSharedChannel({
+const channelOptions = {
   connect: () => browser.runtime.connectNative(NMH_NAME) as NmhPortLike,
   disconnectReason,
   record: recordConnectionDiagnostic,
-});
+};
+const shared = createSharedChannel(channelOptions);
 
 function disconnectPort() {
   shared.recycle();
@@ -625,14 +626,23 @@ export async function nmhCheckFluxDownAvailable(): Promise<boolean> {
 /**
  * 带一次重连重试的可用性探测。
  *
- * 与 nmhCheckFluxDownAvailable 的区别：首次 ping 失败（超时/端口断开/app_not_running）时，
- * 断开旧端口并以全新 NMH 进程再 ping 一次。用于"是否要熔断"这类需排除瞬态失败的判定：
- * App 冷启动（NMH 拉起 App 最多 ~7.5s）或瞬时繁忙时，单次 ping 可能误报不可达，
- * 重连重试给 App 第二次机会，避免把已安装但临时不可达的 App 误判为不可用（review 发现 #3）。
+ * 用隔离端口探测，避免短超时关闭仍有任务请求在途的共享端口。
+ * App 冷启动或瞬时繁忙时首次探测可能超时，允许一次重试。
  */
 export async function nmhCheckFluxDownAvailableWithRetry(): Promise<boolean> {
-  // 用短超时（PING_TIMEOUT_MS）做重连重试探测：最坏 ~2×4s，而非 2×12s，
-  // 既保留对瞬时断连/陈旧端口的重连第二次机会，又不显著拖慢回退（review #3/#5）。
-  const result = await sendWithRetry("ping", {}, PING_TIMEOUT_MS);
-  return result.success === true;
+  const probe = createSharedChannel(channelOptions);
+  try {
+    let result = await probe.send("ping", {}, PING_TIMEOUT_MS);
+    if (!result.success && (
+      result.message === "port disconnected" || result.message === "postMessage failed" ||
+      result.message === "app_not_running" || result.message === "timeout"
+    )) {
+      recordConnectionDiagnostic({ event: "native.retry", action: "ping", detail: result.message });
+      probe.recycle();
+      result = await probe.send("ping", {}, PING_TIMEOUT_MS);
+    }
+    return result.success === true;
+  } finally {
+    probe.recycle();
+  }
 }

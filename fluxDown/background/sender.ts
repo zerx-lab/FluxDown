@@ -162,7 +162,8 @@ function browserReplayHeaders(
 export function canTakeOverDownload(request: RequestRecord | null | undefined): request is CapturedGetRequest {
   if (!isBodylessGet(request)) return false;
   const sent = request.sentHeaders;
-  if (!sent || sent.navigationPreload) return false;
+  // downloads.download cannot restore the original Cookie context.
+  if (!sent || sent.navigationPreload || sent.cookiesHidden || sent.cookies) return false;
   return !Object.entries(sent.headers).some(([name, value]) =>
     !SKIP_HEADERS.has(name.toLowerCase()) &&
     !isCapturedBrowserDefault(name, value, sent.headers) && isForbiddenDownloadHeader(name, value),

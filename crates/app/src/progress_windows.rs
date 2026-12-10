@@ -165,7 +165,7 @@ pub fn install(cx: &mut App) {
     });
     let session = Desktop::global(cx).session.clone();
     cx.subscribe(&session, |_, signal, cx| match signal {
-        SessionSignal::Snapshot(snapshot) => {
+        SessionSignal::Snapshot(snapshot, _) => {
             if let Some(body) = agent_body(snapshot) {
                 observe_all(body, cx);
             }

@@ -58,7 +58,7 @@ pub const LINK_TASKS_PATH: &str = "/api/v1/link/tasks";
 /// 数据面：通知对端解除配对的路径（与 `fluxdown_api::routes::API_LINK_UNPAIR` 一致）。
 pub const LINK_UNPAIR_PATH: &str = "/api/v1/link/unpair";
 
-/// Authenticated evidence that task creation did not reach the receiving daemon.
+/// Authenticated evidence that the receiver did not create a task.
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LinkTaskRefusal {
@@ -67,6 +67,7 @@ pub enum LinkTaskRefusal {
     InvalidFileName,
     InvalidSaveDir,
     DaemonNotSent,
+    DaemonValidation,
 }
 
 impl LinkTaskRefusal {
@@ -76,6 +77,7 @@ impl LinkTaskRefusal {
             Self::InvalidUrl => "invalid url",
             Self::InvalidFileName => "invalid fileName",
             Self::InvalidSaveDir => "invalid saveDir",
+            Self::DaemonValidation => "receiving daemon rejected the task parameters",
             Self::DaemonNotSent => return LinkError::DispatchNotDelivered,
         };
         LinkError::BadPayload(message.into())

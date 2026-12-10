@@ -160,22 +160,21 @@ fn engine_idle(snapshot: &AgentSnapshot) -> bool {
 }
 
 impl AutomaticInstall {
-    pub(super) fn claim_idle(&self, service: &UpdateService) -> Option<CaptureIdle<'_>> {
-        if self.cancel.is_cancelled() {
-            return None;
-        }
-        service.claim_restart_idle(&self.shell)
+    pub(super) fn reserve_restart(&self, service: &UpdateService) -> bool {
+        !self.cancel.is_cancelled()
+            && service
+                .claim_restart_idle(&self.shell)
+                .is_some_and(CaptureIdle::stop_admitting)
     }
 
-    // A capture or remote task can arrive while files are being staged. Recheck before
-    // replacement; after replacement, defer shutdown again instead of interrupting it.
-    pub(super) async fn wait_for_idle(&self, service: &UpdateService) -> Option<CaptureIdle<'_>> {
+    // After replacement, defer shutdown rather than interrupt a new capture or task.
+    pub(super) async fn wait_to_reserve_restart(&self, service: &UpdateService) -> bool {
         loop {
-            if let Some(idle) = self.claim_idle(service) {
-                return Some(idle);
+            if self.reserve_restart(service) {
+                return true;
             }
             tokio::select! {
-                () = self.cancel.cancelled() => return None,
+                () = self.cancel.cancelled() => return false,
                 () = tokio::time::sleep(IDLE_INTERVAL) => {}
             }
         }
@@ -301,7 +300,7 @@ mod tests {
         );
         shell.ui_disconnected(false).await;
         assert!(service.silent_update_allowed(&shell));
-        let work = shell.hold_capture_work().expect("capture admission");
+        let work = shell.hold_capture_work().await.expect("capture admission");
         assert!(
             !service.silent_update_allowed(&shell),
             "hidden capture prevents installation"

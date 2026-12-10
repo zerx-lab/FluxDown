@@ -208,7 +208,7 @@ impl CaptureService {
         if let Some(form) = &form {
             validate_routed_form(form)?;
         }
-        let work = self.shell.hold_capture_work().ok_or_else(|| {
+        let work = self.shell.hold_capture_work().await.ok_or_else(|| {
             not_delivered(RpcErrorData::new(ApplicationErrorCode::Unavailable, true))
         })?;
         let (request, claim) = {

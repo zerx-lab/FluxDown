@@ -34,7 +34,7 @@ pub(crate) fn install(cx: &mut App) {
         remember_names(cx, &plugins);
     }
     cx.subscribe(&session, |_, signal, cx| match signal {
-        SessionSignal::Snapshot(snapshot) => {
+        SessionSignal::Snapshot(snapshot, _) => {
             if let Some(body) = agent_body(snapshot) {
                 remember_names(cx, &body.daemon.plugins);
             }

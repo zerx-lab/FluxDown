@@ -263,8 +263,9 @@ export function parseManualInput(
 /** Resolved aria2-style entry, with per-entry output and checksum options. */
 function entryToText(item: UrlEntry): string {
   let text = item.url
-  if (item.fileName !== '') text += `\n  out=${item.fileName}`
-  if (item.checksum !== '') text += `\n  checksum=${item.checksum}`
+  // Keep multiline capture metadata in its binding, never in the batch input syntax.
+  if (item.fileName !== '' && !/[\r\n]/.test(item.fileName)) text += `\n  out=${item.fileName}`
+  if (item.checksum !== '' && !/[\r\n]/.test(item.checksum)) text += `\n  checksum=${item.checksum}`
   return text
 }
 

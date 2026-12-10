@@ -349,9 +349,8 @@ impl CaptureService {
         if requests.is_empty() {
             return Ok(json!({ "taskIds": [] }));
         }
-        // Idle exit and automatic maintenance must either see the published confirmation
-        // or wait for admitted work. If they reserved idle first, nothing can be accepted.
-        let work = self.shell.hold_capture_work().ok_or_else(|| {
+        // Registration waits out a temporary idle reservation without losing the request.
+        let work = self.shell.hold_capture_work().await.ok_or_else(|| {
             CaptureError::Daemon(
                 RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
                     .with_reason(ErrorReason::DispatchNotDelivered),
@@ -613,8 +612,11 @@ impl CaptureService {
             let silent_in_flight = silent && suggestion.error.is_none();
             public.suggested_target = suggestion.target;
             public.routing_error = suggestion.error.map(str::to_owned);
-            if let Some(plan) = &category {
+            if let Some(plan) = &category
+                && !plan.prefill.is_empty()
+            {
                 public.save_dir.clone_from(&plan.prefill);
+                public.save_dir_is_category = Some(true);
             }
             transaction_ids.push(public.transaction_id.clone());
             if silent_in_flight {
@@ -1019,6 +1021,7 @@ fn pending_capture_dto(request: &DownloadRequest) -> PendingCaptureDto {
         file_size: request.file_size.unwrap_or(0).max(0),
         referrer: request.referrer.clone(),
         save_dir: request.save_dir.clone(),
+        save_dir_is_category: Some(false),
         has_cookies: !request.cookies.trim().is_empty() || cookie_header,
         header_names,
         suggested_target: None,
@@ -1539,16 +1542,14 @@ mod tests {
             let request: DownloadRequest =
                 serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
             let idle = capture.shell.claim_capture_idle().expect("idle shell");
-            assert!(matches!(
-                capture.submit(request.clone(), CaptureOrigin::External).await,
-                Err(CaptureError::Daemon(data))
-                    if data.reason == Some(fluxdown_protocol::ErrorReason::DispatchNotDelivered)
-            ));
-            assert!(capture.list().await.is_empty());
-            drop(idle);
-
-            let pending = capture.pending.lock().await;
             let mut submit = std::pin::pin!(capture.submit(request, CaptureOrigin::External));
+            assert!(futures_util::poll!(submit.as_mut()).is_pending());
+            assert!(capture.list().await.is_empty());
+            let pending = capture.pending.lock().await;
+            assert!(
+                !idle.stop_admitting(),
+                "a waiting capture prevents shutdown"
+            );
             assert!(futures_util::poll!(submit.as_mut()).is_pending());
             assert!(capture.shell.claim_capture_idle().is_none());
             drop(pending);
@@ -1798,6 +1799,9 @@ mod tests {
                 .as_str()
                 .expect("transaction id")
                 .to_owned();
+            let offered = capture.list().await;
+            assert_eq!(offered[0].save_dir, "/category");
+            assert_eq!(offered[0].save_dir_is_category, Some(true));
             let confirming = {
                 let capture = capture.clone();
                 tokio::spawn(async move {
@@ -2539,17 +2543,14 @@ mod tests {
             }).collect();
             requests[0].file_size = Some(10_000_000);
             requests[4].cookies = "sid=secret".to_owned();
-            // An automatic install or shutdown that claimed idle first may not
-            // acknowledge work it cannot safely finish.
+            // A temporary update reservation defers admission without creating transactions.
             let idle = capture.shell.claim_capture_idle().expect("idle shell");
-            assert!(matches!(
-                capture.submit(requests[0].clone(), CaptureOrigin::External).await,
-                Err(CaptureError::Daemon(data))
-                    if data.reason == Some(fluxdown_protocol::ErrorReason::DispatchNotDelivered)
-            ));
+            let mut submit = std::pin::pin!(capture.submit_many(requests, CaptureOrigin::External));
+            assert!(futures_util::poll!(submit.as_mut()).is_pending());
+            assert!(capture.list().await.is_empty());
             drop(idle);
             // No response is released until after the submit future has returned.
-            let receipt = capture.submit_many(requests, CaptureOrigin::External).await.unwrap();
+            let receipt = submit.await.unwrap();
             assert!(
                 !capture.shell.capture_work_idle(),
                 "the receipt holds the agent before delivery"

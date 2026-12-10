@@ -88,10 +88,29 @@ pub(crate) fn refresh_request_ttls(requests: &mut [LinkPairingRequestDto]) {
 }
 
 pub enum LinkTaskCreateError {
-    /// The daemon request provably did not cross the send boundary.
-    NotSent,
-    /// Any failure that does not prove non-delivery remains unsigned.
+    /// The receiver can prove that no task was created.
+    Refused(LinkTaskRefusal),
+    /// The receiver cannot prove that no task was created.
     Unconfirmed(ApiError),
+}
+
+impl From<DaemonCallFailure> for LinkTaskCreateError {
+    fn from(error: DaemonCallFailure) -> Self {
+        match error {
+            DaemonCallFailure::NotSent(_) => Self::Refused(LinkTaskRefusal::DaemonNotSent),
+            // For daemon.task.create, InvalidArgument comes from validation before
+            // the engine attempts to create a task. Other replies are not proof.
+            DaemonCallFailure::Rejected(error)
+                if error
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data.code == ApplicationErrorCode::InvalidArgument) =>
+            {
+                Self::Refused(LinkTaskRefusal::DaemonValidation)
+            }
+            other => Self::Unconfirmed(crate::api_host::object_error(other.into_object())),
+        }
+    }
 }
 
 /// 本机建下载任务的入口（生产实现走 daemon；测试注入记录型实现）。
@@ -139,12 +158,7 @@ impl LinkTaskCreator for DaemonTaskCreator {
                 }),
             )
             .await
-            .map_err(|error| match error {
-                DaemonCallFailure::NotSent(_) => LinkTaskCreateError::NotSent,
-                other => LinkTaskCreateError::Unconfirmed(crate::api_host::object_error(
-                    other.into_object(),
-                )),
-            })?;
+            .map_err(LinkTaskCreateError::from)?;
         created
             .get("taskId")
             .and_then(Value::as_str)
@@ -1671,9 +1685,7 @@ impl LinkService {
             Ok(task_id) => {
                 Ok(request.seal_response(json!({ "taskId": task_id }).to_string().as_bytes()))
             }
-            Err(LinkTaskCreateError::NotSent) => {
-                Ok(request.seal_task_refusal(LinkTaskRefusal::DaemonNotSent))
-            }
+            Err(LinkTaskCreateError::Refused(refusal)) => Ok(request.seal_task_refusal(refusal)),
             Err(LinkTaskCreateError::Unconfirmed(error)) => Err(error),
         }
     }
@@ -1813,9 +1825,31 @@ impl LinkService {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use fluxdown_protocol::{AgentSessionDto, CloudDevice};
+    use fluxdown_protocol::{AgentSessionDto, CloudDevice, RpcErrorObject};
 
     use super::*;
+
+    #[test]
+    fn only_authentic_daemon_validation_replies_prove_refusal() {
+        let rejection = |code| {
+            RpcErrorObject::application("task creation failed", RpcErrorData::new(code, false))
+        };
+        let validation = rejection(ApplicationErrorCode::InvalidArgument);
+        assert!(matches!(
+            LinkTaskCreateError::from(DaemonCallFailure::Rejected(validation.clone())),
+            LinkTaskCreateError::Refused(LinkTaskRefusal::DaemonValidation)
+        ));
+        for error in [
+            DaemonCallFailure::Uncertain(validation),
+            DaemonCallFailure::Rejected(rejection(ApplicationErrorCode::Internal)),
+            DaemonCallFailure::Rejected(rejection(ApplicationErrorCode::Unavailable)),
+        ] {
+            assert!(matches!(
+                LinkTaskCreateError::from(error),
+                LinkTaskCreateError::Unconfirmed(_)
+            ));
+        }
+    }
 
     #[test]
     fn advertise_override_entries_get_the_gateway_port_only_when_they_lack_one() {

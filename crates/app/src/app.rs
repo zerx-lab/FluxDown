@@ -310,7 +310,7 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
         crate::offline_visibility::bind(&session, cx);
         after_first_snapshot(cx, crate::legacy_themes::migrate);
         cx.subscribe(&session, |_, signal, cx| match signal {
-            SessionSignal::Snapshot(snapshot) => {
+            SessionSignal::Snapshot(snapshot, _) => {
                 #[cfg(windows)]
                 crate::app_icon::agent_link_changed(true, cx);
                 if let Some(body) = crate::session::agent_body(snapshot) {
@@ -611,7 +611,7 @@ fn after_session_settled(cx: &mut App, run: impl FnOnce(&mut App) + 'static) {
     *subscription.borrow_mut() = Some(cx.subscribe(&session, move |_, signal, cx| {
         if matches!(
             signal,
-            SessionSignal::Snapshot(_)
+            SessionSignal::Snapshot(..)
                 | SessionSignal::Stale
                 | SessionSignal::Fatal(_)
                 | SessionSignal::ServiceFailed(_)
@@ -654,7 +654,7 @@ fn after_first_snapshot(cx: &mut App, run: fn(&mut App)) {
     let subscription = std::rc::Rc::new(std::cell::RefCell::new(None));
     let holder = std::rc::Rc::clone(&subscription);
     *subscription.borrow_mut() = Some(cx.subscribe(&session, move |_, signal, cx| {
-        if matches!(signal, SessionSignal::Snapshot(_)) {
+        if matches!(signal, SessionSignal::Snapshot(..)) {
             run(cx);
             holder.borrow_mut().take();
         }

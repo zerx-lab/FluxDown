@@ -91,7 +91,7 @@ export function reconcileCaptureBindings(
   pending: readonly PendingCaptureDto[],
   entries: readonly { url: string }[] | undefined,
   emptyDraft: boolean,
-  shown: ReadonlySet<string>,
+  shown: Pick<ReadonlySet<string>, 'has'>,
 ) {
   const shouldRelease = (capture: PendingCaptureDto) =>
     entries !== undefined && !entries.some((entry) => entry.url === capture.url) &&
@@ -190,9 +190,31 @@ export function dispatchRoute(
   return { via: 'cloud' }
 }
 
-/** An explicit edit overrides every capture; a blank capture directory falls back to the form. */
-export function localCaptureSaveDir(capture: PendingCaptureDto, fallback: string, override: string | undefined): string {
-  return override ?? (capture.saveDir.trim() ? capture.saveDir : fallback)
+/** A cached offer alone is not evidence: the Agent hides claims while dispatch is in flight. */
+export function confirmedCaptureReoffers(
+  waiting: ReadonlySet<string>,
+  projected: readonly PendingCaptureDto[],
+  current: readonly PendingCaptureDto[],
+): string[] {
+  const ids = new Set(current.map((capture) => capture.transactionId))
+  return projected
+    .map((capture) => capture.transactionId)
+    .filter((id) => waiting.has(id) && ids.has(id))
+}
+
+/** A category prefill is not an explicit capture directory. */
+export function captureSaveDir(capture: PendingCaptureDto, followCategory: boolean): string | undefined {
+  if ((!followCategory && capture.saveDirIsCategory) || !capture.saveDir.trim()) return undefined
+  return capture.saveDir
+}
+
+export function localCaptureSaveDir(
+  capture: PendingCaptureDto,
+  fallback: string,
+  override: string | undefined,
+  followCategory = true,
+): string {
+  return override ?? captureSaveDir(capture, followCategory) ?? fallback
 }
 
 export type SaveDirCheck = 'ok' | 'notAbsolute'

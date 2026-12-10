@@ -26,7 +26,12 @@ internal fun parseEntries(text: String, loose: Boolean = false): List<UrlEntry> 
     forEachEntry(text, loose) { entry, _ -> add(entry) }
 }
 
-private inline fun forEachEntry(text: String, loose: Boolean, emit: (UrlEntry, fromCommand: Boolean) -> Unit) {
+private inline fun forEachEntry(
+    text: String,
+    loose: Boolean,
+    rowDefaults: Map<String, UrlEntry> = emptyMap(),
+    emit: (UrlEntry, fromCommand: Boolean) -> Unit,
+) {
     var current: UrlEntry? = null
     var currentFromCommand = false
     var continuation = false
@@ -70,13 +75,14 @@ private inline fun forEachEntry(text: String, loose: Boolean, emit: (UrlEntry, f
         currentFromCommand = fromCommand
         val magnet = trimmed.indexOf("magnet:?", ignoreCase = true)
         val ed2k = trimmed.indexOf("ed2k://", ignoreCase = true)
-        current = when {
-            leadingUrl != null -> UrlEntry(leadingUrl)
-            magnet >= 0 -> UrlEntry(trimmed.substring(magnet))
-            ed2k >= 0 -> UrlEntry(trimmed.substring(ed2k))
-            loose -> findHttpUrl(trimmed)?.let { UrlEntry(trimImportedUrl(it)) }
+        val url = when {
+            leadingUrl != null -> leadingUrl
+            magnet >= 0 -> trimmed.substring(magnet)
+            ed2k >= 0 -> trimmed.substring(ed2k)
+            loose -> findHttpUrl(trimmed)?.let(::trimImportedUrl)
             else -> null
         }
+        current = url?.let { rowDefaults[it] ?: UrlEntry(it) }
     }
     current?.let { emit(it, currentFromCommand) }
 }
@@ -118,12 +124,16 @@ internal data class ManualEntries(
 )
 
 /** Expand one numeric range per manually entered HTTP(S) filename, counting before deduplication. */
-internal fun parseManualEntries(text: String, literalUrls: Set<String> = emptySet()): ManualEntries {
+internal fun parseManualEntries(
+    text: String,
+    literalUrls: Set<String> = emptySet(),
+    rowDefaults: Map<String, UrlEntry> = emptyMap(),
+): ManualEntries {
     val entries = LinkedHashMap<String, UrlEntry>()
     var firstGenerated: UrlEntry? = null
     var lastGenerated: UrlEntry? = null
     var generated = 0
-    forEachEntry(text, loose = false) { entry, fromCommand ->
+    forEachEntry(text, loose = false, rowDefaults = rowDefaults) { entry, fromCommand ->
         val range = if (fromCommand || entry.url in literalUrls) null else filenameRange(entry.url)
         if (range == null) {
             entries.putIfAbsent(entry.url, entry)

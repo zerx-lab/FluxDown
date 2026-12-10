@@ -37,6 +37,11 @@ impl UrlEntry {
 /// 被错误折行，还会把自动名变成显式名而阻断引擎完成期定名；只有真正改名（如
 /// Content-Disposition 给出的名字）才保留。
 pub(crate) fn capture_entry(url: &str, file_name: &str) -> UrlEntry {
+    // A structured filename must not create textarea rows. The Agent still
+    // has the original filename in the capture transaction.
+    if file_name.contains(['\r', '\n']) {
+        return UrlEntry::with_url(url);
+    }
     let file_name = file_name.trim();
     let redundant = url_file_segment(url).is_some_and(|segment| {
         segment == file_name
@@ -1145,6 +1150,7 @@ mod tests {
             file_size: 0,
             referrer: referrer.to_owned(),
             save_dir: String::new(),
+            save_dir_is_category: None,
             has_cookies: false,
             header_names: Vec::new(),
             suggested_target: None,
@@ -1377,7 +1383,7 @@ mod tests {
     }
 
     #[test]
-    fn capture_entry_drops_only_file_names_matching_the_url_segment() {
+    fn capture_entry_drops_single_line_file_names_matching_the_url_segment() {
         let name = |url, file| capture_entry(url, file).file_name;
         assert_eq!(
             name(
@@ -1401,6 +1407,34 @@ mod tests {
         assert_eq!(name("https://x.example/%B6%D4.zip", "对.zip"), "对.zip");
         assert_eq!(name("https://a.example/", "index.html"), "index.html");
         assert_eq!(name("https://a.example?f=x.zip", "x.zip"), "x.zip");
+    }
+
+    #[test]
+    fn multiline_capture_filename_cannot_create_another_url_in_the_draft_or_on_retry() {
+        const SETTLED: &str = "https://example.test/settled.zip";
+        const WAITING: &str = "https://example.test/awaiting-confirmation.zip";
+        for newline in ["\n", "\r\n", "\r"] {
+            let mut waiting = capture(WAITING, "");
+            waiting.file_name = format!("name.zip{newline}https://other.test/never-offered.zip");
+            let mut literal_urls = HashSet::new();
+            let draft = append_entries(
+                SETTLED,
+                [capture_entry(&waiting.url, &waiting.file_name)],
+                &mut literal_urls,
+            );
+            let captures = [waiting];
+            let settled = HashSet::from([SETTLED.to_owned()]);
+            let retry =
+                super::without_settled_entries(&draft, &literal_urls, &captures, &settled, |url| {
+                    settled.contains(url)
+                })
+                .expect("the completed URL is removed from the draft");
+            assert_eq!(draft, format!("{SETTLED}\n{WAITING}"));
+            assert_eq!(
+                super::parse_capture_draft(&retry, &literal_urls, &captures, &settled).entries,
+                [UrlEntry::with_url(WAITING)]
+            );
+        }
     }
 
     #[test]

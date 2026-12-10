@@ -2,7 +2,7 @@
 // @name              FluxDown 下载接管 / FluxDown Download Capture
 // @name:zh-CN        FluxDown 下载接管
 // @namespace         https://github.com/zerx-lab/FluxDown
-// @version           1.0.0
+// @version           1.0.1
 // @description       拦截浏览器下载与流媒体资源，一键发送到 FluxDown 桌面下载器（通过本地 RPC）。Intercept downloads & media, send them to the FluxDown desktop app via local RPC.
 // @description:zh-CN 拦截浏览器下载与流媒体资源（HLS/DASH/视频/音频/压缩包/安装包等），一键发送到 FluxDown 桌面下载器。
 // @author            zerx-lab
@@ -110,8 +110,7 @@
       errTakeoverOff: 'FluxDown 未开启浏览器脚本接管',
       errQueueFull: 'FluxDown 待确认队列已满',
       errHttp: 'FluxDown 返回异常状态 {0}',
-      errNoResponse: 'FluxDown 响应超时，请查看桌面端确认是否已收到',
-      errOffline: 'FluxDown 未运行',
+      errUncertain: '无法确认 FluxDown 是否已收到，请先查看桌面端，避免重复下载',
       sfxFallback: '，已交回浏览器下载',
       sfxNoFallback: '，下载未发送',
       fabTitle: 'FluxDown 资源面板',
@@ -127,8 +126,9 @@
       noLinks: '本页未发现可下载链接',
       sentLinks: '已发送本页 {0} 个链接到 FluxDown',
       sendFail: '发送失败，请确认 FluxDown 在运行',
-      batchFull: 'FluxDown 待确认队列已满，已发送 {0}/{1} 个，请先处理桌面端确认框后重试',
+      batchFull: 'FluxDown 待确认队列已满，已确认发送 {0}/{1} 个，请处理确认框后仅重试未发送的项目',
       batchPartial: '发送中断，已发送 {0}/{1} 个',
+      batchUncertain: '已确认发送 {0}/{1} 个，最后一批的结果不明，请先查看 FluxDown，避免重复下载',
       menuTakeoverOn: '✅ 下载接管：开（点击切换）',
       menuTakeoverOff: '⛔ 下载接管：关（点击切换）',
       takeoverOn: '下载接管已开启',
@@ -157,8 +157,7 @@
       errTakeoverOff: 'FluxDown browser-script capture is turned off',
       errQueueFull: 'FluxDown confirmation queue is full',
       errHttp: 'FluxDown returned status {0}',
-      errNoResponse: 'FluxDown did not respond in time; check the desktop app to see if it was received',
-      errOffline: 'FluxDown is not running',
+      errUncertain: 'FluxDown may have received this download. Check the desktop app before retrying',
       sfxFallback: '; handed back to the browser',
       sfxNoFallback: '; download not sent',
       fabTitle: 'FluxDown resource panel',
@@ -174,8 +173,9 @@
       noLinks: 'No downloadable links found on this page',
       sentLinks: 'Sent {0} links from this page to FluxDown',
       sendFail: 'Send failed; make sure FluxDown is running',
-      batchFull: 'FluxDown confirmation queue is full; sent {0}/{1}. Handle the pending prompts in the desktop app and retry',
+      batchFull: 'FluxDown confirmation queue is full; {0}/{1} confirmed. Handle the pending prompts, then retry only unsent items',
       batchPartial: 'Sending interrupted; sent {0}/{1}',
+      batchUncertain: '{0}/{1} confirmed; the last batch may have been received. Check FluxDown before retrying',
       menuTakeoverOn: '✅ Download capture: ON (click to toggle)',
       menuTakeoverOff: '⛔ Download capture: OFF (click to toggle)',
       takeoverOn: 'Download capture enabled',
@@ -396,10 +396,12 @@
           url: opts.url,
           headers: opts.headers || {},
           data: opts.data,
+          ...(opts.redirect ? { redirect: opts.redirect } : {}),
           timeout: opts.timeout || 8000,
           anonymous: true,
           onload: (r) => resolve(r),
           onerror: (e) => reject(e),
+          onabort: () => reject(new Error('aborted')),
           ontimeout: () => reject(new Error('timeout')),
         });
       } catch (e) {
@@ -418,7 +420,7 @@
     return h;
   }
 
-  // 最近一次 /ping 结果：已知离线时程序化 click/open 直接放行原生行为。
+  // A recent failed ping can bypass a future click, not prove an earlier POST was refused.
   let lastPing = { alive: null, ts: 0 };
   async function ping() {
     let alive = false;
@@ -435,57 +437,58 @@
     return lastPing.alive === false && Date.now() - lastPing.ts < 30000;
   }
 
-  // 把单个下载请求发给 FluxDown。status>0 表示收到了明确的 HTTP 响应；0 表示网络错误/超时。
-  async function sendDownload(payload) {
+  async function sendAdmission(path, payload) {
+    const endpoint = `${base()}${path}`;
     try {
       const r = await gmRequest({
         method: 'POST',
-        url: `${base()}/download`,
+        url: endpoint,
         headers: authHeaders(),
         data: JSON.stringify(payload),
+        redirect: 'error',
       });
-      const ok = r.status >= 200 && r.status < 300;
-      if (!ok) console.warn('[FluxDown] send failed:', r.status, r.responseText);
-      else lastPing = { alive: true, ts: Date.now() };
-      return { ok, status: r.status };
+      if (r.finalUrl && r.finalUrl !== endpoint) return { outcome: 'uncertain' };
+      let reply;
+      try { reply = JSON.parse(r.responseText); } catch (_) { /* Not an admission receipt. */ }
+      const { status } = r;
+      if (status >= 200 && status < 300 && reply?.success === true) {
+        lastPing = { alive: true, ts: Date.now() };
+        return { outcome: 'accepted' };
+      }
+      // Only known pre-admission failures prove browser fallback is safe.
+      if ((status === 503 && reply?.success === false &&
+          (reply.code === 'not_sent' || reply.code === 'queue_full')) ||
+          (reply?.success === false && reply.code == null && [400, 401, 403, 404].includes(status))) {
+        return { outcome: 'refused', status, code: reply.code };
+      }
+      return { outcome: 'uncertain' };
     } catch (e) {
-      console.warn('[FluxDown] send error:', e);
-      return { ok: false, status: 0 };
+      console.warn('[FluxDown] no admission receipt:', e);
+      return { outcome: 'uncertain' };
     }
   }
 
   // 服务端待确认队列上限为 64，单批不超过它以免整批被拒。
   const BATCH_CHUNK = 50;
 
-  async function sendBatch(urls) {
-    try {
-      const r = await gmRequest({
-        method: 'POST',
-        url: `${base()}/download/batch`,
-        headers: authHeaders(),
-        data: JSON.stringify({
-          urls,
-          referrer: location.href,
-          cookies: cookiesForAll(urls),
-        }),
-      });
-      return { ok: r.status >= 200 && r.status < 300, status: r.status };
-    } catch (e) {
-      console.warn('[FluxDown] batch error:', e);
-      return { ok: false, status: 0 };
-    }
+  function sendBatch(urls) {
+    return sendAdmission('/download/batch', {
+      urls,
+      referrer: location.href,
+      cookies: cookiesForAll(urls),
+    });
   }
 
-  // 分批发送；遇到失败即停止。返回已成功发送的条数与最后一次失败状态码。
+  // Stop at the first unconfirmed chunk; never replay any part of it.
   async function sendBatchChunked(urls) {
     let sent = 0;
     for (let i = 0; i < urls.length; i += BATCH_CHUNK) {
       const chunk = urls.slice(i, i + BATCH_CHUNK);
       const r = await sendBatch(chunk);
-      if (!r.ok) return { sent, status: r.status };
+      if (r.outcome !== 'accepted') return { sent, ...r };
       sent += chunk.length;
     }
-    return { sent, status: 200 };
+    return { sent, outcome: 'accepted' };
   }
 
   // `<a download>` 的文件名：浏览器对跨源链接忽略 download 属性（文件名由服务器
@@ -518,29 +521,21 @@
   // 发送 + 用户反馈 + 失败回退。
   async function takeover(url, opts) {
     opts = opts || {};
-    const res = await sendDownload(buildPayload(url, opts));
-    if (res.ok) {
+    const res = await sendAdmission('/download', buildPayload(url, opts));
+    if (res.outcome === 'accepted') {
       toast(t('sent', opts.filename || filenameOf(url) || url));
       return true;
     }
-    let reason;
-    let fallback;
-    if (res.status > 0) {
-      // 明确的非 2xx：服务端一定没有受理，直接回退。
-      fallback = true;
-      if (res.status === 401 || res.status === 403) reason = t('errToken');
-      else if (res.status === 404) reason = t('errTakeoverOff');
-      else if (res.status === 503) reason = t('errQueueFull');
-      else reason = t('errHttp', res.status);
-    } else if (await ping()) {
-      // 超时但服务在线：可能稍后才受理，只提示不回退以免重复下载。
-      toast(t('errNoResponse'), true);
+    if (res.outcome === 'uncertain') {
+      toast(t('errUncertain'), true);
       return false;
-    } else {
-      fallback = true;
-      reason = t('errOffline');
     }
-    const doFallback = fallback && opts.allowFallback;
+    let reason;
+    if (res.status === 401 || res.status === 403) reason = t('errToken');
+    else if (res.status === 404) reason = t('errTakeoverOff');
+    else if (res.code === 'queue_full') reason = t('errQueueFull');
+    else reason = t('errHttp', res.status);
+    const doFallback = opts.allowFallback;
     toast(reason + t(doFallback ? 'sfxFallback' : 'sfxNoFallback'), true);
     if (doFallback) {
       if (opts.fallback) opts.fallback();
@@ -593,7 +588,7 @@
 
   // 用户点击（捕获阶段，先于浏览器默认行为）。
   document.addEventListener('click', function (ev) {
-    if (!active()) return;
+    if (!active() || knownOffline()) return;
     if (bypassPressed(ev)) return; // 修饰键放行
     const a = ev.target && ev.target.closest
       ? ev.target.closest('a[href]')
@@ -989,7 +984,8 @@
 
   function reportBatch(res, total, okKey) {
     if (res.sent === total) toast(t(okKey, total));
-    else if (res.status === 503) toast(t('batchFull', res.sent, total), true);
+    else if (res.outcome === 'uncertain') toast(t('batchUncertain', res.sent, total), true);
+    else if (res.code === 'queue_full') toast(t('batchFull', res.sent, total), true);
     else if (res.sent > 0) toast(t('batchPartial', res.sent, total), true);
     else toast(t('sendFail'), true);
   }

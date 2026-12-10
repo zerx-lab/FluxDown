@@ -33,6 +33,10 @@ use std::path::{Path, PathBuf};
 use fluxdown_protocol::{UpdateFailure, UpdateInstallKind, UpdateManualReason};
 
 use super::restart::RestartPlan;
+use super::{UpdateService, automatic::AutomaticInstall};
+use crate::shell::CaptureIdle;
+
+type AutomaticApply<'a> = Option<(&'a UpdateService, &'a AutomaticInstall)>;
 
 /// 程序文件名（随平台带扩展名）。
 const AGENT_BIN: &str = if cfg!(windows) {
@@ -122,6 +126,9 @@ pub(crate) enum InstallError {
         #[cfg(windows)]
         rollback_incomplete: bool,
     },
+    /// The staged update lost its idle window before replacing files.
+    #[error("automatic installation deferred until idle")]
+    Deferred,
     /// 当前安装形态没有应用内安装路径。
     #[error("in-app install is not supported for {0:?}")]
     Unsupported(UpdateInstallKind),
@@ -147,7 +154,9 @@ impl InstallError {
         match self {
             Self::InvalidPackage(_) => UpdateFailure::Verify,
             Self::Storage { .. } => UpdateFailure::Storage,
-            Self::Replace { .. } | Self::Unsupported(_) | Self::Task(_) => UpdateFailure::Install,
+            Self::Replace { .. } | Self::Unsupported(_) | Self::Task(_) | Self::Deferred => {
+                UpdateFailure::Install
+            }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Command(_) => UpdateFailure::Install,
             #[cfg(target_os = "linux")]
@@ -218,10 +227,11 @@ pub(crate) async fn preflight(target: &InstallTarget) -> Option<UpdateManualReas
 ///
 /// 成功：程序文件已替换（Windows 安装版除外：安装器在退出后运行），返回待执行的重启计划；
 /// 失败：已回滚，原程序保持可用。
-pub(crate) async fn apply(
+pub(super) async fn apply(
     target: &InstallTarget,
     package: &Path,
     work_dir: &Path,
+    automatic: AutomaticApply<'_>,
 ) -> Result<RestartPlan, InstallError> {
     let package = std::path::absolute(package).map_err(InstallError::storage(format!(
         "resolve {}",
@@ -232,6 +242,11 @@ pub(crate) async fn apply(
         work_dir.display()
     )))?;
     tracing::info!(kind = ?target.kind, package = %package.display(), "applying update package");
+    #[cfg(target_os = "macos")]
+    if target.kind == UpdateInstallKind::MacosApp {
+        return macos::apply(&package, &work_dir, automatic).await;
+    }
+    let _idle = claim_replacement(automatic)?;
     match target.kind {
         #[cfg(windows)]
         UpdateInstallKind::WindowsSetup => {
@@ -251,13 +266,26 @@ pub(crate) async fn apply(
         kind @ (UpdateInstallKind::LinuxDeb | UpdateInstallKind::LinuxArch) => {
             linux::apply_package(kind, &package).await
         }
-        #[cfg(target_os = "macos")]
-        UpdateInstallKind::MacosApp => macos::apply(&package, &work_dir).await,
         UpdateInstallKind::ServerBinary => {
             blocking(move || server::apply(&package, &work_dir)).await
         }
         kind => Err(InstallError::Unsupported(kind)),
     }
+}
+
+fn claim_replacement(
+    automatic: AutomaticApply<'_>,
+) -> Result<Option<CaptureIdle<'_>>, InstallError> {
+    let Some((service, automatic)) = automatic else {
+        return Ok(None);
+    };
+    if automatic.cancel.is_cancelled() {
+        return Err(InstallError::Deferred);
+    }
+    service
+        .claim_install_idle(&automatic.shell)
+        .map(Some)
+        .ok_or(InstallError::Deferred)
 }
 
 #[cfg(windows)]

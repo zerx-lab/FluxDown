@@ -95,7 +95,7 @@ pub fn install(cx: &mut App) {
         apply(&status, power, cx);
     }
     cx.subscribe(&session, move |_, signal, cx| match signal {
-        SessionSignal::Snapshot(snapshot) => {
+        SessionSignal::Snapshot(snapshot, _) => {
             if let Some(body) = agent_body(snapshot) {
                 apply(&status, body.power, cx);
             }

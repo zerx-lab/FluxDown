@@ -27,7 +27,7 @@ use crate::{
     app::Desktop,
     downloads_port::AgentDownloadsPort,
     lifecycle,
-    session::{SessionSignal, agent_body},
+    session::{SessionSignal, SnapshotSource, agent_body},
     windows::{WindowKey, WindowRegistry},
 };
 
@@ -71,6 +71,18 @@ impl CaptureDispatch {
 
     fn set_cloud_connected(&mut self, connected: bool) {
         self.cloud_connected = self.cloud_user.is_some() && connected;
+    }
+
+    fn note_capture_snapshot(&mut self, source: SnapshotSource) -> bool {
+        match source {
+            SnapshotSource::Agent => {
+                self.note_capture_projection();
+                true
+            }
+            // Only the task/queue tables changed. The pending captures in this
+            // projection can predate an authoritative capture.list response.
+            SnapshotSource::TablesLoaded => false,
+        }
     }
 
     fn note_capture_projection(&mut self) {
@@ -257,9 +269,8 @@ pub fn install_captures(cx: &mut App) {
         sync_captures(cx, &pending);
     }
     cx.subscribe(&session, |_, signal, cx| match signal {
-        SessionSignal::Snapshot(snapshot) => {
+        SessionSignal::Snapshot(snapshot, source) => {
             if let Some(body) = agent_body(snapshot) {
-                cx.global_mut::<CaptureDispatch>().note_capture_projection();
                 cache_devices(
                     cx,
                     &body.cloud_devices,
@@ -274,8 +285,13 @@ pub fn install_captures(cx: &mut App) {
                 sync_categories(cx, body);
                 refresh_provisional_context(cx, body);
                 sync_duplicate_hint(cx, None);
-                sync_captures(cx, &body.pending_captures);
-                reconcile_lost_capture_replies(cx);
+                if cx
+                    .global_mut::<CaptureDispatch>()
+                    .note_capture_snapshot(*source)
+                {
+                    sync_captures(cx, &body.pending_captures);
+                    reconcile_lost_capture_replies(cx);
+                }
             }
         }
         SessionSignal::Event(frame) => match &frame.event {
@@ -969,7 +985,8 @@ mod capture_tests {
     use std::future::ready;
 
     use super::{
-        ApplicationErrorCode, CaptureDispatch, PendingCaptureDto, RpcErrorData, read_capture_list,
+        ApplicationErrorCode, CaptureDispatch, PendingCaptureDto, RpcErrorData, SnapshotSource,
+        read_capture_list,
     };
 
     fn pending_capture() -> PendingCaptureDto {
@@ -981,6 +998,7 @@ mod capture_tests {
             file_size: 0,
             referrer: String::new(),
             save_dir: String::new(),
+            save_dir_is_category: None,
             has_cookies: false,
             header_names: Vec::new(),
             suggested_target: Some("cloud:phone".to_owned()),
@@ -1012,7 +1030,7 @@ mod capture_tests {
     }
 
     #[test]
-    fn a_read_only_reconcile_does_not_reoffer_a_claim_from_the_cached_projection() {
+    fn task_pagination_cannot_reoffer_a_claim_omitted_by_a_fresh_capture_list() {
         let mut dispatch = CaptureDispatch::default();
         let pending = [pending_capture()];
         let ids = [pending[0].transaction_id.clone()];
@@ -1020,6 +1038,11 @@ mod capture_tests {
         dispatch.finish_route_handoffs(&ids, &[], &ids, true);
         dispatch.apply_reconciled_capture_list(ids.iter().cloned().collect(), &[]);
         dispatch.sync_handoffs(&[]);
+        // The task-table refresh re-emits the old pending capture before the
+        // buffered capture events arrive.
+        if dispatch.note_capture_snapshot(SnapshotSource::TablesLoaded) {
+            dispatch.sync_handoffs(&pending);
+        }
         dispatch.sync_handoffs(&pending);
         assert!(dispatch.handed.contains(&ids[0]));
 

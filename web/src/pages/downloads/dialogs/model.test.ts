@@ -213,6 +213,14 @@ describe('manual HTTP filename ranges', () => {
     expect(parseEntries(capture.url, false)).toEqual([{ url: capture.url, fileName: '', checksum: '' }])
   })
 
+  test('multiline capture metadata is not serialized into the batch input', () => {
+    const url = 'https://a/capture.zip'
+    const captured = captureEntry(url, 'first line\nsecond line.zip')
+    const draft = literalUrlDraft([captured])
+    expect(draft.text).toBe(url)
+    expect(parseManualInput(draft.text, draft.literalUrls).entries.map((entry) => entry.url)).toEqual([url])
+  })
+
   test('restoring a retained capture preserves its raw URL alongside manual ranges', () => {
     const capture = captureEntry('https://a/capture[1-2].zip', 'captured.zip')
     const manual = 'https://a/manual[1-2].zip'

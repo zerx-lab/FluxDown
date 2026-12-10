@@ -40,7 +40,7 @@ pub fn install(cx: &mut App) {
         open(cx);
     }
     cx.subscribe(&session, |_, signal, cx| match signal {
-        SessionSignal::Snapshot(snapshot) => {
+        SessionSignal::Snapshot(snapshot, _) => {
             if agent_body(snapshot)
                 .is_some_and(|body| any_file_exists(&body.daemon.pending_selections))
             {

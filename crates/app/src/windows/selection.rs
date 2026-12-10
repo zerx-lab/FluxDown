@@ -32,7 +32,7 @@ pub fn install(cx: &mut App) {
         open(cx, request);
     }
     cx.subscribe(&session, |_, signal, cx| match signal {
-        SessionSignal::Snapshot(snapshot) => {
+        SessionSignal::Snapshot(snapshot, _) => {
             if let Some(body) = agent_body(snapshot) {
                 for request in body.daemon.pending_selections.clone() {
                     open(cx, request);

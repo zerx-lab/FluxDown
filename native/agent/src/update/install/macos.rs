@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use fluxdown_protocol::UpdateManualReason;
 
-use super::{InstallError, detect, ensure_success, run_tool};
+use super::{AutomaticApply, InstallError, claim_replacement, detect, ensure_success, run_tool};
 use crate::update::restart::{AFTER_UPDATE_ARG, RestartPlan};
 
 const HDIUTIL: &str = "/usr/bin/hdiutil";
@@ -97,7 +97,11 @@ pub(super) async fn preflight() -> Option<UpdateManualReason> {
     }
 }
 
-pub(super) async fn apply(package: &Path, work_dir: &Path) -> Result<RestartPlan, InstallError> {
+pub(super) async fn apply(
+    package: &Path,
+    work_dir: &Path,
+    automatic: AutomaticApply<'_>,
+) -> Result<RestartPlan, InstallError> {
     let bundle = current_bundle()?;
     let (Some(parent), Some(name)) = (bundle.parent(), bundle.file_name()) else {
         return Err(InstallError::Storage {
@@ -122,8 +126,16 @@ pub(super) async fn apply(package: &Path, work_dir: &Path) -> Result<RestartPlan
         "create {}",
         staging.display()
     )))?;
-    let result =
-        stage_verify_swap(package, work_dir, &staging, &bundle, &name, &current_team).await;
+    let result = stage_verify_swap(
+        package,
+        work_dir,
+        &staging,
+        &bundle,
+        &name,
+        &current_team,
+        automatic,
+    )
+    .await;
     if let Err(error) = remove_dir_if_exists(&staging) {
         tracing::debug!(path = %staging.display(), %error, "could not remove update staging directory");
     }
@@ -147,11 +159,12 @@ async fn stage_verify_swap(
     bundle: &Path,
     name: &str,
     current_team: &str,
+    automatic: AutomaticApply<'_>,
 ) -> Result<(), InstallError> {
     let new_bundle = stage(package, work_dir, staging).await?;
     verify(&new_bundle, current_team).await?;
     release_from_quarantine(&new_bundle).await?;
-    swap(bundle, &new_bundle, name)
+    swap(bundle, &new_bundle, name, || claim_replacement(automatic))
 }
 
 fn remove_dir_if_exists(path: &Path) -> io::Result<()> {
@@ -316,11 +329,18 @@ async fn verify(new_bundle: &Path, current_team: &str) -> Result<(), InstallErro
 }
 
 /// 旧 → `.old`、新 → 原位；第二步失败则把旧的改回去。
-fn swap(bundle: &Path, new_bundle: &Path, name: &str) -> Result<(), InstallError> {
+fn swap<G>(
+    bundle: &Path,
+    new_bundle: &Path,
+    name: &str,
+    reserve: impl FnOnce() -> Result<G, InstallError>,
+) -> Result<(), InstallError> {
     let parent = bundle.parent().unwrap_or_else(|| Path::new("/"));
     let old = parent.join(format!(".{name}.old-{}", std::process::id()));
     remove_dir_if_exists(&old)
         .map_err(InstallError::replace(format!("clear {}", old.display())))?;
+    // Staging, verification and cleanup do not need exclusive capture admission.
+    let _idle = reserve()?;
     fs::rename(bundle, &old).map_err(InstallError::replace(format!(
         "move {} aside",
         bundle.display()
@@ -470,7 +490,7 @@ mod tests {
         fs::create_dir_all(staging.join("Contents"))?;
         fs::write(staging.join("Contents").join("version"), "new")?;
 
-        swap(&bundle, &staging, "FluxDown.app").map_err(io::Error::other)?;
+        swap(&bundle, &staging, "FluxDown.app", || Ok(())).map_err(io::Error::other)?;
         assert_eq!(
             fs::read_to_string(bundle.join("Contents").join("version"))?,
             "new"
@@ -493,7 +513,7 @@ mod tests {
         fs::write(bundle.join("Contents").join("version"), "old")?;
         let missing_new = dir.path().join(".staging").join("FluxDown.app");
 
-        let error = swap(&bundle, &missing_new, "FluxDown.app")
+        let error = swap(&bundle, &missing_new, "FluxDown.app", || Ok(()))
             .err()
             .ok_or_else(|| io::Error::other("swap must fail"))?;
         assert!(matches!(error, InstallError::Replace { .. }));
@@ -501,6 +521,26 @@ mod tests {
             fs::read_to_string(bundle.join("Contents").join("version"))?,
             "old"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn swap_leaves_the_installed_bundle_intact_when_activity_defers_replacement() -> io::Result<()>
+    {
+        let dir = TempDir::new("macos-swap-busy")?;
+        let bundle = dir.path().join(BUNDLE_NAME);
+        let staged = dir.path().join(".staging").join(BUNDLE_NAME);
+        fs::create_dir_all(&bundle)?;
+        fs::write(bundle.join("version"), "old")?;
+        fs::create_dir_all(&staged)?;
+        fs::write(staged.join("version"), "new")?;
+
+        let result = swap(&bundle, &staged, BUNDLE_NAME, || {
+            Err::<(), _>(InstallError::Deferred)
+        });
+        assert!(matches!(result, Err(InstallError::Deferred)));
+        assert_eq!(fs::read_to_string(bundle.join("version"))?, "old");
+        assert_eq!(fs::read_to_string(staged.join("version"))?, "new");
         Ok(())
     }
 

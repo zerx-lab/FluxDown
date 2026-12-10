@@ -14,6 +14,7 @@ import type { CapturedRequestHeaders, RequestRecord } from "./request-record";
 export const requestHeaderCache = new Map<string, CapturedRequestHeaders>();
 
 export const requestRecordCache = new RequestRecordCache();
+const downloadRequestTypes = new Set<Browser.webRequest.OnSendHeadersDetails["type"]>(["main_frame", "sub_frame", "other"]);
 
 function onBeforeRequestHandler(
   details: Browser.webRequest.OnBeforeRequestDetails,
@@ -26,6 +27,7 @@ function onBeforeRequestHandler(
       details.method,
       body?.formData || body?.raw || body?.error ? true : undefined,
       Date.now(),
+      details.timeStamp,
     );
   }
   return undefined;
@@ -39,7 +41,15 @@ function onBeforeRedirectHandler(details: Browser.webRequest.OnBeforeRedirectDet
     details.method,
     details.statusCode,
     Date.now(),
+    details.timeStamp,
   );
+}
+
+function onDownloadResponse(details: Browser.webRequest.OnHeadersReceivedDetails): void {
+  if (details.statusCode < 200 || details.statusCode >= 300) return;
+  const mime = details.responseHeaders?.find((header) => header.name.toLowerCase() === "content-type")
+    ?.value?.split(";", 1)[0].trim().toLowerCase();
+  requestRecordCache.recordResponse(details.requestId, details.url, details.method, details.timeStamp, mime, Date.now());
 }
 
 function onNavigationCompleted(details: Browser.webRequest.OnCompletedDetails): void {
@@ -81,26 +91,30 @@ function onNavigationCompleted(details: Browser.webRequest.OnCompletedDetails): 
 
 function onSendHeadersHandler(
   details: Browser.webRequest.OnSendHeadersDetails,
+  cookiesHidden = false,
 ) {
   if (!details.requestHeaders) return;
   const headers: Record<string, string> = {};
   let cookies = "";
+  let referrer: string | undefined;
   let navigationPreload = false;
   for (const h of details.requestHeaders) {
     if (h.name && h.value !== undefined) {
       headers[h.name] = h.value;
       const name = h.name.toLowerCase();
       if (name === "cookie") {
-        cookies = h.value;
+        cookies ||= h.value;
       } else if (name === "service-worker-navigation-preload") {
         navigationPreload = true;
+      } else if (name === "referer") {
+        referrer = h.value;
       }
     }
   }
-  const entry = { cookies, headers, ts: Date.now(), navigationPreload };
+  const entry = { cookies, headers, ts: Date.now(), navigationPreload, cookiesHidden, referrer };
   requestHeaderCache.set(details.url, entry);
-  if (details.method !== "OPTIONS") {
-    requestRecordCache.recordHeaders(details.requestId, details.url, details.method, entry);
+  if (details.method !== "OPTIONS" && downloadRequestTypes.has(details.type)) {
+    requestRecordCache.recordHeaders(details.requestId, details.url, details.method, entry, details.timeStamp);
   }
 }
 
@@ -116,10 +130,15 @@ export function sawNetworkRequest(url: string): boolean {
 /** Consume the request and its network evidence before cancellation can yield. */
 export function claimRequest(record: RequestRecord): boolean {
   if (!requestRecordCache.claim(record)) return false;
+  forgetRequestHeaders(record);
+  return true;
+}
+
+/** A takeover keeps the per-request response match, but its URL auth cache is no longer reusable. */
+export function forgetRequestHeaders(record: RequestRecord): void {
   if (requestHeaderCache.get(record.url) === record.sentHeaders) {
     requestHeaderCache.delete(record.url);
   }
-  return true;
 }
 
 // === 认证信息提取辅助 ===
@@ -230,12 +249,15 @@ export function installRequestCache(): void {
     urls: ["<all_urls>"],
     types: ["main_frame", "sub_frame"],
   };
+  const downloadFilter: Browser.webRequest.RequestFilter = {
+    urls: ["<all_urls>"],
+    types: [...downloadRequestTypes],
+  };
   try {
-    // Detect navigation GETs with bodies without retaining any bytes or form fields.
-    // Other request types still contribute their method and headers through onSendHeaders.
+    // Detect possible GET bodies without retaining any bytes or form fields.
     browser.webRequest.onBeforeRequest.addListener(
       onBeforeRequestHandler as any,
-      navigationFilter,
+      downloadFilter,
       ["requestBody"] as any,
     );
     console.log(
@@ -249,9 +271,15 @@ export function installRequestCache(): void {
   }
 
   try {
-    browser.webRequest.onBeforeRedirect.addListener(onBeforeRedirectHandler, navigationFilter);
+    browser.webRequest.onBeforeRedirect.addListener(onBeforeRedirectHandler, downloadFilter);
   } catch (e) {
     logWarn("[FluxDown] Failed to register onBeforeRedirect listener:", e);
+  }
+
+  try {
+    browser.webRequest.onHeadersReceived.addListener(onDownloadResponse, downloadFilter, ["responseHeaders"]);
+  } catch (e) {
+    logWarn("[FluxDown] Failed to register download response listener:", e);
   }
 
   try {
@@ -282,7 +310,9 @@ export function installRequestCache(): void {
   } catch {
     try {
       browser.webRequest.onSendHeaders.addListener(
-        onSendHeadersHandler,
+        // Chromium omits Cookie without extraHeaders. Its reduced view is
+        // still useful for sniffing, but cannot authorize automatic takeover.
+        (details) => onSendHeadersHandler(details, !import.meta.env.FIREFOX),
         sendHeadersFilter,
         sendHeadersOpts,
       );

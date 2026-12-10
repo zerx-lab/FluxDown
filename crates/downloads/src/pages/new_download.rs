@@ -49,7 +49,7 @@ use crate::{
         },
         save_dir_category::{
             CategoryMode, NewDownloadCategory, category_mode_preference, category_options,
-            restore_category_mode, save_dir_untouched,
+            predict_save_dir, restore_category_mode, save_dir_untouched,
         },
         save_dir_history::{
             CategorySaveDirHistory, read_category_save_dir_history, read_save_dir_history,
@@ -880,11 +880,20 @@ impl NewDownloadView {
             .iter()
             .map(|capture| capture.url.as_str())
             .collect();
-        let anchor = self.captures.first().or_else(|| {
+        let visible_anchor = if self.ranges.limit_exceeded {
+            // The parser drops all entries when a range is too large to expand.
+            self.captures.first()
+        } else {
+            self.entries
+                .iter()
+                .find_map(|entry| self.capture_for(&entry.url))
+        };
+        let anchor = visible_anchor.or_else(|| {
             if self.urls.read(cx).value().trim().is_empty() {
-                pending
-                    .iter()
-                    .find(|capture| !handed.contains(&capture.transaction_id))
+                pending.iter().find(|capture| {
+                    !handed.contains(&capture.transaction_id)
+                        && !urls.contains(capture.url.as_str())
+                })
             } else {
                 None
             }
@@ -908,7 +917,7 @@ impl NewDownloadView {
     }
 
     /// 追加外部捕获：未见过的事务按链接行（含 `out=` 文件名）追加到链接框末尾，不改动
-    /// 已有文本；表单原本为空时沿用捕获方指定的保存目录。
+    /// 已有文本。显式目录按捕获逐条应用，不覆盖混合草稿的自动分类。
     pub fn add_captures(
         &mut self,
         fresh: Vec<PendingCaptureDto>,
@@ -920,32 +929,20 @@ impl NewDownloadView {
         }
         let current = self.urls.read(cx).value();
         let empty_draft = current.trim().is_empty();
-        let reset_destination = empty_draft && fresh.iter().any(routed_capture);
-        if reset_destination {
-            // A queued capture replacing a cleared draft needs its own destination.
-            self.target = self.context.initial_target();
-            self.inferred_capture_target = None;
-            self.target_edited = false;
-            self.offline = false;
-            self.remote_save_dir
-                .update(cx, |input, cx| input.set_value("", window, cx));
+        let reset_draft = empty_draft && fresh.iter().any(routed_capture);
+        if reset_draft {
+            self.reset_capture_draft(window, cx);
         }
         if empty_draft
-            && !self.capture_directory_overridden()
-            && let Some(save_dir) = fresh
-                .iter()
-                .map(|capture| capture.save_dir.trim())
-                .find(|save_dir| !save_dir.is_empty())
+            && self.category_mode == CategoryMode::Auto
+            && let Some((category, save_dir)) = fresh.iter().find_map(|capture| {
+                let category = self.capture_directory_is_category(capture);
+                let dir = self.capture_save_dir(capture)?;
+                (category || self.context.category_route.is_none()).then_some((category, dir))
+            })
         {
             let save_dir = save_dir.to_owned();
-            // 捕获方带来的系统目录（初始目录 / 分类目录）视为表单写入值：之后仍可跟随文件名
-            // 变化、提交照常路由；其他目录按用户选择处理。
-            if self
-                .context
-                .category_route
-                .as_ref()
-                .is_some_and(|route| route.follows(&save_dir, &self.context.save_dir))
-            {
+            if category {
                 self.category_written_dir = Some(save_dir.clone());
             }
             self.save_dir
@@ -962,9 +959,62 @@ impl NewDownloadView {
             .update(cx, |input, cx| input.set_value(text, window, cx));
         self.captures.extend(fresh);
         self.refresh_entries(window, cx);
-        if reset_destination && self.inferred_capture_target.is_none() {
+        if reset_draft && self.inferred_capture_target.is_none() {
             self.refresh_remote_placeholder(window, cx);
         }
+    }
+
+    /// A routed capture starting an empty draft must not inherit the previous
+    /// URL's request options. `set_value` also discards those fields' undo history.
+    /// Keep the pending transaction bindings: deleted URLs may be re-entered.
+    fn reset_capture_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [
+            &self.http_user,
+            &self.referrer,
+            &self.user_agent,
+            &self.checksum,
+            &self.custom_proxy,
+            &self.rename,
+            &self.remote_save_dir,
+        ] {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.http_password.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.set_masked(true, window, cx);
+        });
+        self.cookie
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.headers.clear();
+        self.hint_fill = HintAutofill::default();
+        self.auth_autofill = AuthAutofill::default();
+        self.save_site_auth = false;
+        self.referrer_filled = None;
+        self.referrer_hint.clear();
+        self.ua_preset = UA_PRESET_DEFAULT.to_owned();
+        self.hash_algorithm = DEFAULT_HASH_ALGORITHM;
+        self.proxy_choice = ProxyChoice::FollowGlobal;
+        self.ignore_tls_errors = false;
+        self.rename_edit = RenameEdit::Automatic(SharedString::default());
+        self.advanced_open = false;
+
+        self.target = self.context.initial_target();
+        self.inferred_capture_target = None;
+        self.target_edited = false;
+        self.offline = false;
+        self.use_subfolder = false;
+        self.save_dir_menu_open = false;
+        let segments = self.context.segments;
+        self.threads = ThreadChoice::from_segments(segments);
+        self.custom_threads.update(cx, |input, cx| {
+            input.set_value(custom_threads_text(segments), window, cx)
+        });
+        let mode = restore_category_mode(
+            self.context.initial_category_mode.as_deref(),
+            &self.context.category_options,
+        );
+        self.set_category_mode(mode, window, cx);
+        self.category_mode_touched = false;
     }
 
     /// 宿主在窗口已打开时追加链接（如拖入链接文件）：原文逐字保留，已存在的 URL 跳过。
@@ -1570,9 +1620,27 @@ impl NewDownloadView {
         map
     }
 
-    fn capture_directory_overridden(&self) -> bool {
-        self.category_dir_manually_edited
+    fn capture_save_dir<'a>(&self, capture: &'a PendingCaptureDto) -> Option<&'a str> {
+        let dir = capture.save_dir.trim();
+        if dir.is_empty()
+            || self.category_dir_manually_edited
             || (self.category_mode_touched && self.category_mode != CategoryMode::Auto)
+        {
+            return None;
+        }
+        (self.category_mode == CategoryMode::Auto || !self.capture_directory_is_category(capture))
+            .then_some(dir)
+    }
+
+    fn capture_directory_is_category(&self, capture: &PendingCaptureDto) -> bool {
+        // Old agents didn't distinguish caller-supplied directories from
+        // their own prefill. Only infer a prefill when the rule still matches.
+        capture.save_dir_is_category.unwrap_or_else(|| {
+            self.context.category_route.as_ref().is_some_and(|route| {
+                predict_save_dir(route, &capture.file_name, &capture.url)
+                    == Some(capture.save_dir.trim())
+            })
+        })
     }
 
     /// 草稿 → 请求选项。
@@ -1634,9 +1702,8 @@ impl NewDownloadView {
         if let [item] = built.items.as_slice() {
             let mut request = built.request_for(item);
             if !self.use_subfolder
-                && !self.capture_directory_overridden()
                 && let Some(capture) = self.capture_for(&request.url)
-                && !capture.save_dir.trim().is_empty()
+                && self.capture_save_dir(capture).is_some()
             {
                 request.save_dir.clone_from(&capture.save_dir);
             }
@@ -1755,10 +1822,7 @@ impl NewDownloadView {
                 Some(index) => {
                     let capture = self.captures.remove(index);
                     let mut request = compose_request(&common, item);
-                    if subfolder_base.is_none()
-                        && !self.capture_directory_overridden()
-                        && !capture.save_dir.trim().is_empty()
-                    {
+                    if subfolder_base.is_none() && self.capture_save_dir(&capture).is_some() {
                         request.save_dir = capture.save_dir;
                     }
                     captures.push(CapturedTask {

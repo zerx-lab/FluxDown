@@ -197,7 +197,9 @@ class ExternalDownloadActivity : ComponentActivity() {
         closeNow = ::finishAndRemoveTask,
         closeAfterToast = ::closeAfterTorrentToast,
         cancelClose = { closeJob?.cancel() },
-        hasOtherSheet = { waitingIntents > 0 || confirmations.hasOtherSheet(navigator.sheet != null) },
+        hasOtherSheet = {
+            waitingIntents > 0 || confirmations.hasOtherSheet(navigator.sheet != null) || work.queue.deliveryWarningPending
+        },
         onRemoved = { work.queue.finish(it.capture) },
     )
     private var closeJob: Job? = null
@@ -209,12 +211,19 @@ class ExternalDownloadActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        val interruptedDispatch = work.attach(this, restoring = savedInstanceState != null) { work.queue.add(pin(intent)) }
+        work.attach(this, restoring = savedInstanceState != null) { work.queue.add(pin(intent)) }
         val confirmation = work.confirmation
         if (confirmation != null) navigator.openSheet(confirmation.route)
         work.forEachUnpresented(::schedule)
         lifecycleScope.launch {
-            if (interruptedDispatch) showDeliveryUncertain()
+            snapshotFlow { work.queue.pendingDeliveryWarning }.collect { pending ->
+                if (pending != null) lifecycle.withResumed {
+                    work.showDeliveryWarning(::showDeliveryUncertain)
+                    torrents.closeIfIdle()
+                }
+            }
+        }
+        lifecycleScope.launch {
             torrents.closeIfIdle()
             for (capture in intents) {
                 val next = capture.payload
@@ -341,7 +350,7 @@ class ExternalDownloadActivity : ComponentActivity() {
             // Never interrupt silent capture with a system prompt or substitute a different route.
             val target = routing.silentTarget(host) { hasLocalNetworkAccess(this) }
             if (target != null && torrents.pending.isEmpty()) {
-                val uncertain = work.queue.dispatchSilently(
+                work.queue.dispatchSilently(
                     capture,
                     send = {
                         Dispatcher.run(
@@ -355,7 +364,6 @@ class ExternalDownloadActivity : ComponentActivity() {
                     },
                 )
                 (capture.stage as? CaptureStage.Confirm)?.let { presentConfirmation(capture, request, it) }
-                if (uncertain) showDeliveryUncertain()
                 return
             }
             offerConfirmation(capture, request, routingTargetId = rule, targetId = routing.target?.id)
@@ -534,7 +542,6 @@ internal data class ExternalConfirmation(
     val retry: Boolean = false,
 ) {
     fun route() = SheetRoute.NewDownload(
-        prefill = capture?.payload?.getStringExtra(CAPTURE_DRAFT_ENTRY).orEmpty(),
         external = request,
         targetId = targetId,
         sourceHostId = sourceHostId,

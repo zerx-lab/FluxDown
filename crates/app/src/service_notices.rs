@@ -59,7 +59,7 @@ pub(crate) fn install(cx: &mut App) {
             };
             show(notice, cx);
         }
-        SessionSignal::Snapshot(_) => dismiss(cx),
+        SessionSignal::Snapshot(..) => dismiss(cx),
         SessionSignal::Event(_) | SessionSignal::Stale | SessionSignal::ServiceStopped => {}
     })
     .detach();

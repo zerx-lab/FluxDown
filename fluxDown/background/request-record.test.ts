@@ -4,6 +4,7 @@ import { isBodylessGet, RequestRecordCache } from "./request-record";
 const FORM = "https://site.example/download";
 const CDN = "https://cdn.example/file.rar?token=1";
 const ID = "request-1";
+const download = (url: string, time: number) => ({ url, startTime: new Date(time).toISOString(), mime: "application/zip" });
 
 function postedForm(): RequestRecordCache {
   const cache = new RequestRecordCache();
@@ -16,9 +17,10 @@ describe("request record across redirects", () => {
     test(`${status} turns the follow-up into GET: target carries no POST`, () => {
       const cache = postedForm();
       cache.redirect(ID, FORM, CDN, "POST", status, 2);
-      expect(cache.getForDownload(CDN, 2)).toBeUndefined();
+      expect(cache.matchDownload(download(FORM, 4), CDN, 4)).toBeUndefined();
       cache.record(ID, CDN, "GET", undefined, 3);
-      expect(isBodylessGet(cache.getForDownload(CDN, 3))).toBe(true);
+      cache.recordResponse(ID, CDN, "GET", 4, "application/zip", 4);
+      expect(isBodylessGet(cache.matchDownload(download(FORM, 4), CDN, 4))).toBe(true);
     });
   }
 
@@ -27,7 +29,8 @@ describe("request record across redirects", () => {
       const cache = postedForm();
       cache.redirect(ID, FORM, CDN, "POST", status, 2);
       cache.record(ID, CDN, "POST", undefined, 3);
-      expect(cache.getForDownload(CDN, 3)?.method).toBe("POST");
+      cache.recordResponse(ID, CDN, "POST", 4, "application/zip", 4);
+      expect(cache.matchDownload(download(FORM, 4), CDN, 4)?.method).toBe("POST");
     });
   }
 
@@ -38,14 +41,16 @@ describe("request record across redirects", () => {
     cache.redirect("request-2", FORM, CDN, "GET", 308, 4);
     cache.record("request-2", CDN, "GET", undefined, 5);
     cache.record(ID, CDN, "POST", undefined, 6);
-    expect(cache.getForRequest(CDN, ID)?.method).toBe("POST");
-    expect(cache.getForRequest(CDN, "request-2")?.method).toBe("GET");
-    expect(cache.getForDownload(CDN)).toBeNull();
+    cache.recordResponse(ID, CDN, "POST", 7, "application/zip", 7);
+    cache.recordResponse("request-2", CDN, "GET", 8, "application/zip", 8);
+    expect(cache.matchDownload(download(FORM, 7), CDN, 8)?.method).toBe("POST");
+    expect(cache.matchDownload(download(FORM, 8), CDN, 8)).toBeUndefined();
   });
 
   test("an expired POST is not mistaken for a fresh download before the next prune", () => {
     const cache = postedForm();
-    expect(cache.getForDownload(FORM, 60_002)).toBeUndefined();
+    cache.recordResponse(ID, FORM, "POST", 2, "application/zip", 2);
+    expect(cache.matchDownload(download(FORM, 3), FORM, 60_003)).toBeUndefined();
   });
 
   test("a GET body remains non-replayable across a 307 without requestBody on the next hop", () => {
@@ -55,4 +60,46 @@ describe("request record across redirects", () => {
     cache.record(ID, CDN, "GET", undefined, 3);
     expect(isBodylessGet(cache.getForRequest(CDN, ID))).toBe(false);
   });
+});
+
+test("only a current response with matching download metadata identifies a transaction", () => {
+  const cache = postedForm();
+  const item = download(FORM, 300);
+  expect(cache.matchDownload(item, FORM, 300)).toBeUndefined();
+  cache.recordResponse(ID, FORM, "POST", 2, "application/zip", 2);
+  expect(cache.matchDownload(item, FORM, 300)).toBeUndefined();
+  cache.record("other", FORM, "GET", undefined, 280);
+  cache.recordResponse("other", FORM, "GET", 285, "text/html", 285);
+  expect(cache.matchDownload(item, FORM, 300)).toBeUndefined();
+  expect(cache.matchDownload({ ...item, mime: "text/html" }, FORM, 300)?.requestId).toBe("other");
+});
+
+test.each(["before", "after"] as const)(
+  "an unresolved same-chain request recorded %s a confirmed response makes the match ambiguous",
+  (order) => {
+    const cache = new RequestRecordCache();
+    const competing = () => cache.record("unresolved", FORM, "GET", undefined, 280);
+    if (order === "before") competing();
+    cache.record("successful", FORM, "GET", undefined, 279);
+    cache.recordResponse("successful", FORM, "GET", 290, "application/zip", 290);
+    if (order === "after") competing();
+    expect(cache.matchDownload(download(FORM, 295), FORM, 300)).toBeUndefined();
+  },
+);
+
+test("unresolved requests after the item started or on another URL chain do not shadow a match", () => {
+  const cache = new RequestRecordCache();
+  cache.record("matching", FORM, "GET", undefined, 268);
+  cache.redirect("matching", FORM, CDN, "GET", 302, 273);
+  cache.record("matching", CDN, "GET", undefined, 280);
+  cache.recordResponse("matching", CDN, "GET", 290, "application/zip", 290);
+  cache.record("different-source", CDN, "GET", undefined, 280);
+  cache.record("late", FORM, "GET", undefined, 299);
+  cache.redirect("late", FORM, CDN, "GET", 302, 301);
+  expect(cache.matchDownload(download(FORM, 295), CDN, 305)?.requestId).toBe("matching");
+
+  // Its known first hop is enough to make a redirect whose response evidence
+  // is missing ambiguous; don't assume it stopped at the original URL.
+  cache.record("unknown-destination", FORM, "GET", undefined, 285);
+  expect(cache.matchDownload(download(FORM, 295), CDN, 305)).toBeUndefined();
 });
