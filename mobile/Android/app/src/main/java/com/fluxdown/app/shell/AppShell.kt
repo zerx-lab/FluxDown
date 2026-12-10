@@ -93,6 +93,8 @@ import com.fluxdown.app.nav.LocalNavigator
 import com.fluxdown.app.nav.Route
 import com.fluxdown.app.nav.SheetRoute
 import com.fluxdown.app.service.DownloadServiceEffect
+import com.fluxdown.app.ui.hasLocalNetworkAccess
+import com.fluxdown.app.ui.rememberLocalNetworkAccess
 import com.fluxdown.core.model.FileConflicts
 import com.fluxdown.core.model.SelectionKind
 import com.fluxdown.core.model.TaskStatus
@@ -126,6 +128,7 @@ import com.fluxdown.fluxui.overlay.rememberFluxOverlayState
 import com.fluxdown.fluxui.overlay.rememberSwipeRevealCoordinator
 import com.fluxdown.fluxui.theme.FluxTheme
 import com.fluxdown.fluxui.theme.FluxWindowClass
+import kotlinx.coroutines.flow.first
 
 /**
  * 全局舞台（取代 Material Scaffold）：纯色画布 + 颗粒 + 页面栈 → 坞 / 球（或 Rail）→
@@ -139,13 +142,20 @@ fun AppShell() {
     val context = LocalContext.current
     val backdrop = remember { FluxBackdrop() }
     val overlays = rememberFluxOverlayState()
+    val localNetwork = rememberLocalNetworkAccess()
     LaunchedEffect(container, overlays) {
+        // Android 17+：要恢复的远端主机、要回连的已配对设备都在局域网里，未授权时连接只会超时——先请求再连
+        if (container.hostSelection.hasHostToRestore()) localNetwork.ensureAtStartup()
         container.hostSelection.restoreLastHost()?.let { name ->
             val boundaries = android.icu.text.BreakIterator.getCharacterInstance()
             boundaries.setText(name)
             val end = boundaries.next(20)
             val label = if (end in 0 until name.length) name.substring(0, end) + "…" else name
             overlays.toast(context.str(R.string.hostRestoreFailed, "name" to label), FluxToastKind.Warn)
+        }
+        if (!hasLocalNetworkAccess(context)) {
+            container.localState.first { it.linkDevices.isNotEmpty() }
+            localNetwork.ensureAtStartup()
         }
     }
     val swipe = rememberSwipeRevealCoordinator()

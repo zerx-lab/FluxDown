@@ -13,6 +13,8 @@ import com.fluxdown.app.AppContainer
 import com.fluxdown.app.R
 import com.fluxdown.app.i18n.str
 import com.fluxdown.app.shell.LocalAppContainer
+import com.fluxdown.app.ui.LocalNetworkAccess
+import com.fluxdown.app.ui.rememberLocalNetworkAccess
 import com.fluxdown.core.host.HostErrorCode
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.model.HostRef
@@ -62,6 +64,7 @@ internal class HostActions(
     private val scope: CoroutineScope,
     private val overlays: FluxOverlayState,
     private val haptics: FluxHaptics,
+    private val localNetwork: LocalNetworkAccess,
 ) {
     /** 正在切换到的主机 id；非空时其余切换请求被忽略。 */
     var switchingId: String? by mutableStateOf(null)
@@ -86,9 +89,11 @@ internal class HostActions(
         }
         switchingId = ref.id
         val name = ref.displayNameFor(context)
-        overlays.toast(context.str(R.string.mobileHostSwitching, "name" to name), FluxToastKind.Info, FluxIcons.Server)
         scope.launch {
             val result = try {
+                // Android 17+：远端主机在局域网里，未授权时连接只会超时——先请求再连（拒绝则照常尝试并报失败）
+                if (ref is HostRef.Remote) localNetwork.ensure()
+                overlays.toast(context.str(R.string.mobileHostSwitching, "name" to name), FluxToastKind.Info, FluxIcons.Server)
                 container.hostSelection.switchHost(ref)
             } finally {
                 switchingId = null
@@ -150,5 +155,8 @@ internal fun rememberHostActions(): HostActions {
     val scope = rememberCoroutineScope()
     val overlays = LocalFluxOverlays.current
     val haptics = FluxTheme.haptics
-    return remember(container, context, scope, overlays, haptics) { HostActions(container, context, scope, overlays, haptics) }
+    val localNetwork = rememberLocalNetworkAccess()
+    return remember(container, context, scope, overlays, haptics, localNetwork) {
+        HostActions(container, context, scope, overlays, haptics, localNetwork)
+    }
 }

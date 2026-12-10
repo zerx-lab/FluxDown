@@ -28,6 +28,7 @@ import com.fluxdown.app.R
 import com.fluxdown.app.i18n.str
 import com.fluxdown.app.nav.SheetRoute
 import com.fluxdown.app.shell.LocalAppContainer
+import com.fluxdown.app.ui.rememberLocalNetworkAccess
 import com.fluxdown.core.host.HostErrorCode
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.model.HostRef
@@ -130,8 +131,20 @@ private fun AddHostSheetImpl(visible: Boolean, repairTarget: HostRef.Remote?, on
     val pairing = pairModel.pairing
     val pairBusy = pairModel.connect is HostConnect.Connecting
 
+    // 发现、配对与访问密钥连接都走局域网：面板每次出现先请求授权（Android 17+），作答后才开始发现。
     // 配对模式出现 = 开始发现；离开配对模式 / 面板关闭 = 停止发现、放弃未完成的配对（关闭另外释放本机会话）
-    LaunchedEffect(visible, pairMode) { if (visible && pairMode) pairModel.activate() else pairModel.deactivate() }
+    val localNetwork = rememberLocalNetworkAccess()
+    var networkAsked by remember { mutableStateOf(false) }
+    LaunchedEffect(visible) {
+        networkAsked = false
+        if (visible) {
+            localNetwork.ensure()
+            networkAsked = true
+        }
+    }
+    LaunchedEffect(visible, pairMode, networkAsked) {
+        if (visible && pairMode && networkAsked) pairModel.activate() else pairModel.deactivate()
+    }
     LaunchedEffect(visible) { if (!visible) pairModel.close() }
     DisposableEffect(pairModel) { onDispose { pairModel.close() } }
     HoldMulticastLock(active = visible && pairMode)

@@ -6,6 +6,9 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- 局域网配对的 mDNS 发现：Wi-Fi 省电模式默认丢弃组播包，发现期间持有 MulticastLock -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Android 17+（targetSdk 37）：连接局域网里的主机 / 已配对设备、mDNS 发现都要这项运行时权限，
+         否则系统在网络栈里拦掉全部局域网流量（见 ui/LocalNetworkAccess.kt）。更低版本的系统忽略它 -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
