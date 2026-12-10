@@ -355,6 +355,7 @@
 - **仅删文件后的重下不能用旧文件名探测续传资格**：原路径可能已有替代文件或同名音视频残片。`Db::reset_missing_task_for_restart` 清旧进度并持久化 `RestartPending`；`finalize_start_file_name` 为同一任务选定无冲突的写入路径后才清除该标记。回归见 `redownload_cleared_file_does_not_reuse_stale_outputs_or_checkpoints`。
 - **测试删目录前必须先关连接池**：Windows 上 sqlite 文件句柄未释放时 `remove_dir_all` 静默失败，残留目录曾在 temp 累积 1400+ 个，并导致陈旧库被继承的历史 flaky → `native/engine/src/db.rs::close_test_db`（测试辅助）。
 - **自更新替换文件要把杀毒 / 搜索索引的短暂占用当瞬时错误重试**（拒绝访问、共享冲突、锁冲突、映射节被占用）→ `native/agent/src/update/install/replace.rs::is_transient`。
+- **安装目录里不能留下比 App 活得久的进程**：Scoop 更新前按「进程路径在应用目录内」判定仍在运行并拒绝更新，便携版目录也无法替换；浏览器扩展的常驻端口曾让 `fluxdown_nmh` 在 App 退出后一直驻留（#1312）。中继以独立的监视连接感知 App 退出后自行退出，App 未运行时扩展静默 60 s 退出；扩展不得用周期请求把它续住（任务轮询收到 `app_not_running` 即暂停）→ `native/nmh/src/main.rs`（`AppLink::start_watch` / `QUIET_EXIT`）、`fluxDown/background/tasks.ts::suspendTaskPoll`、回归 `native/nmh/tests/relay/main.rs`。新增随包分发的辅助进程同样要随 App 退出。
 - **Node/Bun 文件 URL 必须用 `fileURLToPath` 转本地路径，不能取 `.pathname`**：Windows 下后者保留 `/D:/…`，SDK 构建及 CLI 子进程报找不到模块；子进程用 `process.execPath` 而非依赖 PATH 上另有 `bun` → `packages/plugin-sdk/scripts/build.ts`、`src/cli.test.ts`。
 - **局域网对端下发的保存目录（接单目录）必须拒绝 UNC / 设备命名空间路径与 `..` 段**：Windows 上对 `\\host\share`、`\\?\`、`\\.\` 创建目录会主动触发对外 SMB 认证 → `native/agent/src/link/service.rs::is_plain_local_dir`（由 `resolve_receive_dir` 调用，云端接单与局域网互联共用）。
 - **原生消息主机清单在 Windows 经 `%ComSpec% /d /c` 启动**：`ComSpec` 配置值不可用时浏览器起不来 NMH，诊断要能检出并修复 → `native/agent/src/diagnostics.rs`（`ComSpec` 段）。

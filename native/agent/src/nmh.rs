@@ -980,6 +980,8 @@ fn select_task_briefs(
         .collect()
 }
 
+/// 一条中继连接：按序一问一答直到对端关闭。每个中继另持一条从不发请求的监视连接
+/// （`native/nmh` 靠它的 EOF 感知本进程退出），所以这里不能给空闲连接加超时。
 async fn handle_stream<S>(mut stream: S, service: NmhService) -> Result<(), std::io::Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,

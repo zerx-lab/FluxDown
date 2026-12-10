@@ -8,8 +8,12 @@
 //!   this process <-(Named Pipe, 4-byte LE length + JSON)-> FluxDown App
 //!
 //! Design:
-//!   - Synchronous, single-threaded, no async runtime.
+//!   - Synchronous, no async runtime: one loop relays requests in order; a stdin reader
+//!     thread and an App watch thread only wake it.
 //!   - Pipe connection is lazy: established on first message, reconnected on error.
+//!   - The relay does not outlive the App. A second, silent connection reports the App's
+//!     exit and an idle relay then exits at once; with the App not running it exits after
+//!     a quiet minute (see [`QUIET_EXIT`]). The extension reconnects on its next request.
 //!   - When the FluxDown App is not running, NMH automatically launches it and
 //!     polls for the IPC endpoint at a fixed 50ms interval (up to 10s). On macOS
 //!     the agent is launched through Launch Services (see [`launch_app`]) so it
@@ -29,7 +33,8 @@
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 #[path = "../../portable_process.rs"]
@@ -483,6 +488,20 @@ mod pipe {
             self.file.read_exact(&mut buf)?;
             Ok(buf)
         }
+
+        /// Block until the App closes this connection. Only for a connection that carries no
+        /// requests: the App never sends unsolicited data, so the read returns when its end
+        /// is gone.
+        pub fn wait_closed(&mut self) {
+            let mut unsolicited = [0u8; 64];
+            loop {
+                match self.file.read(&mut unsolicited) {
+                    Ok(read) if read > 0 => continue,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(_) | Err(_) => return,
+                }
+            }
+        }
     }
 }
 
@@ -534,6 +553,20 @@ mod pipe {
             let mut buf = vec![0u8; len as usize];
             self.stream.read_exact(&mut buf)?;
             Ok(buf)
+        }
+
+        /// Block until the App closes this connection. Only for a connection that carries no
+        /// requests: the App never sends unsolicited data, so the read returns when its end
+        /// is gone.
+        pub fn wait_closed(&mut self) {
+            let mut unsolicited = [0u8; 64];
+            loop {
+                match self.stream.read(&mut unsolicited) {
+                    Ok(read) if read > 0 => continue,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(_) | Err(_) => return,
+                }
+            }
         }
     }
 }
@@ -1067,88 +1100,236 @@ fn main() {
     }
 
     if let Err(error) = relay() {
-        log(&format!("NMH stdout failed; stopping relay: {error}"));
+        log(&format!("NMH relay failed; stopping: {error}"));
         eprintln!("fluxdown_nmh: relay failed: {error}");
         std::process::exit(1);
     }
 }
 
-fn relay() -> io::Result<()> {
-    log("NMH started");
-    let mut pipe: Option<pipe::PipeHandle> = None;
-    let mut last_launch: Option<Instant> = None;
+/// With the App not running, the relay exits once the extension has been quiet for this long.
+/// An idle relay is still a process running from the install directory: Scoop refuses to
+/// update while one exists, and a portable folder cannot be replaced. Longer than the
+/// extension's background polls (the 30 s task alarm of released builds), so a poll never
+/// costs a relay launch.
+const QUIET_EXIT: Duration = Duration::from_secs(60);
 
-    while let Some(raw) = read_stdin_message() {
-        let parsed = serde_json::from_slice::<IncomingMessage>(&raw);
-        let msg_id = parsed.as_ref().map_or(0, |m| m.msg_id);
-        let action = parsed.as_ref().map_or("", |m| m.action.as_str());
-        let is_no_launch = is_no_launch_action(action);
+/// A watch that ended sooner than this is not started again right away: an endpoint that
+/// accepts and immediately closes connections would otherwise spin the relay loop. The next
+/// served request or quiet check starts it again.
+const WATCH_MIN_LIFETIME: Duration = Duration::from_secs(5);
 
-        // Ensure IPC connection.
-        // No-launch actions only do a direct connect (no App launch for
-        // status/query checks).
-        if pipe.is_none() {
-            pipe = if is_no_launch {
-                connect_direct().ok()
-            } else {
-                connect_with_auto_launch(&mut last_launch)
-            };
-        }
+/// What wakes the relay loop.
+enum Event {
+    /// One frame from the extension.
+    Request(Vec<u8>),
+    /// The extension closed the port, or sent a frame the relay cannot accept.
+    StdinClosed,
+    /// The watch connection ended: the App closed it, or it could not be opened.
+    WatchEnded,
+}
 
-        // "warmup" is answered locally — its only job is to get the App
-        // launched and the pipe connected as early as possible. Never
-        // forwarded to the App, so the App-side protocol is untouched.
-        // NOTE: a cached handle may be stale (App restarted); warmup does
-        // not probe it. The next real message self-heals via
-        // reconnect_and_resend, so an optimistic "warmed" costs nothing.
-        if action == "warmup" {
-            if pipe.is_some() {
-                respond_status(true, "warmed", msg_id)?;
-            } else {
-                respond_status(false, "app_not_running", msg_id)?;
-            }
-            continue;
-        }
-
-        // Take the handle out; it is put back only if this message's
-        // write/read round-trip proves the connection healthy.
-        let mut p = match pipe.take() {
-            Some(p) => p,
-            None => {
-                respond_status(false, "app_not_running", msg_id)?;
-                continue;
-            }
-        };
-
-        // Forward message to App. On write failure, reconnect and resend
-        // once in-process instead of bouncing the error to the extension.
-        if let Err(e) = p.write_message(&raw) {
-            log(&format!("pipe write failed ({}), reconnecting", e));
-            drop(p);
-            match reconnect_and_resend(&raw, is_no_launch, &mut last_launch) {
-                Some(fresh) => p = fresh,
-                None => {
-                    respond_status(false, "app_not_running", msg_id)?;
-                    continue;
+/// Read extension frames on their own thread, so the relay loop can also wake on the App's exit.
+fn spawn_stdin_reader(events: mpsc::SyncSender<Event>) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("stdin".to_owned())
+        .spawn(move || {
+            loop {
+                let event = read_stdin_message().map_or(Event::StdinClosed, Event::Request);
+                let closed = matches!(event, Event::StdinClosed);
+                // The relay loop keeps the receiver for its whole life: a refused send means
+                // it already stopped.
+                if events.send(event).is_err() || closed {
+                    return;
                 }
             }
-        }
+        })?;
+    Ok(())
+}
 
-        // Read response from App.
-        match p.read_message() {
-            Ok(response_data) => {
-                write_stdout_message(&response_data)?;
-                pipe = Some(p);
-            }
-            Err(e) => {
-                log(&format!("pipe read failed ({}), dropping connection", e));
-                respond_status(false, "app_not_running", msg_id)?;
-            }
+/// The relay's side of the App: the request connection, plus the watch that reports its exit.
+struct AppLink {
+    pipe: Option<pipe::PipeHandle>,
+    last_launch: Option<Instant>,
+    /// When the running watch thread was started; `None` while there is none.
+    watch_since: Option<Instant>,
+    events: mpsc::SyncSender<Event>,
+}
+
+impl AppLink {
+    /// Hold a second connection on its own thread that only waits for the App to close it, so
+    /// the App's exit wakes the relay loop without polling. The request connection cannot give
+    /// that signal: nothing reads it between requests.
+    fn start_watch(&mut self) {
+        if self.watch_since.is_some() {
+            return;
+        }
+        let events = self.events.clone();
+        let spawned = std::thread::Builder::new()
+            .name("app-watch".to_owned())
+            .spawn(move || {
+                if let Ok(mut watched) = open_endpoint() {
+                    watched.wait_closed();
+                }
+                if events.send(Event::WatchEnded).is_err() {
+                    log("app watch ended after the relay loop stopped");
+                }
+            });
+        match spawned {
+            Ok(_) => self.watch_since = Some(Instant::now()),
+            Err(error) => log(&format!("app watch unavailable ({error})")),
         }
     }
 
-    log("NMH exiting (stdin closed)");
-    Ok(())
+    /// Whether to keep relaying after the watch ended, or after the extension went quiet
+    /// without one: `false` only when the App is not running. Leaves a fresh request
+    /// connection when it is.
+    fn app_reachable(&mut self, restart_watch: bool) -> bool {
+        // Whatever connection is left may belong to an App that is gone.
+        self.pipe = None;
+        match connect_direct() {
+            Ok(fresh) => {
+                self.pipe = Some(fresh);
+                if restart_watch {
+                    self.start_watch();
+                }
+                true
+            }
+            // An endpoint that exists but refuses this relay, or whose state is unknown: stay.
+            Err(error) => !app_not_running(&error),
+        }
+    }
+
+    /// Whether this relay's launch cooldown still applies (see [`APP_LAUNCH_COOLDOWN_MS`]).
+    fn launched_recently(&self) -> bool {
+        self.last_launch
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(APP_LAUNCH_COOLDOWN_MS))
+    }
+}
+
+fn relay() -> io::Result<()> {
+    log("NMH started");
+    // Rendezvous channel: the reader thread holds at most one frame, as the blocking read did.
+    let (sender, events) = mpsc::sync_channel(0);
+    spawn_stdin_reader(sender.clone())?;
+    let mut link = AppLink {
+        pipe: None,
+        last_launch: None,
+        watch_since: None,
+        events: sender,
+    };
+    // A request that arrived while the relay was about to exit.
+    let mut raced: Option<Event> = None;
+
+    loop {
+        let event = match raced.take() {
+            Some(event) => Some(event),
+            // The watch wakes the loop when the App exits; nothing to poll meanwhile.
+            None if link.watch_since.is_some() => match events.recv() {
+                Ok(event) => Some(event),
+                Err(mpsc::RecvError) => Some(Event::StdinClosed),
+            },
+            None => match events.recv_timeout(QUIET_EXIT) {
+                Ok(event) => Some(event),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => Some(Event::StdinClosed),
+            },
+        };
+        let restart_watch = match event {
+            Some(Event::Request(raw)) => {
+                serve(&raw, &mut link)?;
+                // After the answer, so the watch never adds to a request's latency.
+                if link.pipe.is_some() {
+                    link.start_watch();
+                }
+                continue;
+            }
+            Some(Event::StdinClosed) => {
+                log("NMH exiting (stdin closed)");
+                return Ok(());
+            }
+            Some(Event::WatchEnded) => link
+                .watch_since
+                .take()
+                .is_some_and(|since| since.elapsed() >= WATCH_MIN_LIFETIME),
+            None => true,
+        };
+        // A relay that launched the App moments ago stays to keep its launch cooldown: a fresh
+        // relay would launch an App that crashes on start again at once.
+        if link.app_reachable(restart_watch) || link.launched_recently() {
+            continue;
+        }
+        // Serve a request that raced with the App's exit instead of dropping it with the port.
+        match events.try_recv() {
+            Ok(request @ Event::Request(_)) => raced = Some(request),
+            Ok(Event::StdinClosed | Event::WatchEnded) | Err(_) => {
+                log("NMH exiting (App is not running)");
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Relay one extension frame to the App and its answer back.
+fn serve(raw: &[u8], link: &mut AppLink) -> io::Result<()> {
+    let parsed = serde_json::from_slice::<IncomingMessage>(raw);
+    let msg_id = parsed.as_ref().map_or(0, |m| m.msg_id);
+    let action = parsed.as_ref().map_or("", |m| m.action.as_str());
+    let is_no_launch = is_no_launch_action(action);
+
+    // Ensure IPC connection.
+    // No-launch actions only do a direct connect (no App launch for
+    // status/query checks).
+    if link.pipe.is_none() {
+        link.pipe = if is_no_launch {
+            connect_direct().ok()
+        } else {
+            connect_with_auto_launch(&mut link.last_launch)
+        };
+    }
+
+    // "warmup" is answered locally — its only job is to get the App
+    // launched and the pipe connected as early as possible. Never
+    // forwarded to the App, so the App-side protocol is untouched.
+    // NOTE: a cached handle may be stale (App restarted); warmup does
+    // not probe it. The next real message self-heals via
+    // reconnect_and_resend, so an optimistic "warmed" costs nothing.
+    if action == "warmup" {
+        return if link.pipe.is_some() {
+            respond_status(true, "warmed", msg_id)
+        } else {
+            respond_status(false, "app_not_running", msg_id)
+        };
+    }
+
+    // Take the handle out; it is put back only if this message's
+    // write/read round-trip proves the connection healthy.
+    let Some(mut p) = link.pipe.take() else {
+        return respond_status(false, "app_not_running", msg_id);
+    };
+
+    // Forward message to App. On write failure, reconnect and resend
+    // once in-process instead of bouncing the error to the extension.
+    if let Err(e) = p.write_message(raw) {
+        log(&format!("pipe write failed ({}), reconnecting", e));
+        drop(p);
+        match reconnect_and_resend(raw, is_no_launch, &mut link.last_launch) {
+            Some(fresh) => p = fresh,
+            None => return respond_status(false, "app_not_running", msg_id),
+        }
+    }
+
+    // Read response from App.
+    match p.read_message() {
+        Ok(response_data) => {
+            write_stdout_message(&response_data)?;
+            link.pipe = Some(p);
+            Ok(())
+        }
+        Err(e) => {
+            log(&format!("pipe read failed ({}), dropping connection", e));
+            respond_status(false, "app_not_running", msg_id)
+        }
+    }
 }
 
 #[cfg(test)]

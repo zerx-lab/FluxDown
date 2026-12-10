@@ -5,7 +5,8 @@
  * 逐个处理，每条请求恰好按序得到一次应答（扩展侧已超时的请求也会迟到应答）。
  *
  * 语义：
- * - 按需 `connect()`；连接常驻复用，断开后下一次请求重建；
+ * - 按需 `connect()`；连接常驻复用，断开后下一次请求重建。桌面端退出后中继空闲即自行退出
+ *   （native/nmh：安装目录里不留进程，否则 Scoop 等更新被挡），端口随之断开，属正常生命周期；
  * - 帧格式：`{ action, msg_id, ...payload }` ↔ `{ success, msg_id, message?, ... }`，应答原样交给调用方；
  * - 请求超时：该请求以 `timeout` 失败。若队首（最早发出仍未应答的请求，含已超时的）已超过自身时限，
  *   说明连接卡死，排在后面的请求注定全部超时 → 立即回收连接，下一次请求换新的 NMH 进程；
@@ -128,8 +129,10 @@ export function createSharedChannel(options: SharedChannelOptions): SharedChanne
       // 常见原因："No such native application"、"Access to the specified native messaging host
       // is forbidden"（扩展 ID 与 NMH manifest 的 allowed_origins 不符）。
       const reason = options.disconnectReason(port);
-      if (reason) logError("[FluxDown NMH] port disconnected, reason:", reason);
-      else logWarn("[FluxDown NMH] port disconnected (no error reason)");
+      // 没有在途请求的断开不是故障（桌面端退出后中继自行退出），下一次请求按需重连。
+      if (!reason) logWarn("[FluxDown NMH] port disconnected (no error reason)");
+      else if (opened.inFlight.length === 0) logWarn("[FluxDown NMH] port closed while idle, reason:", reason);
+      else logError("[FluxDown NMH] port disconnected, reason:", reason);
       close(opened, reason || "port disconnected (no error reason)");
     });
     return opened;
