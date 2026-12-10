@@ -122,6 +122,7 @@ final class ExternalDownloadConfirmation: Hashable {
                             group: ExternalCapture.ConfirmationGroup) -> Bool {
         guard !groupingClosed, self.sourceHostID == sourceHostID, self.group == group else { return false }
         if let draft { return draft.appendCapture(capture) }
+        guard !pending.contains(where: { $0.link == capture.link }) else { return false }
         pending.append(capture)
         return true
     }

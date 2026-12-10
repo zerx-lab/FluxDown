@@ -213,11 +213,10 @@ final class NewDownloadForm {
         guard let capturePrefill, urlText == capturePrefill, !submitting, probe == nil, !captureTargetEdited,
               renameDraft == nil, queueId == initialQueueId, segments == initialSegments,
               remoteSaveDir.isEmpty, advanced.modified(single: true, singleHttp: true).isEmpty else { return false }
-        if captures[capture.link] == nil {
-            captures[capture.link] = capture
-            urlText += "\n" + capture.link
-            self.capturePrefill = urlText
-        }
+        guard captures[capture.link] == nil else { return false }
+        captures[capture.link] = capture
+        urlText += "\n" + capture.link
+        self.capturePrefill = urlText
         return true
     }
 

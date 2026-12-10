@@ -462,6 +462,34 @@ struct CaptureDeviceRuleTests {
         #expect(!router.presentNextExternalDownload())
     }
 
+    @Test(arguments: [false, true])
+    @MainActor func repeatedCaptureGetsItsOwnConfirmation(active: Bool) throws {
+        let first = try parse("https://host.test/first.zip")
+        let second = try parse("https://host.test/second.zip")
+        let third = try parse("https://host.test/third.zip")
+        let router = AppRouter()
+        router.enqueueExternalDownload(first, sourceHostID: "source")
+        if active {
+            #expect(router.presentNextExternalDownload())
+            _ = try confirmation(router).makeDraft(state: HostState())
+        }
+
+        for capture in [second, first, third] {
+            router.enqueueExternalDownload(capture, sourceHostID: "source")
+        }
+
+        if !active { #expect(router.presentNextExternalDownload()) }
+        let original = try confirmation(router)
+        #expect(original.makeDraft(state: HostState()).entries.map(\.url) == [first.link, second.link])
+        router.sheet = nil
+        #expect(router.presentNextExternalDownload())
+        let repeated = try confirmation(router)
+        #expect(repeated.id != original.id)
+        #expect(repeated.makeDraft(state: HostState()).entries.map(\.url) == [first.link, third.link])
+        router.sheet = nil
+        #expect(!router.presentNextExternalDownload())
+    }
+
     @Test @MainActor func groupedRuleConfirmationsCannotRouteAnUncapturedRow() throws {
         let firstTarget = DispatchTarget(kind: .link, deviceId: "first", name: "First",
                                          online: true, defaultSaveDir: nil, pathStyle: nil)
