@@ -77,6 +77,7 @@ gpui-base = { path = "third_party/gpui-base" }
 gpui-component = { path = "third_party/gpui-component" }
 gpui-shell = { path = "third_party/gpui-shell" }
 gpui-fast-windows = { path = "third_party/gpui-fast-windows" }
+gpui-fast-macos = { path = "third_party/gpui-fast-macos" }
 
 [profile.dev]
 codegen-units = 16

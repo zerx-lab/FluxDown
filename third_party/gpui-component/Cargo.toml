@@ -598,6 +598,7 @@ features = [
     "NSEvent",
     "NSImage",
 ]
+default-features = false
 
 [target.'cfg(target_os = "macos")'.dependencies.objc2-av-foundation]
 version = "0.3"

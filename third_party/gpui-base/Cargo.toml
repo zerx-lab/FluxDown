@@ -280,6 +280,7 @@ features = [
     "NSWindow",
     "NSWorkspace",
 ]
+default-features = false
 
 [target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
 version = "0.3"

@@ -1,0 +1,14 @@
+Subject: fix(macos): disable objc2-app-kit default features to avoid UniformTypeIdentifiers
+
+diff --git a/Cargo.toml b/Cargo.toml
+index cc7075d50b4b3bc0dbe1737402701e36b4fd68bc..c543dd1759da497b6c524fa998e6ff0da73a1c86 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -280,6 +280,7 @@ features = [
+     "NSWindow",
+     "NSWorkspace",
+ ]
++default-features = false
+ 
+ [target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
+ version = "0.3"

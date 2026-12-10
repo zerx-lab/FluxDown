@@ -111,6 +111,24 @@ place fluxdownd "$HELPER/Contents/MacOS/fluxdownd"
 # 浏览器扩展中继：agent 在自身可执行文件同目录查找（native/agent/src/nmh.rs::find_nmh_exe）
 place fluxdown_nmh "$HELPER/Contents/MacOS/fluxdown_nmh"
 
+# ── 兼容校验：x86_64 最低支持 macOS 10.15.7，禁止强链接 macOS 11+ 才存在的框架 ──
+case " $ARCHS " in
+  *" x86_64 "*)
+    for bin in \
+      "$APP/Contents/MacOS/fluxdown-desktop" \
+      "$HELPER/Contents/MacOS/fluxdown-agent" \
+      "$HELPER/Contents/MacOS/fluxdownd" \
+      "$HELPER/Contents/MacOS/fluxdown_nmh"; do
+      bad=$(otool -L -arch x86_64 "$bin" | grep -E 'UniformTypeIdentifiers\.framework|ScreenCaptureKit\.framework' | grep -v '(weak)' || true)
+      if [ -n "$bad" ]; then
+        echo "ERROR: $bin (x86_64) hard-links macOS 11+ framework(s), breaking macOS $MIN_X86:" >&2
+        echo "$bad" >&2
+        exit 1
+      fi
+    done
+    ;;
+esac
+
 # ── 图标 ──
 ICONSET="$WORK/AppIcon.iconset"
 mkdir -p "$ICONSET"

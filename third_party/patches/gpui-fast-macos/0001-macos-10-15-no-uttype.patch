@@ -1,0 +1,77 @@
+Subject: fix(macos): avoid UniformTypeIdentifiers for macOS 10.15 compatibility
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 8ee5ddca4463b066e87ca26ca1dc2234a6dbc37a..bc34d3ed80012e1283d1727c52ef0bdac2202ba6 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -185,7 +185,6 @@ features = [
+     "block2",
+     "objc2-core-foundation",
+     "objc2-quartz-core",
+-    "objc2-uniform-type-identifiers",
+ ]
+ default-features = false
+ 
+@@ -258,15 +257,6 @@ features = [
+ optional = true
+ default-features = false
+ 
+-[target.'cfg(target_os = "macos")'.dependencies.objc2-uniform-type-identifiers]
+-version = "0.3"
+-features = [
+-    "std",
+-    "UTCoreTypes",
+-    "UTType",
+-]
+-default-features = false
+-
+ [target.'cfg(target_os = "macos")'.dependencies.objc2-user-notifications]
+ version = "0.3"
+ features = [
+diff --git a/src/window.rs b/src/window.rs
+index 897aad915d1d35068ed12f9d368209f56c8c940b..d0b9a8224e5537d990965068f01ed011f63fbcf2 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -29,7 +29,7 @@ use futures::channel::oneshot;
+ use gpui_apple::display_link::DisplayLinkFrames;
+ use gpui_util::ResultExt;
+ use objc2::{
+-    AnyThread, MainThreadMarker, Message, class, msg_send,
++    AnyThread, MainThreadMarker, class, msg_send,
+     rc::{Retained, autoreleasepool},
+     runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, ProtocolObject, Sel},
+     sel,
+@@ -54,7 +54,6 @@ use objc2_foundation::{
+     NSArray, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect,
+     NSSize, NSString, NSUInteger, NSURL,
+ };
+-use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
+ use parking_lot::Mutex;
+ use raw_window_handle as rwh;
+ use smallvec::SmallVec;
+@@ -2505,17 +2504,16 @@ impl PlatformWindow for MacWindow {
+                         NSDraggingImageComponentIconKey,
+                     );
+                     let workspace = NSWorkspace::sharedWorkspace();
+-                    let content_type = if is_directory {
+-                        UTTypeFolder.retain()
++                    // Use `iconForFileType:` instead of `iconForContentType:` to avoid
++                    // hard-linking `UniformTypeIdentifiers.framework` (macOS 11.0+),
++                    // keeping macOS 10.15.7 (Catalina) compatibility.
++                    let file_type = if is_directory {
++                        "public.folder"
+                     } else {
+-                        extension
+-                            .as_ref()
+-                            .and_then(|extension| {
+-                                UTType::typeWithFilenameExtension(&NSString::from_str(extension))
+-                            })
+-                            .unwrap_or_else(|| UTTypeData.retain())
++                        extension.as_deref().unwrap_or("public.data")
+                     };
+-                    let icon = workspace.iconForContentType(&content_type);
++                    #[allow(deprecated)]
++                    let icon = workspace.iconForFileType(&NSString::from_str(file_type));
+                     component.setContents(Some(&icon));
+                     // Component frames are relative to the item's dragging frame.
+                     component.setFrame(NSRect::new(NSPoint::new(0., 0.), NSSize::new(32., 32.)));
