@@ -9,7 +9,7 @@ use fluxdown_ui_components::{
     ButtonVariant, FluxIcon, SlidingHighlight, activity_button, button, color_transition,
     nav_icon_color, tooltip_view,
 };
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, Entity, EventEmitter,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Render,
@@ -818,7 +818,7 @@ impl ShellView {
                 .justify_between()
                 .gap(spacing.md)
                 .px(spacing.sm)
-                .bg(extended.colors.chrome)
+                .bg(theme.pane(Pane::Chrome))
                 .border_t(extended.stroke.thin)
                 .border_color(extended.colors.hairline)
                 .children(leading)
@@ -856,7 +856,7 @@ impl ShellView {
                 .flex_none()
                 .justify_between()
                 .gap(spacing.sm)
-                .bg(extended.colors.chrome)
+                .bg(theme.pane(Pane::Chrome))
                 .border_r(extended.stroke.thin)
                 .border_color(extended.colors.hairline)
                 .pt(spacing.sm)
@@ -945,7 +945,7 @@ impl ShellView {
                 .gap(tokens.spacing.sm)
                 .px(tokens.spacing.md)
                 .py(tokens.spacing.xs)
-                .bg(extended.colors.chrome)
+                .bg(theme.pane(Pane::Chrome))
                 .border_b(extended.stroke.thin)
                 .border_color(extended.colors.hairline)
                 .child(

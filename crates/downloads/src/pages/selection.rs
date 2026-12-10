@@ -21,7 +21,7 @@ use fluxdown_ui_components::{
     form_field, input_with_action, tabular_numbers, tooltip_view,
 };
 use fluxdown_ui_i18n::Translator;
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, InteractiveElement as _,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled,
@@ -1200,7 +1200,7 @@ impl SelectionView {
             .items_center()
             .px(tokens.spacing.md)
             .py(tokens.spacing.sm)
-            .bg(extended.colors.chrome)
+            .bg(theme.pane(Pane::Chrome))
             .border_t(extended.stroke.thin)
             .border_color(extended.colors.hairline)
             .child(countdown.map_or_else(div, |countdown| {
@@ -1238,12 +1238,18 @@ impl SelectionView {
 
 impl Render for SelectionView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = active_theme(cx).tokens().clone();
+        let surface = active_theme(cx).pane(Pane::Surface);
+        // 底栏是独立的 chrome 区域：内容面只铺在标题与列表下，半透明时各着色一次。
         v_flex()
             .size_full()
-            .bg(tokens.colors.surface)
-            .child(self.render_header(cx))
-            .child(div().flex_1().min_h_0().child(self.render_body(cx)))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(surface)
+                    .child(self.render_header(cx))
+                    .child(div().flex_1().min_h_0().child(self.render_body(cx))),
+            )
             .child(self.render_footer(cx))
     }
 }

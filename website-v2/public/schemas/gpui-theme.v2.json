@@ -1410,6 +1410,53 @@
               }
             }
           }
+        },
+        "translucency": {
+          "type": "object",
+          "properties": {
+            "background": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                {
+                  "$ref": "#/$defs/ref"
+                }
+              ],
+              "x-fluxdown-token": "translucency.background",
+              "x-fluxdown-kind": "number"
+            },
+            "chrome": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                {
+                  "$ref": "#/$defs/ref"
+                }
+              ],
+              "x-fluxdown-token": "translucency.chrome",
+              "x-fluxdown-kind": "number"
+            },
+            "surface": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                {
+                  "$ref": "#/$defs/ref"
+                }
+              ],
+              "x-fluxdown-token": "translucency.surface",
+              "x-fluxdown-kind": "number"
+            }
+          }
         }
       }
     },

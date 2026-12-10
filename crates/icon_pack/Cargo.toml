@@ -7,6 +7,7 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+fluxdown_ui_theme = { path = "../theme" }
 fluxdown_protocol = { version = "0.1.0", path = "../../native/protocol" }
 gpui.workspace = true
 serde_json.workspace = true

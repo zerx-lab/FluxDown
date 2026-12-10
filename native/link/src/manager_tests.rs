@@ -1654,6 +1654,89 @@ async fn self_heal_browsing_is_a_no_op_when_mdns_is_disabled() {
     assert!(mgr.browser.lock().unwrap().is_none());
 }
 
+#[tokio::test]
+async fn self_heal_browsing_reuses_persistent_browser_daemon_across_rounds() {
+    let (tx, _rx) = mpsc::channel(16);
+    let opts = LinkOptions {
+        advertise: true,
+        ..options()
+    };
+    let mgr = LinkManager::load(
+        Arc::new(MemoryLinkStorage::default()),
+        self_info(),
+        opts,
+        tx,
+    )
+    .await
+    .unwrap();
+
+    mgr.browse_for(Duration::from_millis(20)).await.unwrap();
+    let first_ptr = {
+        let guard = mgr.browser.lock().unwrap();
+        let browser = guard
+            .as_ref()
+            .expect("persistent browser should remain after browse_for");
+        assert!(!browser.is_browsing());
+        std::ptr::from_ref(browser) as usize
+    };
+
+    // 第二轮自愈与 UI 启停都应复用同一个常驻 MdnsBrowser 实例，不再重建 ServiceDaemon。
+    mgr.browse_for(Duration::from_millis(20)).await.unwrap();
+    let second_ptr = {
+        let guard = mgr.browser.lock().unwrap();
+        let browser = guard.as_ref().unwrap();
+        assert!(!browser.is_browsing());
+        std::ptr::from_ref(browser) as usize
+    };
+    assert_eq!(first_ptr, second_ptr);
+
+    mgr.start_discovery().unwrap();
+    assert!(
+        mgr.browser
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(MdnsBrowser::is_browsing)
+    );
+    mgr.stop_discovery();
+    let third_ptr = {
+        let guard = mgr.browser.lock().unwrap();
+        let browser = guard.as_ref().unwrap();
+        assert!(!browser.is_browsing());
+        std::ptr::from_ref(browser) as usize
+    };
+    assert_eq!(first_ptr, third_ptr);
+}
+
+#[tokio::test]
+async fn self_heal_browsing_stops_when_cancelled() {
+    let (tx, _rx) = mpsc::channel(16);
+    let opts = LinkOptions {
+        advertise: true,
+        ..options()
+    };
+    let mgr = LinkManager::load(
+        Arc::new(MemoryLinkStorage::default()),
+        self_info(),
+        opts,
+        tx,
+    )
+    .await
+    .unwrap();
+
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(30),
+        mgr.browse_for(Duration::from_secs(30)),
+    )
+    .await;
+    assert!(timed_out.is_err());
+
+    assert_eq!(mgr.heal_browses.load(Ordering::Acquire), 0);
+    let guard = mgr.browser.lock().unwrap();
+    let browser = guard.as_ref().unwrap();
+    assert!(!browser.is_browsing());
+}
+
 // ── 设备控制（requestControl / 凭据）────────────────────────────────────────
 
 /// 经 wire 形态走完一次完整配对（hello → reveal → 批准 → confirm），返回发起方视角的名册记录。

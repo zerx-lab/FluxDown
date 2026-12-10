@@ -1,87 +1,162 @@
-//! 本地文件读取：分片读取与前缀 sha256。
+//! 暂存文件：HTTP 中转分片的落盘写入（边写边算接收哈希）与清理。
+//!
+//! [`Slot`] 把一个暂存文件和它占用的账本预留绑在一起：不管分片传完、出错还是任务被中止，都是先删文件、
+//! 再归还预留，账本上的空间不会在文件还在盘上时就被别人拿走。
 
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
+use tokio::fs::File;
+use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio_util::sync::CancellationToken;
 
-const HASH_CHUNK: usize = 1024 * 1024;
+use crate::ledger::Reservation;
 
-fn join_error(error: tokio::task::JoinError) -> std::io::Error {
-    std::io::Error::other(format!("blocking io task failed: {error}"))
+/// 合并小块再落盘：来源每次给 16–64 KiB，攒到 1 MiB 才发起一次写。
+const WRITE_BUFFER: usize = 1024 * 1024;
+
+/// 一个暂存文件的写入器。
+pub struct StagedWriter {
+    writer: BufWriter<File>,
+    hasher: Option<Sha256>,
+    written: u64,
 }
 
-/// 读取 `[start, start + len)`；文件不够长报 `UnexpectedEof`。
-///
-/// # Errors
-/// 打开、定位或读取失败。
-pub async fn read_range(path: PathBuf, start: u64, len: usize) -> std::io::Result<Vec<u8>> {
-    tokio::task::spawn_blocking(move || {
-        let mut file = std::fs::File::open(&path)?;
-        file.seek(SeekFrom::Start(start))?;
-        let mut buffer = vec![0u8; len];
-        file.read_exact(&mut buffer)?;
-        Ok(buffer)
-    })
-    .await
-    .map_err(join_error)?
-}
-
-/// 文件前缀 sha256：只往前推进，已哈希的字节不会再读。
-#[derive(Clone, Default)]
-pub struct PrefixHasher {
-    state: Sha256,
-    hashed: u64,
-}
-
-impl PrefixHasher {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 已经并入哈希的字节数。
-    #[must_use]
-    pub fn hashed(&self) -> u64 {
-        self.hashed
-    }
-
-    /// 把 `[hashed, upto)` 读进哈希。`upto <= hashed` 时什么都不做。
+impl StagedWriter {
+    /// 创建（或截断）暂存文件，缺失的父目录一并创建。`hashing` 为真时边写边算 sha256（接收哈希）。
     ///
     /// # Errors
-    /// 读取失败（此时哈希状态不变，可重试）。
-    pub async fn advance(&mut self, path: &Path, upto: u64) -> std::io::Result<()> {
-        if upto <= self.hashed {
-            return Ok(());
+    /// 建目录或建文件失败。
+    pub async fn create(path: &Path, hashing: bool) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
         }
-        let path = path.to_path_buf();
-        let mut state = self.state.clone();
-        let from = self.hashed;
-        let advanced = tokio::task::spawn_blocking(move || -> std::io::Result<Sha256> {
-            let mut file = std::fs::File::open(&path)?;
-            file.seek(SeekFrom::Start(from))?;
-            let mut remaining = upto - from;
-            let mut buffer = vec![0u8; HASH_CHUNK];
-            while remaining > 0 {
-                let want = usize::try_from(remaining).map_or(HASH_CHUNK, |r| r.min(HASH_CHUNK));
-                let slice = &mut buffer[..want];
-                file.read_exact(slice)?;
-                state.update(&*slice);
-                remaining -= want as u64;
-            }
-            Ok(state)
+        let file = File::create(path).await?;
+        Ok(Self {
+            writer: BufWriter::with_capacity(WRITE_BUFFER, file),
+            hasher: hashing.then(Sha256::new),
+            written: 0,
         })
-        .await
-        .map_err(join_error)??;
-        self.state = advanced;
-        self.hashed = upto;
+    }
+
+    /// 追加一块数据。
+    ///
+    /// # Errors
+    /// 写入失败（磁盘满等）。失败后写入器不可再用。
+    pub async fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.writer.write_all(data).await?;
+        if let Some(hasher) = &mut self.hasher {
+            hasher.update(data);
+        }
+        self.written = self.written.saturating_add(data.len() as u64);
         Ok(())
     }
 
-    /// 结束哈希，返回小写十六进制。
+    /// 已经写入（含缓冲中）的字节数。
     #[must_use]
-    pub fn finish_hex(self) -> String {
-        hex::encode(self.state.finalize())
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+
+    /// 刷出缓冲并关闭，返回总字节数与接收哈希（未开启哈希时为 `None`）。
+    ///
+    /// # Errors
+    /// 刷盘失败。
+    pub async fn finish(mut self) -> std::io::Result<(u64, Option<[u8; 32]>)> {
+        self.writer.flush().await?;
+        Ok((
+            self.written,
+            self.hasher.map(|hasher| hasher.finalize().into()),
+        ))
+    }
+}
+
+/// 删除暂存文件。文件本来就不在不算错；其它失败只记日志（磁盘占用由任务目录的整体清理兜底）。
+pub async fn remove_staged(path: &Path) {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(file = %path.display(), %error, "remove staged file failed");
+        }
+    }
+}
+
+/// 一个暂存文件连同它占用的账本预留。
+///
+/// 正常收尾用 [`Slot::discard`]（异步删除）；出错或任务被中止时 future 被丢弃，[`Drop`] 会同步删掉文件。
+/// 两条路径都是「先删文件、后还预留」：`Drop::drop` 先于字段析构执行，`reservation` 字段随后才被丢弃。
+pub struct Slot {
+    path: PathBuf,
+    removed: bool,
+    reservation: Reservation,
+}
+
+impl Slot {
+    #[must_use]
+    pub fn new(path: PathBuf, reservation: Reservation) -> Self {
+        Self {
+            path,
+            removed: false,
+            reservation,
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 预留的字节数。
+    #[must_use]
+    pub fn reserved(&self) -> u64 {
+        self.reservation.bytes()
+    }
+
+    /// 在已有预留上追加（长度未知的来源边收边涨）。
+    ///
+    /// # Errors
+    /// 账本放不下。
+    pub fn grow(&mut self, extra: u64) -> Result<(), crate::ledger::ReserveError> {
+        self.reservation.try_grow(extra)
+    }
+
+    /// 同 [`Self::grow`]，但放不下就排队等（先来先服务），`cancel` 触发时放弃；已有的预留不变。
+    ///
+    /// # Errors
+    /// 追加后总量超过账本容量 / 等待期间被取消。
+    pub async fn grow_wait(
+        &mut self,
+        extra: u64,
+        cancel: &CancellationToken,
+    ) -> Result<(), crate::ledger::ReserveError> {
+        self.reservation.grow(extra, cancel).await
+    }
+
+    /// 把预留缩到 `bytes`（文件实际大小已知、不会再涨）。
+    pub fn shrink_to(&mut self, bytes: u64) {
+        self.reservation.shrink_to(bytes);
+    }
+
+    /// 删除文件并归还预留。
+    pub async fn discard(mut self) {
+        remove_staged(&self.path).await;
+        self.removed = true;
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if self.removed {
+            return;
+        }
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(file = %self.path.display(), %error, "remove staged file failed");
+            }
+        }
     }
 }
 
@@ -90,40 +165,81 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn prefix_hash_matches_whole_file_hash_across_incremental_advances() {
+    async fn receive_hash_covers_every_write_and_matches_the_file() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("data.bin");
-        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
-        std::fs::write(&path, &data).unwrap();
+        let path = dir.path().join("nested").join("1");
+        let data: Vec<u8> = (0..2_500_000u32).map(|i| (i % 251) as u8).collect();
 
-        let mut hasher = PrefixHasher::new();
-        hasher.advance(&path, 10).await.unwrap();
-        hasher.advance(&path, 1_500_000).await.unwrap();
-        hasher.advance(&path, 1_000).await.unwrap();
-        hasher.advance(&path, 3_000_000).await.unwrap();
-        assert_eq!(hasher.hashed(), 3_000_000);
-        assert_eq!(hasher.finish_hex(), hex::encode(Sha256::digest(&data)));
+        let mut writer = StagedWriter::create(&path, true).await.unwrap();
+        for chunk in data.chunks(65_536) {
+            writer.write(chunk).await.unwrap();
+        }
+        assert_eq!(writer.written(), data.len() as u64);
+        let (written, digest) = writer.finish().await.unwrap();
+        assert_eq!(written, data.len() as u64);
+        assert_eq!(digest, Some(Sha256::digest(&data).into()));
+        assert_eq!(std::fs::read(&path).unwrap(), data);
     }
 
     #[tokio::test]
-    async fn failed_advance_keeps_state_retryable() {
+    async fn create_truncates_and_hashing_can_be_off() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("short.bin");
-        std::fs::write(&path, [1u8; 100]).unwrap();
-        let mut hasher = PrefixHasher::new();
-        assert!(hasher.advance(&path, 200).await.is_err());
-        assert_eq!(hasher.hashed(), 0);
-        hasher.advance(&path, 100).await.unwrap();
-        assert_eq!(hasher.finish_hex(), hex::encode(Sha256::digest([1u8; 100])));
+        let path = dir.path().join("buf");
+        std::fs::write(&path, b"stale content that is long").unwrap();
+        let mut writer = StagedWriter::create(&path, false).await.unwrap();
+        writer.write(b"new").await.unwrap();
+        let (written, digest) = writer.finish().await.unwrap();
+        assert_eq!((written, digest), (3, None));
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
     }
 
     #[tokio::test]
-    async fn read_range_returns_exact_slice_and_reports_short_files() {
+    async fn removing_a_missing_file_is_fine() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("r.bin");
-        std::fs::write(&path, b"0123456789").unwrap();
-        assert_eq!(read_range(path.clone(), 3, 4).await.unwrap(), b"3456");
-        let error = read_range(path, 8, 5).await.unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        let path = dir.path().join("gone");
+        std::fs::write(&path, b"x").unwrap();
+        remove_staged(&path).await;
+        assert!(!path.exists());
+        remove_staged(&path).await;
+    }
+
+    #[tokio::test]
+    async fn slot_removes_its_file_and_returns_the_reservation_on_every_path() {
+        let ledger = crate::ledger::DiskLedger::new(100);
+        let dir = tempfile::tempdir().unwrap();
+
+        // 正常收尾。
+        let path = dir.path().join("a");
+        std::fs::write(&path, b"data").unwrap();
+        let slot = Slot::new(path.clone(), ledger.try_reserve(60).unwrap());
+        assert_eq!((slot.reserved(), ledger.available()), (60, 40));
+        slot.discard().await;
+        assert!(!path.exists());
+        assert_eq!(ledger.reserved(), 0);
+
+        // 被中止 / 出错：future 丢弃时同步删除。
+        let path = dir.path().join("b");
+        std::fs::write(&path, b"data").unwrap();
+        let slot = Slot::new(path.clone(), ledger.try_reserve(70).unwrap());
+        drop(slot);
+        assert!(!path.exists());
+        assert_eq!(ledger.reserved(), 0);
+
+        // 文件还没建出来就被丢弃：不报错，预留照样归还。
+        let slot = Slot::new(dir.path().join("never"), ledger.try_reserve(10).unwrap());
+        drop(slot);
+        assert_eq!(ledger.reserved(), 0);
+    }
+
+    #[test]
+    fn slot_growth_and_shrink_follow_the_ledger() {
+        let ledger = crate::ledger::DiskLedger::new(100);
+        let dir = tempfile::tempdir().unwrap();
+        let mut slot = Slot::new(dir.path().join("buf"), ledger.try_reserve(10).unwrap());
+        slot.grow(50).unwrap();
+        assert_eq!(ledger.reserved(), 60);
+        assert!(slot.grow(50).is_err());
+        slot.shrink_to(20);
+        assert_eq!(ledger.reserved(), 20);
     }
 }

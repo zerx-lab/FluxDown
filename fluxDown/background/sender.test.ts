@@ -43,7 +43,7 @@ mock.module("./tasks", () => ({ maybeArmTaskPollForChannel: () => {} }));
 // 必须先 mock 再加载被测模块（与 host-page-scripts.test.ts 同一约定），故此处动态导入。
 const { sendToFluxDown } = await import("./sender");
 const { extractAuthFromCache, requestHeaderCache, requestRecordCache } = await import("./request-cache");
-const { recordCapturedRequest } = await import("./request-record");
+const { carryAcrossRedirect, recordCapturedRequest } = await import("./request-record");
 
 // 去重状态是模块级的（3s 窗口），每个用例用独立 URL 隔离。
 let seq = 0;
@@ -129,8 +129,8 @@ test("request header cache prefers the exact URL and restricts cross-origin fall
   await sendToFluxDown({ url, originalUrl: otherOrigin });
   await sendToFluxDown({ url, originalUrl: sameOrigin });
   cacheHeaders(url, "final");
-  cacheHeaders(otherOrigin, "other");
-  await sendToFluxDown({ url, originalUrl: otherOrigin });
+  cacheHeaders(sameOrigin, "same");
+  await sendToFluxDown({ url, originalUrl: sameOrigin });
 
   expect(dispatched[0].cookies).toBe("");
   expect(dispatched[0].headers).toEqual({
@@ -145,6 +145,42 @@ test("request header cache prefers the exact URL and restricts cross-origin fall
   expect(dispatched[2].cookies).toBe("session=final");
   expect(dispatched[2].headers?.Authorization).toBe("Bearer final");
   expect(dispatched[2].headers?.aCcEpT).toBe("application/final");
+});
+
+test.each([
+  [307, "同源"],
+  [307, "跨源"],
+  [308, "同源"],
+  [308, "跨源"],
+] as const)("%i %s回放保留终点 POST 正文并按源回退请求头", async (status, scope) => {
+  const sameOrigin = scope === "同源";
+  const source = sameOrigin ? new URL("/start", url).href : "https://source.example/start";
+  const body = form("redirected");
+  const now = Date.now();
+  const allowedHeaders = { Accept: "application/pdf", "Sec-Fetch-Mode": "navigate" };
+  const authHeaders = { Authorization: "Bearer first", "X-Session": "first" };
+  recordCapturedRequest(requestRecordCache, source, "POST", body, now);
+  carryAcrossRedirect(requestRecordCache, source, url, status, now);
+  requestHeaderCache.set(source, {
+    cookies: "session=first",
+    headers: { ...allowedHeaders, ...authHeaders },
+    ts: now,
+    navigationPreload: false,
+  });
+
+  await sendToFluxDown({ url, originalUrl: source, origin: "intercept" });
+
+  expect(dispatched[0]).toMatchObject({
+    url,
+    method: "POST",
+    body,
+    cookies: sameOrigin ? "session=first" : "",
+  });
+  expect(dispatched[0].headers).toEqual({
+    ...allowedHeaders,
+    ...(sameOrigin ? authHeaders : {}),
+    "User-Agent": navigator.userAgent,
+  });
 });
 
 test("an empty exact cache record still wins, and an invalid or non-HTTP(S) hop cannot supply fallback", () => {

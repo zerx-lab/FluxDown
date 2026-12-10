@@ -65,7 +65,7 @@ struct SnapshotMappingTests {
             queueId: "", groupId: "", rssSourceId: "", fileMissing: false, autoRoute: "",
             sourceCdn: 0, sourceProxy: 0, sourceNic: 0, uploadedBytes: 0, seedingStatus: 1,
             seedingMessage: "", seedingTimeSecs: 0, btSequential: true, btFirstLastPiecesFirst: false,
-            btDownloadLimitBps: 3_000_000_000, seedUploadLimitBps: 51_200, btSuperSeeding: true
+            btDownloadLimitBps: 3_000_000_000, seedUploadLimitBps: 51_200, btSuperSeeding: true, requestMethod: ""
         )
         let task = dto.domain
         #expect(task.btSequential && !task.btFirstLastPiecesFirst)

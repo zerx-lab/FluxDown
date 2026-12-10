@@ -20,7 +20,7 @@ use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy};
 use tao::platform::run_return::EventLoopExtRunReturn;
 use tokio::sync::mpsc;
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[cfg(windows)]
@@ -35,7 +35,7 @@ use crate::runtime::AgentResult;
 /// 系统注销时等待完全退出（daemon 优雅关停）的上限；Windows 约 5s 后强制结束进程。
 const SESSION_END_BUDGET: Duration = Duration::from_millis(4500);
 /// 菜单位置：显示窗口、分隔线、全部暂停、全部恢复之后插入「取消完成后关机」。
-const CANCEL_SHUTDOWN_POSITION: usize = 4;
+const CANCEL_SHUTDOWN_POSITION: usize = 5;
 #[cfg(not(target_os = "macos"))]
 const DEFAULT_TOOLTIP: &str = "FluxDown";
 /// 托盘固定标识。Linux 上 tray-icon 把它拼成 SNI `Id`（`tray-icon tray app fluxdown`），
@@ -352,6 +352,7 @@ struct MenuIds {
     settings: MenuId,
     pause: MenuId,
     resume: MenuId,
+    game_mode: MenuId,
     cancel_shutdown: MenuId,
     restart: MenuId,
     quit: MenuId,
@@ -367,6 +368,8 @@ impl MenuIds {
             Some(TrayAction::PauseAll)
         } else if *id == self.resume {
             Some(TrayAction::ResumeAll)
+        } else if *id == self.game_mode {
+            Some(TrayAction::ToggleGameMode)
         } else if *id == self.cancel_shutdown {
             Some(TrayAction::CancelShutdown)
         } else if *id == self.restart {
@@ -389,6 +392,7 @@ struct TrayUi {
     settings: MenuItem,
     pause: MenuItem,
     resume: MenuItem,
+    game_mode: CheckMenuItem,
     cancel_shutdown: MenuItem,
     cancel_inserted: bool,
     restart: MenuItem,
@@ -429,6 +433,7 @@ impl TrayUi {
             settings: ui.settings.id().clone(),
             pause: ui.pause.id().clone(),
             resume: ui.resume.id().clone(),
+            game_mode: ui.game_mode.id().clone(),
             cancel_shutdown: ui.cancel_shutdown.id().clone(),
             restart: ui.restart.id().clone(),
             quit: ui.quit.id().clone(),
@@ -491,6 +496,7 @@ impl TrayUi {
         let settings = MenuItem::new("Settings", true, None);
         let pause = MenuItem::new("Pause All", true, None);
         let resume = MenuItem::new("Resume All", true, None);
+        let game_mode = CheckMenuItem::new("Game Mode", true, false, None);
         let cancel_shutdown = MenuItem::new("Cancel Shutdown", true, None);
         let restart = MenuItem::new("Restart", true, None);
         let quit = MenuItem::new("Exit", true, None);
@@ -499,6 +505,7 @@ impl TrayUi {
             &PredefinedMenuItem::separator(),
             &pause,
             &resume,
+            &game_mode,
             &PredefinedMenuItem::separator(),
             &settings,
             &restart,
@@ -544,6 +551,7 @@ impl TrayUi {
             settings,
             pause,
             resume,
+            game_mode,
             cancel_shutdown,
             cancel_inserted: false,
             restart,
@@ -582,6 +590,8 @@ impl TrayUi {
         self.settings.set_text(&model.settings);
         self.pause.set_text(&model.pause_all);
         self.resume.set_text(&model.resume_all);
+        self.game_mode.set_text(&model.game_mode);
+        self.game_mode.set_checked(model.game_mode_checked);
         self.restart.set_text(&model.restart);
         self.quit.set_text(&model.quit);
         match (&model.cancel_shutdown, self.cancel_inserted) {

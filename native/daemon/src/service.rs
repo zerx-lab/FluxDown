@@ -1,11 +1,10 @@
 //! daemon RPC 方法分发与 actor 命令桥接。
 
-#[cfg(feature = "plugins")]
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 #[cfg(feature = "components")]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use fluxdown_engine::download_manager::{CreateGroupSpec, GroupItemSpec};
 use fluxdown_engine::log_info;
@@ -17,7 +16,7 @@ use fluxdown_protocol::{
     DaemonCreateTasksResult, DaemonDeleteTasksParams, DaemonTaskIdsParams, MigrationAckParams,
     RpcErrorData, RpcErrorObject, RpcRequest, RpcResponse, SelectionResolutionDto, ServiceHello,
     SiteAuthCredentialDto, SiteAuthDeleteParams, SiteAuthMatchParams, SnapshotBody,
-    TaskActivityQuery, TaskSpeedHistoryQuery,
+    TaskActivityQuery, TaskSpeedHistoryQuery, ThrottleOverrideParams,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -94,6 +93,8 @@ pub struct DaemonService {
     /// BT 防吸血宿主（`daemon.bt.guard.*`）；未接线时这些方法答 `unavailable`。
     #[cfg(feature = "bt")]
     bt_guard: Option<Arc<fluxdown_engine::bt_guard::BtGuardHost>>,
+    /// 各连接施加的纯内存临时限速租约（连接断开时自动清除）。
+    throttle_overrides: Mutex<HashMap<String, ThrottleOverrideParams>>,
 }
 
 impl DaemonService {
@@ -138,6 +139,7 @@ impl DaemonService {
             demo_url: None,
             #[cfg(feature = "bt")]
             bt_guard: None,
+            throttle_overrides: Mutex::new(HashMap::new()),
         }
     }
 
@@ -146,6 +148,49 @@ impl DaemonService {
     pub fn with_demo_url(mut self, demo_url: Option<String>) -> Self {
         self.demo_url = demo_url;
         self
+    }
+
+    /// 合并所有活跃连接施加的临时限速（各方向取最小正值）。
+    fn merged_throttle_override(
+        overrides: &HashMap<String, ThrottleOverrideParams>,
+    ) -> (Option<u64>, Option<u64>) {
+        let mut dl: Option<u64> = None;
+        let mut ul: Option<u64> = None;
+        for entry in overrides.values() {
+            if let Some(v) = entry.download_limit_bytes.filter(|&v| v > 0) {
+                dl = Some(dl.map_or(v, |cur| cur.min(v)));
+            }
+            if let Some(v) = entry.upload_limit_bytes.filter(|&v| v > 0) {
+                ul = Some(ul.map_or(v, |cur| cur.min(v)));
+            }
+        }
+        (dl, ul)
+    }
+
+    /// 连接断开时清理该连接持有的临时限速租约，避免 agent 异常退出导致 daemon 永久限速。
+    pub fn clear_connection_throttle(&self, connection_id: &str) {
+        let next = {
+            let mut guard = self
+                .throttle_overrides
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.remove(connection_id).is_none() {
+                return;
+            }
+            Self::merged_throttle_override(&guard)
+        };
+        let actor = self.actor.clone();
+        tokio::spawn(async move {
+            if let Err(error) = actor
+                .execute(ActorOperation::SetThrottleOverride {
+                    download_limit_bytes: next.0,
+                    upload_limit_bytes: next.1,
+                })
+                .await
+            {
+                tracing::debug!(%error, "clearing disconnected throttle override skipped");
+            }
+        });
     }
 
     /// 接入 BT 防吸血宿主（`daemon.bt.guard.*` 的数据面）。
@@ -308,6 +353,59 @@ impl DaemonService {
                 }))
             }
             method::DAEMON_TASK_CREATE => self.create_task(params).await,
+            method::DAEMON_TASK_BROWSER_START => {
+                let params =
+                    parse_params::<fluxdown_protocol::DaemonBrowserDownloadStartParams>(params)?;
+                match self
+                    .actor
+                    .execute(ActorOperation::BrowserDownloadStart {
+                        params: Box::new(params),
+                    })
+                    .await
+                {
+                    Ok(ActorResult::Created(task_id)) => {
+                        to_value(fluxdown_protocol::CreatedTask { task_id })
+                    }
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
+            }
+            method::DAEMON_TASK_BROWSER_PROGRESS => {
+                let params =
+                    parse_params::<fluxdown_protocol::DaemonBrowserDownloadProgressParams>(params)?;
+                match self
+                    .actor
+                    .execute(ActorOperation::BrowserDownloadProgress { params })
+                    .await
+                {
+                    Ok(ActorResult::Boolean(cancelled)) => {
+                        to_value(fluxdown_protocol::DaemonBrowserDownloadProgressResult {
+                            cancelled,
+                        })
+                    }
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
+            }
+            method::DAEMON_TASK_BROWSER_COMPLETE => {
+                let params =
+                    parse_params::<fluxdown_protocol::DaemonBrowserDownloadCompleteParams>(params)?;
+                match self
+                    .actor
+                    .execute(ActorOperation::BrowserDownloadComplete { params })
+                    .await
+                {
+                    Ok(ActorResult::Task(task)) => to_value(*task),
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
+            }
+            method::DAEMON_TASK_BROWSER_FAIL => {
+                let params =
+                    parse_params::<fluxdown_protocol::DaemonBrowserDownloadFailParams>(params)?;
+                self.execute_unit(ActorOperation::BrowserDownloadFail { params })
+                    .await
+            }
             method::DAEMON_TASK_SEED_LOCAL => self.seed_local(params).await,
             method::DAEMON_TASK_BT_STATUS => {
                 let params = parse_params::<fluxdown_protocol::DaemonBtStatusParams>(params)?;
@@ -471,9 +569,13 @@ impl DaemonService {
             method::DAEMON_TASK_CHANGE_URL => {
                 let params = parse_params::<fluxdown_protocol::ChangeTaskUrlParams>(params)?;
                 self.demo_guard(&params.url)?;
+                if let Some(audio_url) = &params.audio_url {
+                    self.demo_guard(audio_url)?;
+                }
                 self.execute_unit(ActorOperation::ChangeTaskUrl {
                     task_id: params.task_id,
                     url: params.url,
+                    audio_url: params.audio_url,
                 })
                 .await
             }
@@ -780,6 +882,35 @@ impl DaemonService {
                     Err(unsupported_error("resolve preview requires plugins"))
                 }
             }
+            method::DAEMON_PLUGIN_RESOLVE_SOURCE => {
+                let request = parse_params::<fluxdown_protocol::ResolvePreviewRequest>(params)?;
+                #[cfg(feature = "plugins")]
+                {
+                    let request = fluxdown_engine::plugin::resolve_source::SourceResolveRequest {
+                        url: request.url,
+                        cookies: request.cookies,
+                        referrer: request.referrer,
+                        user_agent: request.user_agent,
+                        extra_headers: request.extra_headers,
+                    };
+                    match self
+                        .actor
+                        .execute(ActorOperation::ResolveSource(request))
+                        .await
+                    {
+                        Ok(ActorResult::ResolveSource(outcome)) => {
+                            to_value(resolve_source_response(outcome))
+                        }
+                        Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                        Err(error) => Err(actor_error(error)),
+                    }
+                }
+                #[cfg(not(feature = "plugins"))]
+                {
+                    let _ = request;
+                    Err(unsupported_error("resolve source requires plugins"))
+                }
+            }
             method::DAEMON_GROUP_CREATE => {
                 let request = parse_params::<CreateGroupRequest>(params)?;
                 self.demo_guard(&request.source_url)?;
@@ -797,6 +928,11 @@ impl DaemonService {
                     Ok(ActorResult::GroupCreated(created)) => to_value(CreateGroupResponse {
                         group_id: created.group_id().unwrap_or_default().to_owned(),
                         task_id: created.task_id().unwrap_or_default().to_owned(),
+                        task_ids: created
+                            .member_task_ids()
+                            .iter()
+                            .map(|id| id.clone().unwrap_or_default())
+                            .collect(),
                     }),
                     Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
                     Err(error) => Err(actor_error(error)),
@@ -869,6 +1005,33 @@ impl DaemonService {
                     Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
                     Err(error) => Err(actor_error(error)),
                 }
+            }
+            method::DAEMON_THROTTLE_SET => {
+                require_local_agent(is_local_agent)?;
+                let override_params = parse_params::<ThrottleOverrideParams>(params)?;
+                let normalized = ThrottleOverrideParams {
+                    download_limit_bytes: override_params.download_limit_bytes.filter(|&v| v > 0),
+                    upload_limit_bytes: override_params.upload_limit_bytes.filter(|&v| v > 0),
+                };
+                let merged = {
+                    let mut guard = self
+                        .throttle_overrides
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if normalized.download_limit_bytes.is_none()
+                        && normalized.upload_limit_bytes.is_none()
+                    {
+                        guard.remove(connection_id);
+                    } else {
+                        guard.insert(connection_id.to_owned(), normalized);
+                    }
+                    Self::merged_throttle_override(&guard)
+                };
+                self.execute_unit(ActorOperation::SetThrottleOverride {
+                    download_limit_bytes: merged.0,
+                    upload_limit_bytes: merged.1,
+                })
+                .await
             }
             method::DAEMON_CONFIG_PROXY_TEST => {
                 let params = parse_params::<ProxyTestParams>(params)?;
@@ -1099,13 +1262,14 @@ impl DaemonService {
             }
             method::DAEMON_RSS_CREATE_SOURCE => {
                 self.demo_forbid("RSS sources")?;
-                let source = parse_params::<fluxdown_protocol::RssSourceDto>(params)?;
+                let (source, synced_position) = rss_write_params(params)?;
                 match self
                     .actor
                     .execute(ActorOperation::RssCreate {
                         source: Box::new(fluxdown_engine_protocol::rss_source_dto_to_engine(
                             source,
                         )),
+                        synced_position,
                     })
                     .await
                 {
@@ -1118,7 +1282,7 @@ impl DaemonService {
             }
             method::DAEMON_RSS_UPDATE_SOURCE => {
                 self.demo_forbid("RSS sources")?;
-                let source = parse_params::<fluxdown_protocol::RssSourceDto>(params)?;
+                let (source, synced_position) = rss_write_params(params)?;
                 let source_id = source.source_id.clone();
                 if source_id.trim().is_empty() {
                     return Err(invalid_argument("sourceId", "sourceId is required"));
@@ -1129,6 +1293,7 @@ impl DaemonService {
                         source: Box::new(fluxdown_engine_protocol::rss_source_dto_to_engine(
                             source,
                         )),
+                        synced_position,
                     })
                     .await
                 {
@@ -1137,6 +1302,12 @@ impl DaemonService {
                     Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
                     Err(error) => Err(actor_error(error)),
                 }
+            }
+            method::DAEMON_RSS_REORDER_SOURCES => {
+                self.demo_forbid("RSS sources")?;
+                let params = parse_params::<RssReorderParams>(params)?;
+                self.execute_unit(ActorOperation::RssReorder(params.source_ids))
+                    .await
             }
             method::DAEMON_RSS_DELETE_SOURCE => {
                 let params = parse_params::<RssSourceIdParams>(params)?;
@@ -2416,6 +2587,8 @@ impl DaemonService {
                 .into_iter()
                 .map(|item| GroupItemSpec {
                     resolver_item: item.resolver_item,
+                    url: item.url,
+                    extra_headers: item.extra_headers,
                     file_name: item.file_name,
                     rel_path: item.rel_path,
                     size: item.size,
@@ -2775,6 +2948,52 @@ impl DaemonService {
 }
 
 #[cfg(feature = "plugins")]
+fn resolve_source_response(
+    outcome: fluxdown_engine::plugin::resolve_source::SourceResolveOutcome,
+) -> fluxdown_protocol::ResolveSourceResponse {
+    use fluxdown_engine::plugin::resolve_source::{SourceResolveOutcome, Unsupported};
+    use fluxdown_protocol::{ResolveSourceResponse, ResolveSourceUnsupported};
+    match outcome {
+        SourceResolveOutcome::Unmatched => ResolveSourceResponse::default(),
+        SourceResolveOutcome::Resolved { plugin_id, source } => ResolveSourceResponse {
+            matched: true,
+            plugin_id,
+            url: source.url,
+            audio_url: source.audio_url,
+            file_name: source.file_name,
+            total_bytes: source.total_bytes,
+            cookies: source.cookies,
+            referrer: source.referrer,
+            user_agent: source.user_agent,
+            headers: source.headers,
+            unsupported: None,
+            error: String::new(),
+        },
+        SourceResolveOutcome::Unsupported { plugin_id, reason } => ResolveSourceResponse {
+            matched: true,
+            plugin_id,
+            unsupported: Some(match reason {
+                Unsupported::Manifest => ResolveSourceUnsupported::Manifest,
+                Unsupported::Ephemeral => ResolveSourceUnsupported::Ephemeral,
+                Unsupported::Request => ResolveSourceUnsupported::Request,
+                Unsupported::Segmented => ResolveSourceUnsupported::Segmented,
+            }),
+            ..ResolveSourceResponse::default()
+        },
+        SourceResolveOutcome::Failed { plugin_id, error } => ResolveSourceResponse {
+            matched: true,
+            plugin_id,
+            error: if error.is_empty() {
+                "plugin resolve failed".to_owned()
+            } else {
+                error
+            },
+            ..ResolveSourceResponse::default()
+        },
+    }
+}
+
+#[cfg(feature = "plugins")]
 fn manifest_item_to_preview_dto(
     item: fluxdown_engine::model::ManifestItemInfo,
 ) -> fluxdown_protocol::PreviewItemDto {
@@ -2810,6 +3029,29 @@ struct DefaultFileExistsParams {
 #[serde(rename_all = "camelCase")]
 struct RssSourceIdParams {
     source_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RssReorderParams {
+    source_ids: Vec<String>,
+}
+
+fn rss_write_params(
+    params: Option<Value>,
+) -> Result<(fluxdown_protocol::RssSourceDto, Option<i32>), RpcErrorObject> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WriteParams {
+        #[serde(flatten)]
+        source: fluxdown_protocol::RssSourceDto,
+        synced_position: Option<i32>,
+    }
+    let write = parse_params::<WriteParams>(params)?;
+    if write.synced_position.is_some_and(|position| position < 0) {
+        return Err(invalid_argument("syncedPosition", "negative RSS position"));
+    }
+    Ok((write.source, write.synced_position))
 }
 
 #[derive(Deserialize)]
@@ -3338,6 +3580,21 @@ mod tests {
         validate_queue_schedule, validate_queue_stop,
     };
 
+    #[test]
+    fn rss_order_only_uses_explicit_synced_position() {
+        let legacy = json!({"url": "https://feed.test", "position": 0});
+        assert_eq!(super::rss_write_params(Some(legacy)).unwrap().1, None);
+        for position in [0, 7] {
+            let params = json!({"url": "https://feed.test", "syncedPosition": position});
+            assert_eq!(
+                super::rss_write_params(Some(params)).unwrap().1,
+                Some(position)
+            );
+        }
+        let invalid = json!({"url": "https://feed.test", "syncedPosition": -1});
+        assert!(super::rss_write_params(Some(invalid)).is_err());
+    }
+
     #[cfg(feature = "plugins")]
     #[test]
     fn plugin_failure_details_keep_diagnosis_without_paths_or_credentials() {
@@ -3716,6 +3973,7 @@ mod tests {
             "invalid draft must not yield a partial patch"
         );
         assert_eq!(events.inspect(|snapshot| snapshot.config.clone()), config);
+        service.db.close().await;
         drop(service);
         tokio::fs::remove_dir_all(dir)
             .await
@@ -3793,6 +4051,7 @@ mod tests {
         assert_eq!(bad["issues"][0]["code"], json!("invalidRegex"), "{bad}");
         assert_eq!(bad["reason"], json!(""), "{bad}");
 
+        service.db.close().await;
         drop(service);
         tokio::fs::remove_dir_all(&dir)
             .await
@@ -3902,6 +4161,7 @@ mod tests {
                 );
             }
         }
+        service.db.close().await;
         drop(service);
         if let Err(error) = tokio::fs::remove_dir_all(dir).await {
             eprintln!("daemon dispatch test directory removal failed: {error}");

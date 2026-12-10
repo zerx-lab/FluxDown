@@ -115,7 +115,7 @@ pub(super) fn open_editor(
             .title(dialog_title(title.clone(), cx))
             .w(active_theme(cx).text_extent(640.))
             .overlay_closable(false)
-            .keyboard(false)
+            .keyboard(!editor.read(cx).saving)
             .close_button(false)
             .content(move |content, _, _| content.min_h_0().child(editor.clone()))
     });
@@ -455,6 +455,7 @@ impl Editor {
             fail_count: 0,
             seeded: false,
             position: 0,
+            updated_at: 0,
             unread_count: 0,
         });
         source.provider_id = self.provider_id.clone();

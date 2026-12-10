@@ -1,9 +1,14 @@
 //! 为 GPUI 桌面客户端嵌入 Windows 程序资源。
 
 const WINDOWS_APP_ICON: &str = "../../assets/logo/windows/app_icon.ico";
+/// gpui-kit 0.12 以 `windows-manifest-provided-by-host` 关闭 gpui 自带清单，宿主必须自己嵌入：
+/// 缺 Common-Controls v6 时 GPUI 静态导入的 `TaskDialogIndirect` 无法解析，exe 启动即报「无法找到入口」。
+/// 内容与 gpui-fast `resources/windows/gpui.manifest.xml` 一致（asInvoker、PerMonitorV2）。
+const WINDOWS_APP_MANIFEST: &str = "windows/fluxdown-desktop.manifest.xml";
 
 fn main() -> std::io::Result<()> {
     println!("cargo:rerun-if-changed={WINDOWS_APP_ICON}");
+    println!("cargo:rerun-if-changed={WINDOWS_APP_MANIFEST}");
     println!("cargo:rerun-if-changed=../../native/protocol/build/windows_version_info.rs");
     println!("cargo:rerun-if-env-changed=FLUXDOWN_APP_VERSION");
 
@@ -26,6 +31,7 @@ mod version_info {
 fn embed_windows_resources() -> std::io::Result<()> {
     let mut resources = winresource::WindowsResource::new();
     resources.set_icon(WINDOWS_APP_ICON);
+    resources.set_manifest_file(WINDOWS_APP_MANIFEST);
     version_info::apply_version_info(&mut resources, "FluxDown", "fluxdown-desktop.exe");
     resources.set("InternalName", "com.fluxdown.app");
     resources.compile()

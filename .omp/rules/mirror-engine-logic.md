@@ -1,5 +1,5 @@
 ---
-description: RSS 过滤 / 文件名解析 / Webhook 事件与端点 / 线程数风险档 / 代理直连名单归一化 / 站点代理规则 / 防吸血名字规则改动须同步 Web、扩展、agent 与各端
+description: RSS 过滤 / 文件名解析 / Webhook 事件与端点 / 线程数风险档 / 代理直连名单归一化 / 站点代理与 UA 规则 / 防吸血名字规则改动须同步 Web、扩展、agent 与各端
 condition: '[\s\S]'
 scope: "tool:edit, tool:write"
 globs:
@@ -10,6 +10,10 @@ globs:
   - '**/native/engine/src/webhook.rs'
   - '**/crates/settings/src/sections/webhook.rs'
   - '**/web/src/pages/webhooks/endpoints.ts'
+  - '**/crates/settings/src/sections/webhook_dialog.rs'
+  - '**/web/src/pages/webhooks/template{,.test}.ts'
+  - '**/mobile/Android/core/src/main/java/com/fluxdown/core/protocol/WebhookTemplate.kt'
+  - '**/mobile/FluxDown/FluxKit/Sources/FluxDomain/Protocol/WebhookTemplate.swift'
   - '**/native/protocol/src/daemon_config.rs'
   - '**/native/engine/src/segment_coordinator.rs'
   - '**/web/src/lib/threadsRisk.ts'
@@ -28,6 +32,11 @@ globs:
   - '**/crates/downloads/src/model/bt_guard.rs'
   - '**/web/src/lib/btGuardClientRules{,.test}.ts'
   - '**/mobile/FluxDown/FluxDown/Features/Task/TaskDetailText.swift'
+  - '**/native/engine/src/site_user_agent.rs'
+  - '**/crates/settings/src/sections/site_user_agent_rules.rs'
+  - '**/web/src/lib/siteUserAgentRules{,.test}.ts'
+  - '**/mobile/Android/app/src/main/java/com/fluxdown/app/feature/settings/SiteUserAgentRulesSheet.kt'
+  - '**/mobile/FluxDown/FluxDown/Features/Settings/SettingsLogic.swift'
 interruptMode: never
 ---
 
@@ -49,6 +58,10 @@ interruptMode: never
 
 → GPUI `crates/settings/src/sections/webhook.rs::parse_endpoints` + Web `web/src/pages/webhooks/endpoints.ts::parseEndpoint`：非对象元素跳过、字段类型不符回退默认值；端点写入两端都走「取最新值重算、冲突重放」（GPUI `SettingsStore::mutate_daemon` ↔ Web `patchEndpoints`），不得写回整份旧数组
 
+## `engine/src/webhook.rs` 的 Server酱端点解析（`serverchan_endpoint` / `resolve_serverchan_sendkey`）
+
+→ GPUI `crates/settings/src/sections/webhook_dialog.rs::{resolve_serverchan_url,url_error_key}` + Web `web/src/pages/webhooks/template.ts::{resolveServerChanUrl,urlErrorKey,previewRequest}` + Android `core/.../protocol/WebhookTemplate.kt` + iOS `FluxDomain/Protocol/WebhookTemplate.swift`：裸 SendKey 只在 `serverchan` 预设放行；`scx-`（`^scx-([1-9][0-9]{0,19})-(.+)$` → `<uid>.max.ft07.com`）/ `sctp`（`^sctp([0-9]+)t` → `<uid>.push.ft07.com/send/`）前缀区分大小写、非法即拒不回退 Turbo，其余走 `sctapi.ftqq.com`；官方域名路径里的密钥严格校验并改投正确端点（保留 query），自定义 / 反代地址原样；实时预览显示解析后的地址。四端用例同组
+
 ## 线程数上限与风险档（`native/protocol/src/daemon_config.rs`：`MAX_TASK_SEGMENTS` = 512 / `HIGH_SEGMENTS_WARN_ABOVE` = 64 / `SEVERE_SEGMENTS_WARN_ABOVE` = 256）
 
 → 引擎 `segment_coordinator::MAX_SEGMENTS`（显式线程数硬上限；Auto 仍由 advisor / `HINT_UNCAP_MAX` 封顶 64）+ `web/src/lib/threadsRisk.ts` + Web `config.ts` 与移动端 `SettingsCatalog` 的 `default_segments` 范围；GPUI / Web 在设置、队列、新建下载三处 > 64 动态展示风险提示（`RevealCallout`）
@@ -60,6 +73,10 @@ interruptMode: never
 ## `native/engine/src/proxy_rules.rs` 的站点代理规则宽松解析与 wire 码（配置键 `proxy_rules`）
 
 → `native/protocol/src/proxy_rules.rs::parse_proxy_rules`（GPUI）+ Web `web/src/lib/proxyRules.ts` + Android `core/.../protocol/ProxyRules.kt` + iOS `FluxDomain/Protocol/ProxyRules.swift`：空串 / 非法 JSON / 非数组 → 空列表，非对象元素跳过，字段缺失或类型错误回退默认值（`enabled=true`、`match=domain`、`action=direct`、其余空串），编码写全 7 个字段（字段顺序不作要求，测试只比较解析后的值）。匹配只在引擎；客户端经 `daemon.config.proxyRoute` 询问，issue `code` / `reason` 与展示映射四端逐条一致（单条「试一试」草稿强制 `enabled=true`，保存检测用 `upsert(当前列表, draft)`）。任务「链路」标签（事实源 `native/engine/src/auto_proxy.rs::route`）先整串匹配精确标签（`rule:direct|system|manual|custom`、`global:direct|bypass|manual|system|pac`、`task:proxy|direct`、`protocol:direct|proxy`、`bt:direct|trackers:manual|trackers:system|all:manual|all:system`）再走 `:system`/`:manual` 后缀拆分，新增标签四端同回合加映射与 en/zh 键：GPUI `crates/downloads/src/model/task_route.rs`、Web `web/src/lib/taskRoute.ts`、Android `TaskDetailFormat.kt::routeLabel`、iOS `TaskDetailText.swift::routeLabel`
+
+## `native/engine/src/site_user_agent.rs` 的站点 User-Agent 规则（`site_user_agent_rules`）
+
+→ GPUI `sections/site_user_agent_rules.rs`、Web `lib/siteUserAgentRules.ts`、Android `SiteUserAgentRulesSheet.kt`、iOS `SettingsLogic.swift`：主机本地设置，空字符串等价于空列表；JSON 对象只含 `domain`、`includeSubdomains`、`userAgent`，完整保留数组顺序、重复条目和 UA 内部空格。按下标编辑时防止旧列表覆盖其他客户端的变更。引擎校验并按实际 HTTP(S) 请求目标逐跳匹配，捕获或显式 UA 优先，命中值不写进任务的持久化请求头。
 
 ## `native/engine/src/bt_guard/cloud.rs` 的名字规则宽松解析（`ClientRule::compile` / `parse_local_client_rules`，配置键 `bt_guard_client_rules`）
 

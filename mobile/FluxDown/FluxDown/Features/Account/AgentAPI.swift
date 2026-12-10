@@ -140,11 +140,6 @@ struct AgentAPI: Sendable {
         try await session.callVoid(HostMethod.agentSyncSetLocalOnly, params: params)
     }
 
-    /// 确认同步目录新代次（「同步新增内容」）；agent 随后让第 2 代新项按默认范围参与同步，并回推最新状态。
-    func syncAckGeneration() async throws(HostError) {
-        let _: SyncStatusDto = try await session.call(HostMethod.agentSyncAckGeneration)
-    }
-
     /// 同步范围树；旧主机没有该方法（`SyncScopeRules.isScopeUnavailable`）。
     func syncScope() async throws(HostError) -> SyncScopeDto {
         try await session.call(HostMethod.agentSyncScope)

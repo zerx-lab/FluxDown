@@ -904,6 +904,7 @@ mod tests {
         let rss = daemon_frame(DaemonEvent::Engine(WsServerMsg::RssItemsChanged {
             source_id: "s".to_owned(),
             items: Vec::new(),
+            added_count: Some(0),
             notify_titles: vec!["Ep 1".to_owned()],
         }));
         assert_eq!(rss_notify_titles(&rss), Some(&["Ep 1".to_owned()][..]));

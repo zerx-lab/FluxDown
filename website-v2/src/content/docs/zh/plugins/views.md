@@ -3,7 +3,7 @@ title: 视图、命令与 UI API
 description: 可移植插件视图、命令与常驻 main 脚本的参考：节点、属性、事件、限制、生命周期与各客户端支持矩阵。
 section: plugins
 order: 12
-sourceHash: "10c355e6e718"
+sourceHash: "27f52f2d7607"
 ---
 
 本页是插件界面的参考资料：常驻的 **`main` 脚本**、`flux.ui` / `flux.commands` / `flux.rpc` / `flux.events` / `flux.timers` 这组 API、每种节点的属性、事件与限制，以及各客户端分别能显示什么。分步骤的教程见[用可移植视图构建界面](/docs/zh/plugins/ui-guide/)和[原生桌面界面](/docs/zh/plugins/desktop-ui-guide/)。
@@ -186,6 +186,7 @@ flux.ui.view(id: string, def: {
 | `taskId` | `taskDetail` 视图所属的任务；其他位置为 `null`。 |
 | `locale` | 会话打开时客户端的界面语言（如 `zh-CN`、`en`）；客户端未提供时为空字符串。用户之后切换语言不会更新它。 |
 | `images.load(opts)` | 由宿主加载获准的远程图片，并返回此会话的 `flux-image:<uuid>` 资源引用。URL 主机必须在 `main.imageHosts` 声明并获准；客户端不会自行请求 URL。会话关闭或插件卸载时释放资源。详见[API 参考](/docs/zh/plugins/api-reference/)。 |
+| `images.loadInBackground(opts, callback)` | 可选：使用前先检测是否存在，旧版宿主不提供。发起与 `images.load` 相同的请求，但不占用插件事件队列，调用后立即返回。`callback(src, error)` 稍后与其他视图事件按序执行，两个参数中一个是字符串、另一个是 `null`；在回调中更新状态并调用 `refresh()`。会话已关闭或待处理请求过多（每会话 16 个，另有宿主全局上限）时抛错；视图关闭后不再投递回调。 |
 | `images.release(src)` | 返回 Promise；移除包括预加载状态在内的所有用途后，显式释放会话图片。相同图片共享引用，释放会使该引用的所有用途失效。 |
 | `refresh()` | 请求重新渲染该会话。把 `ctx` 保存起来（例如放进 `state`），就能在定时器、命令或事件处理函数里触发刷新。 |
 | `close()` | 关闭承载该视图的容器并结束会话：登录对话框（`auth`）、设置对话框（`settings`）或独立窗口。嵌入页面的视图（活动栏页、任务详情标签页）没有容器，改为显示「视图会话已结束」和**重新打开**按钮。重复调用不做任何事。可以在 `init` 里调用（例如用户已经登录）：客户端显示视图后立即关闭。 |

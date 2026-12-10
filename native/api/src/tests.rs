@@ -456,7 +456,7 @@ impl ApiHost for MockHost {
         inner.created_groups.push(req);
         Ok(fluxdown_protocol::CreateGroupResponse {
             group_id,
-            task_id: String::new(),
+            ..Default::default()
         })
     }
 
@@ -534,6 +534,7 @@ fn sample_task(id: &str, status: i32) -> TaskDto {
         bt_first_last_pieces_first: false,
         bt_download_limit_bps: 0,
         bt_super_seeding: false,
+        request_method: String::new(),
     }
 }
 

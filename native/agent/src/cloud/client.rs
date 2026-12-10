@@ -1605,6 +1605,19 @@ impl CloudError {
             Some("theme_pending_limit") => Some(ErrorReason::CloudThemePendingLimit),
             Some("theme_name_taken") => Some(ErrorReason::CloudThemeNameTaken),
             Some("theme_too_similar") => Some(ErrorReason::CloudThemeTooSimilar),
+            Some("offline_disabled") => Some(ErrorReason::OfflineDisabled),
+            Some("offline_quota_exceeded") => Some(ErrorReason::OfflineQuotaExceeded),
+            Some("offline_delivery_monthly_exceeded") => {
+                Some(ErrorReason::OfflineDeliveryMonthlyExceeded)
+            }
+            Some("offline_delivery_daily_exceeded") => {
+                Some(ErrorReason::OfflineDeliveryDailyExceeded)
+            }
+            Some("offline_source_invalid") => Some(ErrorReason::OfflineSourceInvalid),
+            Some("offline_source_unsupported") => Some(ErrorReason::OfflineSourceUnsupported),
+            Some("offline_delivery_unavailable") => Some(ErrorReason::OfflineDeliveryUnavailable),
+            Some("offline_content_blocked") => Some(ErrorReason::OfflineContentBlocked),
+            Some("offline_not_ready") => Some(ErrorReason::OfflineNotReady),
             _ => None,
         };
         by_code.or(match self.status {
@@ -1633,7 +1646,9 @@ impl CloudError {
                 | ErrorReason::ReferralSelfUse
                 | ErrorReason::ReferralAlreadyUsed
                 | ErrorReason::ReferralPlanExcluded
-                | ErrorReason::CloudThemeInvalid,
+                | ErrorReason::CloudThemeInvalid
+                | ErrorReason::OfflineSourceInvalid
+                | ErrorReason::OfflineSourceUnsupported,
             ) => (ApplicationErrorCode::InvalidArgument, false),
             Some(ErrorReason::RateLimited) => (ApplicationErrorCode::Unavailable, true),
             Some(
@@ -1654,20 +1669,27 @@ impl CloudError {
                 | ErrorReason::CloudThemeUnchanged
                 | ErrorReason::CloudThemePendingLimit
                 | ErrorReason::CloudThemeNameTaken
-                | ErrorReason::CloudThemeTooSimilar,
+                | ErrorReason::CloudThemeTooSimilar
+                | ErrorReason::OfflineQuotaExceeded
+                | ErrorReason::OfflineDeliveryMonthlyExceeded
+                | ErrorReason::OfflineDeliveryDailyExceeded
+                | ErrorReason::OfflineNotReady,
             ) => (ApplicationErrorCode::Conflict, false),
             Some(
                 ErrorReason::RegistrationClosed
                 | ErrorReason::OriginIdChangeNotAllowed
                 | ErrorReason::NotifyDisabled
                 | ErrorReason::PaymentDisabled
-                | ErrorReason::PlanNotPurchasable,
+                | ErrorReason::PlanNotPurchasable
+                | ErrorReason::OfflineDisabled
+                | ErrorReason::OfflineContentBlocked,
             ) => (ApplicationErrorCode::Unsupported, false),
             Some(ErrorReason::MailNotConfigured) => (ApplicationErrorCode::Unavailable, false),
             Some(
                 ErrorReason::CloudUnreachable
                 | ErrorReason::TargetDeviceOffline
-                | ErrorReason::PaymentGatewayFailed,
+                | ErrorReason::PaymentGatewayFailed
+                | ErrorReason::OfflineDeliveryUnavailable,
             ) => (ApplicationErrorCode::Unavailable, true),
             _ => {
                 let code = match (self.status, self.code.as_deref()) {
@@ -2667,6 +2689,22 @@ mod tests {
         format!("http://{address}")
     }
 
+    #[tokio::test]
+    async fn offline_visibility_is_available_before_login() {
+        let base = serve_mock(Router::new().route(
+            "/api/v1/offline/visibility",
+            get(|| async { axum::Json(json!({"release": false, "development": true})) }),
+        ))
+        .await;
+        let (client, _state, _store, dir) = temp_client("offline_visibility", base, None).await;
+        let visibility = crate::cloud::CloudApi::new(client)
+            .offline_visibility()
+            .await
+            .expect("anonymous visibility");
+        assert!(!visibility.release && visibility.development);
+        tokio::fs::remove_dir_all(dir).await.expect("clean fixture");
+    }
+
     /// 单次请求的超时只作用于带它的调用：同一处理慢的端点，默认调用照常成功，
     /// 带短超时的调用被判为网络类失败。
     #[tokio::test]
@@ -3328,6 +3366,60 @@ mod tests {
                 409,
                 "theme_too_similar",
                 ErrorReason::CloudThemeTooSimilar,
+                ApplicationErrorCode::Conflict,
+            ),
+            (
+                403,
+                "offline_disabled",
+                ErrorReason::OfflineDisabled,
+                ApplicationErrorCode::Unsupported,
+            ),
+            (
+                403,
+                "offline_quota_exceeded",
+                ErrorReason::OfflineQuotaExceeded,
+                ApplicationErrorCode::Conflict,
+            ),
+            (
+                422,
+                "offline_source_invalid",
+                ErrorReason::OfflineSourceInvalid,
+                ApplicationErrorCode::InvalidArgument,
+            ),
+            (
+                422,
+                "offline_source_unsupported",
+                ErrorReason::OfflineSourceUnsupported,
+                ApplicationErrorCode::InvalidArgument,
+            ),
+            (
+                403,
+                "offline_delivery_monthly_exceeded",
+                ErrorReason::OfflineDeliveryMonthlyExceeded,
+                ApplicationErrorCode::Conflict,
+            ),
+            (
+                403,
+                "offline_delivery_daily_exceeded",
+                ErrorReason::OfflineDeliveryDailyExceeded,
+                ApplicationErrorCode::Conflict,
+            ),
+            (
+                503,
+                "offline_delivery_unavailable",
+                ErrorReason::OfflineDeliveryUnavailable,
+                ApplicationErrorCode::Unavailable,
+            ),
+            (
+                403,
+                "offline_content_blocked",
+                ErrorReason::OfflineContentBlocked,
+                ApplicationErrorCode::Unsupported,
+            ),
+            (
+                409,
+                "offline_not_ready",
+                ErrorReason::OfflineNotReady,
                 ApplicationErrorCode::Conflict,
             ),
         ];

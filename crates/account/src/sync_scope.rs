@@ -79,6 +79,7 @@ const SETTING_LABELS: &[(&str, &str)] = &[
     ("ui.show_sidebar_rss", "showSidebarRss"),
     ("ui.show_activity_rss", "showActivityRss"),
     ("ui.show_activity_webhooks", "showActivityWebhooks"),
+    ("ui.show_activity_offline", "showActivityOffline"),
     ("ui.show_activity_assistant", "showActivityAssistant"),
     ("ui.show_activity_theme", "showActivityTheme"),
     ("ui.show_activity_account", "showActivityAccount"),
@@ -304,6 +305,16 @@ pub(crate) fn toggleable(item: &SyncScopeItemDto) -> bool {
     !matches!(
         item.state,
         SyncScopeItemState::Unsupported | SyncScopeItemState::Unsyncable
+    )
+}
+
+/// 集合的策略里提供「同时同步凭据」开关：只有带凭据字段的集合（RSS 订阅源 / Webhook / 插件设置）；
+/// 已装插件清单不含凭据，不显示。
+#[must_use]
+pub(crate) fn offers_credentials_sync(collection: &str) -> bool {
+    matches!(
+        collection,
+        RSS_SOURCES_SCOPE | WEBHOOK_ENDPOINTS_SCOPE | PLUGIN_SETTINGS_SCOPE
     )
 }
 
@@ -787,6 +798,12 @@ mod tests {
             "syncPolicyIncomingAsk",
             "syncPolicyDeletesKeep",
             "syncPolicyRssAutoDownload",
+            "syncPolicyCredentials",
+            "syncPolicyCredentialsDesc",
+            "syncCredentialsConfirmTitle",
+            "syncCredentialsConfirmBody",
+            "syncCredentialsConfirmAction",
+            "cancel",
             "syncPluginSyncInstall",
             "syncPluginSyncSettings",
             "syncAutoInstallNotice",
@@ -969,6 +986,15 @@ mod tests {
         assert!(toggle_target(Toggle::Mixed));
         assert!(toggle_target(Toggle::Off));
         assert!(!toggle_target(Toggle::On));
+    }
+
+    #[test]
+    fn credentials_sync_toggle_only_for_credential_collections() {
+        assert!(offers_credentials_sync(RSS_SOURCES_SCOPE));
+        assert!(offers_credentials_sync(WEBHOOK_ENDPOINTS_SCOPE));
+        assert!(offers_credentials_sync(PLUGIN_SETTINGS_SCOPE));
+        assert!(!offers_credentials_sync(PLUGINS_SCOPE));
+        assert!(!offers_credentials_sync("future.collection"));
     }
 
     #[test]

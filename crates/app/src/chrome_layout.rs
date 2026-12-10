@@ -3,7 +3,8 @@
 //!
 //! 布局存设备本地偏好 [`CHROME_LAYOUT_PREF`]（不在云同步目录，不随账号同步），含各条目的
 //! 摆放与隐藏；Web 各自存在浏览器本地，两端互不影响。条目 id 与 Web
-//! `web/src/shell/chromeCatalog.ts` 一致（下载页顶栏控件 `search` / `viewMenu` 为桌面专属）。
+//! `web/src/shell/chromeCatalog.ts` 一致（下载页顶栏控件 `search` / `viewMenu` 为桌面专属；离线下载
+//! `offline` 在 Web 页面实现前只在桌面端）。
 
 use std::collections::BTreeMap;
 
@@ -28,9 +29,10 @@ pub(crate) const CHROME_LAYOUT_PREF: &str = "ui.chrome_layout";
 pub(crate) fn catalog() -> Vec<ChromeItemSpec> {
     let activity = ActivityEntry::ALL.into_iter().filter_map(|entry| {
         let (zone, families) = match entry {
-            ActivityEntry::Downloads | ActivityEntry::Rss | ActivityEntry::Webhooks => {
-                (ChromeZone::RailTop, ChromeFamilies::ALL)
-            }
+            ActivityEntry::Downloads
+            | ActivityEntry::Rss
+            | ActivityEntry::Offline
+            | ActivityEntry::Webhooks => (ChromeZone::RailTop, ChromeFamilies::ALL),
             // AI 助手开关默认紧挨版本号左侧，在下方 `assistant` 处按序登记。
             ActivityEntry::Assistant => return None,
             // 账户头像是固定 32px 的自绘视图，高于状态栏。
@@ -41,6 +43,7 @@ pub(crate) fn catalog() -> Vec<ChromeItemSpec> {
         Some(match entry {
             ActivityEntry::Downloads | ActivityEntry::Settings => spec.fixed(),
             ActivityEntry::Rss
+            | ActivityEntry::Offline
             | ActivityEntry::Webhooks
             | ActivityEntry::Assistant
             | ActivityEntry::Account => spec,

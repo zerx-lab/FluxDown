@@ -214,14 +214,23 @@ fn refresh_script_views(cx: &mut App) {
     }
 }
 
-/// 脚本改写了 `gpui_base::Theme` 的颜色（与 FluxDown 当前主题不一致）时，延后重装当前主题。
-/// 重装后两者一致，不会循环。
+/// 外部（插件脚本 `set_theme` 或 `gpui-component` 内部 `sync_base`）改写了 `gpui_base::Theme`
+/// 与 FluxDown 当前主题不一致时，延后把当前投影写回 `gpui_base::Theme`。
+///
+/// 只恢复 `gpui_base::Theme`（不经 `ComponentTheme::change` 重装），写回后两侧一致且不会
+/// 再次触发 `gpui-component` 的延后字体探测，避免重装死循环。
 fn restore_theme_if_overridden(cx: &mut App) {
     if !cx.has_global::<FluxThemeState>() || !cx.has_global::<gpui_base::Theme>() {
         return;
     }
-    if gpui_base::Theme::global(cx).tokens.colors != active_theme(cx).tokens().colors {
-        cx.defer(fluxdown_ui_theme::reinstall_current);
+    let base = gpui_base::Theme::global(cx);
+    let active = active_theme(cx);
+    let expected_appearance = match active.mode() {
+        fluxdown_ui_theme::ThemeMode::Light => gpui_base::ThemeAppearance::Light,
+        fluxdown_ui_theme::ThemeMode::Dark => gpui_base::ThemeAppearance::Dark,
+    };
+    if base.tokens.colors != active.tokens().colors || base.appearance != expected_appearance {
+        cx.defer(fluxdown_ui_theme::restore_base_theme);
     }
 }
 
@@ -274,5 +283,36 @@ mod method_tests {
         assert!(is_allowed_method("agent.preferences.patch"));
         assert!(!is_allowed_method("system.shutdown"));
         assert!(!is_allowed_method("daemonx.task.list"));
+    }
+
+    #[test]
+    fn sync_base_override_restores_base_theme_without_looping() {
+        let mut app = gpui::TestApp::new();
+        app.update(|cx| {
+            gpui_component::init(cx);
+            fluxdown_ui_theme::init(cx);
+            cx.observe_global::<gpui_base::Theme>(super::restore_theme_if_overridden)
+                .detach();
+        });
+        // 模拟 gpui-component 的延后字体解析把 font_family 改为具体字体并调用 sync_base：
+        // sync_base 会用 ComponentTheme 覆盖 gpui_base::Theme，主题守护必须只恢复 base 投影
+        // 而不重装 ComponentTheme（否则 font_family 会被重置回 `.SystemUIFont` 并形成死循环）。
+        app.update(|cx| {
+            gpui_component::Theme::global_mut(cx).font_family = "Segoe UI".into();
+            gpui_component::Theme::sync_base(cx);
+        });
+        app.read(|cx| {
+            let active = fluxdown_ui_theme::active_theme(cx);
+            let base = gpui_base::Theme::global(cx);
+            assert_eq!(base.tokens.colors, active.tokens().colors);
+            assert_eq!(
+                base.resizable.handle,
+                Some(active.extended().colors.hairline)
+            );
+            assert_eq!(
+                gpui_component::Theme::global(cx).font_family.as_ref(),
+                "Segoe UI"
+            );
+        });
     }
 }

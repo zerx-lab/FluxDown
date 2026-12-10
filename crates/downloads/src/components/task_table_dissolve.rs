@@ -25,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Stateful,
@@ -177,6 +177,9 @@ impl DownloadTableDelegate {
                 self.visible.remove(ix);
             }
         }
+        if !expired.is_empty() {
+            self.grouped_list.metrics = None;
+        }
         self.rewatch_dissolve(&[], now);
         true
     }
@@ -210,8 +213,7 @@ impl DownloadTableDelegate {
         }
     }
 
-    /// 每次表格渲染调用一次（`render_header`）：同步行高与「减弱动态效果」，
-    /// 空档收拢期间请求下一帧。
+    /// 同步行几何及「减弱动态效果」，空档收拢期间请求下一帧。
     pub(super) fn dissolve_frame(&self, window: &mut Window, cx: &App) {
         let Some(dissolve) = &self.dissolve else {
             return;
@@ -229,7 +231,11 @@ impl DownloadTableDelegate {
             content: self.selection_column_width() + self.applied_file_width.get() + others,
         };
         let reduce_motion = cx.reduce_motion();
+        let grouped = (self.prefs.group_by != super::ViewGroupBy::None)
+            .then_some(&self.grouped_list.state)
+            .cloned();
         dissolve.fx.set_frame(shape, reduce_motion);
+        dissolve.fx.0.borrow_mut().grouped = grouped;
         if !reduce_motion && dissolve.fx.sliding(Instant::now()) {
             window.request_animation_frame();
         }
@@ -252,7 +258,12 @@ impl DownloadTableDelegate {
             .id(("download-ghost-row", row_ix))
             .h(self.prefs.density.row_height(theme.density()))
             .relative()
-            .child(div().absolute().inset_0().bg(theme.tokens().colors.surface))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.nested_pane(Pane::Surface)),
+            )
     }
 
     /// 替身行的单元格：按快照画出与原行相同的内容（选择列只画文件图标），不挂交互。
@@ -333,16 +344,17 @@ impl Render for DissolveOverlay {
 struct Palette {
     /// 尘埃统一用主题主色，每粒按自身深浅（`Dust::tone`）调透明度。
     dust: Hsla,
-    /// 行底色：遮罩用它抹去前沿身后的内容。
+    /// 行底色：遮罩用它抹去前沿身后的内容（透明模式下已按内容面不透明度减淡）。
     surface: Hsla,
 }
 
 impl Palette {
     fn from_theme(cx: &App) -> Self {
-        let colors = &active_theme(cx).tokens().colors;
+        let theme = active_theme(cx);
+        let colors = &theme.tokens().colors;
         Self {
             dust: colors.primary,
-            surface: colors.surface,
+            surface: theme.mask(colors.surface),
         }
     }
 }
@@ -658,6 +670,7 @@ pub(super) struct RowDissolve(Rc<RefCell<State>>);
 
 struct State {
     scroll: UniformListScrollHandle,
+    grouped: Option<gpui::ListState>,
     /// 本客户端请求删除、尚未从存储消失的任务 → 请求时刻。
     requested: HashMap<String, Instant>,
     /// `requested` 中当前可见的任务及其可见下标。
@@ -695,6 +708,7 @@ impl RowDissolve {
     fn new(scroll: UniformListScrollHandle) -> Self {
         Self(Rc::new(RefCell::new(State {
             scroll,
+            grouped: None,
             requested: HashMap::new(),
             watched: Vec::new(),
             bursts: Vec::new(),
@@ -728,6 +742,10 @@ impl RowDissolve {
             burst.seen = burst.ghost;
         }
         let view = state.viewport_rows();
+        let grouped = state
+            .grouped
+            .as_ref()
+            .map(|list| (list, list.viewport_bounds()));
         let allowed = !state.reduce_motion;
         if !state.requested.is_empty() {
             visit(&mut |task, ix| {
@@ -748,7 +766,14 @@ impl RowDissolve {
                 } else if allowed
                     && state.bursts.len() < MAX_BURSTS
                     && starting.contains(task_id)
-                    && view.as_ref().is_none_or(|view| view.contains(&ix))
+                    && if let Some((list, viewport)) = grouped {
+                        list.bounds_for_item(ix).is_some_and(|bounds| {
+                            bounds.top() < viewport.bottom() + px(state.shape.height)
+                                && bounds.bottom() > viewport.top() - px(state.shape.height)
+                        })
+                    } else {
+                        view.as_ref().is_none_or(|view| view.contains(&ix))
+                    }
                 {
                     state.next_seed = state.next_seed.wrapping_add(0x9E37_79B9);
                     state.bursts.push(Burst {
@@ -925,12 +950,20 @@ impl RowDissolve {
         let left = f32::from(body.origin.x);
         let (body_top, body_bottom) = (f32::from(body.origin.y), f32::from(body.bottom()));
         let origin = body_top + f32::from(state.scroll.0.borrow().base_handle.offset().y);
+        let row_top = |ix| match &state.grouped {
+            Some(list) => list
+                .bounds_for_item(ix)
+                .map(|bounds| f32::from(bounds.top())),
+            None => Some(origin + ix as f32 * height),
+        };
         let shown = |top: f32| top < body_bottom && top + height + RISE_REACH > body_top;
         let (bursts, gaps) = (&mut state.bursts, &mut state.gaps);
         window.with_content_mask(Some(ContentMask { bounds: body }), |window| {
             for burst in bursts.iter_mut() {
-                let top =
-                    origin + burst.ix as f32 * height + offset_above(gaps, burst.ix, height, now);
+                let Some(top) = row_top(burst.ix) else {
+                    continue;
+                };
+                let top = top + offset_above(gaps, burst.ix, height, now);
                 if !shown(top) {
                     continue;
                 }
@@ -944,16 +977,28 @@ impl RowDissolve {
         // 遮罩全部画完再画尘埃：飞到相邻扫除行上的沙不被它的遮罩盖住。
         window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
             for burst in bursts.iter() {
-                let top =
-                    origin + burst.ix as f32 * height + offset_above(gaps, burst.ix, height, now);
+                let Some(top) = row_top(burst.ix) else {
+                    continue;
+                };
+                let top = top + offset_above(gaps, burst.ix, height, now);
                 if shown(top) {
                     burst.cloud.paint_dust(left, top, now, palette, window);
                 }
             }
             let mut above = 0.;
             for gap in gaps.iter_mut() {
-                let top = origin + gap.pos as f32 * height + above;
+                let top = row_top(gap.pos).or_else(|| {
+                    let list = state.grouped.as_ref()?;
+                    if gap.pos != list.item_count() {
+                        return None;
+                    }
+                    list.bounds_for_item(gap.pos.checked_sub(1)?)
+                        .map(|bounds| f32::from(bounds.bottom()))
+                });
+                let offset = above;
                 above += gap.open(height, now);
+                let Some(top) = top else { continue };
+                let top = top + offset;
                 if !shown(top) {
                     continue;
                 }

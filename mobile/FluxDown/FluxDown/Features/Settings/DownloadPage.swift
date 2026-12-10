@@ -75,6 +75,12 @@ struct DownloadPage: View {
                 Section(L(SettingsDownloadSection.advanced.titleKey)) { advancedRows(ctx) }
                     .disabled(readOnly)
             }
+            if SettingsDownloadRow.siteUserAgentRules.isVisible(in: ctx) {
+                SiteUserAgentRulesRows(
+                    presets: uaPresets.map { .init(id: $0.ua, label: L($0.labelKey)) }
+                )
+                .id(ObjectIdentifier(container.session))
+            }
             if SettingsDownloadRow.siteRequestHeaders.isVisible(in: ctx) {
                 SiteRequestHeadersSection(raw: ctx.form.value(SettingsDownloadRow.siteRequestHeaders.configKey))
                     .disabled(readOnly)

@@ -11,7 +11,7 @@ use gpui_component::{Disableable as _, h_flex, switch::Switch};
 
 use super::{
     SectionContext, aria2_options, auto_quantity, categories, rate_limit, retention,
-    site_request_headers, user_agent,
+    site_request_headers, site_user_agent_rules, user_agent,
 };
 use crate::ui::{
     Control, Explain, SettingsPage, SettingsSection, SettingsTab, body_text, meta_text,
@@ -39,13 +39,16 @@ pub(crate) fn page(ctx: &SectionContext, cx: &mut App) -> SettingsPage {
             .sections([save_location_section(ctx), behavior_section(ctx, cx)]),
     )
     .tab(
-        SettingsTab::new("connection", ctx.t("settingsTabConnection"))
-            .sections([connection_section(ctx, cx), retry_section(ctx)]),
+        SettingsTab::new("connection", ctx.t("settingsTabConnection")).sections([
+            connection_section(ctx, cx),
+            game_mode_section(ctx),
+            retry_section(ctx),
+        ]),
     )
     .tab(SettingsTab::new("files", ctx.t("settingsTabFiles")).sections(files_sections(ctx)))
     .tab(
         SettingsTab::new("advanced", ctx.t("settingsGroupAdvanced")).sections(
-            std::iter::once(advanced_section(ctx)).chain(site_request_headers::group(ctx, cx)),
+            std::iter::once(advanced_section(ctx, cx)).chain(site_request_headers::group(ctx, cx)),
         ),
     )
     .tab(
@@ -441,6 +444,85 @@ fn connection_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
         ))
 }
 
+/// 游戏模式（高负载自动限速）：全部为设备本地偏好，不参与云同步。
+fn game_mode_section(ctx: &SectionContext) -> SettingsSection {
+    SettingsSection::new()
+        .title(ctx.t("settingsGroupGameMode"))
+        .row(ctx.item(
+            "gameModeAutoEnabled",
+            Some("gameModeAutoEnabledDesc"),
+            ctx.pref_switch("desktop.game_mode.enabled", false),
+        ))
+        .row(ctx.item(
+            "gameModeCpuThreshold",
+            Some("gameModeCpuThresholdDesc"),
+            pref_percent_control(ctx, "desktop.game_mode.cpu_threshold", 20, 95, 70),
+        ))
+        .row(ctx.item(
+            "gameModeMemoryThreshold",
+            Some("gameModeMemoryThresholdDesc"),
+            pref_percent_control(ctx, "desktop.game_mode.memory_threshold", 0, 95, 0),
+        ))
+        .row(ctx.item(
+            "gameModeDownloadLimit",
+            Some("gameModeDownloadLimitDesc"),
+            rate_limit::pref_control(
+                ctx,
+                "desktop.game_mode.download_limit_bytes",
+                "game_mode_download_limit_unit",
+                2 * 1024 * 1024,
+            ),
+        ))
+        .row(ctx.item(
+            "gameModeUploadLimit",
+            Some("gameModeUploadLimitDesc"),
+            rate_limit::pref_control(
+                ctx,
+                "desktop.game_mode.upload_limit_bytes",
+                "game_mode_upload_limit_unit",
+                256 * 1024,
+            ),
+        ))
+}
+
+/// 百分比整数本地偏好输入（如 CPU / 内存触发阈值）。
+fn pref_percent_control(
+    ctx: &SectionContext,
+    key: &'static str,
+    min: u8,
+    max: u8,
+    default: u8,
+) -> Control {
+    let get = ctx.store();
+    let set = ctx.store();
+    Control::number(
+        f64::from(min),
+        f64::from(max),
+        5.0,
+        move |cx: &App| {
+            let raw = get
+                .read(cx)
+                .pref(key)
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or(default);
+            f64::from(raw.clamp(min, max))
+        },
+        move |value, cx: &mut App| {
+            let rounded = (value.round().clamp(f64::from(min), f64::from(max))) as u8;
+            // 内存阈值允许 0（关闭）或 50..=95；输入 1..50 时自动提升到 50，与 agent 侧规则一致。
+            let normalized = if min == 0 && rounded > 0 && rounded < 50 {
+                50
+            } else {
+                rounded
+            };
+            set.update(cx, |store, cx| {
+                store.set_pref(key, serde_json::json!(normalized), cx);
+            });
+        },
+    )
+}
+
 fn conn_policy_control(ctx: &SectionContext) -> Control {
     let store = ctx.store();
     let clear = ctx.t("connPolicyCacheClear");
@@ -505,17 +587,21 @@ fn retry_section(ctx: &SectionContext) -> SettingsSection {
         ))
 }
 
-fn advanced_section(ctx: &SectionContext) -> SettingsSection {
-    SettingsSection::new()
+fn advanced_section(ctx: &SectionContext, cx: &App) -> SettingsSection {
+    let section = SettingsSection::new()
         .title(ctx.t("settingsGroupAdvanced"))
-        .row(user_agent::row(ctx))
-        .row(
-            ctx.item(
-                "revealFileCmdLabel",
-                Some("revealFileCmdShortDesc"),
-                ctx.pref_input("reveal_file_cmd", ""),
-            )
-            .help(ctx.t("revealFileCmdDesc")),
+        .row(user_agent::row(ctx));
+    match site_user_agent_rules::row(ctx, cx) {
+        Some(rules) => section.row(rules),
+        None => section,
+    }
+    .row(
+        ctx.item(
+            "revealFileCmdLabel",
+            Some("revealFileCmdShortDesc"),
+            ctx.pref_input("reveal_file_cmd", ""),
         )
-        .row(aria2_options::row(ctx))
+        .help(ctx.t("revealFileCmdDesc")),
+    )
+    .row(aria2_options::row(ctx))
 }

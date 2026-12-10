@@ -807,6 +807,78 @@ pub struct PowerArmParams {
     pub low_speed: Option<PowerLowSpeedCondition>,
 }
 
+/// 游戏模式自动开关偏好键（设备本地，不进云同步）。
+pub const GAME_MODE_ENABLED_PREF: &str = "desktop.game_mode.enabled";
+/// 游戏模式 CPU 占用触发阈值偏好键（百分比 20..=95，默认 70）。
+pub const GAME_MODE_CPU_THRESHOLD_PREF: &str = "desktop.game_mode.cpu_threshold";
+/// 游戏模式内存占用触发阈值偏好键（0 = 关闭，或百分比 50..=95，默认 0）。
+pub const GAME_MODE_MEMORY_THRESHOLD_PREF: &str = "desktop.game_mode.memory_threshold";
+/// 游戏模式下载限速上限偏好键（B/s，默认 2 MiB/s）。
+pub const GAME_MODE_DOWNLOAD_LIMIT_PREF: &str = "desktop.game_mode.download_limit_bytes";
+/// 游戏模式上传限速上限偏好键（B/s，0 = 不额外限制，默认 256 KiB/s）。
+pub const GAME_MODE_UPLOAD_LIMIT_PREF: &str = "desktop.game_mode.upload_limit_bytes";
+
+pub const GAME_MODE_DEFAULT_CPU_THRESHOLD: u8 = 70;
+pub const GAME_MODE_MIN_CPU_THRESHOLD: u8 = 20;
+pub const GAME_MODE_MAX_CPU_THRESHOLD: u8 = 95;
+pub const GAME_MODE_MIN_MEMORY_THRESHOLD: u8 = 50;
+pub const GAME_MODE_MAX_MEMORY_THRESHOLD: u8 = 95;
+pub const GAME_MODE_DEFAULT_DOWNLOAD_LIMIT_BYTES: u64 = 2 * 1024 * 1024;
+pub const GAME_MODE_DEFAULT_UPLOAD_LIMIT_BYTES: u64 = 256 * 1024;
+
+/// 游戏模式当前触发原因。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum GameModeReason {
+    #[default]
+    Inactive,
+    Manual,
+    AutoCpu,
+    AutoMemory,
+}
+
+/// 游戏模式运行状态（agent 拥有状态机与系统负载采样）。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct GameModeStatusDto {
+    /// 当前宿主是否支持游戏模式（仅独立桌面宿主为 `true`，headless / 移动端为 `false`）。
+    #[serde(default)]
+    pub available: bool,
+    /// 游戏模式临时限速当前是否处于生效状态。
+    #[serde(default)]
+    pub active: bool,
+    /// 触发原因。
+    #[serde(default)]
+    pub reason: GameModeReason,
+    /// 手动覆盖状态：`Some(true)` 强制开启，`Some(false)` 暂停自动触发，`None` 跟随自动检测。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_override: Option<bool>,
+    /// 激活时向 daemon 下发的下载限速上限（B/s；未激活为 0）。
+    #[serde(default)]
+    pub effective_download_limit_bytes: u64,
+    /// 激活时向 daemon 下发的上传限速上限（B/s；0 = 不额外限制）。
+    #[serde(default)]
+    pub effective_upload_limit_bytes: u64,
+    /// 最近一次观测到的系统 CPU 总占用百分比（仅开启监测且活跃采样时有值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_cpu_percent: Option<u8>,
+    /// 最近一次观测到的系统内存占用百分比（仅开启监测且活跃采样时有值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_memory_percent: Option<u8>,
+}
+
+/// `agent.gameMode.setManual` 参数。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct GameModeSetManualParams {
+    /// `Some(true)` 强制开启，`Some(false)` 暂停自动触发，`None` 恢复自动检测。
+    #[serde(default)]
+    pub active: Option<bool>,
+}
+
 /// agent 配置同步状态投影。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -831,12 +903,27 @@ pub struct SyncStatusDto {
     /// 本设备不参与云同步的同步目录键（设备本地，不上云）。
     #[serde(default)]
     pub local_only_keys: Vec<String>,
-    /// 有尚未确认的同步目录新代次时为该代次号：UI 提示「同步新增内容」并调用 `agent.sync.ackGeneration`。
+    /// 同账号近 30 天活跃过、版本低于本机或未上报版本的其他设备：UI 提示升级这些设备。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outdated_devices: Vec<SyncOutdatedDeviceDto>,
+    /// 同账号近 30 天活跃过的其他设备里有版本高于本机时为其中最高的版本：UI 提示升级本机。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_generation: Option<u32>,
+    pub newer_app_version: Option<String>,
     /// 待处理项数量（见 `agent.sync.pending`）；UI 在同步页显示计数入口。
     #[serde(default)]
     pub pending_count: u32,
+}
+
+/// 版本落后于本机的同账号设备（见 [`SyncStatusDto::outdated_devices`]）。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncOutdatedDeviceDto {
+    /// 显示名（设备名为空时由 agent 回退为平台名），不为空。
+    pub name: String,
+    /// `None` = 旧客户端未上报版本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
 }
 
 /// `agent.sync.scope` 结果：按组列出同步项与集合成员。不含任何设置值（凭据 / 路径不经远端外流）。
@@ -932,6 +1019,11 @@ pub struct SyncCollectionPolicyDto {
     /// 仅 RSS：同步来的订阅在此设备自动下载（关闭后 `autoDownload` 在本机恒为 false 且不回推）。
     #[serde(default = "default_true")]
     pub rss_auto_download: bool,
+    /// 同时同步凭据（RSS 地址令牌 / Cookie / 代理 / provider 配置，Webhook 地址 / 请求头 / 签名密钥，
+    /// 插件凭据类设置项；插件安装集合无凭据）。开启的设备上传本机凭据，其他设备收到即应用、无需补填；
+    /// 默认关。从开到关时清除云端该集合已保存的凭据。
+    #[serde(default)]
+    pub sync_credentials: bool,
 }
 
 impl Default for SyncCollectionPolicyDto {
@@ -940,6 +1032,7 @@ impl Default for SyncCollectionPolicyDto {
             incoming: SyncIncoming::default(),
             deletes: SyncDeletes::default(),
             rss_auto_download: true,
+            sync_credentials: false,
         }
     }
 }
@@ -1371,6 +1464,10 @@ impl PendingCaptureDto {
 pub struct CaptureResolveParams {
     pub transaction_id: String,
     pub accepted: bool,
+    /// 不确认时：`true` = 没能接管（例如转交云端离线下载失败），记为 `failed`，浏览器扩展按失败
+    /// 回退；`false` = 用户拒绝，记为 `rejected`。确认时忽略。
+    #[serde(default, skip_serializing_if = "crate::daemon::is_false")]
+    pub failed: bool,
     /// 即使目录等于捕获表单的预填分类目录，也显式禁用分类路由。
     #[serde(default, skip_serializing_if = "crate::daemon::is_false")]
     pub disable_category_route: bool,

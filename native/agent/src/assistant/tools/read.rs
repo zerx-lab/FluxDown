@@ -1208,10 +1208,16 @@ mod tests {
         config
             .values
             .insert("default_segments".to_owned(), "8".to_owned());
+        config.values.insert(
+            "site_user_agent_rules".to_owned(),
+            r#"[{"domain":"private.example","includeSubdomains":false,"userAgent":"Custom"}]"#
+                .to_owned(),
+        );
         let prefs = AgentPreferencesDto::default();
         let filters = parse_filters(vec![
             "proxy_*".to_owned(),
             "default_segments".to_owned(),
+            "site_user_agent_rules".to_owned(),
             "no_such_key".to_owned(),
         ])
         .expect("valid");
@@ -1220,6 +1226,8 @@ mod tests {
         assert_eq!(view["settings"]["proxy_host"], "10.0.0.1");
         assert_eq!(view["settings"]["default_segments"], 8);
         assert!(!view.to_string().contains("hunter2"));
+        assert_eq!(view["settings"]["site_user_agent_rules"], MASKED);
+        assert!(!view.to_string().contains("private.example"));
         assert_eq!(view["unmatchedFilters"], json!(["no_such_key"]));
         let masked = view["maskedKeys"].as_array().expect("masked keys");
         assert!(masked.iter().any(|key| key == "proxy_password"));

@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::db::Db;
 use crate::events::EventSink;
 use crate::file_hash::HashAlgorithm;
+use crate::http_request::RequestTrace;
 use crate::logger::{log_info, log_warn};
 use crate::naming::{extract_filename, name_from_url, sanitize_filename};
 use crate::output;
@@ -555,14 +556,6 @@ pub struct PreprobedInfo {
 ///     媒体时对 `.m4s`/流分段发的 `Range: bytes=<seek偏移>-` 若被透传到整轨
 ///     或整段 GET，会与引擎自己的 Range 冲突：偏移越界即触发 416 Range Not
 ///     Satisfiable（B站 DASH 音频轨实测），或悄悄只下回一小片导致文件损坏。
-pub(crate) fn apply_extra_headers(
-    req: reqwest::RequestBuilder,
-    extra_headers: &std::collections::HashMap<String, String>,
-) -> reqwest::RequestBuilder {
-    apply_extra_headers_where(req, extra_headers, |_| true)
-}
-
-/// [`apply_extra_headers`]，但只应用 `keep(name)` 为真的头（`name` 为原始大小写）。
 pub(crate) fn apply_extra_headers_where(
     req: reqwest::RequestBuilder,
     extra_headers: &std::collections::HashMap<String, String>,
@@ -620,24 +613,6 @@ pub struct OriginHeaders {
     pub headers: std::collections::HashMap<String, String>,
 }
 
-/// 对 `url` 所属站点附加 `rules` 中匹配的请求头（过滤规则同 [`apply_extra_headers`]）。
-pub(crate) fn apply_origin_headers(
-    mut req: reqwest::RequestBuilder,
-    url: &str,
-    rules: &[OriginHeaders],
-) -> reqwest::RequestBuilder {
-    if rules.is_empty() {
-        return req;
-    }
-    let Some(site) = crate::auth::site_key(url) else {
-        return req;
-    };
-    for rule in rules.iter().filter(|r| r.origin == site) {
-        req = apply_extra_headers(req, &rule.headers);
-    }
-    req
-}
-
 /// 插件显式指定、引擎自适应逻辑不得改动的请求身份字段。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RequestPins {
@@ -693,6 +668,10 @@ pub struct RequestSpec {
     pub pins: RequestPins,
     /// 按站点附加的请求头（插件下发，不落库）。
     pub origin_headers: Vec<OriginHeaders>,
+    /// Host-local download defaults; shared for this attempt and never persisted with the task.
+    pub site_user_agent_rules: Option<std::sync::Arc<crate::site_user_agent::Rules>>,
+    /// A fallback caused by a site UA rule must not become an explicit UA on resume.
+    pub temporary_adapted_user_agent: bool,
     /// 插件声明的单个 HTTP 数据请求的 Range 跨度上限（字节，插件 `maxRangeBytes`）；
     /// `None` = 不限。与 `origin_headers` 同属插件按次运行叠加的改写，不落库。
     /// 读取请用 [`RequestSpec::range_window_cap`]。
@@ -1197,7 +1176,7 @@ pub fn maybe_decompress_stream<'a>(
 /// **Version rule（同 aria2 的 `aria2/<版本>`）**：release 构建为
 /// `FluxDown/<产品版本>`（build.rs 注入 `FLUXDOWN_APP_VERSION`，缺省 crate 版本），
 /// debug 构建固定 `FluxDown/1.0`。
-const DEFAULT_UA: &str = if cfg!(debug_assertions) {
+pub(crate) const DEFAULT_UA: &str = if cfg!(debug_assertions) {
     "FluxDown/1.0"
 } else {
     concat!("FluxDown/", env!("FLUXDOWN_APP_VERSION"))
@@ -1382,6 +1361,14 @@ pub(crate) fn build_client_builder(
     )
 }
 
+pub(crate) fn client_user_agent(configured: &str) -> &str {
+    if configured.is_empty() {
+        DEFAULT_UA
+    } else {
+        configured
+    }
+}
+
 fn client_builder_for(
     proxy_config: &crate::proxy_config::ProxyConfig,
     user_agent: &str,
@@ -1390,11 +1377,6 @@ fn client_builder_for(
 ) -> Result<reqwest::ClientBuilder, DownloadError> {
     use crate::proxy_config::{ProxyMode, detect_system_proxy};
 
-    let ua = if user_agent.is_empty() {
-        DEFAULT_UA
-    } else {
-        user_agent
-    };
     // TLS defaults to strict verification. Only a task whose confirmation dialog explicitly
     // enabled the insecure option reaches `true` here. This accepts expired/self-signed/
     // hostname-mismatched certificates and also permits undetectable HTTPS interception by
@@ -1408,7 +1390,7 @@ fn client_builder_for(
     //     implementations that close connections mid-response.
     // HLS opts into `HttpVersion::Any` (see `build_http2_client`).
     let mut builder = client_builder(http, ignore_tls_errors)
-        .user_agent(ua)
+        .user_agent(client_user_agent(user_agent))
         // TCP tuning — disable Nagle's algorithm to eliminate up to 200 ms
         // latency on small writes (Range request headers, TLS handshake
         // messages).  All high-performance download managers (IDM, aria2)
@@ -1669,11 +1651,29 @@ fn is_bot_challenge(headers: &reqwest::header::HeaderMap) -> bool {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("challenge"))
 }
 
+#[derive(Default)]
+struct ProbeRejections {
+    // At least one hop in a rejected chain used the UA from a site rule.
+    site_ua: bool,
+    // At least one rejecting hop did not use the built-in browser UA from a site rule.
+    other_ua: bool,
+    redirected: bool,
+}
+
 /// 非 2xx 探测响应的状态描述：状态码，命中反机器人质询时追加 [`BOT_CHALLENGE_TAG`]，
 /// 405 且只允许 POST 时追加 [`POST_ONLY_TAG`]。
-fn probe_status_desc(resp: &reqwest::Response) -> String {
+fn probe_status_desc(
+    resp: &reqwest::Response,
+    trace: &RequestTrace,
+    rejected: &mut ProbeRejections,
+) -> String {
     let status = resp.status().as_u16();
-    let tag = if is_bot_challenge(resp.headers()) {
+    let challenge = is_bot_challenge(resp.headers());
+    if challenge || matches!(status, 403 | 429) {
+        rejected.site_ua |= trace.site_ua;
+        rejected.other_ua |= !trace.last_site_browser_ua;
+    }
+    let tag = if challenge {
         BOT_CHALLENGE_TAG
     } else if resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED
         && allows_only_post(resp.headers())
@@ -1780,6 +1780,9 @@ fn spec_without_browser_ua(spec: &RequestSpec) -> RequestSpec {
             .filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent"))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
+        // Falling back to the client UA is an explicit retry decision, not a
+        // request to select another site default.
+        site_user_agent_rules: None,
         ..spec.clone()
     }
 }
@@ -1812,12 +1815,72 @@ fn has_unlocked_non_neutral_ua(spec: &RequestSpec) -> bool {
         })
 }
 
+/// The current request identity published by one active download generation.
+/// Measurement reads the request snapshot without retaining the downloader or its held response.
+#[derive(Debug)]
+pub(crate) struct ActiveRequestIdentity {
+    client_user_agent: String,
+    current: std::sync::RwLock<ActiveRequestSnapshot>,
+}
+
+#[derive(Debug)]
+struct ActiveRequestSnapshot {
+    origin: Option<url::Origin>,
+    spec: std::sync::Arc<RequestSpec>,
+}
+
+impl ActiveRequestIdentity {
+    pub(crate) fn new(url: &str, user_agent: &str, spec: &RequestSpec) -> Self {
+        Self {
+            client_user_agent: client_user_agent(user_agent).to_owned(),
+            current: std::sync::RwLock::new(ActiveRequestSnapshot {
+                origin: request_origin(url),
+                spec: std::sync::Arc::new(spec.clone()),
+            }),
+        }
+    }
+
+    pub(crate) fn current_for(
+        &self,
+        url: &reqwest::Url,
+    ) -> Option<(std::sync::Arc<RequestSpec>, &str)> {
+        let origin = url.origin();
+        let current = self
+            .current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (current.origin.as_ref() == Some(&origin))
+            .then(|| (current.spec.clone(), self.client_user_agent.as_str()))
+    }
+
+    /// `url` is present when the worker may have changed its request origin.
+    pub(crate) fn publish_spec(&self, spec: &RequestSpec, url: Option<&str>) {
+        self.publish(std::sync::Arc::new(spec.clone()), url);
+    }
+
+    fn publish(&self, spec: std::sync::Arc<RequestSpec>, url: Option<&str>) {
+        let origin = url.map(request_origin);
+        let mut current = self
+            .current
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(origin) = origin {
+            current.origin = origin;
+        }
+        current.spec = spec;
+    }
+}
+
+fn request_origin(url: &str) -> Option<url::Origin> {
+    reqwest::Url::parse(url).ok().map(|url| url.origin())
+}
+
 /// 一次下载运行内共享的请求身份（HTTP 分段 / 单流，以及 HLS / DASH 的分片请求）。
 ///
 /// 两种运行中切换对本次运行内其后的全部请求立即生效：
-/// - 反机器人质询 / 浏览器 UA 被拒：探测被跳过（hint 模式）时首个真实请求才可能撞上质询或
-///   无质询头的 403（浏览器 UA × rustls 指纹）。请求点经 [`Self::escape_bot_challenge`] 切到
-///   中性 UA 重发一次，并落库供续传沿用（无质询头的 403 待 2xx 后才落库）。
+/// - 反机器人质询 / 浏览器 UA 被拒：经 [`Self::escape_bot_challenge`] 切到中性 UA 重发一次。
+///   首个数据请求遇到无质询头的 403 时，站点 UA 可直接触发切换；hint 跳过探测时也允许
+///   已捕获的 UA 触发切换，待 2xx 后才落库。站点 UA 触发的切换始终只用于本次运行。
 /// - 凭据刷新：请求被拒（401 / 403 / 410）且有插件声明 `refresh` 阶段时，经
 ///   [`Self::refresh_after_rejection`] 单飞换发凭据（并发失败的请求合并为一次插件调用），
 ///   新凭据只活在本次运行内、不落库。
@@ -1831,6 +1894,7 @@ fn has_unlocked_non_neutral_ua(spec: &RequestSpec) -> bool {
 #[derive(Debug)]
 pub struct DownloadSpec {
     state: std::sync::RwLock<SpecState>,
+    active_identity: Option<std::sync::Arc<ActiveRequestIdentity>>,
     /// 本次运行的连接数硬上限（插件 `maxConnections`）；`None` = 不限。
     connection_cap: Option<usize>,
     refresher: Option<crate::intercept::Refresher>,
@@ -1838,7 +1902,8 @@ pub struct DownloadSpec {
     refresh_gate: tokio::sync::Mutex<RefreshLedger>,
     /// 已取得成功响应的最新身份代际 + 1（0 = 尚无）。见 [`Self::confirm`]。
     confirmed_generation: std::sync::atomic::AtomicU64,
-    /// 本次下载跳过了探测（`hint_file_size != 0`）：无质询头的 403 换中性 UA 只在这时发生。
+    /// 本次下载跳过了探测（`hint_file_size != 0`）：已捕获的 UA 在首个数据 403 后换中性 UA
+    /// 只在这时发生（站点规则 UA 不受此限）。
     probe_skipped: bool,
     /// 本次运行是否已见到 2xx 数据响应；见到之后 403 不再被当成「UA 被拒」。
     saw_success: std::sync::atomic::AtomicBool,
@@ -1877,14 +1942,19 @@ struct RefreshLedger {
 impl DownloadSpec {
     /// 以任务（或探测自适应后）的请求头起步。
     pub fn new(base: RequestSpec) -> Self {
+        Self::from_shared(std::sync::Arc::new(base))
+    }
+
+    fn from_shared(base: std::sync::Arc<RequestSpec>) -> Self {
         Self {
             state: std::sync::RwLock::new(SpecState {
-                current: std::sync::Arc::new(base),
+                current: base,
                 generation: 0,
                 neutral: false,
                 unpersisted_ua: None,
                 url: None,
             }),
+            active_identity: None,
             connection_cap: None,
             refresher: None,
             refresh_gate: tokio::sync::Mutex::new(RefreshLedger::default()),
@@ -1896,6 +1966,21 @@ impl DownloadSpec {
             expects_html: false,
             accepts_html_attachment: false,
         }
+    }
+
+    pub(crate) fn with_active_identity(
+        mut self,
+        active_identity: Option<&std::sync::Arc<ActiveRequestIdentity>>,
+    ) -> Self {
+        if let Some(identity) = active_identity {
+            let state = self
+                .state
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            identity.publish(state.current.clone(), None);
+            self.active_identity = Some(identity.clone());
+        }
+        self
     }
 
     /// 标记本次下载跳过了探测（与 `hint_file_size != 0` 同一条件）。
@@ -1960,6 +2045,14 @@ impl DownloadSpec {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn replace_current(&self, state: &mut SpecState, spec: RequestSpec, url: Option<&str>) {
+        state.current = std::sync::Arc::new(spec);
+        state.generation += 1;
+        if let Some(identity) = &self.active_identity {
+            identity.publish(state.current.clone(), url);
+        }
+    }
+
     /// 当前应使用的请求身份（已含质询脱困 / 凭据刷新的结果）。
     pub fn current(&self) -> std::sync::Arc<RequestSpec> {
         self.read_state().current.clone()
@@ -1978,10 +2071,13 @@ impl DownloadSpec {
     /// `resp` 是用 `used` 发出的下载请求的响应。需要换中性 UA 重发时返回新请求头；
     /// 否则 `None`，调用方照常按状态码处理。两种触发，都要求 `used` 未锁定 UA 且
     /// 还不是中性 UA（所以每个请求最多重发一次）：
-    /// - 反机器人质询（`cf-mitigated: challenge`，状态码不限）：立即切换并落库。
-    /// - hint 跳过探测后的 403（探测阶梯里「403 就剥浏览器 UA」不会跑）：仅 GET/HEAD、
-    ///   本次运行还没有 2xx、没有 refresh 插件会先处理 403、请求头带非中性 UA 时切换。
-    ///   此时只改内存身份，重发得到 2xx 后由 [`Self::persist_confirmed_ua`] 落库。
+    /// - 反机器人质询（`cf-mitigated: challenge`，状态码不限）：立即切换；非站点 UA 才落库。
+    /// - 首个数据请求遇到普通 403：仅 GET/HEAD、无 refresh 插件、实际请求带非中性 UA；
+    ///   站点规则 UA 始终允许切换（仅本次运行，不落库）；已捕获的 UA 仅在 hint 跳过探测时
+    ///   生效（探测阶梯里「403 就剥浏览器 UA」不会跑），重发得到 2xx 后由
+    ///   [`Self::persist_confirmed_ua`] 落库。
+    ///
+    /// `trace` 记录整条跳转链实际选用的站点 UA，不能仅依据最终响应 URL 判断。
     ///
     /// 质询由 CDN 边缘拦截，源站没收到原请求，重发不额外消耗一次性 URL；无质询头的 403
     /// 无法区分来自边缘还是源站，不作此保证。
@@ -1989,32 +2085,42 @@ impl DownloadSpec {
         &self,
         used: &RequestSpec,
         resp: &reqwest::Response,
+        trace: &RequestTrace,
         db: &Db,
         task_id: &str,
     ) -> Option<std::sync::Arc<RequestSpec>> {
         let challenge = is_bot_challenge(resp.headers());
-        let ua_forbidden = self.probe_skipped
-            && resp.status() == reqwest::StatusCode::FORBIDDEN
+        let ua_forbidden = resp.status() == reqwest::StatusCode::FORBIDDEN
             && self.refresher.is_none()
             && used.is_get_like()
-            && has_unlocked_non_neutral_ua(used)
             && !self.saw_success.load(std::sync::atomic::Ordering::Relaxed);
         if used.pins.user_agent
+            // Origin headers still win after switching the task UA.
+            || trace.last_origin_user_agent
             || resp.status().is_success()
             || !(challenge || ua_forbidden)
             || has_neutral_ua(used)
         {
             return None;
         }
+        if !challenge
+            && !trace.non_neutral_site_ua
+            && !(self.probe_skipped && has_unlocked_non_neutral_ua(used))
+        {
+            return None;
+        }
         let (neutral, first) = {
             let mut state = self.write_state();
-            if state.neutral {
+            if state.current.pins.user_agent || state.neutral {
                 (state.current.clone(), false)
             } else {
-                state.current = std::sync::Arc::new(spec_with_neutral_ua(&state.current));
-                state.generation += 1;
+                let mut adapted = spec_with_neutral_ua(&state.current);
+                adapted.temporary_adapted_user_agent |=
+                    used.temporary_adapted_user_agent || trace.site_ua;
+                let persist_on_success = !challenge && !adapted.temporary_adapted_user_agent;
+                self.replace_current(&mut state, adapted, None);
                 state.neutral = true;
-                if !challenge {
+                if persist_on_success {
                     state.unpersisted_ua = Some(state.current.clone());
                 }
                 (state.current.clone(), true)
@@ -2056,6 +2162,11 @@ impl DownloadSpec {
     pub(crate) fn confirm(&self, used: &std::sync::Arc<RequestSpec>) {
         self.saw_success
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.confirm_metadata(used);
+    }
+
+    /// 元数据响应也能确认凭据有效，但不禁止首个数据 403 触发 UA 自适应。
+    pub(crate) fn confirm_metadata(&self, used: &std::sync::Arc<RequestSpec>) {
         if self.refresher.is_none() {
             return;
         }
@@ -2070,6 +2181,7 @@ impl DownloadSpec {
     /// `refresh`）时返回应重发所用的新请求身份：
     /// - `used` 已不是当前身份（别的请求刚刷新过 / 已质询脱困）→ 直接返回当前身份，不调用插件；
     /// - 否则单飞调用插件，成功换发则返回新身份；
+    /// - 等待插件期间若已质询脱困，保留新 UA（除非插件显式锁定 UA），仅换发其余凭据；
     /// - 插件不换发、连续换发后都没换来成功响应（达
     ///   [`crate::intercept::refresh::MAX_UNCONFIRMED_REFRESHES`] 次）或不可刷新 → `None`，
     ///   调用方按原错误处理。
@@ -2118,18 +2230,28 @@ impl DownloadSpec {
         let changed = refresher
             .refresh(&mut url, &mut spec, status.as_u16(), ledger.total)
             .await?;
+        let mut state = self.write_state();
+        // The refresh gate excludes other refreshes, but not a concurrent neutral UA fallback.
+        let ua_switched = state.generation != generation;
         if !changed {
             ledger.declined_generation = Some(generation);
-            return Ok(None);
+            return Ok(ua_switched.then(|| state.current.clone()));
         }
         ledger.total += 1;
         ledger.unconfirmed += 1;
-        let fresh = std::sync::Arc::new(spec);
-        let mut state = self.write_state();
-        state.current = fresh.clone();
-        state.generation += 1;
+        if ua_switched && !spec.pins.user_agent {
+            // Keep the newer UA while applying the refreshed credentials. A plugin that
+            // explicitly locks a UA still takes precedence over automatic adaptation.
+            spec.extra_headers
+                .retain(|name, _| !name.eq_ignore_ascii_case("user-agent"));
+            spec.extra_headers
+                .insert("User-Agent".to_string(), DEFAULT_UA.to_string());
+            spec.site_user_agent_rules = None;
+            spec.temporary_adapted_user_agent = state.current.temporary_adapted_user_agent;
+        }
+        self.replace_current(&mut state, spec, Some(&url));
         state.url = (url != refresher.origin_url()).then_some(url);
-        Ok(Some(fresh))
+        Ok(Some(state.current.clone()))
     }
 }
 
@@ -2174,8 +2296,8 @@ fn fill_inferred_referrer(s: &mut RequestSpec, url: &str) {
 
 /// 把请求头自适应结果写回任务的持久化请求头，使后续分段 worker 与续传（尤其免探测的 hint 续传）沿用。
 ///
-/// 自适应只改 UA 与 Referer，因此只同步这两项（且跳过插件锁定的字段）；其余请求头
-/// 可能是插件按次运行叠加的改写，绝不写回持久化的基础上下文。
+/// 自适应只改 UA 与 Referer，因此只同步这两项，跳过插件锁定的字段和站点规则触发的临时 UA。
+/// 其余请求头可能是插件按次运行叠加的改写，绝不写回持久化的基础上下文。
 pub(crate) async fn persist_adapted_spec(db: &Db, task_id: &str, adapted: &RequestSpec) {
     let Ok(Some((cookies, current_referrer, headers_json))) =
         db.load_task_request_context(task_id).await
@@ -2202,7 +2324,7 @@ pub(crate) async fn persist_adapted_spec(db: &Db, task_id: &str, adapted: &Reque
     let before_headers = headers.clone();
     let before_referrer = current_referrer.clone();
 
-    if !adapted.pins.user_agent {
+    if !adapted.pins.user_agent && !adapted.temporary_adapted_user_agent {
         headers.retain(|k, _| !k.eq_ignore_ascii_case("user-agent"));
         if let Some((k, v)) = adapted
             .extra_headers
@@ -2312,8 +2434,14 @@ pub(crate) async fn adapt_probe_request(
 
     let mut last_err = None;
     let mut current_adapted: Option<RequestSpec> = None;
+    let mut temporary_ua = spec.temporary_adapted_user_agent;
 
-    for attempt in 0..PROBE_MAX_RETRIES {
+    let max_attempts = if spec.is_get_like() {
+        PROBE_MAX_RETRIES
+    } else {
+        1
+    };
+    for attempt in 0..max_attempts {
         let attempt_spec = if attempt == 0 {
             spec
         } else if let Some(ref adapted) = current_adapted {
@@ -2322,16 +2450,19 @@ pub(crate) async fn adapt_probe_request(
             spec
         };
 
-        let final_attempt = attempt + 1 == PROBE_MAX_RETRIES;
+        let final_attempt = attempt + 1 == max_attempts;
+        let mut rejected = ProbeRejections::default();
         let attempted = match kind {
             ProbeKind::HeadAndRange => {
-                resolve_file_info_once(client, url, attempt_spec, final_attempt)
+                resolve_file_info_once(client, url, attempt_spec, final_attempt, &mut rejected)
                     .await
                     .map(|info| (info, None))
             }
-            ProbeKind::Held => resolve_file_info_held_once(client, url, attempt_spec)
-                .await
-                .map(|(info, resp)| (info, Some(resp))),
+            ProbeKind::Held => {
+                resolve_file_info_held_once(client, url, attempt_spec, &mut rejected)
+                    .await
+                    .map(|(info, resp)| (info, Some(resp)))
+            }
         };
         match attempted {
             Ok((info, held)) => return Ok((info, current_adapted, held)),
@@ -2339,7 +2470,7 @@ pub(crate) async fn adapt_probe_request(
                 log_info!(
                     "[resolve] probe attempt {}/{} failed: {}",
                     attempt + 1,
-                    PROBE_MAX_RETRIES,
+                    max_attempts,
                     e
                 );
                 if let Some(signal) = path_signal {
@@ -2350,6 +2481,7 @@ pub(crate) async fn adapt_probe_request(
                     return Err(DownloadError::Other(POST_ONLY_ENDPOINT_MESSAGE.to_string()));
                 }
                 let rejection = probe_rejection(&e);
+                temporary_ua |= rejected.site_ua;
                 last_err = Some(e);
                 // 仅在可能触发去重时才快照刚发出的请求身份（锁定了 UA / Referer）。
                 let sent_identity = (spec.pins.user_agent || spec.pins.referrer).then(|| {
@@ -2360,7 +2492,7 @@ pub(crate) async fn adapt_probe_request(
                     )
                 });
 
-                if attempt + 1 < PROBE_MAX_RETRIES {
+                if attempt + 1 < max_attempts {
                     if rejection == Some(ProbeRejection::BotChallenge) {
                         // 反机器人质询（Cloudflare）：浏览器 UA × rustls 指纹冲突，无论 UA
                         // 来自扩展请求头还是任务 / 队列 / 全局设置，都换成中性 UA。
@@ -2388,24 +2520,36 @@ pub(crate) async fn adapt_probe_request(
                             }
                         } else {
                             // 场景 B（NVIDIA / Akamai 反盗链/爬虫）：默认 UA（FluxDown/*）或缺 Referer 被拒
-                            if attempt == 0 {
+                            // 逐跳 UA 可能不同，只有未重定向的探测才能按被拒的 UA 去重。
+                            let browser_retry_is_duplicate = spec.pins.referrer
+                                && rejected.site_ua
+                                && !rejected.other_ua
+                                && !rejected.redirected;
+                            if attempt == 0 && !browser_retry_is_duplicate {
                                 log_info!(
                                     "[resolve] server rejection (403/429): adapting with browser UA and inferred origin Referer"
                                 );
                                 current_adapted =
                                     Some(spec_with_browser_ua_and_referrer(spec, url));
-                            } else if attempt == 1 {
+                            } else if attempt <= 1 {
                                 // 若组合仍被拒绝，回退为默认 UA + 推导 Referer（针对需要 Referer 但拦截 Chrome+rustls 指纹的 Cloudflare 等站点）
                                 log_info!(
-                                    "[resolve] server rejection persists: trying default UA with inferred origin Referer"
+                                    "[resolve] server rejection: trying default UA with inferred origin Referer"
                                 );
-                                current_adapted = Some(spec_with_inferred_referrer(spec, url));
+                                let mut fallback = spec_with_inferred_referrer(spec, url);
+                                if temporary_ua {
+                                    fallback.site_user_agent_rules = None;
+                                }
+                                current_adapted = Some(fallback);
                             }
                         }
-                    } else if has_browser_ua && attempt + 2 == PROBE_MAX_RETRIES {
+                    } else if has_browser_ua && attempt + 2 == max_attempts {
                         // 最后一轮重试前的兜底降级（即便不是明确 403）：尝试剥离浏览器 UA（保留可能已设置的 Referer）
                         let base = current_adapted.as_ref().unwrap_or(spec);
                         current_adapted = Some(spec_without_browser_ua(base));
+                    }
+                    if let Some(adapted) = &mut current_adapted {
+                        adapted.temporary_adapted_user_agent |= temporary_ua;
                     }
 
                     // 锁定（插件指定 UA / Referer）后自适应阶梯可能原样重发：下一轮请求身份
@@ -2416,6 +2560,9 @@ pub(crate) async fn adapt_probe_request(
                             && next.extra_headers == sent_headers
                             && next.referrer == sent_referrer
                             && next.cookies == sent_cookies
+                            // Clearing a site-rule UA changes the wire identity even if
+                            // the explicit headers and the pinned Referer are unchanged.
+                            && !(rejected.site_ua && next.site_user_agent_rules.is_none())
                         {
                             log_info!(
                                 "[resolve] pinned request identity rejected; not resending an identical probe"
@@ -2498,6 +2645,7 @@ async fn resolve_file_info_once(
     url: &str,
     spec: &RequestSpec,
     final_attempt: bool,
+    rejected: &mut ProbeRejections,
 ) -> Result<FileInfo, DownloadError> {
     let cookies = spec.cookies.as_str();
     // --- Concurrent HEAD + GET probe ----------------------------------------
@@ -2516,14 +2664,16 @@ async fn resolve_file_info_once(
     // Content-Encoding, Range requests are safe for multi-segment downloads
     // even when HEAD advertised compression.
 
+    let mut head_trace = RequestTrace::default();
+    let mut get_trace = RequestTrace::default();
     let head_fut = build_request(client, url, reqwest::Method::HEAD, spec)
         .timeout(PROBE_TIMEOUT)
-        .send();
+        .send_tracked(&mut head_trace);
 
     let get_fut = build_request(client, url, reqwest::Method::GET, spec)
         .header("Range", "bytes=0-0")
         .timeout(PROBE_TIMEOUT)
-        .send();
+        .send_tracked(&mut get_trace);
 
     let (head_result, get_result) = await_probe_pair(
         head_fut,
@@ -2537,6 +2687,7 @@ async fn resolve_file_info_once(
         PROBE_HEAD_GRACE,
     )
     .await;
+    rejected.redirected |= head_trace.redirected || get_trace.redirected;
     // 两路都没拿到任何 HTTP 响应（TLS 握手 EOF、连接重置、超时……）：这是链路
     // 抖动，不是服务器拒绝 HEAD / Range 的证据。
     let transport_only_failure = matches!(head_result, Some(Err(_))) && get_result.is_err();
@@ -2574,7 +2725,7 @@ async fn resolve_file_info_once(
             Some((h, u))
         }
         Some(Ok(r)) => {
-            head_status_desc = probe_status_desc(&r);
+            head_status_desc = probe_status_desc(&r, &head_trace, rejected);
             log_info!(
                 "[resolve] HEAD failed: status={}, url={}, cookies_len={}",
                 r.status(),
@@ -2610,7 +2761,7 @@ async fn resolve_file_info_once(
             Some((h, u, got_206, get_range_compressed))
         }
         Ok(r) => {
-            get_status_desc = probe_status_desc(&r);
+            get_status_desc = probe_status_desc(&r, &get_trace, rejected);
             log_info!(
                 "[resolve] GET failed: status={}, url={}, cookies_len={}",
                 r.status(),
@@ -2666,6 +2817,7 @@ async fn resolve_file_info_once(
                 &head_status_desc,
                 &get_status_desc,
                 transport_class,
+                rejected,
             )
             .await;
         }
@@ -2887,6 +3039,7 @@ async fn resolve_file_info_plain_get_fallback(
     head_status_desc: &str,
     get_status_desc: &str,
     prior_transport: Option<crate::net_failure::NetFailure>,
+    rejected: &mut ProbeRejections,
 ) -> Result<FileInfo, DownloadError> {
     log_info!(
         "[resolve] both probes failed (HEAD={}, ranged GET={}), falling back to plain GET \
@@ -2896,14 +3049,16 @@ async fn resolve_file_info_plain_get_fallback(
         get_status_desc
     );
 
-    let resp = match build_request(client, url, reqwest::Method::GET, spec)
+    let mut trace = RequestTrace::default();
+    let sent = build_request(client, url, reqwest::Method::GET, spec)
         .timeout(PROBE_TIMEOUT)
-        .send()
-        .await
-    {
+        .send_tracked(&mut trace)
+        .await;
+    rejected.redirected |= trace.redirected;
+    let resp = match sent {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
-            let plain_status_desc = probe_status_desc(&r);
+            let plain_status_desc = probe_status_desc(&r, &trace, rejected);
             log_info!(
                 "[resolve] plain GET fallback also failed: status={}, url={}",
                 r.status(),
@@ -3014,17 +3169,20 @@ async fn resolve_file_info_held_once(
     client: &Client,
     url: &str,
     spec: &RequestSpec,
+    rejected: &mut ProbeRejections,
 ) -> Result<(FileInfo, reqwest::Response), DownloadError> {
     let (method, label) = if spec.is_get_like() {
         (reqwest::Method::GET, "plain GET")
     } else {
         (spec.method.clone(), spec.method.as_str())
     };
+    let mut trace = RequestTrace::default();
     let sent = tokio::time::timeout(
         PROBE_TIMEOUT,
-        build_request(client, url, method, spec).send(),
+        build_request(client, url, method, spec).send_tracked(&mut trace),
     )
     .await;
+    rejected.redirected |= trace.redirected;
     let resp = match sent {
         Err(_elapsed) => {
             // 15s 内没有任何响应头：建连黑洞或上游挂起，链路层面的超时。
@@ -3052,7 +3210,7 @@ async fn resolve_file_info_held_once(
     };
     // 对无 Range 请求回 206 不合规：响应体起点未知，无法当全量流写盘。
     if !resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-        let desc = probe_status_desc(&resp);
+        let desc = probe_status_desc(&resp, &trace, rejected);
         log_info!(
             "[resolve] {} failed: status={}, url={}",
             label,
@@ -4053,14 +4211,25 @@ pub(crate) async fn finalize_output(
 }
 
 pub async fn run_download(params: DownloadParams) {
-    run_download_mode(params, false).await;
+    run_download_mode(params, false, None).await;
 }
 
-pub(crate) async fn run_download_mode(mut params: DownloadParams, html_only: bool) {
+pub(crate) async fn run_download_mode(
+    mut params: DownloadParams,
+    html_only: bool,
+    active_identity: Option<&std::sync::Arc<ActiveRequestIdentity>>,
+) {
     let task_id_log = params.task_id.clone();
     let preprobed = params.preprobed.take();
     let mut range_restart = None;
-    let download = run_download_inner(&mut params, preprobed, html_only, &mut range_restart).await;
+    let download = run_download_inner(
+        &mut params,
+        preprobed,
+        html_only,
+        &mut range_restart,
+        active_identity,
+    )
+    .await;
     let download = if let Some(staged) = range_restart.take() {
         if let Err(error) = clean_http_restart_staging(&staged.dir).await {
             crate::logger::report_warning("http-download", "clean staging directory", &error);
@@ -4424,6 +4593,7 @@ async fn run_download_inner(
     preprobed: Option<Result<PreprobedInfo, DownloadError>>,
     html_only: bool,
     range_restart: &mut Option<RangeRestart>,
+    active_identity: Option<&std::sync::Arc<ActiveRequestIdentity>>,
 ) -> Result<(i64, Option<String>), DownloadError> {
     log_info!("[download] task {} starting", p.task_id);
     // 恢复任务进入 preparing 时保留已落库进度，避免 UI 在真正发出续传
@@ -4460,6 +4630,7 @@ async fn run_download_inner(
     // `ProxyMode::Auto`：序幕没跑探测（续传 / 序幕不适用）时，在这里做探测
     // 竞速；胜出路径就地接管 client / 代理配置 / 路由上下文，后续多 CDN
     // 聚合与数据连接都用接管后的值。
+    let persist_probe_adaptation = preprobed.is_none();
     let preprobed = match preprobed {
         None if auto_race_probe_applies(p) => {
             let kind = if held_probe_applies(p) {
@@ -4467,15 +4638,7 @@ async fn run_download_inner(
             } else {
                 ProbeKind::HeadAndRange
             };
-            let raced = crate::auto_probe::race_probe(p, kind).await;
-            if let Ok(PreprobedInfo {
-                adapted: Some(adapted_spec),
-                ..
-            }) = &raced
-            {
-                persist_adapted_spec(&p.db, &p.task_id, adapted_spec).await;
-            }
-            Some(raced)
+            Some(crate::auto_probe::race_probe(p, kind).await)
         }
         other => other,
     };
@@ -4499,7 +4662,7 @@ async fn run_download_inner(
     //   -1   — size unknown but confirmed downloadable (webRequest sniffed),
     //          skip probe to preserve one-time tokens
     //    0   — no hint, run normal probe
-    let mut applied_spec: Option<RequestSpec> = None;
+    let mut applied_spec = None;
     // 单请求探测保留的首响应（见 [`resolve_file_info_held`]），稍后交给 `DownloadSpec`。
     let mut held_response: Option<reqwest::Response> = None;
     let mut probed_decision = crate::intercept::drive::ProbedDecision::default();
@@ -4583,7 +4746,7 @@ async fn run_download_inner(
                 "[download] task {} reusing prelude probe result (probe skipped)",
                 p.task_id
             );
-            applied_spec = adapted;
+            applied_spec = adapted.map(std::sync::Arc::new);
             (info, held)
         } else if held_probe_applies(p) {
             log_info!(
@@ -4596,10 +4759,7 @@ async fn run_download_inner(
                 }
             );
             let (info, adapted, resp) = resolve_file_info_held(client, &p.url, &p.spec).await?;
-            if let Some(adapted_spec) = adapted {
-                persist_adapted_spec(&p.db, &p.task_id, &adapted_spec).await;
-                applied_spec = Some(adapted_spec);
-            }
+            applied_spec = adapted.map(std::sync::Arc::new);
             (info, Some(resp))
         } else {
             log_info!("[download] task {} resolving file info...", p.task_id);
@@ -4607,15 +4767,17 @@ async fn run_download_inner(
             // 响应，作为数据连接（见 `download_single` 的 `use_held`）。
             let (info, adapted, held) =
                 adapt_probe_request(client, &p.url, &p.spec, ProbeKind::HeadAndRange, None).await?;
-            if let Some(adapted_spec) = adapted {
-                // 探测靠请求头自适应（去 UA / 补浏览器 UA / 补防盗链 Referer）才通过：
-                // 真实下载（含分段 worker）必须用同一份请求头，否则探测通过、下载 403；
-                // 并落库让续传保持一致。
-                persist_adapted_spec(&p.db, &p.task_id, &adapted_spec).await;
-                applied_spec = Some(adapted_spec);
-            }
+            applied_spec = adapted.map(std::sync::Arc::new);
             (info, held)
         };
+        if let Some(adapted) = &applied_spec {
+            if let Some(identity) = active_identity {
+                identity.publish(adapted.clone(), None);
+            }
+            if persist_probe_adaptation {
+                persist_adapted_spec(&p.db, &p.task_id, adapted).await;
+            }
+        }
         held_response = held;
         log_info!(
             "[download] task {} resolved: name={}, size={}, range={}",
@@ -4646,7 +4808,11 @@ async fn run_download_inner(
                 &notes,
                 &p.cancel_token,
                 &task_ctx,
-                crate::intercept::patch::request_snapshot(&p.url, &p.spec, &p.run_meta),
+                crate::intercept::patch::request_snapshot(
+                    &p.url,
+                    applied_spec.as_deref().unwrap_or(&p.spec),
+                    &p.run_meta,
+                ),
                 crate::intercept::ctx::ConnectionsCtx {
                     segments: p.segment_count,
                     max_connections: p.connection_cap,
@@ -4665,20 +4831,22 @@ async fn run_download_inner(
         }
         info
     };
-    // 本次运行内所有下载请求共享：hint 模式下首个真实请求撞上反机器人质询时，
-    // 切换到中性 UA 对其余分段 worker 与单流回退同时生效。
+    // 本次运行内所有下载请求共享：首个数据请求需要切换到中性 UA 时，
+    // 对其余分段 worker 与单流回退同时生效。
     let requested_segments = probed_decision.segments.unwrap_or(p.segment_count);
     let connection_cap = probed_decision.max_connections.unwrap_or(p.connection_cap);
     // 单请求探测的响应终点（跟随重定向后），供下方 HTML 安全网点出被带去的页面。
     let probe_final_url = held_response.as_ref().map(|resp| resp.url().clone());
-    let mut spec = DownloadSpec::new(applied_spec.unwrap_or_else(|| p.spec.clone()))
+    let current = applied_spec.unwrap_or_else(|| std::sync::Arc::new(p.spec.clone()));
+    let mut spec = DownloadSpec::from_shared(current)
         .with_connection_cap(connection_cap)
         .with_probe_skipped(p.hint_file_size != 0)
         .with_held_response(held_response)
         .with_refresher(crate::intercept::Refresher::for_params(
             p,
             crate::intercept::ProtocolKind::Http,
-        ));
+        ))
+        .with_active_identity(active_identity);
     spec.html_only = html_only;
     if !html_only {
         let inferred = p.file_name.is_empty() || p.db.get_task_naming_state(&p.task_id).await?.0;
@@ -6004,30 +6172,46 @@ async fn download_single(
 /// 所以慢速但健康的连接不受影响；不设在共享 client 上，避免误伤大文件 body。
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// 响应被拒（401 / 403 / 410）且有插件声明 `refresh` 阶段时，用换发后的请求身份重发
-/// 同一请求一次（调用方保证每个请求只调用一次）；否则原样返回 `resp`。
-async fn resend_after_refresh(
+/// 单流请求及身份重发：中性 UA 与插件凭据刷新各最多一次。保留的单 GET 探测
+/// 响应已经成功，可直接复用，不发出第二个请求。
+async fn send_single_request(
     spec: &DownloadSpec,
     used: &mut std::sync::Arc<RequestSpec>,
-    resp: reqwest::Response,
+    held: Option<reqwest::Response>,
     build: &impl Fn(&RequestSpec) -> crate::http_request::HttpRequest<'_>,
+    db: &Db,
+    task_id: &str,
     cancel_token: &CancellationToken,
 ) -> Result<reqwest::Response, DownloadError> {
-    if resp.status().is_success() {
-        spec.confirm(used);
-        return Ok(resp);
-    }
-    match spec.refresh_after_rejection(used, resp.status()).await? {
-        Some(fresh) => {
-            drop(resp);
-            *used = fresh;
-            let resp = send_cancellable(build(used.as_ref()), cancel_token).await?;
-            if resp.status().is_success() {
-                spec.confirm(used);
-            }
-            Ok(resp)
+    let mut held = held;
+    let mut retried_ua = false;
+    let mut refreshed = false;
+    loop {
+        let mut trace = RequestTrace::default();
+        let resp = match held.take() {
+            Some(held) => held,
+            None => send_cancellable(build(used).send_tracked(&mut trace), cancel_token).await?,
+        };
+        if resp.status().is_success() {
+            spec.confirm(used);
+            spec.persist_confirmed_ua(used, db, task_id).await;
+            return Ok(resp);
         }
-        None => Ok(resp),
+        if !retried_ua
+            && let Some(neutral) = spec
+                .escape_bot_challenge(used, &resp, &trace, db, task_id)
+                .await
+        {
+            retried_ua = true;
+            *used = neutral;
+        } else if !refreshed
+            && let Some(fresh) = spec.refresh_after_rejection(used, resp.status()).await?
+        {
+            refreshed = true;
+            *used = fresh;
+        } else {
+            return Ok(resp);
+        }
     }
 }
 
@@ -6042,12 +6226,12 @@ where
 /// 发送请求并与取消令牌、响应头超时竞速。服务器接受连接却迟迟不回头时，
 /// 暂停/删除必须立即生效，超时则按停滞错误交给自动重试。
 async fn send_cancellable(
-    req: crate::http_request::HttpRequest<'_>,
+    request: impl std::future::Future<Output = Result<reqwest::Response, DownloadError>>,
     cancel_token: &CancellationToken,
 ) -> Result<reqwest::Response, DownloadError> {
     tokio::select! {
         _ = cancel_token.cancelled() => Err(DownloadError::Cancelled),
-        sent = tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, req.send()) => match sent {
+        sent = tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, request) => match sent {
             Ok(resp) => Ok(resp?),
             Err(_) => Err(DownloadError::Other(format!(
                 "download stalled: no response headers received within {}s",
@@ -6113,13 +6297,15 @@ fn single_body_error(
 }
 
 async fn persist_single_progress(
-    file: &mut tokio::io::BufWriter<File>,
+    file: Option<&mut tokio::io::BufWriter<File>>,
     checkpoint: Option<&Db>,
     task_id: &str,
     downloaded: i64,
 ) -> Result<(), DownloadError> {
-    file.flush().await?;
-    file.get_ref().sync_data().await?;
+    if let Some(file) = file {
+        file.flush().await?;
+        file.get_ref().sync_data().await?;
+    }
     if let Some(db) = checkpoint {
         db.update_task_progress(task_id, downloaded).await?;
     }
@@ -6151,16 +6337,17 @@ async fn download_single_once(
     persist_checkpoint: bool,
 ) -> Result<SingleDownloadResult, DownloadError> {
     let checkpoint = persist_checkpoint.then_some(db);
-    let physical_existing_len = match tokio::fs::metadata(dest).await {
-        Ok(metadata) => i64::try_from(metadata.len()).map_err(|_| {
+    let existing_size = match tokio::fs::metadata(dest).await {
+        Ok(metadata) => Some(i64::try_from(metadata.len()).map_err(|_| {
             DownloadError::Other(format!(
                 "partial file is too large to resume: {} bytes",
                 metadata.len()
             ))
-        })?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        })?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
+    let physical_existing_len = existing_size.unwrap_or(0);
 
     // 续传时临时文件已写满（收尾阶段被中断/失败）：无需任何网络请求，直接交给
     // 调用方的完整性检查与收尾，避免把数 GB 整文件从 0 重下。
@@ -6220,9 +6407,6 @@ async fn download_single_once(
         );
     }
 
-    let mut downloaded: i64;
-    let mut file;
-
     // 插件 `maxRangeBytes`：每个请求（含首个、含重下）都必须是 ≤ cap 的有界 Range。
     // 全新下载也发 Range 窗口（起点 0），窗口之间由 `download_single` 的外层循环衔接。
     let capped = single_stream_capped(spec, total_bytes, supports_range);
@@ -6271,21 +6455,9 @@ async fn download_single_once(
     });
     let mut used = spec.current();
     let mut refetched_full = false;
-    let mut resp = match use_held.then(|| spec.take_held_response()).flatten() {
-        Some(held) => held,
-        None => send_cancellable(build(&used), cancel_token).await?,
-    };
-    // hint 模式跳过了探测：反机器人质询只能在这里首次暴露，换中性 UA 重发同一请求。
-    if let Some(neutral) = spec.escape_bot_challenge(&used, &resp, db, task_id).await {
-        drop(resp);
-        used = neutral;
-        resp = send_cancellable(build(&used), cancel_token).await?;
-    }
-    // 被拒（401 / 403 / 410）且有插件声明 refresh：用换发后的凭据重发同一请求一次。
-    resp = resend_after_refresh(spec, &mut used, resp, &build, cancel_token).await?;
-    if resp.status().is_success() {
-        spec.persist_confirmed_ua(&used, db, task_id).await;
-    }
+    let held = use_held.then(|| spec.take_held_response()).flatten();
+    let mut resp =
+        send_single_request(spec, &mut used, held, &build, db, task_id, cancel_token).await?;
     // BUG-HTTP-416-RETRY-EXHAUST：续传 Range 偏移越界时服务器回 416（临时文件
     // 被外部截断、或服务器文件在两次探测间缩小）。error_for_status() 会把它
     // 变成不可恢复的错误直接终止任务；416 语义明确——重试同一 Range 必然拿到
@@ -6299,8 +6471,16 @@ async fn download_single_once(
             existing_len
         );
         drop(resp);
-        let full = send_cancellable(build_full(&used), cancel_token).await?;
-        resp = resend_after_refresh(spec, &mut used, full, &build_full, cancel_token).await?;
+        resp = send_single_request(
+            spec,
+            &mut used,
+            None,
+            &build_full,
+            db,
+            task_id,
+            cancel_token,
+        )
+        .await?;
         refetched_full = true;
     }
     let mut resp = resp.error_for_status()?;
@@ -6357,10 +6537,17 @@ async fn download_single_once(
                     existing_len
                 );
                 drop(resp);
-                let full = send_cancellable(build_full(&used), cancel_token).await?;
-                resp = resend_after_refresh(spec, &mut used, full, &build_full, cancel_token)
-                    .await?
-                    .error_for_status()?;
+                resp = send_single_request(
+                    spec,
+                    &mut used,
+                    None,
+                    &build_full,
+                    db,
+                    task_id,
+                    cancel_token,
+                )
+                .await?
+                .error_for_status()?;
                 refetched_full = true;
             } else {
                 log_warn!(
@@ -6428,10 +6615,17 @@ async fn download_single_once(
                 existing_len
             );
             drop(resp);
-            let full = send_cancellable(build_full(&used), cancel_token).await?;
-            resp = resend_after_refresh(spec, &mut used, full, &build_full, cancel_token)
-                .await?
-                .error_for_status()?;
+            resp = send_single_request(
+                spec,
+                &mut used,
+                None,
+                &build_full,
+                db,
+                task_id,
+                cancel_token,
+            )
+            .await?
+            .error_for_status()?;
             refetched_full = true;
         }
     }
@@ -6579,34 +6773,55 @@ async fn download_single_once(
         resp.content_length().map(|cl| cl as i64).unwrap_or(-1)
     };
 
-    if actual_resume {
-        downloaded = existing_len;
+    let open_from_zero = async || -> Result<_, DownloadError> {
+        let name = output::file_name(dest)?;
+        // Claim an existing partial before truncating it. A fresh task may only
+        // create a new path, even if another file appears while awaiting data.
+        let raw = OpenOptions::new()
+            .write(true)
+            .create_new(existing_size.is_none())
+            .open(dest)
+            .await?;
+        if let Some(db) = checkpoint
+            && let Err(error) = db.record_http_partial(task_id, name).await
+        {
+            if existing_size.is_none() {
+                drop(raw);
+                if let Err(cleanup) = tokio::fs::remove_file(dest).await {
+                    crate::logger::report_warning(
+                        "http-download",
+                        "remove unclaimed partial",
+                        &cleanup,
+                    );
+                }
+            }
+            return Err(error.into());
+        }
+        if existing_size.is_some() {
+            raw.set_len(0).await?;
+        }
+        Ok(tokio::io::BufWriter::with_capacity(
+            BUF_WRITER_CAPACITY,
+            raw,
+        ))
+    };
+    let mut downloaded = if actual_resume { existing_len } else { 0 };
+    let mut file = if actual_resume {
         let mut raw_file = OpenOptions::new().write(true).open(dest).await?;
         let resume_offset = u64::try_from(existing_len).map_err(|_| {
             DownloadError::Other(format!("invalid negative resume offset: {existing_len}"))
         })?;
         raw_file.set_len(resume_offset).await?;
         raw_file.seek(std::io::SeekFrom::End(0)).await?;
-        file = tokio::io::BufWriter::with_capacity(BUF_WRITER_CAPACITY, raw_file);
+        Some(tokio::io::BufWriter::with_capacity(
+            BUF_WRITER_CAPACITY,
+            raw_file,
+        ))
+    } else if existing_size.is_some() {
+        Some(open_from_zero().await?)
     } else {
-        downloaded = 0;
-        let raw_file = if let Some(db) = checkpoint {
-            // Claim only an opened file, and preserve its contents if the checkpoint reset fails.
-            let raw_file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(dest)
-                .await?;
-            db.record_http_partial(task_id, output::file_name(dest)?)
-                .await?;
-            raw_file.set_len(0).await?;
-            raw_file
-        } else {
-            File::create(dest).await?
-        };
-        file = tokio::io::BufWriter::with_capacity(BUF_WRITER_CAPACITY, raw_file);
-    }
+        None
+    };
 
     // 注：旧版本会从实际下载响应的 Content-Disposition 中提取"更好的文件名"，
     // 写入 DB 并通知宿主 UI。该机制已移除——新架构下文件名由 DownloadManager
@@ -6680,7 +6895,7 @@ async fn download_single_once(
         tokio::select! {
             _ = cancel_token.cancelled() => {
                 if persist_checkpoint {
-                    persist_single_progress(&mut file, checkpoint, task_id, downloaded).await?;
+                    persist_single_progress(file.as_mut(), checkpoint, task_id, downloaded).await?;
                 }
                 break 'body Err(DownloadError::Cancelled);
             }
@@ -6694,7 +6909,7 @@ async fn download_single_once(
                     Ok(c) => c,
                     Err(_) => {
                         if persist_checkpoint
-                            && let Err(cleanup_error) = persist_single_progress(&mut file, checkpoint, task_id, downloaded).await
+                            && let Err(cleanup_error) = persist_single_progress(file.as_mut(), checkpoint, task_id, downloaded).await
                         {
                             crate::logger::report_warning("http-download", "persist progress after stall", &cleanup_error);
                         }
@@ -6708,6 +6923,9 @@ async fn download_single_once(
                 };
                 match chunk {
                     Some(Ok(bytes)) => {
+                        if bytes.is_empty() {
+                            continue;
+                        }
                         if let Some((prefix, len)) = &mut html_prefix {
                             let count = bytes.len().min(prefix.len() - *len);
                             prefix[*len..*len + count].copy_from_slice(&bytes[..count]);
@@ -6722,6 +6940,10 @@ async fn download_single_once(
                         // --- Speed limiter: write in sub-chunks as tokens allow ---
                         // 令牌等待必须与取消竞速：低限速下一个 chunk 要等数秒，
                         // 期间暂停/删除不能被挡在 select 分支体外。
+                        let writer = match &mut file {
+                            Some(writer) => writer,
+                            None => file.insert(open_from_zero().await?),
+                        };
                         let mut offset = 0usize;
                         let chunk_len = bytes.len();
                         while offset < chunk_len {
@@ -6730,14 +6952,14 @@ async fn download_single_once(
                                 _ = cancel_token.cancelled() => {
                                     downloaded += offset as i64;
                                     if persist_checkpoint {
-                                        persist_single_progress(&mut file, checkpoint, task_id, downloaded).await?;
+                                        persist_single_progress(Some(writer), checkpoint, task_id, downloaded).await?;
                                     }
                                     break 'body Err(DownloadError::Cancelled);
                                 }
                                 allowed = speed_limiter.consume(remaining) => allowed,
                             };
                             let end = offset + allowed as usize;
-                            if let Err(error) = file.write_all(&bytes[offset..end]).await {
+                            if let Err(error) = writer.write_all(&bytes[offset..end]).await {
                                 downloaded += offset as i64;
                                 break 'body Err(error.into());
                             }
@@ -6770,13 +6992,13 @@ async fn download_single_once(
 
                         // DB persistence — periodic save for crash recovery.
                         if persist_checkpoint && last_db_save.elapsed().as_secs() >= DB_SAVE_INTERVAL_SECS {
-                            persist_single_progress(&mut file, checkpoint, task_id, downloaded).await?;
+                            persist_single_progress(Some(writer), checkpoint, task_id, downloaded).await?;
                             last_db_save = std::time::Instant::now();
                         }
                     }
                     Some(Err(e)) => {
                         if persist_checkpoint
-                            && let Err(cleanup_error) = persist_single_progress(&mut file, checkpoint, task_id, downloaded).await
+                            && let Err(cleanup_error) = persist_single_progress(file.as_mut(), checkpoint, task_id, downloaded).await
                         {
                             crate::logger::report_warning("http-download", "persist progress after read failure", &cleanup_error);
                         }
@@ -6830,7 +7052,17 @@ async fn download_single_once(
     if let Some(error) = staged_error {
         return Err(error);
     }
-    persist_single_progress(&mut file, checkpoint, task_id, downloaded).await?;
+    if file.is_none() {
+        // A clean EOF represents an empty file only if no payload was expected.
+        if total_bytes > 0 || declared_end.is_some_and(|end| end > 0) {
+            return Err(DownloadError::Other(format!(
+                "incomplete download: expected {} bytes, got 0",
+                declared_end.unwrap_or(total_bytes).max(total_bytes)
+            )));
+        }
+        file = Some(open_from_zero().await?);
+    }
+    persist_single_progress(file.as_mut(), checkpoint, task_id, downloaded).await?;
     Ok(SingleDownloadResult {
         response_content_length,
         decompressed: encoding.is_some(),
@@ -7755,9 +7987,10 @@ mod tests {
 
         // 对照：未锁定时会切到中性 UA。
         let resp = client.get(&url).send().await.unwrap();
+        let trace = super::RequestTrace::default();
         let free = super::DownloadSpec::new(base.clone());
         assert!(
-            free.escape_bot_challenge(&base, &resp, &db, "t")
+            free.escape_bot_challenge(&base, &resp, &trace, &db, "t")
                 .await
                 .is_some()
         );
@@ -7769,7 +8002,7 @@ mod tests {
         let resp = client.get(&url).send().await.unwrap();
         assert!(
             pinned
-                .escape_bot_challenge(&pinned_spec, &resp, &db, "t")
+                .escape_bot_challenge(&pinned_spec, &resp, &trace, &db, "t")
                 .await
                 .is_none()
         );
@@ -8842,7 +9075,7 @@ mod tests {
         let mut headers = HashMap::new();
         headers.insert("Authorization".to_string(), "Bearer token123".to_string());
         let req = client.get("https://example.com/file.zip");
-        let req = super::apply_extra_headers(req, &headers);
+        let req = super::apply_extra_headers_where(req, &headers, |_| true);
         // 构建请求并验证 header 已正确添加
         let built = req.build().unwrap();
         assert_eq!(
@@ -8862,7 +9095,7 @@ mod tests {
         let client = reqwest::Client::new();
         let headers = HashMap::new();
         let req = client.get("https://example.com/file.zip");
-        let req = super::apply_extra_headers(req, &headers);
+        let req = super::apply_extra_headers_where(req, &headers, |_| true);
         let built = req.build().unwrap();
         assert!(built.headers().get("Authorization").is_none());
     }
@@ -8876,7 +9109,7 @@ mod tests {
         headers.insert("Invalid Header".to_string(), "value".to_string());
         headers.insert("Valid-Header".to_string(), "good".to_string());
         let req = client.get("https://example.com/file.zip");
-        let req = super::apply_extra_headers(req, &headers);
+        let req = super::apply_extra_headers_where(req, &headers, |_| true);
         let built = req.build().unwrap();
         // 有效 header 正常添加
         assert_eq!(
@@ -8908,7 +9141,7 @@ mod tests {
         // This one should pass through
         headers.insert("Authorization".to_string(), "Bearer ok".to_string());
         let req = client.get("https://example.com/file.zip");
-        let req = super::apply_extra_headers(req, &headers);
+        let req = super::apply_extra_headers_where(req, &headers, |_| true);
         let built = req.build().unwrap();
         assert!(built.headers().get("Accept-Encoding").is_none());
         assert!(built.headers().get("Content-Encoding").is_none());
@@ -11117,20 +11350,21 @@ mod single_resume_tests {
             .extra_headers
             .insert("User-Agent".to_string(), BROWSER.to_string());
         let hinted = || super::DownloadSpec::new(browser.clone()).with_probe_skipped(true);
+        let trace = super::RequestTrace::default();
 
         // 不触发：未跳过探测 / 429 / POST / 锁定 UA / 无非中性 UA。
         let resp = get(&client, port, "/deny", &browser).await.unwrap();
         let not_hinted = super::DownloadSpec::new(browser.clone());
         assert!(
             not_hinted
-                .escape_bot_challenge(&browser, &resp, &db, "t")
+                .escape_bot_challenge(&browser, &resp, &trace, &db, "t")
                 .await
                 .is_none()
         );
         let limited = get(&client, port, "/limited", &browser).await.unwrap();
         assert!(
             hinted()
-                .escape_bot_challenge(&browser, &limited, &db, "t")
+                .escape_bot_challenge(&browser, &limited, &trace, &db, "t")
                 .await
                 .is_none()
         );
@@ -11138,7 +11372,7 @@ mod single_resume_tests {
         post.method = reqwest::Method::POST;
         assert!(
             hinted()
-                .escape_bot_challenge(&post, &resp, &db, "t")
+                .escape_bot_challenge(&post, &resp, &trace, &db, "t")
                 .await
                 .is_none()
         );
@@ -11146,14 +11380,14 @@ mod single_resume_tests {
         pinned.pins.user_agent = true;
         assert!(
             hinted()
-                .escape_bot_challenge(&pinned, &resp, &db, "t")
+                .escape_bot_challenge(&pinned, &resp, &trace, &db, "t")
                 .await
                 .is_none()
         );
         let bare = super::RequestSpec::empty_get();
         assert!(
             hinted()
-                .escape_bot_challenge(&bare, &resp, &db, "t")
+                .escape_bot_challenge(&bare, &resp, &trace, &db, "t")
                 .await
                 .is_none()
         );
@@ -11162,7 +11396,7 @@ mod single_resume_tests {
         after_success.confirm(&after_success.current());
         assert!(
             after_success
-                .escape_bot_challenge(&browser, &resp, &db, "t")
+                .escape_bot_challenge(&browser, &resp, &trace, &db, "t")
                 .await
                 .is_none()
         );
@@ -11171,7 +11405,7 @@ mod single_resume_tests {
         let spec = hinted();
         let used = spec.current();
         let neutral = spec
-            .escape_bot_challenge(&used, &resp, &db, "t")
+            .escape_bot_challenge(&used, &resp, &trace, &db, "t")
             .await
             .expect("browser UA 403 switches");
         assert!(super::has_neutral_ua(&neutral));
@@ -11182,7 +11416,7 @@ mod single_resume_tests {
         );
         let still_denied = get(&client, port, "/deny", &neutral).await.unwrap();
         assert!(
-            spec.escape_bot_challenge(&neutral, &still_denied, &db, "t")
+            spec.escape_bot_challenge(&neutral, &still_denied, &trace, &db, "t")
                 .await
                 .is_none(),
             "a request switches UA at most once"
@@ -11219,7 +11453,7 @@ mod single_resume_tests {
         let before = spec.current();
         let challenge = get(&client, port, "/challenge", &browser).await.unwrap();
         assert!(
-            spec.escape_bot_challenge(&before, &challenge, &db, "t")
+            spec.escape_bot_challenge(&before, &challenge, &trace, &db, "t")
                 .await
                 .is_some()
         );
@@ -11231,7 +11465,7 @@ mod single_resume_tests {
         assert!(super::has_neutral_ua(&fresh));
         let challenge = get(&client, port, "/challenge", &fresh).await.unwrap();
         assert!(
-            spec.escape_bot_challenge(&fresh, &challenge, &db, "t")
+            spec.escape_bot_challenge(&fresh, &challenge, &trace, &db, "t")
                 .await
                 .is_none(),
             "an already neutral request is never resent"
@@ -11314,7 +11548,7 @@ mod single_resume_tests {
         let mut writer = tokio::io::BufWriter::with_capacity(1024, file);
         writer.write_all(b"new").await.expect("buffer write");
         assert!(matches!(
-            super::persist_single_progress(&mut writer, Some(&db), "checkpoint", 6).await,
+            super::persist_single_progress(Some(&mut writer), Some(&db), "checkpoint", 6).await,
             Err(DownloadError::Io(_))
         ));
         assert_eq!(

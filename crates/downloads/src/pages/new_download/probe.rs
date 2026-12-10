@@ -149,6 +149,31 @@ impl LinkProbe {
 impl NewDownloadView {
     /// 链接 / 捕获变化后同步探测：满足条件才（防抖后）发请求，其余情况清除状态。
     pub(super) fn sync_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.offline {
+            // 离线下载由云端取源，不在本机探测（探测请求不带表单的鉴权，也会白耗一次性链接）：
+            // 只保留与当前链接对应的已出结果的探测（及捕获自带的信息），其余作废；切回直连时
+            // `set_offline` 会按当前链接重新探测。
+            match probe_plan(&self.entries, &self.captures) {
+                ProbePlan::Capture(info) => {
+                    if self.probe.target.is_some()
+                        || self.probe.status != ProbeStatus::Found(info.clone())
+                    {
+                        self.probe.retarget(None, ProbeStatus::Found(info));
+                    }
+                }
+                plan => {
+                    let settled = matches!(plan, ProbePlan::Probe(url) if self.probe.target.as_deref() == Some(url.as_str()))
+                        && !matches!(self.probe.status, ProbeStatus::Idle | ProbeStatus::Probing);
+                    if !settled
+                        && (self.probe.target.is_some() || self.probe.status != ProbeStatus::Idle)
+                    {
+                        self.probe.retarget(None, ProbeStatus::Idle);
+                    }
+                }
+            }
+            self.sync_rename(window, cx);
+            return;
+        }
         match probe_plan(&self.entries, &self.captures) {
             ProbePlan::None => {
                 if self.probe.target.is_some() || self.probe.status != ProbeStatus::Idle {
@@ -414,6 +439,28 @@ mod tests {
             )
         });
         check(&mut win);
+    }
+
+    #[test]
+    fn offline_mode_never_probes_and_direct_mode_resumes() {
+        with_download_view(|win| {
+            win.update(|view, window, cx| {
+                view.entries = vec![entry(URL)];
+                view.offline = true;
+                view.sync_probe(window, cx);
+                assert_eq!(view.probe.target, None);
+                assert_eq!(view.probe.status, ProbeStatus::Idle);
+
+                view.offline = false;
+                view.sync_probe(window, cx);
+                assert_eq!(view.probe.target.as_deref(), Some(URL));
+
+                // 探测排队中切到离线：作废它，不留过期结果。
+                view.offline = true;
+                view.sync_probe(window, cx);
+                assert_eq!(view.probe.target, None);
+            });
+        });
     }
 
     #[test]

@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::daemon_client::DaemonClient;
 use crate::event_hub::AgentEventHub;
+use crate::game_mode::GameModeService;
 use crate::lifecycle::Lifecycle;
 use crate::power::PowerService;
 use prompt_launch::UiLaunches;
@@ -60,6 +61,7 @@ pub enum TrayAction {
     PauseAll,
     ResumeAll,
     CancelShutdown,
+    ToggleGameMode,
     Quit,
     /// 完全退出后重新拉起桌面程序（桌面再拉起 agent 与 daemon）。
     Restart,
@@ -86,6 +88,8 @@ pub struct TrayModel {
     pub settings: String,
     pub pause_all: String,
     pub resume_all: String,
+    pub game_mode: String,
+    pub game_mode_checked: bool,
     /// `Some` 时显示「取消完成后关机」菜单项。
     pub cancel_shutdown: Option<String>,
     pub restart: String,
@@ -522,6 +526,7 @@ pub struct ShellServices {
     pub state: Arc<ShellState>,
     pub lifecycle: Arc<Lifecycle>,
     pub power: Arc<PowerService>,
+    pub game_mode: Arc<GameModeService>,
     pub daemon: Arc<DaemonClient>,
     pub events: AgentEventHub,
     pub gateway: Arc<crate::gateway::GatewayService>,
@@ -539,6 +544,7 @@ pub async fn run_controller(
         state,
         lifecycle,
         power,
+        game_mode,
         daemon,
         events,
         gateway,
@@ -586,14 +592,14 @@ pub async fn run_controller(
             },
             action = receive_action(&mut actions), if actions.is_some() => match action {
                 Some(action) => {
-                    handle_action(action, &state, &lifecycle, &power, &daemon, &gateway).await;
+                    handle_action(action, &state, &lifecycle, &power, &game_mode, &daemon, &gateway).await;
                 }
                 None => actions = None,
             },
             _ = state.changed.notified() => {}
             action = hotkey_action(&mut hotkeys) => {
                 if let Some(action) = action {
-                    handle_action(action, &state, &lifecycle, &power, &daemon, &gateway).await;
+                    handle_action(action, &state, &lifecycle, &power, &game_mode, &daemon, &gateway).await;
                 }
             }
             _ = tick.tick() => {
@@ -671,6 +677,7 @@ async fn handle_action(
     state: &ShellState,
     lifecycle: &Arc<Lifecycle>,
     power: &PowerService,
+    game_mode: &GameModeService,
     daemon: &DaemonClient,
     gateway: &crate::gateway::GatewayService,
 ) {
@@ -689,6 +696,9 @@ async fn handle_action(
         TrayAction::PauseAll => call_daemon(daemon, method::DAEMON_TASK_PAUSE_ALL).await,
         TrayAction::ResumeAll => call_daemon(daemon, method::DAEMON_TASK_RESUME_ALL).await,
         TrayAction::CancelShutdown => power.disarm(),
+        TrayAction::ToggleGameMode => {
+            let _ = game_mode.toggle_manual();
+        }
         TrayAction::Quit | TrayAction::SessionEnd => lifecycle.request_quit(),
         TrayAction::Restart => restart_agent(lifecycle),
         TrayAction::OpenUrls(urls) => {

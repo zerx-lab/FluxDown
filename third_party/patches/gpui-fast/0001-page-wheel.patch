@@ -1,0 +1,302 @@
+Subject: Resolve page wheel deltas against the scrolling viewport
+
+diff --git a/src/elements/div.rs b/src/elements/div.rs
+index 94651488dfef36b8fa300dabfe232f7e45eb708d..cf22587733c563cb58e9051fc7e7831340da9c56 100644
+--- a/src/elements/div.rs
++++ b/src/elements/div.rs
+@@ -24,8 +24,8 @@ use crate::{
+     KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent,
+     MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+     MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
+-    Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
+-    TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
++    Point, Render, ScrollDelta, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled,
++    Task, TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
+ };
+ use collections::HashMap;
+ use gpui_util::ResultExt;
+@@ -3497,6 +3497,19 @@ impl Interactivity {
+             let allow_concurrent_scroll = style.allow_concurrent_scroll;
+             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
+             let line_height = window.line_height();
++            let mut viewport = hitbox.bounds.size;
++            if !restrict_scroll_to_axis {
++                // A wheel step redirected to the only scrollable axis uses that axis's page size.
++                match (overflow.x, overflow.y) {
++                    (Overflow::Scroll, y) if y != Overflow::Scroll => {
++                        viewport.height = viewport.width;
++                    }
++                    (x, Overflow::Scroll) if x != Overflow::Scroll => {
++                        viewport.width = viewport.height;
++                    }
++                    _ => {}
++                }
++            }
+             let fast_scroll_max =
+                 crate::fast::layers::wheel::scroll_max(self, hitbox.bounds, style, window);
+             let hitbox = hitbox.clone();
+@@ -3507,7 +3520,7 @@ impl Interactivity {
+                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                     let mut scroll_offset = scroll_offset.borrow_mut();
+                     let old_scroll_offset = *scroll_offset;
+-                    let mut delta = event.delta.pixel_delta(line_height);
++                    let mut delta = event.delta.pixel_delta_for_viewport(line_height, viewport);
+ 
+                     if restrict_scroll_to_axis
+                         && event.delta.precise()
+@@ -3550,8 +3563,22 @@ impl Interactivity {
+                     ) {
+                         return;
+                     }
+-                    scroll_offset.y += delta_y;
+-                    scroll_offset.x += delta_x;
++                    if matches!(event.delta, ScrollDelta::Pages(_)) {
++                        // Clamp page steps at both ends even before a new frame is painted.
++                        let page_step = |offset: Pixels, delta: Pixels, max: Pixels| {
++                            if delta.is_zero() {
++                                offset
++                            } else {
++                                let base = offset.clamp(-max, Pixels::ZERO);
++                                (base + delta).clamp(-max, Pixels::ZERO)
++                            }
++                        };
++                        scroll_offset.x = page_step(scroll_offset.x, delta_x, fast_scroll_max.x);
++                        scroll_offset.y = page_step(scroll_offset.y, delta_y, fast_scroll_max.y);
++                    } else {
++                        scroll_offset.x += delta_x;
++                        scroll_offset.y += delta_y;
++                    }
+                     if *scroll_offset != old_scroll_offset {
+                         crate::fast::retained::invalidate_retained_subtrees(window, &subtrees);
+                         crate::fast::layers::invalidate::note_scrolled(window, &fast_container);
+diff --git a/src/elements/list.rs b/src/elements/list.rs
+index db69404c6458fdf5e576794ab15248680507aa18..48f711d9e06c3b43cc3adfedf6c2dbff63157077 100644
+--- a/src/elements/list.rs
++++ b/src/elements/list.rs
+@@ -871,6 +871,26 @@ impl ListState {
+     }
+ }
+ 
++#[derive(Default)]
++struct ListWheelScroll {
++    delta: ScrollDelta,
++    base: Option<Pixels>,
++    top: Option<Pixels>,
++}
++
++impl ListWheelScroll {
++    fn accumulate(&mut self, delta: ScrollDelta) {
++        if matches!(delta, ScrollDelta::Pages(_)) || matches!(self.delta, ScrollDelta::Pages(_)) {
++            // Page steps start from the actual offset, including any clamping at the edges.
++            // When another input unit takes over, coalesce that run from the same offset.
++            self.base = self.top;
++            self.delta = delta;
++        } else {
++            self.delta = self.delta.coalesce(delta);
++        }
++    }
++}
++
+ impl StateInner {
+     fn max_scroll_offset(&self) -> Pixels {
+         let bounds = self.last_layout_bounds.unwrap_or_default();
+@@ -895,24 +915,26 @@ impl StateInner {
+     fn scroll(
+         &mut self,
+         scroll_top: &ListOffset,
+-        height: Pixels,
+-        delta: Point<Pixels>,
++        viewport: Size<Pixels>,
++        wheel: &mut ListWheelScroll,
+         current_view: EntityId,
+         window: &mut Window,
+         cx: &mut App,
+     ) {
+         // Drop scroll events after a reset, since we can't calculate
+         // the new logical scroll top without the item heights
+-        if self.reset || delta.y == px(0.) {
++        let delta_y = wheel.delta.pixel_delta_for_viewport(px(20.), viewport).y;
++        if self.reset || delta_y == px(0.) {
+             return;
+         }
+ 
++        let height = viewport.height;
+         let padding = self.last_padding.unwrap_or_default();
+         let scroll_max =
+             (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
+-        let new_scroll_top = (self.scroll_top(scroll_top) - delta.y)
+-            .max(px(0.))
+-            .min(scroll_max);
++        let base = wheel.base.unwrap_or_else(|| self.scroll_top(scroll_top));
++        let new_scroll_top = (base - delta_y).clamp(px(0.), scroll_max);
++        wheel.top = Some(new_scroll_top);
+ 
+         if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
+             self.set_scroll_anchor(None);
+@@ -927,7 +949,7 @@ impl StateInner {
+             self.set_scroll_anchor(Some(scroll_top));
+         }
+ 
+-        if delta.y > px(0.) {
++        if delta_y > px(0.) {
+             self.follow_state.stop_following();
+         }
+ 
+@@ -1734,18 +1756,17 @@ impl Element for List {
+         // to prevent the list from scrolling. This matches the ordering of
+         // div-based scroll containers.
+         let list_state = self.state.clone();
+-        let height = bounds.size.height;
++        let viewport = bounds.size;
+         let scroll_top = prepaint.layout.scroll_top;
+         let hitbox_id = prepaint.hitbox.id;
+-        let mut accumulated_scroll_delta = ScrollDelta::default();
++        let mut wheel = ListWheelScroll::default();
+         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+-                accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
+-                let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
++                wheel.accumulate(event.delta);
+                 list_state.0.borrow_mut().scroll(
+                     &scroll_top,
+-                    height,
+-                    pixel_delta,
++                    viewport,
++                    &mut wheel,
+                     current_view,
+                     window,
+                     cx,
+diff --git a/src/fast/layers/hover_freeze.rs b/src/fast/layers/hover_freeze.rs
+index 3f2d29a39563e75cb66ba1d32dd0e46c41254c09..e040a8aa3513ae0e9b8b5a9dbcbb5e93c30e4b58 100644
+--- a/src/fast/layers/hover_freeze.rs
++++ b/src/fast/layers/hover_freeze.rs
+@@ -76,6 +76,8 @@ impl Fingers {
+         let moved = match delta {
+             ScrollDelta::Pixels(delta) => delta.x != Pixels::ZERO || delta.y != Pixels::ZERO,
+             ScrollDelta::Lines(delta) => delta.x != 0. || delta.y != 0.,
++            // Page ticks never belong to a continuous trackpad gesture.
++            ScrollDelta::Pages(_) => return Self::Lifted,
+         };
+         match phase {
+             TouchPhase::Started if moved => Self::Scrolling,
+diff --git a/src/interactive.rs b/src/interactive.rs
+index cfb1410c78830fde3f501c303c72d3251a2ec0e9..40d0c61bfa152bcb922ceeeb0608577362f5cd69 100644
+--- a/src/interactive.rs
++++ b/src/interactive.rs
+@@ -1,6 +1,6 @@
+ use crate::{
+     BackGestureEvent, Bounds, Capslock, Context, Empty, IntoElement, Keystroke, LongPressEvent,
+-    Modifiers, Pixels, Point, Render, TouchDragEvent, Window, point, seal::Sealed,
++    Modifiers, Pixels, Point, Render, Size, TouchDragEvent, Window, point, seal::Sealed,
+ };
+ use smallvec::SmallVec;
+ use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
+@@ -577,6 +577,8 @@ pub enum ScrollDelta {
+     Pixels(Point<Pixels>),
+     /// An inexact scroll delta in lines.
+     Lines(Point<f32>),
++    /// A discrete scroll delta in viewport widths and heights.
++    Pages(Point<f32>),
+ }
+ 
+ impl Default for ScrollDelta {
+@@ -627,15 +629,32 @@ impl ScrollDelta {
+     pub fn precise(&self) -> bool {
+         match self {
+             ScrollDelta::Pixels(_) => true,
+-            ScrollDelta::Lines(_) => false,
++            ScrollDelta::Lines(_) | ScrollDelta::Pages(_) => false,
+         }
+     }
+ 
+-    /// Converts this scroll event into exact pixels.
++    /// Converts this scroll delta into pixels for uses without a viewport.
++    /// Each page step is treated as one line. Scroll containers should use
++    /// [`Self::pixel_delta_for_viewport`] instead.
+     pub fn pixel_delta(&self, line_height: Pixels) -> Point<Pixels> {
+         match self {
+             ScrollDelta::Pixels(delta) => *delta,
+-            ScrollDelta::Lines(delta) => point(line_height * delta.x, line_height * delta.y),
++            ScrollDelta::Lines(delta) | ScrollDelta::Pages(delta) => {
++                point(line_height * delta.x, line_height * delta.y)
++            }
++        }
++    }
++
++    /// Converts this scroll delta into pixels for the target scroll viewport.
++    /// Horizontal pages scale with the viewport width, and vertical pages with its height.
++    pub fn pixel_delta_for_viewport(
++        &self,
++        line_height: Pixels,
++        viewport: Size<Pixels>,
++    ) -> Point<Pixels> {
++        match self {
++            ScrollDelta::Pages(delta) => point(viewport.width * delta.x, viewport.height * delta.y),
++            _ => self.pixel_delta(line_height),
+         }
+     }
+ 
+@@ -643,7 +662,13 @@ impl ScrollDelta {
+     /// If the signs of the deltas are the same (both positive or both negative),
+     /// the deltas are added together. If the signs are opposite, the second delta
+     /// (other) is used, effectively overriding the first delta.
++    /// If the units differ, the second delta is used.
+     pub fn coalesce(self, other: ScrollDelta) -> ScrollDelta {
++        fn coalesce_steps(a: Point<f32>, b: Point<f32>) -> Point<f32> {
++            let coalesce_axis = |a: f32, b: f32| if a.signum() == b.signum() { a + b } else { b };
++            point(coalesce_axis(a.x, b.x), coalesce_axis(a.y, b.y))
++        }
++
+         match (self, other) {
+             (ScrollDelta::Pixels(a), ScrollDelta::Pixels(b)) => {
+                 let x = if a.x.signum() == b.x.signum() {
+@@ -662,19 +687,10 @@ impl ScrollDelta {
+             }
+ 
+             (ScrollDelta::Lines(a), ScrollDelta::Lines(b)) => {
+-                let x = if a.x.signum() == b.x.signum() {
+-                    a.x + b.x
+-                } else {
+-                    b.x
+-                };
+-
+-                let y = if a.y.signum() == b.y.signum() {
+-                    a.y + b.y
+-                } else {
+-                    b.y
+-                };
+-
+-                ScrollDelta::Lines(point(x, y))
++                ScrollDelta::Lines(coalesce_steps(a, b))
++            }
++            (ScrollDelta::Pages(a), ScrollDelta::Pages(b)) => {
++                ScrollDelta::Pages(coalesce_steps(a, b))
+             }
+ 
+             _ => other,
+diff --git a/src/window.rs b/src/window.rs
+index 67965e078fce8a4551605e49932ee1ce2f5dd6b6..3f6f1656e67641d53cd762056199fbf82cdd0e3b 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -7960,13 +7960,16 @@ impl Window {
+             // This should be kept in sync with SCROLL_LINES in x11 platform.
+             const SCROLL_LINES: f32 = 3.0;
+             const SCROLL_PIXELS_PER_LAYER: f32 = 36.0;
+-            let delta_y = event
+-                .delta
+-                .pixel_delta(px(SCROLL_PIXELS_PER_LAYER / SCROLL_LINES))
+-                .y;
++            let depth_delta = match event.delta {
++                crate::ScrollDelta::Pages(pages) => pages.y,
++                delta => {
++                    f32::from(delta.pixel_delta(px(SCROLL_PIXELS_PER_LAYER / SCROLL_LINES)).y)
++                        / SCROLL_PIXELS_PER_LAYER
++                }
++            };
+             inspector.update(cx, |inspector, _cx| {
+                 if let Some(depth) = inspector.pick_depth.as_mut() {
+-                    *depth += f32::from(delta_y) / SCROLL_PIXELS_PER_LAYER;
++                    *depth += depth_delta;
+                     let max_depth = self.mouse_hit_test.ids.len() as f32 - 0.5;
+                     if *depth < 0.0 {
+                         *depth = 0.0;

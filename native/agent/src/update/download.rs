@@ -15,7 +15,8 @@ pub(super) enum DownloadError {
     Client(#[from] crate::http_client::HttpClientError),
     #[error("invalid download URL: {0}")]
     InvalidUrl(String),
-    #[error("download request failed: {0}")]
+    /// 消息带完整来源链：reqwest 的 Display 只有「error sending request for url」，根因（连接拒绝 / TLS / 超时）在 source 里。
+    #[error("download request failed: {}", crate::logging::error_chain(.0))]
     Network(#[from] reqwest::Error),
     #[error("download server returned status {0}")]
     Status(u16),

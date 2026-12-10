@@ -70,7 +70,7 @@ reqwest = { version = "0.12", features = ["json", "stream", "socks"] }
 # （SHGetFileInfoW / IImageList::GetIcon / GetDIBits，见 platform/file_icon.rs）
 # 固定 0.59：0.61 引入 windows-link(raw-dylib)，与 cdylib 构建在 CI 上不兼容
 winreg = "0.55"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 # 应用图标（platform/app_icon/windows.rs）：Win32_System_Com / Win32_Storage_FileSystem = 类型化 IShellLinkW / IPersistFile；
 # Win32_System_Threading = OpenProcess / QueryFullProcessImageNameW；Win32_UI_HiDpi = GetDpiForWindow。
 # 程序本体图标（platform/app_icon/exe_icon.rs）：Win32_System_LibraryLoader = Begin/Update/EndUpdateResourceW；

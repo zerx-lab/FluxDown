@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::api_host::AgentApiHost;
 use crate::daemon_client::{DaemonClient, DaemonClientConfig, DaemonClientEvent};
 use crate::event_hub::AgentEventHub;
+use crate::game_mode::GameModeService;
 use crate::gateway::{GatewayService, GatewayShell, load_or_create_bearer};
 use crate::lifecycle::Lifecycle;
 use crate::power::PowerService;
@@ -290,6 +291,12 @@ async fn run_agent(
         power
     });
     let power_task = tokio::spawn(power.clone().run(cancel.clone()));
+    let game_mode = Arc::new(GameModeService::new(
+        events.clone(),
+        Some(daemon.clone()),
+        server.is_none(),
+    ));
+    let game_mode_task = tokio::spawn(game_mode.clone().run(cancel.clone()));
     let (notice_tx, notice_rx) = crate::cloud_notify::notice_channel();
     // 提示音只在桌面宿主播放：headless server 没有「本机用户」，不发声。
     let (sound_tx, sound_task) =
@@ -510,6 +517,14 @@ async fn run_agent(
         events.clone(),
         cancel.clone(),
     ));
+    let offline = Arc::new(crate::offline::OfflineService::new(
+        cloud_api.clone(),
+        daemon.clone(),
+        events.clone(),
+        shared_state.clone(),
+        store.clone(),
+    ));
+    let offline_task = tokio::spawn(offline.clone().run(cancel.clone()));
     let cloud = Arc::new(cloud_api);
     let gateway = GatewayService::new(
         daemon.clone(),
@@ -530,6 +545,7 @@ async fn run_agent(
         GatewayShell {
             shell: shell.clone(),
             power: power.clone(),
+            game_mode: game_mode.clone(),
             lifecycle: lifecycle.clone(),
             notifier: notifier.clone(),
         },
@@ -537,7 +553,8 @@ async fn run_agent(
     .with_server_mode(server.is_some())
     .with_logging_dir(paths.daemon_data_dir.clone())
     .with_link(link.clone())
-    .with_assistant(assistant.clone());
+    .with_assistant(assistant.clone())
+    .with_offline(offline);
     let gateway_service = Arc::new(gateway);
     // 助手的本机工具经网关调用 daemon / agent；账号登出 / 切换时由它的后台循环清空状态。
     assistant.attach_tools(gateway_service.clone());
@@ -547,6 +564,7 @@ async fn run_agent(
             state: shell.clone(),
             lifecycle,
             power,
+            game_mode,
             daemon: daemon.clone(),
             events: events.clone(),
             gateway: gateway_service.clone(),
@@ -665,6 +683,7 @@ async fn run_agent(
         ("CDN", cdn_task),
         ("BT guard", bt_guard_task),
         ("cloud notify", notify_task),
+        ("offline downloads", offline_task),
         ("assistant", assistant_task),
         ("cloud sync", sync_task),
         ("remote tasks", remote_task),
@@ -674,6 +693,7 @@ async fn run_agent(
         ("sound", sound_task),
         ("analytics", analytics_task),
         ("power", power_task),
+        ("game mode", game_mode_task),
         ("shell", shell_task),
     ] {
         match handle.await {

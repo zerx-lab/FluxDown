@@ -133,6 +133,22 @@ export function sawNetworkRequest(url: string): boolean {
   return entry !== undefined && !entry.navigationPreload;
 }
 
+/**
+ * 只读查看某 URL 最近 60 s 内是否记录了非 GET/HEAD 导航请求（不消费缓存）。
+ * 301/302/303 重定向后 `carryAcrossRedirect` 不传递原 POST，因此目标 GET 直链返回 undefined。
+ */
+export function peekRequestRecord(url: string): { method?: string } | undefined {
+  const entry = requestRecordCache.get(url);
+  if (!entry) return undefined;
+  if (Date.now() - entry.ts > 60_000) {
+    requestRecordCache.delete(url);
+    return undefined;
+  }
+  return entry.method !== "GET" && entry.method !== "HEAD"
+    ? { method: entry.method }
+    : undefined;
+}
+
 // === 认证信息提取辅助 ===
 
 /**

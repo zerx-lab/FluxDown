@@ -1,0 +1,43 @@
+Subject: Resolve page wheel events at their target viewport
+
+diff --git a/src/engine/quickjs/mod.rs b/src/engine/quickjs/mod.rs
+index 879e66a42a925b65f91bc15f22cfd4eb995251ea..54b80e9d0f2c69802b415830c027a9036f4e8fe5 100644
+--- a/src/engine/quickjs/mod.rs
++++ b/src/engine/quickjs/mod.rs
+@@ -4322,10 +4322,18 @@ impl ShellRuntime {
+         window: &mut Window,
+         cx: &mut App,
+     ) {
++        #[cfg(feature = "gpui-fast")]
++        let pixels = event.delta.pixel_delta_for_viewport(
++            line_height,
++            bounds.map_or_else(|| window.viewport_size(), |bounds| bounds.size),
++        );
++        #[cfg(not(feature = "gpui-fast"))]
+         let pixels = event.delta.pixel_delta(line_height);
+         let lines = match event.delta {
+             gpui::ScrollDelta::Lines(lines) => Some(lines),
+             gpui::ScrollDelta::Pixels(_) => None,
++            #[cfg(feature = "gpui-fast")]
++            gpui::ScrollDelta::Pages(_) => None,
+         };
+         let position = event.position;
+         let modifiers = event.modifiers;
+diff --git a/src/materialize.rs b/src/materialize.rs
+index 6202c0b806cb9ced0adac6d2852bcead619ea62a..37b81b5a7bf38217866ef10a59c91a01f373bb1e 100644
+--- a/src/materialize.rs
++++ b/src/materialize.rs
+@@ -1838,11 +1838,8 @@ where
+                 let Some(runtime) = runtime.upgrade() else {
+                     return;
+                 };
+-                // A line delta is converted here rather than in the script,
+-                // because the line height it needs is the window's and a
+-                // script has no way to ask for it. Both delta shapes therefore
+-                // arrive as pixels, and `delta_lines` keeps the original when
+-                // there was one.
++                // Scripts receive a pixel delta. Line steps use the window's
++                // line height, while page steps use the element's viewport.
+                 let line_height = window.line_height();
+                 runtime.dispatch_scroll_wheel(
+                     callback,

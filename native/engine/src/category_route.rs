@@ -820,7 +820,7 @@ pub(crate) async fn same_dir(a: &str, b: &str) -> bool {
 /// 把 `src` 移到 `dir/name`（占名冲突按编号改名，`overwrite` 授权时替换同名旧文件），
 /// 返回实际文件名。同卷 rename；跨卷先复制为 `dir` 内的临时文件（保留修改时间，可被
 /// 暂停 / 删除打断）再占名，成功后删除源。
-async fn move_into(
+pub(crate) async fn move_into(
     src: &Path,
     dir: &Path,
     name: &str,

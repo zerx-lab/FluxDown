@@ -27,6 +27,11 @@ pub const DAEMON_TASK_SPEED_HISTORY: &str = "daemon.task.speedHistory";
 pub const DAEMON_TASK_CREATE: &str = "daemon.task.create";
 /// Replay a failed HTML response as a new task (`{taskId}` → `CreatedTask`).
 pub const DAEMON_TASK_SAVE_HTML: &str = "daemon.task.saveHtml";
+/// 浏览器代管下载（POST / `blob:` / `data:`）生命周期：建任务 / 镜像进度 / 落盘归档 / 中断失败。
+pub const DAEMON_TASK_BROWSER_START: &str = "daemon.task.browserStart";
+pub const DAEMON_TASK_BROWSER_PROGRESS: &str = "daemon.task.browserProgress";
+pub const DAEMON_TASK_BROWSER_COMPLETE: &str = "daemon.task.browserComplete";
+pub const DAEMON_TASK_BROWSER_FAIL: &str = "daemon.task.browserFail";
 pub const DAEMON_TASK_PAUSE: &str = "daemon.task.pause";
 pub const DAEMON_TASK_RESUME: &str = "daemon.task.resume";
 pub const DAEMON_TASK_RENAME: &str = "daemon.task.rename";
@@ -129,6 +134,8 @@ pub const DAEMON_GROUP_DELETE: &str = "daemon.group.delete";
 
 pub const DAEMON_CONFIG_GET: &str = "daemon.config.get";
 pub const DAEMON_CONFIG_PATCH: &str = "daemon.config.patch";
+/// `ThrottleOverrideParams`：设置 / 清除纯内存临时限速上限（不写 `config` 表，断连自动清除）。
+pub const DAEMON_THROTTLE_SET: &str = "daemon.throttle.set";
 /// Preview/import text or export supported aria2-style native defaults (read-only).
 pub const DAEMON_CONFIG_ARIA2_OPTIONS: &str = "daemon.config.aria2Options";
 pub const DAEMON_CONFIG_PROXY_TEST: &str = "daemon.config.proxyTest";
@@ -159,6 +166,8 @@ pub const DAEMON_RSS_GET_ITEMS: &str = "daemon.rss.getItems";
 pub const DAEMON_RSS_GET_IMAGE: &str = "daemon.rss.getImage";
 pub const DAEMON_RSS_CREATE_SOURCE: &str = "daemon.rss.createSource";
 pub const DAEMON_RSS_UPDATE_SOURCE: &str = "daemon.rss.updateSource";
+/// `{ sourceIds: [...] }`：按完整 ID 列表原子替换侧栏顺序。
+pub const DAEMON_RSS_REORDER_SOURCES: &str = "daemon.rss.reorderSources";
 pub const DAEMON_RSS_DELETE_SOURCE: &str = "daemon.rss.deleteSource";
 pub const DAEMON_RSS_REFRESH_SOURCE: &str = "daemon.rss.refreshSource";
 pub const DAEMON_RSS_ITEM_ACTION: &str = "daemon.rss.itemAction";
@@ -222,6 +231,9 @@ pub const DAEMON_PLUGIN_VIEW_KEEPALIVE: &str = "daemon.plugin.view.keepalive";
 pub const DAEMON_PLUGIN_COMMAND: &str = "daemon.plugin.command";
 /// 调用插件 `flux.rpc.handle` 注册的处理器（`{identity, name, args}`）。慢方法。
 pub const DAEMON_PLUGIN_INVOKE: &str = "daemon.plugin.invoke";
+/// 按无人值守规则把链接交插件解析成最终的单个来源（`ResolvePreviewRequest` →
+/// `ResolveSourceResponse`），不建任务、不写库，供云端离线下载在提交前使用。慢方法。
+pub const DAEMON_PLUGIN_RESOLVE_SOURCE: &str = "daemon.plugin.resolveSource";
 /// 页面脚本调用插件处理器（`PluginPageInvokeParams` → `PluginPageInvokeResultDto`）：只命中以
 /// `{ page: true }` 注册的处理器，且插件须已授权 `pageScripts`。慢方法。
 pub const DAEMON_PLUGIN_PAGE_INVOKE: &str = "daemon.plugin.pageInvoke";
@@ -338,8 +350,6 @@ pub const AGENT_SYNC_DISABLE: &str = "agent.sync.disable";
 pub const AGENT_SYNC_NOW: &str = "agent.sync.now";
 /// `SyncLocalOnlyParams` → `SyncStatusDto`：把同步目录键设为本设备专属 / 恢复同步。
 pub const AGENT_SYNC_SET_LOCAL_ONLY: &str = "agent.sync.setLocalOnly";
-/// 无参 → `SyncStatusDto`：确认当前同步目录代次，新代次引入的项按目录默认值加入同步。
-pub const AGENT_SYNC_ACK_GENERATION: &str = "agent.sync.ackGeneration";
 /// 无参 → `SyncScopeDto`：同步范围树（组 → 项 → 成员），不含任何设置值。
 pub const AGENT_SYNC_SCOPE: &str = "agent.sync.scope";
 /// `SyncCollectionPolicyParams` → `SyncStatusDto`：集合的入站 / 删除策略。
@@ -422,6 +432,22 @@ pub const AGENT_CLOUD_THEME_GET: &str = "agent.cloudTheme.get";
 pub const AGENT_CLOUD_THEME_SHARE: &str = "agent.cloudTheme.share";
 /// 本人的分享与审核状态 → `CloudThemeMineDto`（未登录不发云请求）。
 pub const AGENT_CLOUD_THEME_MINE: &str = "agent.cloudTheme.mine";
+
+/// `{}` → `OfflineVisibilityDto`：匿名读取各类构建的离线下载入口开关。
+pub const AGENT_OFFLINE_VISIBILITY: &str = "agent.offline.visibility";
+/// FluxCloud 离线下载：本账号额度 → `OfflineQuotaDto`（未登录不发云请求，`signedIn: false`）。
+pub const AGENT_OFFLINE_QUOTA: &str = "agent.offline.quota";
+/// `OfflineListParams` → `OfflineTaskPageDto`：本人的离线任务，最近创建在前（未登录返回空页）。
+pub const AGENT_OFFLINE_LIST: &str = "agent.offline.list";
+/// `OfflineCreateParams` → `OfflineCreateResultDto`：新建离线任务（同一来源已有任务时直接返回它）。
+pub const AGENT_OFFLINE_CREATE: &str = "agent.offline.create";
+/// `OfflineTaskIdParams` → `OfflineTaskDto`：任务详情（含文件清单与各文件的取回状态）。
+pub const AGENT_OFFLINE_GET: &str = "agent.offline.get";
+/// `OfflineTaskIdParams` → `{ "ok": true }`：删除离线任务（进行中的先取消；已取回的本机文件不受影响）。
+pub const AGENT_OFFLINE_DELETE: &str = "agent.offline.delete";
+/// `OfflineFetchParams` → `OfflineFetchResultDto`：把已完成任务的文件取回本机（建本机 HTTP 任务；
+/// 下载地址过期 / 交付域名故障时 agent 自动换发续传）。
+pub const AGENT_OFFLINE_FETCH: &str = "agent.offline.fetch";
 
 /// 云端推送状态 → `CloudNotifyStateDto`（读本机缓存；过期时后台刷新并经 `CloudNotifyChanged` 推送）。
 pub const AGENT_CLOUD_NOTIFY_GET: &str = "agent.cloudNotify.get";
@@ -538,6 +564,9 @@ pub const AGENT_UPDATE_CANCEL: &str = "agent.update.cancel";
 /// 达标后固定 30 秒可取消倒计时，不使用 `delaySecs`。
 pub const AGENT_POWER_ARM: &str = "agent.power.arm";
 pub const AGENT_POWER_DISARM: &str = "agent.power.disarm";
+/// 游戏模式手动覆盖：`{active: true|false|null}` → `GameModeStatusDto`。
+/// `true` = 强制开启，`false` = 暂停自动触发，`null` = 恢复自动检测。
+pub const AGENT_GAME_MODE_SET_MANUAL: &str = "agent.gameMode.setManual";
 
 pub const SERVICE_EVENT: &str = "service.event";
 
@@ -570,6 +599,8 @@ pub const CAPABILITY_AGENT_OPEN_TASK_FILES: &str = "agent.openTaskFiles";
 /// （agent `desktop` 特性）且检测到图形会话；headless / NAS 构建与远程连接都没有（浏览器无法把文件
 /// 写进系统剪贴板，客户端据此隐藏「复制文件」）。
 pub const CAPABILITY_AGENT_COPY_TASK_FILES: &str = "agent.copyTaskFiles";
+/// 宿主支持 FluxCloud 离线下载（`agent.offline.*`）；旧宿主没有，客户端据此隐藏入口。
+pub const CAPABILITY_AGENT_OFFLINE: &str = "agent.offline";
 pub const CAPABILITY_CLIENT_SELECTIONS: &str = "client.selections";
 
 /// 规范ALL_METHODS。
@@ -639,6 +670,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_GROUP_DELETE,
     DAEMON_CONFIG_GET,
     DAEMON_CONFIG_PATCH,
+    DAEMON_THROTTLE_SET,
     DAEMON_CONFIG_ARIA2_OPTIONS,
     DAEMON_CONFIG_PROXY_TEST,
     DAEMON_CONFIG_PROXY_ROUTE,
@@ -661,6 +693,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_RSS_GET_IMAGE,
     DAEMON_RSS_CREATE_SOURCE,
     DAEMON_RSS_UPDATE_SOURCE,
+    DAEMON_RSS_REORDER_SOURCES,
     DAEMON_RSS_DELETE_SOURCE,
     DAEMON_RSS_REFRESH_SOURCE,
     DAEMON_RSS_ITEM_ACTION,
@@ -698,6 +731,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_PLUGIN_VIEW_KEEPALIVE,
     DAEMON_PLUGIN_COMMAND,
     DAEMON_PLUGIN_INVOKE,
+    DAEMON_PLUGIN_RESOLVE_SOURCE,
     DAEMON_PLUGIN_PAGE_INVOKE,
     DAEMON_COMPONENT_GET,
     DAEMON_COMPONENT_LIST_VERSIONS,
@@ -776,7 +810,6 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_SYNC_DISABLE,
     AGENT_SYNC_NOW,
     AGENT_SYNC_SET_LOCAL_ONLY,
-    AGENT_SYNC_ACK_GENERATION,
     AGENT_SYNC_SCOPE,
     AGENT_SYNC_SET_COLLECTION_POLICY,
     AGENT_SYNC_PENDING,
@@ -822,6 +855,13 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_CLOUD_THEME_GET,
     AGENT_CLOUD_THEME_SHARE,
     AGENT_CLOUD_THEME_MINE,
+    AGENT_OFFLINE_VISIBILITY,
+    AGENT_OFFLINE_QUOTA,
+    AGENT_OFFLINE_LIST,
+    AGENT_OFFLINE_CREATE,
+    AGENT_OFFLINE_GET,
+    AGENT_OFFLINE_DELETE,
+    AGENT_OFFLINE_FETCH,
     AGENT_CLOUD_NOTIFY_GET,
     AGENT_CLOUD_NOTIFY_REFRESH,
     AGENT_CLOUD_NOTIFY_SET_REPORTING,
@@ -883,6 +923,7 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_UPDATE_CANCEL,
     AGENT_POWER_ARM,
     AGENT_POWER_DISARM,
+    AGENT_GAME_MODE_SET_MANUAL,
     SERVICE_EVENT,
 ];
 
@@ -902,6 +943,7 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_PLUGIN_VIEW_OPEN,
     DAEMON_PLUGIN_COMMAND,
     DAEMON_PLUGIN_INVOKE,
+    DAEMON_PLUGIN_RESOLVE_SOURCE,
     DAEMON_PLUGIN_PAGE_INVOKE,
     DAEMON_GROUP_RESOLVE_PREVIEW,
     DAEMON_RSS_VALIDATE,
@@ -985,6 +1027,7 @@ pub const AGENT_CAPABILITIES: &[&str] = &[
     CAPABILITY_AGENT_EXTERNAL_CAPTURE,
     CAPABILITY_AGENT_OPEN_TASK_FILES,
     CAPABILITY_AGENT_COPY_TASK_FILES,
+    CAPABILITY_AGENT_OFFLINE,
 ];
 
 /// 规范CLIENT_CAPABILITIES。

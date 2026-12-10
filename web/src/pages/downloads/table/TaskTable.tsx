@@ -382,10 +382,8 @@ export function TaskTable() {
     return buildTaskMenu({
       t: tRef.current,
       views: current.selected.has(view.key) ? current.selectedViews : [view],
-      queues: current.queues,
-      queueName: current.queueName,
       showDetail: current.showDetail,
-      selection: { multiSelect: current.multiSelect, enterMultiSelect: current.enterMultiSelect, selectAll: current.selectAll },
+      selectAll: current.selectAll,
       pluginCommands: pluginCommandsRef.current,
     })
   }, [])

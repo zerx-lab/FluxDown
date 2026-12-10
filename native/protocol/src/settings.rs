@@ -23,8 +23,8 @@ pub struct SettingSpec {
     pub since_generation: u32,
 }
 
-/// 同步目录代次。已开同步的设备在确认（`ack_generation`）新代次之前，新代次引入的项保持本机专属，
-/// 避免升级后多台设备立刻互相合并大量新内容。
+/// 同步目录代次：新版本加入同步项时 +1。已开同步的设备升级后在下一轮同步前整盘拉取一次，让云端已有的
+/// 新项落地、本机值播种；新项立即按目录默认值参与同步，无需用户确认。
 pub const SYNC_CATALOG_GENERATION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -423,6 +423,7 @@ pub const SYNC_SETTING_SPECS: &[SettingSpec] = &[
     spec2!("webhooks.endpoints", Collection, true),
     spec2!("plugins.installed", Collection, true),
     spec2!("plugins.settings", Collection, true),
+    spec2!("ui.show_activity_offline", Preferences, true),
 ];
 
 /// 第 2 代 daemon 目录项的值域直接取 daemon 配置目录，不另维护一份范围表。
@@ -729,6 +730,7 @@ fn boolean_key(key: &str) -> bool {
             | "ui.show_activity_rss"
             | "ui.show_activity_webhooks"
             | "ui.show_activity_assistant"
+            | "ui.show_activity_offline"
             | "ui.show_activity_theme"
             | "ui.show_activity_account"
             | "ui.show_titlebar_pause_all"
@@ -834,14 +836,14 @@ mod tests {
             .filter(|spec| spec.since_generation == 1)
             .count();
         assert_eq!(gen1, 83);
-        assert_eq!(SYNC_SETTING_SPECS.len(), 136);
+        assert_eq!(SYNC_SETTING_SPECS.len(), 137);
         assert_eq!(
             SYNC_SETTING_SPECS
                 .iter()
                 .map(|spec| spec.key)
                 .collect::<HashSet<_>>()
                 .len(),
-            136
+            137
         );
         let spec = setting_spec("download.max_concurrent_tasks").expect("download spec");
         assert_eq!(spec.owner, SettingOwner::Daemon);
@@ -1202,6 +1204,11 @@ mod frozen_catalog_tests {
             "ui.show_activity_assistant",
             SettingOwner::Preferences,
             "ui.show_activity_assistant",
+        ),
+        (
+            "ui.show_activity_offline",
+            SettingOwner::Preferences,
+            "ui.show_activity_offline",
         ),
         (
             "ui.show_activity_theme",

@@ -2,7 +2,7 @@
 name = "fluxdown_offline_worker"
 version = "0.1.0"
 edition = "2024"
-description = "FluxCloud 离线下载节点 worker：复用 fluxdown_engine 取源，边下边传到对象存储"
+description = "FluxCloud 离线下载节点 worker：有界窗口取源（HTTP 自取、BT 经 fluxdown_engine 窗口会话），边下边传到对象存储"
 
 [lints]
 workspace = true
@@ -18,7 +18,7 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.22"
 ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
-fluxdown_engine = { version = "0.1.0", path = "../engine", default-features = false, features = ["bt"] }
+fluxdown_engine = { version = "0.1.0", path = "../engine", default-features = false, features = ["bt-window"] }
 futures-util = "0.3"
 hex = "0.4"
 ipnet = "2"

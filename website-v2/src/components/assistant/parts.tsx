@@ -57,43 +57,50 @@ export function UnavailableState({ lang, t, config, bare }: { lang: Lang; t: Ass
 
 /** 新对话的欢迎区：对话类型与建议问题；`compact` 用于悬浮面板（更小的留白与标题）。 */
 export function Greeting({
-  t, kind, onKind, onPick, compact = false,
+  t, kind, onKind, onPick, compact = false, lockKind = false,
 }: {
   t: AssistantMessages;
   kind: AiSessionKind;
   onKind: (kind: AiSessionKind) => void;
   onPick: (text: string) => void;
   compact?: boolean;
+  lockKind?: boolean;
 }) {
   const name = useId();
+  const feedbackMode = kind === "feedback";
+  const suggestions = feedbackMode ? t.chat.feedbackSuggestions : t.chat.suggestions;
   return (
     <div className={`min-h-0 flex-1 overflow-y-auto ${compact ? "px-4 py-6" : "px-4 py-10 sm:px-6"}`}>
       <div className={`mx-auto flex max-w-[560px] flex-col ${compact ? "items-start text-left" : "items-center text-center"}`}>
         <span aria-hidden className={`grid place-items-center rounded-full bg-accent-soft text-accent-ink ${compact ? "size-10" : "size-12"}`}>
           <Bot size={compact ? 19 : 22} />
         </span>
-        <h2 className={`mt-4 font-semibold tracking-tight ${compact ? "text-[17px]" : "text-xl"}`}>{t.chat.greetingTitle}</h2>
-        <p className="mt-1.5 text-[13.5px] leading-relaxed text-muted">{t.chat.greetingDesc}</p>
-        <fieldset className="mt-5 inline-flex rounded-lg border border-line p-0.5">
-          <legend className="sr-only">{t.chat.kindLabel}</legend>
-          {(["ask", "feedback"] as const).map((value) => (
-            <label key={value} className={`cursor-pointer rounded-md px-3 py-1.5 text-[13px] ${kind === value ? "bg-inset font-medium text-fg" : "text-muted"}`}>
-              <input type="radio" name={name} value={value} checked={kind === value} onChange={() => onKind(value)} className="sr-only" />
-              {value === "ask" ? t.chat.kindAsk : t.chat.kindFeedback}
-            </label>
-          ))}
-        </fieldset>
-        {kind === "ask" && (
-          <ul className="mt-5 w-full space-y-2">
-            {t.chat.suggestions.map((text) => (
-              <li key={text}>
-                <button type="button" onClick={() => onPick(text)} className="w-full rounded-lg border border-line px-4 py-2.5 text-left text-[13.5px] text-muted transition-colors hover:border-line-strong hover:text-fg">
-                  {text}
-                </button>
-              </li>
+        <h2 className={`mt-4 font-semibold tracking-tight ${compact ? "text-[17px]" : "text-xl"}`}>
+          {feedbackMode ? t.chat.greetingFeedbackTitle : t.chat.greetingTitle}
+        </h2>
+        <p className="mt-1.5 text-[13.5px] leading-relaxed text-muted">
+          {feedbackMode ? t.chat.greetingFeedbackDesc : t.chat.greetingDesc}
+        </p>
+        {!lockKind && (
+          <fieldset className="mt-5 inline-flex rounded-lg border border-line p-0.5">
+            <legend className="sr-only">{t.chat.kindLabel}</legend>
+            {(["ask", "feedback"] as const).map((value) => (
+              <label key={value} className={`cursor-pointer rounded-md px-3 py-1.5 text-[13px] ${kind === value ? "bg-inset font-medium text-fg" : "text-muted"}`}>
+                <input type="radio" name={name} value={value} checked={kind === value} onChange={() => onKind(value)} className="sr-only" />
+                {value === "ask" ? t.chat.kindAsk : t.chat.kindFeedback}
+              </label>
             ))}
-          </ul>
+          </fieldset>
         )}
+        <ul className="mt-5 w-full space-y-2">
+          {suggestions.map((text) => (
+            <li key={text}>
+              <button type="button" onClick={() => onPick(text)} className="w-full rounded-lg border border-line px-4 py-2.5 text-left text-[13.5px] text-muted transition-colors hover:border-line-strong hover:text-fg">
+                {text}
+              </button>
+            </li>
+          ))}
+        </ul>
       </div>
     </div>
   );

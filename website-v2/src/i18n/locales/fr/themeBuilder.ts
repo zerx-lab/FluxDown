@@ -201,6 +201,7 @@ export default {
       icon: "Icône",
       density: "Densité",
       components: "Composants",
+      translucency: "Translucency",
     },
     source: { label: "Source de la valeur", inherit: "Inhérer", ref: "Réf", literal: "Valeur" },
     inherited: (value: string) => `Inhérité · ${value}`,

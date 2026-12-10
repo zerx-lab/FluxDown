@@ -164,8 +164,11 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   if (!channel || channel === "local") warmupNativeHost();
 
   // === 提取认证信息（Cookie / Authorization 等） ===
-  // 策略 1：从 webRequest 缓存获取（最可靠 — 浏览器真正发出的请求头）。
-  // 重定向修复：传入的 url 可能是 302 之后的 finalUrl，cache miss 时用 originalUrl 再查。
+  // 只认终点的 method/body；307/308 已把回放记录移到终点，转 GET 的跳转不会继承正文。
+  const reqRecord = lookupRequestRecord(requestRecordCache, url);
+  if (reqRecord.method || reqRecord.body) requestRecordCache.delete(url);
+
+  // 策略 1：优先使用终点的请求头；未命中时由缓存层限制跨源回退。
   const authFromCache = extractAuthFromCache(url, originalUrl);
   let cookieString = authFromCache.cookies || "";
   let extraHeaders: Record<string, string> = authFromCache.headers || {};
@@ -200,15 +203,6 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
 
   // #610：所有下载路径统一兜底补上浏览器真实 UA。
   extraHeaders = withBrowserUserAgent(extraHeaders) ?? extraHeaders;
-
-  // 反查浏览器原始 method 与 body —— 修复 form-POST 触发的下载（uupdump 等）。
-  // 只认下载 URL 自身的记录：307/308 跳转已由 onBeforeRedirect 把事务带到目标
-  // URL；301/302/303 后浏览器改发 GET，跳转前的 POST 不属于这次下载。
-  const reqRecord = lookupRequestRecord(requestRecordCache, url);
-  if (reqRecord.method || reqRecord.body) {
-    // 用过即清——避免下次同 URL 复用旧 record
-    requestRecordCache.delete(url);
-  }
 
   const request: DownloadRequest = {
     url,
@@ -357,19 +351,14 @@ export async function fallbackToBrowserDownload(
       await browser.tabs.create({ url, active: true });
       console.log("[FluxDown] Fallback: opened link for browser download:", url);
     } else {
+      if (post) {
+        // 非幂等 POST 绝不再次通过 browser.downloads.download 重放，避免二次提交消耗
+        // 一次性/限次配额（#1381）；提示用户在原页面重新发起。
+        notify(t("notify.sendFailed"), url);
+        return;
+      }
       const opts: Browser.downloads.DownloadOptions = { url };
       if (filename) opts.filename = filename;
-      if (post) {
-        const replay = buildPostReplay(url, post.body);
-        if (!replay) {
-          // 多部分/二进制请求体无法无损重建，GET 重发只会落盘一个损坏文件。
-          notify(t("notify.sendFailed"), url);
-          return;
-        }
-        opts.method = "POST";
-        opts.body = replay.body;
-        opts.headers = replay.headers;
-      }
       await browser.downloads.download(opts);
       console.log("[FluxDown] Fallback: re-initiated browser download:", url);
     }

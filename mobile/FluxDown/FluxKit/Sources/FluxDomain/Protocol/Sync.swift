@@ -23,16 +23,18 @@ public struct SyncStatusDto: Sendable, Hashable, Codable {
     public var lastSyncedAtUnixMs: Int64?
     /// 本设备实际不同步的同步目录键：用户显式选择、默认本机专属项，以及尚未确认的第 2 代新项。
     public var localOnlyKeys: [String]
-    /// 同步目录有本设备尚未确认的新代次时为该代次号：UI 提示「同步新增内容」并调用 `agent.sync.ackGeneration`。
-    public var pendingGeneration: UInt32?
+    /// 同账号其他近期活跃设备中版本低于本 agent、或从未上报版本的设备（agent 省略空列表）。
+    public var outdatedDevices: [SyncOutdatedDevice]
+    /// 其他近期活跃设备中比本 agent 更新的最高版本；无则 nil。
+    public var newerAppVersion: String?
     /// 待处理项数量（`agent.sync.pending`）：待补填凭据、等待授权、需要插件、新增内容待确认、批量删除待确认。
     public var pendingCount: UInt32
 
     public init(
         enabled: Bool = false, revision: UInt64 = 0, dirtyKeys: [String] = [], lastError: String? = nil,
         lastErrorReason: String? = nil, connected: Bool = false, halted: Bool = false,
-        lastSyncedAtUnixMs: Int64? = nil, localOnlyKeys: [String] = [], pendingGeneration: UInt32? = nil,
-        pendingCount: UInt32 = 0
+        lastSyncedAtUnixMs: Int64? = nil, localOnlyKeys: [String] = [], outdatedDevices: [SyncOutdatedDevice] = [],
+        newerAppVersion: String? = nil, pendingCount: UInt32 = 0
     ) {
         self.enabled = enabled
         self.revision = revision
@@ -43,7 +45,8 @@ public struct SyncStatusDto: Sendable, Hashable, Codable {
         self.halted = halted
         self.lastSyncedAtUnixMs = lastSyncedAtUnixMs
         self.localOnlyKeys = localOnlyKeys
-        self.pendingGeneration = pendingGeneration
+        self.outdatedDevices = outdatedDevices
+        self.newerAppVersion = newerAppVersion
         self.pendingCount = pendingCount
     }
 
@@ -58,9 +61,37 @@ public struct SyncStatusDto: Sendable, Hashable, Codable {
         halted = try c.decodeIfPresent(Bool.self, forKey: .halted) ?? false
         lastSyncedAtUnixMs = try c.decodeIfPresent(Int64.self, forKey: .lastSyncedAtUnixMs)
         localOnlyKeys = try c.decodeIfPresent([String].self, forKey: .localOnlyKeys) ?? []
-        // 代次号只用于「有 / 无」判定与确认调用；任意大小的数字都按存在处理（不因超出 UInt32 让整个状态解码失败）。
-        pendingGeneration = (try? c.decodeIfPresent(UInt64.self, forKey: .pendingGeneration)).map { UInt32(clamping: $0) }
+        // 版本提示字段只做展示：类型不符按缺省处理，列表里坏条目逐个丢弃，不让整个状态解码失败。
+        outdatedDevices = (try? c.decodeIfPresent([LossyDevice].self, forKey: .outdatedDevices))?.compactMap(\.value) ?? []
+        newerAppVersion = (try? c.decodeIfPresent(String.self, forKey: .newerAppVersion)) ?? nil
         pendingCount = try c.decodeIfPresent(UInt32.self, forKey: .pendingCount) ?? 0
+    }
+}
+
+/// 版本落后的其他设备：`name` 已是展示名；`appVersion` 缺省 = 该设备从未上报版本。
+public struct SyncOutdatedDevice: Codable, Hashable, Sendable {
+    public var name: String
+    public var appVersion: String?
+
+    public init(name: String, appVersion: String? = nil) {
+        self.name = name
+        self.appVersion = appVersion
+    }
+
+    private enum CodingKeys: String, CodingKey { case name, appVersion }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        appVersion = (try? c.decodeIfPresent(String.self, forKey: .appVersion)) ?? nil
+    }
+}
+
+/// 数组元素解码失败时记为 nil，由调用方丢弃。
+private struct LossyDevice: Decodable {
+    let value: SyncOutdatedDevice?
+    init(from decoder: any Decoder) throws {
+        value = try? SyncOutdatedDevice(from: decoder)
     }
 }
 

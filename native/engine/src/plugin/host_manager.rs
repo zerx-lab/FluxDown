@@ -46,6 +46,8 @@ const CREATE_LIMIT: usize = 20;
 // Bound downloaded source buffers waiting for the decoder, across all plugin hosts.
 static IMAGE_LOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 const IMAGE_QUEUE_TIMEOUT: Duration = Duration::from_secs(3);
+// Also bound outstanding background requests before spawning, including semaphore waiters.
+static BACKGROUND_IMAGE_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
 
 async fn acquire_image_load(
     semaphore: &tokio::sync::Semaphore,
@@ -196,6 +198,12 @@ impl HostEvents for HostEventsImpl {
         }
     }
 
+    fn is_view_session_active(&self, identity: &str, session: &str) -> bool {
+        self.manager
+            .upgrade()
+            .is_some_and(|manager| manager.check_view_session(identity, session).is_ok())
+    }
+
     fn toast(&self, identity: &str, level: &str, text: &str) {
         if let Some(manager) = self.manager.upgrade() {
             manager.sink.emit(EngineEvent::PluginToast {
@@ -258,6 +266,47 @@ impl HostEvents for HostEventsImpl {
             return Err(PluginError::Runtime("plugin manager stopped".to_string()));
         };
         manager.host_view_navigate(identity, session, target).await
+    }
+
+    fn image_load_background(
+        &self,
+        identity: &str,
+        session: String,
+        id: u32,
+        options: super::super::images::ImageLoadOptions,
+    ) -> Result<(), PluginError> {
+        let manager = self
+            .manager
+            .upgrade()
+            .ok_or_else(|| PluginError::Runtime("plugin manager stopped".to_string()))?;
+        manager.check_view_session(identity, &session)?;
+        options.validate()?;
+        let permit = BACKGROUND_IMAGE_REQUESTS
+            .try_acquire()
+            .map_err(|_| PluginError::Overloaded)?;
+        let identity = identity.to_owned();
+        let handle = manager.runtime.spawn_handle().clone();
+        handle.spawn(async move {
+            let result = manager
+                .host_image_load(&identity, &session, options)
+                .await
+                .map_err(|error| plain(&error));
+            drop(permit);
+            if manager.check_view_session(&identity, &session).is_ok()
+                && let Ok(call) = manager.enqueue(
+                    &identity,
+                    HostCall::ImageReady {
+                        session,
+                        id,
+                        result,
+                    },
+                )
+                && let Err(error) = manager.finish_call(&identity, call).await
+            {
+                log_info!("[plugin] {identity} image callback failed: {error}");
+            }
+        });
+        Ok(())
     }
 
     async fn image_load(

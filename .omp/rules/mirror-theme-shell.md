@@ -27,4 +27,4 @@ interruptMode: never
 
 ## `crates/shell/src/chrome_layout.rs`（chrome 布局模型：六区域 / 承载条、归一化、拖放落点）+ `crates/app/src/chrome_layout.rs::catalog`（条目 id、默认区域、可进入的承载条）
 
-→ `web/src/shell/chromeLayout.ts` 逐条对齐，Rust `crates/shell/tests/chrome_layout.rs` 与 TS `chromeLayout.test.ts` 共用 `crates/shell/tests/fixtures/chrome_layout_cases.json`（改语义先改用例）；目录 ↔ `web/src/shell/chromeCatalog.ts`（同 id 同默认位置，Web 无 `shutdown`）。布局两端各存一份、不同步：GPUI 设备本地偏好 `ui.chrome_layout`，Web localStorage `fluxdown.chromeLayout`
+→ `web/src/shell/chromeLayout.ts` 逐条对齐，Rust `crates/shell/tests/chrome_layout.rs` 与 TS `chromeLayout.test.ts` 共用 `crates/shell/tests/fixtures/chrome_layout_cases.json`（改语义先改用例）；目录 ↔ `web/src/shell/chromeCatalog.ts`（同 id 同默认位置，Web 无 `shutdown`；离线下载 `offline` 在 Web 页面实现前只在 GPUI，Web 接入时按 GPUI 默认位置 railTop、RSS 之后补上）。布局两端各存一份、不同步：GPUI 设备本地偏好 `ui.chrome_layout`，Web localStorage `fluxdown.chromeLayout`

@@ -244,6 +244,40 @@ const ACCOUNT_ROUTES: Route[] = [
     },
   },
   {
+    // 改邮箱第一步：向当前邮箱发码。
+    method: "POST",
+    path: /^me\/email\/code$/,
+    json: false,
+    async handle(ctx) {
+      return mapped(await callAuthed(ctx, "/api/v1/me/email/code", { method: "POST" }), codeSent);
+    },
+  },
+  {
+    // 改邮箱第二步：校验当前邮箱验证码（不消费）后向新邮箱发码。
+    method: "POST",
+    path: /^me\/email\/code\/new$/,
+    json: true,
+    async handle(ctx, body) {
+      const email = text(body, "email", 254);
+      const code = text(body, "code", 16);
+      if (!email || !code) return validationError();
+      return mapped(await callAuthed(ctx, "/api/v1/me/email/code/new", jsonInit("POST", { email, code })), codeSent);
+    },
+  },
+  {
+    // 改邮箱第三步：两枚验证码同时校验并消费，成功回最新资料。
+    method: "POST",
+    path: /^me\/email$/,
+    json: true,
+    async handle(ctx, body) {
+      const email = text(body, "email", 254);
+      const oldCode = text(body, "oldCode", 16);
+      const newCode = text(body, "newCode", 16);
+      if (!email || !oldCode || !newCode) return validationError();
+      return mapped(await callAuthed(ctx, "/api/v1/me/email", jsonInit("POST", { email, oldCode, newCode })), meOf);
+    },
+  },
+  {
     method: "GET",
     path: /^devices$/,
     json: false,

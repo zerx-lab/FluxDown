@@ -41,6 +41,45 @@ pub(crate) fn apply_font_family(
     }
 }
 
+/// 若无衬线字体仍是平台默认字体（`TypographyTokens::default().sans`，通常为虚拟名），
+/// 且 GPUI 实际将其回退解析到另一个已安装字体族，则直接命名为该已安装字体族。
+///
+/// 不硬编码虚拟字体名，直接跟随 `gpui_base::TypographyTokens::default().sans`：
+/// 一方面避免每帧重复触发失败查找与 WARN；另一方面使 `gpui_component::Theme::change`
+/// 延后注册的默认字体探测跳过，不再事后调用 `sync_base` 覆盖 FluxDown 写入
+/// `gpui_base::Theme` 的 tokens 与 `resizable.handle`。
+pub(crate) fn resolve_system_ui_font(theme: &mut ResolvedTheme, cx: &App) {
+    let default_sans = gpui_base::TypographyTokens::default().sans;
+    if theme.base.typography.sans != default_sans {
+        return;
+    }
+    let available = available_font_families(cx);
+    if available.is_empty() {
+        return;
+    }
+    let text_system = cx.text_system();
+    let resolved = text_system
+        .get_font_for_id(text_system.resolve_font(&gpui::font(default_sans.clone())))
+        .map(|font| font.family);
+    if let Some(family) =
+        substitute_system_font(default_sans.as_ref(), resolved.as_deref(), &available)
+    {
+        theme.base.typography.sans = family;
+    }
+}
+
+fn substitute_system_font(
+    requested: &str,
+    resolved: Option<&str>,
+    available: &[String],
+) -> Option<SharedString> {
+    let resolved = resolved.filter(|name| *name != requested)?;
+    available
+        .iter()
+        .any(|name| name == resolved)
+        .then(|| SharedString::from(resolved.to_owned()))
+}
+
 pub(crate) fn apply_font_weight(theme: &mut ResolvedTheme, weight: Option<u16>) {
     if let Some(weight) = weight {
         theme.base.typography.sm.weight = FontWeight(f32::from(weight));
@@ -268,5 +307,26 @@ mod tests {
         fit_text(&mut theme, 0.8, 1.2);
         assert!(theme.base.typography.sm.size < original.base.typography.sm.size);
         assert_eq!(theme.density, original.density);
+    }
+
+    #[test]
+    fn substitute_system_font_names_installed_fallback_only() {
+        let installed = vec!["Segoe UI".to_owned(), "Noto Sans".to_owned()];
+        assert_eq!(
+            super::substitute_system_font(".SystemUIFont", Some("Segoe UI"), &installed),
+            Some(gpui::SharedString::from("Segoe UI"))
+        );
+        assert_eq!(
+            super::substitute_system_font(".SystemUIFont", Some(".SystemUIFont"), &installed),
+            None
+        );
+        assert_eq!(
+            super::substitute_system_font(".SystemUIFont", Some("Missing Font"), &installed),
+            None
+        );
+        assert_eq!(
+            super::substitute_system_font(".SystemUIFont", None, &installed),
+            None
+        );
     }
 }

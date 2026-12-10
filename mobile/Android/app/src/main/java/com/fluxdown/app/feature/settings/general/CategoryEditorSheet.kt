@@ -32,6 +32,7 @@ import com.fluxdown.app.feature.settings.RemoteDirectoryPickerSheet
 import com.fluxdown.app.feature.settings.rememberLastNonNull
 import com.fluxdown.app.i18n.fill
 import com.fluxdown.app.i18n.str
+import com.fluxdown.app.ui.categoryIcon
 import com.fluxdown.app.ui.rememberLocalDirectoryPicker
 import com.fluxdown.app.ui.isLocalDirWritable
 import com.fluxdown.core.protocol.CategoryBuild

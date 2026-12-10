@@ -12,7 +12,7 @@ use super::collections::{
     self, Collection, CollectionError, Ctx, Mode, Observation, Op, Outcome, PlanInput,
     PrivateInstaller, ScopeSummary, finish_scope, plan_scope,
 };
-use super::observe::{daemon_data_epoch, daemon_revision};
+use super::observe::{daemon_data_epoch, daemon_loaded};
 use super::{SyncError, SyncService};
 use crate::cloud::{CloudError, RequestEpoch};
 use crate::event_hub::AgentEventHub;
@@ -46,7 +46,7 @@ fn collections_snapshot(state: &crate::state::AgentState) -> Option<Vec<u8>> {
 impl SyncService {
     /// 就绪门:daemon 快照已载入才观察集合,否则空快照会被当成「本机全删了」。
     pub(super) fn collections_ready(&self) -> bool {
-        daemon_revision(&self.events) > 0
+        daemon_loaded(&self.events)
     }
 
     pub(super) async fn current_uid(&self) -> Result<String, SyncError> {

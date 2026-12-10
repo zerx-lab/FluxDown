@@ -55,6 +55,7 @@ const DEFAULTS = {
   btFirstLastPiecesFirst: false,
   btDownloadLimitBps: 0,
   btSuperSeeding: false,
+  requestMethod: '',
   sourceBytes: { cdnBytes: 0, proxyBytes: 0, nicBytes: 0 },
   properties: { downloadLimitBps: 0, userAgent: '', authRef: '', category: '', tags: [], scheduledAt: 0 },
 }

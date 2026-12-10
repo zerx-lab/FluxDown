@@ -71,6 +71,10 @@ const NO_LAUNCH_ACTIONS: &[&str] = &[
     "plugin_invoke",
     "sniff_rule_shares",
     "sniff_rule_withdraw",
+    "browser_download_start",
+    "browser_download_progress",
+    "browser_download_complete",
+    "browser_download_fail",
 ];
 
 /// Whether `action` belongs to [`NO_LAUNCH_ACTIONS`].
@@ -1168,6 +1172,10 @@ mod tests {
             "plugin_invoke",
             "sniff_rule_shares",
             "sniff_rule_withdraw",
+            "browser_download_start",
+            "browser_download_progress",
+            "browser_download_complete",
+            "browser_download_fail",
         ] {
             assert!(is_no_launch_action(action), "{action} should be no-launch");
         }

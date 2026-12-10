@@ -1,26 +1,39 @@
-/** 反馈页岛:反馈追踪看板 / 提交反馈 两个标签 + 共享的 Issue 详情对话框。 */
+/** 反馈页岛：反馈追踪看板 / AI 反馈 两个标签 + 共享的 Issue 详情对话框。 */
 import { useEffect, useState } from "react";
-import { LayoutDashboard, Plus } from "lucide-react";
+import { LayoutDashboard, Sparkles } from "lucide-react";
 import type { Lang } from "@/i18n/config";
 import { feedback } from "@/i18n/messages/feedback";
 import ProjectBoard from "./board/ProjectBoard";
-import FeedbackForm from "./FeedbackForm";
+import AiFeedbackPanel from "./AiFeedbackPanel";
 import IssueDialog from "./IssueDialog";
-import { Notice, Tabs } from "./shared";
+import { Tabs } from "./shared";
 
 type Tab = "board" | "submit";
+
+function tabFromUrl(): Tab {
+  if (typeof location === "undefined") return "board";
+  return new URLSearchParams(location.search).get("tab") === "submit" ? "submit" : "board";
+}
 
 export default function FeedbackApp({ lang }: { lang: Lang }) {
   const t = feedback[lang];
   const [tab, setTab] = useState<Tab>("board");
   const [issue, setIssue] = useState<number | null>(null);
-  const [submitted, setSubmitted] = useState(false);
 
   useEffect(() => {
-    if (!submitted) return;
-    const id = window.setTimeout(() => setSubmitted(false), 5000);
-    return () => window.clearTimeout(id);
-  }, [submitted]);
+    setTab(tabFromUrl());
+    const onPop = () => setTab(tabFromUrl());
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  const changeTab = (next: Tab) => {
+    setTab(next);
+    const url = new URL(window.location.href);
+    if (next === "submit") url.searchParams.set("tab", "submit");
+    else url.searchParams.delete("tab");
+    window.history.replaceState(null, "", url);
+  };
 
   return (
     <>
@@ -29,13 +42,12 @@ export default function FeedbackApp({ lang }: { lang: Lang }) {
           label={t.tabs.label}
           idPrefix="feedback"
           active={tab}
-          onChange={setTab}
+          onChange={changeTab}
           tabs={[
             { key: "board", label: t.tabs.board, icon: LayoutDashboard },
-            { key: "submit", label: t.tabs.submit, icon: Plus },
+            { key: "submit", label: t.tabs.submit, icon: Sparkles },
           ]}
         />
-        {submitted && <Notice tone="ok">{t.form.success}</Notice>}
       </div>
 
       <div role="tabpanel" id={`feedback-panel-${tab}`} aria-labelledby={`feedback-tab-${tab}`}>
@@ -43,13 +55,7 @@ export default function FeedbackApp({ lang }: { lang: Lang }) {
           <ProjectBoard lang={lang} onOpen={setIssue} />
         ) : (
           <div className="section-tight">
-            <FeedbackForm
-              lang={lang}
-              onSuccess={() => {
-                setSubmitted(true);
-                setTab("board");
-              }}
-            />
+            <AiFeedbackPanel lang={lang} />
           </div>
         )}
       </div>

@@ -10,13 +10,13 @@ mod pending;
 
 use fluxdown_protocol::{
     ApplicationErrorCode, RpcErrorData, SyncBulkParams, SyncHistoryEntryDto, SyncLocalOnlyParams,
-    SyncPendingDto, SyncPrefer, SyncScopeDto, SyncStatusDto, method,
+    SyncOutdatedDeviceDto, SyncPendingDto, SyncPrefer, SyncScopeDto, SyncStatusDto, method,
 };
 use fluxdown_ui_components::{
     ButtonVariant, FluxIcon, IconControlExt as _, button, humanize_field,
 };
 use fluxdown_ui_i18n::Translator;
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{SemanticThemeTokens, active_theme};
 use gpui::{
     Anchor, AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight, IntoElement,
     ParentElement, Render, SharedString, Styled, Window, div, prelude::FluentBuilder as _,
@@ -492,14 +492,12 @@ impl SyncScopeView {
             .into_any_element()
     }
 
-    /// 同步目录有新代次时的确认横幅。
-    fn generation_banner(
-        &self,
-        translator: &Translator,
-        disabled: bool,
-        cx: &mut Context<Self>,
+    /// 版本提示：其他设备版本更高 / 更低时给出的只读说明（无按钮）。
+    fn version_notice(
+        tokens: &SemanticThemeTokens,
+        title: SharedString,
+        desc: SharedString,
     ) -> AnyElement {
-        let tokens = active_theme(cx).tokens().clone();
         h_flex()
             .w_full()
             .items_center()
@@ -519,46 +517,84 @@ impl SyncScopeView {
                             .line_height(tokens.typography.sm.line_height)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(tokens.colors.foreground)
-                            .child(t(translator, "syncNewContentTitle")),
+                            .child(title),
                     )
                     .child(
                         div()
                             .text_size(tokens.typography.xs.size)
                             .line_height(tokens.typography.xs.line_height)
                             .text_color(tokens.colors.muted_foreground)
-                            .child(t(translator, "syncNewContentDesc")),
+                            .child(desc),
                     ),
-            )
-            .child(
-                button(
-                    "account-sync-ack-generation",
-                    t(translator, "syncNewContentConfirm"),
-                    ButtonVariant::Primary,
-                    cx,
-                )
-                .disabled(disabled)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.run(method::AGENT_SYNC_ACK_GENERATION, serde_json::json!({}), cx);
-                })),
             )
             .into_any_element()
     }
+
+    /// 按状态里的 `newerAppVersion` / `outdatedDevices` 生成版本提示（最多两条）。
+    fn version_notices(
+        &self,
+        translator: &Translator,
+        status: &SyncStatusDto,
+        cx: &App,
+    ) -> Vec<AnyElement> {
+        let tokens = active_theme(cx).tokens().clone();
+        let mut notices = Vec::new();
+        if let Some(version) = status.newer_app_version.as_deref() {
+            notices.push(Self::version_notice(
+                &tokens,
+                t(translator, "syncVersionNewerTitle"),
+                t_with(translator, "syncVersionNewerDesc", &[("version", version)]),
+            ));
+        }
+        if !status.outdated_devices.is_empty() {
+            let devices = outdated_devices_text(
+                &status.outdated_devices,
+                translator.text("syncVersionUnknown"),
+            );
+            notices.push(Self::version_notice(
+                &tokens,
+                t(translator, "syncVersionOutdatedTitle"),
+                t_with(
+                    translator,
+                    "syncVersionOutdatedDesc",
+                    &[("devices", devices.as_str())],
+                ),
+            ));
+        }
+        notices
+    }
+}
+
+/// 版本偏低设备的列表文案：`名称 (版本)`，未上报版本的用 `unknown` 占位，逗号连接。
+fn outdated_devices_text(devices: &[SyncOutdatedDeviceDto], unknown: &str) -> String {
+    devices
+        .iter()
+        .map(|device| {
+            let version = device
+                .app_version
+                .as_deref()
+                .filter(|version| !version.is_empty())
+                .unwrap_or(unknown);
+            format!("{} ({version})", device.name)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl Render for SyncScopeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let translator = self.host.read(cx).translator().read(cx).clone();
         let tokens = active_theme(cx).tokens().clone();
-        let (disabled, pending_generation, pending_count) = {
+        let (disabled, pending_count, notices) = {
             let controller = &self.host.read(cx).controller;
             let status = controller.sync_status();
-            (
-                controller.is_stale(),
-                status.pending_generation.is_some(),
-                status.pending_count,
-            )
+            let notices = if status.enabled {
+                self.version_notices(&translator, status, cx)
+            } else {
+                Vec::new()
+            };
+            (controller.is_stale(), status.pending_count, notices)
         };
-        let banner = pending_generation.then(|| self.generation_banner(&translator, disabled, cx));
         let pending = (pending_count > 0)
             .then(|| self.pending_section(&translator, pending_count, disabled, cx));
         let history = self
@@ -593,12 +629,37 @@ impl Render for SyncScopeView {
             .gap(tokens.spacing.sm)
             .px(tokens.spacing.md)
             .py(tokens.spacing.sm)
-            .when_some(banner, |column, banner| column.child(banner))
+            .children(notices)
             .when_some(self.error.clone(), |column, error| {
                 column.child(ui::notice(NoticeTone::Danger, error, cx))
             })
             .child(summary)
             .when_some(pending, |column, pending| column.child(pending))
             .when_some(history, |column, history| column.child(history))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(name: &str, version: Option<&str>) -> SyncOutdatedDeviceDto {
+        SyncOutdatedDeviceDto {
+            name: name.to_owned(),
+            app_version: version.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn outdated_devices_join_with_version_or_unknown_label() {
+        let devices = [
+            device("办公室 PC", Some("0.8.1")),
+            device("Pixel 8", None),
+            device("iPad", Some("")),
+        ];
+        assert_eq!(
+            outdated_devices_text(&devices, "未知版本"),
+            "办公室 PC (0.8.1), Pixel 8 (未知版本), iPad (未知版本)"
+        );
     }
 }

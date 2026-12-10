@@ -376,6 +376,8 @@ pub struct AgentSnapshot {
     #[serde(default)]
     pub power: PowerStatusDto,
     #[serde(default)]
+    pub game_mode: crate::GameModeStatusDto,
+    #[serde(default)]
     pub update: crate::UpdateStatusDto,
     /// 云端推送状态（未登录时只保留本机上报开关与隐私字段，`overview` 为空）。
     #[serde(default)]
@@ -406,6 +408,7 @@ impl AgentSnapshot {
             link_discovered: self.link_discovered.clone(),
             shell: self.shell.clone(),
             power: self.power,
+            game_mode: self.game_mode,
             update: self.update.clone(),
             cloud_notify: self.cloud_notify.clone(),
             assistant: self.assistant.clone(),
@@ -548,6 +551,7 @@ pub enum AgentEvent {
     PendingCapturesChanged(Vec<PendingCaptureDto>),
     ShellChanged(ShellStatusDto),
     PowerChanged(PowerStatusDto),
+    GameModeChanged(crate::GameModeStatusDto),
     UpdateChanged(crate::UpdateStatusDto),
     /// 云端推送状态整体替换（`AgentSnapshot.cloud_notify`）。
     CloudNotifyChanged(crate::CloudNotifyStateDto),
@@ -818,6 +822,7 @@ pub fn apply_agent_event(snapshot: &mut AgentSnapshot, event: &AgentEvent) {
         }
         AgentEvent::ShellChanged(shell) => snapshot.shell.clone_from(shell),
         AgentEvent::PowerChanged(power) => snapshot.power = *power,
+        AgentEvent::GameModeChanged(game_mode) => snapshot.game_mode = *game_mode,
         AgentEvent::UpdateChanged(update) => snapshot.update.clone_from(update),
         AgentEvent::CloudNotifyChanged(state) => snapshot.cloud_notify.clone_from(state),
         AgentEvent::AssistantChanged(state) => snapshot.assistant.clone_from(state),

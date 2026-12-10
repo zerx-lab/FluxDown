@@ -85,7 +85,17 @@ export function pauseViews(views: readonly DownloadTaskView[]): Promise<boolean>
 }
 
 /** 继续（失败任务同为 resume，UI 上叫重试）。 */
-export function resumeViews(views: readonly DownloadTaskView[]): Promise<boolean> {
+export async function resumeViews(views: readonly DownloadTaskView[]): Promise<boolean> {
+  const postView = views.find((view) => view.source === 'local' && view.requestMethod !== '')
+  if (postView) {
+    const method = postView.requestMethod
+    const ok = await confirmDialog({
+      title: t('postReplayConfirmTitle', { method }),
+      description: t('postReplayConfirmDesc', { method }),
+      okLabel: t('postReplayConfirmAction'),
+    })
+    if (!ok) return false
+  }
   const plan = planTaskCommand(views, 'resume')
   const [only] = plan.localIds
   const local = plan.batch
@@ -521,12 +531,25 @@ export const resumeGroup = (groupId: string) => guarded(() => rpc.daemon.group.r
 
 /** 组内失败成员逐个恢复。 */
 export function retryFailedInGroup(views: readonly DownloadTaskView[], groupId: string): Promise<boolean> {
-  return resumeViews(views.filter((view) => view.source === 'local' && view.groupId === groupId && view.state === 'failed'))
+  return resumeViews(
+    views.filter(
+      (view) =>
+        view.source === 'local' &&
+        view.groupId === groupId &&
+        view.state === 'failed' &&
+        view.requestMethod === '',
+    ),
+  )
 }
 
-/** 全局失败重试仅接受当前本机失败任务；不影响筛选状态或远端任务。 */
+/** 全局失败重试仅接受当前本机失败任务；跳过非 GET（POST）任务，避免批量静默重放表单。 */
 export function retryFailedViews(views: readonly DownloadTaskView[]): Promise<boolean> {
-  return resumeViews(views.filter((view) => view.source === 'local' && view.state === 'failed'))
+  return resumeViews(
+    views.filter(
+      (view) =>
+        view.source === 'local' && view.state === 'failed' && view.requestMethod === '',
+    ),
+  )
 }
 
 export const deleteGroup = (groupId: string, deleteFiles: boolean) =>

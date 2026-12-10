@@ -186,6 +186,7 @@ fn sample_task_dto(id: &str) -> TaskDto {
         bt_first_last_pieces_first: false,
         bt_download_limit_bps: 0,
         bt_super_seeding: false,
+        request_method: String::new(),
     }
 }
 

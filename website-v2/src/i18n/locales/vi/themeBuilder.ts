@@ -201,6 +201,7 @@ export default {
       icon: "Biểu tượng",
       density: "Mật độ",
       components: "Thành phần",
+      translucency: "Translucency",
     },
     source: { label: "Nguồn giá trị", inherit: "Kế thừa", ref: "Tham chiếu", literal: "Giá trị" },
     inherited: (value: string) => `Đã kế thừa · ${value}`,

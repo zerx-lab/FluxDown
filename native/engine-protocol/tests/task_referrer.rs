@@ -47,6 +47,7 @@ fn task_dto_json_carries_referrer() -> Result<(), serde_json::Error> {
         source_bytes: SourceBytes::default(),
         properties: Default::default(),
         html_only: false,
+        request_method: String::new(),
     };
     let dto = fluxdown_engine_protocol::task_info_to_dto(info);
     assert_eq!(dto.referrer, "https://example.com/page");
@@ -110,6 +111,7 @@ fn task_dto_json_carries_persisted_source_bytes() -> Result<(), serde_json::Erro
         },
         properties: Default::default(),
         html_only: false,
+        request_method: String::new(),
     };
     let dto = fluxdown_engine_protocol::task_info_to_dto(info);
     assert_eq!(

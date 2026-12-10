@@ -232,8 +232,6 @@ const sync = {
   /** 把同步目录键设为本设备专属 / 恢复同步。 */
   setLocalOnly: (params: SyncLocalOnlyParams) =>
     call<SyncStatusDto>(METHOD.AGENT_SYNC_SET_LOCAL_ONLY, params),
-  /** 确认当前同步目录代次：新代次引入的项按目录默认值加入同步。 */
-  ackGeneration: () => call<SyncStatusDto>(METHOD.AGENT_SYNC_ACK_GENERATION),
   /** 同步范围树（组 → 项 → 成员），不含任何设置值。 */
   scope: () => call<SyncScopeDto>(METHOD.AGENT_SYNC_SCOPE),
   /** 集合的入站 / 删除策略（设备本地）。 */

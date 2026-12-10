@@ -1,7 +1,7 @@
 //! 入站局域网配对确认框：对端输入了本机配对码后，双方核对 SAS，本机确认或拒绝。
 //!
 //! 由 app 在收到 `AccountHostEvent::PairingRequested` 时于某个窗口弹出；请求被对端取消 /
-//! 过期 / 已被其他窗口处理（从快照消失）时自动关闭。必须明确选择：不响应 Esc 与点击遮罩。
+//! 过期 / 已被其他窗口处理（从快照消失）时自动关闭。Esc 等同于拒绝配对。
 
 use fluxdown_protocol::{LinkApproveParams, LinkPairingRequestDto, method};
 use fluxdown_ui_components::{BusyExt as _, ControlExt as _, field_error, field_hint};
@@ -72,12 +72,16 @@ fn open_now(host: &Entity<AccountHost>, session_id: &str, window: &mut Window, c
     let view = cx.new(|cx| PairingPrompt::new(host.clone(), request, window, cx));
     window.open_dialog(cx, move |dialog, _, cx| {
         let view = view.clone();
+        let reject = view.clone();
         dialog
             .title(fluxdown_ui_components::dialog_title(title.clone(), cx))
             .w(active_theme(cx).text_extent(480.))
             .close_button(false)
             .overlay_closable(false)
-            .keyboard(false)
+            .on_cancel(move |_, window, cx| {
+                reject.update(cx, |this, cx| this.respond(false, window, cx));
+                false // 由 finish 在请求处理完成后关闭，并显示下一个请求。
+            })
             .content(move |content, _, _| content.child(view.clone()))
     });
 }

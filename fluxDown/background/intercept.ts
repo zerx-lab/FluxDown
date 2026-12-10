@@ -35,6 +35,13 @@ import { linkCapture } from "./link-capture";
 import { sleep } from "./notify";
 import type { DispatchTarget } from "@/utils/download-dispatch";
 import { sawNetworkRequest } from "./request-cache";
+import { peekRequestRecord } from "./request-cache";
+import {
+  canUseBrowserHandoff,
+  isBrowserOnlyScheme,
+  isTrackedBrowserDownload,
+  trackBrowserDownload,
+} from "./browser-handoff";
 import { fallbackAfterSendFailure, sendToFluxDown } from "./sender";
 import { getCachedProfiles, getCachedSettings, peekCachedProfiles, peekCachedSettings } from "./settings-cache";
 import { loadServiceWorkerScopes, peekServiceWorkerScopes } from "./sw-scopes";
@@ -498,6 +505,25 @@ async function executeFallbackIntercept(
   itemInfo: DownloadItemInfo,
   originalUrl?: string,
 ) {
+  // 非 GET/HEAD（主要是表单 POST）：浏览器已拿到响应流，绝不 cancel 再重放（#1381）。
+  const nonGet = peekRequestRecord(url);
+  if (nonGet?.method) {
+    handledDownloads.set(downloadId, "released");
+    const settings = await getCachedSettings();
+    if (canUseBrowserHandoff(settings)) {
+      const cleanFilename = extractCleanFilename(itemInfo.filename, url, itemInfo.mime);
+      void trackBrowserDownload({
+        downloadId,
+        url,
+        filename: cleanFilename,
+        totalBytes: itemInfo.fileSize && itemInfo.fileSize > 0 ? itemInfo.fileSize : undefined,
+        mimeType: itemInfo.mime,
+        referrer,
+        requestMethod: nonGet.method,
+      });
+    }
+    return;
+  }
   // 标记为 fallback 已处理，阻止其他层重复拦截
   handledDownloads.set(downloadId, "fallback");
 
@@ -723,6 +749,23 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         return;
       }
 
+      const nonGet = peekRequestRecord(downloadUrl);
+      if (nonGet?.method) {
+        releaseToBrowser();
+        if (canUseBrowserHandoff(settings)) {
+          const cleanFilename = extractCleanFilename(itemInfo.filename, downloadUrl, itemInfo.mime);
+          void trackBrowserDownload({
+            downloadId: downloadItem.id,
+            url: downloadUrl,
+            filename: cleanFilename,
+            totalBytes: itemInfo.fileSize && itemInfo.fileSize > 0 ? itemInfo.fileSize : undefined,
+            mimeType: itemInfo.mime,
+            referrer,
+            requestMethod: nonGet.method,
+          });
+        }
+        return;
+      }
       console.log("[FluxDown] Intercepting download (onDeterminingFilename):", {
         url,
         downloadUrl,
@@ -743,10 +786,28 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     }
   };
 
-  // 本地 scheme（blob:/data:/filesystem: 等）引擎无法重放：直接放行，且不占用
-  // 文件名决定权，免得与其它下载扩展竞争。
+  // 本地 scheme（blob:/data:/filesystem: 等）引擎无法重放：不 cancel、不占用文件名决定权；
+  // 其中 blob:/data: 在本地桌面 NMH 模式下走浏览器代管归档，让 FluxDown 显示进度与完成通知。
   if (!isReplayableUrl(url) || !isReplayableUrl(downloadUrl)) {
     resolveFilename();
+    if (isBrowserOnlyScheme(url) || isBrowserOnlyScheme(downloadUrl)) {
+      const { itemInfo, referrer } = collectItemInfo();
+      const targetUrl = isBrowserOnlyScheme(downloadUrl) ? downloadUrl : url;
+      void (async () => {
+        await whenRestored();
+        const settings = await getCachedSettings();
+        if (!settings.enabled || hasActiveBypass(targetUrl) || !canUseBrowserHandoff(settings)) return;
+        const cleanFilename = extractCleanFilename(itemInfo.filename, targetUrl, itemInfo.mime);
+        await trackBrowserDownload({
+          downloadId: downloadItem.id,
+          url: targetUrl,
+          filename: cleanFilename,
+          totalBytes: itemInfo.fileSize && itemInfo.fileSize > 0 ? itemInfo.fileSize : undefined,
+          mimeType: itemInfo.mime,
+          referrer,
+        });
+      })();
+    }
     return;
   }
 
@@ -834,6 +895,24 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
 
     const { itemInfo, referrer } = collectItemInfo();
     if (shouldIntercept(itemInfo, cachedSettings, cachedProfiles)) {
+      const nonGet = peekRequestRecord(downloadUrl);
+      if (nonGet?.method) {
+        releaseToBrowser();
+        downloadItemCache.delete(downloadItem.id);
+        if (canUseBrowserHandoff(cachedSettings)) {
+          const cleanFilename = extractCleanFilename(itemInfo.filename, downloadUrl, itemInfo.mime);
+          void trackBrowserDownload({
+            downloadId: downloadItem.id,
+            url: downloadUrl,
+            filename: cleanFilename,
+            totalBytes: itemInfo.fileSize && itemInfo.fileSize > 0 ? itemInfo.fileSize : undefined,
+            mimeType: itemInfo.mime,
+            referrer,
+            requestMethod: nonGet.method,
+          });
+        }
+        return;
+      }
       console.log("[FluxDown] Intercepting download (sync settings):", {
         url,
         downloadUrl,
@@ -1054,6 +1133,14 @@ const onDownloadHeadersBlocking = (
     return undefined;
   }
 
+  // 非 GET/HEAD（主要是表单 POST）：浏览器已收到响应头，若 cancel 后重放会造成二次提交
+  // 消耗一次性/限次配额（#1381）。放行给浏览器接收响应流，随后的 onCreated 兜底层在本地
+  // 桌面模式下自动接管为浏览器代管归档。
+  if (peekRequestRecord(details.url)?.method) {
+    console.log("[FluxDown] Firefox blocking: non-GET download, leaving response stream to browser handoff:", details.url);
+    return undefined;
+  }
+
   // 命中：同步取消该请求（浏览器不创建下载项），异步发送到 FluxDown
   console.log("[FluxDown] Firefox blocking intercept (cancel at source):", {
     url: details.url,
@@ -1122,8 +1209,29 @@ const handleDownloadCreated = (downloadItem: Browser.downloads.DownloadItem): vo
     filename: downloadItem.filename,
   });
 
-  // 本地 scheme（blob:/data:/filesystem: 等）引擎无法重放，不缓存也不启动兜底
-  if (!isReplayableUrl(url)) return;
+  // 本地 scheme（blob:/data:/filesystem: 等）引擎无法重放：其中 blob:/data: 在本地桌面
+  // NMH 模式下走浏览器代管归档（Chrome 优先由 onDeterminingFilename 认领，Firefox 等在此接手）。
+  if (!isReplayableUrl(url)) {
+    if (isBrowserOnlyScheme(url)) {
+      void (async () => {
+        if (hasDeterminingFilename) await sleep(120);
+        if (isTrackedBrowserDownload(downloadId)) return;
+        await whenRestored();
+        const settings = await getCachedSettings();
+        if (!settings.enabled || hasActiveBypass(url) || !canUseBrowserHandoff(settings)) return;
+        const cleanFilename = extractCleanFilename(downloadItem.filename, url, downloadItem.mime);
+        await trackBrowserDownload({
+          downloadId,
+          url,
+          filename: cleanFilename,
+          totalBytes: downloadItem.fileSize > 0 ? downloadItem.fileSize : undefined,
+          mimeType: downloadItem.mime || undefined,
+          referrer: downloadItem.referrer || undefined,
+        });
+      })();
+    }
+    return;
+  }
 
   // 缓存 downloadItem 信息，onDeterminingFilename 会用到
   downloadItemCache.set(downloadId, downloadItem);

@@ -267,8 +267,8 @@ impl Fixture {
         let item = |id: &str, file: &str| GroupItemSpec {
             resolver_item: id.to_owned(),
             file_name: file.to_owned(),
-            rel_path: String::new(),
             size: 1,
+            ..Default::default()
         };
         self.engine
             .manager

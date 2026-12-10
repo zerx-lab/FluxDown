@@ -59,6 +59,19 @@ pub struct RemoteItem {
     pub file_name: Option<String>,
 }
 
+/// 交给云端离线下载的一条链接：除链接 / 文件名外，http(s) 来源还可带取源请求上下文
+/// （表单高级选项）与外部捕获事务（原请求由 agent 并入，一次性 / 限时鉴权的链接靠它接管）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfflineItem {
+    pub url: String,
+    /// 空 / `None` = 由云端按 URL 推断。
+    pub file_name: Option<String>,
+    /// 取源请求上下文；仅 http(s) 链接且表单有内容时才有。
+    pub request: Option<fluxdown_protocol::OfflineHttpRequestDto>,
+    /// 该链接对应的外部捕获事务 id；仅 http(s) 链接。事务交给离线下载结束，表单不再忽略它。
+    pub capture_id: Option<String>,
+}
+
 /// 下发到其他设备的提交内容：目标只接收链接 / 文件名 / 保存目录，Cookie、请求头、代理、
 /// 分段、队列等只对本机有意义的选项不随下发。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,6 +284,7 @@ impl NewDownloadSubmission {
                             DownloadsCommand::CaptureResolve(Box::new(CaptureResolveParams {
                                 transaction_id: capture.transaction_id,
                                 accepted: true,
+                                failed: false,
                                 disable_category_route,
                                 request: Some(capture.request),
                             }))
@@ -354,6 +368,7 @@ impl NewDownloadSubmission {
                     DownloadsCommand::CaptureResolve(Box::new(CaptureResolveParams {
                         transaction_id,
                         accepted: false,
+                        failed: false,
                         disable_category_route: true,
                         request: None,
                     }))
@@ -731,6 +746,7 @@ fn capture_rejection(command: &DownloadsCommand) -> Option<DownloadsCommand> {
             DownloadsCommand::CaptureResolve(Box::new(CaptureResolveParams {
                 transaction_id: params.transaction_id.clone(),
                 accepted: false,
+                failed: false,
                 disable_category_route: true,
                 request: None,
             })),

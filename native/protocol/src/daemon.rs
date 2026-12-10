@@ -2036,6 +2036,10 @@ pub struct TaskDto {
     /// 超级做种（`daemon.task.setSuperSeeding`）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub bt_super_seeding: bool,
+    /// 浏览器捕获的非 GET HTTP 方法（如 `"POST"`）；空串 = 普通 GET。
+    /// 前端据此在重试 / 恢复前提示用户可能重复提交表单。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_method: String,
 }
 
 // `TaskDto` 默认值字段不上线：二十万任务的全表传输里它们占了约三分之一字节。反序列化端
@@ -2060,6 +2064,68 @@ fn is_default_source_bytes(value: &crate::TaskSourceBytesDto) -> bool {
     *value == crate::TaskSourceBytesDto::default()
 }
 
+/// `daemon.task.browserStart` 参数：登记浏览器直接落盘的 POST / `blob:` / `data:` 下载。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonBrowserDownloadStartParams {
+    pub url: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub save_dir: String,
+    #[serde(default)]
+    pub queue_id: String,
+    #[serde(default)]
+    pub referrer: String,
+    #[serde(default)]
+    pub total_bytes: i64,
+    #[serde(default)]
+    pub request_method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_route: Option<crate::CategoryRouteDto>,
+}
+
+/// `daemon.task.browserProgress` 参数：镜像浏览器下载的实时字节数与速率。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonBrowserDownloadProgressParams {
+    pub task_id: String,
+    #[serde(default)]
+    pub downloaded_bytes: i64,
+    #[serde(default)]
+    pub total_bytes: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<i64>,
+}
+
+/// `daemon.task.browserProgress` 应答：`cancelled == true` 表示用户已在 FluxDown 侧取消，
+/// 扩展应立即取消对应的浏览器下载。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonBrowserDownloadProgressResult {
+    pub cancelled: bool,
+}
+
+/// `daemon.task.browserComplete` 参数：浏览器落盘完成后由 daemon 原子移入目标目录。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonBrowserDownloadCompleteParams {
+    pub task_id: String,
+    pub source_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+}
+
+/// `daemon.task.browserFail` 参数：浏览器下载失败或用户在浏览器侧取消。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonBrowserDownloadFailParams {
+    pub task_id: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub cancelled: bool,
+}
 /// 命名队列信息（`GET /api/v1/queues` 响应）。
 ///
 /// # Examples
@@ -2624,6 +2690,10 @@ pub struct ChangeTaskUrlParams {
     pub task_id: String,
     /// 新下载地址（http(s)/ftp，或待解封装的 `thunder://` 链接）。
     pub url: String,
+    /// 视频 + 音频轨对任务的新音频地址（与 `url` 同协议）。缺省 = 音轨地址不变；只对已有音轨的
+    /// 任务有效。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_url: Option<String>,
 }
 
 /// `daemon.task.setSegments` 参数：修改未完成任务的线程（分段）数，已下进度保留。
@@ -2911,14 +2981,22 @@ pub struct GroupDto {
 }
 
 /// [`CreateGroupRequest::items`] 的单个组成员条目（客户端在预览响应上
-/// 勾选后的清单条目/规格投影）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 勾选后的清单条目/规格投影，或调用方直接给出的成员直链）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct GroupItemRequest {
     /// 二段解析标识，按 `<itemId>` 或 `<itemId>@<variantId>` 拼接（见
-    /// [`PreviewItemDto::id`]/[`PreviewVariantDto::id`]）。
+    /// [`PreviewItemDto::id`]/[`PreviewVariantDto::id`]）。成员直链（`url` 非空）时留空。
+    #[serde(default)]
     pub resolver_item: String,
+    /// 成员直链：非空 = 直接下载该地址，不经插件二段解析；空 = 组来源地址 + `resolverItem`
+    /// 交插件解析。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    /// 只给本成员的额外请求头；与组级 `extraHeaders` 同名（不分大小写）时以本值为准。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra_headers: HashMap<String, String>,
     pub file_name: String,
     /// 相对组根目录的子路径（空 = 组根）。
     #[serde(default)]
@@ -3008,6 +3086,10 @@ pub struct CreateGroupRequest {
 pub struct CreateGroupResponse {
     pub group_id: String,
     pub task_id: String,
+    /// 建组时的成员任务 ID，与请求 `items` 同序；某条目落库失败时为空串。单条目不建组时为空
+    /// （见 `taskId`）。旧宿主不发送。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub task_ids: Vec<String>,
 }
 
 /// 前置预解析请求（`POST /api/v1/resolve/preview`）。只读、不建任务、
@@ -3051,6 +3133,66 @@ pub struct ResolvePreviewResponse {
     /// Root-level source metadata shared by all preview items.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_metadata: Option<ArchiveMetadataDto>,
+}
+
+/// `daemon.plugin.resolveSource` 的结果：按无人值守规则选插件（不询问、不写站点记录），把链接
+/// 解析成最终的单个来源，交给不在本机下载的场景（云端离线下载）。参数为
+/// [`ResolvePreviewRequest`]。
+///
+/// `matched = false` = 没有插件处理该链接，调用方按原链接继续；`error` 非空 = 插件解析失败；
+/// `unsupported` 非空 = 结果无法脱离本机使用（见 [`ResolveSourceUnsupported`]）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveSourceResponse {
+    pub matched: bool,
+    /// 处理该链接的插件 identity（未命中时为空）。
+    #[serde(default)]
+    pub plugin_id: String,
+    /// 最终下载地址（未命中或失败时为空）。
+    #[serde(default)]
+    pub url: String,
+    /// 视频 + 音频分轨来源的音频地址。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_url: Option<String>,
+    /// 插件给出的文件名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<i64>,
+    /// 取源须带的 Cookie / Referer / User-Agent 与附加请求头：请求参数与插件改写合并后的结果，
+    /// 全是凭据，不进日志。
+    #[serde(default)]
+    pub cookies: String,
+    #[serde(default)]
+    pub referrer: String,
+    #[serde(default)]
+    pub user_agent: String,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported: Option<ResolveSourceUnsupported>,
+    /// 插件解析失败的说明（成功时为空）。
+    #[serde(default)]
+    pub error: String,
+}
+
+/// 插件结果无法交给本机以外的下载方的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum ResolveSourceUnsupported {
+    /// 多文件清单（网盘文件夹等），需要逐项二段解析。
+    Manifest,
+    /// 一次性 / 防探测链接：换一台机器探测或重取即失效。
+    Ephemeral,
+    /// 插件改写了请求方法或请求体。
+    Request,
+    /// 结果仍是 HLS / DASH 分段清单。
+    Segmented,
+    /// 对端发送了本端不认识的原因。
+    #[serde(other)]
+    Unknown,
 }
 
 /// [`ResolvePreviewResponse::items`] 的单个清单条目。
@@ -3568,6 +3710,9 @@ pub struct RssSourceDto {
     pub seeded: bool,
     #[serde(default)]
     pub position: i32,
+    /// 只读：上次修改配置的 Unix 秒（0 = 未记录；抓取与排序不刷新）。
+    #[serde(default)]
+    pub updated_at: i64,
     /// 只读：未处理条目数（侧边栏 badge）。
     #[serde(default)]
     pub unread_count: i32,
@@ -3915,6 +4060,8 @@ pub enum WsServerMsg {
     RssItemsChanged {
         source_id: String,
         items: Vec<RssItemDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        added_count: Option<u64>,
         notify_titles: Vec<String>,
     },
     /// 新建订阅向导的 feed 验证结果。`error` 非空即验证失败——这是诊断
@@ -4674,4 +4821,18 @@ pub struct WebhookSimulateResponse {
     /// 按订阅规则投出去的端点数。0 = 没有端点订阅 `task.completed`，
     /// 前端该直说而不是干等投递记录。
     pub dispatched: i32,
+}
+
+/// `daemon.throttle.set` 参数：纯内存临时限速上限（不持久化、不触发云同步）。
+///
+/// 两个字段均为 `None` 时清除本连接施加的临时上限；任一字段为 `Some(v)` 且 `v > 0` 时，
+/// 生效限速取 `min(常规限速, v)`（常规限速为 0 表示不限，直接取 `v`）。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ThrottleOverrideParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_limit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_limit_bytes: Option<u64>,
 }

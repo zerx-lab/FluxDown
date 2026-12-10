@@ -709,6 +709,8 @@ export type CaptureSubmitResult =
 export interface CaptureResolveParams {
   transactionId: string;
   accepted: boolean;
+  /** 不确认时 `true` = 没能接管（记 `failed`，扩展按失败回退），缺省 = 用户拒绝。 */
+  failed?: boolean;
   /** 显式指定时，即使目录等于捕获表单的预填分类目录也禁止分类路由。 */
   disableCategoryRoute?: boolean;
   /** 确认时表单产出的建任务参数；省略 = 按捕获原请求建任务。 */

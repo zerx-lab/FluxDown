@@ -201,6 +201,7 @@ export default {
       icon: "아이콘",
       density: "밀도",
       components: "컴포넌트",
+      translucency: "Translucency",
     },
     source: { label: "값 소스", inherit: "상속", ref: "참조", literal: "값" },
     inherited: (value: string) => `상속됨 · ${value}`,

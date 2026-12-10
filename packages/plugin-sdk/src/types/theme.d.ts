@@ -115,7 +115,10 @@ export type ThemeTokenPath =
   | "components.checkbox.radius"
   | "components.tab.radius"
   | "components.menu.radius"
-  | "components.tooltip.radius";
+  | "components.tooltip.radius"
+  | "translucency.background"
+  | "translucency.chrome"
+  | "translucency.surface";
 
 /** A resolved token: `#rrggbbaa` for colors, a number for sizes / radii / weights, a string for fonts. */
 export type ThemeTokenValue = string | number;

@@ -652,6 +652,17 @@ fn browser_extension_action(entry: Option<&BrowserExtensionEntryDto>) -> Extensi
     }
 }
 
+fn browser_extension_install_variant(
+    action: ExtensionAction,
+    browser_installed: bool,
+) -> ButtonVariant {
+    if action == ExtensionAction::Install && browser_installed {
+        ButtonVariant::Primary
+    } else {
+        ButtonVariant::Secondary
+    }
+}
+
 fn browser_extension_row(
     ctx: &SectionContext,
     kind: BrowserKind,
@@ -694,11 +705,7 @@ fn browser_extension_row(
                     loading_button(
                         SharedString::from(format!("about-ext-install-{}", kind.as_str())),
                         install_label.clone(),
-                        if action == ExtensionAction::Install {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Secondary
-                        },
+                        browser_extension_install_variant(action, browser_installed),
                         installing,
                         cx,
                     )
@@ -867,9 +874,12 @@ fn link_item(
 mod tests {
     use fluxdown_protocol::browser_extension::{BrowserExtensionEntryDto, BrowserKind};
 
+    use fluxdown_ui_components::ButtonVariant;
+
     use super::{
-        ExtensionAction, RECOMMENDED_APPS, browser_extension_action, browser_extension_state,
-        localized_release_body, recommended_for, release_date, strip_version_heading,
+        ExtensionAction, RECOMMENDED_APPS, browser_extension_action,
+        browser_extension_install_variant, browser_extension_state, localized_release_body,
+        recommended_for, release_date, strip_version_heading,
     };
 
     #[test]
@@ -904,6 +914,26 @@ mod tests {
         assert_eq!(
             browser_extension_action(Some(&entry(Some("0.6.8"), true))),
             ExtensionAction::Installed
+        );
+    }
+
+    #[test]
+    fn browser_extension_install_variant_uses_primary_only_when_installable() {
+        assert_eq!(
+            browser_extension_install_variant(ExtensionAction::Install, true),
+            ButtonVariant::Primary
+        );
+        assert_eq!(
+            browser_extension_install_variant(ExtensionAction::Install, false),
+            ButtonVariant::Secondary
+        );
+        assert_eq!(
+            browser_extension_install_variant(ExtensionAction::Pending, true),
+            ButtonVariant::Secondary
+        );
+        assert_eq!(
+            browser_extension_install_variant(ExtensionAction::Installed, true),
+            ButtonVariant::Secondary
         );
     }
 

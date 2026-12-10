@@ -237,3 +237,79 @@ impl fluxdown_ui_assistant::AssistantPort for AgentAssistantPort {
         )
     }
 }
+
+/// 离线下载页的 `agent.offline.*` 调用：全部走统一的 agent 客户端。
+pub struct AgentOfflinePort {
+    client: Arc<AgentClient>,
+}
+
+impl AgentOfflinePort {
+    pub fn new(client: Arc<AgentClient>) -> Self {
+        Self { client }
+    }
+}
+
+impl fluxdown_ui_offline::OfflinePort for AgentOfflinePort {
+    fn quota(&self) -> fluxdown_ui_offline::PortFuture<fluxdown_protocol::OfflineQuotaDto> {
+        self.client
+            .call::<(), _>(fluxdown_protocol::method::AGENT_OFFLINE_QUOTA, None)
+    }
+
+    fn list(
+        &self,
+        params: fluxdown_protocol::OfflineListParams,
+    ) -> fluxdown_ui_offline::PortFuture<fluxdown_protocol::OfflineTaskPageDto> {
+        self.client
+            .call(fluxdown_protocol::method::AGENT_OFFLINE_LIST, Some(params))
+    }
+
+    fn create(
+        &self,
+        params: fluxdown_protocol::OfflineCreateParams,
+    ) -> fluxdown_ui_offline::PortFuture<fluxdown_protocol::OfflineCreateResultDto> {
+        self.client.call(
+            fluxdown_protocol::method::AGENT_OFFLINE_CREATE,
+            Some(params),
+        )
+    }
+
+    fn get(
+        &self,
+        task_id: String,
+    ) -> fluxdown_ui_offline::PortFuture<fluxdown_protocol::OfflineTaskDto> {
+        self.client.call(
+            fluxdown_protocol::method::AGENT_OFFLINE_GET,
+            Some(fluxdown_protocol::OfflineTaskIdParams { task_id }),
+        )
+    }
+
+    fn delete(&self, task_id: String) -> fluxdown_ui_offline::PortFuture<()> {
+        let future = self.client.call::<_, serde_json::Value>(
+            fluxdown_protocol::method::AGENT_OFFLINE_DELETE,
+            Some(fluxdown_protocol::OfflineTaskIdParams { task_id }),
+        );
+        Box::pin(async move { future.await.map(|_| ()) })
+    }
+
+    fn fetch(
+        &self,
+        params: fluxdown_protocol::OfflineFetchParams,
+    ) -> fluxdown_ui_offline::PortFuture<fluxdown_protocol::OfflineFetchResultDto> {
+        self.client
+            .call(fluxdown_protocol::method::AGENT_OFFLINE_FETCH, Some(params))
+    }
+
+    fn release_capture(&self, transaction_id: String) -> fluxdown_ui_offline::PortFuture<()> {
+        let future = self.client.call::<_, serde_json::Value>(
+            fluxdown_protocol::method::AGENT_CAPTURE_RESOLVE,
+            Some(fluxdown_protocol::CaptureResolveParams {
+                transaction_id,
+                accepted: false,
+                failed: true,
+                disable_category_route: true,
+                request: None,
+            }),
+        );
+        Box::pin(async move { future.await.map(|_| ()) })
+    }
+}

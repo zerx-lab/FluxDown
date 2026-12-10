@@ -64,8 +64,9 @@ pub fn member_id_matches(key: &str, id: &str) -> bool {
 
 /// 订阅 / 端点地址可能携带凭据（passkey、token、签名等）：判定为真时地址不上云，新设备补填。
 ///
-/// 满足任一即判定：有 userinfo；查询参数名命中凭据词；查询值或路径段是 ≥ 20 位字母数字混合
-/// 或 ≥ 16 位十六进制串。误判方向安全（目标端补填一次）。
+/// 满足任一即判定：有 userinfo；查询参数名按 `_` `-` `.` 拆开后有一段是凭据词，或以 `key` /
+/// `token` / `secret` / `pass` 结尾（`keyword`、`author`、`guid` 不算）；查询值或路径段是 ≥ 16 位
+/// 十六进制串或 ≥ 28 位字母数字混合串（24 位的 YouTube 频道 id 不算）。误判方向安全（目标端补填一次）。
 ///
 /// ```
 /// use fluxdown_protocol::sync_collections::url_may_carry_credentials;
@@ -74,10 +75,6 @@ pub fn member_id_matches(key: &str, id: &str) -> bool {
 /// ```
 #[must_use]
 pub fn url_may_carry_credentials(url: &str) -> bool {
-    const NAMES: &[&str] = &[
-        "passkey", "token", "key", "auth", "sign", "secret", "uid", "pass", "sid", "session",
-        "apikey",
-    ];
     let url = url.trim();
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let (before_fragment, _) = rest.split_once('#').unwrap_or((rest, ""));
@@ -98,20 +95,46 @@ pub fn url_may_carry_credentials(url: &str) -> bool {
     }
     query.split('&').any(|pair| {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let name = name.to_ascii_lowercase();
-        NAMES.iter().any(|needle| name.contains(needle))
-            || looks_like_secret(value.trim_end_matches('='))
+        credential_param(name) || looks_like_secret(value.trim_end_matches('='))
     })
 }
 
-/// ≥ 16 位十六进制串，或 ≥ 20 位同时含字母和数字的串（允许 `-` `_` 分隔，覆盖 UUID / base64url / JWT 片段）。
+/// 查询参数名是否像凭据：拆段后整段命中凭据词，或整名以凭据后缀结尾（`rsskey`、`authkey`、
+/// `access_token`、`torrent_pass`）。只含凭据词子串的普通参数（`keyword`、`author`、`guid`）不算。
+fn credential_param(name: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "passkey",
+        "token",
+        "key",
+        "auth",
+        "sign",
+        "signature",
+        "secret",
+        "uid",
+        "pass",
+        "password",
+        "sid",
+        "session",
+        "sessionid",
+        "apikey",
+        "authkey",
+    ];
+    const SUFFIXES: &[&str] = &["key", "token", "secret", "pass"];
+    let name = name.to_ascii_lowercase();
+    name.split(['_', '-', '.'])
+        .any(|segment| WORDS.contains(&segment))
+        || SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+}
+
+/// ≥ 16 位十六进制串，或 ≥ 28 位同时含字母和数字的串（允许 `-` `_` 分隔，覆盖 UUID / base64url / JWT
+/// 片段；常见的 24 位公开 id 如 YouTube 频道 id 不算）。
 fn looks_like_secret(text: &str) -> bool {
     let all_hex = text.bytes().all(|byte| byte.is_ascii_hexdigit());
     if text.len() >= 16 && all_hex {
         return true;
     }
     let compact = text.bytes().filter(|byte| *byte != b'-' && *byte != b'_');
-    text.len() >= 20
+    text.len() >= 28
         && text
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
@@ -143,11 +166,15 @@ mod tests {
             "https://u:p@feed.example/rss",
             "https://pt.example/torrentrss.php?rows=10&linktype=dl&passkey=x",
             "https://pt.example/rss/0123456789abcdef0123/feed",
-            "https://example.com/rss?x=a1b2c3d4e5f6g7h8i9j0k",
+            "https://example.com/rss?x=a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5",
             "https://example.com/rss?Token=1",
             "https://rss.plex.tv/550e8400-e29b-41d4-a716-446655440000",
             "https://example.com/rss?t=eyJhbGciOiJIUzI1NiJ9_abc-123xyz",
             "https://pt.example/0123456789abcdef0123.xml",
+            "https://pt.example/rss.php?rsskey=x",
+            "https://pt.example/rss.php?torrent_pass=x",
+            "https://api.example/feed?access_token=x",
+            "https://mikanani.me/RSS/MyBangumi?token=x",
         ] {
             assert!(url_may_carry_credentials(url), "{url}");
         }
@@ -155,6 +182,10 @@ mod tests {
             "https://example.com/feed.xml",
             "https://nyaa.si/?page=rss&q=one+piece&c=1_2",
             "https://example.com/rss?category=movies&page=2",
+            "https://www.youtube.com/feeds/videos.xml?channel_id=UCsBjURrPoezykLs9EqgamOA",
+            "https://rsshub.app/youtube/channel/UCsBjURrPoezykLs9EqgamOA",
+            "https://share.dmhy.org/topics/rss/rss.xml?keyword=%E8%91%AC%E9%80%81",
+            "https://example.com/rss?author=alice&guid=42",
             "",
         ] {
             assert!(!url_may_carry_credentials(url), "{url}");

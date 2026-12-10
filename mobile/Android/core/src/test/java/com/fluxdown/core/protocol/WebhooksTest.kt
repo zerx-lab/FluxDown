@@ -264,6 +264,40 @@ class WebhooksTest {
     }
 
     @Test
+    fun serverChanResolvesSendKeysAndRejectsMalformedMaxOrSc3Keys() {
+        assertEquals("https://12345.max.ft07.com/scx-12345-AbCdEf.send", WebhookTemplate.resolveServerChanUrl("  scx-12345-AbCdEf  "))
+        assertEquals("https://12345.push.ft07.com/send/sctp12345tAbCdEf.send", WebhookTemplate.resolveServerChanUrl("sctp12345tAbCdEf"))
+        assertEquals("https://sctapi.ftqq.com/SCT12345TAbCdEf.send", WebhookTemplate.resolveServerChanUrl("SCT12345TAbCdEf"))
+        // 前缀区分大小写：SCX- 走 Turbo。
+        assertEquals("https://sctapi.ftqq.com/SCX-12345-AbCdEf.send", WebhookTemplate.resolveServerChanUrl("SCX-12345-AbCdEf"))
+        // 误填进旧 Turbo 模板的 Max / SC3 密钥改投正确端点，并保留 query。
+        assertEquals(
+            "https://12345.max.ft07.com/scx-12345-AbCdEf.send?short=done",
+            WebhookTemplate.resolveServerChanUrl("https://sctapi.ftqq.com/scx-12345-AbCdEf.send?short=done"),
+        )
+        assertEquals("https://12345.push.ft07.com/send/sctp12345tAbCdEf.send", WebhookTemplate.resolveServerChanUrl("https://sctapi.ftqq.com/sctp12345tAbCdEf.send"))
+        // 自定义 / 反代地址原样保留。
+        assertEquals("https://proxy.example/sc/scx-1-a.send", WebhookTemplate.resolveServerChanUrl("https://proxy.example/sc/scx-1-a.send"))
+        for (bad in listOf(
+            "scx-0-abc", "scx-01-abc", "scx-abc-def", "scx-1-", "scx-1", "scx-123456789012345678901-abc",
+            "sctpabc", "sctp12345", "sctptAbCdEf",
+            "https://sctapi.ftqq.com/scx-0-abc.send", "https://12345.max.ft07.com/scx-1-.send", "https://12345.max.ft07.com/SCT1.send",
+        )) {
+            assertNull(bad, WebhookTemplate.resolveServerChanUrl(bad))
+            assertEquals(bad, WebhookTemplate.UrlError.Invalid, WebhookTemplate.urlError(bad, allowHttp = false, preset = "serverchan"))
+        }
+        // 只有 serverchan 预设接受裸 SendKey。
+        assertNull(WebhookTemplate.urlError("scx-12345-AbCdEf", allowHttp = false, preset = "serverchan"))
+        assertEquals(WebhookTemplate.UrlError.Invalid, WebhookTemplate.urlError("scx-12345-AbCdEf", allowHttp = false, preset = "custom"))
+        assertEquals(WebhookTemplate.UrlError.Invalid, WebhookTemplate.urlError("not a url", allowHttp = false, preset = "serverchan"))
+        assertEquals(WebhookTemplate.UrlError.WarnHttp, WebhookTemplate.urlError("http://proxy.lan/scx-1-a.send", allowHttp = false, preset = "serverchan"))
+
+        val preset = WebhookPreset("serverchan", "Server酱", "https://<uid>.max.ft07.com/<SendKey>.send", """{"title":"{event.title}"}""")
+        val text = WebhookTemplate.previewRequest("scx-12345-AbCdEf", null, signEnabled = false, template = "", preset = preset)
+        assertTrue(text.startsWith("POST https://12345.max.ft07.com/scx-12345-AbCdEf.send\n"))
+    }
+
+    @Test
     fun generatedSecretIsWhsecPlus32LowerHexAndDiffersEachTime() {
         val secret = WebhookTemplate.generateSecret()
         assertTrue(secret.length == 38 && secret.startsWith("whsec_"))

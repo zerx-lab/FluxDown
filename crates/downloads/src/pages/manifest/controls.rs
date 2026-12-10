@@ -1,7 +1,7 @@
 use fluxdown_ui_components::{
     BusyExt as _, ControlExt as _, FluxIcon, IconControlExt as _, field_hint,
 };
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     Anchor, App, ClickEvent, Context, Div, ParentElement, SharedString, Styled, Window, div,
     prelude::FluentBuilder as _,
@@ -255,7 +255,7 @@ impl ManifestView {
     pub(super) fn render_footer(&self, cx: &mut Context<Self>) -> Div {
         let theme = active_theme(cx);
         let tokens = theme.tokens().clone();
-        let chrome = theme.extended().colors.chrome;
+        let chrome = theme.pane(Pane::Chrome);
         let stroke = theme.extended().stroke.thin;
         let border = theme.extended().colors.hairline;
         let split_size = Size::Size(theme.density().control);

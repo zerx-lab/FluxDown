@@ -286,6 +286,14 @@ fn encode(call: &HostCall) -> Result<(&'static str, String), PluginError> {
             serde_json::json!({ "hook": event.hook_fn_name(), "payload": event }),
         ),
         HostCall::Timer { id } => ("timer", serde_json::json!({ "id": id })),
+        HostCall::ImageReady {
+            session,
+            id,
+            result,
+        } => (
+            "imageReady",
+            serde_json::json!({ "session": session, "id": id, "result": result }),
+        ),
         HostCall::Settings { json } => {
             let settings: serde_json::Value = serde_json::from_str(json)
                 .map_err(|e| PluginError::InvalidOutput(format!("设置 JSON 非法: {e}")))?;
@@ -435,6 +443,22 @@ fn inject_host_bridge(
     }
     {
         let ev = events.clone();
+        let pid = identity.to_owned();
+        let f = Function::new(
+            ctx.clone(),
+            move |session: String, id: u32, options_json: String| {
+                let result = serde_json::from_str(&options_json)
+                    .map_err(|error| {
+                        PluginError::InvalidOutput(format!("invalid image options: {error}"))
+                    })
+                    .and_then(|options| ev.image_load_background(&pid, session, id, options));
+                result.err().map(|error| plain_error(&error))
+            },
+        )?;
+        globals.set("__flux_image_load_background", f)?;
+    }
+    {
+        let ev = events.clone();
         let pid = identity.to_string();
         let dl = interrupt_ns.clone();
         let f = Function::new(
@@ -455,6 +479,14 @@ fn inject_host_bridge(
         )?
         .with_name("__flux_image_release")?;
         globals.set("__flux_image_release", f)?;
+    }
+    {
+        let ev = events.clone();
+        let pid = identity.to_owned();
+        let f = Function::new(ctx.clone(), move |session: String| {
+            ev.is_view_session_active(&pid, &session)
+        })?;
+        globals.set("__flux_view_is_active", f)?;
     }
     // __flux_view_refresh(session) -> ()
     {
@@ -854,6 +886,16 @@ const HOST_PRELUDE: &str = r#"
     locale: locale || '',
     images: Object.freeze({
       load: (options) => flux.images.load(Object.assign({}, options, { session })),
+      loadInBackground(options, callback) {
+        if (s.closing || !sessions.has(session)) throw new Error('view session is closed');
+        if (typeof callback !== 'function') throw new TypeError('image callback must be a function');
+        const callbacks = s.imageCallbacks ??= new Map();
+        if (callbacks.size >= 16) throw new Error('too many pending view images (max 16)');
+        const id = s.nextImageId = ((s.nextImageId || 0) + 1) >>> 0;
+        const error = __flux_image_load_background(session, id, JSON.stringify(options));
+        if (error) throw new Error(error);
+        callbacks.set(id, callback);
+      },
       release: (src) => flux.images.release({ session, src }),
     }),
     refresh() { __flux_view_refresh(session); },
@@ -961,6 +1003,16 @@ const HOST_PRELUDE: &str = r#"
       await t.fn();
       return null;
     },
+    async imageReady(a) {
+      const s = sessions.get(a.session);
+      const callbacks = s?.imageCallbacks;
+      const callback = callbacks?.get(a.id);
+      if (!callback) return null;
+      callbacks.delete(a.id);
+      if (s.closing || !__flux_view_is_active(a.session)) return null;
+      await callback(a.result.Ok ?? null, a.result.Err ?? null);
+      return null;
+    },
     async settings(a) {
       for (const key of Object.keys(flux.settings)) delete flux.settings[key];
       Object.assign(flux.settings, a.settings);
@@ -982,3 +1034,221 @@ const HOST_PRELUDE: &str = r#"
   };
 })();
 "#;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::collections::HashSet;
+
+    use serde_json::json;
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    const IDENTITY: &str = "tester@image-callbacks";
+    const IMAGE: &str = "flux-image:00000000-0000-0000-0000-000000000001";
+
+    struct ViewEvents {
+        sessions: Mutex<HashSet<String>>,
+        images: mpsc::UnboundedSender<(String, u32)>,
+    }
+
+    #[async_trait::async_trait]
+    impl HostEvents for ViewEvents {
+        fn request_render(&self, _session: &str) {}
+
+        fn toast(&self, _identity: &str, _level: &str, _text: &str) {}
+
+        fn close_view(&self, identity: &str, session: &str) -> Result<(), PluginError> {
+            assert_eq!(identity, IDENTITY);
+            assert!(self.sessions.lock().unwrap().remove(session));
+            Ok(())
+        }
+
+        fn is_view_session_active(&self, identity: &str, session: &str) -> bool {
+            identity == IDENTITY && self.sessions.lock().unwrap().contains(session)
+        }
+
+        async fn navigate(
+            &self,
+            _identity: &str,
+            _session: &str,
+            _target: serde_json::Value,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        fn timer(&self, _identity: &str, _id: u32, _delay: Duration) {}
+
+        fn timer_clear(&self, _identity: &str, _id: u32) {}
+
+        fn image_load_background(
+            &self,
+            identity: &str,
+            session: String,
+            id: u32,
+            _options: super::super::images::ImageLoadOptions,
+        ) -> Result<(), PluginError> {
+            assert_eq!(identity, IDENTITY);
+            self.images.send((session, id)).unwrap();
+            Ok(())
+        }
+    }
+
+    async fn assert_queued_image_is_skipped_after_close(close_in_event: bool) {
+        let (images, mut requests) = mpsc::unbounded_channel();
+        let events = Arc::new(ViewEvents {
+            sessions: Mutex::new(HashSet::from(["closed".to_owned(), "live".to_owned()])),
+            images,
+        });
+        let callbacks: Arc<dyn HostEvents> = events.clone();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let rt = AsyncRuntime::new().unwrap();
+        let ctx = AsyncContext::full(&rt).await.unwrap();
+        let budget = Arc::new(Budget::new());
+        let scope: StartScope = Arc::default();
+        ctx.with(|ctx| {
+            inject_host_bridge(
+                &ctx,
+                IDENTITY,
+                &callbacks,
+                None,
+                &budget.deadline_ns,
+                scope.clone(),
+            )?;
+            let entered = entered.clone();
+            let release = release.clone();
+            let pause = Function::new(
+                ctx.clone(),
+                Async(move || {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                }),
+            )?;
+            ctx.globals().set("__test_pause", pause)?;
+            ctx.eval::<(), _>("globalThis.flux = { settings: {} };")?;
+            ctx.eval::<(), _>(HOST_PRELUDE)?;
+            ctx.eval::<(), _>(
+                r#"
+const delivered = [];
+flux.ui.view("cover", {
+  init(ctx) {
+    ctx.images.loadInBackground({ url: "https://covers.example/image.png" }, (src, error) => {
+      delivered.push({ session: ctx.session, src, error });
+    });
+    return {};
+  },
+  render: () => flux.ui.h("text", { text: "cover" }),
+  async event(state, event, ctx) {
+    await __test_pause();
+    if (event.type === "close") ctx.close();
+  },
+});
+flux.rpc.handle("delivered", () => delivered);
+"#,
+            )?;
+            Ok::<(), rquickjs::Error>(())
+        })
+        .await
+        .unwrap();
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let host = QuickJsHost { tx, shutdown };
+        let actor = tokio::spawn(actor_main(rt, ctx, budget, scope, rx, shutdown_rx));
+        host.call(HostCall::ViewOpen {
+            session: "closed".to_owned(),
+            view: "cover".to_owned(),
+            props: json!({}),
+            task_id: None,
+            locale: "en".to_owned(),
+        })
+        .await
+        .unwrap();
+        let (session, id) = requests.recv().await.unwrap();
+        let event = host.call(HostCall::ViewEvent {
+            session: session.clone(),
+            event: json!({ "type": if close_in_event { "close" } else { "wait" } }),
+        });
+        entered.notified().await;
+        // call() enqueues synchronously: completion precedes ViewClose, while
+        // the current view event is still suspended.
+        let image = host.call(HostCall::ImageReady {
+            session: session.clone(),
+            id,
+            result: Ok(IMAGE.to_owned()),
+        });
+        if !close_in_event {
+            events.sessions.lock().unwrap().remove(&session);
+        }
+        let closed = host.call(HostCall::ViewClose { session });
+        release.notify_one();
+        event.await.unwrap();
+        image.await.unwrap();
+        closed.await.unwrap();
+
+        // A different live session must still receive its callback.
+        host.call(HostCall::ViewOpen {
+            session: "live".to_owned(),
+            view: "cover".to_owned(),
+            props: json!({}),
+            task_id: None,
+            locale: "en".to_owned(),
+        })
+        .await
+        .unwrap();
+        let (session, id) = requests.recv().await.unwrap();
+        host.call(HostCall::ImageReady {
+            session,
+            id,
+            result: Ok(IMAGE.to_owned()),
+        })
+        .await
+        .unwrap();
+        // This RPC is a FIFO barrier, not a timeout-based absence check.
+        let delivered = host
+            .call(HostCall::Invoke {
+                name: "delivered".to_owned(),
+                args: json!({}),
+                page_url: None,
+            })
+            .await
+            .unwrap();
+        host.dispose();
+        actor.await.unwrap();
+        match delivered {
+            HostReply::Value { value, .. } => {
+                assert_eq!(
+                    value,
+                    json!([{ "session": "live", "src": IMAGE, "error": null }])
+                );
+            }
+            other => panic!("expected callback results, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_background_image_is_skipped_after_ctx_close() {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            assert_queued_image_is_skipped_after_close(true),
+        )
+        .await
+        .expect("internal close completes");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_background_image_is_skipped_after_client_close() {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            assert_queued_image_is_skipped_after_close(false),
+        )
+        .await
+        .expect("client close completes");
+    }
+}

@@ -327,6 +327,12 @@ export interface AiIssue {
   updatedAt: string;
 }
 
+/** `GET /api/account/ai/issues`：本人问题单，最新在前。 */
+export interface AiIssuePage {
+  total: number;
+  items: AiIssue[];
+}
+
 /** `GET /api/account/ai/sessions/{id}`。 */
 export interface AiSessionDetail {
   session: AiSession;

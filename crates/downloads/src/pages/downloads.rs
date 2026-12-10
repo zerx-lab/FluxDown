@@ -155,6 +155,10 @@ pub struct DownloadHostActions {
     pub shutdown_status: Option<crate::model::shutdown::SharedShutdownStatus>,
     /// 状态栏发起关机请求的端口。
     pub shutdown: Option<crate::model::shutdown::ShutdownPort>,
+    /// 游戏模式的只读状态投影（`None` = 非桌面宿主或未装配）。
+    pub game_mode_status: Option<crate::model::game_mode::SharedGameModeStatus>,
+    /// 状态栏发起游戏模式手动切换的端口。
+    pub game_mode: Option<crate::model::game_mode::GameModePort>,
     /// 单任务交互式开始回调（批量操作不回调）。
     pub on_user_started: Option<UserStartHook>,
     /// 点击插件任务右键命令：`(插件 identity, 命令 id, 任务 id 列表)`。
@@ -1802,23 +1806,6 @@ impl DownloadView {
         });
     }
 
-    /// 将当前选中的本地任务批量移动到目标队列（右键菜单「移动到队列」）。
-    pub(crate) fn move_selected_to_queue(&mut self, queue_id: String, cx: &mut Context<Self>) {
-        let commands: Vec<DownloadsCommand> = self
-            .table_state
-            .read(cx)
-            .delegate()
-            .selected_keys()
-            .into_iter()
-            .filter(RowKey::is_local)
-            .map(|key| DownloadsCommand::MoveToQueue {
-                task_id: key.task_id().to_owned(),
-                queue_id: queue_id.clone(),
-            })
-            .collect();
-        self.execute_commands(commands, cx);
-    }
-
     pub(crate) fn group_pause_all(&mut self, group_id: String, cx: &mut Context<Self>) {
         self.execute_commands(vec![DownloadsCommand::GroupPause { group_id }], cx);
     }
@@ -1834,7 +1821,11 @@ impl DownloadView {
             .store()
             .local()
             .iter()
-            .filter(|task| task.group_id == group_id && task.state == TaskState::Failed)
+            .filter(|task| {
+                task.group_id == group_id
+                    && task.state == TaskState::Failed
+                    && task.request_method.is_empty()
+            })
             .map(|task| DownloadsCommand::Resume {
                 task_id: task.key.task_id().to_owned(),
             })
@@ -2590,7 +2581,7 @@ impl DownloadView {
     }
 
     pub(crate) fn render_main(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let surface = fluxdown_ui_theme::active_theme(cx).tokens().colors.surface;
+        let surface = fluxdown_ui_theme::active_theme(cx).pane(fluxdown_ui_theme::Pane::Surface);
         let prefs = self.table_state.read(cx).delegate().prefs().clone();
         let error_strip = self
             .last_error
@@ -2670,6 +2661,7 @@ impl DownloadView {
         let showing_group = group_overview.is_some();
         let theme = fluxdown_ui_theme::active_theme(cx);
         let tokens = theme.tokens().clone();
+        let detail_bg = theme.nested_pane(fluxdown_ui_theme::Pane::Surface);
         let icon_size = theme.extended().icon.md;
         let hairline = theme.extended().colors.hairline;
         let stroke = theme.extended().stroke.thin;
@@ -2727,7 +2719,7 @@ impl DownloadView {
             .size_full()
             .min_h_0()
             .min_w_0()
-            .bg(tokens.colors.surface)
+            .bg(detail_bg)
             .child(
                 h_flex()
                     // 面板头：`density.toolbarButton` 的图标按钮上下各留 spacing.xxs。

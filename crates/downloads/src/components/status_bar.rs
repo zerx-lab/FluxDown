@@ -13,7 +13,9 @@ use std::{collections::BTreeMap, rc::Rc, time::Duration};
 type NumberConfirm = Rc<dyn Fn(i64, &mut App)>;
 
 use super::power_prompt;
-use fluxdown_protocol::{ApplicationErrorCode, PowerAction, PowerLowSpeedCondition};
+use fluxdown_protocol::{
+    ApplicationErrorCode, GameModeReason, GameModeStatusDto, PowerAction, PowerLowSpeedCondition,
+};
 use fluxdown_ui_components::{
     ControlExt as _, DialogIntent, FluxIcon, dialog_footer, dialog_title, field_hint, form,
     form_field, tabular_numbers, toolbar_action_button, tooltip_view,
@@ -555,7 +557,31 @@ impl DownloadView {
             .parse::<i64>()
             .unwrap_or(0);
         let off_label = SharedString::from(translator.text("statusSpeedLimitOff").to_owned());
-        let trigger_label = if value <= 0 {
+        let game_mode = (config_key == "speed_limit_bytes")
+            .then(|| self.host.game_mode_status.as_ref().map(|s| s.get()))
+            .flatten()
+            .unwrap_or_default();
+        let game_mode_active = game_mode.active;
+        let effective_limit_bytes = if game_mode_active {
+            effective_game_mode_limit(
+                value.max(0) as u64,
+                game_mode.effective_download_limit_bytes,
+            )
+        } else {
+            value.max(0) as u64
+        };
+        let game_mode_title = SharedString::from(translator.text("gameMode").to_owned());
+        let trigger_label = if game_mode_active {
+            if effective_limit_bytes > 0 {
+                SharedString::from(format!(
+                    "{} · {}/s",
+                    game_mode_title,
+                    format_bytes(effective_limit_bytes)
+                ))
+            } else {
+                game_mode_title.clone()
+            }
+        } else if value <= 0 {
             off_label.clone()
         } else {
             SharedString::from(format!("{}/s", format_bytes(value as u64)))
@@ -588,14 +614,30 @@ impl DownloadView {
             cancel_label: SharedString::from(translator.text("cancel").to_owned()),
             confirm_label: SharedString::from(translator.text("confirm").to_owned()),
         };
-        let tooltip = if placement.compact {
+        let tooltip = if game_mode_active {
+            game_mode_active_tooltip(translator, game_mode, effective_limit_bytes, &off_label)
+        } else if placement.compact {
             compact_tooltip(&title, &trigger_label)
         } else {
             title.clone()
         };
 
-        // 限速生效时触发器用强调色文字，一眼可见当前被限速；未限速保持中性。
-        let limited_color = (value > 0).then(|| active_theme(cx).extended().colors.accent_text);
+        let game_mode_port = (config_key == "speed_limit_bytes" && game_mode.available)
+            .then(|| self.host.game_mode.clone())
+            .flatten();
+        let gm_enable_label = SharedString::from(translator.text("gameModeEnableNow").to_owned());
+        let gm_disable_label = SharedString::from(translator.text("gameModeDisableNow").to_owned());
+        let gm_resume_auto_label =
+            SharedString::from(translator.text("gameModeResumeAuto").to_owned());
+        let gm_auto_enabled = self
+            .controller
+            .preference("desktop.game_mode.enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+
+        // 限速生效或游戏模式激活时触发器用强调色文字，一眼可见当前被限速；未限速保持中性。
+        let limited_color =
+            (value > 0 || game_mode_active).then(|| active_theme(cx).extended().colors.accent_text);
 
         status_button(element_id, cx)
             .child(status_button_content(
@@ -605,8 +647,33 @@ impl DownloadView {
                 cx,
             ))
             .tooltip(tooltip)
-            .dropdown_menu_with_anchor(placement.menu_anchor, move |menu, _, _| {
-                let mut menu = menu.item(
+            .dropdown_menu_with_anchor(placement.menu_anchor, move |mut menu, _, _| {
+                if let Some(port) = game_mode_port.clone() {
+                    let toggle_label = if game_mode_active {
+                        gm_disable_label.clone()
+                    } else {
+                        gm_enable_label.clone()
+                    };
+                    let target_active = !game_mode_active;
+                    menu = menu.item(
+                        PopupMenuItem::new(toggle_label)
+                            .checked(game_mode_active)
+                            .on_click({
+                                let port = port.clone();
+                                move |_, _, cx| port(Some(target_active), cx)
+                            }),
+                    );
+                    if gm_auto_enabled
+                        && (game_mode.reason == GameModeReason::Manual || !game_mode_active)
+                    {
+                        menu = menu.item(
+                            PopupMenuItem::new(gm_resume_auto_label.clone())
+                                .on_click(move |_, _, cx| port(None, cx)),
+                        );
+                    }
+                    menu = menu.separator();
+                }
+                menu = menu.item(
                     PopupMenuItem::new(off_label.clone())
                         .checked(value <= 0)
                         .on_click({
@@ -986,6 +1053,47 @@ impl DownloadView {
                 readout_cell(FluxIcon::HardDrive, text, cx)
             }),
         }
+    }
+}
+
+/// 计算常规限速与游戏模式临时限速叠加后的实际生效限速（取更严格者，0 = 不限）。
+fn effective_game_mode_limit(base: u64, game_mode_limit: u64) -> u64 {
+    match (base, game_mode_limit) {
+        (0, cap) => cap,
+        (b, 0) => b,
+        (b, cap) => b.min(cap),
+    }
+}
+
+fn game_mode_active_tooltip(
+    translator: &fluxdown_ui_i18n::Translator,
+    status: GameModeStatusDto,
+    effective_limit_bytes: u64,
+    off_label: &str,
+) -> SharedString {
+    let limit = if effective_limit_bytes > 0 {
+        format!("{}/s", format_bytes(effective_limit_bytes))
+    } else {
+        off_label.to_owned()
+    };
+    match status.reason {
+        GameModeReason::AutoCpu => {
+            let cpu = status.current_cpu_percent.unwrap_or(0).to_string();
+            SharedString::from(translator.text_with(
+                "gameModeStatusActiveAutoCpu",
+                &[("cpu", &cpu), ("limit", &limit)],
+            ))
+        }
+        GameModeReason::AutoMemory => {
+            let memory = status.current_memory_percent.unwrap_or(0).to_string();
+            SharedString::from(translator.text_with(
+                "gameModeStatusActiveAutoMemory",
+                &[("memory", &memory), ("limit", &limit)],
+            ))
+        }
+        GameModeReason::Manual | GameModeReason::Inactive => SharedString::from(
+            translator.text_with("gameModeStatusActiveManual", &[("limit", &limit)]),
+        ),
     }
 }
 

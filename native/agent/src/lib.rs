@@ -28,6 +28,7 @@ pub mod embedded;
 pub mod event_hub;
 mod event_pump;
 mod failure_notice;
+pub mod game_mode;
 pub mod gateway;
 #[cfg(feature = "desktop")]
 mod hotkey;
@@ -38,6 +39,7 @@ pub mod log_export;
 pub mod logging;
 pub mod nmh;
 pub mod notification;
+mod offline;
 mod open_association;
 pub mod permission;
 pub mod platform;

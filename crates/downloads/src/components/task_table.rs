@@ -1,3 +1,4 @@
+use gpui_component::WindowExt as _;
 use std::collections::BTreeMap;
 use std::{
     cell::{Cell, Ref, RefCell},
@@ -13,7 +14,7 @@ use fluxdown_ui_components::{
     CheckState, FluxIcon, check_mark, tabular_numbers, tooltip_view, truncated_text,
 };
 use fluxdown_ui_icon_pack::FileKind;
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Div, Edges, Entity, FocusHandle,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, Modifiers, MouseButton, MouseDownEvent,
@@ -61,11 +62,19 @@ use crate::{
 mod groups;
 use groups::GroupRow;
 
+#[path = "task_table_grouped_body.rs"]
+mod grouped_body;
+#[path = "task_table_grouped_header.rs"]
+mod grouped_header;
+
 #[path = "task_table_directories.rs"]
 mod directories;
 
 #[path = "task_table_dissolve.rs"]
 mod dissolve;
+#[cfg(test)]
+#[path = "task_table_narrow_test.rs"]
+mod narrow_tests;
 pub(crate) use dissolve::install_delete_dissolve;
 
 /// 固定左侧选择列的最小宽（含表格左侧留白）：平时显示文件类型图标，行悬停 / 已选中 /
@@ -625,54 +634,20 @@ pub(crate) enum MenuEntry {
     Resume,
     Pause,
     IgnorePluginRetry,
-    Boost,
-    CancelBoost,
     OpenFile,
     OpenFolder,
-    /// 把产物以文件写入系统剪贴板（条件同 [`MenuEntry::OpenFile`]，可多选）。
-    CopyFile,
-    Rename,
-    /// 更换下载链接（单选；条件见 [`TaskMenuFacts::can_change_url`]）。
-    ChangeUrl,
-    /// 修改线程数（单选；条件见 [`TaskMenuFacts::can_change_segments`]）。
     /// Edit all supported properties of a single local task.
     EditTask,
-    /// 完整性校验（单选；条件见 [`TaskMenuFacts::can_verify_integrity`]）。
-    VerifyIntegrity,
-    /// 最稀有优先（本地未完成 BT；可多选。选中态见 [`piece_picking_order`]）。
-    RarestFirst,
-    /// 按顺序下载（条件同 [`MenuEntry::RarestFirst`]；与最稀有优先互斥）。
-    SequentialDownload,
-    /// 先下载首尾文件块（条件同 [`MenuEntry::RarestFirst`]；可与任一顺序组合）。
-    FirstLastPiecesFirst,
-    /// 强制重新校验（条件见 [`force_recheck_visible`]；可多选）。
-    ForceRecheck,
-    /// 移动任务数据到新目录（单选；条件见 [`move_storage_visible`]）。
-    MoveStorage,
-    /// 任务级 BT 限速对话框（单选；条件见 [`task_limits_visible`]）。
-    TaskSpeedLimits,
-    /// Add a BEP 19 source (single local BitTorrent task).
-    AddWebSeed,
-    /// 超级做种勾选（可多选；条件见 [`super_seeding_visible`]）。
-    SuperSeeding,
+    Redownload,
+    CopyUrl,
     /// 复制磁力链接（单选；条件见 [`TaskMenuFacts::can_share_torrent`]）。
     CopyMagnet,
     /// 导出 .torrent 文件（单选；条件同 [`MenuEntry::CopyMagnet`]）。
     ExportTorrent,
-    Redownload,
-    CopyUrl,
-    MoveToQueue,
-    /// 以当前选区进入显式多选模式（行首复选框常显、表头换选择条）。
-    Select,
     SelectAll,
     Separator,
     Delete,
     DeleteWithFiles,
-    /// 清理无效任务（所选中有失败 / 文件已丢失的任务即显示）。
-    CleanStale,
-    /// 清理暂停或失败任务（所选中有本机暂停 / 失败任务即显示）。
-    CleanUnfinished,
-    ClearTaskFile,
     /// 在主窗口停靠详情面板中查看（独立窗口经面板头部「在独立窗口打开」）。
     ShowDetail,
     /// 插件贡献的命令（下标对应 [`DownloadView`] 上的插件命令列表）。
@@ -695,19 +670,11 @@ pub(crate) fn context_menu_items(selection: &[TaskMenuFacts]) -> Vec<MenuEntry> 
     if selection.iter().any(pause_applies) {
         items.push(MenuEntry::Pause);
     }
-    if let [only] = selection {
-        if only.state == TaskState::Failed && only.is_plugin_retry_error {
-            items.push(MenuEntry::IgnorePluginRetry);
-        }
-        if only.is_local {
-            // 已完成 / 失败的任务不会处于 Boost；残留标记也只显示「优先下载」，点击给出提示。
-            let ended = matches!(only.state, TaskState::Completed | TaskState::Failed);
-            items.push(if only.boosted && !ended {
-                MenuEntry::CancelBoost
-            } else {
-                MenuEntry::Boost
-            });
-        }
+    if let [only] = selection
+        && only.state == TaskState::Failed
+        && only.is_plugin_retry_error
+    {
+        items.push(MenuEntry::IgnorePluginRetry);
     }
     if selection.iter().all(TaskMenuFacts::has_product_on_disk) {
         items.push(MenuEntry::OpenFile);
@@ -715,45 +682,10 @@ pub(crate) fn context_menu_items(selection: &[TaskMenuFacts]) -> Vec<MenuEntry> 
     if selection.iter().all(|task| task.is_local) {
         items.push(MenuEntry::OpenFolder);
     }
-    // 产物都在磁盘上才能整体放进剪贴板（agent 遇到任一缺失即整体拒绝）。
-    if selection.iter().all(TaskMenuFacts::has_product_on_disk) {
-        items.push(MenuEntry::CopyFile);
-    }
     if let [only] = selection
-        && only.can_rename()
+        && only.is_local
     {
-        items.push(MenuEntry::Rename);
-    }
-    if let [only] = selection {
-        if only.can_change_url() {
-            items.push(MenuEntry::ChangeUrl);
-        }
-        if only.is_local {
-            items.push(MenuEntry::EditTask);
-        }
-        if only.can_verify_integrity() {
-            items.push(MenuEntry::VerifyIntegrity);
-        }
-    }
-    if piece_picking_visible(selection) {
-        items.push(MenuEntry::RarestFirst);
-        items.push(MenuEntry::SequentialDownload);
-        items.push(MenuEntry::FirstLastPiecesFirst);
-    }
-    if force_recheck_visible(selection) {
-        items.push(MenuEntry::ForceRecheck);
-    }
-    if move_storage_visible(selection) {
-        items.push(MenuEntry::MoveStorage);
-    }
-    if task_limits_visible(selection) {
-        items.push(MenuEntry::TaskSpeedLimits);
-    }
-    if single_local_bt(selection) {
-        items.push(MenuEntry::AddWebSeed);
-    }
-    if super_seeding_visible(selection) {
-        items.push(MenuEntry::SuperSeeding);
+        items.push(MenuEntry::EditTask);
     }
     if selection.iter().all(|task| {
         task.is_local
@@ -771,31 +703,10 @@ pub(crate) fn context_menu_items(selection: &[TaskMenuFacts]) -> Vec<MenuEntry> 
         items.push(MenuEntry::CopyMagnet);
         items.push(MenuEntry::ExportTorrent);
     }
-    if selection.iter().all(|task| task.is_local) {
-        items.push(MenuEntry::MoveToQueue);
-    }
     items.push(MenuEntry::Separator);
     if selection.iter().any(|task| task.controllable) {
         items.push(MenuEntry::Delete);
         items.push(MenuEntry::DeleteWithFiles);
-    }
-    // 与 `TaskCleanup::matches` 同判定；确认时按完整行再复核。
-    if selection
-        .iter()
-        .any(|task| task.state == TaskState::Failed || (task.is_local && task.file_missing))
-    {
-        items.push(MenuEntry::CleanStale);
-    }
-    if selection
-        .iter()
-        .any(|task| task.is_local && matches!(task.state, TaskState::Paused | TaskState::Failed))
-    {
-        items.push(MenuEntry::CleanUnfinished);
-    }
-    if let [only] = selection
-        && only.can_clear_task_file()
-    {
-        items.push(MenuEntry::ClearTaskFile);
     }
     if selection.iter().any(|task| task.is_local) {
         items.push(MenuEntry::ShowDetail);
@@ -837,18 +748,15 @@ pub(crate) fn pause_targets_only_seeds(selection: &[TaskMenuFacts]) -> bool {
     targets.peek().is_some() && targets.all(|task| task.is_seeding)
 }
 
-/// 右键菜单完整条目：未处于显式多选模式时，在删除组前插入「选择 / 全选」作为
-/// 多选模式的鼠标入口（已在多选模式时表头选择条与复选框已可见，不再重复）。
+/// 右键菜单完整条目：在删除组前插入「全选」与插件贡献的任务命令（如有）。
 pub(crate) fn task_menu_entries(
     selection: &[TaskMenuFacts],
-    in_multi_select: bool,
     plugin_commands: usize,
 ) -> Vec<MenuEntry> {
     let mut items = context_menu_items(selection);
     if items.is_empty() {
         return items;
     }
-    // 插件命令自成一组，位于多选分组与删除分组之间。
     if plugin_commands > 0 {
         let at = separator_index(&items);
         let count = u16::try_from(plugin_commands).unwrap_or(u16::MAX);
@@ -857,18 +765,8 @@ pub(crate) fn task_menu_entries(
             std::iter::once(MenuEntry::Separator).chain((0..count).map(MenuEntry::Plugin)),
         );
     }
-    if in_multi_select {
-        return items;
-    }
     let at = separator_index(&items);
-    items.splice(
-        at..at,
-        [
-            MenuEntry::Separator,
-            MenuEntry::Select,
-            MenuEntry::SelectAll,
-        ],
-    );
+    items.splice(at..at, [MenuEntry::Separator, MenuEntry::SelectAll]);
     items
 }
 
@@ -885,31 +783,6 @@ pub(crate) fn piece_picking_visible(selection: &[TaskMenuFacts]) -> bool {
         && selection
             .iter()
             .all(|task| task.is_local && task.is_bt && task.state != TaskState::Completed)
-}
-
-/// 选片顺序：全体一致才点亮对应单选；混合或不可见选区为 [`PiecePickingOrder::Mixed`]。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PiecePickingOrder {
-    /// 全体 `bt_sequential == false`（缺省：最稀有优先）。
-    Rarest,
-    /// 全体 `bt_sequential == true`。
-    Sequential,
-    /// 选区有的开、有的关，或选区不满足显示条件（两个单选都不选）。
-    Mixed,
-}
-
-/// 选区的下载顺序。空选区与不可见选区视为混合（不下发、不点亮）。
-pub(crate) fn piece_picking_order(selection: &[TaskMenuFacts]) -> PiecePickingOrder {
-    if !piece_picking_visible(selection) {
-        return PiecePickingOrder::Mixed;
-    }
-    if selection.iter().all(|task| task.bt_sequential) {
-        PiecePickingOrder::Sequential
-    } else if selection.iter().all(|task| !task.bt_sequential) {
-        PiecePickingOrder::Rarest
-    } else {
-        PiecePickingOrder::Mixed
-    }
 }
 
 /// 把顺序设为 `sequential` 时需要下发的任务下标。已是该状态的跳过；
@@ -1042,9 +915,21 @@ fn group_menu_item_windowed(
     })
 }
 
+struct GroupedList {
+    state: gpui::ListState,
+    metrics: Option<(GroupedRowHeights, f32)>,
+    /// List width the rows last got a height hint at (written after the list's prepaint).
+    /// The list forgets every hint when it lays out at a new width, its first layout
+    /// included; without them the scrollbar counts only rows already laid out.
+    hinted_width: Rc<Cell<Option<Pixels>>>,
+    resize: Option<grouped_header::ResizePreview>,
+    horizontal: gpui::ScrollHandle,
+}
+
 pub(crate) struct DownloadTableDelegate {
     pub(crate) strings: DownloadStrings,
     pub(crate) columns: Vec<DownloadColumn>,
+    grouped_list: GroupedList,
     store: Rc<TaskStore>,
     categories: Rc<CategoryIndex>,
     visible: Vec<VisibleRow>,
@@ -1151,6 +1036,13 @@ impl DownloadTableDelegate {
                 .into_iter()
                 .map(DownloadColumn::new)
                 .collect(),
+            grouped_list: GroupedList {
+                state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(200.)),
+                metrics: None,
+                hinted_width: Rc::new(Cell::new(None)),
+                resize: None,
+                horizontal: gpui::ScrollHandle::new(),
+            },
             store,
             categories: Rc::new(CategoryIndex::default()),
             visible: Vec::new(),
@@ -1588,6 +1480,7 @@ impl DownloadTableDelegate {
             self.finish_row_sweep();
         }
         self.revalidate_selection(&change);
+        self.grouped_list.metrics = None;
         true
     }
 
@@ -3388,7 +3281,12 @@ impl DownloadTableDelegate {
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(on_click)
-            .child(div().absolute().inset_0().bg(tokens.colors.surface))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.nested_pane(Pane::Surface)),
+            )
             .child(
                 div()
                     .absolute()
@@ -3465,7 +3363,7 @@ impl DownloadTableDelegate {
         let Some((selected, facts)) = self.selected_menu_facts() else {
             return menu;
         };
-        task_menu_entries(&facts, self.in_multi_select(), self.plugin_commands.len())
+        task_menu_entries(&facts, self.plugin_commands.len())
             .into_iter()
             .fold(menu, |menu, entry| {
                 self.apply_menu_entry(menu, entry, &selected, &facts, destructive)
@@ -3521,18 +3419,6 @@ impl DownloadTableDelegate {
                         }),
                 )
             }
-            MenuEntry::Boost | MenuEntry::CancelBoost => {
-                let cancel = matches!(entry, MenuEntry::CancelBoost);
-                menu.menu_with_icon(
-                    if cancel {
-                        self.strings.cancel_boost.clone()
-                    } else {
-                        self.strings.boost_download.clone()
-                    },
-                    FluxIcon::Zap,
-                    Box::new(crate::actions::ToggleBoostSelected),
-                )
-            }
             MenuEntry::OpenFile => menu.menu_with_icon(
                 self.strings.open_file.clone(),
                 FluxIcon::ExternalLink,
@@ -3543,71 +3429,11 @@ impl DownloadTableDelegate {
                 FluxIcon::FolderOpen,
                 Box::new(crate::actions::RevealSelected),
             ),
-            MenuEntry::CopyFile => menu.menu_with_icon(
-                self.strings.copy_file.clone(),
-                FluxIcon::File,
-                Box::new(crate::actions::CopySelectedFiles),
-            ),
-            MenuEntry::Rename => menu.menu_with_icon(
-                self.strings.rename_task.clone(),
-                FluxIcon::Pen,
-                Box::new(crate::actions::RenameSelected),
-            ),
-            MenuEntry::ChangeUrl => menu.menu_with_icon(
-                self.strings.change_url.clone(),
-                FluxIcon::Globe,
-                Box::new(crate::actions::ChangeSelectedUrl),
-            ),
             MenuEntry::EditTask => menu.menu_with_icon(
                 self.strings.task_edit_title.clone(),
                 FluxIcon::Pen,
                 Box::new(crate::actions::EditSelectedTask),
             ),
-            MenuEntry::VerifyIntegrity => menu.menu_with_icon(
-                self.strings.verify_integrity.clone(),
-                FluxIcon::Shield,
-                Box::new(crate::actions::VerifySelected),
-            ),
-            MenuEntry::RarestFirst
-            | MenuEntry::SequentialDownload
-            | MenuEntry::FirstLastPiecesFirst => {
-                self.piece_picking_menu_item(menu, entry, selected)
-            }
-            MenuEntry::ForceRecheck => menu.menu_with_icon(
-                self.strings.bt_force_recheck.clone(),
-                FluxIcon::RotateCw,
-                Box::new(crate::actions::ForceRecheckSelected),
-            ),
-            MenuEntry::MoveStorage => menu.menu_with_icon(
-                self.strings.bt_move_storage.clone(),
-                FluxIcon::FolderOpen,
-                Box::new(crate::actions::MoveStorageSelected),
-            ),
-            MenuEntry::TaskSpeedLimits => menu.menu_with_icon(
-                self.strings.bt_task_limits.clone(),
-                FluxIcon::Gauge,
-                Box::new(crate::actions::TaskLimitsSelected),
-            ),
-            MenuEntry::AddWebSeed => menu.menu_with_icon(
-                self.strings.bt_add_web_seed.clone(),
-                FluxIcon::Globe,
-                Box::new(crate::actions::AddWebSeedSelected),
-            ),
-            MenuEntry::SuperSeeding => {
-                let facts: Vec<_> = selected
-                    .iter()
-                    .filter_map(|key| self.task_menu_facts(key))
-                    .collect();
-                menu.menu_with_icon(
-                    self.strings.bt_super_seeding.clone(),
-                    if super_seeding_checked(&facts) {
-                        FluxIcon::SquareCheck
-                    } else {
-                        FluxIcon::Square
-                    },
-                    Box::new(crate::actions::ToggleSuperSeedingSelected),
-                )
-            }
             MenuEntry::Redownload => menu.menu_with_icon(
                 self.strings.redownload_task.clone(),
                 FluxIcon::RotateCw,
@@ -3628,7 +3454,11 @@ impl DownloadTableDelegate {
                 FluxIcon::Download,
                 Box::new(crate::actions::ExportTorrentSelected),
             ),
-            MenuEntry::MoveToQueue => self.append_move_to_queue(menu),
+            MenuEntry::SelectAll => menu.menu_with_icon(
+                self.strings.select_all_tasks.clone(),
+                FluxIcon::CheckboxCheck,
+                Box::new(crate::actions::SelectAllTasks),
+            ),
             MenuEntry::Separator => menu.separator(),
             MenuEntry::Delete => destructive_menu_item(
                 menu,
@@ -3642,94 +3472,13 @@ impl DownloadTableDelegate {
                 self.strings.delete_task_and_file.clone(),
                 Box::new(crate::actions::DeleteSelectedWithFiles),
             ),
-            MenuEntry::CleanStale => menu.menu_with_icon(
-                self.strings.clean_stale_tasks.clone(),
-                FluxIcon::Trash2,
-                Box::new(crate::actions::CleanStaleSelected),
-            ),
-            MenuEntry::CleanUnfinished => menu.menu_with_icon(
-                self.strings.clean_unfinished_selection.clone(),
-                FluxIcon::Trash2,
-                Box::new(crate::actions::CleanUnfinishedSelected),
-            ),
-            MenuEntry::ClearTaskFile => destructive_menu_item(
-                menu,
-                destructive,
-                self.strings.clear_task_file.clone(),
-                Box::new(crate::actions::ClearSelectedTaskFile),
-            ),
             MenuEntry::ShowDetail => menu.menu_with_icon(
                 self.strings.detail.clone(),
                 FluxIcon::PanelRight,
                 Box::new(crate::actions::ShowSelectedDetail),
             ),
-            MenuEntry::Select => menu.menu_with_icon(
-                self.strings.select_tasks.clone(),
-                FluxIcon::CircleCheck,
-                Box::new(crate::actions::EnterMultiSelect),
-            ),
-            MenuEntry::SelectAll => menu.menu_with_icon(
-                self.strings.select_all_tasks.clone(),
-                FluxIcon::CheckboxCheck,
-                Box::new(crate::actions::SelectAllTasks),
-            ),
             MenuEntry::Plugin(index) => self.append_plugin_command(menu, index, selected),
         }
-    }
-
-    /// 选片三项：标题不可点（这里拿不到 `Context<PopupMenu>`，不能建子菜单）。
-    /// 顺序两项画圆点单选，首尾画方框，关闭时也看得见状态。
-    fn piece_picking_menu_item(
-        &self,
-        menu: PopupMenu,
-        entry: MenuEntry,
-        selected: &[RowKey],
-    ) -> PopupMenu {
-        let facts: Vec<_> = selected
-            .iter()
-            .filter_map(|key| self.task_menu_facts(key))
-            .collect();
-        let order = piece_picking_order(&facts);
-        let (label, icon, action): (SharedString, FluxIcon, Box<dyn gpui::Action>) = match entry {
-            MenuEntry::RarestFirst => (
-                self.strings.bt_rarest_first.clone(),
-                if order == PiecePickingOrder::Rarest {
-                    FluxIcon::CircleDot
-                } else {
-                    FluxIcon::Circle
-                },
-                Box::new(crate::actions::SetRarestFirstSelected),
-            ),
-            MenuEntry::SequentialDownload => (
-                self.strings.bt_sequential.clone(),
-                if order == PiecePickingOrder::Sequential {
-                    FluxIcon::CircleDot
-                } else {
-                    FluxIcon::Circle
-                },
-                Box::new(crate::actions::SetSequentialSelected),
-            ),
-            MenuEntry::FirstLastPiecesFirst => (
-                self.strings.bt_first_last_pieces.clone(),
-                if piece_picking_checked(&facts) {
-                    FluxIcon::SquareCheck
-                } else {
-                    FluxIcon::Square
-                },
-                Box::new(crate::actions::ToggleFirstLastPiecesSelected),
-            ),
-            _ => return menu,
-        };
-        let menu = if matches!(entry, MenuEntry::RarestFirst) {
-            menu.item(
-                PopupMenuItem::new(self.strings.bt_piece_picking.clone())
-                    .icon(FluxIcon::ListFilter)
-                    .disabled(true),
-            )
-        } else {
-            menu
-        };
-        menu.menu_with_icon(label, icon, action)
     }
 }
 
@@ -3778,44 +3527,6 @@ impl DownloadTableDelegate {
                     };
                 }),
         )
-    }
-
-    /// 「移动到队列」：固定版 gpui-component 的 `PopupMenu::submenu` 需要
-    /// `Context<PopupMenu>`，而 `TableDelegate::context_menu` 只提供
-    /// `Context<TableState<Self>>`（两者是不同实体的上下文，无法互转），因此
-    /// 这里无法构造真正的嵌套子菜单，改为「带图标的不可点击标题 + 缩进队列项」：
-    /// 标题与其余菜单项同列对齐，队列项不带图标，文字落在标题文字列下形成缩进。
-    fn append_move_to_queue(&self, menu: PopupMenu) -> PopupMenu {
-        let Some(host) = self.host.clone() else {
-            return menu;
-        };
-        if self.queue_names.is_empty() {
-            return menu;
-        }
-        let mut menu = menu.item(
-            PopupMenuItem::new(self.strings.move_to_queue.clone())
-                .icon(FluxIcon::Rows3)
-                .disabled(true),
-        );
-        for (queue_id, name) in &self.queue_names {
-            let host = host.clone();
-            let queue_id = queue_id.clone();
-            menu = menu.item(
-                PopupMenuItem::new(self.strings.queue_name(&queue_id, name)).on_click(
-                    move |_, _, cx| {
-                        let queue_id = queue_id.clone();
-
-                        let Ok(()) =
-                            host.update(cx, |view, cx| view.move_selected_to_queue(queue_id, cx))
-                        else {
-                            // 视图已释放，结束这次回调而不再更新状态。
-                            return;
-                        };
-                    },
-                ),
-            );
-        }
-        menu
     }
 
     /// 任务组文件夹行右键菜单：可用性按全组成员判定（命令作用于整个组，不受当前筛选影响）。
@@ -3990,7 +3701,6 @@ impl DownloadTableDelegate {
                 return div()
                     .id(("download-group-row", row_ix))
                     .relative()
-                    .h(row_height)
                     .child(div().absolute().inset_0().child(header));
             }
             None => return div().id(("download-group-row", row_ix)).h(row_height),
@@ -4033,7 +3743,12 @@ impl DownloadTableDelegate {
                 this.opacity(PENDING_DELETE_OPACITY)
             })
             // 覆盖 DataTable 自带的满宽悬浮底色，两种状态共用内缩背景。
-            .child(div().absolute().inset_0().bg(theme.tokens().colors.surface))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.nested_pane(Pane::Surface)),
+            )
             .child(
                 div()
                     .absolute()
@@ -4308,9 +4023,7 @@ impl TableDelegate for DownloadTableDelegate {
         div().id("header")
     }
 
-    /// 行高按密度覆盖 DataTable 的统一尺寸（DataTable 用 `refine_style` 合并本样式，
-    /// 高度以这里为准）；分组头行与任务行等高（uniform_list 要求）。删除留下的空档未收拢
-    /// 时，下方各行按相对定位下移（见 `task_table_dissolve.rs`）。
+    /// 下方各行随删除留下的空档收拢；行高由各自的表体设置。
     fn render_tr(
         &mut self,
         row_ix: usize,
@@ -4815,15 +4528,17 @@ fn percent_label(progress: f32) -> SharedString {
     }
 }
 
-/// 操作条不透明底色：与行选中 / 悬停叠色一致，避免半透明盖住「创建时间」等末列文字透出。
+/// 操作条底色：与行选中 / 悬停叠色一致，避免半透明盖住「创建时间」等末列文字透出；
+/// 透明模式下按内容面不透明度减淡（[`FluxThemeState::mask`]）。
 fn row_action_strip_bg(selected: bool, cx: &App) -> Hsla {
     let theme = active_theme(cx);
     let surface = theme.tokens().colors.surface;
-    if selected {
+    let blended = if selected {
         surface.blend(theme.tokens().colors.accent)
     } else {
         surface.blend(theme.extended().colors.row_hover)
-    }
+    };
+    theme.mask(blended)
 }
 
 /// 把已拼好的操作按钮包进贴右缘的悬停浮层（不透明底 + 左侧渐隐）。
@@ -4879,6 +4594,140 @@ fn meta_cell(text: impl Into<SharedString>, color: Hsla, numeric: bool, cx: &App
         .into_any_element()
 }
 
+#[derive(gpui::IntoElement)]
+struct GroupedDownloadTable(Entity<TableState<DownloadTableDelegate>>);
+
+impl gpui::RenderOnce for GroupedDownloadTable {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.0.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            delegate.dissolve_frame(window, cx);
+            let heights = GroupedRowHeights::new(delegate, cx);
+            let mut widths = (0..delegate.columns_count(cx))
+                .map(|col| delegate.column(col, cx).width)
+                .collect::<Vec<_>>();
+            grouped_header::apply_resize_preview(delegate, &mut widths);
+            let widths = Rc::new(widths);
+            let group = &mut delegate.grouped_list;
+            let count = delegate.visible.len();
+            let old_count = group.state.item_count();
+            let viewport_width = delegate.viewport_width;
+            let metrics = (heights, viewport_width);
+            // Rows not laid out yet count as zero height, which shrinks the scrollbar's content
+            // to the rows seen so far; hint them at the task row height (group headings are few,
+            // so the estimate stays close until they are measured).
+            if group
+                .metrics
+                .is_some_and(|(old, _)| old.task != heights.task)
+            {
+                // Hints only fill rows that have none, so a new task height replaces them all,
+                // keeping the row at the top in place.
+                let top = group.state.logical_scroll_top();
+                group.state.reset_with_uniform_height(count, heights.task);
+                group.state.scroll_to(gpui::ListOffset {
+                    item_ix: top.item_ix.min(count.saturating_sub(1)),
+                    offset_in_item: px(0.),
+                });
+                group.metrics = Some(metrics);
+            } else {
+                let mut rehint = false;
+                if old_count != count {
+                    group.state.splice(
+                        count.min(old_count)..old_count,
+                        count.saturating_sub(old_count),
+                    );
+                    rehint = true;
+                }
+                if group.metrics != Some(metrics) {
+                    group.state.remeasure();
+                    group.metrics = Some(metrics);
+                    rehint = true;
+                }
+                if rehint {
+                    group.state.clone().with_uniform_item_height(heights.task);
+                }
+            }
+            // The list forgets every hint when it lays out at a new width (its first layout
+            // included); restore them right after its prepaint, before the scrollbar reads it.
+            let restore_hints = {
+                let list = group.state.clone();
+                let hinted = group.hinted_width.clone();
+                let task = heights.task;
+                gpui::canvas(
+                    move |_, _, _| {
+                        let width = list.viewport_bounds().size.width;
+                        if hinted.get() != Some(width) {
+                            list.with_uniform_item_height(task);
+                            hinted.set(Some(width));
+                        }
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0()
+            };
+            let list = group.state.clone();
+            let horizontal = group.horizontal.clone();
+            let content_width = widths.iter().copied().sum::<Pixels>() + px(TABLE_TRAILING_GUTTER);
+            let header = grouped_header::render_header(table, &widths, heights.heading, window, cx);
+            let body = grouped_body::render_body(table, &list, widths, heights, window, cx);
+            let inspector = window.is_inspector_picking(cx);
+            div()
+                .id("grouped-download-table")
+                .size_full()
+                .relative()
+                .flex()
+                .flex_col()
+                .role(gpui::Role::Table)
+                .track_focus(&gpui::Focusable::focus_handle(table, cx))
+                .aria_row_count(count + 1)
+                .aria_column_count(table.delegate().columns_count(cx))
+                .child(
+                    div()
+                        .id("grouped-download-header-scroll")
+                        .w_full()
+                        .h(heights.heading)
+                        .flex_shrink_0()
+                        .overflow_x_scroll()
+                        .track_scroll(&horizontal)
+                        .child(
+                            div()
+                                .h_full()
+                                .min_w(px(viewport_width))
+                                .w(content_width)
+                                .child(header),
+                        ),
+                )
+                .child(body)
+                .child(restore_hints)
+                .when(!inspector && count > 0, |root| {
+                    root.child(
+                        div()
+                            .absolute()
+                            .top(heights.heading)
+                            .right_0()
+                            .bottom_0()
+                            .w(Scrollbar::width())
+                            .child(
+                                Scrollbar::vertical(&list)
+                                    .viewport_from_layout()
+                                    .max_fps(60),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(Scrollbar::width())
+                            .child(Scrollbar::horizontal(&horizontal).viewport_from_layout()),
+                    )
+                })
+        })
+    }
+}
+
 /// 下载任务表（主窗口与任务组详情共用）：表头高取 `density.control`、行高按密度、表格底色 surface。
 ///
 /// 文件名列吸收剩余宽度：prepaint 测得容器宽后只做比较，确需更新时用
@@ -4905,7 +4754,7 @@ pub(crate) fn render_download_table(
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .bg(active_theme(cx).tokens().colors.surface)
+        .bg(active_theme(cx).nested_pane(Pane::Surface))
         .on_mouse_move(note_pointer::<MouseMoveEvent>(table_state, cx))
         .on_scroll(note_pointer::<ScrollEvent>(table_state, cx))
         .capture_any_mouse_down(note_pointer::<MouseDownEvent>(table_state, cx))
@@ -4927,18 +4776,22 @@ pub(crate) fn render_download_table(
         .on_mouse_up_out(MouseButton::Left, move |event, _, cx| {
             release_table_sweep(&sweep_release_outside, event, cx);
         })
-        .child(
-            div().absolute().inset_0().child(
-                // 表格整块获焦时 gpui-component 会在键盘输入后描一圈 ring 色边线
-                // （Cmd+A / Esc 后闪现，鼠标一动又消失）；行选中高亮已表达焦点位置。
+        .child(div().absolute().inset_0().child(
+            if table_state.read(cx).delegate().prefs.group_by != ViewGroupBy::None {
+                GroupedDownloadTable(table_state.clone()).into_any_element()
+            } else {
+                let density = table_state.read(cx).delegate().prefs.density;
                 DataTable::new(table_state)
-                    .with_size(Size::Size(table_header_height(cx)))
+                    .with_size(Size::Size(density.row_height(active_theme(cx).density())))
+                    .header_row_height(table_header_height(cx))
                     .stripe(false)
                     .bordered(false)
+                    // 行选中高亮已表达焦点，不再给整个表格描边。
                     .focus_ring(false)
-                    .scrollbar_visible(true, true),
-            ),
-        )
+                    .scrollbar_visible(true, true)
+                    .into_any_element()
+            },
+        ))
         // 删除灰飞的尘埃浮层（下载页表格才有），画在表格之上。
         .children(table_state.read(cx).delegate().dissolve_overlay())
         .on_prepaint(move |bounds, window, cx| {
@@ -4980,6 +4833,68 @@ pub(crate) fn render_download_table(
         })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct GroupedRowHeights {
+    heading: Pixels,
+    task: Pixels,
+}
+
+impl GroupedRowHeights {
+    fn new(delegate: &DownloadTableDelegate, cx: &App) -> Self {
+        Self {
+            heading: table_header_height(cx),
+            task: delegate
+                .prefs
+                .density
+                .row_height(active_theme(cx).density()),
+        }
+    }
+
+    fn for_row(self, heading: bool) -> Pixels {
+        if heading { self.heading } else { self.task }
+    }
+}
+
+/// Count rows intersecting the laid-out viewport, not the virtual list's overdraw.
+fn grouped_visible_rows(delegate: &DownloadTableDelegate, cx: &App) -> std::ops::Range<usize> {
+    let list = &delegate.grouped_list.state;
+    let viewport_height = list.viewport_bounds().size.height;
+    let scroll = list.logical_scroll_top();
+    let start = scroll.item_ix.min(delegate.visible.len());
+    if viewport_height <= px(0.) {
+        return start..start;
+    }
+    let heights = GroupedRowHeights::new(delegate, cx);
+    let mut top = -scroll.offset_in_item;
+    let mut first = start;
+    let mut end = start;
+    for row in &delegate.visible[start..] {
+        if top >= viewport_height {
+            break;
+        }
+        top += heights.for_row(matches!(row, VisibleRow::GroupHeader { .. }));
+        end += 1;
+        if top <= px(0.) {
+            first = end;
+        }
+    }
+    first..end
+}
+
+fn scroll_table_to_top(table: &TableState<DownloadTableDelegate>, row: usize) {
+    let delegate = table.delegate();
+    if delegate.prefs.group_by == ViewGroupBy::None {
+        table
+            .vertical_scroll_handle
+            .scroll_to_item_strict(row, ScrollStrategy::Top);
+    } else {
+        delegate.grouped_list.state.scroll_to(gpui::ListOffset {
+            item_ix: row,
+            offset_in_item: px(0.),
+        });
+    }
+}
+
 fn visible_failed_tasks_change(
     table: &TableState<DownloadTableDelegate>,
     window: &Window,
@@ -4996,6 +4911,8 @@ fn visible_failed_tasks_change(
     let rows = delegate.visible.len();
     let range = if rows == 0 {
         0..0
+    } else if delegate.prefs.group_by != ViewGroupBy::None {
+        grouped_visible_rows(delegate, cx)
     } else {
         let scroll = table.vertical_scroll_handle.0.borrow();
         let size = scroll.last_item_size?;
@@ -5039,6 +4956,15 @@ fn note_pointer<E: 'static>(
 /// The empty body below the final row is a sweep anchor just after that row.
 fn sweep_blank(delegate: &DownloadTableDelegate, position: Point<Pixels>, cx: &App) -> bool {
     let bounds = delegate.sweep_bounds.get();
+    if delegate.prefs.group_by != ViewGroupBy::None {
+        return position.y < bounds.bottom() - Scrollbar::width()
+            && delegate
+                .visible
+                .len()
+                .checked_sub(1)
+                .and_then(|last| delegate.grouped_list.state.bounds_for_item(last))
+                .is_some_and(|last| position.y > last.bottom());
+    }
     let height = delegate
         .prefs
         .density
@@ -5105,9 +5031,7 @@ fn start_sweep_scroll(
                     table.delegate_mut().sweep_to(end);
                     table.delegate().interaction_hold().note(Instant::now());
                     // The new top row is usually already visible.
-                    table
-                        .vertical_scroll_handle
-                        .scroll_to_item_strict(top, ScrollStrategy::Top);
+                    scroll_table_to_top(table, top);
                     cx.notify();
                     true
                 } else {
@@ -5164,7 +5088,11 @@ fn sweep_scroll_step(
     {
         return None;
     }
-    let rows = table.visible_range().rows();
+    let rows = if delegate.prefs.group_by == ViewGroupBy::None {
+        table.visible_range().rows().clone()
+    } else {
+        grouped_visible_rows(delegate, cx)
+    };
     if position.y < top + edge && rows.start > 0 {
         let step = 1 + (3. * ((top + edge - position.y) / edge)) as usize;
         let next = rows.start.saturating_sub(step);
@@ -5383,6 +5311,88 @@ impl DownloadView {
     /// 单任务「继续」/「重新下载」在命令前登记旧状态、成功后确认开始；
     /// 批量选择不逐个弹进度窗口。
     pub(crate) fn execute_commands(
+        &mut self,
+        commands: Vec<DownloadsCommand>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(method) = self.non_get_resume_method(&commands)
+            && let Some(window_handle) = cx.active_window()
+        {
+            let translator = self.translator.read(cx);
+            let title = SharedString::from(
+                translator
+                    .text("postReplayConfirmTitle")
+                    .replace("{method}", &method),
+            );
+            let description = SharedString::from(
+                translator
+                    .text("postReplayConfirmDesc")
+                    .replace("{method}", &method),
+            );
+            let ok_label =
+                SharedString::from(translator.text("postReplayConfirmAction").to_owned());
+            let cancel = SharedString::from(translator.text("cancel").to_owned());
+            let view = cx.entity().downgrade();
+            let pending = std::rc::Rc::new(std::cell::RefCell::new(Some(commands)));
+            if let Err(error) = window_handle.update(cx, |_, window, cx| {
+                let pending = std::rc::Rc::clone(&pending);
+                window.open_alert_dialog(cx, move |dialog, _, cx| {
+                    let view = view.clone();
+                    let pending = std::rc::Rc::clone(&pending);
+                    dialog
+                        .title(fluxdown_ui_components::dialog_title(title.clone(), cx))
+                        .description(description.clone())
+                        .footer(fluxdown_ui_components::dialog_footer(
+                            Some(cancel.clone()),
+                            ok_label.clone(),
+                            fluxdown_ui_components::DialogIntent::Confirm,
+                            cx,
+                        ))
+                        .on_ok(move |_, _, cx| {
+                            let Some(cmds) = pending.borrow_mut().take() else {
+                                return true;
+                            };
+                            view.update(cx, |this, cx| {
+                                this.execute_commands_confirmed(cmds, cx);
+                            })
+                            .is_ok()
+                        })
+                });
+            }) {
+                eprintln!("download view window released before POST confirm dialog: {error:#}");
+            }
+            return;
+        }
+        self.execute_commands_confirmed(commands, cx);
+    }
+
+    fn non_get_resume_method(&self, commands: &[DownloadsCommand]) -> Option<String> {
+        let store = self.controller.store();
+        for command in commands {
+            match command {
+                DownloadsCommand::Resume { task_id } => {
+                    if let Some(row) = store.get(&RowKey::Local(task_id.clone()))
+                        && !row.request_method.is_empty()
+                    {
+                        return Some(row.request_method.clone());
+                    }
+                }
+                DownloadsCommand::ResumeMany { task_ids } => {
+                    for task_id in task_ids {
+                        if let Some(row) = store.get(&RowKey::Local(task_id.clone()))
+                            && !row.request_method.is_empty()
+                        {
+                            return Some(row.request_method.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn execute_commands_confirmed(
         &mut self,
         commands: Vec<DownloadsCommand>,
         cx: &mut Context<Self>,
@@ -6161,7 +6171,87 @@ mod tests {
     }
 
     #[test]
+    fn page_wheel_moves_one_download_table_body() -> Result<(), I18nError> {
+        use gpui::{
+            AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, ScrollDelta,
+            ScrollEvent, Styled as _, TestApp, Window, div, point, px,
+        };
+        use gpui_component::table::TableState;
+
+        struct Host(Entity<TableState<DownloadTableDelegate>>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w_full()
+                    .h(px(240.))
+                    .flex()
+                    .child(render_download_table("page-wheel-table", &self.0, cx))
+            }
+        }
+
+        for group_by in [ViewGroupBy::None, ViewGroupBy::Directory] {
+            let mut delegate = delegate(&[3; 80])?;
+            delegate.set_prefs(ViewPrefs {
+                group_by,
+                ..ViewPrefs::default()
+            });
+            delegate.refresh_view();
+            let mut app = TestApp::new();
+            app.update(|cx| {
+                gpui_component::init(cx);
+                fluxdown_ui_theme::init(cx);
+            });
+            let mut win = app.open_window(move |window, cx| {
+                Host(cx.new(|cx| TableState::new(delegate, window, cx)))
+            });
+            win.simulate_resize(gpui::size(px(800.), px(720.)));
+            win.draw();
+
+            let geometry = |host: &Host, cx: &gpui::App| {
+                let table = host.0.read(cx);
+                if group_by == ViewGroupBy::None {
+                    let state = table.vertical_scroll_handle.0.borrow();
+                    (state.base_handle.bounds(), state.base_handle.offset().y)
+                } else {
+                    let list = &table.delegate().grouped_list.state;
+                    (
+                        list.viewport_bounds(),
+                        list.scroll_px_offset_for_scrollbar().y,
+                    )
+                }
+            };
+            let (bounds, start) = win.read(geometry);
+            let page = bounds.size.height;
+            assert!(page > px(0.) && page < px(240.));
+            for (pages, expected) in [(-1., -1.), (-0.5, -1.5), (-0.5, -2.), (1., -1.), (2., 0.)] {
+                win.simulate_event(ScrollEvent {
+                    position: bounds.center(),
+                    delta: ScrollDelta::Pages(point(0., pages)),
+                    ..Default::default()
+                });
+                win.draw();
+                assert_eq!(
+                    win.read(geometry).1,
+                    start + page * expected,
+                    "{group_by:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn watched_failed_rows_follow_scroll_and_stationary_status_changes() -> Result<(), I18nError> {
+        verify_watched_failed_rows(ViewGroupBy::None)
+    }
+
+    #[test]
+    fn grouped_watched_failed_rows_follow_scroll_and_stationary_status_changes()
+    -> Result<(), I18nError> {
+        verify_watched_failed_rows(ViewGroupBy::Directory)
+    }
+
+    fn verify_watched_failed_rows(group_by: ViewGroupBy) -> Result<(), I18nError> {
         use gpui::{
             AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, ScrollDelta,
             ScrollEvent, Styled as _, TestApp, Window, div, point, px,
@@ -6188,6 +6278,7 @@ mod tests {
         statuses[79] = 4;
         let mut delegate = delegate(&statuses)?;
         delegate.set_prefs(ViewPrefs {
+            group_by,
             sort_key: ViewSortKey::Created,
             sort_dir: SortDir::Desc,
             ..ViewPrefs::default()
@@ -6213,12 +6304,26 @@ mod tests {
         }
         win.read(|host, cx| assert_eq!(host.failed.read(cx), &["t0"]));
 
-        win.update(|host, _, cx| {
-            host.table
-                .update(cx, |table, cx| table.scroll_to_row(79, cx));
-        });
-        win.draw();
-        app.run_until_parked();
+        if group_by == ViewGroupBy::None {
+            win.update(|host, _, cx| {
+                host.table
+                    .update(cx, |table, cx| table.scroll_to_row(79, cx));
+            });
+            win.draw();
+            app.run_until_parked();
+        } else {
+            // Advance in wheel-sized steps so the virtual list can measure
+            // newly revealed rows before the next scroll.
+            for _ in 0..16 {
+                win.simulate_event(ScrollEvent {
+                    position: point(px(100.), px(100.)),
+                    delta: ScrollDelta::Lines(point(0., -10.)),
+                    ..ScrollEvent::default()
+                });
+                win.draw();
+                app.run_until_parked();
+            }
+        }
         win.read(|host, cx| assert_eq!(host.failed.read(cx), &["t79"]));
 
         win.update(|host, _, cx| {
@@ -6479,14 +6584,216 @@ mod tests {
         Ok(())
     }
 
-    /// 删除落定后行位先空着：下方的行停在原位，空档收拢后才补上来。
+    #[test]
+    fn compact_group_heading_keeps_adjacent_task_clickable() -> Result<(), I18nError> {
+        use gpui::{
+            AppContext as _, Context, Entity, IntoElement, MouseButton, ParentElement as _, Render,
+            Styled as _, TestApp, Window, div, point, px,
+        };
+        use gpui_component::table::TableState;
+
+        struct Host(Entity<TableState<DownloadTableDelegate>>);
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().flex().child(render_download_table(
+                    "compact-group-heading-test",
+                    &self.0,
+                    cx,
+                ))
+            }
+        }
+
+        let mut delegate = delegate(&[3, 3, 3])?;
+        delegate.set_prefs(ViewPrefs {
+            group_by: ViewGroupBy::Status,
+            ..ViewPrefs::default()
+        });
+        delegate.refresh_view();
+        let first = delegate.row_key_at(1).expect("first task");
+        let second = delegate.row_key_at(2).expect("second task");
+        let mut app = TestApp::new();
+        app.update(|cx| {
+            gpui_component::init(cx);
+            fluxdown_ui_theme::init(cx);
+        });
+        let mut win = app.open_window(move |window, cx| {
+            Host(cx.new(|cx| {
+                TableState::new(delegate, window, cx)
+                    .row_selectable(false)
+                    .col_selectable(false)
+            }))
+        });
+        let redraw = |win: &mut gpui::TestAppWindow<Host>| {
+            for _ in 0..3 {
+                win.draw();
+                app.run_until_parked();
+            }
+        };
+        redraw(&mut win);
+        let (heading_end, task_height) = win.read(|host, cx| {
+            let density = host.0.read(cx).delegate().prefs.density;
+            (
+                table_header_height(cx) * 2.,
+                density.row_height(super::active_theme(cx).density()),
+            )
+        });
+        let heading = point(px(100.), heading_end - px(2.));
+        let task = point(px(100.), heading_end + px(3.));
+
+        win.simulate_mouse_move(heading);
+        win.simulate_click(heading, MouseButton::Left);
+        redraw(&mut win);
+        assert_eq!(
+            win.read(|host, cx| host.0.read(cx).delegate().visible.len()),
+            1
+        );
+        win.simulate_click(heading, MouseButton::Left);
+        redraw(&mut win);
+        assert_eq!(
+            win.read(|host, cx| host.0.read(cx).delegate().visible.len()),
+            4
+        );
+
+        for (pos, expected) in [
+            (task, first.clone()),
+            (point(px(100.), heading_end + task_height - px(3.)), first),
+            (point(px(100.), heading_end + task_height + px(3.)), second),
+        ] {
+            win.simulate_mouse_move(pos);
+            win.simulate_click(pos, MouseButton::Left);
+            assert_eq!(
+                win.read(|host, cx| host.0.read(cx).delegate().selected_keys()),
+                [expected]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_scrollbar_counts_rows_not_laid_out_yet() -> Result<(), I18nError> {
+        use gpui::{
+            AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
+            TestApp, Window, div, px,
+        };
+        use gpui_component::table::TableState;
+
+        struct Host(Entity<TableState<DownloadTableDelegate>>);
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().flex().child(render_download_table(
+                    "grouped-scrollbar-test",
+                    &self.0,
+                    cx,
+                ))
+            }
+        }
+
+        // The fixture's `createdAt` counts down from 100.
+        const TASKS: usize = 100;
+        let mut delegate = delegate(&[3; TASKS])?;
+        delegate.set_prefs(ViewPrefs {
+            group_by: ViewGroupBy::Status,
+            ..ViewPrefs::default()
+        });
+        delegate.refresh_view();
+        let mut app = TestApp::new();
+        app.update(|cx| {
+            gpui_component::init(cx);
+            fluxdown_ui_theme::init(cx);
+        });
+        let mut win = app.open_window(move |window, cx| {
+            Host(cx.new(|cx| {
+                TableState::new(delegate, window, cx)
+                    .row_selectable(false)
+                    .col_selectable(false)
+            }))
+        });
+        let assert_spans_all_rows = |win: &mut gpui::TestAppWindow<Host>| {
+            for _ in 0..3 {
+                win.draw();
+                app.run_until_parked();
+            }
+            let (max_offset, viewport, content, heading_estimate) = win.read(|host, cx| {
+                let delegate = host.0.read(cx).delegate();
+                let list = &delegate.grouped_list.state;
+                let task = delegate
+                    .prefs
+                    .density
+                    .row_height(super::active_theme(cx).density());
+                let heading = table_header_height(cx);
+                (
+                    list.max_offset_for_scrollbar().y,
+                    list.viewport_bounds().size.height,
+                    heading + task * TASKS as f32,
+                    task - heading,
+                )
+            });
+            assert!(
+                viewport > px(0.) && viewport < content,
+                "{viewport:?} vs {content:?}"
+            );
+            // Only one screen is laid out; the scrollbar must still span every row. The one
+            // group heading counts at the task row height until it is laid out.
+            let max_offset = max_offset - (content - viewport);
+            assert!(
+                max_offset > px(-1.) && max_offset < heading_estimate + px(1.),
+                "max offset off by {max_offset:?}"
+            );
+        };
+        assert_spans_all_rows(&mut win);
+        // A layout at a new width forgets the list's height hints; they must come back.
+        win.simulate_resize(gpui::size(px(640.), px(480.)));
+        assert_spans_all_rows(&mut win);
+        // A new row height replaces the hints left at the old one, keeping the top row.
+        let top_row = |win: &mut gpui::TestAppWindow<Host>| {
+            win.read(|host, cx| {
+                host.0
+                    .read(cx)
+                    .delegate()
+                    .grouped_list
+                    .state
+                    .logical_scroll_top()
+                    .item_ix
+            })
+        };
+        win.update(|host, _, cx| {
+            host.0
+                .read(cx)
+                .delegate()
+                .grouped_list
+                .state
+                .scroll_to(gpui::ListOffset {
+                    item_ix: 40,
+                    offset_in_item: px(0.),
+                });
+        });
+        win.draw();
+        app.run_until_parked();
+        assert_eq!(top_row(&mut win), 40);
+        win.update(|host, _, cx| {
+            host.0.update(cx, |table, cx| {
+                let delegate = table.delegate_mut();
+                delegate.set_prefs(ViewPrefs {
+                    density: super::ViewDensity::Relaxed,
+                    ..delegate.prefs.clone()
+                });
+                cx.notify();
+            });
+        });
+        assert_spans_all_rows(&mut win);
+        assert_eq!(top_row(&mut win), 40);
+        Ok(())
+    }
+
     #[test]
     fn deleted_row_leaves_a_gap_until_the_rows_below_close_it() -> Result<(), I18nError> {
         use super::install_delete_dissolve;
         use fluxdown_ui_theme::active_theme;
         use gpui::{
-            AppContext as _, Context, Entity, IntoElement, MouseButton, ParentElement as _, Pixels,
-            Point, Render, Styled as _, TestApp, Window, div, point, px,
+            AppContext as _, Context, Entity, IntoElement, MouseButton, ParentElement as _, Render,
+            Styled as _, TestApp, Window, div, point, px,
         };
         use gpui_component::table::TableState;
 
@@ -6504,81 +6811,108 @@ mod tests {
             }
         }
 
-        let delegate = delegate(&[3, 3, 3, 3])?;
-        let keys = delegate.visible_task_keys();
-        let mut app = TestApp::new();
-        app.update(|cx| {
-            gpui_component::init(cx);
-            fluxdown_ui_theme::init(cx);
-        });
-        let mut win = app.open_window(move |window, cx| {
-            let table = cx.new(|cx| {
-                TableState::new(delegate, window, cx)
-                    .row_selectable(false)
-                    .col_selectable(false)
+        for grouped in [false, true] {
+            let mut delegate = delegate(&[3; 40])?;
+            if grouped {
+                delegate.set_prefs(ViewPrefs {
+                    group_by: ViewGroupBy::Status,
+                    ..ViewPrefs::default()
+                });
+                delegate.refresh_view();
+            }
+            let keys = delegate.visible_task_keys();
+            let mut app = TestApp::new();
+            app.update(|cx| {
+                gpui_component::init(cx);
+                fluxdown_ui_theme::init(cx);
             });
-            install_delete_dissolve(&table, cx);
-            Host { table }
-        });
-        for _ in 0..3 {
-            win.draw();
-            app.run_until_parked();
-        }
-        let (header, row, name_x) = win.read(|host, cx| {
-            let delegate = host.table.read(cx).delegate();
-            (
-                f32::from(table_header_height(cx)),
-                f32::from(
-                    delegate
-                        .prefs
-                        .density
-                        .row_height(active_theme(cx).density()),
-                ),
-                delegate.selection_column_width() + 24.,
-            )
-        });
-        let at = |row_ix: usize| -> Point<Pixels> {
-            point(px(name_x), px(header + row * (row_ix as f32 + 0.5)))
-        };
-        let click = |win: &mut gpui::TestAppWindow<Host>, row_ix: usize| {
-            win.simulate_mouse_move(at(row_ix));
-            win.simulate_click(at(row_ix), MouseButton::Left);
-            win.read(|host, cx| host.table.read(cx).delegate().selected_keys())
-        };
-        let restart = |win: &mut gpui::TestAppWindow<Host>, start: Instant| {
+            let mut win = app.open_window(move |window, cx| {
+                let table = cx.new(|cx| {
+                    TableState::new(delegate, window, cx)
+                        .row_selectable(false)
+                        .col_selectable(false)
+                });
+                install_delete_dissolve(&table, cx);
+                Host { table }
+            });
+            let draw = |win: &mut gpui::TestAppWindow<Host>| {
+                for _ in 0..3 {
+                    win.draw();
+                    app.run_until_parked();
+                }
+            };
+            draw(&mut win);
+            if grouped {
+                win.update(|host, _, cx| {
+                    host.table.update(cx, |table, cx| {
+                        table
+                            .delegate()
+                            .grouped_list
+                            .state
+                            .scroll_to(gpui::ListOffset {
+                                item_ix: 0,
+                                offset_in_item: px(5.),
+                            });
+                        cx.notify();
+                    });
+                });
+                draw(&mut win);
+            }
+            let at = win.read(|host, cx| {
+                let delegate = host.table.read(cx).delegate();
+                let task = delegate
+                    .prefs
+                    .density
+                    .row_height(active_theme(cx).density());
+                let y = if grouped {
+                    let list = &delegate.grouped_list.state;
+                    assert_eq!(list.logical_scroll_top().offset_in_item, px(5.));
+                    list.bounds_for_item(3).expect("third task bounds").top() + task / 2.
+                } else {
+                    table_header_height(cx) + task * 2.5
+                };
+                point(px(delegate.selection_column_width() + 24.), y)
+            });
+            let click = |win: &mut gpui::TestAppWindow<Host>| {
+                win.simulate_mouse_move(at);
+                win.simulate_click(at, MouseButton::Left);
+                win.read(|host, cx| host.table.read(cx).delegate().selected_keys())
+            };
+            let restart = |win: &mut gpui::TestAppWindow<Host>, start: Instant| {
+                win.update(|host, _, cx| {
+                    host.table.update(cx, |table, cx| {
+                        table
+                            .delegate()
+                            .dissolve
+                            .as_ref()
+                            .expect("dissolve")
+                            .fx
+                            .restart_for_test(start);
+                        cx.notify();
+                    });
+                });
+                win.draw();
+                app.run_until_parked();
+            };
+            let deleted = keys[1].task_id().to_owned();
             win.update(|host, _, cx| {
                 host.table.update(cx, |table, cx| {
-                    let dissolve = table.delegate().dissolve.as_ref().expect("dissolve");
-                    dissolve.fx.restart_for_test(start);
+                    let delegate = table.delegate_mut();
+                    delegate.begin_delete(vec![deleted.clone()]);
+                    let ix = delegate.store.find_local(&deleted).expect("deleted row");
+                    delegate.store.swap_remove_local(ix);
+                    delegate.refresh_view();
                     cx.notify();
                 });
             });
-            win.draw();
-            app.run_until_parked();
-        };
+            restart(&mut win, Instant::now() + Duration::from_secs(3600));
+            assert_eq!(click(&mut win), [keys[2].clone()], "grouped: {grouped}");
 
-        let deleted = keys[1].task_id().to_owned();
-        win.update(|host, _, cx| {
-            host.table.update(cx, |table, cx| {
-                let delegate = table.delegate_mut();
-                delegate.begin_delete(vec![deleted.clone()]);
-                let ix = delegate.store.find_local(&deleted).expect("deleted row");
-                delegate.store.swap_remove_local(ix);
-                delegate.refresh_view();
-                cx.notify();
-            });
-        });
-        // 定格在刚落定：被删行下方那一行仍在原第 3 行的位置。
-        restart(&mut win, Instant::now() + Duration::from_secs(3600));
-        assert_eq!(click(&mut win, 2), [keys[2].clone()]);
-
-        // 扫完：替身行换成空档（帧外推进），再让空档收拢完；同一位置换成再下一行。
-        let past = Instant::now()
-            .checked_sub(Duration::from_secs(10))
-            .expect("past instant");
-        restart(&mut win, past);
-        restart(&mut win, past);
-        assert_eq!(click(&mut win, 2), [keys[3].clone()]);
+            let past = Instant::now() - Duration::from_secs(10);
+            restart(&mut win, past);
+            restart(&mut win, past);
+            assert_eq!(click(&mut win), [keys[3].clone()], "grouped: {grouped}");
+        }
         Ok(())
     }
 
@@ -6701,7 +7035,38 @@ mod tests {
         expected.sort();
         assert_eq!(selected(&win), expected);
 
+        verify_edge_sweep(&mut app, other_x, ViewGroupBy::None)?;
+        verify_edge_sweep(&mut app, other_x, ViewGroupBy::Status)
+    }
+
+    fn verify_edge_sweep(
+        app: &mut gpui::TestApp,
+        other_x: f32,
+        group_by: ViewGroupBy,
+    ) -> Result<(), I18nError> {
+        use gpui::{
+            AppContext as _, Context, Entity, IntoElement, Modifiers, MouseButton, MouseMoveEvent,
+            ParentElement as _, Render, Styled as _, Window, div, point, px,
+        };
+        use gpui_component::table::TableState;
+
+        struct Host {
+            table: Entity<TableState<DownloadTableDelegate>>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().flex().child(render_download_table(
+                    "edge-sweep-test",
+                    &self.table,
+                    cx,
+                ))
+            }
+        }
         let mut long_delegate = self::delegate(&[3; 100])?;
+        long_delegate.set_prefs(ViewPrefs {
+            group_by,
+            ..ViewPrefs::default()
+        });
         long_delegate.set_filter(TableFilter::Download(DownloadFilter::status(
             DownloadStatusFilter::Completed,
         )));
@@ -6717,18 +7082,36 @@ mod tests {
             long.draw();
             app.run_until_parked();
         }
-        let (edge, viewport_end) = long.read(|host, cx| {
+        let (start, edge, first_hidden_task) = long.read(|host, cx| {
             let table = host.table.read(cx);
-            let bounds = table.delegate().sweep_bounds.get();
-            let bottom = bounds.bottom() - gpui_component::scroll::Scrollbar::width();
+            let delegate = table.delegate();
+            let bounds = delegate.sweep_bounds.get();
+            let heading = table_header_height(cx);
+            let grouped = group_by != ViewGroupBy::None;
+            let first_task_y = bounds.top() + heading * if grouped { 2. } else { 1. };
+            let viewport_end = if grouped {
+                super::grouped_visible_rows(delegate, cx).end
+            } else {
+                table.visible_range().rows().end
+            };
             (
-                point(px(other_x), bottom - px(2.)),
-                table.visible_range().rows().end,
+                point(px(other_x), first_task_y + px(3.)),
+                point(
+                    px(other_x),
+                    bounds.bottom() - gpui_component::scroll::Scrollbar::width() - px(2.),
+                ),
+                delegate
+                    .row_key_at(viewport_end)
+                    .expect("task below viewport"),
             )
         });
-        long.simulate_mouse_move(at(other_x, 0));
-        long.simulate_mouse_down(at(other_x, 0), MouseButton::Left);
-        drag_to(&mut long, edge);
+        long.simulate_mouse_move(start);
+        long.simulate_mouse_down(start, MouseButton::Left);
+        long.simulate_event(MouseMoveEvent {
+            position: edge,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
         app.run_until_parked();
         let table = long.read(|host, _| host.table.clone());
         app.update(|cx| {
@@ -6748,7 +7131,20 @@ mod tests {
             app.run_until_parked();
         }
         long.simulate_mouse_up(edge, MouseButton::Left);
-        assert!(selected(&long).len() > viewport_end);
+        long.read(|host, cx| {
+            let table = host.table.read(cx);
+            let delegate = table.delegate();
+            assert!(delegate.selected_keys().contains(&first_hidden_task));
+            let first_visible = if group_by == ViewGroupBy::None {
+                table.visible_range().rows().start
+            } else {
+                super::grouped_visible_rows(delegate, cx).start
+            };
+            assert!(
+                first_visible > 0,
+                "edge sweep must scroll the rendered list"
+            );
+        });
 
         // Force the restart into the same effect cycle as the old timer's deferred
         // cleanup instead of depending on input/timer dispatch order.
@@ -7812,12 +8208,12 @@ mod tests {
 #[cfg(test)]
 mod context_menu_tests {
     use super::{
-        MenuEntry, PLUGIN_ERROR_PREFIX, PiecePickingOrder, ShareLink, TaskMenuFacts,
-        context_menu_items, force_recheck_visible, is_bt_url, is_replaceable_url,
-        move_storage_visible, pause_targets_only_seeds, piece_picking_checked, piece_picking_order,
-        piece_picking_order_targets, piece_picking_toggle_target, resume_targets_only_seeds,
-        super_seeding_checked, super_seeding_targets, super_seeding_toggle_target,
-        super_seeding_visible, task_limits_visible, task_menu_entries,
+        MenuEntry, PLUGIN_ERROR_PREFIX, ShareLink, TaskMenuFacts, context_menu_items,
+        force_recheck_visible, is_bt_url, is_replaceable_url, move_storage_visible,
+        pause_targets_only_seeds, piece_picking_checked, piece_picking_order_targets,
+        piece_picking_toggle_target, resume_targets_only_seeds, super_seeding_checked,
+        super_seeding_targets, super_seeding_toggle_target, super_seeding_visible,
+        task_limits_visible, task_menu_entries,
     };
     use crate::model::TaskState;
 
@@ -8020,63 +8416,16 @@ mod context_menu_tests {
     }
 
     #[test]
-    fn boost_toggles_label_by_boosted_state() {
-        let mut boosted = task(true, TaskState::Downloading);
-        boosted.boosted = true;
-        assert!(context_menu_items(&[boosted]).contains(&MenuEntry::CancelBoost));
-
-        let not_boosted = task(true, TaskState::Downloading);
-        assert!(context_menu_items(&[not_boosted]).contains(&MenuEntry::Boost));
-
-        // 已结束任务上的残留标记不提供「取消优先」，只给会提示的「优先下载」。
-        for state in [TaskState::Completed, TaskState::Failed] {
-            let mut stale = task(true, state);
-            stale.boosted = true;
-            let items = context_menu_items(&[stale]);
-            assert!(items.contains(&MenuEntry::Boost));
-            assert!(!items.contains(&MenuEntry::CancelBoost));
-        }
-    }
-
-    #[test]
-    fn clear_task_file_requires_one_local_completed_non_bt_product() {
-        assert!(
-            context_menu_items(&[task(true, TaskState::Completed)])
-                .contains(&MenuEntry::ClearTaskFile)
-        );
-        let mut bt = task(true, TaskState::Completed);
-        bt.is_bt = true;
-        let mut missing = task(true, TaskState::Completed);
-        missing.file_missing = true;
-        for ineligible in [
-            bt,
-            missing,
-            task(false, TaskState::Completed),
-            task(true, TaskState::Paused),
-        ] {
-            assert!(!context_menu_items(&[ineligible]).contains(&MenuEntry::ClearTaskFile));
-        }
-    }
-
-    #[test]
-    fn missing_file_hides_open_and_copy_file_but_keeps_folder_and_redownload() {
+    fn missing_file_hides_open_file_but_keeps_folder_and_redownload() {
         let mut missing = task(true, TaskState::Completed);
         missing.file_missing = true;
         let items = context_menu_items(&[missing]);
         assert!(!items.contains(&MenuEntry::OpenFile));
-        assert!(!items.contains(&MenuEntry::CopyFile));
         assert!(items.contains(&MenuEntry::OpenFolder));
         assert!(items.contains(&MenuEntry::Redownload));
-        // 与可打开的任务混选：「打开文件」「复制文件」要求全体成立。
+        // 与可打开的任务混选：「打开文件」要求全体成立。
         let mixed = context_menu_items(&[task(true, TaskState::Completed), missing]);
         assert!(!mixed.contains(&MenuEntry::OpenFile));
-        assert!(!mixed.contains(&MenuEntry::CopyFile));
-        // 多个产物都在：一次复制全部。
-        let both = [
-            task(true, TaskState::Completed),
-            task(true, TaskState::Completed),
-        ];
-        assert!(context_menu_items(&both).contains(&MenuEntry::CopyFile));
     }
 
     #[test]
@@ -8090,29 +8439,17 @@ mod context_menu_tests {
     }
 
     #[test]
-    fn change_url_needs_single_local_inactive_unfinished_http_ftp_task() {
+    fn change_url_fact_needs_local_inactive_unfinished_http_ftp_task() {
         for state in [TaskState::Paused, TaskState::Failed, TaskState::Pending] {
-            assert!(
-                context_menu_items(&[task(true, state)]).contains(&MenuEntry::ChangeUrl),
-                "{state:?}"
-            );
+            assert!(task(true, state).can_change_url(), "{state:?}");
         }
-        // 下载中（引擎 task-active）与已完成（task-completed）不可换链。
         for state in [TaskState::Downloading, TaskState::Completed] {
-            assert!(
-                !context_menu_items(&[task(true, state)]).contains(&MenuEntry::ChangeUrl),
-                "{state:?}"
-            );
+            assert!(!task(true, state).can_change_url(), "{state:?}");
         }
-        // 非 http(s)/ftp 源（BT / ed2k 等）、远程任务、多选均不显示。
         let mut unsupported = task(true, TaskState::Paused);
         unsupported.url_replaceable = false;
-        assert!(!context_menu_items(&[unsupported]).contains(&MenuEntry::ChangeUrl));
-        assert!(
-            !context_menu_items(&[task(false, TaskState::Paused)]).contains(&MenuEntry::ChangeUrl)
-        );
-        let pair = [task(true, TaskState::Paused), task(true, TaskState::Paused)];
-        assert!(!context_menu_items(&pair).contains(&MenuEntry::ChangeUrl));
+        assert!(!unsupported.can_change_url());
+        assert!(!task(false, TaskState::Paused).can_change_url());
     }
 
     #[test]
@@ -8140,26 +8477,10 @@ mod context_menu_tests {
     }
 
     #[test]
-    fn verify_integrity_needs_single_local_completed_bt_task_with_files() {
+    fn verify_integrity_fact_needs_local_completed_bt_task_with_files() {
         let mut bt = task(true, TaskState::Completed);
         bt.is_bt = true;
-        let items = context_menu_items(&[bt]);
-        let at = items
-            .iter()
-            .position(|entry| *entry == MenuEntry::VerifyIntegrity)
-            .expect("completed BT task offers verification");
-        assert_eq!(
-            items.get(at + 1..at + 6),
-            Some(
-                &[
-                    MenuEntry::MoveStorage,
-                    MenuEntry::TaskSpeedLimits,
-                    MenuEntry::AddWebSeed,
-                    MenuEntry::SuperSeeding,
-                    MenuEntry::Redownload,
-                ][..]
-            )
-        );
+        assert!(bt.can_verify_integrity());
 
         let mut missing = bt;
         missing.file_missing = true;
@@ -8173,12 +8494,8 @@ mod context_menu_tests {
             remote,
             task(true, TaskState::Completed),
         ] {
-            assert!(
-                !context_menu_items(&[facts]).contains(&MenuEntry::VerifyIntegrity),
-                "{facts:?}"
-            );
+            assert!(!facts.can_verify_integrity(), "{facts:?}");
         }
-        assert!(!context_menu_items(&[bt, bt]).contains(&MenuEntry::VerifyIntegrity));
     }
 
     fn unfinished_bt(state: TaskState) -> TaskMenuFacts {
@@ -8189,56 +8506,36 @@ mod context_menu_tests {
     }
 
     #[test]
-    fn piece_picking_shows_for_local_unfinished_bt_and_hides_otherwise() {
-        for state in [
-            TaskState::Downloading,
-            TaskState::Paused,
-            TaskState::Pending,
-            TaskState::Failed,
-        ] {
-            let items = context_menu_items(&[unfinished_bt(state)]);
-            let at = items
-                .iter()
-                .position(|entry| *entry == MenuEntry::RarestFirst)
-                .expect("unfinished local BT offers piece picking");
-            assert_eq!(
-                items.get(at + 1),
-                Some(&MenuEntry::SequentialDownload),
-                "{state:?}"
-            );
-            assert_eq!(
-                items.get(at + 2),
-                Some(&MenuEntry::FirstLastPiecesFirst),
-                "{state:?}"
-            );
-            let next = if state == TaskState::Failed {
-                MenuEntry::Redownload
-            } else {
-                MenuEntry::CopyUrl
-            };
-            assert_eq!(
-                items.get(at + 3..at + 9),
-                Some(
-                    &[
-                        MenuEntry::ForceRecheck,
-                        MenuEntry::MoveStorage,
-                        MenuEntry::TaskSpeedLimits,
-                        MenuEntry::AddWebSeed,
-                        MenuEntry::SuperSeeding,
-                        next,
-                    ][..]
-                ),
-                "{state:?}"
-            );
-        }
+    fn piece_picking_targets_skip_matching_tasks_and_ignore_ineligible() {
+        let off = unfinished_bt(TaskState::Failed);
+        let mut sequential = unfinished_bt(TaskState::Paused);
+        sequential.bt_sequential = true;
+        let mut both = unfinished_bt(TaskState::Downloading);
+        both.bt_sequential = true;
+        both.bt_first_last_pieces_first = true;
+        let mut first_last_only = unfinished_bt(TaskState::Pending);
+        first_last_only.bt_first_last_pieces_first = true;
 
-        let pair = [
-            unfinished_bt(TaskState::Paused),
-            unfinished_bt(TaskState::Downloading),
-        ];
-        assert!(context_menu_items(&pair).contains(&MenuEntry::RarestFirst));
-        assert!(context_menu_items(&pair).contains(&MenuEntry::SequentialDownload));
-        assert!(context_menu_items(&pair).contains(&MenuEntry::FirstLastPiecesFirst));
+        assert_eq!(
+            piece_picking_order_targets(&[off, sequential, both], false),
+            vec![1, 2]
+        );
+        assert!(piece_picking_order_targets(&[off, first_last_only], false).is_empty());
+        assert_eq!(
+            piece_picking_order_targets(&[sequential, off, first_last_only], true),
+            vec![1, 2]
+        );
+        assert!(piece_picking_order_targets(&[sequential, both], true).is_empty());
+
+        assert!(piece_picking_checked(&[both, both]));
+        assert!(!piece_picking_checked(&[both, sequential]));
+        assert!(!piece_picking_checked(&[off]));
+        assert_eq!(piece_picking_toggle_target(&[both, sequential]), Some(true));
+        assert_eq!(piece_picking_toggle_target(&[both, both]), Some(false));
+        assert_eq!(
+            piece_picking_toggle_target(&[off, first_last_only]),
+            Some(true)
+        );
 
         let mut completed = unfinished_bt(TaskState::Completed);
         completed.is_torrent_sentinel = true;
@@ -8255,75 +8552,13 @@ mod context_menu_tests {
             &mixed[..],
             &[][..],
         ] {
-            let items = context_menu_items(selection);
-            assert!(!items.contains(&MenuEntry::RarestFirst), "{selection:?}");
-            assert!(
-                !items.contains(&MenuEntry::SequentialDownload),
-                "{selection:?}"
-            );
-            assert!(
-                !items.contains(&MenuEntry::FirstLastPiecesFirst),
-                "{selection:?}"
-            );
             assert!(piece_picking_order_targets(selection, true).is_empty());
             assert!(piece_picking_toggle_target(selection).is_none());
         }
     }
 
     #[test]
-    fn piece_picking_order_is_unanimous_and_set_skips_matches() {
-        let off = unfinished_bt(TaskState::Failed);
-        let mut sequential = unfinished_bt(TaskState::Paused);
-        sequential.bt_sequential = true;
-        let mut both = unfinished_bt(TaskState::Downloading);
-        both.bt_sequential = true;
-        both.bt_first_last_pieces_first = true;
-        let mut first_last_only = unfinished_bt(TaskState::Pending);
-        first_last_only.bt_first_last_pieces_first = true;
-
-        // 缺省（全体 sequential=false）选中最稀有优先，即使首尾已开。
-        assert_eq!(
-            piece_picking_order(&[off, first_last_only]),
-            PiecePickingOrder::Rarest
-        );
-        assert_eq!(
-            piece_picking_order(&[sequential, both]),
-            PiecePickingOrder::Sequential
-        );
-        assert_eq!(
-            piece_picking_order(&[off, sequential]),
-            PiecePickingOrder::Mixed
-        );
-        assert_eq!(piece_picking_order(&[]), PiecePickingOrder::Mixed);
-
-        // 设为最稀有优先只改尚未关闭 sequential 的任务；已是目标值则不下发。
-        assert_eq!(
-            piece_picking_order_targets(&[off, sequential, both], false),
-            vec![1, 2]
-        );
-        assert!(piece_picking_order_targets(&[off, first_last_only], false).is_empty());
-        // 设为按顺序下载只改尚未打开 sequential 的任务。
-        assert_eq!(
-            piece_picking_order_targets(&[sequential, off, first_last_only], true),
-            vec![1, 2]
-        );
-        assert!(piece_picking_order_targets(&[sequential, both], true).is_empty());
-
-        // 首尾勾选仍是独立开关：全部已开才勾，点击写入 !all_on。
-        assert!(piece_picking_checked(&[both, both]));
-        assert!(!piece_picking_checked(&[both, sequential]));
-        assert!(!piece_picking_checked(&[off]));
-        assert_eq!(piece_picking_toggle_target(&[both, sequential]), Some(true));
-        assert_eq!(piece_picking_toggle_target(&[both, both]), Some(false));
-        // 混合视为未勾，点击把全体设为开。
-        assert_eq!(
-            piece_picking_toggle_target(&[off, first_last_only]),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn bt_ops_entries_follow_selection_rules() {
+    fn bt_ops_visibility_follows_selection_rules() {
         let unfinished = unfinished_bt(TaskState::Paused);
         let mut completed = unfinished_bt(TaskState::Completed);
         completed.is_seeding = true;
@@ -8331,7 +8566,6 @@ mod context_menu_tests {
         remote.is_local = false;
         let http = task(true, TaskState::Paused);
 
-        // 强制重新校验：同选片条件（本机未完成 BT，可多选）。
         assert!(force_recheck_visible(&[unfinished]));
         assert!(force_recheck_visible(&[
             unfinished,
@@ -8345,38 +8579,22 @@ mod context_menu_tests {
             &[][..],
         ] {
             assert!(!force_recheck_visible(selection), "{selection:?}");
-            assert!(
-                !context_menu_items(selection).contains(&MenuEntry::ForceRecheck),
-                "{selection:?}"
-            );
         }
 
-        // 移动到…：恰好一个本机任务（任意协议、任意状态）；任务限速…：恰好一个本机 BT。
         let completed_http = task(true, TaskState::Completed);
         for single in [unfinished, completed, http, completed_http] {
             assert!(move_storage_visible(&[single]), "{single:?}");
-            assert!(context_menu_items(&[single]).contains(&MenuEntry::MoveStorage));
         }
         for single in [unfinished, completed] {
             assert!(task_limits_visible(&[single]));
         }
         assert!(!task_limits_visible(&[http]));
-        assert!(!context_menu_items(&[http]).contains(&MenuEntry::AddWebSeed));
         for selection in [&[remote][..], &[unfinished, completed][..], &[][..]] {
             assert!(!move_storage_visible(selection), "{selection:?}");
             assert!(!task_limits_visible(selection), "{selection:?}");
-            let items = context_menu_items(selection);
-            assert!(!items.contains(&MenuEntry::MoveStorage), "{selection:?}");
-            assert!(
-                !items.contains(&MenuEntry::TaskSpeedLimits),
-                "{selection:?}"
-            );
-            assert!(!items.contains(&MenuEntry::AddWebSeed), "{selection:?}");
         }
 
-        // 超级做种：全体本机 BT，可多选、任意状态。
         assert!(super_seeding_visible(&[unfinished, completed]));
-        assert!(context_menu_items(&[unfinished, completed]).contains(&MenuEntry::SuperSeeding));
         for selection in [&[remote][..], &[http][..], &[unfinished, http][..], &[][..]] {
             assert!(!super_seeding_visible(selection), "{selection:?}");
             assert!(super_seeding_toggle_target(selection).is_none());
@@ -8469,27 +8687,20 @@ mod context_menu_tests {
     }
 
     #[test]
-    fn rename_is_offered_only_where_the_engine_accepts_it() {
-        // 引擎 `rename_task`：BT 任务一律 `bt-unsupported`，下载 / 准备中 `task-active`。
+    fn rename_fact_matches_engine_rules() {
         for state in [
             TaskState::Pending,
             TaskState::Paused,
             TaskState::Failed,
             TaskState::Completed,
         ] {
-            assert!(
-                context_menu_items(&[task(true, state)]).contains(&MenuEntry::Rename),
-                "{state:?}"
-            );
+            assert!(task(true, state).can_rename(), "{state:?}");
             let bt = TaskMenuFacts {
                 is_bt: true,
                 url_replaceable: false,
                 ..task(true, state)
             };
-            assert!(
-                !context_menu_items(&[bt]).contains(&MenuEntry::Rename),
-                "BT {state:?}"
-            );
+            assert!(!bt.can_rename(), "BT {state:?}");
         }
         let preparing = TaskMenuFacts {
             preparing: true,
@@ -8500,13 +8711,8 @@ mod context_menu_tests {
             preparing,
             task(false, TaskState::Paused),
         ] {
-            assert!(
-                !context_menu_items(&[facts]).contains(&MenuEntry::Rename),
-                "{facts:?}"
-            );
+            assert!(!facts.can_rename(), "{facts:?}");
         }
-        let paused = task(true, TaskState::Paused);
-        assert!(!context_menu_items(&[paused, paused]).contains(&MenuEntry::Rename));
     }
 
     #[test]
@@ -8532,46 +8738,30 @@ mod context_menu_tests {
     }
 
     #[test]
-    fn select_entries_only_outside_multi_select_and_before_delete_group() {
+    fn select_all_and_plugin_commands_sit_before_delete_group() {
         let selection = [task(true, TaskState::Completed)];
-        let items = task_menu_entries(&selection, false, 0);
-        let select = items.iter().position(|entry| *entry == MenuEntry::Select);
-        let delete = items.iter().position(|entry| *entry == MenuEntry::Delete);
-        assert!(matches!((select, delete), (Some(s), Some(d)) if s < d));
-        assert!(items.contains(&MenuEntry::SelectAll));
-
-        let in_mode = task_menu_entries(&selection, true, 0);
-        assert!(!in_mode.contains(&MenuEntry::Select));
-        assert!(!in_mode.contains(&MenuEntry::SelectAll));
-        assert!(task_menu_entries(&[], false, 0).is_empty());
-        assert!(task_menu_entries(&[], false, 3).is_empty());
-    }
-
-    #[test]
-    fn plugin_commands_sit_between_select_group_and_delete_group() {
-        let selection = [task(true, TaskState::Completed)];
-        let items = task_menu_entries(&selection, false, 2);
+        let items = task_menu_entries(&selection, 2);
         let pos = |entry: MenuEntry| items.iter().position(|e| *e == entry);
-        let (select, p0, p1, delete) = (
-            pos(MenuEntry::Select),
+        let (select_all, p0, p1, delete) = (
+            pos(MenuEntry::SelectAll),
             pos(MenuEntry::Plugin(0)),
             pos(MenuEntry::Plugin(1)),
             pos(MenuEntry::Delete),
         );
-        let (Some(select), Some(p0), Some(p1), Some(delete)) = (select, p0, p1, delete) else {
+        let (Some(select_all), Some(p0), Some(p1), Some(delete)) = (select_all, p0, p1, delete)
+        else {
             panic!("missing entries: {items:?}");
         };
-        assert!(select < p0 && p0 + 1 == p1 && p1 < delete);
+        assert!(select_all < p0 && p0 + 1 == p1 && p1 < delete);
         assert_eq!(items[p0 - 1], MenuEntry::Separator);
         assert_eq!(items[p1 + 1], MenuEntry::Separator);
         assert_eq!(items[p1 + 2], MenuEntry::Delete);
 
-        let none = task_menu_entries(&selection, false, 0);
+        let none = task_menu_entries(&selection, 0);
+        assert!(none.contains(&MenuEntry::SelectAll));
         assert!(!none.iter().any(|e| matches!(e, MenuEntry::Plugin(_))));
-
-        let in_mode = task_menu_entries(&selection, true, 1);
-        assert!(in_mode.contains(&MenuEntry::Plugin(0)));
-        assert!(!in_mode.contains(&MenuEntry::Select));
+        assert!(task_menu_entries(&[], 0).is_empty());
+        assert!(task_menu_entries(&[], 3).is_empty());
     }
 }
 

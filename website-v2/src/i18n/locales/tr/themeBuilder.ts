@@ -201,6 +201,7 @@ export default {
       icon: "İkon",
       density: "Yoğunluk",
       components: "Bileşenler",
+      translucency: "Translucency",
     },
     source: { label: "Değer kaynağı", inherit: "Devral", ref: "Referans", literal: "Değer" },
     inherited: (value: string) => `Devralınmış · ${value}`,

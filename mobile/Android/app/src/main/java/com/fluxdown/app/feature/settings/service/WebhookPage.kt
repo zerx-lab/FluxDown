@@ -554,7 +554,7 @@ private class EditorForm(seed: WebhookEndpoint, val isNew: Boolean) {
         )
     }
 
-    val urlError get() = WebhookTemplate.urlError(url, allowHttp)
+    val urlError get() = WebhookTemplate.urlError(url, allowHttp, preset)
     val canSave get() = name.isNotBlank() && url.isNotBlank() && urlError == null
     val canTest get() = !testing && url.isNotBlank()
     val isDirty get() = buildDraft() != baseline

@@ -16,6 +16,8 @@ import { ItemPane } from './ItemPane'
 import { SourceColumn } from './SourceColumn'
 import { SourceEditor } from './SourceEditor'
 import { useNowSeconds } from './useNow'
+import { defaultSortDir, readRssViewPrefs, visibleSources, writeRssViewPrefs } from './sourceView'
+import type { SourceSortDir, SourceSortKey, SourceStatusFilter } from './sourceView'
 
 const EMPTY_SOURCES: readonly RssSourceDto[] = []
 const EMPTY_QUEUES: readonly QueueDto[] = []
@@ -34,14 +36,46 @@ export function RssPage() {
   const now = useNowSeconds()
   const { width, handleProps } = useColumnWidth(COLUMN_STORAGE_KEY)
 
+  const [initialPrefs] = useState(readRssViewPrefs)
   const sources = useMemo(() => [...rawSources].sort((a, b) => a.position - b.position), [rawSources])
+  const [sourceQuery, setSourceQuery] = useState('')
+  const [sourceSort, setSourceSort] = useState<SourceSortKey>(initialPrefs.sourceSort)
+  const [sourceSortDir, setSourceSortDir] = useState<SourceSortDir>(initialPrefs.sourceSortDir)
+  const [sourceFilter, setSourceFilter] = useState<SourceStatusFilter>('all')
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [detailOpen, setDetailOpen] = useState(false)
   const [query, setQuery] = useState('')
-  const [oldestFirst, setOldestFirst] = useState(false)
+  const [oldestFirst, setOldestFirst] = useState(initialPrefs.itemsOldestFirst)
   const [refreshing, setRefreshing] = useState(false)
   const [editor, setEditor] = useState<{ key: number; source: RssSourceDto | null } | null>(null)
 
+  useEffect(() => {
+    writeRssViewPrefs({ sourceSort, sourceSortDir, itemsOldestFirst: oldestFirst })
+  }, [sourceSort, sourceSortDir, oldestFirst])
+
+  const displayedSources = useMemo(
+    () => visibleSources(sources, sourceQuery, sourceFilter, sourceSort, sourceSortDir),
+    [sources, sourceQuery, sourceFilter, sourceSort, sourceSortDir],
+  )
+
+  const handleSourceSortChange = useCallback(
+    (nextSort: SourceSortKey) => {
+      if (nextSort === sourceSort) {
+        if (nextSort !== 'manual') {
+          setSourceSortDir((dir) => (dir === 'asc' ? 'desc' : 'asc'))
+        }
+        return
+      }
+      setSourceSort(nextSort)
+      setSourceSortDir(defaultSortDir(nextSort))
+    },
+    [sourceSort],
+  )
+
+  const handleClearSourceFilter = useCallback(() => {
+    setSourceQuery('')
+    setSourceFilter('all')
+  }, [])
   const selected = sources.find((source) => source.sourceId === selectedId)
   // 所选订阅被删除 / 尚未选择：桌面回落到第一个；移动端回到列表。
   const active = selected ?? sources[0]
@@ -59,11 +93,21 @@ export function RssPage() {
 
   const column = (
     <SourceColumn
-      sources={sources}
+      sources={displayedSources}
+      totalCount={sources.length}
       selectedId={active?.sourceId ?? null}
       refreshingId={refreshing && active ? active.sourceId : null}
       now={now}
       disabled={stale}
+      query={sourceQuery}
+      sort={sourceSort}
+      sortDir={sourceSortDir}
+      filter={sourceFilter}
+      onQueryChange={setSourceQuery}
+      onSortChange={handleSourceSortChange}
+      onSortDirChange={setSourceSortDir}
+      onFilterChange={setSourceFilter}
+      onClearFilter={handleClearSourceFilter}
       onSelect={select}
       onAdd={() => openEditor(null)}
     />

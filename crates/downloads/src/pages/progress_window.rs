@@ -26,7 +26,7 @@ use fluxdown_ui_components::{
     tooltip_view,
 };
 use fluxdown_ui_i18n::Translator;
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     AnyElement, App, AppContext as _, Context, CursorStyle, DispatchPhase, Entity, EventEmitter,
     ExternalDragPayload, FileDragPaths, FileDropEvent, FontWeight, InteractiveElement as _,
@@ -77,8 +77,8 @@ const INFO_ROW_HEIGHT: f32 = 22.;
 const INFO_LABEL_WIDTH: f32 = 44.;
 /// 超过此值的剩余时间不可信，不显示。
 const MAX_ETA_SECS: u64 = 86_400;
-/// A Wayland target can finish the drag protocol before its asynchronous move completes.
-const WAYLAND_DRAG_RECHECK_DELAY: Duration = Duration::from_secs(2);
+/// A Wayland or Windows target can finish the drag protocol before its asynchronous move completes.
+const DRAG_RECHECK_DELAY: Duration = Duration::from_secs(2);
 
 /// 视图对宿主的事件。
 pub enum ProgressWindowEvent {
@@ -129,8 +129,8 @@ pub struct ProgressWindowView {
     delete_files: bool,
     /// 刚把产物复制到剪贴板的任务（按钮显示已复制）；完成集合切到下一项后自然失效。
     copied_task: Option<String>,
-    /// Wayland 投放可能移动原文件；收到源端拖拽结束事件时检查原路径。
-    wayland_drag_path: Option<PathBuf>,
+    /// Wayland / Windows 投放可能移动原文件；收到源端拖拽结束事件时检查原路径。
+    tracked_drag_path: Option<PathBuf>,
     last_error: Option<SharedString>,
 }
 
@@ -167,7 +167,7 @@ impl ProgressWindowView {
             delete_files: false,
             last_error: None,
             copied_task: None,
-            wayland_drag_path: None,
+            tracked_drag_path: None,
         }
     }
 
@@ -558,7 +558,7 @@ impl ProgressWindowView {
                 if let Some(path) = source
                     && std::fs::metadata(&path).is_ok()
                 {
-                    executor.timer(WAYLAND_DRAG_RECHECK_DELAY).await;
+                    executor.timer(DRAG_RECHECK_DELAY).await;
                     if std::fs::metadata(path).is_ok() {
                         return;
                     }
@@ -584,7 +584,7 @@ impl ProgressWindowView {
             return None;
         };
         if track_move {
-            self.wayland_drag_path = Some(path.to_path_buf());
+            self.tracked_drag_path = Some(path.to_path_buf());
         }
         Some(ExternalDragPayload::Files(FileDragPaths::new([(
             path.to_path_buf(),
@@ -592,14 +592,14 @@ impl ProgressWindowView {
         )])))
     }
 
-    fn finish_wayland_drag(&mut self, cx: &App) {
-        if let Some(path) = self.wayland_drag_path.take() {
+    fn finish_tracked_drag(&mut self, cx: &App) {
+        if let Some(path) = self.tracked_drag_path.take() {
             self.request_drag_rescan(Some(path), cx);
         }
     }
 
-    fn watch_wayland_drag(cx: &Context<Self>) -> gpui::Canvas<()> {
-        let ended = cx.listener(|this, _: &FileDropEvent, _, cx| this.finish_wayland_drag(cx));
+    fn watch_drag_end(cx: &Context<Self>) -> gpui::Canvas<()> {
+        let ended = cx.listener(|this, _: &FileDropEvent, _, cx| this.finish_tracked_drag(cx));
         // The target is outside this window; a hit-tested element's drop handler won't see this.
         canvas(
             |_, _, _| (),
@@ -654,7 +654,7 @@ impl ProgressWindowView {
                 "progressWindowDragFile"
             },
         );
-        let track_move = compositor == "Wayland";
+        let track_move = completion_drag_tracks_move(std::env::consts::OS, compositor);
         let preview = TaskDragPreview::single(row);
         let view = cx.weak_entity();
         icon.id("progress-drag-file")
@@ -1249,13 +1249,12 @@ impl ProgressWindowView {
         let tokens = theme.tokens();
         h_flex()
             .flex_none()
-            .mt(tokens.spacing.lg)
             .gap(tokens.spacing.sm)
             .px(tokens.spacing.lg)
             .py(tokens.spacing.md)
             .border_t(theme.extended().stroke.thin)
             .border_color(theme.extended().colors.hairline)
-            .bg(theme.extended().colors.chrome)
+            .bg(theme.pane(Pane::Chrome))
     }
 
     fn render_completed(
@@ -1422,7 +1421,12 @@ impl ProgressWindowView {
 }
 
 fn completion_drag_supported(os: &str, compositor: &str) -> bool {
-    os == "macos" || (os == "linux" && compositor == "Wayland")
+    os == "macos" || os == "windows" || (os == "linux" && compositor == "Wayland")
+}
+
+/// 拖拽结束后是否由本视图检查原文件被移走（Wayland / Windows 的投放方可能移动源文件）。
+fn completion_drag_tracks_move(os: &str, compositor: &str) -> bool {
+    os == "windows" || (os == "linux" && compositor == "Wayland")
 }
 
 fn completion_drag_file(row: &DownloadTaskView) -> Option<(PathBuf, bool)> {
@@ -1446,7 +1450,10 @@ fn format_elapsed(seconds: u64) -> String {
 
 impl gpui::Render for ProgressWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let surface = active_theme(cx).tokens().colors.surface;
+        let (surface, footer_gap) = {
+            let theme = active_theme(cx);
+            (theme.pane(Pane::Surface), theme.tokens().spacing.lg)
+        };
         let (content, footer) = match self.row() {
             Some(row) if row.state == TaskState::Completed => {
                 let row = row.clone();
@@ -1469,22 +1476,31 @@ impl gpui::Render for ProgressWindowView {
             Some(_) | None => (div().into_any_element(), div().into_any_element()),
         };
         let navigation = self.render_completion_navigation(cx);
+        // 底栏是独立的 chrome 区域：内容面（含底栏上方的间距）只铺在它上方，半透明时各着色一次。
         v_flex()
             .size_full()
-            .bg(surface)
-            .when(cx.compositor_name() == "Wayland", |view| {
-                view.child(Self::watch_wayland_drag(cx))
-            })
+            .when(
+                completion_drag_tracks_move(std::env::consts::OS, cx.compositor_name()),
+                |view| view.child(Self::watch_drag_end(cx)),
+            )
             .child(
-                div()
-                    .id("progress-content")
+                v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
-                    .child(content),
+                    .pb(footer_gap)
+                    .bg(surface)
+                    .child(
+                        div()
+                            .id("progress-content")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .child(content),
+                    )
+                    .when_some(navigation, |view, navigation| view.child(navigation)),
             )
-            .when_some(navigation, |view, navigation| view.child(navigation))
             .child(footer)
     }
 }
@@ -1684,7 +1700,7 @@ mod completion_drag_tests {
 
     use super::{
         DownloadTaskView, ExternalDragPayload, ProgressWindowView, TaskState, completion_drag_file,
-        completion_drag_supported,
+        completion_drag_supported, completion_drag_tracks_move,
     };
     use crate::controller::{DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture};
 
@@ -1709,24 +1725,27 @@ mod completion_drag_tests {
         }
     }
 
-    struct WaylandDragListener(Entity<ProgressWindowView>);
+    struct DragEndListener(Entity<ProgressWindowView>);
 
-    impl Render for WaylandDragListener {
+    impl Render for DragEndListener {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             div().size_full().child(
                 self.0
-                    .update(cx, |_, cx| ProgressWindowView::watch_wayland_drag(cx)),
+                    .update(cx, |_, cx| ProgressWindowView::watch_drag_end(cx)),
             )
         }
     }
 
     #[test]
-    fn completion_drag_is_offered_only_on_macos_and_linux_wayland() {
+    fn completion_drag_is_offered_on_macos_windows_and_linux_wayland() {
         assert!(completion_drag_supported("macos", ""));
+        assert!(completion_drag_supported("windows", ""));
         assert!(completion_drag_supported("linux", "Wayland"));
         assert!(!completion_drag_supported("linux", "X11"));
         assert!(!completion_drag_supported("linux", "headless"));
-        assert!(!completion_drag_supported("windows", ""));
+        assert!(completion_drag_tracks_move("windows", ""));
+        assert!(completion_drag_tracks_move("linux", "Wayland"));
+        assert!(!completion_drag_tracks_move("macos", ""));
     }
 
     #[test]
@@ -1785,7 +1804,7 @@ mod completion_drag_tests {
                 )
             })
         });
-        let mut window = app.open_window(|_, _| WaylandDragListener(view.clone()));
+        let mut window = app.open_window(|_, _| DragEndListener(view.clone()));
         let handoff = |app: &mut TestApp, path: &std::path::Path| {
             app.update(|cx| view.update(cx, |this, cx| this.resolve_drag_payload(path, true, cx)))
         };

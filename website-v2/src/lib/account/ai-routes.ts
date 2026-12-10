@@ -67,6 +67,7 @@ const SSE_HEADERS = {
 
 const sessionOf = (body: unknown) => pick(body, SESSION_KEYS);
 const issueOf = (body: unknown) => pick(body, AI_ISSUE_KEYS);
+const ISSUE_STATUSES: Record<string, true> = { draft: true, pending_review: true, submitted: true, rejected: true, discarded: true, failed: true };
 
 /** 列表里的每一项都要合形，否则整体视为上游异常。 */
 function all<T>(items: unknown, map: (item: unknown) => T | null): T[] | null {
@@ -340,6 +341,24 @@ export const AI_ROUTES: Route[] = [
       const res = await callAuthedStream(ctx, `/api/v1/ai/runs/${encodeURIComponent(runId)}/events?after=${after}`, { method: "GET" });
       if (!res.ok) return failureResponse(res);
       return new Response(res.body.pipeThrough(aiEventFilter()), { status: 200, headers: SSE_HEADERS });
+    },
+  },
+  {
+    method: "GET",
+    path: /^ai\/issues$/,
+    json: false,
+    async handle(ctx, _body, _params, query) {
+      const limit = Math.max(1, intParam(query, "limit", 20, MAX_PAGE));
+      const offset = intParam(query, "offset", 0, Number.MAX_SAFE_INTEGER);
+      const rawStatus = query.get("status")?.trim() ?? "";
+      if (rawStatus !== "" && !Object.hasOwn(ISSUE_STATUSES, rawStatus)) return validationError();
+      const status = rawStatus === "" ? "" : `&status=${encodeURIComponent(rawStatus)}`;
+      const res = await callAuthed(ctx, `/api/v1/ai/issues?limit=${limit}&offset=${offset}${status}`, { method: "GET" });
+      return mapped(res, (body) => {
+        if (!isRecord(body) || typeof body.total !== "number") return null;
+        const items = all(body.items, issueOf);
+        return items && { total: body.total, items };
+      });
     },
   },
   {

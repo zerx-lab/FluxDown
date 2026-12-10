@@ -81,6 +81,8 @@ struct SyncScopeGroupPage: View {
     let groupID: String
 
     @State private var preferRequest: SyncPreferRequest?
+    /// 待确认开启「同时同步凭据」的集合与开关（确认后才写入）。
+    @State private var enableRequest: PolicyEnableRequest?
 
     private var readOnly: Bool { container.store.state.isReadOnly }
 
@@ -108,6 +110,21 @@ struct SyncScopeGroupPage: View {
         .navigationBarTitleDisplayMode(.inline)
         .syncPreferDialog($preferRequest) { request, prefer in
             model.apply(request.toggle, prefer: prefer, optimisticKey: request.optimisticKey, api: container.agent)
+        }
+        .alert(
+            L("syncCredentialsConfirmTitle"),
+            isPresented: Binding(
+                get: { enableRequest != nil },
+                set: { if !$0 { enableRequest = nil } }
+            ),
+            presenting: enableRequest
+        ) { request in
+            Button(L("syncCredentialsConfirmAction"), role: .destructive) {
+                model.setPolicy(request.collection, field: request.field, value: true, api: container.agent)
+            }
+            Button(L("cancel"), role: .cancel) {}
+        } message: { _ in
+            Text(L("syncCredentialsConfirmBody"))
         }
         .onDisappear { model.clearError() }
     }
@@ -161,15 +178,35 @@ struct SyncScopeGroupPage: View {
         return Toggle(
             isOn: Binding(
                 get: { model.optimistic.value(key, actual: actual) },
-                set: { model.setPolicy(collection, field: field, value: $0, api: container.agent) }
+                set: { value in
+                    if value, field.needsEnableConfirmation {
+                        enableRequest = PolicyEnableRequest(collection: collection, field: field)
+                    } else {
+                        model.setPolicy(collection, field: field, value: value, api: container.agent)
+                    }
+                }
             )
         ) {
-            Text(L(field.labelKey))
-                .font(.subheadline)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L(field.labelKey))
+                    .font(.subheadline)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let descriptionKey = field.descriptionKey {
+                    Text(L(descriptionKey))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
         .disabled(readOnly || model.optimistic.isPending(key))
     }
+}
+
+/// 待确认的「由关到开」策略开关。
+private struct PolicyEnableRequest {
+    let collection: SyncScopeItemDto
+    let field: SyncPolicyField
 }
 
 // MARK: - sheet 路由

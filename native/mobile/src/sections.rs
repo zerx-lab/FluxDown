@@ -259,6 +259,8 @@ pub(crate) fn affected(event: &AgentEvent) -> &'static [Section] {
         | AgentEvent::UpdateChanged(_)
         // AI 助手只在桌面 / Web 界面提供，移动端不暴露分区。
         | AgentEvent::AssistantChanged(_)
+        // 游戏模式仅桌面独立宿主支持，移动端不暴露分区。
+        | AgentEvent::GameModeChanged(_)
         | AgentEvent::SessionRevoked(_) => &[],
     }
 }

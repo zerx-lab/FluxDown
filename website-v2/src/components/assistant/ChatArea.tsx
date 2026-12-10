@@ -3,7 +3,7 @@ import { TriangleAlert } from "lucide-react";
 import type { Lang } from "@/i18n/config";
 import type { AssistantMessages } from "@/i18n/messages/assistant";
 import { accountErrorText } from "@/lib/account/client";
-import type { AiMessage, AiSessionKind } from "@/lib/account/types";
+import type { AiIssue, AiMessage, AiSessionKind } from "@/lib/account/types";
 import type { Guard } from "@/components/account/dashboard/resource";
 import { LoadFailed, Skeleton } from "@/components/account/dashboard/ui";
 import { attachmentUrl, imageLimits } from "./attachments";
@@ -25,6 +25,12 @@ interface Props {
   newChatNonce: number;
   /** 开始新对话（会话达到提问上限时提示卡上的按钮）。 */
   onNewChat: () => void;
+  /** 新对话默认类型（`/assistant?kind=feedback` 或反馈页内嵌时传 `"feedback"`）。 */
+  defaultKind?: AiSessionKind;
+  /** 锁定对话类型，不展示问候区的提问 / 反馈切换。 */
+  lockKind?: boolean;
+  /** 问题单草稿确认 / 放弃后的额外回调（如反馈页同步刷新「我的反馈单」）。 */
+  onIssueChange?: (issue: AiIssue) => void;
 }
 
 /** 回答完成的朗读提示保留多久（够读屏软件念完即可）。 */
@@ -34,8 +40,10 @@ const ANNOUNCE_MS = 4000;
  * 对话区（整页与悬浮面板共用）：消息时间线 / 问候 / 加载与失败态 + 发送失败提示 + 输入框。
  * 重新生成与编辑重发在这里串起来：二者都带上被替换的最后一条提问（`replaceFrom`），沿用它的附图（`keepImages`）。
  */
-export default function ChatArea({ lang, t, guard, s, compact = false, newChatNonce, onNewChat }: Props) {
-  const [kind, setKind] = useState<AiSessionKind>("ask");
+export default function ChatArea({
+  lang, t, guard, s, compact = false, newChatNonce, onNewChat, defaultKind = "ask", lockKind = false, onIssueChange,
+}: Props) {
+  const [kind, setKind] = useState<AiSessionKind>(defaultKind);
   const [prefill, setPrefill] = useState<{ text: string; nonce: number } | null>(null);
   const [editing, setEditing] = useState<AiMessage | null>(null);
   const [announce, setAnnounce] = useState(false);
@@ -44,6 +52,9 @@ export default function ChatArea({ lang, t, guard, s, compact = false, newChatNo
   useEffect(() => {
     setEditing(null);
   }, [selectedId]);
+  useEffect(() => {
+    setKind(defaultKind);
+  }, [defaultKind, newChatNonce]);
 
   // 回答完成：给读屏软件一条礼貌的提示（流式输出期间不朗读，免得逐字打断）
   const done = s.live?.phase === "done";
@@ -117,7 +128,7 @@ export default function ChatArea({ lang, t, guard, s, compact = false, newChatNo
 
   let body: ReactNode;
   if (selectedId === null && !live) {
-    body = <Greeting compact={compact} t={t} kind={kind} onKind={setKind} onPick={(text) => setPrefill({ text, nonce: Date.now() })} />;
+    body = <Greeting compact={compact} lockKind={lockKind} t={t} kind={kind} onKind={setKind} onPick={(text) => setPrefill({ text, nonce: Date.now() })} />;
   } else if (s.detail.status === "loading" && !live) {
     body = (
       <div className={`flex-1 space-y-4 py-6 ${compact ? "px-4" : "px-6"}`} aria-busy="true">
@@ -148,7 +159,10 @@ export default function ChatArea({ lang, t, guard, s, compact = false, newChatNo
         notice={notice}
         ratings={s.ratings}
         onRate={s.rate}
-        onIssueChange={s.updateIssue}
+        onIssueChange={(issue) => {
+          s.updateIssue(issue);
+          onIssueChange?.(issue);
+        }}
         onEdit={canRevise ? edit : undefined}
         onRegenerate={canRevise ? regenerate : undefined}
         onRetry={canRevise && plan !== null ? retry : undefined}

@@ -436,6 +436,7 @@ impl ManifestSelection {
                 file_name: item.name.clone(),
                 rel_path: item.path.clone(),
                 size: self.size(index),
+                ..GroupItemRequest::default()
             })
             .collect()
     }

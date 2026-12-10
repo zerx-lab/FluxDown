@@ -19,6 +19,7 @@ import { SyncScopeDialog } from './SyncScopeDialog'
 import { hostDeviceName, scopeSummary } from './syncScope'
 import { syncPhase } from './syncPhase'
 import { useSyncSubtitle } from './syncSubtitle'
+import { syncVersionNotices } from './syncVersion'
 
 function RowIcon({ icon }: { icon: LucideIcon }) {
   return (
@@ -121,17 +122,16 @@ export function CloudFeaturesCard({
             </span>
           </Tooltip>
         </div>
-        {active && sync.pendingGeneration !== undefined ? (
-          <div className="flex items-center gap-3 px-3 py-2">
-            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-              <div className="text-sm font-medium text-foreground">{t('syncNewContentTitle')}</div>
-              <div className="text-xs text-muted-foreground">{t('syncNewContentDesc')}</div>
-            </div>
-            <Button disabled={disabled} onClick={() => void run(() => rpc.agent.sync.ackGeneration())}>
-              {t('syncNewContentConfirm')}
-            </Button>
-          </div>
-        ) : null}
+        {active
+          ? syncVersionNotices(t, sync).map((notice) => (
+              <div key={notice.title} className="flex items-center gap-3 px-3 py-2">
+                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <div className="text-sm font-medium text-foreground">{notice.title}</div>
+                  <div className="break-words text-xs text-muted-foreground">{notice.desc}</div>
+                </div>
+              </div>
+            ))
+          : null}
         {active ? (
           <div className="flex items-center gap-3 px-3 py-2">
             <RowIcon icon={SlidersHorizontal} />

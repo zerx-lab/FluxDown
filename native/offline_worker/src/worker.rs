@@ -17,19 +17,23 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{ApiError, NodeClient};
+use crate::bt_relay::BtHost;
 use crate::config::{
     ConfigError, NodeState, StateDirs, WorkerConfig, load_node_state, load_or_create_key,
     save_node_state,
 };
+use crate::content_match::HOLD_BUDGET;
 use crate::domain_probe;
-use crate::engine_host::{EngineHost, HostError, HostOptions};
 use crate::fetch::{DISK_RESERVE, TaskEnv, run_fetch};
+use crate::http_source;
+use crate::ledger::DiskLedger;
 use crate::metadata::{Metadata, MetadataError};
+use crate::parts::MIN_PART_BYTES;
 use crate::probe::run_probe;
 use crate::sign::pubkey_b64;
 use crate::socks::SocksEgress;
 use crate::ssrf::{Policy, PolicyError};
-use crate::sysinfo::{NetCounters, disk_free};
+use crate::sysinfo::{NetCounters, disk_free, disk_free_checked};
 use crate::upgrade::{UpgradeError, file_sha256_hex, parse_release_pubkey, upgrade_to};
 use crate::uploader::{MAX_CONCURRENT_PUTS, Uploader, put_client};
 use crate::wire::{
@@ -58,8 +62,6 @@ pub enum WorkerError {
     #[error(transparent)]
     Metadata(#[from] MetadataError),
     #[error(transparent)]
-    Host(#[from] HostError),
-    #[error(transparent)]
     Api(#[from] ApiError),
     #[error(transparent)]
     Upgrade(#[from] UpgradeError),
@@ -87,6 +89,16 @@ pub struct WorkerOptions {
     /// 仅供测试注入：对「用户来源」例外放行的网段。二进制入口恒为空。
     pub source_allow: Vec<IpNet>,
     pub lease_poll: Duration,
+    /// 仅供测试注入：现成的节点磁盘账本（测试持有它的克隆，可以直接断言预留是否归还）；容量固定、不重新测量。
+    /// `None`（二进制入口恒为 `None`）= 启动时量 `tasks_dir` 所在盘的可用空间减去 [`DISK_RESERVE`]，之后账本空闲时校正。
+    pub ledger: Option<DiskLedger>,
+    /// 仅供测试注入：分片大小公式的下限。二进制入口恒为 [`MIN_PART_BYTES`]，与 FluxCloud 同一个公式。
+    pub min_part_bytes: u64,
+    /// 仅供测试注入：一个任务等服务端内容匹配指令的总时长上限。二进制入口恒为 [`crate::content_match::HOLD_BUDGET`]。
+    pub hold_budget: Duration,
+    /// 仅供测试注入：BT 会话是否加入公共 swarm（开 DHT、给非私有种子追加公共 tracker）。二进制入口恒为 `true`；
+    /// 端到端测试关掉它，对端只来自测试自己的 tracker，不向公网宣告测试种子。
+    pub bt_public_swarm: bool,
     pub shutdown: CancellationToken,
 }
 
@@ -105,6 +117,10 @@ impl WorkerOptions {
             version: CURRENT_VERSION.to_owned(),
             source_allow: Vec::new(),
             lease_poll: Duration::from_secs(3),
+            ledger: None,
+            min_part_bytes: MIN_PART_BYTES,
+            hold_budget: HOLD_BUDGET,
+            bt_public_swarm: true,
             shutdown,
         }
     }
@@ -116,6 +132,29 @@ fn arch_name() -> &'static str {
         "aarch64" => "arm64",
         other => other,
     }
+}
+
+/// 账本容量 = `tasks_dir` 所在盘的可用空间 - [`DISK_RESERVE`]；探测失败返回 `None`。
+async fn measure_ledger_capacity(dir: &std::path::Path) -> Option<u64> {
+    disk_free_checked(dir)
+        .await
+        .map(|free| free.saturating_sub(DISK_RESERVE))
+}
+
+/// 节点磁盘账本容量的自我校正状态。
+struct LedgerState {
+    /// 容量由调用方固定（仅测试注入）：不重新测量。
+    fixed: bool,
+    /// 上一次探测失败了；只在失败 / 恢复时各记一条日志。
+    probe_failing: bool,
+    /// 已经就「容量低于 lease 门槛」告过警；回到门槛以上后清除。
+    below_gate_warned: bool,
+}
+
+/// lease 新任务所需的账本可用量下限：两个最小分片（一片在收、一片在传）。再少的话，新任务一进来就只能在账本上
+/// 排队，白白占着租约和名额；磁盘本身是否够用由账本负责（超出总量的任务会以 `exceeds_node_disk` 失败）。
+fn lease_min_available(min_part_bytes: u64) -> u64 {
+    min_part_bytes.saturating_mul(2)
 }
 
 struct ActiveGuard(Arc<AtomicU32>);
@@ -151,6 +190,10 @@ pub async fn run(options: WorkerOptions) -> Result<Exit, WorkerError> {
         version,
         source_allow,
         lease_poll,
+        ledger: injected_ledger,
+        min_part_bytes,
+        hold_budget,
+        bt_public_swarm,
         shutdown,
     } = options;
     std::fs::create_dir_all(&dirs.root)?;
@@ -180,14 +223,12 @@ pub async fn run(options: WorkerOptions) -> Result<Exit, WorkerError> {
     let tasks_cancel = shutdown.child_token();
     let socks = Arc::new(SocksEgress::start(Arc::clone(&policy), shutdown.clone()).await?);
     let slots = config.slot_count().clamp(1, MAX_LEASE_FREE);
-    let host = EngineHost::start(HostOptions {
-        engine_dir: dirs.engine_dir(),
-        tasks_dir: dirs.tasks_dir(),
-        max_concurrent: usize::try_from(slots).unwrap_or(1),
-        proxy_url: socks.proxy_url(),
-        policy: Arc::clone(&policy),
-    })
-    .await?;
+    let bt = Arc::new(BtHost::new(
+        dirs.engine_dir(),
+        socks.proxy_url(),
+        Arc::clone(&policy),
+        bt_public_swarm,
+    ));
     let client = Arc::new(NodeClient::new(
         &node.api_hosts,
         Arc::clone(&policy),
@@ -201,11 +242,38 @@ pub async fn run(options: WorkerOptions) -> Result<Exit, WorkerError> {
         permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PUTS)),
         cancel: tasks_cancel.clone(),
     };
+    // 账本容量在任务目录清空之后量：此时盘上除系统自身占用外没有本 worker 的数据。探测失败不能当作「盘是满的」
+    // 悄悄记成 0：先用 0 起步并告警，账本空闲时的下一次 lease 会重新测量（见 `Loop::refresh_ledger_capacity`）。
+    let fixed_ledger = injected_ledger.is_some();
+    let mut startup_probe_failed = false;
+    let ledger = match injected_ledger {
+        Some(ledger) => ledger,
+        None => {
+            let capacity = measure_ledger_capacity(&dirs.tasks_dir())
+                .await
+                .unwrap_or_else(|| {
+                    startup_probe_failed = true;
+                    tracing::warn!(
+                        dir = %dirs.tasks_dir().display(),
+                        "disk free probe failed at startup; ledger starts at 0 until the next idle refresh"
+                    );
+                    0
+                });
+            DiskLedger::new(capacity)
+        }
+    };
+    tracing::info!(capacity = ledger.capacity(), "node disk ledger ready");
+    let source_http = http_source::build_client(&socks.proxy_url())?;
     let env = TaskEnv {
         client: Arc::clone(&client),
-        host: Arc::clone(&host),
+        bt: Arc::clone(&bt),
+        tasks_dir: dirs.tasks_dir(),
         uploader,
         socks,
+        ledger,
+        source_http,
+        min_part_bytes,
+        hold_budget,
         cancel: tasks_cancel.clone(),
     };
 
@@ -224,12 +292,18 @@ pub async fn run(options: WorkerOptions) -> Result<Exit, WorkerError> {
         policy,
         slots,
         lease_poll,
+        lease_min_available: lease_min_available(min_part_bytes),
         tasks_dir: dirs.tasks_dir(),
         active: Arc::new(AtomicU32::new(0)),
         tasks: JoinSet::new(),
         probe_job: None,
         draining: false,
         spot_reported: false,
+        ledger_state: LedgerState {
+            fixed: fixed_ledger,
+            probe_failing: startup_probe_failed,
+            below_gate_warned: false,
+        },
         upgrade: None,
         upgrade_not_before: Instant::now(),
         net: NetCounters::start(),
@@ -249,7 +323,7 @@ pub async fn run(options: WorkerOptions) -> Result<Exit, WorkerError> {
         tracing::warn!("tasks did not stop in time, aborting");
         state.tasks.abort_all();
     }
-    host.shutdown().await;
+    bt.shutdown().await;
     match end {
         LoopEnd::Shutdown => Ok(Exit::Shutdown),
         LoopEnd::Upgraded => Ok(Exit::Upgraded),
@@ -342,6 +416,8 @@ struct Loop {
     policy: Arc<Policy>,
     slots: u32,
     lease_poll: Duration,
+    /// lease 新任务所需的账本可用量下限，见 [`lease_min_available`]。
+    lease_min_available: u64,
     tasks_dir: PathBuf,
     active: Arc<AtomicU32>,
     tasks: JoinSet<()>,
@@ -353,6 +429,7 @@ struct Loop {
     upgrade: Option<UpgradeOffer>,
     upgrade_not_before: Instant,
     net: NetCounters,
+    ledger_state: LedgerState,
 }
 
 impl Loop {
@@ -502,6 +579,40 @@ impl Loop {
         }));
     }
 
+    /// 账本空闲（没有预留、没有等待者）时重新量 `tasks_dir` 所在盘的可用空间，校正账本总容量：启动时的一次探测
+    /// 可能失败、之后盘上的其它占用也会变。探测失败保留原容量并告警（只在失败 / 恢复时记一条，不刷屏）。
+    async fn refresh_ledger_capacity(&mut self) {
+        if self.ledger_state.fixed || !self.env.ledger.is_idle() {
+            return;
+        }
+        match measure_ledger_capacity(&self.tasks_dir).await {
+            Some(capacity) => {
+                if self.ledger_state.probe_failing {
+                    self.ledger_state.probe_failing = false;
+                    tracing::info!(capacity, "disk free probe recovered");
+                }
+                if capacity != self.env.ledger.capacity() {
+                    tracing::info!(
+                        from = self.env.ledger.capacity(),
+                        to = capacity,
+                        "node disk ledger capacity re-measured"
+                    );
+                    self.env.ledger.set_capacity(capacity);
+                }
+            }
+            None => {
+                if !self.ledger_state.probe_failing {
+                    self.ledger_state.probe_failing = true;
+                    tracing::warn!(
+                        dir = %self.tasks_dir.display(),
+                        capacity = self.env.ledger.capacity(),
+                        "disk free probe failed; keeping the previous ledger capacity"
+                    );
+                }
+            }
+        }
+    }
+
     async fn lease(&mut self) -> Option<LoopEnd> {
         if self.draining || self.upgrade.is_some() {
             return None;
@@ -513,24 +624,46 @@ impl Loop {
         if free == 0 {
             return None;
         }
-        if disk_free(&self.tasks_dir).await < DISK_RESERVE {
-            tracing::debug!("not enough free disk to lease new tasks");
+        self.refresh_ledger_capacity().await;
+        let capacity = self.env.ledger.capacity();
+        if capacity < self.lease_min_available {
+            // 这个节点此刻一个任务也接不了：不是暂时被别的任务占着，要让运维看得到。
+            if !self.ledger_state.below_gate_warned {
+                self.ledger_state.below_gate_warned = true;
+                tracing::warn!(
+                    capacity,
+                    needed = self.lease_min_available,
+                    "node disk ledger capacity is below the lease gate; no tasks will be leased until disk space frees up"
+                );
+            }
             return None;
         }
-        let response: LeaseResponse = match self.client.post("lease", &LeaseRequest { free }).await
-        {
-            Ok(response) => response,
-            Err(ApiError::Unauthorized) => return Some(LoopEnd::Parked),
-            Err(ApiError::RateLimited(wait)) => {
-                tracing::debug!(?wait, "lease rate limited");
-                tokio::time::sleep(wait).await;
-                return None;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "lease failed");
-                return None;
-            }
-        };
+        self.ledger_state.below_gate_warned = false;
+        let available = self.env.ledger.available();
+        // 队列里有任务在等账本时再接新任务只会让它们排得更长：等队列清空再 lease。
+        if self.env.ledger.waiters() > 0 || available < self.lease_min_available {
+            tracing::debug!(
+                available,
+                waiters = self.env.ledger.waiters(),
+                needed = self.lease_min_available,
+                "node disk ledger too full to lease new tasks"
+            );
+            return None;
+        }
+        let response: LeaseResponse =
+            match self.client.post("lease", &LeaseRequest::new(free)).await {
+                Ok(response) => response,
+                Err(ApiError::Unauthorized) => return Some(LoopEnd::Parked),
+                Err(ApiError::RateLimited(wait)) => {
+                    tracing::debug!(?wait, "lease rate limited");
+                    tokio::time::sleep(wait).await;
+                    return None;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "lease failed");
+                    return None;
+                }
+            };
         for task in response.tasks {
             tracing::info!(task = %task.task_id, epoch = task.lease_epoch, mode = ?task.mode, "task leased");
             self.active.fetch_add(1, Ordering::SeqCst);

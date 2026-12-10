@@ -895,6 +895,7 @@ async fn cmd_rss_add(client: &ApiClient, a: RssAddArgs, json: bool) -> Result<()
         fail_count: 0,
         seeded: false,
         position: 0,
+        updated_at: 0,
         unread_count: 0,
     };
     let id = client.create_rss_source(&req).await?;

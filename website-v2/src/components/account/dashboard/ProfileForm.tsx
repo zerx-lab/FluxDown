@@ -6,8 +6,8 @@ import type { AccountMe } from "@/lib/account/types";
 import Avatar from "./Avatar";
 import AvatarCropDialog from "./AvatarCropDialog";
 import type { DashboardCtx } from "./context";
-import { charCount, textOrDash } from "./format";
-import { Clip, ErrorLine, Panel, Spinner, StatusLine, SubHead, TextField } from "./ui";
+import { charCount } from "./format";
+import { ErrorLine, Panel, Spinner, StatusLine, SubHead, TextField } from "./ui";
 
 const NICKNAME_MAX = 32;
 
@@ -170,12 +170,6 @@ export default function ProfileForm({ ctx }: { ctx: DashboardCtx }) {
               setSaved(false);
             }}
           />
-          <div>
-            <p className="mb-2 text-[13px] font-medium">{p.email}</p>
-            <p className="text-sm text-muted">
-              <Clip text={textOrDash(me.email)} />
-            </p>
-          </div>
           <div>
             <button type="submit" disabled={busy || unchanged} className="btn btn-primary disabled:opacity-50">
               {busy && <Spinner />}
