@@ -162,6 +162,14 @@ describe("video resolve", () => {
     expect(embedded.playbackContext.contentPlaybackContext.encryptedHostFlags).toBe("flags");
   });
 
+  test("titles with runs of dots never produce a `..` file name", async () => {
+    // 0.6.12 及更早版本的 App 拒绝任何位置含 `..` 的文件名（#1316）；标题结尾的点接上 `.mp4` 同样会成 `..`。
+    const dotted = { ...okResponse, videoDetails: { ...okResponse.videoDetails, title: "んぉ゛っ...!!奥..♡ End." } };
+    installFlux(fakeYouTube({ player: "abcd1234", byClient: { TVHTML5: dotted } }), { quality: "best" });
+    const out = await resolve({ url: `https://youtu.be/${VIDEO}` });
+    expect(out!.fileName).toBe("んぉ゛っ…!!奥…♡ End.mp4");
+  });
+
   test("the new-download pre-resolve skips single videos", async () => {
     const shim = installFlux([]);
     expect(await resolve({ taskId: "", url: `https://youtu.be/${VIDEO}` })).toBeNull();

@@ -68,6 +68,14 @@ pub fn is_safe_filename_component(name: &str) -> bool {
     !is_windows_reserved_stem(name)
 }
 
+/// 单个路径组件是否会被文件系统解析成「当前 / 上级目录」。
+///
+/// 只判组件本身，路径分隔符由调用方另行拒绝。Windows 会剥掉组件尾部的 `.` 与空格，
+/// 因此 `..`、`.. `、`...` 都按目录引用处理；`a...b.mp4` 这类名字中间的连续点只是普通字符。
+pub fn is_dot_directory_component(name: &str) -> bool {
+    name.contains('.') && name.chars().all(|c| c == '.' || c == ' ')
+}
+
 /// Remove or replace characters that are illegal in file names on Windows/macOS/Linux.
 ///
 /// 额外保证（F051）：
@@ -288,5 +296,17 @@ mod tests {
         assert!(!is_safe_filename_component("trailing."));
         assert!(!is_safe_filename_component(" leading"));
         assert!(!is_safe_filename_component("a\u{202E}b.txt"));
+    }
+
+    #[test]
+    fn dot_directory_component_matches_only_dot_and_space_names() {
+        use super::is_dot_directory_component;
+
+        for name in [".", "..", "...", ".. ", ". .", " .."] {
+            assert!(is_dot_directory_component(name), "{name:?}");
+        }
+        for name in ["", " ", "a..b", "んぉ...!!.mp4", "..a", "a..", ".hidden"] {
+            assert!(!is_dot_directory_component(name), "{name:?}");
+        }
     }
 }

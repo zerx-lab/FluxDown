@@ -28,11 +28,13 @@ const WARM_DEADLINE_MS = 12000;
 function sanitizeFileName(name, fallback) {
   const clean = String(name || "")
     .replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ")
+    // 0.6.12 及更早版本的 App 拒绝任何位置含 `..` 的文件名：连续的点收成省略号；结尾的点去掉（调用方还要接 `.mp4`）。
+    .replace(/\.{2,}/g, "…")
     .replace(/\s+/g, " ")
     .trim()
     .replace(/^\.+/, "")
     .slice(0, 120)
-    .trim();
+    .replace(/[. ]+$/, "");
   return clean || fallback;
 }
 

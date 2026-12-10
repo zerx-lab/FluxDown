@@ -3341,7 +3341,7 @@ fn validate_subscription_item(item: SubscriptionOutputItem) -> Result<ParsedItem
 }
 
 /// resolve 输出校验：url scheme ∈{http,https,ftp,magnet,ed2k}、长度 ≤8KB；
-/// file_name 拒绝 `/ \ ..` 与控制字符；`manifest` 与 `url`/`variants`/
+/// file_name 拒绝 `/ \`、控制字符与目录引用（`.` / `..`，名字中间的连续点放行）；`manifest` 与 `url`/`variants`/
 /// `audio_url` 互斥，且二段解析（`second_stage`，对应
 /// [`ResolveRequest::resolver_item`] 非空）不可返回 `manifest`（防递归裂变，
 /// D6/§7.6）。全 fail-closed：任一违规整体拒绝该次 resolve 结果。
@@ -3402,7 +3402,7 @@ fn validate_resolve_output(res: &ResolveResult, second_stage: bool) -> Result<()
 fn check_file_name(name: &str) -> Result<(), PluginError> {
     if name.contains('/')
         || name.contains('\\')
-        || name.contains("..")
+        || crate::naming::is_dot_directory_component(name)
         || name.chars().any(|c| c.is_control())
     {
         return Err(PluginError::InvalidOutput(format!(
@@ -4031,6 +4031,51 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_resolve_output(&res, false).is_err());
+    }
+
+    /// 文件名中间的连续点是普通字符（#1316 标题含 `...`）；只有整个名字是目录引用、
+    /// 或带路径分隔符 / 控制字符才拒。顶层、变体与清单条目同一口径。
+    #[test]
+    fn file_name_rejects_directory_references_but_keeps_inner_dots() {
+        let named = |name: &str| ResolveResult {
+            url: "https://v.example.com/a".into(),
+            file_name: Some(name.into()),
+            ..Default::default()
+        };
+        for name in ["んぉ゛っ...!!奥…♡.mp4", "a..b.mkv", "v1..2", ""] {
+            assert!(
+                validate_resolve_output(&named(name), false).is_ok(),
+                "{name:?}"
+            );
+        }
+        for name in ["..", ".", "...", ".. ", "a/b.mp4", "a\\b.mp4", "a\nb.mp4"] {
+            assert!(
+                validate_resolve_output(&named(name), false).is_err(),
+                "{name:?}"
+            );
+        }
+
+        let mut dotted = variant("1080p", "https://v.example.com/a");
+        dotted.file_name = Some("clip...final.mp4".into());
+        let mut parent = variant("720p", "https://v.example.com/b");
+        parent.file_name = Some("..".into());
+        let with_variant = |v: ResolveVariant| ResolveResult {
+            variants: vec![v],
+            ..Default::default()
+        };
+        assert!(validate_resolve_output(&with_variant(dotted), false).is_ok());
+        assert!(validate_resolve_output(&with_variant(parent), false).is_err());
+
+        let manifest = |name: &str| ResolveResult {
+            manifest: Some(ResolveManifest {
+                name: "T".into(),
+                items: vec![item("1", name, "")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(validate_resolve_output(&manifest("ep...01.mp4"), false).is_ok());
+        assert!(validate_resolve_output(&manifest(".."), false).is_err());
     }
 
     /// manifest 合法清单（1 段路径 + 无规格）→ 通过。

@@ -1081,7 +1081,7 @@ return jsc;
   ];
   var WARM_DEADLINE_MS = 12e3;
   function sanitizeFileName(name, fallback) {
-    const clean = String(name || "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().replace(/^\.+/, "").slice(0, 120).trim();
+    const clean = String(name || "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ").replace(/\.{2,}/g, "…").replace(/\s+/g, " ").trim().replace(/^\.+/, "").slice(0, 120).replace(/[. ]+$/, "");
     return clean || fallback;
   }
   function cookieText(ctx) {
