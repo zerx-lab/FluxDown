@@ -320,6 +320,7 @@
 - **本机主机是进程级单例，多个会话共享**：测试里两个场景必须串行（`@Suite(.serialized)`）；仅用于发 RPC 的会话要把 `signals` 流读干净，否则快照 / 事件在会话存活期间无限堆积 → `mobile/FluxDown/FluxKit/Tests/FluxBridgeTests/LocalHostSmokeTests.swift`、`mobile/FluxDown/FluxDown/Features/Devices/HostPairingFlow.swift`。
 - **位置索引式设置保存不能以乐观写入当作成功**：站点 UA 编辑器提交原列表版本，等 `daemon.config.patch` 确认才关闭；校验失败或版本冲突保留草稿 → `SiteUserAgentRulesRows.swift`、`SettingsLogic.swift::SiteUserAgentRule.replaceList`。
 - **build-core.sh 失败时旧的 xcframework / Swift 绑定原样留着，Xcode 报的是绑定陈旧（如 `Mapping.swift` 找不到新 DTO 字段 `urlPattern`），根因在 Rust 交叉编译**：先看 build-core.sh 的输出。`libc` 钉在 `native/engine/Cargo.toml`；CI `ios-core` 按两种 flavor 做 `aarch64-apple-ios` check，`cargo update` 抬版本会在合入前失败 → `native/engine/Cargo.toml`（libc 注释）、`.github/workflows/ci.yml::ios-core`。
+- **`.contextMenu(preview:)` 的预览不继承自定义环境对象**：预览在独立的宿主里渲染，行视图读 `@Environment(X.self)` 而预览闭包没重新注入就直接崩溃（#1390 长按任务闪退：`DownloadRowView` 新增 `AppearanceStore` 依赖时漏了预览）。行视图每新增一个环境依赖，两处预览都要补 `.environment(...)` → `Features/Downloads/DownloadsListScreen.swift`、`Features/Queues/GroupDetailScreen.swift`。
 
 ## FluxCloud（同级仓）
 
