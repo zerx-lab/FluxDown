@@ -2147,7 +2147,10 @@ async fn execute_operation(
                 )
                 .await
         }
-        ActorOperation::DeleteQueue { queue_id } => engine.manager.delete_queue(queue_id).await,
+        ActorOperation::DeleteQueue { queue_id } => {
+            engine.manager.delete_queue(queue_id).await;
+            repair_default_queue(engine, events).await;
+        }
         ActorOperation::StartQueue { queue_id } => engine.manager.start_queue(queue_id).await,
         ActorOperation::StopQueue { queue_id } => engine.manager.stop_queue(queue_id).await,
         ActorOperation::SetQueueSchedule {
@@ -2490,6 +2493,25 @@ async fn publish_subscription_config(engine: &Engine, events: &crate::event_hub:
         Ok(all) => publish_public_config(&all, events),
         Err(error) => {
             tracing::warn!(%error, "config read failed after subscription refresh; clients keep the previous snapshot");
+        }
+    }
+}
+
+/// 删除队列后把悬空的 `default_queue_id` 改回主队列并广播新配置（revision 随之推进）。
+/// 失败只记日志：队列已删除，新建任务仍由 [`resolve_queue_id`] 回退主队列，下次启动会再修一次。
+async fn repair_default_queue(engine: &Engine, events: &crate::event_hub::DaemonEventHub) {
+    match engine.db.repair_default_queue().await {
+        Ok(Some(_)) => {}
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(%error, "default queue repair failed after queue deletion");
+            return;
+        }
+    }
+    match engine.db.get_all_config().await {
+        Ok(all) => publish_public_config(&all, events),
+        Err(error) => {
+            tracing::warn!(%error, "config read failed after default queue repair; clients keep the previous snapshot");
         }
     }
 }
@@ -4090,6 +4112,92 @@ mod tests {
         drop(db);
         if let Err(error) = tokio::fs::remove_dir_all(dir).await {
             eprintln!("actor test directory removal failed: {error}");
+        }
+    }
+
+    /// 删除当前默认队列：配置改回主队列，新 revision 随 `ConfigChanged` 到达客户端快照；
+    /// 删除其他队列不动配置。
+    #[tokio::test]
+    async fn deleting_the_default_queue_resets_the_setting_and_publishes_it() {
+        let (_, dir) = open_db().await;
+        let dir_text = dir.to_string_lossy().into_owned();
+        let mut engine = fluxdown_engine::Engine::new(
+            fluxdown_engine::EngineConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: dir_text.clone(),
+                app_data_dir: dir_text,
+                bt_config: fluxdown_engine::bt_config::BtConfig::default(),
+                proxy_config: fluxdown_engine::proxy_config::ProxyConfig::default(),
+                user_agent: String::new(),
+                data_dir_override: Some(dir.clone()),
+                database_url: None,
+            },
+            std::sync::Arc::new(fluxdown_engine::NoopSink),
+            std::sync::Arc::new(fluxdown_engine::NoopSelection),
+        )
+        .await
+        .expect("construct engine");
+        let events =
+            crate::event_hub::DaemonEventHub::new(fluxdown_protocol::DaemonSnapshot::default(), 32);
+        for id in ["chosen", "other"] {
+            engine
+                .db
+                .insert_queue(id, id, 0, 0, 0, "", 2, 0, "")
+                .await
+                .expect("insert queue");
+        }
+        engine
+            .db
+            .set_config("default_queue_id", "chosen")
+            .await
+            .expect("choose default queue");
+        let delete = |queue_id: &str| ActorOperation::DeleteQueue {
+            queue_id: queue_id.to_owned(),
+        };
+        let published = || events.inspect(|snapshot| snapshot.config.clone());
+
+        execute_operation(delete("other"), &mut engine, &events)
+            .await
+            .expect("delete unrelated queue");
+        assert_eq!(
+            engine
+                .db
+                .get_config("default_queue_id")
+                .await
+                .expect("read config")
+                .as_deref(),
+            Some("chosen")
+        );
+        assert_eq!(published().revision, 0, "nothing to publish");
+
+        execute_operation(delete("chosen"), &mut engine, &events)
+            .await
+            .expect("delete default queue");
+        let config = published();
+        assert_eq!(config.revision, 1);
+        assert_eq!(
+            config.values.get("default_queue_id").map(String::as_str),
+            Some(fluxdown_engine::model::MAIN_QUEUE_ID)
+        );
+        // 客户端拿到的 revision 就是库里的：下一次设置补丁不冲突。
+        let patched = execute_operation(
+            ActorOperation::PatchConfig {
+                expected_revision: config.revision,
+                values: BTreeMap::from([("default_queue_id".to_owned(), "later".to_owned())]),
+            },
+            &mut engine,
+            &events,
+        )
+        .await;
+        assert!(
+            matches!(patched, Ok(super::ActorResult::Config(snapshot)) if snapshot.revision == 2)
+        );
+
+        drop(engine);
+        if let Err(error) = tokio::fs::remove_dir_all(dir).await {
+            eprintln!("actor default queue test directory removal failed: {error}");
         }
     }
 

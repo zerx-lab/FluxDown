@@ -4109,16 +4109,7 @@ impl Db {
         values: &BTreeMap<String, String>,
     ) -> Result<u64, ConfigPatchError> {
         let mut transaction = self.begin_write().await.map_err(DbError::from)?;
-        let stored: Option<String> =
-            sqlx::query_scalar("SELECT value FROM config WHERE key = 'daemon_config_revision'")
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(DbError::from)?;
-        let current = stored
-            .as_deref()
-            .unwrap_or("0")
-            .parse::<u64>()
-            .map_err(|error| ConfigPatchError::InvalidStoredRevision(error.to_string()))?;
+        let current = Self::stored_config_revision(&mut transaction).await?;
         if current != expected_revision {
             return Err(ConfigPatchError::RevisionConflict {
                 expected: expected_revision,
@@ -4139,16 +4130,84 @@ impl Db {
             .await
             .map_err(DbError::from)?;
         }
+        Self::store_config_revision(&mut transaction, next).await?;
+        transaction.commit().await.map_err(DbError::from)?;
+        Ok(next)
+    }
+
+    /// 设置项 `default_queue_id` 指向已不存在的队列时改回内置主队列，并与下一配置 revision
+    /// 同事务提交。返回新的 revision；配置无需改动时为 `None`，不写库。
+    ///
+    /// 空值本就等同主队列，保持不动。删除队列后调用；启动时也调用一次，收敛旧版本删除队列后
+    /// 留下的悬空值。
+    pub async fn repair_default_queue(&self) -> Result<Option<u64>, ConfigPatchError> {
+        macro_rules! on_dangling_default_queue {
+            ($statement:literal) => {
+                concat!(
+                    $statement,
+                    " WHERE key = 'default_queue_id' AND value <> ''",
+                    " AND value NOT IN (SELECT id FROM queues)"
+                )
+            };
+        }
+        // 绝大多数调用配置有效：先用普通读判断，不为空操作去拿写锁。
+        let dangling: Option<String> =
+            sqlx::query_scalar(on_dangling_default_queue!("SELECT value FROM config"))
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(DbError::from)?;
+        if dangling.is_none() {
+            return Ok(None);
+        }
+        let mut transaction = self.begin_write().await.map_err(DbError::from)?;
+        let repaired = sqlx::query(on_dangling_default_queue!("UPDATE config SET value = $1"))
+            .bind(MAIN_QUEUE_ID)
+            .execute(&mut *transaction)
+            .await
+            .map_err(DbError::from)?
+            .rows_affected();
+        if repaired == 0 {
+            return Ok(None);
+        }
+        let next = Self::stored_config_revision(&mut transaction)
+            .await?
+            .checked_add(1)
+            .ok_or(ConfigPatchError::RevisionOverflow)?;
+        Self::store_config_revision(&mut transaction, next).await?;
+        transaction.commit().await.map_err(DbError::from)?;
+        Ok(Some(next))
+    }
+
+    /// 事务内读取用户配置 revision（缺失 = 0）。
+    async fn stored_config_revision(
+        transaction: &mut sqlx::Transaction<'static, Any>,
+    ) -> Result<u64, ConfigPatchError> {
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT value FROM config WHERE key = 'daemon_config_revision'")
+                .fetch_optional(&mut **transaction)
+                .await
+                .map_err(DbError::from)?;
+        stored
+            .as_deref()
+            .unwrap_or("0")
+            .parse::<u64>()
+            .map_err(|error| ConfigPatchError::InvalidStoredRevision(error.to_string()))
+    }
+
+    /// 事务内写入用户配置 revision。
+    async fn store_config_revision(
+        transaction: &mut sqlx::Transaction<'static, Any>,
+        revision: u64,
+    ) -> Result<(), ConfigPatchError> {
         sqlx::query(
             "INSERT INTO config (key, value) VALUES ('daemon_config_revision', $1)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         )
-        .bind(next.to_string())
-        .execute(&mut *transaction)
+        .bind(revision.to_string())
+        .execute(&mut **transaction)
         .await
         .map_err(DbError::from)?;
-        transaction.commit().await.map_err(DbError::from)?;
-        Ok(next)
+        Ok(())
     }
 
     /// 在一个事务中写入内部配置键，不改变用户配置 revision。
@@ -10595,6 +10654,55 @@ mod tests {
                 .as_deref(),
             Some("mine"),
             "an explicit default queue must survive seeding"
+        );
+        close_test_db(&db, dir).await;
+    }
+
+    /// 默认队列指向已删除的队列时改回主队列并推进配置 revision；有效值与空值不动、不写库。
+    #[tokio::test]
+    async fn repair_default_queue_resets_only_dangling_ids() {
+        let (db, dir) = open_test_db().await;
+        db.seed_builtin_queues().await.expect("seed");
+        db.insert_queue("custom", "Custom", 0, 0, 0, "", 2, 0, "")
+            .await
+            .expect("insert custom queue");
+        let default_queue = || async {
+            db.get_config("default_queue_id")
+                .await
+                .expect("cfg")
+                .unwrap_or_default()
+        };
+
+        for valid in ["custom", crate::model::LATER_QUEUE_ID, ""] {
+            db.set_config("default_queue_id", valid).await.expect("cfg");
+            assert_eq!(db.repair_default_queue().await.expect("repair"), None);
+            assert_eq!(default_queue().await, valid);
+        }
+        assert_eq!(
+            db.get_config("daemon_config_revision").await.expect("cfg"),
+            None,
+            "a no-op repair must not touch the revision"
+        );
+
+        db.set_config("default_queue_id", "custom")
+            .await
+            .expect("cfg");
+        db.delete_queue("custom").await.expect("delete queue");
+        assert_eq!(db.repair_default_queue().await.expect("repair"), Some(1));
+        assert_eq!(default_queue().await, MAIN_QUEUE_ID);
+        assert_eq!(db.repair_default_queue().await.expect("repair twice"), None);
+
+        // 新 revision 与配置补丁共用一条序列：旧 revision 的补丁冲突，新 revision 的通过。
+        let patch = BTreeMap::from([("default_queue_id".to_owned(), "later".to_owned())]);
+        assert!(matches!(
+            db.apply_config_patch_atomic(0, &patch).await,
+            Err(ConfigPatchError::RevisionConflict { current: 1, .. })
+        ));
+        assert_eq!(
+            db.apply_config_patch_atomic(1, &patch)
+                .await
+                .expect("patch at repaired revision"),
+            2
         );
         close_test_db(&db, dir).await;
     }

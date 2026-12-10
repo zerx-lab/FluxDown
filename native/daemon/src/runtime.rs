@@ -647,12 +647,18 @@ async fn open_database(
 /// 广播队列列表，所以 `main` / `later` 必须在读快照**之前**播种，否则全新
 /// 数据目录的首次启动会给客户端一个空队列列表（`default_queue_id` 同理）。
 /// `Engine::from_db` 内的二次播种由 `builtin_queues_seeded` 守卫为空操作。
+///
+/// 旧版本删除队列时不清 `default_queue_id`，库里可能留着悬空值：读快照前改回主队列。
+/// 修不了只记日志——新建任务本就对悬空值回退主队列，不值得为它拒绝启动。
 async fn bootstrap_database(
     db: &Db,
     default_save_dir: &str,
 ) -> Result<(HashMap<String, String>, DaemonSnapshot), fluxdown_engine::db::DbError> {
     db.init_default_config(default_save_dir).await?;
     db.seed_builtin_queues().await?;
+    if let Err(error) = db.repair_default_queue().await {
+        tracing::warn!(%error, "default queue repair failed at startup");
+    }
     let config = db.get_all_config().await?;
     let snapshot = initial_snapshot(db, &config).await?;
     Ok((config, snapshot))
