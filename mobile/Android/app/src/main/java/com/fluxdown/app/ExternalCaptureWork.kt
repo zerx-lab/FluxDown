@@ -43,6 +43,8 @@ internal sealed interface CaptureStage {
         val destinationConfirmed: Boolean = false,
         val remoteSaveDir: String? = null,
         val localOptions: CreateTaskRequest? = null,
+        /** Previously submitted work keeps its own confirmation even after process recreation. */
+        val retry: Boolean = false,
     ) : CaptureStage
 }
 
@@ -60,7 +62,7 @@ internal class ExternalCaptureQueue<T>(private val checkpoint: () -> Unit = {}) 
     ): Boolean {
         setStage(capture, CaptureStage.Dispatching)
         val summary = send()
-        if (summary.failures > 0) setStage(capture, onNotDelivered())
+        if (summary.failures > 0) setStage(capture, onNotDelivered().copy(retry = true))
         else finish(capture)
         return summary.uncertain > 0
     }
@@ -104,15 +106,13 @@ internal class ExternalCaptureQueue<T>(private val checkpoint: () -> Unit = {}) 
 
 /** The sheet and its writes belong to the retained work, not to whichever Activity started them. */
 internal class ExternalConfirmationSession(
-    first: ExternalConfirmation,
+    val first: ExternalConfirmation,
     private val queue: ExternalCaptureQueue<Intent>,
 ) {
     private val shown = mutableMapOf(requireNotNull(first.capture) to first.request.url)
     private val submitted = HashMap<String, ExternalCapture<Intent>>()
-    var route = first.route()
-        private set
-    var hasSubmitted = false
-        private set
+    val route = first.route()
+    private var hasSubmitted = false
     val draft = NewDownloadDraft(
         seed = route,
         onWriteStarted = ::stageSubmission,
@@ -155,6 +155,7 @@ internal class ExternalConfirmationSession(
                     localOptions = requestsByUrl[entry.url]?.copy(
                         url = "", fileName = "", checksum = "", startPaused = false,
                     ),
+                    retry = true,
                 )
                 shown[capture] = entry.url
                 submitted[entry.url] = capture
@@ -220,9 +221,11 @@ internal class ExternalConfirmationSession(
 
     fun append(confirmation: ExternalConfirmation) {
         shown[requireNotNull(confirmation.capture)] = confirmation.request.url
-        route = confirmation.route()
-        draft.appendExternal(route)
+        draft.appendExternal(confirmation.route())
     }
+
+    fun canAppend(url: String): Boolean =
+        !hasSubmitted && url !in shown.values && draft.initialized?.second?.canAppendExternal(url) != false
 
     fun owns(capture: ExternalCapture<Intent>): Boolean = capture in shown
 
@@ -294,6 +297,7 @@ internal class ExternalCaptureWork(application: Application) : AndroidViewModel(
                 entry.getBoolean("destinationConfirmed"),
                 entry.getString("remoteSaveDir"),
                 entry.getBundle("localOptions")?.toLocalOptions(),
+                entry.getBoolean("retry"),
             ) else CaptureStage.Queued
             queue.add(ExternalCapture(intent, source, stage))
         }
@@ -336,6 +340,7 @@ internal class ExternalCaptureWork(application: Application) : AndroidViewModel(
                         entry.putBoolean("destinationConfirmed", stage.destinationConfirmed)
                         entry.putString("remoteSaveDir", stage.remoteSaveDir)
                         stage.localOptions?.let { entry.putBundle("localOptions", it.toSnapshot()) }
+                        entry.putBoolean("retry", stage.retry)
                     }
                     captures.add(entry)
                 }

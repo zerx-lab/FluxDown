@@ -19,7 +19,7 @@ object CaptureDeviceRules {
 
     fun targetId(wire: String, download: ExternalDownload): String? {
         if (!download.isCanonicalRoutingEnvelope || !download.saveDir.isNullOrBlank() ||
-            authority(download.url) == null || wire.isBlank()
+            httpAuthority(download.url) == null || wire.isBlank()
         ) return null
         val name = download.fileName.trim().ifEmpty {
             UrlText.percentDecode(UrlText.lastPathSegment(download.url) ?: return null)
@@ -40,11 +40,7 @@ object CaptureDeviceRules {
 
     fun canDispatch(download: ExternalDownload): Boolean =
         download.isCanonicalRoutingEnvelope && !download.hasUnrecognizedRoutingMetadata &&
-        authority(download.url)?.none { it == '@' || it == '\\' || it.isWhitespace() || it.isISOControl() } == true &&
-            download.cookies.isBlank() && download.referrer.isBlank() &&
-            (download.headers.isEmpty() || (download.browserUserAgentFallback &&
-                download.headers.keys.singleOrNull()?.equals("User-Agent", ignoreCase = true) == true)) &&
-            !download.hasUnusableRoutingContext && download.saveDir.isNullOrBlank()
+            httpAuthority(download.url) != null && download.hasPortableRequestContext() && download.saveDir.isNullOrBlank()
 
     fun target(id: String, state: HostState, inferred: Boolean): DispatchTarget? {
         val live = state.connection == Connection.Live
@@ -57,14 +53,4 @@ object CaptureDeviceRules {
     /** Unknown presence requires confirmation; known-offline cloud devices can receive queued work. */
     fun readyForSilentDispatch(target: DispatchTarget): Boolean =
         target.online == true || (target.online == false && target.isCloud)
-
-    private fun authority(url: String): String? {
-        val start = when {
-            url.startsWith("https://", ignoreCase = true) -> 8
-            url.startsWith("http://", ignoreCase = true) -> 7
-            else -> return null
-        }
-        val end = url.indexOfAny(charArrayOf('/', '?', '#'), start).takeIf { it >= 0 } ?: url.length
-        return url.substring(start, end).takeIf(String::isNotEmpty)
-    }
 }

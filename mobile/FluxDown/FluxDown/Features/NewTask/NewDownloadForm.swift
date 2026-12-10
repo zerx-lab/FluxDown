@@ -98,7 +98,11 @@ final class NewDownloadForm {
     var probe: ManifestProbe?
     /// 「下载到」所选远端目标的 ``DispatchTarget/id``；nil = 当前主机。
     private(set) var targetId: String?
-    let capture: ExternalCapture?
+    @ObservationIgnored private var captures: [String: ExternalCapture]
+    @ObservationIgnored private let hasUnreadableCaptureContext: Bool
+    @ObservationIgnored private let hasCaptureDestination: Bool
+    @ObservationIgnored private var capturePrefill: String?
+    @ObservationIgnored private let initialSegments: Int
     private var captureTargetEdited = false
     private var attemptedCaptureTargetId: String?
 
@@ -109,8 +113,8 @@ final class NewDownloadForm {
     }
 
     var captureUnreadableContext: Bool {
-        guard let capture, capture.requiresContextReview else { return false }
-        return entries.contains { $0.url == capture.link }
+        guard hasUnreadableCaptureContext else { return false }
+        return entries.contains { captures[$0.url]?.requiresContextReview == true }
     }
 
     var inferredCaptureTarget: Bool {
@@ -126,16 +130,31 @@ final class NewDownloadForm {
     }
 
     private var captureDestinationApplies: Bool {
-        guard let capture, targetId != nil || (!captureTargetEdited && capture.requiresTargetChoice) else { return false }
-        return entries.contains { $0.url == capture.link }
+        guard hasCaptureDestination, !captureTargetEdited || targetId != nil else { return false }
+        return entries.contains { entry in
+            guard let capture = captures[entry.url] else { return false }
+            if capture.requiresTargetChoice && !captureTargetEdited { return true }
+            return (capture.targetId != nil || capture.requiresTargetChoice) && targetId != nil
+        }
+    }
+
+    func hasUnroutedEntries(_ entries: [UrlEntry]) -> Bool {
+        guard !captureTargetEdited, let targetId,
+              entries.contains(where: { captures[$0.url]?.targetId == targetId }) else { return false }
+        return entries.contains { captures[$0.url]?.targetId != targetId }
     }
 
     var blocksRemoteDispatch: Bool {
         let list = entries
         if list.contains(where: { !$0.checksum.isEmpty }) { return true }
         if list.count == 1, !advanced.checksumHex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
-        guard let capture, list.contains(where: { $0.url == capture.link }) else { return false }
-        return !capture.canDispatchManually || !advanced.modified(single: list.count == 1, singleHttp: true).isEmpty
+        var hasCapture = false
+        for entry in list {
+            guard let capture = captures[entry.url] else { continue }
+            if !capture.canDispatchManually { return true }
+            hasCapture = true
+        }
+        return hasCapture && !advanced.modified(single: list.count == 1, singleHttp: true).isEmpty
     }
     /// 远端保存目录（与 `saveDir` 各自保留，来回切换目标不互相覆盖）；空 = 目标设备默认目录。
     var remoteSaveDir = ""
@@ -148,8 +167,11 @@ final class NewDownloadForm {
     @ObservationIgnored private let initialSaveDir: String
     @ObservationIgnored private let initialQueueId: String
 
-    init(prefill: String, state: HostState, capture: ExternalCapture? = nil) {
-        self.capture = capture
+    init(prefill: String, state: HostState, captures: [ExternalCapture] = []) {
+        self.captures = Dictionary(captures.lazy.map { ($0.link, $0) }, uniquingKeysWith: { first, _ in first })
+        hasUnreadableCaptureContext = captures.contains(where: \.requiresContextReview)
+        hasCaptureDestination = captures.contains { $0.targetId != nil || $0.requiresTargetChoice }
+        let capture = captures.first
         targetId = capture?.targetId
         let cfg = state.config
         let queue = cfg["default_queue_id"].flatMap { id in state.queues.contains { $0.queueId == id } ? id : nil }
@@ -159,6 +181,7 @@ final class NewDownloadForm {
         let dir = (cfg["default_save_dir"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let segments = Int(cfg["default_segments"] ?? "") ?? 0
         urlText = prefill.trimmingCharacters(in: .whitespacesAndNewlines)
+        capturePrefill = capture == nil ? nil : urlText
         saveDir = dir
         queueId = queue
         initialSaveDir = dir
@@ -171,6 +194,7 @@ final class NewDownloadForm {
         threadMode = segments <= 0 ? .auto : (threadPresets.contains(segments) ? .preset : .custom)
         presetThreads = threadPresets.contains(segments) ? segments : 8
         customThreads = min(max(segments, 1), maxThreads)
+        initialSegments = segments <= 0 ? 0 : min(segments, maxThreads)
         if let restoredDir = categoryState.select(mode, offered: dir, options: options, predicted: nil) {
             saveDir = restoredDir
         }
@@ -180,6 +204,23 @@ final class NewDownloadForm {
         }
     }
 
+    func sealCaptureGrouping() {
+        capturePrefill = nil
+    }
+
+    /// An in-flight or modified form must not inherit (or lend) options to a later capture.
+    func appendCapture(_ capture: ExternalCapture) -> Bool {
+        guard let capturePrefill, urlText == capturePrefill, !submitting, probe == nil, !captureTargetEdited,
+              renameDraft == nil, queueId == initialQueueId, segments == initialSegments,
+              remoteSaveDir.isEmpty, advanced.modified(single: true, singleHttp: true).isEmpty else { return false }
+        if captures[capture.link] == nil {
+            captures[capture.link] = capture
+            urlText += "\n" + capture.link
+            self.capturePrefill = urlText
+        }
+        return true
+    }
+
     private var manualFilename: String? {
         guard let name = renameDraft?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
         return name
@@ -187,7 +228,7 @@ final class NewDownloadForm {
 
     private func explicitFilename(for entry: UrlEntry, single: Bool) -> String {
         if single, let manualFilename { return manualFilename }
-        if let capture, capture.link == entry.url {
+        if let capture = captures[entry.url] {
             let name = capture.fileName.trimmingCharacters(in: .whitespacesAndNewlines)
             if !name.isEmpty { return name }
         }
@@ -264,6 +305,7 @@ final class NewDownloadForm {
     }
     /// 保存目录文本框由用户编辑时调用；显式选择初始目录也必须关闭自动路由。
     func markSaveDirManual() {
+        sealCaptureGrouping()
         categoryState.markSaveDirManual()
     }
 
@@ -285,8 +327,9 @@ final class NewDownloadForm {
             return DeviceRules.resolveCaptureTarget(id: attemptedCaptureTargetId, in: targets)
         }
         guard let targetId else { return nil }
-        if !captureTargetEdited, let capture {
-            guard !capture.requiresTargetChoice, inferredCaptureTarget else { return nil }
+        if !captureTargetEdited, !captures.isEmpty {
+            guard inferredCaptureTarget,
+                  entries.allSatisfy({ captures[$0.url]?.requiresTargetChoice != true }) else { return nil }
             return DeviceRules.resolveCaptureTarget(id: targetId, in: targets)
         }
         return DeviceRules.resolveTarget(id: targetId, in: targets)
@@ -304,7 +347,8 @@ final class NewDownloadForm {
 
     /// 只保留这些链接（下发部分失败时留下失败项以便重试，成功的不会被重复下发）。
     func retainAfterDispatch(_ entries: [UrlEntry], to target: DispatchTarget) {
-        if capture != nil, !entries.isEmpty {
+        sealCaptureGrouping()
+        if !captures.isEmpty, !entries.isEmpty {
             // A paired cloud picker entry can switch transports as presence changes.
             attemptedCaptureTargetId = target.dispatchFingerprint.map { "link:\($0)" } ?? target.id
         }
@@ -339,7 +383,7 @@ final class NewDownloadForm {
         let authOk = single && Self.isHttpLike(list[0].url)
         let threadsOk = Self.threadsApplicable(list)
         return list.map { e in
-            let external = capture.flatMap { $0.link == e.url ? $0 : nil }
+            let external = captures[e.url]
             var requestHeaders = external?.headers ?? [:]
             if !editedHeaderNames.isEmpty {
                 requestHeaders = requestHeaders.filter { !editedHeaderNames.contains($0.key.lowercased()) }

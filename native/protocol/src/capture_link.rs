@@ -31,6 +31,23 @@ pub fn is_capture_url(value: &str) -> bool {
         .any(|scheme| lower.starts_with(scheme))
 }
 
+/// Parse a single device rule shared by capture matching and settings validation.
+#[must_use]
+pub fn parse_capture_device_rule(line: &str) -> Option<(&str, &str)> {
+    let (extension, target) = line.split_once('=')?;
+    let extension = extension.trim();
+    let extension = extension.strip_prefix('.').unwrap_or(extension);
+    let target = target.trim();
+    let (kind, id) = target.split_once(':')?;
+    (!extension.is_empty()
+        && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && matches!(kind, "cloud" | "link")
+        && !id.is_empty()
+        && !id.contains([':', '='])
+        && !id.chars().any(|ch| ch.is_whitespace() || ch.is_control()))
+    .then_some((extension, target))
+}
+
 /// `fluxdown:` 深链 → 实际下载链接：`fluxdown://download?url=<encoded>`（Firefox 等
 /// 会规整成 `fluxdown://download/?url=`）或 `fluxdown:<url>`；其他 scheme 原样返回。
 ///
@@ -190,6 +207,27 @@ impl OpenAssociation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_rule_rejects_ids_that_would_never_route() {
+        assert_eq!(
+            parse_capture_device_rule(" .ZIP = link:peer-1 "),
+            Some(("ZIP", "link:peer-1"))
+        );
+        for rule in [
+            "zip=link:",
+            "zip=cloud:other:device",
+            "zip=link:other=device",
+            "zip=cloud:other\u{a0}device",
+            "zip=link:other\u{7f}device",
+            "zip=local:device",
+            "zip=cloud: device",
+            "..zip=cloud:device",
+            "=cloud:device",
+        ] {
+            assert_eq!(parse_capture_device_rule(rule), None, "{rule:?}");
+        }
+    }
 
     #[test]
     fn normalizes_fluxdown_scheme_variants() {

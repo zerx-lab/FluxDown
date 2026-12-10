@@ -5,7 +5,6 @@ import { editUrlDraft, literalUrlDraft, parseManualInput } from './model'
 import {
   buildRemoteTargets,
   captureAllowsRemote,
-  captureDispatchVia,
   captureGroup,
   checkRemoteSaveDir,
   dispatchRoute,
@@ -320,6 +319,14 @@ describe('目标列表', () => {
     expect(standalone && dispatchRoute(standalone)).toEqual({ via: 'link', fingerprint: 'fp' })
   })
 
+  test('a batch with a routed capture uses the selected transport even if its cloud device has an online link', () => {
+    const targets = buildRemoteTargets([cloud({ deviceId: 'dev' })],
+      [link({ cloudDeviceId: 'dev' })], presence)
+    const target = targets[0]!
+    expect(dispatchRoute(target, 'cloud:dev', true)).toEqual({ via: 'cloud' })
+    expect(dispatchRoute(target, 'link:fp', true)).toEqual({ via: 'link', fingerprint: 'fp' })
+  })
+
   test('持久化 link:<fp> 已挂接 → 解析为云条目', () => {
     const targets = buildRemoteTargets([cloud({ deviceId: 'pc', name: 'PC' })], [link({ cloudDeviceId: 'pc' })], presence)
     expect(resolveTargetValue('link:fp', targets)?.value).toBe('cloud:pc')
@@ -391,17 +398,5 @@ describe('目标列表', () => {
       return 'cloud'
     }, new AbortController().signal, () => {})
     expect(result).toEqual({ ok: 1, link: 0, uncertain: 2, failed: [{ item: 'offline', reason: definite }], unsent: [] })
-  })
-
-  test('cloud capture deliveries are not counted as direct even when ordinary rows use an online link', async () => {
-    const targets = buildRemoteTargets([cloud({ deviceId: 'dev' })],
-      [link({ cloudDeviceId: 'dev' })], { cloud: true, local: true })
-    const target = targets[0]!
-    const send = async (item: 'capture' | 'manual') =>
-      item === 'capture' ? captureDispatchVia(target.value) : dispatchRoute(target).via
-    const run = (items: readonly ('capture' | 'manual')[]) =>
-      dispatchSequentially(items, send, new AbortController().signal, () => {})
-    expect(await run(['capture'])).toMatchObject({ ok: 1, link: 0 })
-    expect(await run(['capture', 'manual'])).toMatchObject({ ok: 2, link: 1 })
   })
 })

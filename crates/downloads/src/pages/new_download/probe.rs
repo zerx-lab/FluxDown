@@ -729,7 +729,7 @@ mod tests {
                 panic!("expected only the deferred capture to be submitted");
             };
             assert_eq!(item.url, URL);
-            assert_eq!(item.capture_route, Some(("t".into(), "cloud:phone".into())));
+            assert_eq!(item.capture_id.as_deref(), Some("t"));
         }
     }
 
@@ -832,10 +832,7 @@ mod tests {
             submission.target,
             DispatchTarget::Paired("fingerprint".into())
         );
-        assert_eq!(
-            submission.items[0].capture_route,
-            Some(("t".into(), "link:fingerprint".into()))
-        );
+        assert_eq!(submission.items[0].capture_id.as_deref(), Some("t"));
     }
 
     #[test]
@@ -893,8 +890,9 @@ mod tests {
                 .iter()
                 .find(|item| item.url == URL)
                 .unwrap()
-                .capture_route,
-            Some(("t".into(), "link:fingerprint".into()))
+                .capture_id
+                .as_deref(),
+            Some("t")
         );
         assert!(
             submission
@@ -902,6 +900,65 @@ mod tests {
                 .iter()
                 .any(|item| item.url == "https://example.com/manual.zip")
         );
+    }
+
+    #[test]
+    fn mixed_cloud_route_does_not_switch_to_the_attached_online_link() {
+        const MANUAL: &str = "https://example.com/manual.zip";
+        for routed in [true, false] {
+            let submissions = Rc::new(RefCell::new(Vec::new()));
+            let output = Rc::clone(&submissions);
+            with_download_submit(
+                Rc::new(move |submission, _, _| output.borrow_mut().push(submission)),
+                |win| {
+                    win.update(|view, window, cx| {
+                        let merged = DeviceEntry {
+                            id: "cloud-id".into(),
+                            kind: DeviceKind::Cloud,
+                            link_fingerprint: Some("fingerprint".into()),
+                            link_online: Some(true),
+                            label: "Phone".into(),
+                            online: Some(true),
+                            default_save_dir: None,
+                            path_style: None,
+                        };
+                        view.set_targets(vec![merged], window, cx);
+                        if routed {
+                            let mut pending = capture(URL, "", 0);
+                            pending.suggested_target = Some("cloud:cloud-id".into());
+                            view.add_captures(vec![pending], window, cx);
+                        } else {
+                            view.append_urls(vec![URL.into()], window, cx);
+                        }
+                        view.append_urls(vec![MANUAL.into()], window, cx);
+                        let (target, _, _) =
+                            view.target_picker_options().pop().expect("Phone option");
+                        view.set_target(target, window, cx);
+                        view.submit(false, None, window, cx);
+                    });
+                },
+            );
+            let submissions = submissions.borrow();
+            let [NewDownloadSubmission::Remote(submission)] = submissions.as_slice() else {
+                panic!("expected one remote submission");
+            };
+            assert_eq!(
+                submission.target,
+                if routed {
+                    DispatchTarget::Cloud("cloud-id".into())
+                } else {
+                    DispatchTarget::Paired("fingerprint".into())
+                }
+            );
+            assert_eq!(
+                submission
+                    .items
+                    .iter()
+                    .map(|item| (item.url.as_str(), item.capture_id.as_deref()))
+                    .collect::<Vec<_>>(),
+                [(URL, routed.then_some("t")), (MANUAL, None)]
+            );
+        }
     }
 
     #[test]
@@ -1044,10 +1101,7 @@ mod tests {
         };
         assert_eq!(retry_item.url, "https://example.com/retry.zip");
         assert_eq!(retry_item.file_name.as_deref(), Some("chosen.zip"));
-        assert_eq!(
-            retry_item.capture_route,
-            Some(("refused".into(), "cloud:phone".into()))
-        );
+        assert_eq!(retry_item.capture_id.as_deref(), Some("refused"));
         assert_eq!(retry.save_dir.as_deref(), Some("/chosen/folder"));
     }
 
@@ -1214,7 +1268,7 @@ mod tests {
             panic!("the settled capture must not reappear in the next dispatch");
         };
         assert_eq!(item.url, NEXT);
-        assert!(item.capture_route.is_none());
+        assert!(item.capture_id.is_none());
     }
 
     #[test]

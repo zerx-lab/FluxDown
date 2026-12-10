@@ -9,10 +9,11 @@ import UniformTypeIdentifiers
 /// - 粘贴用系统 `PasteButton`（不主动读剪贴板，避免「允许粘贴」弹窗）。
 /// - 表单每次打开新建一份，默认值来自主机配置。
 struct NewDownloadSheet: View {
-    let prefill: String
+    var prefill = ""
 
-    var capture: ExternalCapture? = nil
-    var sourceHostID: String? = nil
+    var confirmation: ExternalDownloadConfirmation? = nil
+
+    private var sourceHostID: String? { confirmation?.sourceHostID }
 
     @Environment(AppContainer.self) private var container
     @Environment(\.dismiss) private var dismiss
@@ -36,7 +37,9 @@ struct NewDownloadSheet: View {
         .task(id: canInitializeDraft) {
             if draft == nil, canInitializeDraft {
                 container.supersedeHostRestore()
-                draft = (container.host.id, NewDownloadForm(prefill: prefill, state: container.store.state, capture: capture))
+                let state = container.store.state
+                let form = confirmation?.makeDraft(state: state) ?? NewDownloadForm(prefill: prefill, state: state)
+                draft = (container.host.id, form)
             }
         }
         // 关闭 Sheet 即取消进行中的清单预解析（在途 RPC 的晚到结果被忽略）。
@@ -67,9 +70,13 @@ struct NewDownloadSheet: View {
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(L("close")) { dismiss() }
+                    Button(L("close")) {
+                        confirmation?.stopGrouping()
+                        dismiss()
+                    }
                 }
             }
+            .interactiveDismissDisabled()
         }
     }
 }
@@ -204,7 +211,14 @@ private struct NewDownloadContent: View {
             }
         }
         .fluxAnimation(.snappy, value: dropTargeted)
+        .onChange(of: linksFocused) {
+            if linksFocused { form.sealCaptureGrouping() }
+        }
+        .onChange(of: path) {
+            if !path.isEmpty { form.sealCaptureGrouping() }
+        }
         .onChange(of: filenameFocused) {
+            if filenameFocused { form.sealCaptureGrouping() }
             if !filenameFocused { form.finishFilenameEditing() }
         }
         // Reconcile only against the draft host's live snapshot, including after returning to it.
@@ -322,6 +336,7 @@ private struct NewDownloadContent: View {
         PasteButton(payloadType: String.self) { strings in
             let text = strings.joined(separator: "\n")
             Task { @MainActor in
+                form.sealCaptureGrouping()
                 if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     FluxHaptic.error.play()
                     container.toasts.show(text: L("mobileClipboardEmpty"), tone: .warning)
@@ -342,6 +357,7 @@ private struct NewDownloadContent: View {
     /// 种子文件只能在当前主机建任务，「下载到」选了其他设备时禁用（同 GPUI）。
     private func torrentButton(remote: Bool) -> some View {
         Button {
+            form.sealCaptureGrouping()
             importerKind = .torrent
             showImporter = true
         } label: {
@@ -358,6 +374,7 @@ private struct NewDownloadContent: View {
 
     private var importButton: some View {
         Button(L("importTxtFile"), systemImage: "text.document") {
+            form.sealCaptureGrouping()
             importerKind = .text
             showImporter = true
         }
@@ -547,6 +564,7 @@ private struct NewDownloadContent: View {
             },
             set: {
                 guard isDraftHostLive else { return }
+                form.sealCaptureGrouping()
                 form.selectCategory($0, options: options, session: container.session)
             }
         )
@@ -745,10 +763,9 @@ private struct NewDownloadContent: View {
         let startLabel = entries.count > 1
             ? L("startBatchDownload", ["count": entries.count])
             : L("startDownload")
-        let inferred = form.inferredCaptureTarget
         let canSubmit = !form.submitting && form.probe == nil && !entries.isEmpty
             && (target != nil || !form.requiresCaptureDestination)
-            && (!inferred || entries.count == 1)
+            && !form.hasUnroutedEntries(entries)
             && (target == nil || !form.blocksRemoteDispatch)
             && !form.captureUnreadableContext
         if target != nil {
@@ -828,6 +845,7 @@ private struct NewDownloadContent: View {
 
     private func requestClose() {
         guard !form.submitting else { return }
+        form.sealCaptureGrouping()
         if form.isDirty { showDiscard = true } else { close() }
     }
 
@@ -840,6 +858,7 @@ private struct NewDownloadContent: View {
             return
         }
         guard !form.submitting, form.probe == nil else { return }
+        form.sealCaptureGrouping()
         guard container.host.id == hostID else {
             reject()
             container.toasts.show(text: L("mobileDownloadDraftHostChanged"), tone: .warning)
@@ -961,8 +980,9 @@ private struct NewDownloadContent: View {
     /// 全部成功关闭表单；有失败时只把失败的链接留在文本框里，成功的不会被重复下发。
     private func submitRemote() {
         guard !form.submitting, form.probe == nil else { return }
+        form.sealCaptureGrouping()
         guard !form.blocksRemoteDispatch, !form.captureUnreadableContext,
-              !form.inferredCaptureTarget || form.entries.count == 1 else {
+              !form.hasUnroutedEntries(form.entries) else {
             reject()
             container.toasts.show(text: L("captureRoutingContextRequired"), tone: .warning)
             return
@@ -1099,6 +1119,7 @@ private struct NewDownloadContent: View {
     /// iPad 拖放：`.txt/.url/.list` → TXT 导入路径；full 构建另支持 `.torrent` → 导入；其余 → 不支持提示。
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
         guard !providers.isEmpty, !form.submitting else { return false }
+        form.sealCaptureGrouping()
         Task {
             let loaded = await DroppedFiles.load(providers)
             defer { DroppedFiles.discard(loaded.files) }

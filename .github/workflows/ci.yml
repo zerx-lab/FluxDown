@@ -399,9 +399,11 @@ jobs:
       # NDK：runner 预装于 $ANDROID_HOME/ndk/<版本>，:bridge 自动取最高版本。
       # GitHub runners have returned not-found for existing Central artifacts. Use Google's Central mirror
       # for both plugin classpath and project dependencies; keep Google Maven and Plugin Portal unchanged.
+      # Stage the pinned Robolectric SDKs through Gradle too; test workers do not contact Maven.
       - name: Gradle test + assemble + lint
         run: >-
           ./gradlew --no-daemon -Pfluxdown.abis=arm64-v8a -Pfluxdown.ciMavenCentralMirror=true
+          -Pfluxdown.ciRobolectricOffline=true
           :core:testDebugUnitTest :fluxui:testDebugUnitTest :bridge:testDebugUnitTest
           :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
 

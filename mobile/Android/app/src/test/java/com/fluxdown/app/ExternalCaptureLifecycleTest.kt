@@ -51,6 +51,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -127,10 +128,110 @@ class ExternalCaptureLifecycleTest {
         replacement.work.queue.setStage(laterCapture, CONFIRM)
         val incoming = ExternalConfirmation.from(laterCapture, ExternalDownload(later), CONFIRM)
         val confirmations = ExternalConfirmationQueue()
-        assertNull(confirmations.offer(active.route, incoming, submitted = active.hasSubmitted))
+        assertNull(confirmations.offer(active, incoming))
         assertEquals(listOf(rejected), form.entries.map { it.url })
         confirmations.beginClosing()
         assertEquals(incoming, confirmations.afterClosing())
+        controller.pause().stop().destroy()
+    }
+
+    @Test fun sameRuleConfirmationsPreserveEveryCaptureBindingAndExactTransport() = runBlocking<Unit> {
+        val controller = activity()
+        val owner = controller.get()
+        val confirmations = ExternalConfirmationQueue()
+        val pairedTarget = DispatchTarget(
+            DispatchTarget.Kind.Cloud, "desktop", "Desktop", true, null, null,
+            linkFingerprint = "peer", linkOnline = true,
+        )
+        val stage = CONFIRM.copy(routingTargetId = pairedTarget.id, targetId = pairedTarget.id)
+        val first = capture(url("first"), stage).also(owner.work.queue::add)
+        val second = capture(url("second"), stage).also(owner.work.queue::add)
+        fun confirmation(capture: ExternalCapture<Intent>, name: String) = ExternalConfirmation.from(
+            capture, ExternalDownload(requireNotNull(capture.payload.dataString), fileName = name), stage,
+        )
+        val active = ExternalConfirmationSession(
+            checkNotNull(confirmations.offer(null, confirmation(first, "first-name.zip"))), owner.work.queue,
+        )
+        owner.work.confirmation = active
+        active.append(checkNotNull(confirmations.offer(active, confirmation(second, "second-name.zip"))))
+        active.draft.initialize(active.route, first.sourceHostId, HostState())
+        val form = checkNotNull(active.draft.initialized).second
+        val entries = form.urlText
+        form.urlText = requireNotNull(second.payload.dataString)
+        assertTrue(form.requiresCaptureDestination)
+        assertTrue(form.remoteContextSupported())
+        assertNull(form.target(emptyList()))
+        form.urlText = entries
+        assertTrue(form.remoteContextSupported())
+        val target = checkNotNull(form.target(listOf(pairedTarget)))
+        assertEquals(pairedTarget.id, target.id)
+        assertNull(target.linkRouteFingerprint)
+        val items = form.dispatchItems()
+        assertEquals(listOf("first-name.zip", "second-name.zip"), items.map { it.fileName })
+
+        val methods = mutableListOf<String>()
+        val session = object : HostSession by unusedSession() {
+            override suspend fun call(method: String, paramsJson: String?): String {
+                methods += method
+                if (methods.size == 2) throw HostException(HostErrorCode.Unavailable, reason = "dispatchNotDelivered")
+                return "null"
+            }
+        }
+        active.draft.write(this, target) {
+            val summary = Dispatcher.run(items, target, null, session, { true }, active.draft.onDispatchAttempt) {}
+            NewDownloadWrite.Remote(summary, target)
+        }
+        yield()
+
+        assertEquals(listOf(HostMethod.agentRemoteDispatch, HostMethod.agentRemoteDispatch), methods)
+        assertSame(second, owner.work.queue.pending.single())
+        assertEquals("second-name.zip", form.dispatchItems().single().fileName)
+        assertTrue(form.requiresCaptureDestination)
+        assertEquals(target, form.target(listOf(pairedTarget)))
+        controller.pause().stop().destroy()
+    }
+
+    @Test fun duplicateRuleCaptureAndArrivalsDuringPermissionStayQueuedSeparately() = runBlocking<Unit> {
+        val controller = activity()
+        val owner = controller.get()
+        val confirmations = ExternalConfirmationQueue()
+        val stage = CONFIRM.copy(routingTargetId = "link:peer", targetId = "link:peer")
+        fun confirmed(name: String): ExternalConfirmation {
+            val url = url(name)
+            val capture = capture(url, stage).also(owner.work.queue::add)
+            return ExternalConfirmation.from(capture, ExternalDownload(url), stage)
+        }
+        val active = ExternalConfirmationSession(
+            checkNotNull(confirmations.offer(null, confirmed("first"))), owner.work.queue,
+        )
+        owner.work.confirmation = active
+        val second = confirmed("second")
+        active.append(checkNotNull(confirmations.offer(active, second)))
+        val duplicate = confirmed("second")
+        assertNull(confirmations.offer(active, duplicate))
+        assertEquals(listOf(duplicate.capture), buildList { owner.work.forEachUnpresented { add(it) } })
+        active.dismiss()
+        owner.work.confirmation = null
+        confirmations.beginClosing()
+        val next = ExternalConfirmationSession(checkNotNull(confirmations.afterClosing()), owner.work.queue)
+        assertSame(duplicate, next.first)
+        assertEquals(listOf(duplicate.capture), owner.work.queue.pending)
+        owner.work.confirmation = next
+        next.draft.initialize(next.route, "source", HostState())
+        val answer = CompletableDeferred<Boolean>()
+        val permission = async(start = CoroutineStart.UNDISPATCHED) {
+            next.draft.withDispatchPermission({ answer.await() }, {}, { error("expected denial") })
+        }
+        val duringPermission = confirmed("third")
+        assertNull(confirmations.offer(next, duringPermission))
+        answer.complete(false)
+        permission.await()
+
+        next.dismiss()
+        owner.work.confirmation = null
+        assertEquals(listOf(duringPermission.capture), owner.work.queue.pending)
+        confirmations.beginClosing()
+        assertSame(duringPermission, confirmations.afterClosing())
         controller.pause().stop().destroy()
     }
 

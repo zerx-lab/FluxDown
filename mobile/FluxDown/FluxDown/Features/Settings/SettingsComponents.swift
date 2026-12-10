@@ -672,6 +672,7 @@ struct ConfigLinesRow: View {
     var isEnabled = true
     var toEditor: (String) -> String = { $0 }
     var fromEditor: (String) -> String = { $0 }
+    var validationMessage: ((String) -> String?)? = nil
 
     @Environment(ConfigEditor.self) private var editor
     @State private var draft = ""
@@ -682,6 +683,13 @@ struct ConfigLinesRow: View {
 
     private var lineCount: Int {
         draft.split(whereSeparator: \.isNewline).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.count
+    }
+
+    @ViewBuilder
+    private var validationNotice: some View {
+        if let message = validationMessage?(draft) {
+            Banner(text: message, tone: .warning, slim: true)
+        }
     }
 
     var body: some View {
@@ -715,6 +723,7 @@ struct ConfigLinesRow: View {
                     }
                 }
                 .accessibilityLabel(item.title)
+            validationNotice
             HStack(spacing: 16) {
                 PasteButton(payloadType: String.self) { strings in
                     let pasted = strings.joined(separator: "\n")
@@ -744,18 +753,21 @@ struct ConfigLinesRow: View {
         .onDisappear { commit() }
         .sheet(isPresented: $showFullScreen, onDismiss: commit) {
             NavigationStack {
-                TextEditor(text: $draft)
-                    .font(.fluxMono)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .padding(.horizontal, 12)
-                    .navigationTitle(item.title)
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button(L("confirm")) { showFullScreen = false }
-                        }
+                VStack(alignment: .leading, spacing: 8) {
+                    validationNotice
+                    TextEditor(text: $draft)
+                        .font(.fluxMono)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                .padding(.horizontal, 12)
+                .navigationTitle(item.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(L("confirm")) { showFullScreen = false }
                     }
+                }
             }
             .presentationDetents([.large])
         }

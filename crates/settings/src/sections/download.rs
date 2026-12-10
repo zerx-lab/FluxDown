@@ -1,8 +1,10 @@
 //! 下载：常规（保存位置、行为）、连接（连接与性能、自动重试）、文件（文件处理、任务记录）、高级、自定义分类。
 
+use fluxdown_protocol::capture_link::parse_capture_device_rule;
 use fluxdown_protocol::{HASH_ALGORITHMS, HIGH_SEGMENTS_WARN_ABOVE, SEVERE_SEGMENTS_WARN_ABOVE};
 use fluxdown_ui_components::{
-    ButtonVariant, CalloutTone, FluxIcon, RevealCallout, button, loading_button, tabular_numbers,
+    ButtonVariant, CalloutTone, FluxIcon, RevealCallout, button, field_error, loading_button,
+    tabular_numbers,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::{CONTROL_HEIGHT, active_theme};
@@ -14,6 +16,7 @@ use gpui_component::{
     Disableable as _, h_flex,
     input::{InputEvent, Textarea, TextareaState},
     switch::Switch,
+    v_flex,
 };
 
 use super::{
@@ -228,9 +231,14 @@ struct CaptureDeviceRulesEditor {
 
 fn capture_device_rules_control(ctx: &SectionContext) -> Control {
     let store = ctx.store();
+    let translator = ctx.translator.clone();
     Control::custom(
         move |disabled, _row_key: &SharedString, window: &mut Window, cx: &mut App| {
             let current = store.read(cx).pref_str(CAPTURE_DEVICE_RULES_PREF, "");
+            let invalid_line = current.lines().enumerate().find_map(|(index, line)| {
+                (!line.trim().is_empty() && parse_capture_device_rule(line).is_none())
+                    .then_some(index + 1)
+            });
             let editor = window.use_keyed_state(CAPTURE_DEVICE_RULES_PREF, cx, {
                 let store = store.clone();
                 let current = current.clone();
@@ -274,10 +282,21 @@ fn capture_device_rules_control(ctx: &SectionContext) -> Control {
                         .update(cx, |state, cx| state.set_value(text, window, cx));
                 });
             }
-            Textarea::new(&editor.read(cx).state)
+            let input = Textarea::new(&editor.read(cx).state)
                 .h(px(120.) + (active_theme(cx).density().control - CONTROL_HEIGHT) * 6.)
                 .w_full()
-                .disabled(disabled)
+                .disabled(disabled);
+            v_flex()
+                .w_full()
+                .gap(active_theme(cx).tokens().spacing.xs)
+                .child(input)
+                .when_some(invalid_line, |column, line| {
+                    let line = line.to_string();
+                    column.child(field_error(
+                        translator.text_with("captureDeviceRuleInvalidLine", &[("line", &line)]),
+                        cx,
+                    ))
+                })
                 .into_any_element()
         },
     )

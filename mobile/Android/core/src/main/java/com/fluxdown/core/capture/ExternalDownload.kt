@@ -29,6 +29,18 @@ data class ExternalDownload(
     val isCanonicalRoutingEnvelope: Boolean = true,
     val hasUnrecognizedRoutingMetadata: Boolean = false,
 ) {
+    /** The sole browser-supplied fallback may be omitted by a device that uses its own UA. */
+    val portableBrowserUserAgent: String?
+        get() = if (browserUserAgentFallback) {
+            headers.entries.singleOrNull()?.takeIf { it.key.equals("User-Agent", ignoreCase = true) }?.value
+        } else null
+
+    /** The device dispatch protocol carries the URL and filename, but not this request context. */
+    fun hasPortableRequestContext(): Boolean =
+        !hasUnusableRoutingContext && cookies.isBlank() && referrer.isBlank() &&
+            (headers.isEmpty() || portableBrowserUserAgent != null) &&
+            httpAuthority(url)?.any { it == '@' || it == '\\' || it.isWhitespace() || it.isISOControl() } != true
+
     /**
      * 命中分类（且该分类配置了目录）的保存目录，规则同 agent `capture.rs::with_category_dir`：
      * 外部唤起不指定目录时按文件名 / 链接路径末段归类；无命中 / 未配置目录返回 null。
@@ -37,6 +49,16 @@ data class ExternalDownload(
         CategoryRules.saveDirFor(CustomCategoryDto.fromPreference(state.preferences[CustomCategoryDto.PREFERENCE_KEY]), fileName, url)
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
+}
+
+internal fun httpAuthority(url: String): String? {
+    val start = when {
+        url.startsWith("https://", ignoreCase = true) -> 8
+        url.startsWith("http://", ignoreCase = true) -> 7
+        else -> return null
+    }
+    val end = url.indexOfAny(charArrayOf('/', '?', '#'), start).takeIf { it >= 0 } ?: url.length
+    return url.substring(start, end).takeIf(String::isNotEmpty)
 }
 
 /**

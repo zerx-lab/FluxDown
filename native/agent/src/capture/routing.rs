@@ -1,4 +1,5 @@
 use super::{CaptureError, CaptureOutcome, CaptureService};
+use fluxdown_protocol::capture_link::parse_capture_device_rule;
 use fluxdown_protocol::{
     ApplicationErrorCode, CreateTaskRequest, DownloadRequest, ErrorReason, RemoteDispatchParams,
     RpcErrorData,
@@ -50,18 +51,8 @@ pub(super) fn target<'a>(rules: &'a str, request: &DownloadRequest) -> Option<&'
         return None;
     }
     rules.lines().find_map(|line| {
-        let (extension, target) = line.split_once('=')?;
-        let extension = extension.trim();
-        let extension = extension.strip_prefix('.').unwrap_or(extension);
-        let target = target.trim();
-        let (kind, id) = target.split_once(':')?;
-        (matches!(kind, "link" | "cloud")
-            && !id.is_empty()
-            && !id.contains([':', '='])
-            && !id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
-            && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
-            && suffix.eq_ignore_ascii_case(extension))
-        .then_some(target)
+        let (extension, target) = parse_capture_device_rule(line)?;
+        suffix.eq_ignore_ascii_case(extension).then_some(target)
     })
 }
 
@@ -173,6 +164,40 @@ impl CaptureService {
     }
 }
 
+fn validate_routed_form(form: &CreateTaskRequest) -> Result<(), CaptureError> {
+    let rejected = [
+        ("segments", form.segments != 0),
+        ("queueId", !form.queue_id.is_empty()),
+        ("cookies", !form.cookies.trim().is_empty()),
+        ("referrer", !form.referrer.trim().is_empty()),
+        ("userAgent", !form.user_agent.trim().is_empty()),
+        ("httpUser", !form.http_user.is_empty()),
+        ("httpPassword", !form.http_password.is_empty()),
+        (
+            "headers",
+            form.headers
+                .as_ref()
+                .is_some_and(|headers| !headers.is_empty()),
+        ),
+        ("proxyUrl", !form.proxy_url.trim().is_empty()),
+        ("checksum", !form.checksum.trim().is_empty()),
+        ("startPaused", form.start_paused),
+        ("ignoreTlsErrors", form.ignore_tls_errors),
+        ("saveSiteAuth", form.save_site_auth),
+        ("method", form.method.is_some()),
+        ("body", form.body.is_some()),
+        ("audioUrl", form.audio_url.is_some()),
+        ("torrentB64", form.torrent_b64.is_some()),
+    ];
+    if let Some((field, _)) = rejected.into_iter().find(|&(_, present)| present) {
+        return Err(not_delivered(RpcErrorData {
+            field: Some(field.to_owned()),
+            ..RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
+        }));
+    }
+    Ok(())
+}
+
 impl CaptureService {
     pub(crate) async fn resolve_routed(
         self: &Arc<Self>,
@@ -180,36 +205,8 @@ impl CaptureService {
         target: String,
         form: Option<CreateTaskRequest>,
     ) -> Result<Value, CaptureError> {
-        let invalid = || {
-            CaptureError::Daemon(RpcErrorData::new(
-                ApplicationErrorCode::InvalidArgument,
-                false,
-            ))
-        };
-        if form.as_ref().is_some_and(|form| {
-            !form.cookies.trim().is_empty()
-                || !form.referrer.trim().is_empty()
-                || !form.user_agent.trim().is_empty()
-                || !form.http_user.is_empty()
-                || !form.http_password.is_empty()
-                || form
-                    .headers
-                    .as_ref()
-                    .is_some_and(|headers| !headers.is_empty())
-                || !form.proxy_url.trim().is_empty()
-                || !form.checksum.trim().is_empty()
-                || form.start_paused
-                || form.ignore_tls_errors
-                || form.save_site_auth
-                || form.method.is_some()
-                || form.body.is_some()
-                || form.audio_url.is_some()
-                || form.torrent_b64.is_some()
-        }) {
-            return Err(not_delivered(RpcErrorData::new(
-                ApplicationErrorCode::InvalidArgument,
-                false,
-            )));
+        if let Some(form) = &form {
+            validate_routed_form(form)?;
         }
         let work = self.shell.hold_capture_work().ok_or_else(|| {
             not_delivered(RpcErrorData::new(ApplicationErrorCode::Unavailable, true))
@@ -224,7 +221,10 @@ impl CaptureService {
                 && transaction.public.routing_error.is_none())
                 || !portable(&transaction.request)
             {
-                return Err(invalid());
+                return Err(not_delivered(RpcErrorData::new(
+                    ApplicationErrorCode::InvalidArgument,
+                    false,
+                )));
             }
             let claim = transaction
                 .group_creation

@@ -175,20 +175,19 @@ export function findUnavailableCapture(
     entries.some((entry) => entry.url === capture.url))
 }
 
-/** 下发路由：独立直连或挂接且直连在线 → 直连一次性投递；否则走云。 */
-export function dispatchRoute(target: RemoteTarget, selectedValue = target.value): { via: 'link'; fingerprint: string } | { via: 'cloud' } {
+/** A routed batch uses the exact selected transport for both captured and manual rows. */
+export function dispatchRoute(
+  target: RemoteTarget,
+  selectedValue = target.value,
+  hasRoutedCapture = false,
+): { via: 'link'; fingerprint: string } | { via: 'cloud' } {
   if (selectedValue.startsWith('link:')) {
     return { via: 'link', fingerprint: selectedValue.slice('link:'.length) }
   }
-  if (target.linkFingerprint !== null && (target.kind === 'link' || target.linkOnline === true)) {
+  if (!hasRoutedCapture && target.linkFingerprint !== null && (target.kind === 'link' || target.linkOnline === true)) {
     return { via: 'link', fingerprint: target.linkFingerprint }
   }
   return { via: 'cloud' }
-}
-
-/** CaptureResolve uses the exact target, without preferring an attached link. */
-export function captureDispatchVia(routeTarget: string): 'cloud' | 'link' {
-  return routeTarget.startsWith('link:') ? 'link' : 'cloud'
 }
 
 /** An explicit edit overrides every capture; a blank capture directory falls back to the form. */

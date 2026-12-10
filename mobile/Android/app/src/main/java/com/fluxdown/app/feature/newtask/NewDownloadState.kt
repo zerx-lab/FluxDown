@@ -106,7 +106,7 @@ internal class NewDownloadState(
     categories: List<CustomCategoryDto> = emptyList(),
     rememberedMode: String = "auto",
     private val externalSaveDir: String? = null,
-    private val captureDestinationUrl: String? = null,
+    private val requiresTargetChoice: Boolean = false,
     destinationConfirmed: Boolean = false,
 ) {
     private var text by mutableStateOf(prefill)
@@ -147,14 +147,13 @@ internal class NewDownloadState(
 
     val requiresCaptureDestination: Boolean
         get() = (destinationConfirmed && targetId != null) ||
-            ((!captureTargetEdited || targetId != null) &&
-                captureDestinationUrl?.let { url -> entries.any { it.url == url } } == true)
+            ((!captureTargetEdited || targetId != null) && hasBoundCapture)
 
     private val inferredCaptureTarget: Boolean
         get() = !destinationConfirmed && !captureTargetEdited && requiresCaptureDestination
 
     private val eligibleTargetId: String?
-        get() = targetId.takeUnless { captureDestinationUrl != null && !captureTargetEdited && !inferredCaptureTarget }
+        get() = targetId.takeUnless { !captureTargetEdited && !inferredCaptureTarget && external.values.any(::requiresDestination) }
 
     fun chooseTarget(id: String?) {
         captureTargetEdited = true
@@ -165,7 +164,7 @@ internal class NewDownloadState(
     /** Keep the actual transport for a confirmed retry, including a picker entry with an attached peer. */
     fun confirmSubmissionTarget(target: DispatchTarget?): String? {
         val id = target?.let { selected -> selected.linkRouteFingerprint?.let { "link:$it" } ?: selected.id }
-        if (!inferredCaptureTarget && (target != null || captureDestinationUrl != null)) {
+        if (!inferredCaptureTarget && (target != null || hasBoundCapture)) {
             captureTargetEdited = true
             destinationConfirmed = true
             targetId = id
@@ -197,6 +196,7 @@ internal class NewDownloadState(
     var mode by mutableStateOf<SaveDirMode>(SaveDirMode.Auto)
         private set
     private val initialQueueId = defaultQueueId
+    private val initialMode: SaveDirMode
 
     private val parsed by derivedStateOf { parseManualEntries(text, literalUrls) }
     val entries: List<UrlEntry> get() = parsed.entries
@@ -224,10 +224,18 @@ internal class NewDownloadState(
 
     /** 有未提交内容：关闭前需要确认。 */
     val isDirty: Boolean
-        get() = urlText.isNotBlank() || rename.isNotBlank() || (saveDir != initialSaveDir && saveDir != lastWritten) ||
-            mode != SaveDirMode.Auto || queueId != initialQueueId ||
+        get() = urlText.isNotBlank() || mode != SaveDirMode.Auto || hasEditedOptions
+
+    private val hasEditedOptions: Boolean
+        get() = rename.isNotBlank() || (saveDir != initialSaveDir && saveDir != lastWritten) ||
+            queueId != initialQueueId ||
             targetId != initialTargetId || remoteSaveDir.isNotBlank() ||
             advanced.modified(single = true, singleHttp = true).isNotEmpty()
+
+    fun canAppendExternal(url: String): Boolean =
+        !submitting && !captureTargetEdited && dispatchFailure == null && !hasEditedOptions && !manuallySelectedSaveDir &&
+            mode == initialMode && !rangeLimitExceeded && entries.none { it.url == url } &&
+            ('[' !in url || parseEntries(text).none { it.url == url })
 
     /** An inferred capture keeps its configured transport; manual selection keeps the picker preference. */
     fun target(targets: List<DispatchTarget>): DispatchTarget? =
@@ -242,20 +250,20 @@ internal class NewDownloadState(
     fun remoteContextSupported(): Boolean {
         val entries = entries
         if (entries.any { it.checksum.isNotEmpty() }) return false
-        val routed = captureDestinationUrl?.takeIf { url -> entries.any { it.url == url } }?.let { external[it] }
-        if (routed != null) {
-            val fallbackUserAgent = routed.takeIf { it.browserUserAgentFallback && it.url == primaryUrl }
-                ?.headers?.entries?.singleOrNull()?.takeIf { it.key.equals(USER_AGENT, ignoreCase = true) }?.value
-            if (advanced.modified(single = entries.size == 1, singleHttp = true).any {
-                    it != AdvancedItem.UserAgent || advanced.userAgent != fallbackUserAgent
-                }
-            ) return false
+        val editedContext = advanced.modified(single = entries.size == 1, singleHttp = singleHttp)
+        if (editedContext.isNotEmpty()) {
+            val fallbackUserAgent = primaryUrl?.let { url ->
+                external[url]?.portableBrowserUserAgent?.takeIf { entries.any { it.url == url } }
+            }
+            if (editedContext.any { it != AdvancedItem.UserAgent || advanced.userAgent != fallbackUserAgent }) return false
         }
+        val inferred = inferredCaptureTarget
         return entries.all { entry ->
-            external[entry.url]?.let { request ->
-                request.isCanonicalRoutingEnvelope && !request.hasUnusableRoutingContext &&
-                    (entry.url != captureDestinationUrl || CaptureDeviceRules.canDispatch(request))
-            } != false && (!inferredCaptureTarget || entry.url == captureDestinationUrl)
+            val request = external[entry.url]
+            if (inferred && (request?.routingTargetId == null || request.routingTargetId != initialTargetId)) return@all false
+            request == null || (request.isCanonicalRoutingEnvelope &&
+                if (request.routingTargetId != null) CaptureDeviceRules.canDispatch(request)
+                else request.hasPortableRequestContext())
         }
     }
 
@@ -322,6 +330,13 @@ internal class NewDownloadState(
     private val external = mutableStateMapOf<String, ExternalDownload>()
     private var primaryUrl: String? = null
 
+    private fun requiresDestination(request: ExternalDownload): Boolean =
+        request.routingTargetId != null || (requiresTargetChoice && request.url == primaryUrl)
+
+    private val hasBoundCapture: Boolean by derivedStateOf {
+        entries.any { external[it.url]?.let(::requiresDestination) == true }
+    }
+
     private fun entryFileName(entry: UrlEntry): String =
         entry.fileName.ifEmpty { external[entry.url]?.fileName.orEmpty() }
 
@@ -346,7 +361,8 @@ internal class NewDownloadState(
 
     // 必须位于 categoryOptions 之后：Kotlin 按声明顺序初始化，提前读会拿到 null。
     init {
-        mode = if (hasExternalSaveDir) SaveDirMode.None else restoreMode(rememberedMode, categoryOptions)
+        initialMode = if (hasExternalSaveDir) SaveDirMode.None else restoreMode(rememberedMode, categoryOptions)
+        mode = initialMode
         when (val restored = mode) {
             SaveDirMode.Auto -> Unit
             SaveDirMode.None -> {
@@ -603,7 +619,7 @@ internal class NewDownloadState(
                 categories = CustomCategoryDto.fromPreference(state.preferences[CustomCategoryDto.PREFERENCE_KEY]),
                 rememberedMode = rememberedMode,
                 externalSaveDir = external?.saveDir,
-                captureDestinationUrl = external?.takeIf { requiresTargetChoice || it.routingTargetId != null }?.url,
+                requiresTargetChoice = requiresTargetChoice,
                 destinationConfirmed = destinationConfirmed,
             ).also { form ->
                 external?.let(form::addExternal)

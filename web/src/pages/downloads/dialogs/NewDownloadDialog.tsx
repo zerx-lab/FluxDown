@@ -49,7 +49,7 @@ import {
   saveDirChoices,
 } from '../../../lib/saveDirHistory'
 import { accountErrorKey } from '../../settings/sections/account/errorText'
-import { buildRemoteTargets, captureAllowsRemote, captureDispatchVia, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, findUnavailableCapture, isDispatchDeliveryUncertain, LOCAL_TARGET, linkDispatchParams, localCaptureSaveDir, pathExample, reconcileCaptureBindings, remoteDispatchParams, remoteTargetOptionValue, resolveDraftDownloadTarget } from './target'
+import { buildRemoteTargets, captureAllowsRemote, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, findUnavailableCapture, isDispatchDeliveryUncertain, LOCAL_TARGET, linkDispatchParams, localCaptureSaveDir, reconcileCaptureBindings, remoteDispatchParams, remoteTargetOptionValue, resolveDraftDownloadTarget } from './target'
 import type { RemoteTarget } from './target'
 import { queueLabel } from './utils'
 
@@ -542,7 +542,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     setFailureOverflow(0)
     setFailures([])
     setPhase('submitting')
-    const route = dispatchRoute(remote, targetValue)
+    const route = dispatchRoute(remote, targetValue, hasRoutedCapture)
     const controller = new AbortController()
     remoteAbort.current = controller
     setCancelling(false)
@@ -567,7 +567,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         setCaptures(capturesRef.current)
         return 'deliveryStatus' in receipt && receipt.deliveryStatus === 'uncertain'
           ? 'uncertain'
-          : captureDispatchVia(targetValue)
+          : route.via
       }
       if (inferredTarget && !capture) throw new Error('Choose a target for the added links')
       if (capture && !rpcStore.peek().snapshot?.pendingCaptures.some((item) => item.transactionId === capture.transactionId)) {

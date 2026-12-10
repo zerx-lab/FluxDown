@@ -50,6 +50,6 @@ class ExternalCaptureWorkTest {
         assertFalse(queue.dispatchSilently(rejected, { DispatchSummary(0, 1, error, listOf(UrlEntry(rejected.payload))) }) { confirmation })
         assertFalse(queue.removeInterruptedWrites())
         assertEquals(listOf(rejected), queue.pending)
-        assertEquals(confirmation, rejected.stage)
+        assertEquals(confirmation.copy(retry = true), rejected.stage)
     }
 }

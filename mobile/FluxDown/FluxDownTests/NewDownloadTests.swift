@@ -296,9 +296,9 @@ struct NewDownloadFilenameTests {
     @Test func capturedFilenamePrecedesOutInDisplayAndBothSubmissionPaths() throws {
         let link = "https://example.com/source.zip"
         let url = try #require(URL(string: link))
-        var capture = try #require(ExternalCapture(url))
+        var capture = try #require(ExternalCapture.parse(url)?.first)
         capture.fileName = "captured.tar.gz"
-        let form = NewDownloadForm(prefill: "\(link)\n  out=output.zip", state: HostState(), capture: capture)
+        let form = NewDownloadForm(prefill: "\(link)\n  out=output.zip", state: HostState(), captures: [capture])
         let entry = try #require(form.entries.first)
         #expect(form.filenameText(for: entry) == "captured.tar.gz")
         #expect(form.displayFilename(for: entry, single: true) == "captured.tar.gz")
@@ -317,10 +317,10 @@ struct NewDownloadRequestContextTests {
     @Test func dedicatedHeaderEditsOverrideCapturedHeadersWithoutMaskingCustomRows() throws {
         let link = "https://example.com/file.zip"
         let url = try #require(URL(string: link))
-        var capture = try #require(ExternalCapture(url))
+        var capture = try #require(ExternalCapture.parse(url)?.first)
         capture.headers = ["cOoKiE": "captured=1", "REFERER": "https://captured.example",
                            "user-agent": "captured-agent", "X-Keep": "value"]
-        let form = NewDownloadForm(prefill: link, state: HostState(), capture: capture)
+        let form = NewDownloadForm(prefill: link, state: HostState(), captures: [capture])
         #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first?.headers == capture.headers)
 
         form.advanced.cookie = "edited=1"
@@ -353,9 +353,9 @@ struct NewDownloadRequestContextTests {
 
     @Test func editedHeadersReplaceCapturedNamesRegardlessOfCase() throws {
         let url = try #require(URL(string: "https://example.com/file.zip"))
-        var capture = try #require(ExternalCapture(url))
+        var capture = try #require(ExternalCapture.parse(url)?.first)
         capture.headers = ["x-token": "stale", "X-TOKEN": "also stale", "X-Source": "browser"]
-        let form = NewDownloadForm(prefill: capture.link, state: HostState(), capture: capture)
+        let form = NewDownloadForm(prefill: capture.link, state: HostState(), captures: [capture])
         form.advanced.addHeader()
         form.advanced.headers[0].key = "X-Token"
         form.advanced.headers[0].value = "edited"
@@ -368,11 +368,11 @@ struct NewDownloadRequestContextTests {
     @Test func manifestPreviewAndGroupCarryEffectiveCaptureAndFormContext() throws {
         let link = "https://example.com/archive"
         let url = try #require(URL(string: link))
-        var capture = try #require(ExternalCapture(url))
+        var capture = try #require(ExternalCapture.parse(url)?.first)
         capture.cookies = "sid=capture"
         capture.referrer = "https://origin.example/"
         capture.headers = ["X-Token": "captured", "X-Source": "browser"]
-        let form = NewDownloadForm(prefill: link, state: HostState(), capture: capture)
+        let form = NewDownloadForm(prefill: link, state: HostState(), captures: [capture])
         form.advanced.referrer = " https://edited.example/ "
         form.advanced.userAgent = " Custom UA "
         form.advanced.addHeader()

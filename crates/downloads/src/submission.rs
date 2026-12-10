@@ -57,7 +57,8 @@ pub struct RemoteItem {
     pub url: String,
     /// 空 / `None` = 由目标设备按 URL 推断。
     pub file_name: Option<String>,
-    pub capture_route: Option<(String, String)>,
+    /// A routed capture is confirmed on the batch target rather than dispatched directly.
+    pub capture_id: Option<String>,
 }
 
 /// 交给云端离线下载的一条链接：除链接 / 文件名外，http(s) 来源还可带取源请求上下文
@@ -208,9 +209,7 @@ impl NewDownloadSubmission {
             Self::Remote(remote) => remote.items.as_slice(),
             _ => &[],
         };
-        items
-            .iter()
-            .filter_map(|item| item.capture_route.as_ref().map(|(id, _)| id.as_str()))
+        items.iter().filter_map(|item| item.capture_id.as_deref())
     }
 
     /// 普通链接（`createMany` 条目）数。
@@ -353,27 +352,18 @@ impl NewDownloadSubmission {
                     save_dir,
                     captures,
                 } = remote;
-                // CaptureResolve uses the exact target; ordinary dispatch may prefer an
-                // online paired alias. Only use transport-specific feedback for a uniform batch.
-                let (has_link, has_cloud) =
-                    items.iter().fold((false, false), |(link, cloud), item| {
-                        let direct = item.capture_route.as_ref().map_or_else(
-                            || matches!(target, DispatchTarget::Paired(_)),
-                            |(_, route)| route.starts_with("link:"),
-                        );
-                        (link || direct, cloud || !direct)
-                    });
+                let direct = matches!(target, DispatchTarget::Paired(_));
                 let commands = items
                     .into_iter()
                     .filter_map(|item| {
-                        if let Some((transaction_id, route_target)) = item.capture_route {
+                        if let Some(transaction_id) = item.capture_id {
                             return Some(DownloadsCommand::CaptureResolve(Box::new(
                                 CaptureResolveParams {
                                     transaction_id,
                                     accepted: true,
                                     failed: false,
                                     disable_category_route: true,
-                                    route_target: Some(route_target),
+                                    route_target: Some(target.to_pref()),
                                     request: Some(CreateTaskRequest {
                                         url: item.url,
                                         file_name: item.file_name.unwrap_or_default(),
@@ -422,8 +412,8 @@ impl NewDownloadSubmission {
                     last_category_mode: None,
                     remote: Some(RemoteInfo {
                         device: device_label,
-                        offline: has_cloud && !has_link && target_offline,
-                        direct: has_link && !has_cloud,
+                        offline: !direct && target_offline,
+                        direct,
                     }),
                 }
             }
@@ -653,7 +643,7 @@ impl SubmissionReport {
         &self.created_task_ids
     }
 
-    /// Capture IDs the agent explicitly left pending after a definite remote refusal.
+    /// Routed captures whose resolve was definitively refused before delivery.
     #[must_use]
     pub fn refused_routed_captures(&self) -> &[String] {
         &self.refused_routed_captures
@@ -781,32 +771,42 @@ impl Run {
         routed_capture: Option<String>,
         result: Result<DownloadsResult, RpcErrorData>,
     ) {
-        if remote {
-            match &result {
-                Err(error) if error.reason == Some(ErrorReason::DispatchNotDelivered) => {
-                    self.refused_routed_captures.extend(routed_capture);
+        if let (Some(id), Err(error)) = (routed_capture, &result) {
+            match (error.reason, error.code) {
+                (Some(ErrorReason::DispatchNotDelivered), _)
+                | (
+                    None,
+                    ApplicationErrorCode::Conflict
+                    | ApplicationErrorCode::InvalidArgument
+                    | ApplicationErrorCode::ProtocolIncompatible
+                    | ApplicationErrorCode::Unauthorized
+                    | ApplicationErrorCode::Unsupported,
+                ) => {
+                    // Busy is a pre-send rejection, not the competing claim's result.
+                    // Pending state still gates the user's ability to submit again.
+                    self.refused_routed_captures.push(id);
                 }
-                Err(error)
-                    if routed_capture.is_some()
-                        && error.reason.is_none()
-                        && is_uncertain(error) =>
-                {
-                    self.delivery_uncertain = true;
-                    self.unconfirmed_routed_captures.extend(routed_capture);
-                }
-                Err(error)
-                    if error.reason == Some(ErrorReason::DispatchDeliveryUncertain)
-                        || (error.reason.is_none()
-                            && error.is_ambiguous_legacy_dispatch_failure())
-                        || (routed_capture.is_some() && is_uncertain(error)) =>
-                {
+                (Some(ErrorReason::DispatchDeliveryUncertain), _) => {
                     self.delivery_uncertain = true;
                 }
-                Ok(DownloadsResult::Value(value)) if value["deliveryStatus"] == "uncertain" => {
+                (None, ApplicationErrorCode::NotFound) => {}
+                _ => {
                     self.delivery_uncertain = true;
+                    self.unconfirmed_routed_captures.push(id);
                 }
-                _ => {}
             }
+        } else if remote
+            && let Err(error) = &result
+            && (error.reason == Some(ErrorReason::DispatchDeliveryUncertain)
+                || (error.reason.is_none() && error.is_ambiguous_legacy_dispatch_failure()))
+        {
+            self.delivery_uncertain = true;
+        }
+        if remote
+            && let Ok(DownloadsResult::Value(value)) = &result
+            && value["deliveryStatus"] == "uncertain"
+        {
+            self.delivery_uncertain = true;
         }
         self.summary.record(&result);
         if creates && let Ok(result) = &result {
@@ -834,10 +834,23 @@ impl Run {
         }
     }
 
-    /// 不再执行的命令：外部捕获改为忽略，避免待确认事务悬挂到超时。
+    /// Keep unsent routed captures pending; only the ordinary local imports are dismissed.
     fn skip(&mut self, command: &DownloadsCommand, best_effort: &mut Vec<DownloadsCommand>) {
         self.not_submitted += 1;
-        best_effort.extend(capture_rejection(command));
+        if let Some(id) = routed_capture_id(command) {
+            self.refused_routed_captures.push(id.to_owned());
+        } else {
+            best_effort.extend(capture_rejection(command));
+        }
+    }
+}
+
+fn routed_capture_id(command: &DownloadsCommand) -> Option<&str> {
+    match command {
+        DownloadsCommand::CaptureResolve(params) if params.route_target.is_some() => {
+            Some(&params.transaction_id)
+        }
+        _ => None,
     }
 }
 
@@ -1055,12 +1068,7 @@ where
             break;
         }
         let creates = creates_local_task(&command);
-        let routed_capture = match &command {
-            DownloadsCommand::CaptureResolve(params) if params.route_target.is_some() => {
-                Some(params.transaction_id.clone())
-            }
-            _ => None,
-        };
+        let routed_capture = routed_capture_id(&command).map(str::to_owned);
         // A routed mutation whose reply was lost may already be running; don't reject it.
         let rejection = if routed_capture.is_none() {
             capture_rejection(&command)
@@ -1081,6 +1089,7 @@ where
                     None => {
                         run.not_submitted += 1;
                         run.delivery_uncertain |= remote.is_some();
+                        run.unconfirmed_routed_captures.extend(routed_capture);
                         best_effort.extend(rejection);
                     }
                 }
@@ -1155,7 +1164,7 @@ mod tests {
                 .map(|url| RemoteItem {
                     url: (*url).to_owned(),
                     file_name: None,
-                    capture_route: None,
+                    capture_id: None,
                 })
                 .collect(),
             save_dir: save_dir.map(str::to_owned),
@@ -1164,21 +1173,28 @@ mod tests {
     }
 
     #[test]
-    fn routed_dispatch_reoffers_only_positively_refused_transactions() -> Result<(), I18nError> {
+    fn routed_dispatch_keeps_busy_or_refused_captures_and_reconciles_ambiguous_errors()
+    -> Result<(), I18nError> {
         let catalog = I18nCatalog::load_embedded()?;
         let translator = catalog.translator("en");
+        const IDS: [&str; 8] = [
+            "refused",
+            "busy",
+            "invalid",
+            "lost",
+            "internal",
+            "gone",
+            "uncertain",
+            "delivered",
+        ];
         let mut remote = remote(
             DispatchTarget::Cloud("dev-b".to_owned()),
-            &["https://a/1", "https://a/2", "https://a/3", "https://a/4"],
+            &["https://a/file.zip"; IDS.len()],
             Some("/downloads"),
         );
         remote.captures.clear();
-        for (item, id) in remote
-            .items
-            .iter_mut()
-            .zip(["refused", "lost", "uncertain", "delivered"])
-        {
-            item.capture_route = Some((id.to_owned(), "cloud:dev-b".to_owned()));
+        for (item, id) in remote.items.iter_mut().zip(IDS) {
+            item.capture_id = Some(id.to_owned());
         }
         let recorded = RefCell::new(Vec::new());
         let report = block_on(run_submission(
@@ -1196,8 +1212,21 @@ mod tests {
                                     Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
                                         .with_reason(ErrorReason::DispatchNotDelivered))
                                 }
+                                "busy" => {
+                                    Err(RpcErrorData::new(ApplicationErrorCode::Conflict, true))
+                                }
+                                "invalid" => Err(RpcErrorData::new(
+                                    ApplicationErrorCode::InvalidArgument,
+                                    false,
+                                )),
                                 "lost" => {
                                     Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true))
+                                }
+                                "internal" => {
+                                    Err(RpcErrorData::new(ApplicationErrorCode::Internal, false))
+                                }
+                                "gone" => {
+                                    Err(RpcErrorData::new(ApplicationErrorCode::NotFound, false))
                                 }
                                 "uncertain" => Ok(DownloadsResult::Value(serde_json::json!({
                                     "accepted": true,
@@ -1218,17 +1247,55 @@ mod tests {
             },
             hooks(),
         ));
-        assert_eq!(report.refused_routed_captures(), ["refused"]);
-        assert_eq!(report.unconfirmed_routed_captures(), ["lost"]);
+        assert_eq!(
+            report.refused_routed_captures(),
+            ["refused", "busy", "invalid"]
+        );
+        assert_eq!(report.unconfirmed_routed_captures(), ["lost", "internal"]);
         assert_eq!(
             recorded.into_inner(),
-            ["refused", "lost", "uncertain", "delivered"]
+            IDS,
+            "never retry or dismiss a capture"
         );
         assert_eq!(
             report.notice(&translator).message,
             translator.text("captureRoutingDeliveryUncertain"),
         );
         Ok(())
+    }
+
+    #[test]
+    fn mixed_routed_commands_use_one_exact_target() {
+        const CAPTURE_URL: &str = "https://a/captured.zip";
+        const MANUAL_URL: &str = "https://a/manual.zip";
+        for target in [
+            DispatchTarget::Cloud("cloud-id".into()),
+            DispatchTarget::Paired("fingerprint".into()),
+        ] {
+            let mut remote = remote(target.clone(), &[CAPTURE_URL, MANUAL_URL], None);
+            remote.items[0].capture_id = Some("routed".into());
+            let plan = NewDownloadSubmission::Remote(remote).plan();
+            let [DownloadsCommand::CaptureResolve(capture), manual] = plan.commands.as_slice()
+            else {
+                panic!("expected a routed confirmation followed by an ordinary dispatch");
+            };
+            assert_eq!(
+                capture.route_target.as_deref(),
+                Some(target.to_pref().as_str())
+            );
+            assert_eq!(capture.request.as_ref().unwrap().url, CAPTURE_URL);
+            match (&target, manual) {
+                (DispatchTarget::Cloud(id), DownloadsCommand::RemoteDispatch(params)) => {
+                    assert_eq!(&params.to_device, id);
+                    assert_eq!(params.url, MANUAL_URL);
+                }
+                (DispatchTarget::Paired(id), DownloadsCommand::LinkDispatch(params)) => {
+                    assert_eq!(&params.fingerprint, id);
+                    assert_eq!(params.url, MANUAL_URL);
+                }
+                _ => panic!("the manually entered URL used a different transport"),
+            }
+        }
     }
 
     #[test]
@@ -1420,17 +1487,16 @@ mod tests {
     }
 
     #[test]
-    fn cloud_capture_feedback_is_not_attributed_to_the_online_paired_alias() -> Result<(), I18nError>
-    {
+    fn cloud_capture_feedback_counts_all_rows_as_cloud_deliveries() -> Result<(), I18nError> {
         let catalog = I18nCatalog::load_embedded()?;
         let translator = catalog.translator("en");
         for urls in [
             &["https://a/capture"][..],
             &["https://a/capture", "https://a/manual"][..],
         ] {
-            let mut submission = remote(DispatchTarget::Paired("fp1".into()), urls, None);
+            let mut submission = remote(DispatchTarget::Cloud("dev-b".into()), urls, None);
             submission.captures.clear();
-            submission.items[0].capture_route = Some(("capture".into(), "cloud:dev-b".into()));
+            submission.items[0].capture_id = Some("capture".into());
             let report = block_on(run_submission(
                 NewDownloadSubmission::Remote(submission),
                 |command| {
@@ -1438,8 +1504,8 @@ mod tests {
                         DownloadsCommand::CaptureResolve(params) => {
                             assert_eq!(params.route_target.as_deref(), Some("cloud:dev-b"));
                         }
-                        DownloadsCommand::LinkDispatch(params) => {
-                            assert_eq!(params.fingerprint, "fp1")
+                        DownloadsCommand::RemoteDispatch(params) => {
+                            assert_eq!(params.to_device, "dev-b");
                         }
                         DownloadsCommand::SetLocalPreference { .. } => {}
                         _ => panic!("unexpected transport"),

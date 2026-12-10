@@ -1,4 +1,5 @@
 import groovy.json.JsonSlurper
+import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 
 plugins {
     alias(libs.plugins.android.application)
@@ -212,6 +213,26 @@ android {
         // 生成 localeConfig 供系统“应用语言”设置列出，语言列表随 assets/i18n/*.json 自动生成。
         localeFilters += i18nLocaleFilters
         generateLocaleConfig = true
+    }
+}
+
+if (providers.gradleProperty("fluxdown.ciRobolectricOffline").orNull == "true") {
+    // Robolectric 4.16.1: @Config runs on SDK 34; the Java 21 sandbox uses SDK 36 for compile-time resources.
+    // Resolve separately so Gradle doesn't select only the newer version of android-all-instrumented.
+    val sdkJars = listOf("14-robolectric-10818077-i7", "16-robolectric-13921718-i7").map { version ->
+        configurations.detachedConfiguration(dependencies.create("org.robolectric:android-all-instrumented:$version@jar"))
+    }
+    val sdkDir = layout.buildDirectory.dir("robolectric-sdks")
+    val prepareRobolectricSdks = tasks.register<Sync>("prepareRobolectricSdks") {
+        from(sdkJars)
+        into(sdkDir)
+    }
+    tasks.withType<Test>().configureEach {
+        dependsOn(prepareRobolectricSdks)
+        inputs.dir(sdkDir)
+        systemProperty("robolectric.dependency.dir", sdkDir.get().asFile.absolutePath)
+        systemProperty("robolectric.offline", "true")
+        testLogging.exceptionFormat = TestExceptionFormat.FULL
     }
 }
 

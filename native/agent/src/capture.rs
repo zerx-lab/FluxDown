@@ -443,6 +443,9 @@ impl CaptureService {
                 route.as_ref().filter(|_| policy.auto_category),
             )
         };
+        // Deliver in admission order within a batch, including local creates.
+        // Across batches, the queue bounds accepted work, and hidden entries
+        // reserve slots until settled so definite failures can be offered in place.
         for id in ids {
             let (request, target) = {
                 let pending = self.pending.lock().await;
@@ -1272,7 +1275,7 @@ pub enum CaptureError {
     Full,
     #[error("capture transaction not found")]
     NotFound,
-    #[error("capture transaction is already creating a group")]
+    #[error("capture transaction is already being resolved")]
     Busy,
     #[error("capture cannot create the selected group")]
     InvalidGroup,
@@ -2432,6 +2435,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn routed_resolve_rejects_local_segments_and_queue_without_claiming_capture() {
+        let capture = service(json!({ "download.capture_device_rules": "zip=cloud:phone" }));
+        let url = "https://example.test/patch.zip";
+        let request = serde_json::from_value(json!({"url": url})).unwrap();
+        capture
+            .submit(request, CaptureOrigin::External)
+            .await
+            .unwrap();
+        let pending = capture.list().await;
+        let [offered] = pending.as_slice() else {
+            panic!("expected an offered capture");
+        };
+        for (field, request) in [
+            ("segments", json!({"url": url, "segments": 4})),
+            ("segments", json!({"url": url, "segments": -1})),
+            ("queueId", json!({"url": url, "queueId": "nightly"})),
+        ] {
+            let Err(CaptureError::Daemon(data)) = capture
+                .resolve_routed(
+                    &offered.transaction_id,
+                    "cloud:phone".to_owned(),
+                    Some(form(request)),
+                )
+                .await
+            else {
+                panic!("expected {field} to be rejected before delivery");
+            };
+            assert_eq!(data.code, ApplicationErrorCode::InvalidArgument);
+            assert_eq!(data.field.as_deref(), Some(field));
+            assert_eq!(
+                data.reason,
+                Some(fluxdown_protocol::ErrorReason::DispatchNotDelivered)
+            );
+            assert_eq!(capture.list().await, pending);
+        }
+    }
+
+    #[tokio::test]
     async fn routed_batch_acknowledges_before_delivery_and_exposes_only_definite_failures() {
         use crate::cloud::{CloudApi, CloudClient};
         use crate::state::{AgentState, CloudCredentials, StateStore};
@@ -2610,6 +2651,17 @@ mod tests {
             }));
             assert!(matches!(
                 capture.resolve(&routed_id, false, false, false, None).await,
+                Err(CaptureError::Busy)
+            ));
+            let default_form = form(json!({
+                "url": urls[3],
+                "segments": 0,
+                "queueId": "",
+            }));
+            assert!(matches!(
+                capture
+                    .resolve_routed(&routed_id, "cloud:phone".to_owned(), Some(default_form))
+                    .await,
                 Err(CaptureError::Busy)
             ));
             manual.abort();

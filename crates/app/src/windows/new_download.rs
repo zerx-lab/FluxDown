@@ -47,6 +47,8 @@ struct CaptureDispatch {
     handed: HashSet<String>,
     resolving_captures: HashSet<String>,
     awaiting_capture_list: HashSet<String>,
+    /// A fresh list hid these IDs; the cached projection cannot reoffer them.
+    read_unoffered: HashSet<String>,
     checking_capture_list: bool,
     capture_projection_generation: u64,
     cloud_devices: Vec<CloudDevice>,
@@ -73,12 +75,16 @@ impl CaptureDispatch {
 
     fn note_capture_projection(&mut self) {
         self.capture_projection_generation = self.capture_projection_generation.wrapping_add(1);
+        for id in self.read_unoffered.drain() {
+            self.handed.remove(&id);
+        }
     }
 
     fn sync_handoffs(&mut self, pending: &[PendingCaptureDto]) {
         self.handed.retain(|id| {
             self.resolving_captures.contains(id)
                 || self.awaiting_capture_list.contains(id)
+                || self.read_unoffered.contains(id)
                 || pending.iter().any(|capture| &capture.transaction_id == id)
         });
     }
@@ -105,6 +111,21 @@ impl CaptureDispatch {
         if original_form_gone {
             for id in refused {
                 self.handed.remove(id);
+            }
+        }
+    }
+
+    fn apply_reconciled_capture_list(
+        &mut self,
+        ids: HashSet<String>,
+        pending: &[PendingCaptureDto],
+    ) {
+        for id in ids {
+            self.awaiting_capture_list.remove(&id);
+            if pending.iter().any(|capture| capture.transaction_id == id) {
+                self.handed.remove(&id);
+            } else {
+                self.read_unoffered.insert(id);
             }
         }
     }
@@ -599,10 +620,7 @@ fn reconcile_lost_capture_replies(cx: &mut App) {
             }
             match result {
                 Ok(pending) => {
-                    for id in &ids {
-                        dispatch.awaiting_capture_list.remove(id);
-                        dispatch.handed.remove(id);
-                    }
+                    dispatch.apply_reconciled_capture_list(ids, &pending);
                     sync_captures(cx, &pending);
                     reconcile_lost_capture_replies(cx);
                 }
@@ -895,8 +913,8 @@ fn submit(
                     cx.defer(sync_latest_captures);
                     return;
                 }
-                // The original form was closed during dispatch. Only proven non-delivery
-                // can return its handed transaction to the normal pending-capture flow.
+                // If the original form was closed during dispatch, immediately return
+                // proven pre-send failures to the normal pending-capture flow.
                 if active.is_none() && !refused.is_empty() {
                     sync_latest_captures(cx);
                 }
@@ -991,6 +1009,24 @@ mod capture_tests {
         // cannot reopen it while its dismissal is being sent.
         dispatch.sync_handoffs(&pending);
         assert!(dispatch.handed.contains(&ids[0]));
+    }
+
+    #[test]
+    fn a_read_only_reconcile_does_not_reoffer_a_claim_from_the_cached_projection() {
+        let mut dispatch = CaptureDispatch::default();
+        let pending = [pending_capture()];
+        let ids = [pending[0].transaction_id.clone()];
+        dispatch.begin_route_handoffs(&ids);
+        dispatch.finish_route_handoffs(&ids, &[], &ids, true);
+        dispatch.apply_reconciled_capture_list(ids.iter().cloned().collect(), &[]);
+        dispatch.sync_handoffs(&[]);
+        dispatch.sync_handoffs(&pending);
+        assert!(dispatch.handed.contains(&ids[0]));
+
+        // A refusal may be the first live projection after the read.
+        dispatch.note_capture_projection();
+        dispatch.sync_handoffs(&pending);
+        assert!(!dispatch.handed.contains(&ids[0]));
     }
 
     #[tokio::test]

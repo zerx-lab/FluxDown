@@ -412,6 +412,8 @@ class ExternalDownloadActivity : ComponentActivity() {
                 } catch (e: HostException) {
                     Log.w(TAG, "silent download failed, falling back to the sheet: ${e.code} ${e.message}")
                     silentFailure = e
+                    offerConfirmation(capture, request, retry = true)
+                    return
                 }
             }
         }
@@ -429,8 +431,9 @@ class ExternalDownloadActivity : ComponentActivity() {
         targetId: String? = null,
         unwritableDir: String? = null,
         requiresTargetChoice: Boolean = false,
+        retry: Boolean = false,
     ) {
-        val stage = CaptureStage.Confirm(routingTargetId, targetId, unwritableDir, requiresTargetChoice)
+        val stage = CaptureStage.Confirm(routingTargetId, targetId, unwritableDir, requiresTargetChoice, retry = retry)
         work.queue.setStage(capture, stage)
         presentConfirmation(capture, request, stage)
     }
@@ -438,15 +441,19 @@ class ExternalDownloadActivity : ComponentActivity() {
     private fun presentConfirmation(capture: ExternalCapture<Intent>, request: ExternalDownload, stage: CaptureStage.Confirm) {
         val confirmation = ExternalConfirmation.from(capture, request, stage)
         val active = work.confirmation
-        confirmations.offer(active?.route, confirmation, submitted = active?.hasSubmitted == true)?.let(::showConfirmation)
+        confirmations.offer(active, confirmation)?.let(::showConfirmation)
     }
 
     private fun showConfirmation(confirmation: ExternalConfirmation) {
         val active = work.confirmation
-        if (active == null) work.confirmation = ExternalConfirmationSession(confirmation, work.queue)
-        else active.append(confirmation)
+        if (active != null) {
+            active.append(confirmation)
+            return
+        }
+        val session = ExternalConfirmationSession(confirmation, work.queue)
+        work.confirmation = session
         unwritableDir = confirmation.unwritableDir
-        navigator.openSheet(confirmation.route())
+        navigator.openSheet(session.route)
     }
 
     private fun advanceConfirmation() {
@@ -524,6 +531,7 @@ internal data class ExternalConfirmation(
     val destinationConfirmed: Boolean = false,
     val remoteSaveDir: String? = null,
     val localOptions: com.fluxdown.core.host.CreateTaskRequest? = null,
+    val retry: Boolean = false,
 ) {
     fun route() = SheetRoute.NewDownload(
         prefill = capture?.payload?.getStringExtra(CAPTURE_DRAFT_ENTRY).orEmpty(),
@@ -541,7 +549,7 @@ internal data class ExternalConfirmation(
             val routed = if (request.routingTargetId == stage.routingTargetId) request else request.copy(routingTargetId = stage.routingTargetId)
             return ExternalConfirmation(
                 routed, capture.sourceHostId, stage.unwritableDir, stage.targetId, stage.requiresTargetChoice,
-                capture, stage.destinationConfirmed, stage.remoteSaveDir, stage.localOptions,
+                capture, stage.destinationConfirmed, stage.remoteSaveDir, stage.localOptions, stage.retry,
             )
         }
     }
@@ -553,24 +561,31 @@ internal class ExternalConfirmationQueue {
 
     fun hasOtherSheet(sheetOpen: Boolean): Boolean = sheetOpen || closing
 
-    fun offer(current: SheetRoute.NewDownload?, incoming: ExternalConfirmation, submitted: Boolean = false): ExternalConfirmation? {
-        val previous = current?.external
-        val request = incoming.request
-        // Retries keep their own destination and options; only unsubmitted drafts can accept new captures.
-        if (submitted || closing || pending.isNotEmpty() ||
-            (current != null && (previous == null || current.sourceHostId != incoming.sourceHostId ||
-                current.requiresTargetChoice || incoming.requiresTargetChoice ||
-                current.targetId != incoming.targetId || current.destinationConfirmed != incoming.destinationConfirmed ||
-                current.remoteSaveDir != incoming.remoteSaveDir ||
-                current.localOptions != incoming.localOptions ||
-                previous.routingTargetId != null || request.routingTargetId != null ||
-                previous.saveDir != null || previous.autoStart == true || request.saveDir != null || request.autoStart == true ||
-                previous.hasUnusableRoutingContext || request.hasUnusableRoutingContext))
-        ) {
+    fun offer(active: ExternalConfirmationSession?, incoming: ExternalConfirmation): ExternalConfirmation? =
+        offer(active?.first, incoming, appendable = active?.canAppend(incoming.request.url) != false)
+
+    fun offer(current: ExternalConfirmation?, incoming: ExternalConfirmation, appendable: Boolean): ExternalConfirmation? {
+        if (closing || pending.isNotEmpty() || (current != null && (!appendable || !current.canMergeWith(incoming)))) {
             pending.addLast(incoming)
             return null
         }
         return incoming
+    }
+
+    private fun ExternalConfirmation.canMergeWith(other: ExternalConfirmation): Boolean =
+        sourceHostId == other.sourceHostId && targetId == other.targetId && request.url != other.request.url &&
+            // The local form shares its primary UA; don't apply it to a different capture.
+            request.portableBrowserUserAgent == other.request.portableBrowserUserAgent &&
+            canShareDraft() && other.canShareDraft() && request.routingTargetId == other.request.routingTargetId
+
+    private fun ExternalConfirmation.canShareDraft(): Boolean {
+        if (retry || destinationConfirmed || requiresTargetChoice || unwritableDir != null ||
+            remoteSaveDir != null || localOptions != null ||
+            request.saveDir != null || request.autoStart != null
+        ) return false
+        val rule = request.routingTargetId
+        return if (rule != null) rule == targetId && CaptureDeviceRules.canDispatch(request)
+        else request.isCanonicalRoutingEnvelope && !request.hasUnrecognizedRoutingMetadata && request.hasPortableRequestContext()
     }
 
     fun beginClosing() {

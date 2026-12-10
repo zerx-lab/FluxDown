@@ -29,7 +29,7 @@ class ExternalConfirmationQueueTest {
         fun request(dir: String, unwritableDir: String? = null) =
             ExternalConfirmation(ExternalDownload("https://x.test/archive.zip", saveDir = dir), "source", unwritableDir)
         fun arrive(confirmation: ExternalConfirmation) {
-            confirmations.offer(current?.route(), confirmation)?.let { current = it }
+            confirmations.offer(current, confirmation, appendable = true)?.let { current = it }
         }
         fun closeSheet() {
             confirmations.beginClosing()
@@ -71,27 +71,70 @@ class ExternalConfirmationQueueTest {
         val incoming = ExternalConfirmation(ExternalIntake.fromView(
             "fluxdown://download?url=https://x.test/archive.zip&cookies=sid%3Dfirst&cookies=sid%3Dsecond",
         )!!, "source")
-        assertNull(queue.offer(first.route(), incoming))
+        assertNull(queue.offer(first, incoming, appendable = true))
         queue.beginClosing()
         val next = queue.afterClosing()
         assertEquals(first.request.url, next?.request?.url)
         assertEquals("sid=first", next?.request?.cookies)
     }
 
-    @Test fun confirmationFromAnotherHostCannotMergeEvenWhenTheUrlMatches() {
+    @Test fun confirmationFromAnotherHostOrWithoutATargetChoiceCannotMerge() {
         val queue = ExternalConfirmationQueue()
-        val request = ExternalDownload("https://x.test/archive.zip")
-        val first = ExternalConfirmation(request, "first")
-        val next = ExternalConfirmation(request, "second")
-        val current = queue.offer(null, first)?.route()
-        assertEquals("first", current?.sourceHostId)
-        assertNull(queue.offer(current, next))
+        val first = ExternalConfirmation(ExternalDownload("https://x.test/archive.zip"), "first")
+        val next = ExternalConfirmation(ExternalDownload("https://x.test/another.zip"), "second")
+        assertSame(first, queue.offer(null, first, appendable = true))
+        assertNull(queue.offer(first, next, appendable = true))
         queue.beginClosing()
         assertEquals("second", queue.afterClosing()?.route()?.sourceHostId)
 
-        assertNull(queue.offer(current, first.copy(requiresTargetChoice = true)))
+        val needsChoice = next.copy(sourceHostId = first.sourceHostId, requiresTargetChoice = true)
+        assertNull(queue.offer(first, needsChoice, appendable = true))
         queue.beginClosing()
         assertEquals(true, queue.afterClosing()?.route()?.requiresTargetChoice)
+    }
+
+    @Test fun ruleConfirmationsQueueSeparateTransportsFailuresAndRequestContextInArrivalOrder() {
+        val queue = ExternalConfirmationQueue()
+        val target = "link:desktop"
+        val first = ExternalConfirmation(
+            ExternalDownload("https://x.test/first.zip", routingTargetId = target), "source", targetId = target,
+        )
+        val sameRoute = first.copy(request = first.request.copy(url = "https://x.test/next.zip"))
+        assertSame(sameRoute, queue.offer(first, sameRoute, appendable = true))
+
+        val separate = listOf(
+            sameRoute.copy(request = sameRoute.request.copy(routingTargetId = "cloud:desktop"), targetId = "cloud:desktop"),
+            sameRoute.copy(retry = true),
+            sameRoute.copy(targetId = null),
+            sameRoute.copy(request = sameRoute.request.copy(cookies = "sid=private")),
+            sameRoute.copy(request = sameRoute.request.copy(hasUnusableRoutingContext = true)),
+            sameRoute.copy(request = sameRoute.request.copy(routingTargetId = null), targetId = null),
+        )
+        for (incoming in separate) {
+            // Drain between pairs so each incompatibility is tested without the FIFO guard.
+            assertNull(queue.offer(first, incoming, appendable = true))
+            assertNull(queue.offer(first, sameRoute, appendable = true))
+            queue.beginClosing()
+            assertSame(incoming, queue.afterClosing())
+            queue.beginClosing()
+            assertSame(sameRoute, queue.afterClosing())
+        }
+    }
+
+    @Test fun capturesWithTheSameSyntheticBrowserUserAgentCanShareAForm() {
+        val queue = ExternalConfirmationQueue()
+        val first = ExternalConfirmation(ExternalDownload(
+            "https://x.test/first.zip",
+            headers = mapOf("User-Agent" to "Browser A"),
+            browserUserAgentFallback = true,
+        ), "source")
+        val next = first.copy(request = first.request.copy(url = "https://x.test/next.zip"))
+        assertSame(next, queue.offer(first, next, appendable = true))
+
+        val otherUa = next.copy(request = next.request.copy(headers = mapOf("User-Agent" to "Browser B")))
+        assertNull(queue.offer(first, otherUa, appendable = true))
+        queue.beginClosing()
+        assertSame(otherUa, queue.afterClosing())
     }
 
     @Test(timeout = 5_000) fun captureWaitsForTheInitialSourceSnapshot() = runBlocking {

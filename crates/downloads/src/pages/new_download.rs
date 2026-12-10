@@ -1931,25 +1931,27 @@ impl NewDownloadView {
                     if !routed_ids.insert(capture.transaction_id.clone()) {
                         return false;
                     }
-                    item.capture_route =
-                        Some((capture.transaction_id.clone(), self.target.to_pref()));
+                    item.capture_id = Some(capture.transaction_id.clone());
                 } else {
                     captures.push(self.captures.remove(index).transaction_id);
                 }
             }
             true
         });
-        if !routed_ids.is_empty() {
+        // Routed batches must use the selected transport for every URL, even if
+        // the same device also has an online paired alias.
+        let route = if !routed_ids.is_empty() {
             self.routed_remote = Some(RoutedRemoteSubmission {
                 capture_ids: routed_ids,
                 urls: items.iter().map(|item| item.url.clone()).collect(),
             });
             cx.notify();
-        }
-        // A selected fingerprint remains a paired route even when its roster row is merged.
-        let route = match &self.target {
-            DispatchTarget::Paired(_) => self.target.clone(),
-            _ => entry.route(),
+            self.target.clone()
+        } else if matches!(self.target, DispatchTarget::Paired(_)) {
+            // A selected fingerprint remains paired even when its roster row merges.
+            self.target.clone()
+        } else {
+            entry.route()
         };
         let target_offline = entry.online == Some(false);
         (self.on_submit)(
@@ -2012,7 +2014,7 @@ impl NewDownloadView {
                 } else {
                     Some(item.file_name.clone()).filter(|name| !name.is_empty())
                 },
-                capture_route: None,
+                capture_id: None,
             })
             .collect()
     }

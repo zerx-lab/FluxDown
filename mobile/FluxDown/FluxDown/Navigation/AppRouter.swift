@@ -1,3 +1,4 @@
+import FluxDomain
 import Foundation
 import Observation
 import SwiftUI
@@ -47,7 +48,7 @@ nonisolated enum AppIntent: Hashable {
 nonisolated enum SheetRoute: Identifiable, Hashable {
     /// N1：`prefill` = 预填链接（粘贴 / 分享 / magnet:// 唤起）。
     case newDownload(prefill: String)
-    case externalDownload(ExternalCapture, sourceHostID: String, id: UUID)
+    case externalDownload(ExternalDownloadConfirmation)
     /// D9：全局活动面板。
     case activity
     /// V2：添加远程（`--server`）主机。
@@ -68,7 +69,7 @@ nonisolated enum SheetRoute: Identifiable, Hashable {
     var id: String {
         switch self {
         case let .newDownload(prefill): "new:\(prefill)"
-        case let .externalDownload(_, _, id): "external:\(id)"
+        case let .externalDownload(confirmation): "external:\(confirmation.id)"
         case .activity: "activity"
         case .addHost: "addHost"
         case let .moveToQueue(ids): "move:\(ids.joined(separator: ","))"
@@ -81,6 +82,51 @@ nonisolated enum SheetRoute: Identifiable, Hashable {
     }
 }
 
+/// Keep one identity for the lifetime of a confirmation, even when another compatible link arrives.
+@MainActor
+final class ExternalDownloadConfirmation: Hashable {
+    nonisolated let id = UUID()
+    let sourceHostID: String
+    private let group: ExternalCapture.ConfirmationGroup?
+    private var pending: [ExternalCapture]
+    private var draft: NewDownloadForm?
+    private var groupingClosed = false
+
+    fileprivate init(_ capture: ExternalCapture, sourceHostID: String, group: ExternalCapture.ConfirmationGroup?) {
+        self.sourceHostID = sourceHostID
+        self.group = group
+        pending = [capture]
+    }
+
+    nonisolated static func == (lhs: ExternalDownloadConfirmation, rhs: ExternalDownloadConfirmation) -> Bool {
+        lhs.id == rhs.id
+    }
+
+    nonisolated func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+    }
+
+    func makeDraft(state: HostState) -> NewDownloadForm {
+        if let draft { return draft }
+        let form = NewDownloadForm(prefill: pending.map(\.link).joined(separator: "\n"), state: state, captures: pending)
+        pending.removeAll()
+        draft = form
+        return form
+    }
+
+    func stopGrouping() {
+        groupingClosed = true
+    }
+
+    fileprivate func append(_ capture: ExternalCapture, sourceHostID: String,
+                            group: ExternalCapture.ConfirmationGroup) -> Bool {
+        guard !groupingClosed, self.sourceHostID == sourceHostID, self.group == group else { return false }
+        if let draft { return draft.appendCapture(capture) }
+        pending.append(capture)
+        return true
+    }
+}
+
 /// 应用导航状态（单一事实源，同 Android `AppNavigator`）。
 @MainActor
 @Observable
@@ -89,7 +135,7 @@ final class AppRouter {
     var downloadsPath: [DownloadsRoute] = []
     var settingsPath: [SettingsRoute] = []
     var sheet: SheetRoute?
-    private var externalDownloads: [SheetRoute] = []
+    private var externalDownloads: [ExternalDownloadConfirmation] = []
     /// 正在显示底部工具栏 / 隐藏标签栏的页面登记的键；非空时壳层隐藏底部活动附件，避免盖住页面自己的底栏。
     var bottomAccessorySuppressors: Set<String> = []
     var isBottomAccessorySuppressed: Bool { !bottomAccessorySuppressors.isEmpty }
@@ -144,14 +190,23 @@ final class AppRouter {
         sheet = .newDownload(prefill: prefill)
     }
 
-    func enqueueExternalDownload(_ capture: ExternalCapture, sourceHostID: String) {
-        externalDownloads.append(.externalDownload(capture, sourceHostID: sourceHostID, id: UUID()))
+    func enqueueExternalDownload(_ capture: ExternalCapture, sourceHostID: String, isRetry: Bool = false) {
+        let predecessor: ExternalDownloadConfirmation? = if let last = externalDownloads.last {
+            last
+        } else if case let .externalDownload(active)? = sheet {
+            active
+        } else {
+            nil
+        }
+        let group = isRetry ? nil : capture.confirmationGroup
+        if let group, predecessor?.append(capture, sourceHostID: sourceHostID, group: group) == true { return }
+        externalDownloads.append(ExternalDownloadConfirmation(capture, sourceHostID: sourceHostID, group: group))
     }
 
     @discardableResult
     func presentNextExternalDownload() -> Bool {
         guard sheet == nil, !externalDownloads.isEmpty else { return false }
-        sheet = externalDownloads.removeFirst()
+        sheet = .externalDownload(externalDownloads.removeFirst())
         return true
     }
 

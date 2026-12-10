@@ -19,7 +19,7 @@ struct RootView: View {
     @State private var previousTab: AppTab = .downloads
     /// 最近一次呈现的 Sheet（`onDismiss` 时判断是否为被划走的选择请求）。
     @State private var presented: SheetRoute?
-    @State private var waitingCaptures: [(capture: ExternalCapture, sourceHostID: String)] = []
+    @State private var waitingCaptures: [(captures: [ExternalCapture], sourceHostID: String)] = []
 
     var body: some View {
         if let actions {
@@ -107,8 +107,8 @@ struct RootView: View {
     private func sheetContent(_ route: SheetRoute) -> some View {
         switch route {
         case let .newDownload(prefill): NewDownloadSheet(prefill: prefill)
-        case let .externalDownload(capture, sourceHostID, _):
-            NewDownloadSheet(prefill: capture.link, capture: capture, sourceHostID: sourceHostID)
+        case let .externalDownload(confirmation):
+            NewDownloadSheet(confirmation: confirmation)
         case .activity: ActivitySheet()
         case .addHost: AddHostSheet()
         case let .moveToQueue(ids): MoveToQueueSheet(taskIds: ids)
@@ -168,7 +168,7 @@ struct RootView: View {
             #endif
             return
         }
-        guard let capture = ExternalCapture(url) else {
+        guard let captures = ExternalCapture.parse(url) else {
             FluxHaptic.warning.play()
             container.toasts.show(text: L("captureRoutingContextRequired"), tone: .warning)
             return
@@ -176,7 +176,7 @@ struct RootView: View {
         // Pin the source before waiting, and don't let background host restoration supersede it.
         container.supersedeHostRestore()
         container.router.tab = .downloads
-        waitingCaptures.append((capture, container.host.id))
+        waitingCaptures.append((captures, container.host.id))
         routeWaitingCaptures()
     }
 
@@ -191,17 +191,21 @@ struct RootView: View {
             case .waiting:
                 waitingCaptures.append(item)
             case .unavailable:
-                var confirmation = item.capture
-                confirmation.requiresTargetChoice = true
-                enqueueConfirmation(confirmation, sourceHostID: item.sourceHostID)
+                for var confirmation in item.captures {
+                    confirmation.requiresTargetChoice = true
+                    enqueueConfirmation(confirmation, sourceHostID: item.sourceHostID)
+                }
             case let .snapshot(sourceState):
                 let session = container.session
                 Task {
                     let sameSession = container.host.id == item.sourceHostID && container.session === session
                     let current = container.store.state
                     let canSend = sameSession && !container.isSwitching && current.connection == .live
-                    await route(item.capture, sourceHostID: item.sourceHostID,
-                                state: canSend ? current : sourceState, canSend: canSend, agent: AgentAPI(session: session))
+                    let agent = AgentAPI(session: session)
+                    for capture in item.captures {
+                        await route(capture, sourceHostID: item.sourceHostID, state: canSend ? current : sourceState,
+                                    canSend: canSend && item.captures.count == 1, agent: agent)
+                    }
                 }
             }
         }
@@ -230,15 +234,15 @@ struct RootView: View {
             if summary.uncertain > 0 {
                 container.toasts.show(text: L("captureRoutingDeliveryUncertain"), tone: .warning)
             } else if summary.failures > 0 {
-                enqueueConfirmation(capture, sourceHostID: sourceHostID)
+                enqueueConfirmation(capture, sourceHostID: sourceHostID, isRetry: true)
             }
         } else {
             enqueueConfirmation(capture.confirmationPayload(ruleMatched: rule != nil), sourceHostID: sourceHostID)
         }
     }
 
-    private func enqueueConfirmation(_ capture: ExternalCapture, sourceHostID: String) {
-        container.router.enqueueExternalDownload(capture, sourceHostID: sourceHostID)
+    private func enqueueConfirmation(_ capture: ExternalCapture, sourceHostID: String, isRetry: Bool = false) {
+        container.router.enqueueExternalDownload(capture, sourceHostID: sourceHostID, isRetry: isRetry)
         presentNextSheet()
     }
 }

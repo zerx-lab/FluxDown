@@ -152,7 +152,10 @@ struct DownloadPage: View {
         }
         ConfigLinesRow(
             item: captureDeviceRulesItem,
-            placeholder: "zip=cloud:device-id\npdf=link:fingerprint"
+            placeholder: "zip=cloud:device-id\npdf=link:fingerprint",
+            validationMessage: { wire in
+                ExternalCapture.invalidRuleLine(in: wire).map { L("captureDeviceRuleInvalidLine", ["line": $0]) }
+            }
         )
         if SettingsDownloadRow.useServerTime.isVisible(in: ctx) { ConfigToggleRow(row: .useServerTime) }
         if SettingsDownloadRow.fileExistsBehavior.isVisible(in: ctx) {

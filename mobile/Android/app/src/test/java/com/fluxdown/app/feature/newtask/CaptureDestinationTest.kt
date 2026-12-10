@@ -109,6 +109,54 @@ class CaptureDestinationTest {
         assertFalse(form.remoteContextSupported())
     }
 
+    @Test fun unruledHttpManualDispatchCannotDiscardCapturedOrEditedRequestContext() {
+        val plain = capture.copy(routingTargetId = null)
+        val unportable = listOf(
+            plain.copy(cookies = "session=private"),
+            plain.copy(referrer = "https://origin.test/"),
+            plain.copy(headers = mapOf("Authorization" to "Bearer private")),
+            plain.copy(headers = mapOf("User-Agent" to "Explicit browser")),
+            plain.copy(url = "https://user:password@x.test/archive.zip"),
+            plain.copy(hasUnusableRoutingContext = true),
+        )
+        for (request in unportable) {
+            val form = NewDownloadState.create("", HostState(), request)
+            form.chooseTarget(device.id)
+            assertFalse(form.remoteContextSupported())
+        }
+
+        val form = NewDownloadState.create(plain.url, HostState())
+        form.chooseTarget(device.id)
+        assertTrue(form.remoteContextSupported())
+        form.advanced.httpUser = "user"
+        form.advanced.httpPassword = "password"
+        assertFalse(form.remoteContextSupported())
+        form.advanced.reset()
+        form.advanced.userAgent = "Custom client"
+        assertFalse(form.remoteContextSupported())
+
+        val fallback = plain.copy(browserUserAgentFallback = true, headers = mapOf("User-Agent" to "Browser"))
+        val fromBrowser = NewDownloadState.create("", HostState(), fallback)
+        fromBrowser.chooseTarget(device.id)
+        assertTrue(fromBrowser.remoteContextSupported())
+    }
+
+    @Test fun manualDispatchOfContextFreeNonHttpCapturesDoesNotNeedRuleEligibility() {
+        val requests = listOf(
+            ExternalDownload("magnet:?xt=urn:btih:0123456789abcdef"),
+            ExternalDownload("ed2k://|file|archive.zip|10|0123456789abcdef|/"),
+            ExternalDownload("ftp://x.test/archive.zip"),
+        )
+        for (request in requests) {
+            assertFalse(CaptureDeviceRules.canDispatch(request))
+            val form = NewDownloadState.create("", HostState(), request)
+            form.chooseTarget(device.id)
+            assertTrue(form.remoteContextSupported())
+            form.advanced.checksumHex = "ab".repeat(32)
+            assertFalse(form.remoteContextSupported())
+        }
+    }
+
     @Test fun captureWithoutASourceSnapshotNeedsExplicitConfirmationOnReturn() {
         val form = NewDownloadState.create(
             "", HostState(), capture.copy(routingTargetId = null), requiresTargetChoice = true,
