@@ -135,7 +135,6 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
         let mut actions = Vec::new();
         for entry in ActivityEntry::ALL {
             let button_id = entry.button_id();
-            let optional = entry.toggle().is_some();
             match entry {
                 ActivityEntry::Downloads => routes.push(
                     ShellRoute::new(
@@ -147,8 +146,7 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                         downloads.clone().into(),
                     )
                     .with_title_bar(downloads_title_bar.clone())
-                    .with_sidebar(downloads_sidebar.clone())
-                    .optional(optional),
+                    .with_sidebar(downloads_sidebar.clone()),
                 ),
                 ActivityEntry::Rss => routes.push(
                     ShellRoute::new(
@@ -159,8 +157,7 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                         Icon::new(FluxIcon::Rss),
                         rss.clone().into(),
                     )
-                    .with_sidebar(rss_sidebar.clone())
-                    .optional(optional),
+                    .with_sidebar(rss_sidebar.clone()),
                 ),
                 ActivityEntry::Offline => routes.push(
                     ShellRoute::new(
@@ -180,8 +177,7 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                                 offline.update(cx, |offline, cx| offline.on_shown(window, cx));
                             }
                         })
-                    })
-                    .optional(optional),
+                    }),
                 ),
                 ActivityEntry::Assistant => actions.push(
                     ShellAction::side_panel_toggle(
@@ -191,7 +187,6 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                         Icon::new(FluxIcon::Sparkles),
                     )
                     .layout_id(entry.layout_id())
-                    .optional(optional)
                     .indicator({
                         let assistant = assistant.downgrade();
                         move |cx| {
@@ -201,17 +196,14 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                         }
                     }),
                 ),
-                ActivityEntry::Webhooks => routes.push(
-                    ShellRoute::new(
-                        crate::activity::WEBHOOKS_ROUTE,
-                        button_id,
-                        "activity-webhooks-tooltip",
-                        entry.label_key(),
-                        Icon::new(FluxIcon::Webhook),
-                        push.clone().into(),
-                    )
-                    .optional(optional),
-                ),
+                ActivityEntry::Webhooks => routes.push(ShellRoute::new(
+                    crate::activity::WEBHOOKS_ROUTE,
+                    button_id,
+                    "activity-webhooks-tooltip",
+                    entry.label_key(),
+                    Icon::new(FluxIcon::Webhook),
+                    push.clone().into(),
+                )),
                 ActivityEntry::Account => {
                     let host = Desktop::global(cx).account_host.clone();
                     let button = cx.new(|cx| {
@@ -224,8 +216,7 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                     });
                     actions.push(
                         ShellAction::view(button_id, entry.label_key(), button.into())
-                            .layout_id(entry.layout_id())
-                            .optional(optional),
+                            .layout_id(entry.layout_id()),
                     );
                 }
                 ActivityEntry::Settings => actions.push(
@@ -236,8 +227,7 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                         Icon::new(FluxIcon::Settings),
                         move |_, cx| crate::windows::settings::open(cx),
                     )
-                    .layout_id(entry.layout_id())
-                    .optional(optional),
+                    .layout_id(entry.layout_id()),
                 ),
             }
         }

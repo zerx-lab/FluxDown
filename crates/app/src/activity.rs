@@ -102,7 +102,7 @@ impl ActivityEntry {
         }
     }
 
-    /// 可选入口的可见性开关（偏好缺省视为显示）；`None` = 固定显示，不参与活动栏整体收起判定。
+    /// 可选入口的可见性开关（偏好缺省视为显示）；`None` = 固定显示。
     pub(crate) const fn toggle(self) -> Option<ActivityBarToggle> {
         match self {
             Self::Downloads | Self::Settings => None,

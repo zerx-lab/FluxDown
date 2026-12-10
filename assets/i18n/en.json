@@ -3342,7 +3342,7 @@
   "revealFileCmdShortDesc": "Custom command used to reveal files; leave empty for the platform default",
   "showSidebarCategoryNestedDesc": "Show category sub-items nested inside the status folders",
   "activityBarSection": "Interface Entries",
-  "activityBarSectionDesc": "Choose which entries to show; move them between the activity bar, title bar and status bar with \"Customize layout\". The activity bar hides when it has no entries left",
+  "activityBarSectionDesc": "Choose which entries to show; move them between the activity bar, title bar and status bar with \"Customize layout\". The activity bar hides when only one entry is left",
   "showActivityRss": "RSS subscriptions",
   "showActivityRssDesc": "Show the RSS subscriptions entry",
   "showActivityWebhooks": "Notifications",

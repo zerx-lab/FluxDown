@@ -3342,7 +3342,7 @@
   "revealFileCmdShortDesc": "打开文件/目录时调用的自定义命令，留空使用平台默认",
   "showSidebarCategoryNestedDesc": "在状态文件夹内显示分类子项",
   "activityBarSection": "界面入口",
-  "activityBarSectionDesc": "选择显示哪些入口；可在「自定义布局」中把入口移到活动栏、标题栏或状态栏，活动栏没有入口时自动隐藏",
+  "activityBarSectionDesc": "选择显示哪些入口；可在「自定义布局」中把入口移到活动栏、标题栏或状态栏，活动栏只剩一个入口时自动隐藏",
   "showActivityRss": "RSS 订阅",
   "showActivityRssDesc": "显示 RSS 订阅入口",
   "showActivityWebhooks": "推送通知",

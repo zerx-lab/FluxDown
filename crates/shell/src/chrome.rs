@@ -34,6 +34,8 @@ const ACTIVITY_TILE_HEIGHT: Pixels = px(32.);
 pub(crate) const ACTIVITY_BUTTON_SIZE: Pixels = px(32.);
 /// 活动栏图标比 `extended.icon.lg` 大的余量（图标 = lg + 2，随 lg 缩放）。
 const ACTIVITY_ICON_EXTRA: Pixels = px(2.);
+/// 活动栏至少要有这么多可见条目才显示：只剩一个入口时没有可切换的对象，整条收起。
+const RAIL_MIN_ITEMS: usize = 2;
 /// 编辑模式下空区域的最小落点宽度（顶栏 / 状态栏）。
 const EMPTY_ZONE_MIN_WIDTH: Pixels = px(48.);
 /// 编辑模式下活动栏区域的虚线框内缩（框宽 = 轨宽 − 2 × 内缩）。
@@ -146,8 +148,6 @@ struct Placed {
     element: AnyElement,
     /// 当前活跃路由的按钮（活动栏据此画滑动选中底）。
     selected: bool,
-    /// 是否让活动栏「值得显示」：宿主控件与可选路由 / 动作；固定入口（下载、设置）不算。
-    anchors_rail: bool,
 }
 
 /// 已解析的布局条目。
@@ -267,7 +267,7 @@ impl ShellView {
                 return None;
             }
         }
-        let (element, selected, anchors_rail, label) = match item {
+        let (element, selected, label) = match item {
             Item::Route(route) => {
                 if !route.visible {
                     return None;
@@ -278,7 +278,7 @@ impl ShellView {
                 } else {
                     self.inline_route_button(route, zone, selected, window, cx)
                 };
-                (element, selected, route.optional, route.label.clone())
+                (element, selected, route.label.clone())
             }
             Item::Action(action) => {
                 if !action.visible {
@@ -289,12 +289,7 @@ impl ShellView {
                 } else {
                     self.inline_action_button(action, zone, cx)
                 };
-                (
-                    element,
-                    false,
-                    action.optional,
-                    ShellLabel::Key(action.label_key),
-                )
+                (element, false, ShellLabel::Key(action.label_key))
             }
             Item::Widget(widget) => {
                 let render = Rc::clone(&widget.render);
@@ -313,7 +308,7 @@ impl ShellView {
                     None if self.editing => self.widget_placeholder(widget, rail, cx),
                     None => return None,
                 };
-                (element, false, true, ShellLabel::Key(widget.label_key))
+                (element, false, ShellLabel::Key(widget.label_key))
             }
         };
         let element = if self.editing {
@@ -343,11 +338,7 @@ impl ShellView {
         } else {
             element
         };
-        Some(Placed {
-            element,
-            selected,
-            anchors_rail,
-        })
+        Some(Placed { element, selected })
     }
 
     fn place_zone(
@@ -829,8 +820,10 @@ impl ShellView {
         )
     }
 
-    /// 活动栏：只有宿主控件或可选路由 / 动作可见时才渲染（只剩固定入口时整体收起），
-    /// 编辑模式下始终渲染以便拖入。
+    /// 活动栏：上下两区合计至少 [`RAIL_MIN_ITEMS`] 个可见条目才渲染，编辑模式下始终渲染以便拖入。
+    ///
+    /// 条目不分固定 / 可选 / 插件视图 / 宿主控件，一律按个数算（用户 2026-12-10 决定，#1389）：
+    /// 曾按「只剩固定入口」收起，关掉最后一个可选入口后设置按钮跟着消失，插件视图也不算数。
     pub(crate) fn render_activity_bar(
         &self,
         window: &mut Window,
@@ -838,8 +831,7 @@ impl ShellView {
     ) -> Option<AnyElement> {
         let top = self.place_zone(ChromeZone::RailTop, window, cx);
         let bottom = self.place_zone(ChromeZone::RailBottom, window, cx);
-        let anchored = top.iter().chain(&bottom).any(|placed| placed.anchors_rail);
-        if !anchored && !self.editing {
+        if top.len() + bottom.len() < RAIL_MIN_ITEMS && !self.editing {
             return None;
         }
         let top = self.rail_zone(ChromeZone::RailTop, top, cx);
