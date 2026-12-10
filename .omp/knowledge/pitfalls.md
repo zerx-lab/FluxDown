@@ -76,6 +76,7 @@
 - **Windows 上测试删目录前，先关掉所有持有文件的对象**：只 `drop` 不够——BT 会话要 `shutdown`、SQLx 池要 `close`，在途 runtime 与常驻连接都可能还占着文件（`Os { code: 32 }`）；不需要跨重启持久化的测试直接用内存库 → `bt_downloader.rs` 的选择夹具、`tests/engine/bt_guard/e2e.rs::a_failed_startup_load_is_retried_when_the_next_bt_session_starts`、`tests/engine/hls_live_recording.rs::setup`。
 - **BT 文件选择期间暂停会与句柄摘除竞争**：取消选择询问会删掉会话句柄；管理器已取消 worker 后再调用 `session.pause`，句柄可能恰好消失并报错。此时仍须写入暂停态、保留匹配 `TaskDone` 的收尾屏障，否则数据库停在准备态 5 且永远没有暂停帧。测试须核对暂停前后落库状态与目标帧 → `native/engine/src/download_manager.rs::{pause_task_inner,pause_during_unanswered_bt_file_selection_finishes_task}`。
 - **删除任务时 `InvalidFilename` 与 `NotFound` 一样算路径不存在**：失败任务的保存路径含 Windows 非法字符（#1191，`os error 123`）或组件超长时，`remove_file` 返回 `InvalidFilename`（Windows `ERROR_INVALID_NAME` / `ERROR_FILENAME_EXCED_RANGE`，Unix `ENAMETOOLONG`）而不是 `NotFound`。只忽略 `NotFound` 会把「文件不可能存在」当成清理失败，任务记录永久留下，只删记录也同样失败。权限、占用、目录冲突仍须保留任务 → `native/engine/src/download_manager.rs::path_is_absent`（`delete_task` / `keep_first_cleanup_error` / `delete_task_artifact_files`）、回归 `delete_failed_task_with_impossible_name_removes_record`。
+- **`ts_remux` 产出的 MP4 必须带关键帧表 `stss`**：没有 `stss` 表示每个样本都可随机访问，播放器拖动后从 P / B 帧起解码——花屏、卡住或干脆拖不动（#1372，Android 最明显）。视频帧在解复用时按「含 IDR 片，或带恢复点 SEI」标记关键帧（与 ffmpeg 的 H.264 解析器同口径，开放 GOP 也能认出）；全是关键帧或一帧都没认出时不写该盒（空表会让整个文件无法拖动） → `native/engine/src/ts_remux/demux.rs::annexb_to_avcc`、`mp4.rs::sample_tables`，回归 `tests/mod.rs::video_track_lists_idr_frames_as_sync_samples`。
 
 ## BT / eD2K
 

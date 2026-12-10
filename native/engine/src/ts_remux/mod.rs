@@ -2,7 +2,7 @@
 //!
 //! 不把整份 TS 与中间产物读进内存（整份转换的峰值约为文件体积的 6~7 倍）：
 //!
-//! 1. 第一遍流式解复用，只统计样本大小、逐样本时间戳与 AAC 参数；
+//! 1. 第一遍流式解复用，只统计样本大小、关键帧位置、逐样本时间戳与 AAC 参数；
 //! 2. 据此构建 `ftyp + moov + mdat 头`（moov 在前，便于边下边播）；
 //! 3. 第二遍再解复用，把视频样本与音频样本分别写到各自偏移（两个独立文件句柄）。
 //!
@@ -59,7 +59,8 @@ fn remux_with<R: Read>(
         ));
     }
 
-    let (header, summary) = mp4::build_header(&meta, &sizes.video, &sizes.audio)?;
+    let (header, summary) =
+        mp4::build_header(&meta, &sizes.video, &sizes.video_sync, &sizes.audio)?;
     let header_len = header.len() as u64;
     let video_total: u64 = sizes.video.iter().map(|&size| u64::from(size)).sum();
     let audio_total: u64 = sizes.audio.iter().map(|&size| u64::from(size)).sum();
@@ -117,10 +118,12 @@ fn diverged() -> io::Error {
     )
 }
 
-/// 第一遍：只记样本大小。
+/// 第一遍：只记样本大小与关键帧位置。
 #[derive(Default)]
 struct SampleSizes {
     video: Vec<u32>,
+    /// 可随机访问的视频样本编号（从 1 起，升序），即 `stss` 的内容。
+    video_sync: Vec<u32>,
     audio: Vec<u32>,
 }
 
@@ -133,9 +136,14 @@ fn sample_size(data: &[u8], table: &[u32]) -> io::Result<u32> {
 }
 
 impl SampleSink for SampleSizes {
-    fn video_sample(&mut self, data: &[u8]) -> io::Result<()> {
+    fn video_sample(&mut self, data: &[u8], sync: bool) -> io::Result<()> {
         let size = sample_size(data, &self.video)?;
         self.video.push(size);
+        if sync {
+            let number = u32::try_from(self.video.len())
+                .map_err(|_| io::Error::new(ErrorKind::OutOfMemory, "too many samples"))?;
+            self.video_sync.push(number);
+        }
         Ok(())
     }
 
@@ -166,7 +174,7 @@ fn check_next(expected: &[u32], next: &mut usize, data: &[u8]) -> io::Result<()>
 }
 
 impl SampleSink for SampleWriter<'_> {
-    fn video_sample(&mut self, data: &[u8]) -> io::Result<()> {
+    fn video_sample(&mut self, data: &[u8], _sync: bool) -> io::Result<()> {
         check_next(&self.expected.video, &mut self.next_video, data)?;
         self.video.write_all(data)
     }

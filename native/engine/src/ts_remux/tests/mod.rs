@@ -1,5 +1,5 @@
 //! 流式 TS → MP4 重封装测试：随机流在任意读窗口下结果一致且盒结构自洽；干净流逐项
-//! 断言 AAC 参数、样本时长、不连续 / 空洞处理与编辑列表；真实编码素材走 ffmpeg。
+//! 断言 AAC 参数、样本时长、关键帧表、不连续 / 空洞处理与编辑列表；真实编码素材走 ffmpeg。
 
 mod mp4_reader;
 mod synth;
@@ -270,6 +270,81 @@ fn late_audio_is_delayed_with_empty_edit() {
     );
 }
 
+/// AUD 开头、其后各 NAL 带 4 字节起始码的一帧。
+fn access_unit(nals: &[&[u8]]) -> Vec<u8> {
+    let mut frame = vec![0, 0, 0, 1, 0x09, 0xF0];
+    for nal in nals {
+        frame.extend_from_slice(&[0, 0, 0, 1]);
+        frame.extend_from_slice(nal);
+    }
+    frame
+}
+
+/// 纯视频流（25fps），每帧一个 PES。
+fn video_only_stream(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut rng = Rng(11);
+    let mut ts = TsBuilder::new(false);
+    ts.psi(&mut rng, false);
+    for (i, frame) in frames.iter().enumerate() {
+        ts.video_pes(&mut rng, Some(BASE + i as u64 * 3600), None, frame);
+    }
+    ts.out
+}
+
+/// #1372：没有 `stss` 时播放器把每一帧都当关键帧，拖动后从 P / B 帧开始解码。
+/// 只有 IDR 帧进表；音轨每帧都可独立解码，不写表。
+#[test]
+fn video_track_lists_idr_frames_as_sync_samples() {
+    // `clean_stream` 每 25 帧一个 IDR。
+    let ts = clean_stream(
+        &cfr_video(60, BASE),
+        &contiguous_audio(100, BASE, 44_100),
+        SF_44100,
+        2,
+    );
+    let (movie, _) = remux_clean(&ts, "sync-idr");
+    assert_eq!(movie.track(b"vide").sync.as_deref(), Some(&[1, 26, 51][..]));
+    assert_eq!(movie.track(b"soun").sync, None);
+}
+
+/// 开放 GOP 的随机访问点是带恢复点 SEI 的非 IDR 帧。SEI 按消息逐条解析：别的消息负载里
+/// 恰好出现 `0x06` 不算，消息长度按去掉防竞争字节后的 RBSP 计，截断的消息不算。
+#[test]
+fn recovery_point_sei_marks_a_sync_sample() {
+    let slice: &[u8] = &[0x41, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A];
+    // pic_timing（类型 1，长度 2），负载是两个 0x06。
+    let other_sei: &[u8] = &[0x06, 0x01, 0x02, 0x06, 0x06, 0x80];
+    // user_data（类型 5，RBSP 长度 3 = `00 00 01`，码流里写成 `00 00 03 01`）+ recovery_point。
+    let recovery_sei: &[u8] = &[
+        0x06, 0x05, 0x03, 0x00, 0x00, 0x03, 0x01, 0x06, 0x01, 0xC4, 0x80,
+    ];
+    // user_data 声明 200 字节负载，NAL 却只剩 2 字节（恰好像一条恢复点消息的开头）。
+    let truncated_sei: &[u8] = &[0x06, 0x05, 0xC8, 0x06, 0x01];
+    let ts = video_only_stream(&[
+        synth::clean_video_frame(true),
+        synth::clean_video_frame(false),
+        access_unit(&[other_sei, slice]),
+        access_unit(&[recovery_sei, slice]),
+        access_unit(&[truncated_sei, slice]),
+        synth::clean_video_frame(false),
+    ]);
+    let (movie, _) = remux_clean(&ts, "sync-recovery");
+    assert_eq!(movie.track(b"vide").sync.as_deref(), Some(&[1, 4][..]));
+}
+
+/// 全是关键帧（缺省语义已经正确）或一个关键帧都没认出来（写空表会让文件无法拖动）时不写 `stss`。
+#[test]
+fn sync_table_is_omitted_when_it_adds_nothing() {
+    for (name, keyframes) in [("sync-all", true), ("sync-none", false)] {
+        let frames: Vec<Vec<u8>> = (0..6)
+            .map(|_| synth::clean_video_frame(keyframes))
+            .collect();
+        let (movie, _) = remux_clean(&video_only_stream(&frames), name);
+        assert_eq!(movie.track(b"vide").sync, None, "{name}");
+        assert_eq!(movie.track(b"vide").sizes.len(), 6, "{name}");
+    }
+}
+
 /// 单条音轨只能有一组解码参数：中途切换采样率时拒绝转换（调用方保留 `.ts`）。
 #[test]
 fn sample_rate_change_mid_stream_is_rejected() {
@@ -341,6 +416,14 @@ fn ffmpeg_encoded_44k_stream_stays_in_sync() {
         assert!(
             summary.video_ms.abs_diff(audio.end_ms) <= 100,
             "{label} {summary:?}"
+        );
+        // x264 每 50 帧一个 IDR：关键帧表只列出它们，而不是缺省成「每帧都是」。
+        let video = movie.track(b"vide");
+        let sync = video.sync.as_deref().unwrap_or_default();
+        assert_eq!(sync.first(), Some(&1), "{label}");
+        assert!(
+            sync.len() >= 3 && sync.len() * 10 < video.sizes.len(),
+            "{label} {sync:?}"
         );
 
         let out = dir.join(format!("{label}.mp4"));

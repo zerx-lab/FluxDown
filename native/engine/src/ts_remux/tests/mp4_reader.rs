@@ -60,6 +60,8 @@ pub(super) struct Trak {
     pub mdhd_duration: u32,
     pub stts: Vec<(u32, u32)>,
     pub ctts: Option<Vec<(u32, u32)>>,
+    /// `stss`：可随机访问的样本编号（从 1 起）；没有该盒 = 每个样本都是。
+    pub sync: Option<Vec<u32>>,
     /// (segment_duration, media_time)
     pub edits: Vec<(u32, i32)>,
     pub sizes: Vec<u32>,
@@ -132,6 +134,11 @@ fn parse_trak(trak: &[u8]) -> Trak {
         mdhd_duration: be32(mdhd, 16),
         stts: runs(require(stbl, b"stts")),
         ctts: child(stbl, b"ctts").map(runs),
+        sync: child(stbl, b"stss").map(|stss| {
+            let count = be32(stss, 4) as usize;
+            assert_eq!(stss.len(), 8 + count * 4, "stss length");
+            (0..count).map(|i| be32(stss, 8 + i * 4)).collect()
+        }),
         edits,
         sizes: (0..sample_count).map(|i| be32(stsz, 12 + i * 4)).collect(),
         chunk_offset: be32(stco, 8),
@@ -164,6 +171,18 @@ pub(super) fn parse(file: &[u8]) -> Movie {
         if let Some(ctts) = &trak.ctts {
             let count: u32 = ctts.iter().map(|&(count, _)| count).sum();
             assert_eq!(count as usize, trak.sizes.len(), "ctts vs stsz");
+        }
+        if let Some(sync) = &trak.sync {
+            assert!(
+                sync.first().is_some_and(|&first| first >= 1),
+                "stss is 1-based"
+            );
+            assert!(sync.is_sorted_by(|a, b| a < b), "stss strictly increasing");
+            assert!(
+                sync.last()
+                    .is_some_and(|&last| last as usize <= trak.sizes.len()),
+                "stss within samples"
+            );
         }
         let total: u64 = trak
             .stts

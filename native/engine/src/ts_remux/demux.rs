@@ -29,7 +29,8 @@ const CANCEL_CHECK_PACKETS: u32 = 4096;
 
 /// 解复用产出的样本消费者：视频为 AVCC（4 字节长度前缀）帧，音频为去掉 ADTS 头的 AAC 帧。
 pub(super) trait SampleSink {
-    fn video_sample(&mut self, data: &[u8]) -> io::Result<()>;
+    /// `sync`：该帧可作为随机访问点（见 [`annexb_to_avcc`]）。
+    fn video_sample(&mut self, data: &[u8], sync: bool) -> io::Result<()>;
     fn audio_sample(&mut self, data: &[u8]) -> io::Result<()>;
 }
 
@@ -915,17 +916,21 @@ impl FrameSplitter {
 
 /// 把一帧 Annex B 转成 AVCC，非空时交给 `sink` 并返回 `true`（空帧不成为样本）。
 fn emit_frame(frame: &[u8], avcc: &mut Vec<u8>, sink: &mut dyn SampleSink) -> io::Result<bool> {
-    annexb_to_avcc(frame, avcc);
+    let sync = annexb_to_avcc(frame, avcc);
     if avcc.is_empty() {
         return Ok(false);
     }
-    sink.video_sample(avcc)?;
+    sink.video_sample(avcc, sync)?;
     Ok(true)
 }
 
 /// `convert_annexb_to_avcc`：去掉 SPS / PPS / AUD，其余 NAL 以 4 字节大端长度前缀。
-fn annexb_to_avcc(data: &[u8], out: &mut Vec<u8>) {
+///
+/// 返回该帧是否为随机访问点：含 IDR 片，或带恢复点 SEI（开放 GOP 的 I 帧、周期帧内刷新的
+/// 起点）。判据与 ffmpeg 的 H.264 解析器一致，播放器据此决定拖动后从哪一帧开始解码。
+fn annexb_to_avcc(data: &[u8], out: &mut Vec<u8>) -> bool {
     out.clear();
+    let mut sync = false;
     let mut i = 0;
     while i < data.len() {
         let Some(start_code) = start_code_len(data, i) else {
@@ -952,11 +957,54 @@ fn annexb_to_avcc(data: &[u8], out: &mut Vec<u8>) {
         if nal_type != 7 && nal_type != 8 && nal_type != 9 {
             let nal = &data[nal_start..nal_end];
             if !nal.is_empty() {
+                sync |= nal_type == 5 || (nal_type == 6 && sei_has_recovery_point(nal));
                 // 帧长受 MAX_FRAME_BYTES 约束，必然放得进 u32。
                 out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
                 out.extend_from_slice(nal);
             }
         }
         i = nal_end;
+    }
+    sync
+}
+
+/// SEI NAL（含 1 字节 NAL 头）是否带恢复点消息（payloadType 6）。
+///
+/// 消息长度按 RBSP 计，所以先去掉防竞争字节（`00 00 03` 里的 `03`）再逐条跳过；
+/// 截断或畸形的 SEI 返回 `false`。
+fn sei_has_recovery_point(nal: &[u8]) -> bool {
+    let mut zeros = 0u8;
+    let mut rbsp = nal.iter().skip(1).copied().filter(move |&byte| {
+        let emulation_prevention = zeros >= 2 && byte == 0x03;
+        zeros = if byte == 0 {
+            zeros.saturating_add(1)
+        } else {
+            0
+        };
+        !emulation_prevention
+    });
+    loop {
+        let (Some(payload_type), Some(payload_size)) = (sei_value(&mut rbsp), sei_value(&mut rbsp))
+        else {
+            return false;
+        };
+        if payload_type == 6 {
+            return true;
+        }
+        if payload_size > 0 && rbsp.nth(payload_size - 1).is_none() {
+            return false;
+        }
+    }
+}
+
+/// SEI 的 payloadType / payloadSize：若干个 `0xFF` 加一个收尾字节之和。
+fn sei_value(rbsp: &mut impl Iterator<Item = u8>) -> Option<usize> {
+    let mut value = 0usize;
+    loop {
+        let byte = rbsp.next()?;
+        value = value.saturating_add(usize::from(byte));
+        if byte != 0xFF {
+            return Some(value);
+        }
     }
 }
