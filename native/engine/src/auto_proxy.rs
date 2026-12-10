@@ -245,6 +245,21 @@ pub struct PathCandidate {
     pub prior_bps: Option<f64>,
 }
 
+/// 链接的跨出口/并发重放安全等级。
+///
+/// - `SingleShot`：严格单次请求（非 GET、插件 `ephemeral`、或命中 `ExitPinned`），
+///   禁止并发探测、禁止跨出口探索、首连接永久受保护不被抢占。
+/// - `Guarded`：未知 GET 链接默认态。仅在建连/TLS 阶段允许竞速（HTTP 请求未发出不
+///   消耗一次性 token），首连接永久保活；Range 确认后才允许单探针隔离试探备选出口。
+/// - `Reusable`：已证实可安全跨出口复用，允许完整多路径调度与平滑迁移。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UrlReplaySafety {
+    SingleShot,
+    #[default]
+    Guarded,
+    Reusable,
+}
+
 /// Auto 任务的多路径上下文。仅当存在至少一条备选路径且任务未忽略 TLS
 /// 错误时构造；其余情况为 `None`（单路径，行为与非 Auto 一致）。
 #[derive(Debug, Clone)]
@@ -263,6 +278,8 @@ pub struct AutoProxyCtx {
     pub start_label: &'static str,
     /// 起飞路径之外的全部备选路径。
     pub alternates: Vec<PathCandidate>,
+    /// 链接的并发/跨出口重放安全等级。
+    pub replay_safety: UrlReplaySafety,
 }
 
 // ---------------------------------------------------------------------------

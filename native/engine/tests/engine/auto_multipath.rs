@@ -290,6 +290,7 @@ fn auto_ctx(origin_port: u16, proxy_port: u16) -> AutoProxyCtx {
             },
             prior_bps: None,
         }],
+        replay_safety: fluxdown_engine::auto_proxy::UrlReplaySafety::Reusable,
     }
 }
 

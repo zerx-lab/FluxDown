@@ -583,7 +583,10 @@ pub(crate) fn is_retriable_error(msg: &str) -> bool {
 /// `ProxyMode::Auto` 以代理起飞所需的先验领先倍数：最快代理的跨任务单连接
 /// 速率先验须 ≥ 直连先验 × 该值。起飞路径只影响首批连接与单流下载，多段
 /// 下载中其余路径仍由 coordinator 同窗实测调度，误判代价有界。
-const AUTO_START_PROXY_RATIO: f64 = 1.5;
+const AUTO_START_PROXY_RATIO: f64 = 1.20;
+
+/// 以 20% 领先倍数起飞代理时，代理先验所需的最小有效样本权重（防单次噪点盲切）。
+const AUTO_START_MIN_PRIOR_WEIGHT: f64 = 0.85;
 
 /// 纯函数：Auto 起飞路径选择。`paths[0]` 恒为直连，其余为候选代理（按候选
 /// 顺序：手动在前、系统在后）；`blocked[i]` = 该路径近期断在传输层
@@ -594,13 +597,25 @@ const AUTO_START_PROXY_RATIO: f64 = 1.5;
 /// - 直连近期走不通：在可用代理里按先验择优（无先验视为 0，同分取候选顺序
 ///   靠前者）——不再每个任务都先撞一次被墙的直连；
 /// - 全部路径都走不通：失败记录不可区分优劣，回到无阻断时的先验规则。
+#[cfg(test)]
 pub(crate) fn pick_auto_takeoff(
     paths: &[crate::auto_proxy::PathCandidate],
     blocked: &[bool],
 ) -> usize {
+    let default_weights = vec![AUTO_START_MIN_PRIOR_WEIGHT; paths.len()];
+    pick_auto_takeoff_weighted(paths, blocked, &default_weights)
+}
+
+/// 纯函数：带先验置信权重的 Auto 起飞路径选择。
+pub(crate) fn pick_auto_takeoff_weighted(
+    paths: &[crate::auto_proxy::PathCandidate],
+    blocked: &[bool],
+    prior_weights: &[f64],
+) -> usize {
     let is_blocked = |i: usize| blocked.get(i).copied().unwrap_or(false);
     let all_blocked = (0..paths.len()).all(is_blocked);
     let usable = |i: usize| all_blocked || !is_blocked(i);
+    let weight_of = |i: usize| prior_weights.get(i).copied().unwrap_or(0.0);
     let best_proxy = |require_prior: bool| {
         paths
             .iter()
@@ -608,15 +623,25 @@ pub(crate) fn pick_auto_takeoff(
             .skip(1)
             .filter(|(i, _)| usable(*i))
             .filter_map(|(i, p)| match p.prior_bps {
-                Some(bps) => Some((i, bps)),
+                Some(bps)
+                    if bps.is_finite()
+                        && bps >= 0.0
+                        && (!require_prior || weight_of(i) >= AUTO_START_MIN_PRIOR_WEIGHT) =>
+                {
+                    Some((i, bps))
+                }
                 None if !require_prior => Some((i, 0.0)),
-                None => None,
+                _ => None,
             })
             // 同分保留候选顺序靠前者：max_by 在相等时取后者，故反向比较索引。
             .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
     };
     if usable(0) {
-        let direct_prior = paths.first().and_then(|p| p.prior_bps).unwrap_or(0.0);
+        let direct_prior = paths
+            .first()
+            .and_then(|p| p.prior_bps)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
         return best_proxy(true)
             .filter(|(_, bps)| *bps >= direct_prior * AUTO_START_PROXY_RATIO)
             .map_or(0, |(i, _)| i);
@@ -2821,6 +2846,29 @@ async fn prepare_request(
                 ),
             }
         }
+    }
+    // 一次性/防探测链接（扩展未验证 hint / 插件 ephemeral）、非 GET 请求或重写后命中 ExitPinned：
+    // 收紧为 SingleShot 单路径，清空备选出口，确保不并发探测、不跨出口试探、首连接永久保活。
+    let rewritten_host = crate::segment_coordinator::extract_host(&params.url);
+    let is_unverified_hint =
+        params.hint_file_size < 0 || (params.hint_file_size > 0 && !params.range_verified);
+    let is_exit_pinned = rewritten_host
+        .as_deref()
+        .is_some_and(crate::route_health::exit_pinned_active);
+    if (is_unverified_hint || !params.spec.is_get_like() || is_exit_pinned)
+        && let Some(ctx) = params.auto_proxy.as_ref()
+        && (ctx.replay_safety != crate::auto_proxy::UrlReplaySafety::SingleShot
+            || !ctx.alternates.is_empty())
+    {
+        params.auto_proxy = Some(Arc::new(crate::auto_proxy::AutoProxyCtx {
+            host: rewritten_host.unwrap_or_else(|| ctx.host.clone()),
+            user_agent: ctx.user_agent.clone(),
+            start_route: ctx.start_route,
+            start_prior_bps: ctx.start_prior_bps,
+            start_label: ctx.start_label,
+            alternates: Vec::new(),
+            replay_safety: crate::auto_proxy::UrlReplaySafety::SingleShot,
+        }));
     }
     Ok(())
 }
@@ -12227,6 +12275,7 @@ impl DownloadManager {
                     start_route: route,
                     start_label: label,
                     alternates: Vec::new(),
+                    replay_safety: crate::auto_proxy::UrlReplaySafety::SingleShot,
                 })
             })
         };
@@ -12266,6 +12315,13 @@ impl DownloadManager {
                 single_path(RoutePath::Direct, route::DIRECT_FAILOVER),
             ));
         }
+        // 非 HTTP(S) 协议（blob:/data:/file:/ftp:/magnet:/ed2k: 等）不参与 Auto 多路径。
+        let Ok(parsed) = url::Url::parse(url) else {
+            return Some((ProxyConfig::default(), route::DIRECT, None));
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Some((ProxyConfig::default(), route::DIRECT, None));
+        }
         let Some(host) = host else {
             return Some((ProxyConfig::default(), route::DIRECT, None));
         };
@@ -12273,31 +12329,42 @@ impl DownloadManager {
         if crate::route_health::no_switch_active(&host) {
             return Some((ProxyConfig::default(), route::DIRECT, None));
         }
-        let prior = |route: RoutePath| crate::route_health::path_prior(&host, route).map(|p| p.bps);
+        let prior = |route: RoutePath| crate::route_health::path_prior(&host, route);
         let mut paths: Vec<PathCandidate> = Vec::with_capacity(candidates.len() + 1);
+        let mut prior_weights: Vec<f64> = Vec::with_capacity(candidates.len() + 1);
+        let direct_p = prior(RoutePath::Direct);
         paths.push(PathCandidate {
             route: RoutePath::Direct,
             config: ProxyConfig::default(),
-            prior_bps: prior(RoutePath::Direct),
+            prior_bps: direct_p.map(|p| p.bps),
         });
+        prior_weights.push(direct_p.map_or(0.0, |p| p.weight));
         for candidate in candidates {
             let route = RoutePath::Proxy(candidate.source);
+            let p = prior(route);
             paths.push(PathCandidate {
                 route,
                 config: candidate.config,
-                prior_bps: prior(route),
+                prior_bps: p.map(|x| x.bps),
             });
+            prior_weights.push(p.map_or(0.0, |x| x.weight));
         }
         let blocked: Vec<bool> = paths
             .iter()
             .map(|p| crate::route_health::path_blocked(&host, p.route))
             .collect();
-        let start_index = pick_auto_takeoff(&paths, &blocked);
+        let start_index = pick_auto_takeoff_weighted(&paths, &blocked, &prior_weights);
         let start = paths.remove(start_index);
         let label = match start.route {
             // Auto 候选只含直连与代理；网卡链路只由多网卡聚合在 coordinator 挂入。
             RoutePath::Direct | RoutePath::Link(_) => route::DIRECT,
             RoutePath::Proxy(source) => route::with_source(route::PROXY_CACHED, source),
+        };
+        let exit_pinned = crate::route_health::exit_pinned_active(&host);
+        let (alternates, replay_safety) = if exit_pinned {
+            (Vec::new(), crate::auto_proxy::UrlReplaySafety::SingleShot)
+        } else {
+            (paths, crate::auto_proxy::UrlReplaySafety::Guarded)
         };
         // 忽略 TLS 错误的任务不做多路径（备选路径 client 恒校验证书）。
         let ctx = (!ignore_tls_errors).then(|| {
@@ -12307,7 +12374,8 @@ impl DownloadManager {
                 start_route: start.route,
                 start_prior_bps: start.prior_bps,
                 start_label: label,
-                alternates: paths,
+                alternates,
+                replay_safety,
             })
         });
         Some((start.config, label, ctx))
@@ -20977,22 +21045,30 @@ mod tests {
         let manual = RoutePath::Proxy(CandidateSource::ManualFields);
         let system = RoutePath::Proxy(CandidateSource::System);
 
-        // 直连可用：代理先验须领先 1.5× 才以代理起飞。
+        // 直连可用：代理先验须领先 1.20×（且有效样本权重 ≥ 0.85）才以代理起飞。
         let paths = [
             path(RoutePath::Direct, Some(1e6)),
-            path(manual, Some(1.4e6)),
+            path(manual, Some(1.1e6)),
             path(system, Some(1.6e6)),
         ];
         assert_eq!(pick_auto_takeoff(&paths, &[false; 3]), 2);
         let slow_proxies = [
             path(RoutePath::Direct, Some(1e6)),
-            path(manual, Some(1.4e6)),
+            path(manual, Some(1.1e6)),
             path(system, None),
         ];
         assert_eq!(pick_auto_takeoff(&slow_proxies, &[false; 3]), 0);
         // 领先的代理近期走不通：不以它起飞。
         assert_eq!(pick_auto_takeoff(&paths, &[false, false, true]), 0);
-
+        // 权重不足 AUTO_START_MIN_PRIOR_WEIGHT 时即使领先 1.20× 也不盲切代理。
+        assert_eq!(
+            pick_auto_takeoff_weighted(&paths, &[false; 3], &[1.0, 1.0, 0.5]),
+            0
+        );
+        assert_eq!(
+            pick_auto_takeoff_weighted(&paths, &[false; 3], &[1.0, 1.0, 0.9]),
+            2
+        );
         // 直连近期走不通（被墙）：无先验的代理也优先于再撞一次直连，同分取
         // 候选顺序靠前者；有先验的更快代理优先。
         let cold = [

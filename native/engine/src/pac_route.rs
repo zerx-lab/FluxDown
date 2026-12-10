@@ -173,16 +173,113 @@ fn system_endpoint(decision: &crate::pac::PacDecision) -> Option<ProxyConfig> {
 }
 
 async fn refine_auto(params: &mut DownloadParams, pac_url: &str) {
-    let Some(host) = crate::segment_coordinator::extract_host(&params.url) else {
+    let Ok(parsed) = url::Url::parse(&params.url) else {
         return;
     };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return;
+    }
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return;
+    };
+    let single_shot = params.hint_file_size < 0
+        || (params.hint_file_size > 0 && !params.range_verified)
+        || !params.spec.is_get_like()
+        || crate::route_health::exit_pinned_active(&host);
+    if single_shot {
+        if let Some(ctx) = params.auto_proxy.as_ref()
+            && (ctx.replay_safety != crate::auto_proxy::UrlReplaySafety::SingleShot
+                || !ctx.alternates.is_empty())
+        {
+            params.auto_proxy = Some(Arc::new(AutoProxyCtx {
+                host: ctx.host.clone(),
+                user_agent: ctx.user_agent.clone(),
+                start_route: ctx.start_route,
+                start_prior_bps: ctx.start_prior_bps,
+                start_label: ctx.start_label,
+                alternates: Vec::new(),
+                replay_safety: crate::auto_proxy::UrlReplaySafety::SingleShot,
+            }));
+        }
+        // 若以 SYSTEM_ROUTE 起飞（非强制故障转移），仍需按当前 URL 跑 pac::decide 纠正缓存代理。
+        let needs_pac_retarget = params.auto_proxy.as_ref().is_some_and(|ctx| {
+            ctx.start_route == SYSTEM_ROUTE && !ctx.start_label.contains("failover")
+        });
+        if !needs_pac_retarget {
+            return;
+        }
+        let Some(decision) = crate::pac::decide(pac_url, &params.url).await else {
+            return;
+        };
+        let system = system_endpoint(&decision);
+        if let Some(ctx) = params.auto_proxy.clone() {
+            match system {
+                Some(cfg) => {
+                    if let Ok(client) = crate::downloader::build_client_with_tls_policy(
+                        &cfg,
+                        &ctx.user_agent,
+                        params.run_meta.ignore_tls_errors,
+                    ) {
+                        params.client = client;
+                        params.proxy_config = cfg;
+                    }
+                }
+                None => {
+                    let direct_cfg = ProxyConfig::default();
+                    if let Ok(client) = crate::downloader::build_client_with_tls_policy(
+                        &direct_cfg,
+                        &ctx.user_agent,
+                        params.run_meta.ignore_tls_errors,
+                    ) {
+                        params.client = client;
+                        params.proxy_config = direct_cfg;
+                        params.auto_proxy = Some(Arc::new(AutoProxyCtx {
+                            host: ctx.host.clone(),
+                            user_agent: ctx.user_agent.clone(),
+                            start_route: RoutePath::Direct,
+                            start_prior_bps: crate::route_health::path_prior(
+                                &host,
+                                RoutePath::Direct,
+                            )
+                            .map(|p| p.bps),
+                            start_label: route::DIRECT,
+                            alternates: Vec::new(),
+                            replay_safety: crate::auto_proxy::UrlReplaySafety::SingleShot,
+                        }));
+                        if route::DIRECT != ctx.start_label {
+                            if let Err(error) = params
+                                .db
+                                .set_task_auto_route(&params.task_id, route::DIRECT)
+                                .await
+                            {
+                                log_info!(
+                                    "[pac] task {} auto_route 落库失败: {error:#}",
+                                    params.task_id
+                                );
+                            }
+                            params.sink.emit(EngineEvent::TaskRouteChanged {
+                                task_id: params.task_id.clone(),
+                                route: route::DIRECT.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     let Some(decision) = crate::pac::decide(pac_url, &params.url).await else {
         return;
     };
     let system = system_endpoint(&decision);
     let ctx = match params.auto_proxy.clone() {
-        // 一次性备用链路：只走指定路径，不改。
-        Some(ctx) if ctx.alternates.is_empty() => return,
+        // 一次性备用链路或 SingleShot：只走指定路径，不改。
+        Some(ctx)
+            if ctx.alternates.is_empty()
+                || ctx.replay_safety == crate::auto_proxy::UrlReplaySafety::SingleShot =>
+        {
+            return;
+        }
         Some(ctx) => ctx,
         None => {
             // actor 决策时没有任何候选（PAC 脚本尚未缓存）：直连起飞 + PAC 系统代理备选。
@@ -204,6 +301,7 @@ async fn refine_auto(params: &mut DownloadParams, pac_url: &str) {
                     prior_bps: crate::route_health::path_prior(&host, SYSTEM_ROUTE).map(|p| p.bps),
                     config: cfg,
                 }],
+                replay_safety: crate::auto_proxy::UrlReplaySafety::Guarded,
             })
         }
     };
@@ -260,6 +358,7 @@ async fn refine_auto(params: &mut DownloadParams, pac_url: &str) {
             start_prior_bps: new_start.prior_bps,
             start_label: label,
             alternates: alternates.to_vec(),
+            replay_safety: ctx.replay_safety,
         })
     });
     if label != ctx.start_label {
@@ -505,6 +604,7 @@ mod tests {
                 start_prior_bps: None,
                 start_label: route::DIRECT,
                 alternates: vec![path(SYSTEM_ROUTE, proxy(17890))],
+                replay_safety: crate::auto_proxy::UrlReplaySafety::Guarded,
             })
         };
 

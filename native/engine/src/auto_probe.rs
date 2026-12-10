@@ -31,7 +31,7 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use reqwest::Client;
 
-use crate::auto_proxy::{AutoProxyCtx, PathCandidate, RoutePath, route};
+use crate::auto_proxy::{AutoProxyCtx, PathCandidate, RoutePath, UrlReplaySafety, route};
 use crate::downloader::{
     DownloadError, DownloadParams, FileInfo, PreprobedInfo, ProbeKind, RequestSpec,
     adapt_probe_request,
@@ -58,10 +58,9 @@ type LegFuture = Pin<Box<dyn Future<Output = LegResult> + Send>>;
 /// 经多条路径重放（GET 类）。
 pub(crate) fn applies(params: &DownloadParams) -> bool {
     params.spec.is_get_like()
-        && params
-            .auto_proxy
-            .as_ref()
-            .is_some_and(|ctx| !ctx.alternates.is_empty())
+        && params.auto_proxy.as_ref().is_some_and(|ctx| {
+            !ctx.alternates.is_empty() && ctx.replay_safety != UrlReplaySafety::SingleShot
+        })
 }
 
 /// 竞速探测。调用方先以 [`applies`] 判定；不适用时退化为起飞路径单独探测。
@@ -70,11 +69,11 @@ pub(crate) async fn race_probe(
     params: &mut DownloadParams,
     kind: ProbeKind,
 ) -> Result<PreprobedInfo, DownloadError> {
-    let Some(ctx) = params
-        .auto_proxy
-        .clone()
-        .filter(|ctx| !ctx.alternates.is_empty())
-    else {
+    let Some(ctx) = params.auto_proxy.clone().filter(|ctx| {
+        params.spec.is_get_like()
+            && !ctx.alternates.is_empty()
+            && ctx.replay_safety != UrlReplaySafety::SingleShot
+    }) else {
         let (info, adapted, held) =
             adapt_probe_request(&params.client, &params.url, &params.spec, kind, None).await?;
         return Ok(PreprobedInfo {
@@ -147,6 +146,80 @@ fn stagger_for(ctx: &AutoProxyCtx) -> Duration {
     }
 }
 
+/// 纯 TCP 连通性探针超时（ms）：兼顾高 RTT 国际链路，避免把慢建连误判为黑洞导致双发 GET。
+const GUARDED_TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+
+/// 纯 TCP 连通性探针（零 HTTP 字节）：在 `UrlReplaySafety::Guarded` 下，当起飞路径
+/// 超过错峰延迟仍无响应且未报错时，区分「TCP 黑洞（HTTP 请求尚未送达源站，可安全放出备选）」
+/// 与「已建连等待源站生成响应（不得双发 GET 消耗一次性令牌）」。支持 IPv4 / IPv6 字面量与域名，
+/// 代理起飞时探测代理端点 TCP 连通性。
+async fn route_tcp_reachable(url: String, start_route: RoutePath, proxy: ProxyConfig) -> bool {
+    let Ok(parsed) = url::Url::parse(&url) else {
+        return false;
+    };
+    if matches!(start_route, RoutePath::Proxy(_)) {
+        let bypassed = parsed.host_str().is_some_and(|host| {
+            crate::proxy_config::host_matches_no_proxy(
+                host,
+                &crate::proxy_config::proxy_bypass_list(&proxy.no_proxy_list),
+            )
+        });
+        if !bypassed {
+            if proxy.host.is_empty() || proxy.port == 0 {
+                return false;
+            }
+            let host = proxy
+                .host
+                .trim()
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(proxy.host.trim());
+            let target = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                tokio::time::timeout(
+                    GUARDED_TCP_PROBE_TIMEOUT,
+                    tokio::net::TcpStream::connect(std::net::SocketAddr::from((ip, proxy.port))),
+                )
+                .await
+            } else {
+                tokio::time::timeout(
+                    GUARDED_TCP_PROBE_TIMEOUT,
+                    tokio::net::TcpStream::connect((host, proxy.port)),
+                )
+                .await
+            };
+            return target.is_ok_and(|res| res.is_ok());
+        }
+    }
+    let Some(port) = parsed.port_or_known_default() else {
+        return false;
+    };
+    let res = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            tokio::time::timeout(
+                GUARDED_TCP_PROBE_TIMEOUT,
+                tokio::net::TcpStream::connect(std::net::SocketAddr::from((ip, port))),
+            )
+            .await
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            tokio::time::timeout(
+                GUARDED_TCP_PROBE_TIMEOUT,
+                tokio::net::TcpStream::connect(std::net::SocketAddr::from((ip, port))),
+            )
+            .await
+        }
+        Some(url::Host::Domain(domain)) => {
+            tokio::time::timeout(
+                GUARDED_TCP_PROBE_TIMEOUT,
+                tokio::net::TcpStream::connect((domain, port)),
+            )
+            .await
+        }
+        None => return false,
+    };
+    res.is_ok_and(|r| r.is_ok())
+}
+
 fn leg(
     index: usize,
     client: Client,
@@ -175,6 +248,7 @@ async fn run_race(params: &DownloadParams, ctx: &AutoProxyCtx, kind: ProbeKind) 
     let stagger = tokio::time::sleep(stagger_for(ctx));
     tokio::pin!(stagger);
     let mut stagger_armed = true;
+    let mut tcp_probe: Option<Pin<Box<dyn Future<Output = bool> + Send>>> = None;
     let mut launched = false;
     let mut failed: Vec<usize> = Vec::new();
     // 起飞路径的错误优先作为最终错误（它是用户「默认会走」的路径）。
@@ -225,16 +299,48 @@ async fn run_race(params: &DownloadParams, ctx: &AutoProxyCtx, kind: ProbeKind) 
             }
             () = start_signal.notify.notified(), if !launched => {
                 if start_signal.transport_failed.load(Ordering::Acquire) {
+                    tcp_probe = None;
                     true
                 } else {
-                    stagger_armed = !start_signal.answered.load(Ordering::Acquire);
+                    let answered = start_signal.answered.load(Ordering::Acquire);
+                    stagger_armed = !answered;
+                    if answered {
+                        tcp_probe = None;
+                    }
                     false
                 }
             }
-            () = &mut stagger, if !launched && stagger_armed => true,
+            () = &mut stagger, if !launched && stagger_armed => {
+                if ctx.replay_safety == UrlReplaySafety::Guarded {
+                    stagger_armed = false;
+                    if start_signal.transport_failed.load(Ordering::Acquire) {
+                        true
+                    } else {
+                        tcp_probe = Some(Box::pin(route_tcp_reachable(
+                            params.url.clone(),
+                            ctx.start_route,
+                            params.proxy_config.clone(),
+                        )));
+                        false
+                    }
+                } else {
+                    true
+                }
+            }
+            reachable = async {
+                match tcp_probe.as_mut() {
+                    Some(fut) => fut.await,
+                    None => std::future::pending().await,
+                }
+            }, if !launched && tcp_probe.is_some() => {
+                tcp_probe = None;
+                // 仅在 TCP 不可达且起飞路径尚未收到任何服务器应答时才放备选，避免双发竞态。
+                !reachable && !start_signal.answered.load(Ordering::Acquire)
+            }
         };
         if launch_now && !launched {
             launched = true;
+            tcp_probe = None;
             for (offset, alt) in ctx.alternates.iter().enumerate() {
                 match crate::downloader::build_client_with_tls_policy(
                     &alt.config,
@@ -376,6 +482,7 @@ async fn adopt_alternate(
         start_prior_bps: alt.prior_bps,
         start_label: label,
         alternates,
+        replay_safety: ctx.replay_safety,
     }));
     if let Err(error) = params.db.set_task_auto_route(&params.task_id, label).await {
         log_info!(
@@ -409,6 +516,7 @@ mod tests {
                     prior_bps: None,
                 })
                 .collect(),
+            replay_safety: UrlReplaySafety::Reusable,
         }
     }
 
@@ -508,6 +616,7 @@ mod tests {
             start_prior_bps: None,
             start_label: route::DIRECT,
             alternates,
+            replay_safety: UrlReplaySafety::Reusable,
         }));
         Ok(params)
     }
@@ -659,5 +768,66 @@ mod tests {
         // 原起飞路径保留它的先验，供池内播种。
         let kept = remaining_alternates(&c, &ProxyConfig::default(), 1, &[]);
         assert_eq!(kept[0].prior_bps, Some(1e6));
+    }
+
+    #[tokio::test]
+    async fn single_shot_disables_race_probe_and_special_schemes_are_rejected() -> TestResult {
+        let mut params = race_params(
+            "https://example.com/one-time?token=abc",
+            "example.com",
+            vec![system_proxy_path(18080)],
+        )
+        .await?;
+        params.auto_proxy = Some(Arc::new(AutoProxyCtx {
+            host: "example.com".to_string(),
+            user_agent: String::new(),
+            start_route: RoutePath::Direct,
+            start_prior_bps: None,
+            start_label: route::DIRECT,
+            alternates: vec![system_proxy_path(18080)],
+            replay_safety: UrlReplaySafety::SingleShot,
+        }));
+        assert!(!applies(&params), "SingleShot 绝不允许并发探测");
+        assert!(
+            !route_tcp_reachable(
+                "blob:https://example.com/uuid".to_string(),
+                RoutePath::Direct,
+                ProxyConfig::default()
+            )
+            .await
+        );
+        assert!(
+            !route_tcp_reachable(
+                "data:application/octet-stream;base64,AAAA".to_string(),
+                RoutePath::Direct,
+                ProxyConfig::default()
+            )
+            .await
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn route_tcp_reachable_handles_bracketed_ipv6_proxy_host() -> TestResult {
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            // 环境无 IPv6 回环时跳过。
+            return Ok(());
+        };
+        let port = listener.local_addr()?.port();
+        let proxy = ProxyConfig {
+            mode: crate::proxy_config::ProxyMode::Manual,
+            host: "[::1]".to_string(),
+            port,
+            ..ProxyConfig::default()
+        };
+        assert!(
+            route_tcp_reachable(
+                "https://example.com/file.bin".to_string(),
+                RoutePath::Proxy(CandidateSource::ManualFields),
+                proxy,
+            )
+            .await
+        );
+        Ok(())
     }
 }

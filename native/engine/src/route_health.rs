@@ -74,7 +74,7 @@ const ROUTE_FORMAT_VERSION: u32 = 3;
 const NO_SWITCH_TTL: Duration = Duration::from_secs(24 * 3600);
 
 /// 容量上限（prune-on-save）：超限按最新观察时间淘汰最旧 host。
-const MAX_HOSTS: usize = 512;
+const MAX_HOSTS: usize = 768;
 
 /// 网络指纹缓存时长——指纹计算含注册表/路由表查询，不必每次记录都做。
 const FINGERPRINT_CACHE: Duration = Duration::from_secs(60);
@@ -144,6 +144,9 @@ struct HostRoute {
     /// 上次 validator 不一致（代理命中不同 CDN edge）的 Unix 秒，0 = 无。
     #[serde(default)]
     nosw_ts: u64,
+    /// 上次跨出口鉴权被拒（401/403/410 等，疑似 IP 绑定或一次性会话）的 Unix 秒，0 = 无。
+    #[serde(default)]
+    exit_pinned_ts: u64,
 }
 
 impl HostRoute {
@@ -205,8 +208,8 @@ impl HostRoute {
             && self.manual_fail.is_none()
             && self.system_fail.is_none()
             && self.nosw_ts == 0
+            && self.exit_pinned_ts == 0
     }
-
     /// 最新观察时间（容量裁剪排序用）。
     fn newest_ts(&self) -> u64 {
         let rates = [self.direct, self.manual, self.system]
@@ -217,7 +220,9 @@ impl HostRoute {
             .into_iter()
             .flatten()
             .map(|s| s.ts);
-        rates.chain(fails).fold(self.nosw_ts, u64::max)
+        rates
+            .chain(fails)
+            .fold(self.nosw_ts.max(self.exit_pinned_ts), u64::max)
     }
 }
 
@@ -312,18 +317,65 @@ fn prior_of(stat: &PathStat, now: u64) -> Option<PathPrior> {
     bps.is_finite().then_some(PathPrior { bps, weight })
 }
 
-/// 纯函数：把一次观察 `bps` 折入路径统计（先衰减旧权重，再在对数空间
-/// 加权平均）。调用方保证 `bps` 有限且为正。
-fn blend(slot: &mut Option<PathStat>, bps: f64, now: u64) {
+/// 纯函数：把一次带质量权重 `sample_weight` 的观察 `bps` 折入路径统计（先衰减旧权重，
+/// 再在对数空间加权平均）。调用方保证 `bps` 有限且为正、`sample_weight > 0`。
+fn blend_weighted(slot: &mut Option<PathStat>, bps: f64, sample_weight: f64, now: u64) {
+    let sw = sample_weight.clamp(0.1, 2.0);
     let (log_mean, w) = slot
         .as_ref()
         .and_then(|s| decayed_weight(s, now).map(|w| (s.log_mean, w)))
         .unwrap_or((0.0, 0.0));
     *slot = Some(PathStat {
-        log_mean: (w * log_mean + bps.ln()) / (w + 1.0),
-        weight: (w + 1.0).min(MAX_WEIGHT),
+        log_mean: (w * log_mean + sw * bps.ln()) / (w + sw),
+        weight: (w + sw).min(MAX_WEIGHT),
         ts: now,
     });
+}
+
+/// 纯函数：把一次标准权重（1.0）的观察 `bps` 折入路径统计。
+#[cfg(test)]
+fn blend(slot: &mut Option<PathStat>, bps: f64, now: u64) {
+    blend_weighted(slot, bps, 1.0, now);
+}
+
+/// 提取 `host`（可含 `:port`）对应的根域聚合 key（`*.eTLD+1`）。
+/// IP 地址、单段主机名或本身已是根域时返回 `None`。
+pub(crate) fn parent_domain_key(host: &str) -> Option<String> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.split(']').next())
+        .unwrap_or_else(|| host.split(':').next().unwrap_or(host))
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if bare.is_empty() || bare.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let labels: Vec<&str> = bare.split('.').collect();
+    if labels.len() < 3 || labels.iter().any(|l| l.is_empty()) {
+        return None;
+    }
+    let (Some(&last), Some(&second_last)) =
+        (labels.last(), labels.get(labels.len().saturating_sub(2)))
+    else {
+        return None;
+    };
+    let multi_part_tld = matches!(
+        (second_last, last),
+        (
+            "co" | "org" | "net" | "gov" | "edu" | "ac",
+            "uk" | "jp" | "cn" | "au" | "nz" | "kr" | "in" | "hk" | "tw"
+        ) | (
+            "com",
+            "cn" | "hk" | "tw" | "au" | "br" | "sg" | "my" | "vn" | "tr" | "mx" | "ar"
+        ) | ("or" | "ne" | "go", "jp")
+            | ("co", "za" | "id")
+    );
+    let keep = if multi_part_tld { 3 } else { 2 };
+    if labels.len() <= keep {
+        return None;
+    }
+    let root = labels.get(labels.len().saturating_sub(keep)..)?.join(".");
+    Some(format!("*.{root}"))
 }
 
 /// 路径统计是否仍值得保留（权重未衰减殆尽且未超绝对保留期）。
@@ -580,21 +632,61 @@ fn prune(map: &mut HashMap<String, HostRoute>, now: u64) {
         if !fresh(e.nosw_ts, now) {
             e.nosw_ts = 0;
         }
+        if !fresh(e.exit_pinned_ts, now) {
+            e.exit_pinned_ts = 0;
+        }
         !e.is_empty()
     });
     if map.len() > MAX_HOSTS {
-        let mut ts_sorted: Vec<u64> = map.values().map(HostRoute::newest_ts).collect();
-        ts_sorted.sort_unstable();
-        let cutoff = ts_sorted[ts_sorted.len() - MAX_HOSTS];
-        let mut kept = 0usize;
-        map.retain(|_, e| {
-            if e.newest_ts() >= cutoff && kept < MAX_HOSTS {
-                kept += 1;
-                true
-            } else {
-                false
+        let mut ts_sorted: Vec<u64> = map
+            .values()
+            .filter(|e| e.nosw_ts == 0 && e.exit_pinned_ts == 0)
+            .map(HostRoute::newest_ts)
+            .collect();
+        let protected = map.len().saturating_sub(ts_sorted.len());
+        let budget = MAX_HOSTS.saturating_sub(protected);
+        if budget == 0 {
+            map.retain(|_, e| e.nosw_ts > 0 || e.exit_pinned_ts > 0);
+            if map.len() > MAX_HOSTS {
+                let mut prot_ts: Vec<u64> = map.values().map(HostRoute::newest_ts).collect();
+                prot_ts.sort_unstable();
+                if let Some(&cutoff) = prot_ts.get(prot_ts.len() - MAX_HOSTS) {
+                    let strictly_newer = prot_ts.iter().filter(|&&t| t > cutoff).count();
+                    let mut tie_budget = MAX_HOSTS.saturating_sub(strictly_newer);
+                    map.retain(|_, e| {
+                        let ts = e.newest_ts();
+                        if ts > cutoff {
+                            true
+                        } else if ts == cutoff && tie_budget > 0 {
+                            tie_budget -= 1;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
             }
-        });
+        } else if ts_sorted.len() > budget {
+            ts_sorted.sort_unstable();
+            if let Some(&cutoff) = ts_sorted.get(ts_sorted.len() - budget) {
+                let strictly_newer = ts_sorted.iter().filter(|&&t| t > cutoff).count();
+                let mut tie_budget = budget.saturating_sub(strictly_newer);
+                map.retain(|_, e| {
+                    if e.nosw_ts > 0 || e.exit_pinned_ts > 0 {
+                        return true;
+                    }
+                    let ts = e.newest_ts();
+                    if ts > cutoff {
+                        true
+                    } else if ts == cutoff && tie_budget > 0 {
+                        tie_budget -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -673,19 +765,41 @@ async fn load_with_snapshot(db: &Db, snap: NetSnapshot) {
 }
 
 /// 查询某 host 某路径的先验（无观察 / 权重衰减不足 / 换网 → None）。
+/// 精确 host 无先验时，回退查询同根域（`*.eTLD+1`）的聚合先验（权重折半）。
 pub(crate) fn path_prior(host: &str, route: RoutePath) -> Option<PathPrior> {
     ensure_net_epoch();
     let now = now_unix_secs();
     let map = routes().lock().ok()?;
-    map.get(host)
+    if let Some(prior) = map
+        .get(host)
+        .and_then(|e| e.slot(route))
+        .and_then(|s| prior_of(&s, now))
+    {
+        return Some(prior);
+    }
+    let parent = parent_domain_key(host)?;
+    // 写入父域时已按半权折算，读取侧不再二次折半。
+    map.get(&parent)
         .and_then(|e| e.slot(route))
         .and_then(|s| prior_of(&s, now))
 }
 
-/// 记录一次路径实测：`per_conn_bps` 为该路径单连接稳态速率（B/s）。
-/// 非有限值或 ≤0 直接忽略。成功实测同时清零该路径的失败权重。立即落盘。
-pub(crate) fn record_path_rate(host: &str, route: RoutePath, per_conn_bps: f64, db: &Db) {
-    if !per_conn_bps.is_finite() || per_conn_bps <= 0.0 || route.is_link() {
+/// 记录一次带样本质量权重的路径实测：`per_conn_bps` 为单连接稳态速率（B/s），
+/// `sample_weight` 反映样本稳态时长与字节量（典型范围 `[0.25, 1.5]`）。
+/// 同时以半权回写同根域聚合先验，供同家族新子域名冷启动参考。
+pub(crate) fn record_path_rate_weighted(
+    host: &str,
+    route: RoutePath,
+    per_conn_bps: f64,
+    sample_weight: f64,
+    db: &Db,
+) {
+    if !per_conn_bps.is_finite()
+        || per_conn_bps <= 0.0
+        || !sample_weight.is_finite()
+        || sample_weight <= 0.0
+        || route.is_link()
+    {
         return;
     }
     ensure_net_epoch();
@@ -693,10 +807,16 @@ pub(crate) fn record_path_rate(host: &str, route: RoutePath, per_conn_bps: f64, 
     if let Ok(mut map) = routes().lock() {
         let e = map.entry(host.to_string()).or_default();
         if let Some(slot) = e.slot_mut(route) {
-            blend(slot, per_conn_bps, now);
+            blend_weighted(slot, per_conn_bps, sample_weight, now);
         }
         if let Some(fail) = e.fail_mut(route) {
             *fail = None;
+        }
+        if let Some(parent) = parent_domain_key(host) {
+            let pe = map.entry(parent).or_default();
+            if let Some(slot) = pe.slot_mut(route) {
+                blend_weighted(slot, per_conn_bps, sample_weight * 0.5, now);
+            }
         }
     }
     persist(db);
@@ -755,15 +875,42 @@ pub(crate) fn record_no_switch(host: &str, db: &Db) {
     persist(db);
 }
 
+/// 该 host 近期是否触发过跨出口鉴权拒绝（401/403/410 等，疑似 IP 绑定或一次性会话）。
+/// 活跃期间任务退回单出口保护，不向备选出口发探索请求。
+pub(crate) fn exit_pinned_active(host: &str) -> bool {
+    ensure_net_epoch();
+    let now = now_unix_secs();
+    routes()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(host).map(|e| fresh(e.exit_pinned_ts, now)))
+        .unwrap_or(false)
+}
+
+/// 记录跨出口鉴权拒绝（24h TTL）。立即落盘。
+pub(crate) fn record_exit_pinned(host: &str, db: &Db) {
+    ensure_net_epoch();
+    let now = now_unix_secs();
+    if let Ok(mut map) = routes().lock() {
+        map.entry(host.to_string()).or_default().exit_pinned_ts = now;
+    }
+    persist(db);
+}
+
 /// 反向 failover：经代理的任务连接类失败 → 作废该 host 两条代理路径的
 /// 估计（直连估计 / NoSwitch 保留），重试回直连——杜绝「持久化代理先验 +
 /// 代理失效 → 无法自愈」的锁死。立即落盘。
 pub(crate) fn clear_proxy_prior(host: &str, db: &Db) {
     ensure_net_epoch();
-    if let Ok(mut map) = routes().lock()
-        && let Some(e) = map.get_mut(host)
-    {
-        e.clear_proxy_stats();
+    if let Ok(mut map) = routes().lock() {
+        if let Some(e) = map.get_mut(host) {
+            e.clear_proxy_stats();
+        }
+        if let Some(parent) = parent_domain_key(host)
+            && let Some(pe) = map.get_mut(&parent)
+        {
+            pe.clear_proxy_stats();
+        }
     }
     persist(db);
 }
@@ -1159,5 +1306,66 @@ mod tests {
             !routes().lock().unwrap().contains_key("v1.example"),
             "旧格式版本必须整体丢弃"
         );
+    }
+
+    #[test]
+    fn parent_domain_key_handles_subdomains_and_multi_part_tlds() {
+        assert_eq!(
+            super::parent_domain_key("objects.githubusercontent.com"),
+            Some("*.githubusercontent.com".to_string())
+        );
+        assert_eq!(
+            super::parent_domain_key("cdn.assets.example.co.uk:443"),
+            Some("*.example.co.uk".to_string())
+        );
+        assert_eq!(
+            super::parent_domain_key("dl.ntu.edu.tw"),
+            Some("*.ntu.edu.tw".to_string())
+        );
+        assert_eq!(super::parent_domain_key("a..com"), None);
+        assert_eq!(super::parent_domain_key("[2001:db8::1]:443"), None);
+        assert_eq!(super::parent_domain_key("example.com"), None);
+        assert_eq!(super::parent_domain_key("127.0.0.1:8080"), None);
+        assert_eq!(super::parent_domain_key("localhost"), None);
+    }
+
+    #[test]
+    fn prune_enforces_max_hosts_when_protected_reaches_limit() {
+        let now = 1_700_000_000;
+        let mut map = HashMap::new();
+        for i in 0..(MAX_HOSTS + 20) {
+            map.insert(
+                format!("prot-{i}.example"),
+                HostRoute {
+                    exit_pinned_ts: now - (i as u64),
+                    ..HostRoute::default()
+                },
+            );
+        }
+        for i in 0..10 {
+            map.insert(
+                format!("unprot-{i}.example"),
+                HostRoute {
+                    direct: Some(PathStat {
+                        log_mean: 10.0,
+                        weight: 1.0,
+                        ts: now,
+                    }),
+                    ..HostRoute::default()
+                },
+            );
+        }
+        prune(&mut map, now);
+        assert_eq!(map.len(), MAX_HOSTS);
+        assert!(!map.contains_key("unprot-0.example"));
+        assert!(map.contains_key("prot-0.example"));
+    }
+
+    #[test]
+    fn legacy_v3_host_route_without_exit_pinned_deserializes_cleanly() {
+        let json = r#"{"direct":{"log_mean":12.0,"weight":1.0,"ts":1700000000},"nosw_ts":0}"#;
+        let entry: HostRoute = serde_json::from_str(json).expect("legacy v3 json");
+        assert_eq!(entry.exit_pinned_ts, 0);
+        assert!(entry.direct.is_some());
     }
 }

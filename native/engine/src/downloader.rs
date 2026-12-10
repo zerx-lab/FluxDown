@@ -3300,7 +3300,15 @@ fn record_single_stream_rate(p: &DownloadParams, bytes: u64, elapsed: Duration) 
     if bytes < SINGLE_RATE_MIN_BYTES || secs < SINGLE_RATE_MIN_SECS || p.speed_limiter.limit() > 0 {
         return;
     }
-    crate::route_health::record_path_rate(&ctx.host, ctx.start_route, bytes as f64 / secs, &p.db);
+    let mb = (bytes as f64) / (1024.0 * 1024.0);
+    let weight = (0.55 + 0.18 * mb.ln_1p()).min(1.5);
+    crate::route_health::record_path_rate_weighted(
+        &ctx.host,
+        ctx.start_route,
+        bytes as f64 / secs,
+        weight,
+        &p.db,
+    );
 }
 
 /// 下载器自己探测时能否走 Auto 探测竞速：会探测（非 hint）、普通 HTTP(S)
