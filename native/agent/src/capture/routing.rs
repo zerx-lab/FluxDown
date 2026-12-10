@@ -211,6 +211,9 @@ impl CaptureService {
                 false,
             )));
         }
+        let work = self.shell.hold_capture_work().ok_or_else(|| {
+            not_delivered(RpcErrorData::new(ApplicationErrorCode::Unavailable, true))
+        })?;
         let (request, claim) = {
             let mut pending = self.pending.lock().await;
             let transaction = pending
@@ -229,22 +232,38 @@ impl CaptureService {
                 .clone()
                 .try_lock_owned()
                 .map_err(|_| CaptureError::Busy)?;
-            (transaction.request.clone(), claim)
+            transaction.routed_in_flight = true;
+            let request = transaction.request.clone();
+            self.publish_pending(&pending);
+            (request, claim)
         };
         let service = Arc::clone(self);
         let id = transaction_id.to_owned();
         tokio::spawn(async move {
-            let _claim = claim;
+            let _work = work;
             let name = form.as_ref().map_or("", |form| form.file_name.as_str());
             let dir = form
                 .as_ref()
                 .map(|form| form.save_dir.trim())
                 .filter(|dir| !dir.is_empty());
-            let delivery = service
-                .dispatch_routed(&target, &request, name, dir)
-                .await?;
-            let uncertain = matches!(delivery, RoutedDelivery::Uncertain);
+            let delivery = service.dispatch_routed(&target, &request, name, dir).await;
             let mut pending = service.pending.lock().await;
+            drop(claim);
+            let delivery = match delivery {
+                Ok(delivery) => delivery,
+                Err(error) => {
+                    // The slot and claim prevented other resolution while the send ran.
+                    // Publish the original transaction only after a definite refusal.
+                    if let Some(transaction) =
+                        pending.iter_mut().find(|tx| tx.public.transaction_id == id)
+                    {
+                        transaction.routed_in_flight = false;
+                    }
+                    service.publish_pending(&pending);
+                    return Err(error);
+                }
+            };
+            let uncertain = matches!(delivery, RoutedDelivery::Uncertain);
             pending.retain(|tx| tx.public.transaction_id != id);
             service.record_outcome(
                 &id,

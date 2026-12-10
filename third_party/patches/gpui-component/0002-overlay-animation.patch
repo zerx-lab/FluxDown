@@ -1,0 +1,148 @@
+Subject: Smooth dialog, sheet and popover entrance animations
+
+diff --git a/src/dialog/dialog.rs b/src/dialog/dialog.rs
+index 2a385aadbd4554653af28b595bf0086986beaac9..ab7d6483988fc47470c7314a10fd2efe1ce5517e 100644
+--- a/src/dialog/dialog.rs
++++ b/src/dialog/dialog.rs
+@@ -22,7 +22,7 @@ use crate::{
+     v_flex,
+ };
+ 
+-pub static ANIMATION_DURATION: LazyLock<Duration> = LazyLock::new(|| Duration::from_secs_f64(0.25));
++pub static ANIMATION_DURATION: LazyLock<Duration> = LazyLock::new(|| Duration::from_secs_f64(0.18));
+ pub use gpui_base::actions::{Cancel, Confirm};
+ 
+ type OkHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static>;
+@@ -726,8 +726,14 @@ impl RenderOnce for Dialog {
+         let visibility = self
+             .motion
+             .map_or(1.0, |motion| motion.visibility.clamp(0., 1.));
++        // GPUI has no offscreen group compositing: linear opacity keeps the panel
++        // background translucent mid-transition so underlying content bleeds through.
++        // Ramping surface opacity quickly (ease-out cubic) while delaying shadow by
++        // visibility^3 keeps the surface solid and avoids ghosting.
++        let surface_opacity = 1. - (1. - visibility).powi(3);
++        let shadow_opacity = visibility.powi(3);
+         let fade_overlay = closing && self.props.overlay_visible;
+-        let travel = motion.distance_short.to_pixels(window.rem_size());
++        let travel = motion.distance_medium.to_pixels(window.rem_size());
+         let width = self
+             .props
+             .width
+@@ -957,8 +963,8 @@ impl RenderOnce for Dialog {
+                                         })
+                                         // Base paints its popup in a deferred pass; the
+                                         // surface must apply opacity itself.
+-                                        .opacity(visibility)
+-                                        .shadow(dialog_shadow(visibility))
++                                        .opacity(surface_opacity)
++                                        .shadow(dialog_shadow(shadow_opacity))
+                                         .text_selection_scope(selection_scope)
+                                         .map(|surface| {
+                                             if entrance == DialogEntrance::FadeSlide {
+@@ -1233,7 +1239,7 @@ pub(crate) mod tests {
+     fn test_dialog_entrance_builder(cx: &mut TestAppContext) {
+         cx.update(crate::init);
+         cx.update(|cx| {
+-            assert_eq!(Dialog::new(cx).props.entrance, DialogEntrance::SlideDown);
++            assert_eq!(Dialog::new(cx).props.entrance, DialogEntrance::FadeSlide);
+             for entrance in [
+                 DialogEntrance::SlideDown,
+                 DialogEntrance::Fade,
+diff --git a/src/dialog/entrance.rs b/src/dialog/entrance.rs
+index cba496cc8a6af2a9cad082e8530bc8aa9996bb80..5a63a675e387e04c38f9ec9a00d77019f82b372c 100644
+--- a/src/dialog/entrance.rs
++++ b/src/dialog/entrance.rs
+@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
+ #[non_exhaustive]
+ pub enum DialogEntrance {
+     /// Slide down from the window top while fading in, preserving the legacy entrance.
+-    #[default]
+     SlideDown,
+     /// Fade in at the final position without movement.
+     Fade,
+@@ -21,6 +20,7 @@ pub enum DialogEntrance {
+     ///
+     /// Travel comes from the theme's short motion distance and is limited by
+     /// the space above the resolved surface inside the window.
++    #[default]
+     FadeSlide,
+     /// Show the surface and backdrop immediately without entrance animation.
+     None,
+diff --git a/src/popover.rs b/src/popover.rs
+index a4f417f5f8d61dc6b5e91ffdb5542997cbe23eb4..9707cc1e897c2dc0aa14a287fae8ea78bdeb699b 100644
+--- a/src/popover.rs
++++ b/src/popover.rs
+@@ -23,15 +23,12 @@ pub(crate) fn init(_: &mut App) {}
+ ///
+ /// This is shadcn/ui's figure: its popup surfaces carry `animate-in`, whose
+ /// duration is 150ms.
+-const DROPDOWN_ENTER_DURATION: Duration = Duration::from_millis(150);
++const DROPDOWN_ENTER_DURATION: Duration = Duration::from_millis(120);
+ 
+ /// Where a dropdown starts out, relative to where it comes to rest.
+ ///
+-/// Negative is above, so the surface slides *down* out of the trigger's edge —
+-/// what shadcn/ui expresses as `data-[side=bottom]:slide-in-from-top-2`. Its
+-/// `2` is `0.5rem`, which is 8px at the default root size.
+-const DROPDOWN_ENTER_OFFSET: Pixels = px(-8.);
+-
++/// Negative is above, so the surface slides *down* out of the trigger's edge.
++const DROPDOWN_ENTER_OFFSET: Pixels = px(-6.);
+ fn dropdown_positioner(bounds: Bounds<Pixels>) -> gpui_base::Positioner {
+     gpui_base::Positioner::side(bounds)
+         .placement(gpui_base::Placement::Bottom)
+@@ -95,9 +92,10 @@ pub(crate) fn dropdown_popup(
+         id,
+         Animation::new(DROPDOWN_ENTER_DURATION).with_easing(ease_out_cubic),
+         move |surface, delta| {
++            let surface_opacity = 1. - (1. - delta).powi(3);
+             surface
+                 .top(px(travel * (1. - delta)))
+-                .opacity(delta)
++                .opacity(surface_opacity)
+                 .shadow(popover_shadow(ring, delta * delta * delta))
+         },
+     ))
+diff --git a/src/sheet.rs b/src/sheet.rs
+index e1bcdeb7f6b91d6612211cc3f42a6c2a427f43fd..bcc7c6421e75108cb0417b849f5003fd8cad99ab 100644
+--- a/src/sheet.rs
++++ b/src/sheet.rs
+@@ -185,8 +185,13 @@ impl RenderOnce for Sheet {
+             .occlude()
+             .w(size.width)
+             .h(size.height)
+-            .bg(overlay_color(self.overlay, cx));
+-
++            .bg(overlay_color(self.overlay, cx))
++            .with_animation(
++                "sheet-overlay",
++                Animation::new(Duration::from_millis(180))
++                    .with_easing(crate::animation::ease_out_cubic),
++                |this, delta| this.opacity(delta),
++            );
+         let surface = v_flex()
+             .id("sheet-content")
+             .test_support()
+@@ -256,14 +261,15 @@ impl RenderOnce for Sheet {
+             })
+             .with_animation(
+                 "slide",
+-                Animation::new(Duration::from_secs_f64(0.15)),
++                Animation::new(Duration::from_millis(180))
++                    .with_easing(crate::animation::ease_out_cubic),
+                 move |this, delta| {
+-                    let y = px(-100.) + delta * px(100.);
++                    let offset = px(-120.) * (1. - delta);
+                     this.map(|this| match placement {
+-                        Placement::Top => this.top(top + y),
+-                        Placement::Right => this.right(y),
+-                        Placement::Bottom => this.bottom(y),
+-                        Placement::Left => this.left(y),
++                        Placement::Top => this.top(top + offset),
++                        Placement::Right => this.right(offset),
++                        Placement::Bottom => this.bottom(offset),
++                        Placement::Left => this.left(offset),
+                     })
+                 },
+             );

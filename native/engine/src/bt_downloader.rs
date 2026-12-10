@@ -24,7 +24,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
@@ -858,6 +858,11 @@ pub struct SharedBtSession {
     /// 来自「全量初检读盘」或「Live 下载的写盘后读回校验」，完成期重哈希
     /// 是纯冗余，可以跳过。
     fastresume_tainted: Mutex<HashSet<String>>,
+    /// task_id → 最近一次「全量校验通过但完成移动 0/N 失败」时的 staging 文件指纹。
+    /// 同进程内用户修复外部原因（如释放文件占用/清理磁盘）后立刻点重试时，若所有
+    /// staged 文件的长度与修改时间均未变化且没有任何 `dst` 产物，可跳过重复的全量
+    /// SHA1 校验；任何变更、部分移出或进程重启均保守回退全量重哈希（#1349）。
+    verified_staging: Mutex<HashMap<String, Vec<StagedFileStamp>>>,
     /// task_id → 任务级选项（选片方式、限速；未登记 = 缺省）。宿主在启动 BT 任务与用户改选项
     /// 时登记；每次 [`Self::store_handle`] 都按它重设句柄（librqbit 自持久化里的旧值不作数）。
     /// 句柄的设定只在持有本锁时进行，入册与改选项交错也落最后一次的值。
@@ -1256,6 +1261,7 @@ impl SharedBtSession {
             pause_epochs: Mutex::new(HashMap::new()),
             pending_pauses: Mutex::new(HashMap::new()),
             fastresume_tainted: Mutex::new(HashSet::new()),
+            verified_staging: Mutex::new(HashMap::new()),
             task_options: Mutex::new(HashMap::new()),
             peer_limit: AtomicUsize::new(peer_limit),
             file_levels: Mutex::new(HashMap::new()),
@@ -1319,6 +1325,33 @@ impl SharedBtSession {
     /// 完成期是否必须全量重哈希（见 [`Self::mark_fastresume_tainted`]）。
     pub async fn is_fastresume_tainted(&self, task_id: &str) -> bool {
         self.fastresume_tainted.lock().await.contains(task_id)
+    }
+
+    /// 记录某任务刚通过全量校验的 staging 文件指纹（供 0/N 移动失败后同进程快速重试）。
+    async fn store_verified_staging(&self, task_id: &str, snapshot: Vec<StagedFileStamp>) {
+        self.verified_staging
+            .lock()
+            .await
+            .insert(task_id.to_string(), snapshot);
+    }
+
+    /// 清除某任务的 staging 校验指纹。
+    async fn clear_verified_staging(&self, task_id: &str) {
+        self.verified_staging.lock().await.remove(task_id);
+    }
+
+    /// 检查当前 staging 文件与缓存指纹是否完全一致（路径、长度、修改时间逐项相等）。
+    async fn matches_verified_staging(&self, task_id: &str, moves: &[CompletionMove]) -> bool {
+        let expected = { self.verified_staging.lock().await.get(task_id).cloned() };
+        let Some(expected) = expected else {
+            return false;
+        };
+        let moves_owned = moves.to_vec();
+        let current = tokio::task::spawn_blocking(move || capture_staging_snapshot(&moves_owned))
+            .await
+            .ok()
+            .flatten();
+        current.as_ref() == Some(&expected)
     }
 
     /// Update the global download speed limit at runtime.
@@ -2072,6 +2105,7 @@ impl SharedBtSession {
             .map_err(|error| BtTaskOpError::Operation(format!("{error:#}")))?;
         // 位图此后全部来自读盘校验，完成期不必再全量重哈希。
         self.fastresume_tainted.lock().await.remove(task_id);
+        self.verified_staging.lock().await.remove(task_id);
         Ok(handle)
     }
 
@@ -2181,6 +2215,7 @@ impl SharedBtSession {
         self.pause_epochs.lock().await.remove(task_id);
         self.pending_pauses.lock().await.remove(task_id);
         self.fastresume_tainted.lock().await.remove(task_id);
+        self.verified_staging.lock().await.remove(task_id);
         for (path, bytes) in saved {
             tokio::fs::write(&path, bytes)
                 .await
@@ -2468,6 +2503,7 @@ impl SharedBtSession {
         self.pause_epochs.lock().await.remove(task_id);
         self.pending_pauses.lock().await.remove(task_id);
         self.fastresume_tainted.lock().await.remove(task_id);
+        self.verified_staging.lock().await.remove(task_id);
         // 选片登记保留（见 `piece_picking` 字段注释）。
         crate::bt_partfile::remove_sidecar(&self.parts_sidecar_path(task_id));
         Ok(handle.is_some())
@@ -3423,6 +3459,117 @@ struct CompletionLayout {
 /// `claimed`:其他任务经完成哨兵声明(但可能尚未落盘)的顶层名集合
 /// (小写折叠,同 save_dir)。所有 fresh dedup 都会避开这些名字,使
 /// 并发同名任务无法抢走一个已声明、正在重试中的名字。
+/// 单条 staged 文件的轻量指纹（用于 0/N 完成移动失败后的同进程重试短路）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StagedFileStamp {
+    path: PathBuf,
+    len: u64,
+    modified: SystemTime,
+}
+
+/// 采集当前所有待移动 staged 文件的 `(path, len, mtime)` 指纹。
+/// 任一文件缺失、长度与预期不符、或文件系统不支持读取 `modified` 时返回 `None`。
+fn capture_staging_snapshot(moves: &[CompletionMove]) -> Option<Vec<StagedFileStamp>> {
+    if moves.is_empty() {
+        return None;
+    }
+    let mut stamps = Vec::with_capacity(moves.len());
+    for item in moves {
+        let meta = std::fs::metadata(&item.src).ok()?;
+        if !meta.is_file() || meta.len() != item.expected_len {
+            return None;
+        }
+        let modified = meta.modified().ok()?;
+        stamps.push(StagedFileStamp {
+            path: item.src.clone(),
+            len: meta.len(),
+            modified,
+        });
+    }
+    Some(stamps)
+}
+
+/// 预检所有完成目标路径的父目录是否合法且可创建（前置到全量分片校验之前，避免
+/// 路径非法/只读卷/权限不足等硬错浪费数十分钟重哈希）。
+///
+/// 返回本次预检**新创建**的空目录（深到浅顺序），以便后续校验失败时回滚清理。
+fn preflight_completion_destinations(
+    moves: &[CompletionMove],
+    overwrite_dsts: &HashSet<PathBuf>,
+) -> std::io::Result<Vec<PathBuf>> {
+    let mut seen = HashSet::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+
+    for item in moves {
+        let Some(parent) = item.dst.parent() else {
+            continue;
+        };
+        if parent.as_os_str().is_empty() || !seen.insert(parent.to_path_buf()) {
+            continue;
+        }
+        // overwrite 模式下，待删旧普通文件本身会在 move 阶段先被移除；
+        // 预检阶段跳过它及其后代目录，避免在删旧文件前误报 AlreadyExists。
+        if parent.ancestors().any(|anc| overwrite_dsts.contains(anc)) {
+            continue;
+        }
+        if let Ok(meta) = std::fs::metadata(parent) {
+            if meta.is_dir() {
+                continue;
+            }
+            cleanup_preflight_dirs(&created_dirs);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "output parent '{}' exists and is not a directory",
+                    parent.display()
+                ),
+            ));
+        }
+        let mut missing: Vec<PathBuf> = Vec::new();
+        for anc in parent.ancestors() {
+            if anc.as_os_str().is_empty() || anc.exists() {
+                break;
+            }
+            missing.push(anc.to_path_buf());
+        }
+        if let Err(err) = output::ensure_dir_sync(parent) {
+            cleanup_preflight_dirs(&created_dirs);
+            return Err(err);
+        }
+        created_dirs.extend(missing);
+    }
+    Ok(created_dirs)
+}
+
+/// 仅删除预检新建的空目录（由深到浅），绝不碰已有数据。
+fn cleanup_preflight_dirs(dirs: &[PathBuf]) {
+    for dir in dirs {
+        if let Err(err) = std::fs::remove_dir(dir)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(
+                path = %dir.display(),
+                error = %err,
+                "skip removing non-empty preflight directory"
+            );
+        }
+    }
+}
+
+/// 拼接完成移动失败的任务错误文案：透出首条底层失败原因（如非法路径 / 权限不足 / 磁盘满）。
+fn format_completion_move_error(stage_dir: &Path, first_error: Option<&str>) -> String {
+    match first_error.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(reason) => format!(
+            "已完成但部分文件移动失败（{reason}）;数据保留在 {}",
+            stage_dir.display()
+        ),
+        None => format!(
+            "已完成但部分文件移动失败;数据保留在 {}",
+            stage_dir.display()
+        ),
+    }
+}
+
 fn compute_completion_layout(
     input: CompletionLayoutInput<'_>,
 ) -> std::io::Result<Option<CompletionLayout>> {
@@ -3470,6 +3617,16 @@ fn compute_completion_layout(
     }
 
     let torrent_root = crate::naming::sanitize_filename(torrent_root_name);
+    // 防御性清洗 custom_name：即便历史 DB 行（如 0.6.10 写入的未清洗 bt_custom_name）
+    // 含 `:` / `/` / Windows 保留名等非法字符，落盘前也一律转为合法单路径组件（#1349）。
+    let sanitized_custom = {
+        let trimmed = custom_name.trim();
+        (!trimmed.is_empty()).then(|| crate::naming::sanitize_filename(trimmed))
+    };
+    let custom_name = sanitized_custom.as_deref().unwrap_or("");
+    // 存量脏哨兵（如旧版写入含 `:` / `/` 的 `bt_completion_top_*`）不得继续复用，
+    // 否则升级后重试会继续撞 os error 123；丢弃后由 fresh dedup 生成合法顶层名并覆写哨兵。
+    let reuse_top = reuse_top.filter(|n| crate::naming::is_safe_filename_component(n));
     let desired_container = if custom_name.is_empty() {
         torrent_root.as_str()
     } else {
@@ -3528,8 +3685,9 @@ fn compute_completion_layout(
             .to_string();
         // 改名没写扩展名时借原文件名补上，与 HTTP 显式名同一规则。
         let renamed = (!custom_name.is_empty()).then(|| {
-            crate::naming::complete_extension_from_name(custom_name, &basename)
-                .unwrap_or_else(|| custom_name.to_owned())
+            let completed = crate::naming::complete_extension_from_name(custom_name, &basename)
+                .unwrap_or_else(|| custom_name.to_owned());
+            crate::naming::sanitize_filename(&completed)
         });
         let desired = renamed.as_deref().unwrap_or(basename.as_str());
         let final_name = match reuse_top {
@@ -4196,27 +4354,93 @@ fn build_piece_scatter_segments(
     segs
 }
 
-/// Compute user-facing BT progress bytes.
+/// Tracks user-facing BT progress bytes across polls in a download session.
 ///
-/// We combine checked bytes (hash-verified) and fetched bytes (network-received)
-/// so early BT activity is visible before any piece is fully verified.
+/// `librqbit`'s `fetched_bytes` is a monotonic cumulative counter of all wire
+/// bytes received (used for speed estimation), including retried/discarded
+/// blocks from peer disconnects, chokes, piece stealing, failed hash checks,
+/// and unselected boundary pieces. Taking `max(checked, fetched)` inflates
+/// progress by that cumulative overhead and can pin display progress at
+/// `total_bytes - 1` while gigabytes of pieces remain unverified.
 ///
-/// Important: when the torrent is not `finished`, never return `total_bytes`,
-/// otherwise UI would show 100% while librqbit is still verifying/finalizing.
-fn compute_bt_display_progress(
-    checked_progress: i64,
-    fetched_progress: i64,
-    total_bytes: i64,
-    finished: bool,
-) -> i64 {
-    let mut progress = checked_progress.max(fetched_progress).max(0);
-    if total_bytes > 0 {
-        progress = progress.min(total_bytes);
-        if !finished && progress >= total_bytes {
-            progress = total_bytes.saturating_sub(1);
+/// Policy:
+/// - Before any piece verifies (`checked_progress == 0`), surface provisional
+///   network progress (`fetched_progress`) capped below one default piece
+///   (`piece_length - 1`) so early BT activity is visible.
+/// - Hold `provisional_peak` as a monotonic floor until `checked_progress`
+///   catches up to it. This avoids a backward jump when a shorter tail piece
+///   or a small partially-selected file verifies before a full-sized piece.
+/// - Once `checked_progress > 0`, ignore `fetched_progress` completely; once
+///   `checked_progress >= provisional_peak`, clear the provisional floor and
+///   track `checked_progress` directly (matching DB persistence and
+///   `file_progress`).
+/// - If `total_bytes` changes mid-session (e.g. live file-selection update),
+///   reset `provisional_peak` so the new selection is reflected immediately.
+/// - While `!finished`, clamp strictly below `total_bytes` (`total_bytes - 1`)
+///   to uphold the integer invariant `progress < total_bytes` until librqbit
+///   marks the torrent finished. Clients projecting `downloaded / total` into
+///   `f32` or rounding percentages for display must still handle near-1.0
+///   rounding on their side.
+#[derive(Debug, Default)]
+struct BtDisplayProgress {
+    provisional_peak: i64,
+    last_total_bytes: i64,
+}
+
+impl BtDisplayProgress {
+    fn update(
+        &mut self,
+        checked_progress: i64,
+        fetched_progress: i64,
+        total_bytes: i64,
+        piece_length: i64,
+        finished: bool,
+    ) -> i64 {
+        let checked = checked_progress.max(0);
+        let fetched = fetched_progress.max(0);
+
+        if total_bytes != self.last_total_bytes {
+            if self.last_total_bytes > 0 {
+                self.provisional_peak = 0;
+            }
+            self.last_total_bytes = total_bytes;
         }
+
+        if total_bytes <= 0 {
+            if checked > 0 {
+                if checked >= self.provisional_peak {
+                    self.provisional_peak = 0;
+                    return checked;
+                }
+                return self.provisional_peak;
+            }
+            self.provisional_peak = self.provisional_peak.max(fetched);
+            return self.provisional_peak;
+        }
+
+        if finished {
+            self.provisional_peak = 0;
+            return total_bytes;
+        }
+
+        let max_unfinished = total_bytes.saturating_sub(1);
+        if checked > 0 {
+            if checked >= self.provisional_peak {
+                self.provisional_peak = 0;
+                return checked.min(max_unfinished);
+            }
+            return self.provisional_peak.min(max_unfinished);
+        }
+
+        let early_cap = if piece_length > 0 {
+            piece_length.saturating_sub(1).min(max_unfinished)
+        } else {
+            max_unfinished
+        };
+        let provisional = fetched.min(early_cap);
+        self.provisional_peak = self.provisional_peak.max(provisional).min(early_cap);
+        self.provisional_peak
     }
-    progress
 }
 
 // ---------------------------------------------------------------------------
@@ -4849,6 +5073,7 @@ async fn discard_failed_bt_selection(shared_bt: &SharedBtSession, task_id: &str)
         shared_bt.pause_epochs.lock().await.remove(task_id);
         shared_bt.pending_pauses.lock().await.remove(task_id);
         shared_bt.fastresume_tainted.lock().await.remove(task_id);
+        shared_bt.verified_staging.lock().await.remove(task_id);
         crate::bt_partfile::remove_sidecar(&shared_bt.parts_sidecar_path(task_id));
     }
 }
@@ -5832,9 +6057,9 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
         total_bytes
     );
 
-    // Extract file layout info and piece count from torrent metadata.
+    // Extract file layout info, piece count, and piece length from torrent metadata.
     // These are immutable after metadata resolution, so we cache them once.
-    let (file_offsets, total_pieces) = handle
+    let (file_offsets, total_pieces, piece_length) = handle
         .with_metadata(|meta| {
             let offsets: Vec<(u64, u64)> = meta
                 .file_infos
@@ -5842,9 +6067,10 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                 .map(|fi| (fi.offset_in_torrent, fi.len))
                 .collect();
             let pieces = meta.lengths().total_pieces();
-            (offsets, pieces)
+            let piece_len = i64::from(meta.lengths().default_piece_length());
+            (offsets, pieces, piece_len)
         })
-        .unwrap_or((Vec::new(), 0));
+        .unwrap_or((Vec::new(), 0, 0));
 
     log_info!(
         "[BT] task={} files={}, total_pieces={}",
@@ -6468,6 +6694,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
 
     let mut last_report = Instant::now();
     let mut last_db_save = Instant::now();
+    let mut display_progress = BtDisplayProgress::default();
     // Throttle the verbose progress log line: logging on every 500ms poll
     // floods the log file with megabytes of near-identical lines on long
     // downloads.  Log immediately on state transitions, otherwise emit a
@@ -6525,16 +6752,22 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             total_bytes
         };
 
-        // Use fetched_bytes (actual bytes received from network, including
-        // partial pieces) to expose early BT activity before pieces are fully
-        // hash-verified. Keep display progress below 100% until stats.finished.
+        // Surface fetched_bytes only while no piece is verified yet (capped
+        // below one piece), holding that provisional floor until checked
+        // progress catches up so a short tail piece verifying first cannot
+        // jump progress backward.
         let fetched = stats
             .live
             .as_ref()
             .map(|l| l.snapshot.fetched_bytes as i64)
             .unwrap_or(0);
-        let progress =
-            compute_bt_display_progress(checked_progress, fetched, total, stats.finished);
+        let progress = display_progress.update(
+            checked_progress,
+            fetched,
+            total,
+            piece_length,
+            stats.finished,
+        );
 
         // Check for error — but ONLY when the torrent is not in Paused state.
         //
@@ -6605,10 +6838,11 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             } else {
                 total_bytes
             };
-            let progress = compute_bt_display_progress(
+            let progress = display_progress.update(
                 stats.progress_bytes as i64,
                 stats.progress_bytes as i64,
                 total,
+                piece_length,
                 stats.finished,
             );
             let true_selection =
@@ -6690,12 +6924,12 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             #[cfg(windows)]
             let mut wrote_sidecar = false;
             let has_staging = stage_dir.exists();
-            let (completed_name, all_moves_succeeded) = if !has_staging {
+            let (completed_name, all_moves_succeeded, move_failure_reason) = if !has_staging {
                 // No staging dir at all — resumed download that was already
                 // moved in a previous session, or existing_handle path where
                 // output_folder == save_dir.  The DB file_name is already
                 // correct; just return resolved_name for the signal.
-                (resolved_name.clone(), true)
+                (resolved_name.clone(), true, None)
             } else {
                 let sentinel_key = format!("bt_completion_top_{}", task_id);
                 // 「文件已存在时」全局行为(config `file_exists_behavior`,默认
@@ -6785,261 +7019,333 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                         }
                     }
                 };
-                match planned_completion {
-                    None => {
-                        // Empty selection — should not happen in practice.
-                        log_info!(
-                            "[BT] task={} completion: empty selection, falling back to resolved_name='{}'",
-                            short_id(&task_id),
-                            &resolved_name,
-                        );
-                        (resolved_name.clone(), false)
-                    }
-                    Some((layout, retrying_completion, overwrite_dsts)) => {
-                        let move_count = layout.moves.len();
-                        let dst_fallback_candidates: HashSet<PathBuf> = if retrying_completion {
-                            layout
-                                .moves
-                                .iter()
-                                .filter(|m| !m.src.exists() && m.dst.exists())
-                                .map(|m| m.dst.clone())
-                                .collect()
-                        } else {
-                            HashSet::new()
-                        };
-                        // BUG-BT-PHANTOM-PIECES: `stats.finished` can lie when
-                        // have-bits were restored from a stale `{hash}.bitv`
-                        // whose data no longer exists. Re-hash every required
-                        // piece before moving. On a completion retry, some
-                        // selected files may already have been moved to `dst`
-                        // (or copied there while `src` could not be removed);
-                        // verify those final files before counting them as a
-                        // prior successful move.
-                        //
-                        // 全量重哈希只在 have-bits 缺乏磁盘依据时才必要：
-                        // add 时存在既有位图（采样校验对哈希不匹配宽容）、
-                        // 或经缓存句柄跨暂停恢复（暂停期磁盘可能被外部改动
-                        // 而内存位图不知情）、或完成重试（需要验证既有 dst
-                        // 才能算 PriorSuccess）。首次完成且无上述污点时，
-                        // 每个 have 位都来自「全量初检读盘」或「Live 下载的
-                        // 写盘后读回 SHA1 校验」，重哈希是纯冗余——大种子
-                        // 因此省下分钟级的完成尾巴。
-                        let full_verify_needed =
-                            retrying_completion || shared_bt.is_fastresume_tainted(&task_id).await;
-                        let verified_existing_dsts = if !full_verify_needed {
+                'completion_plan: {
+                    match planned_completion {
+                        None => {
+                            // Empty selection — should not happen in practice.
                             log_info!(
-                                "[BT] task={} skipping completion re-hash — every piece was disk-verified in this session",
-                                short_id(&task_id)
-                            );
-                            HashSet::new()
-                        } else {
-                            log_info!(
-                                "[BT] task={} verifying {} pieces before completing...",
+                                "[BT] task={} completion: empty selection, falling back to resolved_name='{}'",
                                 short_id(&task_id),
-                                total_pieces
+                                &resolved_name,
                             );
-                            let verify_started = Instant::now();
-                            match verify_staged_pieces(
-                                handle.clone(),
-                                stage_dir.clone(),
-                                true_selection.clone(),
-                                layout.moves.clone(),
-                                retrying_completion,
+                            (
+                                resolved_name.clone(),
+                                false,
+                                Some("empty file selection".to_owned()),
                             )
-                            .await
-                            {
-                                Ok(outcome) if outcome.bad.is_empty() => {
+                        }
+                        Some((layout, retrying_completion, overwrite_dsts)) => {
+                            let move_count = layout.moves.len();
+                            // 前置预检目标父目录：在跑分钟级的全量 SHA1 校验之前先验证
+                            // 目标路径合法且可创建，非法路径/只读卷/权限不足等硬错 0 秒失败（#1349）。
+                            let preflight_moves = layout.moves.clone();
+                            let preflight_overwrites = overwrite_dsts.clone();
+                            let preflight_outcome = tokio::task::spawn_blocking(move || {
+                                preflight_completion_destinations(
+                                    &preflight_moves,
+                                    &preflight_overwrites,
+                                )
+                            })
+                            .await;
+                            let preflight_created_dirs = match preflight_outcome {
+                                Ok(Ok(dirs)) => Ok(dirs),
+                                Ok(Err(error)) => Err(error.to_string()),
+                                Err(join_err) => {
+                                    Err(format!("destination preflight panicked: {join_err}"))
+                                }
+                            };
+                            let preflight_created_dirs = match preflight_created_dirs {
+                                Ok(dirs) => dirs,
+                                Err(reason) => {
                                     log_info!(
-                                        "[BT] task={} piece verification passed ({} hashed, {} skipped) in {:.1}s",
+                                        "[BT] task={} completion destination preflight failed: {} — skipping piece verification",
                                         short_id(&task_id),
-                                        outcome.checked,
-                                        outcome.skipped,
-                                        verify_started.elapsed().as_secs_f64()
+                                        &reason
                                     );
-                                    dst_fallback_candidates
-                                }
-                                Ok(outcome) => {
-                                    let preview: Vec<u32> =
-                                        outcome.bad.iter().take(16).copied().collect();
-                                    log_info!(
-                                        "[BT] task={} piece verification FAILED: {}/{} pieces bad (first: {:?}) in {:.1}s — clearing fastresume state, bad pieces will be re-downloaded",
-                                        short_id(&task_id),
-                                        outcome.bad.len(),
-                                        total_pieces,
-                                        preview,
-                                        verify_started.elapsed().as_secs_f64()
-                                    );
-                                    shared_bt.delete_task(&task_id, false).await?;
-                                    let msg = format!(
-                                        "BT piece verification failed: {} bad piece(s) — data will be re-checked and re-downloaded",
-                                        outcome.bad.len()
-                                    );
-                                    if let Err(error) =
-                                        db.update_task_status(&task_id, STATUS_ERROR, &msg).await
-                                    {
-                                        crate::logger::report_error(
-                                            "BT",
-                                            "persist piece verification failure",
-                                            &error,
-                                        );
-                                    }
-                                    if progress_tx
-                                        .send(ProgressUpdate {
-                                            task_id: task_id.clone(),
-                                            downloaded_bytes: progress,
-                                            total_bytes: total,
-                                            status: STATUS_ERROR,
-                                            error_message: msg.clone(),
-                                            file_name: String::new(),
-                                            segment_details: None,
-                                            ..Default::default()
-                                        })
-                                        .await
-                                        .is_err()
-                                    {
-                                        tracing::debug!(
-                                            "BT progress receiver closed during shutdown"
-                                        );
-                                    }
-                                    return Err(DownloadError::Other(msg));
-                                }
-                                Err(error) => {
-                                    // A required disk verification may not be skipped on failure.
-                                    return Err(DownloadError::Other(format!(
-                                        "BT piece verification failed: {error}"
-                                    )));
-                                }
-                            }
-                        };
-                        // parts 边车：记录「选中 file_id → 最终磁盘路径」映射，
-                        // 并从 staging 副产物提取跨文件边界 piece 中未选文件的
-                        // 字节（这些字节属于已 have 的边界 piece：要么刚被上面
-                        // 的全量重哈希验证过，要么在 Live 下载时经写盘后读回
-                        // 校验）。重启续种 re-add 依赖它：不再按 torrent 内部
-                        // 布局在 save_dir 重建未选文件的 0 字节占位，且边界
-                        // piece 校验/上传拿到真实数据；扁平化/去重/重命名后的
-                        // 路径也能对上。写失败仅记日志——续种回退到无边车的
-                        // 旧行为，不阻塞完成。
-                        {
-                            let selected_ids: Vec<usize> = handle
-                                .with_metadata(|meta| {
-                                    true_selection
-                                        .iter()
-                                        .filter_map(|&i| {
-                                            let idx = usize::try_from(i).ok()?;
-                                            let fi = meta.file_infos.get(idx)?;
-                                            (!fi.attrs.padding).then_some(idx)
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            if selected_ids.len() == layout.moves.len() {
-                                let files_meta = handle.with_metadata(|meta| {
-                                    (
-                                        meta.lengths().default_piece_length(),
-                                        meta.lengths().total_length(),
-                                        meta.file_infos
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(index, fi)| crate::bt_partfile::PartsFileMeta {
-                                                relative_path: current_relative_path(
-                                                    &handle, meta, index,
-                                                ),
-                                                len: fi.len,
-                                                offset_in_torrent: fi.offset_in_torrent,
-                                                piece_range: fi.piece_range.clone(),
-                                                padding: fi.attrs.padding,
-                                            })
-                                            .collect::<Vec<_>>(),
+                                    db.update_task_file_info(
+                                        &task_id,
+                                        &layout.top_level_name,
+                                        final_total,
                                     )
-                                });
-                                if let Ok((piece_length, total_length, files)) = files_meta {
-                                    let req = crate::bt_partfile::SidecarWriteRequest {
-                                        sidecar_path: shared_bt.parts_sidecar_path(&task_id),
-                                        info_hash_hex: handle.info_hash().as_string(),
-                                        piece_length,
-                                        total_length,
-                                        files,
-                                        selected: selected_ids
-                                            .iter()
-                                            .copied()
-                                            .zip(layout.moves.iter().map(|m| m.dst.clone()))
-                                            .collect(),
-                                        save_dir: save_path.clone(),
-                                        stage_dir: stage_dir.clone(),
-                                    };
-                                    let result = tokio::task::spawn_blocking(move || {
-                                        crate::bt_partfile::write_sidecar(&req)
-                                    })
-                                    .await;
-                                    match result {
-                                        Ok(Ok(n)) => {
-                                            #[cfg(windows)]
-                                            {
-                                                wrote_sidecar = true;
-                                            }
-                                            log_info!(
-                                                "[BT] task={} parts sidecar written ({} boundary segment(s))",
-                                                short_id(&task_id),
-                                                n
+                                    .await?;
+                                    break 'completion_plan (
+                                        layout.top_level_name,
+                                        false,
+                                        Some(reason),
+                                    );
+                                }
+                            };
+                            let dst_fallback_candidates: HashSet<PathBuf> = if retrying_completion {
+                                layout
+                                    .moves
+                                    .iter()
+                                    .filter(|m| !m.src.exists() && m.dst.exists())
+                                    .map(|m| m.dst.clone())
+                                    .collect()
+                            } else {
+                                HashSet::new()
+                            };
+                            // BUG-BT-PHANTOM-PIECES: `stats.finished` can lie when
+                            // have-bits were restored from a stale `{hash}.bitv`
+                            // whose data no longer exists. Re-hash every required
+                            // piece before moving. On a completion retry, some
+                            // selected files may already have been moved to `dst`
+                            // (or copied there while `src` could not be removed);
+                            // verify those final files before counting them as a
+                            // prior successful move.
+                            //
+                            // 全量重哈希只在 have-bits 缺乏磁盘依据时才必要：
+                            // add 时存在既有位图（采样校验对哈希不匹配宽容）、
+                            // 或经缓存句柄跨暂停恢复（暂停期磁盘可能被外部改动
+                            // 而内存位图不知情）、或完成重试（需要验证既有 dst
+                            // 才能算 PriorSuccess）。首次完成且无上述污点时，
+                            // 每个 have 位都来自「全量初检读盘」或「Live 下载的
+                            // 写盘后读回 SHA1 校验」，重哈希是纯冗余——大种子
+                            // 因此省下分钟级的完成尾巴。
+                            let full_verify_needed = retrying_completion
+                                || shared_bt.is_fastresume_tainted(&task_id).await;
+                            let mut fresh_staging_snapshot: Option<Vec<StagedFileStamp>> = None;
+                            let verified_existing_dsts = if !full_verify_needed {
+                                log_info!(
+                                    "[BT] task={} skipping completion re-hash — every piece was disk-verified in this session",
+                                    short_id(&task_id)
+                                );
+                                HashSet::new()
+                            } else if dst_fallback_candidates.is_empty()
+                                && shared_bt
+                                    .matches_verified_staging(&task_id, &layout.moves)
+                                    .await
+                            {
+                                log_info!(
+                                    "[BT] task={} skipping completion re-hash — staging files unchanged since prior verified attempt",
+                                    short_id(&task_id)
+                                );
+                                HashSet::new()
+                            } else {
+                                shared_bt.clear_verified_staging(&task_id).await;
+                                log_info!(
+                                    "[BT] task={} verifying {} pieces before completing...",
+                                    short_id(&task_id),
+                                    total_pieces
+                                );
+                                let verify_started = Instant::now();
+                                match verify_staged_pieces(
+                                    handle.clone(),
+                                    stage_dir.clone(),
+                                    true_selection.clone(),
+                                    layout.moves.clone(),
+                                    retrying_completion,
+                                )
+                                .await
+                                {
+                                    Ok(outcome) if outcome.bad.is_empty() => {
+                                        log_info!(
+                                            "[BT] task={} piece verification passed ({} hashed, {} skipped) in {:.1}s",
+                                            short_id(&task_id),
+                                            outcome.checked,
+                                            outcome.skipped,
+                                            verify_started.elapsed().as_secs_f64()
+                                        );
+                                        if dst_fallback_candidates.is_empty() {
+                                            let moves_for_snap = layout.moves.clone();
+                                            fresh_staging_snapshot =
+                                                tokio::task::spawn_blocking(move || {
+                                                    capture_staging_snapshot(&moves_for_snap)
+                                                })
+                                                .await
+                                                .ok()
+                                                .flatten();
+                                        }
+                                        dst_fallback_candidates
+                                    }
+                                    Ok(outcome) => {
+                                        cleanup_preflight_dirs(&preflight_created_dirs);
+                                        let preview: Vec<u32> =
+                                            outcome.bad.iter().take(16).copied().collect();
+                                        log_info!(
+                                            "[BT] task={} piece verification FAILED: {}/{} pieces bad (first: {:?}) in {:.1}s — clearing fastresume state, bad pieces will be re-downloaded",
+                                            short_id(&task_id),
+                                            outcome.bad.len(),
+                                            total_pieces,
+                                            preview,
+                                            verify_started.elapsed().as_secs_f64()
+                                        );
+                                        shared_bt.delete_task(&task_id, false).await?;
+                                        let msg = format!(
+                                            "BT piece verification failed: {} bad piece(s) — data will be re-checked and re-downloaded",
+                                            outcome.bad.len()
+                                        );
+                                        if let Err(error) = db
+                                            .update_task_status(&task_id, STATUS_ERROR, &msg)
+                                            .await
+                                        {
+                                            crate::logger::report_error(
+                                                "BT",
+                                                "persist piece verification failure",
+                                                &error,
                                             );
                                         }
-                                        Ok(Err(e)) => log_info!(
-                                            "[BT] task={} parts sidecar write failed: {} — reseed will fall back",
-                                            short_id(&task_id),
-                                            e
-                                        ),
-                                        Err(e) => log_info!(
-                                            "[BT] task={} parts sidecar write panicked: {}",
-                                            short_id(&task_id),
-                                            e
-                                        ),
+                                        if progress_tx
+                                            .send(ProgressUpdate {
+                                                task_id: task_id.clone(),
+                                                downloaded_bytes: progress,
+                                                total_bytes: total,
+                                                status: STATUS_ERROR,
+                                                error_message: msg.clone(),
+                                                file_name: String::new(),
+                                                segment_details: None,
+                                                ..Default::default()
+                                            })
+                                            .await
+                                            .is_err()
+                                        {
+                                            tracing::debug!(
+                                                "BT progress receiver closed during shutdown"
+                                            );
+                                        }
+                                        return Err(DownloadError::Other(msg));
+                                    }
+                                    Err(error) => {
+                                        cleanup_preflight_dirs(&preflight_created_dirs);
+                                        // A required disk verification may not be skipped on failure.
+                                        return Err(DownloadError::Other(format!(
+                                            "BT piece verification failed: {error}"
+                                        )));
                                     }
                                 }
-                            } else {
-                                log_info!(
-                                    "[BT] task={} parts sidecar skipped: selection/move count mismatch ({} vs {})",
-                                    short_id(&task_id),
-                                    selected_ids.len(),
-                                    layout.moves.len()
-                                );
+                            };
+                            // parts 边车：记录「选中 file_id → 最终磁盘路径」映射，
+                            // 并从 staging 副产物提取跨文件边界 piece 中未选文件的
+                            // 字节（这些字节属于已 have 的边界 piece：要么刚被上面
+                            // 的全量重哈希验证过，要么在 Live 下载时经写盘后读回
+                            // 校验）。重启续种 re-add 依赖它：不再按 torrent 内部
+                            // 布局在 save_dir 重建未选文件的 0 字节占位，且边界
+                            // piece 校验/上传拿到真实数据；扁平化/去重/重命名后的
+                            // 路径也能对上。写失败仅记日志——续种回退到无边车的
+                            // 旧行为，不阻塞完成。
+                            {
+                                let selected_ids: Vec<usize> = handle
+                                    .with_metadata(|meta| {
+                                        true_selection
+                                            .iter()
+                                            .filter_map(|&i| {
+                                                let idx = usize::try_from(i).ok()?;
+                                                let fi = meta.file_infos.get(idx)?;
+                                                (!fi.attrs.padding).then_some(idx)
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if selected_ids.len() == layout.moves.len() {
+                                    let files_meta = handle.with_metadata(|meta| {
+                                        (
+                                            meta.lengths().default_piece_length(),
+                                            meta.lengths().total_length(),
+                                            meta.file_infos
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(index, fi)| {
+                                                    crate::bt_partfile::PartsFileMeta {
+                                                        relative_path: current_relative_path(
+                                                            &handle, meta, index,
+                                                        ),
+                                                        len: fi.len,
+                                                        offset_in_torrent: fi.offset_in_torrent,
+                                                        piece_range: fi.piece_range.clone(),
+                                                        padding: fi.attrs.padding,
+                                                    }
+                                                })
+                                                .collect::<Vec<_>>(),
+                                        )
+                                    });
+                                    if let Ok((piece_length, total_length, files)) = files_meta {
+                                        let req = crate::bt_partfile::SidecarWriteRequest {
+                                            sidecar_path: shared_bt.parts_sidecar_path(&task_id),
+                                            info_hash_hex: handle.info_hash().as_string(),
+                                            piece_length,
+                                            total_length,
+                                            files,
+                                            selected: selected_ids
+                                                .iter()
+                                                .copied()
+                                                .zip(layout.moves.iter().map(|m| m.dst.clone()))
+                                                .collect(),
+                                            save_dir: save_path.clone(),
+                                            stage_dir: stage_dir.clone(),
+                                        };
+                                        let result = tokio::task::spawn_blocking(move || {
+                                            crate::bt_partfile::write_sidecar(&req)
+                                        })
+                                        .await;
+                                        match result {
+                                            Ok(Ok(n)) => {
+                                                #[cfg(windows)]
+                                                {
+                                                    wrote_sidecar = true;
+                                                }
+                                                log_info!(
+                                                    "[BT] task={} parts sidecar written ({} boundary segment(s))",
+                                                    short_id(&task_id),
+                                                    n
+                                                );
+                                            }
+                                            Ok(Err(e)) => log_info!(
+                                                "[BT] task={} parts sidecar write failed: {} — reseed will fall back",
+                                                short_id(&task_id),
+                                                e
+                                            ),
+                                            Err(e) => log_info!(
+                                                "[BT] task={} parts sidecar write panicked: {}",
+                                                short_id(&task_id),
+                                                e
+                                            ),
+                                        }
+                                    }
+                                } else {
+                                    log_info!(
+                                        "[BT] task={} parts sidecar skipped: selection/move count mismatch ({} vs {})",
+                                        short_id(&task_id),
+                                        selected_ids.len(),
+                                        layout.moves.len()
+                                    );
+                                }
                             }
-                        }
-                        // Reacquire the completion lock for the actual move/update
-                        // phase. The sentinel written above remains the claim while
-                        // hashing ran without blocking unrelated BT completions.
-                        let _move_guard = shared_bt.lock_completion_move().await;
-                        let CompletionLayout {
-                            moves,
-                            top_level_name,
-                            task_owned_container,
-                        } = layout;
-                        // 完成移动是阻塞的 std::fs rename / 跨设备递归复制。bt-runtime
-                        // 是 multi_thread（worker_threads = cpu_cores.clamp(2,8)），在其
-                        // async worker 上直接阻塞会占用一个 worker，跨设备多 GB 复制时
-                        // 拖慢其他 BT 任务的进度轮询/暂停响应。把整段移动循环搬进
-                        // spawn_blocking（卸载到专用阻塞线程）,再 .await 句柄;`_move_guard`
-                        // 仍在外层持有,跨越此 await,保留 move/update phase 的序列化语义
-                        // (BUG-BT-COMPLETION-MOVE-BLOCKING)。
-                        // 首个 dst 的名字即 top_level_name（已落 DB file_name）；
-                        // 容器布局与单文件布局无额外顶层产物。
-                        let flat_artifact_names: Vec<String> = if task_owned_container {
-                            Vec::new()
-                        } else {
-                            moves
-                                .iter()
-                                .skip(1)
-                                .filter_map(|m| {
-                                    m.dst
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .map(str::to_owned)
-                                })
-                                .collect()
-                        };
-                        let tid_for_move = task_id.clone();
-                        let move_result = tokio::task::spawn_blocking(move || {
+                            // Reacquire the completion lock for the actual move/update
+                            // phase. The sentinel written above remains the claim while
+                            // hashing ran without blocking unrelated BT completions.
+                            let _move_guard = shared_bt.lock_completion_move().await;
+                            let CompletionLayout {
+                                moves,
+                                top_level_name,
+                                task_owned_container,
+                            } = layout;
+                            // 完成移动是阻塞的 std::fs rename / 跨设备递归复制。bt-runtime
+                            // 是 multi_thread（worker_threads = cpu_cores.clamp(2,8)），在其
+                            // async worker 上直接阻塞会占用一个 worker，跨设备多 GB 复制时
+                            // 拖慢其他 BT 任务的进度轮询/暂停响应。把整段移动循环搬进
+                            // spawn_blocking（卸载到专用阻塞线程）,再 .await 句柄;`_move_guard`
+                            // 仍在外层持有,跨越此 await,保留 move/update phase 的序列化语义
+                            // (BUG-BT-COMPLETION-MOVE-BLOCKING)。
+                            // 首个 dst 的名字即 top_level_name（已落 DB file_name）；
+                            // 容器布局与单文件布局无额外顶层产物。
+                            let flat_artifact_names: Vec<String> = if task_owned_container {
+                                Vec::new()
+                            } else {
+                                moves
+                                    .iter()
+                                    .skip(1)
+                                    .filter_map(|m| {
+                                        m.dst
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .map(str::to_owned)
+                                    })
+                                    .collect()
+                            };
+                            let tid_for_move = task_id.clone();
+                            let move_result = tokio::task::spawn_blocking(move || {
                             let mut succeeded = 0usize;
+                            let mut first_error: Option<String> = None;
                             // overwrite 模式:先删规划时点快照到的旧最终文件(仍是
                             // 普通文件才删;已变目录/消失则跳过),给 move 的
                             // create_new 原子占名让路。删除失败不中止——对应 move
@@ -7090,6 +7396,12 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                         succeeded += 1;
                                     }
                                     Ok(CompletionMoveOutcome::MissingSource) => {
+                                        if first_error.is_none() {
+                                            first_error = Some(format!(
+                                                "staged file missing: {}",
+                                                item.src.display()
+                                            ));
+                                        }
                                         log_info!(
                                             "[BT] task={} completion: expected staged file missing '{}'",
                                             short_id(&tid_for_move),
@@ -7097,6 +7409,9 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                         );
                                     }
                                     Err(e) => {
+                                        if first_error.is_none() {
+                                            first_error = Some(e.to_string());
+                                        }
                                         log_info!(
                                             "[BT] task={} move failed: {} ({})",
                                             short_id(&tid_for_move),
@@ -7106,51 +7421,62 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     }
                                 }
                             }
-                            succeeded
+                            (succeeded, first_error)
                         })
                         .await;
-                        // spawn_blocking 内部 panic → JoinError。保守按全部失败处理
-                        // (succeeded=0 → all_ok=false → 走 STATUS_ERROR 分支),
-                        // 决不会把未落盘任务标成已完成。
-                        let succeeded = match move_result {
-                            Ok(n) => n,
-                            Err(join_err) => {
+                            // spawn_blocking 内部 panic → JoinError。保守按全部失败处理
+                            // (succeeded=0 → all_ok=false → 走 STATUS_ERROR 分支),
+                            // 决不会把未落盘任务标成已完成。
+                            let (succeeded, first_error) = match move_result {
+                                Ok(res) => res,
+                                Err(join_err) => {
+                                    log_info!(
+                                        "[BT] task={} completion move task panicked: {}",
+                                        short_id(&task_id),
+                                        join_err,
+                                    );
+                                    (
+                                        0,
+                                        Some(format!("completion move task panicked: {join_err}")),
+                                    )
+                                }
+                            };
+                            let all_ok = move_count > 0 && succeeded == move_count;
+                            if all_ok {
                                 log_info!(
-                                    "[BT] task={} completion move task panicked: {}",
+                                    "[BT] task={} all {} selected file(s) moved; top_level='{}'",
                                     short_id(&task_id),
-                                    join_err,
+                                    move_count,
+                                    &top_level_name,
                                 );
-                                0
+                            } else {
+                                log_info!(
+                                    "[BT] task={} completion: {}/{} files moved — leaving staging dir for recovery",
+                                    short_id(&task_id),
+                                    succeeded,
+                                    move_count,
+                                );
                             }
-                        };
-                        let all_ok = move_count > 0 && succeeded == move_count;
-                        if all_ok {
-                            log_info!(
-                                "[BT] task={} all {} selected file(s) moved; top_level='{}'",
-                                short_id(&task_id),
-                                move_count,
-                                &top_level_name,
-                            );
-                        } else {
-                            log_info!(
-                                "[BT] task={} completion: {}/{} files moved — leaving staging dir for recovery",
-                                short_id(&task_id),
-                                succeeded,
-                                move_count,
-                            );
-                        }
-                        // Persist the resolved top-level name so that the UI
-                        // and "open file location" agree with what's on disk.
-                        db.update_task_file_info(&task_id, &top_level_name, final_total)
-                            .await?;
-                        // 扁平部分选择落盘为多个顶层文件，DB file_name 只记首个；
-                        // 其余登记为产物，「删除任务并删除文件」才能清干净。
-                        if all_ok {
-                            for name in &flat_artifact_names {
-                                db.add_task_artifact(&task_id, name).await?;
+                            // Persist the resolved top-level name so that the UI
+                            // and "open file location" agree with what's on disk.
+                            db.update_task_file_info(&task_id, &top_level_name, final_total)
+                                .await?;
+                            // 扁平部分选择落盘为多个顶层文件，DB file_name 只记首个；
+                            // 其余登记为产物，「删除任务并删除文件」才能清干净。
+                            if all_ok {
+                                shared_bt.clear_verified_staging(&task_id).await;
+                                for name in &flat_artifact_names {
+                                    db.add_task_artifact(&task_id, name).await?;
+                                }
+                            } else if succeeded == 0 {
+                                if let Some(snapshot) = fresh_staging_snapshot {
+                                    shared_bt.store_verified_staging(&task_id, snapshot).await;
+                                }
+                            } else {
+                                shared_bt.clear_verified_staging(&task_id).await;
                             }
+                            (top_level_name, all_ok, first_error)
                         }
-                        (top_level_name, all_ok)
                     }
                 }
             };
@@ -7162,10 +7488,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             // on_task_done 能感知失败(并在错误可重试时触发自动重试)。
             // (BUG-BT-COMPLETE-BEFORE-MOVE)
             if !all_moves_succeeded {
-                let msg = format!(
-                    "已完成但部分文件移动失败;数据保留在 {}",
-                    stage_dir.display()
-                );
+                let msg = format_completion_move_error(&stage_dir, move_failure_reason.as_deref());
                 log_info!(
                     "[BT] task={} completion move failed — marking STATUS_ERROR: {}",
                     short_id(&task_id),
@@ -7707,7 +8030,7 @@ pub fn probe_torrent_meta(probe_id: String, torrent_bytes: Vec<u8>) -> TorrentMe
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::compute_bt_display_progress;
+    use super::BtDisplayProgress;
     use std::collections::{HashMap, HashSet};
 
     fn completion_files(paths: &[&str]) -> Vec<super::CompletionFileSpec> {
@@ -8224,6 +8547,7 @@ mod tests {
                 pause_epochs: Mutex::new(HashMap::new()),
                 pending_pauses: Mutex::new(HashMap::new()),
                 fastresume_tainted: Mutex::new(HashSet::new()),
+                verified_staging: Mutex::new(HashMap::new()),
                 task_options: Mutex::new(HashMap::new()),
                 peer_limit: AtomicUsize::new(crate::bt_config::DEFAULT_BT_PEER_LIMIT as usize),
                 file_levels: Mutex::new(HashMap::new()),
@@ -9520,6 +9844,164 @@ mod tests {
     }
 
     #[test]
+    fn completion_layout_sanitizes_illegal_custom_name_and_discards_dirty_reuse_top() {
+        let save = unique_test_dir("sanitize_custom_and_reuse");
+        let stage = save.join(".stage");
+        std::fs::create_dir_all(&stage)
+            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
+        let claims = HashSet::new();
+
+        // 1. 多文件容器分支：未清洗 custom_name + 存量脏 reuse_top（模拟 0.6.10 升级重试）
+        let dirty_name = "Resident Evil Requiem: Deluxe Edition (3 DLCs/Bonuses)";
+        let expected_clean = crate::naming::sanitize_filename(dirty_name);
+        let multi = completion_files(&["fg-01.bin", "MD5/fitgirl-bins.md5"]);
+        let layout = super::compute_completion_layout(super::CompletionLayoutInput {
+            save_dir: &save,
+            stage_dir: &stage,
+            selected_files: &multi,
+            all_selected: true,
+            is_multi_file_torrent: true,
+            custom_name: dirty_name,
+            torrent_root_name: dirty_name,
+            reuse_top: Some(dirty_name),
+            allow_overwrite: false,
+            claimed: &claims,
+        })
+        .expect("compute layout")
+        .expect("layout should be Some");
+        assert_eq!(layout.top_level_name, expected_clean);
+        assert_eq!(
+            layout.moves[0].dst,
+            save.join(&expected_clean).join("fg-01.bin")
+        );
+
+        // 2. 合法去重 reuse_top 仍被正常复用。
+        let layout_reuse = super::compute_completion_layout(super::CompletionLayoutInput {
+            save_dir: &save,
+            stage_dir: &stage,
+            selected_files: &multi,
+            all_selected: true,
+            is_multi_file_torrent: true,
+            custom_name: "",
+            torrent_root_name: "Movie Pack",
+            reuse_top: Some("Movie Pack (1)"),
+            allow_overwrite: false,
+            claimed: &claims,
+        })
+        .expect("compute layout")
+        .expect("layout should be Some");
+        assert_eq!(layout_reuse.top_level_name, "Movie Pack (1)");
+
+        // 3. 单文件分支：非法 custom_name 经清洗且保留扩展名。
+        let single = completion_files(&["installer.iso"]);
+        let layout_single = super::compute_completion_layout(super::CompletionLayoutInput {
+            save_dir: &save,
+            stage_dir: &stage,
+            selected_files: &single,
+            all_selected: true,
+            is_multi_file_torrent: false,
+            custom_name: "Game: Edition/v2",
+            torrent_root_name: "installer.iso",
+            reuse_top: Some("Game: Edition/v2.iso"),
+            allow_overwrite: false,
+            claimed: &claims,
+        })
+        .expect("compute layout")
+        .expect("layout should be Some");
+        assert_eq!(layout_single.top_level_name, "Game_ Edition_v2.iso");
+
+        if let Err(error) = std::fs::remove_dir_all(&save)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
+        }
+    }
+
+    #[test]
+    fn preflight_completion_destinations_rejects_file_collision_and_cleans_up() {
+        let save = unique_test_dir("preflight_destinations");
+        std::fs::create_dir_all(&save)
+            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
+        let blocker = save.join("occupied");
+        std::fs::write(&blocker, b"file")
+            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
+
+        let moves = vec![
+            super::CompletionMove {
+                src: save.join(".stage").join("a.bin"),
+                dst: save.join("new_dir").join("a.bin"),
+                expected_len: 1,
+            },
+            super::CompletionMove {
+                src: save.join(".stage").join("b.bin"),
+                dst: blocker.join("b.bin"),
+                expected_len: 1,
+            },
+        ];
+        let empty_overwrites = HashSet::new();
+        let err = super::preflight_completion_destinations(&moves, &empty_overwrites)
+            .expect_err("file blocking parent directory must fail preflight");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        // 失败时必须回滚已新建的空目录。
+        assert!(!save.join("new_dir").exists());
+
+        // overwrite 模式下，待删旧普通文件由 move 阶段先移除，预检不误报。
+        let mut overwrites = HashSet::new();
+        overwrites.insert(blocker.clone());
+        let created = super::preflight_completion_destinations(&moves, &overwrites)
+            .expect("overwrite blocker should pass preflight");
+        assert!(save.join("new_dir").is_dir());
+        super::cleanup_preflight_dirs(&created);
+        assert!(!save.join("new_dir").exists());
+
+        if let Err(error) = std::fs::remove_dir_all(&save)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
+        }
+    }
+
+    #[test]
+    fn staging_snapshot_and_error_formatting_behave_as_expected() {
+        let save = unique_test_dir("staging_snapshot");
+        std::fs::create_dir_all(&save)
+            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
+        let file = save.join("payload.bin");
+        std::fs::write(&file, b"hello")
+            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
+        let moves = vec![super::CompletionMove {
+            src: file.clone(),
+            dst: save.join("out.bin"),
+            expected_len: 5,
+        }];
+
+        let snap1 = super::capture_staging_snapshot(&moves).expect("valid snapshot");
+        let snap2 = super::capture_staging_snapshot(&moves).expect("unchanged snapshot");
+        assert_eq!(snap1, snap2);
+
+        // 长度变化即判定失效。
+        std::fs::write(&file, b"hello!")
+            .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
+        assert!(super::capture_staging_snapshot(&moves).is_none());
+
+        let with_reason = super::format_completion_move_error(
+            &save,
+            Some("create output directory 'X': os error 123"),
+        );
+        assert!(with_reason.contains("os error 123"));
+        assert!(with_reason.contains(&save.display().to_string()));
+
+        let without_reason = super::format_completion_move_error(&save, None);
+        assert!(without_reason.starts_with("已完成但部分文件移动失败;数据保留在 "));
+
+        if let Err(error) = std::fs::remove_dir_all(&save)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
+        }
+    }
+
+    #[test]
     fn completion_layout_all_selected_flat_multi_file_uses_torrent_root() {
         let save = unique_test_dir("flat_multi_root");
         let stage = save.join(".stage");
@@ -9737,20 +10219,130 @@ mod tests {
 
     #[test]
     fn display_progress_does_not_reach_total_before_finished() {
-        let progress = compute_bt_display_progress(900, 1000, 1000, false);
+        let mut tracker = BtDisplayProgress::default();
+        let progress = tracker.update(1000, 1200, 1000, 256, false);
         assert_eq!(progress, 999);
     }
 
     #[test]
     fn display_progress_can_reach_total_when_finished() {
-        let progress = compute_bt_display_progress(900, 1000, 1000, true);
+        let mut tracker = BtDisplayProgress::default();
+        let progress = tracker.update(900, 1000, 1000, 256, true);
         assert_eq!(progress, 1000);
     }
 
     #[test]
     fn display_progress_handles_unknown_total() {
-        let progress = compute_bt_display_progress(0, 12345, 0, false);
-        assert_eq!(progress, 12345);
+        let mut tracker = BtDisplayProgress::default();
+        assert_eq!(tracker.update(0, 12345, 0, 0, false), 12345);
+        // Verified bytes below provisional peak stay monotonic; once verified
+        // catches up, further progress tracks verified bytes directly.
+        assert_eq!(tracker.update(4096, 20000, 0, 0, false), 12345);
+        assert_eq!(tracker.update(16384, 50000, 0, 0, false), 16384);
+    }
+
+    #[test]
+    fn display_progress_ignores_inflated_fetched_bytes_after_first_piece() {
+        let mut tracker = BtDisplayProgress::default();
+        let total = 74_626_587_128_i64;
+        let piece_len = 33_554_432_i64;
+        let checked = 70_632_079_360_i64;
+        let fetched = 74_720_264_192_i64;
+        let progress = tracker.update(checked, fetched, total, piece_len, false);
+        assert_eq!(progress, checked);
+    }
+
+    #[test]
+    fn display_progress_stays_monotonic_when_short_tail_verifies_first() {
+        let mut tracker = BtDisplayProgress::default();
+        let piece_len = 32 * 1024 * 1024_i64;
+        let tail_len = 1024 * 1024_i64;
+        let total = 2 * piece_len + tail_len; // 65 MiB: two 32 MiB pieces + 1 MiB tail
+
+        // Provisional activity reaches one piece cap while nothing is verified yet.
+        let p0 = tracker.update(0, 10 * 1024 * 1024, total, piece_len, false);
+        assert_eq!(p0, 10 * 1024 * 1024);
+        let p1 = tracker.update(0, piece_len, total, piece_len, false);
+        assert_eq!(p1, piece_len - 1);
+
+        // Short 1 MiB tail verifies first: progress must not jump backward to 1 MiB,
+        // and inflated fetched_bytes must not push it past the provisional floor.
+        let p2 = tracker.update(tail_len, piece_len + tail_len, total, piece_len, false);
+        assert_eq!(p2, piece_len - 1);
+        let p3 = tracker.update(tail_len, total + 10 * 1024 * 1024, total, piece_len, false);
+        assert_eq!(p3, piece_len - 1);
+
+        // Once the first full piece verifies too (33 MiB checked), tracking hands
+        // off monotonically to verified bytes and ignores further fetched inflation.
+        let p4 = tracker.update(piece_len + tail_len, total * 2, total, piece_len, false);
+        assert_eq!(p4, piece_len + tail_len);
+
+        // Completion reaches exact total_bytes.
+        let p5 = tracker.update(total, total * 2, total, piece_len, true);
+        assert_eq!(p5, total);
+
+        assert!(p0 <= p1 && p1 <= p2 && p2 <= p3 && p3 <= p4 && p4 <= p5);
+    }
+
+    #[test]
+    fn display_progress_resets_provisional_floor_when_selection_total_changes() {
+        let mut tracker = BtDisplayProgress::default();
+        let piece_len = 32 * 1024 * 1024_i64;
+        let initial_total = 65 * 1024 * 1024_i64;
+        assert_eq!(
+            tracker.update(0, piece_len, initial_total, piece_len, false),
+            piece_len - 1
+        );
+
+        // User narrows file selection to a 10 MiB subset with 2 MiB already verified.
+        let new_total = 10 * 1024 * 1024_i64;
+        let verified = 2 * 1024 * 1024_i64;
+        assert_eq!(
+            tracker.update(verified, piece_len * 2, new_total, piece_len, false),
+            verified
+        );
+    }
+
+    #[test]
+    fn display_progress_caps_early_fetched_bytes_below_one_piece() {
+        let mut tracker = BtDisplayProgress::default();
+        let total = 74_626_587_128_i64;
+        let piece_len = 33_554_432_i64;
+        assert_eq!(
+            tracker.update(0, 5_000_000, total, piece_len, false),
+            5_000_000
+        );
+        assert_eq!(
+            tracker.update(0, 150_000_000, total, piece_len, false),
+            piece_len - 1
+        );
+        assert_eq!(
+            tracker.update(piece_len, 150_000_000, total, piece_len, false),
+            piece_len
+        );
+    }
+
+    #[test]
+    fn display_progress_early_fetched_never_reaches_total_on_small_or_single_piece_torrent() {
+        let mut single = BtDisplayProgress::default();
+        assert_eq!(single.update(0, 500_000, 500_000, 524_288, false), 499_999);
+
+        let mut subset = BtDisplayProgress::default();
+        assert_eq!(subset.update(0, 20_000, 10_000, 33_554_432, false), 9_999);
+
+        let mut one_byte = BtDisplayProgress::default();
+        assert_eq!(one_byte.update(0, 10, 1, 1, false), 0);
+        assert_eq!(one_byte.update(0, 10, 1, 1, true), 1);
+    }
+
+    #[test]
+    fn display_progress_handles_zero_piece_length_and_negative_inputs() {
+        let mut zero_piece = BtDisplayProgress::default();
+        assert_eq!(zero_piece.update(0, 1000, 1000, 0, false), 999);
+
+        let mut negative = BtDisplayProgress::default();
+        assert_eq!(negative.update(-50, -10, 1000, 256, false), 0);
+        assert_eq!(negative.update(-50, 128, 1000, 256, false), 128);
     }
 
     // -------------------------------------------------------------------------

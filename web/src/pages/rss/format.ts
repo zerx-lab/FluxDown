@@ -4,6 +4,7 @@ import { byteUnit, type FileSizeUnits } from '../../lib/fileSizeUnits'
 import type { TFunction } from '../../i18n'
 import type { RssItemDto, RssSourceDto } from '../../lib/rpc'
 import { LATER_QUEUE_ID, MAIN_QUEUE_ID, RSS_ITEM_STATUS } from '../../lib/rpc'
+import type { SourceSortKey } from './sourceView'
 
 /** 引擎默认抓取间隔（`intervalMinutes = 0` 时）。 */
 export const DEFAULT_INTERVAL_MINUTES = 30
@@ -35,24 +36,40 @@ export function intervalLabel(t: TFunction, minutes: number): string {
   return minutes > 0 && minutes % 60 === 0 ? t('rssEveryHours', { n: minutes / 60 }) : t('rssEveryMinutes', { n: minutes })
 }
 
-/** 订阅源状态行：间隔 · 抓取状态 · 自动下载/收集模式。 */
-export function sourceStatusLine(t: TFunction, source: RssSourceDto, refreshing: boolean, nowSeconds: number): string {
-  const parts = [t('rssEveryMinutes', { n: effectiveInterval(source) })]
+function relativeAge(t: TFunction, timestamp: number, nowSeconds: number): string {
+  const age = Math.max(0, nowSeconds - timestamp)
+  if (age < 60) return t('rssJustNow')
+  if (age < 3600) return t('rssMinutesAgo', { n: Math.floor(age / 60) })
+  if (age < 86_400) return t('rssHoursAgo', { n: Math.floor(age / 3600) })
+  return t('rssDaysAgo', { n: Math.floor(age / 86_400) })
+}
+
+/** 订阅源状态行：可选修改时间 · 间隔 · 抓取状态 · 自动下载/收集模式。 */
+export function sourceStatusLine(
+  t: TFunction,
+  source: RssSourceDto,
+  refreshing: boolean,
+  nowSeconds: number,
+  sourceSort?: SourceSortKey,
+): string {
+  const parts: string[] = []
+  if (sourceSort === 'updatedAt') {
+    parts.push(
+      source.updatedAt > 0
+        ? t('rssUpdatedAt', { when: relativeAge(t, source.updatedAt, nowSeconds) })
+        : t('rssUpdatedNever'),
+    )
+  }
+  parts.push(t('rssEveryMinutes', { n: effectiveInterval(source) }))
   if (refreshing) {
     parts.push(t('rssRefreshing'))
   } else if (source.lastError !== '') {
+    if (sourceSort === 'lastFetchAt' && source.lastFetchAt > 0) {
+      parts.push(t('rssLastFetch', { when: relativeAge(t, source.lastFetchAt, nowSeconds) }))
+    }
     parts.push(t('rssFailedTimes', { n: source.failCount }), source.lastError)
   } else if (source.lastSuccessAt > 0) {
-    const age = Math.max(0, nowSeconds - source.lastSuccessAt)
-    const when =
-      age < 60
-        ? t('rssJustNow')
-        : age < 3600
-          ? t('rssMinutesAgo', { n: Math.floor(age / 60) })
-          : age < 86_400
-            ? t('rssHoursAgo', { n: Math.floor(age / 3600) })
-            : t('rssDaysAgo', { n: Math.floor(age / 86_400) })
-    parts.push(t('rssLastFetch', { when }))
+    parts.push(t('rssLastFetch', { when: relativeAge(t, source.lastSuccessAt, nowSeconds) }))
   } else {
     parts.push(t('rssNeverFetched'))
   }

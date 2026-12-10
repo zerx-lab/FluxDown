@@ -16,6 +16,8 @@ import type { BrowserDownloadNotice } from "./protocol";
 import { getCachedSettings } from "./settings-cache";
 import { logWarn } from "@/utils/error-log";
 import { hasDownloadsApi } from "@/utils/platform";
+import { isDownloadHistoryItem } from "@/utils/download-source";
+import { isHandoffOwnedDownload } from "./browser-handoff";
 
 const NOTIFICATION_PREFIX = "fluxdown-browser-download-";
 
@@ -87,6 +89,7 @@ async function deliver(entry: Tracked, notice: BrowserDownloadNotice): Promise<v
 /** 浏览器确实在下载（文件名已定、取消未发生）且 UI 被隐藏时提示「正在下载」。 */
 async function confirmStarted(downloadId: number): Promise<void> {
   const entry = tracked.get(downloadId);
+  if (isHandoffOwnedDownload(downloadId)) return;
   if (!entry || entry.channel) return;
   // 与 syncDownloadShelfState 同一判据：拦截开启 = 下载 UI 被隐藏。
   if (!(await getCachedSettings()).enabled) return;
@@ -108,6 +111,7 @@ async function onFinished(downloadId: number, state: "complete" | "interrupted")
   const entry = tracked.get(downloadId);
   tracked.delete(downloadId);
   clearTimeout(entry?.startTimer);
+  if (isHandoffOwnedDownload(downloadId)) return;
   if (state === "interrupted") {
     // 只收起已显示的「正在下载」；被接管的下载从未提示过
     if (entry?.channel) await deliver(entry, { action: "browserDownload", phase: "failed", downloadId, name: "" });
@@ -149,6 +153,8 @@ function rememberShown(downloadId: number, tabId: number): void {
 export function installBrowserDownloadNotices(): void {
   if (!canHideDownloadUi()) return;
   browser.downloads.onCreated.addListener((item) => {
+    // 载入下载历史时补发的旧记录不会再有状态变化：不登记，也不为它查活动标签页。
+    if (isDownloadHistoryItem(item, Date.now())) return;
     const entry: Tracked = { tabId: undefined };
     tracked.set(item.id, entry);
     activeTabId()

@@ -197,6 +197,7 @@ fn touch(frame: &EventFrame) -> Touch<'_> {
             | AgentEvent::PendingCapturesChanged(_)
             | AgentEvent::ShellChanged(_)
             | AgentEvent::PowerChanged(_)
+            | AgentEvent::GameModeChanged(_)
             | AgentEvent::UpdateChanged(_)
             | AgentEvent::CloudNotifyChanged(_)
             | AgentEvent::CaptureTasksStarted(_)

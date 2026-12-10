@@ -84,7 +84,7 @@ const ARCHIVE_ANIME: &str =
     r#"globalThis.archive = async ({fileName}) => ({folderName:"Anime Title"});"#;
 
 /// 写 dev 归档插件（无 URL 拦截器）并安装、授权、启用。
-async fn install_archive_plugin(engine: &Engine, dir: &Path, script: &str) {
+pub(crate) async fn install_archive_plugin(engine: &Engine, dir: &Path, script: &str) {
     tokio::fs::create_dir_all(dir).await.expect("mkdir plugin");
     tokio::fs::write(
         dir.join("manifest.json"),

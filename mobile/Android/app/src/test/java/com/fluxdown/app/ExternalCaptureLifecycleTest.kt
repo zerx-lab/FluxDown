@@ -31,8 +31,11 @@ import com.fluxdown.core.host.ImportSummary
 import com.fluxdown.core.host.ImportUpdate
 import com.fluxdown.core.host.groupImportBatches
 import com.fluxdown.core.host.notice
+import com.fluxdown.core.model.CloudDevice
+import com.fluxdown.core.model.HostRef
 import com.fluxdown.core.model.LinkDevice
 import com.fluxdown.core.protocol.DispatchTarget
+import com.fluxdown.core.protocol.HostMethod
 import com.fluxdown.core.protocol.HostSection
 import com.fluxdown.core.store.Connection
 import com.fluxdown.core.store.HostState
@@ -432,7 +435,7 @@ class ExternalCaptureLifecycleTest {
         val policy = MutableStateFlow(routingState(silent = true))
         val links = listOf("${url("archive")}?source=magnet:?xt=urn:btih:a", "${url("archive")}?source=ed2k://file")
         val requests = links.map { checkNotNull(ExternalIntake.fromView(it)) }
-        assertTrue(requests.all { policy.value.suffixCaptureRoute(it)?.silentTarget != null })
+        assertTrue(requests.all { policy.value.suffixCaptureRoute(it)?.silentTarget(LOCAL_HOST) { true } != null })
 
         val resumed = async(start = CoroutineStart.UNDISPATCHED) {
             checkNotNull(owner.lifecycle.resumedCaptureSource(policy) { true })
@@ -443,7 +446,7 @@ class ExternalCaptureLifecycleTest {
         val latest = resumed.await()
         for ((link, request) in links.zip(requests)) {
             val routing = checkNotNull(latest.suffixCaptureRoute(request))
-            assertNull(routing.silentTarget)
+            assertNull(routing.silentTarget(LOCAL_HOST) { true })
             val capture = capture(link, CaptureStage.Confirm(routing.id, routing.target?.id, null, false))
             val confirmation = ExternalConfirmation(
                 request.copy(routingTargetId = routing.id), capture.sourceHostId, targetId = routing.target?.id, capture = capture,
@@ -455,6 +458,58 @@ class ExternalCaptureLifecycleTest {
             assertTrue(form.requiresCaptureDestination)
             assertEquals("link:peer", form.target(latest)?.id)
         }
+        controller.pause().stop().destroy()
+    }
+
+    @Test fun lanPermissionDenialRetainsThePairedCaptureAndGrantRetriesOnlyTheLink() = runBlocking<Unit> {
+        val controller = activity()
+        val source = controller.get()
+        val link = url("archive")
+        val state = routingState(silent = true).copy(
+            cloudDevices = listOf(CloudDevice("cloud-peer", "Peer", null, true, false, null)),
+            linkDevices = listOf(LinkDevice("peer", "Peer", null, true, cloudDeviceId = "cloud-peer")),
+        )
+        val route = checkNotNull(state.suffixCaptureRoute(ExternalDownload(link)))
+        assertNull(route.silentTarget(LOCAL_HOST) { false })
+        assertEquals("peer", route.silentTarget(LOCAL_HOST) { true }?.linkRouteFingerprint)
+        val remoteHost = HostRef.Remote("remote", "Remote", "https://example.test")
+        assertEquals("peer", route.silentTarget(remoteHost) { false }?.linkRouteFingerprint)
+
+        val stage = CaptureStage.Confirm(route.id, route.target?.id, null, false)
+        val draft = source.confirm(link, stage = stage).draft
+        val form = checkNotNull(draft.initialized).second
+        val target = checkNotNull(form.target(state))
+        val calls = mutableListOf<String>()
+        val session = object : HostSession by unusedSession() {
+            override suspend fun call(method: String, paramsJson: String?): String {
+                calls += method
+                return "null"
+            }
+        }
+        fun send() = draft.write(this, target) {
+            val result = Dispatcher.run(form.dispatchItems(), target, null, session, { true }, draft.onDispatchAttempt) {}
+            NewDownloadWrite.Remote(result, target)
+        }
+        val answer = CompletableDeferred<Boolean>()
+        val pending = async(start = CoroutineStart.UNDISPATCHED) {
+            draft.withDispatchPermission({ answer.await() }, { form.dispatchFailure = "permission denied" }, ::send)
+        }
+        assertTrue(draft.submitting)
+        assertEquals(stage, source.work.queue.pending.single().stage)
+
+        answer.complete(false)
+        pending.await()
+        assertTrue(calls.isEmpty())
+        assertFalse(draft.submitting)
+        assertEquals("permission denied", form.dispatchFailure)
+        assertEquals(stage, source.work.queue.pending.single().stage)
+        assertEquals(listOf(UrlEntry(link)), form.entries)
+        assertTrue(form.requiresCaptureDestination)
+
+        draft.withDispatchPermission({ true }, { error("grant ignored") }, ::send)
+        yield()
+        assertEquals(listOf(HostMethod.agentLinkDispatch), calls)
+        assertTrue(source.work.queue.pending.isEmpty())
         controller.pause().stop().destroy()
     }
 
@@ -541,6 +596,7 @@ class ExternalCaptureLifecycleTest {
     } as HostSession
 
     private companion object {
+        val LOCAL_HOST = HostRef.Local("Local")
         val CONFIRM = CaptureStage.Confirm(null, null, null, false)
     }
 }

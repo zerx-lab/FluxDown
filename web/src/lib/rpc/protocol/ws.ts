@@ -140,6 +140,7 @@ export type WsServerMsg =
       type: 'rssItemsChanged';
       sourceId: string;
       items: RssItemDto[];
+      addedCount?: number;
       notifyTitles: string[];
     }
   | {

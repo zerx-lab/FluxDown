@@ -337,7 +337,7 @@ internal fun hostOrNull(url: String): String? =
 
 // ── 预设 ────────────────────────────────────────────────────────────────
 
-internal val ThreadPresets = listOf(4, 8, 16, 32, 64)
+internal val ThreadPresets = listOf(1, 4, 8, 16, 32, 64)
 internal const val MaxThreads = 256
 
 /** 预设 UA（key → UA）。版本基准与 GPUI 桌面端 / Web 一致。 */

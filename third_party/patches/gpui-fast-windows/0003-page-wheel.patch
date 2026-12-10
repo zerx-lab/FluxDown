@@ -1,0 +1,167 @@
+Subject: Preserve Windows page-wheel units and reload wheel settings
+
+diff --git a/src/events.rs b/src/events.rs
+index e1b9dcbc2387d83dac14fb522686d0087b146742..999596feb8049af2ca60bd6b4d742b47a94a06dc 100644
+--- a/src/events.rs
++++ b/src/events.rs
+@@ -18,6 +18,7 @@ use windows::{
+     core::PCWSTR,
+ };
+ 
++use crate::mouse_wheel::{MouseWheelDelta, mouse_wheel_delta};
+ use crate::*;
+ use gpui::*;
+ 
+@@ -564,21 +565,17 @@ impl WindowsWindowInner {
+             return Some(1);
+         };
+         let scale_factor = self.state.scale_factor.get();
+-        let wheel_scroll_amount = match modifiers.shift {
+-            true => self
+-                .system_settings()
+-                .mouse_wheel_settings
+-                .wheel_scroll_chars
+-                .get(),
+-            false => self
+-                .system_settings()
+-                .mouse_wheel_settings
+-                .wheel_scroll_lines
+-                .get(),
++        let settings = &self.system_settings().mouse_wheel_settings;
++        let delta = match mouse_wheel_delta(
++            wparam.signed_hiword(),
++            settings.wheel_scroll_lines.get(),
++            settings.wheel_scroll_chars.get(),
++            modifiers.shift,
++        ) {
++            MouseWheelDelta::VerticalLines(y) => ScrollDelta::Lines(Point { x: 0.0, y }),
++            MouseWheelDelta::HorizontalLines(x) => ScrollDelta::Lines(Point { x, y: 0.0 }),
++            MouseWheelDelta::VerticalPages(y) => ScrollDelta::Pages(Point { x: 0.0, y }),
+         };
+-
+-        let wheel_distance =
+-            (wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_amount as f32;
+         let mut cursor_point = POINT {
+             x: lparam.signed_loword().into(),
+             y: lparam.signed_hiword().into(),
+@@ -586,16 +583,7 @@ impl WindowsWindowInner {
+         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+         let input = PlatformInput::Scroll(ScrollEvent {
+             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
+-            delta: ScrollDelta::Lines(match modifiers.shift {
+-                true => Point {
+-                    x: wheel_distance,
+-                    y: 0.0,
+-                },
+-                false => Point {
+-                    y: wheel_distance,
+-                    x: 0.0,
+-                },
+-            }),
++            delta,
+             modifiers,
+             touch_phase: TouchPhase::Moved,
+             source: ScrollSource::Pointer,
+diff --git a/src/gpui_windows.rs b/src/gpui_windows.rs
+index 31cd7cac2c29c2ec1408084301f29d3a0d86ede0..649bb55ca480d0d299abe22195214b02b634e047 100644
+--- a/src/gpui_windows.rs
++++ b/src/gpui_windows.rs
+@@ -15,6 +15,7 @@ mod drag_source;
+ mod events;
+ mod fast;
+ mod keyboard;
++mod mouse_wheel;
+ mod platform;
+ mod system_notifications;
+ mod system_settings;
+diff --git a/src/mouse_wheel.rs b/src/mouse_wheel.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..01619aa9ddd17e4c023fcec893d4f6c9a8378419
+--- /dev/null
++++ b/src/mouse_wheel.rs
+@@ -0,0 +1,61 @@
++// Win32 wheel delta units and the SPI_GETWHEELSCROLLLINES page sentinel.
++const WHEEL_DELTA: f32 = 120.0;
++const WHEEL_PAGESCROLL: u32 = u32::MAX;
++
++#[derive(Debug, PartialEq)]
++pub(crate) enum MouseWheelDelta {
++    VerticalLines(f32),
++    HorizontalLines(f32),
++    VerticalPages(f32),
++}
++
++pub(crate) fn mouse_wheel_delta(
++    delta: i16,
++    scroll_lines: u32,
++    scroll_chars: u32,
++    shift: bool,
++) -> MouseWheelDelta {
++    let detents = f32::from(delta) / WHEEL_DELTA;
++    if shift {
++        MouseWheelDelta::HorizontalLines(detents * scroll_chars as f32)
++    } else if scroll_lines == WHEEL_PAGESCROLL {
++        MouseWheelDelta::VerticalPages(detents)
++    } else {
++        MouseWheelDelta::VerticalLines(detents * scroll_lines as f32)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{MouseWheelDelta, mouse_wheel_delta};
++
++    #[test]
++    fn page_mode_preserves_signed_fractional_detents() {
++        for (delta, pages) in [(120, 1.0), (-240, -2.0), (30, 0.25), (-60, -0.5)] {
++            assert_eq!(
++                mouse_wheel_delta(delta, u32::MAX, 3, false),
++                MouseWheelDelta::VerticalPages(pages),
++            );
++        }
++    }
++
++    #[test]
++    fn shift_uses_horizontal_characters_in_page_mode() {
++        assert_eq!(
++            mouse_wheel_delta(-60, u32::MAX, 5, true),
++            MouseWheelDelta::HorizontalLines(-2.5),
++        );
++    }
++
++    #[test]
++    fn line_mode_respects_the_configured_line_count() {
++        assert_eq!(
++            mouse_wheel_delta(60, 3, 5, false),
++            MouseWheelDelta::VerticalLines(1.5),
++        );
++        assert_eq!(
++            mouse_wheel_delta(120, 0, 5, false),
++            MouseWheelDelta::VerticalLines(0.0),
++        );
++    }
++}
+diff --git a/src/system_settings.rs b/src/system_settings.rs
+index 8cce544be1b910269ad42eb3e33a5a66cbef2056..f6c0119cbcd45efc2be9f5f7b056cf303e344529 100644
+--- a/src/system_settings.rs
++++ b/src/system_settings.rs
+@@ -5,8 +5,8 @@ use std::{
+ 
+ use gpui_util::ResultExt;
+ use windows::Win32::UI::WindowsAndMessaging::{
+-    SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_ACTION,
+-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
++    SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SPI_SETWHEELSCROLLCHARS, SPI_SETWHEELSCROLLLINES,
++    SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+ };
+ 
+ /// Windows settings pulled from SystemParametersInfo
+@@ -37,7 +37,7 @@ impl WindowsSystemSettings {
+ 
+     pub(crate) fn update(&self, wparam: usize) {
+         match SYSTEM_PARAMETERS_INFO_ACTION(wparam as u32) {
+-            SPI_GETWHEELSCROLLLINES | SPI_GETWHEELSCROLLCHARS => self.update_mouse_wheel_settings(),
++            SPI_SETWHEELSCROLLLINES | SPI_SETWHEELSCROLLCHARS => self.update_mouse_wheel_settings(),
+             _ => {}
+         }
+     }

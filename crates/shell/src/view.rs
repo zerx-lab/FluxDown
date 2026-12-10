@@ -72,8 +72,6 @@ pub struct ShellRoute {
     title_bar: Option<AnyView>,
     /// 页面独立侧栏状态；由 shell 统一提供顶栏收起 / 展开入口。
     sidebar: Option<Entity<SidebarState>>,
-    /// 可选路由参与活动栏「是否整体渲染」的判定；固定路由（如下载）不参与。
-    pub(crate) optional: bool,
     pub(crate) visible: bool,
     /// `navigate` 切到本路由时调用（经 `cx.defer`，不会重入 shell）。
     on_activate: Option<ShellActionHandler>,
@@ -98,7 +96,6 @@ impl ShellRoute {
             view,
             title_bar: None,
             sidebar: None,
-            optional: false,
             visible: true,
             on_activate: None,
         }
@@ -117,7 +114,6 @@ impl ShellRoute {
             view,
             title_bar: None,
             sidebar: None,
-            optional: false,
             visible: true,
             on_activate: None,
         }
@@ -126,12 +122,6 @@ impl ShellRoute {
     /// 路由被导航激活时的回调（在 `cx.defer` 中执行）。
     pub fn on_activate(mut self, handler: ShellActionHandler) -> Self {
         self.on_activate = Some(handler);
-        self
-    }
-
-    /// 标记该路由是否为「可选」：活动栏在没有任何可见可选项时整体收起。
-    pub fn optional(mut self, optional: bool) -> Self {
-        self.optional = optional;
         self
     }
 
@@ -179,8 +169,6 @@ pub struct ShellAction {
     /// 悬浮提示 / 编辑模式拖拽预览的文案键。
     pub(crate) label_key: &'static str,
     pub(crate) content: ShellActionContent,
-    /// 可选动作参与活动栏「是否整体渲染」的判定；固定动作（如设置）不参与。
-    pub(crate) optional: bool,
     pub(crate) visible: bool,
     /// 按钮右上角的状态圆点（如「有待处理事项」）；只读实体 / 全局状态，刷新靠 app 对数据源
     /// `cx.observe` 后 `shell.notify`，渲染期不写状态。
@@ -205,7 +193,6 @@ impl ShellAction {
                 icon: Box::new(icon),
                 handler: Rc::new(handler),
             },
-            optional: false,
             visible: true,
             indicator: None,
         }
@@ -219,7 +206,6 @@ impl ShellAction {
             layout_id: button_id,
             label_key,
             content: ShellActionContent::View(view),
-            optional: false,
             visible: true,
             indicator: None,
         }
@@ -240,7 +226,6 @@ impl ShellAction {
                 tooltip_id,
                 icon: Box::new(icon),
             },
-            optional: false,
             visible: true,
             indicator: None,
         }
@@ -249,12 +234,6 @@ impl ShellAction {
     /// 设置 chrome 布局里的条目 id。
     pub fn layout_id(mut self, layout_id: &'static str) -> Self {
         self.layout_id = layout_id;
-        self
-    }
-
-    /// 标记该动作是否为「可选」：活动栏在没有任何可见可选项时整体收起。
-    pub fn optional(mut self, optional: bool) -> Self {
-        self.optional = optional;
         self
     }
 
@@ -648,9 +627,10 @@ impl ShellView {
         self.set_side_panel_open(!self.side_panel_open, cx);
     }
 
-    /// 切换到指定路由（宿主导航入口）；路由不存在时忽略。
+    /// 切换到指定路由（宿主导航入口）；不可见或不存在的路由忽略。
     pub fn navigate(&mut self, route: RouteId, cx: &mut Context<Self>) {
-        if self.active_route.as_ref() == Some(&route) || !self.routes.iter().any(|r| r.id == route)
+        if self.active_route.as_ref() == Some(&route)
+            || !self.routes.iter().any(|r| r.visible && r.id == route)
         {
             return;
         }
@@ -1229,6 +1209,33 @@ mod tests {
             });
         });
         assert_eq!(activated.get(), 1);
+    }
+
+    #[test]
+    fn hidden_route_drops_active_page_and_blocks_navigation() {
+        let mut app = TestApp::new();
+        let mut win = open(&mut app);
+        win.update(|host, _, cx| {
+            host.shell.update(cx, |shell, cx| {
+                let id = RouteId::new("plugin:a:one");
+                let button_id = "activity-plugin:a:one";
+                let fallback = RouteId::new("downloads");
+                let optional = route(cx, "plugin:a:one");
+                shell.set_dynamic_routes(vec![optional], cx);
+                shell.navigate(id.clone(), cx);
+                assert_eq!(shell.active_route(), Some(&id));
+
+                shell.set_entry_visible(button_id, false, cx);
+                assert_eq!(shell.active_route(), Some(&fallback));
+                shell.navigate(id.clone(), cx);
+                assert_eq!(shell.active_route(), Some(&fallback));
+
+                shell.set_entry_visible(button_id, true, cx);
+                assert_eq!(shell.active_route(), Some(&fallback));
+                shell.navigate(id.clone(), cx);
+                assert_eq!(shell.active_route(), Some(&id));
+            });
+        });
     }
 
     #[test]

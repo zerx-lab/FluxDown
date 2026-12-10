@@ -19,6 +19,7 @@ struct Inputs {
     visible: bool,
     locale: Option<String>,
     power: PowerStatusDto,
+    game_mode_active: bool,
     icon: AppIconChoice,
 }
 
@@ -34,6 +35,7 @@ impl Inputs {
                 .filter(|locale| *locale != "system")
                 .map(str::to_owned),
             power: snapshot.power,
+            game_mode_active: snapshot.game_mode.active,
             icon: crate::app_icon::choice_of(&snapshot.preferences),
         }
     }
@@ -165,6 +167,8 @@ fn build(translator: &Translator, inputs: &Inputs, countdown_in_menu: bool) -> T
         settings: translator.text("settings").to_owned(),
         pause_all: translator.text("pauseAll").to_owned(),
         resume_all: translator.text("resumeAll").to_owned(),
+        game_mode: translator.text("gameMode").to_owned(),
+        game_mode_checked: inputs.game_mode_active,
         cancel_shutdown,
         restart: translator.text("trayRestart").to_owned(),
         quit: translator.text("trayExit").to_owned(),
@@ -202,6 +206,7 @@ mod tests {
                 action: PowerAction::Shutdown,
                 ..PowerStatusDto::default()
             },
+            game_mode_active: false,
             icon: AppIconChoice::Default,
         };
         let model = build(&translator("zh"), &inputs, false);
@@ -243,6 +248,7 @@ mod tests {
                     action,
                     ..PowerStatusDto::default()
                 },
+                game_mode_active: false,
                 icon: AppIconChoice::Default,
             };
             for locale in ["en", "zh"] {
@@ -251,6 +257,7 @@ mod tests {
                     (model.show_window.as_str(), "trayShowWindow"),
                     (model.pause_all.as_str(), "pauseAll"),
                     (model.resume_all.as_str(), "resumeAll"),
+                    (model.game_mode.as_str(), "gameMode"),
                     (model.restart.as_str(), "trayRestart"),
                     (model.quit.as_str(), "trayExit"),
                     (

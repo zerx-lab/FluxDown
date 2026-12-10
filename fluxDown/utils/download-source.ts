@@ -25,6 +25,76 @@ export function isReplayableUrl(url: string): boolean {
   }
 }
 
+/** 仅在浏览器内存中产出字节、需通过浏览器代管归档的本地 scheme（`blob:` / `data:`）。 */
+export function isBrowserOnlyScheme(url: string): boolean {
+  const lower = url.trim().toLowerCase();
+  return lower.startsWith("blob:") || lower.startsWith("data:");
+}
+
+/**
+ * 浏览器代管下载是否已确认落盘（可以安全通知桌面端建任务并弹进度窗）。
+ *
+ * - Chrome 开启「下载前询问保存位置」时，`onDeterminingFilename` 放行后下载项处于
+ *   `state: "in_progress"`、`filename: ""`、`bytesReceived: 0`；此时用户仍在系统
+ *   Save As 对话框里尚未确认，返回 false，避免 FD 抢焦点弹窗或用户取消后残留任务。
+ * - Chrome 未开启询问位置、用户在 Save As 点了保存、或 Firefox（用户确认后才触发
+ *   `onCreated`）时，`filename` 非空 / 已有写入字节 / 已完成，返回 true。
+ */
+export function isBrowserDownloadReadyToStart(item: {
+  state?: string;
+  filename?: string;
+  bytesReceived?: number;
+}): boolean {
+  if (item.state === "complete") return true;
+  if (item.state === "interrupted") return false;
+  // Chrome 在 Save As 对话框打开期间后台会提前缓冲下载流（对 blob: 往往瞬间
+  // bytesReceived == totalBytes），但用户点「保存」前 filename 严格为空串。
+  // 因此绝不能以 bytesReceived > 0 判定就绪，只认非空 filename（或已 complete）。
+  return typeof item.filename === "string" && item.filename.trim().length > 0;
+}
+
+/** 从浏览器返回的本机完整路径（支持 `/` 与 Windows `\`）提取文件名。 */
+export function basenameFromBrowserPath(fullPath: string): string {
+  const trimmed = fullPath.trim();
+  if (!trimmed) return "";
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] ?? "";
+}
+
+/** 已结束这么久的下载记录算历史：新下载的 onCreated 紧跟开始 / 结束时刻，留足调度抖动。 */
+const HISTORY_ITEM_AGE_MS = 60_000;
+
+/**
+ * `downloads.onCreated` 送来的是否只是历史记录。
+ *
+ * Chromium 载入下载历史时会为每条旧记录补发一次 onCreated（状态已是 complete / interrupted）；
+ * 上千条历史逐条走拦截判定会拖慢浏览器启动（#1357），已完成的 blob: 记录还会被当成新下载代管。
+ * 新下载创建时是 in_progress；瞬间完成或响应前就失败的新下载可能直接以终态创建，但结束
+ * （无结束时刻则取开始）时刻就在刚才。时刻缺失或无法解析时按新下载处理。
+ */
+export function isDownloadHistoryItem(
+  item: { state?: string; startTime?: string; endTime?: string },
+  now: number,
+): boolean {
+  if (item.state !== "complete" && item.state !== "interrupted") return false;
+  const settledAt = Date.parse(item.endTime || item.startTime || "");
+  return Number.isFinite(settledAt) && now - settledAt > HISTORY_ITEM_AGE_MS;
+}
+
+/**
+ * 浏览器下载项是否应跳过代管（已中断、历史旧记录、或已完成但磁盘文件已不存在）。
+ * 已移动或删除的已完成记录绝不应在桌面端建任务或弹进度窗。
+ */
+export function isSkippedBrowserHandoffItem(
+  item: { state?: string; startTime?: string; endTime?: string; exists?: boolean },
+  now: number,
+): boolean {
+  if (item.state === "interrupted") return true;
+  if (isDownloadHistoryItem(item, now)) return true;
+  if (item.state === "complete" && item.exists === false) return true;
+  return false;
+}
+
 /** 规范化 SW 作用域：仅接受 http(s)，去掉 query / hash。非法返回 null。 */
 export function normalizeScope(scope: string): string | null {
   let parsed: URL;

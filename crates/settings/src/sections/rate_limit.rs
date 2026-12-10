@@ -202,6 +202,113 @@ pub(crate) fn control(ctx: &SectionContext, key: &'static str, unit_key: &'stati
     )
 }
 
+/// 设备本地偏好版速率限制控件：`key` 为偏好键（字节/秒整数），`default_bytes` 为缺省值。
+pub(crate) fn pref_control(
+    ctx: &SectionContext,
+    key: &'static str,
+    unit_key: &'static str,
+    default_bytes: i64,
+) -> Control {
+    let store = ctx.store();
+    let options: Vec<_> = RateUnit::ALL
+        .into_iter()
+        .map(|unit| {
+            (
+                SharedString::from(unit.id()),
+                SharedString::from(unit.label()),
+            )
+        })
+        .collect();
+    Control::field(
+        NUMBER_WIDTH,
+        move |disabled, row_key, width, window: &mut Window, cx: &mut App| {
+            let gap = active_theme(cx).tokens().spacing.sm;
+            let bytes = read_pref_bytes(store.read(cx), key, default_bytes);
+            let chosen = store
+                .read(cx)
+                .transient(unit_key)
+                .and_then(serde_json::Value::as_str)
+                .and_then(RateUnit::from_id);
+            let unit = effective_unit(bytes, chosen);
+
+            let get_store = store.clone();
+            let set_store = store.clone();
+            let get: Getter<f64> = Rc::new(move |cx: &App| {
+                to_display(
+                    read_pref_bytes(get_store.read(cx), key, default_bytes),
+                    unit,
+                )
+            });
+            let set: Setter<f64> = Rc::new(move |value: f64, cx: &mut App| {
+                set_store.update(cx, |store, cx| {
+                    store.set_pref(key, serde_json::json!(to_bytes(value, unit)), cx);
+                    if (round2(value) - value).abs() >= f64::EPSILON {
+                        cx.notify();
+                    }
+                });
+            });
+            let number = render_number(
+                0.0,
+                (i64::MAX / unit.factor()) as f64,
+                unit.step(),
+                &get,
+                &set,
+                disabled,
+                &SharedString::from(format!("{row_key}-{key}-{}", unit.id())),
+                width,
+                window,
+                cx,
+            );
+
+            let unit_store = store.clone();
+            let dropdown = dropdown_button(
+                format!("{row_key}-unit"),
+                &options,
+                SharedString::from(unit.id()),
+                disabled,
+                None,
+                Rc::new(move |value: SharedString, cx: &mut App| {
+                    let Some(next) = RateUnit::from_id(&value) else {
+                        return;
+                    };
+                    if next == unit {
+                        return;
+                    }
+                    unit_store.update(cx, |store, cx| {
+                        let target =
+                            switch_target(read_pref_bytes(store, key, default_bytes), unit, next);
+                        store.set_pref(key, serde_json::json!(target), cx);
+                        store.set_transient(unit_key, serde_json::json!(next.id()), cx);
+                    });
+                }),
+                cx,
+            );
+
+            h_flex()
+                .gap(gap)
+                .items_center()
+                .child(number)
+                .child(
+                    div()
+                        .w(active_theme(cx).text_extent(UNIT_DROPDOWN_WIDTH))
+                        .child(dropdown),
+                )
+                .into_any_element()
+        },
+    )
+}
+
+fn read_pref_bytes(store: &crate::store::SettingsStore, key: &str, default_bytes: i64) -> i64 {
+    store
+        .pref(key)
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+        })
+        .unwrap_or(default_bytes)
+        .max(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,7 +6,7 @@
  * 读取当前 URL(`Astro.url.pathname` / `location.pathname`)时先 `stripBase`。
  * 根部署时 `BASE` 为空串,两个函数都是恒等变换。
  */
-export const BASE: string = import.meta.env.BASE_URL.replace(/\/+$/, "");
+export const BASE: string = (import.meta.env?.BASE_URL ?? "").replace(/\/+$/, "");
 
 /** 站内绝对路径补上挂载前缀;外链、协议相对 URL、相对路径与已带前缀的路径原样返回。 */
 export function withBase(path: string): string {

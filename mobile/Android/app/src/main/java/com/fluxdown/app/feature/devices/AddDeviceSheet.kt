@@ -40,6 +40,7 @@ import com.fluxdown.app.nav.Route
 import com.fluxdown.app.nav.SettingsPage
 import com.fluxdown.app.shell.LocalAppContainer
 import com.fluxdown.app.shell.hostState
+import com.fluxdown.app.ui.rememberLocalNetworkAccess
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.model.HostRef
 import com.fluxdown.core.protocol.AccountErrorContext
@@ -151,7 +152,16 @@ private fun AddDeviceSheetImpl(visible: Boolean, onDismiss: () -> Unit) {
     val local = current == AddTab.Local
 
     LaunchedEffect(lan) { model.syncLan(lan) }
-    LaunchedEffect(visible, local) { if (visible && local) model.start() else model.stop() }
+    val localNetwork = rememberLocalNetworkAccess()
+    LaunchedEffect(visible, local) {
+        if (visible && local) {
+            // 对本机主机的发现与配对跑在本机进程里：Android 17+ 先请求局域网授权（远端主机在它自己的网络上发现）
+            if (container.host.value is HostRef.Local) localNetwork.ensure()
+            model.start()
+        } else {
+            model.stop()
+        }
+    }
     LaunchedEffect(visible) { if (!visible) model.dismissed() }
     LaunchedEffect(requestIds) { if (local) model.onIncomingRequests(requestIds) }
     DisposableEffect(model) { onDispose { model.dismissed() } }

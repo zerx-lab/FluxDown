@@ -18,12 +18,14 @@ mod chrome_layout;
 mod command_palette;
 mod completion_windows;
 mod downloads_port;
+mod game_mode;
 mod instance_ipc;
 mod launch;
 mod legacy_themes;
 mod lifecycle;
 mod logging;
 mod menus;
+mod offline_visibility;
 mod plugin_contributions;
 mod plugin_notices;
 #[cfg(windows)]

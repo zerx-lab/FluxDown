@@ -37,6 +37,8 @@ export default {
   chat: {
     greetingTitle: "How can I help?",
     greetingDesc: "Ask about installing, configuring or troubleshooting FluxDown.",
+    greetingFeedbackTitle: "Report a bug or suggest a feature",
+    greetingFeedbackDesc: "Describe what happened or what you'd like to see. I'll check known issues and draft a structured report for review before it's published to GitHub.",
     kindLabel: "Conversation type",
     kindAsk: "Ask a question",
     kindFeedback: "Report a problem or idea",
@@ -44,6 +46,11 @@ export default {
       "How do I make the browser extension hand downloads to FluxDown?",
       "Why is my BitTorrent download stuck at 0 peers?",
       "How do I run FluxDown on a NAS with Docker?",
+    ],
+    feedbackSuggestions: [
+      "I ran into a download bug — help me organize the details and draft an issue.",
+      "I'd like to suggest a new feature for FluxDown.",
+      "The browser extension isn't capturing downloads on a site — help me report it.",
     ],
     placeholder: "Ask anything about FluxDown…",
     placeholderFeedback: "Describe the problem or idea…",

@@ -2066,8 +2066,15 @@ mod collection_sync {
         assert_eq!(created.len(), 1);
         assert_eq!(created[0]["sourceId"], json!("s1"));
         assert_eq!(created[0]["url"], json!("https://example.com/feed.xml"));
-        for device_field in ["cookies", "proxyUrl", "saveDir", "position", "queueId"] {
-            assert!(created[0].get(device_field).is_none(), "{device_field}");
+        for field in [
+            "cookies",
+            "proxyUrl",
+            "saveDir",
+            "position",
+            "queueId",
+            "syncedPosition",
+        ] {
+            assert!(created[0].get(field).is_none(), "{field}");
         }
         let state = harness.state.lock().await;
         assert!(state.sync_collections.pending.is_empty());
@@ -2077,25 +2084,197 @@ mod collection_sync {
     }
 
     #[tokio::test]
-    async fn a_pulled_rss_member_is_created_on_this_device() {
+    async fn pulled_rss_positions_are_applied_when_creating_sources() {
         let daemon = Arc::new(FakeDaemon::default());
         let harness = harness("rss_pulled", &daemon, true, |_| {}).await;
-        let key = member_key(RSS_SOURCES_SCOPE, "s1");
+        let feeds = [("s2", None), ("s1", Some(1)), ("s0", Some(0))];
         {
             let mut state = harness.state.lock().await;
-            let wire = rss_wire("s1", Some("https://example.com/feed.xml"), &[]);
-            let report = apply_pull(
-                &mut state,
-                "device-1",
-                vec![item(&key, wire, 3, "device-2")],
-                &BTreeMap::new(),
-            );
+            let items = feeds
+                .into_iter()
+                .map(|(id, position)| {
+                    let mut wire = rss_wire(id, Some("https://example.com/feed.xml"), &[]);
+                    if let Some(position) = position {
+                        wire["position"] = json!(position);
+                    }
+                    item(&member_key(RSS_SOURCES_SCOPE, id), wire, 3, "device-2")
+                })
+                .collect();
+            let report = apply_pull(&mut state, "device-1", items, &BTreeMap::new());
             assert!(report.skipped.is_empty(), "{:?}", report.skipped);
         }
         reconcile(&harness).await;
         let created = daemon.called(method::DAEMON_RSS_CREATE_SOURCE);
-        assert_eq!(created.len(), 1);
-        assert_eq!(created[0]["sourceId"], json!("s1"));
+        assert_eq!(created.len(), 3);
+        // 旧记录应在带顺序的记录全部落地后走默认追加。
+        assert_eq!(created[2]["sourceId"], json!("s2"));
+        assert!(created[2].get("syncedPosition").is_none());
+        for (id, position) in feeds {
+            let request = created
+                .iter()
+                .find(|request| request["sourceId"] == id)
+                .expect("source is created");
+            if let Some(position) = position {
+                assert_eq!(request["syncedPosition"], json!(position));
+            }
+        }
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_local_rss_reorder_event_wakes_sync_and_pushes_member_positions() {
+        let daemon = Arc::new(FakeDaemon::default());
+        let url = "https://example.com/feed.xml";
+        let sources = [("s1", 0), ("s2", 1)].map(|(id, position)| {
+            json!({
+                "sourceId": id, "name": format!("Feed {id}"), "enabled": true,
+                "intervalMinutes": 30, "url": url, "position": position
+            })
+        });
+        *daemon.sources.lock().expect("sources") = sources.to_vec();
+        let harness = harness("rss_reorder_push", &daemon, true, |state| {
+            state.sync.revision = 7;
+            state.sync_pulled = true;
+            for (id, position) in [("s1", 0), ("s2", 1)] {
+                let key = member_key(RSS_SOURCES_SCOPE, id);
+                let mut wire = rss_wire(id, Some(url), &[]);
+                wire["position"] = json!(position);
+                state
+                    .sync_entries
+                    .insert(key.clone(), cloud_entry(wire.clone(), 3));
+                state.sync_collections.members.insert(
+                    key,
+                    SyncMemberRecord {
+                        shadow: wire,
+                        applied_version: 3,
+                        adopt_next: false,
+                    },
+                );
+            }
+        })
+        .await;
+        let cancel = CancellationToken::new();
+        let observer = tokio::spawn(harness.service.clone().observe_daemon(cancel.clone()));
+        let wait_for_wake = || {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                harness.service.wake.notified(),
+            )
+        };
+        wait_for_wake().await.expect("startup reconciliation");
+
+        let reordered = {
+            let mut local = daemon.sources.lock().expect("sources");
+            local[0]["position"] = json!(1);
+            local[1]["position"] = json!(0);
+            local.swap(0, 1);
+            serde_json::from_value(Value::Array(local.clone())).expect("RSS source DTOs")
+        };
+        harness
+            .service
+            .events
+            .publish(AgentEvent::Daemon(DaemonEvent::Engine(
+                fluxdown_protocol::WsServerMsg::RssSourcesChanged { sources: reordered },
+            )));
+        wait_for_wake()
+            .await
+            .expect("RSS reorder requests synchronization");
+        harness.service.sync_now().await.expect("synchronize order");
+        {
+            let pushes = harness.mock.pushes.lock().await;
+            let items = pushes[0]["items"].as_array().expect("pushed items");
+            let positions: BTreeMap<&str, i64> = items
+                .iter()
+                .map(|item| {
+                    let value = &item["value"];
+                    (
+                        value["source_id"].as_str().expect("source id"),
+                        value["position"].as_i64().expect("position"),
+                    )
+                })
+                .collect();
+            assert_eq!(positions, BTreeMap::from([("s1", 1), ("s2", 0)]));
+        }
+        cancel.cancel();
+        observer.await.expect("join observer");
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn rss_order_upgrade_does_not_push_over_an_existing_cloud_position() {
+        let daemon = Arc::new(FakeDaemon::default());
+        let url = "https://example.com/feed.xml";
+        daemon.sources.lock().expect("sources").push(json!({
+            "sourceId": "s1", "name": "Feed s1", "enabled": true,
+            "intervalMinutes": 30, "url": url, "position": 9
+        }));
+        let harness = harness("rss_order_upgrade_pull", &daemon, true, |state| {
+            let key = member_key(RSS_SOURCES_SCOPE, "s1");
+            let legacy = rss_wire("s1", Some(url), &[]);
+            let mut remote = legacy.clone();
+            remote["position"] = json!(0);
+            state
+                .sync_entries
+                .insert(key.clone(), cloud_entry(remote, 3));
+            state.sync_collections.members.insert(
+                key,
+                SyncMemberRecord {
+                    shadow: legacy,
+                    applied_version: 3,
+                    adopt_next: false,
+                },
+            );
+        })
+        .await;
+        reconcile(&harness).await;
+        let updated = daemon.called(method::DAEMON_RSS_UPDATE_SOURCE);
+        assert_eq!(updated[0]["syncedPosition"], json!(0));
+        assert!(
+            !harness.state.lock().await.sync_entries[&member_key(RSS_SOURCES_SCOPE, "s1")].dirty
+        );
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn rss_order_fills_a_legacy_cloud_record_without_renaming_it() {
+        let daemon = Arc::new(FakeDaemon::default());
+        let url = "https://example.com/feed.xml";
+        daemon.sources.lock().expect("sources").push(json!({
+            "sourceId": "s1", "name": "Feed s1", "enabled": true,
+            "intervalMinutes": 30, "url": url, "position": 9, "userAgent": ""
+        }));
+        let key = member_key(RSS_SOURCES_SCOPE, "s1");
+        let harness = harness("rss_order_legacy_backfill", &daemon, true, |state| {
+            state.sync.revision = 7;
+            state.sync_pulled = true;
+            let legacy = rss_wire("s1", Some(url), &[]);
+            state
+                .sync_entries
+                .insert(key.clone(), cloud_entry(legacy.clone(), 3));
+            state.sync_collections.members.insert(
+                key.clone(),
+                SyncMemberRecord {
+                    shadow: legacy,
+                    applied_version: 3,
+                    adopt_next: true,
+                },
+            );
+        })
+        .await;
+        harness
+            .service
+            .sync_now()
+            .await
+            .expect("backfill legacy records");
+        let mut expected = rss_wire("s1", Some(url), &[]);
+        expected["position"] = json!(9);
+        {
+            let pushes = harness.mock.pushes.lock().await;
+            let backfill = &pushes[0]["items"][0];
+            assert_eq!(backfill["value"], expected);
+            assert!(backfill.get("editedAt").is_none());
+        }
+        assert!(daemon.called(method::DAEMON_RSS_UPDATE_SOURCE).is_empty());
         harness.finish().await;
     }
 
@@ -3108,9 +3287,9 @@ mod collection_sync {
         let key = member_key(RSS_SOURCES_SCOPE, "s6");
         let entry_key = key.clone();
         let harness = harness("rss_draft_current", &daemon, true, move |state| {
-            state
-                .sync_entries
-                .insert(entry_key, cloud_entry(rss_wire("s6", None, &["url"]), 2));
+            let mut wire = rss_wire("s6", None, &["url"]);
+            wire["position"] = json!(5);
+            state.sync_entries.insert(entry_key, cloud_entry(wire, 2));
         })
         .await;
         reconcile(&harness).await;
@@ -3121,6 +3300,7 @@ mod collection_sync {
             let mut state = harness.state.lock().await;
             let entry = state.sync_entries.get_mut(&key).expect("cloud entry");
             entry.value["name"] = json!("Renamed in the cloud");
+            entry.value["position"] = json!(2);
             entry.version = 3;
         }
         fill_in(&harness, &pending[0].id, "https://example.com/feed.xml")
@@ -3129,6 +3309,7 @@ mod collection_sync {
         let created = daemon.called(method::DAEMON_RSS_CREATE_SOURCE);
         assert_eq!(created.len(), 1);
         assert_eq!(created[0]["name"], json!("Renamed in the cloud"));
+        assert_eq!(created[0]["syncedPosition"], json!(2));
         harness.finish().await;
     }
 

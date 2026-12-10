@@ -108,7 +108,7 @@ Result (omitted fields are ignored; `null` / `undefined` changes nothing):
 |---|---|
 | `fail` | Fails the task with this message, whatever `onFailure` says. |
 | `output` | Relative to `saveDir`: a finished file the plugin produced. It must be a regular file inside `saveDir` (not reachable through a symlink) and not the `video` / `audio` input. FluxDown claims the final name without overwriting, renames the file to it, and deletes the `video` / `audio` inputs. |
-| `fileName` | Only with `output`: the final file name (no path separators, `..` or control characters). Default: the stem of `ctx.fileName` plus the extension of `output`. |
+| `fileName` | Only with `output`: the final file name (no path separators or control characters, and not `.` / `..`). Default: the stem of `ctx.fileName` plus the extension of `output`. |
 | `container` | Declarative: overrides `output.container`. |
 | `format` | Declarative: ffmpeg muxer name (`[a-z0-9_]{1,32}`). Required when `container` is an extension FluxDown does not know. |
 | `ffmpegArgs` | Declarative: replaces FluxDown's default `-map … -c copy`. FluxDown runs `ffmpeg -y -i <video> [-i <audio>] <ffmpegArgs> -f <format> <temp output>` in `saveDir`. Your arguments control stream selection and codecs, so you may transcode. At most 512 entries, with the same rules as `flux.ffmpeg` (no network protocols, absolute paths, `..`, `tee`, options that read from files). Needs the `ffmpeg` permission, otherwise the field is rejected (handled per `onFailure`). There is no wall-clock limit — only pausing or deleting the task cancels it. |
@@ -143,7 +143,7 @@ Returned from `prepare`, and accepted as the `request` field of a [resolver](/do
 | `maxRangeBytes` | HTTP tasks only; integer in bytes, `>= 65536` (64 KiB). Caps the `Range` span of **every** data request of the task, for direct links that reject large ranges (for example a cloud-drive CDN that answers 403 above ~5 MiB per request — set it at or below the limit, such as `4 * 1024 * 1024`). Segment workers request their share in windows of at most this size and reuse the connection; single-stream and fallback downloads send only bounded `Range` requests of at most this size (never a plain GET or an open-ended `bytes=N-`); with `ephemeral`, the first connection carries a `Range` too. It needs a known size (`totalBytes`, or the probe) and a server that honours `Range` — otherwise it cannot be applied. The metadata probe (`HEAD`, `Range: bytes=0-0`) is unaffected. Rejected for FTP / HLS / DASH tasks. |
 | `ephemeral` | HTTP tasks only. Same meaning as in a resolver result: skip the metadata probe for this run, so a one-time credential is not spent on it. |
 | `totalBytes` / `rangeSupported` | HTTP only, and only together with `ephemeral: true`. `totalBytes` (> 0) is the size used instead of probing; `rangeSupported` says whether the server is known to accept ranges (default `false` on a first run). |
-| `fileName` | No path separators, `..` or control characters. **Only honoured on the first run**, before the download starts; later runs ignore it and note that. |
+| `fileName` | No path separators or control characters, and not `.` / `..`. **Only honoured on the first run**, before the download starts; later runs ignore it and note that. |
 
 Rules for all fields:
 

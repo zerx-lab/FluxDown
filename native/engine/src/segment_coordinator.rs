@@ -3557,6 +3557,7 @@ pub async fn run_coordinated_download(
                             && !reconnect_hostile.load(Ordering::Relaxed),
                         remaining_total: effective_total_bytes.saturating_sub(bytes),
                         protected_seg: open_ended_streaming,
+                        window_throughput_bps: throughput,
                     },
                     task_id,
                 );
@@ -5637,7 +5638,13 @@ async fn do_segment_with_retry(
                 // "这条连接不会被服务"（见 is_http_400）——重试只会空烧退避，
                 // 还会拖慢 coordinator 的开放式首段吸收时机（需要在其余 worker
                 // 尽快报告失败后立即扩容其预算）。跳过重试直接上报分类处置。
-                if is_server_rejection(&e) || is_http_400(&e) {
+                let alt_auth_rejected = !sys_lease
+                    && matches!(
+                        &e,
+                        DownloadError::Request(req)
+                            if matches!(req.status().map(|s| s.as_u16()), Some(401 | 410))
+                    );
+                if is_server_rejection(&e) || is_http_400(&e) || alt_auth_rejected {
                     log_info!(
                         "[segment-retry] task {} seg {} 收到服务器拒绝，跳过重试直接上报",
                         task_id,

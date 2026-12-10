@@ -259,6 +259,7 @@ public enum HostMethod {
     public static let agentSyncHistory = "agent.sync.history"
     /// `SyncHistoryRevertParams` → `SyncStatusDto`：撤销一条变更记录（恢复变更前的本机值并推送）。
     public static let agentSyncRevert = "agent.sync.revert"
+    public static let agentOfflineVisibility = "agent.offline.visibility"
     /// FluxCloud 服务地址读取；正式构建 `editable=false`，地址恒为构建期固定值。
     public static let agentCloudEndpointGet = "agent.cloud.endpointGet"
     /// 仅调试构建可用：覆盖/恢复 FluxCloud 服务地址，立即生效。

@@ -202,11 +202,15 @@ impl NewDownloadSubmission {
         matches!(self, Self::Tasks { items, .. } if items.len() > CREATE_CHUNK_SIZE)
     }
 
-    /// Routed captures alone can be reoffered after the agent proves non-delivery.
-    #[must_use]
-    pub fn has_routed_captures(&self) -> bool {
-        matches!(self, Self::Remote(remote)
-            if remote.items.iter().any(|item| item.capture_route.is_some()))
+    /// Transactions whose original handoff must be held while a routed submission runs.
+    pub fn routed_capture_ids(&self) -> impl Iterator<Item = &str> {
+        let items = match self {
+            Self::Remote(remote) => remote.items.as_slice(),
+            _ => &[],
+        };
+        items
+            .iter()
+            .filter_map(|item| item.capture_route.as_ref().map(|(id, _)| id.as_str()))
     }
 
     /// 普通链接（`createMany` 条目）数。
@@ -630,6 +634,7 @@ pub struct SubmissionReport {
     not_submitted: usize,
     delivery_uncertain: bool,
     refused_routed_captures: Vec<String>,
+    unconfirmed_routed_captures: Vec<String>,
 }
 
 /// 提交完成后给用户的提示。
@@ -652,6 +657,13 @@ impl SubmissionReport {
     #[must_use]
     pub fn refused_routed_captures(&self) -> &[String] {
         &self.refused_routed_captures
+    }
+
+    /// Capture IDs whose RPC did not return a delivery disposition. Only a fresh
+    /// Agent pending list can offer these transactions again.
+    #[must_use]
+    pub fn unconfirmed_routed_captures(&self) -> &[String] {
+        &self.unconfirmed_routed_captures
     }
 
     #[must_use]
@@ -758,6 +770,7 @@ struct Run {
     not_submitted: usize,
     delivery_uncertain: bool,
     refused_routed_captures: Vec<String>,
+    unconfirmed_routed_captures: Vec<String>,
 }
 
 impl Run {
@@ -772,6 +785,14 @@ impl Run {
             match &result {
                 Err(error) if error.reason == Some(ErrorReason::DispatchNotDelivered) => {
                     self.refused_routed_captures.extend(routed_capture);
+                }
+                Err(error)
+                    if routed_capture.is_some()
+                        && error.reason.is_none()
+                        && is_uncertain(error) =>
+                {
+                    self.delivery_uncertain = true;
+                    self.unconfirmed_routed_captures.extend(routed_capture);
                 }
                 Err(error)
                     if error.reason == Some(ErrorReason::DispatchDeliveryUncertain)
@@ -1096,6 +1117,7 @@ where
         not_submitted: run.not_submitted,
         delivery_uncertain: run.delivery_uncertain,
         refused_routed_captures: run.refused_routed_captures,
+        unconfirmed_routed_captures: run.unconfirmed_routed_captures,
     }
 }
 
@@ -1197,6 +1219,7 @@ mod tests {
             hooks(),
         ));
         assert_eq!(report.refused_routed_captures(), ["refused"]);
+        assert_eq!(report.unconfirmed_routed_captures(), ["lost"]);
         assert_eq!(
             recorded.into_inner(),
             ["refused", "lost", "uncertain", "delivered"]

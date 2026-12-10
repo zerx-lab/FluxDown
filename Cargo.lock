@@ -4818,8 +4818,6 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0296d93e971b951da67b429d718f38aee2779e14d0dd400fe40ee52e69475d90"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4862,8 +4860,6 @@ dependencies = [
 [[package]]
 name = "gpui-component"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c69c8be4a5f947c555bbd89867529d54166f644831898c27bfe561207633a5c7"
 dependencies = [
  "anyhow",
  "core-text",
@@ -4923,8 +4919,6 @@ dependencies = [
 [[package]]
 name = "gpui-fast"
 version = "0.1.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d98b09cda49731ea8371d5fd64bf56483637fd226aa38d3c68fcbc7d327e112"
 dependencies = [
  "accesskit 0.24.1",
  "anyhow",
@@ -5081,8 +5075,6 @@ dependencies = [
 [[package]]
 name = "gpui-fast-macos"
 version = "0.1.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7f699143f8229ff718cf041d7bdf83920b7918d4ee205331f72faa88702489f"
 dependencies = [
  "accesskit 0.24.1",
  "accesskit_macos 0.26.3",
@@ -5108,7 +5100,6 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-core-video",
  "objc2-foundation 0.3.2",
- "objc2-uniform-type-identifiers",
  "objc2-user-notifications",
  "parking_lot",
  "raw-window-handle",
@@ -5811,8 +5802,6 @@ checksum = "59b763457f77f231e128f9cd5d29b34a41905f13b6ea8293e4763b479f5b156c"
 [[package]]
 name = "gpui-shell"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84601b4f89c61195dc5898fffa8c8a53182a10d11ab2c24064fb509cfb4a6fcc"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -7244,7 +7233,7 @@ dependencies = [
 [[package]]
 name = "librqbit"
 version = "9.1.0"
-source = "git+https://github.com/zerx-lab/rqbit?rev=abcae61832c22e089a8ad5037843215f6422ae72#abcae61832c22e089a8ad5037843215f6422ae72"
+source = "git+https://github.com/zerx-lab/rqbit?rev=7910c1453bd6627553a0924337bfcdb19fc2922a#7910c1453bd6627553a0924337bfcdb19fc2922a"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -7308,7 +7297,7 @@ dependencies = [
 [[package]]
 name = "librqbit-bencode"
 version = "9.1.0"
-source = "git+https://github.com/zerx-lab/rqbit?rev=abcae61832c22e089a8ad5037843215f6422ae72#abcae61832c22e089a8ad5037843215f6422ae72"
+source = "git+https://github.com/zerx-lab/rqbit?rev=7910c1453bd6627553a0924337bfcdb19fc2922a#7910c1453bd6627553a0924337bfcdb19fc2922a"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -7324,7 +7313,7 @@ dependencies = [
 [[package]]
 name = "librqbit-buffers"
 version = "9.1.0"
-source = "git+https://github.com/zerx-lab/rqbit?rev=abcae61832c22e089a8ad5037843215f6422ae72#abcae61832c22e089a8ad5037843215f6422ae72"
+source = "git+https://github.com/zerx-lab/rqbit?rev=7910c1453bd6627553a0924337bfcdb19fc2922a#7910c1453bd6627553a0924337bfcdb19fc2922a"
 dependencies = [
  "bytes",
  "librqbit-clone-to-owned",
@@ -7335,7 +7324,7 @@ dependencies = [
 [[package]]
 name = "librqbit-clone-to-owned"
 version = "9.1.0"
-source = "git+https://github.com/zerx-lab/rqbit?rev=abcae61832c22e089a8ad5037843215f6422ae72#abcae61832c22e089a8ad5037843215f6422ae72"
+source = "git+https://github.com/zerx-lab/rqbit?rev=7910c1453bd6627553a0924337bfcdb19fc2922a#7910c1453bd6627553a0924337bfcdb19fc2922a"
 dependencies = [
  "bytes",
 ]
@@ -7343,7 +7332,7 @@ dependencies = [
 [[package]]
 name = "librqbit-core"
 version = "9.1.0"
-source = "git+https://github.com/zerx-lab/rqbit?rev=abcae61832c22e089a8ad5037843215f6422ae72#abcae61832c22e089a8ad5037843215f6422ae72"
+source = "git+https://github.com/zerx-lab/rqbit?rev=7910c1453bd6627553a0924337bfcdb19fc2922a#7910c1453bd6627553a0924337bfcdb19fc2922a"
 dependencies = [
  "anyhow",
  "bytes",
@@ -7373,7 +7362,7 @@ dependencies = [
 [[package]]
 name = "librqbit-dht"
 version = "9.1.0"
-source = "git+https://github.com/zerx-lab/rqbit?rev=abcae61832c22e089a8ad5037843215f6422ae72#abcae61832c22e089a8ad5037843215f6422ae72"
+source = "git+https://github.com/zerx-lab/rqbit?rev=7910c1453bd6627553a0924337bfcdb19fc2922a#7910c1453bd6627553a0924337bfcdb19fc2922a"
 dependencies = [
  "anyhow",
  "backon",
@@ -7420,7 +7409,7 @@ dependencies = [
 [[package]]
 name = "librqbit-lsd"
 version = "9.1.0"
-source = "git+https://github.com/zerx-lab/rqbit?rev=abcae61832c22e089a8ad5037843215f6422ae72#abcae61832c22e089a8ad5037843215f6422ae72"
+source = "git+https://github.com/zerx-lab/rqbit?rev=7910c1453bd6627553a0924337bfcdb19fc2922a#7910c1453bd6627553a0924337bfcdb19fc2922a"
 dependencies = [
  "anyhow",
  "atoi 3.1.1",
@@ -7439,7 +7428,7 @@ dependencies = [
 [[package]]
 name = "librqbit-peer-protocol"
 version = "9.1.0"
-source = "git+https://github.com/zerx-lab/rqbit?rev=abcae61832c22e089a8ad5037843215f6422ae72#abcae61832c22e089a8ad5037843215f6422ae72"
+source = "git+https://github.com/zerx-lab/rqbit?rev=7910c1453bd6627553a0924337bfcdb19fc2922a#7910c1453bd6627553a0924337bfcdb19fc2922a"
 dependencies = [
  "anyhow",
  "bitvec",
@@ -7459,7 +7448,7 @@ dependencies = [
 [[package]]
 name = "librqbit-sha1-wrapper"
 version = "9.1.0"
-source = "git+https://github.com/zerx-lab/rqbit?rev=abcae61832c22e089a8ad5037843215f6422ae72#abcae61832c22e089a8ad5037843215f6422ae72"
+source = "git+https://github.com/zerx-lab/rqbit?rev=7910c1453bd6627553a0924337bfcdb19fc2922a#7910c1453bd6627553a0924337bfcdb19fc2922a"
 dependencies = [
  "assert_cfg",
  "aws-lc-rs",
@@ -7469,7 +7458,7 @@ dependencies = [
 [[package]]
 name = "librqbit-tracker-comms"
 version = "9.1.0"
-source = "git+https://github.com/zerx-lab/rqbit?rev=abcae61832c22e089a8ad5037843215f6422ae72#abcae61832c22e089a8ad5037843215f6422ae72"
+source = "git+https://github.com/zerx-lab/rqbit?rev=7910c1453bd6627553a0924337bfcdb19fc2922a#7910c1453bd6627553a0924337bfcdb19fc2922a"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -7498,7 +7487,7 @@ dependencies = [
 [[package]]
 name = "librqbit-upnp"
 version = "9.1.0"
-source = "git+https://github.com/zerx-lab/rqbit?rev=abcae61832c22e089a8ad5037843215f6422ae72#abcae61832c22e089a8ad5037843215f6422ae72"
+source = "git+https://github.com/zerx-lab/rqbit?rev=7910c1453bd6627553a0924337bfcdb19fc2922a#7910c1453bd6627553a0924337bfcdb19fc2922a"
 dependencies = [
  "anyhow",
  "bstr",
@@ -8483,15 +8472,9 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
- "libc",
  "objc2 0.6.5",
- "objc2-cloud-kit",
- "objc2-core-data 0.3.2",
  "objc2-core-foundation",
  "objc2-core-graphics",
- "objc2-core-image 0.3.2",
- "objc2-core-text",
- "objc2-core-video",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-uniform-type-identifiers",
@@ -8526,7 +8509,6 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b402a653efbb5e82ce4df10683b6b28027616a2715e90009947d50b8dd298fa"
 dependencies = [
- "bitflags 2.13.2",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
 ]

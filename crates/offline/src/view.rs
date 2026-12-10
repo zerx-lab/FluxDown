@@ -21,7 +21,7 @@ use fluxdown_ui_components::toast;
 use fluxdown_ui_i18n::Translator;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle, Focusable, Pixels,
-    ScrollHandle, SharedString, Subscription, WeakEntity, Window, px,
+    ScrollHandle, SharedString, Subscription, WeakEntity, WeakFocusHandle, Window, px,
 };
 use gpui_component::{
     WindowExt as _,
@@ -58,6 +58,9 @@ const PAGE_SIZE: u32 = 30;
 const LIVE_TICK: Duration = Duration::from_secs(1);
 /// 只有保留倒计时时的本地重绘间隔。
 const COUNTDOWN_TICK: Duration = Duration::from_secs(30);
+
+/// 「查看离线任务」通知，可见性撤回时移除。
+pub(crate) struct OfflineNavNotice;
 
 /// app 注入的窗口动作。
 pub type WindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -118,6 +121,12 @@ struct Fetched {
     page: Option<Result<OfflineTaskPageDto, RpcErrorData>>,
 }
 
+struct TrackedDialog {
+    focus: WeakFocusHandle,
+    epoch: u64,
+    _subscription: Subscription,
+}
+
 pub struct OfflineView {
     pub(crate) translator: Entity<Translator>,
     pub(crate) port: Arc<dyn OfflinePort>,
@@ -127,6 +136,7 @@ pub struct OfflineView {
     _visibility: Subscription,
     account: Account,
     pub(crate) account_epoch: u64,
+    pub(crate) feature_visible: bool,
     /// agent 连接中断：不发新请求，页面保留最后一次数据。
     pub(crate) stale: bool,
     pub(crate) gate: Gate,
@@ -168,6 +178,7 @@ pub struct OfflineView {
     pub(crate) creating: bool,
     /// 打开着的新建对话框（对话框关闭后实体随之释放）。
     pub(crate) create_dialog: Option<WeakEntity<CreateDialog>>,
+    dialogs: Vec<TrackedDialog>,
     // 行操作进行中的任务 id
     pub(crate) deleting: HashSet<String>,
     pub(crate) fetching: HashSet<String>,
@@ -222,6 +233,7 @@ impl OfflineView {
             _visibility: visibility,
             account: Account::Unknown,
             account_epoch: 0,
+            feature_visible: false,
             stale: false,
             gate: Gate::Loading,
             quota: None,
@@ -250,6 +262,7 @@ impl OfflineView {
             picking_torrent: false,
             creating: false,
             create_dialog: None,
+            dialogs: Vec::new(),
             deleting: HashSet::new(),
             fetching: HashSet::new(),
             tail_refreshing: HashSet::new(),
@@ -312,6 +325,60 @@ impl OfflineView {
         cx.notify();
     }
 
+    /// 宿主关闭入口时停止刷新、作废在途回写并关闭本页拥有的对话框。
+    pub fn set_feature_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.feature_visible == visible {
+            return;
+        }
+        self.feature_visible = visible;
+        if !visible {
+            self.reset_account_data();
+            self.sync_timers(cx);
+            let handle = self.window;
+            let view = cx.weak_entity();
+            cx.defer(move |cx| {
+                if let Err(error) = handle.update(cx, |_, window, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |view, cx| view.close_owned_dialog(window, cx));
+                    }
+                    window.remove_notification::<OfflineNavNotice>(cx);
+                }) {
+                    log::debug!("offline view window released: {error:#}");
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn track_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // GPUI 打开对话框时立刻聚焦其容器，句柄也覆盖对话框内的后续焦点。
+        let Some(focus) = window.focused(cx) else {
+            return;
+        };
+        self.dialogs
+            .retain(|dialog| dialog.focus.upgrade().is_some());
+        let subscription = cx.on_focus_in(&focus, window, |this, window, cx| {
+            this.close_owned_dialog(window, cx);
+        });
+        self.dialogs.push(TrackedDialog {
+            focus: focus.downgrade(),
+            epoch: self.account_epoch,
+            _subscription: subscription,
+        });
+    }
+
+    fn close_owned_dialog(&self, window: &mut Window, cx: &mut App) {
+        if self.dialogs.iter().any(|dialog| {
+            dialog.epoch != self.account_epoch
+                && dialog
+                    .focus
+                    .upgrade()
+                    .is_some_and(|focus| focus.contains_focused(window, cx))
+        }) {
+            window.close_dialog(cx);
+        }
+    }
+
     /// 偏好 → 布局；返回是否变化。
     fn apply_preferences(&mut self, preferences: &AgentPreferencesDto) -> bool {
         let layout = Layout::from_pref(
@@ -341,7 +408,16 @@ impl OfflineView {
             return false;
         }
         self.account = account;
-        // 旧账号的在途响应回写前会与它比较，对不上就丢弃。
+        self.reset_account_data();
+        if (self.host.page_active)(cx) {
+            self.start_refresh(Refresh::Full, cx);
+        }
+        self.sync_timers(cx);
+        true
+    }
+
+    fn reset_account_data(&mut self) {
+        // 作废切换账号或关闭入口前的在途响应。
         self.account_epoch += 1;
         self.quota = None;
         self.list.clear();
@@ -357,11 +433,7 @@ impl OfflineView {
             Account::SignedIn(_) | Account::Unknown => Gate::Loading,
             Account::SignedOut => Gate::SignedOut,
         };
-        if (self.host.page_active)(cx) {
-            self.start_refresh(Refresh::Full, cx);
-        }
-        self.sync_timers(cx);
-        true
+        self.picking_torrent = false;
     }
 
     /// 路由被激活（进入页面）。
@@ -404,7 +476,7 @@ impl OfflineView {
     }
 
     pub(crate) fn start_refresh(&mut self, kind: Refresh, cx: &mut Context<Self>) {
-        if !matches!(self.account, Account::SignedIn(_)) || self.refreshing || self.stale {
+        if !self.can_request() || !matches!(self.account, Account::SignedIn(_)) || self.refreshing {
             return;
         }
         self.refreshing = true;
@@ -525,7 +597,7 @@ impl OfflineView {
 
     /// 只重拉额度（新建 / 删除 / 任务结束后占用变化）。
     pub(crate) fn refresh_quota(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.account, Account::SignedIn(_)) || self.stale {
+        if !self.can_request() || !matches!(self.account, Account::SignedIn(_)) {
             return;
         }
         let epoch = self.account_epoch;
@@ -554,7 +626,7 @@ impl OfflineView {
     /// 第一页刷新不到的未结束任务（已翻出的后续页里的）：逐个拉详情补刷新，进度与阶段才不会停在
     /// 旧值。每个任务一次请求、互相并发；同一任务上一次还没回来就不重复发。
     fn refresh_tail(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
-        if self.stale {
+        if !self.can_request() {
             return;
         }
         let epoch = self.account_epoch;
@@ -614,7 +686,7 @@ impl OfflineView {
         let Some(cursor) = self.list.next_cursor.clone() else {
             return;
         };
-        if self.loading_more || self.stale {
+        if self.loading_more || !self.can_request() {
             return;
         }
         self.loading_more = true;
@@ -665,7 +737,7 @@ impl OfflineView {
     }
 
     fn poll_wanted(&self, cx: &App) -> bool {
-        !self.stale
+        self.can_request()
             && self.window_visible
             && self.gate == Gate::Ready
             && self.list.has_active()
@@ -776,11 +848,22 @@ impl OfflineView {
 
     // ───────────────────────── 提示 ─────────────────────────
 
+    pub(crate) fn can_request(&self) -> bool {
+        self.feature_visible && !self.stale
+    }
+
     /// 推一条提示；延后到当前更新结束，调用方可以在任何上下文里用。
     pub(crate) fn toast(&self, notification: Notification, cx: &mut Context<Self>) {
         let handle = self.window;
+        let view = cx.weak_entity();
         cx.defer(move |cx| {
             if let Err(error) = handle.update(cx, |_, window, cx| {
+                let visible = view
+                    .upgrade()
+                    .is_some_and(|view| view.read(cx).feature_visible);
+                if !visible {
+                    return;
+                }
                 window.push_notification(notification, cx);
             }) {
                 log::debug!("offline toast dropped, window released: {error:#}");

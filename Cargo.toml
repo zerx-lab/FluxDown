@@ -6,7 +6,7 @@
 [workspace]
 resolver = "3"
 members = ["native/*", "crates/*", "scripts/desktop-dev"]
-exclude = ["third_party/reqwest", "third_party/gpui-fast-windows"]
+exclude = ["third_party/*"]
 
 [workspace.package]
 edition = "2024"
@@ -57,9 +57,9 @@ wildcard_imports = "deny"
 # + BEP 52 v2 / 混合种子与 v2 磁力（#748）+ BEP 16 超级做种（#749）+ v1 / v2 / 混合种子生成（#750）+ I2P（#751）
 # + 会话析构不被在途入站连接拖住（#752）+ SSDP 从每张本机网卡各搜一次（VPN / TUN 占默认组播路由时仍能找到
 # 局域网路由器）。编号为 ikatson/rqbit 的上游 PR；fork 规则见 .omp/knowledge/engine.md uTP 条。
-librqbit = { git = "https://github.com/zerx-lab/rqbit", rev = "abcae61832c22e089a8ad5037843215f6422ae72" }
+librqbit = { git = "https://github.com/zerx-lab/rqbit", rev = "7910c1453bd6627553a0924337bfcdb19fc2922a" }
 # eD2K 端口映射直接复用同一 fork 的 PortMapper（UPnP IGD / NAT-PMP / PCP），rev 必须与上一行 librqbit 一致。
-librqbit-upnp = { git = "https://github.com/zerx-lab/rqbit", rev = "abcae61832c22e089a8ad5037843215f6422ae72" }
+librqbit-upnp = { git = "https://github.com/zerx-lab/rqbit", rev = "7910c1453bd6627553a0924337bfcdb19fc2922a" }
 # zerx-lab/librqbit-utp 分支 fluxdown/next = 上游 git main（crates.io 0.7.0 的分发循环遇 Windows UDP
 # WSAECONNRESET(10054) 即退出、整个会话 uTP 失效，上游 main 已修未发版）+ LEDBAT 拥塞控制（上游 PR
 # ikatson/librqbit-utp#5，`bt_utp_congestion`）。上游发版并合入 LEDBAT 后删除本条。
@@ -69,10 +69,15 @@ librqbit-utp = { git = "https://github.com/zerx-lab/librqbit-utp", rev = "f6d509
 librqbit-dualstack-sockets = { path = "third_party/librqbit-dualstack-sockets" }
 # TLS 1.2 CBC 的连接级兼容：保留 reqwest 的 DNS/代理/连接池，仅下载 client 显式开启。
 reqwest = { path = "third_party/reqwest" }
-# crates.io 原样 + third_party/patches/gpui-fast-windows/*.patch（浮动窗口单次抬升、拖出窗口交给 Shell
-# 原生文件拖拽）。副本不手改：先改副本再 `python3 scripts/vendor-patches.py refresh`，升级走
-# `sync gpui-fast-windows <版本>`；CI `check` 拦漂移。补丁被上游合入后删除对应文件，全部合入后删除本条。
+# GPUI 补丁基于上述锁定的发布版；每个副本由 scripts/vendor-patches.py 对照补丁序列校验。
+# 按页滚轮的输入单位与各控件的视口换算须同步升级（#1382）。
+# 上游跟踪：https://github.com/longbridge/gpui-fast/pull/248 和 https://github.com/longbridge/gpui-kit/pull/4476
+gpui-fast = { path = "third_party/gpui-fast" }
+gpui-base = { path = "third_party/gpui-base" }
+gpui-component = { path = "third_party/gpui-component" }
+gpui-shell = { path = "third_party/gpui-shell" }
 gpui-fast-windows = { path = "third_party/gpui-fast-windows" }
+gpui-fast-macos = { path = "third_party/gpui-fast-macos" }
 
 [profile.dev]
 codegen-units = 16

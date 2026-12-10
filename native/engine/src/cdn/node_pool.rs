@@ -61,6 +61,11 @@ const EWMA_ALPHA: f64 = 0.3;
 /// 64KB，其吞吐主要反映请求开销而非链路容量）。
 const MIN_SAMPLE_BYTES: u64 = 256 * 1024;
 
+/// 冷路径通过完成段直接初始化速率时的最小字节与最小时长：避免 256 KiB 小段把
+/// TCP/TLS/TTFB 建连耗时算进链路稳态带宽。
+const MIN_COLD_REPORT_BYTES: u64 = crate::path_scheduler::EXPLORE_MIN_PIECE as u64;
+const MIN_COLD_REPORT_SECS: u64 = 2;
+
 /// 连续失败踢除阈值。
 const KICK_STREAK: u32 = 3;
 
@@ -163,6 +168,8 @@ impl NodeSlot {
 pub struct LiveConn {
     pub lease_id: u64,
     pub node_id: usize,
+    /// 所属路径（缓存避免协调器热循环反复加锁查询）。
+    pub route: RoutePath,
     /// 租约服务的分段索引（coordinator 坐标）。
     pub seg_index: i32,
     /// 租约开始时该段的已下字节（段内相对）；在途传输量 = 当前 − 该值。
@@ -190,6 +197,10 @@ struct PoolInner {
     path_failures_noted: Vec<RoutePath>,
     /// 无 sink 的池挂了网卡链路时暂存的节点事件（coordinator 每窗转发）。
     deferred: Vec<EngineEvent>,
+    /// Auto 路径层经统计判定胜出的主路径；设为 `Some` 后新连接 100% 派给该路径。
+    preferred_route: Option<RoutePath>,
+    /// 备选代理路径遭遇 401/403/410 鉴权拒绝（疑似 IP 绑定/一次性会话），立即踢除并上报。
+    auth_rejected_routes: Vec<RoutePath>,
 }
 
 impl PoolInner {
@@ -359,6 +370,8 @@ impl NodePool {
                 path_failures: Vec::new(),
                 path_failures_noted: Vec::new(),
                 deferred: Vec::new(),
+                preferred_route: None,
+                auth_rejected_routes: Vec::new(),
             }),
         })
     }
@@ -637,7 +650,12 @@ impl NodePool {
                 Err(poisoned) => poisoned.into_inner(),
             };
             let (node_id, client) = loop {
-                let chosen = Self::pick(&inner.slots, req.allow_alternates, explore);
+                let chosen = Self::pick(
+                    &inner.slots,
+                    req.allow_alternates,
+                    explore,
+                    inner.preferred_route,
+                );
                 let slot = &mut inner.slots[chosen];
                 // 懒建 pinned client（SYS 与备选路径的 client 恒存在）。
                 if slot.client.is_none() {
@@ -682,11 +700,13 @@ impl NodePool {
                 break (chosen, client);
             };
             let lease_id = self.next_lease_id.fetch_add(1, Ordering::Relaxed);
+            let slot_route = inner.slots[node_id].route;
             inner.live.insert(
                 lease_id,
                 LiveConn {
                     lease_id,
                     node_id,
+                    route: slot_route,
                     seg_index: req.seg_index,
                     start_downloaded: req.start_downloaded,
                     started_at: Instant::now(),
@@ -844,7 +864,12 @@ impl NodePool {
     ///
     /// `allow_alternates = false` 时只在与 SYS 同路径的槽位（SYS + 钉定）内
     /// 选择。SYS 永不被踢、永不为冷，保证恒有解。
-    fn pick(slots: &[NodeSlot], allow_alternates: bool, explore: bool) -> usize {
+    fn pick(
+        slots: &[NodeSlot],
+        allow_alternates: bool,
+        explore: bool,
+        preferred_route: Option<RoutePath>,
+    ) -> usize {
         let start_route = slots.first().map_or(RoutePath::Direct, |s| s.route);
         let usable: Vec<usize> = (0..slots.len())
             .filter(|&i| {
@@ -858,10 +883,30 @@ impl NodePool {
         {
             return cold;
         }
-        let (links, shared): (Vec<usize>, Vec<usize>) = usable
+        let (links, mut shared): (Vec<usize>, Vec<usize>) = usable
             .into_iter()
             .filter(|&i| !slots[i].cold)
             .partition(|&i| slots[i].route.is_link());
+        if let Some(pref) = preferred_route
+            && (allow_alternates || pref == start_route)
+        {
+            let overall_best = shared
+                .iter()
+                .map(|&i| slots[i].score())
+                .filter(|v| *v > 0.0)
+                .max_by(f64::total_cmp);
+            let pref_best = shared
+                .iter()
+                .filter(|&&i| slots[i].route == pref)
+                .map(|&i| slots[i].score())
+                .filter(|v| *v > 0.0)
+                .max_by(f64::total_cmp);
+            if let (Some(pb), Some(ob)) = (pref_best, overall_best)
+                && crate::path_scheduler::is_competitive(pb, ob)
+            {
+                shared.retain(|&i| slots[i].route == pref);
+            }
+        }
         let primary_capacity: f64 = shared.iter().map(|&i| slots[i].capacity()).sum();
         let primary_outstanding: u32 = shared.iter().map(|&i| slots[i].outstanding).sum();
         let chosen = Self::pick_shared(slots, shared);
@@ -978,13 +1023,18 @@ impl NodePool {
             };
             let mut validator_kick: Option<RoutePath> = None;
             let mut path_failure: Option<RoutePath> = None;
+            let mut auth_kick: Option<RoutePath> = None;
             let Some(slot) = inner.slots.get_mut(lease.node_id) else {
                 return;
             };
             match outcome {
                 Ok(()) => {
                     slot.fail_streak = 0;
-                    if bytes >= MIN_SAMPLE_BYTES && !elapsed.is_zero() {
+                    let cold_ok = !slot.cold
+                        || bytes >= MIN_COLD_REPORT_BYTES
+                        || (bytes >= MIN_SAMPLE_BYTES
+                            && elapsed >= Duration::from_secs(MIN_COLD_REPORT_SECS));
+                    if bytes >= MIN_SAMPLE_BYTES && !elapsed.is_zero() && cold_ok {
                         let rate = bytes as f64 / elapsed.as_secs_f64();
                         if slot.measured_windows == 0 {
                             slot.ewma_bps = if slot.cold {
@@ -1017,8 +1067,16 @@ impl NodePool {
                     slot.fail_streak += 1;
                     let ip = slot.ip;
                     let immediate = super::is_validator_mismatch(e);
-                    let should_kick =
-                        lease.node_id != 0 && (immediate || slot.fail_streak >= KICK_STREAK);
+                    let auth_rejected = lease.node_id != 0
+                        && ip.is_none()
+                        && !slot.route.is_link()
+                        && matches!(
+                            e,
+                            DownloadError::Request(req)
+                                if matches!(req.status().map(|s| s.as_u16()), Some(401 | 403 | 410))
+                        );
+                    let should_kick = lease.node_id != 0
+                        && (immediate || auth_rejected || slot.fail_streak >= KICK_STREAK);
                     if let (Some(ip), Some(db)) = (ip, self.db.as_ref()) {
                         // 跨任务健康度按降权后的 score 落盘（下个任务先验排序靠后）。
                         super::health::record_ewma(&self.host, ip, slot.score(), db);
@@ -1047,6 +1105,9 @@ impl NodePool {
                         if immediate && matches!(slot.route, RoutePath::Proxy(_)) {
                             validator_kick = Some(slot.route);
                         }
+                        if auth_rejected {
+                            auth_kick = Some(slot.route);
+                        }
                         // 网卡链路连续失败（无路由/被上游拒绝）：后续任务暂不再
                         // 规划它。validator 不一致只说明该出口命中了不同 CDN
                         // edge，与链路可用性无关，不记忆。
@@ -1059,6 +1120,8 @@ impl NodePool {
                             lease.describe(),
                             if immediate {
                                 "validator 不一致".to_string()
+                            } else if auth_rejected {
+                                "鉴权拒绝".to_string()
                             } else {
                                 format!("连续失败 {streak}")
                             }
@@ -1077,8 +1140,33 @@ impl NodePool {
                     }
                 }
             }
+            // 若某路径被踢后已无存活槽位，立即解除主路径锁定。
+            if let Some(pref) = inner.preferred_route
+                && !inner.slots.iter().any(|s| !s.kicked && s.route == pref)
+            {
+                inner.preferred_route = None;
+            }
             if let Some(route) = validator_kick {
                 inner.validator_kicked.push(route);
+            }
+            if let Some(route) = auth_kick {
+                if !inner.auth_rejected_routes.contains(&route) {
+                    inner.auth_rejected_routes.push(route);
+                }
+                // 任一备选出口触发 401/403/410 鉴权拒绝：立即踢除本任务所有非起飞备选槽位，
+                // 防止同任务中其它备选代理继续试探触发源站吊销主连接。
+                let start_route = inner.slots.first().map_or(RoutePath::Direct, |s| s.route);
+                for (idx, s) in inner.slots.iter_mut().enumerate() {
+                    if idx != 0 && s.ip.is_none() && !s.route.is_link() && s.route != start_route {
+                        s.kicked = true;
+                    }
+                }
+                if inner
+                    .preferred_route
+                    .is_some_and(|pref| pref != start_route)
+                {
+                    inner.preferred_route = None;
+                }
             }
             if let Some(route) = path_failure {
                 inner.note_path_failure(route);
@@ -1155,6 +1243,30 @@ impl NodePool {
             slot.evidence = true;
             if let (Some(ip), Some(db)) = (slot.ip, self.db.as_ref()) {
                 super::health::record_ewma(&self.host, ip, slot.ewma_bps, db);
+            }
+        }
+        if let Some(pref) = inner.preferred_route {
+            let overall_best = inner
+                .slots
+                .iter()
+                .filter(|s| !s.kicked && s.evidence && !s.route.is_link())
+                .map(NodeSlot::score)
+                .filter(|v| *v > 0.0)
+                .max_by(f64::total_cmp);
+            let pref_best = inner
+                .slots
+                .iter()
+                .filter(|s| !s.kicked && s.route == pref)
+                .map(NodeSlot::score)
+                .filter(|v| *v > 0.0)
+                .max_by(f64::total_cmp);
+            let still_valid = match (pref_best, overall_best) {
+                (Some(pb), Some(ob)) => crate::path_scheduler::is_competitive(pb, ob),
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if !still_valid {
+                inner.preferred_route = None;
             }
         }
     }
@@ -1252,6 +1364,56 @@ impl NodePool {
         self.inner
             .lock()
             .map(|mut inner| std::mem::take(&mut inner.validator_kicked))
+            .unwrap_or_default()
+    }
+
+    /// 设置/清除 Auto 路径层胜出主路径。
+    pub fn set_preferred_route(&self, route: Option<RoutePath>) {
+        let mut inner = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.preferred_route = route.filter(|&r| {
+            inner
+                .slots
+                .iter()
+                .any(|s| !s.kicked && !s.cold && s.route == r)
+        });
+    }
+
+    /// 当前 Auto 路径层胜出主路径。
+    pub fn preferred_route(&self) -> Option<RoutePath> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.preferred_route)
+    }
+
+    /// 查询指定路径的存活实测单连接估计（抢占对比胜出路径用）。
+    pub fn measured_rate_of_route(&self, route: RoutePath) -> Option<f64> {
+        let inner = self.inner.lock().ok()?;
+        inner
+            .slots
+            .iter()
+            .filter(|s| !s.kicked && s.evidence && s.route == route)
+            .map(NodeSlot::score)
+            .filter(|v| *v > 0.0)
+            .max_by(f64::total_cmp)
+    }
+
+    /// 指定路径是否仍有存活槽位。
+    pub fn route_has_alive_slot(&self, route: RoutePath) -> bool {
+        self.inner
+            .lock()
+            .map(|inner| inner.slots.iter().any(|s| !s.kicked && s.route == route))
+            .unwrap_or(false)
+    }
+
+    /// 取走因 401/403/410 鉴权拒绝被踢除的代理路径（由 coordinator 记 `ExitPinned`）。
+    pub fn take_auth_rejections(&self) -> Vec<RoutePath> {
+        self.inner
+            .lock()
+            .map(|mut inner| std::mem::take(&mut inner.auth_rejected_routes))
             .unwrap_or_default()
     }
 
@@ -2070,5 +2232,52 @@ mod tests {
             vec!["NIC:en-kick-test".to_string()],
             "无 sink 池暂存踢除事件"
         );
+    }
+
+    #[test]
+    fn preferred_route_clears_when_degraded_or_stalled_in_observe() {
+        let client = reqwest::Client::new();
+        let pool = NodePool::single(client.clone());
+        pool.add_paths(
+            RoutePath::Direct,
+            Some(2_000_000.0),
+            vec![(MANUAL, client, Some(3_000_000.0))],
+        );
+        // Seed both routes with real evidence.
+        pool.observe_window(&[(0, 2_000_000.0), (1, 3_000_000.0)]);
+        pool.set_preferred_route(Some(MANUAL));
+        assert_eq!(pool.preferred_route(), Some(MANUAL));
+        assert_eq!(pool.lease().route(), MANUAL);
+
+        // Proxy stalls to 0 B/s: observe must release preferred_route so Direct can take leases.
+        for _ in 0..4 {
+            pool.observe_stalled(&[(1, 0.0)]);
+        }
+        assert_eq!(pool.preferred_route(), None);
+        assert_eq!(pool.lease().route(), RoutePath::Direct);
+    }
+
+    #[test]
+    fn cold_path_graduates_on_explore_min_piece_completion() {
+        let client = reqwest::Client::new();
+        let pool = NodePool::single(client.clone());
+        pool.add_paths(RoutePath::Direct, None, vec![(MANUAL, client, None)]);
+        pool.set_explore(true);
+        let lease = pool.lease_for(LeaseRequest {
+            seg_index: 0,
+            bytes: crate::path_scheduler::EXPLORE_MIN_PIECE,
+            start_downloaded: 0,
+            cancel: CancellationToken::new(),
+            allow_alternates: true,
+        });
+        assert_eq!(lease.route(), MANUAL);
+        pool.report(
+            &lease,
+            crate::path_scheduler::EXPLORE_MIN_PIECE as u64,
+            Duration::from_millis(200),
+            Ok(()),
+        );
+        assert!(pool.measured_rate_of_route(MANUAL).is_some());
+        assert!(!pool.has_idle_cold_path());
     }
 }

@@ -16,6 +16,7 @@ const nav = common[lang].nav;
 <Layout lang={lang} title={t.meta.title} description={t.meta.description}>
   <CommunityStyles />
   <PageHeader eyebrow={t.eyebrow} title={t.title} lede={t.lede}>
+    <a class="btn btn-primary" href={`${href("/assistant", lang)}?kind=feedback`}>{t.ai.openFullPageCta}</a>
     <a class="btn btn-ticks" href={href("/feature-vote", lang)}>{nav.featureVote}</a>
   </PageHeader>
 

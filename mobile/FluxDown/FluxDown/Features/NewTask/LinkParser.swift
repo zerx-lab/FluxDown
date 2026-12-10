@@ -236,7 +236,7 @@ nonisolated func hostOrNull(_ url: String) -> String? {
 
 // MARK: 预设
 
-nonisolated let threadPresets = [4, 8, 16, 32, 64]
+nonisolated let threadPresets = [1, 4, 8, 16, 32, 64]
 nonisolated let maxThreads = 256
 
 /// 预设 UA（key → UA）。版本基准与 GPUI 桌面端 / Web 一致。

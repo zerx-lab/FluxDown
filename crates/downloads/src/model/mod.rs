@@ -10,6 +10,7 @@ pub(crate) mod dispatch;
 pub(crate) mod file_conflict;
 pub(crate) mod file_hash;
 pub(crate) mod file_rescan;
+pub(crate) mod game_mode;
 pub(crate) mod group_tree;
 pub(crate) mod manifest;
 pub(crate) mod new_download;
@@ -382,6 +383,8 @@ pub(crate) struct DownloadTaskView {
     pub(crate) seed_upload_limit_bps: i64,
     /// 超级做种（`TaskDto::bt_super_seeding`）。
     pub(crate) bt_super_seeding: bool,
+    /// 浏览器捕获的非 GET HTTP 方法（如 `"POST"`；普通 GET 为空）。
+    pub(crate) request_method: String,
     /// 远程任务的目标设备 id（`CloudDevice::device_id`；本地任务为空）。
     pub(crate) to_device: String,
     /// 远程任务的云端原始状态（本地任务为 `None`）；`Canceled` / `Unknown` 无法用
@@ -433,6 +436,7 @@ impl DownloadTaskView {
         view.bt_download_limit_bps = task.bt_download_limit_bps;
         view.seed_upload_limit_bps = task.seed_upload_limit_bps;
         view.bt_super_seeding = task.bt_super_seeding;
+        view.request_method = task.request_method.clone();
         view
     }
 
@@ -542,6 +546,7 @@ impl DownloadTaskView {
             bt_download_limit_bps: 0,
             seed_upload_limit_bps: 0,
             bt_super_seeding: false,
+            request_method: String::new(),
             to_device: String::new(),
             remote_status: None,
         }

@@ -108,7 +108,7 @@ sourceHash: "6920c60427c6"
 |---|---|
 | `url`、`audioUrl`、变体的 `url` / `audioUrl` | scheme 只能是 `http`、`https`、`ftp`、`magnet`、`ed2k`（不区分大小写），长度不超过 8 KB。违规信息：`url scheme 不允许: <scheme>`、`url 超过 8KB`。空 `audioUrl` 允许（被忽略）。 |
 | 顶层 `url` | 非空时校验；`variants` 为空时也校验。只有 `variants` 有条目时才可以为 `""`。 |
-| `fileName`（也包括变体的 `fileName`、清单条目的 `name`） | 不能含 `/`、`\`、连续的 `..`（任意位置，所以 `a..b.mp4` 也会被拒）或控制字符。违规信息：`file_name 非法: …`。 |
+| `fileName`（也包括变体的 `fileName`、清单条目的 `name`） | 不能含 `/`、`\` 或控制字符，也不能整个名字只由 `.` 和空格组成（`.`、`..`、`...`）。名字中间的连续点可以保留（`a..b.mp4`）；0.6.12 及更早版本会拒绝任何位置的 `..`，要兼容这些版本请自行收掉连续的点。违规信息：`file_name 非法: …`。 |
 | `variants` | 至多 50 项（`variants 过多: N > 50`）。每个 `label` 非空且不超过 200 个字符；每个 `url` 合法。 |
 | `manifest` | 见[清单结果](#清单结果manifest)。 |
 
@@ -711,7 +711,7 @@ globalThis.resolve = async (ctx) => {
 | `插件输出非法: resolve 返回值非法: …` | 返回的对象无法读取（例如 `totalBytes` 不是整数）。 |
 | `插件输出非法: url scheme 不允许: <scheme>` | 链接不是以 `http` / `https` / `ftp` / `magnet` / `ed2k` 开头（空 `url` 会落到这里）。 |
 | `插件输出非法: url 超过 8KB` | 链接超过 8 KB。 |
-| `插件输出非法: file_name 非法: <name>` | `fileName` 含 `/`、`\`、`..` 或控制字符。 |
+| `插件输出非法: file_name 非法: <name>` | `fileName` 含 `/`、`\` 或控制字符，或整个名字是 `.` / `..`（0.6.12 及更早版本：任何位置含 `..`）。 |
 | `插件输出非法: variants 过多: N > 50` / `variant label 须非空且 ≤200 字符` | 变体限制。 |
 | `插件输出非法: manifest 与 url/variants/audioUrl 互斥` | `manifest` 与其他结果字段同时返回。 |
 | `插件输出非法: 二段解析（resolverItem 非空）不可返回 manifest：防递归裂变` | 第二段解析返回了清单。 |

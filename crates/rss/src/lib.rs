@@ -5,6 +5,7 @@ mod controller;
 mod editor;
 mod images;
 mod provider;
+mod source_view;
 mod sync;
 mod view;
 

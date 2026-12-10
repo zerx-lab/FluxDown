@@ -348,6 +348,7 @@ impl PropertiesForm {
         .iter()
         .all(|changed| !changed)
         {
+            window.close_dialog(cx);
             return;
         }
         if self.saving {
@@ -670,22 +671,30 @@ impl Render for PropertiesForm {
                 body = body.child(field_hint(self.scheduled_hint.clone(), cx));
             }
         }
-        body = body
-            .child(field_hint(self.warning.clone(), cx))
-            .when_some(self.error.clone(), |body, error| body.child(error));
+        body = body.child(field_hint(self.warning.clone(), cx));
         if self.saving {
             body = body.child(field_hint(self.saving_text.clone(), cx));
         }
+        let destructive = fluxdown_ui_theme::active_theme(cx)
+            .tokens()
+            .colors
+            .destructive;
         v_flex()
             .w_full()
             .min_h_0()
             .max_h(px(620.))
+            .gap_2()
             .child(
                 div()
                     .id("task-properties-scroll")
+                    .flex_1()
+                    .min_h_0()
                     .overflow_y_scrollbar()
                     .child(body),
             )
+            .when_some(self.error.clone(), |this, error| {
+                this.child(div().text_sm().text_color(destructive).child(error))
+            })
             .into_any_element()
     }
 }

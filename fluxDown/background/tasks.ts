@@ -2,11 +2,13 @@
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { t } from "@/utils/i18n";
+import { effectiveRemoteMode } from "@/utils/download-dispatch";
 import { nmhListTasks, nmhOpenFile, nmhRevealFile } from "@/utils/native-messaging";
 import type { TaskBrief } from "@/utils/native-messaging";
 import { loadSettings } from "@/utils/settings";
 import { logWarn } from "@/utils/error-log";
 import { peekAndroidPlatform } from "@/utils/platform";
+import { onCapabilities } from "./host";
 
 // ──────────────────────────────────────────────────────────────
 // 任务面板：完成通知轮询（chrome.alarms）
@@ -48,6 +50,37 @@ async function clearTaskPollAlarm(): Promise<void> {
   } catch {
     /* ignore */
   }
+}
+
+// 轮询因「桌面端没在运行」而暂停的标记；storage.session 不可用时（极旧浏览器）退化到 storage.local。
+const TASK_POLL_SUSPENDED_KEY = "fluxdownTaskPollSuspended";
+
+function pollSuspendedArea() {
+  return browser.storage.session ?? browser.storage.local;
+}
+
+/**
+ * 中继确认桌面端没在运行时暂停轮询：任务不会再有进展，而周期请求会让 NMH 中继进程一直驻留
+ * （桌面端未运行时中继要空闲 60 s 才自行退出，见 native/nmh 的 `QUIET_EXIT`），安装目录里
+ * 有进程在运行，Scoop 更新 / 替换便携版目录就会被拒绝。桌面端回来后由
+ * resumeTaskPollIfSuspended 续上。
+ */
+async function suspendTaskPoll(): Promise<void> {
+  await clearTaskPollAlarm();
+  try {
+    await pollSuspendedArea().set({ [TASK_POLL_SUSPENDED_KEY]: true });
+  } catch (e) {
+    logWarn("[FluxDown] suspendTaskPoll: failed to persist:", e);
+  }
+}
+
+/** 续上之前暂停的轮询；下一轮拿到任务列表后照常按有无活跃任务续期或清除。 */
+async function resumeTaskPollIfSuspended(): Promise<void> {
+  const area = pollSuspendedArea();
+  const stored = await area.get(TASK_POLL_SUSPENDED_KEY);
+  if (stored?.[TASK_POLL_SUSPENDED_KEY] !== true) return;
+  await area.remove(TASK_POLL_SUSPENDED_KEY);
+  await ensureTaskPollAlarm();
 }
 
 /** download/batchDownload 成功发送后调用：远程通道与 Android（Intent 投递，没有 NMH 任务列表）不参与本地完成通知。 */
@@ -235,11 +268,23 @@ export function installTaskListeners(): void {
     if (alarm.name !== TASK_POLL_ALARM_NAME) return;
     nmhListTasks()
       .then((result) => {
-        if (!result.success) return; // App 暂不可达，等下一轮
-        return processTasksPollResult(result.tasks);
+        if (result.success) return processTasksPollResult(result.tasks);
+        if (result.message === "app_not_running") return suspendTaskPoll();
+        return undefined; // 超时等其它失败：等下一轮
       })
       .catch((e) => {
         logWarn("[FluxDown] task poll alarm handler failed:", e);
+      });
+  });
+
+  // 桌面端重新连上：续上因它没在运行而暂停的轮询。远程 always 模式的 connected 指远程服务器，
+  // 与本机任务无关。
+  onCapabilities((caps) => {
+    if (!caps.connected) return;
+    effectiveRemoteMode()
+      .then((mode) => (mode === "always" ? undefined : resumeTaskPollIfSuspended()))
+      .catch((e) => {
+        logWarn("[FluxDown] task poll resume failed:", e);
       });
   });
 }

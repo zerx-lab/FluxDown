@@ -249,33 +249,47 @@ fn plan_auto_steps(
     forced: Option<RoutePath>,
     tried: &[RoutePath],
 ) -> Vec<EgressStep> {
-    let prior = |route: RoutePath| {
-        host.and_then(|h| crate::route_health::path_prior(h, route))
-            .map(|p| p.bps)
-    };
+    let prior = |route: RoutePath| host.and_then(|h| crate::route_health::path_prior(h, route));
     let blocked =
         |route: RoutePath| host.is_some_and(|h| crate::route_health::path_blocked(h, route));
     let mut paths = Vec::with_capacity(candidates.len() + 1);
+    let mut prior_weights = Vec::with_capacity(candidates.len() + 1);
+    let direct_p = prior(RoutePath::Direct);
     paths.push(PathCandidate {
         route: RoutePath::Direct,
         config: ProxyConfig::default(),
-        prior_bps: prior(RoutePath::Direct),
+        prior_bps: direct_p.map(|p| p.bps),
     });
+    prior_weights.push(direct_p.map_or(0.0, |p| p.weight));
     for candidate in candidates {
         let route = RoutePath::Proxy(candidate.source);
+        let p = prior(route);
         paths.push(PathCandidate {
             route,
             config: candidate.config.clone(),
-            prior_bps: prior(route),
+            prior_bps: p.map(|p| p.bps),
         });
+        prior_weights.push(p.map_or(0.0, |p| p.weight));
     }
     let blocked_flags: Vec<bool> = paths.iter().map(|p| blocked(p.route)).collect();
-    plan_auto_steps_with(paths, &blocked_flags, forced, tried)
+    plan_auto_steps_weighted(paths, &blocked_flags, &prior_weights, forced, tried)
 }
 
+#[cfg(test)]
 fn plan_auto_steps_with(
+    paths: Vec<PathCandidate>,
+    blocked: &[bool],
+    forced: Option<RoutePath>,
+    tried: &[RoutePath],
+) -> Vec<EgressStep> {
+    let default_weights = vec![1.0; paths.len()];
+    plan_auto_steps_weighted(paths, blocked, &default_weights, forced, tried)
+}
+
+fn plan_auto_steps_weighted(
     mut paths: Vec<PathCandidate>,
     blocked: &[bool],
+    prior_weights: &[f64],
     forced: Option<RoutePath>,
     tried: &[RoutePath],
 ) -> Vec<EgressStep> {
@@ -296,7 +310,8 @@ fn plan_auto_steps_with(
             _ => (0, route::DIRECT_FAILOVER),
         },
         None => {
-            let index = crate::download_manager::pick_auto_takeoff(&paths, blocked);
+            let index =
+                crate::download_manager::pick_auto_takeoff_weighted(&paths, blocked, prior_weights);
             let label = match paths.get(index).map(|p| p.route) {
                 Some(RoutePath::Proxy(source)) => route::with_source(route::PROXY_CACHED, source),
                 _ => route::DIRECT,

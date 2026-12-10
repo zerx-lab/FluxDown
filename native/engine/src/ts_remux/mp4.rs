@@ -1,9 +1,9 @@
 //! MP4 文件头（ftyp + moov + mdat 头）构建。
 //!
-//! mdat 内先放全部视频样本、再放全部音频样本，各占一个 chunk。这里只需要样本大小
-//! （解复用第一遍统计）与时间线（[`super::timing`]），样本字节由第二遍直接写到各自偏移，
-//! 不进内存。音轨的采样率、声道数与 AudioSpecificConfig 全部取自 ADTS 头，媒体时基
-//! 即采样率。时长 / 偏移超出 32 位盒字段时报错，不写出错误时长。
+//! mdat 内先放全部视频样本、再放全部音频样本，各占一个 chunk。这里只需要样本大小、
+//! 关键帧位置（解复用第一遍统计）与时间线（[`super::timing`]），样本字节由第二遍直接写到
+//! 各自偏移，不进内存。音轨的采样率、声道数与 AudioSpecificConfig 全部取自 ADTS 头，
+//! 媒体时基即采样率。时长 / 偏移超出 32 位盒字段时报错，不写出错误时长。
 //!
 //! 盒布局最初移植自 ts2mp4，许可：MIT License, Copyright (c) 2026 Seongchul Ahn
 //! （<https://github.com/aciddust/ts2mp4>）。
@@ -153,10 +153,11 @@ fn boxed(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
 }
 
 /// 构建 `ftyp + moov + mdat 头`。调用方保证文件总长不超过 `u32::MAX`
-/// （偏移与 mdat 长度按 32 位写入）。
+/// （偏移与 mdat 长度按 32 位写入）。`video_sync` 为可随机访问的视频样本编号（从 1 起，升序）。
 pub(super) fn build_header(
     meta: &StreamMeta,
     video_sizes: &[u32],
+    video_sync: &[u32],
     audio_sizes: &[u32],
 ) -> io::Result<(Vec<u8>, Mp4Summary)> {
     let plan = Plan::new(meta, video_sizes.len(), audio_sizes.len())?;
@@ -165,15 +166,15 @@ pub(super) fn build_header(
     let video_data_end =
         usize::try_from(video_total).map_err(|_| overflow("MP4 media exceeds address space"))?;
 
-    let probe = build_moov(&plan, meta, video_sizes, audio_sizes, 0, video_data_end)?;
-    let moov = build_moov(
-        &plan,
+    let media = Media {
         meta,
         video_sizes,
+        video_sync,
         audio_sizes,
-        probe.len(),
         video_data_end,
-    )?;
+    };
+    let probe = build_moov(&plan, &media, 0)?;
+    let moov = build_moov(&plan, &media, probe.len())?;
 
     let mdat_size = MDAT_HEADER_SIZE as u64 + video_total + audio_total;
     let mdat_size =
@@ -187,14 +188,18 @@ pub(super) fn build_header(
     Ok((header, plan.summary()))
 }
 
-fn build_moov(
-    plan: &Plan,
-    meta: &StreamMeta,
-    video_sizes: &[u32],
-    audio_sizes: &[u32],
-    moov_size: usize,
+/// 两遍 moov 构建（先量大小、再写真实偏移）共用的输入。
+struct Media<'a> {
+    meta: &'a StreamMeta,
+    video_sizes: &'a [u32],
+    video_sync: &'a [u32],
+    audio_sizes: &'a [u32],
+    /// 视频样本总字节数：音频 chunk 紧随其后。
     video_data_end: usize,
-) -> io::Result<Vec<u8>> {
+}
+
+fn build_moov(plan: &Plan, media: &Media<'_>, moov_size: usize) -> io::Result<Vec<u8>> {
+    let meta = media.meta;
     let base_offset = FTYP.len() + moov_size + MDAT_HEADER_SIZE;
     let duration = plan.audio_end().map_or(plan.video_end(), |audio_end| {
         audio_end.max(plan.video_end())
@@ -210,8 +215,9 @@ fn build_moov(
         volume: [0x00, 0x00],
         width: meta.width,
         height: meta.height,
+        sync: media.video_sync,
     };
-    moov.extend_from_slice(&video.build(build_video_stsd(meta), video_sizes, base_offset)?);
+    moov.extend_from_slice(&video.build(build_video_stsd(meta), media.video_sizes, base_offset)?);
     if let Some(audio) = &plan.audio {
         let track = Track {
             id: 2,
@@ -222,11 +228,12 @@ fn build_moov(
             volume: [0x01, 0x00],
             width: 0,
             height: 0,
+            sync: &[],
         };
         moov.extend_from_slice(&track.build(
             build_audio_stsd(audio.config),
-            audio_sizes,
-            base_offset + video_data_end,
+            media.audio_sizes,
+            base_offset + media.video_data_end,
         )?);
     }
     Ok(boxed(b"moov", &moov))
@@ -309,12 +316,14 @@ struct Track<'a> {
     volume: [u8; 2],
     width: u16,
     height: u16,
+    /// 可随机访问的样本编号（从 1 起，升序）；空 = 不写 `stss`（音频每帧都可独立解码）。
+    sync: &'a [u32],
 }
 
 impl Track<'_> {
     fn build(&self, stsd: Vec<u8>, sizes: &[u32], chunk_offset: usize) -> io::Result<Vec<u8>> {
         let mut stbl = stsd;
-        sample_tables(&mut stbl, self.timing, sizes, chunk_offset)?;
+        sample_tables(&mut stbl, self.timing, sizes, self.sync, chunk_offset)?;
 
         let mut minf = self.media_header.to_vec();
         minf.extend_from_slice(&DINF);
@@ -372,16 +381,29 @@ fn runs_box(kind: &[u8; 4], runs: &[(u32, u32)]) -> io::Result<Vec<u8>> {
     Ok(boxed(kind, &payload))
 }
 
-/// `stts` + `ctts`（有合成偏移时）+ `stsc`（全部样本一个 chunk）+ `stsz` + `stco`（单偏移）。
+/// `stts` + `stss`（只有部分样本是关键帧时）+ `ctts`（有合成偏移时）+ `stsc`（全部样本
+/// 一个 chunk）+ `stsz` + `stco`（单偏移）。
 fn sample_tables(
     out: &mut Vec<u8>,
     timing: &TrackTiming,
     sizes: &[u32],
+    sync: &[u32],
     chunk_offset: usize,
 ) -> io::Result<()> {
     let count = count_u32(sizes.len())?;
 
     out.extend_from_slice(&runs_box(b"stts", &Runs::from_values(&timing.durations).0)?);
+    // 没有 `stss` 表示每个样本都可随机访问：视频里只有部分帧是关键帧时必须写，否则播放器
+    // 拖动后会从 P / B 帧开始解码（花屏、卡住）。一个关键帧都没认出来时不写，退回缺省语义。
+    if !sync.is_empty() && sync.len() < sizes.len() {
+        let mut stss = Vec::with_capacity(8 + sync.len() * 4);
+        stss.extend_from_slice(&[0x00; 4]); // version + flags
+        stss.extend_from_slice(&count_u32(sync.len())?.to_be_bytes());
+        for &sample in sync {
+            stss.extend_from_slice(&sample.to_be_bytes());
+        }
+        out.extend_from_slice(&boxed(b"stss", &stss));
+    }
     if !timing.ctts.0.is_empty() {
         out.extend_from_slice(&runs_box(b"ctts", &timing.ctts.0)?);
     }

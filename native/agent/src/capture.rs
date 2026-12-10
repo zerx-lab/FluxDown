@@ -152,6 +152,8 @@ struct CaptureTransaction {
     category: Option<CategoryPlan>,
     /// Silent admission reserves a slot but does not offer the capture to the UI.
     silent_in_flight: bool,
+    /// Manual routing keeps its claim and queue slot, but is not offered again until refused.
+    routed_in_flight: bool,
     /// 按需分配；owned guard 跨 daemon 调用存活，避免重入或旧 resolve 重复建任务。
     group_creation: Option<Arc<Mutex<()>>>,
 }
@@ -159,6 +161,10 @@ struct CaptureTransaction {
 impl CaptureTransaction {
     fn is_visible(&self) -> bool {
         !self.silent_in_flight
+    }
+
+    fn is_offered(&self) -> bool {
+        self.is_visible() && !self.routed_in_flight
     }
 }
 
@@ -340,6 +346,17 @@ impl CaptureService {
             .into_iter()
             .flat_map(split_batch)
             .collect::<Vec<_>>();
+        if requests.is_empty() {
+            return Ok(json!({ "taskIds": [] }));
+        }
+        // Idle exit and automatic maintenance must either see the published confirmation
+        // or wait for admitted work. If they reserved idle first, nothing can be accepted.
+        let work = self.shell.hold_capture_work().ok_or_else(|| {
+            CaptureError::Daemon(
+                RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                    .with_reason(ErrorReason::DispatchNotDelivered),
+            )
+        })?;
         let (policy, route) = self.events.inspect(|snapshot| {
             let preferences = &snapshot.preferences.values;
             (
@@ -347,9 +364,6 @@ impl CaptureService {
                 crate::category_dir::category_route(preferences),
             )
         });
-        if requests.is_empty() {
-            return Ok(json!({ "taskIds": [] }));
-        }
         let rules = if origin == CaptureOrigin::Prompt {
             None
         } else {
@@ -372,22 +386,6 @@ impl CaptureService {
                 .iter()
                 .any(|suggestion| suggestion.target.is_some() || suggestion.error.is_some())
             {
-                // Acquire before admitting the batch. Once a receipt is returned, every
-                // hidden transaction must be allowed to finish before automatic maintenance.
-                let work = if policy.silent
-                    && suggestions
-                        .iter()
-                        .any(|suggestion| suggestion.error.is_none())
-                {
-                    Some(self.shell.hold_capture_work().ok_or_else(|| {
-                        CaptureError::Daemon(
-                            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
-                                .with_reason(ErrorReason::DispatchNotDelivered),
-                        )
-                    })?)
-                } else {
-                    None
-                };
                 let (ids, silent_ids) = self
                     .enqueue_routed(
                         requests,
@@ -396,7 +394,7 @@ impl CaptureService {
                         policy.silent,
                     )
                     .await?;
-                if let Some(work) = work {
+                if !silent_ids.is_empty() {
                     let service = Arc::clone(self);
                     let single = ids.len() == 1;
                     tokio::spawn(async move {
@@ -564,6 +562,19 @@ impl CaptureService {
         self.events.publish(event);
     }
 
+    /// 浏览器代管下载（POST / `blob:` / `data:`）使用的静默默认目录与分类路由，
+    /// 与外部静默捕获遵循同一套用户偏好（跟随上次保存位置 + `download.silent_auto_category`）。
+    pub(crate) fn silent_save_dir_and_category_route(&self) -> (String, Option<CategoryRouteDto>) {
+        self.events.inspect(|snapshot| {
+            let preferences = &snapshot.preferences.values;
+            let policy = ExternalPolicy::from_preferences(preferences);
+            let route =
+                crate::category_dir::category_route(preferences).filter(|_| policy.auto_category);
+            let save_dir = policy.remembered_save_dir.unwrap_or_default();
+            (save_dir, route)
+        })
+    }
+
     async fn enqueue(
         &self,
         requests: Vec<DownloadRequest>,
@@ -611,6 +622,7 @@ impl CaptureService {
                 request,
                 category,
                 silent_in_flight,
+                routed_in_flight: false,
                 group_creation: None,
             });
         }
@@ -649,7 +661,7 @@ impl CaptureService {
             .lock()
             .await
             .iter()
-            .filter(|transaction| transaction.is_visible())
+            .filter(|transaction| transaction.is_offered())
             .map(|transaction| transaction.public.clone())
             .collect()
     }
@@ -885,7 +897,7 @@ impl CaptureService {
         self.events.publish(AgentEvent::PendingCapturesChanged(
             pending
                 .iter()
-                .filter(|tx| tx.is_visible())
+                .filter(|tx| tx.is_offered())
                 .map(|tx| tx.public.clone())
                 .collect(),
         ));
@@ -1509,6 +1521,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn confirmation_admission_is_serialized_with_idle_shutdown() {
+        for (prefs, expected_routing_error) in [
+            (json!({}), None),
+            (
+                json!({
+                    "download.silent_download": true,
+                    "download.capture_device_rules": "zip=link:missing",
+                }),
+                Some("captureRoutingTargetUnavailable"),
+            ),
+        ] {
+            let capture = service(prefs);
+            let request: DownloadRequest =
+                serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
+            let idle = capture.shell.claim_capture_idle().expect("idle shell");
+            assert!(matches!(
+                capture.submit(request.clone(), CaptureOrigin::External).await,
+                Err(CaptureError::Daemon(data))
+                    if data.reason == Some(fluxdown_protocol::ErrorReason::DispatchNotDelivered)
+            ));
+            assert!(capture.list().await.is_empty());
+            drop(idle);
+
+            let pending = capture.pending.lock().await;
+            let mut submit = std::pin::pin!(capture.submit(request, CaptureOrigin::External));
+            assert!(futures_util::poll!(submit.as_mut()).is_pending());
+            assert!(capture.shell.claim_capture_idle().is_none());
+            drop(pending);
+
+            let receipt = submit.await.expect("confirmation admitted");
+            capture.events.inspect(|snapshot| {
+                let [row] = snapshot.pending_captures.as_slice() else {
+                    panic!("the acknowledged confirmation must be visible");
+                };
+                assert_eq!(
+                    receipt["transactionIds"][0].as_str(),
+                    Some(row.transaction_id.as_str())
+                );
+                assert_eq!(row.routing_error.as_deref(), expected_routing_error);
+            });
+        }
+    }
+
+    #[tokio::test]
     async fn nonmatching_rules_keep_the_existing_silent_local_path() {
         let capture = service(json!({
             "download.silent_download": true,
@@ -1866,6 +1922,7 @@ mod tests {
             request,
             category: None,
             silent_in_flight: false,
+            routed_in_flight: false,
             group_creation: None,
         });
         capture.publish_pending(&pending);
@@ -2535,6 +2592,42 @@ mod tests {
             for id in ids[..3].iter().chain(&ids[5..6]) {
                 assert!(matches!(capture.resolve(id, true, false, false, None).await, Err(CaptureError::NotFound)));
             }
+            // Simulate a UI losing its RPC reply while a manual route is still running.
+            let routed_id = ids[3].clone();
+            let manual = tokio::spawn({
+                let capture = Arc::clone(&capture);
+                let id = routed_id.clone();
+                async move { capture.resolve_routed(&id, "cloud:phone".to_owned(), None).await }
+            });
+            let (request, refusal) = cloud_calls.recv().await.expect("manual dispatch");
+            assert_eq!(request["url"], urls[3]);
+            assert!(!capture.shell.capture_work_idle());
+            assert!(
+                !capture.list().await.iter().any(|row| row.transaction_id == routed_id)
+            );
+            assert!(!capture.events.inspect(|snapshot| {
+                snapshot.pending_captures.iter().any(|row| row.transaction_id == routed_id)
+            }));
+            assert!(matches!(
+                capture.resolve(&routed_id, false, false, false, None).await,
+                Err(CaptureError::Busy)
+            ));
+            manual.abort();
+            assert!(manual.await.unwrap_err().is_cancelled());
+            refusal
+                .send((StatusCode::BAD_REQUEST, json!({"error": "still rejected"})))
+                .unwrap();
+            loop {
+                if matches!(
+                    &events.recv().await.unwrap().event,
+                    ServiceEvent::Agent(AgentEvent::PendingCapturesChanged(rows))
+                        if rows.iter().any(|row| row.transaction_id == routed_id)
+                )
+                {
+                    break;
+                }
+            }
+            assert!(capture.list().await.iter().any(|row| row.transaction_id == routed_id));
             assert!(capture.resolve(&ids[3], false, false, false, None).await.is_ok());
             assert!(capture.resolve(&ids[6], false, false, false, None).await.is_ok());
             assert_eq!(capture.statuses(&ids).await[&ids[6]], "rejected");

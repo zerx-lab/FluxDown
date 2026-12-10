@@ -807,6 +807,78 @@ pub struct PowerArmParams {
     pub low_speed: Option<PowerLowSpeedCondition>,
 }
 
+/// 游戏模式自动开关偏好键（设备本地，不进云同步）。
+pub const GAME_MODE_ENABLED_PREF: &str = "desktop.game_mode.enabled";
+/// 游戏模式 CPU 占用触发阈值偏好键（百分比 20..=95，默认 70）。
+pub const GAME_MODE_CPU_THRESHOLD_PREF: &str = "desktop.game_mode.cpu_threshold";
+/// 游戏模式内存占用触发阈值偏好键（0 = 关闭，或百分比 50..=95，默认 0）。
+pub const GAME_MODE_MEMORY_THRESHOLD_PREF: &str = "desktop.game_mode.memory_threshold";
+/// 游戏模式下载限速上限偏好键（B/s，默认 2 MiB/s）。
+pub const GAME_MODE_DOWNLOAD_LIMIT_PREF: &str = "desktop.game_mode.download_limit_bytes";
+/// 游戏模式上传限速上限偏好键（B/s，0 = 不额外限制，默认 256 KiB/s）。
+pub const GAME_MODE_UPLOAD_LIMIT_PREF: &str = "desktop.game_mode.upload_limit_bytes";
+
+pub const GAME_MODE_DEFAULT_CPU_THRESHOLD: u8 = 70;
+pub const GAME_MODE_MIN_CPU_THRESHOLD: u8 = 20;
+pub const GAME_MODE_MAX_CPU_THRESHOLD: u8 = 95;
+pub const GAME_MODE_MIN_MEMORY_THRESHOLD: u8 = 50;
+pub const GAME_MODE_MAX_MEMORY_THRESHOLD: u8 = 95;
+pub const GAME_MODE_DEFAULT_DOWNLOAD_LIMIT_BYTES: u64 = 2 * 1024 * 1024;
+pub const GAME_MODE_DEFAULT_UPLOAD_LIMIT_BYTES: u64 = 256 * 1024;
+
+/// 游戏模式当前触发原因。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum GameModeReason {
+    #[default]
+    Inactive,
+    Manual,
+    AutoCpu,
+    AutoMemory,
+}
+
+/// 游戏模式运行状态（agent 拥有状态机与系统负载采样）。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct GameModeStatusDto {
+    /// 当前宿主是否支持游戏模式（仅独立桌面宿主为 `true`，headless / 移动端为 `false`）。
+    #[serde(default)]
+    pub available: bool,
+    /// 游戏模式临时限速当前是否处于生效状态。
+    #[serde(default)]
+    pub active: bool,
+    /// 触发原因。
+    #[serde(default)]
+    pub reason: GameModeReason,
+    /// 手动覆盖状态：`Some(true)` 强制开启，`Some(false)` 暂停自动触发，`None` 跟随自动检测。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_override: Option<bool>,
+    /// 激活时向 daemon 下发的下载限速上限（B/s；未激活为 0）。
+    #[serde(default)]
+    pub effective_download_limit_bytes: u64,
+    /// 激活时向 daemon 下发的上传限速上限（B/s；0 = 不额外限制）。
+    #[serde(default)]
+    pub effective_upload_limit_bytes: u64,
+    /// 最近一次观测到的系统 CPU 总占用百分比（仅开启监测且活跃采样时有值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_cpu_percent: Option<u8>,
+    /// 最近一次观测到的系统内存占用百分比（仅开启监测且活跃采样时有值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_memory_percent: Option<u8>,
+}
+
+/// `agent.gameMode.setManual` 参数。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct GameModeSetManualParams {
+    /// `Some(true)` 强制开启，`Some(false)` 暂停自动触发，`None` 恢复自动检测。
+    #[serde(default)]
+    pub active: Option<bool>,
+}
+
 /// agent 配置同步状态投影。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

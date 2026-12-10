@@ -6,7 +6,7 @@
 //! 记住「本机任务 → 云端任务文件」的对应关系；地址过期或交付域名故障导致本机任务失败时，agent
 //! 自动换发新地址后续传，客户端不接触签名地址。
 //!
-//! 全部方法需要登录。未登录时 `quota` / `list` 不发云请求，返回 `signedIn: false`；其余方法
+//! `visibility` 免登录。未登录时 `quota` / `list` 不发云请求，返回 `signedIn: false`；其余方法
 //! 返回 `ErrorReason::SessionExpired`。
 
 use std::collections::BTreeMap;
@@ -14,6 +14,13 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ErrorReason;
+
+/// 云端配置的入口可见性。正式版与预览版共用 `release`。
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct OfflineVisibilityDto {
+    pub release: bool,
+    pub development: bool,
+}
 
 /// 离线任务的来源种类。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

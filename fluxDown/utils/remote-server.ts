@@ -28,7 +28,7 @@ export interface RemoteServerConfig {
   remoteUrl: string;
   /** 鉴权 token（server 端强制校验，恒非空） */
   remoteToken: string;
-  /** Explicit destinations must not forward credentials or request bodies on redirects. */
+  /** Do not follow redirects on credentialed admissions or verification requests. */
   rejectRedirects?: boolean;
 }
 

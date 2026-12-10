@@ -1,6 +1,6 @@
 //! RSS 订阅集合(`rss.sources`,设计 §2.5)。
 //!
-//! 共享:订阅的筛选 / 间隔 / 开关等;设备:`save_dir` / `queue_id` / `position`;凭据:`cookies` /
+//! 共享:订阅的顺序 / 筛选 / 间隔 / 开关等;设备:`save_dir` / `queue_id`;凭据:`cookies` /
 //! `proxy_url` / 非内置 provider 的 `provider_config`,以及判定为含凭据的 `url`(见
 //! [`url_may_carry_credentials`])。设备字段永不上云;凭据只在本机开启「同时同步凭据」时上云,
 //! 其他设备收到非空值即应用。
@@ -20,6 +20,7 @@ use super::{
     Outcome, WIRE_VERSION, credential, failed, has_value, host_of, is_unsupported,
     missing_credentials, observe_error, overlay, project, rpc_typed, set_needs, text, withhold,
 };
+use crate::state::{PersistedSyncEntry, SyncMemberRecord};
 
 pub(in crate::sync) struct Rss;
 
@@ -65,6 +66,38 @@ fn provider_of(map: &Map<String, Value>) -> &str {
     }
 }
 
+fn position(source: &Map<String, Value>) -> Option<i32> {
+    i32::try_from(source.get("position")?.as_u64()?).ok()
+}
+
+/// 旧客户端没有跟踪顺序。首次观察把本机值记入影子，避免把升级误当成用户重排。
+/// 只有最新云端记录已经应用且仍缺顺序时，才用本机值补齐云端记录。
+pub(super) fn reconcile_position(
+    record: &mut SyncMemberRecord,
+    cloud: Option<&PersistedSyncEntry>,
+    current: &Map<String, Value>,
+) -> Option<i32> {
+    let current_position = position(current)?;
+    let cloud_position = cloud
+        .and_then(|entry| entry.value.as_object())
+        .and_then(position);
+    if let Some(shadow) = record.shadow.as_object_mut()
+        && position(shadow).is_none()
+    {
+        shadow.insert("position".to_owned(), Value::from(current_position));
+        if cloud_position.is_some_and(|remote| remote != current_position) {
+            // 即使旧版已确认此版本，也还没有应用其中的顺序。
+            record.applied_version = 0;
+        }
+    }
+    (cloud_position.is_none() && cloud.is_some_and(|entry| entry.version == record.applied_version))
+        .then_some(current_position)
+}
+
+pub(super) fn creates_without_position(op: &Op) -> bool {
+    matches!(op, Op::Upsert { wire, existing: false, .. } if position(wire).is_none())
+}
+
 async fn list_sources(ctx: &Ctx<'_>) -> Result<Vec<Map<String, Value>>, CollectionError> {
     let sources: Vec<Value> = rpc_typed(ctx.daemon, method::DAEMON_RSS_LIST_SOURCES, None)
         .await
@@ -104,6 +137,9 @@ fn local_member(ctx: &Ctx<'_>, source: &Map<String, Value>) -> Option<LocalMembe
     let url_withheld =
         !share_credentials && url_may_carry_credentials(url) && !ctx.url_safe.contains(&key);
     let mut shared = project(source, SHARED);
+    if let Some(position) = position(source) {
+        shared.insert("position".to_owned(), Value::from(position));
+    }
     shared.insert("v".to_owned(), Value::from(WIRE_VERSION));
     let mut needs = BTreeSet::new();
     if url_withheld {
@@ -270,7 +306,11 @@ async fn update(ctx: &Ctx<'_>, id: &str, wire: &Map<String, Value>) -> Outcome {
             .filter(|(name, _)| *name != "url" && has_value(wire, name))
             .copied(),
     );
-    if !overlay(&mut local, &fields, wire) {
+    let order_changed = position(wire).filter(|remote| position(&local) != Some(*remote));
+    let fields_changed = overlay(&mut local, &fields, wire);
+    if let Some(position) = order_changed {
+        local.insert("syncedPosition".to_owned(), Value::from(position));
+    } else if !fields_changed {
         return Outcome::Applied { changed: false };
     }
     match ctx
@@ -306,6 +346,9 @@ async fn create(
         }
     }
     source.insert("sourceId".to_owned(), Value::from(id));
+    if let Some(position) = position(wire) {
+        source.insert("syncedPosition".to_owned(), Value::from(position));
+    }
     if text(&source, "url").is_empty() {
         return Outcome::Deferred;
     }
@@ -358,7 +401,7 @@ mod tests {
             "cookies": "sid=secret-cookie",
             "proxyUrl": "socks5://user:pass@proxy.example:1080",
             "providerId": "acme", "providerConfig": "{\"apiKey\":\"secret-key\"}",
-            "saveDir": "/downloads/private-dir"
+            "saveDir": "/downloads/private-dir", "position": 9
         })
     }
 
@@ -408,6 +451,7 @@ mod tests {
             json!(["cookies", "provider_config", "proxy_url", "url"])
         );
         assert_eq!(entry.value["name"], json!("Feed"));
+        assert_eq!(entry.value["position"], json!(9));
         let pushed = entry.value.to_string();
         for secret in [
             "token=",
@@ -497,6 +541,8 @@ mod tests {
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0]["name"], json!("Renamed"));
         assert_eq!(updated[0]["intervalMinutes"], json!(60));
+        assert_eq!(updated[0]["position"], json!(9));
+        assert!(updated[0].get("syncedPosition").is_none());
         assert_eq!(
             updated[0]["url"],
             json!("https://x.example/feed?token=abcdef0123456789")
@@ -506,6 +552,34 @@ mod tests {
             updated[0]["proxyUrl"],
             json!("socks5://user:pass@proxy.example:1080")
         );
+    }
+
+    #[tokio::test]
+    async fn rss_order_only_updates_the_explicit_sync_position() {
+        let daemon = ScriptedDaemon::default();
+        daemon
+            .sources
+            .lock()
+            .expect("sources lock")
+            .push(credentialed_source());
+        let url_safe = BTreeSet::new();
+        let ctx = ctx(&daemon, &url_safe);
+        for invalid in [json!(null), json!(-1), json!(1.5), json!(2147483648_u64)] {
+            let wire = Map::from_iter([("position".to_owned(), invalid)]);
+            assert_eq!(
+                update(&ctx, "s1", &wire).await,
+                Outcome::Applied { changed: false }
+            );
+        }
+        let wire = Map::from_iter([("position".to_owned(), json!(0))]);
+        assert_eq!(
+            update(&ctx, "s1", &wire).await,
+            Outcome::Applied { changed: true }
+        );
+        let updated = daemon.called(method::DAEMON_RSS_UPDATE_SOURCE);
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0]["syncedPosition"], json!(0));
+        assert_eq!(updated[0]["saveDir"], json!("/downloads/private-dir"));
     }
 
     fn sharing_ctx<'a>(daemon: &'a ScriptedDaemon, url_safe: &'a BTreeSet<String>) -> Ctx<'a> {

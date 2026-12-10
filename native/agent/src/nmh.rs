@@ -44,6 +44,10 @@ const SUPPORTED_ACTIONS: &[&str] = &[
     "page_scripts",
     "page_script_source",
     "plugin_invoke",
+    "browser_download_start",
+    "browser_download_progress",
+    "browser_download_complete",
+    "browser_download_fail",
 ];
 const MAX_CAPTURE_STATUS_IDS: usize = 256;
 
@@ -321,6 +325,22 @@ impl NmhService {
                 self.sniff_rule_withdraw(message.msg_id, message.payload)
                     .await
             }
+            "browser_download_start" => {
+                self.browser_download_start(message.msg_id, message.payload)
+                    .await
+            }
+            "browser_download_progress" => {
+                self.browser_download_progress(message.msg_id, message.payload)
+                    .await
+            }
+            "browser_download_complete" => {
+                self.browser_download_complete(message.msg_id, message.payload)
+                    .await
+            }
+            "browser_download_fail" => {
+                self.browser_download_fail(message.msg_id, message.payload)
+                    .await
+            }
             other => PipeResponse::error(message.msg_id, format!("unknown action: {other}")),
         }
     }
@@ -460,6 +480,133 @@ impl NmhService {
                     .announce_page_started(&result.created_task_ids, &result.resumed_task_ids);
                 PipeResponse::ok_data(msg_id, "ok", serde_json::json!({ "value": result.value }))
             }
+            Err(error) => PipeResponse::error(msg_id, error.message),
+        }
+    }
+    async fn browser_download_start(&self, msg_id: u64, payload: Value) -> PipeResponse {
+        let handoff_version = payload.get("handoffVersion").and_then(Value::as_u64);
+        let mut params = match serde_json::from_value::<
+            fluxdown_protocol::DaemonBrowserDownloadStartParams,
+        >(payload)
+        {
+            Ok(params) if !params.url.trim().is_empty() => params,
+            Ok(_) => return PipeResponse::error(msg_id, "missing url"),
+            Err(error) => return PipeResponse::error(msg_id, error.to_string()),
+        };
+        if requires_updated_extension_for_browser_handoff(&params.url, handoff_version) {
+            return PipeResponse::error(
+                msg_id,
+                "browser extension update required for blob/data handoff",
+            );
+        }
+        if params.save_dir.trim().is_empty() || params.category_route.is_none() {
+            let (default_dir, route) = self.capture.silent_save_dir_and_category_route();
+            if params.save_dir.trim().is_empty() {
+                params.save_dir = default_dir;
+            }
+            if params.category_route.is_none() {
+                params.category_route = route;
+            }
+        }
+        match self
+            .daemon
+            .call_detailed::<_, fluxdown_protocol::CreatedTask>(
+                fluxdown_protocol::method::DAEMON_TASK_BROWSER_START,
+                Some(params),
+            )
+            .await
+        {
+            Ok(created) => {
+                self.capture
+                    .announce_page_started(std::slice::from_ref(&created.task_id), &[]);
+                PipeResponse::ok_data(
+                    msg_id,
+                    "browser download started",
+                    serde_json::json!({ "taskId": created.task_id }),
+                )
+            }
+            Err(error) => PipeResponse::error(msg_id, error.message),
+        }
+    }
+
+    async fn browser_download_progress(&self, msg_id: u64, payload: Value) -> PipeResponse {
+        let params = match serde_json::from_value::<
+            fluxdown_protocol::DaemonBrowserDownloadProgressParams,
+        >(payload)
+        {
+            Ok(params) if !params.task_id.trim().is_empty() => params,
+            Ok(_) => return PipeResponse::error(msg_id, "missing taskId"),
+            Err(error) => return PipeResponse::error(msg_id, error.to_string()),
+        };
+        match self
+            .daemon
+            .call_detailed::<_, fluxdown_protocol::DaemonBrowserDownloadProgressResult>(
+                fluxdown_protocol::method::DAEMON_TASK_BROWSER_PROGRESS,
+                Some(params),
+            )
+            .await
+        {
+            Ok(result) => PipeResponse::ok_data(
+                msg_id,
+                "ok",
+                serde_json::json!({ "cancelled": result.cancelled }),
+            ),
+            Err(error) => PipeResponse::error(msg_id, error.message),
+        }
+    }
+
+    async fn browser_download_complete(&self, msg_id: u64, payload: Value) -> PipeResponse {
+        let params = match serde_json::from_value::<
+            fluxdown_protocol::DaemonBrowserDownloadCompleteParams,
+        >(payload)
+        {
+            Ok(params)
+                if !params.task_id.trim().is_empty() && !params.source_path.trim().is_empty() =>
+            {
+                params
+            }
+            Ok(_) => return PipeResponse::error(msg_id, "missing taskId or sourcePath"),
+            Err(error) => return PipeResponse::error(msg_id, error.to_string()),
+        };
+        match self
+            .daemon
+            .call_detailed::<_, fluxdown_protocol::TaskDto>(
+                fluxdown_protocol::method::DAEMON_TASK_BROWSER_COMPLETE,
+                Some(params),
+            )
+            .await
+        {
+            Ok(task) => PipeResponse::ok_data(
+                msg_id,
+                "browser download completed",
+                serde_json::json!({
+                    "taskId": task.task_id,
+                    "saveDir": task.save_dir,
+                    "fileName": task.file_name,
+                }),
+            ),
+            Err(error) => PipeResponse::error(msg_id, error.message),
+        }
+    }
+
+    async fn browser_download_fail(&self, msg_id: u64, payload: Value) -> PipeResponse {
+        let params = match serde_json::from_value::<
+            fluxdown_protocol::DaemonBrowserDownloadFailParams,
+        >(payload)
+        {
+            Ok(params) if !params.task_id.trim().is_empty() => params,
+            Ok(_) => return PipeResponse::error(msg_id, "missing taskId"),
+            Err(error) => return PipeResponse::error(msg_id, error.to_string()),
+        };
+        match self
+            .daemon
+            .call_detailed::<_, serde_json::Value>(
+                fluxdown_protocol::method::DAEMON_TASK_BROWSER_FAIL,
+                Some(params),
+            )
+            .await
+        {
+            Ok(_) => PipeResponse::ok(msg_id, "browser download failed"),
             Err(error) => PipeResponse::error(msg_id, error.message),
         }
     }
@@ -711,6 +858,20 @@ impl NmhService {
     }
 }
 
+/// 支持历史记录过滤（`isDownloadHistoryItem`）的新版浏览器代管协议版本。
+const MIN_BLOB_DATA_HANDOFF_VERSION: u64 = 2;
+
+/// `v0.6.11`/`v0.6.12` 的旧版浏览器扩展缺少下载历史过滤，Chromium 启动补发历史时会把
+/// 所有旧 `blob:`/`data:` 批量发来 `browser_download_start`。缺少 `handoffVersion >= 2`
+/// 的 `blob:`/`data:` 请求在 agent 侧拒绝，旧版扩展静默退回浏览器下载；`POST` 不受影响。
+fn requires_updated_extension_for_browser_handoff(url: &str, handoff_version: Option<u64>) -> bool {
+    let trimmed = url.trim();
+    let is_browser_only = trimmed.get(..5).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case("blob:") || prefix.eq_ignore_ascii_case("data:")
+    });
+    is_browser_only && handoff_version.is_none_or(|version| version < MIN_BLOB_DATA_HANDOFF_VERSION)
+}
+
 /// 嗅探规则分享的失败应答：`data.code` 是扩展可据此分支的稳定码，`data.issues` 原样带出云端检查报告。
 fn sniff_failure(
     msg_id: u64,
@@ -857,6 +1018,8 @@ fn select_task_briefs(
         .collect()
 }
 
+/// 一条中继连接：按序一问一答直到对端关闭。每个中继另持一条从不发请求的监视连接
+/// （`native/nmh` 靠它的 EOF 感知本进程退出），所以这里不能给空闲连接加超时。
 async fn handle_stream<S>(mut stream: S, service: NmhService) -> Result<(), std::io::Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1993,6 +2156,8 @@ pub mod registry {
                 lib.join("Thorium").join("NativeMessagingHosts"),
                 // Norton Neo (Chromium-based AI browser; user-reported, #623/#653).
                 lib.join("Neo").join("NativeMessagingHosts"),
+                // Helium 先读自己的目录再读 Chrome 的；只装 Helium 的机器没有 Chrome 目录（#1375）。
+                lib.join("net.imput.helium").join("NativeMessagingHosts"),
             ]
         }
 
@@ -2029,6 +2194,7 @@ pub mod registry {
                 "Mozilla" => "Firefox",
                 "Thorium" => "Thorium",
                 "Neo" => "Neo",
+                "net.imput.helium" => "Helium",
                 "" => "Unknown browser",
                 other => other,
             }
@@ -2067,6 +2233,8 @@ pub mod registry {
                 config.join("thorium").join("NativeMessagingHosts"),
                 // Norton Neo (Chromium-based AI browser; user-reported, #623/#653).
                 config.join("neo").join("NativeMessagingHosts"),
+                // Helium（#1321）：数据目录名来自其 Linux 品牌补丁。
+                config.join("net.imput.helium").join("NativeMessagingHosts"),
                 var_app
                     .join("com.google.Chrome")
                     .join("config")
@@ -2179,6 +2347,7 @@ pub mod registry {
                 "vivaldi" => "Vivaldi",
                 "thorium" => "Thorium",
                 "neo" => "Neo",
+                "net.imput.helium" => "Helium",
                 ".mozilla" => "Firefox",
                 ".librewolf" => "LibreWolf",
                 ".zen" => "Zen Browser",
@@ -2614,6 +2783,24 @@ pub mod registry {
                 }
             }
 
+            /// Helium 的清单目录以反向域名命名（macOS / Linux 相同），诊断里显示为浏览器名。
+            #[test]
+            fn helium_registers_in_its_own_folder() {
+                use super::{chromium_nmh_dirs, label_for_dir};
+                let dirs = chromium_nmh_dirs();
+                let helium = dirs
+                    .iter()
+                    .find(|dir| dir.ends_with("net.imput.helium/NativeMessagingHosts"));
+                assert!(
+                    helium.is_some(),
+                    "missing Helium in chromium_nmh_dirs: {dirs:?}"
+                );
+                assert_eq!(
+                    helium.map(|dir| label_for_dir(dir)).as_deref(),
+                    Some("Helium")
+                );
+            }
+
             #[test]
             fn select_preferred_manifest_dir_prioritizes_existing_then_installed_then_first() {
                 use super::{MANIFEST_FILENAME, select_preferred_manifest_dir};
@@ -2984,9 +3171,8 @@ mod tests {
 
     use super::{
         MAX_BATCH_ITEMS, NmhService, PipeMessage, SNIFF_REPLY_BUDGET, handle_stream, ping_stream,
-        select_task_briefs, socket_path_under,
+        requires_updated_extension_for_browser_handoff, select_task_briefs, socket_path_under,
     };
-
     /// 与 `native/nmh/src/main.rs` 的 `unix_socket_lives_in_a_private_per_user_ipc_dir`
     /// 使用同一组字面量：agent 与中继各自推导端点，必须算出同一路径。
     #[test]
@@ -3006,6 +3192,31 @@ mod tests {
             socket_path_under(std::path::Path::new(home)),
             std::path::PathBuf::from(expected)
         );
+    }
+
+    #[test]
+    fn blob_data_handoff_requires_handoff_version_2() {
+        assert!(requires_updated_extension_for_browser_handoff(
+            "blob:https://app.example/uuid-1",
+            None
+        ));
+        assert!(requires_updated_extension_for_browser_handoff(
+            "  DATA:text/csv;base64,YSxi",
+            Some(1)
+        ));
+        assert!(!requires_updated_extension_for_browser_handoff(
+            "blob:https://app.example/uuid-1",
+            Some(2)
+        ));
+        assert!(!requires_updated_extension_for_browser_handoff(
+            "data:application/pdf;base64,JVBERi0=",
+            Some(3)
+        ));
+        // POST form handoff uses normal http(s) URLs and is unaffected by history replay.
+        assert!(!requires_updated_extension_for_browser_handoff(
+            "https://service.example/export",
+            None
+        ));
     }
 
     #[test]

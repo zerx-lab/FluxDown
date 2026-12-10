@@ -11,14 +11,19 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::{LiveSegment, SegState};
-use crate::auto_proxy::{AutoProxyCtx, RoutePath, route};
+use crate::auto_proxy::{AutoProxyCtx, RoutePath, UrlReplaySafety, route};
 use crate::cdn::NodePool;
 use crate::db::Db;
 use crate::events::{EngineEvent, EventSink};
 use crate::logger::{log_error, log_info};
 use crate::model::CdnNodeInfo;
 use crate::multi_nic::{MultiNicInput, PreparedLinks};
-use crate::path_scheduler::{MIN_SAMPLE_WINDOWS, completion_secs, should_preempt, window_rate};
+use crate::path_scheduler::{
+    EXPLORE_MIN_REMAINING_SECS, MAX_PERF_SWITCHES, MIN_SAMPLE_WINDOWS, PREEMPT_SETUP_SECS,
+    SWITCH_COOLDOWN_SECS, SwitchVerdict, WARMUP_MAX_SECS, WARMUP_MIN_BYTES, WARMUP_MIN_SECS,
+    completion_secs, evaluate_switch, sample_quality_weight, should_preempt,
+    should_preempt_for_winner, window_rate,
+};
 
 /// 剩余字节低于此值不再探索冷路径——探索连接来不及进入稳态。
 const EXPLORE_MIN_REMAINING: i64 = 4 * 1024 * 1024;
@@ -31,6 +36,7 @@ const MIGRATION_QUIET_TICKS: u32 = 2;
 struct Track {
     seg_index: i32,
     node_id: usize,
+    route: RoutePath,
     /// 上个窗口边界时该段的已下字节。
     last_bytes: i64,
     /// 上个完整窗口边界；初值为租约开始时刻。
@@ -42,6 +48,12 @@ struct Track {
     /// 最近一个完整窗口的稳态速率（预热窗/限速窗为 `None`）。
     last_rate: Option<f64>,
     preempted: bool,
+    /// 收到首个响应体字节的时刻（用于剔除建连/TTFB 耗时）。
+    first_byte_at: Option<Instant>,
+    /// 预热阶段已接收字节数。
+    warmup_bytes: i64,
+    /// 是否已完成预热进入稳态测量。
+    warmed_up: bool,
 }
 
 /// 本窗口的守卫。
@@ -56,6 +68,8 @@ pub(super) struct TickGuards {
     pub remaining_total: i64,
     /// 不可抢占的段（开放式首段生命线）。
     pub protected_seg: Option<i32>,
+    /// 本窗口真实聚合吞吐（B/s，含预热中连接），供并发塌陷守卫与剩余时长判断使用。
+    pub window_throughput_bps: f64,
 }
 
 /// 本窗口的调度产出。
@@ -108,6 +122,15 @@ enum LinkState {
     Pending(tokio::task::JoinHandle<PreparedLinks>),
 }
 
+/// 切换后并发塌陷守卫：跳过交接静默窗后监控总吞吐是否跌破切换前基线。
+struct RampOverGuard {
+    baseline_bps: f64,
+    baseline_conns: u32,
+    previous_route: RoutePath,
+    settle_ticks: u32,
+    ticks_remaining: u32,
+}
+
 /// coordinator 侧多路径状态（每次 `run_coordinated_download` 一份）。
 pub(super) struct Multipath {
     tracks: HashMap<u64, Track>,
@@ -116,6 +139,22 @@ pub(super) struct Multipath {
     links: LinkState,
     /// 目标 host（链路规划完成后填入；补齐无 sink 池暂存事件的归属）。
     link_host: String,
+    /// 当前 Auto 活跃主路径（默认起飞路径，切换后更新）。
+    active_route: Option<RoutePath>,
+    /// 同窗配对对数速率比 `ln(alt_bps / active_bps)`。
+    paired_ratios: HashMap<RoutePath, Vec<f64>>,
+    /// 各路径在稳态阶段累计接收字节数。
+    route_steady_bytes: HashMap<RoutePath, i64>,
+    /// 各路径累计稳态采样窗口数。
+    route_steady_windows: HashMap<RoutePath, u32>,
+    /// 上次主动性能切换时刻（冷却防震荡）。
+    last_switch_at: Option<Instant>,
+    /// 本任务主动性能切换次数。
+    switch_count: u32,
+    /// 切换后总吞吐守卫（防代理总带宽饱和塌陷）。
+    ramp_guard: Option<RampOverGuard>,
+    /// 是否已至少执行过一次 `on_tick`（用于区分 coordinator 路径与直接调用 `record_priors`）。
+    observed_ticks: bool,
 }
 
 impl Drop for Multipath {
@@ -141,26 +180,29 @@ impl Multipath {
     ) -> Self {
         let labeler = ctx.map(|ctx| {
             let mut alternates = Vec::with_capacity(ctx.alternates.len());
-            for alt in &ctx.alternates {
-                match crate::downloader::build_client_with_tls_policy(
-                    &alt.config,
-                    &ctx.user_agent,
-                    false,
-                ) {
-                    Ok(client) => alternates.push((alt.route, client, alt.prior_bps)),
-                    Err(e) => log_error!(
-                        "[multipath] task {} {:?} 路径 client 构建失败，跳过: {e}",
-                        task_id,
-                        alt.route
-                    ),
+            if ctx.replay_safety != UrlReplaySafety::SingleShot {
+                for alt in &ctx.alternates {
+                    match crate::downloader::build_client_with_tls_policy(
+                        &alt.config,
+                        &ctx.user_agent,
+                        false,
+                    ) {
+                        Ok(client) => alternates.push((alt.route, client, alt.prior_bps)),
+                        Err(e) => log_error!(
+                            "[multipath] task {} {:?} 路径 client 构建失败，跳过: {e}",
+                            task_id,
+                            alt.route
+                        ),
+                    }
                 }
             }
             log_info!(
-                "[multipath] task {} host {} 起飞 {:?}（先验 {:?}），备选路径 {:?}",
+                "[multipath] task {} host {} 起飞 {:?}（先验 {:?}，safety {:?}），备选路径 {:?}",
                 task_id,
                 ctx.host,
                 ctx.start_route,
                 ctx.start_prior_bps,
+                ctx.replay_safety,
                 alternates
                     .iter()
                     .map(|(route, _, prior)| (*route, *prior))
@@ -173,7 +215,10 @@ impl Multipath {
                 pinned: false,
             }
         });
-        let links = match multi_nic {
+        let single_shot = labeler
+            .as_ref()
+            .is_some_and(|l| l.ctx.replay_safety == UrlReplaySafety::SingleShot);
+        let links = match multi_nic.filter(|_| !single_shot) {
             Some(input) => {
                 let url = url.to_string();
                 LinkState::Pending(tokio::spawn(async move {
@@ -182,12 +227,21 @@ impl Multipath {
             }
             None => LinkState::Idle,
         };
+        let active_route = labeler.as_ref().map(|l| l.ctx.start_route);
         Self {
             tracks: HashMap::new(),
             labeler,
             quiet_ticks: 0,
             links,
             link_host: String::new(),
+            active_route,
+            paired_ratios: HashMap::new(),
+            route_steady_bytes: HashMap::new(),
+            route_steady_windows: HashMap::new(),
+            last_switch_at: None,
+            switch_count: 0,
+            ramp_guard: None,
+            observed_ticks: false,
         }
     }
 
@@ -288,7 +342,13 @@ impl Multipath {
         for seg in segments.values_mut() {
             seg.rate_bps = None;
         }
+        let auto_precision = self.labeler.is_some();
+        let single_shot = self
+            .labeler
+            .as_ref()
+            .is_some_and(|l| l.ctx.replay_safety == UrlReplaySafety::SingleShot);
         let mut next_tracks: HashMap<u64, Track> = HashMap::with_capacity(live.len());
+        let mut route_window_rates: HashMap<RoutePath, Vec<f64>> = HashMap::new();
         for conn in &live {
             let Some(seg) = segments.get_mut(&conn.seg_index) else {
                 continue;
@@ -297,16 +357,20 @@ impl Multipath {
             let mut track = self.tracks.remove(&conn.lease_id).unwrap_or(Track {
                 seg_index: conn.seg_index,
                 node_id: conn.node_id,
+                route: conn.route,
                 last_bytes: conn.start_downloaded,
                 last_at: conn.started_at,
                 last_delta: None,
                 windows: 0,
                 last_rate: None,
                 preempted: false,
+                first_byte_at: None,
+                warmup_bytes: 0,
+                warmed_up: false,
             });
-            // 租约出生时已有准确的字节/时刻基线，不再白等一个 ramp 窗口。
-            // 很晚才出生的连接仍须积满完整预热窗；不能把不足一窗的零增量
-            // 当停滞，也不能把预热字节混入下一个稳态样本。
+            if track.first_byte_at.is_none() && current > conn.start_downloaded {
+                track.first_byte_at = Some(now);
+            }
             let elapsed = now.saturating_duration_since(track.last_at);
             if elapsed.as_millis() >= super::RAMP_MIN_EVAL_WINDOW_MS {
                 let delta = (current - track.last_bytes).max(0);
@@ -314,8 +378,36 @@ impl Multipath {
                 track.last_at = now;
                 track.last_delta = Some(delta);
                 track.windows = track.windows.saturating_add(1);
-                track.last_rate = (guards.sampling && track.windows >= MIN_SAMPLE_WINDOWS)
-                    .then(|| window_rate(delta, elapsed));
+                let ready = if auto_precision {
+                    if !track.warmed_up {
+                        track.warmup_bytes = track.warmup_bytes.saturating_add(delta);
+                        if let Some(first_at) = track.first_byte_at {
+                            let since_first = now.saturating_duration_since(first_at).as_secs_f64();
+                            if (since_first >= WARMUP_MIN_SECS
+                                && track.warmup_bytes >= WARMUP_MIN_BYTES)
+                                || since_first >= WARMUP_MAX_SECS
+                            {
+                                track.warmed_up = true;
+                            }
+                        }
+                        // 若本窗已完成预热且已跨过首个预热窗，直接产出本窗稳态样本。
+                        track.warmed_up && track.windows >= MIN_SAMPLE_WINDOWS
+                    } else {
+                        true
+                    }
+                } else {
+                    track.windows >= MIN_SAMPLE_WINDOWS
+                };
+                track.last_rate = (guards.sampling && ready).then(|| window_rate(delta, elapsed));
+                if auto_precision && let Some(rate) = track.last_rate {
+                    if delta > 0 {
+                        *self.route_steady_bytes.entry(track.route).or_insert(0) += delta;
+                    }
+                    route_window_rates
+                        .entry(track.route)
+                        .or_default()
+                        .push(rate);
+                }
             } else {
                 track.last_delta = None;
                 track.last_rate = None;
@@ -330,9 +422,40 @@ impl Multipath {
             next_tracks.insert(conn.lease_id, track);
         }
         self.tracks = next_tracks;
+        self.observed_ticks = true;
         nodes.observe_window(&samples);
 
-        let explore = guards.may_reroute && guards.remaining_total >= EXPLORE_MIN_REMAINING;
+        let mut medians: HashMap<RoutePath, f64> = HashMap::new();
+        if auto_precision && guards.sampling {
+            for (&route, vals) in route_window_rates.iter_mut() {
+                if let Some(m) = crate::path_scheduler::median(vals)
+                    && m > 0.0
+                {
+                    medians.insert(route, m);
+                    *self.route_steady_windows.entry(route).or_insert(0) += 1;
+                }
+            }
+        }
+
+        if auto_precision && !single_shot && guards.sampling && guards.may_reroute {
+            self.evaluate_auto_switch(
+                nodes,
+                &medians,
+                guards.window_throughput_bps,
+                guards.remaining_total,
+                u32::try_from(live.len()).unwrap_or(u32::MAX),
+                now,
+                task_id,
+            );
+        }
+
+        let enough_remaining_time = guards.window_throughput_bps <= 0.0
+            || completion_secs(guards.remaining_total, guards.window_throughput_bps)
+                >= EXPLORE_MIN_REMAINING_SECS;
+        let explore = !single_shot
+            && guards.may_reroute
+            && guards.remaining_total >= EXPLORE_MIN_REMAINING
+            && enough_remaining_time;
         nodes.set_explore(explore);
 
         let preempted = if guards.may_reroute && nodes.is_multipath() {
@@ -349,6 +472,134 @@ impl Multipath {
         }
     }
 
+    /// Auto 路径层 20% 统计显著切换 + 并发塌陷守卫。
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_auto_switch(
+        &mut self,
+        nodes: &NodePool,
+        medians: &HashMap<RoutePath, f64>,
+        window_throughput_bps: f64,
+        remaining_total: i64,
+        active_conns: u32,
+        now: Instant,
+        task_id: &str,
+    ) {
+        if let Some(active) = self.active_route
+            && !nodes.route_has_alive_slot(active)
+        {
+            self.active_route = self.labeler.as_ref().map(|l| l.ctx.start_route);
+            self.paired_ratios.clear();
+            self.ramp_guard = None;
+        }
+        if let Some(guard) = self.ramp_guard.as_mut() {
+            if guard.settle_ticks > 0 {
+                guard.settle_ticks -= 1;
+            } else if window_throughput_bps.is_finite() {
+                let conn_scale =
+                    if active_conns >= guard.baseline_conns || window_throughput_bps == 0.0 {
+                        1.0
+                    } else {
+                        f64::from(active_conns) / f64::from(guard.baseline_conns.max(1))
+                    };
+                let floor = guard.baseline_bps * conn_scale * 0.85;
+                if window_throughput_bps < floor {
+                    let prev = guard.previous_route;
+                    log_info!(
+                        "[multipath] task {} 切换后总吞吐塌陷 ({:.0} < {:.0} B/s)，取消主路径锁定并回退 {:?}",
+                        task_id,
+                        window_throughput_bps,
+                        floor,
+                        prev
+                    );
+                    if nodes.route_has_alive_slot(prev) {
+                        nodes.set_preferred_route(Some(prev));
+                    } else {
+                        nodes.set_preferred_route(None);
+                    }
+                    self.active_route = Some(prev);
+                    self.paired_ratios.clear();
+                    self.ramp_guard = None;
+                } else if guard.ticks_remaining <= 1 {
+                    self.ramp_guard = None;
+                } else {
+                    guard.ticks_remaining -= 1;
+                }
+            } else if guard.ticks_remaining <= 1 {
+                self.ramp_guard = None;
+            } else {
+                guard.ticks_remaining -= 1;
+            }
+        }
+        let Some(active) = self.active_route else {
+            return;
+        };
+        let Some(&cur_bps) = medians.get(&active).filter(|&&v| v > 0.0) else {
+            return;
+        };
+        let in_cooldown = self.last_switch_at.is_some_and(|at| {
+            now.saturating_duration_since(at).as_secs_f64() < SWITCH_COOLDOWN_SECS
+        });
+        if self.switch_count >= MAX_PERF_SWITCHES || in_cooldown {
+            return;
+        }
+        // 确定性排序：按备选速率降序，同分按路径固定序，避免 HashMap 随机顺序选出次优代理。
+        let mut alts: Vec<(RoutePath, f64)> = medians
+            .iter()
+            .filter(|&(&alt, &bps)| alt != active && !alt.is_link() && bps > 0.0)
+            .map(|(&alt, &bps)| (alt, bps))
+            .collect();
+        alts.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| route_order_key(a.0).cmp(&route_order_key(b.0)))
+        });
+        for (alt, alt_bps) in alts {
+            let log_ratio = (alt_bps / cur_bps).ln();
+            let series = self.paired_ratios.entry(alt).or_default();
+            series.push(log_ratio);
+            let max_len = crate::path_scheduler::MEASURE_MAX_WINDOWS as usize;
+            if series.len() > max_len {
+                let excess = series.len() - max_len;
+                series.drain(..excess);
+            }
+            let alt_bytes = self.route_steady_bytes.get(&alt).copied().unwrap_or(0);
+            if evaluate_switch(
+                series,
+                alt_bytes,
+                cur_bps,
+                alt_bps,
+                remaining_total,
+                active_conns,
+                PREEMPT_SETUP_SECS,
+            ) == SwitchVerdict::Switch
+            {
+                log_info!(
+                    "[multipath] task {} 路径 {:?} 以 ≥20% 显著优势胜出 ({:.0} vs {:.0} B/s, 样本={}窗/{}B)，切换主路径",
+                    task_id,
+                    alt,
+                    alt_bps,
+                    cur_bps,
+                    series.len(),
+                    alt_bytes
+                );
+                nodes.set_preferred_route(Some(alt));
+                self.active_route = Some(alt);
+                self.last_switch_at = Some(now);
+                self.switch_count += 1;
+                self.paired_ratios.clear();
+                if window_throughput_bps > 0.0 {
+                    self.ramp_guard = Some(RampOverGuard {
+                        baseline_bps: window_throughput_bps,
+                        baseline_conns: active_conns.max(1),
+                        previous_route: active,
+                        settle_ticks: MIGRATION_QUIET_TICKS,
+                        ticks_remaining: 3,
+                    });
+                }
+                break;
+            }
+        }
+    }
+
     /// 完成时间抢占：按预计完成时间从晚到早，至多 `max(1, 在途/4)` 条。
     fn preempt_stragglers(
         &mut self,
@@ -361,6 +612,26 @@ impl Multipath {
         let Some(best) = nodes.best_measured_rate() else {
             return 0;
         };
+        let mut preferred = nodes.preferred_route();
+        let mut winner_bps = preferred.and_then(|pref| nodes.measured_rate_of_route(pref));
+        if let Some(pref) = preferred {
+            let pref_stalled = self.tracks.values().any(|t| {
+                t.route == pref
+                    && !t.preempted
+                    && guards.sampling
+                    && t.windows >= 1
+                    && t.last_delta == Some(0)
+            });
+            let pref_degraded =
+                winner_bps.is_none_or(|wbps| !crate::path_scheduler::is_competitive(wbps, best));
+            if pref_stalled || pref_degraded {
+                nodes.set_preferred_route(None);
+                self.active_route = None;
+                self.paired_ratios.clear();
+                preferred = None;
+                winner_bps = None;
+            }
+        }
         let mut candidates: Vec<(f64, u64, i32, i64, f64, usize)> = Vec::new();
         for (&lease_id, track) in &self.tracks {
             if track.preempted || guards.protected_seg == Some(track.seg_index) {
@@ -379,7 +650,16 @@ impl Multipath {
                 None => continue,
             };
             let remaining = seg.remaining();
-            if should_preempt(remaining, rate, best) {
+            let non_winner =
+                preferred.is_some_and(|pref| track.route != pref && !track.route.is_link());
+            let preempt = match (preferred, non_winner, winner_bps) {
+                (Some(_), true, Some(wbps)) if wbps > rate => {
+                    should_preempt_for_winner(remaining, rate, wbps)
+                }
+                (Some(_), false, Some(wbps)) => should_preempt(remaining, rate, wbps),
+                _ => should_preempt(remaining, rate, best),
+            };
+            if preempt {
                 candidates.push((
                     completion_secs(remaining, rate),
                     lease_id,
@@ -484,6 +764,15 @@ impl Multipath {
             crate::route_health::record_no_switch(&labeler.ctx.host, db);
             labeler.pinned = true;
         }
+        for rejected in nodes.take_auth_rejections() {
+            log_info!(
+                "[multipath] task {} host {} {:?} 路径鉴权被拒(401/403/410)，记录 ExitPinned 保护主连接",
+                task_id,
+                labeler.ctx.host,
+                rejected
+            );
+            crate::route_health::record_exit_pinned(&labeler.ctx.host, db);
+        }
         record_path_failures(&labeler.ctx.host, nodes, db, Some(task_id));
         let in_flight = in_flight(nodes, segments);
         let label = labeler.desired(&nodes.route_bytes(&in_flight), nodes.alternates_explored());
@@ -509,8 +798,36 @@ impl Multipath {
         };
         record_path_failures(&labeler.ctx.host, nodes, db, None);
         for (route, bps) in nodes.path_estimates() {
-            crate::route_health::record_path_rate(&labeler.ctx.host, route, bps, db);
+            let steady_bytes = self.route_steady_bytes.get(&route).copied().unwrap_or(0);
+            let steady_windows = self.route_steady_windows.get(&route).copied().unwrap_or(0);
+            let weight = if steady_windows > 0 {
+                sample_quality_weight(steady_bytes, steady_windows)
+            } else if self.observed_ticks {
+                0.0
+            } else {
+                // 未经 coordinator 窗口跟踪的直接调用保持兼容。
+                1.0
+            };
+            if weight > 0.0 {
+                crate::route_health::record_path_rate_weighted(
+                    &labeler.ctx.host,
+                    route,
+                    bps,
+                    weight,
+                    db,
+                );
+            }
         }
+    }
+}
+
+/// 路径排序的确定性键（同分按 Direct → Manual → System → Link）。
+fn route_order_key(route: RoutePath) -> (u8, u32) {
+    match route {
+        RoutePath::Direct => (0, 0),
+        RoutePath::Proxy(crate::auto_proxy::CandidateSource::ManualFields) => (1, 0),
+        RoutePath::Proxy(crate::auto_proxy::CandidateSource::System) => (2, 0),
+        RoutePath::Link(idx) => (3, idx),
     }
 }
 
@@ -565,6 +882,7 @@ mod tests {
                 start_prior_bps: None,
                 start_label,
                 alternates: Vec::new(),
+                replay_safety: UrlReplaySafety::Guarded,
             }),
             published: start_label,
             pinned: false,
@@ -677,6 +995,7 @@ mod tests {
             may_reroute: true,
             remaining_total: i64::MAX,
             protected_seg: None,
+            window_throughput_bps: 0.0,
         };
         let mut mp = Multipath::new(None, None, "https://example.com/f", &pool, "t");
         let started = pool
@@ -765,6 +1084,7 @@ mod tests {
             may_reroute: true,
             remaining_total: i64::MAX,
             protected_seg: None,
+            window_throughput_bps: 0.0,
         }
     }
 
@@ -970,6 +1290,7 @@ mod tests {
             may_reroute: true,
             remaining_total: i64::MAX,
             protected_seg: None,
+            window_throughput_bps: 0.0,
         };
         let window = Duration::from_secs(2);
         let mut mp = Multipath::new(None, None, "https://example.com/f", &pool, "t");

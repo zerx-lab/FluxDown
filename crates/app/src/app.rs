@@ -90,8 +90,8 @@ pub(crate) struct Desktop {
     /// 云端开放了 AI 助手入口（`AgentSnapshot.assistant.visible`）：为 false 时状态栏按钮、命令面板
     /// 与设置页的助手开关一律隐藏。变化只经 [`crate::activity::set_assistant_visible`] 写入。
     pub assistant_visible: bool,
-    /// 已连接的 agent 在 hello 里通告了离线下载能力（`agent.offline`）：为 false 时活动栏入口、路由与命令面板
-    /// 一律隐藏。变化只经 [`crate::activity::set_offline_supported`] 写入。
+    /// 当前 agent 支持离线下载且云端对本构建开放入口。变化只经
+    /// [`crate::activity::set_offline_supported`] 写入。
     pub offline_supported: bool,
     /// 设置窗口内的设置页（窗口关闭后失效）：命令面板据此定位设置项。
     pub settings_view: Option<WeakEntity<SettingsView>>,
@@ -307,8 +307,9 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
         // 会话并叠加本地未回执编辑，外观与语言只从它投影（见 `observe_preferences`）。
         observe_preferences(cx);
         crate::account_host::bind_referral_visibility(cx);
+        crate::offline_visibility::bind(&session, cx);
         after_first_snapshot(cx, crate::legacy_themes::migrate);
-        cx.subscribe(&session, |session, signal, cx| match signal {
+        cx.subscribe(&session, |_, signal, cx| match signal {
             SessionSignal::Snapshot(snapshot) => {
                 #[cfg(windows)]
                 crate::app_icon::agent_link_changed(true, cx);
@@ -316,14 +317,10 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
                     let stats = body.daemon.runtime_stats.clone();
                     let shell = body.shell.clone();
                     let assistant_visible = body.assistant.visible;
-                    let offline_supported = session
-                        .read(cx)
-                        .supports(fluxdown_protocol::method::CAPABILITY_AGENT_OFFLINE);
                     let desktop = Desktop::global_mut(cx);
                     desktop.runtime_stats = stats;
                     desktop.shell = shell;
                     crate::activity::set_assistant_visible(cx, assistant_visible);
-                    crate::activity::set_offline_supported(cx, offline_supported);
                 }
             }
             SessionSignal::Event(frame) => match &frame.event {
@@ -416,6 +413,7 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
 
         // 常驻能力归 agent（托盘 / 剪贴板监听 / 完成后关机执行）；这里只装界面投影。
         crate::power::install(cx);
+        crate::game_mode::install(cx);
         // 引擎选择请求窗口 / 外部捕获确认（并入新建下载窗口）：跟随会话事件独立开关，
         // 不依赖主窗口存在。
         crate::windows::selection::install(cx);

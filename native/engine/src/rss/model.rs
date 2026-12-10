@@ -114,6 +114,8 @@ pub struct RssSourceInfo {
     pub seeded: bool,
     /// 侧边栏排序位（越小越靠前）。
     pub position: i32,
+    /// 上次修改配置的 Unix 秒（0 = 迁移前未记录；定时抓取与拖拽排序不刷新）。
+    pub updated_at: i64,
     /// **派生字段**（不落库）：该源 `status = New` 的条目数，供侧边栏 badge。
     /// 由 [`crate::db::Db::load_all_rss_sources`] 的子查询一次算出——它变化
     /// 比配置频繁得多，但和配置同批推送才不会让 UI 出现「列表已到、计数还
@@ -153,6 +155,7 @@ impl Default for RssSourceInfo {
             fail_count: 0,
             seeded: false,
             position: 0,
+            updated_at: 0,
             unread_count: 0,
         }
     }

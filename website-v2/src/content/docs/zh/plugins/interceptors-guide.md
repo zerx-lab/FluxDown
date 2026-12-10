@@ -109,7 +109,7 @@ defineInterceptors({
 |---|---|
 | `fail` | 以该消息让任务失败，不受 `onFailure` 影响。 |
 | `output` | 相对 `saveDir`：插件自己产出的成品文件。必须是位于 `saveDir` 内的普通文件（不能经符号链接逃逸），且不能是 `video` / `audio` 输入本身。FluxDown 按“不覆盖”语义占用最终文件名并把它改名过去，同时删除 `video` / `audio` 输入。 |
-| `fileName` | 仅配合 `output`：最终文件名（不含路径分隔符、`..`、控制字符）。缺省为 `ctx.fileName` 的主干加 `output` 的扩展名。 |
+| `fileName` | 仅配合 `output`：最终文件名（不含路径分隔符、控制字符，也不能是 `.` / `..`）。缺省为 `ctx.fileName` 的主干加 `output` 的扩展名。 |
 | `container` | 声明式：覆盖 `output.container`。 |
 | `format` | 声明式：ffmpeg 复用器名（`[a-z0-9_]{1,32}`）。`container` 是 FluxDown 不认识的扩展名时必填。 |
 | `ffmpegArgs` | 声明式：替换 FluxDown 默认的 `-map … -c copy`。FluxDown 在 `saveDir` 下执行 `ffmpeg -y -i <video> [-i <audio>] <ffmpegArgs> -f <format> <临时输出>`。流选择与编解码完全由你的参数决定，所以可以转码。最多 512 项，规则与 `flux.ffmpeg` 相同（禁网络协议、绝对路径、`..`、`tee`、从文件读取选项）。需要 `ffmpeg` 权限，否则该字段被拒绝（按 `onFailure` 处理）。没有墙钟上限，只有暂停或删除任务才会取消它。 |
@@ -144,7 +144,7 @@ defineInterceptors({
 | `maxRangeBytes` | 仅限 HTTP 任务；以字节为单位的整数，`>= 65536`（64 KiB）。对任务的**每个**数据请求的`Range`跨度进行限制，适用于拒绝大范围请求的直连链接（例如，超过每请求 ~5 MiB 时返回 403 的云盘 CDN — 将其设置为等于或低于该限制，如 `4 * 1024 * 1024`）。分段工作进程以不超过此大小的窗口请求各自份额，并复用连接；单流下载和回退下载仅发送不超过此大小的有界`Range`请求（绝不会发出普通的 GET 或无限制的`bytes=N-`）；启用`ephemeral`后，首次连接还会携带一个`Range`。它需要已知的文件大小（`totalBytes`，或探测结果）以及支持`Range`的服务器——否则无法应用。元数据探测（`HEAD`、`Range: bytes=0-0`）不受影响。FTP / HLS / DASH 任务不支持此功能。 |
 | `ephemeral` | 仅限 HTTP 任务。与解析器结果中的含义相同：本次运行跳过元数据探测，因此不会为此消耗一次性凭据。 |
 | `totalBytes` / `rangeSupported` | 仅限 HTTP，且仅与 `ephemeral: true` 一起使用。`totalBytes`（> 0）是用于替代探测的大小；`rangeSupported` 表示服务器是否已知接受范围请求（首次运行时默认为 `false`）。 |
-| `fileName` | 不允许使用路径分隔符、`..` 或控制字符。**仅在首次运行时生效**，下载开始前；后续运行会忽略此设置并予以记录。 |
+| `fileName` | 不允许使用路径分隔符或控制字符，也不能是 `.` / `..`。**仅在首次运行时生效**，下载开始前；后续运行会忽略此设置并予以记录。 |
 
 所有字段通用的规则：
 

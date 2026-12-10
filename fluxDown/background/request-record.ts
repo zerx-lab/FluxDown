@@ -1,11 +1,9 @@
 /**
- * 导航请求事务（method + body）按请求 ID 跨跳转保存，按最终 URL 匹配下载项。
+ * 按请求 ID 记录各跳的 method、正文是否存在、实际发送的请求头；下载项按最终 URL 保守匹配。
  * webRequest 监听接线见 `request-cache.ts`。
  */
 
-export type CapturedBody =
-  | { kind: "formData"; fields: Record<string, string[]> }
-  | { kind: "raw"; bytesB64: string; contentType?: string };
+const REQUEST_TTL_MS = 60_000;
 
 export interface CapturedRequestHeaders {
   cookies: string;
@@ -18,11 +16,16 @@ export interface RequestRecord {
   requestId: string;
   url: string;
   method: string;
-  /** null: the body cannot be reconstructed. */
-  body?: CapturedBody | null;
+  hasBody?: true;
   sentHeaders?: CapturedRequestHeaders;
   pendingRedirect?: true;
   ts: number;
+}
+
+export type CapturedGetRequest = RequestRecord & { method: "GET"; hasBody?: never };
+
+export function isBodylessGet(request: RequestRecord | null | undefined): request is CapturedGetRequest {
+  return !!request && request.method === "GET" && !request.hasBody;
 }
 
 export class RequestRecordCache {
@@ -35,11 +38,12 @@ export class RequestRecordCache {
   }
 
   /** The downloads API has no request ID. Never guess between competing requests. */
-  getForDownload(url: string): RequestRecord | null | undefined {
+  getForDownload(url: string, now = Date.now()): RequestRecord | null | undefined {
     const records = this.byUrl.get(url);
     if (!records) return undefined;
     if (records.size > 1) return null;
-    return records.values().next().value;
+    const record = records.values().next().value;
+    return record && now - record.ts <= REQUEST_TTL_MS ? record : undefined;
   }
 
   /** Retire this transaction without evicting another request at the same URL. */
@@ -51,21 +55,21 @@ export class RequestRecordCache {
     requestId: string,
     url: string,
     method: string,
-    body: CapturedBody | null | undefined,
+    hasBody: true | undefined,
     now: number,
   ): void {
     const previous = this.getForRequest(url, requestId);
-    if (body === undefined && previous?.pendingRedirect) {
-      // Browsers may omit requestBody on the next hop of a 307/308.
-      body = previous.method === method ? previous.body : null;
+    if (previous?.pendingRedirect && previous.method === method) {
+      // Browsers can omit requestBody on the next hop of a 307/308.
+      hasBody ??= previous.hasBody;
     }
-    this.set({ requestId, url, method, body, ts: now });
+    this.set({ requestId, url, method, hasBody, ts: now });
   }
 
   recordHeaders(requestId: string, url: string, method: string, sentHeaders: CapturedRequestHeaders): void {
     const previous = this.getForRequest(url, requestId);
-    const body = previous?.method === method ? previous.body : undefined;
-    this.set({ requestId, url, method, body, sentHeaders, ts: sentHeaders.ts });
+    const hasBody = previous?.method === method ? previous.hasBody : undefined;
+    this.set({ requestId, url, method, hasBody, sentHeaders, ts: sentHeaders.ts });
   }
 
   redirect(
@@ -83,10 +87,8 @@ export class RequestRecordCache {
       return;
     }
     if (!previous && (method === "GET" || method === "HEAD")) return;
-    // An observed body-preserving redirect with no usable body is not a
-    // bodyless POST. Keep the original download unless the next hop supplies it.
-    const body = previous?.method === method ? previous.body ?? null : null;
-    this.set({ requestId, url: toUrl, method, body, pendingRedirect: true, ts: now });
+    const hasBody = previous?.method === method ? previous.hasBody : undefined;
+    this.set({ requestId, url: toUrl, method, hasBody, pendingRedirect: true, ts: now });
   }
 
   private delete(record: RequestRecord): boolean {
@@ -104,7 +106,7 @@ export class RequestRecordCache {
 
   prune(now: number): void {
     for (const record of this.byId.values()) {
-      if (now - record.ts > 60_000) this.delete(record);
+      if (now - record.ts > REQUEST_TTL_MS) this.delete(record);
     }
     if (this.byId.size > 1000) {
       // Evict all candidates for a URL together rather than making an

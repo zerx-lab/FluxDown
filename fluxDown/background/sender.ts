@@ -13,7 +13,8 @@ import { allowBypass, claimAppDownNotice, markAppDown, markAppUp, probeAppReacha
 import { notify } from "./notify";
 import type { SendResult } from "./protocol";
 import { extractAuthFromCache, extractCapturedAuth, requestHeaderCache, SKIP_HEADERS, withBrowserUserAgent } from "./request-cache";
-import type { CapturedBody, RequestRecord } from "./request-record";
+import { isBodylessGet } from "./request-record";
+import type { CapturedGetRequest, RequestRecord } from "./request-record";
 import { getCachedProfiles, getCachedSettings } from "./settings-cache";
 import { incrementStat } from "./stats";
 import { maybeArmTaskPollForChannel } from "./tasks";
@@ -44,7 +45,7 @@ export interface SendInput {
   /** 重定向前的 URL：用于回退查找 headers。 */
   originalUrl?: string;
   /** Download URL's transaction, snapshotted before canceling the browser request. */
-  capturedRequest?: RequestRecord;
+  capturedRequest?: CapturedGetRequest;
   storedCookies?: string;
   storedHeaders?: Record<string, string>;
   /** 离散音视频轨对的音频轨 URL；非空 = 视频轨 + 音频轨配对，引擎分别下载后 mux。 */
@@ -104,11 +105,7 @@ export async function openProtocolUrl(
   return openInHandoffTab(protocolUrl);
 }
 
-interface BrowserReplayContext {
-  readonly headers?: Browser.downloads.DownloadOptions["headers"];
-  readonly method?: string;
-  readonly body?: CapturedBody;
-}
+type BrowserDownloadHeaders = NonNullable<Browser.downloads.DownloadOptions["headers"]>;
 
 // The downloads APIs reject an entire request when a supplied header is unsafe.
 // Firefox specifically permits Referer and User-Agent; Chromium does not.
@@ -148,7 +145,7 @@ function isCapturedBrowserDefault(name: string, value: string, capturedHeaders?:
 function browserReplayHeaders(
   extraHeaders: Record<string, string>,
   captured: ReturnType<typeof extractAuthFromCache>,
-): NonNullable<BrowserReplayContext["headers"]> | null {
+): BrowserDownloadHeaders | null {
   const headers = captured.rangeHeaders ?? [];
   for (const [name, value] of Object.entries(extraHeaders)) {
     const lower = name.toLowerCase();
@@ -161,11 +158,11 @@ function browserReplayHeaders(
   return headers;
 }
 
-/** Verify request identity, body capture, and restricted headers before canceling. */
-export function canTakeOverDownload(request: RequestRecord | null | undefined): request is RequestRecord {
-  const sent = request?.sentHeaders;
-  if (!request || !sent || sent.navigationPreload || request.body === null ||
-      (request.method !== "GET" && (request.method !== "POST" || !request.body))) return false;
+/** Verify GET identity and required headers before canceling the live browser download. */
+export function canTakeOverDownload(request: RequestRecord | null | undefined): request is CapturedGetRequest {
+  if (!isBodylessGet(request)) return false;
+  const sent = request.sentHeaders;
+  if (!sent || sent.navigationPreload) return false;
   return !Object.entries(sent.headers).some(([name, value]) =>
     !SKIP_HEADERS.has(name.toLowerCase()) &&
     !isCapturedBrowserDefault(name, value, sent.headers) && isForbiddenDownloadHeader(name, value),
@@ -178,7 +175,7 @@ interface FailedSend {
   protocolLaunchFailed: boolean;
   notified: boolean;
   // null: a browser request cannot safely reproduce the original context.
-  replay: BrowserReplayContext | null;
+  replay: BrowserDownloadHeaders | null;
 }
 
 // Key recovery by the actual send, not URL: concurrent requests to the same
@@ -283,8 +280,6 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     ...withBrowserUserAgent(appHeaders),
     fileSize,
     mimeType,
-    method: capturedRequest?.method === "GET" ? undefined : capturedRequest?.method,
-    body: capturedRequest?.body ?? undefined,
     audioUrl: audioUrl || undefined,
     saveDir: await resolveSaveDir(input),
   };
@@ -306,8 +301,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   const headers = browserReplayHeaders(extraHeaders, authFromCache);
   if (response.data !== undefined) {
     const requiresReplay = Boolean(
-      request.method || request.body || request.cookies || request.audioUrl ||
-      headers === null || headers.length,
+      request.cookies || request.audioUrl || headers === null || headers.length,
     );
     for (const observer of sendObservers) observer(input, outcome, requiresReplay);
   }
@@ -342,14 +336,8 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   if (input.origin === "magnet") {
     if (!rejected && !protocolLaunchFailed) await refreshAutomaticRoute();
   } else {
-    let replay: BrowserReplayContext | null = null;
-    if (
-      !channel && !request.cookies && !request.audioUrl && headers !== null &&
-      (!request.method ? !request.body : request.method === "POST" && request.body)
-    ) {
-      // Required headers are all settable; never retry by dropping any.
-      replay = { headers, method: request.method, body: request.body };
-    }
+    // Required headers are all settable; never retry by dropping any.
+    const replay = !channel && !request.cookies && !request.audioUrl ? headers : null;
     const failure = { input, rejected, protocolLaunchFailed, notified: notifyOk, replay };
     // Automatic browser recovery is part of the shared send, not a side effect
     // repeated by each download item waiting on that send.
@@ -388,38 +376,14 @@ export async function shouldNotifyChannel(
     : settings.notifyLocalTask === true;
 }
 
-/** downloads.download accepts text; reconstruct form encoding or exact raw bytes. */
-function buildPostReplay(body: CapturedBody, contentType?: string): string | null {
-  if (body.kind === "formData") {
-    if (contentType?.split(";", 1)[0].trim().toLowerCase() !== "application/x-www-form-urlencoded") return null;
-    const params = new URLSearchParams();
-    for (const [field, values] of Object.entries(body.fields)) {
-      for (const value of values) params.append(field, value);
-    }
-    return params.toString();
-  }
-  try {
-    const binary = atob(body.bytesB64);
-    // Firefox's download body is a ByteString; Chromium encodes its string as UTF-8.
-    if (import.meta.env.FIREFOX) return binary;
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
-      .decode(Uint8Array.from(binary, (c) => c.charCodeAt(0)));
-  } catch {
-    return null;
-  }
-}
-
 /** Restore a canceled download, without dropping required context on failure. */
 export async function fallbackToBrowserDownload(
   url: string,
   filename: string | undefined,
-  context: BrowserReplayContext | null = {},
+  headers?: BrowserDownloadHeaders | null,
 ) {
-  const filenameOptions = filename ? { filename } : {};
-  const { method, body, headers } = context ?? {};
-  const text = body && buildPostReplay(body, headers?.find((h) => h.name.toLowerCase() === "content-type")?.value);
   const canDownload = hasDownloadsApi();
-  if (!context || text === null || (!canDownload && (method || headers?.length))) {
+  if (headers === null || (!canDownload && headers?.length)) {
     notify(t("notify.sendFailed"), url);
     return;
   }
@@ -431,8 +395,7 @@ export async function fallbackToBrowserDownload(
     } else {
       await browser.downloads.download({
         url,
-        ...filenameOptions,
-        ...(method === "POST" && text !== undefined ? { method, body: text } : {}),
+        ...(filename ? { filename } : {}),
         ...(headers?.length ? { headers } : {}),
       });
     }

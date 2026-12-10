@@ -44,6 +44,8 @@ export interface FloatButtonDeps {
 }
 
 const HIDE_DELAY_MS = 400;
+/** 全屏时指针静止这么久就收起悬停浮钮：视频占满屏幕，播放器隐藏光标后指针仍停在视频内。 */
+const FULLSCREEN_IDLE_MS = 3000;
 const BTN_MARGIN = 8;
 const CANDIDATE_POLL_MS = 2000;
 const FLASH_MS = 1500;
@@ -149,6 +151,7 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
     let tapTimer: number | undefined;
     let x = -1;
     let y = -1;
+    let movedAt = Date.now();
     let current: TrackedMedia | null = null;
     let pending = false;
     /** 触屏：最近一次点按到的媒体元素及其显示截止时间。 */
@@ -190,8 +193,9 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
         return;
       }
       const raw = tracker.elementAtPoint(x, y);
-      // page 规则排除的背景 / 广告视频视为未命中
-      const hit = raw && !tracker.isFloatExcluded(raw.el) ? raw : null;
+      const idle = fullscreenElementOf() !== null && Date.now() - movedAt > FULLSCREEN_IDLE_MS;
+      // page 规则排除的背景 / 广告视频、全屏时静止的指针视为未命中
+      const hit = raw && !idle && !tracker.isFloatExcluded(raw.el) ? raw : null;
       if (hit) {
         window.clearTimeout(hideTimer);
         hideTimer = undefined;
@@ -216,6 +220,7 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
     const onMove = (e: PointerEvent): void => {
       x = e.clientX;
       y = e.clientY;
+      movedAt = Date.now();
       schedule();
     };
     const onLeave = (): void => {

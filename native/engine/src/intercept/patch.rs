@@ -103,12 +103,12 @@ fn validate_header(name: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 文件名合法性：非空，不含路径分隔符、`..` 与控制字符。
+/// 文件名合法性：非空，不含路径分隔符与控制字符，也不是目录引用（`.` / `..`）。
 pub(crate) fn valid_file_name(name: &str) -> bool {
     !name.trim().is_empty()
         && !name.contains('/')
         && !name.contains('\\')
-        && !name.contains("..")
+        && !crate::naming::is_dot_directory_component(name)
         && !name.chars().any(char::is_control)
 }
 
@@ -844,5 +844,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(spec.range_window_cap(), None);
+    }
+
+    #[test]
+    fn file_name_allows_inner_dots_and_rejects_directory_references() {
+        for name in ["clip...final.mp4", "a..b", ".hidden"] {
+            assert!(valid_file_name(name), "{name:?}");
+        }
+        for name in ["", "  ", ".", "..", "...", ".. ", "a/b", "a\\b", "a\tb"] {
+            assert!(!valid_file_name(name), "{name:?}");
+        }
     }
 }

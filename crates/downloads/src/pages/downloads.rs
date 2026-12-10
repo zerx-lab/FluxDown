@@ -155,6 +155,10 @@ pub struct DownloadHostActions {
     pub shutdown_status: Option<crate::model::shutdown::SharedShutdownStatus>,
     /// 状态栏发起关机请求的端口。
     pub shutdown: Option<crate::model::shutdown::ShutdownPort>,
+    /// 游戏模式的只读状态投影（`None` = 非桌面宿主或未装配）。
+    pub game_mode_status: Option<crate::model::game_mode::SharedGameModeStatus>,
+    /// 状态栏发起游戏模式手动切换的端口。
+    pub game_mode: Option<crate::model::game_mode::GameModePort>,
     /// 单任务交互式开始回调（批量操作不回调）。
     pub on_user_started: Option<UserStartHook>,
     /// 点击插件任务右键命令：`(插件 identity, 命令 id, 任务 id 列表)`。
@@ -637,7 +641,8 @@ impl DownloadView {
     /// 按表单提交创建任务 / 确认外部捕获 / 下发到其他设备；对话框确认后由宿主调用。
     ///
     /// 命令逐条执行，任一失败即在页面横幅提示（按错误 `reason` 给出原因）；同时把本次
-    /// 保存目录 / 下载目标记入本机偏好（尽力而为）。返回的 task 在全部完成后给出汇总提示。
+    /// 保存目录 / 下载目标记入本机偏好（尽力而为）。返回的 task 给出汇总提示与提交报告；
+    /// 即使页面已释放，宿主仍可根据报告恢复未送达的捕获。
     pub fn create_download(
         &mut self,
         submission: NewDownloadSubmission,
@@ -689,8 +694,9 @@ impl DownloadView {
             {
                 cx.update(|cx| hook(UserStartIntent::Created(task_id.clone()), cx));
             }
+            // The submission result still belongs to the host after this view is released.
             let notice = cx.update(|cx| report.notice(translator.read(cx)));
-            let _ = this.update(cx, |this, cx| {
+            drop(this.update(cx, |this, cx| {
                 if let Some(id) = job {
                     this.imports.retain(|import| import.id != id);
                 }
@@ -698,7 +704,7 @@ impl DownloadView {
                     .failed()
                     .then(|| SharedString::from(notice.message.clone()));
                 cx.notify();
-            });
+            }));
             (notice, report)
         })
     }
@@ -1798,23 +1804,6 @@ impl DownloadView {
         });
     }
 
-    /// 将当前选中的本地任务批量移动到目标队列（右键菜单「移动到队列」）。
-    pub(crate) fn move_selected_to_queue(&mut self, queue_id: String, cx: &mut Context<Self>) {
-        let commands: Vec<DownloadsCommand> = self
-            .table_state
-            .read(cx)
-            .delegate()
-            .selected_keys()
-            .into_iter()
-            .filter(RowKey::is_local)
-            .map(|key| DownloadsCommand::MoveToQueue {
-                task_id: key.task_id().to_owned(),
-                queue_id: queue_id.clone(),
-            })
-            .collect();
-        self.execute_commands(commands, cx);
-    }
-
     pub(crate) fn group_pause_all(&mut self, group_id: String, cx: &mut Context<Self>) {
         self.execute_commands(vec![DownloadsCommand::GroupPause { group_id }], cx);
     }
@@ -1830,7 +1819,11 @@ impl DownloadView {
             .store()
             .local()
             .iter()
-            .filter(|task| task.group_id == group_id && task.state == TaskState::Failed)
+            .filter(|task| {
+                task.group_id == group_id
+                    && task.state == TaskState::Failed
+                    && task.request_method.is_empty()
+            })
             .map(|task| DownloadsCommand::Resume {
                 task_id: task.key.task_id().to_owned(),
             })

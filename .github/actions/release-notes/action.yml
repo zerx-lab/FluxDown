@@ -2,17 +2,16 @@
 #
 # 流水线：素材（git-cliff 聚合 + commit 正文 / 变更统计；稳定版另加各 rc 已发布说明）
 #        → Claude 撰写面向用户的双语说明 → .github/scripts/release_notes_check.py 严格校验
-#        → 不通过把问题回喂 Claude 修正，最多 3 轮 → 仍不通过本步失败。
+#        → 不通过把问题回喂 Claude 修正，最多 3 轮。
 #
-# 不回退 git-cliff 原文：原文是 commit 流水账。曾因 OAuth token 被吊销连续多个版本静默回退，
-# 草稿自动转正后直接发给了用户。现在失败即让 prepare-release 失败——不建草稿，upload-* 与转正
-# 全部跳过；修好原因（如更新 CLAUDE_CODE_OAUTH_TOKEN）后在运行页 Re-run failed jobs，下游随之
-# 重跑。演练同样失败，打 tag 前就能暴露。
+# Claude 不可用（token 为空、CLI 安装失败、订阅/认证失效、周额度耗尽或服务不可用）时，
+# 打印 warning 并自动回退到 git-cliff 原文（CLIFF_NOTES.md），保证正常发布不被卡死；
+# 若 Claude 可用但 3 轮均未通过格式校验，仍判失败以免输出残缺双语结构。
 #
 # 输出格式契约（官网 release-body.ts、GPUI 关于页 about.rs、Telegram / QQ 公告共同解析）由
 # release_notes_check.py 定义并强制；prompt 里的分组表与其 GROUPS 同改。
 name: Generate release notes
-description: 采集变更素材，由 Claude 撰写并经脚本校验的面向用户中英双语发布说明（失败即失败，不回退）
+description: 采集变更素材，由 Claude 撰写并经脚本校验的面向用户中英双语发布说明（Claude 不可用时回退 git-cliff）
 
 inputs:
   component:
@@ -190,7 +189,18 @@ runs:
           exit 1
         }
 
-        [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || fail "secret CLAUDE_CODE_OAUTH_TOKEN 为空（claude setup-token 生成后写入仓库 secrets）"
+        fallback() {
+          echo "::warning::$1，已回退到 git-cliff 原文"
+          {
+            echo "## ⚠️ 发布说明已回退到 git-cliff 原文"
+            echo
+            echo "$1"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cp CLIFF_NOTES.md RELEASE_NOTES.md
+          exit 0
+        }
+
+        [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || fallback "secret CLAUDE_CODE_OAUTH_TOKEN 为空"
         TAG="${INPUT_TAG:-${GITHUB_REF#refs/tags/}}"
         VERSION="${TAG#v}"
         DATE="${INPUT_DATE:-$(date -u +%F)}"
@@ -198,7 +208,7 @@ runs:
 
         for i in 1 2 3; do
           if npm install -g @anthropic-ai/claude-code; then break; fi
-          [ "$i" -lt 3 ] || fail "claude-code CLI 安装失败（npm install 3 次均失败）"
+          [ "$i" -lt 3 ] || fallback "claude-code CLI 安装失败（npm install 3 次均失败）"
           sleep 10
         done
 
@@ -306,7 +316,7 @@ runs:
         if [ -s CHECK.txt ]; then
           fail "3 轮生成均未通过格式校验，最后一轮问题：$(tr '\n' ' ' < CHECK.txt)"
         fi
-        fail "Claude 3 轮均执行失败（认证失效、额度或服务不可用，详见本步日志）"
+        fallback "Claude 3 轮均执行失败（认证失效、额度或服务不可用，详见本步日志）"
 
     - name: Show release notes
       shell: bash

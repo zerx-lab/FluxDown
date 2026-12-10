@@ -131,6 +131,12 @@ impl AgentSession {
         self.latest.is_some() || self.offline_notified
     }
 
+    /// 当前已连接会话的代际；重连后即使 agent epoch 相同也会变化。
+    pub(crate) fn connected_generation(&self) -> Option<u64> {
+        self.current_agent_snapshot()
+            .map(|_| self.offline_generation)
+    }
+
     /// 当前连接的 agent 是否通告了某项能力（`system.hello.capabilities`）。
     #[must_use]
     pub fn supports(&self, capability: &str) -> bool {

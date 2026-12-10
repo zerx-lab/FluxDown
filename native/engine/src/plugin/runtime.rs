@@ -200,7 +200,7 @@ pub struct ManifestItem {
     /// 引擎不解释语义）。非空，≤200 字符。
     pub id: String,
     /// 文件名。非空，须通过与 [`ResolveResult::file_name`] 相同的合法性检查
-    /// （禁 `/`、`\`、`..`、控制字符）。
+    /// （禁 `/`、`\`、控制字符与目录引用 `.` / `..`）。
     pub name: String,
     /// 相对组根目录的子路径（空字符串 = 根）。须过
     /// [`super::manifest::is_safe_relative_path`]；按 `/` 计深度 ≤8 级；

@@ -28,6 +28,7 @@ pub use model::bt_guard::{
     BAN_CLIENT_MINUTES, BanClientEdit, CLIENT_RULES_KEY, append_ban_client_rule,
 };
 pub use model::devices::{DeviceEntry, DeviceKind, DispatchTarget};
+pub use model::game_mode::*;
 pub use model::progress_window::{
     COMPLETION_WINDOW_PREF, MAX_TRACKED_WINDOW_TASKS, MainWindowState, PROGRESS_WINDOW_PREF,
     ProgressWindowEffect, ProgressWindowPrefs, ProgressWindowTracker, StartOrigin, UserStartIntent,

@@ -76,7 +76,8 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
         });
         let offline_port = Arc::new(AgentOfflinePort::new(client.clone()));
         let offline = cx.new(|cx| {
-            OfflineView::new(
+            let visible = Desktop::global(cx).offline_supported;
+            let mut view = OfflineView::new(
                 translator.clone(),
                 offline_port,
                 OfflineHost {
@@ -89,6 +90,9 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                         crate::command_palette::navigate(cx, activity::OFFLINE_ROUTE);
                     }),
                     page_active: Rc::new(|cx| {
+                        if !Desktop::global(cx).offline_supported {
+                            return false;
+                        }
                         Desktop::global(cx)
                             .main_shell
                             .as_ref()
@@ -107,7 +111,9 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                 },
                 window,
                 cx,
-            )
+            );
+            view.set_feature_visible(visible, cx);
+            view
         });
         let push = cx.new(|cx| {
             PushView::new(
@@ -129,7 +135,6 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
         let mut actions = Vec::new();
         for entry in ActivityEntry::ALL {
             let button_id = entry.button_id();
-            let optional = entry.toggle().is_some();
             match entry {
                 ActivityEntry::Downloads => routes.push(
                     ShellRoute::new(
@@ -141,8 +146,7 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                         downloads.clone().into(),
                     )
                     .with_title_bar(downloads_title_bar.clone())
-                    .with_sidebar(downloads_sidebar.clone())
-                    .optional(optional),
+                    .with_sidebar(downloads_sidebar.clone()),
                 ),
                 ActivityEntry::Rss => routes.push(
                     ShellRoute::new(
@@ -153,8 +157,7 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                         Icon::new(FluxIcon::Rss),
                         rss.clone().into(),
                     )
-                    .with_sidebar(rss_sidebar.clone())
-                    .optional(optional),
+                    .with_sidebar(rss_sidebar.clone()),
                 ),
                 ActivityEntry::Offline => routes.push(
                     ShellRoute::new(
@@ -168,12 +171,13 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                     .on_activate({
                         let offline = offline.downgrade();
                         Rc::new(move |window, cx| {
-                            if let Some(offline) = offline.upgrade() {
+                            if Desktop::global(cx).offline_supported
+                                && let Some(offline) = offline.upgrade()
+                            {
                                 offline.update(cx, |offline, cx| offline.on_shown(window, cx));
                             }
                         })
-                    })
-                    .optional(optional),
+                    }),
                 ),
                 ActivityEntry::Assistant => actions.push(
                     ShellAction::side_panel_toggle(
@@ -183,7 +187,6 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                         Icon::new(FluxIcon::Sparkles),
                     )
                     .layout_id(entry.layout_id())
-                    .optional(optional)
                     .indicator({
                         let assistant = assistant.downgrade();
                         move |cx| {
@@ -193,17 +196,14 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                         }
                     }),
                 ),
-                ActivityEntry::Webhooks => routes.push(
-                    ShellRoute::new(
-                        crate::activity::WEBHOOKS_ROUTE,
-                        button_id,
-                        "activity-webhooks-tooltip",
-                        entry.label_key(),
-                        Icon::new(FluxIcon::Webhook),
-                        push.clone().into(),
-                    )
-                    .optional(optional),
-                ),
+                ActivityEntry::Webhooks => routes.push(ShellRoute::new(
+                    crate::activity::WEBHOOKS_ROUTE,
+                    button_id,
+                    "activity-webhooks-tooltip",
+                    entry.label_key(),
+                    Icon::new(FluxIcon::Webhook),
+                    push.clone().into(),
+                )),
                 ActivityEntry::Account => {
                     let host = Desktop::global(cx).account_host.clone();
                     let button = cx.new(|cx| {
@@ -216,8 +216,7 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                     });
                     actions.push(
                         ShellAction::view(button_id, entry.label_key(), button.into())
-                            .layout_id(entry.layout_id())
-                            .optional(optional),
+                            .layout_id(entry.layout_id()),
                     );
                 }
                 ActivityEntry::Settings => actions.push(
@@ -228,8 +227,7 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                         Icon::new(FluxIcon::Settings),
                         move |_, cx| crate::windows::settings::open(cx),
                     )
-                    .layout_id(entry.layout_id())
-                    .optional(optional),
+                    .layout_id(entry.layout_id()),
                 ),
             }
         }
@@ -313,6 +311,8 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
         let translator_for_categories = translator.clone();
         let shutdown_status = crate::power::status(cx);
         let shutdown_port = crate::power::shutdown_port(cx);
+        let game_mode_status = crate::game_mode::status(cx);
+        let game_mode_port = crate::game_mode::port(cx);
         downloads.update(cx, |downloads, _| {
             let host = DownloadHostActions {
                 open_new_download: Some(Rc::new(|context, _, cx| {
@@ -345,6 +345,8 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                 })),
                 shutdown_status,
                 shutdown: shutdown_port,
+                game_mode_status,
+                game_mode: game_mode_port,
                 on_user_started: Some(Rc::new(crate::progress_windows::user_started)),
                 run_plugin_command: Some(crate::plugin_contributions::command_runner()),
                 plugin_tab_view: Some(crate::plugin_contributions::tab_view_factory()),

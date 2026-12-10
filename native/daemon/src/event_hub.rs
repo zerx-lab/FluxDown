@@ -1047,6 +1047,7 @@ impl fluxdown_engine::events::EventSink for DaemonEngineEventSink {
             EngineEvent::RssItemsChanged {
                 source_id,
                 items,
+                added_count,
                 notify_titles,
             } => WsServerMsg::RssItemsChanged {
                 source_id,
@@ -1054,6 +1055,7 @@ impl fluxdown_engine::events::EventSink for DaemonEngineEventSink {
                     .into_iter()
                     .map(fluxdown_engine_protocol::rss_item_info_to_dto)
                     .collect(),
+                added_count: Some(added_count),
                 notify_titles,
             },
             EngineEvent::RssFeedValidated {
@@ -1440,6 +1442,7 @@ mod tests {
             source_bytes: Default::default(),
             properties: Default::default(),
             html_only: false,
+            request_method: String::new(),
         }
     }
 

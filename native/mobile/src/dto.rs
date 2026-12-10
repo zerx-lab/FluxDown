@@ -53,6 +53,8 @@ pub struct TaskDto {
     pub seed_upload_limit_bps: i64,
     /// 超级做种（`daemon.task.setSuperSeeding`）。
     pub bt_super_seeding: bool,
+    /// 浏览器捕获的非 GET HTTP 方法（如 `"POST"`；普通 GET 为空）。
+    pub request_method: String,
 }
 
 impl From<&proto::TaskDto> for TaskDto {
@@ -86,6 +88,7 @@ impl From<&proto::TaskDto> for TaskDto {
             bt_download_limit_bps: task.bt_download_limit_bps,
             seed_upload_limit_bps: task.seed_upload_limit_bps,
             bt_super_seeding: task.bt_super_seeding,
+            request_method: task.request_method.clone(),
         }
     }
 }

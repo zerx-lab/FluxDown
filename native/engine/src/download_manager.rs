@@ -583,7 +583,10 @@ pub(crate) fn is_retriable_error(msg: &str) -> bool {
 /// `ProxyMode::Auto` 以代理起飞所需的先验领先倍数：最快代理的跨任务单连接
 /// 速率先验须 ≥ 直连先验 × 该值。起飞路径只影响首批连接与单流下载，多段
 /// 下载中其余路径仍由 coordinator 同窗实测调度，误判代价有界。
-const AUTO_START_PROXY_RATIO: f64 = 1.5;
+const AUTO_START_PROXY_RATIO: f64 = 1.20;
+
+/// 以 20% 领先倍数起飞代理时，代理先验所需的最小有效样本权重（防单次噪点盲切）。
+const AUTO_START_MIN_PRIOR_WEIGHT: f64 = 0.85;
 
 /// 纯函数：Auto 起飞路径选择。`paths[0]` 恒为直连，其余为候选代理（按候选
 /// 顺序：手动在前、系统在后）；`blocked[i]` = 该路径近期断在传输层
@@ -594,13 +597,25 @@ const AUTO_START_PROXY_RATIO: f64 = 1.5;
 /// - 直连近期走不通：在可用代理里按先验择优（无先验视为 0，同分取候选顺序
 ///   靠前者）——不再每个任务都先撞一次被墙的直连；
 /// - 全部路径都走不通：失败记录不可区分优劣，回到无阻断时的先验规则。
+#[cfg(test)]
 pub(crate) fn pick_auto_takeoff(
     paths: &[crate::auto_proxy::PathCandidate],
     blocked: &[bool],
 ) -> usize {
+    let default_weights = vec![AUTO_START_MIN_PRIOR_WEIGHT; paths.len()];
+    pick_auto_takeoff_weighted(paths, blocked, &default_weights)
+}
+
+/// 纯函数：带先验置信权重的 Auto 起飞路径选择。
+pub(crate) fn pick_auto_takeoff_weighted(
+    paths: &[crate::auto_proxy::PathCandidate],
+    blocked: &[bool],
+    prior_weights: &[f64],
+) -> usize {
     let is_blocked = |i: usize| blocked.get(i).copied().unwrap_or(false);
     let all_blocked = (0..paths.len()).all(is_blocked);
     let usable = |i: usize| all_blocked || !is_blocked(i);
+    let weight_of = |i: usize| prior_weights.get(i).copied().unwrap_or(0.0);
     let best_proxy = |require_prior: bool| {
         paths
             .iter()
@@ -608,15 +623,25 @@ pub(crate) fn pick_auto_takeoff(
             .skip(1)
             .filter(|(i, _)| usable(*i))
             .filter_map(|(i, p)| match p.prior_bps {
-                Some(bps) => Some((i, bps)),
+                Some(bps)
+                    if bps.is_finite()
+                        && bps >= 0.0
+                        && (!require_prior || weight_of(i) >= AUTO_START_MIN_PRIOR_WEIGHT) =>
+                {
+                    Some((i, bps))
+                }
                 None if !require_prior => Some((i, 0.0)),
-                None => None,
+                _ => None,
             })
             // 同分保留候选顺序靠前者：max_by 在相等时取后者，故反向比较索引。
             .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
     };
     if usable(0) {
-        let direct_prior = paths.first().and_then(|p| p.prior_bps).unwrap_or(0.0);
+        let direct_prior = paths
+            .first()
+            .and_then(|p| p.prior_bps)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
         return best_proxy(true)
             .filter(|(_, bps)| *bps >= direct_prior * AUTO_START_PROXY_RATIO)
             .map_or(0, |(i, _)| i);
@@ -1147,6 +1172,25 @@ fn is_safe_file_name(name: &str) -> bool {
                     | Component::Prefix(_)
             )
         })
+}
+
+/// 归一化 BT 自定义落盘名（`tasks.bt_custom_name`）：
+/// - 必须先通过 [`is_safe_file_name`]，排除绝对路径 / `..` / `.` / 盘符前缀；
+/// - 再经 [`naming::sanitize_filename`] 清洗为跨平台合法的单路径组件；
+/// - 最后与已清洗的 magnet `dn` 回显（`dn_echo`）比较：相等说明只是外部入口把未清洗
+///   `dn` 原样传了进来，并非用户显式改名，返回空串交由种子元数据定名（#1349）。
+#[cfg(any(feature = "bt", test))]
+fn resolve_bt_custom_name(raw_name: &str, dn_echo: &str) -> String {
+    let trimmed = raw_name.trim();
+    if !is_safe_file_name(trimmed) {
+        return String::new();
+    }
+    let sanitized = naming::sanitize_filename(trimmed);
+    if !dn_echo.is_empty() && sanitized == dn_echo {
+        String::new()
+    } else {
+        sanitized
+    }
 }
 
 /// aria2 `out` 语义：`file_name` 可带相对 `save_dir` 的子目录（`folder/file.zip`）。
@@ -2803,6 +2847,29 @@ async fn prepare_request(
             }
         }
     }
+    // 一次性/防探测链接（扩展未验证 hint / 插件 ephemeral）、非 GET 请求或重写后命中 ExitPinned：
+    // 收紧为 SingleShot 单路径，清空备选出口，确保不并发探测、不跨出口试探、首连接永久保活。
+    let rewritten_host = crate::segment_coordinator::extract_host(&params.url);
+    let is_unverified_hint =
+        params.hint_file_size < 0 || (params.hint_file_size > 0 && !params.range_verified);
+    let is_exit_pinned = rewritten_host
+        .as_deref()
+        .is_some_and(crate::route_health::exit_pinned_active);
+    if (is_unverified_hint || !params.spec.is_get_like() || is_exit_pinned)
+        && let Some(ctx) = params.auto_proxy.as_ref()
+        && (ctx.replay_safety != crate::auto_proxy::UrlReplaySafety::SingleShot
+            || !ctx.alternates.is_empty())
+    {
+        params.auto_proxy = Some(Arc::new(crate::auto_proxy::AutoProxyCtx {
+            host: rewritten_host.unwrap_or_else(|| ctx.host.clone()),
+            user_agent: ctx.user_agent.clone(),
+            start_route: ctx.start_route,
+            start_prior_bps: ctx.start_prior_bps,
+            start_label: ctx.start_label,
+            alternates: Vec::new(),
+            replay_safety: crate::auto_proxy::UrlReplaySafety::SingleShot,
+        }));
+    }
     Ok(())
 }
 
@@ -3749,6 +3816,34 @@ struct ReplayableRequest {
     body: Option<downloader::CapturedRequestBody>,
 }
 
+/// 浏览器代管下载（POST / `blob:` / `data:`）的创建参数。
+/// 浏览器用已收到的响应流或内存数据直接落盘，引擎只负责建任务、镜像进度、
+/// 落盘后原子归档与发布标准完成/失败事件，绝不二次提交请求。
+#[derive(Debug, Clone)]
+pub struct BrowserDownloadStartSpec {
+    pub url: String,
+    pub file_name: String,
+    pub save_dir: String,
+    pub queue_id: String,
+    pub referrer: String,
+    pub total_bytes: i64,
+    /// 非 GET 方法名（如 `"POST"`）；空串 = `blob:`/`data:` 等无 HTTP 方法来源。
+    pub request_method: String,
+    pub category_route: Option<crate::category_route::CategoryRoute>,
+}
+
+struct BrowserHostedTask {
+    base_dir: String,
+    category_route: Option<crate::category_route::CategoryRoute>,
+    last_bytes: i64,
+    last_tick: std::time::Instant,
+}
+
+fn is_browser_only_scheme(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    lower.starts_with("blob:") || lower.starts_with("data:")
+}
+
 /// Information needed to start a queued task later.
 struct QueuedTask {
     task_id: String,
@@ -4484,9 +4579,14 @@ pub struct DownloadManager {
     queue_order: QueueOrderPublisher,
     /// Global speed limiter shared with all HTTP/FTP download tasks.
     speed_limiter: SpeedLimiter,
-    /// 全局 BT 上传限速（B/s，0 = 不限）。会话已存在时热同步到
-    /// `SharedBtSession`；会话惰性创建时作为初始值传入。
-    upload_limit_bps: u64,
+    /// 持久化配置中的常规全局下载限速（B/s，0 = 不限）。
+    base_speed_limit_bps: u64,
+    /// 持久化配置中的常规全局 BT 上传限速（B/s，0 = 不限）。
+    base_upload_limit_bps: u64,
+    /// 纯内存临时下载限速上限（如游戏模式，不持久化；与常规限速取更严格者）。
+    throttle_download_limit_bps: Option<u64>,
+    /// 纯内存临时上传限速上限（如游戏模式，不持久化；与常规限速取更严格者）。
+    throttle_upload_limit_bps: Option<u64>,
     /// Shared BT session — lazily initialised on first BT download.
     /// All BT tasks share a single `librqbit::Session` (DHT, trackers,
     /// listening port, speed limits) to avoid per-task resource waste.
@@ -4614,6 +4714,9 @@ pub struct DownloadManager {
     /// Process-local browser non-GET requests for resuming unfinished tasks.
     /// Removed on completion, deletion, or URL replacement; never persisted.
     replayable_requests: HashMap<String, ReplayableRequest>,
+    /// 浏览器代管下载（POST / blob: / data:）：浏览器用已收到的响应流/内存数据
+    /// 落盘，引擎镜像进度并在落盘后原子移入保存目录（不二次提交请求）。
+    browser_hosted_tasks: HashMap<String, BrowserHostedTask>,
     /// An unlink that timed out may still be running; do not probe its path yet.
     pending_file_unlinks: HashMap<String, JoinHandle<std::io::Result<()>>>,
     /// 拦截器 failed 阶段插件重试的独立额度账本（与 `auto_retry_counts` 互不影响）。
@@ -4848,7 +4951,10 @@ impl DownloadManager {
             queue_positions_dirty: false,
             queue_order: QueueOrderPublisher::default(),
             speed_limiter: limiter,
-            upload_limit_bps,
+            base_speed_limit_bps: speed_limit_bps,
+            base_upload_limit_bps: upload_limit_bps,
+            throttle_download_limit_bps: None,
+            throttle_upload_limit_bps: None,
             #[cfg(feature = "bt")]
             bt_session: None,
             #[cfg(feature = "bt")]
@@ -4892,6 +4998,7 @@ impl DownloadManager {
             auto_paused_ids: Vec::new(),
             auto_retry_counts: HashMap::new(),
             replayable_requests: HashMap::new(),
+            browser_hosted_tasks: HashMap::new(),
             pending_file_unlinks: HashMap::new(),
             #[cfg(feature = "plugins")]
             intercept_retry_counts: HashMap::new(),
@@ -6876,32 +6983,74 @@ impl DownloadManager {
         self.last_retention_purge = None;
     }
 
+    /// 计算常规限速与临时上限叠加后的生效限速（B/s，0 = 不限）。
+    ///
+    /// 临时上限为 `None` 或 `Some(0)` 时不覆盖；常规为 0 时直接取临时上限；
+    /// 两者皆非零时取更严格者（`min`），不会因进入游戏模式而放宽用户常规限速。
+    #[must_use]
+    pub const fn effective_capped_limit(base: u64, cap: Option<u64>) -> u64 {
+        match cap {
+            Some(limit) if limit > 0 => {
+                if base == 0 || limit < base {
+                    limit
+                } else {
+                    base
+                }
+            }
+            _ => base,
+        }
+    }
+
+    /// 当前生效的全局下载限速（B/s，0 = 不限）。
+    #[must_use]
+    pub const fn effective_download_limit_bps(&self) -> u64 {
+        Self::effective_capped_limit(self.base_speed_limit_bps, self.throttle_download_limit_bps)
+    }
+
+    /// 当前生效的全局 BT 上传限速（B/s，0 = 不限）。
+    #[must_use]
+    pub const fn effective_upload_limit_bps(&self) -> u64 {
+        Self::effective_capped_limit(self.base_upload_limit_bps, self.throttle_upload_limit_bps)
+    }
+
+    fn apply_effective_speed_limits(&mut self) {
+        let effective_dl = self.effective_download_limit_bps();
+        self.speed_limiter.set_limit(effective_dl);
+        // 全部队列 limiter（含独立限速队列）均受全局临时上限夹紧；
+        // 队列自身未设限速（≤0）时跟随全局生效限速。
+        for (qid, limiter) in &self.queue_limiters {
+            let queue_kbps = self.queues.get(qid).map_or(0, |q| q.speed_limit_kbps);
+            limiter.set_limit(self.queue_limit_bps(queue_kbps));
+        }
+        #[cfg(feature = "bt")]
+        if let Some(bt) = &self.bt_session {
+            bt.set_speed_limit(effective_dl);
+            bt.set_upload_speed_limit(self.effective_upload_limit_bps());
+        }
+    }
+
     /// Update global speed limit (bytes/sec).  Takes effect immediately on
     /// all active and future HTTP/FTP/BT downloads.  0 = unlimited.
     pub fn set_speed_limit(&mut self, bps: u64) {
-        self.speed_limiter.set_limit(bps);
-        // 队列限速为 0 的队列 limiter（在跑任务仍持有）跟随全局限速。
-        for (qid, limiter) in &self.queue_limiters {
-            if self.queues.get(qid).is_none_or(|q| q.speed_limit_kbps <= 0) {
-                limiter.set_limit(bps);
-            }
-        }
-        // Synchronise the download limit to the shared BT session (if initialised).
-        #[cfg(feature = "bt")]
-        if let Some(ref bt) = self.bt_session {
-            bt.set_speed_limit(bps);
-        }
+        self.base_speed_limit_bps = bps;
+        self.apply_effective_speed_limits();
     }
 
     /// Update global BT upload speed limit (bytes/sec)，覆盖下载期上传与
     /// 做种。已创建的共享 BT 会话立即热生效；未创建时记住取值，供
     /// [`Self::ensure_bt_session`] 惰性创建会话时使用。0 = 不限。
     pub fn set_upload_speed_limit(&mut self, bps: u64) {
-        self.upload_limit_bps = bps;
-        #[cfg(feature = "bt")]
-        if let Some(ref bt) = self.bt_session {
-            bt.set_upload_speed_limit(bps);
-        }
+        self.base_upload_limit_bps = bps;
+        self.apply_effective_speed_limits();
+    }
+
+    /// 设置或清除纯内存临时限速上限（如游戏模式），不写入持久化配置。
+    ///
+    /// 传入 `None` 或 `Some(0)` 表示该方向不施加临时上限；热生效到所有在跑任务与 BT 会话。
+    pub fn set_throttle_override(&mut self, download_bps: Option<u64>, upload_bps: Option<u64>) {
+        self.throttle_download_limit_bps = download_bps.filter(|&v| v > 0);
+        self.throttle_upload_limit_bps = upload_bps.filter(|&v| v > 0);
+        self.apply_effective_speed_limits();
     }
 
     fn invalidate_system_client(&self) {
@@ -7482,8 +7631,8 @@ impl DownloadManager {
             // 任务保活」的空闲期，下一次空闲重新起算完整宽限。
             self.bt_paused_idle_since = None;
             if self.bt_session.is_none() {
-                let speed_limit = self.speed_limiter.limit();
-                let upload_limit = self.upload_limit_bps;
+                let speed_limit = self.effective_download_limit_bps();
+                let upload_limit = self.effective_upload_limit_bps();
                 let save_dir = self.default_save_dir.clone();
                 let data_dir = self.app_data_dir.clone();
                 let mut config = self.bt_config.clone();
@@ -8737,9 +8886,12 @@ impl DownloadManager {
     /// 队列 limiter 热更新时必须遵循同一语义，否则会绕过全局限速。
     fn queue_limit_bps(&self, speed_limit_kbps: i64) -> u64 {
         if speed_limit_kbps > 0 {
-            (speed_limit_kbps as u64) * 1024
+            Self::effective_capped_limit(
+                (speed_limit_kbps as u64).saturating_mul(1024),
+                self.throttle_download_limit_bps,
+            )
         } else {
-            self.speed_limiter.limit()
+            self.effective_download_limit_bps()
         }
     }
 
@@ -8749,15 +8901,16 @@ impl DownloadManager {
     /// `SpeedLimiter` is returned (creating and starting it on first use).
     /// Otherwise the global limiter is used.
     fn queue_limiter_for(&mut self, queue_id: &str) -> SpeedLimiter {
-        let limit_bps = if queue_id.is_empty() {
-            0u64
+        let queue_kbps = if queue_id.is_empty() {
+            0i64
         } else {
             self.queues
                 .get(queue_id)
-                .map(|q| (q.speed_limit_kbps.max(0) as u64) * 1024)
+                .map(|q| q.speed_limit_kbps.max(0))
                 .unwrap_or(0)
         };
-        if limit_bps > 0 {
+        if queue_kbps > 0 {
+            let limit_bps = self.queue_limit_bps(queue_kbps);
             self.queue_limiters
                 .entry(queue_id.to_string())
                 .or_insert_with(|| {
@@ -9206,6 +9359,7 @@ impl DownloadManager {
             let manual_resume = requires_manual_resume(&task.error_message);
             if task.status == 4
                 && !manual_resume
+                && task.request_method.is_empty()
                 && self.proxy_config.mode == ProxyMode::Auto
                 && task.proxy_url.is_empty()
                 // 站点规则与协议固定出口不参与 Auto 换路：否则会把其失败归因到 Auto，
@@ -9324,6 +9478,7 @@ impl DownloadManager {
             if !retry_pending
                 && max_retries != 0
                 && task.status == 4
+                && task.request_method.is_empty()
                 && is_retriable_error(&task.error_message)
             {
                 let count = self
@@ -10818,6 +10973,360 @@ impl DownloadManager {
         }
     }
 
+    /// 登记一条由浏览器直接落盘的下载任务（POST 表单响应 / `blob:` / `data:`）。
+    /// 初始状态为 `Downloading(1)`，发布 `TaskChanged` + `TaskCreated`，以便进度窗与
+    /// 系统完成通知按 `1 → 3` 标准状态机原生生效。
+    pub async fn start_browser_download(
+        &mut self,
+        spec: BrowserDownloadStartSpec,
+    ) -> Result<String, String> {
+        let db_error = |error: DbError| format!("db: {error:#}");
+        let raw_name = spec.file_name.trim();
+        let clean_name = if raw_name.is_empty() {
+            "download".to_owned()
+        } else {
+            let sanitized = crate::naming::sanitize_filename(raw_name);
+            if sanitized.is_empty() {
+                "download".to_owned()
+            } else {
+                sanitized
+            }
+        };
+        let mut route = spec.category_route;
+        let initial_dir = if let Some(route_ref) = &mut route {
+            route_ref.base_dir.clone_from(&spec.save_dir);
+            route_ref
+                .save_dir_for(&clean_name, &spec.url, &spec.url)
+                .map_or_else(|| spec.save_dir.clone(), str::to_owned)
+        } else {
+            spec.save_dir.clone()
+        };
+        let route_col = route
+            .as_ref()
+            .and_then(|r| r.to_column().ok())
+            .unwrap_or_default();
+        let method_norm = downloader::persisted_request_method(Some(&spec.request_method));
+        let task_id = uuid::Uuid::new_v4().to_string();
+        let row = crate::db::NewTaskRow {
+            id: &task_id,
+            url: &spec.url,
+            file_name: &clean_name,
+            name_inferred: false,
+            save_dir: &initial_dir,
+            segments: 1,
+            status: 1,
+            queue_id: &spec.queue_id,
+            referrer: &spec.referrer,
+            category_route: &route_col,
+            request_method: &method_norm,
+            ..Default::default()
+        };
+        let inserted = self
+            .db
+            .insert_new_tasks(&[row], None)
+            .await
+            .map_err(db_error)?;
+        let mut task = inserted
+            .into_iter()
+            .next()
+            .ok_or_else(|| "browser download task insert returned no row".to_owned())?;
+        if spec.total_bytes > 0 {
+            self.db
+                .update_task_total_bytes(&task_id, spec.total_bytes)
+                .await
+                .map_err(db_error)?;
+            task.total_bytes = spec.total_bytes;
+        }
+        self.browser_hosted_tasks.insert(
+            task_id.clone(),
+            BrowserHostedTask {
+                base_dir: spec.save_dir,
+                category_route: route,
+                last_bytes: 0,
+                last_tick: std::time::Instant::now(),
+            },
+        );
+        self.sink
+            .emit(EngineEvent::TaskChanged(Box::new(task.clone())));
+        let created =
+            self.webhook_event_from_task(crate::webhook::WebhookEventKind::TaskCreated, &task);
+        self.emit_task_event(created);
+        log_info!(
+            "[manager] browser-hosted download started: {} ({}, method={})",
+            task_id,
+            task.file_name,
+            if method_norm.is_empty() {
+                "browser"
+            } else {
+                &method_norm
+            }
+        );
+        Ok(task_id)
+    }
+
+    /// 镜像浏览器代管下载的实时进度。返回 `false` 表示该任务已被用户在 FluxDown 侧
+    /// 删除/取消，调用方（扩展）应立即取消对应的浏览器下载。
+    pub async fn report_browser_download_progress(
+        &mut self,
+        task_id: &str,
+        downloaded_bytes: i64,
+        total_bytes: i64,
+        speed: Option<i64>,
+    ) -> bool {
+        let Some(hosted) = self.browser_hosted_tasks.get_mut(task_id) else {
+            return false;
+        };
+        let downloaded = downloaded_bytes.max(0);
+        let total = total_bytes.max(0);
+        let now = std::time::Instant::now();
+        let computed_speed = speed.unwrap_or_else(|| {
+            let dt = now.duration_since(hosted.last_tick).as_secs_f64();
+            let delta = downloaded.saturating_sub(hosted.last_bytes);
+            if dt > 0.05 && delta > 0 {
+                (delta as f64 / dt) as i64
+            } else {
+                0
+            }
+        });
+        hosted.last_bytes = downloaded;
+        hosted.last_tick = now;
+
+        let Ok(Some(task)) = self.db.load_task_by_id(task_id).await else {
+            self.browser_hosted_tasks.remove(task_id);
+            return false;
+        };
+        let effective_total = if total > 0 { total } else { task.total_bytes };
+        self.sink.emit(EngineEvent::TaskProgress {
+            task_id: task_id.to_owned(),
+            status: 1,
+            downloaded_bytes: downloaded,
+            total_bytes: effective_total,
+            speed: computed_speed.max(0),
+            file_name: task.file_name,
+            save_dir: task.save_dir,
+            url: task.url,
+            error_message: String::new(),
+            upload_speed_bps: 0,
+            uploaded_bytes: 0,
+            seeding_status: 0,
+            seeding_message: String::new(),
+            seeding_time_secs: 0,
+        });
+        true
+    }
+
+    /// 浏览器落盘完成后将文件原子移入 FluxDown 目标/分类目录并推进任务到 `Completed(3)`。
+    /// 仅接受本进程 `browser_hosted_tasks` 中登记的任务且拒绝符号链接，防止任意路径搬移。
+    /// 任一归档步骤失败（如源文件被删除/移动、符号链接、搬移失败）都会将任务收口为
+    /// `Failed(4)` 并推送 `TaskChanged`，避免任务永久卡在「下载中」。
+    pub async fn complete_browser_download(
+        &mut self,
+        task_id: &str,
+        source_path: &Path,
+        final_file_name: Option<&str>,
+    ) -> Result<TaskInfo, String> {
+        let Some(hosted) = self.browser_hosted_tasks.remove(task_id) else {
+            return Err(format!(
+                "unknown or inactive browser-hosted task: {task_id}"
+            ));
+        };
+        match self
+            .archive_browser_download(task_id, hosted, source_path, final_file_name)
+            .await
+        {
+            Ok(done) => Ok(done),
+            Err(err) => {
+                log_info!(
+                    "[manager] browser-hosted download archive failed: {} ({})",
+                    task_id,
+                    err
+                );
+                if let Err(mark_err) = self.mark_browser_download_failed(task_id, &err).await {
+                    crate::logger::report_warning(
+                        "download-manager",
+                        "mark failed browser-hosted task",
+                        &mark_err,
+                    );
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn archive_browser_download(
+        &mut self,
+        task_id: &str,
+        hosted: BrowserHostedTask,
+        source_path: &Path,
+        final_file_name: Option<&str>,
+    ) -> Result<TaskInfo, String> {
+        let db_error = |error: DbError| format!("db: {error:#}");
+        let meta = tokio::fs::symlink_metadata(source_path)
+            .await
+            .map_err(|error| format!("stat browser download file: {error:#}"))?;
+        if !meta.file_type().is_file() {
+            return Err("browser download source must be a regular file".to_owned());
+        }
+        let task = self
+            .db
+            .load_task_by_id(task_id)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| format!("task not found: {task_id}"))?;
+
+        let candidate_name = final_file_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                source_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| task.file_name.clone());
+        let clean_name = {
+            let sanitized = crate::naming::sanitize_filename(&candidate_name);
+            if sanitized.is_empty() {
+                task.file_name.clone()
+            } else {
+                sanitized
+            }
+        };
+
+        let target_dir = hosted
+            .category_route
+            .as_ref()
+            .and_then(|route| route.save_dir_for(&clean_name, &task.url, &task.url))
+            .map_or_else(
+                || {
+                    if !hosted.base_dir.is_empty() {
+                        hosted.base_dir.clone()
+                    } else {
+                        task.save_dir.clone()
+                    }
+                },
+                str::to_owned,
+            );
+
+        let target_dir_path = Path::new(&target_dir);
+        let desired_path = target_dir_path.join(&clean_name);
+        let already_in_place = match (
+            tokio::fs::canonicalize(source_path).await,
+            tokio::fs::canonicalize(&desired_path).await,
+        ) {
+            (Ok(src_c), Ok(dst_c)) => src_c == dst_c,
+            _ => false,
+        };
+
+        let final_name = if already_in_place {
+            clean_name
+        } else {
+            let overwrite = crate::file_exists::OverwritePolicy::Never;
+            let uncancellable = CancellationToken::new();
+            crate::category_route::move_into(
+                source_path,
+                target_dir_path,
+                &clean_name,
+                &overwrite,
+                &uncancellable,
+            )
+            .await
+            .map_err(|error| format!("move browser download file: {error:#}"))?
+        };
+
+        let final_path = target_dir_path.join(&final_name);
+        let size = tokio::fs::metadata(&final_path)
+            .await
+            .map(|m| i64::try_from(m.len()).unwrap_or(i64::MAX))
+            .unwrap_or_else(|_| i64::try_from(meta.len()).unwrap_or(i64::MAX));
+
+        self.db
+            .set_task_location(task_id, &target_dir, &final_name)
+            .await
+            .map_err(db_error)?;
+        self.db
+            .update_task_total_bytes(task_id, size)
+            .await
+            .map_err(db_error)?;
+        self.db
+            .update_task_progress(task_id, size)
+            .await
+            .map_err(db_error)?;
+        self.db
+            .update_task_status(task_id, 3, "")
+            .await
+            .map_err(db_error)?;
+
+        let done = self
+            .db
+            .load_task_by_id(task_id)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| format!("completed task missing: {task_id}"))?;
+        self.sink
+            .emit(EngineEvent::TaskChanged(Box::new(done.clone())));
+        let completed =
+            self.webhook_event_from_task(crate::webhook::WebhookEventKind::TaskCompleted, &done);
+        self.emit_task_event(completed);
+        log_info!(
+            "[manager] browser-hosted download completed: {} → {}/{} ({} bytes)",
+            task_id,
+            done.save_dir,
+            done.file_name,
+            size
+        );
+        Ok(done)
+    }
+
+    /// 浏览器代管下载中断或失败。若 `cancelled == true`（用户在浏览器侧主动取消），
+    /// 清理任务记录而不触发失败系统通知，避免骚扰用户。
+    pub async fn fail_browser_download(
+        &mut self,
+        task_id: &str,
+        error: &str,
+        cancelled: bool,
+    ) -> Result<(), String> {
+        if self.browser_hosted_tasks.remove(task_id).is_none() {
+            return Ok(());
+        }
+        if cancelled {
+            if let Err(err) = self.db.delete_task(task_id).await {
+                crate::logger::report_warning(
+                    "download-manager",
+                    "delete cancelled browser-hosted task",
+                    &err,
+                );
+            }
+            self.send_tasks_snapshot().await;
+            return Ok(());
+        }
+        self.mark_browser_download_failed(task_id, error)
+            .await
+            .map_err(|err| format!("db: {err:#}"))
+    }
+
+    async fn mark_browser_download_failed(
+        &mut self,
+        task_id: &str,
+        error: &str,
+    ) -> Result<(), DbError> {
+        let msg = if error.trim().is_empty() {
+            "browser download failed"
+        } else {
+            error.trim()
+        };
+        self.db.update_task_status(task_id, 4, msg).await?;
+        if let Ok(Some(failed)) = self.db.load_task_by_id(task_id).await {
+            self.sink
+                .emit(EngineEvent::TaskChanged(Box::new(failed.clone())));
+            let event =
+                self.webhook_event_from_task(crate::webhook::WebhookEventKind::TaskFailed, &failed);
+            self.emit_task_event(event);
+        }
+        Ok(())
+    }
+
     /// Save the page from a failed HTTP download as a separate, HTML-only task.
     /// Each call creates a new copy of the page as it is served at that time.
     pub async fn save_html_response(&mut self, task_id: &str) -> Result<String, String> {
@@ -11804,6 +12313,7 @@ impl DownloadManager {
                     start_route: route,
                     start_label: label,
                     alternates: Vec::new(),
+                    replay_safety: crate::auto_proxy::UrlReplaySafety::SingleShot,
                 })
             })
         };
@@ -11843,6 +12353,13 @@ impl DownloadManager {
                 single_path(RoutePath::Direct, route::DIRECT_FAILOVER),
             ));
         }
+        // 非 HTTP(S) 协议（blob:/data:/file:/ftp:/magnet:/ed2k: 等）不参与 Auto 多路径。
+        let Ok(parsed) = url::Url::parse(url) else {
+            return Some((ProxyConfig::default(), route::DIRECT, None));
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Some((ProxyConfig::default(), route::DIRECT, None));
+        }
         let Some(host) = host else {
             return Some((ProxyConfig::default(), route::DIRECT, None));
         };
@@ -11850,31 +12367,42 @@ impl DownloadManager {
         if crate::route_health::no_switch_active(&host) {
             return Some((ProxyConfig::default(), route::DIRECT, None));
         }
-        let prior = |route: RoutePath| crate::route_health::path_prior(&host, route).map(|p| p.bps);
+        let prior = |route: RoutePath| crate::route_health::path_prior(&host, route);
         let mut paths: Vec<PathCandidate> = Vec::with_capacity(candidates.len() + 1);
+        let mut prior_weights: Vec<f64> = Vec::with_capacity(candidates.len() + 1);
+        let direct_p = prior(RoutePath::Direct);
         paths.push(PathCandidate {
             route: RoutePath::Direct,
             config: ProxyConfig::default(),
-            prior_bps: prior(RoutePath::Direct),
+            prior_bps: direct_p.map(|p| p.bps),
         });
+        prior_weights.push(direct_p.map_or(0.0, |p| p.weight));
         for candidate in candidates {
             let route = RoutePath::Proxy(candidate.source);
+            let p = prior(route);
             paths.push(PathCandidate {
                 route,
                 config: candidate.config,
-                prior_bps: prior(route),
+                prior_bps: p.map(|x| x.bps),
             });
+            prior_weights.push(p.map_or(0.0, |x| x.weight));
         }
         let blocked: Vec<bool> = paths
             .iter()
             .map(|p| crate::route_health::path_blocked(&host, p.route))
             .collect();
-        let start_index = pick_auto_takeoff(&paths, &blocked);
+        let start_index = pick_auto_takeoff_weighted(&paths, &blocked, &prior_weights);
         let start = paths.remove(start_index);
         let label = match start.route {
             // Auto 候选只含直连与代理；网卡链路只由多网卡聚合在 coordinator 挂入。
             RoutePath::Direct | RoutePath::Link(_) => route::DIRECT,
             RoutePath::Proxy(source) => route::with_source(route::PROXY_CACHED, source),
+        };
+        let exit_pinned = crate::route_health::exit_pinned_active(&host);
+        let (alternates, replay_safety) = if exit_pinned {
+            (Vec::new(), crate::auto_proxy::UrlReplaySafety::SingleShot)
+        } else {
+            (paths, crate::auto_proxy::UrlReplaySafety::Guarded)
         };
         // 忽略 TLS 错误的任务不做多路径（备选路径 client 恒校验证书）。
         let ctx = (!ignore_tls_errors).then(|| {
@@ -11884,7 +12412,8 @@ impl DownloadManager {
                 start_route: start.route,
                 start_prior_bps: start.prior_bps,
                 start_label: label,
-                alternates: paths,
+                alternates,
+                replay_safety,
             })
         });
         Some((start.config, label, ctx))
@@ -12730,11 +13259,8 @@ impl DownloadManager {
                 let custom_name = if is_torrent_file_task {
                     // Task created from a .torrent file — ignore file_name.
                     String::new()
-                } else if is_safe_file_name(&file_name) && file_name != dn_echo {
-                    // Magnet task with a user-supplied name.
-                    file_name.clone()
                 } else {
-                    String::new()
+                    resolve_bt_custom_name(&file_name, &dn_echo)
                 };
                 if !custom_name.is_empty()
                     && let Err(error) = self.db.save_bt_custom_name(&task_id, &custom_name).await
@@ -13190,6 +13716,13 @@ impl DownloadManager {
     pub async fn pause_task(&mut self, task_id: &str) {
         if self.edit_jobs.is_running(task_id) {
             self.edit_jobs.cancel(task_id);
+            return;
+        }
+        if self.browser_hosted_tasks.contains_key(task_id) {
+            log_info!(
+                "[manager] pause_task {}: ignoring pause for browser-hosted download",
+                task_id
+            );
             return;
         }
         self.pause_task_inner(task_id, true, true, false).await;
@@ -14047,6 +14580,13 @@ impl DownloadManager {
 
     /// Internal: actually spawn the resume (no concurrency check).
     async fn do_resume_task(&mut self, task_id: &str) {
+        if self.browser_hosted_tasks.contains_key(task_id) {
+            log_info!(
+                "[manager] do_resume_task {}: task is actively hosted by browser",
+                task_id
+            );
+            return;
+        }
         #[cfg(feature = "plugins")]
         self.pending_failure_diagnostics.remove(task_id);
         // 插件惰性解析守卫（体首，协议判定前）：命中 resolver 且非再入 → off-actor
@@ -14187,6 +14727,15 @@ impl DownloadManager {
         #[cfg(not(feature = "plugins"))]
         let request_replaced = false;
         let mut replay: Option<ReplayableRequest> = None;
+        if is_browser_only_scheme(&task.url) {
+            log_info!(
+                "[manager] resume_task {}: browser-only URL ({}) cannot be fetched by engine",
+                task_id,
+                task.url
+            );
+            self.fail_post_only_resume(task_id, &task).await;
+            return;
+        }
         if !request_replaced {
             match self.db.load_task_request_method(task_id).await {
                 Ok(method) if !method.is_empty() => {
@@ -14556,11 +15105,7 @@ impl DownloadManager {
                         .await
                         .unwrap_or_default();
                     let dn_echo = torrent_source.display_name().unwrap_or_default();
-                    if !loaded.is_empty() && loaded == dn_echo {
-                        String::new()
-                    } else {
-                        loaded
-                    }
+                    resolve_bt_custom_name(&loaded, &dn_echo)
                 };
 
                 let upload_limit_bps = self
@@ -15463,6 +16008,7 @@ impl DownloadManager {
         }
         self.checksum_preludes.remove(task_id);
         self.replayable_requests.remove(task_id);
+        self.browser_hosted_tasks.remove(task_id);
         #[cfg(feature = "plugins")]
         self.pending_failure_diagnostics.remove(task_id);
         #[cfg(feature = "bt")]
@@ -15712,6 +16258,7 @@ impl DownloadManager {
                     for task_id in &deleted {
                         self.checksum_preludes.remove(task_id);
                         self.replayable_requests.remove(task_id);
+                        self.browser_hosted_tasks.remove(task_id);
                         #[cfg(feature = "plugins")]
                         self.pending_failure_diagnostics.remove(task_id);
                         #[cfg(feature = "bt")]
@@ -15975,10 +16522,20 @@ impl DownloadManager {
         // 收集进入 pending_queue 排队的任务，循环后统一落库/广播。
         let mut queued: Vec<String> = Vec::new();
         for tid in task_ids {
-            if let Some(task_row) = task_map.get(tid.as_str())
-                && self.resume_task_with_row(tid, task_row.clone()).await
-            {
-                queued.push(tid.clone());
+            if let Some(task_row) = task_map.get(tid.as_str()) {
+                // 批量恢复 / 全部恢复不得静默重放非 GET 表单请求，避免耗尽一次性/限次配额；
+                // 用户需单条确认后再手动重试。
+                if !task_row.request_method.is_empty() {
+                    log_info!(
+                        "[manager] batch_resume: skipping non-GET ({}) task {}",
+                        task_row.request_method,
+                        tid
+                    );
+                    continue;
+                }
+                if self.resume_task_with_row(tid, task_row.clone()).await {
+                    queued.push(tid.clone());
+                }
             }
         }
         if !queued.is_empty() {
@@ -18567,8 +19124,9 @@ impl DownloadManager {
     pub async fn create_rss_source(
         &mut self,
         source: crate::rss::model::RssSourceInfo,
+        synced_position: Option<i32>,
     ) -> Option<String> {
-        let id = self.rss.create_source(source).await?;
+        let id = self.rss.create_source(source, synced_position).await?;
         let (proxy, ua) = (self.proxy_config.clone(), self.global_user_agent.clone());
         self.rss.refresh_now(&id, &proxy, &ua);
         Some(id)
@@ -19011,6 +19569,7 @@ impl DownloadManager {
             queue_id: plan.queue_id.clone(),
             start_paused: plan.start_paused,
             unattended_selection: true,
+            category_route: Self::rss_category_route(&plan.save_dir),
             ..Default::default()
         };
         let notify = plan.notify;
@@ -19061,6 +19620,7 @@ impl DownloadManager {
                 queue_id: plan.queue_id.clone(),
                 start_paused: plan.start_paused,
                 unattended_selection: true,
+                category_route: Self::rss_category_route(&plan.save_dir),
                 ..Default::default()
             };
             let notify = plan.notify;
@@ -19113,6 +19673,18 @@ impl DownloadManager {
         } else {
             queue_dir.to_string()
         }
+    }
+
+    /// RSS 任务的默认目录授权（#1345）：订阅未指定保存目录时任务跟随队列 / 全局默认目录，
+    /// 与其它跟随默认目录的建任务入口一样带一份空规则路由，归档插件（`contributes.archive`）
+    /// 与签名规则包才会参与定目录；订阅自带目录属于显式目录，不授权。
+    ///
+    /// 分类规则与分类目录快照存在宿主偏好里，引擎自发建任务拿不到：RSS 任务不按分类
+    /// 落点，插件的 `{category}` 结果也没有目录可解析（按既有规则不搬动）。
+    fn rss_category_route(source_dir: &str) -> Option<crate::category_route::CategoryRoute> {
+        source_dir
+            .is_empty()
+            .then(crate::category_route::CategoryRoute::default)
     }
 
     /// 全局恢复：恢复所有「运行中队列」内的 paused 任务；停止队列内的任务
@@ -20222,6 +20794,30 @@ mod tests {
     }
 
     #[test]
+    fn resolve_bt_custom_name_ignores_unsanitized_dn_echo_and_sanitizes_custom() {
+        let raw_dn = "Resident Evil Requiem: Deluxe Edition (Build 22277314 + 3 DLCs/Bonuses, MULTi14) [FitGirl Repack, Selective Download - from 55 GB]";
+        let dn_echo = naming::sanitize_filename(raw_dn);
+
+        // #1349：外部入口把未清洗的 magnet dn 原样传进 file_name，清洗后与 dn_echo
+        // 一致，必须判定为「未改名」返回空串，绝不误存为 bt_custom_name。
+        assert_eq!(resolve_bt_custom_name(raw_dn, &dn_echo), "");
+        assert_eq!(resolve_bt_custom_name(&dn_echo, &dn_echo), "");
+
+        // 用户确实显式改名且含 Windows 非法字符时，落库前清洗为单段合法名。
+        assert_eq!(
+            resolve_bt_custom_name("My:Custom/Pack?", &dn_echo),
+            "My_Custom_Pack_"
+        );
+        assert_eq!(resolve_bt_custom_name("CON", ""), "_CON");
+
+        // 路径穿越 / 绝对路径依然被拒绝。
+        assert_eq!(resolve_bt_custom_name("../escape", ""), "");
+        assert_eq!(resolve_bt_custom_name(".", ""), "");
+        #[cfg(unix)]
+        assert_eq!(resolve_bt_custom_name("/etc/passwd", ""), "");
+    }
+
+    #[test]
     fn split_relative_file_name_moves_subdirs_into_save_dir() {
         let base = std::path::Path::new("dl");
         let joined = |parts: &[&str]| {
@@ -20487,22 +21083,30 @@ mod tests {
         let manual = RoutePath::Proxy(CandidateSource::ManualFields);
         let system = RoutePath::Proxy(CandidateSource::System);
 
-        // 直连可用：代理先验须领先 1.5× 才以代理起飞。
+        // 直连可用：代理先验须领先 1.20×（且有效样本权重 ≥ 0.85）才以代理起飞。
         let paths = [
             path(RoutePath::Direct, Some(1e6)),
-            path(manual, Some(1.4e6)),
+            path(manual, Some(1.1e6)),
             path(system, Some(1.6e6)),
         ];
         assert_eq!(pick_auto_takeoff(&paths, &[false; 3]), 2);
         let slow_proxies = [
             path(RoutePath::Direct, Some(1e6)),
-            path(manual, Some(1.4e6)),
+            path(manual, Some(1.1e6)),
             path(system, None),
         ];
         assert_eq!(pick_auto_takeoff(&slow_proxies, &[false; 3]), 0);
         // 领先的代理近期走不通：不以它起飞。
         assert_eq!(pick_auto_takeoff(&paths, &[false, false, true]), 0);
-
+        // 权重不足 AUTO_START_MIN_PRIOR_WEIGHT 时即使领先 1.20× 也不盲切代理。
+        assert_eq!(
+            pick_auto_takeoff_weighted(&paths, &[false; 3], &[1.0, 1.0, 0.5]),
+            0
+        );
+        assert_eq!(
+            pick_auto_takeoff_weighted(&paths, &[false; 3], &[1.0, 1.0, 0.9]),
+            2
+        );
         // 直连近期走不通（被墙）：无先验的代理也优先于再撞一次直连，同分取
         // 候选顺序靠前者；有先验的更快代理优先。
         let cold = [
@@ -26482,7 +27086,9 @@ mod tests {
                     source_id,
                     items,
                     notify_titles,
+                    added_count,
                 } => {
+                    assert_eq!(*added_count, 0);
                     assert!(notify_titles.is_empty());
                     assert_eq!(items[0].status, RssItemStatus::Ignored);
                     assert_eq!(items[0].reason, "task_removed");
@@ -29811,5 +30417,31 @@ mod tests {
             }
         );
         assert_eq!(since, None);
+    }
+
+    #[test]
+    fn effective_capped_limit_respects_stricter_bound() {
+        assert_eq!(DownloadManager::effective_capped_limit(0, None), 0);
+        assert_eq!(DownloadManager::effective_capped_limit(0, Some(0)), 0);
+        assert_eq!(
+            DownloadManager::effective_capped_limit(0, Some(2_000_000)),
+            2_000_000
+        );
+        assert_eq!(
+            DownloadManager::effective_capped_limit(5_000_000, None),
+            5_000_000
+        );
+        assert_eq!(
+            DownloadManager::effective_capped_limit(5_000_000, Some(0)),
+            5_000_000
+        );
+        assert_eq!(
+            DownloadManager::effective_capped_limit(5_000_000, Some(2_000_000)),
+            2_000_000
+        );
+        assert_eq!(
+            DownloadManager::effective_capped_limit(1_000_000, Some(2_000_000)),
+            1_000_000
+        );
     }
 }

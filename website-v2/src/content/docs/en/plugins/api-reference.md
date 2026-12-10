@@ -107,7 +107,7 @@ The host validates the result and rejects it as a whole (fail-closed) when any r
 |---|---|
 | `url`, `audioUrl`, variant `url` / `audioUrl` | Scheme must be one of `http`, `https`, `ftp`, `magnet`, `ed2k` (case-insensitive); at most 8 KB. Violations: `url scheme 不允许: <scheme>`, `url 超过 8KB`. An empty `audioUrl` is allowed (ignored). |
 | top-level `url` | Validated when non-empty, **and** also when `variants` is empty. It may be `""` only when `variants` has entries. |
-| `fileName` (also variant `fileName`, manifest item `name`) | Must not contain `/`, `\`, the sequence `..` anywhere (so `a..b.mp4` is rejected) or any control character. Violation: `file_name 非法: …`. |
+| `fileName` (also variant `fileName`, manifest item `name`) | Must not contain `/`, `\` or any control character, and must not consist only of `.` and spaces (`.`, `..`, `...`). Runs of dots inside a name are fine (`a..b.mp4`); 0.6.12 and earlier reject `..` anywhere, so collapse them yourself if you need to support those versions. Violation: `file_name 非法: …`. |
 | `variants` | At most 50 (`variants 过多: N > 50`). Each `label` non-empty and ≤ 200 characters; each `url` valid. |
 | `manifest` | See [Manifests](#manifest-results). |
 
@@ -712,7 +712,7 @@ For `resolve` the task shows `[插件] <identity>: <message>`.
 | `插件输出非法: resolve 返回值非法: …` | The returned object could not be read (for example a non-integer `totalBytes`). |
 | `插件输出非法: url scheme 不允许: <scheme>` | The link does not start with `http`/`https`/`ftp`/`magnet`/`ed2k` (an empty `url` ends up here). |
 | `插件输出非法: url 超过 8KB` | Link longer than 8 KB. |
-| `插件输出非法: file_name 非法: <name>` | `fileName` contains `/`, `\`, `..` or a control character. |
+| `插件输出非法: file_name 非法: <name>` | `fileName` contains `/`, `\` or a control character, or the whole name is `.` / `..` (0.6.12 and earlier: `..` anywhere). |
 | `插件输出非法: variants 过多: N > 50` / `variant label 须非空且 ≤200 字符` | Variant limits. |
 | `插件输出非法: manifest 与 url/variants/audioUrl 互斥` | Returned `manifest` together with another result field. |
 | `插件输出非法: 二段解析（resolverItem 非空）不可返回 manifest：防递归裂变` | A second-stage resolve returned a manifest. |

@@ -113,6 +113,7 @@ export const METHOD = {
   DAEMON_RSS_GET_IMAGE: 'daemon.rss.getImage',
   DAEMON_RSS_CREATE_SOURCE: 'daemon.rss.createSource',
   DAEMON_RSS_UPDATE_SOURCE: 'daemon.rss.updateSource',
+  DAEMON_RSS_REORDER_SOURCES: 'daemon.rss.reorderSources',
   DAEMON_RSS_DELETE_SOURCE: 'daemon.rss.deleteSource',
   DAEMON_RSS_REFRESH_SOURCE: 'daemon.rss.refreshSource',
   DAEMON_RSS_ITEM_ACTION: 'daemon.rss.itemAction',
@@ -290,6 +291,7 @@ export const METHOD = {
   AGENT_CLOUD_THEME_GET: 'agent.cloudTheme.get',
   AGENT_CLOUD_THEME_SHARE: 'agent.cloudTheme.share',
   AGENT_CLOUD_THEME_MINE: 'agent.cloudTheme.mine',
+  AGENT_OFFLINE_VISIBILITY: 'agent.offline.visibility',
   AGENT_OFFLINE_QUOTA: 'agent.offline.quota',
   AGENT_OFFLINE_LIST: 'agent.offline.list',
   AGENT_OFFLINE_CREATE: 'agent.offline.create',
@@ -335,6 +337,7 @@ export const METHOD = {
   /** 定时关机 / 睡眠 `{delaySecs, action}` → `{armed}`；没有任务时立即倒计时，`delaySecs = 0` 仅有任务时受理。 */
   AGENT_POWER_ARM: 'agent.power.arm',
   AGENT_POWER_DISARM: 'agent.power.disarm',
+  AGENT_GAME_MODE_SET_MANUAL: 'agent.gameMode.setManual',
   AGENT_CLOUD_NOTIFY_GET: 'agent.cloudNotify.get',
   AGENT_CLOUD_NOTIFY_REFRESH: 'agent.cloudNotify.refresh',
   AGENT_CLOUD_NOTIFY_SET_REPORTING: 'agent.cloudNotify.setReporting',

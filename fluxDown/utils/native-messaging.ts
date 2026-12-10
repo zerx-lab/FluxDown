@@ -480,6 +480,73 @@ export async function nmhCall<T>(
 }
 
 // ──────────────────────────────────────────────────────────────
+// 浏览器代管下载（POST / blob: / data:）生命周期
+// ──────────────────────────────────────────────────────────────
+
+/** 含下载历史过滤与文件消失检查的浏览器代管协议版本（与 agent `MIN_BLOB_DATA_HANDOFF_VERSION` 对齐）。 */
+export const BROWSER_HANDOFF_PROTOCOL_VERSION = 2;
+
+export interface BrowserDownloadStartPayload {
+  url: string;
+  fileName: string;
+  totalBytes?: number;
+  mimeType?: string;
+  referrer?: string;
+  requestMethod?: string;
+  handoffVersion?: number;
+}
+
+export interface BrowserDownloadStartData {
+  taskId: string;
+  fileName?: string;
+  saveDir?: string;
+}
+
+export interface BrowserDownloadProgressPayload {
+  taskId: string;
+  downloadedBytes: number;
+  totalBytes?: number;
+}
+
+export interface BrowserDownloadCompletePayload {
+  taskId: string;
+  sourcePath: string;
+  finalFilename?: string;
+  fileSize?: number;
+  mimeType?: string;
+}
+
+export interface BrowserDownloadFailPayload {
+  taskId: string;
+  error: string;
+  canceled?: boolean;
+}
+
+export async function nmhBrowserDownloadStart(
+  payload: BrowserDownloadStartPayload,
+): Promise<{ success: boolean; message?: string; data?: BrowserDownloadStartData }> {
+  return nmhCall<BrowserDownloadStartData>("browser_download_start", payload);
+}
+
+export async function nmhBrowserDownloadProgress(
+  payload: BrowserDownloadProgressPayload,
+): Promise<{ success: boolean; message?: string }> {
+  return nmhCall("browser_download_progress", payload, TASKS_POLL_TIMEOUT_MS);
+}
+
+export async function nmhBrowserDownloadComplete(
+  payload: BrowserDownloadCompletePayload,
+): Promise<{ success: boolean; message?: string; data?: { taskId: string; saveDir: string; fileName: string } }> {
+  return nmhCall("browser_download_complete", payload);
+}
+
+export async function nmhBrowserDownloadFail(
+  payload: BrowserDownloadFailPayload,
+): Promise<{ success: boolean; message?: string }> {
+  return nmhCall("browser_download_fail", payload, TASKS_POLL_TIMEOUT_MS);
+}
+
+// ──────────────────────────────────────────────────────────────
 // 任务面板（action:"tasks" / "task_op" / "open_file" / "reveal_file"）
 // ──────────────────────────────────────────────────────────────
 

@@ -22,7 +22,7 @@ mod sniff;
 pub use charset::decode_legacy_bytes;
 pub use disposition::disposition_filename;
 pub use mime::{has_plausible_extension, is_script_endpoint_name, mime_to_ext};
-pub use sanitize::sanitize_filename;
+pub use sanitize::{is_dot_directory_component, is_safe_filename_component, sanitize_filename};
 pub use sniff::sniff_extension;
 
 use charset::percent_decode_bytes;

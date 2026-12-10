@@ -268,6 +268,7 @@ private struct GroupDetailPage: View {
                 .padding(.horizontal)
                 .frame(minWidth: 320)
                 .environment(actions)
+                .environment(container.appearance)
                 .environment(\.fluxAccent, accent)
         }
         .taskDeleteHost()

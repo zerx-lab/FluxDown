@@ -452,7 +452,23 @@ pub(crate) fn navigate(cx: &mut App, route: RouteId) {
     cx.defer(move |cx| navigate_now(cx, route));
 }
 
+/// 云端关闭入口时，收起仍持有旧条目快照的面板。
+pub(crate) fn close_open_palettes(cx: &mut App) {
+    for key in [WindowKey::Main, WindowKey::Settings] {
+        if let Some(handle) = WindowRegistry::handle(cx, &key)
+            && let Err(error) = handle.update(cx, |_, window, cx| {
+                fluxdown_ui_command_palette::close(window, cx);
+            })
+        {
+            log::debug!("command palette window released: {error:#}");
+        }
+    }
+}
+
 pub(crate) fn navigate_now(cx: &mut App, route: RouteId) {
+    if route == crate::activity::OFFLINE_ROUTE && !Desktop::global(cx).offline_supported {
+        return;
+    }
     crate::windows::main::reveal(cx);
     if let Some(shell) = Desktop::global(cx)
         .main_shell

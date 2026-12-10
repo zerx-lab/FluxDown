@@ -1,7 +1,13 @@
 //! RSS 工作区：订阅列表、条目流和批量操作。
 
 use crate::{
-    RssController, RssPort, editor, images,
+    RssController, RssPort,
+    controller::SourceDrop,
+    editor, images,
+    source_view::{
+        RSS_VIEW_PREFS_KEY, RssViewPrefs, SourceSortDir, SourceSortKey, SourceStatusFilter,
+        can_reorder_sources, visible_source_indices,
+    },
     sync::{URL_FIELD, URL_NO_CREDENTIALS_ACTION, field_label},
 };
 use fluxdown_protocol::{
@@ -17,16 +23,17 @@ use fluxdown_ui_components::{
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement, Pixels, Render, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
-    uniform_list,
+    Anchor, AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, EntityId,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement, Pixels, Render,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled, Window, div,
+    prelude::FluentBuilder as _, px, relative, uniform_list,
 };
 use gpui_component::{
     Disableable as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{Escape, Input, InputEvent, InputState},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
     spinner::Spinner,
     v_flex,
@@ -54,6 +61,36 @@ const STATUS_COLUMN_WIDTH: f32 = 120.;
 const SEARCH_WIDTH: f32 = 200.;
 /// 「上次抓取 N 分钟前」的最长复查间隔（没有可显示的抓取时间，或时间点可能被新抓取改写时）。
 const FETCH_AGE_RECHECK: Duration = Duration::from_secs(60);
+/// 本地视图偏好写回防抖时间（参考下载页 `desktop.downloads.view`）。
+const PREFS_PERSIST_DEBOUNCE: Duration = Duration::from_millis(300);
+
+#[derive(Clone)]
+struct DraggedSource {
+    view: EntityId,
+    id: SharedString,
+    name: SharedString,
+}
+
+impl Render for DraggedSource {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = active_theme(cx);
+        let tokens = theme.tokens();
+        h_flex()
+            .max_w(px(SOURCE_COLUMN_MAX_WIDTH))
+            .items_center()
+            .gap(tokens.spacing.xs)
+            .px(tokens.spacing.sm)
+            .py(tokens.spacing.xs)
+            .rounded(tokens.radius.sm)
+            .border_1()
+            .border_color(tokens.colors.border)
+            .bg(tokens.colors.surface)
+            .shadow_sm()
+            .text_color(tokens.colors.surface_foreground)
+            .child(Icon::new(FluxIcon::Rss).size(theme.extended().icon.md))
+            .child(div().min_w_0().truncate().child(self.name.clone()))
+    }
+}
 
 fn now_unix_secs() -> i64 {
     SystemTime::now()
@@ -102,15 +139,25 @@ pub struct RssView {
     translator: Entity<Translator>,
     controller: RssController,
     search: Entity<InputState>,
-    /// 搜索框当前 placeholder；语言切换后在 render 中同步（InputState 只在构造时取一次）。
+    /// 条目搜索框当前 placeholder；语言切换后在 render 中同步（InputState 只在构造时取一次）。
     search_placeholder: SharedString,
+    /// 左栏订阅列表搜索框与当前 placeholder。
+    source_search: Entity<InputState>,
+    source_search_placeholder: SharedString,
+    source_sort: SourceSortKey,
+    source_sort_dir: SourceSortDir,
+    source_filter: SourceStatusFilter,
     oldest_first: bool,
+    applied_view_prefs: Option<Value>,
+    prefs_loaded: bool,
+    prefs_generation: u64,
     /// 手动点击的最短「进行中」保持（本机 RPC 一帧内返回时转圈也可见）。
     refresh_hold: BusyHold,
     read_hold: BusyHold,
     retry_hold: BusyHold,
     last_error: Option<String>,
     feedback: Option<String>,
+    pending_new_items: u64,
     load_error: bool,
     /// 与 shell 顶栏共享，切换页面后仍保留独立宽度与手动收起状态。
     sidebar: Entity<SidebarState>,
@@ -134,6 +181,16 @@ impl RssView {
             }
         })
         .detach();
+        let source_search_placeholder =
+            SharedString::from(translator.read(cx).text("rssSourceSearchHint").to_owned());
+        let source_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(source_search_placeholder.clone()));
+        cx.subscribe(&source_search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let sidebar = cx.new(|cx| {
             SidebarState::new(
                 px(SOURCE_COLUMN_WIDTH),
@@ -148,12 +205,21 @@ impl RssView {
             controller: RssController::new(port),
             search,
             search_placeholder,
+            source_search,
+            source_search_placeholder,
+            source_sort: SourceSortKey::default(),
+            source_sort_dir: SourceSortDir::default(),
+            source_filter: SourceStatusFilter::default(),
             oldest_first: false,
+            applied_view_prefs: None,
+            prefs_loaded: false,
+            prefs_generation: 0,
             refresh_hold: BusyHold::default(),
             read_hold: BusyHold::default(),
             retry_hold: BusyHold::default(),
             last_error: None,
             feedback: None,
+            pending_new_items: 0,
             load_error: false,
             sidebar,
         }
@@ -172,8 +238,15 @@ impl RssView {
                         .controller
                         .sources()
                         .iter()
-                        .filter(|source| source.last_success_at > 0)
-                        .map(|source| fetch_age_changes_in(now - source.last_success_at))
+                        .flat_map(|source| {
+                            [
+                                source.last_success_at,
+                                source.last_fetch_at,
+                                source.updated_at,
+                            ]
+                        })
+                        .filter(|&ts| ts > 0)
+                        .map(|ts| fetch_age_changes_in(now - ts))
                         .min();
                     if next.is_some() {
                         cx.notify();
@@ -207,6 +280,7 @@ impl RssView {
 
     pub fn replace_snapshot(&mut self, snapshot: &AgentSnapshot, cx: &mut Context<Self>) {
         self.controller.replace_snapshot(snapshot);
+        self.apply_view_prefs(snapshot.preferences.values.get(RSS_VIEW_PREFS_KEY));
         self.last_error = None;
         self.load_error = false;
         self.fetch_items(cx);
@@ -227,6 +301,13 @@ impl RssView {
         let item_event = match event {
             ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::Engine(
                 WsServerMsg::RssItemsChanged {
+                    added_count: Some(count),
+                    ..
+                },
+            ))) => Some(*count),
+            // 旧 daemon 没有新增计数，只能对当前订阅的条目快照作差。
+            ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::Engine(
+                WsServerMsg::RssItemsChanged {
                     source_id, items, ..
                 },
             ))) if before.as_deref() == Some(source_id) => {
@@ -240,23 +321,137 @@ impl RssView {
                     items
                         .iter()
                         .filter(|item| !before_items.contains(item.guid.as_str()))
-                        .count(),
+                        .count() as u64,
                 )
             }
             _ => None,
         };
         let state_changed = self.controller.apply_event(event);
+        let prefs_changed = match event {
+            ServiceEvent::Agent(AgentEvent::PreferencesChanged(preferences)) => {
+                self.apply_view_prefs(preferences.values.get(RSS_VIEW_PREFS_KEY))
+            }
+            _ => false,
+        };
         let refetch = before != self.controller.selected_source || changed;
         if refetch {
             self.fetch_items(cx);
         }
         if let Some(count) = item_event.filter(|n| *n > 0) {
-            self.feedback = Some(self.with("rssItemsUpdated", &[("n", &count.to_string())], cx));
+            self.pending_new_items += count;
         }
         // 无关事件（如其它任务的下载进度帧）不重绘，保住 retained 渲染的复用。
-        if state_changed || refetch || item_event.is_some() {
+        if state_changed || prefs_changed || refetch || item_event.is_some_and(|count| count > 0) {
             cx.notify();
         }
+    }
+
+    fn apply_view_prefs(&mut self, value: Option<&Value>) -> bool {
+        let prefs = match value {
+            Some(value) if self.applied_view_prefs.as_ref() == Some(value) => return false,
+            Some(value) => {
+                self.applied_view_prefs = Some(value.clone());
+                RssViewPrefs::from_value(value)
+            }
+            None if self.prefs_loaded => return false,
+            None => RssViewPrefs::default(),
+        };
+        self.prefs_loaded = true;
+        let changed = self.source_sort != prefs.source_sort
+            || self.source_sort_dir != prefs.source_sort_dir
+            || self.oldest_first != prefs.items_oldest_first;
+        self.source_sort = prefs.source_sort;
+        self.source_sort_dir = prefs.source_sort_dir;
+        self.oldest_first = prefs.items_oldest_first;
+        changed
+    }
+
+    fn current_view_prefs(&self) -> RssViewPrefs {
+        RssViewPrefs {
+            source_sort: self.source_sort,
+            source_sort_dir: self.source_sort_dir,
+            items_oldest_first: self.oldest_first,
+        }
+    }
+
+    fn schedule_persist_prefs(&mut self, cx: &mut Context<Self>) {
+        let value = self.current_view_prefs().to_value();
+        self.applied_view_prefs = Some(value.clone());
+        self.prefs_loaded = true;
+        self.prefs_generation = self.prefs_generation.wrapping_add(1);
+        let generation = self.prefs_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PREFS_PERSIST_DEBOUNCE).await;
+            let Ok(Some(future)) = this.update(cx, |this, _| {
+                if this.prefs_generation != generation {
+                    return None;
+                }
+                Some(this.controller.port.call(
+                    method::AGENT_PREFERENCES_PATCH,
+                    json!({ "values": { RSS_VIEW_PREFS_KEY: value }, "sync": false }),
+                ))
+            }) else {
+                return;
+            };
+            if future.await.is_err() {
+                let Ok(()) = this.update(cx, |this, _| {
+                    if this.prefs_generation == generation {
+                        this.applied_view_prefs = None;
+                    }
+                }) else {
+                    return;
+                };
+            }
+        })
+        .detach();
+    }
+
+    fn set_source_sort(&mut self, sort: SourceSortKey, cx: &mut Context<Self>) {
+        if self.source_sort == sort {
+            if sort.supports_direction() {
+                self.toggle_source_sort_dir(cx);
+            }
+            return;
+        }
+        self.source_sort = sort;
+        self.source_sort_dir = sort.default_dir();
+        self.schedule_persist_prefs(cx);
+        cx.notify();
+    }
+
+    fn set_source_sort_dir(&mut self, dir: SourceSortDir, cx: &mut Context<Self>) {
+        if self.source_sort_dir == dir || !self.source_sort.supports_direction() {
+            return;
+        }
+        self.source_sort_dir = dir;
+        self.schedule_persist_prefs(cx);
+        cx.notify();
+    }
+
+    fn toggle_source_sort_dir(&mut self, cx: &mut Context<Self>) {
+        let next = match self.source_sort_dir {
+            SourceSortDir::Asc => SourceSortDir::Desc,
+            SourceSortDir::Desc => SourceSortDir::Asc,
+        };
+        self.set_source_sort_dir(next, cx);
+    }
+
+    fn set_source_filter(&mut self, filter: SourceStatusFilter, cx: &mut Context<Self>) {
+        if self.source_filter == filter {
+            return;
+        }
+        self.source_filter = filter;
+        cx.notify();
+    }
+
+    fn clear_source_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.source_filter = SourceStatusFilter::All;
+        if !self.source_search.read(cx).value().is_empty() {
+            self.source_search.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+        }
+        cx.notify();
     }
 
     pub fn mark_stale(&mut self, cx: &mut Context<Self>) {
@@ -312,6 +507,35 @@ impl RssView {
                 cx,
             );
         }
+    }
+
+    fn reorder_sources(
+        &mut self,
+        source_id: &str,
+        target_id: &str,
+        drop: SourceDrop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(future) = self.controller.reorder_sources(source_id, target_id, drop) else {
+            return;
+        };
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = future.await;
+            let Ok(()) = view.update_in(cx, |this, window, cx| {
+                this.controller.finish_reorder_sources();
+                if result.is_err() {
+                    window
+                        .push_notification(toast::error(this.t("rssReorderSourcesFailed", cx)), cx);
+                }
+                cx.notify();
+            }) else {
+                // 窗口已关闭，结束排序回调。
+                return;
+            };
+        })
+        .detach();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -627,12 +851,28 @@ impl RssView {
         } else {
             30
         };
-        let mut parts = vec![self.with("rssEveryMinutes", &[("n", &interval.to_string())], cx)];
+        let mut parts = Vec::with_capacity(4);
+        if self.source_sort == SourceSortKey::UpdatedAt {
+            if source.updated_at > 0 {
+                let (key, n) = fetch_age_label(now_unix_secs().saturating_sub(source.updated_at));
+                let when = self.with(key, &[("n", &n.to_string())], cx);
+                parts.push(self.with("rssUpdatedAt", &[("when", &when)], cx));
+            } else {
+                parts.push(self.t("rssUpdatedNever", cx).to_string());
+            }
+        }
+        parts.push(self.with("rssEveryMinutes", &[("n", &interval.to_string())], cx));
         if self.controller.refresh_busy
             && self.controller.selected_source.as_deref() == Some(&source.source_id)
         {
             parts.push(self.t("rssRefreshing", cx).to_string());
         } else if !source.last_error.is_empty() {
+            if self.source_sort == SourceSortKey::LastFetchAt && source.last_fetch_at > 0 {
+                let (key, n) =
+                    fetch_age_label(now_unix_secs().saturating_sub(source.last_fetch_at));
+                let when = self.with(key, &[("n", &n.to_string())], cx);
+                parts.push(self.with("rssLastFetch", &[("when", &when)], cx));
+            }
             parts.push(self.with(
                 "rssFailedTimes",
                 &[("n", &source.fail_count.to_string())],
@@ -838,9 +1078,102 @@ impl RssView {
         );
     }
 
+    fn source_drop_zone(
+        id: SharedString,
+        neighbor: Option<&RssSourceDto>,
+        drop: SourceDrop,
+        accent: Hsla,
+        cx: &Context<Self>,
+    ) -> Div {
+        let view = cx.entity_id();
+        let neighbor = neighbor.map(|source| SharedString::from(source.source_id.as_str()));
+        let target = id.clone();
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .h(relative(0.5))
+            .map(|zone| match drop {
+                SourceDrop::Before => zone.top_0(),
+                SourceDrop::After => zone.bottom_0(),
+            })
+            .drag_over::<DraggedSource>(move |style, drag, _, _| {
+                if drag.view != view || drag.id == target || neighbor.as_ref() == Some(&drag.id) {
+                    return style;
+                }
+                let style = style.border_color(accent);
+                match drop {
+                    SourceDrop::Before => style.border_t_2(),
+                    SourceDrop::After => style.border_b_2(),
+                }
+            })
+            .on_drop(cx.listener(move |this, drag: &DraggedSource, window, cx| {
+                if drag.view == view {
+                    this.reorder_sources(drag.id.as_ref(), id.as_ref(), drop, window, cx);
+                }
+            }))
+    }
+
+    fn source_menu(
+        source_id: Option<SharedString>,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let view = cx.weak_entity();
+        move |menu, window, cx| {
+            let Some(view) = view.upgrade() else {
+                return menu;
+            };
+            let this = view.read(cx);
+            let stale = this.controller.stale;
+            let menu = menu.item(
+                PopupMenuItem::new(this.t("rssAddSource", cx))
+                    .icon(FluxIcon::Plus)
+                    .disabled(stale)
+                    .on_click(window.listener_for(&view, |this, _, window, cx| {
+                        this.open_editor(None, window, cx);
+                    })),
+            );
+            let Some(id) = source_id.as_ref() else {
+                return menu;
+            };
+            let for_source =
+                |action: fn(&mut Self, RssSourceDto, &mut Window, &mut Context<Self>)| {
+                    let id = id.clone();
+                    window.listener_for(&view, move |this, _, window, cx| {
+                        if let Some(source) = this
+                            .controller
+                            .sources
+                            .iter()
+                            .find(|s| s.source_id == id.as_ref())
+                        {
+                            action(this, source.clone(), window, cx);
+                        }
+                    })
+                };
+            menu.item(
+                PopupMenuItem::new(this.t("rssManageTitle", cx))
+                    .icon(FluxIcon::Settings)
+                    .disabled(stale)
+                    .on_click(for_source(|this, source, window, cx| {
+                        this.open_editor(Some(source), window, cx);
+                    })),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(this.t("rssDeleteSource", cx))
+                    .icon(FluxIcon::Trash2)
+                    .danger()
+                    .disabled(stale || this.controller.delete_busy)
+                    .on_click(for_source(Self::confirm_delete)),
+            )
+        }
+    }
+
     fn render_source(
         &self,
-        source: RssSourceDto,
+        index: usize,
+        source: &RssSourceDto,
+        allow_reorder: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = active_theme(cx);
@@ -849,9 +1182,12 @@ impl RssView {
         let colors = tokens.colors;
         let selected = self.controller.selected_source.as_deref() == Some(&source.source_id);
         let unhealthy = !source.last_error.is_empty();
-        let name = display_name(&source);
-        let status = self.status_line(&source, cx);
-        let id = source.source_id.clone();
+        let name = SharedString::from(display_name(source));
+        let status = self.status_line(source, cx);
+        let id = SharedString::from(source.source_id.as_str());
+        let selected_id = id.clone();
+        let show_grip = allow_reorder;
+        let draggable = show_grip && !self.controller.stale && !self.controller.reorder_busy;
         let count = source.unread_count;
         let unread =
             SharedString::from(self.with("rssUnreadCount", &[("n", &count.to_string())], cx));
@@ -868,6 +1204,8 @@ impl RssView {
         };
         div()
             .id(SharedString::from(format!("rss-source-{id}")))
+            .relative()
+            .flex_none()
             .w_full()
             .px(tokens.spacing.sm)
             .py(tokens.spacing.xs + tokens.spacing.xxs)
@@ -876,7 +1214,7 @@ impl RssView {
             .bg(background)
             .hover(move |style| style.bg(hover))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if this.controller.select_source(&id) {
+                if this.controller.select_source(selected_id.as_ref()) {
                     this.fetch_items(cx);
                     cx.notify();
                 }
@@ -885,6 +1223,34 @@ impl RssView {
                 h_flex()
                     .items_center()
                     .gap(tokens.spacing.sm)
+                    .when(show_grip, |row| {
+                        let hint = self.t("rssReorderSourceHint", cx);
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("rss-source-grip-{id}")))
+                                .flex_none()
+                                .rounded(tokens.radius.sm)
+                                .py(tokens.spacing.xxs)
+                                .text_color(extended.colors.text_tertiary)
+                                .when(draggable, |grip| {
+                                    grip.cursor_grab()
+                                        .hover(|style| style.text_color(colors.foreground))
+                                        .aria_label(hint.clone())
+                                        .tooltip(move |window, cx| {
+                                            tooltip_view(hint.clone(), window, cx)
+                                        })
+                                        .on_drag(
+                                            DraggedSource {
+                                                view: cx.entity_id(),
+                                                id: id.clone(),
+                                                name: name.clone(),
+                                            },
+                                            |drag, _, _, cx| cx.new(|_| drag.clone()),
+                                        )
+                                })
+                                .child(Icon::new(FluxIcon::GripVertical).size(extended.icon.sm)),
+                        )
+                    })
                     .child(Icon::new(FluxIcon::Rss).size(extended.icon.lg).text_color(
                         if unhealthy {
                             colors.destructive
@@ -941,6 +1307,25 @@ impl RssView {
                         )
                     }),
             )
+            .when(draggable, |row| {
+                let sources = &self.controller.sources;
+                let accent = extended.colors.drag_border;
+                row.child(Self::source_drop_zone(
+                    id.clone(),
+                    index.checked_sub(1).and_then(|index| sources.get(index)),
+                    SourceDrop::Before,
+                    accent,
+                    cx,
+                ))
+                .child(Self::source_drop_zone(
+                    id.clone(),
+                    sources.get(index + 1),
+                    SourceDrop::After,
+                    accent,
+                    cx,
+                ))
+            })
+            .context_menu(Self::source_menu(Some(id), cx))
     }
 
     fn render_item(&self, item: RssItemDto, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1228,13 +1613,150 @@ impl RssView {
             .into_any_element()
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+    fn render_source_sort_filter_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = active_theme(cx);
+        let colors = theme.tokens().colors;
+        let view = cx.entity();
+        let current_sort = self.source_sort;
+        let current_dir = self.source_sort_dir;
+        let current_filter = self.source_filter;
+        let active =
+            current_sort != SourceSortKey::Manual || current_filter != SourceStatusFilter::All;
+        let tooltip = self.t("rssSourceSortAndFilter", cx);
+        let sort_section = self.t("rssSourceSortSection", cx);
+        let filter_section = self.t("rssSourceFilterSection", cx);
+        let asc_label = self.t("viewSortAscending", cx);
+        let desc_label = self.t("viewSortDescending", cx);
+        let sort_items: Vec<_> = SourceSortKey::ALL
+            .into_iter()
+            .map(|key| (key, self.t(key.label_key(), cx)))
+            .collect();
+        let filter_items: Vec<_> = SourceStatusFilter::ALL
+            .into_iter()
+            .map(|filter| (filter, self.t(filter.label_key(), cx)))
+            .collect();
+        let mut trigger = Button::new("rss-source-sort-filter")
+            .ghost()
+            .compact()
+            .small()
+            .icon(
+                Icon::new(FluxIcon::ArrowUpDown)
+                    .size(theme.extended().icon.md)
+                    .text_color(if active {
+                        colors.primary
+                    } else {
+                        colors.muted_foreground
+                    }),
+            )
+            .tooltip(tooltip);
+        if active {
+            trigger = trigger.text_color(colors.primary);
+        }
+        trigger
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                menu = menu.label(sort_section.clone());
+                for (key, label) in &sort_items {
+                    let view = view.clone();
+                    let key = *key;
+                    menu = menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(key == current_sort)
+                            .on_click(move |_, _, cx| {
+                                view.update(cx, |this, cx| this.set_source_sort(key, cx));
+                            }),
+                    );
+                }
+                if current_sort.supports_direction() {
+                    menu = menu.separator();
+                    let view_asc = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(asc_label.clone())
+                            .checked(current_dir == SourceSortDir::Asc)
+                            .on_click(move |_, _, cx| {
+                                view_asc.update(cx, |this, cx| {
+                                    this.set_source_sort_dir(SourceSortDir::Asc, cx)
+                                });
+                            }),
+                    );
+                    let view_desc = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(desc_label.clone())
+                            .checked(current_dir == SourceSortDir::Desc)
+                            .on_click(move |_, _, cx| {
+                                view_desc.update(cx, |this, cx| {
+                                    this.set_source_sort_dir(SourceSortDir::Desc, cx)
+                                });
+                            }),
+                    );
+                }
+                menu = menu.separator().label(filter_section.clone());
+                for (filter, label) in &filter_items {
+                    let view = view.clone();
+                    let filter = *filter;
+                    menu = menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(filter == current_filter)
+                            .on_click(move |_, _, cx| {
+                                view.update(cx, |this, cx| this.set_source_filter(filter, cx));
+                            }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = active_theme(cx);
         let spacing = theme.tokens().spacing;
+        let radius_sm = theme.tokens().radius.sm;
+        let foreground = theme.tokens().colors.foreground;
         let caption = theme.extended().caption;
+        let icon_sm = theme.extended().icon.sm;
+        let nav_hover = theme.extended().colors.nav_hover;
         let chrome = theme.pane(Pane::Chrome);
         let tertiary = theme.extended().colors.text_tertiary;
         let stale = self.controller.stale;
+        let source_query = self.source_search.read(cx).value().to_string();
+        let query_trimmed = source_query.trim();
+        let query_lower = query_trimmed.to_lowercase();
+        let total_sources = self.controller.sources.len();
+        let visible_indices = visible_source_indices(
+            &self.controller.sources,
+            &source_query,
+            self.source_filter,
+            self.source_sort,
+            self.source_sort_dir,
+        );
+        let visible_drafts: Vec<_> = if self.source_filter == SourceStatusFilter::All {
+            self.controller
+                .sync
+                .drafts()
+                .iter()
+                .filter(|draft| {
+                    query_lower.is_empty() || draft.label.to_lowercase().contains(&query_lower)
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let filter_active =
+            !query_trimmed.is_empty() || self.source_filter != SourceStatusFilter::All;
+        let allow_reorder = can_reorder_sources(
+            total_sources,
+            &source_query,
+            self.source_filter,
+            self.source_sort,
+        );
+        let count_text = if filter_active {
+            format!("{}/{}", visible_indices.len(), total_sources)
+        } else {
+            total_sources.to_string()
+        };
+        let has_any_sources = total_sources > 0 || !self.controller.sync.drafts().is_empty();
+        let show_active_bar = self.source_filter != SourceStatusFilter::All
+            || self.source_sort != SourceSortKey::Manual;
         v_flex()
             .size_full()
             .min_h_0()
@@ -1256,11 +1778,11 @@ impl RssView {
                             .text_color(tertiary)
                             .child(self.t("rssSubscriptions", cx)),
                     )
-                    .child(caption_number(
-                        self.controller.sources.len().to_string(),
-                        cx,
-                    ))
+                    .child(caption_number(count_text, cx))
                     .child(div().flex_1())
+                    .when(total_sources > 0, |bar| {
+                        bar.child(self.render_source_sort_filter_button(cx))
+                    })
                     .child(Self::tool_button(
                         "rss-add-source",
                         self.t("rssAddSource", cx),
@@ -1271,6 +1793,92 @@ impl RssView {
                         cx,
                     )),
             )
+            .when(has_any_sources, |sidebar| {
+                sidebar.child(
+                    div()
+                        .flex_none()
+                        .px(spacing.sm)
+                        .pb(spacing.xs)
+                        .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                            if !this.source_search.read(cx).value().is_empty() {
+                                this.source_search.update(cx, |input, cx| {
+                                    input.set_value("", window, cx);
+                                });
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            Input::new(&self.source_search)
+                                .control(cx)
+                                .cleanable(true)
+                                .prefix(
+                                    Icon::new(FluxIcon::Search)
+                                        .size(icon_sm)
+                                        .text_color(tertiary),
+                                ),
+                        ),
+                )
+            })
+            .when(has_any_sources && show_active_bar, |sidebar| {
+                let dir_arrow = match self.source_sort_dir {
+                    SourceSortDir::Asc => "↑",
+                    SourceSortDir::Desc => "↓",
+                };
+                let next_dir_hint = self.t(
+                    match self.source_sort_dir {
+                        SourceSortDir::Asc => "viewSortDescending",
+                        SourceSortDir::Desc => "viewSortAscending",
+                    },
+                    cx,
+                );
+                sidebar.child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(spacing.xs)
+                        .px(spacing.md)
+                        .pb(spacing.xs)
+                        .when(self.source_filter != SourceStatusFilter::All, |bar| {
+                            bar.child(
+                                Button::new("rss-source-filter-pill")
+                                    .outline()
+                                    .xsmall()
+                                    .label(format!(
+                                        "{} ×",
+                                        self.t(self.source_filter.label_key(), cx)
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_source_filter(SourceStatusFilter::All, cx);
+                                    })),
+                            )
+                        })
+                        .child(div().flex_1())
+                        .when(self.source_sort != SourceSortKey::Manual, |bar| {
+                            let sort_label = format!(
+                                "{} {}",
+                                self.t(self.source_sort.label_key(), cx),
+                                dir_arrow
+                            );
+                            bar.child(
+                                meta_text(cx)
+                                    .id("rss-source-sort-dir-toggle")
+                                    .truncate()
+                                    .cursor_pointer()
+                                    .rounded(radius_sm)
+                                    .px(spacing.xs)
+                                    .py(px(1.))
+                                    .hover(move |style| style.bg(nav_hover).text_color(foreground))
+                                    .tooltip(move |window, cx| {
+                                        tooltip_view(next_dir_hint.clone(), window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_source_sort_dir(cx);
+                                    }))
+                                    .child(sort_label),
+                            )
+                        }),
+                )
+            })
             .child(
                 v_flex()
                     .flex_1()
@@ -1278,36 +1886,53 @@ impl RssView {
                     .px(spacing.sm)
                     .pb(spacing.sm)
                     .gap(spacing.xxs)
+                    .when(!has_any_sources, |list| {
+                        list.child(
+                            meta_text(cx)
+                                .px(spacing.sm)
+                                .py(spacing.lg)
+                                .child(self.t("rssSidebarEmptyHint", cx)),
+                        )
+                    })
                     .when(
-                        self.controller.sources.is_empty()
-                            && self.controller.sync.drafts().is_empty(),
+                        has_any_sources && visible_indices.is_empty() && visible_drafts.is_empty(),
                         |list| {
                             list.child(
-                                meta_text(cx)
+                                v_flex()
+                                    .items_start()
+                                    .gap(spacing.xs)
                                     .px(spacing.sm)
                                     .py(spacing.lg)
-                                    .child(self.t("rssSidebarEmptyHint", cx)),
+                                    .child(meta_text(cx).child(self.t("rssSourceNoMatch", cx)))
+                                    .child(
+                                        Button::new("rss-source-clear-filter")
+                                            .outline()
+                                            .small()
+                                            .label(self.t("rssSourceClearFilter", cx))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.clear_source_filter(window, cx);
+                                            })),
+                                    ),
                             )
                         },
                     )
                     .children(
-                        self.controller
-                            .sync
-                            .drafts()
-                            .iter()
-                            .cloned()
+                        visible_drafts
+                            .into_iter()
                             .map(|draft| self.render_draft(draft, cx))
                             .collect::<Vec<_>>(),
                     )
-                    .children(
-                        self.controller
-                            .sources
-                            .iter()
-                            .cloned()
-                            .map(|source| self.render_source(source, cx)),
-                    )
+                    .children(visible_indices.into_iter().map(|index| {
+                        self.render_source(
+                            index,
+                            &self.controller.sources[index],
+                            allow_reorder,
+                            cx,
+                        )
+                    }))
                     .overflow_y_scrollbar(),
             )
+            .context_menu(Self::source_menu(None, cx))
     }
 }
 
@@ -1357,12 +1982,26 @@ fn transparent(color: Hsla) -> Hsla {
 impl Render for RssView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_sync(cx);
+        let count = std::mem::take(&mut self.pending_new_items);
+        if count > 0 {
+            let message = self.with("rssItemsUpdated", &[("n", &count.to_string())], cx);
+            window.defer(cx, move |window, cx| {
+                window.push_notification(toast::info(message), cx);
+            });
+        }
         // 语言切换后同步搜索框 placeholder。
         let placeholder = self.t("rssSearchHint", cx);
         if placeholder != self.search_placeholder {
             self.search_placeholder = placeholder.clone();
             self.search.update(cx, |input, cx| {
                 input.set_placeholder(placeholder, window, cx);
+            });
+        }
+        let source_placeholder = self.t("rssSourceSearchHint", cx);
+        if source_placeholder != self.source_search_placeholder {
+            self.source_search_placeholder = source_placeholder.clone();
+            self.source_search.update(cx, |input, cx| {
+                input.set_placeholder(source_placeholder, window, cx);
             });
         }
         let theme = active_theme(cx);
@@ -1547,6 +2186,7 @@ impl Render for RssView {
                                     .control(cx)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.oldest_first = !this.oldest_first;
+                                        this.schedule_persist_prefs(cx);
                                         cx.notify();
                                     })),
                             )

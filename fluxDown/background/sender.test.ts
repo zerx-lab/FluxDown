@@ -12,6 +12,12 @@ const remoteToken = "connection-for-routing-test";
 const nativeDownloadUrls: string[] = [];
 let nativeDownloadReply: Record<string, unknown> | undefined;
 const cancel = mock(async (_id: number) => {});
+const availableDownloads = new Map<number, Browser.downloads.DownloadItem>();
+const search = mock(async ({ id }: Browser.downloads.DownloadQuery) => {
+  const item = id === undefined ? undefined : availableDownloads.get(id);
+  return [item ?? { state: "in_progress" } as Browser.downloads.DownloadItem];
+});
+const addCreatedListener = mock((_listener: (item: Browser.downloads.DownloadItem) => void) => {});
 type DetermineFilename = Parameters<NonNullable<typeof import("wxt/browser").browser.downloads.onDeterminingFilename>["addListener"]>[0];
 const addFilenameListener = mock((_listener: DetermineFilename) => {});
 type BeforeRequest = Parameters<typeof import("wxt/browser").browser.webRequest.onBeforeRequest.addListener>[0];
@@ -20,10 +26,12 @@ type BeforeRedirect = Parameters<typeof import("wxt/browser").browser.webRequest
 const addBeforeRedirect = mock((_listener: BeforeRedirect) => {});
 type SendHeaders = Parameters<typeof import("wxt/browser").browser.webRequest.onSendHeaders.addListener>[0];
 const addSendHeaders = mock((_listener: SendHeaders) => {});
+type Completed = Parameters<typeof import("wxt/browser").browser.webRequest.onCompleted.addListener>[0];
+const addCompleted = mock((_listener: Completed) => {});
 const remoteVerified = new Bun.CryptoHasher("sha256")
   .update(JSON.stringify([remoteUrl, remoteToken])).digest("hex");
 const settingsFixture = {
-  enabled: true, interceptMode: "all", fallbackOnCancel: true, fallbackOnReject: true,
+  enabled: true, interceptMode: "all", fallbackOnCancel: true, fallbackOnReject: true, enableFluxdownProtocol: false,
   askExcludeAfterCancels: false, notifyRemoteTask: false,
   remoteUrl, remoteToken, remoteMode: "fallback", remoteVerified,
 } as const;
@@ -52,9 +60,10 @@ mock.module("wxt/browser", () => ({
     downloads: {
       download: browserDownload,
       cancel,
-      search: async () => [{ state: "in_progress" }],
+      search,
       erase: async () => [],
-      onCreated: { addListener: () => {}, removeListener: () => {} },
+      onChanged: { addListener: () => {} },
+      onCreated: { addListener: addCreatedListener, removeListener: () => {} },
       onDeterminingFilename: { addListener: addFilenameListener, removeListener: () => {} },
     },
     notifications: { create: notification },
@@ -62,6 +71,7 @@ mock.module("wxt/browser", () => ({
       onBeforeRequest: { addListener: addBeforeRequest },
       onBeforeRedirect: { addListener: addBeforeRedirect },
       onSendHeaders: { addListener: addSendHeaders },
+      onCompleted: { addListener: addCompleted },
       onHeadersReceived: {},
     },
     alarms: { get: async () => undefined, create: async () => {}, clear: async () => {} },
@@ -78,7 +88,9 @@ let restoreWarmup: () => void;
 
 // Load after installing the browser fixture; dispatch spies are scoped to each test.
 const { fallbackAfterSendFailure, sendToFluxDown } = await import("./sender");
+const nativeMessaging = await import("@/utils/native-messaging");
 const { extractAuthFromCache, installRequestCache, requestHeaderCache, requestRecordCache, sawNetworkRequest } = await import("./request-cache");
+const { isBodylessGet } = await import("./request-record");
 const { isAppKnownDown, markAppUp } = await import("./breaker");
 const { getCachedSettings } = await import("./settings-cache");
 let restoreSettings: () => void;
@@ -86,11 +98,6 @@ let restoreSettings: () => void;
 // 去重状态是模块级的（3s 窗口），每个用例用独立 URL 隔离。
 let seq = 0;
 let url = "";
-const form = (id: string) => ({ kind: "formData" as const, fields: { id: [id] } });
-const post = (id: string) => {
-  requestRecordCache.record(id, url, "POST", form(id), Date.now());
-  return requestRecordCache.getForRequest(url, id);
-};
 
 const sentHeaders = (headers: Record<string, string>, cookies = "") =>
   ({ headers, cookies, ts: Date.now(), navigationPreload: false });
@@ -100,6 +107,7 @@ function listenForRequests() {
   addBeforeRequest.mockClear();
   addBeforeRedirect.mockClear();
   addSendHeaders.mockClear();
+  addCompleted.mockClear();
   try {
     installRequestCache();
   } finally {
@@ -112,34 +120,45 @@ function listenForRequests() {
     onBeforeRequest: addBeforeRequest.mock.calls[0][0],
     onBeforeRedirect: addBeforeRedirect.mock.calls[0][0],
     onSendHeaders: addSendHeaders.mock.calls[0][0],
+    onCompleted: addCompleted.mock.calls[0][0],
   };
 }
 
-async function listenForFilenames() {
+async function listenForDownloadEvents() {
   const { setInterceptListenersActive } = await import("./intercept");
   const { getCachedProfiles, getCachedSettings } = await import("./settings-cache");
   const { loadServiceWorkerScopes } = await import("./sw-scopes");
   await Promise.all([getCachedSettings(), getCachedProfiles(), loadServiceWorkerScopes()]);
   addFilenameListener.mockClear();
+  addCreatedListener.mockClear();
   cancel.mockClear();
   setInterceptListenersActive(true);
   const [[onFilename]] = addFilenameListener.mock.calls;
+  const [[onCreated]] = addCreatedListener.mock.calls;
   setInterceptListenersActive(false);
-  return onFilename;
+  return { onFilename, onCreated };
+}
+
+async function listenForFilenames() {
+  return (await listenForDownloadEvents()).onFilename;
 }
 
 const downloadItem = (id: number, downloadUrl = url, finalUrl?: string) => ({
   id, url: downloadUrl, finalUrl, filename: "archive.zip",
-  mime: "application/zip", fileSize: 10_000_000,
+  mime: "application/zip", fileSize: 10_000_000, state: "in_progress",
 } as Browser.downloads.DownloadItem);
 
-function authorizedPost(id: string, credential: string) {
-  requestRecordCache.record(id, url, "POST", form("same"), Date.now());
-  requestRecordCache.recordHeaders(id, url, "POST", sentHeaders({
-    Authorization: credential,
-    "Content-Type": "application/x-www-form-urlencoded",
-  }));
-  return requestRecordCache.getForRequest(url, id);
+function authorizedGet(id: string, credential: string) {
+  requestRecordCache.recordHeaders(id, url, "GET", sentHeaders({ Authorization: credential }));
+  const record = requestRecordCache.getForRequest(url, id);
+  if (!isBodylessGet(record)) throw new Error("Fixture did not record a GET");
+  return record;
+}
+
+function observeBrowserHandoff() {
+  // Record start requests without leaving a desktop task or poll timer running.
+  return spyOn(nativeMessaging, "nmhBrowserDownloadStart")
+    .mockResolvedValue({ success: false, message: "unsupported_action" });
 }
 
 beforeEach(async () => {
@@ -152,6 +171,8 @@ beforeEach(async () => {
   dispatched.length = 0;
   response = { success: true, channel: "local" };
   browserDownload.mockClear();
+  search.mockClear();
+  availableDownloads.clear();
   sendDownloadRequest = spyOn(dispatch, "sendDownloadRequest").mockImplementation(async (request) => {
     dispatched.push(request);
     return response;
@@ -172,10 +193,10 @@ afterEach(() => {
   restoreSettings();
 });
 
-test("same-URL captures with the same body but distinct credentials do not share a send", async () => {
+test("same-URL GET captures with distinct credentials do not share a send", async () => {
   await Promise.all([
-    sendToFluxDown({ url, origin: "intercept", capturedRequest: authorizedPost("first", "Bearer first") }),
-    sendToFluxDown({ url, origin: "intercept", capturedRequest: authorizedPost("second", "Bearer second") }),
+    sendToFluxDown({ url, origin: "intercept", capturedRequest: authorizedGet("first", "Bearer first") }),
+    sendToFluxDown({ url, origin: "intercept", capturedRequest: authorizedGet("second", "Bearer second") }),
   ]);
   expect(dispatched.map((request) => request.headers?.Authorization).sort()).toEqual([
     "Bearer first", "Bearer second",
@@ -192,25 +213,19 @@ describe("sendToFluxDown 自动拦截去重接线", () => {
     expect(a.success && b.success).toBe(true);
   });
 
-  test("同 URL、不同 POST body 的两次自动拦截都要送达（不得静默丢弃第二个）", async () => {
-    const first = sendToFluxDown({ url, origin: "intercept", capturedRequest: post("1") });
-    const second = await sendToFluxDown({ url, origin: "intercept", capturedRequest: post("2") });
-    expect((await first).success).toBe(true);
-    expect(second.success).toBe(true);
-    expect(dispatched.map((r) => r.method)).toEqual(["POST", "POST"]);
-    expect(dispatched.map((r) => r.body)).toEqual([form("1"), form("2")]);
+  test("same-URL GET captures with identical credentials and different request IDs both reach the app", async () => {
+    await Promise.all([
+      sendToFluxDown({ url, origin: "intercept", capturedRequest: authorizedGet("first", "Bearer shared") }),
+      sendToFluxDown({ url, origin: "intercept", capturedRequest: authorizedGet("second", "Bearer shared") }),
+    ]);
+    expect(dispatched.map((request) => request.headers?.Authorization)).toEqual(["Bearer shared", "Bearer shared"]);
   });
 
-  test("同 URL、同 POST body 的重复自动拦截仍只送达一次", async () => {
-    await sendToFluxDown({ url, origin: "intercept", capturedRequest: post("1") });
-    await sendToFluxDown({ url, origin: "intercept", capturedRequest: post("1") });
+  test("two sends for the same captured GET transaction share the result", async () => {
+    const capturedRequest = authorizedGet("same", "Bearer shared");
+    await sendToFluxDown({ url, origin: "intercept", capturedRequest });
+    await sendToFluxDown({ url, origin: "intercept", capturedRequest });
     expect(dispatched).toHaveLength(1);
-  });
-
-  test("同 URL 的 GET 与 POST 互不去重", async () => {
-    await sendToFluxDown({ url, origin: "intercept" });
-    await sendToFluxDown({ url, origin: "intercept", capturedRequest: post("1") });
-    expect(dispatched.map((r) => r.method)).toEqual([undefined, "POST"]);
   });
 
   test("手动发送与带 channel 的发送不去重", async () => {
@@ -239,19 +254,6 @@ test("confirmed non-delivery restores an authenticated download once for duplica
       { name: "Range", value: headers.Range },
       { name: "Authorization", value: headers.Authorization },
     ],
-  }]]);
-});
-
-test("confirmed non-delivery restores captured POST body and its original content type", async () => {
-  const json = '{"export":42}';
-  const contentType = "application/json";
-  requestRecordCache.record("raw", url, "POST", { kind: "raw", bytesB64: btoa(json) }, Date.now());
-  requestRecordCache.recordHeaders("raw", url, "POST", sentHeaders({ "Content-Type": contentType }));
-  response = { success: false, channel: "local", message: "app_not_reached" };
-  await sendToFluxDown({ url, origin: "intercept", capturedRequest: requestRecordCache.getForRequest(url, "raw") });
-
-  expect(browserDownload.mock.calls).toEqual([[{
-    url, method: "POST", body: json, headers: [{ name: "Content-Type", value: contentType }],
   }]]);
 });
 
@@ -341,38 +343,23 @@ test("a rule supplies Referer to FluxDown without preventing takeover or changin
   }
 });
 
-test("Chromium binds a POST and its headers before cancellation, even when another request replaces the URL cache", async () => {
+test("Chromium binds GET headers before cancellation and restores only that transaction on non-delivery", async () => {
   const onFilename = await listenForFilenames();
-  const { onBeforeRequest, onSendHeaders } = listenForRequests();
-  const navigation = { url, method: "POST", type: "main_frame", tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
-  const sendRequest = (requestId: string, json: string, contentType: string) => {
-    const bytes = new TextEncoder().encode(json).buffer as ArrayBuffer;
-    onBeforeRequest({ ...navigation, requestId, requestBody: { raw: [{ bytes }] } });
-    onSendHeaders({ ...navigation, requestId, requestHeaders: [
-      { name: "Content-Type", value: contentType },
-      { name: "Authorization", value: `Bearer ${requestId}` },
-    ] });
-  };
-  const firstBody = '{"first":42}';
-  sendRequest("first", firstBody, "application/json");
-  cancel.mockImplementationOnce(async () => {
-    sendRequest("second", '{"second":42}', "application/ld+json");
-  });
-  response = { success: false, channel: "local", message: "app_not_reached" };
+  const { onSendHeaders } = listenForRequests();
+  const nav = { url, method: "GET", type: "main_frame", tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
+  const observe = (requestId: string) => onSendHeaders({ ...nav, requestId, requestHeaders: [
+    { name: "Authorization", value: `Bearer ${requestId}` },
+  ] });
+  observe("first");
+  cancel.mockImplementationOnce(async () => observe("second"));
+  response = { success: false, channel: "local", deliveryNotSent: true };
 
   onFilename(downloadItem(129308), () => {});
   await Bun.sleep(0);
 
-  expect(dispatched[0]).toMatchObject({
-    url, body: { kind: "raw", bytesB64: btoa(firstBody) },
-    headers: { "Content-Type": "application/json", Authorization: "Bearer first" },
-  });
+  expect(dispatched[0]).toMatchObject({ url, headers: { Authorization: "Bearer first" } });
   expect(browserDownload.mock.calls).toEqual([[{
-    url, filename: "archive.zip", method: "POST", body: firstBody,
-    headers: [
-      { name: "Content-Type", value: "application/json" },
-      { name: "Authorization", value: "Bearer first" },
-    ],
+    url, filename: "archive.zip", headers: [{ name: "Authorization", value: "Bearer first" }],
   }]]);
 });
 
@@ -418,7 +405,7 @@ test("Chromium cannot take over a service-worker download using a previous trans
   expect(dispatched.map((request) => request.headers?.Authorization)).toEqual(["Bearer session", "Bearer session"]);
 });
 
-test("an overlapping GET cannot replace the headers of a same-URL POST in Chromium", async () => {
+test("Chromium leaves an ambiguous same-URL POST and GET in the browser without guessing which to archive", async () => {
   const onFilename = await listenForFilenames();
   const { onBeforeRequest, onSendHeaders } = listenForRequests();
   const navigation = { url, type: "main_frame", tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
@@ -429,12 +416,65 @@ test("an overlapping GET cannot replace the headers of a same-URL POST in Chromi
   onBeforeRequest(get);
   onSendHeaders({ ...get, requestHeaders: [{ name: "Authorization", value: "Bearer get" }] });
   const suggest = mock(() => {});
+  const item = downloadItem(129309);
+  availableDownloads.set(item.id, item);
+  const start = observeBrowserHandoff();
+  try {
+    onFilename(item, suggest);
+    await Bun.sleep(0);
 
-  onFilename(downloadItem(129309), suggest);
+    expect(suggest).toHaveBeenCalledTimes(1);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(dispatched).toEqual([]);
+    expect(start).not.toHaveBeenCalled();
+  } finally {
+    start.mockRestore();
+  }
+});
 
-  expect(suggest).toHaveBeenCalledTimes(1);
-  expect(cancel).not.toHaveBeenCalled();
-  expect(dispatched).toEqual([]);
+test("a completed validation page stops obscuring a same-URL POST attachment", async () => {
+  const onFilename = await listenForFilenames();
+  const { onBeforeRequest, onSendHeaders, onCompleted } = listenForRequests();
+  const nav = { url, method: "POST", type: "main_frame", tabId: 1,
+    frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
+  const invalid = { ...nav, requestId: "invalid" };
+  const corrected = { ...nav, requestId: "corrected" };
+  for (const request of [invalid, corrected]) {
+    onBeforeRequest(request);
+    onSendHeaders({ ...request, requestHeaders: [] });
+  }
+  const html = { name: "Content-Type", value: "text/html; charset=utf-8" };
+  onCompleted({ ...invalid, statusCode: 422, statusLine: "HTTP/1.1 422 Unprocessable Content",
+    fromCache: false, responseHeaders: [html, { name: "Content-Disposition", value: 'inline; filename="error.html"' }] });
+  onCompleted({ ...corrected, statusCode: 200, statusLine: "HTTP/1.1 200 OK", fromCache: false,
+    responseHeaders: [html, { name: "Content-Disposition", value: 'attachment; filename="report.html"' }] });
+  const item = { ...downloadItem(129901), filename: "report.html", mime: "text/html" };
+  availableDownloads.set(item.id, item);
+  const start = observeBrowserHandoff();
+  try {
+    onFilename(item, () => {});
+    await Bun.sleep(0);
+    expect(start.mock.calls.map(([payload]) => [payload.url, payload.requestMethod])).toEqual([[url, "POST"]]);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(dispatched).toEqual([]);
+  } finally {
+    start.mockRestore();
+  }
+});
+
+test("completion does not discard a GET whose browser download contains HTML without attachment headers", async () => {
+  const onFilename = await listenForFilenames();
+  const { onSendHeaders, onCompleted } = listenForRequests();
+  const nav = { url, requestId: "download-link", method: "GET", type: "main_frame",
+    tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
+  onSendHeaders({ ...nav, requestHeaders: [{ name: "Sec-Fetch-Dest", value: "empty" }] });
+  onCompleted({ ...nav, statusCode: 200, statusLine: "HTTP/1.1 200 OK", fromCache: false,
+    responseHeaders: [{ name: "Content-Type", value: "text/html" }] });
+  const item = { ...downloadItem(129902), filename: "report.html", mime: "text/html" };
+  onFilename(item, () => {});
+  await Bun.sleep(0);
+  expect(cancel.mock.calls).toEqual([[item.id]]);
+  expect(dispatched.map((request) => request.url)).toEqual([url]);
 });
 
 test("a default-channel menu link is handed off even when a header rule supplies Referer", async () => {
@@ -473,56 +513,111 @@ test("a default-channel menu link is handed off even when a header rule supplies
   }
 });
 
-test("Chromium leaves a fresh multipart POST in the browser instead of sending an older form", async () => {
+test("Chromium archives the original POST stream once without canceling or resubmitting it", async () => {
   const onFilename = await listenForFilenames();
   const { onBeforeRequest, onSendHeaders } = listenForRequests();
-  const navigation = { url, method: "POST", type: "main_frame", tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
-  onBeforeRequest({ ...navigation, requestId: "first", requestBody: { formData: { id: ["42"] } } });
-  onSendHeaders({ ...navigation, requestId: "first", requestHeaders: [
-    { name: "Content-Type", value: "application/x-www-form-urlencoded" },
-  ] });
-  onBeforeRequest({
-    ...navigation, requestId: "second",
-    requestBody: { raw: [{ bytes: new ArrayBuffer(1) }, { bytes: new ArrayBuffer(2) }] },
-  });
-
-  onSendHeaders({ ...navigation, requestId: "second", requestHeaders: [
+  const nav = { url, requestId: "post", method: "POST", type: "main_frame", tabId: 1,
+    frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
+  onBeforeRequest({ ...nav, requestBody: { raw: [{ bytes: new ArrayBuffer(1) }, { bytes: new ArrayBuffer(2) }] } });
+  onSendHeaders({ ...nav, requestHeaders: [
     { name: "Content-Type", value: "multipart/form-data; boundary=example" },
   ] });
+  const item = downloadItem(129303);
+  const duplicate = downloadItem(129304);
+  availableDownloads.set(item.id, item);
+  availableDownloads.set(duplicate.id, duplicate);
   const suggest = mock(() => {});
-  onFilename(downloadItem(129303), suggest);
+  const start = observeBrowserHandoff();
+  try {
+    onFilename(item, suggest);
+    onFilename(duplicate, suggest);
+    await Bun.sleep(0);
 
-  expect(suggest).toHaveBeenCalledTimes(1);
-  expect(cancel).not.toHaveBeenCalled();
-  expect(dispatched).toEqual([]);
+    expect(suggest).toHaveBeenCalledTimes(2);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(dispatched).toEqual([]);
+    expect(browserDownload).not.toHaveBeenCalled();
+    expect(start.mock.calls.map(([payload]) => [payload.url, payload.requestMethod])).toEqual([[url, "POST"]]);
+    expect(sawNetworkRequest(url)).toBe(false);
+  } finally {
+    start.mockRestore();
+  }
 });
 
-test.each([true, false])("Chromium preserves an overlapping redirected POST when the body is available: %s", async (available) => {
+test.each([307, 308])("Chromium archives the final POST stream after a %i redirect", async (statusCode) => {
   const onFilename = await listenForFilenames();
   const { onBeforeRequest, onBeforeRedirect, onSendHeaders } = listenForRequests();
   const source = new URL("/start", url).href;
   const nav = { method: "POST", type: "main_frame", tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
-  onBeforeRequest({
-    ...nav, url: source, requestId: "first",
-    ...(available ? { requestBody: { formData: { id: ["first"] } } } : {}),
-  });
+  onBeforeRequest({ ...nav, url: source, requestId: "first" });
   onBeforeRequest({ ...nav, url: source, requestId: "second", requestBody: { formData: { id: ["second"] } } });
   onBeforeRedirect({
     ...nav, url: source, redirectUrl: url, requestId: "first",
-    statusCode: 307, statusLine: "HTTP/1.1 307 Temporary Redirect", fromCache: false,
+    statusCode, statusLine: `HTTP/1.1 ${statusCode} Redirect`, fromCache: false,
   });
   onBeforeRequest({ ...nav, url, requestId: "first" });
-  onSendHeaders({ ...nav, url, requestId: "first", requestHeaders: [
-    { name: "Content-Type", value: "application/x-www-form-urlencoded" },
-  ] });
+  onSendHeaders({ ...nav, url, requestId: "first", requestHeaders: [] });
 
-  const id = available ? 129305 : 129306;
-  onFilename(downloadItem(id, source, url), () => {});
-  await Bun.sleep(0);
+  const item = downloadItem(129400 + seq, source, url);
+  availableDownloads.set(item.id, item);
+  const start = observeBrowserHandoff();
+  try {
+    onFilename(item, () => {});
+    await Bun.sleep(0);
 
-  expect(cancel.mock.calls).toEqual(available ? [[id]] : []);
-  if (available) expect(dispatched[0]).toMatchObject({ url, method: "POST", body: form("first") });
-  else expect(dispatched).toEqual([]);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(dispatched).toEqual([]);
+    expect(start.mock.calls.map(([payload]) => [payload.url, payload.requestMethod])).toEqual([[url, "POST"]]);
+  } finally {
+    start.mockRestore();
+  }
+});
+
+test.each(["blob:https://oa.example.com/archive", "data:application/zip;base64,YQ=="])(
+  "Chromium archives a fresh %s download but not a history notification",
+  async (localUrl) => {
+    const { onFilename, onCreated } = await listenForDownloadEvents();
+    const item = downloadItem(129500 + seq, localUrl);
+    const history = { ...downloadItem(129600 + seq, localUrl), state: "complete" as const,
+      endTime: new Date(Date.now() - 86_400_000).toISOString() };
+    availableDownloads.set(item.id, item);
+    const suggest = mock(() => {});
+    const start = observeBrowserHandoff();
+    try {
+      onCreated(history);
+      onFilename(history, suggest);
+      onFilename(item, suggest);
+      await Bun.sleep(150);
+
+      expect(suggest).toHaveBeenCalledTimes(2);
+      expect(cancel).not.toHaveBeenCalled();
+      expect(search.mock.calls).toEqual([[{ id: item.id }]]);
+      expect(start.mock.calls.map(([payload]) => payload.url)).toEqual([localUrl]);
+    } finally {
+      start.mockRestore();
+    }
+  },
+);
+
+test("onCreated archives a freshly completed POST even without a filename interception event", async () => {
+  const { onCreated } = await listenForDownloadEvents();
+  const { onSendHeaders } = listenForRequests();
+  onSendHeaders({ url, requestId: "post", method: "POST", type: "main_frame",
+    tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0, requestHeaders: [] });
+  const item = { ...downloadItem(129700 + seq), state: "complete" as const, exists: true };
+  availableDownloads.set(item.id, item);
+  const start = observeBrowserHandoff();
+  try {
+    onCreated(item);
+    await Bun.sleep(180);
+
+    expect(cancel).not.toHaveBeenCalled();
+    expect(browserDownload).not.toHaveBeenCalled();
+    expect(dispatched).toEqual([]);
+    expect(start.mock.calls.map(([payload]) => [payload.url, payload.requestMethod])).toEqual([[url, "POST"]]);
+  } finally {
+    start.mockRestore();
+  }
 });
 
 test.each(["manual", "intercept"] as const)(
@@ -623,8 +718,9 @@ test("automatic HTTP not_sent restores the download with business-rejection fall
   const { getCachedSettings } = await import("./settings-cache");
   const settings = await getCachedSettings();
   const previous = settings.fallbackOnReject;
-  const remote = spyOn(globalThis, "fetch").mockImplementation(async (target) => {
+  const remote = spyOn(globalThis, "fetch").mockImplementation(async (target, init) => {
     if (target !== `${remoteUrl}/download`) throw new Error(`Unexpected fetch: ${target}`);
+    expect(init?.redirect).toBe("error");
     return Response.json({ code: "not_sent", message: "capture unavailable" }, { status: 503 });
   });
   settings.fallbackOnReject = false;
@@ -643,11 +739,11 @@ test("automatic HTTP not_sent restores the download with business-rejection fall
 });
 
 test("a failed local retry probe routes only the next automatic capture straight to the healthy fallback", async () => {
-  const remoteDownloadUrls: string[] = [];
+  const remoteAdmissions: { url: string; redirect?: RequestRedirect }[] = [];
   const remote = spyOn(globalThis, "fetch").mockImplementation(async (target, init) => {
     if (target === `${remoteUrl}/ping`) return Response.json({ app: "fluxdown" });
     if (target === `${remoteUrl}/download`) {
-      remoteDownloadUrls.push(JSON.parse(String(init?.body)).url);
+      remoteAdmissions.push({ url: JSON.parse(String(init?.body)).url, redirect: init?.redirect });
       return Response.json({ success: true });
     }
     throw new Error(`Unexpected fetch: ${target}`);
@@ -670,10 +766,53 @@ test("a failed local retry probe routes only the next automatic capture straight
       success: false, channel: "local", deliveryUncertain: true,
     });
     expect(nativeDownloadUrls).toEqual([first, explicit]);
-    expect(remoteDownloadUrls).toEqual([next]);
+    expect(remoteAdmissions).toEqual([{ url: next, redirect: "error" }]);
     expect(browserDownload).not.toHaveBeenCalled();
   } finally {
     remote.mockRestore();
+  }
+});
+
+test("a remote redirect cannot replay an automatic admission or trigger a browser retry", async () => {
+  let admissions = 0;
+  let redirected = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const { pathname } = new URL(request.url);
+      if (pathname === "/download") {
+        admissions++;
+        return new Response(null, { status: 307, headers: { Location: "/redirected" } });
+      }
+      if (pathname === "/redirected") {
+        redirected++;
+        return Response.json({ success: true });
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+  try {
+    const settings = await getCachedSettings();
+    const endpoint = server.url.origin;
+    Object.assign(settings, {
+      remoteMode: "always",
+      remoteUrl: endpoint,
+      remoteVerified: new Bun.CryptoHasher("sha256")
+        .update(JSON.stringify([endpoint, remoteToken])).digest("hex"),
+    });
+    sendDownloadRequest.mockImplementation(sendViaLiveRoutes);
+    nativeDownloadUrls.length = 0;
+
+    expect(await sendToFluxDown({ url, origin: "intercept" })).toMatchObject({
+      success: false, channel: "remote", deliveryUncertain: true,
+    });
+    expect(admissions).toBe(1);
+    expect(redirected).toBe(0);
+    expect(nativeDownloadUrls).toEqual([]);
+    expect(browserDownload).not.toHaveBeenCalled();
+  } finally {
+    await server.stop(true);
   }
 });
 
@@ -852,36 +991,29 @@ test("request header cache prefers the exact URL and restricts cross-origin fall
   expect(dispatched[2].headers?.aCcEpT).toBe("application/final");
 });
 
-test.each([
-  [307, "同源"],
-  [307, "跨源"],
-  [308, "同源"],
-  [308, "跨源"],
-] as const)("%i %s redirects send the final request's own headers and retained POST body", async (status, scope) => {
-  const sameOrigin = scope === "同源";
-  const source = sameOrigin ? new URL("/start", url).href : "https://source.example/start";
-  const body = form("redirected");
-  const now = Date.now();
-  requestRecordCache.record("redirected", source, "POST", body, now);
-  requestRecordCache.redirect("redirected", source, url, "POST", status, now);
-  const targetHeaders = { "Content-Type": "application/x-www-form-urlencoded", Authorization: "Bearer final" };
-  requestRecordCache.recordHeaders("redirected", url, "POST", sentHeaders(targetHeaders));
-  requestHeaderCache.set(source, sentHeaders({ Authorization: "Bearer source" }, "session=source"));
+test("a POST-to-GET redirect can be taken over using only the final request's own headers", async () => {
+  const onFilename = await listenForFilenames();
+  const { onBeforeRequest, onBeforeRedirect, onSendHeaders } = listenForRequests();
+  const source = "https://source.example/start";
+  const nav = { requestId: "redirected", type: "main_frame", tabId: 1, frameId: 0,
+    parentFrameId: -1, timeStamp: 0 } as const;
+  onBeforeRequest({ ...nav, url: source, method: "POST", requestBody: { formData: { id: ["42"] } } });
+  onSendHeaders({ ...nav, url: source, method: "POST", requestHeaders: [{ name: "Cookie", value: "session=source" }] });
+  onBeforeRedirect({ ...nav, url: source, redirectUrl: url, method: "POST",
+    statusCode: 303, statusLine: "HTTP/1.1 303 See Other", fromCache: false });
+  onBeforeRequest({ ...nav, url, method: "GET" });
+  onSendHeaders({ ...nav, url, method: "GET", requestHeaders: [{ name: "Authorization", value: "Bearer final" }] });
+  const item = downloadItem(129800 + seq, source, url);
+  onFilename(item, () => {});
+  await Bun.sleep(0);
 
-  await sendToFluxDown({
-    url, originalUrl: source, origin: "intercept", capturedRequest: requestRecordCache.getForRequest(url, "redirected"),
-  });
-
-  expect(dispatched[0]).toMatchObject({
-    url,
-    method: "POST",
-    body,
-    cookies: "",
-  });
-  expect(dispatched[0].headers).toEqual({
-    ...targetHeaders,
-    "User-Agent": navigator.userAgent,
-  });
+  expect(cancel.mock.calls).toEqual([[item.id]]);
+  expect(dispatched).toHaveLength(1);
+  expect(dispatched[0]).toMatchObject({ url, cookies: "", headers: {
+    Authorization: "Bearer final", "User-Agent": navigator.userAgent,
+  } });
+  expect(dispatched[0].method).toBeUndefined();
+  expect(dispatched[0].body).toBeUndefined();
 });
 
 test("an empty exact cache record still wins, and an invalid or non-HTTP(S) hop cannot supply fallback", () => {

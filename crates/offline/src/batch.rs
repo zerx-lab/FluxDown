@@ -125,7 +125,7 @@ impl OfflineView {
 
     /// 确认后删除选中的任务；只选了一个时走单任务确认（带任务名）。
     pub(crate) fn confirm_delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.stale {
+        if !self.can_request() {
             return;
         }
         let ids = self.deletable_selection();
@@ -140,6 +140,7 @@ impl OfflineView {
         let cancel = self.t(strings::CANCEL, cx);
         let confirm = self.t(strings::DELETE, cx);
         let view = cx.weak_entity();
+        let epoch = self.account_epoch;
         window.open_alert_dialog(cx, move |alert, _, cx| {
             let view = view.clone();
             let ids = ids.clone();
@@ -155,7 +156,7 @@ impl OfflineView {
                 .on_ok(move |_, _, cx| {
                     // 页面已释放或此刻不能删除时，确认框不能报告成功。
                     view.update(cx, |this, cx| {
-                        if this.stale {
+                        if !this.can_request() || this.account_epoch != epoch {
                             return false;
                         }
                         // 确认框打开期间单个删除已发出的不再重复发。
@@ -173,6 +174,7 @@ impl OfflineView {
                     .unwrap_or(false)
                 })
         });
+        self.track_dialog(window, cx);
     }
 
     /// 并发删除，全部返回后统一回写一次并汇总提示。

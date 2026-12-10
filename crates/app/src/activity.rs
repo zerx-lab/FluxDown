@@ -102,7 +102,7 @@ impl ActivityEntry {
         }
     }
 
-    /// 可选入口的可见性开关（偏好缺省视为显示）；`None` = 固定显示，不参与活动栏整体收起判定。
+    /// 可选入口的可见性开关（偏好缺省视为显示）；`None` = 固定显示。
     pub(crate) const fn toggle(self) -> Option<ActivityBarToggle> {
         match self {
             Self::Downloads | Self::Settings => None,
@@ -134,7 +134,7 @@ impl ActivityEntry {
         }
     }
 
-    /// 该入口当前是否可用：云端未开放助手、agent 没有离线下载能力时整条隐藏（活动栏与设置开关）。
+    /// 云端门控与 agent 能力决定对应条目是否可用（活动栏与设置开关）。
     fn available(self, desktop: &Desktop) -> bool {
         match self {
             Self::Assistant => desktop.assistant_visible,
@@ -144,7 +144,7 @@ impl ActivityEntry {
     }
 }
 
-/// 设置页「活动栏」分区的开关行，与活动栏同序；云端未开放助手入口、agent 无离线下载能力时不含对应开关。
+/// 设置页「活动栏」分区的开关行，与当前可用的活动栏条目同序。
 pub(crate) fn toggles(cx: &App) -> Vec<ActivityBarToggle> {
     let desktop = Desktop::global(cx);
     ActivityEntry::ALL
@@ -154,14 +154,28 @@ pub(crate) fn toggles(cx: &App) -> Vec<ActivityBarToggle> {
         .collect()
 }
 
-/// agent 离线下载能力 → 主窗口活动栏入口（与偏好取与）；命令面板在构建时读 [`Desktop::offline_supported`]。
+/// 把离线下载可用性投影到活动栏、当前打开的窗口及命令面板。
 pub(crate) fn set_offline_supported(cx: &mut App, supported: bool) {
     let desktop = Desktop::global_mut(cx);
     if desktop.offline_supported == supported {
         return;
     }
     desktop.offline_supported = supported;
+    if let Some(offline) = desktop.main_offline.as_ref().and_then(WeakEntity::upgrade) {
+        offline.update(cx, |offline, cx| offline.set_feature_visible(supported, cx));
+    }
     crate::windows::new_download::sync_targets(cx);
+    if let Some(settings) = Desktop::global(cx)
+        .settings_view
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+    {
+        let toggles = toggles(cx);
+        settings.update(cx, |settings, cx| settings.set_activity_bar(toggles, cx));
+    }
+    if !supported {
+        crate::command_palette::close_open_palettes(cx);
+    }
     let Some(shell) = Desktop::global(cx)
         .main_shell
         .as_ref()

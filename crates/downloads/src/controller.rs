@@ -770,7 +770,7 @@ impl DownloadsController {
         self.store
             .local()
             .iter()
-            .filter(|row| row.state == TaskState::Failed)
+            .filter(|row| row.state == TaskState::Failed && row.request_method.is_empty())
             .map(|row| DownloadsCommand::Resume {
                 task_id: row.key.task_id().to_owned(),
             })

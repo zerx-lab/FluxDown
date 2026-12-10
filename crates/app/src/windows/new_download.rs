@@ -5,11 +5,11 @@
 //! 端口），捕获条目经 `agent.capture.resolve` 确认；表单释放时未确认的捕获一并忽略。
 //! 常规提交后关窗；规则捕获仅在确认未送达时原样留在表单中，供用户重新选择或提交。
 
-use std::{collections::HashSet, rc::Rc, sync::Arc};
+use std::{collections::HashSet, rc::Rc, sync::Arc, time::Duration};
 
 use fluxdown_protocol::{
-    AgentEvent, AgentSnapshot, CaptureResolveParams, CloudDevice, DaemonEvent, LinkDeviceInfo,
-    PendingCaptureDto, ServiceEvent, TaskDto,
+    AgentEvent, AgentSnapshot, ApplicationErrorCode, CaptureResolveParams, CloudDevice,
+    DaemonEvent, LinkDeviceInfo, PendingCaptureDto, RpcErrorData, ServiceEvent, TaskDto, method,
 };
 use fluxdown_ui_components::toast;
 use fluxdown_ui_downloads::{
@@ -45,6 +45,10 @@ struct CaptureDispatch {
     /// 不带配置 / 队列 / 运行时目录），daemon 连上后需补投影一次。
     provisional: bool,
     handed: HashSet<String>,
+    resolving_captures: HashSet<String>,
+    awaiting_capture_list: HashSet<String>,
+    checking_capture_list: bool,
+    capture_projection_generation: u64,
     cloud_devices: Vec<CloudDevice>,
     cloud_user: Option<String>,
     cloud_connected: bool,
@@ -65,6 +69,44 @@ impl CaptureDispatch {
 
     fn set_cloud_connected(&mut self, connected: bool) {
         self.cloud_connected = self.cloud_user.is_some() && connected;
+    }
+
+    fn note_capture_projection(&mut self) {
+        self.capture_projection_generation = self.capture_projection_generation.wrapping_add(1);
+    }
+
+    fn sync_handoffs(&mut self, pending: &[PendingCaptureDto]) {
+        self.handed.retain(|id| {
+            self.resolving_captures.contains(id)
+                || self.awaiting_capture_list.contains(id)
+                || pending.iter().any(|capture| &capture.transaction_id == id)
+        });
+    }
+
+    fn begin_route_handoffs(&mut self, ids: &[String]) {
+        // The Agent hides claimed captures. Keep this handoff until the resolve
+        // outcome is applied, even if a refusal is published first.
+        self.handed.extend(ids.iter().cloned());
+        self.resolving_captures.extend(ids.iter().cloned());
+    }
+
+    fn finish_route_handoffs(
+        &mut self,
+        ids: &[String],
+        refused: &[String],
+        unconfirmed: &[String],
+        original_form_gone: bool,
+    ) {
+        for id in ids {
+            self.resolving_captures.remove(id);
+        }
+        self.awaiting_capture_list
+            .extend(unconfirmed.iter().cloned());
+        if original_form_gone {
+            for id in refused {
+                self.handed.remove(id);
+            }
+        }
     }
 }
 
@@ -196,6 +238,7 @@ pub fn install_captures(cx: &mut App) {
     cx.subscribe(&session, |_, signal, cx| match signal {
         SessionSignal::Snapshot(snapshot) => {
             if let Some(body) = agent_body(snapshot) {
+                cx.global_mut::<CaptureDispatch>().note_capture_projection();
                 cache_devices(
                     cx,
                     &body.cloud_devices,
@@ -211,6 +254,7 @@ pub fn install_captures(cx: &mut App) {
                 refresh_provisional_context(cx, body);
                 sync_duplicate_hint(cx, None);
                 sync_captures(cx, &body.pending_captures);
+                reconcile_lost_capture_replies(cx);
             }
         }
         SessionSignal::Event(frame) => match &frame.event {
@@ -231,7 +275,9 @@ pub fn install_captures(cx: &mut App) {
                 sync_targets(cx);
             }
             ServiceEvent::Agent(AgentEvent::PendingCapturesChanged(pending)) => {
+                cx.global_mut::<CaptureDispatch>().note_capture_projection();
                 sync_captures(cx, pending);
+                reconcile_lost_capture_replies(cx);
             }
             ServiceEvent::Agent(AgentEvent::CloudDevicesChanged(devices)) => {
                 let dispatch = cx.global_mut::<CaptureDispatch>();
@@ -368,8 +414,7 @@ fn sync_duplicate_hint(cx: &mut App, event: Option<&DaemonEvent>) {
     }
 }
 
-/// 「下载到」可选云端离线下载：agent 通告了离线能力且已登录 FluxCloud（套餐是否开通由云端在
-/// 提交时判定，失败原因在离线下载页的提示里）。
+/// 「下载到」可选云端离线下载：当前构建的离线下载入口已开放且已登录 FluxCloud。
 fn offline_available(cx: &App) -> bool {
     Desktop::global(cx).offline_supported
         && cx
@@ -435,11 +480,7 @@ fn refresh_provisional_context(cx: &mut App, snapshot: &AgentSnapshot) {
 fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
     let form = {
         let dispatch = cx.global_mut::<CaptureDispatch>();
-        dispatch.handed.retain(|transaction_id| {
-            pending
-                .iter()
-                .any(|capture| &capture.transaction_id == transaction_id)
-        });
+        dispatch.sync_handoffs(pending);
         dispatch.form.as_ref().and_then(WeakEntity::upgrade)
     };
     if let (Some(form), Some(handle)) = (form, WindowRegistry::handle(cx, &WindowKey::NewDownload))
@@ -495,10 +536,84 @@ fn sync_latest_captures(cx: &mut App) {
     let pending = Desktop::global(cx)
         .session
         .read(cx)
-        .agent_snapshot()
-        .map(|snapshot| snapshot.pending_captures.clone())
-        .unwrap_or_default();
-    sync_captures(cx, &pending);
+        .current_agent_snapshot()
+        .map(|snapshot| snapshot.pending_captures.clone());
+    if let Some(pending) = pending {
+        sync_captures(cx, &pending);
+    }
+}
+
+async fn read_capture_list<F, W>(
+    mut read: impl FnMut() -> F,
+    mut wait: impl FnMut(Duration) -> W,
+) -> Result<Vec<PendingCaptureDto>, RpcErrorData>
+where
+    F: Future<Output = Result<Vec<PendingCaptureDto>, RpcErrorData>>,
+    W: Future<Output = ()>,
+{
+    let mut result = read().await;
+    // A busy control lane may reject the read without dropping the connection.
+    for delay in [Duration::from_millis(100), Duration::from_millis(250)] {
+        if !result
+            .as_ref()
+            .is_err_and(|error| error.retryable && error.code == ApplicationErrorCode::Unavailable)
+        {
+            break;
+        }
+        wait(delay).await;
+        result = read().await;
+    }
+    result
+}
+
+/// Read only; a dropped resolve reply must never resend the mutation. The Agent
+/// omits claimed and settled captures and publishes a new offer after a refusal.
+fn reconcile_lost_capture_replies(cx: &mut App) {
+    let (ids, generation) = {
+        let dispatch = cx.global_mut::<CaptureDispatch>();
+        if dispatch.checking_capture_list || dispatch.awaiting_capture_list.is_empty() {
+            return;
+        }
+        dispatch.checking_capture_list = true;
+        (
+            dispatch.awaiting_capture_list.clone(),
+            dispatch.capture_projection_generation,
+        )
+    };
+    let client = Desktop::global(cx).client.clone();
+    let timer = cx.background_executor().clone();
+    cx.spawn(async move |cx| {
+        let result = read_capture_list(
+            || client.call::<(), Vec<PendingCaptureDto>>(method::AGENT_CAPTURE_LIST, None),
+            |delay| timer.timer(delay),
+        )
+        .await;
+        cx.update(|cx| {
+            let dispatch = cx.global_mut::<CaptureDispatch>();
+            dispatch.checking_capture_list = false;
+            // The new projection could contain a refusal that occurred after the
+            // list was read. Don't discard it in favor of an older reply.
+            if dispatch.capture_projection_generation != generation {
+                reconcile_lost_capture_replies(cx);
+                return;
+            }
+            match result {
+                Ok(pending) => {
+                    for id in &ids {
+                        dispatch.awaiting_capture_list.remove(id);
+                        dispatch.handed.remove(id);
+                    }
+                    sync_captures(cx, &pending);
+                    reconcile_lost_capture_replies(cx);
+                }
+                Err(error) => {
+                    log::debug!("could not refresh pending captures: {:?}", error.code);
+                    // A fresh pending event or reconnect snapshot can try again.
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<PendingCaptureDto>) {
@@ -650,6 +765,11 @@ fn ignore_transactions(
 /// 「下载到 → 云端离线下载」：交给主窗口离线下载页新建（结果与失败原因在主窗口提示）；
 /// 没有主窗口时先打开它。主窗口始终打不开时，条目带的外部捕获不会再有人处理，这里忽略它们。
 fn submit_offline(items: Vec<OfflineItem>, port: &AgentDownloadsPort, cx: &mut App) {
+    if !offline_available(cx) {
+        let captures = items.into_iter().filter_map(|item| item.capture_id);
+        ignore_transactions(captures.collect(), true, port, cx);
+        return;
+    }
     let offline = |cx: &App| {
         Desktop::global(cx)
             .main_offline
@@ -690,11 +810,14 @@ fn submit(
     window: &mut gpui::Window,
     cx: &mut App,
 ) {
-    let routed_form = submission.has_routed_captures().then(|| {
-        (
-            window.window_handle(),
-            cx.global::<CaptureDispatch>().form.clone(),
-        )
+    let routed_ids = submission
+        .routed_capture_ids()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let routed_form = (!routed_ids.is_empty()).then(|| {
+        let dispatch = cx.global_mut::<CaptureDispatch>();
+        dispatch.begin_route_handoffs(&routed_ids);
+        (window.window_handle(), dispatch.form.clone(), routed_ids)
     });
     let mut main = Desktop::global(cx)
         .main_downloads
@@ -743,8 +866,9 @@ fn submit(
     let task = cx.spawn(async move |cx| {
         let (notice, report) = notice.await;
         cx.update(|cx| {
-            if let Some((handle, form)) = routed_form {
+            if let Some((handle, form, routed_ids)) = routed_form {
                 let refused = report.refused_routed_captures();
+                let unconfirmed = report.unconfirmed_routed_captures();
                 let active = form.and_then(|form| form.upgrade()).and_then(|form| {
                     handle
                         .update(cx, |_, window, cx| {
@@ -758,6 +882,15 @@ fn submit(
                         })
                         .ok()
                 });
+                cx.global_mut::<CaptureDispatch>().finish_route_handoffs(
+                    &routed_ids,
+                    refused,
+                    unconfirmed,
+                    active.is_none(),
+                );
+                if !unconfirmed.is_empty() {
+                    reconcile_lost_capture_replies(cx);
+                }
                 if active == Some(true) {
                     cx.defer(sync_latest_captures);
                     return;
@@ -765,10 +898,6 @@ fn submit(
                 // The original form was closed during dispatch. Only proven non-delivery
                 // can return its handed transaction to the normal pending-capture flow.
                 if active.is_none() && !refused.is_empty() {
-                    let dispatch = cx.global_mut::<CaptureDispatch>();
-                    for id in refused {
-                        dispatch.handed.remove(id);
-                    }
                     sync_latest_captures(cx);
                 }
             }
@@ -815,6 +944,90 @@ fn show_submit_notice(notice: &SubmitNotice, window: &mut gpui::Window, cx: &mut
         toast::error(message)
     };
     window.push_notification(notification, cx);
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use std::future::ready;
+
+    use super::{
+        ApplicationErrorCode, CaptureDispatch, PendingCaptureDto, RpcErrorData, read_capture_list,
+    };
+
+    fn pending_capture() -> PendingCaptureDto {
+        PendingCaptureDto {
+            transaction_id: "routed".to_owned(),
+            url: "https://example.test/patch.zip".to_owned(),
+            file_name: "patch.zip".to_owned(),
+            created_at_unix_ms: 0,
+            file_size: 0,
+            referrer: String::new(),
+            save_dir: String::new(),
+            has_cookies: false,
+            header_names: Vec::new(),
+            suggested_target: Some("cloud:phone".to_owned()),
+            routing_error: None,
+        }
+    }
+
+    #[test]
+    fn refusal_does_not_reoffer_before_the_closed_forms_result() {
+        let mut dispatch = CaptureDispatch::default();
+        let pending = [pending_capture()];
+        let ids = [pending[0].transaction_id.clone()];
+        dispatch.begin_route_handoffs(&ids);
+
+        // The original form closes, then the Agent publishes the refusal
+        // before completing the resolve RPC.
+        dispatch.sync_handoffs(&[]);
+        dispatch.sync_handoffs(&pending);
+        assert!(dispatch.handed.contains(&ids[0]));
+
+        dispatch.finish_route_handoffs(&ids, &ids, &[], true);
+        assert!(!dispatch.handed.contains(&ids[0]));
+        dispatch.handed.insert(ids[0].clone());
+
+        // Once the replacement has been offered, a cached pending snapshot
+        // cannot reopen it while its dismissal is being sent.
+        dispatch.sync_handoffs(&pending);
+        assert!(dispatch.handed.contains(&ids[0]));
+    }
+
+    #[tokio::test]
+    async fn capture_list_recovers_after_a_transient_lane_rejection() {
+        let pending = pending_capture();
+        let mut replies = [
+            Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true)),
+            Ok(vec![pending.clone()]),
+        ]
+        .into_iter();
+        let offered = read_capture_list(
+            || ready(replies.next().expect("no extra read after success")),
+            |_| ready(()),
+        )
+        .await
+        .expect("transient rejection should be retried");
+        assert_eq!(offered, [pending]);
+    }
+
+    #[tokio::test]
+    async fn capture_list_yields_when_the_lane_stays_full() {
+        let busy = RpcErrorData::new(ApplicationErrorCode::Unavailable, true);
+        let mut remaining_reads = 3;
+        let result = read_capture_list(
+            || {
+                assert!(
+                    remaining_reads > 0,
+                    "reconciliation must yield after retries"
+                );
+                remaining_reads -= 1;
+                ready(Err(busy.clone()))
+            },
+            |_| ready(()),
+        )
+        .await;
+        assert_eq!(result, Err(busy));
+    }
 }
 
 #[cfg(test)]

@@ -53,6 +53,56 @@ pub const MIN_SPLIT_PIECE: i64 = 64 * 1024;
 /// 此比例的链路收益可忽略，不值得占用连接（徒增蜂窝流量与尾段风险）。
 pub const LINK_FLOOR_SHARE: f64 = 0.05;
 
+/// 收到首字节后进入稳态采样前的最小预热时长（秒），跨过 TCP 慢启动。
+pub const WARMUP_MIN_SECS: f64 = 1.5;
+
+/// 低速链路的预热时长兜底上限（秒）：即使未收满 `WARMUP_MIN_BYTES`，达到此时长也进入测量。
+pub const WARMUP_MAX_SECS: f64 = 3.0;
+
+/// 预热阶段需接收的最小字节数（512 KiB），滤除初始拥塞窗口与突发缓冲。
+pub const WARMUP_MIN_BYTES: i64 = 512 * 1024;
+
+/// 触发路径切换评估所需的最少配对稳态窗口数。
+pub const MEASURE_MIN_WINDOWS: u32 = 3;
+
+/// 方差偏大或低速链路时允许追加观测的最多配对窗口数。
+pub const MEASURE_MAX_WINDOWS: u32 = 6;
+
+/// 备选路径在稳态阶段累计接收的最小字节数（2 MiB）；低速链路以 `MEASURE_MAX_WINDOWS` 兜底。
+pub const MEASURE_MIN_BYTES: i64 = 2 * 1024 * 1024;
+
+/// 预计剩余下载时长低于此值（秒）不再探索冷路径，避免尾部碎片拖尾。
+pub const EXPLORE_MIN_REMAINING_SECS: f64 = 3.0;
+
+/// 备选路径触发切换的最小平均速率领先倍数（快 20% 即切）。
+pub const SWITCH_MIN_RATIO: f64 = 1.20;
+
+/// 置信下界门槛：扣减 `SWITCH_CONFIDENCE_Z * SE` 后仍需领先 8% 以上才确认切换。
+pub const SWITCH_CONFIDENCE_FLOOR: f64 = 1.08;
+
+/// 置信下界的标准误倍数（单侧约 93% 置信度）。
+pub const SWITCH_CONFIDENCE_Z: f64 = 1.5;
+
+/// 切换路径必须带来的最小净省时（秒），覆盖建连成本。
+pub const SWITCH_MIN_NET_SAVINGS_SECS: f64 = 1.5;
+
+/// 两次主动性能切换之间的最短冷却时长（秒），防乒乓震荡。
+pub const SWITCH_COOLDOWN_SECS: f64 = 15.0;
+
+/// 单任务主动性能切换次数上限（故障转移不受此限）。
+pub const MAX_PERF_SWITCHES: u32 = 2;
+
+/// 路径切换统计判定结论。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchVerdict {
+    /// 满足幅度、置信度与净省时，立即切换主路径。
+    Switch,
+    /// 样本不足或方差偏大，继续多采窗口再判。
+    NeedMoreSamples,
+    /// 优势不足或净收益为负，维持当前主路径。
+    KeepCurrent,
+}
+
 /// 一个窗口内单连接速率（B/s）。
 #[must_use]
 pub fn window_rate(bytes: i64, window: Duration) -> f64 {
@@ -179,6 +229,95 @@ pub fn should_preempt(remaining: i64, conn_bps: f64, best_bps: f64) -> bool {
     let own = completion_secs(remaining, conn_bps);
     let handover = PREEMPT_SLACK * completion_secs(remaining, best_bps) + PREEMPT_SETUP_SECS;
     own > handover
+}
+
+/// 胜出路径确定后的平滑交接判据：不再要求慢 2 倍，只要剩余耗时超过
+/// 交给胜出路径（含一次建连 + 1s 滞回余量）即交接。
+#[must_use]
+pub fn should_preempt_for_winner(remaining: i64, conn_bps: f64, winner_bps: f64) -> bool {
+    if remaining <= 0 || !(winner_bps > 0.0 && winner_bps.is_finite()) {
+        return false;
+    }
+    let own = completion_secs(remaining, conn_bps);
+    let handover = completion_secs(remaining, winner_bps) + PREEMPT_SETUP_SECS + 1.0;
+    own > handover
+}
+
+/// 基于同窗配对对数速率比 `ln(alt_bps / cur_bps)` 的 20% 统计显著切换判据。
+#[must_use]
+pub fn evaluate_switch(
+    paired_log_ratios: &[f64],
+    alt_steady_bytes: i64,
+    cur_bps: f64,
+    alt_bps: f64,
+    remaining_bytes: i64,
+    active_conns: u32,
+    setup_secs: f64,
+) -> SwitchVerdict {
+    let n = paired_log_ratios.len();
+    if n < MEASURE_MIN_WINDOWS as usize {
+        return SwitchVerdict::NeedMoreSamples;
+    }
+    let reached_max = n >= MEASURE_MAX_WINDOWS as usize;
+    if alt_steady_bytes < MEASURE_MIN_BYTES && !reached_max {
+        return SwitchVerdict::NeedMoreSamples;
+    }
+    if !(cur_bps > 0.0
+        && cur_bps.is_finite()
+        && alt_bps > 0.0
+        && alt_bps.is_finite()
+        && setup_secs.is_finite()
+        && paired_log_ratios.iter().all(|x| x.is_finite()))
+    {
+        return SwitchVerdict::KeepCurrent;
+    }
+    let nf = n as f64;
+    let mean = paired_log_ratios.iter().sum::<f64>() / nf;
+    if !(mean.is_finite() && mean >= SWITCH_MIN_RATIO.ln()) {
+        return SwitchVerdict::KeepCurrent;
+    }
+    let variance = paired_log_ratios
+        .iter()
+        .map(|&x| {
+            let d = x - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (nf - 1.0).max(1.0);
+    let se = (variance / nf).sqrt();
+    let lower_bound = mean - SWITCH_CONFIDENCE_Z * se;
+    if !(lower_bound.is_finite() && lower_bound > SWITCH_CONFIDENCE_FLOOR.ln()) {
+        return if reached_max {
+            SwitchVerdict::KeepCurrent
+        } else {
+            SwitchVerdict::NeedMoreSamples
+        };
+    }
+    let scale = f64::from(active_conns.max(1));
+    let cur_secs = completion_secs(remaining_bytes, cur_bps * scale);
+    let alt_secs = completion_secs(remaining_bytes, alt_bps * scale) + setup_secs.max(0.0);
+    if cur_secs.is_finite()
+        && alt_secs.is_finite()
+        && cur_secs - alt_secs > SWITCH_MIN_NET_SAVINGS_SECS
+    {
+        SwitchVerdict::Switch
+    } else {
+        SwitchVerdict::KeepCurrent
+    }
+}
+
+/// 计算回写跨任务先验的样本质量权重：未达到最小稳态门槛返回 `0.0`（不回写）；
+/// 达标后按稳态字节量映射到 `[0.55, 1.5]`。
+#[must_use]
+pub fn sample_quality_weight(steady_bytes: i64, steady_windows: u32) -> f64 {
+    if steady_windows < MEASURE_MIN_WINDOWS || steady_bytes <= 0 {
+        return 0.0;
+    }
+    if steady_bytes < MEASURE_MIN_BYTES && steady_windows < MEASURE_MAX_WINDOWS {
+        return 0.0;
+    }
+    let mb = (steady_bytes as f64) / (1024.0 * 1024.0);
+    (0.55 + 0.18 * mb.ln_1p()).clamp(0.55, 1.5)
 }
 
 #[cfg(test)]
@@ -319,6 +458,156 @@ mod tests {
         assert_eq!(
             split_keep_with_setup(10 * MB, Some(0.0), Some(rate), 2.0),
             Some(MIN_SPLIT_PIECE)
+        );
+    }
+
+    #[test]
+    fn evaluate_switch_triggers_at_20_percent_with_sufficient_bytes() {
+        let r = 1.22_f64.ln();
+        let ratios = [r, 1.20_f64.ln(), 1.24_f64.ln()];
+        assert_eq!(
+            evaluate_switch(
+                &ratios,
+                3 * MB,
+                5.0 * MB as f64,
+                6.1 * MB as f64,
+                200 * MB,
+                1,
+                1.0
+            ),
+            SwitchVerdict::Switch
+        );
+    }
+
+    #[test]
+    fn evaluate_switch_waits_when_steady_bytes_too_small() {
+        let ratios = [1.30_f64.ln(); 3];
+        assert_eq!(
+            evaluate_switch(
+                &ratios,
+                64 * KB,
+                5.0 * MB as f64,
+                6.5 * MB as f64,
+                200 * MB,
+                1,
+                1.0
+            ),
+            SwitchVerdict::NeedMoreSamples
+        );
+    }
+
+    #[test]
+    fn evaluate_switch_rejects_high_variance_spike() {
+        // 均值 > 1.20，但高方差（单窗飙高、两窗持平）置信下界不达标。
+        let ratios = [2.0_f64.ln(), 0.95_f64.ln(), 0.95_f64.ln()];
+        assert_eq!(
+            evaluate_switch(
+                &ratios,
+                4 * MB,
+                5.0 * MB as f64,
+                6.5 * MB as f64,
+                200 * MB,
+                1,
+                1.0
+            ),
+            SwitchVerdict::NeedMoreSamples
+        );
+    }
+
+    #[test]
+    fn evaluate_switch_skips_when_remaining_too_short() {
+        let ratios = [1.25_f64.ln(); 3];
+        // 剩余仅 2MB @ 5MB/s = 0.4s，切换建连 1s 净亏。
+        assert_eq!(
+            evaluate_switch(
+                &ratios,
+                3 * MB,
+                5.0 * MB as f64,
+                6.25 * MB as f64,
+                2 * MB,
+                1,
+                1.0
+            ),
+            SwitchVerdict::KeepCurrent
+        );
+        // 8 连接并发时 80MB @ 5MB/s×8 = 2s，快 25% 仅省 0.4s < 1s 建连成本 → 不切。
+        assert_eq!(
+            evaluate_switch(
+                &ratios,
+                3 * MB,
+                5.0 * MB as f64,
+                6.25 * MB as f64,
+                80 * MB,
+                8,
+                1.0
+            ),
+            SwitchVerdict::KeepCurrent
+        );
+    }
+
+    #[test]
+    fn should_preempt_for_winner_hands_over_at_20_percent_advantage() {
+        // 剩余 100MB：旧路 5MB/s 需 20s；胜者 6MB/s 需 16.67s + 2s = 18.67s < 20s。
+        assert!(should_preempt_for_winner(
+            100 * MB,
+            5.0 * MB as f64,
+            6.0 * MB as f64
+        ));
+        // 剩余 5MB：旧路 1s，交接 2.83s → 不抢占。
+        assert!(!should_preempt_for_winner(
+            5 * MB,
+            5.0 * MB as f64,
+            6.0 * MB as f64
+        ));
+    }
+
+    #[test]
+    fn sample_quality_weight_rejects_tiny_samples() {
+        assert_eq!(sample_quality_weight(0, 5), 0.0);
+        assert_eq!(sample_quality_weight(128 * KB, 2), 0.0);
+        assert_eq!(sample_quality_weight(128 * KB, 3), 0.0);
+        assert!(sample_quality_weight(128 * KB, MEASURE_MAX_WINDOWS) >= 0.55);
+        assert!(sample_quality_weight(3 * MB, 3) >= 0.55);
+        assert!((sample_quality_weight(10_000 * MB, 5) - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn evaluate_switch_rejects_non_finite_inputs() {
+        assert_eq!(
+            evaluate_switch(
+                &[f64::NAN, 0.5, 0.5],
+                4 * MB,
+                1.0 * MB as f64,
+                2.0 * MB as f64,
+                100 * MB,
+                4,
+                1.0,
+            ),
+            SwitchVerdict::KeepCurrent
+        );
+        assert_eq!(
+            evaluate_switch(
+                &[f64::INFINITY, 0.5, 0.5],
+                4 * MB,
+                1.0 * MB as f64,
+                2.0 * MB as f64,
+                100 * MB,
+                4,
+                1.0,
+            ),
+            SwitchVerdict::KeepCurrent
+        );
+        assert_eq!(
+            evaluate_switch(
+                &[0.5, 0.5, 0.5],
+                4 * MB,
+                1.0 * MB as f64,
+                2.0 * MB as f64,
+                100 * MB,
+                4,
+                f64::NAN,
+            ),
+            SwitchVerdict::KeepCurrent
         );
     }
 }

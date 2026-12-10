@@ -26,6 +26,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -56,11 +57,14 @@ import com.fluxdown.app.ui.categoryIcon
 import com.fluxdown.app.ui.defaultLocalSaveDir
 import com.fluxdown.app.ui.externalLocalDirectory
 import com.fluxdown.app.ui.fileCategory
+import com.fluxdown.app.ui.hasLocalNetworkAccess
 import com.fluxdown.app.ui.isLocalDirWritable
 import com.fluxdown.app.ui.label
 import com.fluxdown.app.ui.launchDocumentPicker
 import com.fluxdown.app.ui.rememberTaskInfoExport
 import com.fluxdown.app.ui.rememberLocalDirectoryPicker
+import com.fluxdown.app.ui.rememberLocalNetworkAccess
+import com.fluxdown.app.ui.requiresLocalNetworkAccess
 import com.fluxdown.app.ui.tileIcon
 import com.fluxdown.core.host.HostSession
 import com.fluxdown.core.host.CreateTaskRequest
@@ -118,6 +122,7 @@ import com.fluxdown.fluxui.overlay.LocalFluxOverlays
 import com.fluxdown.fluxui.theme.FluxText
 import com.fluxdown.fluxui.theme.FluxTheme
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -170,6 +175,18 @@ internal class NewDownloadDraft(
     private fun NewDownloadState.append(route: SheetRoute.NewDownload) {
         appendText(route.prefill)
         addExternal(requireNotNull(route.external))
+    }
+
+    /** A permission prompt is not a write: no delivery checkpoint is created while it is pending. */
+    suspend fun withDispatchPermission(
+        ensure: suspend () -> Boolean,
+        onDenied: () -> Unit,
+        onGranted: () -> Unit,
+    ) {
+        val form = checkNotNull(initialized).second
+        form.submitting = true
+        val granted = try { ensure() } finally { form.submitting = false }
+        if (granted) onGranted() else onDenied()
     }
 
     fun write(
@@ -262,6 +279,8 @@ private fun NewDownloadSheetImpl(
     val actions = LocalTaskActions.current
     val haptics = FluxTheme.haptics
     val context = LocalContext.current
+    val localNetwork = rememberLocalNetworkAccess()
+    val permissionScope = rememberCoroutineScope()
     var appliedRoute by remember { mutableStateOf(route) }
     val hostRef by container.host.collectAsStateWithLifecycle()
     val host = hostState()
@@ -428,17 +447,19 @@ private fun NewDownloadSheetImpl(
             form.dispatchFailure = context.str(R.string.captureRoutingContextRequired)
             return
         }
-        if (container.store.state.value.isReadOnly) {
+        val state = container.store.state.value
+        if (state.isReadOnly) {
             haptics.reject()
             overlays.toast(s.readOnly, FluxToastKind.Error, FluxIcons.WifiOff)
             return
         }
-        if (container.host.value.id != draftHostId) {
+        val source = container.host.value
+        if (source.id != draftHostId) {
             haptics.reject()
             overlays.toast(context.str(R.string.mobileDownloadDraftHostChanged), FluxToastKind.Error)
             return
         }
-        val target = form.target(container.store.state.value) ?: run {
+        val target = form.target(state) ?: run {
             haptics.reject()
             overlays.toast(context.str(R.string.captureRoutingTargetUnavailable), FluxToastKind.Warn)
             return
@@ -456,8 +477,34 @@ private fun NewDownloadSheetImpl(
             DeviceRules.SaveDirCheck.UseDefault -> null
             is DeviceRules.SaveDirCheck.Explicit -> check.dir
         }
-        val items = form.dispatchItems()
         val session = container.session
+        if (target.requiresLocalNetworkAccess(source) && !hasLocalNetworkAccess(context)) {
+            form.dispatchFailure = null
+            permissionScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                draft.withDispatchPermission(
+                    ensure = localNetwork::ensure,
+                    onDenied = {
+                        haptics.reject()
+                        form.dispatchFailure = context.str(R.string.captureRoutingLocalNetworkRequired)
+                    },
+                    onGranted = {
+                        // The prompt may outlive this session or the selected link transport.
+                        if (container.session !== session || container.host.value.id != draftHostId) {
+                            haptics.reject()
+                            overlays.toast(context.str(R.string.mobileDownloadDraftHostChanged), FluxToastKind.Error)
+                        } else if (form.target(container.store.state.value)?.linkRouteFingerprint != target.linkRouteFingerprint) {
+                            haptics.reject()
+                            overlays.toast(context.str(R.string.captureRoutingTargetUnavailable), FluxToastKind.Warn)
+                        } else {
+                            submitRemote()
+                        }
+                    },
+                )
+            }
+            return
+        }
+        // Collect the latest entries only after permission and routing have been confirmed.
+        val items = form.dispatchItems()
         form.dispatchProgress = 0 to items.size
         form.dispatchFailure = null
         draft.write(container.appScope, target, saveDir) {

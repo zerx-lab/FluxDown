@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::daemon_client::{DaemonClient, DaemonClientConfig};
 use crate::event_hub::AgentEventHub;
+use crate::game_mode::GameModeService;
 use crate::gateway::{GatewayService, GatewayShell, LocalConnection};
 use crate::lifecycle::Lifecycle;
 use crate::power::PowerService;
@@ -178,6 +179,7 @@ pub async fn start_embedded(
     );
     let shell = ShellState::new(availability, daemon.clone(), events.clone());
     let power = Arc::new(PowerService::new(events.clone()));
+    let game_mode = Arc::new(GameModeService::disabled(events.clone()));
     let notifier = Arc::new(crate::notification::Notifier::new(agent_data_dir));
     let shared_state: Arc<tokio::sync::Mutex<AgentState>> =
         Arc::new(tokio::sync::Mutex::new(state));
@@ -307,6 +309,7 @@ pub async fn start_embedded(
         GatewayShell {
             shell: shell.clone(),
             power: power.clone(),
+            game_mode: game_mode.clone(),
             lifecycle: lifecycle.clone(),
             notifier,
         },
@@ -327,6 +330,7 @@ pub async fn start_embedded(
                 state: shell,
                 lifecycle,
                 power,
+                game_mode,
                 daemon: daemon.clone(),
                 events: events.clone(),
                 gateway: service.clone(),

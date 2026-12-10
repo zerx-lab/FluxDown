@@ -216,6 +216,9 @@ export async function sendDownloadRequest(
   if (mode === "off") {
     return stamp(await localSend(request), "local");
   }
+  // Redirects can repeat an admission POST before we see its receipt.
+  if (automatic) cfg.remote.rejectRedirects = true;
+
   if (mode === "always" || (automatic && Date.now() < preferRemoteUntil)) {
     return stampRemote(await remoteSendDownloadRequest(request, cfg.remote), cfg.remote);
   }

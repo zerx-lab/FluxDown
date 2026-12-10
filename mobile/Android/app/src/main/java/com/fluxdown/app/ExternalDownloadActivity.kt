@@ -55,7 +55,9 @@ import com.fluxdown.app.shell.LocalAppContainer
 import com.fluxdown.app.ui.ExternalLocalDirectory.SilentDestination
 import com.fluxdown.app.ui.defaultLocalSaveDir
 import com.fluxdown.app.ui.externalLocalDirectory
+import com.fluxdown.app.ui.hasLocalNetworkAccess
 import com.fluxdown.app.ui.isLocalDirWritable
+import com.fluxdown.app.ui.requiresLocalNetworkAccess
 import com.fluxdown.core.capture.CaptureDeviceRules
 import com.fluxdown.core.capture.ExternalDownload
 import com.fluxdown.core.capture.ExternalIntake
@@ -146,8 +148,11 @@ internal data class SuffixCaptureRoute(
     val id: String,
     val target: DispatchTarget?,
     val portable: Boolean,
-    val silentTarget: DispatchTarget?,
-)
+    private val silentCandidate: DispatchTarget?,
+) {
+    fun silentTarget(host: HostRef, hasNetworkAccess: () -> Boolean): DispatchTarget? =
+        silentCandidate?.takeIf { !it.requiresLocalNetworkAccess(host) || hasNetworkAccess() }
+}
 
 internal fun HostState.suffixCaptureRoute(request: ExternalDownload): SuffixCaptureRoute? {
     val prefs = preferences
@@ -333,7 +338,8 @@ class ExternalDownloadActivity : ComponentActivity() {
                     else R.string.captureRoutingContextRequired
                 android.widget.Toast.makeText(this, getString(message), android.widget.Toast.LENGTH_LONG).show()
             }
-            val target = routing.silentTarget
+            // Never interrupt silent capture with a system prompt or substitute a different route.
+            val target = routing.silentTarget(host) { hasLocalNetworkAccess(this) }
             if (target != null && torrents.pending.isEmpty()) {
                 val uncertain = work.queue.dispatchSilently(
                     capture,

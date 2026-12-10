@@ -339,7 +339,8 @@ CREATE TABLE IF NOT EXISTS rss_sources (
     last_error TEXT NOT NULL DEFAULT '',
     fail_count INTEGER NOT NULL DEFAULT 0,
     seeded INTEGER NOT NULL DEFAULT 0,
-    position INTEGER NOT NULL DEFAULT 0
+    position INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS rss_items (
     source_id TEXT NOT NULL,
@@ -644,7 +645,8 @@ CREATE TABLE IF NOT EXISTS rss_sources (
     last_error TEXT NOT NULL DEFAULT '',
     fail_count INTEGER NOT NULL DEFAULT 0,
     seeded INTEGER NOT NULL DEFAULT 0,
-    position INTEGER NOT NULL DEFAULT 0
+    position INTEGER NOT NULL DEFAULT 0,
+    updated_at BIGINT NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS rss_items (
     source_id TEXT NOT NULL,
@@ -968,10 +970,11 @@ fn task_from_row(row: &AnyRow) -> Result<TaskInfo, sqlx::Error> {
         properties: serde_json::from_str(row.try_get::<&str, _>("edit_properties")?)
             .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
         html_only: row.try_get::<i32, _>("html_only")? != 0,
+        request_method: row.try_get("request_method").unwrap_or_default(),
     })
 }
 
-const TASK_COLUMNS: &str = "id, url, file_name, save_dir, status, downloaded_bytes, total_bytes, error_message, created_at, proxy_url, queue_id, checksum, ignore_tls_errors, file_missing, completed_at, file_hash, segments, queue_order, uploaded_bytes, uploaded_at_completion, seeding_status, seeding_message, seeding_time_secs, seed_ratio_limit_milli, seed_post_ratio_limit_milli, seed_time_limit_minutes, seed_inactive_time_limit_minutes, seed_upload_limit_bps, bt_sequential, bt_first_last_pieces_first, bt_download_limit_bps, bt_super_seeding, referrer, group_id, rss_source_id, origin_url, auto_route, src_cdn_bytes, src_proxy_bytes, src_nic_bytes, edit_properties, html_only";
+const TASK_COLUMNS: &str = "id, url, file_name, save_dir, status, downloaded_bytes, total_bytes, error_message, created_at, proxy_url, queue_id, checksum, ignore_tls_errors, file_missing, completed_at, file_hash, segments, queue_order, uploaded_bytes, uploaded_at_completion, seeding_status, seeding_message, seeding_time_secs, seed_ratio_limit_milli, seed_post_ratio_limit_milli, seed_time_limit_minutes, seed_inactive_time_limit_minutes, seed_upload_limit_bps, bt_sequential, bt_first_last_pieces_first, bt_download_limit_bps, bt_super_seeding, referrer, group_id, rss_source_id, origin_url, auto_route, src_cdn_bytes, src_proxy_bytes, src_nic_bytes, edit_properties, html_only, request_method";
 
 /// 新建任务的完整落库行（[`Db::insert_new_tasks`]）。
 ///
@@ -1644,6 +1647,8 @@ impl Db {
         self.add_column_if_missing("rss_sources", "provider_id", "TEXT NOT NULL DEFAULT 'rss'")
             .await?;
         self.add_column_if_missing("rss_sources", "provider_config", "TEXT NOT NULL DEFAULT ''")
+            .await?;
+        self.add_column_if_missing("rss_sources", "updated_at", "BIGINT NOT NULL DEFAULT 0")
             .await?;
         self.add_column_if_missing("rss_items", "resolver_item", "TEXT NOT NULL DEFAULT ''")
             .await?;
@@ -4104,16 +4109,7 @@ impl Db {
         values: &BTreeMap<String, String>,
     ) -> Result<u64, ConfigPatchError> {
         let mut transaction = self.begin_write().await.map_err(DbError::from)?;
-        let stored: Option<String> =
-            sqlx::query_scalar("SELECT value FROM config WHERE key = 'daemon_config_revision'")
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(DbError::from)?;
-        let current = stored
-            .as_deref()
-            .unwrap_or("0")
-            .parse::<u64>()
-            .map_err(|error| ConfigPatchError::InvalidStoredRevision(error.to_string()))?;
+        let current = Self::stored_config_revision(&mut transaction).await?;
         if current != expected_revision {
             return Err(ConfigPatchError::RevisionConflict {
                 expected: expected_revision,
@@ -4134,16 +4130,84 @@ impl Db {
             .await
             .map_err(DbError::from)?;
         }
+        Self::store_config_revision(&mut transaction, next).await?;
+        transaction.commit().await.map_err(DbError::from)?;
+        Ok(next)
+    }
+
+    /// 设置项 `default_queue_id` 指向已不存在的队列时改回内置主队列，并与下一配置 revision
+    /// 同事务提交。返回新的 revision；配置无需改动时为 `None`，不写库。
+    ///
+    /// 空值本就等同主队列，保持不动。删除队列后调用；启动时也调用一次，收敛旧版本删除队列后
+    /// 留下的悬空值。
+    pub async fn repair_default_queue(&self) -> Result<Option<u64>, ConfigPatchError> {
+        macro_rules! on_dangling_default_queue {
+            ($statement:literal) => {
+                concat!(
+                    $statement,
+                    " WHERE key = 'default_queue_id' AND value <> ''",
+                    " AND value NOT IN (SELECT id FROM queues)"
+                )
+            };
+        }
+        // 绝大多数调用配置有效：先用普通读判断，不为空操作去拿写锁。
+        let dangling: Option<String> =
+            sqlx::query_scalar(on_dangling_default_queue!("SELECT value FROM config"))
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(DbError::from)?;
+        if dangling.is_none() {
+            return Ok(None);
+        }
+        let mut transaction = self.begin_write().await.map_err(DbError::from)?;
+        let repaired = sqlx::query(on_dangling_default_queue!("UPDATE config SET value = $1"))
+            .bind(MAIN_QUEUE_ID)
+            .execute(&mut *transaction)
+            .await
+            .map_err(DbError::from)?
+            .rows_affected();
+        if repaired == 0 {
+            return Ok(None);
+        }
+        let next = Self::stored_config_revision(&mut transaction)
+            .await?
+            .checked_add(1)
+            .ok_or(ConfigPatchError::RevisionOverflow)?;
+        Self::store_config_revision(&mut transaction, next).await?;
+        transaction.commit().await.map_err(DbError::from)?;
+        Ok(Some(next))
+    }
+
+    /// 事务内读取用户配置 revision（缺失 = 0）。
+    async fn stored_config_revision(
+        transaction: &mut sqlx::Transaction<'static, Any>,
+    ) -> Result<u64, ConfigPatchError> {
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT value FROM config WHERE key = 'daemon_config_revision'")
+                .fetch_optional(&mut **transaction)
+                .await
+                .map_err(DbError::from)?;
+        stored
+            .as_deref()
+            .unwrap_or("0")
+            .parse::<u64>()
+            .map_err(|error| ConfigPatchError::InvalidStoredRevision(error.to_string()))
+    }
+
+    /// 事务内写入用户配置 revision。
+    async fn store_config_revision(
+        transaction: &mut sqlx::Transaction<'static, Any>,
+        revision: u64,
+    ) -> Result<(), ConfigPatchError> {
         sqlx::query(
             "INSERT INTO config (key, value) VALUES ('daemon_config_revision', $1)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         )
-        .bind(next.to_string())
-        .execute(&mut *transaction)
+        .bind(revision.to_string())
+        .execute(&mut **transaction)
         .await
         .map_err(DbError::from)?;
-        transaction.commit().await.map_err(DbError::from)?;
-        Ok(next)
+        Ok(())
     }
 
     /// 在一个事务中写入内部配置键，不改变用户配置 revision。
@@ -5440,6 +5504,7 @@ impl Db {
         let rows = sqlx::query_scalar(
             "SELECT t.id FROM tasks t LEFT JOIN queues q ON t.queue_id = q.id \
              WHERE t.status = 2 AND COALESCE(q.is_running, 1) = 1 \
+             AND COALESCE(t.request_method, '') = '' \
              ORDER BY t.queue_order ASC, t.created_at ASC, t.id ASC",
         )
         .fetch_all(&self.pool)
@@ -5946,9 +6011,9 @@ impl Db {
             "INSERT INTO rss_sources (id, provider_id, provider_config, url, name, enabled, auto_download, start_paused, queue_id, save_dir, \
               interval_minutes, include_pattern, exclude_pattern, use_regex, smart_episode, size_min_bytes, \
              size_max_bytes, send_referer, notify_on_download, max_per_fetch, cookies, user_agent, proxy_url, \
-             last_fetch_at, last_success_at, last_error, fail_count, seeded, position) \
+             last_fetch_at, last_success_at, last_error, fail_count, seeded, position, updated_at) \
               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, \
-              $21, $22, $23, $24, $25, $26, $27, $28, $29)",
+              $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)",
         )
         .bind(&source.source_id)
         .bind(&source.provider_id)
@@ -5979,6 +6044,7 @@ impl Db {
         .bind(source.fail_count)
         .bind(i32::from(source.seeded))
         .bind(source.position)
+        .bind(source.updated_at)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -5987,13 +6053,18 @@ impl Db {
     /// 更新订阅的**用户可编辑字段**（运行态 `last_*`/`fail_count`/`seeded`
     /// 不在此列，由 [`Self::set_rss_source_runtime`] 单独维护——否则一次
     /// UI 保存会把正在进行的退避账本抹掉）。
-    pub async fn update_rss_source(&self, source: &RssSourceInfo) -> Result<(), DbError> {
+    pub async fn update_rss_source(
+        &self,
+        source: &RssSourceInfo,
+        synced_position: Option<i32>,
+    ) -> Result<(), DbError> {
         sqlx::query(
             "UPDATE rss_sources SET provider_id = $1, provider_config = $2, url = $3, name = $4, enabled = $5, auto_download = $6, start_paused = $7, \
              queue_id = $8, save_dir = $9, interval_minutes = $10, include_pattern = $11, exclude_pattern = $12, \
              use_regex = $13, smart_episode = $14, size_min_bytes = $15, size_max_bytes = $16, send_referer = $17, \
-             notify_on_download = $18, max_per_fetch = $19, cookies = $20, user_agent = $21, proxy_url = $22 \
-             WHERE id = $23",
+             notify_on_download = $18, max_per_fetch = $19, cookies = $20, user_agent = $21, proxy_url = $22, \
+             updated_at = $23, position = COALESCE($24, position) \
+             WHERE id = $25",
         )
         .bind(&source.provider_id)
         .bind(&source.provider_config)
@@ -6017,6 +6088,8 @@ impl Db {
         .bind(&source.cookies)
         .bind(&source.user_agent)
         .bind(&source.proxy_url)
+        .bind(source.updated_at)
+        .bind(synced_position)
         .bind(&source.source_id)
         .execute(&self.pool)
         .await?;
@@ -6079,7 +6152,7 @@ impl Db {
              s.interval_minutes, s.include_pattern, s.exclude_pattern, s.use_regex, s.smart_episode, \
              s.size_min_bytes, s.size_max_bytes, s.send_referer, s.notify_on_download, s.max_per_fetch, \
              s.cookies, s.user_agent, s.proxy_url, s.last_fetch_at, s.last_success_at, s.last_error, \
-             s.fail_count, s.seeded, s.position, \
+             s.fail_count, s.seeded, s.position, s.updated_at, \
              CAST((SELECT COUNT(*) FROM rss_items i WHERE i.source_id = s.id AND i.status = 0) AS BIGINT) AS unread \
              FROM rss_sources s ORDER BY s.position ASC, s.id ASC",
         )
@@ -6119,20 +6192,34 @@ impl Db {
                 fail_count: row.try_get("fail_count").unwrap_or(0),
                 seeded: row.try_get::<i32, _>("seeded").unwrap_or(0) != 0,
                 position: row.try_get("position").unwrap_or(0),
+                updated_at: row.try_get("updated_at").unwrap_or(0),
                 unread_count: row.try_get::<i64, _>("unread").unwrap_or(0) as i32,
             });
         }
         Ok(sources)
     }
 
+    pub(crate) async fn set_rss_positions(&self, changes: &[(&str, i32)]) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        for &(id, position) in changes {
+            sqlx::query("UPDATE rss_sources SET position = $1 WHERE id = $2")
+                .bind(position)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// 新订阅的排序位（现有最大值 +1）。
     pub async fn next_rss_position(&self) -> Result<i32, DbError> {
         let next: i64 = sqlx::query_scalar(
-            "SELECT CAST(COALESCE(MAX(position), -1) + 1 AS BIGINT) FROM rss_sources",
+            "SELECT COALESCE(MAX(CAST(position AS BIGINT)), -1) + 1 FROM rss_sources",
         )
         .fetch_one(&self.pool)
         .await?;
-        Ok(next as i32)
+        i32::try_from(next).map_err(|_| DbError::InvalidConfig("RSS position overflow".into()))
     }
 
     /// 一个订阅中**待派发**的条目：`status = New` 且不在种子抓取退避期内
@@ -10567,6 +10654,55 @@ mod tests {
                 .as_deref(),
             Some("mine"),
             "an explicit default queue must survive seeding"
+        );
+        close_test_db(&db, dir).await;
+    }
+
+    /// 默认队列指向已删除的队列时改回主队列并推进配置 revision；有效值与空值不动、不写库。
+    #[tokio::test]
+    async fn repair_default_queue_resets_only_dangling_ids() {
+        let (db, dir) = open_test_db().await;
+        db.seed_builtin_queues().await.expect("seed");
+        db.insert_queue("custom", "Custom", 0, 0, 0, "", 2, 0, "")
+            .await
+            .expect("insert custom queue");
+        let default_queue = || async {
+            db.get_config("default_queue_id")
+                .await
+                .expect("cfg")
+                .unwrap_or_default()
+        };
+
+        for valid in ["custom", crate::model::LATER_QUEUE_ID, ""] {
+            db.set_config("default_queue_id", valid).await.expect("cfg");
+            assert_eq!(db.repair_default_queue().await.expect("repair"), None);
+            assert_eq!(default_queue().await, valid);
+        }
+        assert_eq!(
+            db.get_config("daemon_config_revision").await.expect("cfg"),
+            None,
+            "a no-op repair must not touch the revision"
+        );
+
+        db.set_config("default_queue_id", "custom")
+            .await
+            .expect("cfg");
+        db.delete_queue("custom").await.expect("delete queue");
+        assert_eq!(db.repair_default_queue().await.expect("repair"), Some(1));
+        assert_eq!(default_queue().await, MAIN_QUEUE_ID);
+        assert_eq!(db.repair_default_queue().await.expect("repair twice"), None);
+
+        // 新 revision 与配置补丁共用一条序列：旧 revision 的补丁冲突，新 revision 的通过。
+        let patch = BTreeMap::from([("default_queue_id".to_owned(), "later".to_owned())]);
+        assert!(matches!(
+            db.apply_config_patch_atomic(0, &patch).await,
+            Err(ConfigPatchError::RevisionConflict { current: 1, .. })
+        ));
+        assert_eq!(
+            db.apply_config_patch_atomic(1, &patch)
+                .await
+                .expect("patch at repaired revision"),
+            2
         );
         close_test_db(&db, dir).await;
     }

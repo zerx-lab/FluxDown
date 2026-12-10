@@ -79,6 +79,8 @@ export interface DownloadTaskView {
   btFirstLastPiecesFirst: boolean
   /** BT 超级做种；远程 / 非 BT 为 false。 */
   btSuperSeeding: boolean
+  /** 浏览器捕获的非 GET HTTP 方法（如 `"POST"`）；普通 GET / 远程任务为空串。 */
+  requestMethod: string
   /** 落盘文件哈希 `algo=hex`；空 = 尚未计算。远程任务恒空。 */
   fileHash: string
   seedingStatus: number
@@ -254,6 +256,7 @@ export function buildLocalView(
     btSequential: task.btSequential,
     btFirstLastPiecesFirst: task.btFirstLastPiecesFirst,
     btSuperSeeding: task.btSuperSeeding,
+    requestMethod: task.requestMethod,
     fileHash: task.fileHash,
     seedingStatus: task.seedingStatus,
     uploadedBytes: task.uploadedBytes,
@@ -303,6 +306,7 @@ export function buildRemoteView(task: RemoteTaskDto): DownloadTaskView {
     btSequential: false,
     btFirstLastPiecesFirst: false,
     btSuperSeeding: false,
+    requestMethod: '',
     fileHash: '',
     seedingStatus: 0,
     uploadedBytes: 0,

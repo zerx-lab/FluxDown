@@ -44,6 +44,7 @@ use crate::event_hub::AgentEventHub;
 use crate::event_pump::{
     EventPump, MAX_PENDING_FRAMES, OUTBOX_CAPACITY, finish_writer, run_writer,
 };
+use crate::game_mode::GameModeService;
 use crate::lifecycle::Lifecycle;
 use crate::link::LinkService;
 use crate::platform::PlatformError;
@@ -62,6 +63,7 @@ const BLOB_UPLOAD_LIMIT: u64 = 4 * 1024 * 1024;
 pub struct GatewayShell {
     pub shell: Arc<ShellState>,
     pub power: Arc<PowerService>,
+    pub game_mode: Arc<GameModeService>,
     pub lifecycle: Arc<Lifecycle>,
     pub notifier: Arc<crate::notification::Notifier>,
 }
@@ -347,6 +349,13 @@ impl GatewayService {
                 self.local.power.disarm();
                 Ok(serde_json::json!({ "ok": true }))
             }
+            method::AGENT_GAME_MODE_SET_MANUAL => {
+                let params =
+                    parse_params::<fluxdown_protocol::GameModeSetManualParams>(request.params)?;
+                let status = self.local.game_mode.set_manual(params.active);
+                serde_json::to_value(status)
+                    .map_err(|error| internal_error("game mode status", error))
+            }
             method::AGENT_SESSION_GET => {
                 let session = self.events.inspect(|snapshot| snapshot.session.clone());
                 serde_json::to_value(session)
@@ -548,6 +557,7 @@ impl GatewayService {
                 cloud_value(self.cloud.share_cloud_theme(&request).await)
             }
             method::AGENT_CLOUD_THEME_MINE => cloud_value(self.cloud.cloud_theme_mine().await),
+            method::AGENT_OFFLINE_VISIBILITY => cloud_value(self.cloud.offline_visibility().await),
             method::AGENT_OFFLINE_QUOTA => self.offline()?.quota().await.and_then(to_value),
             method::AGENT_OFFLINE_LIST => {
                 let params = parse_params::<fluxdown_protocol::OfflineListParams>(request.params)?;
@@ -3614,6 +3624,7 @@ mod tests {
             let local = GatewayShell {
                 shell,
                 power: Arc::new(crate::power::PowerService::new(events.clone())),
+                game_mode: Arc::new(crate::game_mode::GameModeService::disabled(events.clone())),
                 lifecycle: Arc::new(crate::lifecycle::Lifecycle::new(
                     tokio_util::sync::CancellationToken::new(),
                     daemon.clone(),

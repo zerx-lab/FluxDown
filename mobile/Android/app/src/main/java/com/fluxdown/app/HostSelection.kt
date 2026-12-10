@@ -49,6 +49,13 @@ internal class HostSelection(
         switchLock.withLock { persistRemoteChoice(ref.id) }
     }.await()
 
+    /**
+     * 冷启动还有远端主机等着恢复：界面据此在恢复前先请求局域网授权（Android 17+），否则连接只会超时。
+     * 恢复已经跑完 / 被用户操作取代 / 上次停在本机时为 false。
+     */
+    suspend fun hasHostToRestore(): Boolean =
+        !restoreSuperseded && !startupRestore.isCompleted && lastRemoteOrNull() != null
+
     /** 界面重建只取消等待；恢复属于进程，并且失败只提示一次。 */
     suspend fun restoreLastHost(): String? {
         val name = startupRestore.await() ?: return null
@@ -57,15 +64,17 @@ internal class HostSelection(
         return name
     }
 
+    private suspend fun lastRemoteOrNull(): HostRef.Remote? = try {
+        hostRepo.lastRemote()
+    } catch (e: IOException) {
+        Log.w(TAG, "read last host failed", e)
+        null
+    }
+
     /** 首次前台显示时尝试恢复；远端 I/O 不占用切换锁。 */
     private suspend fun performHostRestore(): String? {
         if (restoreSuperseded) return null
-        val ref = try {
-            hostRepo.lastRemote()
-        } catch (e: IOException) {
-            Log.w(TAG, "read last host failed", e)
-            null
-        } ?: return null
+        val ref = lastRemoteOrNull() ?: return null
         if (restoreSuperseded) return null
         val next = open(ref).getOrNull()
         var adopted = false

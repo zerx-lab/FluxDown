@@ -1,0 +1,14 @@
+Subject: fix(macos): disable objc2-app-kit default features to avoid UniformTypeIdentifiers
+
+diff --git a/Cargo.toml b/Cargo.toml
+index bab3f3f7d04e6099291ea72923836385fa1e2155..3b23919c3d2559fca8a396298010ef4e882923b8 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -598,6 +598,7 @@ features = [
+     "NSEvent",
+     "NSImage",
+ ]
++default-features = false
+ 
+ [target.'cfg(target_os = "macos")'.dependencies.objc2-av-foundation]
+ version = "0.3"

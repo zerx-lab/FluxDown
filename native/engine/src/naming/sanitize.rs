@@ -18,6 +18,64 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
+/// 单路径组件在主流文件系统（ext4/APFS/NTFS）上的最大字节数。
+const FS_MAX_COMPONENT_BYTES: usize = 255;
+
+/// 是否为跨平台路径组件中应被替换或删除的非法/隐形字符。
+fn is_illegal_or_invisible_char(c: char) -> bool {
+    matches!(
+        c,
+        '<' | '>'
+            | ':'
+            | '"'
+            | '/'
+            | '\\'
+            | '|'
+            | '?'
+            | '*'
+            | '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{200B}'
+    ) || c.is_control()
+}
+
+/// 扩展名前的 stem 是否命中 Windows 保留设备名。
+fn is_windows_reserved_stem(name: &str) -> bool {
+    let stem = name.split_once('.').map_or(name, |(s, _)| s);
+    WINDOWS_RESERVED_NAMES
+        .iter()
+        .any(|r| stem.eq_ignore_ascii_case(r))
+}
+
+/// 判断 `name` 是否已经是跨平台（含 Windows）合法的单路径组件。
+///
+/// 允许去重后缀（如 `"Name (1)"`）把长度推到 `201..=255` 字节，因此上限按文件系统组件上限
+/// 255 字节判定，而非 [`MAX_FILENAME_BYTES`]（200）。
+pub fn is_safe_filename_component(name: &str) -> bool {
+    if name.is_empty() || name.len() > FS_MAX_COMPONENT_BYTES {
+        return false;
+    }
+    if name.starts_with(['.', ' ']) || name.ends_with(['.', ' ']) {
+        return false;
+    }
+    if name.chars().any(is_illegal_or_invisible_char) {
+        return false;
+    }
+    !is_windows_reserved_stem(name)
+}
+
+/// 单个路径组件是否会被文件系统解析成「当前 / 上级目录」。
+///
+/// 只判组件本身，路径分隔符由调用方另行拒绝。Windows 会剥掉组件尾部的 `.` 与空格，
+/// 因此 `..`、`.. `、`...` 都按目录引用处理；`a...b.mp4` 这类名字中间的连续点只是普通字符。
+pub fn is_dot_directory_component(name: &str) -> bool {
+    name.contains('.') && name.chars().all(|c| c == '.' || c == ' ')
+}
+
 /// Remove or replace characters that are illegal in file names on Windows/macOS/Linux.
 ///
 /// 额外保证（F051）：
@@ -50,17 +108,11 @@ pub fn sanitize_filename(name: &str) -> String {
 
     // --- F051(1): Windows 保留设备名规避 ---
     // 取扩展名前的 stem（首个 '.' 之前的部分）做大小写无关比较。
-    let stem_end = s.find('.').unwrap_or(s.len());
-    let stem = &s[..stem_end];
-    let s = if WINDOWS_RESERVED_NAMES
-        .iter()
-        .any(|r| stem.eq_ignore_ascii_case(r))
-    {
+    let s = if is_windows_reserved_stem(s) {
         format!("_{}", s)
     } else {
         s.to_string()
     };
-
     // --- F051(2): 字节长度截断（在 char 边界） ---
     if s.len() <= MAX_FILENAME_BYTES {
         return s;
@@ -221,5 +273,40 @@ mod tests {
         // ZWJ 是 emoji 序列的组成部分，必须保留。
         let family = "\u{1F468}\u{200D}\u{1F469}.png";
         assert_eq!(sanitize_filename(family), family);
+    }
+
+    #[test]
+    fn is_safe_filename_component_validates_cross_platform_rules() {
+        use super::is_safe_filename_component;
+
+        assert!(is_safe_filename_component("Movie Pack"));
+        assert!(is_safe_filename_component("Movie Pack (1)"));
+        // 201..=255 字节的合法去重名仍允许。
+        let dedup_long = format!("{} (1)", "a".repeat(200));
+        assert_eq!(dedup_long.len(), 204);
+        assert!(is_safe_filename_component(&dedup_long));
+
+        assert!(!is_safe_filename_component(""));
+        assert!(!is_safe_filename_component(&"a".repeat(256)));
+        assert!(!is_safe_filename_component(
+            "Resident Evil Requiem: Deluxe Edition (3 DLCs/Bonuses)"
+        ));
+        assert!(!is_safe_filename_component("CON"));
+        assert!(!is_safe_filename_component("nul.txt"));
+        assert!(!is_safe_filename_component("trailing."));
+        assert!(!is_safe_filename_component(" leading"));
+        assert!(!is_safe_filename_component("a\u{202E}b.txt"));
+    }
+
+    #[test]
+    fn dot_directory_component_matches_only_dot_and_space_names() {
+        use super::is_dot_directory_component;
+
+        for name in [".", "..", "...", ".. ", ". .", " .."] {
+            assert!(is_dot_directory_component(name), "{name:?}");
+        }
+        for name in ["", " ", "a..b", "んぉ...!!.mp4", "..a", "a..", ".hidden"] {
+            assert!(!is_dot_directory_component(name), "{name:?}");
+        }
     }
 }
