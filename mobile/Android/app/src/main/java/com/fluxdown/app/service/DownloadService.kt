@@ -90,6 +90,14 @@ class DownloadService : Service() {
     private val notificationManager by lazy { checkNotNull(getSystemService(NotificationManager::class.java)) }
     private val taskProgressSelection = TaskProgressSelection()
     private val shownTasks = mutableMapOf<String, TaskProgressNotice>()
+
+    /**
+     * 进度通知的排序锚点。系统对同重要度的通知按 `when` 新者在前排序，而 builder 默认把 `when` 取为构建时刻：
+     * 每次刷新进度都会让刚刷新的那条跳到最前，汇总与各任务卡片轮流抢位（#1368）。固定为：汇总 = 服务创建时刻，
+     * 任务卡片按首次出现的先后依次早 1ms——汇总恒在最上，卡片按出现顺序排在其下。`when` 本身不显示。
+     */
+    private val rankAnchorMs = System.currentTimeMillis()
+    private var taskRankSeq = 0L
     private val notificationReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
@@ -258,7 +266,8 @@ class DownloadService : Service() {
     private fun showSummary(activity: LocalActivity, visible: List<Transfer>) {
         val hasIndividual = activity.transfers.size == 1 && visible.isNotEmpty()
         ServiceCompat.startForeground(
-            this, NOTIFICATION_ID, buildNotification(this, activity, hasIndividual), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            this, NOTIFICATION_ID, buildNotification(this, activity, hasIndividual, rankAnchorMs),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
         )
         lastSummaryAtMs = SystemClock.elapsedRealtime()
         lastProgressPostAtMs = lastSummaryAtMs
@@ -317,7 +326,7 @@ class DownloadService : Service() {
                 currentTaskTransfer(container, activity, selected) ?: continue
             } else candidate
             val taskNotice = notice ?: newTaskProgressNotice(taskId).also { shownTasks[taskId] = it }
-            val builder = progressBuilder(this, TASK_PROGRESS_CHANNEL)
+            val builder = progressBuilder(this, TASK_PROGRESS_CHANNEL, taskNotice.rankAtMs)
                 .setContentIntent(taskNotice.open)
                 .setDeleteIntent(taskNotice.dismiss)
             showTransfer(this, builder, transfer)
@@ -337,12 +346,13 @@ class DownloadService : Service() {
             Intent(ACTION_DISMISS_TASK_PROGRESS).setPackage(packageName).setData(identity),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_CANCEL_CURRENT,
         )
-        return TaskProgressNotice(open, dismiss)
+        taskRankSeq++
+        return TaskProgressNotice(open, dismiss, rankAnchorMs - taskRankSeq)
     }
 
     private fun clearTaskNotifications() = removeTaskNotificationsExcept(emptyList())
 
-    private class TaskProgressNotice(val open: PendingIntent, val dismiss: PendingIntent) {
+    private class TaskProgressNotice(val open: PendingIntent, val dismiss: PendingIntent, val rankAtMs: Long) {
         var transfer: Transfer? = null
         var missingAtLastCheck = false
 
@@ -386,10 +396,10 @@ class DownloadService : Service() {
  * - 只有排队 / 待重试：标题说明等待，无进度条。
  * 页眉副文本放百分比，折叠态也能一眼看到进度；点按单任务通知直达该任务详情。
  */
-private fun buildNotification(context: Context, a: LocalActivity, hasIndividual: Boolean): android.app.Notification {
+private fun buildNotification(context: Context, a: LocalActivity, hasIndividual: Boolean, rankAtMs: Long): android.app.Notification {
     val transfers = a.transfers
     val single = transfers.singleOrNull()
-    val builder = progressBuilder(context, CHANNEL_ID)
+    val builder = progressBuilder(context, CHANNEL_ID, rankAtMs)
         .setContentIntent(NotificationIntents.pending(context, HostRef.Local.ID, single?.taskId.orEmpty(), code = NOTIFICATION_ID))
         .setOngoing(true)
         .setSilent(true)
@@ -438,11 +448,13 @@ private fun buildNotification(context: Context, a: LocalActivity, hasIndividual:
     return builder.build()
 }
 
-private fun progressBuilder(context: Context, channelId: String) =
+/** [rankAtMs]：该通知固定的排序时刻，刷新进度时不变（见 [DownloadService.rankAnchorMs]）。 */
+private fun progressBuilder(context: Context, channelId: String, rankAtMs: Long) =
     NotificationCompat.Builder(context, channelId)
         .setSmallIcon(R.drawable.ic_stat_download)
         .setColor(NotificationTint)
         .setOnlyAlertOnce(true)
+        .setWhen(rankAtMs)
         .setShowWhen(false)
         .setCategory(NotificationCompat.CATEGORY_PROGRESS)
 
