@@ -2116,6 +2116,8 @@ pub mod registry {
                 lib.join("Thorium").join("NativeMessagingHosts"),
                 // Norton Neo (Chromium-based AI browser; user-reported, #623/#653).
                 lib.join("Neo").join("NativeMessagingHosts"),
+                // Helium 先读自己的目录再读 Chrome 的；只装 Helium 的机器没有 Chrome 目录（#1375）。
+                lib.join("net.imput.helium").join("NativeMessagingHosts"),
             ]
         }
 
@@ -2152,6 +2154,7 @@ pub mod registry {
                 "Mozilla" => "Firefox",
                 "Thorium" => "Thorium",
                 "Neo" => "Neo",
+                "net.imput.helium" => "Helium",
                 "" => "Unknown browser",
                 other => other,
             }
@@ -2190,6 +2193,8 @@ pub mod registry {
                 config.join("thorium").join("NativeMessagingHosts"),
                 // Norton Neo (Chromium-based AI browser; user-reported, #623/#653).
                 config.join("neo").join("NativeMessagingHosts"),
+                // Helium（#1321）：数据目录名来自其 Linux 品牌补丁。
+                config.join("net.imput.helium").join("NativeMessagingHosts"),
                 var_app
                     .join("com.google.Chrome")
                     .join("config")
@@ -2302,6 +2307,7 @@ pub mod registry {
                 "vivaldi" => "Vivaldi",
                 "thorium" => "Thorium",
                 "neo" => "Neo",
+                "net.imput.helium" => "Helium",
                 ".mozilla" => "Firefox",
                 ".librewolf" => "LibreWolf",
                 ".zen" => "Zen Browser",
@@ -2735,6 +2741,24 @@ pub mod registry {
                         "Edge Beta"
                     );
                 }
+            }
+
+            /// Helium 的清单目录以反向域名命名（macOS / Linux 相同），诊断里显示为浏览器名。
+            #[test]
+            fn helium_registers_in_its_own_folder() {
+                use super::{chromium_nmh_dirs, label_for_dir};
+                let dirs = chromium_nmh_dirs();
+                let helium = dirs
+                    .iter()
+                    .find(|dir| dir.ends_with("net.imput.helium/NativeMessagingHosts"));
+                assert!(
+                    helium.is_some(),
+                    "missing Helium in chromium_nmh_dirs: {dirs:?}"
+                );
+                assert_eq!(
+                    helium.map(|dir| label_for_dir(dir)).as_deref(),
+                    Some("Helium")
+                );
             }
 
             #[test]
