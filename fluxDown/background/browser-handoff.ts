@@ -29,8 +29,10 @@ import {
   basenameFromBrowserPath,
   isBrowserDownloadReadyToStart,
   isBrowserOnlyScheme,
+  isSkippedBrowserHandoffItem,
 } from "@/utils/download-source";
 import {
+  BROWSER_HANDOFF_PROTOCOL_VERSION,
   nmhBrowserDownloadComplete,
   nmhBrowserDownloadFail,
   nmhBrowserDownloadProgress,
@@ -138,6 +140,20 @@ async function settleComplete(
     entry.pollTimer = null;
   }
 
+  if (item.exists === false) {
+    logWarn(
+      "[FluxDown] browser-handoff: downloaded file missing before archive:",
+      entry.downloadId,
+    );
+    await nmhBrowserDownloadFail({
+      taskId: entry.taskId,
+      error: "downloaded file was moved or deleted before archiving",
+      canceled: false,
+    }).catch(() => {});
+    cleanupTracked(entry.downloadId);
+    return;
+  }
+
   const sourcePath = item.filename?.trim() ?? "";
   if (!sourcePath) {
     logWarn(
@@ -152,7 +168,6 @@ async function settleComplete(
     cleanupTracked(entry.downloadId);
     return;
   }
-
   const fileSize =
     item.fileSize > 0
       ? item.fileSize
@@ -190,6 +205,11 @@ async function settleComplete(
     }
   } catch (e) {
     logError("[FluxDown] browser-handoff: complete RPC threw:", e);
+    await nmhBrowserDownloadFail({
+      taskId: entry.taskId,
+      error: e instanceof Error ? e.message : String(e),
+      canceled: false,
+    }).catch(() => {});
     notify(t("notify.fallbackBrowser"), finalFilename || sourcePath);
   } finally {
     cleanupTracked(entry.downloadId);
@@ -286,6 +306,7 @@ async function promoteToActive(
       mimeType: input.mimeType,
       referrer: input.referrer,
       requestMethod: input.requestMethod,
+      handoffVersion: BROWSER_HANDOFF_PROTOCOL_VERSION,
     });
     const taskId = startRes.data?.taskId;
     if (!startRes.success || !taskId) {
@@ -392,7 +413,7 @@ export async function trackBrowserDownload(
   try {
     const items = await browser.downloads.search({ id: input.downloadId });
     const item = items[0];
-    if (!item || item.state === "interrupted") {
+    if (!item || isSkippedBrowserHandoffItem(item, Date.now())) {
       clearPending(input.downloadId);
       return false;
     }

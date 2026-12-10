@@ -81,6 +81,20 @@ export function isDownloadHistoryItem(
   return Number.isFinite(settledAt) && now - settledAt > HISTORY_ITEM_AGE_MS;
 }
 
+/**
+ * 浏览器下载项是否应跳过代管（已中断、历史旧记录、或已完成但磁盘文件已不存在）。
+ * 已移动或删除的已完成记录绝不应在桌面端建任务或弹进度窗。
+ */
+export function isSkippedBrowserHandoffItem(
+  item: { state?: string; startTime?: string; endTime?: string; exists?: boolean },
+  now: number,
+): boolean {
+  if (item.state === "interrupted") return true;
+  if (isDownloadHistoryItem(item, now)) return true;
+  if (item.state === "complete" && item.exists === false) return true;
+  return false;
+}
+
 /** 规范化 SW 作用域：仅接受 http(s)，去掉 query / hash。非法返回 null。 */
 export function normalizeScope(scope: string): string | null {
   let parsed: URL;

@@ -3,6 +3,7 @@ import {
   basenameFromBrowserPath,
   isBrowserDownloadReadyToStart,
   isBrowserOnlyScheme,
+  isSkippedBrowserHandoffItem,
 } from "@/utils/download-source";
 import {
   carryAcrossRedirect,
@@ -95,5 +96,48 @@ describe("browser-handoff helpers", () => {
     expect(basenameFromBrowserPath("/Users/zero/Downloads/B3.pdf")).toBe("B3.pdf");
     expect(basenameFromBrowserPath("C:\\Users\\zero\\Downloads\\report.zip")).toBe("report.zip");
     expect(basenameFromBrowserPath("  ")).toBe("");
+  });
+
+  test("isSkippedBrowserHandoffItem rejects history, interrupted, and vanished files", () => {
+    const now = Date.parse("2026-12-10T18:52:52.000Z");
+    const ago = (seconds: number) => new Date(now - seconds * 1000).toISOString();
+
+    // Historical completed blob/data record replayed on browser startup
+    expect(
+      isSkippedBrowserHandoffItem(
+        { state: "complete", startTime: ago(86_400), endTime: ago(86_000), exists: true },
+        now,
+      ),
+    ).toBe(true);
+
+    // Completed item whose file was moved or deleted, even with recent or missing timestamps
+    expect(
+      isSkippedBrowserHandoffItem(
+        { state: "complete", startTime: ago(5), endTime: ago(1), exists: false },
+        now,
+      ),
+    ).toBe(true);
+    expect(
+      isSkippedBrowserHandoffItem({ state: "complete", exists: false }, now),
+    ).toBe(true);
+
+    // Interrupted download
+    expect(
+      isSkippedBrowserHandoffItem({ state: "interrupted", startTime: ago(1) }, now),
+    ).toBe(true);
+
+    // Active or freshly completed download still on disk must proceed
+    expect(
+      isSkippedBrowserHandoffItem({ state: "in_progress", startTime: ago(1), exists: true }, now),
+    ).toBe(false);
+    expect(
+      isSkippedBrowserHandoffItem(
+        { state: "complete", startTime: ago(2), endTime: ago(1), exists: true },
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      isSkippedBrowserHandoffItem({ state: "complete", startTime: ago(1) }, now),
+    ).toBe(false);
   });
 });

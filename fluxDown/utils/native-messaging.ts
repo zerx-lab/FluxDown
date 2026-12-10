@@ -456,6 +456,9 @@ export async function nmhCall<T>(
 // 浏览器代管下载（POST / blob: / data:）生命周期
 // ──────────────────────────────────────────────────────────────
 
+/** 含下载历史过滤与文件消失检查的浏览器代管协议版本（与 agent `MIN_BLOB_DATA_HANDOFF_VERSION` 对齐）。 */
+export const BROWSER_HANDOFF_PROTOCOL_VERSION = 2;
+
 export interface BrowserDownloadStartPayload {
   url: string;
   fileName: string;
@@ -463,6 +466,7 @@ export interface BrowserDownloadStartPayload {
   mimeType?: string;
   referrer?: string;
   requestMethod?: string;
+  handoffVersion?: number;
 }
 
 export interface BrowserDownloadStartData {
