@@ -541,6 +541,10 @@ impl TrayUi {
             .build()
             .map_err(|error| error.to_string())?;
         // 首个展示状态到达前保持隐藏：偏好关闭托盘时不应闪现。
+        // macOS 例外：tray-icon 的 `set_visible(false)` 会移除状态栏项，之后重新显示是一个
+        // 全新的无名项，系统记住的位置（`NSStatusItem Preferred Position`）随之丢失，
+        // 图标每次启动都回到最左侧。保持可见，由首个展示状态决定是否隐藏。
+        #[cfg(not(target_os = "macos"))]
         icon.set_visible(false).map_err(|error| error.to_string())?;
         Ok(Self {
             icon,
