@@ -11117,18 +11117,50 @@ impl DownloadManager {
 
     /// 浏览器落盘完成后将文件原子移入 FluxDown 目标/分类目录并推进任务到 `Completed(3)`。
     /// 仅接受本进程 `browser_hosted_tasks` 中登记的任务且拒绝符号链接，防止任意路径搬移。
+    /// 任一归档步骤失败（如源文件被删除/移动、符号链接、搬移失败）都会将任务收口为
+    /// `Failed(4)` 并推送 `TaskChanged`，避免任务永久卡在「下载中」。
     pub async fn complete_browser_download(
         &mut self,
         task_id: &str,
         source_path: &Path,
         final_file_name: Option<&str>,
     ) -> Result<TaskInfo, String> {
-        let db_error = |error: DbError| format!("db: {error:#}");
         let Some(hosted) = self.browser_hosted_tasks.remove(task_id) else {
             return Err(format!(
                 "unknown or inactive browser-hosted task: {task_id}"
             ));
         };
+        match self
+            .archive_browser_download(task_id, hosted, source_path, final_file_name)
+            .await
+        {
+            Ok(done) => Ok(done),
+            Err(err) => {
+                log_info!(
+                    "[manager] browser-hosted download archive failed: {} ({})",
+                    task_id,
+                    err
+                );
+                if let Err(mark_err) = self.mark_browser_download_failed(task_id, &err).await {
+                    crate::logger::report_warning(
+                        "download-manager",
+                        "mark failed browser-hosted task",
+                        &mark_err,
+                    );
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn archive_browser_download(
+        &mut self,
+        task_id: &str,
+        hosted: BrowserHostedTask,
+        source_path: &Path,
+        final_file_name: Option<&str>,
+    ) -> Result<TaskInfo, String> {
+        let db_error = |error: DbError| format!("db: {error:#}");
         let meta = tokio::fs::symlink_metadata(source_path)
             .await
             .map_err(|error| format!("stat browser download file: {error:#}"))?;
@@ -11255,7 +11287,6 @@ impl DownloadManager {
         error: &str,
         cancelled: bool,
     ) -> Result<(), String> {
-        let db_error = |error: DbError| format!("db: {error:#}");
         if self.browser_hosted_tasks.remove(task_id).is_none() {
             return Ok(());
         }
@@ -11270,15 +11301,22 @@ impl DownloadManager {
             self.send_tasks_snapshot().await;
             return Ok(());
         }
+        self.mark_browser_download_failed(task_id, error)
+            .await
+            .map_err(|err| format!("db: {err:#}"))
+    }
+
+    async fn mark_browser_download_failed(
+        &mut self,
+        task_id: &str,
+        error: &str,
+    ) -> Result<(), DbError> {
         let msg = if error.trim().is_empty() {
             "browser download failed"
         } else {
             error.trim()
         };
-        self.db
-            .update_task_status(task_id, 4, msg)
-            .await
-            .map_err(db_error)?;
+        self.db.update_task_status(task_id, 4, msg).await?;
         if let Ok(Some(failed)) = self.db.load_task_by_id(task_id).await {
             self.sink
                 .emit(EngineEvent::TaskChanged(Box::new(failed.clone())));
