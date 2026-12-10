@@ -585,7 +585,7 @@ pub(crate) fn ua_preset_value(key: &str) -> &'static str {
 }
 
 /// 线程数下拉预设（`自动` 与 `自定义` 之间的固定档位）。
-pub(crate) const THREAD_PRESETS: &[i32] = &[4, 8, 16, 32, 64];
+pub(crate) const THREAD_PRESETS: &[i32] = &[1, 4, 8, 16, 32, 64];
 /// 自定义线程数上限（= 引擎单任务连接上限）。
 pub(crate) const MAX_THREADS: i32 = MAX_TASK_SEGMENTS;
 
@@ -1424,6 +1424,7 @@ mod tests {
         assert_eq!(detect_ua_preset(super::UA_PRESETS[1].1), "firefox");
         assert_eq!(detect_ua_preset("FluxDown/1.0"), "custom");
         assert_eq!(ThreadChoice::from_segments(0), ThreadChoice::Auto);
+        assert_eq!(ThreadChoice::from_segments(1), ThreadChoice::Preset(1));
         assert_eq!(ThreadChoice::from_segments(16), ThreadChoice::Preset(16));
         assert_eq!(ThreadChoice::from_segments(10), ThreadChoice::Custom);
         assert_eq!(custom_segments("999"), 512);

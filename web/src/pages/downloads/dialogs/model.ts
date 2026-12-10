@@ -346,7 +346,7 @@ export function uaPresetValue(key: string): string {
 }
 
 /** 线程数下拉预设（「自动」与「自定义」之间的固定档位）。 */
-export const THREAD_PRESETS: readonly number[] = [4, 8, 16, 32, 64]
+export const THREAD_PRESETS: readonly number[] = [1, 4, 8, 16, 32, 64]
 /** 自定义线程数上限（= 引擎单任务连接上限）。 */
 export const MAX_THREADS = MAX_TASK_SEGMENTS
 
