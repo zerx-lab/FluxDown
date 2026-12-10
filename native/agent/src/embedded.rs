@@ -262,11 +262,10 @@ pub async fn start_embedded(
         ));
     }
 
-    let capture = Arc::new(crate::capture::CaptureService::new(
-        daemon.clone(),
-        events.clone(),
-        shell.clone(),
-    ).with_dispatch(remote.clone(), link.clone()));
+    let capture = Arc::new(
+        crate::capture::CaptureService::new(daemon.clone(), events.clone(), shell.clone())
+            .with_dispatch(remote.clone(), link.clone()),
+    );
     // 兼容 API 不存在：开关恒关、令牌为空，诊断省略网关 / 兼容 API / 硬盘休眠检查。
     let api_switches = Arc::new(fluxdown_api::server::ApiRuntimeSwitches::new(
         false, false, false, false, false,

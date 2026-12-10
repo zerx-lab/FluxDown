@@ -518,7 +518,9 @@ pub(crate) async fn run_import<S: ChunkSender + ?Sized>(
                     .copied()
                     .filter(|index| uncertain.binary_search(index).is_err())
                     .collect();
-                checkpoint.after_chunk(count(start), count(chunk_len), retry).await;
+                checkpoint
+                    .after_chunk(count(start), count(chunk_len), retry)
+                    .await;
             }
             progress(ImportProgressDto {
                 total: count(total),

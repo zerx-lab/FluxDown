@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test, type Mock } from "bun:test";
 import { createStorageArea } from "@/utils/storage-mock.test-util";
 import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
 import type { Browser } from "wxt/browser";
@@ -6,10 +6,6 @@ import type { Browser } from "wxt/browser";
 const local = createStorageArea();
 const sync = createStorageArea();
 const browserDownload = mock(async (_options: Browser.downloads.DownloadOptions) => 1);
-let exerciseRealRouting = false;
-const checkFluxDownAvailableWithRetry = mock(async () =>
-  exerciseRealRouting ? probeLiveRoutes() : true,
-);
 const notification = mock((_options: { message: string }) => {});
 const remoteUrl = "https://handoff.example.com";
 const remoteToken = "connection-for-routing-test";
@@ -26,11 +22,11 @@ type SendHeaders = Parameters<typeof import("wxt/browser").browser.webRequest.on
 const addSendHeaders = mock((_listener: SendHeaders) => {});
 const remoteVerified = new Bun.CryptoHasher("sha256")
   .update(JSON.stringify([remoteUrl, remoteToken])).digest("hex");
-await local.set({ remoteSettings: { remoteUrl, remoteToken, remoteMode: "fallback", remoteVerified } });
-await sync.set({ settings: {
+const settingsFixture = {
   enabled: true, interceptMode: "all", fallbackOnCancel: true, fallbackOnReject: true,
   askExcludeAfterCancels: false, notifyRemoteTask: false,
-} });
+  remoteUrl, remoteToken, remoteMode: "fallback", remoteVerified,
+} as const;
 mock.module("wxt/browser", () => ({
   browser: {
     storage: { local, sync },
@@ -71,39 +67,21 @@ mock.module("wxt/browser", () => ({
     alarms: { get: async () => undefined, create: async () => {}, clear: async () => {} },
   },
 }));
-const {
-  sendDownloadRequest: sendViaLiveRoutes,
-  checkFluxDownAvailableWithRetry: probeLiveRoutes,
-} = await import("@/utils/download-dispatch");
+const dispatch = await import("@/utils/download-dispatch");
+const { sendDownloadRequest: sendViaLiveRoutes, checkFluxDownAvailableWithRetry: probeLiveRoutes } = dispatch;
 
-// 显式列出 download-dispatch 的全部导出：bun 的 mock.module 进程内共享，其它测试文件
-// （host-page-scripts.test.ts）也会替换它，所以不能依赖「真实模块」的导出。
 const dispatched: DownloadRequest[] = [];
 let response: ApiResponse;
-mock.module("@/utils/download-dispatch", () => ({
-  checkFluxDownAvailable: async () => true,
-  checkFluxDownAvailableWithRetry,
-  checkRemoteAvailable: async () => false,
-  effectiveRemoteMode: async () => "off",
-  isUnreachableFailure: ({ message }: ApiResponse) => message === "app_not_reached" || message === "timeout",
-  sendBatchDownloadRequest: async () => ({ success: true, channel: "local" }),
-  warmupNativeHost: () => {},
-  sendDownloadRequest: async (
-    request: DownloadRequest,
-    channel?: import("@/utils/download-dispatch").DispatchTarget,
-    automatic?: boolean,
-  ) => {
-    dispatched.push(request);
-    if (exerciseRealRouting) return sendViaLiveRoutes(request, channel, automatic);
-    return response;
-  },
-}));
-mock.module("./tasks", () => ({ maybeArmTaskPollForChannel: () => {} }));
+let sendDownloadRequest: Mock<typeof sendViaLiveRoutes>;
+let checkFluxDownAvailableWithRetry: Mock<typeof probeLiveRoutes>;
+let restoreWarmup: () => void;
 
-// 必须先 mock 再加载被测模块（与 host-page-scripts.test.ts 同一约定），故此处动态导入。
+// Load after installing the browser fixture; dispatch spies are scoped to each test.
 const { fallbackAfterSendFailure, sendToFluxDown } = await import("./sender");
 const { extractAuthFromCache, installRequestCache, requestHeaderCache, requestRecordCache, sawNetworkRequest } = await import("./request-cache");
 const { isAppKnownDown, markAppUp } = await import("./breaker");
+const { getCachedSettings } = await import("./settings-cache");
+let restoreSettings: () => void;
 
 // 去重状态是模块级的（3s 窗口），每个用例用独立 URL 隔离。
 let seq = 0;
@@ -164,16 +142,34 @@ function authorizedPost(id: string, credential: string) {
   return requestRecordCache.getForRequest(url, id);
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  // The settings module can already be loaded with another file's storage fixture.
+  const settings = await getCachedSettings();
+  const previous = { ...settings };
+  Object.assign(settings, settingsFixture);
+  restoreSettings = () => Object.assign(settings, previous);
   url = `https://oa.example.com/api/export?case=${(seq += 1)}`;
   dispatched.length = 0;
   response = { success: true, channel: "local" };
   browserDownload.mockClear();
-  checkFluxDownAvailableWithRetry.mockClear();
+  sendDownloadRequest = spyOn(dispatch, "sendDownloadRequest").mockImplementation(async (request) => {
+    dispatched.push(request);
+    return response;
+  });
+  checkFluxDownAvailableWithRetry = spyOn(dispatch, "checkFluxDownAvailableWithRetry").mockResolvedValue(true);
+  const warmup = spyOn(dispatch, "warmupNativeHost").mockImplementation(() => {});
+  restoreWarmup = () => warmup.mockRestore();
   notification.mockClear();
   markAppUp();
   requestRecordCache.clear();
   requestHeaderCache.clear();
+});
+
+afterEach(() => {
+  sendDownloadRequest.mockRestore();
+  checkFluxDownAvailableWithRetry.mockRestore();
+  restoreWarmup();
+  restoreSettings();
 });
 
 test("same-URL captures with the same body but distinct credentials do not share a send", async () => {
@@ -633,8 +629,7 @@ test("automatic HTTP not_sent restores the download with business-rejection fall
   });
   settings.fallbackOnReject = false;
   nativeDownloadReply = { message: "capture unavailable", not_sent: true };
-  exerciseRealRouting = true;
-  checkFluxDownAvailableWithRetry.mockResolvedValueOnce(true);
+  sendDownloadRequest.mockImplementation(sendViaLiveRoutes);
   try {
     expect(await sendToFluxDown({ url, origin: "intercept" })).toMatchObject({
       success: false, channel: "remote", deliveryNotSent: true,
@@ -643,7 +638,6 @@ test("automatic HTTP not_sent restores the download with business-rejection fall
   } finally {
     settings.fallbackOnReject = previous;
     nativeDownloadReply = undefined;
-    exerciseRealRouting = false;
     remote.mockRestore();
   }
 });
@@ -658,7 +652,8 @@ test("a failed local retry probe routes only the next automatic capture straight
     }
     throw new Error(`Unexpected fetch: ${target}`);
   });
-  exerciseRealRouting = true;
+  sendDownloadRequest.mockImplementation(sendViaLiveRoutes);
+  checkFluxDownAvailableWithRetry.mockImplementation(probeLiveRoutes);
   nativeDownloadUrls.length = 0;
   try {
     const first = url;
@@ -678,7 +673,6 @@ test("a failed local retry probe routes only the next automatic capture straight
     expect(remoteDownloadUrls).toEqual([next]);
     expect(browserDownload).not.toHaveBeenCalled();
   } finally {
-    exerciseRealRouting = false;
     remote.mockRestore();
   }
 });

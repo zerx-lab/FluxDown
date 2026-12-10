@@ -388,7 +388,7 @@ impl CloudClient {
                 CloudRequestFailure::NotDelivered(CloudError::invalid(error.to_string()))
             })?;
         self.authenticated_with_delivery(method, path, body.map(RequestBody::Json), epoch, timeout)
-        .await
+            .await
     }
 
     async fn authenticated_body_timeout_epoch<R: DeserializeOwned>(
@@ -415,7 +415,13 @@ impl CloudClient {
         use CloudRequestFailure::{NotDelivered, Uncertain};
         let attempted = self.fresh_access_token(epoch).await.map_err(NotDelivered)?;
         let response = self
-            .send_body_once(method.clone(), path, body.clone(), Some(&attempted), timeout)
+            .send_body_once(
+                method.clone(),
+                path,
+                body.clone(),
+                Some(&attempted),
+                timeout,
+            )
             .await?;
         let response = if response.status() == StatusCode::UNAUTHORIZED {
             let replay_token = self
@@ -1212,14 +1218,11 @@ impl CloudClient {
         } else {
             &self.http
         };
-        let client = http
-            .get()
-            .await
-            .map_err(|error| {
-                CloudRequestFailure::NotDelivered(CloudError::local(format!(
-                    "cloud HTTP client: {error:#}"
-                )))
-            })?;
+        let client = http.get().await.map_err(|error| {
+            CloudRequestFailure::NotDelivered(CloudError::local(format!(
+                "cloud HTTP client: {error:#}"
+            )))
+        })?;
         let mut request = client
             .request(method, format!("{}{}", self.current_base_url(), path))
             .header("X-FluxDown-Device-Id", device_id)
@@ -1245,22 +1248,21 @@ impl CloudClient {
             None => {}
         }
         let sent_at = unix_ms();
-        let response = request
-            .send()
-            .await
-            .map_err(|error| {
-                let failure = CloudError::network(error_chain(&error));
-                if error.is_connect() || error.is_builder() {
-                    CloudRequestFailure::NotDelivered(failure)
-                } else {
-                    CloudRequestFailure::Uncertain(failure)
-                }
-            })?;
+        let response = request.send().await.map_err(|error| {
+            let failure = CloudError::network(error_chain(&error));
+            if error.is_connect() || error.is_builder() {
+                CloudRequestFailure::NotDelivered(failure)
+            } else {
+                CloudRequestFailure::Uncertain(failure)
+            }
+        })?;
         self.observe_server_clock(&response, sent_at, unix_ms());
         // A redirect can follow a committed mutation, so never interpret its
         // destination's response (including a 401) as permission to replay.
         if receipt_required && response.status().is_redirection() {
-            return Err(CloudRequestFailure::Uncertain(response_error(response).await));
+            return Err(CloudRequestFailure::Uncertain(
+                response_error(response).await,
+            ));
         }
         Ok(response)
     }
@@ -2527,15 +2529,20 @@ mod tests {
                     )
                 }),
             )
-            .route("/redirected", post({
-                let hits = destination_hits.clone();
-                move || async move {
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    StatusCode::UNAUTHORIZED
-                }
-            }))
+            .route(
+                "/redirected",
+                post({
+                    let hits = destination_hits.clone();
+                    move || async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::UNAUTHORIZED
+                    }
+                }),
+            )
             .route("/prefix/api/v1/auth/refresh", post(refresh))
-            .with_state(MockState { refreshes: refreshes.clone() });
+            .with_state(MockState {
+                refreshes: refreshes.clone(),
+            });
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         let (client, _state, store, dir) = temp_client(
             "dispatch_redirect",

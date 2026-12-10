@@ -13,8 +13,8 @@ use fluxdown_protocol::{
 };
 use fluxdown_ui_components::toast;
 use fluxdown_ui_downloads::{
-    CaptureQueueWakeup, DownloadsCommand, DownloadsPort, NewDownloadContext,
-    NewDownloadSubmission, NewDownloadView, OfflineItem, SubmissionHooks, SubmitNotice,
+    CaptureQueueWakeup, DownloadsCommand, DownloadsPort, NewDownloadContext, NewDownloadSubmission,
+    NewDownloadView, OfflineItem, SubmissionHooks, SubmitNotice,
     new_download_context_from_snapshot, new_download_targets, run_submission,
 };
 use fluxdown_ui_i18n::keys;
@@ -447,7 +447,8 @@ fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
         let delivered = handle.update(cx, |_, window, cx| {
             let arrived = form.update(cx, |form, cx| {
                 form.retain_captures(pending, window, cx);
-                let fresh = form.fresh_captures(pending, &cx.global::<CaptureDispatch>().handed, cx);
+                let fresh =
+                    form.fresh_captures(pending, &cx.global::<CaptureDispatch>().handed, cx);
                 if fresh.is_empty() {
                     return false;
                 }
@@ -466,7 +467,9 @@ fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
         }
     }
     let handed = &cx.global::<CaptureDispatch>().handed;
-    let mut pending = pending.iter().filter(|capture| !handed.contains(&capture.transaction_id));
+    let mut pending = pending
+        .iter()
+        .filter(|capture| !handed.contains(&capture.transaction_id));
     let Some(first) = pending.next() else {
         return;
     };
@@ -531,11 +534,9 @@ fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<Pendin
             let port = Arc::new(AgentDownloadsPort::new(client.clone()));
             let submit_port = Arc::clone(&port);
             let offline_port = Arc::clone(&port);
-            let on_submit = Rc::new(
-                move |submission, window: &mut gpui::Window, cx: &mut App| {
-                    submit(submission, &submit_port, window, cx);
-                },
-            );
+            let on_submit = Rc::new(move |submission, window: &mut gpui::Window, cx: &mut App| {
+                submit(submission, &submit_port, window, cx);
+            });
             let form_port: Arc<dyn DownloadsPort> = port.clone();
             let on_offline_submit = Rc::new(
                 move |items: Vec<OfflineItem>, _window: &mut gpui::Window, cx: &mut App| {
@@ -555,9 +556,11 @@ fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<Pendin
                 .with_offline_submit(on_offline_submit)
             });
             if !captures.is_empty() {
-                cx.global_mut::<CaptureDispatch>()
-                    .handed
-                    .extend(captures.iter().map(|capture| capture.transaction_id.clone()));
+                cx.global_mut::<CaptureDispatch>().handed.extend(
+                    captures
+                        .iter()
+                        .map(|capture| capture.transaction_id.clone()),
+                );
                 form.update(cx, |form, cx| form.add_captures(captures, window, cx));
             }
             cx.subscribe(&form, |_, _: &CaptureQueueWakeup, cx| {

@@ -238,7 +238,8 @@ pub(crate) fn resolve_target(
     target: DispatchTarget,
     entries: &[DeviceEntry],
 ) -> Option<DispatchTarget> {
-    if target == DispatchTarget::Local || entries.iter().any(|entry| entry.matches_target(&target)) {
+    if target == DispatchTarget::Local || entries.iter().any(|entry| entry.matches_target(&target))
+    {
         Some(target)
     } else {
         None

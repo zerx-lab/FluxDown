@@ -301,16 +301,13 @@ impl RemoteCaller {
             pending: &self.pending,
             id: request.id,
         };
-        self.out
-            .send(text)
-            .await
-            .map_err(|_| {
-                if request.method == DAEMON_TASK_CREATE_MANY {
-                    FluxError::not_delivered("connection closed")
-                } else {
-                    FluxError::transport("connection closed")
-                }
-            })?;
+        self.out.send(text).await.map_err(|_| {
+            if request.method == DAEMON_TASK_CREATE_MANY {
+                FluxError::not_delivered("connection closed")
+            } else {
+                FluxError::transport("connection closed")
+            }
+        })?;
         rx.await.map_err(|_| {
             if dispatch {
                 uncertain_dispatch("connection closed before the dispatch receipt".to_owned())
@@ -583,7 +580,10 @@ mod tests {
         };
         for (reason, expected) in [
             (None, "dispatchDeliveryUncertain"),
-            (Some(ErrorReason::DispatchNotDelivered), "dispatchNotDelivered"),
+            (
+                Some(ErrorReason::DispatchNotDelivered),
+                "dispatchNotDelivered",
+            ),
         ] {
             let dispatch = caller.call(AGENT_REMOTE_DISPATCH, None);
             let respond = async {

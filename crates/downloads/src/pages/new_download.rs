@@ -73,10 +73,10 @@ use fluxdown_ui_components::{
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, Entity, EventEmitter,
-    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
-    Render, SharedString, StatefulInteractiveElement as _, Styled, Window, canvas, deferred, div,
-    prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, Entity,
+    EventEmitter, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled, Window, canvas,
+    deferred, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     Disableable as _, Icon, Sizable as _, Size, ThemeStyled as _, WindowExt as _,
@@ -839,7 +839,12 @@ impl NewDownloadView {
                 .iter()
                 .find_map(|entry| self.capture_for(&entry.url)?.suggested_target.as_deref())
                 .and_then(DispatchTarget::from_pref);
-            if suggested.as_ref() != self.inferred_capture_target.as_ref().map(|(target, _)| target) {
+            if suggested.as_ref()
+                != self
+                    .inferred_capture_target
+                    .as_ref()
+                    .map(|(target, _)| target)
+            {
                 if let Some((_, previous)) = self.inferred_capture_target.take() {
                     self.target = previous;
                 }
@@ -870,10 +875,16 @@ impl NewDownloadView {
         if self.routed_remote.is_some() {
             return Vec::new();
         }
-        let mut urls: HashSet<&str> = self.captures.iter().map(|capture| capture.url.as_str()).collect();
+        let mut urls: HashSet<&str> = self
+            .captures
+            .iter()
+            .map(|capture| capture.url.as_str())
+            .collect();
         let anchor = self.captures.first().or_else(|| {
             if self.urls.read(cx).value().trim().is_empty() {
-                pending.iter().find(|capture| !handed.contains(&capture.transaction_id))
+                pending
+                    .iter()
+                    .find(|capture| !handed.contains(&capture.transaction_id))
             } else {
                 None
             }
@@ -1030,16 +1041,17 @@ impl NewDownloadView {
     }
 
     fn needs_capture_target_override(&self) -> bool {
-        !self.target_edited && self.entries.iter().any(|entry| {
-            self.capture_for(&entry.url).is_some_and(|capture| {
-                capture.routing_error.as_deref() == Some("captureRoutingTargetUnavailable")
-                    || capture.suggested_target.as_deref().is_some_and(|raw| {
-                        DispatchTarget::from_pref(raw)
-                            .and_then(|target| resolve_target(target, &self.context.targets))
-                            .is_none()
-                    })
+        !self.target_edited
+            && self.entries.iter().any(|entry| {
+                self.capture_for(&entry.url).is_some_and(|capture| {
+                    capture.routing_error.as_deref() == Some("captureRoutingTargetUnavailable")
+                        || capture.suggested_target.as_deref().is_some_and(|raw| {
+                            DispatchTarget::from_pref(raw)
+                                .and_then(|target| resolve_target(target, &self.context.targets))
+                                .is_none()
+                        })
+                })
             })
-        })
     }
 
     /// 「来源页」框只有这一份回填记录：aria2c 命令带 `--referer` / `Referer` 头时用命令的值，
@@ -1259,31 +1271,44 @@ impl NewDownloadView {
                 || !self.http_user.read(cx).value().is_empty()
                 || !self.http_password.read(cx).value().is_empty()
                 || !self.checksum.read(cx).value().trim().is_empty()
-                || self.headers.iter().any(|row| !row.key.read(cx).value().trim().is_empty())
+                || self
+                    .headers
+                    .iter()
+                    .any(|row| !row.key.read(cx).value().trim().is_empty())
                 || self.proxy_choice != ProxyChoice::FollowGlobal
-                || self.ignore_tls_errors || self.save_site_auth
+                || self.ignore_tls_errors
+                || self.save_site_auth
                 || self.entries.iter().any(|entry| !entry.checksum.is_empty()))
         {
             return false;
         }
         if let Some((inferred, _)) = &self.inferred_capture_target {
             let raw = inferred.to_pref();
-            if self.target_entry().is_none() || self.entries.iter().any(|entry| {
-                self.capture_for(&entry.url).and_then(|capture| capture.suggested_target.as_deref())
-                    != Some(raw.as_str())
-            }) {
+            if self.target_entry().is_none()
+                || self.entries.iter().any(|entry| {
+                    self.capture_for(&entry.url)
+                        .and_then(|capture| capture.suggested_target.as_deref())
+                        != Some(raw.as_str())
+                })
+            {
                 return false;
             }
         }
         match self.target_entry() {
-            Some(entry) => self.remote_dir_check(entry, cx) != RemoteDirCheck::Invalid
-                && self.entries.iter().all(|item| self.capture_for(&item.url).is_none_or(|capture| {
-                    capture.routing_error.as_deref() != Some("captureRoutingContextRequired")
-                        && (self.target_edited || capture.suggested_target.as_deref().is_none_or(|raw| {
-                            DispatchTarget::from_pref(raw)
-                                .is_some_and(|target| entry.matches_target(&target))
-                        }))
-                })),
+            Some(entry) => {
+                self.remote_dir_check(entry, cx) != RemoteDirCheck::Invalid
+                    && self.entries.iter().all(|item| {
+                        self.capture_for(&item.url).is_none_or(|capture| {
+                            capture.routing_error.as_deref()
+                                != Some("captureRoutingContextRequired")
+                                && (self.target_edited
+                                    || capture.suggested_target.as_deref().is_none_or(|raw| {
+                                        DispatchTarget::from_pref(raw)
+                                            .is_some_and(|target| entry.matches_target(&target))
+                                    }))
+                        })
+                    })
+            }
             None => !self.save_dir.read(cx).value().trim().is_empty(),
         }
     }
@@ -1608,7 +1633,8 @@ impl NewDownloadView {
         let built = build_requests(&self.entries, &options);
         if let [item] = built.items.as_slice() {
             let mut request = built.request_for(item);
-            if !self.use_subfolder && !self.capture_directory_overridden()
+            if !self.use_subfolder
+                && !self.capture_directory_overridden()
                 && let Some(capture) = self.capture_for(&request.url)
                 && !capture.save_dir.trim().is_empty()
             {
@@ -1905,7 +1931,8 @@ impl NewDownloadView {
                     if !routed_ids.insert(capture.transaction_id.clone()) {
                         return false;
                     }
-                    item.capture_route = Some((capture.transaction_id.clone(), self.target.to_pref()));
+                    item.capture_route =
+                        Some((capture.transaction_id.clone(), self.target.to_pref()));
                 } else {
                     captures.push(self.captures.remove(index).transaction_id);
                 }
@@ -2433,10 +2460,11 @@ impl NewDownloadView {
             )
             .children(self.unavailable_capture().map(|capture| {
                 field_error(
-                    SharedString::from(self.translator.read(cx).text_with(
-                        "downloadCaptureUnavailable",
-                        &[("url", &capture.url)],
-                    )),
+                    SharedString::from(
+                        self.translator
+                            .read(cx)
+                            .text_with("downloadCaptureUnavailable", &[("url", &capture.url)]),
+                    ),
                     cx,
                 )
             }))
@@ -2474,17 +2502,26 @@ impl NewDownloadView {
     fn render_target_picker(&self, cx: &mut Context<Self>) -> Option<Div> {
         let needs_override = self.needs_capture_target_override();
         if self.offline
-            || (self.context.targets.is_empty() && self.target == DispatchTarget::Local && !needs_override)
+            || (self.context.targets.is_empty()
+                && self.target == DispatchTarget::Local
+                && !needs_override)
         {
             return None;
         }
         let (icon, label) = match self.target_entry() {
-            entry if needs_override || (entry.is_none() && self.target != DispatchTarget::Local) => (
-                FluxIcon::HardDrive,
-                SharedString::from(
-                    self.translator.read(cx).text("captureRoutingTargetUnavailable").to_owned(),
-                ),
-            ),
+            entry
+                if needs_override || (entry.is_none() && self.target != DispatchTarget::Local) =>
+            {
+                (
+                    FluxIcon::HardDrive,
+                    SharedString::from(
+                        self.translator
+                            .read(cx)
+                            .text("captureRoutingTargetUnavailable")
+                            .to_owned(),
+                    ),
+                )
+            }
             None => (FluxIcon::HardDrive, self.strings.this_device.clone()),
             Some(entry) => (
                 match entry.kind {

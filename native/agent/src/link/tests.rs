@@ -721,9 +721,18 @@ async fn authenticated_link_validation_refusal_proves_no_task_was_created() {
     pair(&responder, &initiator).await;
     let target = responder.fingerprint();
     // Bypass the sender's own checks so the authenticated receiving validator is exercised.
-    let error = initiator.service.manager().unwrap()
-        .dispatch(&target, "https://example.com/a.bin", None, Some("../invalid"))
-        .await.unwrap_err();
+    let error = initiator
+        .service
+        .manager()
+        .unwrap()
+        .dispatch(
+            &target,
+            "https://example.com/a.bin",
+            None,
+            Some("../invalid"),
+        )
+        .await
+        .unwrap_err();
     assert!(matches!(error, LinkError::BadPayload(message) if message == "invalid fileName"));
     assert!(responder.attempts().is_empty());
 }

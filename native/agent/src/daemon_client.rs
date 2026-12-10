@@ -499,11 +499,12 @@ impl DaemonClient {
             return Err(DaemonCallFailure::NotSent(unavailable_object()));
         }
         let params = match params {
-            Some(params) => Some(
-                serde_json::to_value(params).map_err(|_| {
-                    DaemonCallFailure::NotSent(RpcErrorObject::application("invalid params", internal_error()))
-                })?,
-            ),
+            Some(params) => Some(serde_json::to_value(params).map_err(|_| {
+                DaemonCallFailure::NotSent(RpcErrorObject::application(
+                    "invalid params",
+                    internal_error(),
+                ))
+            })?),
             None => None,
         };
         let (ack, response) = oneshot::channel();
@@ -515,9 +516,14 @@ impl DaemonClient {
             })
             .await
             .map_err(|_| DaemonCallFailure::NotSent(unavailable_object()))?;
-        let value = response.await.map_err(|_| DaemonCallFailure::Uncertain(unavailable_object()))??;
+        let value = response
+            .await
+            .map_err(|_| DaemonCallFailure::Uncertain(unavailable_object()))??;
         serde_json::from_value(value).map_err(|_| {
-            DaemonCallFailure::Uncertain(RpcErrorObject::application("invalid daemon result", internal_error()))
+            DaemonCallFailure::Uncertain(RpcErrorObject::application(
+                "invalid daemon result",
+                internal_error(),
+            ))
         })
     }
 
@@ -620,7 +626,11 @@ impl DaemonClient {
         let (commands, mut receiver) = mpsc::channel::<ClientCommand>(16);
         tokio::spawn(async move {
             while let Some(command) = receiver.recv().await {
-                if command.ack.send(reply(&command.method).map_err(DaemonCallFailure::Rejected)).is_err() {
+                if command
+                    .ack
+                    .send(reply(&command.method).map_err(DaemonCallFailure::Rejected))
+                    .is_err()
+                {
                     tracing::trace!("scripted daemon caller dropped its response receiver");
                 }
             }
@@ -930,7 +940,11 @@ async fn relaunch_or_poll(
 
 fn fail_queued_commands(commands: &mut mpsc::Receiver<ClientCommand>) {
     while let Ok(command) = commands.try_recv() {
-        if command.ack.send(Err(DaemonCallFailure::NotSent(unavailable_object()))).is_err() {
+        if command
+            .ack
+            .send(Err(DaemonCallFailure::NotSent(unavailable_object())))
+            .is_err()
+        {
             tracing::trace!("queued daemon caller dropped its response receiver");
         }
     }
@@ -1267,7 +1281,10 @@ async fn run_connected(
     };
     let outcome = drive_link(&mut socket, commands, events, &mut link).await;
     for (id, ack) in link.pending {
-        if ack.send(Err(DaemonCallFailure::Uncertain(unavailable_object()))).is_err() {
+        if ack
+            .send(Err(DaemonCallFailure::Uncertain(unavailable_object())))
+            .is_err()
+        {
             tracing::trace!(
                 id,
                 "pending daemon caller dropped its response receiver during disconnect"
@@ -1302,10 +1319,15 @@ async fn drive_link(
                 let request = RpcRequest::new(RequestId::Integer(id), command.method, command.params);
                 let text = match serde_json::to_string(&request) {
                     Ok(text) => text,
-                    Err(_) => {
-                        let _ = command.ack.send(Err(DaemonCallFailure::NotSent(
-                            RpcErrorObject::application("invalid daemon request", internal_error()),
-                        )));
+                    Err(error) => {
+                        tracing::warn!(%error, "could not encode daemon request");
+                        let failure = DaemonCallFailure::NotSent(RpcErrorObject::application(
+                            "invalid daemon request",
+                            internal_error(),
+                        ));
+                        if command.ack.send(Err(failure)).is_err() {
+                            tracing::trace!(id, "daemon caller dropped its response receiver");
+                        }
                         return Err(());
                     }
                 };
@@ -1416,10 +1438,7 @@ fn decode_incoming(
 }
 
 /// 把响应交给等它的调用方。
-fn route_response(
-    pending: &mut HashMap<i64, CallAck>,
-    response: RpcResponse,
-) {
+fn route_response(pending: &mut HashMap<i64, CallAck>, response: RpcResponse) {
     match response {
         RpcResponse::Success(success) => {
             if let RequestId::Integer(id) = success.id
@@ -1432,7 +1451,9 @@ fn route_response(
         RpcResponse::Failure(failure) => {
             if let Some(RequestId::Integer(id)) = failure.id
                 && let Some(ack) = pending.remove(&id)
-                && ack.send(Err(DaemonCallFailure::Rejected(failure.error))).is_err()
+                && ack
+                    .send(Err(DaemonCallFailure::Rejected(failure.error)))
+                    .is_err()
             {
                 tracing::trace!(id, "daemon caller dropped its error response receiver");
             }
@@ -2495,7 +2516,8 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let super::DaemonCallFailure::Rejected(error) = response.await.unwrap().unwrap_err() else {
+            let super::DaemonCallFailure::Rejected(error) = response.await.unwrap().unwrap_err()
+            else {
                 panic!("daemon rejection must not be confused with a transport failure");
             };
             let data = error.data.expect("application error data");

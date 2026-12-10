@@ -1151,8 +1151,10 @@ mod tests {
                     ..ImportItemDto::default()
                 }],
             };
-            let handle =
-                session.start_import(vec![batch("https://x/first"), batch("https://x/next")], None);
+            let handle = session.start_import(
+                vec![batch("https://x/first"), batch("https://x/next")],
+                None,
+            );
             let summary = loop {
                 if let ImportUpdateDto::Finished { summary } =
                     handle.next_update().await.expect("update before Finished")

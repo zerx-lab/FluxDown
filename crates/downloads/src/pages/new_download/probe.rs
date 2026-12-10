@@ -150,7 +150,8 @@ impl NewDownloadView {
     /// 链接 / 捕获变化后同步探测：满足条件才（防抖后）发请求，其余情况清除状态。
     pub(super) fn sync_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.unavailable_capture().is_some()
-            || (self.inferred_capture_target.is_some() && self.target != super::DispatchTarget::Local)
+            || (self.inferred_capture_target.is_some()
+                && self.target != super::DispatchTarget::Local)
         {
             self.probe.retarget(None, ProbeStatus::Idle);
             self.sync_rename(window, cx);
@@ -362,7 +363,9 @@ mod tests {
     use gpui::{App, AppContext as _, Context, TestApp, TestAppWindow, Window};
     use gpui_component::input::InputEvent;
 
-    use super::super::{CaptureQueueWakeup, DeviceEntry, DeviceKind, DispatchTarget, NewDownloadSubmit};
+    use super::super::{
+        CaptureQueueWakeup, DeviceEntry, DeviceKind, DispatchTarget, NewDownloadSubmit,
+    };
     use super::{NewDownloadView, ProbeInfo, ProbePlan, ProbeStatus, probe_plan, status_from};
     use crate::{
         controller::{DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture},
@@ -473,9 +476,15 @@ mod tests {
                 view.on_offline_submit = Some(Rc::new(|_, _, _| {}));
                 view.set_offline_available(true, window, cx);
                 view.set_offline(true, window, cx);
-                assert!(view.can_submit(cx), "Cloud Offline is an explicit destination");
+                assert!(
+                    view.can_submit(cx),
+                    "Cloud Offline is an explicit destination"
+                );
                 view.set_offline(false, window, cx);
-                assert!(!view.can_submit(cx), "returning to Direct still requires a device choice");
+                assert!(
+                    !view.can_submit(cx),
+                    "returning to Direct still requires a device choice"
+                );
                 view.set_target(DispatchTarget::Local, window, cx);
                 assert!(view.can_submit(cx));
             });
@@ -508,9 +517,13 @@ mod tests {
                 second.suggested_target.clone_from(&first.suggested_target);
                 view.add_captures(vec![first, second], window, cx);
 
-                view.urls.update(cx, |input, cx| input.set_value(second_url, window, cx));
+                view.urls
+                    .update(cx, |input, cx| input.set_value(second_url, window, cx));
                 view.refresh_entries(window, cx);
-                assert_eq!(view.target_entry().map(|entry| entry.id.as_str()), Some("phone"));
+                assert_eq!(
+                    view.target_entry().map(|entry| entry.id.as_str()),
+                    Some("phone")
+                );
                 assert!(view.can_submit(cx));
             });
         });
@@ -534,17 +547,32 @@ mod tests {
                 let mut pending = capture(URL, "", 0);
                 pending.suggested_target = Some("cloud:phone".to_owned());
                 view.add_captures(vec![pending], window, cx);
-                assert_eq!(view.target, super::super::DispatchTarget::Cloud("phone".to_owned()));
+                assert_eq!(
+                    view.target,
+                    super::super::DispatchTarget::Cloud("phone".to_owned())
+                );
                 view.set_targets(Vec::new(), window, cx);
-                assert!(!view.can_submit(cx), "a missing inferred device must not become a local submission");
-                view.urls.update(cx, |input, cx| input.set_value("https://example.com/another.zip", window, cx));
+                assert!(
+                    !view.can_submit(cx),
+                    "a missing inferred device must not become a local submission"
+                );
+                view.urls.update(cx, |input, cx| {
+                    input.set_value("https://example.com/another.zip", window, cx)
+                });
                 view.refresh_entries(window, cx);
                 assert_eq!(view.target, super::super::DispatchTarget::Local);
                 assert!(view.inferred_capture_target.is_none());
-                view.urls.update(cx, |input, cx| input.set_value(URL, window, cx));
+                view.urls
+                    .update(cx, |input, cx| input.set_value(URL, window, cx));
                 view.refresh_entries(window, cx);
-                assert_eq!(view.target, super::super::DispatchTarget::Cloud("phone".to_owned()));
-                assert!(!view.can_submit(cx), "restoring the link restores its missing route");
+                assert_eq!(
+                    view.target,
+                    super::super::DispatchTarget::Cloud("phone".to_owned())
+                );
+                assert!(
+                    !view.can_submit(cx),
+                    "restoring the link restores its missing route"
+                );
             });
         });
     }
@@ -559,23 +587,39 @@ mod tests {
                 pending.suggested_target = Some("cloud:phone".to_owned());
                 view.add_captures(vec![pending], window, cx);
 
-                view.urls.update(cx, |input, cx| input.set_value(manual, window, cx));
+                view.urls
+                    .update(cx, |input, cx| input.set_value(manual, window, cx));
                 view.refresh_entries(window, cx);
                 assert_eq!(view.target, super::super::DispatchTarget::Local);
-                let urls: Vec<_> = view.entries.iter().map(|entry| entry.url.as_str()).collect();
+                let urls: Vec<_> = view
+                    .entries
+                    .iter()
+                    .map(|entry| entry.url.as_str())
+                    .collect();
                 assert_eq!(
                     urls,
-                    ["https://example.com/manual1.zip", "https://example.com/manual2.zip"]
+                    [
+                        "https://example.com/manual1.zip",
+                        "https://example.com/manual2.zip"
+                    ]
                 );
 
                 view.urls.update(cx, |input, cx| {
                     input.set_value(format!("{url}\n{manual}"), window, cx)
                 });
                 view.refresh_entries(window, cx);
-                let urls: Vec<_> = view.entries.iter().map(|entry| entry.url.as_str()).collect();
+                let urls: Vec<_> = view
+                    .entries
+                    .iter()
+                    .map(|entry| entry.url.as_str())
+                    .collect();
                 assert_eq!(
                     urls,
-                    [url, "https://example.com/manual1.zip", "https://example.com/manual2.zip"]
+                    [
+                        url,
+                        "https://example.com/manual1.zip",
+                        "https://example.com/manual2.zip"
+                    ]
                 );
                 assert_eq!(
                     view.target,
@@ -599,10 +643,14 @@ mod tests {
                 view.retain_captures(&pending, window, cx);
                 assert!(view.fresh_captures(&pending, &handed, cx).is_empty());
 
-                view.urls.update(cx, |input, cx| input.set_value("", window, cx));
+                view.urls
+                    .update(cx, |input, cx| input.set_value("", window, cx));
                 view.refresh_entries(window, cx);
                 let fresh = view.fresh_captures(&pending, &handed, cx);
-                assert_eq!(fresh.first().map(|capture| capture.transaction_id.as_str()), Some("replacement"));
+                assert_eq!(
+                    fresh.first().map(|capture| capture.transaction_id.as_str()),
+                    Some("replacement")
+                );
                 view.add_captures(fresh, window, cx);
                 assert!(view.unavailable_capture().is_none());
                 assert_eq!(view.capture_for(URL).unwrap().transaction_id, "replacement");
@@ -638,9 +686,8 @@ mod tests {
                         );
                         view.append_urls(vec!["https://example.com/manual.zip".into()], window, cx);
                         view.set_target(DispatchTarget::Cloud("desktop".into()), window, cx);
-                        view.remote_save_dir.update(cx, |input, cx| {
-                            input.set_value("/desktop-only", window, cx)
-                        });
+                        view.remote_save_dir
+                            .update(cx, |input, cx| input.set_value("/desktop-only", window, cx));
                         if offline {
                             view.on_offline_submit = Some(Rc::new(|_, _, _| {
                                 panic!("a routed capture must not inherit the offline destination")
@@ -705,7 +752,8 @@ mod tests {
                         view.add_captures(vec![first, second, third], window, cx);
                         if let Some(dir) = override_dir {
                             view.category_dir_manually_edited = true;
-                            view.save_dir.update(cx, |input, cx| input.set_value(dir, window, cx));
+                            view.save_dir
+                                .update(cx, |input, cx| input.set_value(dir, window, cx));
                         }
                         view.submit(false, None, window, cx);
                     });
@@ -767,7 +815,10 @@ mod tests {
                     view.set_targets(vec![merged.clone()], window, cx);
                     assert!(view.can_submit(cx));
                     view.set_targets(vec![cloud], window, cx);
-                    assert!(!view.can_submit(cx), "the cloud ID cannot replace a missing pairing");
+                    assert!(
+                        !view.can_submit(cx),
+                        "the cloud ID cannot replace a missing pairing"
+                    );
                     view.set_targets(vec![merged], window, cx);
                     view.submit(false, None, window, cx);
                 });
@@ -777,7 +828,10 @@ mod tests {
         let [NewDownloadSubmission::Remote(submission)] = submissions.as_slice() else {
             panic!("expected one routed remote submission after the pairing returned");
         };
-        assert_eq!(submission.target, DispatchTarget::Paired("fingerprint".into()));
+        assert_eq!(
+            submission.target,
+            DispatchTarget::Paired("fingerprint".into())
+        );
         assert_eq!(
             submission.items[0].capture_route,
             Some(("t".into(), "link:fingerprint".into()))
@@ -810,9 +864,13 @@ mod tests {
                     pending.suggested_target = Some("link:fingerprint".into());
                     view.add_captures(vec![pending], window, cx);
                     let mixed = format!("{URL}\nhttps://example.com/manual.zip");
-                    view.urls.update(cx, |input, cx| input.set_value(mixed, window, cx));
+                    view.urls
+                        .update(cx, |input, cx| input.set_value(mixed, window, cx));
                     view.refresh_entries(window, cx);
-                    assert!(!view.can_submit(cx), "added links require a destination choice");
+                    assert!(
+                        !view.can_submit(cx),
+                        "added links require a destination choice"
+                    );
 
                     let (target, _, _) = view.target_picker_options().pop().expect("Phone option");
                     view.set_target(target, window, cx);
@@ -825,12 +883,25 @@ mod tests {
         let [NewDownloadSubmission::Remote(submission)] = submissions.as_slice() else {
             panic!("expected one mixed remote submission");
         };
-        assert_eq!(submission.target, DispatchTarget::Paired("fingerprint".into()));
         assert_eq!(
-            submission.items.iter().find(|item| item.url == URL).unwrap().capture_route,
+            submission.target,
+            DispatchTarget::Paired("fingerprint".into())
+        );
+        assert_eq!(
+            submission
+                .items
+                .iter()
+                .find(|item| item.url == URL)
+                .unwrap()
+                .capture_route,
             Some(("t".into(), "link:fingerprint".into()))
         );
-        assert!(submission.items.iter().any(|item| item.url == "https://example.com/manual.zip"));
+        assert!(
+            submission
+                .items
+                .iter()
+                .any(|item| item.url == "https://example.com/manual.zip")
+        );
     }
 
     #[test]
@@ -870,10 +941,12 @@ mod tests {
                     });
                     view.refresh_entries(window, cx);
                     view.retain_captures(&[], window, cx);
-                    view.urls.update(cx, |input, cx| input.set_value(URL, window, cx));
+                    view.urls
+                        .update(cx, |input, cx| input.set_value(URL, window, cx));
                     view.refresh_entries(window, cx);
                     assert_eq!(
-                        view.unavailable_capture().map(|capture| capture.transaction_id.as_str()),
+                        view.unavailable_capture()
+                            .map(|capture| capture.transaction_id.as_str()),
                         Some("t")
                     );
                     assert!(!view.can_submit(cx));
@@ -881,16 +954,24 @@ mod tests {
                     assert!(!view.can_submit(cx));
                     view.submit(false, None, window, cx);
 
-                    view.urls.update(cx, |input, cx| input.set_value("", window, cx));
+                    view.urls
+                        .update(cx, |input, cx| input.set_value("", window, cx));
                     view.refresh_entries(window, cx);
-                    view.urls.update(cx, |input, cx| input.set_value(URL, window, cx));
+                    view.urls
+                        .update(cx, |input, cx| input.set_value(URL, window, cx));
                     view.refresh_entries(window, cx);
                     assert!(view.capture_for(URL).is_none());
-                    assert!(view.can_submit(cx), "re-entering the removed link is a manual download");
+                    assert!(
+                        view.can_submit(cx),
+                        "re-entering the removed link is a manual download"
+                    );
                 });
             },
         );
-        assert!(submissions.borrow().is_empty(), "the stale capture must not be submitted as a plain URL");
+        assert!(
+            submissions.borrow().is_empty(),
+            "the stale capture must not be submitted as a plain URL"
+        );
     }
 
     #[test]
@@ -926,7 +1007,8 @@ mod tests {
                     assert!(!view.can_submit(cx), "routed submission must not overlap");
 
                     let submitted_draft = view.urls.read(cx).value();
-                    let oversized = format!("{submitted_draft}\nhttps://example.com/part[1-1001].zip");
+                    let oversized =
+                        format!("{submitted_draft}\nhttps://example.com/part[1-1001].zip");
                     view.urls.update(cx, |input, cx| {
                         input.set_value(oversized.clone(), window, cx);
                     });
@@ -949,8 +1031,10 @@ mod tests {
             },
         );
         let submissions = submissions.borrow();
-        let [NewDownloadSubmission::Remote(first), NewDownloadSubmission::Remote(retry)] =
-            submissions.as_slice()
+        let [
+            NewDownloadSubmission::Remote(first),
+            NewDownloadSubmission::Remote(retry),
+        ] = submissions.as_slice()
         else {
             panic!("expected the initial and retried remote submissions");
         };

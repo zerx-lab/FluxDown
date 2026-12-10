@@ -107,10 +107,7 @@ async fn list(State(mock): State<Arc<Mock>>) -> Json<Value> {
     Json(json!({ "items": [task_json(false, pair)], "nextCursor": null }))
 }
 
-async fn create_task(
-    State(mock): State<Arc<Mock>>,
-    Json(body): Json<Value>,
-) -> Response {
+async fn create_task(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Response {
     mock.calls.fetch_add(1, Ordering::SeqCst);
     mock.created.lock().unwrap().push(body);
     if let Some(reply) = mock.create_reply.lock().unwrap().take() {
@@ -720,7 +717,10 @@ async fn captured_requests_reach_the_cloud_merged_with_the_form() {
     });
     let created = fixture.service.create(params, &captures).await.unwrap();
     assert!(created.created);
-    assert_eq!(captures.settled(), [("tx-1".to_owned(), CaptureOutcome::Accepted)]);
+    assert_eq!(
+        captures.settled(),
+        [("tx-1".to_owned(), CaptureOutcome::Accepted)]
+    );
 
     let body = fixture.mock.created.lock().unwrap()[0].clone();
     assert_eq!(body["source"], json!({ "kind": "http", "url": url }));
@@ -803,7 +803,10 @@ async fn captures_are_kept_when_signed_out_and_failed_when_unusable() {
     let created = fixture.service.create(params, &captures).await.unwrap();
     // 视频 + 音频轨成对的捕获：音频轨作为 `audioUrl` 发给云端，由离线节点分别取回两轨。
     assert!(created.created);
-    assert_eq!(captures.settled(), [("tx-pair".to_owned(), CaptureOutcome::Accepted)]);
+    assert_eq!(
+        captures.settled(),
+        [("tx-pair".to_owned(), CaptureOutcome::Accepted)]
+    );
     let body = fixture.mock.created.lock().unwrap()[0].clone();
     assert_eq!(
         body["source"],
@@ -841,7 +844,10 @@ async fn captures_are_kept_when_signed_out_and_failed_when_unusable() {
         .await
         .unwrap_err();
     assert_eq!(error.field.as_deref(), Some("request"));
-    assert_eq!(oversized.settled(), [("tx-big".to_owned(), CaptureOutcome::Failed)]);
+    assert_eq!(
+        oversized.settled(),
+        [("tx-big".to_owned(), CaptureOutcome::Failed)]
+    );
 }
 
 #[tokio::test]
@@ -883,7 +889,11 @@ async fn captured_create_does_not_allow_replay_after_an_ambiguous_reply() {
         let mut params = http_params(url);
         params.capture_id = Some("tx".to_owned());
         let error = fixture.service.create(params, &captures).await.unwrap_err();
-        assert_eq!(fixture.mock.created.lock().unwrap().len(), index + 1, "{status}");
+        assert_eq!(
+            fixture.mock.created.lock().unwrap().len(),
+            index + 1,
+            "{status}"
+        );
         assert_eq!(captures.settled(), [("tx".to_owned(), outcome)], "{status}");
         if outcome == CaptureOutcome::Uncertain {
             assert_eq!(error.reason, Some(ErrorReason::DispatchDeliveryUncertain));
@@ -961,7 +971,10 @@ async fn captured_manifests_and_manifest_audio_tracks_fail_the_capture() {
             "{id}"
         );
         // 拒绝并记 failed：扩展据此回退到本机下载。
-        assert_eq!(captures.settled(), [(id.to_owned(), CaptureOutcome::Failed)]);
+        assert_eq!(
+            captures.settled(),
+            [(id.to_owned(), CaptureOutcome::Failed)]
+        );
     }
     assert!(fixture.mock.created.lock().unwrap().is_empty());
 }
@@ -1239,7 +1252,10 @@ async fn plugin_task_captures_are_resolved_before_reaching_the_cloud() {
     params.capture_id = Some("tx-plugin".to_owned());
     let created = fixture.service.create(params, &captures).await.unwrap();
     assert!(created.created);
-    assert_eq!(captures.settled(), [("tx-plugin".to_owned(), CaptureOutcome::Accepted)]);
+    assert_eq!(
+        captures.settled(),
+        [("tx-plugin".to_owned(), CaptureOutcome::Accepted)]
+    );
 
     // 交给插件的是捕获的上下文。
     let asked = fixture
@@ -1270,7 +1286,10 @@ async fn plugin_task_captures_are_resolved_before_reaching_the_cloud() {
     params.capture_id = Some("tx-folder".to_owned());
     let error = fixture.service.create(params, &captures).await.unwrap_err();
     assert_eq!(error.reason, Some(ErrorReason::OfflineSourceUnsupported));
-    assert_eq!(captures.settled(), [("tx-folder".to_owned(), CaptureOutcome::Failed)]);
+    assert_eq!(
+        captures.settled(),
+        [("tx-folder".to_owned(), CaptureOutcome::Failed)]
+    );
     assert_eq!(fixture.mock.created.lock().unwrap().len(), 1);
 }
 

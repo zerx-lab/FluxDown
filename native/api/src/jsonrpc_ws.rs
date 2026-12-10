@@ -200,7 +200,10 @@ mod tests {
         async fn list_queues(&self) -> Result<Vec<QueueDto>, ApiError> {
             Ok(vec![])
         }
-        async fn submit_external(&self, _requests: Vec<DownloadRequest>) -> Result<Value, ApiError> {
+        async fn submit_external(
+            &self,
+            _requests: Vec<DownloadRequest>,
+        ) -> Result<Value, ApiError> {
             Ok(Value::Null)
         }
     }

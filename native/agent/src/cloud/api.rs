@@ -4,8 +4,8 @@ use reqwest::Method;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{CloudClient, CloudError};
 use super::client::CloudRequestFailure;
+use super::{CloudClient, CloudError};
 
 /// 分享嗅探规则的请求总超时：略小于扩展侧等待的 60 s。
 const SNIFF_SHARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(55);

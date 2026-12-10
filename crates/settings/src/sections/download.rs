@@ -239,18 +239,17 @@ fn capture_device_rules_control(ctx: &SectionContext) -> Control {
                     });
                     let _subscription = cx.subscribe(
                         &state,
-                        move |editor: &mut CaptureDeviceRulesEditor, state, event: &InputEvent, cx| {
+                        move |editor: &mut CaptureDeviceRulesEditor,
+                              state,
+                              event: &InputEvent,
+                              cx| {
                             if matches!(event, InputEvent::Change) {
                                 let value = state.read(cx).value();
                                 let value: &str = value.as_ref();
                                 if value != editor.last_synced.as_str() {
                                     editor.last_synced = value.to_string();
                                     store.update(cx, |store, cx| {
-                                        store.set_pref_str(
-                                            CAPTURE_DEVICE_RULES_PREF,
-                                            value,
-                                            cx,
-                                        );
+                                        store.set_pref_str(CAPTURE_DEVICE_RULES_PREF, value, cx);
                                     });
                                 }
                             }

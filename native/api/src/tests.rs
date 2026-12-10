@@ -834,8 +834,14 @@ async fn download_wrong_token_returns_401() {
 async fn takeover_503_only_marks_explicit_admission_refusals() {
     let server = TestServer::start(MockHost::new(), |_| {}).await;
     for (path, body) in [
-        (routes::DOWNLOAD, json!({"url": "https://example.com/file.zip"})),
-        (routes::DOWNLOAD_BATCH, json!({"items": [{"url": "https://example.com/file.zip"}]})),
+        (
+            routes::DOWNLOAD,
+            json!({"url": "https://example.com/file.zip"}),
+        ),
+        (
+            routes::DOWNLOAD_BATCH,
+            json!({"items": [{"url": "https://example.com/file.zip"}]}),
+        ),
     ] {
         for (error, expected_code) in [
             (ApiError::CaptureQueueFull, json!("queue_full")),
@@ -919,7 +925,10 @@ async fn download_batch_preserves_each_items_context_and_admission_order() {
         ))
         .await;
     assert_eq!(resp.status, 200);
-    assert_eq!(resp.json()["data"]["transactionIds"], json!(["capture-1", "capture-2"]));
+    assert_eq!(
+        resp.json()["data"]["transactionIds"],
+        json!(["capture-1", "capture-2"])
+    );
     let submitted = server.host.submitted();
     assert_eq!(submitted.len(), 2);
     for (submitted, expected) in submitted.iter().zip(items.as_array().unwrap()) {
@@ -940,15 +949,26 @@ async fn capture_status_uses_takeover_auth_and_reports_unknown_ids() {
         ("X-FluxDown-Token", "status-key"),
     ];
     let admission = server
-        .send(&request("POST", routes::DOWNLOAD, &auth, r#"{"url":"https://a/file"}"#))
+        .send(&request(
+            "POST",
+            routes::DOWNLOAD,
+            &auth,
+            r#"{"url":"https://a/file"}"#,
+        ))
         .await;
-    let id = admission.json()["data"]["transactionIds"][0].as_str().unwrap().to_owned();
+    let id = admission.json()["data"]["transactionIds"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let body = json!({ "transactionIds": [id, "missing"] }).to_string();
 
     for (headers, expected) in [
         (&auth[1..], 403),
         (&auth[..1], 401),
-        (&[auth[0], auth[1], ("Origin", "https://unrelated.invalid")][..], 403),
+        (
+            &[auth[0], auth[1], ("Origin", "https://unrelated.invalid")][..],
+            403,
+        ),
     ] {
         let denied = server
             .send(&request("POST", routes::DOWNLOAD_STATUS, headers, &body))
@@ -959,7 +979,10 @@ async fn capture_status_uses_takeover_auth_and_reports_unknown_ids() {
         .send(&request("POST", routes::DOWNLOAD_STATUS, &auth, &body))
         .await;
     assert_eq!(status.status, 200);
-    assert_eq!(status.json()["data"]["statuses"], json!({ (id): "pending", "missing": "unknown" }));
+    assert_eq!(
+        status.json()["data"]["statuses"],
+        json!({ (id): "pending", "missing": "unknown" })
+    );
 
     for count in [0, 257] {
         let body = json!({ "transactionIds": vec!["missing"; count] }).to_string();

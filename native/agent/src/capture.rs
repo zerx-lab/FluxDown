@@ -9,9 +9,8 @@ use std::sync::Arc;
 use base64::Engine;
 use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, ApplicationErrorCode, CategoryRouteDto, CreateGroupRequest,
-    CreateGroupResponse, CreateTaskRequest, DaemonCreateTaskParams, DownloadRequest,
-    ErrorReason, PendingCaptureDto, ResolvePreviewRequest, ResolvePreviewResponse, RpcErrorData,
-    RpcErrorObject,
+    CreateGroupResponse, CreateTaskRequest, DaemonCreateTaskParams, DownloadRequest, ErrorReason,
+    PendingCaptureDto, ResolvePreviewRequest, ResolvePreviewResponse, RpcErrorData, RpcErrorObject,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -304,7 +303,8 @@ impl CaptureService {
                 {
                     "pending"
                 } else {
-                    outcomes.recent
+                    outcomes
+                        .recent
                         .iter()
                         .rev()
                         .find(|(outcome_id, _)| outcome_id == id)
@@ -354,7 +354,10 @@ impl CaptureService {
             None
         } else {
             self.events.inspect(|snapshot| {
-                snapshot.preferences.values.get(routing::RULES_PREF)
+                snapshot
+                    .preferences
+                    .values
+                    .get(routing::RULES_PREF)
                     .and_then(Value::as_str)
                     .filter(|rules| !rules.trim().is_empty())
                     .map(str::to_owned)
@@ -437,13 +440,18 @@ impl CaptureService {
         let (dir, local_route) = if origin == CaptureOrigin::SystemOpen {
             (None, None)
         } else {
-            (policy.remembered_save_dir.as_deref(), route.as_ref().filter(|_| policy.auto_category))
+            (
+                policy.remembered_save_dir.as_deref(),
+                route.as_ref().filter(|_| policy.auto_category),
+            )
         };
         for id in ids {
             let (request, target) = {
                 let pending = self.pending.lock().await;
-                let tx = pending.iter().find(|tx| tx.public.transaction_id == id)
-                    .expect("silent admission owns its transaction");
+                let Some(tx) = pending.iter().find(|tx| tx.public.transaction_id == id) else {
+                    tracing::error!(%id, "silent capture missing before delivery");
+                    continue;
+                };
                 (tx.request.clone(), tx.public.suggested_target.clone())
             };
             let outcome = if let Some(target) = target {
@@ -453,22 +461,34 @@ impl CaptureService {
                     Err(_) => None,
                 }
             } else {
-                match self.create_all(vec![request], dir, policy.skip_selection, local_route, single).await {
+                match self
+                    .create_all(
+                        vec![request],
+                        dir,
+                        policy.skip_selection,
+                        local_route,
+                        single,
+                    )
+                    .await
+                {
                     Ok(_) => Some(CaptureOutcome::Accepted),
                     Err(error) if error.delivery_uncertain() => Some(CaptureOutcome::Uncertain),
                     Err(_) => None,
                 }
             };
             let mut pending = self.pending.lock().await;
-            let index = pending.iter().position(|tx| tx.public.transaction_id == id)
-                .expect("silent admission owns its transaction");
+            let Some(index) = pending.iter().position(|tx| tx.public.transaction_id == id) else {
+                tracing::error!(%id, "silent capture missing during settlement");
+                continue;
+            };
             if let Some(outcome) = outcome {
                 pending.remove(index);
                 self.record_outcome(&id, outcome);
             } else {
                 let transaction = &mut pending[index];
                 if transaction.public.suggested_target.take().is_some() {
-                    transaction.public.routing_error = Some("captureRoutingTargetUnavailable".to_owned());
+                    transaction.public.routing_error =
+                        Some("captureRoutingTargetUnavailable".to_owned());
                 }
                 transaction.silent_in_flight = false;
                 self.publish_pending(&pending);
@@ -549,9 +569,14 @@ impl CaptureService {
         requests: Vec<DownloadRequest>,
         route: Option<&CategoryRouteDto>,
     ) -> Result<Value, CaptureError> {
-        let (ids, _) = self.enqueue_routed(
-            requests, route, std::iter::repeat_with(RouteSuggestion::default), false,
-        ).await?;
+        let (ids, _) = self
+            .enqueue_routed(
+                requests,
+                route,
+                std::iter::repeat_with(RouteSuggestion::default),
+                false,
+            )
+            .await?;
         Ok(json!({ "transactionIds": ids }))
     }
 
@@ -775,8 +800,9 @@ impl CaptureService {
         } else {
             CaptureOutcome::Rejected
         });
-        let CaptureTransaction { request, category, .. } =
-            self.take_pending(transaction_id, final_outcome).await?;
+        let CaptureTransaction {
+            request, category, ..
+        } = self.take_pending(transaction_id, final_outcome).await?;
         if !accepted {
             return Ok(json!({ "accepted": false }));
         }
@@ -819,8 +845,10 @@ impl CaptureService {
         .map_err(|error| {
             tracing::error!(error = %error, "capture creation worker failed");
             self.record_outcome(transaction_id, CaptureOutcome::Uncertain);
-            CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::Internal, false)
-                .with_reason(ErrorReason::DispatchDeliveryUncertain))
+            CaptureError::Daemon(
+                RpcErrorData::new(ApplicationErrorCode::Internal, false)
+                    .with_reason(ErrorReason::DispatchDeliveryUncertain),
+            )
         })?
     }
 
@@ -830,7 +858,8 @@ impl CaptureService {
         torrent_blob_id: Option<String>,
         unattended: bool,
     ) -> Result<Value, DaemonCallFailure> {
-        let created: Value = self.daemon
+        let created: Value = self
+            .daemon
             .call_classified(
                 fluxdown_protocol::method::DAEMON_TASK_CREATE,
                 Some(DaemonCreateTaskParams {
@@ -854,7 +883,11 @@ impl CaptureService {
 
     fn publish_pending(&self, pending: &VecDeque<CaptureTransaction>) {
         self.events.publish(AgentEvent::PendingCapturesChanged(
-            pending.iter().filter(|tx| tx.is_visible()).map(|tx| tx.public.clone()).collect(),
+            pending
+                .iter()
+                .filter(|tx| tx.is_visible())
+                .map(|tx| tx.public.clone())
+                .collect(),
         ));
     }
 }
@@ -1432,14 +1465,24 @@ mod tests {
             "download.silent_download": true,
             "download.capture_device_rules": "zip=cloud:phone",
         }));
-        let mut request: DownloadRequest = serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
+        let mut request: DownloadRequest =
+            serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
         request.cookies = "sid=secret".to_owned();
         request.headers = Some([("Authorization".to_owned(), "Bearer secret".to_owned())].into());
-        let result = capture.submit(request.clone(), CaptureOrigin::External).await.expect("confirmation");
+        let result = capture
+            .submit(request.clone(), CaptureOrigin::External)
+            .await
+            .expect("confirmation");
         let pending = capture.pending.lock().await;
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].public.transaction_id, result["transactionIds"][0]);
-        assert_eq!(pending[0].public.routing_error.as_deref(), Some("captureRoutingContextRequired"));
+        assert_eq!(
+            pending[0].public.transaction_id,
+            result["transactionIds"][0]
+        );
+        assert_eq!(
+            pending[0].public.routing_error.as_deref(),
+            Some("captureRoutingContextRequired")
+        );
         assert_eq!(pending[0].public.suggested_target, None);
         assert_eq!(pending[0].request.cookies, request.cookies);
         assert_eq!(pending[0].request.headers, request.headers);
@@ -1451,11 +1494,18 @@ mod tests {
             "download.silent_download": true,
             "download.capture_device_rules": "zip=link:missing",
         }));
-        let request = serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
-        let result = capture.submit(request, CaptureOrigin::External).await.expect("confirmation");
+        let request =
+            serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
+        let result = capture
+            .submit(request, CaptureOrigin::External)
+            .await
+            .expect("confirmation");
         assert_eq!(result["transactionIds"].as_array().unwrap().len(), 1);
         let pending = capture.list().await;
-        assert_eq!(pending[0].routing_error.as_deref(), Some("captureRoutingTargetUnavailable"));
+        assert_eq!(
+            pending[0].routing_error.as_deref(),
+            Some("captureRoutingTargetUnavailable")
+        );
     }
 
     #[tokio::test]
@@ -1464,8 +1514,14 @@ mod tests {
             "download.silent_download": true,
             "download.capture_device_rules": "apk=link:phone",
         }));
-        let request = serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
-        assert!(capture.submit(request, CaptureOrigin::External).await.is_err());
+        let request =
+            serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
+        assert!(
+            capture
+                .submit(request, CaptureOrigin::External)
+                .await
+                .is_err()
+        );
         assert!(capture.list().await.is_empty());
     }
 
@@ -2212,17 +2268,34 @@ mod tests {
                 async move { capture.resolve(&id, true, false, false, None).await }
             });
             let (request, reply) = calls.recv().await.unwrap();
-            assert_eq!(request.method, fluxdown_protocol::method::DAEMON_TASK_CREATE);
+            assert_eq!(
+                request.method,
+                fluxdown_protocol::method::DAEMON_TASK_CREATE
+            );
             assert!(capture.list().await.is_empty());
-            assert_eq!(capture.statuses(std::slice::from_ref(&id)).await[&id], "pending");
+            assert_eq!(
+                capture.statuses(std::slice::from_ref(&id)).await[&id],
+                "pending"
+            );
             confirming.abort();
             assert!(confirming.await.unwrap_err().is_cancelled());
             for _ in 0..=super::CAPTURE_OUTCOME_CAPACITY {
                 let other = queued_capture(&capture, get_capture()).await;
-                capture.resolve(&other, false, false, false, None).await.unwrap();
+                capture
+                    .resolve(&other, false, false, false, None)
+                    .await
+                    .unwrap();
             }
-            assert_eq!(capture.statuses(std::slice::from_ref(&id)).await[&id], "pending");
-            reply.send(Err(RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false))).unwrap();
+            assert_eq!(
+                capture.statuses(std::slice::from_ref(&id)).await[&id],
+                "pending"
+            );
+            reply
+                .send(Err(RpcErrorData::new(
+                    ApplicationErrorCode::InvalidArgument,
+                    false,
+                )))
+                .unwrap();
             loop {
                 if capture.statuses(std::slice::from_ref(&id)).await[&id] == "failed" {
                     break;
@@ -2232,7 +2305,9 @@ mod tests {
             assert!(calls.try_recv().is_err());
             stop.send(()).unwrap();
             server.await.unwrap();
-        }).await.expect("local confirmation lifecycle");
+        })
+        .await
+        .expect("local confirmation lifecycle");
     }
 
     #[tokio::test]
@@ -2246,43 +2321,64 @@ mod tests {
                 async move { capture.resolve(&id, true, false, false, None).await }
             });
             let (_, reply) = calls.recv().await.unwrap();
-            reply.send(Err(RpcErrorData::new(ApplicationErrorCode::Internal, false))).unwrap();
+            reply
+                .send(Err(RpcErrorData::new(
+                    ApplicationErrorCode::Internal,
+                    false,
+                )))
+                .unwrap();
             assert!(confirming.await.unwrap().unwrap_err().delivery_uncertain());
-            assert_eq!(capture.statuses(std::slice::from_ref(&id)).await[&id], "uncertain");
+            assert_eq!(
+                capture.statuses(std::slice::from_ref(&id)).await[&id],
+                "uncertain"
+            );
             stop.send(()).unwrap();
             server.await.unwrap();
-        }).await.expect("ambiguous local confirmation");
+        })
+        .await
+        .expect("ambiguous local confirmation");
     }
 
     #[tokio::test]
     async fn direct_batch_cannot_be_replayed_when_a_later_item_is_refused() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (capture, mut calls, _daemon_events, stop, server) = daemon_service().await;
-            capture.events.publish(AgentEvent::PreferencesChanged(fluxdown_protocol::AgentPreferencesDto {
-                revision: 1,
-                values: preferences(json!({"download.silent_download": true})),
-            }));
+            capture.events.publish(AgentEvent::PreferencesChanged(
+                fluxdown_protocol::AgentPreferencesDto {
+                    revision: 1,
+                    values: preferences(json!({"download.silent_download": true})),
+                },
+            ));
             let submission = tokio::spawn({
                 let capture = Arc::clone(&capture);
                 async move {
-                    capture.submit_many(vec![get_capture(), get_capture()], CaptureOrigin::External).await
+                    capture
+                        .submit_many(vec![get_capture(), get_capture()], CaptureOrigin::External)
+                        .await
                 }
             });
             let (_, reply) = calls.recv().await.unwrap();
             reply.send(Ok(json!({"taskId": "created"}))).unwrap();
             let (_, reply) = calls.recv().await.unwrap();
-            reply.send(Err(RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false))).unwrap();
+            reply
+                .send(Err(RpcErrorData::new(
+                    ApplicationErrorCode::InvalidArgument,
+                    false,
+                )))
+                .unwrap();
             assert!(submission.await.unwrap().unwrap_err().delivery_uncertain());
             stop.send(()).unwrap();
             server.await.unwrap();
-        }).await.expect("partial direct admission");
+        })
+        .await
+        .expect("partial direct admission");
     }
 
     #[tokio::test]
     async fn routed_batch_acknowledges_before_delivery_and_exposes_only_definite_failures() {
-        use axum::http::StatusCode;
         use crate::cloud::{CloudApi, CloudClient};
         use crate::state::{AgentState, CloudCredentials, StateStore};
+        use axum::http::StatusCode;
 
         tokio::time::timeout(Duration::from_secs(5), async {
             let (capture, mut daemon_calls, _daemon_events, stop, daemon_server) = daemon_service().await;
@@ -2446,7 +2542,7 @@ mod tests {
             assert!(daemon_calls.try_recv().is_err());
             drop(stop);
             cloud_server.abort();
-            let _ = cloud_server.await;
+            assert!(cloud_server.await.unwrap_err().is_cancelled());
             tokio::fs::remove_dir_all(dir).await.unwrap();
         }).await.expect("routed batch lifecycle");
     }
@@ -2881,7 +2977,8 @@ mod tests {
         let mut request: DownloadRequest = serde_json::from_value(json!({
             "url": "https://example.com/app.zip",
             "headers": {"user-agent": "Browser/1"},
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(pending_capture_dto(&request).header_names, ["user-agent"]);
         request.browser_user_agent_fallback = true;
         assert!(pending_capture_dto(&request).header_names.is_empty());

@@ -1845,7 +1845,9 @@ impl LinkRequest {
     #[must_use]
     pub fn seal_task_refusal(&self, refusal: LinkTaskRefusal) -> Vec<u8> {
         self.seal_response(
-            serde_json::json!({ "validationError": refusal }).to_string().as_bytes(),
+            serde_json::json!({ "validationError": refusal })
+                .to_string()
+                .as_bytes(),
         )
     }
 

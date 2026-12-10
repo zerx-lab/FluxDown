@@ -331,7 +331,8 @@ impl OfflineService {
             Some(url) => self.source_request(url, context).await?,
             None => None,
         };
-        self.post_create(&params, request, epoch, Some(outcome)).await
+        self.post_create(&params, request, epoch, Some(outcome))
+            .await
     }
 
     /// 把链接交 daemon 的插件无人值守解析；命中且成功时替换来源地址 / 音频轨、补任务名并把解析
