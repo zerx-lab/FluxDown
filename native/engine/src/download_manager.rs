@@ -19463,6 +19463,7 @@ impl DownloadManager {
             queue_id: plan.queue_id.clone(),
             start_paused: plan.start_paused,
             unattended_selection: true,
+            category_route: Self::rss_category_route(&plan.save_dir),
             ..Default::default()
         };
         let notify = plan.notify;
@@ -19513,6 +19514,7 @@ impl DownloadManager {
                 queue_id: plan.queue_id.clone(),
                 start_paused: plan.start_paused,
                 unattended_selection: true,
+                category_route: Self::rss_category_route(&plan.save_dir),
                 ..Default::default()
             };
             let notify = plan.notify;
@@ -19565,6 +19567,18 @@ impl DownloadManager {
         } else {
             queue_dir.to_string()
         }
+    }
+
+    /// RSS 任务的默认目录授权（#1345）：订阅未指定保存目录时任务跟随队列 / 全局默认目录，
+    /// 与其它跟随默认目录的建任务入口一样带一份空规则路由，归档插件（`contributes.archive`）
+    /// 与签名规则包才会参与定目录；订阅自带目录属于显式目录，不授权。
+    ///
+    /// 分类规则与分类目录快照存在宿主偏好里，引擎自发建任务拿不到：RSS 任务不按分类
+    /// 落点，插件的 `{category}` 结果也没有目录可解析（按既有规则不搬动）。
+    fn rss_category_route(source_dir: &str) -> Option<crate::category_route::CategoryRoute> {
+        source_dir
+            .is_empty()
+            .then(crate::category_route::CategoryRoute::default)
     }
 
     /// 全局恢复：恢复所有「运行中队列」内的 paused 任务；停止队列内的任务

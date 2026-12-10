@@ -600,6 +600,16 @@ async fn torrent_enclosures_become_real_bt_tasks_without_a_bogus_size_hint() {
         "绝不能把 enclosure length（番剧大小）当成文件大小 hint"
     );
     assert_eq!(task.rss_source_id, source_id);
+    // 订阅没有自带目录：BT 任务同样带默认目录授权，首次完成后才轮得到归档插件（#1345）。
+    let route: fluxdown_engine::category_route::CategoryRoute = serde_json::from_str(
+        &engine
+            .db
+            .load_task_category_route(&task.task_id)
+            .await
+            .expect("route column"),
+    )
+    .expect("route json");
+    assert_eq!(std::path::Path::new(&route.base_dir), work.as_path());
     let bytes = engine
         .db
         .load_torrent_file_bytes(&task.task_id)
@@ -677,6 +687,99 @@ async fn refresh_while_fetching_is_idempotent_and_unknown_source_is_not_found() 
     assert_eq!(
         engine.manager.refresh_rss_source(&source_id),
         RssRefreshOutcome::Started
+    );
+
+    if let Err(error) = tokio::fs::remove_dir_all(&work).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("best-effort test directory cleanup: {error}");
+    }
+}
+
+/// 订阅未指定保存目录时，RSS 任务跟随默认目录，与其它跟随默认目录的任务一样交给归档插件
+/// 定目录（#1345：RSS 建任务不带默认目录授权，归档回调从不触发）；订阅自带目录属于显式
+/// 目录，插件不参与。
+#[cfg(feature = "plugins")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rss_tasks_following_the_default_dir_reach_archive_plugins() {
+    let work = std::env::temp_dir().join(format!("fluxdown-rss-archive-{}", uniq()));
+    let pinned = work.join("Pinned");
+    tokio::fs::create_dir_all(&pinned).await.expect("mkdir");
+    let mut engine = make_engine(&work).await;
+    crate::plugin_interceptors::install_archive_plugin(
+        &engine,
+        &work.join("archive_plugin"),
+        r#"globalThis.archive = () => ({directories:["Anime","Youjo Senki"]});"#,
+    )
+    .await;
+    let mut rss_rx = engine.manager.rss.take_event_rx().expect("rss receiver");
+    let mut done_rx = engine.manager.take_done_rx().expect("done channel");
+
+    for (label, source_dir, expected) in [
+        (
+            "default",
+            String::new(),
+            work.join("Anime").join("Youjo Senki"),
+        ),
+        (
+            "explicit",
+            pinned.to_string_lossy().into_owned(),
+            pinned.clone(),
+        ),
+    ] {
+        let (port, _hits) = spawn_feed_server(|host| {
+            vec![
+                FEED_ROUND1.replace("HOST", host),
+                FEED_ROUND2.replace("HOST", host),
+            ]
+        });
+        let source_id = engine
+            .manager
+            .rss
+            .create_source(
+                RssSourceInfo {
+                    url: format!("http://127.0.0.1:{port}/feed.xml"),
+                    exclude_pattern: "720P".to_string(),
+                    interval_minutes: 1,
+                    max_per_fetch: 10,
+                    save_dir: source_dir,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("subscribe");
+        // 首轮播种只标记历史条目；第二轮为新增的 ep03 建任务并直接开跑。
+        engine.manager.tick_rss_sources();
+        drain_one_rss_event(&mut engine, &mut rss_rx).await;
+        assert_eq!(
+            engine.manager.refresh_rss_source(&source_id),
+            RssRefreshOutcome::Started,
+            "{label}"
+        );
+        drain_one_rss_event(&mut engine, &mut rss_rx).await;
+
+        let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
+            .await
+            .expect("task finishes")
+            .expect("done channel open");
+        engine.manager.on_task_done(&done).await;
+        let tasks = engine.db.load_all_tasks().await.expect("tasks");
+        let task = tasks
+            .iter()
+            .find(|task| task.rss_source_id == source_id)
+            .unwrap_or_else(|| panic!("{label}: rss task missing"));
+        assert_eq!(task.status, 3, "{label}: {}", task.error_message);
+        assert_eq!(
+            std::path::Path::new(&task.save_dir),
+            expected.as_path(),
+            "{label}"
+        );
+        assert!(expected.join(&task.file_name).exists(), "{label}");
+    }
+    assert!(
+        !pinned.join("Anime").exists(),
+        "a subscription-level directory must not be reorganized"
     );
 
     if let Err(error) = tokio::fs::remove_dir_all(&work).await
