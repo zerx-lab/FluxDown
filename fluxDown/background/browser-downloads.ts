@@ -16,6 +16,7 @@ import type { BrowserDownloadNotice } from "./protocol";
 import { getCachedSettings } from "./settings-cache";
 import { logWarn } from "@/utils/error-log";
 import { hasDownloadsApi } from "@/utils/platform";
+import { isDownloadHistoryItem } from "@/utils/download-source";
 import { isHandoffOwnedDownload } from "./browser-handoff";
 
 const NOTIFICATION_PREFIX = "fluxdown-browser-download-";
@@ -152,6 +153,8 @@ function rememberShown(downloadId: number, tabId: number): void {
 export function installBrowserDownloadNotices(): void {
   if (!canHideDownloadUi()) return;
   browser.downloads.onCreated.addListener((item) => {
+    // 载入下载历史时补发的旧记录不会再有状态变化：不登记，也不为它查活动标签页。
+    if (isDownloadHistoryItem(item, Date.now())) return;
     const entry: Tracked = { tabId: undefined };
     tracked.set(item.id, entry);
     activeTabId()

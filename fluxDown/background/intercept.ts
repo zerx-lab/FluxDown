@@ -19,7 +19,7 @@
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { cancelBeforeFilenameResolution } from "@/utils/download-cancellation";
-import { browserOnlyReason, isReplayableUrl } from "@/utils/download-source";
+import { browserOnlyReason, isDownloadHistoryItem, isReplayableUrl } from "@/utils/download-source";
 import type { NetworkEvidence, ServiceWorkerScopes } from "@/utils/download-source";
 import {
   dispositionNeedsPageCharset,
@@ -1199,6 +1199,9 @@ const onDownloadHeadersBlocking = (
 };
 
 const handleDownloadCreated = (downloadItem: Browser.downloads.DownloadItem): void => {
+  // 浏览器载入下载历史时补发的旧记录：不是新下载，不参与拦截与代管。
+  if (isDownloadHistoryItem(downloadItem, Date.now())) return;
+
   const downloadId = downloadItem.id;
   const url = downloadItem.url;
 

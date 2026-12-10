@@ -61,6 +61,26 @@ export function basenameFromBrowserPath(fullPath: string): string {
   return parts[parts.length - 1] ?? "";
 }
 
+/** 已结束这么久的下载记录算历史：新下载的 onCreated 紧跟开始 / 结束时刻，留足调度抖动。 */
+const HISTORY_ITEM_AGE_MS = 60_000;
+
+/**
+ * `downloads.onCreated` 送来的是否只是历史记录。
+ *
+ * Chromium 载入下载历史时会为每条旧记录补发一次 onCreated（状态已是 complete / interrupted）；
+ * 上千条历史逐条走拦截判定会拖慢浏览器启动（#1357），已完成的 blob: 记录还会被当成新下载代管。
+ * 新下载创建时是 in_progress；瞬间完成或响应前就失败的新下载可能直接以终态创建，但结束
+ * （无结束时刻则取开始）时刻就在刚才。时刻缺失或无法解析时按新下载处理。
+ */
+export function isDownloadHistoryItem(
+  item: { state?: string; startTime?: string; endTime?: string },
+  now: number,
+): boolean {
+  if (item.state !== "complete" && item.state !== "interrupted") return false;
+  const settledAt = Date.parse(item.endTime || item.startTime || "");
+  return Number.isFinite(settledAt) && now - settledAt > HISTORY_ITEM_AGE_MS;
+}
+
 /** 规范化 SW 作用域：仅接受 http(s)，去掉 query / hash。非法返回 null。 */
 export function normalizeScope(scope: string): string | null {
   let parsed: URL;

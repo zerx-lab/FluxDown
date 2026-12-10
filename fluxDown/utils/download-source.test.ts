@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   ServiceWorkerScopes,
   browserOnlyReason,
+  isDownloadHistoryItem,
   isReplayableUrl,
   scopeBelongsTo,
   type NetworkEvidence,
@@ -34,6 +35,34 @@ describe("browserOnlyReason: local schemes", () => {
       expect(isReplayableUrl(url)).toBe(true);
       expect(browserOnlyReason([url, undefined, ""], scopes, none)).toBeNull();
     }
+  });
+});
+
+describe("isDownloadHistoryItem", () => {
+  const now = Date.parse("2026-12-10T12:00:00.000Z");
+  const at = (secondsAgo: number) => new Date(now - secondsAgo * 1000).toISOString();
+
+  test("finished records from an earlier session are history", () => {
+    expect(isDownloadHistoryItem({ state: "complete", startTime: at(86_400), endTime: at(86_000) }, now)).toBe(true);
+    expect(isDownloadHistoryItem({ state: "interrupted", startTime: at(3_600) }, now)).toBe(true);
+  });
+
+  test("a new download is never history, whatever state it is created in", () => {
+    expect(isDownloadHistoryItem({ state: "in_progress", startTime: at(0) }, now)).toBe(false);
+    // 恢复上次会话的下载：仍在进行，开始时刻再早也不是历史记录。
+    expect(isDownloadHistoryItem({ state: "in_progress", startTime: at(86_400) }, now)).toBe(false);
+    // 响应前就失败、或瞬间完成：终态，但就在刚才。
+    expect(isDownloadHistoryItem({ state: "interrupted", startTime: at(1) }, now)).toBe(false);
+    expect(isDownloadHistoryItem({ state: "complete", startTime: at(2), endTime: at(1) }, now)).toBe(false);
+    // 保存对话框开了很久才确认的小文件：开始得早，刚刚才完成。
+    expect(isDownloadHistoryItem({ state: "complete", startTime: at(600), endTime: at(0) }, now)).toBe(false);
+  });
+
+  test("missing or unparsable times are treated as a new download", () => {
+    expect(isDownloadHistoryItem({ state: "complete" }, now)).toBe(false);
+    expect(isDownloadHistoryItem({ state: "complete", startTime: "", endTime: "" }, now)).toBe(false);
+    expect(isDownloadHistoryItem({ state: "interrupted", startTime: "not a date" }, now)).toBe(false);
+    expect(isDownloadHistoryItem({ startTime: at(86_400) }, now)).toBe(false);
   });
 });
 
