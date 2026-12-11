@@ -1442,6 +1442,11 @@ pub(crate) mod tests {
         for (output, content) in [
             ("stream.M3U8", playlist.as_slice()),
             ("playlist.bin", playlist.as_slice()),
+            ("movie.FFCONCAT", b"file 'segment.ts'\n".as_slice()),
+            (
+                "concat.bin",
+                b"ffconcat version 1.0\nfile 'segment.ts'\n".as_slice(),
+            ),
             (
                 "output/dash.bin",
                 br#"<?xml version="1.0"?>

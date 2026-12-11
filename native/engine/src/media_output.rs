@@ -1355,9 +1355,11 @@ async fn is_streaming_manifest(path: &Path, len: u64) -> io::Result<bool> {
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
-            ["m3u", "m3u8", "mpd", "f4m", "ism", "isml"]
-                .iter()
-                .any(|known| ext.eq_ignore_ascii_case(known))
+            [
+                "m3u", "m3u8", "mpd", "f4m", "ism", "isml", "ffconcat", "ffcat",
+            ]
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
         })
     {
         return Ok(true);
@@ -1377,6 +1379,9 @@ fn is_manifest_header(head: &[u8]) -> bool {
     let head = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
     let head = head.trim_ascii_start();
     if let Some(rest) = head.strip_prefix(b"#EXTM3U") {
+        return rest.first().is_none_or(u8::is_ascii_whitespace);
+    }
+    if let Some(rest) = head.strip_prefix(b"ffconcat version 1.0") {
         return rest.first().is_none_or(u8::is_ascii_whitespace);
     }
     if !head.starts_with(b"<") {
