@@ -4077,13 +4077,92 @@ impl FlatPrivatePublication {
     }
 }
 
+#[derive(PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+struct FlatMoveDir {
+    identity: (u64, u64),
+    created: Option<SystemTime>,
+}
+
+impl FlatMoveDir {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        let (identity, meta) = {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = std::fs::metadata(path)?;
+            ((meta.dev(), meta.ino()), meta)
+        };
+        #[cfg(not(unix))]
+        let (identity, meta) = {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+                options
+                    .access_mode(0)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+            }
+            let dir = options.open(path)?;
+            (crate::file_hash::file_identity(&dir)?, dir.metadata()?)
+        };
+        if !meta.is_dir() {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
+        Ok(Self {
+            identity,
+            created: meta.created().ok(),
+        })
+    }
+}
+
+#[derive(PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct FlatMoveDirs {
+    source: FlatMoveDir,
+    destination: FlatMoveDir,
+}
+
+impl FlatMoveDirs {
+    pub(crate) fn read(from: &Path, to: &Path) -> std::io::Result<Self> {
+        let dirs = Self {
+            source: FlatMoveDir::read(from)?,
+            destination: FlatMoveDir::read(to)?,
+        };
+        let aliased = if dirs.source.identity.1 != 0 && dirs.destination.identity.1 != 0 {
+            dirs.source.identity == dirs.destination.identity
+        } else {
+            std::fs::canonicalize(from)? == std::fs::canonicalize(to)?
+        };
+        if aliased {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "flat move source and destination are the same directory",
+            ));
+        }
+        Ok(dirs)
+    }
+}
+
+fn flat_path_missing(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 /// At most one flat file is in flight per storage move, including rollback.
 #[derive(serde::Deserialize, serde::Serialize)]
 struct FlatRelocation {
     name: String,
     reverse: bool,
     source: FlatFileStamp,
-    copy: Option<FlatPrivatePublication>,
+    #[serde(default)]
+    directories: Option<FlatMoveDirs>,
+    #[serde(default)]
+    rename_to_private: bool,
+    #[serde(alias = "copy")]
+    private: Option<FlatPrivatePublication>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -4268,19 +4347,57 @@ impl FlatCompletionPaths {
         } else {
             (from, to)
         };
+        let directories = FlatMoveDirs::read(from, to)?;
+        if pending
+            .directories
+            .as_ref()
+            .is_some_and(|recorded| recorded != &directories)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "flat move is waiting for its original source and destination directories",
+            ));
+        }
         let src = from.join(&pending.name);
         let dst = to.join(&pending.name);
-        let private = pending.copy.as_ref().map(|copy| copy.path(to, from));
-        let copy_exists = private.as_deref().map(Path::try_exists).transpose()? == Some(true);
-        let destination = FlatFileStamp::read(&dst)?.filter(|dst| match &pending.copy {
+        let private = pending.private.as_ref().map(|state| state.path(to, from));
+        if pending.rename_to_private {
+            self.advance_rename(
+                &src,
+                &dst,
+                private.as_deref().expect("registered private rename"),
+                save,
+            )?;
+        }
+        let pending = self.relocation.as_ref().expect("registered relocation");
+        let private_exists = private.as_deref().map(flat_path_missing).transpose()? == Some(false);
+        if pending.directories.is_none()
+            && let Some(private) = &pending.private
+            && match &private.ready {
+                Some(stamp) => stamp.identity.0 != directories.destination.identity.0,
+                None => !private_exists,
+            }
+        {
+            // Older copy intents did not identify the destination directory.
+            // Do not discard ambiguous evidence on an unverified mount.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "cannot identify the destination of the interrupted flat copy",
+            ));
+        }
+        let destination = FlatFileStamp::read(&dst)?.filter(|dst| match &pending.private {
             None => pending.source.same_file(dst),
-            Some(copy) => copy.ready.as_ref().is_some_and(|ready| {
-                // Windows filesystems may change the ID on rename. As in
-                // completion, only a consumed private source can prove it.
-                ready.same_file(dst)
-                    || (cfg!(windows) && !copy_exists && ready.same_volume_and_metadata(dst))
+            Some(private) => private.ready.as_ref().is_some_and(|ready| {
+                // Some filesystems change the ID on rename. As in completion,
+                // only a consumed private source can prove that publication.
+                ready.same_file(dst) || (!private_exists && ready.same_volume_and_metadata(dst))
             }),
         });
+        if pending.rename_to_private && destination.is_none() {
+            // The private name can hold the sole copy. Never disarm or
+            // discard it like a scratch copy.
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
         let source = FlatFileStamp::read(&src)?;
         let source_unchanged = source
             .as_ref()
@@ -4296,14 +4413,27 @@ impl FlatCompletionPaths {
                 "flat move source changed before relocation could be confirmed",
             ));
         }
-        if copy_exists && let Some(private) = private {
+        // In particular, do not mistake two aliases of a directory entry
+        // for two hard links, one of which can be removed.
+        if FlatMoveDirs::read(from, to)? != directories {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        if private_exists && let Some(private) = private {
+            if let Some(ready) = pending
+                .private
+                .as_ref()
+                .and_then(|entry| entry.ready.as_ref())
+                && !FlatFileStamp::read(&private)?.is_some_and(|stamp| ready.same_file(&stamp))
+            {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
             // An unconsumed copy must never become evidence of publication
             // through cleanup. Disarm it durably before deleting it.
             if destination.is_none() {
                 self.relocation
                     .as_mut()
-                    .and_then(|entry| entry.copy.as_mut())
-                    .expect("registered copy")
+                    .and_then(|entry| entry.private.as_mut())
+                    .expect("registered private path")
                     .ready = None;
                 save(self)?;
             }
@@ -4324,14 +4454,14 @@ impl FlatCompletionPaths {
         Ok(published)
     }
 
-    pub(crate) fn relocate_with(
+    pub(crate) fn relocate(
         &mut self,
         name: &str,
         from: &Path,
         to: &Path,
         reverse: bool,
         save: &dyn Fn(&Self) -> std::io::Result<()>,
-        link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+        #[cfg(test)] force_copy: bool,
     ) -> std::io::Result<bool> {
         let (source_dir, dest_dir) = if reverse { (to, from) } else { (from, to) };
         let src = source_dir.join(name);
@@ -4339,22 +4469,33 @@ impl FlatCompletionPaths {
         let Some(source) = self.owned_file(name, &src)? else {
             return Ok(false);
         };
-        if std::fs::symlink_metadata(&dst).is_ok() {
+        let directories = FlatMoveDirs::read(source_dir, dest_dir)?;
+        if !flat_path_missing(&dst)? {
             return Err(std::io::ErrorKind::AlreadyExists.into());
         }
+        #[cfg(not(test))]
+        let force_copy = false;
+        let rename_to_private =
+            !force_copy && directories.source.identity.0 == directories.destination.identity.0;
+        let private = FlatPrivatePublication {
+            token: *uuid::Uuid::new_v4().as_bytes(),
+            source: None,
+            ready: None,
+        };
+        let private_path = private.path(dest_dir, source_dir);
         self.relocation = Some(FlatRelocation {
             name: name.to_owned(),
             reverse,
             source,
-            copy: None,
+            directories: Some(directories),
+            rename_to_private,
+            private: Some(private),
         });
         save(self)?;
-        // Link first when possible: both names keep a stable identity until
-        // the source is removed. Never reserve or write the public target.
-        let publication = match link(&src, &dst) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
-            Err(_) => self.copy_relocation(&src, &dst, dest_dir, source_dir, save),
+        let publication = if rename_to_private {
+            Ok(())
+        } else {
+            self.copy_relocation(&src, &dst, &private_path, save)
         };
         if self.recover_relocation(from, to, save)? {
             return Ok(true);
@@ -4366,28 +4507,72 @@ impl FlatCompletionPaths {
         ))
     }
 
+    fn advance_rename(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        path: &Path,
+        save: &dyn Fn(&Self) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let pending = self.relocation.as_ref().expect("registered relocation");
+        let private = pending.private.as_ref().expect("registered private rename");
+        if private.ready.is_none() {
+            if flat_path_missing(path)? {
+                if !flat_path_missing(dst)? {
+                    return Err(std::io::ErrorKind::AlreadyExists.into());
+                }
+                if !FlatFileStamp::read(src)?.is_some_and(|stamp| pending.source.same_file(&stamp))
+                {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                // Atomic no-clobber rename on platforms that support it;
+                // tempfile also supports link/unlink when rename is absent.
+                match publish_flat_path(src, path, false) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+                        self.relocation
+                            .as_mut()
+                            .expect("registered relocation")
+                            .rename_to_private = false;
+                        save(self)?;
+                        return self.copy_relocation(src, dst, path, save);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let stamp = FlatFileStamp::read(path)?.ok_or(std::io::ErrorKind::InvalidData)?;
+            if !(pending.source.same_file(&stamp)
+                || (flat_path_missing(src)? && pending.source.same_volume_and_metadata(&stamp)))
+            {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            self.arm_relocation(stamp, save)?;
+        }
+        if !flat_path_missing(path)? && flat_path_missing(dst)? {
+            let pending = self.relocation.as_ref().expect("registered relocation");
+            let ready = pending
+                .private
+                .as_ref()
+                .and_then(|private| private.ready.as_ref())
+                .expect("armed private rename");
+            if !FlatFileStamp::read(path)?.is_some_and(|stamp| ready.same_file(&stamp)) {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            publish_flat_path(path, dst, false)?;
+        }
+        Ok(())
+    }
+
     fn copy_relocation(
         &mut self,
         src: &Path,
         dst: &Path,
-        dest_dir: &Path,
-        source_dir: &Path,
+        path: &Path,
         save: &dyn Fn(&Self) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        let copy = FlatPrivatePublication {
-            token: *uuid::Uuid::new_v4().as_bytes(),
-            source: None,
-            ready: None,
-        };
-        let path = copy.path(dest_dir, source_dir);
-        self.relocation
-            .as_mut()
-            .expect("registered relocation")
-            .copy = Some(copy);
-        save(self)?;
-        copy_flat_private(src, &path)?;
-        let stamp = FlatFileStamp::read(&path)?.ok_or(std::io::ErrorKind::NotFound)?;
-        let pending = self.relocation.as_mut().expect("registered relocation");
+        copy_flat_private(src, path)?;
+        let stamp = FlatFileStamp::read(path)?.ok_or(std::io::ErrorKind::NotFound)?;
+        let pending = self.relocation.as_ref().expect("registered relocation");
         let current = FlatFileStamp::read(src)?;
         if stamp.len != pending.source.len
             || !current
@@ -4396,9 +4581,21 @@ impl FlatCompletionPaths {
         {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
-        pending.copy.as_mut().expect("registered copy").ready = Some(stamp);
-        save(self)?;
-        publish_flat_path(&path, dst, false)
+        self.arm_relocation(stamp, save)?;
+        publish_flat_path(path, dst, false)
+    }
+
+    fn arm_relocation(
+        &mut self,
+        stamp: FlatFileStamp,
+        save: &dyn Fn(&Self) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.relocation
+            .as_mut()
+            .and_then(|pending| pending.private.as_mut())
+            .expect("registered private path")
+            .ready = Some(stamp);
+        save(self)
     }
 
     pub(crate) fn check_relocated_source(
@@ -9517,7 +9714,8 @@ mod tests {
         fn exercise_flat_bt_completion(retry: FlatRetry) {
             use super::super::FlatCompletionPaths;
 
-            let root = super::unique_test_dir("flat_completion_sidecar");
+            let fixture = tempfile::tempdir().expect("create flat completion fixture");
+            let root = fixture.path().to_owned();
             let save_dir = root.join("save");
             let shared_bt = local_session(&root);
             shared_bt.runtime_handle.block_on(async {
@@ -9665,7 +9863,7 @@ mod tests {
             });
             shared_bt.shutdown();
             drop(shared_bt);
-            std::fs::remove_dir_all(root).expect("remove flat completion fixture");
+            fixture.close().expect("remove flat completion fixture");
         }
 
         // Keep rejection and the real resume-cache lookup in the companion's live
@@ -11033,14 +11231,143 @@ mod tests {
                 &self.to,
                 &self.names,
                 resume,
+                None,
                 Some(crate::bt_move::FlatMove {
                     paths: &mut self.journal,
                     stage: &self.from.join(".stage"),
                     save,
-                    link: |_, _| Err(std::io::ErrorKind::CrossesDevices.into()),
+                    force_copy: true,
                 }),
             )
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resumed_flat_move_rejects_directory_alias_without_unlinking() {
+        let mut fixture = FlatMoveFixture::new(&["a.bin"]);
+        let src = fixture.from.join("a.bin");
+        // The older hard-link intent is also unsafe if the target directory
+        // is replaced after the intent was written, but before linking.
+        fixture.journal.relocation = Some(super::FlatRelocation {
+            name: "a.bin".into(),
+            reverse: false,
+            source: super::FlatFileStamp::read(&src).unwrap().unwrap(),
+            directories: None,
+            rename_to_private: false,
+            private: None,
+        });
+        std::fs::remove_dir(&fixture.to).unwrap();
+        std::os::unix::fs::symlink(&fixture.from, &fixture.to).unwrap();
+        assert!(
+            fixture
+                .journal
+                .recover_relocation(&fixture.from, &fixture.to, &|_| Ok(()))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&src).unwrap(), b"a.bin");
+        std::fs::remove_file(&fixture.to).unwrap();
+        std::fs::create_dir(&fixture.to).unwrap();
+        assert_eq!(fixture.run(true, &|_| Ok(())), Ok(1));
+        assert_eq!(std::fs::read(fixture.to.join("a.bin")).unwrap(), b"a.bin");
+    }
+
+    #[test]
+    fn resumed_flat_move_waits_for_the_original_destination() {
+        for published in [false, true] {
+            let mut fixture = FlatMoveFixture::new(&["a.bin"]);
+            let src = fixture.from.join("a.bin");
+            let dst = fixture.to.join("a.bin");
+            let mut private = super::FlatPrivatePublication {
+                token: *uuid::Uuid::new_v4().as_bytes(),
+                source: None,
+                ready: None,
+            };
+            let scratch = private.path(&fixture.to, &fixture.from);
+            std::fs::write(&scratch, if published { b"a.bin" } else { b"short" }).unwrap();
+            if published {
+                private.ready = super::FlatFileStamp::read(&scratch).unwrap();
+                std::fs::rename(&scratch, &dst).unwrap();
+            }
+            fixture.journal.relocation = Some(super::FlatRelocation {
+                name: "a.bin".into(),
+                reverse: false,
+                source: super::FlatFileStamp::read(&src).unwrap().unwrap(),
+                directories: Some(super::FlatMoveDirs::read(&fixture.from, &fixture.to).unwrap()),
+                rename_to_private: false,
+                private: Some(private),
+            });
+            let saved = serde_json::to_vec(&fixture.journal).unwrap();
+            let detached = fixture.to.with_file_name("detached");
+            std::fs::rename(&fixture.to, &detached).unwrap();
+            for replacement in [false, true] {
+                if replacement {
+                    // An unrelated directory can occupy the mount path while
+                    // the original volume is disconnected.
+                    std::fs::create_dir(&fixture.to).unwrap();
+                    std::fs::write(&scratch, b"foreign").unwrap();
+                }
+                fixture.journal = serde_json::from_slice(&saved).unwrap();
+                assert!(matches!(
+                    fixture.run(true, &|_| panic!(
+                        "offline recovery must preserve the journal"
+                    )),
+                    Err(crate::bt_move::MoveError::Split(_))
+                ));
+                assert_eq!(std::fs::read(&src).unwrap(), b"a.bin");
+            }
+            assert_eq!(std::fs::read(&scratch).unwrap(), b"foreign");
+            std::fs::remove_dir_all(&fixture.to).unwrap();
+            std::fs::rename(&detached, &fixture.to).unwrap();
+            assert_eq!(fixture.run(true, &|_| Ok(())), Ok(usize::from(!published)));
+            assert_eq!(std::fs::read(&dst).unwrap(), b"a.bin");
+            assert!(!src.exists());
+            assert!(!scratch.exists());
+        }
+    }
+
+    #[test]
+    fn flat_move_renames_without_copy_and_recovers_around_a_collision() {
+        let mut fixture = FlatMoveFixture::new(&["a.bin"]);
+        let src = fixture.from.join("a.bin");
+        let dst = fixture.to.join("a.bin");
+        let source = super::FlatFileStamp::read(&src).unwrap().unwrap();
+        let saved = std::cell::RefCell::new(Vec::new());
+        let result = fixture.journal.relocate(
+            "a.bin",
+            &fixture.from,
+            &fixture.to,
+            false,
+            &|paths| {
+                let private = paths.relocation.as_ref().unwrap().private.as_ref().unwrap();
+                if let Some(ready) = &private.ready {
+                    // Stop before publication is armed on disk. This is the
+                    // original file under a private name, not a second copy.
+                    assert!(source.same_file(ready));
+                    assert!(!src.exists());
+                    return Err(std::io::Error::other(
+                        "interrupted after parking the source",
+                    ));
+                }
+                *saved.borrow_mut() = serde_json::to_vec(paths).unwrap();
+                Ok(())
+            },
+            false,
+        );
+        assert!(result.is_err());
+        assert!(!src.exists());
+        assert!(!dst.exists());
+        fixture.journal = serde_json::from_slice(&saved.into_inner()).unwrap();
+        std::fs::write(&dst, b"foreign").unwrap();
+        assert!(matches!(
+            fixture.run(true, &|_| Ok(())),
+            Err(crate::bt_move::MoveError::Split(_))
+        ));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"foreign");
+        std::fs::remove_file(&dst).unwrap();
+        assert_eq!(fixture.run(true, &|_| Ok(())), Ok(0));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"a.bin");
+        assert!(source.same_file(&super::FlatFileStamp::read(&dst).unwrap().unwrap()));
     }
 
     #[test]
@@ -11071,7 +11398,9 @@ mod tests {
             name: "a.bin".into(),
             reverse: false,
             source: super::FlatFileStamp::read(&src).unwrap().unwrap(),
-            copy: Some(copy),
+            directories: Some(super::FlatMoveDirs::read(&fixture.from, &fixture.to).unwrap()),
+            rename_to_private: false,
+            private: Some(copy),
         });
         std::fs::write(&scratch, b"partial").unwrap();
         std::fs::write(&dst, b"other").unwrap();

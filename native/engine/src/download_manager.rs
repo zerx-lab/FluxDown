@@ -14690,6 +14690,10 @@ impl DownloadManager {
                 return;
             }
         };
+        #[cfg(feature = "bt")]
+        if is_bt_url(&task.url) && self.bt_move_pending(task_id).await {
+            return;
+        }
         let html_only = task.html_only;
         // 任务持久化的原始 URL（拦截上下文 `sourceUrl`），早于 resolver 改写。
         let source_url = task.url.clone();
@@ -16640,6 +16644,9 @@ impl DownloadManager {
                 "[manager] resume seeding {} ignored: its data is being moved",
                 task_id
             );
+            return true;
+        }
+        if self.bt_move_pending(task_id).await {
             return true;
         }
         let stopped_status = task.seeding_status;

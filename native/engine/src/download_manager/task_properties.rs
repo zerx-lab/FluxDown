@@ -286,11 +286,11 @@ impl DownloadManager {
         let mut candidates = Vec::new();
         #[cfg(feature = "bt")]
         if super::is_bt_url(&old.url) {
-            for name in self
+            let (names, _) = self
                 .bt_move_names(old, true)
                 .await
-                .map_err(|e| format!("move: {e:#}"))?
-            {
+                .map_err(|e| format!("move: {e:#}"))?;
+            for name in names {
                 candidates.push((old_dir.join(&name), new_dir.join(name)));
             }
         }

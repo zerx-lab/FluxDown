@@ -34,6 +34,10 @@ pub struct MoveJournal {
     /// 搬移开始时任务在做种（或排队做种）：搬完后重新挂载做种。
     #[serde(default)]
     pub reseed: bool,
+    /// Ownership protection chosen before the worker can move any file.
+    /// `None` denotes a journal created before this policy was recorded.
+    #[serde(default)]
+    pub track_flat: Option<bool>,
 }
 
 impl MoveJournal {
@@ -122,14 +126,15 @@ pub fn move_entries(
     names: &[String],
     resume: bool,
 ) -> Result<usize, MoveError> {
-    move_entries_with_flat_journal(from, to, names, resume, None)
+    move_entries_with_flat_journal(from, to, names, resume, None, None)
 }
 
 pub(crate) struct FlatMove<'a> {
     pub paths: &'a mut FlatCompletionPaths,
     pub stage: &'a Path,
     pub save: &'a dyn Fn(&FlatCompletionPaths) -> std::io::Result<()>,
-    pub link: fn(&Path, &Path) -> std::io::Result<()>,
+    #[cfg(test)]
+    pub force_copy: bool,
 }
 
 pub(crate) fn move_entries_with_flat_journal(
@@ -137,6 +142,7 @@ pub(crate) fn move_entries_with_flat_journal(
     to: &Path,
     names: &[String],
     resume: bool,
+    legacy_stage: Option<&Path>,
     mut flat: Option<FlatMove<'_>>,
 ) -> Result<usize, MoveError> {
     if let Some(flat) = &mut flat {
@@ -152,7 +158,15 @@ pub(crate) fn move_entries_with_flat_journal(
         {
             let result = flat
                 .paths
-                .relocate_with(name, from, to, false, flat.save, flat.link)
+                .relocate(
+                    name,
+                    from,
+                    to,
+                    false,
+                    flat.save,
+                    #[cfg(test)]
+                    flat.force_copy,
+                )
                 .and_then(|moved| {
                     if resume && !moved {
                         flat.paths.check_relocated_source(name, from, to)?;
@@ -180,7 +194,11 @@ pub(crate) fn move_entries_with_flat_journal(
             continue;
         }
         let dst = to.join(name);
-        match move_entry(&src, &dst, resume) {
+        // Without the immutable policy, a legacy journal might have lost
+        // its ownership records on completion. Only private staging may
+        // use overwrite recovery in that case.
+        let resume_entry = resume && legacy_stage.is_none_or(|stage| src == stage);
+        match move_entry(&src, &dst, resume_entry) {
             Ok(()) => moved.push(name),
             Err(failure) => {
                 let reason = format!(
@@ -219,9 +237,15 @@ fn roll_back(
             if flat.paths.relocation_pending() {
                 return MoveError::Split(format!("{reason}; could not finish flat file rollback"));
             }
-            let result = flat
-                .paths
-                .relocate_with(name, from, to, true, flat.save, flat.link);
+            let result = flat.paths.relocate(
+                name,
+                from,
+                to,
+                true,
+                flat.save,
+                #[cfg(test)]
+                flat.force_copy,
+            );
             if !matches!(result, Ok(true)) {
                 stuck.push((*name).clone());
             }
@@ -324,6 +348,7 @@ mod tests {
             to: "D:\\new dir".to_owned(),
             names: names(&["Show", "extra.srt"]),
             reseed: true,
+            track_flat: Some(true),
         };
         assert_eq!(MoveJournal::parse(&journal.encode()), Some(journal));
         // `reseed` 缺省为 false。
@@ -334,6 +359,7 @@ mod tests {
                 to: "b".to_owned(),
                 names: Vec::new(),
                 reseed: false,
+                track_flat: None,
             })
         );
         assert_eq!(MoveJournal::parse(""), None);
