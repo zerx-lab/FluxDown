@@ -8,7 +8,8 @@ use crate::{
 #[cfg(all(feature = "bt", windows))]
 use crate::{
     bt_downloader::{publish_flat_path, reassert_windows_flat_binding},
-    bt_durability::require_local_ntfs,
+    bt_durability::{open_rename_file, rename_open_file, require_local_ntfs},
+    file_hash::file_identity,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -66,6 +67,15 @@ struct WindowsFlatEdit {
     retired: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tombstone: Option<FlatFileStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication: Option<WindowsFlatEditPublication>,
+}
+
+#[cfg(all(feature = "bt", windows))]
+#[derive(Serialize, Deserialize)]
+struct WindowsFlatEditPublication {
+    identity: (u64, u64),
+    digest: String,
 }
 
 #[cfg(all(feature = "bt", windows))]
@@ -226,6 +236,7 @@ impl MovePlan {
                     token: *uuid::Uuid::new_v4().as_bytes(),
                     retired: false,
                     tombstone: None,
+                    publication: None,
                 };
                 #[cfg(windows)]
                 let private = windows.sibling(target, "copy");
@@ -243,27 +254,44 @@ impl MovePlan {
                 self.flat.files.insert(target.clone(), file);
                 self.created.push(target.clone());
                 self.save(db).await?;
-                let copied = if let Some(output) = output {
-                    Some(tokio::select! {
+                #[cfg(not(windows))]
+                if let Some(output) = output {
+                    tokio::select! {
                         () = cancel.cancelled() => return Err("edit-cancelled".into()),
                         result = copy_open_file(input, output) => result?,
-                    })
+                    }
                 } else {
-                    #[cfg(not(windows))]
                     input.sync_all().await.map_err(|e| format!("move: {e}"))?;
-                    None
-                };
-                #[cfg(not(windows))]
-                drop(copied);
+                }
                 #[cfg(windows)]
                 {
-                    let handle = copied.ok_or("missing flat copy handle")?.into_std().await;
+                    let output = output.ok_or("missing flat copy handle")?;
+                    let digest = copy_windows_flat_file(input, output, cancel).await?;
+                    let (handle, private_stamp, identity) = flat_io(move || {
+                        let handle = open_rename_file(&private)?;
+                        let stamp = FlatFileStamp::from_file(&handle)?;
+                        let identity = file_identity(&handle)?;
+                        Ok((handle, stamp, identity))
+                    })
+                    .await?;
+                    let file = self
+                        .flat
+                        .files
+                        .get_mut(target)
+                        .ok_or("missing flat target proof")?;
+                    if !file.target.same_owner(&private_stamp) || identity.1 == 0 {
+                        return Err(flat_target_changed().to_string());
+                    }
+                    file.windows
+                        .as_mut()
+                        .ok_or("missing Windows flat target proof")?
+                        .publication = Some(WindowsFlatEditPublication { identity, digest });
+                    // Save an independent witness before the rename can change
+                    // the creation timestamp and invalidate the private stamp.
+                    self.save(db).await?;
                     let published = target.clone();
                     let stamp = flat_io(move || {
-                        if !owns_file(&private, &FlatFileStamp::from_file(&handle)?)? {
-                            return Err(flat_target_changed());
-                        }
-                        publish_flat_path(&private, &published, false)?;
+                        rename_open_file(&handle, &published, false)?;
                         // NTFS may preserve an earlier creation timestamp when
                         // a name is reused. Trust the original handle, not the
                         // timestamp saved while the file was still private.
@@ -329,34 +357,46 @@ impl MovePlan {
         Ok(())
     }
 
-    pub async fn rollback(&self, db: &Db) -> Result<(), String> {
+    pub async fn rollback(self, db: &Db) -> Result<(), String> {
+        let key = self.key();
         #[cfg(all(feature = "bt", windows))]
-        for (target, file) in &self.flat.files {
-            if let Some(windows) = &file.windows {
-                let private = windows.sibling(target, "copy");
-                if owned_stamp(&private, &file.target).await?.is_some() {
-                    match tokio::fs::remove_file(private).await {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(format!("move rollback: {e}")),
-                    }
+        let mut flat_files = self.flat.files;
+        for target in self.created.into_iter().rev() {
+            #[cfg(all(feature = "bt", windows))]
+            let file = flat_files.remove(&target);
+            #[cfg(all(feature = "bt", not(windows)))]
+            let file = self.flat.files.get(&target);
+            #[cfg(feature = "bt")]
+            if let Some(file) = file {
+                #[cfg(windows)]
+                if let Some(windows) = file.windows {
+                    flat_io(move || {
+                        let private = windows.sibling(&target, "copy");
+                        // A proved private copy means the rename did not happen.
+                        // In that case any occupied public name is not ours.
+                        if !remove_windows_flat_copy(&private, &file.target, None)? {
+                            remove_windows_flat_copy(
+                                &target,
+                                &file.target,
+                                windows.publication.as_ref(),
+                            )?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                    continue;
+                }
+                if owned_stamp(&target, &file.target).await?.is_none() {
+                    continue;
                 }
             }
-        }
-        for target in self.created.iter().rev() {
-            #[cfg(feature = "bt")]
-            if let Some(file) = self.flat.files.get(target)
-                && owned_stamp(target, &file.target).await?.is_none()
-            {
-                continue;
-            }
-            match remove_entry(target).await {
+            match remove_entry(&target).await {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("move rollback: {e}")),
             }
         }
-        db.delete_config(&self.key())
+        db.delete_config(&key)
             .await
             .map_err(|e| format!("move rollback journal: {e:#}"))
     }
@@ -700,8 +740,9 @@ fn publish_windows_flat_directories(from: &Path, to: &Path) -> std::io::Result<F
             if open_windows_flat_directory(&scratch, true)
                 .and_then(|dir| file_identity(&dir))
                 .is_ok_and(|current| current == identity)
+                && let Err(cleanup) = std::fs::remove_dir(&scratch)
             {
-                let _ = std::fs::remove_dir(scratch);
+                tracing::warn!(path = %scratch.display(), %cleanup, "could not remove unpublished move directory");
             }
             return Err(error);
         }
@@ -785,6 +826,63 @@ fn flat_target_changed() -> std::io::Error {
         std::io::ErrorKind::InvalidData,
         "published flat torrent target changed",
     )
+}
+
+#[cfg(all(feature = "bt", windows))]
+fn remove_windows_flat_copy(
+    path: &Path,
+    owner: &FlatFileStamp,
+    publication: Option<&WindowsFlatEditPublication>,
+) -> std::io::Result<bool> {
+    use sha2::{Digest as _, Sha256};
+    use std::os::windows::{fs::MetadataExt as _, io::AsRawHandle as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FileDispositionInfo,
+        SetFileInformationByHandle,
+    };
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Ok(false);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let file = match open_rename_file(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !owner.same_owner(&FlatFileStamp::from_file(&file)?) {
+        let Some(publication) = publication else {
+            return Ok(false);
+        };
+        if file_identity(&file)? != publication.identity {
+            return Ok(false);
+        }
+        let mut digest = Sha256::new();
+        std::io::copy(&mut &file, &mut digest)?;
+        if hex::encode(digest.finalize()) != publication.digest {
+            return Ok(false);
+        }
+    }
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: the handle is live and the buffer matches FileDispositionInfo.
+    // Delete the verified binding, not a re-resolved pathname.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle() as _,
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            std::mem::size_of_val(&disposition) as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(true)
 }
 
 #[cfg(feature = "bt")]
@@ -894,16 +992,60 @@ async fn copy_file(source: &std::path::Path, output: tokio::fs::File) -> Result<
     let input = tokio::fs::File::open(source)
         .await
         .map_err(|e| format!("move: {e}"))?;
-    copy_open_file(input, output).await.map(drop)
+    copy_open_file(input, output).await
 }
 
 async fn copy_open_file(
     mut input: tokio::fs::File,
     mut output: tokio::fs::File,
-) -> Result<tokio::fs::File, String> {
+) -> Result<(), String> {
     tokio::io::copy(&mut input, &mut output)
         .await
         .map_err(|e| format!("move: {e}"))?;
+    finish_copy(&input, &mut output).await
+}
+
+#[cfg(all(feature = "bt", windows))]
+async fn copy_windows_flat_file(
+    mut input: tokio::fs::File,
+    mut output: tokio::fs::File,
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    use sha2::{Digest as _, Sha256};
+    use tokio::io::AsyncReadExt as _;
+
+    let mut digest = Sha256::new();
+    let mut buf = vec![0; 64 * 1024];
+    let result = async {
+        loop {
+            if cancel.is_cancelled() {
+                return Err("edit-cancelled".into());
+            }
+            let len = input
+                .read(&mut buf)
+                .await
+                .map_err(|e| format!("move: {e}"))?;
+            if len == 0 {
+                break;
+            }
+            let chunk = &buf[..len];
+            digest.update(chunk);
+            output
+                .write_all(chunk)
+                .await
+                .map_err(|e| format!("move: {e}"))?;
+        }
+        finish_copy(&input, &mut output).await
+    }
+    .await;
+    // Settle a pending Tokio write even on cancellation or read failure.
+    // Publication and rollback both reopen this leaf without write sharing.
+    drop(output.into_std().await);
+    result?;
+    Ok(hex::encode(digest.finalize()))
+}
+
+async fn finish_copy(input: &tokio::fs::File, output: &mut tokio::fs::File) -> Result<(), String> {
     output
         .set_permissions(
             input
@@ -916,7 +1058,7 @@ async fn copy_open_file(
         .map_err(|e| format!("move: {e}"))?;
     output.flush().await.map_err(|e| format!("move: {e}"))?;
     output.sync_all().await.map_err(|e| format!("move: {e}"))?;
-    Ok(output)
+    Ok(())
 }
 
 async fn copy_directory(

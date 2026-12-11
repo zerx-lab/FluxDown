@@ -11,9 +11,9 @@ use fluxdown_protocol::error::RSS_IMAGE_PROXY_UNVERIFIABLE_HEADER;
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
     AgentEvent, ApplicationErrorCode, CLOSE_REASON_CAPABILITIES_CHANGED, CLOSE_REASON_SERVICE_QUIT,
-    DaemonEvent, ErrorReason, EventFrame, FrameVerdict, QueueOrderEntryDto, RequestId,
-    RpcErrorData, RpcNotification, RpcRequest, RpcResponse, ServiceEvent, ServiceHello,
-    ServiceRole, Snapshot, SnapshotBody, TablePage, TableSync, TaskDto, judge_frame,
+    ErrorReason, EventFrame, FrameVerdict, QueueOrderEntryDto, RequestId, RpcErrorData,
+    RpcNotification, RpcRequest, RpcResponse, ServiceEvent, ServiceHello, ServiceRole, Snapshot,
+    SnapshotBody, TablePage, TableSync, TaskDto, TaskWindowLaunch, judge_frame,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -56,8 +56,7 @@ pub enum AgentClientEvent {
     Event(Box<EventFrame>),
     Stale,
     /// Queued or recovered task-window launches, independent of the table projection.
-    CaptureLaunches(Vec<String>),
-    CaptureResumed(String),
+    CaptureLaunches(Vec<TaskWindowLaunch>),
     /// 本进程刚拉起了 agent（后台服务冷启动）：首个快照要等 agent 装配完成。
     ServiceStarting,
     Fatal(RpcErrorData),
@@ -1322,7 +1321,7 @@ async fn run_connected(
                         continue;
                     }
                     preference_writes.overlay_frame(&mut frame);
-                    let reload = reload_totals(&frame.event);
+                    let reload = frame.event.table_reload_totals();
                     let Ok(accepted) = forward_event(frame, &mut cursor, events).await else { break; };
                     if accepted
                         && let Some((tasks, queue)) = reload
@@ -1343,13 +1342,18 @@ async fn run_connected(
                             if id == UI_READY_ID && ui_ready_deadline.take().is_some() {
                                 #[derive(serde::Deserialize)]
                                 #[serde(rename_all = "camelCase")]
-                                struct UiReadyReply { task_window_ids: Vec<String> }
-                                let Ok(UiReadyReply { task_window_ids: ids }) =
-                                    serde_json::from_value(success.result)
+                                struct UiReadyReply {
+                                    task_window_ids: Vec<String>,
+                                    task_window_launches: Option<Vec<TaskWindowLaunch>>,
+                                }
+                                let Ok(reply) = serde_json::from_value::<UiReadyReply>(success.result)
                                 else { break; };
                                 owns_capture_launches = true;
-                                if !ids.is_empty()
-                                    && events.send(AgentClientEvent::CaptureLaunches(ids)).await.is_err()
+                                let launches = reply.task_window_launches.unwrap_or_else(|| {
+                                    reply.task_window_ids.into_iter().map(TaskWindowLaunch::Started).collect()
+                                });
+                                if !launches.is_empty()
+                                    && events.send(AgentClientEvent::CaptureLaunches(launches)).await.is_err()
                                 {
                                     break;
                                 }
@@ -1456,10 +1460,14 @@ async fn recover_capture_frame(
     }
     let event = match frame.event {
         ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if ids.len() == 1 => {
-            AgentClientEvent::CaptureLaunches(ids)
+            AgentClientEvent::CaptureLaunches(
+                ids.into_iter().map(TaskWindowLaunch::Started).collect(),
+            )
         }
-        ServiceEvent::Agent(AgentEvent::CaptureTasksResumed(mut ids)) if ids.len() == 1 => {
-            AgentClientEvent::CaptureResumed(ids.pop().expect("single resumed task"))
+        ServiceEvent::Agent(AgentEvent::CaptureTasksResumed(ids)) if ids.len() == 1 => {
+            AgentClientEvent::CaptureLaunches(
+                ids.into_iter().map(TaskWindowLaunch::Resumed).collect(),
+            )
         }
         _ => return true,
     };
@@ -1496,25 +1504,6 @@ async fn send_command(
         })
 }
 
-/// 本事件要求分页重载表时的 `(任务总数, 队列位置总数)`（见 [`ServiceEvent::reloads_tables`]）。
-fn reload_totals(event: &ServiceEvent) -> Option<(Option<u64>, Option<u64>)> {
-    if !event.reloads_tables() {
-        return None;
-    }
-    match event {
-        ServiceEvent::Daemon(DaemonEvent::SnapshotReplaced(header))
-        | ServiceEvent::Agent(AgentEvent::DaemonSnapshotReplaced(header))
-        | ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(header))) => {
-            Some((header.task_total, header.queue_total))
-        }
-        ServiceEvent::Daemon(DaemonEvent::TablesReloading { tasks, queue })
-        | ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TablesReloading { tasks, queue })) => {
-            Some((*tasks, *queue))
-        }
-        _ => None,
-    }
-}
-
 async fn table_load_timeout(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -1533,7 +1522,7 @@ async fn replay(
     let mut frames = frames.into_iter();
     while let Some(mut frame) = frames.next() {
         preference_writes.overlay_frame(&mut frame);
-        let reload = reload_totals(&frame.event);
+        let reload = frame.event.table_reload_totals();
         let accepted = forward_event(frame, cursor, events).await?;
         let Some((tasks, queue)) = reload.filter(|_| accepted) else {
             continue;

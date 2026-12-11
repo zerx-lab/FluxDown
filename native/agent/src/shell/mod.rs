@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use fluxdown_protocol::shortcuts::GlobalShortcutsStatusDto;
 use fluxdown_protocol::{
     AgentEvent, AgentPreferencesDto, AgentSnapshot, DaemonEvent, ServiceEvent, ShellStatusDto,
-    TrayUnavailableReason, method,
+    TaskWindowLaunch, TrayUnavailableReason, method,
 };
 use serde_json::Value;
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -35,6 +35,7 @@ use crate::event_hub::AgentEventHub;
 use crate::game_mode::GameModeService;
 use crate::lifecycle::Lifecycle;
 use crate::power::PowerService;
+pub(crate) use prompt_launch::QueuedLaunch;
 use prompt_launch::UiLaunches;
 use show_window::ShowWindowGuard;
 
@@ -244,13 +245,19 @@ pub(crate) struct LegacyTaskReplay {
 /// ACK, so hand them back to the shell before it can reconnect.
 pub(crate) struct PendingTaskWindows {
     shell: Arc<ShellState>,
-    tasks: VecDeque<String>,
+    tasks: VecDeque<QueuedLaunch>,
     overflowed: bool,
 }
 
 impl PendingTaskWindows {
-    pub(crate) fn remember(&mut self, task_id: &str) {
-        if self.tasks.iter().any(|id| id == task_id) {
+    pub(crate) fn remember(&mut self, sequence: u64, task_id: &str, resumed: bool) {
+        if let Some(index) = self.tasks.iter().position(|entry| {
+            entry.launch.task_id() == task_id
+                && matches!(entry.launch, TaskWindowLaunch::Resumed(_)) == resumed
+        }) && let Some(mut entry) = self.tasks.remove(index)
+        {
+            entry.sequence = sequence;
+            self.tasks.push_back(entry);
             return;
         }
         if self.tasks.len() == prompt_launch::MAX_PENDING_TASKS {
@@ -263,11 +270,28 @@ impl PendingTaskWindows {
                 self.overflowed = true;
             }
         }
-        self.tasks.push_back(task_id.to_owned());
+        self.tasks.push_back(QueuedLaunch {
+            sequence,
+            launch: if resumed {
+                TaskWindowLaunch::Resumed(task_id.to_owned())
+            } else {
+                TaskWindowLaunch::Started(task_id.to_owned())
+            },
+        });
     }
 
     pub(crate) fn discard(&mut self) {
         self.tasks.clear();
+    }
+
+    pub(crate) fn delivered_before(&mut self, sequence: u64) {
+        while self
+            .tasks
+            .front()
+            .is_some_and(|entry| entry.sequence < sequence)
+        {
+            drop(self.tasks.pop_front());
+        }
     }
 }
 
@@ -395,12 +419,13 @@ impl ShellState {
         let mut launches = self.launches();
         let (owner, tasks) = self.claim_task_launches(&mut launches);
         let mut through = None;
-        for task_id in &tasks {
-            through = Some(
-                self.events
-                    .publish(AgentEvent::CaptureTasksStarted(vec![task_id.clone()]))
-                    .sequence,
-            );
+        for entry in &tasks {
+            let ids = vec![entry.launch.task_id().to_owned()];
+            let event = match entry.launch {
+                TaskWindowLaunch::Started(_) => AgentEvent::CaptureTasksStarted(ids),
+                TaskWindowLaunch::Resumed(_) => AgentEvent::CaptureTasksResumed(ids),
+            };
+            through = Some(self.events.publish(event).sequence);
         }
         let replay = through.map(|through| LegacyTaskReplay {
             through,
@@ -414,14 +439,14 @@ impl ShellState {
     }
 
     /// Complete bootstrap and claim pending launches under the same lock used by capture.
-    pub(crate) fn ui_bootstrap_ready(&self) -> (TaskWindowOwner, VecDeque<String>) {
+    pub(crate) fn ui_bootstrap_ready(&self) -> (TaskWindowOwner, VecDeque<QueuedLaunch>) {
         self.claim_task_launches(&mut self.launches())
     }
 
     fn claim_task_launches(
         &self,
         launches: &mut UiLaunches,
-    ) -> (TaskWindowOwner, VecDeque<String>) {
+    ) -> (TaskWindowOwner, VecDeque<QueuedLaunch>) {
         let owner = TaskWindowOwner {
             launches: Some(Arc::clone(&self.launches)),
             since: launches.last_live_sequence,
@@ -537,11 +562,16 @@ impl ShellState {
                 .events
                 .inspect(|snapshot| task_windows_enabled(&snapshot.preferences));
         let queue = enabled && launches.ready_clients == 0;
-        if queue {
-            launches.queue_task(&task_id);
-        } else if !enabled {
+        if !enabled {
             launches.clear_tasks();
         }
+        let queued = queue.then(|| {
+            if resumed {
+                TaskWindowLaunch::Resumed(task_id.clone())
+            } else {
+                TaskWindowLaunch::Started(task_id.clone())
+            }
+        });
         let ids = vec![task_id];
         let event = if resumed {
             AgentEvent::CaptureTasksResumed(ids)
@@ -549,7 +579,12 @@ impl ShellState {
             AgentEvent::CaptureTasksStarted(ids)
         };
         let frame = self.events.publish(event);
-        if enabled && !queue {
+        if let Some(launch) = queued {
+            launches.queue_task(QueuedLaunch {
+                sequence: frame.sequence,
+                launch,
+            });
+        } else if enabled {
             launches.last_live_sequence = Some(frame.sequence);
         }
         drop(launches);
@@ -1027,7 +1062,10 @@ mod tests {
             events.clone(),
         );
         // 首项已经在单飞启动队列里；hello 尚不足以消费它。
-        state.launches().queue_task("before-hello");
+        state.launches().queue_task(QueuedLaunch {
+            sequence: 0,
+            launch: TaskWindowLaunch::Started("before-hello".to_owned()),
+        });
         state.ui_connected().await;
         state.announce_task_window("during-hello".to_owned(), false);
         // 握手后、快照前断线不能消费队列；下一条连接仍能取得全部意图。
@@ -1048,7 +1086,7 @@ mod tests {
         let live = receiver.try_recv().expect("live launch before drain");
         assert_eq!(owner.stop(), Some(live.sequence));
         // The transport is still present during drain, but it no longer owns launches.
-        state.announce_task_window("during-reconnect".to_owned(), false);
+        state.announce_task_window("during-reconnect".to_owned(), true);
         state.ui_disconnected().await;
         state.ui_connected().await;
         let (mut receiver, _) = events.subscribe_and_snapshot();
@@ -1056,7 +1094,7 @@ mod tests {
         let frame = receiver.try_recv().expect("new reconnect intent");
         assert!(matches!(
             &frame.event,
-            ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if *ids == ["during-reconnect"]
+            ServiceEvent::Agent(AgentEvent::CaptureTasksResumed(ids)) if *ids == ["during-reconnect"]
         ));
         assert!(matches!(
             receiver.try_recv(),
@@ -1081,7 +1119,10 @@ mod tests {
             Arc::new(DaemonClient::disconnected()),
             events.clone(),
         );
-        state.launches().queue_task("before-disabled");
+        state.launches().queue_task(QueuedLaunch {
+            sequence: 0,
+            launch: TaskWindowLaunch::Started("before-disabled".to_owned()),
+        });
         state.refresh().await;
         assert!(state.launches().take_tasks().is_empty());
         state.announce_task_window("while-disabled".to_owned(), false);

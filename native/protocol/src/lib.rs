@@ -199,8 +199,8 @@ pub use error::{
 };
 pub use event::{
     AgentEvent, AgentSnapshot, DaemonEvent, DaemonSnapshot, EventFrame, FrameVerdict, ServiceEvent,
-    Snapshot, SnapshotBody, TABLE_INLINE_LIMIT, WEBHOOK_DELIVERY_LIMIT, accepted_runtime_status,
-    apply_agent_event, apply_daemon_event, apply_queue_order, judge_frame,
+    Snapshot, SnapshotBody, TABLE_INLINE_LIMIT, TaskWindowLaunch, WEBHOOK_DELIVERY_LIMIT,
+    accepted_runtime_status, apply_agent_event, apply_daemon_event, apply_queue_order, judge_frame,
     merge_webhook_deliveries, runtime_retained,
 };
 pub use plugin_view::{

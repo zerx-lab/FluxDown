@@ -216,7 +216,7 @@ impl DownloadManager {
         let id = edit.updated.task_id.clone();
         if let Err(error) = self.db.commit_task_edit(&edit, plan.as_ref()).await {
             let mut error = format!("db: {error:#}");
-            if let Some(plan) = &plan
+            if let Some(plan) = plan
                 && let Err(rollback) = plan.rollback(&self.db).await
             {
                 error.push_str(&format!("; {rollback}"));
@@ -880,6 +880,108 @@ mod tests {
         recover(db).await.unwrap();
         assert!(db.get_config(&move_key).await.unwrap().is_none());
         assert_eq!(std::fs::read(target).unwrap(), b"torrent");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn flat_properties_windows_rollback_recovers_tunneled_copy() {
+        use std::{fs::FileTimes, os::windows::fs::FileTimesExt as _, time::SystemTime};
+
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        let source = from.join("extra.bin");
+        let (manager, ownership) = flat_properties_fixture(root.path(), &from).await;
+        let db = &manager.db;
+        for replace_target in [false, true] {
+            let edited = root.path().join(if replace_target {
+                "foreign"
+            } else {
+                "tunneled"
+            });
+            let target = edited.join("extra.bin");
+            let patch = save_dir_patch(db, &edited).await;
+            let outcome = publish_flat_copy(&manager, patch).await;
+            let move_key = outcome.plan.key();
+            drop(outcome);
+            let published = FlatFileStamp::read(&target).unwrap().unwrap();
+            if replace_target {
+                // Keep the published incarnation alive so the new file must
+                // have a different file ID, even though its bytes are identical.
+                std::fs::rename(&target, edited.join("displaced")).unwrap();
+                std::fs::write(&target, b"torrent").unwrap();
+            }
+            let file = std::fs::File::options().write(true).open(&target).unwrap();
+            // Reproduce the timestamp difference deterministically, without
+            // relying on the size or timing of the NTFS tunneling cache.
+            file.set_times(FileTimes::new().set_created(SystemTime::UNIX_EPOCH))
+                .unwrap();
+            drop(file);
+            assert!(!published.same_owner(&FlatFileStamp::read(&target).unwrap().unwrap()));
+
+            task_edit::storage::recover(db).await.unwrap();
+            assert_eq!(std::fs::read(&source).unwrap(), b"torrent");
+            if replace_target {
+                assert_eq!(std::fs::read(&target).unwrap(), b"torrent");
+                assert_eq!(std::fs::read(edited.join("displaced")).unwrap(), b"torrent");
+            } else {
+                assert!(!target.exists());
+                let retry = save_dir_patch(db, &edited).await;
+                let retry = publish_flat_copy(&manager, retry).await;
+                drop(retry);
+                task_edit::storage::recover(db).await.unwrap();
+                assert!(!target.exists());
+            }
+            assert!(db.get_config(&move_key).await.unwrap().is_none());
+            assert_eq!(
+                db.get_config(OWNERSHIP_KEY).await.unwrap().as_deref(),
+                Some(ownership.as_str())
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn flat_properties_windows_failed_publication_arm_leaves_public_name_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        let edited = root.path().join("edited");
+        let target = edited.join("extra.bin");
+        let (manager, _) = flat_properties_fixture(root.path(), &from).await;
+        let db = &manager.db;
+        sqlx::query(
+            "CREATE TRIGGER reject_publication_arm BEFORE UPDATE OF value ON config \
+             WHEN NEW.key = 'task_edit_move_flat-properties' \
+             AND json_type(OLD.value, '$.flat.files') = 'object' \
+             BEGIN SELECT RAISE(ABORT, 'injected Windows publication arm failure'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let patch = save_dir_patch(db, &edited).await;
+        let outcome = publish_flat(&manager, patch, true, sync_dir).await;
+        assert!(
+            outcome
+                .result
+                .as_ref()
+                .unwrap_err()
+                .contains("injected Windows publication arm failure")
+        );
+        let move_key = outcome.plan.key();
+        drop(outcome);
+        assert!(!target.exists());
+        // Simulate another process filling the public name before replay.
+        std::fs::write(&target, b"foreign").unwrap();
+        task_edit::storage::recover(db).await.unwrap();
+        assert_eq!(std::fs::read(from.join("extra.bin")).unwrap(), b"torrent");
+        assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
+        assert_eq!(
+            std::fs::read_dir(&edited)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>(),
+            [target]
+        );
+        assert!(db.get_config(&move_key).await.unwrap().is_none());
     }
 
     #[cfg(windows)]

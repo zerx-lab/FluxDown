@@ -358,7 +358,14 @@ async fn capture_launches_are_claimed_after_paging_and_survive_the_following_clo
     reply(
         &mut peer,
         &ready,
-        json!({"ok": true, "taskWindowIds": ["t0001"]}),
+        json!({
+            "ok": true,
+            "taskWindowIds": ["t0001", "t0000"],
+            "taskWindowLaunches": [
+                {"kind": "started", "taskId": "t0001"},
+                {"kind": "resumed", "taskId": "t0000"},
+            ],
+        }),
     )
     .await;
     peer.close(Some(CloseFrame {
@@ -375,7 +382,13 @@ async fn capture_launches_are_claimed_after_paging_and_survive_the_following_clo
     let event = tokio::time::timeout(TIMEOUT, client.events.recv())
         .await
         .expect("launch in time");
-    assert!(matches!(event, Some(AgentClientEvent::CaptureLaunches(ids)) if ids == ["t0001"]));
+    assert!(
+        matches!(event, Some(AgentClientEvent::CaptureLaunches(launches))
+        if matches!(launches.as_slice(), [
+            fluxdown_protocol::TaskWindowLaunch::Started(started),
+            fluxdown_protocol::TaskWindowLaunch::Resumed(resumed),
+        ] if started == "t0001" && resumed == "t0000"))
+    );
     let result = tokio::time::timeout(TIMEOUT, client.task)
         .await
         .expect("connection ends")
@@ -462,11 +475,13 @@ async fn capability_refresh_preserves_live_launches_buffered_during_reload() {
         .expect("capabilities changed");
         assert!(matches!(
             tokio::time::timeout(TIMEOUT, client.events.recv()).await.expect("created launch"),
-            Some(AgentClientEvent::CaptureLaunches(ids)) if ids == ["created"],
+            Some(AgentClientEvent::CaptureLaunches(launches))
+                if matches!(launches.as_slice(), [fluxdown_protocol::TaskWindowLaunch::Started(id)] if id == "created"),
         ));
         assert!(matches!(
             tokio::time::timeout(TIMEOUT, client.events.recv()).await.expect("resumed launch"),
-            Some(AgentClientEvent::CaptureResumed(id)) if id == "resumed",
+            Some(AgentClientEvent::CaptureLaunches(launches))
+                if matches!(launches.as_slice(), [fluxdown_protocol::TaskWindowLaunch::Resumed(id)] if id == "resumed"),
         ));
         assert!(
             tokio::time::timeout(TIMEOUT, client.task)

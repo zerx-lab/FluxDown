@@ -570,6 +570,23 @@ pub enum AgentEvent {
     SessionRevoked(crate::ErrorReason),
 }
 
+/// A queued desktop task-window intent returned by the UI readiness handshake.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "taskId", rename_all = "camelCase")]
+pub enum TaskWindowLaunch {
+    Started(String),
+    Resumed(String),
+}
+
+impl TaskWindowLaunch {
+    #[must_use]
+    pub fn task_id(&self) -> &str {
+        match self {
+            Self::Started(id) | Self::Resumed(id) => id,
+        }
+    }
+}
+
 /// `service.event` notification 的事件主体。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -656,10 +673,25 @@ impl ServiceEvent {
     /// 本事件是否要求接收方分页重载表。
     #[must_use]
     pub fn reloads_tables(&self) -> bool {
-        match self {
-            Self::Daemon(event) => event.reloads_tables(),
-            Self::Agent(event) => event.reloads_tables(),
-        }
+        self.table_reload_totals().is_some()
+    }
+
+    /// Task and queue totals for the next paging round, if this event starts one.
+    #[must_use]
+    pub fn table_reload_totals(&self) -> Option<(Option<u64>, Option<u64>)> {
+        let (tasks, queue) = match self {
+            Self::Daemon(DaemonEvent::SnapshotReplaced(snapshot))
+            | Self::Agent(AgentEvent::DaemonSnapshotReplaced(snapshot))
+            | Self::Agent(AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(snapshot))) => {
+                (snapshot.task_total, snapshot.queue_total)
+            }
+            Self::Daemon(DaemonEvent::TablesReloading { tasks, queue })
+            | Self::Agent(AgentEvent::Daemon(DaemonEvent::TablesReloading { tasks, queue })) => {
+                (*tasks, *queue)
+            }
+            _ => return None,
+        };
+        (tasks.is_some() || queue.is_some()).then_some((tasks, queue))
     }
 }
 

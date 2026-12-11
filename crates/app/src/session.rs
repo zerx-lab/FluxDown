@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, DaemonEvent, EventFrame, FrameVerdict, RpcErrorData, ServiceEvent,
-    Snapshot, SnapshotBody, accepted_runtime_status, apply_agent_event, judge_frame,
+    Snapshot, SnapshotBody, TaskWindowLaunch, accepted_runtime_status, apply_agent_event,
+    judge_frame,
 };
 use gpui::{App, Context, Entity, EventEmitter};
 
@@ -189,17 +190,19 @@ impl AgentSession {
                     }
                 }
                 AgentClientEvent::Capabilities(capabilities) => self.capabilities = capabilities,
-                AgentClientEvent::CaptureLaunches(ids) => {
+                AgentClientEvent::CaptureLaunches(launches) => {
                     // Let preceding snapshot and replay signals populate the window tracker first.
                     App::defer(cx, move |cx| {
-                        for id in ids {
-                            crate::progress_windows::user_started_on_launch(id, cx);
+                        for launch in launches {
+                            match launch {
+                                TaskWindowLaunch::Started(id) => {
+                                    crate::progress_windows::user_started_on_launch(id, cx);
+                                }
+                                TaskWindowLaunch::Resumed(id) => {
+                                    crate::progress_windows::external_resumed(id, cx);
+                                }
+                            }
                         }
-                    });
-                }
-                AgentClientEvent::CaptureResumed(id) => {
-                    App::defer(cx, move |cx| {
-                        crate::progress_windows::external_resumed(id, cx)
                     });
                 }
                 AgentClientEvent::Stale => self.go_stale(cx),

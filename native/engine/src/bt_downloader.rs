@@ -4113,6 +4113,9 @@ struct FlatPrivatePublication {
     token: [u8; 16],
     /// A staged file to restore, rather than a scratch copy to discard.
     source: Option<String>,
+    /// Original staged identity, saved before the private rename on NTFS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staged: Option<FlatFileStamp>,
     ready: Option<FlatFileStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<String>,
@@ -4971,6 +4974,49 @@ impl FlatCompletionPaths {
         let mut confirmed = Vec::new();
         for (name, pending) in &self.private_publications {
             pending.verify_storage(save_dir, stage_dir)?;
+            if let Some(source) = &pending.source
+                && (pending.staged.is_some()
+                    || crate::bt_durability::require_local_ntfs(stage_dir).is_ok())
+            {
+                if !crate::naming::is_safe_filename_component(source)
+                    || !crate::naming::is_safe_filename_component(name)
+                {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                let original = stage_dir.join(source);
+                let public = save_dir.join(name);
+                let private = pending.path(save_dir, stage_dir);
+                if let Some(ready) = &pending.ready {
+                    if flat_path_missing(&original)?
+                        && let Some(stamp) =
+                            reassert_windows_flat_binding(&public, &private, |path, observed| {
+                                ready.matches_ntfs_publication(
+                                    path,
+                                    observed,
+                                    pending.digest.as_deref(),
+                                )
+                            })?
+                    {
+                        pending.verify_storage(save_dir, stage_dir)?;
+                        confirmed.push((name.clone(), Some(stamp)));
+                        continue;
+                    }
+                    if let Some(dst) = FlatFileStamp::read(&public)?
+                        && ready.matches_ntfs_publication(
+                            &public,
+                            &dst,
+                            pending.digest.as_deref(),
+                        )?
+                    {
+                        // The final name looks owned, but another staged
+                        // binding prevented safe replay.
+                        return Err(flat_publication_waiting());
+                    }
+                }
+                cleanup_private_publication(pending, save_dir, stage_dir)?;
+                confirmed.push((name.clone(), None));
+                continue;
+            }
             let Some(ready) = &pending.ready else {
                 continue;
             };
@@ -4988,14 +5034,15 @@ impl FlatCompletionPaths {
                 })?
             {
                 pending.verify_storage(save_dir, stage_dir)?;
-                confirmed.push((name.clone(), stamp));
+                confirmed.push((name.clone(), Some(stamp)));
             }
         }
         for (name, stamp) in confirmed {
-            // Both the final binding and removal of the private name have
-            // been reasserted before recording ownership and forgetting it.
+            // The final binding or the original staged binding is durable.
             self.private_publications.remove(&name);
-            self.published_files.insert(name, stamp);
+            if let Some(stamp) = stamp {
+                self.published_files.insert(name, stamp);
+            }
         }
         Ok(())
     }
@@ -5608,6 +5655,7 @@ impl FlatCompletionPaths {
         let private = FlatPrivatePublication {
             token: *uuid::Uuid::new_v4().as_bytes(),
             source: None,
+            staged: None,
             ready: None,
             digest: None,
             storage: None,
@@ -6109,6 +6157,34 @@ fn cleanup_private_publication(
         if !crate::naming::is_safe_filename_component(source) {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
+        #[cfg(windows)]
+        if pending.staged.is_some() || crate::bt_durability::require_local_ntfs(stage_dir).is_ok() {
+            crate::bt_durability::require_local_ntfs(stage_dir)?;
+            let restored = stage_dir.join(source);
+            let stamp = pending
+                .staged
+                .as_ref()
+                .or(pending.ready.as_ref())
+                .ok_or_else(flat_publication_waiting)?;
+            let verify = |path: &Path, observed: &FlatFileStamp| {
+                stamp.matches_ntfs_publication(path, observed, pending.digest.as_deref())
+            };
+            if !flat_path_missing(&path)? {
+                // A parked staged file must be ours, and restoring it must
+                // never overwrite a file that appeared at the original name.
+                reassert_windows_flat_binding(&restored, &path, verify)?
+                    .ok_or_else(flat_publication_waiting)?;
+            } else {
+                let observed =
+                    FlatFileStamp::read(&restored)?.ok_or_else(flat_publication_waiting)?;
+                if !verify(&restored, &observed)? || !flat_path_missing(&path)? {
+                    return Err(flat_publication_waiting());
+                }
+                // No rename is needed: either parking never ran, or a
+                // write-through restore already put the file back.
+            }
+            return pending.verify_storage(save_dir, stage_dir);
+        }
         if !flat_path_missing(&path)? {
             let restored = stage_dir.join(source);
             if flat_path_missing(&restored)? {
@@ -6202,11 +6278,31 @@ fn prepare_private_publication(
     } else {
         FlatPublicationStorage::register(save_dir, stage_dir, source.is_some())?
     };
+    #[cfg(windows)]
+    let (staged, digest) =
+        if source.is_some() && crate::bt_durability::require_local_ntfs(stage_dir).is_ok() {
+            let stamp = FlatFileStamp::read(&item.src)?.ok_or_else(flat_publication_waiting)?;
+            if stamp.len != item.expected_len
+                || journal
+                    .publishing
+                    .get(name)
+                    .is_some_and(|claim| !claim.same_file(&stamp))
+            {
+                return Err(flat_publication_waiting());
+            }
+            let digest = flat_move_digest(&item.src, &stamp)?;
+            (Some(stamp), Some(digest))
+        } else {
+            (None, None)
+        };
+    #[cfg(not(windows))]
+    let (staged, digest) = (None, None);
     let pending = FlatPrivatePublication {
         token: *uuid::Uuid::new_v4().as_bytes(),
         source,
+        staged,
         ready: None,
-        digest: None,
+        digest,
         storage: Some(storage),
     };
     let path = pending.path(save_dir, stage_dir);
@@ -6253,16 +6349,37 @@ fn finish_private_publication(
             "staged file length changed during publication",
         ));
     }
-    let digest = flat_move_digest(path, &stamp)?;
+    let digest = if let Some(staged) = journal
+        .private_publications
+        .get(name)
+        .and_then(|pending| pending.staged.as_ref().zip(pending.digest.as_deref()))
+    {
+        #[cfg(windows)]
+        if !staged
+            .0
+            .matches_ntfs_publication(path, &stamp, Some(staged.1))?
+        {
+            return Err(flat_publication_waiting());
+        }
+        #[cfg(not(windows))]
+        if !staged.0.same_file(&stamp) {
+            return Err(flat_publication_waiting());
+        }
+        None
+    } else {
+        Some(flat_move_digest(path, &stamp)?)
+    };
     let pending = journal
         .private_publications
         .get_mut(name)
         .ok_or(std::io::ErrorKind::InvalidData)?;
-    // Both Windows private names were installed by a write-through rename.
+    // On Windows the private name was installed by a write-through rename.
     #[cfg(not(windows))]
     sync_flat_move_dir(flat_path_parent(path)?)?;
     pending.ready = Some(stamp);
-    pending.digest = Some(digest);
+    if digest.is_some() {
+        pending.digest = digest;
+    }
     save(journal)?;
     let (save_dir, stage_dir) = item.flat_dirs()?;
     let pending = journal
@@ -6347,7 +6464,24 @@ fn publish_flat_completion_item(
             .to_string_lossy();
         let private =
             prepare_private_publication(item, journal, &name, Some(source.into_owned()), save)?;
-        match publish_flat_path(&item.src, &private, false) {
+        #[cfg(windows)]
+        let park = || {
+            let pending = &journal.private_publications[name.as_ref()];
+            if let Some(staged) = &pending.staged {
+                let file = crate::bt_durability::open_rename_file(&item.src)?;
+                if !staged.same_file(&FlatFileStamp::from_file(&file)?) {
+                    return Err(flat_publication_waiting());
+                }
+                let (save_dir, stage_dir) = item.flat_dirs()?;
+                pending.verify_storage(save_dir, stage_dir)?;
+                crate::bt_durability::rename_open_file(&file, &private, false)
+            } else {
+                publish_flat_path(&item.src, &private, false)
+            }
+        };
+        #[cfg(not(windows))]
+        let park = || publish_flat_path(&item.src, &private, false);
+        match park() {
             Ok(()) => {
                 match finish_private_publication(item, journal, &name, &private, replace, save) {
                     Ok(()) => return Ok(CompletionMoveOutcome::Moved),
@@ -6373,7 +6507,14 @@ fn publish_flat_completion_item(
                     }
                 }
             }
-            Err(error) => error,
+            Err(error) => {
+                let pending = &journal.private_publications[name.as_ref()];
+                if pending.staged.is_some() {
+                    let (save_dir, stage_dir) = item.flat_dirs()?;
+                    cleanup_private_publication(pending, save_dir, stage_dir)?;
+                }
+                error
+            }
         }
     } else {
         let (save_dir, stage_dir) = item.flat_dirs()?;
@@ -12833,10 +12974,11 @@ mod tests {
                     .unwrap();
                 ready.created = foreign.created;
                 ready.modified = foreign.modified;
-                unowned
-                    .replay_windows_publications(save_dir, &stage_dir)
-                    .unwrap();
-                assert!(!unowned.reconcile(save_dir, &stage_dir).unwrap());
+                assert!(
+                    unowned
+                        .replay_windows_publications(save_dir, &stage_dir)
+                        .is_err()
+                );
                 assert!(
                     foreign.same_file(&super::FlatFileStamp::read(&item.dst).unwrap().unwrap())
                 );
@@ -12893,6 +13035,86 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn flat_completion_windows_recovers_staged_intent_without_volume_flush() {
+        for (parked, ambiguous) in [(false, false), (true, false), (false, true), (true, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let save_dir = root.path();
+            let task_id = "windows-staged-intent";
+            let stage_dir = super::bt_stage_dir(save_dir.to_str().unwrap(), task_id);
+            std::fs::create_dir(&stage_dir).unwrap();
+            crate::bt_durability::require_local_ntfs(&stage_dir).unwrap();
+            let item = super::CompletionMove {
+                src: stage_dir.join("file.bin"),
+                dst: save_dir.join("file.bin"),
+                expected_len: 7,
+            };
+            std::fs::write(&item.src, b"payload").unwrap();
+            std::fs::write(&item.dst, b"foreign final file").unwrap();
+            let mut journal: super::FlatCompletionPaths =
+                serde_json::from_str(r#"{"info_hash":"fixture","names":{}}"#).unwrap();
+            let saved = std::cell::RefCell::new(Vec::new());
+            let private = super::prepare_private_publication(
+                &item,
+                &mut journal,
+                "file.bin",
+                Some("file.bin".into()),
+                &|journal| {
+                    *saved.borrow_mut() = serde_json::to_vec(journal).unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            if parked {
+                super::publish_flat_path(&item.src, &private, false).unwrap();
+            }
+            if ambiguous {
+                if parked {
+                    std::fs::write(&item.src, b"foreign staged file").unwrap();
+                } else {
+                    // Keep the original alive to prevent its ID being reused.
+                    std::fs::rename(&item.src, stage_dir.join("retained.bin")).unwrap();
+                    std::fs::write(&item.src, b"payload").unwrap();
+                }
+            }
+            let db = super::Db::connect("sqlite::memory:").await.unwrap();
+            let journal: super::FlatCompletionPaths =
+                serde_json::from_slice(&saved.into_inner()).unwrap();
+            journal.save(&db, task_id).await.unwrap();
+            let key = super::FlatCompletionPaths::config_key(task_id);
+            let before = db.get_config(&key).await.unwrap();
+            let result =
+                super::recover_flat_completion(&db, task_id, save_dir.to_str().unwrap()).await;
+            assert_eq!(std::fs::read(&item.dst).unwrap(), b"foreign final file");
+            if ambiguous {
+                assert!(result.is_err());
+                assert_eq!(db.get_config(&key).await.unwrap(), before);
+                if parked {
+                    assert_eq!(std::fs::read(&item.src).unwrap(), b"foreign staged file");
+                    assert_eq!(std::fs::read(&private).unwrap(), b"payload");
+                } else {
+                    assert_eq!(std::fs::read(&item.src).unwrap(), b"payload");
+                    assert_eq!(
+                        std::fs::read(stage_dir.join("retained.bin")).unwrap(),
+                        b"payload"
+                    );
+                    assert!(!private.exists());
+                }
+            } else {
+                result.unwrap();
+                let journal = super::FlatCompletionPaths::load(&db, task_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(journal.private_publications.is_empty());
+                assert!(!journal.owns_move_source("file.bin", &item.dst));
+                assert_eq!(std::fs::read(&item.src).unwrap(), b"payload");
+                assert!(!private.exists());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn flat_publication_waits_for_original_save_storage() {
         let root = tempfile::tempdir().unwrap();
@@ -12909,6 +13131,7 @@ mod tests {
         let copied = item("copied.bin");
         let mut journal: super::FlatCompletionPaths =
             serde_json::from_str(r#"{"info_hash":"fixture","names":{}}"#).unwrap();
+        std::fs::write(&staged.src, b"").unwrap();
         let parked = super::prepare_private_publication(
             &staged,
             &mut journal,
@@ -12917,7 +13140,6 @@ mod tests {
             &|_| Ok(()),
         )
         .unwrap();
-        std::fs::write(&staged.src, b"").unwrap();
         std::fs::rename(&staged.src, &parked).unwrap();
         assert!(super::stage_dir_has_real_data(&stage_dir));
         let scratch =
@@ -13169,6 +13391,7 @@ mod tests {
         let mut publication = super::FlatPrivatePublication {
             token: *uuid::Uuid::new_v4().as_bytes(),
             source: None,
+            staged: None,
             ready: None,
             digest: None,
             storage: None,
@@ -13276,6 +13499,7 @@ mod tests {
                 private: Some(super::FlatPrivatePublication {
                     token: *uuid::Uuid::new_v4().as_bytes(),
                     source: None,
+                    staged: None,
                     ready: None,
                     digest: None,
                     storage: None,
@@ -13523,6 +13747,7 @@ mod tests {
             let mut private = super::FlatPrivatePublication {
                 token: *uuid::Uuid::new_v4().as_bytes(),
                 source: None,
+                staged: None,
                 ready: None,
                 digest: None,
                 storage: None,
@@ -13747,6 +13972,7 @@ mod tests {
         let copy = super::FlatPrivatePublication {
             token: *uuid::Uuid::new_v4().as_bytes(),
             source: None,
+            staged: None,
             ready: None,
             digest: None,
             storage: None,

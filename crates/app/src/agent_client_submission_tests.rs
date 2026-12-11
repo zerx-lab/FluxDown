@@ -483,7 +483,8 @@ async fn torrent_import_admitted_before_page_refresh_receives_its_reply() {
                         Some(super::AgentClientEvent::Event(_))
                     ));
                     assert!(matches!(event_rx.recv().await,
-                        Some(super::AgentClientEvent::CaptureLaunches(ids)) if ids == ["launch"]
+                        Some(super::AgentClientEvent::CaptureLaunches(launches))
+                            if matches!(launches.as_slice(), [fluxdown_protocol::TaskWindowLaunch::Started(id)] if id == "launch")
                     ));
 
                     let (ack, unsent_response) = oneshot::channel();

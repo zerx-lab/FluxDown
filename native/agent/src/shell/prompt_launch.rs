@@ -17,6 +17,14 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use fluxdown_protocol::TaskWindowLaunch;
+
+#[derive(Debug)]
+pub(crate) struct QueuedLaunch {
+    pub(crate) sequence: u64,
+    pub(crate) launch: TaskWindowLaunch,
+}
+
 /// 拉起后 / 最后一个 UI 断开后不为确认拉起界面的静默期。
 pub(super) const HOLD: Duration = Duration::from_secs(1);
 /// 待确认交互不变时为确认拉起界面的次数上限。
@@ -35,7 +43,7 @@ pub(super) struct UiLaunches {
     pub(super) ready_clients: usize,
     pub(super) last_live_sequence: Option<u64>,
     task_attempts: u32,
-    pending_tasks: VecDeque<String>,
+    pending_tasks: VecDeque<QueuedLaunch>,
     dropped_tasks: usize,
 }
 
@@ -54,7 +62,7 @@ impl UiLaunches {
     }
 
     /// 记录尚无就绪 UI 接收的单任务意图；下载请求已逐个建成独立 ID。
-    pub(super) fn queue_task(&mut self, task_id: &str) {
+    pub(super) fn queue_task(&mut self, launch: QueuedLaunch) {
         if self.pending_tasks.is_empty() {
             self.task_attempts = 0;
         }
@@ -68,7 +76,7 @@ impl UiLaunches {
                 );
             }
         }
-        self.pending_tasks.push_back(task_id.to_owned());
+        self.pending_tasks.push_back(launch);
     }
 
     /// 确认与下载提示共享运行中进程与重连静默期，但分别限制失败尝试次数。
@@ -84,27 +92,27 @@ impl UiLaunches {
         if !self.task_due(now) {
             return None;
         }
-        let task_id = self.pending_tasks.front()?.clone();
+        let task_id = self.pending_tasks.front()?.launch.task_id().to_owned();
         self.task_attempts = self.task_attempts.saturating_add(1);
         self.begin(now);
         Some(task_id)
     }
 
-    pub(super) fn take_tasks(&mut self) -> VecDeque<String> {
+    pub(super) fn take_tasks(&mut self) -> VecDeque<QueuedLaunch> {
         self.report_dropped_tasks();
         self.task_attempts = 0;
         std::mem::take(&mut self.pending_tasks)
     }
 
     /// Restore an interrupted replay ahead of any captures that arrived during the write.
-    pub(super) fn restore_tasks(&mut self, mut tasks: VecDeque<String>) {
+    pub(super) fn restore_tasks(&mut self, mut tasks: VecDeque<QueuedLaunch>) {
         // An unacknowledged legacy event may have been both buffered by the
         // writer and queued at capture time. Keep the older intent only once.
         if !self.pending_tasks.is_empty() {
-            let restored: std::collections::HashSet<&str> =
-                tasks.iter().map(String::as_str).collect();
+            let restored: std::collections::HashSet<_> =
+                tasks.iter().map(|entry| &entry.launch).collect();
             self.pending_tasks
-                .retain(|task_id| !restored.contains(task_id.as_str()));
+                .retain(|entry| !restored.contains(&entry.launch));
         }
         tasks.append(&mut self.pending_tasks);
         let overflow = tasks.len().saturating_sub(MAX_PENDING_TASKS);
@@ -157,6 +165,13 @@ impl UiLaunches {
 
 #[cfg(test)]
 mod tests {
+    fn started(task_id: &str) -> QueuedLaunch {
+        QueuedLaunch {
+            sequence: 0,
+            launch: TaskWindowLaunch::Started(task_id.to_owned()),
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -176,7 +191,7 @@ mod tests {
     fn task_launch_counts_as_running_without_spending_prompt_attempts() {
         let start = Instant::now();
         let mut launches = UiLaunches::default();
-        launches.queue_task("task-1");
+        launches.queue_task(started("task-1"));
         assert_eq!(launches.begin_task(start).as_deref(), Some("task-1"));
         assert!(!launches.prompt_due(start + HOLD));
         launches.finished();
@@ -235,7 +250,7 @@ mod tests {
         let mut launches = UiLaunches::default();
         let mut spawned = 0;
         for index in 0..1000 {
-            launches.queue_task(&format!("task-{index}"));
+            launches.queue_task(started(&format!("task-{index}")));
             if launches.begin_task(start).is_some() {
                 spawned += 1;
             }
@@ -244,8 +259,14 @@ mod tests {
         assert!(!launches.task_due(start + HOLD * 30));
         let tasks = launches.take_tasks();
         assert_eq!(tasks.len(), 1000);
-        assert_eq!(tasks.front().map(String::as_str), Some("task-0"));
-        assert_eq!(tasks.back().map(String::as_str), Some("task-999"));
+        assert_eq!(
+            tasks.front().map(|entry| entry.launch.task_id()),
+            Some("task-0")
+        );
+        assert_eq!(
+            tasks.back().map(|entry| entry.launch.task_id()),
+            Some("task-999")
+        );
         assert!(
             launches.take_tasks().is_empty(),
             "reconnect must not replay old IDs"
@@ -256,17 +277,17 @@ mod tests {
     fn task_intents_survive_exit_hold_and_bounded_retry_failures() {
         let start = Instant::now();
         let mut launches = UiLaunches::default();
-        launches.queue_task("first");
+        launches.queue_task(started("first"));
         for attempt in 0..MAX_PROMPT_ATTEMPTS {
             let now = start + HOLD * attempt;
             assert_eq!(launches.begin_task(now).as_deref(), Some("first"));
             launches.finished();
-            launches.queue_task(&format!("during-attempt-{attempt}"));
+            launches.queue_task(started(&format!("during-attempt-{attempt}")));
             assert!(!launches.task_due(now));
         }
         assert!(!launches.task_due(start + HOLD * 30));
         assert_eq!(launches.take_tasks().len(), 4);
-        launches.queue_task("new-cohort");
+        launches.queue_task(started("new-cohort"));
         launches.ui_left(start + HOLD * 30);
         assert!(!launches.task_due(start + HOLD * 30));
         assert_eq!(
@@ -279,15 +300,18 @@ mod tests {
     fn pending_task_limit_keeps_recent_ids_and_clear_discards_intents() {
         let mut launches = UiLaunches::default();
         for index in 0..MAX_PENDING_TASKS + 5 {
-            launches.queue_task(&format!("task-{index}"));
+            launches.queue_task(started(&format!("task-{index}")));
         }
         assert_eq!(launches.pending_tasks.len(), MAX_PENDING_TASKS);
         assert_eq!(launches.dropped_tasks, 5);
         let tasks = launches.take_tasks();
-        assert_eq!(tasks.front().map(String::as_str), Some("task-5"));
+        assert_eq!(
+            tasks.front().map(|entry| entry.launch.task_id()),
+            Some("task-5")
+        );
         assert_eq!(tasks.len(), MAX_PENDING_TASKS);
         assert_eq!(launches.dropped_tasks, 0);
-        launches.queue_task("disabled");
+        launches.queue_task(started("disabled"));
         launches.clear_tasks();
         assert!(launches.take_tasks().is_empty());
         assert!(!launches.task_due(Instant::now()));

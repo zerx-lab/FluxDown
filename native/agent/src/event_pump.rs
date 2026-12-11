@@ -16,7 +16,10 @@ use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message};
 use fluxdown_protocol::coalesce::FrameQueue;
-use fluxdown_protocol::{AgentEvent, EventFrame, JSONRPC_VERSION, ServiceEvent, method};
+use fluxdown_protocol::{
+    AgentEvent, EventFrame, JSONRPC_VERSION, ServiceEvent, TABLE_SYNC_BACKLOG_LIMIT,
+    TablePageParams, TableSection, method,
+};
 use futures_util::{Sink, SinkExt};
 use serde::Serialize;
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -201,12 +204,25 @@ fn event_text(frame: &EventFrame) -> Result<String, serde_json::Error> {
 
 pub(crate) enum WriterMessage {
     Frame(Message),
+    LegacyHello {
+        frame: Message,
+        pending: PendingTaskWindows,
+    },
     LegacySnapshot {
         frame: Message,
         sequence: u64,
-        pending: PendingTaskWindows,
+        tasks: bool,
+        queue: bool,
+        ready: tokio::sync::oneshot::Sender<()>,
     },
-    // FIFO with responses and close; restore uncertain launches before any refresh reply.
+    LegacyPage {
+        frame: Message,
+        request: TablePageParams,
+        sequence: u64,
+        next: Option<String>,
+    },
+    LegacyPageRejected(Message),
+    // FIFO with responses and close; admitted pages can still complete during drain.
     CapabilityDrain(Option<u64>),
     LegacyReady(Option<LegacyTaskReplay>),
 }
@@ -225,11 +241,137 @@ impl WriteBarrier {
     }
 }
 
+enum PageCursor {
+    Complete,
+    More(Option<String>),
+}
+
+struct PagingRound {
+    sequence: u64,
+    tasks: PageCursor,
+    queue: PageCursor,
+    initial_ready: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl PagingRound {
+    fn new(sequence: u64, tasks: bool, queue: bool) -> Self {
+        let cursor = |required| {
+            if required {
+                PageCursor::More(None)
+            } else {
+                PageCursor::Complete
+            }
+        };
+        Self {
+            sequence,
+            tasks: cursor(tasks),
+            queue: cursor(queue),
+            initial_ready: None,
+        }
+    }
+
+    fn advance(&mut self, request: TablePageParams, sequence: u64, next: Option<String>) -> bool {
+        let cursor = match request.section {
+            TableSection::Tasks => &mut self.tasks,
+            TableSection::Queue => &mut self.queue,
+        };
+        if sequence < self.sequence
+            || !matches!(cursor, PageCursor::More(expected) if *expected == request.cursor)
+            || (next.is_some() && next == request.cursor)
+        {
+            return false;
+        }
+        *cursor = match next {
+            Some(next) => PageCursor::More(Some(next)),
+            None => PageCursor::Complete,
+        };
+        matches!(self.tasks, PageCursor::Complete) && matches!(self.queue, PageCursor::Complete)
+    }
+}
+
 struct LegacyDelivery {
-    snapshot_sequence: u64,
+    snapshot_sequence: Option<u64>,
+    rounds: std::collections::VecDeque<PagingRound>,
+    overflowed: bool,
     ready: bool,
     pending: PendingTaskWindows,
-    uncertain_replay: Option<LegacyTaskReplay>,
+}
+
+impl LegacyDelivery {
+    fn snapshot(
+        &mut self,
+        sequence: u64,
+        tasks: bool,
+        queue: bool,
+        ready: tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.snapshot_sequence = Some(sequence);
+        self.rounds
+            .retain(|round| round.sequence > sequence && round.initial_ready.is_none());
+        self.pending.delivered_before(sequence.saturating_add(1));
+        if tasks || queue {
+            let mut round = PagingRound::new(sequence, tasks, queue);
+            round.initial_ready = Some(ready);
+            self.rounds.push_front(round);
+        } else {
+            let _sent = ready.send(());
+        }
+    }
+
+    fn page(&mut self, request: TablePageParams, sequence: u64, next: Option<String>) {
+        if self
+            .rounds
+            .front_mut()
+            .is_some_and(|round| round.advance(request, sequence, next))
+        {
+            if !self.overflowed {
+                if let Some(next) = self.rounds.get(1) {
+                    // A page completes only the frames before the next buffered reload.
+                    self.pending.delivered_before(next.sequence);
+                } else {
+                    self.pending.discard();
+                }
+            }
+            if let Some(ready) = self
+                .rounds
+                .pop_front()
+                .and_then(|round| round.initial_ready)
+            {
+                let _sent = ready.send(());
+            }
+        }
+    }
+
+    fn observe(&mut self, frame: &EventFrame) {
+        if self
+            .snapshot_sequence
+            .is_some_and(|sequence| frame.sequence <= sequence)
+        {
+            return;
+        }
+        if let Some((tasks, queue)) = frame.event.table_reload_totals() {
+            if self.rounds.len() < TABLE_SYNC_BACKLOG_LIMIT && !self.overflowed {
+                self.rounds.push_back(PagingRound::new(
+                    frame.sequence,
+                    tasks.is_some(),
+                    queue.is_some(),
+                ));
+            } else {
+                // A legacy client bounds its own buffered frames. If we cannot
+                // follow its paging chain, keep launches recoverable on resync.
+                self.overflowed = true;
+            }
+        } else if self.snapshot_sequence.is_some() && (!self.rounds.is_empty() || self.overflowed) {
+            let (ids, resumed) = match &frame.event {
+                ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) => (ids, false),
+                ServiceEvent::Agent(AgentEvent::CaptureTasksResumed(ids)) => (ids, true),
+                _ => return,
+            };
+            if let [id] = ids.as_slice() {
+                self.pending.remember(frame.sequence, id, resumed);
+            }
+        }
+    }
 }
 
 impl Drop for LegacyDelivery {
@@ -252,26 +394,14 @@ pub(crate) async fn run_writer(
     let mut written = 0;
     let mut barrier: Option<WriteBarrier> = None;
     let mut legacy: Option<LegacyDelivery> = None;
-    let mut last_reload = 0;
     loop {
         if barrier
             .as_ref()
             .is_some_and(|barrier| written >= barrier.through())
         {
             match barrier.take() {
-                Some(WriteBarrier::CapabilityDrain(_)) => drop(legacy.take()),
-                Some(WriteBarrier::LegacyReplay(replay)) => {
-                    if let Some(legacy) = legacy.as_mut()
-                        && last_reload > legacy.snapshot_sequence
-                    {
-                        // A reload ahead of replay may put the client back into paging.
-                        // Without a consumption ACK, a successful write doesn't spend it.
-                        legacy.uncertain_replay = Some(replay);
-                    } else {
-                        replay.written();
-                    }
-                }
-                None => {}
+                Some(WriteBarrier::LegacyReplay(replay)) => replay.written(),
+                Some(WriteBarrier::CapabilityDrain(_)) | None => {}
             }
         }
         tokio::select! {
@@ -279,13 +409,37 @@ pub(crate) async fn run_writer(
             message = outbox.recv(), if barrier.is_none() => {
                 let message = match message {
                     Some(WriterMessage::Frame(message)) => message,
-                    Some(WriterMessage::LegacySnapshot { frame, sequence, pending }) => {
+                    Some(WriterMessage::LegacyHello { frame, pending }) => {
                         legacy = Some(LegacyDelivery {
-                            snapshot_sequence: sequence,
+                            snapshot_sequence: None,
+                            rounds: std::collections::VecDeque::new(),
+                            overflowed: false,
                             ready: false,
                             pending,
-                            uncertain_replay: None,
                         });
+                        frame
+                    }
+                    Some(WriterMessage::LegacySnapshot { frame, sequence, tasks, queue, ready }) => {
+                        if sink.send(frame).await.is_err() {
+                            return;
+                        }
+                        if let Some(legacy) = legacy.as_mut() {
+                            legacy.snapshot(sequence, tasks, queue, ready);
+                        }
+                        continue;
+                    }
+                    Some(WriterMessage::LegacyPage { frame, request, sequence, next }) => {
+                        if sink.send(frame).await.is_err() {
+                            return;
+                        }
+                        if let Some(legacy) = legacy.as_mut() {
+                            legacy.page(request, sequence, next);
+                        }
+                        continue;
+                    }
+                    Some(WriterMessage::LegacyPageRejected(frame)) => {
+                        // A legacy desktop can reconnect as soon as paging fails.
+                        drop(legacy.take());
                         frame
                     }
                     Some(WriterMessage::CapabilityDrain(through)) => {
@@ -312,16 +466,8 @@ pub(crate) async fn run_writer(
             }
             event = events.next() => match event {
                 Ok(frame) => {
-                    if frame.event.reloads_tables() {
-                        last_reload = frame.sequence;
-                    } else if let Some(legacy) = legacy.as_mut()
-                        && last_reload > legacy.snapshot_sequence
-                        && let ServiceEvent::Agent(
-                            AgentEvent::CaptureTasksStarted(ids) | AgentEvent::CaptureTasksResumed(ids)
-                        ) = &frame.event
-                        && let [task_id] = ids.as_slice()
-                    {
-                        legacy.pending.remember(task_id);
+                    if let Some(legacy) = legacy.as_mut() {
+                        legacy.observe(&frame);
                     }
                     let text = match event_text(&frame) {
                         Ok(text) => text,
@@ -484,7 +630,12 @@ mod tests {
             let (_next_owner, remaining) = shell.ui_bootstrap_ready();
             if fail_write {
                 assert_eq!(frames.len(), 1);
-                assert!(remaining.iter().map(String::as_str).eq(["first", "second"]));
+                assert!(
+                    remaining
+                        .iter()
+                        .map(|entry| entry.launch.task_id())
+                        .eq(["first", "second"])
+                );
             } else {
                 assert_eq!(frames.len(), 4);
                 for (offset, id) in ["first", "second"].into_iter().enumerate() {
@@ -560,6 +711,93 @@ mod tests {
             ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if ids == ["live"]
         ));
         assert_eq!(rejection.as_str(), "refresh rejection");
+    }
+
+    #[tokio::test]
+    async fn legacy_drain_keeps_only_launches_from_unfinished_pages() {
+        use fluxdown_protocol::TaskWindowLaunch;
+
+        for finish_page in [false, true] {
+            let hub = AgentEventHub::new(AgentSnapshot::default());
+            let shell = ShellState::new(
+                TrayAvailability::Available,
+                Arc::new(DaemonClient::disconnected()),
+                hub.clone(),
+            );
+            let mut pump = EventPump::new();
+            pump.attach(hub.subscribe(), MAX_PENDING_FRAMES);
+            let (owner, _) = shell.ui_bootstrap_ready();
+            hub.apply_daemon_event(DaemonEvent::TablesReloading {
+                tasks: Some(1),
+                queue: None,
+            });
+            shell.announce_task_window("same-task".to_owned(), false);
+            shell.announce_task_window("same-task".to_owned(), true);
+            let through = owner.stop().expect("live launch sequence");
+            let (ready, _ready_reply) = tokio::sync::oneshot::channel();
+            let page = if finish_page {
+                WriterMessage::LegacyPage {
+                    frame: Message::Text("admitted final page".into()),
+                    request: TablePageParams {
+                        section: TableSection::Tasks,
+                        cursor: None,
+                        limit: None,
+                    },
+                    sequence: through,
+                    next: None,
+                }
+            } else {
+                WriterMessage::LegacyPageRejected(Message::Text("page rejected".into()))
+            };
+            let (out, outbox) = mpsc::channel(6);
+            for message in [
+                WriterMessage::LegacyHello {
+                    frame: Message::Text("hello reply".into()),
+                    pending: shell.pending_task_windows(),
+                },
+                WriterMessage::LegacySnapshot {
+                    frame: Message::Text("snapshot reply".into()),
+                    sequence: 0,
+                    tasks: false,
+                    queue: false,
+                    ready,
+                },
+                WriterMessage::LegacyReady(None),
+                WriterMessage::CapabilityDrain(Some(through)),
+                page,
+                WriterMessage::Frame(Message::Close(Some(CloseFrame {
+                    code: 1001,
+                    reason: CLOSE_REASON_CAPABILITIES_CHANGED.into(),
+                }))),
+            ] {
+                assert!(out.try_send(message).is_ok());
+            }
+            let sink = futures_util::sink::unfold((), |(), _: Message| {
+                std::future::ready(Ok::<_, ()>(()))
+            });
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_writer(sink, outbox, pump.reader()),
+            )
+            .await
+            .expect("legacy drain completed");
+            let (_next_owner, remaining) = shell.ui_bootstrap_ready();
+            let remaining: Vec<_> = remaining.into_iter().map(|entry| entry.launch).collect();
+            if finish_page {
+                assert!(
+                    remaining.is_empty(),
+                    "admitted final page completed during drain"
+                );
+            } else {
+                assert_eq!(
+                    remaining,
+                    [
+                        TaskWindowLaunch::Started("same-task".to_owned()),
+                        TaskWindowLaunch::Resumed("same-task".to_owned()),
+                    ]
+                );
+            }
+        }
     }
 
     /// 接收任务不被读端拖住：对端不取帧时积压被合并，之后取出的帧链按 `judge_frame` 无缺口，

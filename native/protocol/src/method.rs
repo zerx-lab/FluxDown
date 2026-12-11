@@ -2,7 +2,8 @@
 
 pub const SYSTEM_HELLO: &str = "system.hello";
 /// Negotiated desktop UIs can acknowledge completed bootstrap with `{ "uiReady": true }`;
-/// the reply then includes `taskWindowIds`. See [`CAPABILITY_CLIENT_UI_READY`].
+/// the reply includes `taskWindowIds` and, for typed starts/resumes, `taskWindowLaunches`.
+/// See [`CAPABILITY_CLIENT_UI_READY`].
 pub const SYSTEM_PING: &str = "system.ping";
 pub const SYSTEM_SNAPSHOT: &str = "system.snapshot";
 /// 分页拉取 `system.snapshot` / 重载事件宣告「待载入」的任务表与队列位置表
