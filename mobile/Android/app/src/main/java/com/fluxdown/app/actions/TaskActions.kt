@@ -283,6 +283,7 @@ class TaskActions(
                 fileName = task.fileName,
                 saveDir = task.saveDir,
                 queueId = task.queueId,
+                freshDownload = true,
             ),
         )
     }

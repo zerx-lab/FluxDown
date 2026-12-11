@@ -626,6 +626,27 @@ async fn checksum_skip_verifies_the_same_name_in_a_custom_destination() {
     assert_eq!(server.requests(), 0);
     assert_eq!(path(&task), existing);
     assert_eq!(task.file_hash, checksum());
+
+    engine
+        .manager
+        .set_file_exists_behavior(FileExistsBehavior::Overwrite);
+    let replacement = Http::start(DIFFERENT).await;
+    let replace_id = add(
+        &mut engine,
+        &replacement,
+        &target,
+        "incoming.bin",
+        String::new(),
+        false,
+    )
+    .await;
+    let output = completed(&mut engine, &mut done, &replace_id).await;
+    assert_ne!(
+        path(&output),
+        existing,
+        "overwrite must not mutate the verified adoption"
+    );
+    assert_eq!(tokio::fs::read(path(&output)).await.unwrap(), DIFFERENT);
     engine.manager.delete_task(&id, true).await.unwrap();
     assert_eq!(tokio::fs::read(existing).await.unwrap(), DATA);
     engine.manager.shutdown().await;

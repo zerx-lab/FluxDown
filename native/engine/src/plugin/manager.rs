@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use std::{fs, io};
 
 use serde::Deserialize;
 use tokio::sync::RwLock;
@@ -18,6 +19,7 @@ use crate::db::Db;
 use crate::download_manager::content_reuse::overlaps_protected_paths;
 use crate::download_manager::content_reuse::paths_overlap;
 use crate::events::{EngineEvent, EventSink};
+use crate::file_hash::{FileIdentity, file_identity};
 use crate::logger::log_info;
 use crate::rss::parser::{ParsedFeed, ParsedItem};
 use crate::subscription::{
@@ -415,7 +417,87 @@ pub(crate) struct CompletionHookOutputs(Arc<CompletionHookState>);
 #[derive(Default)]
 struct CompletionHookState {
     paths: Mutex<Vec<Arc<Path>>>,
+    tools: Mutex<Vec<Arc<ToolWriteArea>>>,
     finished: tokio::sync::Notify,
+}
+
+/// Relative tool arguments and implicit outputs stay under the working
+/// directory. Also account for existing aliases that can write outside it.
+pub(super) struct ToolWriteArea {
+    pub(super) roots: Vec<PathBuf>,
+    aliases: HashSet<FileIdentity>,
+}
+
+impl ToolWriteArea {
+    pub(super) fn observe(work: PathBuf) -> io::Result<Self> {
+        let mut area = Self {
+            roots: vec![work.clone()],
+            aliases: HashSet::new(),
+        };
+        let mut directories = vec![work];
+        let mut visited = HashSet::new();
+        while let Some(dir) = directories.pop() {
+            if !visited.insert(dir.clone()) {
+                continue;
+            }
+            let entries = match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let metadata = entry.metadata()?;
+                let is_symlink = metadata.is_symlink();
+                let metadata = if is_symlink {
+                    match fs::metadata(&path) {
+                        Ok(metadata) => metadata,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    metadata
+                };
+                if metadata.is_dir() {
+                    let root = if is_symlink {
+                        fs::canonicalize(path)?
+                    } else {
+                        path
+                    };
+                    if !root.starts_with(&area.roots[0]) && !area.roots.contains(&root) {
+                        area.roots.push(root.clone());
+                    }
+                    directories.push(root);
+                } else if let Some(identity) = file_identity(&path, &metadata, !is_symlink)? {
+                    area.aliases.insert(identity);
+                }
+            }
+        }
+        Ok(area)
+    }
+
+    pub(super) async fn contains(&self, path: &Path) -> io::Result<bool> {
+        for root in &self.roots {
+            if paths_overlap(root, path).await {
+                return Ok(true);
+            }
+        }
+        if self.aliases.is_empty() {
+            return Ok(false);
+        }
+        let path = path.to_owned();
+        let identity = tokio::task::spawn_blocking(move || {
+            let metadata = fs::metadata(&path)?;
+            file_identity(&path, &metadata, false)
+        })
+        .await?;
+        match identity {
+            Ok(identity) => Ok(identity.is_some_and(|identity| self.aliases.contains(&identity))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 impl CompletionHookOutputs {
@@ -432,6 +514,27 @@ impl CompletionHookOutputs {
         }
     }
 
+    pub(super) fn protect_tool(&self, area: ToolWriteArea) -> ToolWriteLease {
+        let area = Arc::new(area);
+        self.0
+            .tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(area.clone());
+        ToolWriteLease {
+            area,
+            state: self.0.clone(),
+        }
+    }
+
+    fn live_tools(&self) -> Vec<Arc<ToolWriteArea>> {
+        self.0
+            .tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     fn live_paths(&self) -> Vec<Arc<Path>> {
         self.0
             .paths
@@ -446,12 +549,30 @@ impl CompletionHookOutputs {
                 return true;
             }
         }
+        for area in self.live_tools() {
+            if area.contains(path).await.unwrap_or(true) {
+                return true;
+            }
+        }
         false
     }
 
     #[cfg(feature = "bt")]
     pub(crate) async fn overlaps(&self, path: &Path) -> bool {
-        overlaps_protected_paths(self.live_paths(), path).await
+        if overlaps_protected_paths(self.live_paths(), path).await {
+            return true;
+        }
+        for area in self.live_tools() {
+            if area.contains(path).await.unwrap_or(true) {
+                return true;
+            }
+            for root in &area.roots {
+                if paths_overlap(path, root).await {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub(crate) async fn wait_for(&self, path: &Path) {
@@ -477,6 +598,22 @@ impl Drop for CompletionHookOutput {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|path| !Arc::ptr_eq(path, &self.path));
+        self.state.finished.notify_waiters();
+    }
+}
+
+pub(super) struct ToolWriteLease {
+    area: Arc<ToolWriteArea>,
+    state: Arc<CompletionHookState>,
+}
+
+impl Drop for ToolWriteLease {
+    fn drop(&mut self) {
+        self.state
+            .tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|area| !Arc::ptr_eq(area, &self.area));
         self.state.finished.notify_waiters();
     }
 }

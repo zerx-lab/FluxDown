@@ -941,7 +941,7 @@ const MISSING_CLEANUP_BATCH: usize = 500;
 
 /// 文件跟踪：构造 completed 任务的目标磁盘路径。`file_name` 为空或不安全
 /// （未命名 magnet、路径穿越等）时返回 `None`——无法可靠判定存在性，跳过。
-fn task_target_path(save_dir: &str, file_name: &str) -> Option<PathBuf> {
+pub(crate) fn task_target_path(save_dir: &str, file_name: &str) -> Option<PathBuf> {
     if file_name.is_empty() || !is_safe_file_name(file_name) {
         return None;
     }
@@ -2330,11 +2330,16 @@ enum StartPrelude {
     /// The task was cancelled before claiming a download path.
     Cancelled,
     /// 文件名持久化失败：不启动下载器，也不发布完成态。
-    Failed { error: downloader::DownloadError },
+    Failed {
+        error: downloader::DownloadError,
+    },
     /// 继续启动下载器；`Some` 持有 `.fdownloading` 路径的预订。
     Proceed(Option<ReservedTempPath>),
     /// Adopt a same-name final file without downloading the body or taking ownership.
-    SkipExisting { size: i64, checksum: Option<String> },
+    SkipExisting {
+        size: i64,
+    },
+    AdoptedExisting(content_reuse::ReusedOutput),
     /// 需要询问用户：未预订任何临时路径，调用方让出并发槽后等待答复。
     AwaitDecision(crate::selection::FileConflict),
 }
@@ -2512,6 +2517,7 @@ async fn finalize_start_file_name(
     fresh_download: bool,
     allow_reuse: &mut bool,
     active_identity: Option<&ActiveRequestIdentity>,
+    completion: (&mpsc::Sender<TaskDone>, u64),
 ) -> StartPrelude {
     // Step 1: DB 复读；存储故障不能被当成「尚无名字」继续落盘。
     if params.file_name.is_empty() {
@@ -2726,7 +2732,7 @@ async fn finalize_start_file_name(
             ExistsDecision::None
         };
         let mut temp_conflict = false;
-        if let Some(metadata) = &existing {
+        if existing.is_some() {
             let temp_path = save_path.join(format!("{}{}", params.file_name, downloader::TEMP_EXT));
             temp_conflict = existing_temp_conflict(&temp_path, reserved).await;
             if requires_checksum
@@ -2751,39 +2757,24 @@ async fn finalize_start_file_name(
                         if params.cancel_token.is_cancelled() {
                             return StartPrelude::Cancelled;
                         }
-                        let path = candidate.clone();
-                        let current = tokio::task::spawn_blocking(move || {
-                            hashed_file.recheck_metadata(&path)
-                        })
-                        .await;
-                        if params.cancel_token.is_cancelled() {
-                            return StartPrelude::Cancelled;
-                        }
-                        match current {
-                            Ok(Ok(current))
-                                if !temp_conflict
-                                    && current.is_file()
-                                    && current.len() == metadata.len()
-                                    && metadata.modified().is_ok_and(|original| {
-                                        current.modified().is_ok_and(|now| now == original)
-                                    }) =>
+                        if !temp_conflict {
+                            match content_reuse::adopt_verified_existing(
+                                params,
+                                hashed_file,
+                                checksum,
+                                decision,
+                                completion,
+                            )
+                            .await
                             {
-                                return StartPrelude::SkipExisting {
-                                    size: i64::try_from(current.len()).unwrap_or(i64::MAX),
-                                    checksum: Some(checksum),
-                                };
+                                Ok(Some(output)) => return StartPrelude::AdoptedExisting(output),
+                                Ok(None) => {}
+                                Err(error) => {
+                                    return StartPrelude::Failed {
+                                        error: error.into(),
+                                    };
+                                }
                             }
-                            Ok(Ok(_) | Err(crate::file_hash::FileHashError::Stale)) => {}
-                            Ok(Err(error)) => crate::logger::report_warning(
-                                "download-manager",
-                                "recheck existing file after checksum",
-                                &error,
-                            ),
-                            Err(error) => crate::logger::report_warning(
-                                "download-manager",
-                                "join existing file identity check",
-                                &error,
-                            ),
                         }
                     }
                     Err(downloader::DownloadError::Cancelled) => return StartPrelude::Cancelled,
@@ -2859,7 +2850,6 @@ async fn finalize_start_file_name(
                 crate::file_exists::ExistsAction::Skip => {
                     return StartPrelude::SkipExisting {
                         size: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
-                        checksum: None,
                     };
                 }
                 crate::file_exists::ExistsAction::Overwrite => {
@@ -3128,7 +3118,7 @@ pub(crate) async fn publish_adopted_progress(
 }
 
 /// 序幕判定跳过：记下逐任务「跳过」决定（任务采纳已有文件而不拥有它），再标记完成。
-async fn complete_skipped_task(params: &DownloadParams, size: i64, checksum: Option<String>) {
+async fn complete_skipped_task(params: &DownloadParams, size: i64) {
     log_info!(
         "[download] task {} skipped: file already exists ({})",
         params.task_id,
@@ -3142,12 +3132,6 @@ async fn complete_skipped_task(params: &DownloadParams, size: i64, checksum: Opt
                 crate::file_exists::ExistsDecision::Skip.as_db(),
             )
             .await?;
-        if let Some(checksum) = checksum {
-            params
-                .db
-                .set_task_file_hash(&params.task_id, &checksum)
-                .await?;
-        }
         params.db.update_task_status(&params.task_id, 3, "").await
     }
     .await;
@@ -3377,6 +3361,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                 fresh_download,
                 &mut allow_reuse,
                 active_identity.as_deref(),
+                (&done_tx, spawn_gen),
             )
             .await
         }
@@ -3453,9 +3438,19 @@ async fn run_http_family_task(run: HttpFamilyRun) {
             crate::logger::report_error("download-manager", "finalize start file name", &error);
             persist_task_failure(&task_id, error.to_string(), &panic_db, &panic_progress_tx).await;
         }
-        StartPrelude::SkipExisting { size, checksum } => {
+        StartPrelude::AdoptedExisting(output) => {
+            publish_adopted_progress(
+                &params,
+                output.size,
+                output.file_name,
+                output.save_dir,
+                false,
+            )
+            .await;
+        }
+        StartPrelude::SkipExisting { size } => {
             if !params.cancel_token.is_cancelled() {
-                complete_skipped_task(&params, size, checksum).await;
+                complete_skipped_task(&params, size).await;
             }
         }
         StartPrelude::AwaitDecision(conflict) => {
@@ -20374,8 +20369,8 @@ impl DownloadManager {
     /// 登记在 actor 内完成（只读 DB，不碰磁盘），返回的 future 先排队等文件哈希闸门（同时
     /// 只读一个文件；排队期间被取消即放弃），在 actor 外完成读盘、身份复核与写回。结果交
     /// 回 actor 由 [`Self::commit_file_hash`] 发布。同一任务同时只跑一个，
-    /// 删除 / 重新下载任务或引擎关停时取消。只支持单个常规文件：拒绝有多个扁平产物的
-    /// BT 任务，目录或磁盘文件不存在时也返回 `NotEligible`。
+    /// 删除 / 重新下载任务或引擎关停时取消。只支持单个常规文件：多产物、目录或磁盘文件
+    /// 不存在时返回 `NotEligible`。
     /// 核对时不复用旧摘要：文件内容可能从上次计算后就已在应用外变更。
     pub async fn file_hash_future(
         &self,
@@ -20412,15 +20407,13 @@ impl DownloadManager {
         if self.active_tasks.contains_key(task_id) || self.bt_move_running(task_id) {
             return Err(FileHashError::Busy);
         }
-        // Flat BT tasks store only their first output in `file_name`. A
-        // matching digest for that file says nothing about the other outputs,
-        // including outputs no longer present on disk.
-        if is_bt_url(&task.url)
-            && self
-                .db
-                .has_other_task_artifacts(task_id, &task.file_name)
-                .await
-                .map_err(|error| FileHashError::Failed(format!("{error:#}")))?
+        // A matching digest for the primary file says nothing about other
+        // outputs, including outputs no longer present on disk.
+        if self
+            .db
+            .has_other_task_artifacts(task_id, &task.file_name)
+            .await
+            .map_err(|error| FileHashError::Failed(format!("{error:#}")))?
         {
             return Err(FileHashError::NotEligible);
         }
@@ -22550,6 +22543,7 @@ mod tests {
             ("verified", "reused.txt", "https://example.com/a"),
             ("folder", "folder", "https://example.com/a"),
             ("flat-bt", "hello.txt", "torrent-file://flat.torrent"),
+            ("dash-pair", "hello.txt", "https://example.com/clip.mpd"),
         ] {
             db.insert_task(
                 id,
@@ -22582,7 +22576,10 @@ mod tests {
         db.add_task_artifact("flat-bt", "missing-sibling.txt")
             .await
             .expect("register second selected BT output");
-        for id in ["plain", "verified", "folder", "flat-bt"] {
+        db.add_task_artifact("dash-pair", "missing-audio.m4a")
+            .await
+            .expect("register separate DASH audio");
+        for id in ["plain", "verified", "folder", "flat-bt", "dash-pair"] {
             db.update_task_status(id, 3, "").await.expect("complete");
         }
         let sink = Arc::new(RecordingSink::new());
@@ -22683,15 +22680,20 @@ mod tests {
         );
         assert_eq!(row("folder").await.file_hash, "");
         assert_eq!(row("flat-bt").await.file_hash, "");
-        assert!(matches!(
-            mgr.file_hash_future(
-                "flat-bt",
-                crate::file_hash::HashAlgorithm::Sha256,
-                expected.strip_prefix("sha256="),
-            )
-            .await,
-            Err(crate::file_hash::FileHashError::NotEligible)
-        ));
+        for id in ["flat-bt", "dash-pair"] {
+            assert!(
+                matches!(
+                    mgr.file_hash_future(
+                        id,
+                        crate::file_hash::HashAlgorithm::Sha256,
+                        expected.strip_prefix("sha256="),
+                    )
+                    .await,
+                    Err(crate::file_hash::FileHashError::NotEligible)
+                ),
+                "a matching primary file cannot verify the whole download: {id}"
+            );
+        }
         assert!(
             sink.events().iter().any(|event| matches!(
                 event,
@@ -26827,6 +26829,7 @@ mod tests {
                 "shared.bin",
                 12,
                 &format!("sha256={}", "0".repeat(64)),
+                crate::file_exists::ExistsDecision::None,
                 &CancellationToken::new(),
             )
             .await
@@ -29032,6 +29035,7 @@ mod tests {
                     &sidecar,
                     5,
                     &format!("sha256={}", "0".repeat(64)),
+                    crate::file_exists::ExistsDecision::None,
                     &CancellationToken::new(),
                 )
                 .await
@@ -31034,6 +31038,7 @@ mod tests {
                 "existing.bin",
                 16,
                 &format!("sha256={}", "0".repeat(64)),
+                crate::file_exists::ExistsDecision::None,
                 &CancellationToken::new(),
             )
             .await
@@ -31062,8 +31067,6 @@ mod tests {
         assert!(db.load_task_by_id(id).await.unwrap().is_none());
         assert_eq!(std::fs::read(path).unwrap(), b"outside FluxDown");
     }
-
-
 
     #[tokio::test]
     async fn task_edit_keeps_both_when_only_metadata_changes() {

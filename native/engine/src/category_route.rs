@@ -1687,6 +1687,7 @@ mod tests {
                 name,
                 7,
                 &format!("sha256={}", "0".repeat(64)),
+                crate::file_exists::ExistsDecision::None,
                 &tokio_util::sync::CancellationToken::new(),
             )
             .await

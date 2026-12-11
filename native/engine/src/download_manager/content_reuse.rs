@@ -1,7 +1,7 @@
 //! Reuse is based on the current bytes, never a name, length or cached digest.
 
 use std::collections::HashSet;
-use std::fs::{self, Metadata, ReadDir};
+use std::fs::{self, ReadDir};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -14,10 +14,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
 use crate::downloader::{DownloadError, TEMP_EXT};
-use crate::file_hash::{
-    FileHashError, HashAlgorithm, VerifiedFile, hash_open_file, hash_verified_file, same_file,
-    same_file_version,
-};
+use crate::file_exists::ExistsDecision;
+use crate::file_hash::{FileHashError, HashAlgorithm, VerifiedFile, hash_verified_file};
 use crate::task_edit::storage::{JOURNAL_PREFIX, MovePlan};
 
 use super::{
@@ -276,7 +274,7 @@ impl ReuseSession {
             Some(Ok(ReuseSearch {
                 candidate: Some(candidate),
                 ..
-            })) => self.publish_candidate(task_id, cancel, candidate, rx).await,
+            })) => self.publish_candidate(task_id, candidate, rx).await,
             _ => Ok(None),
         }
     }
@@ -313,8 +311,7 @@ impl ReuseSession {
         }
         let reused = if let Some(mut candidate) = candidate {
             candidate.verified_checksum = checksum.map(|(spec, _)| spec.to_owned());
-            self.publish_candidate(task_id, cancel, candidate, rx)
-                .await?
+            self.publish_candidate(task_id, candidate, rx).await?
         } else {
             None
         };
@@ -330,47 +327,88 @@ impl ReuseSession {
     async fn publish_candidate(
         &self,
         task_id: &str,
-        cancel: &CancellationToken,
         mut candidate: ReuseCandidate,
-        mut rx: oneshot::Receiver<ReuseReply>,
+        rx: oneshot::Receiver<ReuseReply>,
     ) -> ReuseReply {
         candidate.reservation.clone_from(&self.reservation);
-        let observed = Arc::clone(&candidate.observed);
-        let done = TaskDone {
-            task_id: task_id.to_owned(),
-            generation: self.generation,
-            phase: TaskDonePhase::ReuseCandidate(Box::new(candidate)),
-        };
-        let submitted = tokio::select! {
-            biased;
-            () = cancel.cancelled() => false,
-            sent = send_task_done(&self.done_tx, done) => sent,
-        };
-        if !submitted {
-            return Ok(None);
+        publish_candidate(&self.done_tx, self.generation, task_id, candidate, rx).await
+    }
+}
+
+pub(super) async fn adopt_verified_existing(
+    params: &crate::downloader::DownloadParams,
+    version: VerifiedFile,
+    checksum: String,
+    decision: ExistsDecision,
+    completion: (&mpsc::Sender<TaskDone>, u64),
+) -> ReuseReply {
+    let Ok(size) = i64::try_from(version.len()) else {
+        return Ok(None);
+    };
+    let (reply, rx) = oneshot::channel();
+    let candidate = ReuseCandidate {
+        save_dir: params.save_dir.clone(),
+        file_name: params.file_name.clone(),
+        digest: String::new(),
+        verified_checksum: Some(checksum),
+        expected_decision: decision,
+        size,
+        observed: Arc::new(ObservedFile {
+            file: version,
+            claimed: AtomicBool::new(false),
+        }),
+        reservation: None,
+        cancel: params.cancel_token.clone(),
+        reply: Mutex::new(Some(reply)),
+    };
+    publish_candidate(completion.0, completion.1, &params.task_id, candidate, rx).await
+}
+
+async fn publish_candidate(
+    done_tx: &mpsc::Sender<TaskDone>,
+    generation: u64,
+    task_id: &str,
+    candidate: ReuseCandidate,
+    mut rx: oneshot::Receiver<ReuseReply>,
+) -> ReuseReply {
+    let cancel = candidate.cancel.clone();
+    let observed = Arc::clone(&candidate.observed);
+    let done = TaskDone {
+        task_id: task_id.to_owned(),
+        generation,
+        phase: TaskDonePhase::ReuseCandidate(Box::new(candidate)),
+    };
+    let submitted = tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        sent = send_task_done(done_tx, done) => sent,
+    };
+    if !submitted {
+        return Ok(None);
+    }
+    let result = tokio::select! {
+        biased;
+        result = &mut rx => result,
+        () = cancel.cancelled() => {
+            // Leave immediately when we can still withdraw: the actor may
+            // itself be waiting for this worker to stop (e.g. deletion).
+            if observed.claim() {
+                return Ok(None);
+            }
+            // The actor already owns the decision and may have committed.
+            rx.await
         }
-        let result = tokio::select! {
-            biased;
-            result = &mut rx => result,
-            () = cancel.cancelled() => {
-                // Leave immediately when we can still withdraw: the actor may
-                // itself be waiting for this worker to stop (e.g. deletion).
-                if observed.claim() {
-                    return Ok(None);
-                }
-                // The actor already owns the decision and may have committed.
-                rx.await
-            }
-        };
-        match result {
-            Ok(result) => result,
-            Err(error) => {
-                tracing::debug!(%error, "content reuse responder closed");
-                Ok(None)
-            }
+    };
+    match result {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::debug!(%error, "content reuse responder closed");
+            Ok(None)
         }
     }
+}
 
+impl ReuseSession {
     pub(crate) async fn check_probe(
         &self,
         db: &Db,
@@ -513,6 +551,7 @@ pub struct ReuseCandidate {
     file_name: String,
     digest: String,
     verified_checksum: Option<String>,
+    expected_decision: ExistsDecision,
     size: i64,
     observed: Arc<ObservedFile>,
     reservation: Option<PathBuf>,
@@ -539,8 +578,7 @@ impl ReuseCandidate {
 
 #[derive(Debug)]
 struct ObservedFile {
-    metadata: Metadata,
-    file: fs::File,
+    file: VerifiedFile,
     // Exactly one side claims the handoff: the actor to publish, or the
     // cancelling worker to withdraw an in-flight candidate.
     claimed: AtomicBool,
@@ -551,16 +589,8 @@ impl ObservedFile {
         !self.claimed.swap(true, Ordering::Relaxed)
     }
 
-    fn matches_path(&self, path: &Path) -> std::io::Result<bool> {
-        if !outside_bt_staging(path) {
-            return Ok(false);
-        }
-        if !same_file_version(&self.metadata, &fs::symlink_metadata(path)?) {
-            return Ok(false);
-        }
-        let current = fs::File::open(path)?;
-        Ok(same_file_version(&self.metadata, &current.metadata()?)
-            && same_file(&self.file, &current)?)
+    fn matches_path(&self, path: &Path) -> bool {
+        outside_bt_staging(path) && self.file.recheck_stage(path).is_ok()
     }
 }
 
@@ -650,12 +680,13 @@ async fn find(
             matched
                 .zip(digest)
                 .and_then(|((save_dir, file_name, observed), digest)| {
-                    let size = i64::try_from(observed.metadata.len()).ok()?;
+                    let size = i64::try_from(observed.file.len()).ok()?;
                     Some(ReuseCandidate {
                         save_dir,
                         file_name,
                         digest,
                         verified_checksum: None,
+                        expected_decision: ExistsDecision::None,
                         size,
                         observed: Arc::new(observed),
                         reservation: None,
@@ -797,14 +828,14 @@ fn check_file(
     cancel: &CancellationToken,
     protected: &HashSet<PathBuf>,
 ) -> Result<Option<ObservedFile>, FileHashError> {
-    let before = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && size_hint.is_none_or(|size| size == meta.len()) => meta,
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && size_hint.is_none_or(|size| size == meta.len()) => {}
         Ok(_) => return Ok(None),
         Err(error) => {
             tracing::trace!(%error, "could not inspect candidate for SHA-256 reuse");
             return Ok(None);
         }
-    };
+    }
     if !protected.is_empty()
         && (protected.contains(path)
             || fs::canonicalize(path).is_ok_and(|path| protected.contains(&path)))
@@ -821,10 +852,9 @@ fn check_file(
         *claimed_stage = Some(file);
     }
     Ok(
-        match hash_open_file(path, HashAlgorithm::Sha256, || cancel.is_cancelled()) {
+        match hash_verified_file(path, HashAlgorithm::Sha256, || cancel.is_cancelled()) {
             Ok((actual, file)) if digest.as_deref() == Some(actual.as_str()) => {
                 Some(ObservedFile {
-                    metadata: before,
                     file,
                     claimed: AtomicBool::new(false),
                 })
@@ -955,7 +985,7 @@ impl DownloadManager {
         let observed = Arc::clone(&candidate.observed);
         if !tokio::task::spawn_blocking(move || observed.matches_path(&path))
             .await
-            .is_ok_and(|result| result.unwrap_or(false))
+            .unwrap_or(false)
         {
             return Ok(None);
         }
@@ -979,6 +1009,7 @@ impl DownloadManager {
                 &candidate.file_name,
                 candidate.size,
                 &file_hash,
+                candidate.expected_decision,
                 &candidate.cancel,
             )
             .await?;
@@ -1129,16 +1160,15 @@ mod tests {
 
     fn candidate_at(path: &Path) -> ReuseCandidate {
         let (digest, file) =
-            hash_open_file(path, HashAlgorithm::Sha256, || false).expect("hash candidate");
-        let metadata = file.metadata().expect("candidate metadata");
+            hash_verified_file(path, HashAlgorithm::Sha256, || false).expect("hash candidate");
         ReuseCandidate {
             save_dir: path.parent().unwrap().to_string_lossy().into_owned(),
             file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
             digest,
             verified_checksum: None,
-            size: i64::try_from(metadata.len()).unwrap(),
+            expected_decision: ExistsDecision::None,
+            size: i64::try_from(file.len()).unwrap(),
             observed: Arc::new(ObservedFile {
-                metadata,
                 file,
                 claimed: AtomicBool::new(false),
             }),
@@ -1252,9 +1282,8 @@ mod tests {
         let db = Db::connect("sqlite::memory:").await.expect("db");
         let mut mgr = test_manager(db.clone(), &std::env::temp_dir());
         let cancel = activate(&mut mgr, "reuse");
-        let executable = fs::File::open(std::env::current_exe().expect("test binary"))
-            .expect("open test binary");
-        let metadata = executable.metadata().expect("test binary metadata");
+        let executable = std::env::current_exe().expect("test binary");
+        let executable = VerifiedFile::capture(&executable).expect("open test binary");
         let (reply, response) = tokio::sync::oneshot::channel();
         let done = crate::download_manager::TaskDone {
             task_id: "reuse".into(),
@@ -1265,9 +1294,9 @@ mod tests {
                     file_name: "candidate.bin".into(),
                     digest: "0".repeat(64),
                     verified_checksum: None,
-                    size: i64::try_from(metadata.len()).expect("size"),
+                    expected_decision: ExistsDecision::None,
+                    size: i64::try_from(executable.len()).expect("size"),
                     observed: Arc::new(ObservedFile {
-                        metadata,
                         file: executable,
                         claimed: AtomicBool::new(false),
                     }),
@@ -1349,18 +1378,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replaced_reuse_candidate_is_rejected_even_with_matching_metadata() {
+    async fn replaced_reuse_candidate_is_rejected_even_with_matching_size() {
         let root = std::env::temp_dir().join(format!("reuse-identity-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         let path = root.join("existing.bin");
         fs::write(&path, b"data").unwrap();
         let (db, mgr, _) = reuse_fixture(&root).await;
-        let mut candidate = candidate_at(&path);
+        let candidate = candidate_at(&path);
         fs::rename(&path, root.join("previous.bin")).unwrap();
         fs::write(&path, b"fake").unwrap();
-        // Simulate a filesystem reporting identical timestamps and length for
-        // the replacement. The retained handle must still reject its file ID.
-        Arc::get_mut(&mut candidate.observed).unwrap().metadata = fs::metadata(&path).unwrap();
         assert_eq!(
             mgr.commit_content_reuse("reuse", 1, &candidate)
                 .await
@@ -1763,6 +1789,7 @@ mod tests {
                 name,
                 6,
                 &crate::file_hash::hash_spec(HashAlgorithm::Sha256, &digest),
+                ExistsDecision::None,
                 &CancellationToken::new(),
             )
             .await

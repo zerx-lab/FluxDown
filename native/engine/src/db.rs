@@ -142,7 +142,7 @@ impl DeletionTask {
 }
 
 /// Keep each batch of task-scoped config keys below SQLite's 999-parameter limit.
-const CONFIG_KEY_TASKS_PER_STATEMENT: usize = 160;
+const CONFIG_KEY_TASKS_PER_STATEMENT: usize = 999 / 5;
 
 /// `$1,$2,…,$n` 占位符列表（两后端共用的编号占位符）。
 fn numbered_placeholders(n: usize) -> String {
@@ -3575,14 +3575,14 @@ impl Db {
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        // Remove task-scoped checkpoints, completion sentinels and scratch receipts.
-        sqlx::query("DELETE FROM config WHERE key IN ($1, $2, $3, $4, $5, $6)")
+        // Remove task-scoped checkpoints and completion sentinels. Scratch
+        // receipts survive until their stamped directories are reclaimed.
+        sqlx::query("DELETE FROM config WHERE key IN ($1, $2, $3, $4, $5)")
             .bind(format!("bt_completion_top_{id}"))
             .bind(format!("hls_resume_{id}"))
             .bind(format!("hls_audio_resume_{id}"))
             .bind(format!("hls_filter_{id}"))
             .bind(format!("hls_audio_filter_{id}"))
-            .bind(crate::media_output::scratch_receipt_key(id))
             .execute(&mut *tx)
             .await?;
         // 已下载条目变为已读，而非 New：否则下一轮抓取会自动重新派发。
@@ -3607,7 +3607,9 @@ impl Db {
         if let Some(properties) = properties.flatten() {
             crate::task_edit::delete_inline_credential(&mut tx, &properties).await?;
         }
+        let receipt = self.remux_scratch_for_tasks(&mut tx, &[id]).await?;
         tx.commit().await?;
+        self.reclaim_remux_scratch(receipt).await;
         affected_sources.sort_unstable();
         affected_sources.dedup();
         Ok(affected_sources)
@@ -3622,6 +3624,7 @@ impl Db {
         }
         let mut affected_sources = HashSet::new();
         let mut tx = self.pool.begin().await?;
+        let mut receipts = Vec::new();
         const CHUNK: usize = 500;
         for chunk in ids.chunks(CHUNK) {
             let placeholders: String = (1..=chunk.len())
@@ -3638,11 +3641,11 @@ impl Db {
                 query.execute(&mut *tx).await?;
             }
 
-            // Six task-scoped keys per task; keep the statement below SQLite's limit.
+            // Five task-scoped keys per task; keep the statement below SQLite's limit.
             for keys_chunk in chunk.chunks(CONFIG_KEY_TASKS_PER_STATEMENT) {
                 let sql = format!(
                     "DELETE FROM config WHERE key IN ({})",
-                    numbered_placeholders(keys_chunk.len() * 6)
+                    numbered_placeholders(keys_chunk.len() * 5)
                 );
                 let mut query = sqlx::query(AssertSqlSafe(sql));
                 for id in keys_chunk {
@@ -3651,8 +3654,7 @@ impl Db {
                         .bind(format!("hls_resume_{id}"))
                         .bind(format!("hls_audio_resume_{id}"))
                         .bind(format!("hls_filter_{id}"))
-                        .bind(format!("hls_audio_filter_{id}"))
-                        .bind(crate::media_output::scratch_receipt_key(id));
+                        .bind(format!("hls_audio_filter_{id}"));
                 }
                 query.execute(&mut *tx).await?;
             }
@@ -3681,11 +3683,59 @@ impl Db {
             for properties in properties.into_iter().flatten() {
                 crate::task_edit::delete_inline_credential(&mut tx, &properties).await?;
             }
+            receipts.extend(self.remux_scratch_for_tasks(&mut tx, chunk).await?);
         }
         tx.commit().await?;
+        self.reclaim_remux_scratch(receipts).await;
         let mut affected_sources: Vec<_> = affected_sources.into_iter().collect();
         affected_sources.sort_unstable();
         Ok(affected_sources)
+    }
+
+    async fn remux_scratch_for_tasks(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Any>,
+        ids: &[impl AsRef<str>],
+    ) -> Result<Vec<(String, String)>, DbError> {
+        let sql = format!(
+            "SELECT key, value FROM config WHERE key IN ({})",
+            numbered_placeholders(ids.len())
+        );
+        let mut query = sqlx::query_as(AssertSqlSafe(sql));
+        for id in ids {
+            query = query.bind(crate::media_output::scratch_receipt_key(id.as_ref()));
+        }
+        Ok(query.fetch_all(&mut **tx).await?)
+    }
+
+    pub(crate) async fn recover_deleted_remux_scratch(&self) -> Result<(), DbError> {
+        let receipts = sqlx::query_as(
+            "SELECT key, value FROM config
+             WHERE SUBSTR(key, 1, LENGTH($1)) = $1 AND NOT EXISTS (
+                 SELECT 1 FROM tasks WHERE id = SUBSTR(config.key, LENGTH($1) + 1)
+             )",
+        )
+        .bind(crate::media_output::SCRATCH_RECEIPT_PREFIX)
+        .fetch_all(&self.pool)
+        .await?;
+        self.reclaim_remux_scratch(receipts).await;
+        Ok(())
+    }
+
+    async fn reclaim_remux_scratch(&self, receipts: Vec<(String, String)>) {
+        for (key, receipt) in receipts {
+            if let Err(error) = crate::media_output::reclaim_scratch_receipt(&receipt).await {
+                tracing::warn!(%key, %error, "could not reclaim remux scratch; keeping ownership receipt");
+            } else if let Err(error) =
+                sqlx::query("DELETE FROM config WHERE key = $1 AND value = $2")
+                    .bind(&key)
+                    .bind(receipt)
+                    .execute(&self.pool)
+                    .await
+            {
+                tracing::warn!(%key, %error, "could not clear reclaimed remux scratch receipt");
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -4680,6 +4730,7 @@ impl Db {
         .await?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn complete_reused_file(
         &self,
         id: &str,
@@ -4687,6 +4738,7 @@ impl Db {
         name: &str,
         size: i64,
         file_hash: &str,
+        expected_decision: crate::file_exists::ExistsDecision,
         cancel: &CancellationToken,
     ) -> Result<bool, DbError> {
         if cancel.is_cancelled() {
@@ -4694,12 +4746,15 @@ impl Db {
         }
         let mut tx = self.pool.begin().await?;
         // Reusing elsewhere would remove a member from its manifest's directory layout.
+        // An actor-validated resume may verify its existing name before worker
+        // progress changes the persisted paused status.
         let result = sqlx::query(
             "UPDATE tasks SET save_dir = $1, file_name = $2, total_bytes = $3, downloaded_bytes = $3,
                     file_hash = $4, completed_at = $5, exists_decision = $6, status = 3,
                     name_inferred = 0, file_missing = 0, is_directory = 0, error_message = ''
-             WHERE id = $7 AND status IN (0, 1, 5) AND exists_decision = ''
-               AND ((group_id = '' AND resolver_item = '' AND manifest_singleton = 0)
+             WHERE id = $7 AND exists_decision = $8
+               AND (status IN (0, 1, 5) OR (status = 2 AND save_dir = $1 AND file_name = $2))
+               AND (($8 = '' AND group_id = '' AND resolver_item = '' AND manifest_singleton = 0)
                     OR (save_dir = $1 AND file_name = $2))",
         )
         .bind(save_dir)
@@ -4709,6 +4764,7 @@ impl Db {
         .bind(chrono_now())
         .bind(crate::file_exists::ExistsDecision::Reuse.as_db())
         .bind(id)
+        .bind(expected_decision.as_db())
         .execute(&mut *tx)
         .await?;
         // Cancellation may follow the initial check while the update waits for
@@ -8297,15 +8353,31 @@ mod tests {
                 ("/archive/series", "other.m4a"),
             ] {
                 assert!(
-                    !db.complete_reused_file(id, save_dir, file_name, 42, &digest, &cancel)
-                        .await
-                        .expect("reject relocation")
+                    !db.complete_reused_file(
+                        id,
+                        save_dir,
+                        file_name,
+                        42,
+                        &digest,
+                        crate::file_exists::ExistsDecision::None,
+                        &cancel,
+                    )
+                    .await
+                    .expect("reject relocation")
                 );
             }
             assert!(
-                db.complete_reused_file(id, "/archive/series", "episode.m4a", 42, &digest, &cancel)
-                    .await
-                    .expect("allow reuse of the selected path")
+                db.complete_reused_file(
+                    id,
+                    "/archive/series",
+                    "episode.m4a",
+                    42,
+                    &digest,
+                    crate::file_exists::ExistsDecision::None,
+                    &cancel,
+                )
+                .await
+                .expect("allow reuse of the selected path")
             );
         }
         close_test_db(&db, dir).await;
@@ -9961,6 +10033,7 @@ mod tests {
                 "big.bin",
                 5,
                 &format!("sha256={}", "0".repeat(64)),
+                crate::file_exists::ExistsDecision::None,
                 &CancellationToken::new(),
             )
             .await

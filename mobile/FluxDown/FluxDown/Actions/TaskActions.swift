@@ -176,7 +176,8 @@ final class TaskActions {
                 url: task.url,
                 fileName: task.fileName,
                 saveDir: task.saveDir,
-                queueId: task.queueId
+                queueId: task.queueId,
+                freshDownload: true
             ))
         }
     }

@@ -93,6 +93,7 @@ data class CreateTaskRequest(
     val offeredSaveDir: String? = null,
     /** 免打扰外部捕获：跳过 BT 文件 / 画质 / 变体二次选择（同 `daemon.task.create.unattended`）。 */
     val unattended: Boolean = false,
+    val freshDownload: Boolean = false,
 )
 
 /** 主机推送给 UI 仓库的信号（对应 UniFFI `HostSignal`）。 */

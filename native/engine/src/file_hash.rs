@@ -155,23 +155,14 @@ pub(crate) fn hash_file(
     algorithm: HashAlgorithm,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<String, FileHashError> {
-    hash_open_file(path, algorithm, is_cancelled).map(|(digest, _)| digest)
-}
-
-pub(crate) fn hash_open_file(
-    path: &Path,
-    algorithm: HashAlgorithm,
-    is_cancelled: impl Fn() -> bool,
-) -> Result<(String, std::fs::File), FileHashError> {
-    hash_verified_file(path, algorithm, is_cancelled)
-        .map(|(digest, verified)| (digest, verified.file))
+    hash_verified_file(path, algorithm, is_cancelled).map(|(digest, _)| digest)
 }
 
 /// Keep the handle alive to pin the original identity, and keep the version
 /// read before hashing to detect subsequent writes to that same file.
 #[derive(Debug)]
 pub(crate) struct VerifiedFile {
-    file: std::fs::File,
+    _file: std::fs::File,
     version: std::fs::Metadata,
 }
 
@@ -204,7 +195,7 @@ pub(crate) fn hash_verified_file(
         HashAlgorithm::Sha512 => digest_reader::<sha2::Sha512>(&file, &is_cancelled),
     }?;
     let verified = VerifiedFile {
-        file,
+        _file: file,
         version: opened,
     };
     verified.recheck(path)?;
@@ -212,6 +203,10 @@ pub(crate) fn hash_verified_file(
 }
 
 impl VerifiedFile {
+    pub(crate) fn len(&self) -> u64 {
+        self.version.len()
+    }
+
     pub(crate) fn capture(path: &Path) -> Result<Self, FileHashError> {
         let before =
             std::fs::symlink_metadata(path).map_err(|error| hash_io_error("stat", path, error))?;
@@ -225,7 +220,10 @@ impl VerifiedFile {
         if !same_file_version(&before, &version) {
             return Err(FileHashError::Stale);
         }
-        let captured = Self { file, version };
+        let captured = Self {
+            _file: file,
+            version,
+        };
         captured
             .recheck_stage(path)
             .map_err(|error| hash_io_error("identify", path, error))?;
@@ -243,7 +241,7 @@ impl VerifiedFile {
         {
             let file = std::fs::File::open(path)?;
             if !same_file_version(&self.version, &file.metadata()?)
-                || !same_file(&self.file, &file)?
+                || !same_file(&self._file, &file)?
             {
                 return Err(std::io::Error::other(FileHashError::Stale));
             }
@@ -258,7 +256,7 @@ impl VerifiedFile {
         #[cfg(unix)]
         return Ok(true);
         #[cfg(not(unix))]
-        same_file(&self.file, &other.file)
+        same_file(&self._file, &other._file)
     }
 
     pub(crate) fn recheck(&self, path: &Path) -> Result<(), FileHashError> {
@@ -287,7 +285,7 @@ impl VerifiedFile {
                 .metadata()
                 .map_err(|error| stale_if_missing("stat", error))?;
             if !same_file_version(&self.version, &opened)
-                || !same_file(&self.file, &file)
+                || !same_file(&self._file, &file)
                     .map_err(|error| hash_io_error("identify", path, error))?
             {
                 return Err(FileHashError::Stale);
@@ -372,8 +370,58 @@ impl PersistentFileVersion {
     }
 }
 
+#[cfg(feature = "plugins")]
+pub(crate) type FileIdentity = (u64, u64);
+
+/// Identify regular files without relying on their pathname or mutable timestamps.
+#[cfg(feature = "plugins")]
+pub(crate) fn file_identity(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    require_hardlinks: bool,
+) -> std::io::Result<Option<FileIdentity>> {
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let _ = path;
+        Ok((!require_hardlinks || metadata.nlink() > 1).then(|| (metadata.dev(), metadata.ino())))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let file = std::fs::OpenOptions::new().access_mode(0).open(path)?;
+        let info = windows_file_info(&file)?;
+        Ok((!require_hardlinks || info.nNumberOfLinks > 1).then(|| {
+            (
+                u64::from(info.dwVolumeSerialNumber),
+                u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+            )
+        }))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, require_hardlinks);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
 #[cfg(windows)]
 fn windows_file_identity(file: &std::fs::File) -> std::io::Result<(u32, u32, u32)> {
+    let info = windows_file_info(file)?;
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+#[cfg(windows)]
+fn windows_file_info(
+    file: &std::fs::File,
+) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -384,12 +432,7 @@ fn windows_file_identity(file: &std::fs::File) -> std::io::Result<(u32, u32, u32
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: success means the API initialized the complete output.
-    let info = unsafe { info.assume_init() };
-    Ok((
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-    ))
+    Ok(unsafe { info.assume_init() })
 }
 
 pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result<bool> {

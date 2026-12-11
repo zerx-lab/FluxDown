@@ -1,3 +1,4 @@
+import CryptoKit
 import FluxBridge
 import FluxDomain
 import Foundation
@@ -35,19 +36,41 @@ struct LocalHostSmokeTests {
 
         let taskId = try await host.createTask(CreateTaskRequest(url: "http://127.0.0.1:\(server.port)/smoke.bin"))
         #expect(!taskId.isEmpty)
-        let deadline = ContinuousClock.now + Self.step
-        var completed = false
-        while !completed, ContinuousClock.now < deadline, let signal = await signals.next() {
-            switch signal {
-            case let .event(.taskChanged(task)): completed = task.taskId == taskId && task.status == .completed
-            case let .event(.taskProgress(p)): completed = p.taskId == taskId && p.status == TaskStatus.completed.rawValue
-            case let .snapshot(s): completed = s.tasks.contains { $0.taskId == taskId && $0.status == .completed }
-            case let .fatal(error): Issue.record("session went fatal: \(error)")
-            default: break
+        func awaitCompletion(_ id: String) async -> Bool {
+            let deadline = ContinuousClock.now + Self.step
+            while ContinuousClock.now < deadline, let signal = await signals.next() {
+                switch signal {
+                case let .event(.taskChanged(task)) where task.taskId == id && task.status == .completed:
+                    return true
+                case let .event(.taskProgress(p)) where p.taskId == id && p.status == TaskStatus.completed.rawValue:
+                    return true
+                case let .snapshot(s) where s.tasks.contains(where: { $0.taskId == id && $0.status == .completed }):
+                    return true
+                case let .fatal(error):
+                    Issue.record("session went fatal: \(error)")
+                    return false
+                default: break
+                }
             }
+            return false
         }
-        #expect(completed)
+        #expect(await awaitCompletion(taskId))
         let file = URL(fileURLWithPath: saveDir).appendingPathComponent("smoke.bin")
+        #expect(try Data(contentsOf: file) == Self.payload)
+
+        // Leave an eligible local copy after removal so matching bytes alone
+        // are not enough to complete the replacement.
+        try await host.delete(taskId, deleteFiles: false)
+        let digest = SHA256.hash(data: Self.payload).map { String(format: "%02x", $0) }.joined()
+        let replacement = try await host.createTask(CreateTaskRequest(
+            url: "http://127.0.0.1:\(server.port)/smoke.bin",
+            fileName: "fresh.bin",
+            checksum: "sha256=\(digest)",
+            freshDownload: true
+        ))
+        #expect(await awaitCompletion(replacement))
+        let freshFile = URL(fileURLWithPath: saveDir).appendingPathComponent("fresh.bin")
+        #expect(try Data(contentsOf: freshFile) == Self.payload)
         #expect(try Data(contentsOf: file) == Self.payload)
 
         host.close()

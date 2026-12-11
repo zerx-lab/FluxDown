@@ -456,7 +456,13 @@ async fn checksum_match_adopts_without_prompt_and_mismatch_cannot_skip() {
 
     let mut spec = fx.spec("match.bin");
     spec.checksum = CHECKSUM.into();
+    spec.start_paused = true;
     let matched = fx.mgr.create_task(spec).await.expect("create match");
+    fx.db
+        .set_exists_decision(&matched, ExistsDecision::Skip.as_db())
+        .await
+        .expect("persist explicit skip");
+    fx.mgr.resume_task(&matched).await;
     fx.pump_until_status(&matched, 3).await;
     let task = fx
         .db

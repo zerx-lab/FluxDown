@@ -18,6 +18,7 @@ import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.nio.file.Files
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -134,6 +135,22 @@ class LocalHostSmokeTest {
             val downloaded = File(root, "downloads-a/smoke.bin")
             assertTrue("downloaded file exists: $downloaded", downloaded.isFile)
             assertEquals(payload.size.toLong(), downloaded.length())
+            assertArrayEquals(payload, downloaded.readBytes())
+
+            // Leave another eligible copy so matching bytes alone are not
+            // enough to complete the replacement.
+            host.delete(taskId, deleteFiles = false)
+            val digest = MessageDigest.getInstance("SHA-256").digest(payload).joinToString("") { "%02x".format(it) }
+            val replacement = host.createTask(
+                CreateTaskRequest(
+                    url = url(),
+                    fileName = "fresh.bin",
+                    checksum = "sha256=$digest",
+                    freshDownload = true,
+                ),
+            )
+            withTimeout(step) { host.signals.first { isCompleted(it, replacement) } }
+            assertArrayEquals(payload, File(root, "downloads-a/fresh.bin").readBytes())
             assertArrayEquals(payload, downloaded.readBytes())
         } finally {
             host.close()

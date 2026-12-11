@@ -245,13 +245,14 @@ pub(crate) fn routed_create_params(
     route: Option<&CategoryRouteDto>,
 ) -> DaemonCreateTaskParams {
     let unattended = request.unattended;
+    let fresh_download = request.fresh_download;
     let (request, category_route) = routed_request(request, route);
     DaemonCreateTaskParams {
         request,
         torrent_blob_id: None,
         // 交互式：声明了 client.selections，需要选择时请求会推到本 UI；免打扰由调用方声明。
         unattended,
-        fresh_download: false,
+        fresh_download,
         hint_file_size: None,
         name_hint: None,
         category_route,
@@ -591,6 +592,7 @@ mod tests {
             save_site_auth: true,
             unattended: false,
             offered_save_dir: None,
+            fresh_download: false,
         }
     }
 
@@ -706,6 +708,18 @@ mod tests {
         req.unattended = true;
         assert!(super::routed_create_params(req, None).unattended);
         assert!(!routed("", None).unattended);
+    }
+
+    #[tokio::test]
+    async fn task_create_forwards_fresh_download_to_the_daemon() {
+        let (session, recorder, _link) = ready().await;
+        recorder.reply("daemon.task.create", Ok(json!({ "taskId": "new-1" })));
+        let mut req = request("https://example.com/a.zip");
+        req.fresh_download = true;
+        session.create_task(req).await.expect("re-download");
+        let calls = recorder.calls();
+        assert_eq!(calls[0].0, "daemon.task.create");
+        assert_eq!(calls[0].1["freshDownload"], true);
     }
 
     async fn ready() -> (Arc<HostSession>, Arc<Recorder>, LinkHandle) {

@@ -126,6 +126,10 @@ impl OutputPlan {
         }
     }
 
+    fn needs_workspace(&self) -> bool {
+        self.format.is_some() || self.ffmpeg_args.is_some()
+    }
+
     /// 叠加插件的声明式覆盖：新 `container` 重置 `format`（除非同时给出）。返回 `None` 表示
     /// 无变化；非法覆盖返回原因，方案保持不变。
     pub(crate) fn with_override(
@@ -253,6 +257,7 @@ pub(crate) struct MuxSpec {
     /// ffmpeg 复用器（`-f`）。
     pub format: String,
     pub args: MuxArgs,
+    isolated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,6 +274,7 @@ impl MuxSpec {
             ext: ext.to_string(),
             format: muxer_for(ext)?.to_string(),
             args: MuxArgs::Copy { aac_fallback },
+            isolated: false,
         })
     }
 
@@ -278,6 +284,7 @@ impl MuxSpec {
             ext: "mp4".to_string(),
             format: "mp4".to_string(),
             args: MuxArgs::Copy { aac_fallback: true },
+            isolated: false,
         }
     }
 }
@@ -329,7 +336,7 @@ pub(crate) fn plan_steps(
 
 fn steps_for(plan: &OutputPlan, source: SourceFormat, has_audio: bool, ffmpeg: bool) -> Vec<Step> {
     let ff = |spec: Option<MuxSpec>| spec.filter(|_| ffmpeg).map(Step::Ffmpeg);
-    if let Some(args) = &plan.ffmpeg_args {
+    if plan.needs_workspace() {
         let ext = match plan.container.as_str() {
             "auto" | "mp4" => "mp4",
             "mkv" => "mkv",
@@ -343,7 +350,13 @@ fn steps_for(plan: &OutputPlan, source: SourceFormat, has_audio: bool, ffmpeg: b
             .map(|format| MuxSpec {
                 ext: ext.to_string(),
                 format: format.to_string(),
-                args: MuxArgs::Custom(args.clone()),
+                args: plan.ffmpeg_args.clone().map_or(
+                    MuxArgs::Copy {
+                        aac_fallback: false,
+                    },
+                    MuxArgs::Custom,
+                ),
+                isolated: true,
             });
         return ff(spec).into_iter().collect();
     }
@@ -366,16 +379,7 @@ fn steps_for(plan: &OutputPlan, source: SourceFormat, has_audio: bool, ffmpeg: b
             steps.extend(ff(MuxSpec::copy("mkv", false)));
             steps.extend(mp4_steps(source, has_audio, ffmpeg));
         }
-        ext => {
-            let format = plan.format.as_deref().or_else(|| muxer_for(ext));
-            steps.extend(ff(format.map(|format| MuxSpec {
-                ext: ext.to_string(),
-                format: format.to_string(),
-                args: MuxArgs::Copy {
-                    aac_fallback: false,
-                },
-            })));
-        }
+        ext => steps.extend(ff(MuxSpec::copy(ext, false))),
     }
     steps
 }
@@ -452,8 +456,8 @@ pub(crate) async fn produce(
                 let Some(ffmpeg) = inputs.ffmpeg else {
                     continue;
                 };
-                if matches!(spec.args, MuxArgs::Custom(_)) {
-                    produce_custom(inputs, ffmpeg, spec).await
+                if spec.isolated {
+                    produce_isolated(inputs, ffmpeg, spec).await
                 } else {
                     let tmp = temp_output(inputs, &spec.ext);
                     ffmpeg_mux(
@@ -513,24 +517,22 @@ pub(crate) async fn produce(
     ))
 }
 
-async fn produce_custom(
+async fn produce_isolated(
     inputs: &MuxInputs<'_>,
     ffmpeg: &Path,
     spec: &MuxSpec,
 ) -> Result<Produced, DownloadError> {
     let workspace = inputs
         .workspace
-        .ok_or_else(|| DownloadError::Other("custom mux requires a remux workspace".into()))?;
+        .ok_or_else(|| DownloadError::Other("plugin mux requires a remux workspace".into()))?;
     tokio::select! {
         () = inputs.cancel.cancelled() => return Err(DownloadError::Cancelled),
         result = workspace.prepare_from(inputs.video) => result?,
     }
-    let relative = format!(
-        "{}/{}.mux.{}",
-        RemuxWorkspace::OUTPUT_DIR,
-        uuid::Uuid::new_v4(),
-        spec.ext
-    );
+    let attempt = format!("{}/{}", RemuxWorkspace::OUTPUT_DIR, uuid::Uuid::new_v4());
+    let attempt_dir = workspace.root().join(&attempt);
+    tokio::fs::create_dir(&attempt_dir).await?;
+    let relative = format!("{attempt}/mux.{}", spec.ext);
     let output = workspace.root().join(&relative);
     ffmpeg_mux(
         ffmpeg,
@@ -543,6 +545,12 @@ async fn produce_custom(
         inputs.cancel,
     )
     .await?;
+    let mut entries = tokio::fs::read_dir(attempt_dir).await?;
+    if entries.next_entry().await?.is_some() && entries.next_entry().await?.is_some() {
+        return Err(DownloadError::Other(
+            "muxer generated multiple files; a single output file is required".into(),
+        ));
+    }
     let path = resolve_product(workspace, &relative)
         .await
         .map_err(DownloadError::Other)?;
@@ -890,9 +898,10 @@ fn workspace_lock(scratch: &Path) -> Arc<WorkspaceLock> {
 }
 
 const SCRATCH_OWNER: &str = ".owner";
+pub(crate) const SCRATCH_RECEIPT_PREFIX: &str = "remux_workspace_";
 
 pub(crate) fn scratch_receipt_key(task_id: &str) -> String {
-    format!("remux_workspace_{task_id}")
+    format!("{SCRATCH_RECEIPT_PREFIX}{task_id}")
 }
 
 fn scratch_path(save_dir: &Path, nonce: uuid::Uuid) -> PathBuf {
@@ -904,6 +913,18 @@ struct ScratchReceipt {
     save_dir: PathBuf,
     nonce: String,
     owner: PersistentFileVersion,
+}
+
+pub(crate) async fn reclaim_scratch_receipt(receipt: &str) -> io::Result<()> {
+    let receipt: ScratchReceipt = serde_json::from_str(receipt).map_err(io::Error::other)?;
+    tokio::task::spawn_blocking(move || receipt.reclaim()).await?
+}
+
+impl ScratchReceipt {
+    fn reclaim(&self) -> io::Result<()> {
+        let nonce = uuid::Uuid::parse_str(&self.nonce).map_err(io::Error::other)?;
+        reclaim_scratch(&scratch_path(&self.save_dir, nonce), &self.owner)
+    }
 }
 
 fn create_scratch(path: &Path) -> io::Result<std::fs::File> {
@@ -931,13 +952,28 @@ fn open_scratch_marker(path: &Path) -> io::Result<std::fs::File> {
     if !std::fs::symlink_metadata(&marker)?.is_file() {
         return Err(io::ErrorKind::NotFound.into());
     }
-    std::fs::OpenOptions::new().read(true).write(true).open(marker)
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(marker)
 }
 
 fn remove_owned_scratch(path: &Path, owner: &std::fs::File) -> io::Result<()> {
     let marker = open_scratch_marker(path)?;
     if crate::file_hash::same_file(&marker, owner)? {
-        std::fs::remove_dir_all(path)?;
+        // Leave the ownership stamp in place if removing a staged copy fails.
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            if entry.file_name() != SCRATCH_OWNER {
+                if entry.file_type()?.is_dir() {
+                    std::fs::remove_dir_all(entry.path())?;
+                } else {
+                    std::fs::remove_file(entry.path())?;
+                }
+            }
+        }
+        std::fs::remove_file(path.join(SCRATCH_OWNER))?;
+        std::fs::remove_dir(path)?;
     }
     Ok(())
 }
@@ -1005,15 +1041,14 @@ impl RemuxWorkspace {
         let previous = db
             .get_config(&receipt)
             .await?
-            .and_then(|value| serde_json::from_str::<ScratchReceipt>(&value).ok())
-            .filter(|receipt| receipt.save_dir == save_dir);
+            .map(|value| serde_json::from_str::<ScratchReceipt>(&value))
+            .transpose()
+            .map_err(io::Error::other)?;
         let nonce = uuid::Uuid::new_v4();
         let scratch = scratch_path(&save_dir, nonce);
         let (workspace, new_receipt) = tokio::task::spawn_blocking(move || {
-            if let Some(previous) = previous
-                && let Ok(previous_nonce) = uuid::Uuid::parse_str(&previous.nonce)
-            {
-                reclaim_scratch(&scratch_path(&save_dir, previous_nonce), &previous.owner)?;
+            if let Some(previous) = previous {
+                previous.reclaim()?;
             }
             let owner = create_scratch(&scratch)?;
             let workspace = Arc::new(Self {
@@ -1151,8 +1186,15 @@ pub(crate) async fn plugin_stage(
             workspace: None,
         });
     }
-    let workspace =
-        RemuxWorkspace::new(&p.db, &p.task_id, input.save_dir, input.video, input.audio, cancel).await?;
+    let workspace = RemuxWorkspace::new(
+        &p.db,
+        &p.task_id,
+        input.save_dir,
+        input.video,
+        input.audio,
+        cancel,
+    )
+    .await?;
     let notes = ActivityNotes::of(p);
     let task = ctx::task_ctx(p, input.protocol);
     let decision = drive::run_remux(
@@ -1179,7 +1221,7 @@ pub(crate) async fn plugin_stage(
             }))
         }
         Ok(drive::RemuxDecision::Plan(plan)) => Ok(StageOutcome::Plan {
-            workspace: plan.ffmpeg_args.is_some().then_some(workspace),
+            workspace: plan.needs_workspace().then_some(workspace),
             plan,
         }),
         Ok(drive::RemuxDecision::Cancelled) => Err(DownloadError::Cancelled),
@@ -1300,7 +1342,9 @@ pub(crate) async fn adopt_product(
     let checkpoint = raw_track.map(|_| format!("hls_resume_{}", p.task_id));
     let name = if let Some(raw) = raw_track.filter(|raw| *raw == target.as_path()) {
         if crate::download_manager::content_reuse::is_linked_path(&p.db, raw, &[]).await {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "raw DASH track is shared").into());
+            return Err(
+                io::Error::new(io::ErrorKind::AlreadyExists, "raw DASH track is shared").into(),
+            );
         }
         if let Some(key) = checkpoint.as_deref() {
             replace_dash_raw_track(&p.db, key, &product.path, raw).await?;
@@ -1320,7 +1364,10 @@ pub(crate) async fn adopt_product(
     };
     let path = save_dir.join(&name);
     let recorded = match checkpoint.as_deref() {
-        Some(checkpoint) => p.db.record_dash_final_output(&p.task_id, &name, size, checkpoint).await,
+        Some(checkpoint) => {
+            p.db.record_dash_final_output(&p.task_id, &name, size, checkpoint)
+                .await
+        }
         None => p.db.update_task_file_info(&p.task_id, &name, size).await,
     };
     if let Err(error) = recorded {
@@ -1467,6 +1514,7 @@ mod tests {
                 ext: "webm".to_string(),
                 format: "webm".to_string(),
                 args: MuxArgs::Custom(vec!["-c:v".to_string(), "libvpx-vp9".to_string()]),
+                isolated: true,
             }))
         );
         assert_eq!(steps.get(1), Some(&copy("mp4", false)));
@@ -1709,6 +1757,70 @@ mod tests {
         std::fs::remove_dir_all(save).unwrap();
     }
 
+    #[tokio::test]
+    async fn remux_task_deletion_reclaims_stamped_scratch_and_retries_busy_cleanup() {
+        let save = std::env::temp_dir().join(format!("fd-remux-delete-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&save).unwrap();
+        let save = std::fs::canonicalize(save).unwrap();
+        let save_dir = save.to_str().unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let mut scratch = Vec::new();
+        for id in ["single", "batch", "busy"] {
+            db.insert_task(
+                id,
+                "https://example.com/clip.mpd",
+                "clip.mp4",
+                save_dir,
+                1,
+                0,
+                "",
+                "",
+                "",
+                1,
+            )
+            .await
+            .unwrap();
+            let nonce = uuid::Uuid::new_v4();
+            let dir = scratch_path(&save, nonce);
+            let marker = create_scratch(&dir).unwrap();
+            std::fs::write(dir.join("video-copy"), b"abandoned track").unwrap();
+            let key = scratch_receipt_key(id);
+            let receipt = serde_json::to_string(&ScratchReceipt {
+                save_dir: save.clone(),
+                nonce: nonce.to_string(),
+                owner: PersistentFileVersion::of(&marker).unwrap(),
+            })
+            .unwrap();
+            db.set_config(&key, &receipt).await.unwrap();
+            let locked_marker = (id == "busy").then_some(marker);
+            scratch.push((key, dir, locked_marker));
+        }
+        let unrelated = scratch_path(&save, uuid::Uuid::new_v4());
+        drop(create_scratch(&unrelated).unwrap());
+        std::fs::write(unrelated.join("sentinel"), b"unowned").unwrap();
+
+        db.delete_task("single").await.unwrap();
+        assert!(!scratch[0].1.exists());
+        assert!(db.get_config(&scratch[0].0).await.unwrap().is_none());
+        db.delete_tasks_batch(&["batch".into(), "busy".into()])
+            .await
+            .unwrap();
+        assert!(!scratch[1].1.exists());
+        assert!(db.get_config(&scratch[1].0).await.unwrap().is_none());
+        assert!(scratch[2].1.join("video-copy").exists());
+        assert!(db.get_config(&scratch[2].0).await.unwrap().is_some());
+
+        drop(scratch[2].2.take());
+        db.recover_deleted_remux_scratch().await.unwrap();
+        assert!(!scratch[2].1.exists());
+        assert!(db.get_config(&scratch[2].0).await.unwrap().is_none());
+        assert_eq!(
+            std::fs::read(unrelated.join("sentinel")).unwrap(),
+            b"unowned"
+        );
+        std::fs::remove_dir_all(save).unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn declarative_remux_keeps_secondary_outputs_private() {
@@ -1719,7 +1831,10 @@ mod tests {
         let ffmpeg = save.join("ffmpeg");
         std::fs::write(
             &ffmpeg,
-            "#!/bin/sh\nfor output do :; done\ncat \"$4\" > \"$output\" && printf scratch > shared.bin\n",
+            "#!/bin/sh\n\
+             for output do :; done\n\
+             cat \"$4\" > \"$output\" && printf scratch > shared.bin || exit 1\n\
+             if [ \"${output##*.}\" = m3u8 ]; then printf segment > \"${output%/*}/mux0.ts\"; fi\n",
         )
         .unwrap();
         std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1740,18 +1855,19 @@ mod tests {
             .with_override(None, None, Some(&["-c".into(), "copy".into()]), true)
             .unwrap()
             .unwrap();
+        let inputs = MuxInputs {
+            task_id: "custom",
+            video: &published,
+            audio: None,
+            work_dir: &save,
+            stem: "movie",
+            ffmpeg: Some(&ffmpeg),
+            expected_bytes: 5,
+            cancel: &cancel,
+            workspace: Some(&workspace),
+        };
         let (result, _) = produce(
-            &MuxInputs {
-                task_id: "custom",
-                video: &published,
-                audio: None,
-                work_dir: &save,
-                stem: "movie",
-                ffmpeg: Some(&ffmpeg),
-                expected_bytes: 5,
-                cancel: &cancel,
-                workspace: Some(&workspace),
-            },
+            &inputs,
             &plan_steps(&custom, &global, SourceFormat::Mp4, false, true),
         )
         .await
@@ -1765,6 +1881,32 @@ mod tests {
             b"scratch"
         );
         assert_eq!(std::fs::read(shared).unwrap(), b"shared download");
+
+        // A plugin can select a multi-file muxer without any custom arguments.
+        // Keep its segments in scratch and fall back instead of publishing a
+        // playlist whose segment files will disappear with the workspace.
+        std::fs::remove_file(workspace.root().join("shared.bin")).unwrap();
+        let playlist = global
+            .with_override(Some("m3u8"), Some("hls"), None, false)
+            .unwrap()
+            .unwrap();
+        let (result, warning) = produce(
+            &inputs,
+            &plan_steps(&playlist, &global, SourceFormat::Mp4, false, true),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Produced::Keep { ext: Some("mp4") }));
+        assert!(warning.unwrap().contains("multiple files"));
+        assert_eq!(
+            std::fs::read(workspace.root().join("shared.bin")).unwrap(),
+            b"scratch"
+        );
+        assert_eq!(
+            std::fs::read(save.join("shared.bin")).unwrap(),
+            b"shared download"
+        );
+        assert!(!save.join("mux0.ts").exists());
         drop(workspace);
         std::fs::remove_dir_all(save).unwrap();
     }

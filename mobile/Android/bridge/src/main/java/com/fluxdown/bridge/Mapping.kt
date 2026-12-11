@@ -463,6 +463,7 @@ internal fun CreateTaskRequest.toDto() = CreateTaskRequestDto(
     saveSiteAuth = saveSiteAuth,
     offeredSaveDir = offeredSaveDir,
     unattended = unattended,
+    freshDownload = freshDownload,
 )
 
 internal fun ImportBatch.toDto() = ImportBatchDto(

@@ -35,13 +35,14 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
-use crate::download_manager::content_reuse::{ReusePublication, is_linked_path};
+use crate::download_manager::{content_reuse::ReusePublication, task_target_path};
 use crate::intercept::FileScope;
 use crate::logger::{log_error, log_info, log_warn};
 use crate::multi_nic::is_fake_ip;
 use crate::proxy_config::ProxyConfig;
 
 use super::call_egress::{CallEgress, NetObserver};
+use super::manager::ToolWriteArea;
 use super::runtime::{
     BridgeHttpRequest, BridgeHttpResponse, FfmpegAvailability, FfmpegOutcome, FfmpegSpec,
     PluginBridge, PluginError, PluginLogLevel, YtdlpAvailability, YtdlpOutcome, YtdlpSpec,
@@ -1805,21 +1806,35 @@ async fn run_jailed_tool(
         .await
         .map_err(|_| PluginError::Runtime(format!("{tool} semaphore closed")))?;
 
-    // Output names can be implicit (for example a segment template), so an
-    // argv scan cannot prove which files are safe. Refuse writes to a jail
-    // containing an existing reuse reference, or lease it against new links.
-    let write_lease = if let Some(db) = publication_db {
+    // Implicit outputs (for example segment templates) make an argv scan
+    // insufficient. Protect the actual writable subtree and existing aliases.
+    let write_lease = if let Some(db) = publication_db
+        && matches!(&file_scope, FileScope::Directory(_))
+    {
         let publication = ReusePublication::lock(db).await;
-        publication
-            .ensure_not_moving(&jail)
+        let error =
+            |error: &dyn std::fmt::Display| PluginError::Runtime(format!("{tool}: {error}"));
+        let scope = work.clone();
+        let area = tokio::task::spawn_blocking(move || ToolWriteArea::observe(scope))
             .await
-            .map_err(|error| PluginError::Runtime(format!("{tool}: {error}")))?;
-        if is_linked_path(db, &jail, &[]).await {
-            return Err(PluginError::Runtime(format!(
-                "{tool} cannot write in a directory containing a file used by another download"
-            )));
+            .map_err(|err| error(&err))?
+            .map_err(|err| error(&err))?;
+        for root in &area.roots {
+            publication
+                .ensure_not_moving(root)
+                .await
+                .map_err(|err| error(&err))?;
         }
-        Some(db.completion_hook_outputs.protect(jail))
+        for (_, dir, name) in db.reused_file_paths().await.map_err(|err| error(&err))? {
+            if let Some(path) = task_target_path(&dir, &name)
+                && area.contains(&path).await.map_err(|err| error(&err))?
+            {
+                return Err(PluginError::Runtime(format!(
+                    "{tool} cannot write in a directory containing a file used by another download"
+                )));
+            }
+        }
+        Some(db.completion_hook_outputs.protect_tool(area))
     } else {
         None
     };
@@ -2561,6 +2576,7 @@ mod tests {
                     "original.bin",
                     4,
                     "sha256=3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7",
+                    crate::file_exists::ExistsDecision::None,
                     &cancel,
                 )
                 .await?
@@ -2572,12 +2588,43 @@ mod tests {
         assert!(err.to_string().contains("used by another download"));
         assert_eq!(tokio::fs::read(&path).await?, b"data");
 
+        let outputs = root.join("outputs");
+        tokio::fs::create_dir(&outputs).await?;
+        let spec = FfmpegSpec {
+            args: vec!["result.bin".into()],
+            subdir: Some("outputs".into()),
+            ..Default::default()
+        };
+        let run = bridge
+            .run_ffmpeg("test@completion", root.clone().into(), spec.clone())
+            .await?;
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        assert_eq!(
+            tokio::fs::read(outputs.join("result.bin")).await?,
+            b"changed"
+        );
+        assert_eq!(tokio::fs::read(&path).await?, b"data");
+
+        tokio::fs::remove_file(outputs.join("result.bin")).await?;
+        tokio::fs::hard_link(&path, outputs.join("result.bin")).await?;
+        let err = bridge
+            .run_ffmpeg("test@completion", root.clone().into(), spec)
+            .await
+            .expect_err("a hard-link alias must not make the adopted bytes writable");
+        assert!(err.to_string().contains("used by another download"));
+        assert_eq!(tokio::fs::read(&path).await?, b"data");
+
         let video = root.join("video.ts");
         let audio = root.join("audio.m4a");
         tokio::fs::write(&video, b"video").await?;
         tokio::fs::write(&audio, b"audio").await?;
         let workspace = crate::media_output::RemuxWorkspace::new(
-            &bridge.db, "remux", &root, &video, Some(&audio), &cancel,
+            &bridge.db,
+            "remux",
+            &root,
+            &video,
+            Some(&audio),
+            &cancel,
         )
         .await?;
         let work_path = workspace.root().to_owned();
