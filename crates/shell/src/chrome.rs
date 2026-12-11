@@ -209,6 +209,21 @@ impl ShellView {
     }
 
     fn set_item_hidden(&mut self, id: &str, hidden: bool, cx: &mut Context<Self>) {
+        let host_managed = match self.item(id) {
+            Some(Item::Route(route)) => route.host_visibility.is_some(),
+            Some(Item::Action(action)) => action.host_visibility.is_some(),
+            Some(Item::Widget(_)) | None => false,
+        };
+        if host_managed {
+            // 清除旧版本残留在本地 `hidden` 中的同条目，避免数据冗余。
+            if self.layout.set_hidden(&self.catalog, id, false) {
+                self.persist_layout(cx);
+            }
+            if let Some(handler) = self.on_entry_visibility_change.clone() {
+                handler(id, !hidden, cx);
+            }
+            return;
+        }
         if self.layout.set_hidden(&self.catalog, id, hidden) {
             self.persist_layout(cx);
             cx.notify();
@@ -257,7 +272,17 @@ impl ShellView {
     ) -> Option<Placed> {
         let rail = zone.family() == ChromeFamily::Rail;
         let item = self.item(id)?;
-        let hidden = self.layout.is_hidden(id);
+        let host_visibility = match &item {
+            Item::Route(route) => route.host_visibility,
+            Item::Action(action) => action.host_visibility,
+            Item::Widget(_) => None,
+        };
+        let hidden = match host_visibility {
+            Some(crate::EntryVisibility::Unavailable) => return None,
+            Some(crate::EntryVisibility::Visible) => false,
+            Some(crate::EntryVisibility::Hidden) => true,
+            None => self.layout.is_hidden(id),
+        };
         if hidden && !self.editing {
             let revealed = match &item {
                 Item::Widget(widget) => widget.reveal.as_ref().is_some_and(|reveal| reveal(cx)),
@@ -269,9 +294,6 @@ impl ShellView {
         }
         let (element, selected, label) = match item {
             Item::Route(route) => {
-                if !route.visible {
-                    return None;
-                }
                 let selected = self.active_route.as_ref() == Some(&route.id);
                 let element = if rail {
                     self.rail_route_button(route, selected, window, cx)
@@ -281,9 +303,6 @@ impl ShellView {
                 (element, selected, route.label.clone())
             }
             Item::Action(action) => {
-                if !action.visible {
-                    return None;
-                }
                 let element = if rail {
                     self.rail_action_button(action, cx)
                 } else {

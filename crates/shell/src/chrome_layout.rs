@@ -165,7 +165,7 @@ pub struct ChromeItemSpec {
     pub id: SharedString,
     pub default_zone: ChromeZone,
     pub families: ChromeFamilies,
-    /// 能否被用户隐藏；固定入口（下载页、设置）为 `false`，保证始终有路回到它们。
+    /// 能否被用户隐藏；通过 [`Self::fixed`] 标记为 `false` 的条目可移动、不可隐藏。
     pub hideable: bool,
     /// 默认隐藏：存储布局里还没有摆放它（新用户、新增条目）时以隐藏状态加入，可在自定义布局里显示。
     pub default_hidden: bool,

@@ -102,31 +102,31 @@ impl ActivityEntry {
         }
     }
 
-    /// 可选入口的可见性开关（偏好缺省视为显示）；`None` = 固定显示。
+    /// 可选入口的可见性开关（偏好缺省视为显示）；`None` = 无对应云同步偏好。
     pub(crate) const fn toggle(self) -> Option<ActivityBarToggle> {
         match self {
             Self::Downloads | Self::Settings => None,
-            Self::Rss => Some(ActivityBarToggle {
+            Self::Rss => Some(ActivityBarToggle::Pref {
                 pref_key: "ui.show_activity_rss",
                 title_key: "showActivityRss",
                 desc_key: "showActivityRssDesc",
             }),
-            Self::Offline => Some(ActivityBarToggle {
+            Self::Offline => Some(ActivityBarToggle::Pref {
                 pref_key: "ui.show_activity_offline",
                 title_key: "showActivityOffline",
                 desc_key: "showActivityOfflineDesc",
             }),
-            Self::Webhooks => Some(ActivityBarToggle {
+            Self::Webhooks => Some(ActivityBarToggle::Pref {
                 pref_key: "ui.show_activity_webhooks",
                 title_key: "showActivityWebhooks",
                 desc_key: "showActivityWebhooksDesc",
             }),
-            Self::Assistant => Some(ActivityBarToggle {
+            Self::Assistant => Some(ActivityBarToggle::Pref {
                 pref_key: "ui.show_activity_assistant",
                 title_key: "showActivityAssistant",
                 desc_key: "showActivityAssistantDesc",
             }),
-            Self::Account => Some(ActivityBarToggle {
+            Self::Account => Some(ActivityBarToggle::Pref {
                 pref_key: "ui.show_activity_account",
                 title_key: "showActivityAccount",
                 desc_key: "showActivityAccountDesc",
@@ -142,15 +142,43 @@ impl ActivityEntry {
             Self::Downloads | Self::Rss | Self::Webhooks | Self::Account | Self::Settings => true,
         }
     }
+    /// 对应的云同步可见性偏好键；`None` = 无对应偏好。
+    pub(crate) fn pref_key(self) -> Option<&'static str> {
+        match self.toggle() {
+            Some(ActivityBarToggle::Pref { pref_key, .. }) => Some(pref_key),
+            Some(ActivityBarToggle::Plugin { .. }) | None => None,
+        }
+    }
 }
 
-/// 设置页「活动栏」分区的开关行，与当前可用的活动栏条目同序。
+/// 布局条目 id → 对应的云同步可见性偏好键（用于自定义布局与设置「界面入口」双向绑定）。
+pub(crate) fn pref_key_for_layout_id(layout_id: &str) -> Option<&'static str> {
+    ActivityEntry::ALL
+        .into_iter()
+        .find(|entry| entry.layout_id() == layout_id)
+        .and_then(ActivityEntry::pref_key)
+}
+
+/// 刷新已打开设置窗口中的「界面入口」开关列表（内置可用性或插件动态贡献变化时调用）。
+pub(crate) fn sync_settings_activity_bar(cx: &mut App) {
+    if let Some(settings) = Desktop::global(cx)
+        .settings_view
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+    {
+        let toggles = toggles(cx);
+        settings.update(cx, |settings, cx| settings.set_activity_bar(toggles, cx));
+    }
+}
+
+/// 设置页「界面入口」分区的开关行：内置可用入口在前，插件动态活动页在后。
 pub(crate) fn toggles(cx: &App) -> Vec<ActivityBarToggle> {
     let desktop = Desktop::global(cx);
     ActivityEntry::ALL
         .into_iter()
         .filter(|entry| entry.available(desktop))
         .filter_map(ActivityEntry::toggle)
+        .chain(crate::plugin_contributions::activity_toggles(cx))
         .collect()
 }
 
@@ -165,14 +193,7 @@ pub(crate) fn set_offline_supported(cx: &mut App, supported: bool) {
         offline.update(cx, |offline, cx| offline.set_feature_visible(supported, cx));
     }
     crate::windows::new_download::sync_targets(cx);
-    if let Some(settings) = Desktop::global(cx)
-        .settings_view
-        .as_ref()
-        .and_then(WeakEntity::upgrade)
-    {
-        let toggles = toggles(cx);
-        settings.update(cx, |settings, cx| settings.set_activity_bar(toggles, cx));
-    }
+    sync_settings_activity_bar(cx);
     if !supported {
         crate::command_palette::close_open_palettes(cx);
     }
@@ -195,7 +216,12 @@ pub(crate) fn set_assistant_visible(cx: &mut App, visible: bool) {
         return;
     }
     desktop.assistant_visible = visible;
-    let Some(shell) = desktop.main_shell.as_ref().and_then(WeakEntity::upgrade) else {
+    sync_settings_activity_bar(cx);
+    let Some(shell) = Desktop::global(cx)
+        .main_shell
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+    else {
         return;
     };
     let preferences = Desktop::preferences(cx).clone();
@@ -214,15 +240,21 @@ pub(crate) fn apply_visibility(
     cx: &mut Context<ShellView>,
 ) {
     for entry in ActivityEntry::ALL {
-        let Some(toggle) = entry.toggle() else {
+        let Some(pref_key) = entry.pref_key() else {
             continue;
         };
-        let visible = preferences
-            .get(toggle.pref_key)
+        let visibility = if !entry.available(Desktop::global(cx)) {
+            fluxdown_ui_shell::EntryVisibility::Unavailable
+        } else if preferences
+            .get(pref_key)
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(true)
-            && entry.available(Desktop::global(cx));
-        shell.set_entry_visible(entry.button_id(), visible, cx);
+        {
+            fluxdown_ui_shell::EntryVisibility::Visible
+        } else {
+            fluxdown_ui_shell::EntryVisibility::Hidden
+        };
+        shell.set_entry_visibility(entry.button_id(), visibility, cx);
     }
 }
 

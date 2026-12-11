@@ -60,6 +60,21 @@ pub enum ShellLabel {
     Text(SharedString),
 }
 
+/// 宿主托管条目的可见性（区分「偏好关闭」与「能力不可用」）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EntryVisibility {
+    /// 正常显示（忽略本地 `chrome_layout.hidden` 中的历史残留）。
+    #[default]
+    Visible,
+    /// 被宿主开关隐藏：非编辑态不显示；编辑态变淡显示，点眼睛经宿主回调切回显示。
+    Hidden,
+    /// 功能不可用（如云端门控关闭）：非编辑态与编辑态均不显示。
+    Unavailable,
+}
+
+/// 宿主托管条目在自定义布局里切换显隐时的回调：入参为 `(布局条目 id, 是否显示, cx)`。
+pub type EntryVisibilityHandler = Rc<dyn Fn(&str, bool, &mut App)>;
+
 /// 由应用装配并注入 shell 的路由元数据与页面内容。
 pub struct ShellRoute {
     pub(crate) id: RouteId,
@@ -72,7 +87,8 @@ pub struct ShellRoute {
     title_bar: Option<AnyView>,
     /// 页面独立侧栏状态；由 shell 统一提供顶栏收起 / 展开入口。
     sidebar: Option<Entity<SidebarState>>,
-    pub(crate) visible: bool,
+    /// 宿主开关托管状态；`None` 表示普通条目（显隐完全由本地布局 `hidden` 控制）。
+    pub(crate) host_visibility: Option<EntryVisibility>,
     /// `navigate` 切到本路由时调用（经 `cx.defer`，不会重入 shell）。
     on_activate: Option<ShellActionHandler>,
 }
@@ -96,7 +112,7 @@ impl ShellRoute {
             view,
             title_bar: None,
             sidebar: None,
-            visible: true,
+            host_visibility: None,
             on_activate: None,
         }
     }
@@ -114,7 +130,7 @@ impl ShellRoute {
             view,
             title_bar: None,
             sidebar: None,
-            visible: true,
+            host_visibility: None,
             on_activate: None,
         }
     }
@@ -137,6 +153,13 @@ impl ShellRoute {
     pub fn with_sidebar(mut self, sidebar: Entity<SidebarState>) -> Self {
         self.sidebar = Some(sidebar);
         self
+    }
+
+    pub(crate) fn is_visible(&self) -> bool {
+        !matches!(
+            self.host_visibility,
+            Some(EntryVisibility::Hidden | EntryVisibility::Unavailable)
+        )
     }
 }
 
@@ -169,7 +192,8 @@ pub struct ShellAction {
     /// 悬浮提示 / 编辑模式拖拽预览的文案键。
     pub(crate) label_key: &'static str,
     pub(crate) content: ShellActionContent,
-    pub(crate) visible: bool,
+    /// 宿主开关托管状态；`None` 表示普通条目（显隐完全由本地布局 `hidden` 控制）。
+    pub(crate) host_visibility: Option<EntryVisibility>,
     /// 按钮右上角的状态圆点（如「有待处理事项」）；只读实体 / 全局状态，刷新靠 app 对数据源
     /// `cx.observe` 后 `shell.notify`，渲染期不写状态。
     pub(crate) indicator: Option<ActionIndicator>,
@@ -193,7 +217,7 @@ impl ShellAction {
                 icon: Box::new(icon),
                 handler: Rc::new(handler),
             },
-            visible: true,
+            host_visibility: None,
             indicator: None,
         }
     }
@@ -206,7 +230,7 @@ impl ShellAction {
             layout_id: button_id,
             label_key,
             content: ShellActionContent::View(view),
-            visible: true,
+            host_visibility: None,
             indicator: None,
         }
     }
@@ -226,7 +250,7 @@ impl ShellAction {
                 tooltip_id,
                 icon: Box::new(icon),
             },
-            visible: true,
+            host_visibility: None,
             indicator: None,
         }
     }
@@ -527,6 +551,7 @@ pub struct ShellView {
     pub(crate) catalog: Vec<ChromeItemSpec>,
     pub(crate) layout: ChromeLayout,
     pub(crate) on_layout_change: LayoutChangeHandler,
+    pub(crate) on_entry_visibility_change: Option<EntryVisibilityHandler>,
     /// 布局编辑模式：条目可拖放，自身交互暂停。
     pub(crate) editing: bool,
     /// 已应用到 macOS 交通灯的纵向偏移；标题栏随文字放大撑高时重新居中。
@@ -578,6 +603,7 @@ impl ShellView {
             layout: ChromeLayout::default_for(&catalog),
             catalog,
             on_layout_change,
+            on_entry_visibility_change: None,
             editing: false,
             traffic_light_y: crate::initial_traffic_light_y(),
             window: None,
@@ -594,6 +620,16 @@ impl ShellView {
     #[must_use]
     pub fn with_side_panel(mut self, panel: ShellSidePanel) -> Self {
         self.side_panel = Some(panel);
+        self
+    }
+
+    /// 注册宿主托管条目在自定义布局里切换显隐时的回调（入参为 `(布局条目 id, 是否显示, cx)`）。
+    #[must_use]
+    pub fn on_entry_visibility_change(
+        mut self,
+        handler: impl Fn(&str, bool, &mut App) + 'static,
+    ) -> Self {
+        self.on_entry_visibility_change = Some(Rc::new(handler));
         self
     }
 
@@ -630,7 +666,7 @@ impl ShellView {
     /// 切换到指定路由（宿主导航入口）；不可见或不存在的路由忽略。
     pub fn navigate(&mut self, route: RouteId, cx: &mut Context<Self>) {
         if self.active_route.as_ref() == Some(&route)
-            || !self.routes.iter().any(|r| r.visible && r.id == route)
+            || !self.routes.iter().any(|r| r.is_visible() && r.id == route)
         {
             return;
         }
@@ -711,7 +747,7 @@ impl ShellView {
             let next = self
                 .routes
                 .iter()
-                .find(|r| r.visible)
+                .find(|r| r.is_visible())
                 .or(self.routes.first())
                 .map(|r| r.id.clone());
             self.active_route = next.clone();
@@ -722,17 +758,26 @@ impl ShellView {
         cx.notify();
     }
 
-    /// 按活动栏按钮 id 设置可选路由或动作的可见性（宿主偏好回流入口）；
+    /// 按活动栏按钮 id 设置宿主托管路由或动作的可见性（偏好 / 能力回流入口）；
     /// 隐藏当前活跃路由时自动切到首条可见路由。
-    pub fn set_entry_visible(&mut self, button_id: &str, visible: bool, cx: &mut Context<Self>) {
+    pub fn set_entry_visibility(
+        &mut self,
+        button_id: &str,
+        visibility: EntryVisibility,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(route) = self.routes.iter_mut().find(|r| &*r.button_id == button_id) {
-            if route.visible == visible {
+            if route.host_visibility == Some(visibility) {
                 return;
             }
-            route.visible = visible;
+            route.host_visibility = Some(visibility);
             let id = route.id.clone();
-            if !visible && self.active_route.as_ref() == Some(&id) {
-                self.active_route = self.routes.iter().find(|r| r.visible).map(|r| r.id.clone());
+            if !route.is_visible() && self.active_route.as_ref() == Some(&id) {
+                self.active_route = self
+                    .routes
+                    .iter()
+                    .find(|r| r.is_visible())
+                    .map(|r| r.id.clone());
             }
             cx.notify();
             return;
@@ -740,10 +785,10 @@ impl ShellView {
         let Some(action) = self.actions.iter_mut().find(|a| a.button_id == button_id) else {
             return;
         };
-        if action.visible == visible {
+        if action.host_visibility == Some(visibility) {
             return;
         }
-        action.visible = visible;
+        action.host_visibility = Some(visibility);
         cx.notify();
     }
 
@@ -1225,12 +1270,12 @@ mod tests {
                 shell.navigate(id.clone(), cx);
                 assert_eq!(shell.active_route(), Some(&id));
 
-                shell.set_entry_visible(button_id, false, cx);
+                shell.set_entry_visibility(button_id, EntryVisibility::Hidden, cx);
                 assert_eq!(shell.active_route(), Some(&fallback));
                 shell.navigate(id.clone(), cx);
                 assert_eq!(shell.active_route(), Some(&fallback));
 
-                shell.set_entry_visible(button_id, true, cx);
+                shell.set_entry_visibility(button_id, EntryVisibility::Visible, cx);
                 assert_eq!(shell.active_route(), Some(&fallback));
                 shell.navigate(id.clone(), cx);
                 assert_eq!(shell.active_route(), Some(&id));

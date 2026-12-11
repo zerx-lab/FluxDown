@@ -1,4 +1,5 @@
-import { useAgent, usePrefBool } from '../lib/rpc/hooks'
+import { useAgent } from '../lib/rpc/hooks'
+import { usePrefBoolean } from '../pages/settings/kit/writeStore'
 import { ACTIVITY_ENTRIES } from './activity'
 import type { ActivityEntry } from './activity'
 
@@ -11,11 +12,11 @@ export function useAssistantVisible(): boolean {
 
 /** 条目可见性判定（偏好缺省 = 显示；无偏好键的条目固定显示；助手条目另受云端 `assistant.visible` 约束）。桌面外壳无论条目放在哪个区域都按它过滤。 */
 export function useActivityEntryVisible(): (entry: ActivityEntry) => boolean {
-  const rss = usePrefBool('ui.show_activity_rss', true)
-  const webhooks = usePrefBool('ui.show_activity_webhooks', true)
-  const assistantPref = usePrefBool('ui.show_activity_assistant', true)
+  const rss = usePrefBoolean('ui.show_activity_rss', true)
+  const webhooks = usePrefBoolean('ui.show_activity_webhooks', true)
+  const assistantPref = usePrefBoolean('ui.show_activity_assistant', true)
   const assistantCloud = useAssistantVisible()
-  const account = usePrefBool('ui.show_activity_account', true)
+  const account = usePrefBoolean('ui.show_activity_account', true)
   const visible: Record<string, boolean> = {
     'ui.show_activity_rss': rss,
     'ui.show_activity_webhooks': webhooks,

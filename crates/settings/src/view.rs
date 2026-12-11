@@ -89,12 +89,21 @@ pub struct SettingsContentSlots {
     pub open_update_prompt: Option<VersionHostAction>,
 }
 
-/// 活动栏可选入口的可见性开关：一个布尔偏好（缺省视为显示）+ 标题 / 描述文案键。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ActivityBarToggle {
-    pub pref_key: &'static str,
-    pub title_key: &'static str,
-    pub desc_key: &'static str,
+/// 活动栏入口的可见性开关：内置入口绑定云同步偏好，插件动态入口绑定本地 chrome 布局隐藏集。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActivityBarToggle {
+    /// 内置可选入口：布尔偏好键（缺省视为显示）+ 标题 / 描述文案键。
+    Pref {
+        pref_key: &'static str,
+        title_key: &'static str,
+        desc_key: &'static str,
+    },
+    /// 插件动态入口：布局条目 id（`plugin:<identity>:<viewId>`）+ 运行期标题与插件名。
+    Plugin {
+        layout_id: SharedString,
+        title: SharedString,
+        plugin_name: SharedString,
+    },
 }
 
 /// 设置能力的顶层页面。

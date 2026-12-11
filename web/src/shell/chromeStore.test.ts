@@ -51,12 +51,12 @@ describe('chromeStore', () => {
     expect(getChromeLayout().hidden).toEqual([])
   })
 
-  test('固定条目与未知条目不能隐藏；重置清除隐藏', () => {
-    expect(setChromeItemHidden('downloads', true)).toBe(false)
-    expect(setChromeItemHidden('settings', true)).toBe(false)
+  test('下载与设置可隐藏、未知条目不能隐藏；重置清除隐藏', () => {
+    expect(setChromeItemHidden('downloads', true)).toBe(true)
+    expect(setChromeItemHidden('settings', true)).toBe(true)
     expect(setChromeItemHidden('ghost', true)).toBe(false)
     expect(setChromeItemHidden('proxy', true)).toBe(true)
-    expect(getChromeLayout().hidden).toEqual(['proxy'])
+    expect(getChromeLayout().hidden).toEqual(['downloads', 'settings', 'proxy'])
     resetChromeLayout()
     expect(getChromeLayout().hidden).toEqual(['diskFree'])
     expect(stored().hidden).toEqual(['diskFree'])

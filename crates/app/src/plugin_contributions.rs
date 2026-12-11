@@ -251,6 +251,7 @@ fn plugins_updated(plugins: &[fluxdown_protocol::PluginDto], cx: &mut App) {
     cx.global_mut::<PluginContributionState>().current = next;
     apply_main_window(cx);
     apply_detail_windows(cx);
+    crate::activity::sync_settings_activity_bar(cx);
 }
 
 /// 主窗口创建后调用：清掉旧窗口的页缓存并按当前贡献装配。
@@ -286,6 +287,27 @@ fn apply_main_window(cx: &mut App) {
             downloads.set_plugin_contributions(tabs, commands, cx);
         });
     }
+}
+
+/// 当前激活的插件活动页 → 设置页「通用 → 界面入口」开关行（双向绑定本地 `ui.chrome_layout.hidden`）。
+pub(crate) fn activity_toggles(cx: &App) -> Vec<fluxdown_ui_settings::ActivityBarToggle> {
+    let Some(state) = cx.try_global::<PluginContributionState>() else {
+        return Vec::new();
+    };
+    state
+        .current
+        .activity
+        .iter()
+        .map(|view| fluxdown_ui_settings::ActivityBarToggle::Plugin {
+            layout_id: SharedString::from(
+                RouteId::plugin(&view.identity, &view.view.id)
+                    .as_str()
+                    .to_owned(),
+            ),
+            title: SharedString::from(view.view.title.clone()),
+            plugin_name: SharedString::from(view.plugin_name.clone()),
+        })
+        .collect()
 }
 
 fn apply_detail_windows(cx: &mut App) {

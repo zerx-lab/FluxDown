@@ -25,7 +25,7 @@ pub(crate) const CHROME_LAYOUT_PREF: &str = "ui.chrome_layout";
 
 /// 布局目录：活动栏条目在前（路由在上、动作在下），随后是下载控件（状态栏自左向右）、
 /// AI 助手面板开关与版本条目（默认状态栏最右，有更新时兼作更新入口），最后是下载页顶栏控件。
-/// 下载页与设置是固定入口：可移动、不可隐藏。
+/// 全部条目均可移动、可隐藏（下载页与设置也不例外，便于只剩两者时隐藏其一触发活动栏自动收起）。
 pub(crate) fn catalog() -> Vec<ChromeItemSpec> {
     let activity = ActivityEntry::ALL.into_iter().filter_map(|entry| {
         let (zone, families) = match entry {
@@ -39,15 +39,7 @@ pub(crate) fn catalog() -> Vec<ChromeItemSpec> {
             ActivityEntry::Account => (ChromeZone::RailBottom, ChromeFamilies::RAIL_TITLE),
             ActivityEntry::Settings => (ChromeZone::RailBottom, ChromeFamilies::ALL),
         };
-        let spec = ChromeItemSpec::new(entry.layout_id(), zone, families);
-        Some(match entry {
-            ActivityEntry::Downloads | ActivityEntry::Settings => spec.fixed(),
-            ActivityEntry::Rss
-            | ActivityEntry::Offline
-            | ActivityEntry::Webhooks
-            | ActivityEntry::Assistant
-            | ActivityEntry::Account => spec,
-        })
+        Some(ChromeItemSpec::new(entry.layout_id(), zone, families))
     });
     let widgets = DownloadWidget::ALL.into_iter().map(|widget| {
         let zone = match widget {
@@ -203,14 +195,14 @@ pub(crate) fn apply(
 mod tests {
     use super::catalog;
 
-    /// 固定入口（下载页、设置）不可隐藏，保证始终有路回到它们；其余条目都可隐藏。
+    /// 全部目录条目均可隐藏（含下载页与设置），避免活动栏只剩这两项时无法再隐藏其中之一。
     #[test]
-    fn only_downloads_and_settings_are_fixed() {
+    fn all_catalog_items_are_hideable() {
         let fixed: Vec<String> = catalog()
             .into_iter()
             .filter(|spec| !spec.hideable)
             .map(|spec| spec.id.to_string())
             .collect();
-        assert_eq!(fixed, ["downloads", "settings"]);
+        assert!(fixed.is_empty(), "unexpected fixed chrome items: {fixed:?}");
     }
 }

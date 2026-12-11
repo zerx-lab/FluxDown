@@ -1,16 +1,16 @@
 // Web 外壳条目目录：id / 默认区域 / 可放置的区域族。
 // 默认区域与 GPUI 目录一致（顺序即目录顺序）；文本类条目（速度 / 剩余空间）放不进 48px 活动栏。
 // id 与 GPUI 共用（GPUI 另有 `shutdown`，Web 没有；离线下载 `offline` 在 Web 页面实现前只在 GPUI，接入时放 railTop、`rss` 之后）。
-// `fixed` 条目（下载 / 设置）可移动但不能隐藏，保证主入口始终可达；插件条目可隐藏。
+// 全部条目（含下载 / 设置与插件条目）均可移动、可隐藏，便于活动栏只剩下载与设置时隐藏其一触发自动收起。
 
 import type { ChromeItemSpec } from './chromeLayout'
 
 export const CHROME_CATALOG: readonly ChromeItemSpec[] = [
-  { id: 'downloads', defaultZone: 'railTop', families: ['rail', 'title', 'status'], fixed: true },
+  { id: 'downloads', defaultZone: 'railTop', families: ['rail', 'title', 'status'] },
   { id: 'rss', defaultZone: 'railTop', families: ['rail', 'title', 'status'] },
   { id: 'webhooks', defaultZone: 'railTop', families: ['rail', 'title', 'status'] },
   { id: 'account', defaultZone: 'railBottom', families: ['rail', 'title'] },
-  { id: 'settings', defaultZone: 'railBottom', families: ['rail', 'title', 'status'], fixed: true },
+  { id: 'settings', defaultZone: 'railBottom', families: ['rail', 'title', 'status'] },
   { id: 'downloadSpeed', defaultZone: 'statusLeading', families: ['title', 'status'] },
   { id: 'uploadSpeed', defaultZone: 'statusLeading', families: ['title', 'status'] },
   { id: 'pauseAll', defaultZone: 'titleLeading', families: ['rail', 'title', 'status'] },

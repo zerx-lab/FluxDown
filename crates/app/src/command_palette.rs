@@ -266,8 +266,8 @@ fn commands(labels: &Labels, cx: &App) -> Vec<PaletteItem> {
                 let Some(route) = entry.route() else {
                     continue;
                 };
-                let visible = entry.toggle().is_none_or(|toggle| {
-                    Desktop::pref(cx, toggle.pref_key)
+                let visible = entry.pref_key().is_none_or(|pref_key| {
+                    Desktop::pref(cx, pref_key)
                         .and_then(|value| value.as_bool())
                         .unwrap_or(true)
                 }) && (entry != ActivityEntry::Offline

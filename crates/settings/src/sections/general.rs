@@ -248,18 +248,92 @@ fn show_sidebar_device_field(ctx: &SectionContext) -> Control {
     )
 }
 
-/// 活动栏开关由 app 的活动栏注册表派生：注册了可选入口即自动出现在这里。
+/// 本地 chrome 布局偏好键（与 `crates/app/src/chrome_layout.rs::CHROME_LAYOUT_PREF` 同名）。
+const CHROME_LAYOUT_PREF: &str = "ui.chrome_layout";
+
+/// 判断本地 `ui.chrome_layout` 的 `hidden` 列表是否包含指定条目 id。
+fn chrome_layout_is_hidden(value: Option<&serde_json::Value>, layout_id: &str) -> bool {
+    value
+        .and_then(|v| v.get("hidden"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(layout_id)))
+}
+
+/// 原地更新本地 `ui.chrome_layout` 中的 `hidden` 列表，保留其余区域摆放；空则移除 `hidden` 键。
+fn chrome_layout_with_hidden(
+    current: Option<&serde_json::Value>,
+    layout_id: &str,
+    hidden: bool,
+) -> serde_json::Value {
+    let mut object = current
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut list: Vec<serde_json::Value> = object
+        .get("hidden")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if hidden {
+        if !list.iter().any(|item| item.as_str() == Some(layout_id)) {
+            list.push(serde_json::Value::String(layout_id.to_owned()));
+        }
+    } else {
+        list.retain(|item| item.as_str() != Some(layout_id));
+    }
+    if list.is_empty() {
+        object.remove("hidden");
+    } else {
+        object.insert("hidden".to_owned(), serde_json::Value::Array(list));
+    }
+    serde_json::Value::Object(object)
+}
+
+/// 活动栏开关由 app 的活动栏注册表与插件动态贡献派生：注册了入口即自动出现在这里。
 fn activity_bar_section(ctx: &SectionContext, toggles: &[ActivityBarToggle]) -> SettingsSection {
     toggles.iter().fold(
         SettingsSection::new()
             .title(ctx.t("activityBarSection"))
             .subtitle(ctx.t("activityBarSectionDesc")),
-        |section, toggle| {
-            section.row(ctx.item(
-                toggle.title_key,
-                Some(toggle.desc_key),
-                ctx.pref_switch(toggle.pref_key, true),
-            ))
+        |section, toggle| match toggle {
+            ActivityBarToggle::Pref {
+                pref_key,
+                title_key,
+                desc_key,
+            } => section.row(ctx.item(title_key, Some(desc_key), ctx.pref_switch(pref_key, true))),
+            ActivityBarToggle::Plugin {
+                layout_id,
+                title,
+                plugin_name,
+            } => {
+                let get_store = ctx.store();
+                let set_store = ctx.store();
+                let get_id = layout_id.clone();
+                let set_id = layout_id.clone();
+                let control = Control::switch(
+                    move |cx: &App| {
+                        !chrome_layout_is_hidden(
+                            get_store.read(cx).pref(CHROME_LAYOUT_PREF),
+                            &get_id,
+                        )
+                    },
+                    move |visible, cx: &mut App| {
+                        set_store.update(cx, |store, cx| {
+                            let next = chrome_layout_with_hidden(
+                                store.pref(CHROME_LAYOUT_PREF),
+                                &set_id,
+                                !visible,
+                            );
+                            store.set_pref(CHROME_LAYOUT_PREF, next, cx);
+                        });
+                    },
+                );
+                let mut row = crate::ui::SettingsRow::new(title.clone(), control);
+                if !plugin_name.is_empty() {
+                    row = row.description(plugin_name.clone());
+                }
+                section.row(row)
+            }
         },
     )
 }
@@ -379,5 +453,38 @@ mod tests {
             IntegrationKind::Scheme("magnet"),
             false
         ));
+    }
+    #[test]
+    fn plugin_chrome_hidden_round_trip_preserves_zones_and_other_hidden() {
+        let id = "plugin:demo@x:dash";
+        assert!(!super::chrome_layout_is_hidden(None, id));
+
+        let created = super::chrome_layout_with_hidden(None, id, true);
+        assert_eq!(created, serde_json::json!({ "hidden": [id] }));
+        assert!(super::chrome_layout_is_hidden(Some(&created), id));
+        // 重复隐藏不产生重复项。
+        assert_eq!(
+            super::chrome_layout_with_hidden(Some(&created), id, true),
+            created
+        );
+
+        let existing = serde_json::json!({
+            "railTop": ["downloads", id],
+            "hidden": ["diskFree"],
+        });
+        let added = super::chrome_layout_with_hidden(Some(&existing), id, true);
+        assert_eq!(
+            added,
+            serde_json::json!({
+                "railTop": ["downloads", id],
+                "hidden": ["diskFree", id],
+            })
+        );
+        let removed = super::chrome_layout_with_hidden(Some(&added), id, false);
+        assert_eq!(removed, existing);
+
+        // 移除最后一项时删掉 `hidden` 键。
+        let cleared = super::chrome_layout_with_hidden(Some(&created), id, false);
+        assert_eq!(cleared, serde_json::json!({}));
     }
 }

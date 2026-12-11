@@ -8,6 +8,7 @@ import { cn } from '../lib/cn'
 import { useT } from '../i18n'
 import { usePluginActivityEntries } from '../pages/plugins/usePluginContributions'
 import type { TooltipSide } from '../pages/downloads/statusbar/widget'
+import { setPref } from '../pages/settings/kit/writeStore'
 import { ACTIVITY_ENTRIES } from './activity'
 import { getChromeCatalog, WIDGET_LABEL_KEY } from './chromeCatalog'
 import { isHidden, itemAllowedIn, zoneFamily } from './chromeLayout'
@@ -15,6 +16,7 @@ import type { ChromeFamily, ChromeZone } from './chromeLayout'
 import { beginChromeDrag, endChromeDrag, hoverChromeDrop, leaveChromeDrop, moveChromeItem, setChromeItemHidden, useChromeEdit, useChromeLayout } from './chromeStore'
 import { ChromeItem } from './ChromeItem'
 import { useChromeZoneItems } from './useChromeZoneItems'
+import { useActivityEntryVisible } from './useVisibleActivityEntries'
 
 const DRAG_MIME = 'application/x-fluxdown-chrome-item'
 /** 各族的气泡方向：标题栏在顶部向下、活动栏在左侧向右、状态栏在底部向上。 */
@@ -25,6 +27,7 @@ export function ChromeZoneView({ zone, className, keepEmpty = false }: { zone: C
   const items = useChromeZoneItems(zone)
   const layout = useChromeLayout()
   const pluginEntries = usePluginActivityEntries()
+  const entryVisible = useActivityEntryVisible()
   const { editing, dragId, hover } = useChromeEdit()
   const family = zoneFamily(zone)
   const orientation = family === 'rail' ? 'rail' : 'horizontal'
@@ -78,9 +81,19 @@ export function ChromeZoneView({ zone, className, keepEmpty = false }: { zone: C
       }}
     >
       {items.map((id) => {
-        const hidden = isHidden(layout, id)
+        const entry = ACTIVITY_ENTRIES.find((item) => item.id === id)
+        const prefKey = entry?.prefKey
+        const hidden = prefKey !== undefined ? !entryVisible(entry) : isHidden(layout, id)
         const hideable = catalog.some((spec) => spec.id === id && !spec.fixed)
         const toggleLabel = t(hidden ? 'chromeLayoutShowItem' : 'chromeLayoutHideItem')
+        const toggleHidden = () => {
+          if (prefKey !== undefined) {
+            if (isHidden(layout, id)) setChromeItemHidden(id, false)
+            setPref(prefKey, hidden, { immediate: true })
+            return
+          }
+          setChromeItemHidden(id, !hidden)
+        }
         return (
           // 外层承接落点并定位眼睛按钮；按钮不在可拖动元素内，点击它不会启动拖动。
           <div
@@ -130,7 +143,7 @@ export function ChromeZoneView({ zone, className, keepEmpty = false }: { zone: C
                 aria-label={toggleLabel}
                 aria-pressed={hidden}
                 className="absolute -right-0.5 -top-0.5 z-10 flex size-4 items-center justify-center rounded-full border border-hairline bg-chrome text-muted-foreground hover:text-foreground"
-                onClick={() => setChromeItemHidden(id, !hidden)}
+                onClick={toggleHidden}
               >
                 {hidden ? <EyeOff className="size-3" aria-hidden /> : <Eye className="size-3" aria-hidden />}
               </button>

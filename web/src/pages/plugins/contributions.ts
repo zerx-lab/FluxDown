@@ -53,6 +53,8 @@ export interface PluginActivityEntry {
   icon: LucideIcon
   /** 插件声明的图标：可直接用于 CSS `mask-image` 的 `url(...)`；未声明为 null。 */
   iconMask: string | null
+  /** 所属插件展示名（设置页「界面入口」副标题用）。 */
+  pluginName: string
   identity: string
   viewId: string
 }
@@ -69,11 +71,12 @@ export function svgMaskUrl(svg: string): string {
 }
 
 export function deriveActivityEntries(plugins: readonly PluginDto[]): PluginActivityEntry[] {
-  return viewsAt(plugins, 'activity').map(({ identity, view }) => ({
+  return viewsAt(plugins, 'activity').map(({ identity, pluginName, view }) => ({
     id: pluginRouteId(identity, view.id),
     label: view.title,
     icon: Sparkles,
     iconMask: view.iconSvg === undefined ? null : svgMaskUrl(view.iconSvg),
+    pluginName,
     identity,
     viewId: view.id,
   }))
