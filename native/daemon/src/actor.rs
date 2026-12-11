@@ -5435,7 +5435,7 @@ mod tests {
         actor.shutdown().await.unwrap();
         actor_task.await.unwrap();
         drop(service);
-        drop(db);
+        db.close().await;
         tokio::fs::remove_dir_all(&dir).await.unwrap();
 
         let RpcResponse::Failure(rejected) = rejected else {

@@ -1254,9 +1254,9 @@ async fn run_connected(
                     continue;
                 }
                 if command.method == method::DAEMON_TASK_CREATE_FROM_TORRENT && !create_from_torrent {
-                    let _ = command.ack.send(Err(RpcErrorData::new(
+                    drop(command.ack.send(Err(RpcErrorData::new(
                         ApplicationErrorCode::Unsupported, false,
-                    )));
+                    ))));
                     continue;
                 }
                 let id = next_id;

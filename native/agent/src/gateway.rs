@@ -2661,6 +2661,7 @@ async fn run_socket(
     let mut pending_responses = 0;
     let mut refreshing_capabilities = false;
     let mut refresh_rejections = Vec::new();
+    let lifecycle = &service.local.lifecycle;
     // 撤销订阅：访问密钥被改 / 名册里设备记录变化之后重新校验本会话的凭据。
     let mut key_changes = matches!(session.auth.credential(), RpcCredential::AccessKey(_))
         .then(|| service.access_key_epoch.subscribe());
@@ -2680,7 +2681,9 @@ async fn run_socket(
         return;
     }
     loop {
-        if refreshing_capabilities && pending_responses == 0 {
+        // Daemon shutdown also changes the forwarded capabilities. An orderly
+        // quit or restart owns the terminal frame and sends it after lease release.
+        if refreshing_capabilities && pending_responses == 0 && !lifecycle.quit_requested() {
             // A page failure makes some clients tear down immediately. The writer's
             // FIFO must put admitted replies on the wire before any refresh failure.
             for (response, legacy_page) in refresh_rejections {
@@ -2700,13 +2703,15 @@ async fn run_socket(
             _ = cancel.cancelled() => {
                 // 完全退出时客户端必须停止重连 / 重拉；仅 agent 退出（SIGTERM）时允许重拉；
                 // headless 服务器为更新重启时浏览器保持重连（见 `Lifecycle::close_reason`）。
-                send_close(&out, 1001, service.local.lifecycle.close_reason()).await;
+                send_close(&out, 1001, lifecycle.close_reason()).await;
                 break;
             }
             // 写端已退出（写失败或 4009 已发出）：连接结束。
             () = out.closed() => break,
             // Stop admitting work, but keep reading the remote heartbeat.
-            () = wait_torrent_import_change(&mut torrent_import, advertised_torrent_import), if ready && (!ui_client || ui_snapshot_sent) && !refreshing_capabilities => {
+            () = wait_torrent_import_change(&mut torrent_import, advertised_torrent_import), if ready && (!ui_client || ui_snapshot_sent) && !refreshing_capabilities && !lifecycle.quit_requested() => {
+                // Quit can start while the watch is waiting for the daemon to stop.
+                if lifecycle.quit_requested() { continue; }
                 refreshing_capabilities = true;
                 let gate = (ui_acknowledges_bootstrap || legacy_desktop).then(|| events.desktop_launch_gate());
                 if start_capability_drain(&out, &mut launch_owner, gate).await.is_err() { break; }
@@ -2728,7 +2733,7 @@ async fn run_socket(
                 let request = serde_json::from_str::<RpcRequest>(&text);
                 // The socket and the watch can become ready in the same select turn.
                 if refreshing_capabilities
-                    || (ready && (!ui_client || ui_snapshot_sent)
+                    || (ready && (!ui_client || ui_snapshot_sent) && !lifecycle.quit_requested()
                         && *torrent_import.borrow() != advertised_torrent_import)
                 {
                     if !refreshing_capabilities {

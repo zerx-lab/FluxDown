@@ -405,7 +405,8 @@ async fn torrent_import_admitted_before_page_refresh_receives_its_reply() {
         let gate = Arc::new(crate::downloads_port::SubmissionGate::default());
         gate.set_ready(true);
         let mut transport = SubmissionTransport::new(gate);
-        let (session, _unsent_response) =
+        let (unsent_ack, mut unsent_response) = oneshot::channel();
+        let (session, ()) =
             tokio::join!(
                 run_connected(
                     socket,
@@ -491,12 +492,11 @@ async fn torrent_import_admitted_before_page_refresh_receives_its_reply() {
                             if matches!(launches.as_slice(), [fluxdown_protocol::TaskWindowLaunch::Started(id)] if id == "launch")
                     ));
 
-                    let (ack, unsent_response) = oneshot::channel();
                     commands
                         .send(ClientCommand {
                             method: method::SYSTEM_PING.to_owned(),
                             params: None,
-                            ack,
+                            ack: unsent_ack,
                         })
                         .await
                         .expect("queue work during refresh");
@@ -514,10 +514,13 @@ async fn torrent_import_admitted_before_page_refresh_receives_its_reply() {
                     }))
                     .await
                     .expect("finish capability drain");
-                    unsent_response
                 },
             );
         assert!(session.is_err(), "the close still requires a reconnect");
+        assert!(matches!(
+            unsent_response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
         assert_eq!(
             command_rx
                 .try_recv()

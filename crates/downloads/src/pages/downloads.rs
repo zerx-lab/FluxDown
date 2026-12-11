@@ -107,6 +107,8 @@ pub type PlainOpener = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type CategoryEditorOpener = Rc<dyn Fn(Option<String>, &mut Window, &mut App)>;
 /// 单任务交互式开始的生命周期。新建成功直接通知；已有任务须在执行命令前通知 Requested。
 pub type UserStartHook = Rc<dyn Fn(UserStartIntent, &mut App)>;
+/// Whether the connected host can import finished torrent artifacts.
+pub type TorrentImportSupport = Rc<dyn Fn(&App) -> bool>;
 /// 执行插件命令：`(identity, command, task_ids)`。
 pub type PluginCommandRunner = Rc<dyn Fn(String, String, Vec<String>, &mut Window, &mut App)>;
 /// 构造插件详情 tab 视图：`(tab, task_id)`；宿主按 tab 的 `(identity, view)` 定位贡献，
@@ -161,8 +163,7 @@ pub struct DownloadHostActions {
     pub game_mode: Option<crate::model::game_mode::GameModePort>,
     /// 单任务交互式开始回调（批量操作不回调）。
     pub on_user_started: Option<UserStartHook>,
-    /// Whether the connected host negotiated support for importing finished torrent artifacts.
-    pub supports_create_from_torrent: Option<Rc<dyn Fn(&App) -> bool>>,
+    pub supports_create_from_torrent: Option<TorrentImportSupport>,
     /// 点击插件任务右键命令：`(插件 identity, 命令 id, 任务 id 列表)`。
     pub run_plugin_command: Option<PluginCommandRunner>,
     /// 取插件详情 tab 内容：`(tab, 任务 id)`；同一 `(tab 下标, 任务)` 的视图由详情面板缓存，

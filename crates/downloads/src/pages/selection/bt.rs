@@ -168,11 +168,15 @@ impl SelectionView {
             .when(filtered && no_matches, |body| {
                 body.child(field_hint(self.strings.bt_filter_no_matches.clone(), cx))
             })
-            .child(self.render_bt_tree(selection, cx))
+            .child(self.render_bt_tree(cx))
     }
 
-    pub(super) fn render_bt_tree(&self, selection: &BtSelection, cx: &mut Context<Self>) -> Div {
-        let keyboard = self.bt_keyboard.as_ref().expect("BT keyboard state");
+    pub(super) fn render_bt_tree(&self, cx: &mut Context<Self>) -> Div {
+        let (SelectionState::Bt { selection, .. }, Some(keyboard)) =
+            (&self.state, &self.bt_keyboard)
+        else {
+            return div();
+        };
         div()
             .flex_1()
             .min_h_0()
@@ -203,7 +207,9 @@ impl SelectionView {
         if self.submitting || event.keystroke.modifiers.modified() {
             return;
         }
-        let SelectionState::Bt { selection, .. } = &mut self.state else {
+        let (SelectionState::Bt { selection, .. }, Some(keyboard)) =
+            (&mut self.state, &mut self.bt_keyboard)
+        else {
             return;
         };
         let Some(row) = selection.visible.get(position).copied() else {
@@ -238,7 +244,6 @@ impl SelectionView {
         if let Some(position) = target
             && let Some(target) = selection.visible.get(position)
         {
-            let keyboard = self.bt_keyboard.as_mut().expect("BT keyboard state");
             keyboard.target = Some(target.node);
             keyboard
                 .scroll
@@ -480,7 +485,9 @@ impl SelectionView {
     }
 
     fn bt_selection_row(&self, position: usize, cx: &mut Context<Self>) -> AnyElement {
-        let SelectionState::Bt { selection, .. } = &self.state else {
+        let (SelectionState::Bt { selection, .. }, Some(keyboard)) =
+            (&self.state, &self.bt_keyboard)
+        else {
             return div().into_any_element();
         };
         let Some(row) = selection.visible.get(position) else {
@@ -493,7 +500,6 @@ impl SelectionView {
         let tokens = theme.tokens().clone();
         let hover = theme.extended().colors.row_hover;
         let ring = tokens.colors.ring;
-        let keyboard = self.bt_keyboard.as_ref().expect("BT keyboard state");
         let id = row.node;
         let directory = node.is_directory();
         let expanded = selection.expanded(id);

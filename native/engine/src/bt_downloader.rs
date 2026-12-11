@@ -491,7 +491,15 @@ fn completion_plan(handle: &BtHandle, selection: &[i32]) -> (Vec<CompletionFileS
                     })
                 })
                 .collect();
-            (files, total_non_padding, meta.info.info().files.is_some())
+            let is_multi_file = match meta.info.version() {
+                // Pure v2 describes its layout in a file tree, not `info.files`.
+                librqbit::TorrentVersion::V2 => match meta.file_infos.as_slice() {
+                    [file] => file.relative_filename.components().nth(1).is_some(),
+                    files => files.len() > 1,
+                },
+                _ => meta.info.info().files.is_some(),
+            };
+            (files, total_non_padding, is_multi_file)
         })
         .unwrap_or_default()
 }

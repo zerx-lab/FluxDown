@@ -1050,12 +1050,7 @@ mod tests {
 
         impl Render for PickerTree {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                let tree = self.0.update(cx, |view, cx| {
-                    let SelectionState::Bt { selection, .. } = &view.state else {
-                        panic!("expected BT selection");
-                    };
-                    view.render_bt_tree(selection, cx)
-                });
+                let tree = self.0.update(cx, |view, cx| view.render_bt_tree(cx));
                 div().flex().w_full().h(px(96.)).child(tree)
             }
         }
