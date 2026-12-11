@@ -1725,9 +1725,9 @@ async fn check_hls_fallback_resume(restart: bool) {
     use sha2::{Digest as _, Sha256};
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
-    const MIB: usize = 1024 * 1024;
-    const TOTAL: usize = 2 * MIB;
-    const PREFIX: usize = MIB + MIB / 2;
+    const CHECKPOINT: usize = downloader::SINGLE_RESUME_ALIGNMENT_BYTES as usize;
+    const TOTAL: usize = 2 * CHECKPOINT;
+    const PREFIX: usize = CHECKPOINT + CHECKPOINT / 2;
     let body = vec![b'x'; TOTAL];
     let checksum = format!("sha256={:x}", Sha256::digest(&body));
     let (selector, _answers) = FakeSelector::new(false);
@@ -1829,7 +1829,10 @@ async fn check_hls_fallback_resume(restart: bool) {
     let partial = fx.dir.join(format!("{name}{}", downloader::TEMP_EXT));
     tokio::time::timeout(Duration::from_secs(10), async {
         prefix_sent.notified().await;
-        while !std::fs::metadata(&partial).is_ok_and(|metadata| metadata.len() >= MIB as u64) {
+        // Ensure the worker has written past the resumable boundary even if
+        // its write buffer still holds some of the prefix.
+        while !std::fs::metadata(&partial).is_ok_and(|metadata| metadata.len() > CHECKPOINT as u64)
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -1840,11 +1843,17 @@ async fn check_hls_fallback_resume(restart: bool) {
         !mgr.pending_pauses.contains_key(&id)
     })
     .await;
-    assert_eq!(fx.status(&id).await, 2);
-    // The pause flushes buffered bytes. The on-disk prefix can exceed the
-    // minimum observed above before the cancellation reaches the worker.
+    let paused = fx
+        .db
+        .load_task_by_id(&id)
+        .await
+        .expect("load paused task")
+        .expect("paused task");
+    assert_eq!(paused.status, 2);
+    // TaskDone follows the worker's flush and DB save, not coalesced progress.
     let persisted = std::fs::metadata(&partial).expect("paused partial").len() as usize;
-    assert!((MIB..=PREFIX).contains(&persisted));
+    assert!((CHECKPOINT + 1..=PREFIX).contains(&persisted));
+    assert_eq!(paused.downloaded_bytes, persisted as i64);
     if restart {
         fx.mgr.shutdown().await;
         let (selector, _answers) = FakeSelector::new(false);
@@ -1856,7 +1865,8 @@ async fn check_hls_fallback_resume(restart: bool) {
     fx.pump_until_status(&id, 3).await;
     assert_eq!(
         requests.try_recv().expect("positive Range offset"),
-        persisted
+        // Interrupted single-stream downloads re-fetch the incomplete block.
+        CHECKPOINT
     );
     assert_eq!(fx.name(&id).await, name);
     assert!(!partial.exists());

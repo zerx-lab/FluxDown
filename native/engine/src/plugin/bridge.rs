@@ -1889,7 +1889,9 @@ async fn run_jailed_tool(
         let (status, stdout, stderr) = match output {
             Ok(Ok(output)) => output,
             Ok(Err(error)) => {
-                let _ = child.kill().await;
+                if let Err(kill_error) = child.kill().await {
+                    tracing::debug!(%kill_error, tool, "Failed to stop jailed tool after process I/O error");
+                }
                 return Err(PluginError::Runtime(format!("{tool} 执行失败: {error}")));
             }
             Err(_) => {

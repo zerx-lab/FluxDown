@@ -609,12 +609,12 @@ async fn find(
     cancel: &CancellationToken,
     reply: oneshot::Sender<ReuseReply>,
 ) -> Option<Result<ReuseSearch, FileHashError>> {
-    let (mut digest, staged, size) = match query {
+    let (expected, staged, size) = match query {
         ReuseQuery::Expected { digest, size } => (Some(digest.to_ascii_lowercase()), None, size),
         ReuseQuery::Staged { path, size } => (None, Some(path), Some(size)),
     };
     let history = match db
-        .reuse_candidate_paths(task_id, digest.as_deref(), size.is_none())
+        .reuse_candidate_paths(task_id, expected.as_deref(), size.is_none())
         .await
     {
         Ok(paths) => paths,
@@ -653,7 +653,7 @@ async fn find(
         let matched = match search(history, &default_dir, &worker_cancel, |path| {
             check_file(
                 path,
-                &mut digest,
+                expected.as_deref(),
                 staged.as_deref(),
                 &mut claimed_stage,
                 size,
@@ -665,36 +665,27 @@ async fn find(
             Err(FileHashError::Cancelled) => return None,
             Err(error) => return Some(Err(error)),
         };
-        let stage = claimed_stage.map(|claimed| {
-            let digest = if matched.is_some() {
-                digest.clone()
-            } else {
-                digest.take()
-            };
-            (
-                digest.expect("staged hash accompanies its file version"),
-                claimed,
-            )
+        let candidate = matched.and_then(|(save_dir, file_name, observed)| {
+            let size = i64::try_from(observed.file.len()).ok()?;
+            let digest =
+                expected.or_else(|| claimed_stage.as_ref().map(|(digest, _)| digest.clone()))?;
+            Some(ReuseCandidate {
+                save_dir,
+                file_name,
+                digest,
+                verified_checksum: None,
+                expected_decision: ExistsDecision::None,
+                size,
+                observed: Arc::new(observed),
+                reservation: None,
+                cancel: worker_cancel,
+                reply: Mutex::new(Some(reply)),
+            })
         });
-        let candidate =
-            matched
-                .zip(digest)
-                .and_then(|((save_dir, file_name, observed), digest)| {
-                    let size = i64::try_from(observed.file.len()).ok()?;
-                    Some(ReuseCandidate {
-                        save_dir,
-                        file_name,
-                        digest,
-                        verified_checksum: None,
-                        expected_decision: ExistsDecision::None,
-                        size,
-                        observed: Arc::new(observed),
-                        reservation: None,
-                        cancel: worker_cancel,
-                        reply: Mutex::new(Some(reply)),
-                    })
-                });
-        Some(Ok(ReuseSearch { candidate, stage }))
+        Some(Ok(ReuseSearch {
+            candidate,
+            stage: claimed_stage,
+        }))
     });
     tokio::select! {
         biased;
@@ -821,9 +812,9 @@ fn read_dir(path: &Path) -> Option<ReadDir> {
 
 fn check_file(
     path: &Path,
-    digest: &mut Option<String>,
+    expected: Option<&str>,
     staged: Option<&Path>,
-    claimed_stage: &mut Option<VerifiedFile>,
+    claimed_stage: &mut Option<(String, VerifiedFile)>,
     size_hint: Option<u64>,
     cancel: &CancellationToken,
     protected: &HashSet<PathBuf>,
@@ -843,22 +834,20 @@ fn check_file(
         return Ok(None);
     }
     // Do not read the staged file unless there is a viable same-size candidate.
-    if digest.is_none()
-        && let Some(staged) = staged
+    if let Some(staged) = staged
+        && claimed_stage.is_none()
     {
-        let (staged_digest, file) =
-            hash_verified_file(staged, HashAlgorithm::Sha256, || cancel.is_cancelled())?;
-        *digest = Some(staged_digest);
-        *claimed_stage = Some(file);
+        *claimed_stage = Some(hash_verified_file(staged, HashAlgorithm::Sha256, || {
+            cancel.is_cancelled()
+        })?);
     }
+    let digest = expected.or_else(|| claimed_stage.as_ref().map(|(digest, _)| digest.as_str()));
     Ok(
         match hash_verified_file(path, HashAlgorithm::Sha256, || cancel.is_cancelled()) {
-            Ok((actual, file)) if digest.as_deref() == Some(actual.as_str()) => {
-                Some(ObservedFile {
-                    file,
-                    claimed: AtomicBool::new(false),
-                })
-            }
+            Ok((actual, file)) if digest == Some(actual.as_str()) => Some(ObservedFile {
+                file,
+                claimed: AtomicBool::new(false),
+            }),
             Ok(_)
             | Err(FileHashError::Cancelled | FileHashError::NotEligible | FileHashError::Stale) => {
                 None

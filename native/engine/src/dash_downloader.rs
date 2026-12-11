@@ -1289,7 +1289,11 @@ async fn finalize_track_rename(
     if chosen != name {
         if let Err(error) = p.db.set_task_file_name(&p.task_id, &chosen).await {
             if let Err(rollback) = crate::downloader::claim_rename(&track, temp).await {
-                crate::logger::report_error("dash-download", "roll back video publication", &rollback);
+                crate::logger::report_error(
+                    "dash-download",
+                    "roll back video publication",
+                    &rollback,
+                );
             }
             return Err(error.into());
         }
@@ -1440,7 +1444,11 @@ async fn run_track_pair_inner(
     let resume_video = match (p.is_resume, video_len) {
         (true, Some(bytes))
             if !tokio::fs::try_exists(&video_temp).await?
-                && (p.db.audio_partial_name(&p.task_id).await?.strip_suffix(TEMP_EXT)
+                && (p
+                    .db
+                    .audio_partial_name(&p.task_id)
+                    .await?
+                    .strip_suffix(TEMP_EXT)
                     == Some(audio_name)
                     || (p.db.audio_output_name(&p.task_id).await? == audio_name
                         && output::regular_file_bytes(&expected_audio).await?.is_some())) =>

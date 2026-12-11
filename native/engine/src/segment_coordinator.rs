@@ -6071,7 +6071,8 @@ async fn do_segment(
         // 忽略/不支持 Range 时对 `bytes=0-` 返回整文件），直接采用——写循环按
         // 共享预算截断，行为与 206 无异。不置 conn_sensitive、不记录单连接
         // 缓存（这条流本身就是最优路径；其余 worker 的非 206 照常走信号路径）。
-        let accepted_open_ended_200 = safe_for_reuse && open_ended
+        let accepted_open_ended_200 = safe_for_reuse
+            && open_ended
             && actual_start == 0
             && resp.status() == reqwest::StatusCode::OK
             && request_end >= seg_end;

@@ -908,7 +908,9 @@ async fn run_ffmpeg(
             } => match result {
                 Ok((status, ())) => status,
                 Err(error) => {
-                    let _ = child.kill().await;
+                    if let Err(kill_error) = child.kill().await {
+                        tracing::debug!(%kill_error, "Failed to stop ffmpeg after process I/O error");
+                    }
                     return Err(process_error(error));
                 }
             }
@@ -997,13 +999,13 @@ impl ScratchReceipt {
 }
 
 fn create_scratch(path: &Path) -> io::Result<std::fs::File> {
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        std::fs::DirBuilder::new().mode(0o700).create(path)?;
     }
-    builder.create(path)?;
+    #[cfg(not(unix))]
+    std::fs::create_dir(path)?;
     let marker = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

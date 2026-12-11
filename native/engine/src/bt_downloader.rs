@@ -7123,7 +7123,8 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                     match plan {
                         Ok(Some(plan)) => {
                             if reuse_top.as_deref() != Some(plan.layout.top_level_name.as_str()) {
-                                db.set_config(&sentinel_key, &plan.layout.top_level_name).await?;
+                                db.set_config(&sentinel_key, &plan.layout.top_level_name)
+                                    .await?;
                             }
                             Ok(Some((plan, retrying_completion)))
                         }
@@ -10738,7 +10739,14 @@ mod tests {
         }
         let chosen = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            crate::downloader::claim_final_name(&db, &incoming, &root, "other.bin", &policy, &avoid),
+            crate::downloader::claim_final_name(
+                &db,
+                &incoming,
+                &root,
+                "other.bin",
+                &policy,
+                &avoid,
+            ),
         )
         .await
         .expect("unrelated publisher must not wait for BT completion")
@@ -10776,9 +10784,12 @@ mod tests {
         )
         .await
         .unwrap();
-        db.set_exists_decision("reference", crate::file_exists::ExistsDecision::Reuse.as_db())
-            .await
-            .unwrap();
+        db.set_exists_decision(
+            "reference",
+            crate::file_exists::ExistsDecision::Reuse.as_db(),
+        )
+        .await
+        .unwrap();
         db.update_task_status("reference", 3, "").await.unwrap();
 
         let plan = super::plan_completion_outputs(

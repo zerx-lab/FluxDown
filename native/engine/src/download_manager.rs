@@ -1741,7 +1741,7 @@ async fn run_delete_cleanup(
             downloader::DownloadError::Other(format!(
                 "checking shared outputs for deleted task {task_id}: {error}"
             ))
-        })?
+        })??
     } else {
         Vec::new()
     };
@@ -1797,11 +1797,20 @@ where
     .await
 }
 
-fn cleanup_relative_name<'a>(dir: &Path, path: &'a Path) -> &'a str {
+fn cleanup_relative_name<'a>(dir: &Path, path: &'a Path) -> std::io::Result<&'a str> {
     path.strip_prefix(dir)
         .ok()
         .and_then(Path::to_str)
-        .expect("cleanup paths are made from registered names relative to the save directory")
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "cleanup path {} is not a UTF-8 name relative to {}",
+                    path.display(),
+                    dir.display()
+                ),
+            )
+        })
 }
 
 /// Keep shared paths out of workers that run before the record transaction commits.
@@ -1809,7 +1818,7 @@ async fn defer_shared_outputs(
     files: &mut DeleteFiles,
     claims: &BatchDeleteClaims,
     own_id: &[String],
-) -> Vec<(String, DeferredDeleteFile)> {
+) -> std::io::Result<Vec<(String, DeferredDeleteFile)>> {
     let owners = claims.owners.get(&files.save_dir);
     let other_claim = |name: &str| {
         owners
@@ -1834,7 +1843,7 @@ async fn defer_shared_outputs(
     }
     if files.owns_partial {
         let path = download_temp_path(&files.save_dir, &files.file_name);
-        let name = cleanup_relative_name(dir, &path);
+        let name = cleanup_relative_name(dir, &path)?;
         if other_claim(&files.file_name)
             || other_claim(name)
             || content_reuse::linked_path_in(&claims.reused, &path, own_id).await
@@ -1851,7 +1860,7 @@ async fn defer_shared_outputs(
         }
     }
     if let Some(path) = &files.audio_paths[0] {
-        let name = cleanup_relative_name(dir, path);
+        let name = cleanup_relative_name(dir, path)?;
         if other_claim(name)
             || other_claim(cleanup_base_name(name))
             || content_reuse::linked_path_in(&claims.reused, path, own_id).await
@@ -1867,7 +1876,7 @@ async fn defer_shared_outputs(
         }
     }
     if let Some(path) = &files.audio_paths[1] {
-        let name = cleanup_relative_name(dir, path);
+        let name = cleanup_relative_name(dir, path)?;
         if other_claim(name) || content_reuse::linked_path_in(&claims.reused, path, own_id).await {
             deferred.push((name.to_owned(), DeferredDeleteFile::default()));
             files.audio_paths[1] = None;
@@ -1875,7 +1884,7 @@ async fn defer_shared_outputs(
     }
     let mut index = 0;
     while let Some(path) = files.artifacts.get(index) {
-        let name = cleanup_relative_name(dir, path);
+        let name = cleanup_relative_name(dir, path)?;
         if other_claim(name) || content_reuse::linked_path_in(&claims.reused, path, own_id).await {
             deferred.push((name.to_owned(), DeferredDeleteFile::default()));
             files.artifacts.swap_remove(index);
@@ -1883,7 +1892,7 @@ async fn defer_shared_outputs(
             index += 1;
         }
     }
-    deferred
+    Ok(deferred)
 }
 
 async fn unlink_batch_output(
@@ -10205,14 +10214,13 @@ impl DownloadManager {
             let archive_pending = self.bt_archive_results.lock().await.contains_key(task_id);
             #[cfg(not(all(feature = "bt", feature = "plugins")))]
             let archive_pending = false;
-            if task.status == 3 {
-                if task.file_hash.is_empty()
-                    && !archive_pending
-                    && let Some(algorithm) = self.hash_after_download
-                {
-                    self.spawn_auto_file_hash(task_id, algorithm, source_mark)
-                        .await;
-                }
+            if task.status == 3
+                && task.file_hash.is_empty()
+                && !archive_pending
+                && let Some(algorithm) = self.hash_after_download
+            {
+                self.spawn_auto_file_hash(task_id, algorithm, source_mark)
+                    .await;
             }
 
             // Webhook 语义生命周期事件——与插件通知平面同点位。`task.failed`
@@ -20558,8 +20566,10 @@ impl DownloadManager {
         };
         let tx = self.file_hash_tx.clone();
         tokio::spawn(async move {
-            if let Some(mark) = source_mark {
-                let _ = mark.await;
+            if let Some(mark) = source_mark
+                && let Err(error) = mark.await
+            {
+                tracing::warn!(%error, "Could not finish download source marking before hashing");
             }
             if tx.send(job.await).is_err() {
                 tracing::debug!("auto file hash receiver closed before commit");

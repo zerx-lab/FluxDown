@@ -241,7 +241,8 @@ impl EventSink for CompletionSink {
             ..
         } = event
         {
-            let _ = self.0.send((task_id, Path::new(&save_dir).join(file_name)));
+            // The fixture receiver can close while the reporter drains.
+            drop(self.0.send((task_id, Path::new(&save_dir).join(file_name))));
         }
     }
 }

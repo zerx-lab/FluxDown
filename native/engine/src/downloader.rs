@@ -4227,7 +4227,7 @@ const CHUNK_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SINGLE_RESUME_RANGE_BYTES: i64 = 16 * 1024 * 1024;
 /// 与 aria2 控制文件的 piece 语义一致：只把完整 1 MiB 检查点作为可恢复进度。
 /// 任意连接中断留下的尾部不足一块，下一次 Range 从前一检查点覆盖重写。
-const SINGLE_RESUME_ALIGNMENT_BYTES: i64 = 1024 * 1024;
+pub(crate) const SINGLE_RESUME_ALIGNMENT_BYTES: i64 = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Entry point

@@ -1339,7 +1339,8 @@ async fn run_ed2k_download_inner(
 
     match outcome {
         Ok(total) => {
-            let (final_name, landed) = publish_output(params, &temp_path, &file_name, total).await?;
+            let (final_name, landed) =
+                publish_output(params, &temp_path, &file_name, total).await?;
             Ok((total, final_name, landed))
         }
         Err(e) => Err(e),
@@ -1365,8 +1366,15 @@ async fn publish_output(
     file.sync_all().await?;
     drop(file);
     let publication = ReusePublication::lock(&params.db).await;
-    let final_name =
-        finalize_rename(&publication, temp, save_dir, planned, &params.overwrite, &avoid).await?;
+    let final_name = finalize_rename(
+        &publication,
+        temp,
+        save_dir,
+        planned,
+        &params.overwrite,
+        &avoid,
+    )
+    .await?;
     let landed = save_dir.join(&final_name);
     if let Err(error) = params
         .db
@@ -1639,7 +1647,13 @@ async fn finalize_rename(
     avoid: &HashSet<String>,
 ) -> Result<String, DownloadError> {
     crate::downloader::claim_output_name_locked(
-        publication, temp, save_dir, name, overwrite, avoid, false,
+        publication,
+        temp,
+        save_dir,
+        name,
+        overwrite,
+        avoid,
+        false,
     )
     .await
 }

@@ -5170,7 +5170,14 @@ mod tests {
         .unwrap();
 
         assert!(matches!(result, super::ActorResult::Boolean(false)));
-        assert!(engine.db.load_task_by_id("duplicate").await.unwrap().is_some());
+        assert!(
+            engine
+                .db
+                .load_task_by_id("duplicate")
+                .await
+                .unwrap()
+                .is_some()
+        );
         let owner = engine.db.load_task_by_id("owner").await.unwrap().unwrap();
         assert_eq!((owner.status, owner.file_name.as_str()), (3, "shared.bin"));
         assert_eq!(tokio::fs::read(&original).await.unwrap(), b"original");
@@ -6030,7 +6037,8 @@ mod tests {
         .await;
         let event = maintenance_rx.recv().await.expect("verification result");
         super::commit_maintenance(event, &mut engine, &events, &maintenance_tx).await;
-        let Ok(super::ActorResult::TaskHash(result)) = response.await.expect("verification acknowledged")
+        let Ok(super::ActorResult::TaskHash(result)) =
+            response.await.expect("verification acknowledged")
         else {
             panic!("a mismatch is a successful verification");
         };
