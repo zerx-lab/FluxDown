@@ -9322,6 +9322,7 @@ mod tests {
             ));
         }
 
+        /// Close the returned DB before removing the fixture directory on Windows.
         async fn parked_stage(
             shared_bt: &Arc<SharedBtSession>,
             root: &Path,
@@ -9439,6 +9440,7 @@ mod tests {
                     .delete_task("selection-task", false)
                     .await
                     .expect("cleanup");
+                db.close().await;
             });
             shared_bt.shutdown();
             drop(shared_bt);
@@ -9467,6 +9469,7 @@ mod tests {
                     .delete_task("selection-task", false)
                     .await
                     .expect("cleanup");
+                db.close().await;
             });
             shared_bt.shutdown();
             drop(shared_bt);
@@ -9488,7 +9491,7 @@ mod tests {
                 shared_bt
                     .set_task_piece_picking("selection-task", sequential)
                     .await;
-                parked_stage(&shared_bt, &root).await;
+                let (db, ..) = parked_stage(&shared_bt, &root).await;
                 let handle = shared_bt
                     .cached_handle("selection-task")
                     .await
@@ -9528,7 +9531,9 @@ mod tests {
                     sequential,
                     "an internal delete keeps the registered picking"
                 );
+                db.close().await;
             });
+            shared_bt.shutdown();
             drop(shared_bt);
             std::fs::remove_dir_all(root).expect("remove piece picking fixture");
         }
