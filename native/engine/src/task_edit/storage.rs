@@ -48,6 +48,8 @@ pub(crate) struct FlatEditCopies {
     files: BTreeMap<PathBuf, FlatEditFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     directories: Option<FlatMoveDirs>,
+    #[serde(default)]
+    cleanup_armed: bool,
 }
 
 #[cfg(feature = "bt")]
@@ -95,7 +97,7 @@ impl FlatEditCopies {
         }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
 
@@ -148,13 +150,31 @@ impl FlatEditCopies {
 }
 
 impl MovePlan {
+    pub(crate) fn journal_key(task_id: &str) -> String {
+        format!("{JOURNAL_PREFIX}{task_id}")
+    }
+
     pub fn key(&self) -> String {
-        format!("{JOURNAL_PREFIX}{}", self.task_id)
+        Self::journal_key(&self.task_id)
+    }
+
+    #[cfg(feature = "bt")]
+    pub(crate) fn arm_flat_cleanup(&mut self) -> Result<String, serde_json::Error> {
+        self.flat.cleanup_armed = true;
+        serde_json::to_string(self)
     }
 
     async fn save(&self, db: &Db) -> Result<(), String> {
         let raw = serde_json::to_string(self).map_err(|e| format!("move journal: {e}"))?;
         db.set_config(&self.key(), &raw)
+            .await
+            .map_err(|e| format!("move journal: {e:#}"))
+    }
+
+    #[cfg(feature = "bt")]
+    async fn save_flat_proof(&self, db: &Db) -> Result<(), String> {
+        let raw = serde_json::to_string(self).map_err(|e| format!("move journal: {e}"))?;
+        db.set_config_durable(&self.key(), &raw)
             .await
             .map_err(|e| format!("move journal: {e:#}"))
     }
@@ -253,7 +273,7 @@ impl MovePlan {
                 };
                 self.flat.files.insert(target.clone(), file);
                 self.created.push(target.clone());
-                self.save(db).await?;
+                self.save_flat_proof(db).await?;
                 #[cfg(not(windows))]
                 if let Some(output) = output {
                     tokio::select! {
@@ -288,7 +308,7 @@ impl MovePlan {
                         .publication = Some(WindowsFlatEditPublication { identity, digest });
                     // Save an independent witness before the rename can change
                     // the creation timestamp and invalidate the private stamp.
-                    self.save(db).await?;
+                    self.save_flat_proof(db).await?;
                     let published = target.clone();
                     let stamp = flat_io(move || {
                         rename_open_file(&handle, &published, false)?;
@@ -359,6 +379,8 @@ impl MovePlan {
 
     pub async fn rollback(self, db: &Db) -> Result<(), String> {
         let key = self.key();
+        #[cfg(all(feature = "bt", not(windows)))]
+        let sync_flat_target = !self.flat.is_empty();
         #[cfg(all(feature = "bt", windows))]
         let mut flat_files = self.flat.files;
         for target in self.created.into_iter().rev() {
@@ -372,13 +394,15 @@ impl MovePlan {
                 if let Some(windows) = file.windows {
                     flat_io(move || {
                         let private = windows.sibling(&target, "copy");
-                        // A proved private copy means the rename did not happen.
-                        // In that case any occupied public name is not ours.
-                        if !remove_windows_flat_copy(&private, &file.target, None)? {
+                        let publication = windows.publication.as_ref();
+                        // A proved private copy means the public name was not
+                        // published, or an earlier rollback already retired it.
+                        if !remove_windows_flat_copy(&private, &file.target, publication, None)? {
                             remove_windows_flat_copy(
                                 &target,
                                 &file.target,
-                                windows.publication.as_ref(),
+                                publication,
+                                Some(&private),
                             )?;
                         }
                         Ok(())
@@ -395,6 +419,22 @@ impl MovePlan {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("move rollback: {e}")),
             }
+        }
+        #[cfg(all(feature = "bt", not(windows)))]
+        if sync_flat_target {
+            let (from, to) = (PathBuf::from(self.old_dir), PathBuf::from(self.new_dir));
+            let directories = self.flat.directories;
+            flat_io(move || {
+                if let Some(directories) = &directories {
+                    verify_flat_directories(&from, &to, directories)?;
+                }
+                sync_dir(&to)?;
+                if let Some(directories) = &directories {
+                    verify_flat_directories(&from, &to, directories)?;
+                }
+                Ok(())
+            })
+            .await?;
         }
         db.delete_config(&key)
             .await
@@ -421,15 +461,20 @@ impl MovePlan {
         let plan = self;
         #[cfg(feature = "bt")]
         if !plan.flat.is_empty() {
-            if plan.flat.directories.is_none() {
+            let legacy = plan.flat.directories.is_none();
+            if legacy {
                 plan = flat_io(move || {
                     plan.prepare_legacy_flat_cleanup(sync_directory)?;
                     Ok(plan)
                 })
                 .await?;
-                // A legacy journal has no directory proof. Record it before
-                // the first unlink so the absent source can be replayed safely.
-                plan.save(db).await?;
+            }
+            if legacy || !plan.flat.cleanup_armed {
+                // Older edits did not durably commit the handoff. Persist a
+                // changed record before retiring any source; this also syncs
+                // the preceding task location and ownership writes.
+                plan.flat.cleanup_armed = true;
+                plan.save_flat_proof(db).await?;
             }
             #[cfg(windows)]
             let windows = plan.flat.files.values().any(|file| file.windows.is_some());
@@ -540,7 +585,7 @@ impl MovePlan {
                 .await?;
                 // Record the successful namespace barrier before removing its
                 // tombstone, so replay can distinguish a later absent name.
-                self.save(db).await?;
+                self.save_flat_proof(db).await?;
             }
         }
         flat_io(move || {
@@ -660,7 +705,11 @@ pub(crate) async fn recover_with(
             .load_task_by_id(&plan.task_id)
             .await
             .map_err(|e| format!("move recovery: {e:#}"))?;
-        if task.is_some_and(|t| t.save_dir == plan.new_dir && t.file_name == plan.new_name) {
+        let committed =
+            task.is_some_and(|t| t.save_dir == plan.new_dir && t.file_name == plan.new_name);
+        #[cfg(feature = "bt")]
+        let committed = committed || plan.flat.cleanup_armed;
+        if committed {
             plan.clean_sources_with(
                 db,
                 #[cfg(feature = "bt")]
@@ -833,13 +882,11 @@ fn remove_windows_flat_copy(
     path: &Path,
     owner: &FlatFileStamp,
     publication: Option<&WindowsFlatEditPublication>,
+    retire_to: Option<&Path>,
 ) -> std::io::Result<bool> {
     use sha2::{Digest as _, Sha256};
-    use std::os::windows::{fs::MetadataExt as _, io::AsRawHandle as _};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FileDispositionInfo,
-        SetFileInformationByHandle,
-    };
+    use std::os::windows::fs::MetadataExt as _;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -868,20 +915,11 @@ fn remove_windows_flat_copy(
             return Ok(false);
         }
     }
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-    // SAFETY: the handle is live and the buffer matches FileDispositionInfo.
-    // Delete the verified binding, not a re-resolved pathname.
-    if unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle() as _,
-            FileDispositionInfo,
-            (&raw const disposition).cast(),
-            std::mem::size_of_val(&disposition) as u32,
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error());
+    if let Some(private) = retire_to {
+        // Durably remove the public binding before dropping its journal.
+        rename_open_file(&file, private, false)?;
     }
+    crate::bt_durability::delete_open_file(file)?;
     Ok(true)
 }
 

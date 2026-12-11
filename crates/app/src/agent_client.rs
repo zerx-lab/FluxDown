@@ -77,6 +77,8 @@ pub struct TablesLoaded {
     pub epoch: String,
     /// 基准帧序号（载入触发时的投影游标）。
     pub sequence: u64,
+    /// Newest server cursor sampled by the installed task pages.
+    pub tasks_sampled_through: u64,
     /// `Some` = 任务表已载入（按 id 升序）。
     pub tasks: Option<Vec<TaskDto>>,
     /// `Some` = 队列位置表已载入（按 `order` 升序）。
@@ -86,6 +88,7 @@ pub struct TablesLoaded {
 /// 一轮在途的表分页载入（握手后，或连接中收到 `reloads_tables()` 帧）。
 struct TableLoad {
     sync: TableSync,
+    tasks_sampled_through: u64,
     /// 在途页请求的 id；`None` = 尚未发出。
     request: Option<i64>,
     /// 在途页请求的超时时刻。
@@ -95,6 +98,7 @@ struct TableLoad {
 impl TableLoad {
     fn new(sync: TableSync) -> Self {
         Self {
+            tasks_sampled_through: sync.base_sequence(),
             sync,
             request: None,
             deadline: tokio::time::Instant::now() + TABLE_PAGE_TIMEOUT,
@@ -1375,6 +1379,10 @@ async fn run_connected(
                                         log::warn!("malformed table page: {error}");
                                     })
                                     .and_then(|page| {
+                                        if page.section == fluxdown_protocol::TableSection::Tasks {
+                                            active.tasks_sampled_through =
+                                                active.tasks_sampled_through.max(page.sequence);
+                                        }
                                         active.sync.accept(page).map_err(|error| {
                                             log::warn!("table page rejected: {error:?}");
                                         })
@@ -1592,6 +1600,7 @@ async fn advance_load(
             .send(AgentClientEvent::TablesLoaded(Box::new(TablesLoaded {
                 epoch,
                 sequence,
+                tasks_sampled_through: current.tasks_sampled_through,
                 tasks: loaded.tasks,
                 queue: loaded.queue,
             })))

@@ -2954,38 +2954,17 @@ fn ui_ready_message(
     id: fluxdown_protocol::RequestId,
     launch_owner: &mut Option<TaskWindowOwner>,
 ) -> Result<WriterMessage, serde_json::Error> {
-    let pending = if launch_owner.is_some() {
-        None
-    } else {
-        let (owner, pending) = shell.ui_bootstrap_ready();
-        *launch_owner = Some(owner);
-        Some(pending)
-    };
-    let launches = || pending.iter().flat_map(|pending| pending.iter());
-    let ids: Vec<_> = launches().map(|entry| entry.launch.task_id()).collect();
-    let mut result = serde_json::json!({"ok": true, "taskWindowIds": ids});
-    let completed: Vec<_> = launches()
-        .filter_map(|entry| shell.completed_resume(entry))
-        .collect();
-    if !completed.is_empty() {
-        result["completedTaskWindowResumes"] = serde_json::json!(completed);
+    if launch_owner.is_some() {
+        let response =
+            RpcResponse::success(id, serde_json::json!({"ok": true, "taskWindowIds": []}));
+        return serde_json::to_string(&response)
+            .map(|text| WriterMessage::Frame(Message::Text(text.into())));
     }
-    if launches().any(|entry| {
-        matches!(
-            entry.launch,
-            fluxdown_protocol::TaskWindowLaunch::Resumed(_)
-        )
-    }) {
-        let typed: Vec<_> = launches().map(|entry| &entry.launch).collect();
-        result["taskWindowLaunches"] = serde_json::json!(typed);
-    }
+    let (owner, pending) = shell.ui_bootstrap_ready();
+    *launch_owner = Some(owner);
     // Queue the reply ahead of any later capability close, but keep its claims
     // recoverable until the writer flushes it.
-    let frame = Message::Text(serde_json::to_string(&RpcResponse::success(id, result))?.into());
-    Ok(match pending {
-        Some(pending) => WriterMessage::UiReady { frame, pending },
-        None => WriterMessage::Frame(frame),
-    })
+    Ok(WriterMessage::UiReady { id, pending })
 }
 
 async fn wait_legacy_snapshot(ready: &mut Option<tokio::sync::oneshot::Receiver<()>>) -> bool {
@@ -5769,6 +5748,18 @@ mod tests {
                 assert_eq!(proofs.len(), 1);
                 assert_eq!(proofs[0]["taskId"], "resumed");
                 assert!(proofs[0]["runId"].as_str().is_some());
+                assert_eq!(proofs[0]["sequence"], hub.cursor());
+                let fluxdown_protocol::SnapshotBody::Agent(header) = hub.wire_snapshot().body
+                else {
+                    panic!("agent snapshot header");
+                };
+                assert_eq!(
+                    header
+                        .task_window_completed_runs
+                        .get("resumed")
+                        .map(String::as_str),
+                    proofs[0]["runId"].as_str(),
+                );
             } else {
                 assert_eq!(reply.result["taskWindowIds"], json!([]));
             }

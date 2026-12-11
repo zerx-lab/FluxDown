@@ -385,6 +385,9 @@ pub struct AgentSnapshot {
     /// AI 助手配置与进行中 / 最近结束的执行（未登录时为空）。
     #[serde(default)]
     pub assistant: crate::AssistantStateDto,
+    /// Agent-local completion identities used to validate outstanding desktop proofs on resync.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub task_window_completed_runs: BTreeMap<String, String>,
 }
 
 impl AgentSnapshot {
@@ -412,6 +415,7 @@ impl AgentSnapshot {
             update: self.update.clone(),
             cloud_notify: self.cloud_notify.clone(),
             assistant: self.assistant.clone(),
+            task_window_completed_runs: self.task_window_completed_runs.clone(),
         }
     }
 }
@@ -595,6 +599,10 @@ impl TaskWindowLaunch {
 pub struct CompletedTaskWindowResume {
     pub task_id: String,
     pub run_id: String,
+    /// The agent projection had applied the completion by this event sequence.
+    /// Absent on agents that did not send a projection cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
 }
 
 /// `service.event` notification 的事件主体。

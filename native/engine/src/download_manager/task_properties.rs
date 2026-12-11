@@ -70,6 +70,15 @@ impl DownloadManager {
             return Err("edit-busy".into());
         }
         if edit.relocate {
+            if self
+                .db
+                .get_config(&MovePlan::journal_key(&id))
+                .await
+                .map_err(|error| format!("db: {error:#}"))?
+                .is_some()
+            {
+                return Err("edit-busy".into());
+            }
             self.edit_move_plan(&edit, false).await?;
         }
         let active = self.active_tasks.contains_key(&id) || matches!(edit.original.status, 1 | 5);
@@ -204,7 +213,7 @@ impl DownloadManager {
     async fn commit_task_property_edit(
         &mut self,
         session: TaskEditSession,
-        plan: Option<MovePlan>,
+        mut plan: Option<MovePlan>,
     ) -> Result<(), String> {
         let TaskEditSession {
             edit,
@@ -214,7 +223,12 @@ impl DownloadManager {
             reseed,
         } = session;
         let id = edit.updated.task_id.clone();
-        if let Err(error) = self.db.commit_task_edit(&edit, plan.as_ref()).await {
+        if let Err(error) = self.db.commit_task_edit(&edit, plan.as_mut()).await {
+            if matches!(&error, task_edit::TaskEditCommitError::Unconfirmed(_)) {
+                // A disconnected commit can have succeeded. Retain both
+                // copies so recovery can use the persisted task location.
+                return Err(format!("db: {error:#}; task edit commit unconfirmed"));
+            }
             let mut error = format!("db: {error:#}");
             if let Some(plan) = plan
                 && let Err(rollback) = plan.rollback(&self.db).await
@@ -739,6 +753,38 @@ mod tests {
             .await
             .unwrap();
 
+        sqlx::query(
+            "CREATE TRIGGER reject_flat_cleanup_arm BEFORE UPDATE OF value ON config \
+             WHEN NEW.key = 'task_edit_move_flat-properties' \
+             AND json_extract(NEW.value, '$.flat.cleanup_armed') = 1 \
+             BEGIN SELECT RAISE(ABORT, 'injected cleanup arm failure'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let failed = publish_flat_copy(&manager, patch.clone()).await;
+        assert!(
+            manager
+                .finish_task_edit(failed)
+                .await
+                .unwrap_err()
+                .contains("injected cleanup arm failure")
+        );
+        assert_eq!(
+            db.load_task_by_id(id).await.unwrap().unwrap().save_dir,
+            from_path
+        );
+        assert_eq!(
+            db.get_config(key).await.unwrap().as_deref(),
+            Some(ownership.as_str())
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"torrent");
+        assert!(!target.exists());
+        sqlx::query("DROP TRIGGER reject_flat_cleanup_arm")
+            .execute(db.pool())
+            .await
+            .unwrap();
+
         let successful = publish_flat_copy(&manager, patch).await;
         manager.finish_task_edit(successful).await.unwrap();
         assert!(!source.exists());
@@ -829,9 +875,9 @@ mod tests {
         let (manager, _) = flat_properties_fixture(root.path(), &from).await;
         let db = &manager.db;
         let patch = save_dir_patch(db, &edited).await;
-        let outcome = publish_flat_copy(&manager, patch).await;
+        let mut outcome = publish_flat_copy(&manager, patch).await;
         let move_key = outcome.plan.key();
-        db.commit_task_edit(&outcome.session.edit, Some(&outcome.plan))
+        db.commit_task_edit(&outcome.session.edit, Some(&mut outcome.plan))
             .await
             .unwrap();
         drop(outcome);
@@ -839,10 +885,9 @@ mod tests {
         // Simulate an older publisher that did not record directory proofs.
         let raw = db.get_config(&move_key).await.unwrap().unwrap();
         let mut legacy: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        legacy["flat"]
-            .as_object_mut()
-            .unwrap()
-            .remove("directories");
+        let flat = legacy["flat"].as_object_mut().unwrap();
+        flat.remove("directories");
+        flat.remove("cleanup_armed");
         db.set_config(&move_key, &legacy.to_string()).await.unwrap();
         assert!(
             recover_with(db, reject_target)
@@ -852,6 +897,27 @@ mod tests {
         );
         assert_eq!(std::fs::read(&source).unwrap(), b"torrent");
         assert!(db.get_config(&move_key).await.unwrap().is_some());
+
+        sqlx::query(
+            "CREATE TRIGGER reject_legacy_cleanup_arm BEFORE UPDATE OF value ON config \
+             WHEN NEW.key = 'task_edit_move_flat-properties' \
+             AND json_extract(NEW.value, '$.flat.cleanup_armed') = 1 \
+             BEGIN SELECT RAISE(ABORT, 'injected legacy cleanup arm failure'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert!(
+            recover(db)
+                .await
+                .unwrap_err()
+                .contains("injected legacy cleanup arm failure")
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"torrent");
+        sqlx::query("DROP TRIGGER reject_legacy_cleanup_arm")
+            .execute(db.pool())
+            .await
+            .unwrap();
 
         assert!(
             recover_with(db, reject_source)
@@ -1002,10 +1068,10 @@ mod tests {
         std::fs::create_dir(&edited).unwrap();
         let db = &manager.db;
         let patch = save_dir_patch(db, &edited).await;
-        let outcome = publish_flat(&manager, patch, false, reject_volume_flush).await;
+        let mut outcome = publish_flat(&manager, patch, false, reject_volume_flush).await;
         assert!(outcome.result.is_ok(), "{:?}", outcome.result);
         let move_key = outcome.plan.key();
-        db.commit_task_edit(&outcome.session.edit, Some(&outcome.plan))
+        db.commit_task_edit(&outcome.session.edit, Some(&mut outcome.plan))
             .await
             .unwrap();
         drop(outcome);
@@ -1021,6 +1087,31 @@ mod tests {
         assert_eq!(std::fs::read(&tombstone).unwrap(), b"foreign");
         assert_eq!(std::fs::read(&source).unwrap(), b"torrent");
         std::fs::remove_file(&tombstone).unwrap();
+
+        sqlx::query(
+            "CREATE TRIGGER reject_flat_retired BEFORE UPDATE OF value ON config \
+             WHEN NEW.key = 'task_edit_move_flat-properties' \
+             BEGIN SELECT RAISE(ABORT, 'injected retirement receipt failure'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert!(
+            recover_with(db, reject_volume_flush)
+                .await
+                .unwrap_err()
+                .contains("injected retirement receipt failure")
+        );
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&tombstone).unwrap(), b"torrent");
+        assert_eq!(
+            db.get_config(&move_key).await.unwrap().as_deref(),
+            Some(raw.as_str())
+        );
+        sqlx::query("DROP TRIGGER reject_flat_retired")
+            .execute(db.pool())
+            .await
+            .unwrap();
 
         recover_with(db, reject_volume_flush).await.unwrap();
         assert!(!source.exists());
@@ -1050,12 +1141,12 @@ mod tests {
         let db = manager.db.clone();
 
         let patch = save_dir_patch(&db, &edited).await;
-        let outcome = publish_flat(&manager, patch, false, reject_volume_flush).await;
+        let mut outcome = publish_flat(&manager, patch, false, reject_volume_flush).await;
         assert!(outcome.result.is_ok(), "{:?}", outcome.result);
         assert_eq!(std::fs::read(&source).unwrap(), b"torrent");
         assert_eq!(std::fs::read(&target).unwrap(), b"torrent");
         let move_key = outcome.plan.key();
-        db.commit_task_edit(&outcome.session.edit, Some(&outcome.plan))
+        db.commit_task_edit(&outcome.session.edit, Some(&mut outcome.plan))
             .await
             .unwrap();
         drop(outcome);

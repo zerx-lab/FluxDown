@@ -44,7 +44,7 @@ struct MoveMarkerCleanup<'a> {
 }
 
 impl MoveMarkerCleanup<'_> {
-    fn clean(&mut self, save: impl Fn(&Self) -> std::io::Result<()>) -> std::io::Result<()> {
+    fn clean(&mut self, save: impl Fn(&Self, bool) -> std::io::Result<()>) -> std::io::Result<()> {
         for (index, (dir, role)) in [(&self.from, "from"), (&self.to, "to")]
             .into_iter()
             .enumerate()
@@ -63,14 +63,14 @@ impl MoveMarkerCleanup<'_> {
                 // A surviving marker proves a remount. Persist the current
                 // directory's identity before removing that last evidence.
                 self.directories[index] = Some(observed);
-                save(self)?;
+                save(self, true)?;
             }
             self.directories[index]
                 .as_ref()
                 .ok_or(std::io::ErrorKind::InvalidData)?
                 .clean_marker(dir, &self.token, role)?;
             self.removed[index] = true;
-            save(self)?;
+            save(self, false)?;
         }
         Ok(())
     }
@@ -457,6 +457,16 @@ impl DownloadManager {
                 "the destination folder must be an absolute path".to_owned(),
             ));
         }
+        if self
+            .db
+            .get_config(&crate::task_edit::storage::MovePlan::journal_key(task_id))
+            .await?
+            .is_some()
+        {
+            return Err(BtTaskOpError::StateConflict(
+                "a previous Properties relocation has not finished".to_owned(),
+            ));
+        }
         let key = bt_move::journal_key(task_id);
         if let Some(journal) = self
             .db
@@ -564,7 +574,8 @@ impl DownloadManager {
             reseed,
             track_flat: Some(track_flat),
         };
-        self.db.set_config(&key, &journal.encode()).await?;
+        // The worker may durably move data out of the recorded location.
+        self.db.set_config_durable(&key, &journal.encode()).await?;
         log_info!(
             "[manager] BT task {} moving {:?} from {} to {}",
             task_id,
@@ -978,10 +989,16 @@ async fn clean_move_markers(db: &Db, key: &str, cleanup: MoveMarkerCleanup<'_>) 
     let cleanup_key = key.to_owned();
     let runtime = tokio::runtime::Handle::current();
     match tokio::task::spawn_blocking(move || {
-        cleanup.clean(|cleanup| {
+        cleanup.clean(|cleanup, durable| {
             let text = serde_json::to_string(cleanup).map_err(std::io::Error::other)?;
             runtime
-                .block_on(db_handle.set_config(&cleanup_key, &text))
+                .block_on(async {
+                    if durable {
+                        db_handle.set_config_durable(&cleanup_key, &text).await
+                    } else {
+                        db_handle.set_config(&cleanup_key, &text).await
+                    }
+                })
                 .map_err(std::io::Error::other)
         })
     })
@@ -1069,7 +1086,7 @@ async fn execute_move(
             .map_err(|error| MoveError::Split(format!("check storage directories: {error}")))?;
         let save = |paths: &bt_downloader::FlatCompletionPaths| {
             runtime
-                .block_on(paths.save(&db, &task_id))
+                .block_on(paths.save_durable(&db, &task_id))
                 .map_err(std::io::Error::other)
         };
         let mut flat = flat;
@@ -1213,7 +1230,26 @@ mod tests {
             track_flat: Some(true),
         };
         db.set_config(&key, &journal.encode()).await.unwrap();
-        assert_eq!(execute_move(&db, task_id, &journal, false).await, Ok(1));
+        sqlx::query(
+            "CREATE TRIGGER reject_file_move_intent BEFORE UPDATE OF value ON config \
+             WHEN NEW.key = 'bt_completion_flat_marker-cleanup' \
+             AND json_type(NEW.value, '$.relocation.private') = 'object' \
+             BEGIN SELECT RAISE(ABORT, 'injected per-file intent failure'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert!(matches!(
+            execute_move(&db, task_id, &journal, false).await,
+            Err(MoveError::Split(message)) if message.contains("injected per-file intent failure")
+        ));
+        assert_eq!(std::fs::read(&from_file).unwrap(), b"torrent");
+        assert!(!to.join(name).exists());
+        sqlx::query("DROP TRIGGER reject_file_move_intent")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(execute_move(&db, task_id, &journal, true).await, Ok(1));
         let marker = |dir: &Path| {
             std::fs::read_dir(dir)
                 .unwrap()
@@ -1223,6 +1259,33 @@ mod tests {
         };
         let from_marker = marker(&from);
         let to_marker = marker(&to);
+        sqlx::query(
+            "CREATE TRIGGER reject_marker_cleanup BEFORE INSERT ON config \
+             WHEN NEW.key GLOB 'bt_flat_move_cleanup_*' \
+             BEGIN SELECT RAISE(ABORT, 'injected marker cleanup handoff failure'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert!(
+            commit_move_journal(&db, task_id, &journal, true)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("injected marker cleanup handoff failure")
+        );
+        assert!(from_marker.is_dir());
+        assert!(to_marker.is_dir());
+        assert!(db.get_config(&key).await.unwrap().is_some());
+        assert_eq!(
+            db.load_task_by_id(task_id).await.unwrap().unwrap().save_dir,
+            from_path
+        );
+        sqlx::query("DROP TRIGGER reject_marker_cleanup")
+            .execute(db.pool())
+            .await
+            .unwrap();
+
         let foreign = to_marker.join("foreign");
         std::fs::write(&foreign, b"do not delete").unwrap();
         // Cleanup removes the first marker but cannot remove the second.
@@ -1274,21 +1337,36 @@ mod tests {
         // recording completion. The last durable state must already know
         // the current directory, so retry can accept the absent marker.
         cleanup.directories.swap(0, 1);
-        let durable = std::cell::RefCell::new(String::new());
+        let mut rejected: MoveMarkerCleanup<'_> = serde_json::from_str(&cleanups[0].1).unwrap();
+        rejected.directories.swap(0, 1);
+        assert!(
+            rejected
+                .clean(|state, durable| {
+                    assert!(durable);
+                    assert!(!state.removed[1]);
+                    assert!(to_marker.is_dir());
+                    Err(std::io::Error::other("injected directory rebind failure"))
+                })
+                .is_err()
+        );
+        assert!(to_marker.is_dir());
+        let proof = std::cell::RefCell::new(String::new());
         assert!(
             cleanup
-                .clean(|state| {
+                .clean(|state, durable| {
                     if state.removed[1] {
+                        assert!(!durable);
                         return Err(std::io::Error::other("interrupted after unlink"));
                     }
+                    assert!(durable);
                     assert!(to_marker.is_dir());
-                    *durable.borrow_mut() = serde_json::to_string(state).unwrap();
+                    *proof.borrow_mut() = serde_json::to_string(state).unwrap();
                     Ok(())
                 })
                 .is_err()
         );
         assert!(!to_marker.exists());
-        db.set_config(&cleanups[0].0, &durable.into_inner())
+        db.set_config_durable(&cleanups[0].0, &proof.into_inner())
             .await
             .unwrap();
         recover_move_marker_cleanups(&db).await;
@@ -1482,6 +1560,25 @@ mod tests {
             Arc::new(crate::NoopSelection),
         )
         .unwrap();
+
+        sqlx::query(
+            "CREATE TRIGGER reject_move_intent BEFORE INSERT ON config \
+             WHEN NEW.key = 'bt_move_split-flat-move' \
+             BEGIN SELECT RAISE(ABORT, 'injected move intent failure'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let failure = manager.begin_bt_move(task_id, to_path, false).await;
+        assert!(
+            matches!(failure, Err(error) if error.to_string().contains("injected move intent failure"))
+        );
+        assert_eq!(std::fs::read(&src).unwrap(), b"torrent");
+        assert!(!dst.exists());
+        sqlx::query("DROP TRIGGER reject_move_intent")
+            .execute(db.pool())
+            .await
+            .unwrap();
 
         let BtMoveStart::Started(job) = manager
             .begin_bt_move(task_id, to_path, false)

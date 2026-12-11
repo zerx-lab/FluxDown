@@ -27,17 +27,53 @@ const CONFIG_UPSERT: &str = "INSERT INTO config (key, value) VALUES ($1, $2)
 // A cancelled durable write must not return a differently configured SQLite
 // connection to the pool.
 #[cfg(feature = "bt")]
-struct SqliteFullSync {
+pub(crate) struct DurableStorageWrite {
     connection: PoolConnection<Any>,
+    backend: Backend,
     restored: bool,
 }
 
 #[cfg(feature = "bt")]
-impl Drop for SqliteFullSync {
+impl Drop for DurableStorageWrite {
     fn drop(&mut self) {
         if !self.restored {
             self.connection.close_on_drop();
         }
+    }
+}
+
+#[cfg(feature = "bt")]
+impl DurableStorageWrite {
+    pub(crate) async fn begin(&mut self) -> Result<sqlx::Transaction<'_, Any>, sqlx::Error> {
+        use sqlx::Connection as _;
+
+        match self.backend {
+            Backend::Sqlite => self.connection.begin_with("BEGIN IMMEDIATE").await,
+            Backend::Postgres => {
+                let mut tx = self.connection.begin().await?;
+                sqlx::query("SET LOCAL synchronous_commit = on")
+                    .execute(&mut *tx)
+                    .await?;
+                Ok(tx)
+            }
+        }
+    }
+
+    pub(crate) async fn finish<T>(mut self, result: Result<T, sqlx::Error>) -> Result<T, DbError> {
+        if self.backend == Backend::Sqlite {
+            match sqlx::query("PRAGMA synchronous=NORMAL")
+                .execute(&mut *self.connection)
+                .await
+            {
+                Ok(_) => self.restored = true,
+                Err(error) => {
+                    // Drop discards the connection. A failed reset cannot
+                    // turn an already committed move into a rollback.
+                    tracing::warn!(%error, "discarding SQLite storage write connection");
+                }
+            }
+        }
+        result.map_err(Into::into)
     }
 }
 
@@ -4116,46 +4152,39 @@ impl Db {
         Ok(())
     }
 
+    #[cfg(feature = "bt")]
+    pub(crate) async fn durable_storage_write(&self) -> Result<DurableStorageWrite, DbError> {
+        let mut write = DurableStorageWrite {
+            connection: self.pool.acquire().await?,
+            backend: self.backend,
+            restored: self.backend != Backend::Sqlite,
+        };
+        if self.backend == Backend::Sqlite {
+            // FULL syncs the WAL at commit. This checkout alone uses it.
+            sqlx::query("PRAGMA synchronous=FULL")
+                .execute(&mut *write.connection)
+                .await?;
+        }
+        Ok(write)
+    }
+
     /// Commit a recovery record before the caller discards filesystem proof.
     #[cfg(feature = "bt")]
     pub(crate) async fn set_config_durable(&self, key: &str, value: &str) -> Result<(), DbError> {
-        match self.backend {
-            Backend::Sqlite => {
-                let mut checkout = SqliteFullSync {
-                    connection: self.pool.acquire().await?,
-                    restored: false,
-                };
-                // In WAL mode FULL syncs the WAL at each commit. Apply it
-                // only to this checkout, not the rest of the engine's writes.
-                sqlx::query("PRAGMA synchronous=FULL")
-                    .execute(&mut *checkout.connection)
-                    .await?;
-                let written = sqlx::query(CONFIG_UPSERT)
-                    .bind(key)
-                    .bind(value)
-                    .execute(&mut *checkout.connection)
-                    .await;
-                let restored = sqlx::query("PRAGMA synchronous=NORMAL")
-                    .execute(&mut *checkout.connection)
-                    .await;
-                checkout.restored = restored.is_ok();
-                written?;
-                restored?;
-            }
+        let mut write = self.durable_storage_write().await?;
+        let query = sqlx::query(CONFIG_UPSERT).bind(key).bind(value);
+        let result = match self.backend {
+            Backend::Sqlite => query.execute(&mut *write.connection).await.map(|_| ()),
             Backend::Postgres => {
-                let mut tx = self.pool.begin().await?;
-                sqlx::query("SET LOCAL synchronous_commit = on")
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query(CONFIG_UPSERT)
-                    .bind(key)
-                    .bind(value)
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
+                async {
+                    let mut tx = write.begin().await?;
+                    query.execute(&mut *tx).await?;
+                    tx.commit().await
+                }
+                .await
             }
-        }
-        Ok(())
+        };
+        write.finish(result).await
     }
 
     /// 比较 revision 并在一个事务中提交全部配置值与下一 revision。
@@ -5946,30 +5975,31 @@ impl Db {
         journal_key: &str,
         config_updates: &[(&str, &str)],
     ) -> Result<(), DbError> {
-        let mut tx = self.begin_write().await?;
-        if let Some(save_dir) = new_save_dir {
-            sqlx::query("UPDATE tasks SET save_dir = $1 WHERE id = $2")
-                .bind(save_dir)
-                .bind(task_id)
+        let mut write = self.durable_storage_write().await?;
+        let result = async {
+            let mut tx = write.begin().await?;
+            if let Some(save_dir) = new_save_dir {
+                sqlx::query("UPDATE tasks SET save_dir = $1 WHERE id = $2")
+                    .bind(save_dir)
+                    .bind(task_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            for (key, value) in config_updates {
+                sqlx::query(CONFIG_UPSERT)
+                    .bind(*key)
+                    .bind(*value)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            sqlx::query("DELETE FROM config WHERE key = $1")
+                .bind(journal_key)
                 .execute(&mut *tx)
                 .await?;
+            tx.commit().await
         }
-        for (key, value) in config_updates {
-            sqlx::query(
-                "INSERT INTO config (key, value) VALUES ($1, $2)
-                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            )
-            .bind(*key)
-            .bind(*value)
-            .execute(&mut *tx)
-            .await?;
-        }
-        sqlx::query("DELETE FROM config WHERE key = $1")
-            .bind(journal_key)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(())
+        .await;
+        write.finish(result).await
     }
 
     /// 多条目清单裂变为任务组（外部无 UI 入口的自动裂变多条目分支，D6）：
@@ -11101,6 +11131,41 @@ mod tests {
             .await
             .expect("read pragma");
         assert_eq!(level, 1, "NORMAL = 1");
+        close_test_db(&db, dir).await;
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn sqlite_durable_storage_transaction_scopes_full_sync_to_its_write() {
+        let (db, dir) = open_test_db().await;
+        let mut write = db.durable_storage_write().await.unwrap();
+        let result = async {
+            let mut tx = write.begin().await?;
+            let level: i64 = sqlx::query_scalar("PRAGMA synchronous")
+                .fetch_one(&mut *tx)
+                .await?;
+            assert_eq!(level, 2, "storage handoff needs FULL before commit");
+            sqlx::query(CONFIG_UPSERT)
+                .bind("durable-storage-test")
+                .bind("receipt")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await
+        }
+        .await;
+        write.finish(result).await.unwrap();
+        assert_eq!(
+            db.get_config("durable-storage-test")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("receipt")
+        );
+        let level: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(level, 1, "ordinary writes remain NORMAL");
         close_test_db(&db, dir).await;
     }
 

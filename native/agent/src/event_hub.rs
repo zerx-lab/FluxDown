@@ -32,6 +32,12 @@ struct ObservedTaskRun {
     completed: bool,
 }
 
+impl ObservedTaskRun {
+    fn id(&self, epoch: &str) -> String {
+        format!("{epoch}:{}", self.started)
+    }
+}
+
 impl AgentEventState {
     fn observe_run_transitions(&mut self, event: &AgentEvent) {
         match event {
@@ -491,6 +497,21 @@ impl AgentEventHub {
     pub fn wire_snapshot(&self) -> Snapshot {
         let state = lock_or_recover(&self.state);
         let mut header = state.snapshot.paged_header();
+        // A resync may skip the completion and a later restart. Identify the
+        // completed run in this snapshot independently of the paged task rows.
+        header.task_window_completed_runs = state
+            .recent_task_runs
+            .iter()
+            .filter(|run| {
+                run.completed
+                    && state
+                        .snapshot
+                        .daemon
+                        .task(&run.task_id)
+                        .is_some_and(|task| task.status == 3)
+            })
+            .map(|run| (run.task_id.clone(), run.id(&state.epoch)))
+            .collect();
         crate::link::refresh_request_ttls(&mut header.link_pairing_requests);
         Snapshot {
             epoch: state.epoch.clone(),
@@ -540,7 +561,7 @@ impl AgentEventHub {
         lock_or_recover(&self.state).sequence
     }
 
-    pub(crate) fn completed_run_after(&self, task_id: &str, after: u64) -> Option<String> {
+    pub(crate) fn completed_run_after(&self, task_id: &str, after: u64) -> Option<(String, u64)> {
         let state = lock_or_recover(&self.state);
         let task = state.snapshot.daemon.task(task_id)?;
         if task.status != 3 {
@@ -551,7 +572,7 @@ impl AgentEventHub {
             .iter()
             .rev()
             .find(|run| run.task_id == task_id && run.started > after && run.completed)?;
-        Some(format!("{}:{}", state.epoch, run.started))
+        Some((run.id(&state.epoch), state.sequence))
     }
 
     #[cfg(all(feature = "desktop", any(windows, test)))]

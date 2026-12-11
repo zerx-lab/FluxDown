@@ -254,6 +254,11 @@ impl PendingTaskWindows {
         self.tasks.iter()
     }
 
+    pub(crate) fn completed_resumes(&self) -> impl Iterator<Item = CompletedTaskWindowResume> {
+        self.iter()
+            .filter_map(|entry| self.shell.completed_resume(entry))
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.tasks.is_empty()
     }
@@ -466,19 +471,17 @@ impl ShellState {
         self.claim_task_launches(&mut self.launches())
     }
 
-    pub(crate) fn completed_resume(
-        &self,
-        entry: &QueuedLaunch,
-    ) -> Option<CompletedTaskWindowResume> {
+    fn completed_resume(&self, entry: &QueuedLaunch) -> Option<CompletedTaskWindowResume> {
         let TaskWindowLaunch::Resumed(task_id) = &entry.launch else {
             return None;
         };
-        let run_id = self
+        let (run_id, sequence) = self
             .events
             .completed_run_after(task_id, entry.resume_after?)?;
         Some(CompletedTaskWindowResume {
             task_id: task_id.clone(),
             run_id,
+            sequence: Some(sequence),
         })
     }
 
@@ -1256,7 +1259,7 @@ mod tests {
             let (out, outbox) = mpsc::channel(1);
             assert!(
                 out.try_send(WriterMessage::UiReady {
-                    frame: Message::Text("readiness reply".into()),
+                    id: fluxdown_protocol::RequestId::Integer(1),
                     pending,
                 })
                 .is_ok()

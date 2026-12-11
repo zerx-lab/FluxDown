@@ -19,24 +19,38 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
 /// Persist namespace changes using Windows' documented volume-wide flush.
 #[cfg(windows)]
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
-    use std::ffi::OsString;
-    use std::fs::OpenOptions;
-    use std::os::windows::{ffi::OsStringExt as _, io::AsRawHandle as _};
-    use windows_sys::Win32::Storage::FileSystem::FlushFileBuffers;
+    WindowsVolumeBarrier::open(dir)?.sync()
+}
 
-    with_local_volume(dir, |_, name| {
-        // A write handle to the volume (not its root directory) requires administrative
-        // privileges. No directory-handle or file-handle flush substitutes for this barrier.
-        // https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers
-        let volume = OpenOptions::new()
-            .write(true)
-            .open(OsString::from_wide(name))?;
-        // SAFETY: `volume` owns the write handle for the duration of FlushFileBuffers.
-        if unsafe { FlushFileBuffers(volume.as_raw_handle()) } == 0 {
+#[cfg(windows)]
+pub(crate) struct WindowsVolumeBarrier(std::fs::File);
+
+#[cfg(windows)]
+impl WindowsVolumeBarrier {
+    pub(crate) fn open(dir: &Path) -> io::Result<Self> {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt as _;
+
+        with_local_volume(dir, |_, name| {
+            // A write handle to the volume (not its root directory) requires
+            // administration. A directory-handle flush is not a substitute.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(OsString::from_wide(name))
+                .map(Self)
+        })
+    }
+
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Storage::FileSystem::FlushFileBuffers;
+
+        // SAFETY: `self.0` owns the volume write handle during the flush.
+        if unsafe { FlushFileBuffers(self.0.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
-    })
+    }
 }
 
 /// Check the filesystem prerequisite for local NTFS write-through renames.
@@ -51,23 +65,10 @@ pub(crate) fn require_local_ntfs(dir: &Path) -> io::Result<()> {
 /// that are publishing newly written content must flush that content separately.
 #[cfg(windows)]
 pub(crate) fn open_rename_file(path: &Path) -> io::Result<std::fs::File> {
-    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
-    use windows_sys::Win32::Foundation::GENERIC_READ;
-    use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ,
-    };
+    use std::os::windows::fs::MetadataExt as _;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-    rename_leaf(path)?;
-    // Omit share-write and share-delete to keep other handles from changing
-    // the contents or renaming/deleting this leaf between verification and rename.
-    // FileRenameInfo requires DELETE access to the source.
-    // https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information
-    let file = std::fs::OpenOptions::new()
-        .access_mode(GENERIC_READ | DELETE)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
-        .open(path)?;
+    let file = open_rename_entry(path, 0)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -76,9 +77,82 @@ pub(crate) fn open_rename_file(path: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// Rename the same handle returned by `open_rename_file`, never a re-resolved source
-/// pathname. `dst` is a pathname, not a verified directory handle. Windows rejects
-/// cross-volume renames; with `replace == false` the OS also rejects existing targets.
+/// Open and bind a real local NTFS directory without following the leaf.
+#[cfg(windows)]
+pub(crate) fn open_rename_directory(path: &Path) -> io::Result<std::fs::File> {
+    let (file, link) = open_rename_stage(path)?;
+    if link {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    with_volume_guid(&file, |_| Ok(()))?;
+    Ok(file)
+}
+
+/// Open a real directory or a directory link, binding the link itself.
+/// The caller must also verify the local NTFS parent; this checks the
+/// filesystem through the no-follow handle rather than resolving its name.
+#[cfg(windows)]
+pub(crate) fn open_rename_stage(path: &Path) -> io::Result<(std::fs::File, bool)> {
+    use std::os::windows::fs::{FileTypeExt as _, MetadataExt as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    };
+
+    let file = open_rename_entry(path, FILE_FLAG_BACKUP_SEMANTICS)?;
+    let metadata = file.metadata()?;
+    let link = metadata.file_type().is_symlink_dir();
+    if !link
+        && (!metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    require_ntfs(&file)?;
+    Ok((file, link))
+}
+
+#[cfg(windows)]
+fn open_rename_entry(path: &Path, flags: u32) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ,
+    };
+
+    rename_leaf(path)?;
+    // Prevent changing or replacing this leaf between verification and rename.
+    // FileRenameInfo itself requires DELETE access.
+    std::fs::OpenOptions::new()
+        .access_mode(GENERIC_READ | DELETE)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(flags | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
+        .open(path)
+}
+
+/// Keep the resolved parent of a staged entry stable through its rename.
+#[cfg(windows)]
+pub(crate) fn pin_stage_parent(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let dir = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = dir.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    with_volume_guid(&dir, |_| require_ntfs(&dir))?;
+    Ok(dir)
+}
+
+/// Rename the same verified handle returned by an `open_rename_*` helper.
+/// `dst` is a pathname, not a verified directory handle. Windows rejects
+/// cross-volume renames and, with `replace == false`, existing targets.
 ///
 /// [CreateFileW's caching contract] explicitly includes rename metadata in NTFS's
 /// write-through flush. This is not a flush of earlier buffered file data or other

@@ -17,8 +17,8 @@ use std::time::Duration;
 use axum::extract::ws::{CloseFrame, Message};
 use fluxdown_protocol::coalesce::FrameQueue;
 use fluxdown_protocol::{
-    AgentEvent, EventFrame, JSONRPC_VERSION, ServiceEvent, TABLE_SYNC_BACKLOG_LIMIT,
-    TablePageParams, TableSection, method,
+    AgentEvent, EventFrame, JSONRPC_VERSION, RequestId, RpcResponse, ServiceEvent,
+    TABLE_SYNC_BACKLOG_LIMIT, TablePageParams, TableSection, TaskWindowLaunch, method,
 };
 use futures_util::{Sink, SinkExt};
 use serde::Serialize;
@@ -205,7 +205,7 @@ fn event_text(frame: &EventFrame) -> Result<String, serde_json::Error> {
 pub(crate) enum WriterMessage {
     Frame(Message),
     UiReady {
-        frame: Message,
+        id: RequestId,
         pending: PendingTaskWindows,
     },
     LegacyHello {
@@ -229,6 +229,28 @@ pub(crate) enum WriterMessage {
     // FIFO with responses and close; admitted pages can still complete during drain.
     CapabilityDrain(Option<u64>),
     LegacyReady(Option<LegacyTaskReplay>),
+}
+
+fn ui_ready_frame(
+    id: RequestId,
+    pending: &PendingTaskWindows,
+) -> Result<Message, serde_json::Error> {
+    let ids: Vec<_> = pending.iter().map(|entry| entry.launch.task_id()).collect();
+    let mut result = serde_json::json!({"ok": true, "taskWindowIds": ids});
+    // Sample after all frames already written by this socket. Only frames
+    // following the proof can supersede it on the desktop's event stream.
+    let completed: Vec<_> = pending.completed_resumes().collect();
+    if !completed.is_empty() {
+        result["completedTaskWindowResumes"] = serde_json::json!(completed);
+    }
+    if pending
+        .iter()
+        .any(|entry| matches!(entry.launch, TaskWindowLaunch::Resumed(_)))
+    {
+        let typed: Vec<_> = pending.iter().map(|entry| &entry.launch).collect();
+        result["taskWindowLaunches"] = serde_json::json!(typed);
+    }
+    serde_json::to_string(&RpcResponse::success(id, result)).map(|text| Message::Text(text.into()))
 }
 
 enum WriteBarrier {
@@ -413,7 +435,10 @@ pub(crate) async fn run_writer(
             message = outbox.recv(), if barrier.is_none() => {
                 let message = match message {
                     Some(WriterMessage::Frame(message)) => message,
-                    Some(WriterMessage::UiReady { frame, mut pending }) => {
+                    Some(WriterMessage::UiReady { id, mut pending }) => {
+                        let Ok(frame) = ui_ready_frame(id, &pending) else {
+                            return;
+                        };
                         if sink.send(frame).await.is_err() {
                             return;
                         }
