@@ -161,6 +161,9 @@ pub struct DownloadHostActions {
     pub game_mode: Option<crate::model::game_mode::GameModePort>,
     /// 单任务交互式开始回调（批量操作不回调）。
     pub on_user_started: Option<UserStartHook>,
+    /// Whether the connected host negotiated support for importing finished torrent artifacts.
+    pub supports_create_from_torrent: Option<Rc<dyn Fn(&App) -> bool>>,
+    pub own_submission: Option<SubmissionOwner>,
     /// 点击插件任务右键命令：`(插件 identity, 命令 id, 任务 id 列表)`。
     pub run_plugin_command: Option<PluginCommandRunner>,
     /// 取插件详情 tab 内容：`(tab, 任务 id)`；同一 `(tab 下标, 任务)` 的视图由详情面板缓存，
@@ -2819,6 +2822,7 @@ impl Render for DownloadView {
             .on_action(cx.listener(Self::on_copy_selected_url))
             .on_action(cx.listener(Self::on_copy_magnet_selected))
             .on_action(cx.listener(Self::on_export_torrent_selected))
+            .on_action(cx.listener(Self::on_create_from_torrent_selected))
             .on_action(cx.listener(Self::on_redownload_selected))
             .on_action(cx.listener(Self::on_clear_selected_task_file))
             .on_action(cx.listener(Self::on_clean_stale_selected))

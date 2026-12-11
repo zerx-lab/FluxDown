@@ -44,6 +44,7 @@ object TorrentImport {
         container.hostSelection.supersedeHostRestore()
         val dir = saveDir.trim()
         var created = 0
+        var unconfirmed = false
         for (uri in uris) {
             val name = displayName(context, uri)
             val data = withContext(Dispatchers.IO) { readBytes(context, uri) }
@@ -69,8 +70,11 @@ object TorrentImport {
                 break
             }
             try {
-                session.callUnit(HostMethod.daemonTaskCreate, params)
-                created++
+                if (createOnce { session.callUnit(HostMethod.daemonTaskCreate, params) }) {
+                    created++
+                } else {
+                    unconfirmed = true
+                }
             } catch (e: HostException) {
                 overlays.toast(
                     context.str(R.string.torrentImportFailed, "name" to name, "error" to errorText(e)),
@@ -78,7 +82,9 @@ object TorrentImport {
                 )
             }
         }
-        if (created > 0) {
+        if (unconfirmed) {
+            warnUnconfirmed(context, overlays)
+        } else if (created > 0) {
             val text = if (created == 1) {
                 context.str(R.string.torrentFileSelected)
             } else {
@@ -87,6 +93,19 @@ object TorrentImport {
             overlays.toast(text, FluxToastKind.Success)
         }
         return created
+    }
+
+    /** A lost reply is not a rejection. Never repeat this non-idempotent create. */
+    internal suspend fun createOnce(create: suspend () -> Unit): Boolean = try {
+        create()
+        true
+    } catch (error: HostException) {
+        if (error.reason != "rpcReplyLost") throw error
+        false
+    }
+
+    internal fun warnUnconfirmed(context: Context, overlays: FluxOverlayState) {
+        overlays.toast(context.str(R.string.torrentImportUnconfirmed), FluxToastKind.Warn)
     }
 
     /** 至多读 `MAX_BYTES + 1` 字节：足以判定「过大」而不把大文件读进内存；读不到返回 null。 */

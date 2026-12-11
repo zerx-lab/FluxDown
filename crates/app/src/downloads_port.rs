@@ -460,6 +460,10 @@ impl AgentDownloadsPort {
                         },
                     ));
                 }
+                DownloadsCommand::CreateFromTorrent { task_id } => (
+                    method::DAEMON_TASK_CREATE_FROM_TORRENT,
+                    json!({ "taskId": task_id }),
+                ),
                 DownloadsCommand::SeedLocal(params) => {
                     (method::DAEMON_TASK_SEED_LOCAL, serialize(*params)?)
                 }

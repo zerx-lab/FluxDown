@@ -24,8 +24,8 @@ use axum::routing::get;
 use fluxdown_protocol::error::RSS_IMAGE_PROXY_UNVERIFIABLE_HEADER;
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
-    ApplicationErrorCode, ClientHello, EventFrame, RpcErrorData, RpcErrorObject, RpcRequest,
-    RpcResponse, ServiceHello, ServiceRole, validate_first_request,
+    ApplicationErrorCode, CLOSE_REASON_CAPABILITIES_CHANGED, ClientHello, EventFrame, RpcErrorData,
+    RpcErrorObject, RpcRequest, RpcResponse, ServiceHello, ServiceRole, validate_first_request,
 };
 use futures_util::StreamExt;
 use reqwest::Method;
@@ -2643,6 +2643,8 @@ async fn run_socket(
     let mut ready = false;
     let mut ui_client = false;
     let mut ui_snapshot_ready = false;
+    let mut torrent_import = service.daemon.torrent_import_support();
+    let mut advertised_torrent_import = false;
     let (sink, mut incoming_frames) = socket.split();
     let (out, outbox) = tokio::sync::mpsc::channel::<Message>(OUTBOX_CAPACITY);
     let mut events = EventPump::new();
@@ -2651,6 +2653,8 @@ async fn run_socket(
     // 与 daemon 命令。
     let mut lanes: Option<RequestLanes> = None;
     let mut responses: Option<tokio::sync::mpsc::Receiver<RpcResponse>> = None;
+    let mut pending_responses = 0;
+    let mut refreshing_capabilities = false;
     // 撤销订阅：访问密钥被改 / 名册里设备记录变化之后重新校验本会话的凭据。
     let mut key_changes = matches!(session.auth.credential(), RpcCredential::AccessKey(_))
         .then(|| service.access_key_epoch.subscribe());
@@ -2670,6 +2674,10 @@ async fn run_socket(
         return;
     }
     loop {
+        if refreshing_capabilities && pending_responses == 0 {
+            send_close(&out, 1001, CLOSE_REASON_CAPABILITIES_CHANGED).await;
+            break;
+        }
         tokio::select! {
             _ = cancel.cancelled() => {
                 // 完全退出时客户端必须停止重连 / 重拉；仅 agent 退出（SIGTERM）时允许重拉；
@@ -2679,8 +2687,16 @@ async fn run_socket(
             }
             // 写端已退出（写失败或 4009 已发出）：连接结束。
             () = out.closed() => break,
+            // Stop admitting requests, but keep reading and reply to every request seen during the drain.
+            () = wait_torrent_import_change(&mut torrent_import, advertised_torrent_import), if ready && (!ui_client || ui_snapshot_ready) && !refreshing_capabilities => {
+                refreshing_capabilities = true;
+            }
             incoming = incoming_frames.next() => {
-                let Some(Ok(Message::Text(text))) = incoming else { break; };
+                let text = match incoming {
+                    Some(Ok(Message::Text(text))) => text,
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    _ => break,
+                };
                 let request = match serde_json::from_str::<RpcRequest>(&text) {
                     Ok(request) => request,
                     Err(error) => {
@@ -2689,6 +2705,16 @@ async fn run_socket(
                         continue;
                     }
                 };
+                // The socket and the watch can become ready in the same select turn.
+                if refreshing_capabilities
+                    || (ready && (!ui_client || ui_snapshot_ready)
+                        && *torrent_import.borrow() != advertised_torrent_import)
+                {
+                    refreshing_capabilities = true;
+                    let response = not_submitted(request.id);
+                    if send_json(&out, &response).await.is_err() { break; }
+                    continue;
+                }
                 if !ready && request.method == method::SYSTEM_SHUTDOWN && request.validate().is_ok() {
                     // 握手前也受理：协议版本不兼容的新桌面程序靠它替换旧 agent。
                     let response = RpcResponse::success(request.id, serde_json::json!({ "ok": true }));
@@ -2710,7 +2736,8 @@ async fn run_socket(
                             events.attach(receiver, MAX_PENDING_FRAMES);
                             lanes = Some(session_lanes);
                             responses = Some(response_rx);
-                            let result = match serde_json::to_value(service.session_hello(session.allow_local_platform)) {
+                            advertised_torrent_import = *torrent_import.borrow_and_update();
+                            let result = match serde_json::to_value(service.session_hello(session.allow_local_platform, advertised_torrent_import)) {
                                 Ok(result) => result,
                                 Err(_) => break,
                             };
@@ -2735,19 +2762,18 @@ async fn run_socket(
                     }
                     continue;
                 }
-                if let Some(lanes) = &lanes
-                    && let Some(rejected) = lanes.submit(request)
-                    && send_json(&out, &rejected).await.is_err()
-                {
-                    break;
+                if let Some(lanes) = &lanes {
+                    if let Some(rejected) = lanes.submit(request) {
+                        if send_json(&out, &rejected).await.is_err() { break; }
+                    } else {
+                        pending_responses += 1;
+                    }
                 }
             }
             response = receive_response(&mut responses), if responses.is_some() => {
-                if let Some(response) = response
-                    && send_json(&out, &response).await.is_err()
-                {
-                    break;
-                }
+                let Some(response) = response else { break; };
+                if send_json(&out, &response).await.is_err() { break; }
+                pending_responses -= 1;
             }
             () = wait_changed(&mut key_changes), if key_changes.is_some() => {
                 if !service.session_still_valid(&session.auth).await {
@@ -2799,6 +2825,25 @@ async fn send_close(out: &tokio::sync::mpsc::Sender<Message>, code: u16, reason:
     if out.send(close).await.is_err() {
         tracing::debug!(close_code = code, "gateway peer closed before close frame");
     }
+}
+
+fn not_submitted(id: fluxdown_protocol::RequestId) -> RpcResponse {
+    RpcResponse::failure(
+        id,
+        RpcErrorObject::application(
+            "agent RPC request not submitted",
+            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted),
+        ),
+    )
+}
+
+async fn wait_torrent_import_change(
+    support: &mut tokio::sync::watch::Receiver<bool>,
+    advertised: bool,
+) {
+    // The owning GatewayService keeps the sender alive for this connection.
+    let _changed = support.wait_for(|supported| *supported != advertised).await;
 }
 
 async fn receive_response(
@@ -2859,8 +2904,13 @@ impl GatewayService {
     /// 连接（本机来源且本构建能启动系统打开器）才带 `agent.openTaskFiles`，客户端据此决定
     /// 是否展示「打开文件 / 在文件夹中显示」；同为本机来源且本构建 / 会话有系统剪贴板时才带
     /// `agent.copyTaskFiles`（「复制文件」）。
-    fn session_hello(&self, allow_local_platform: bool) -> ServiceHello {
+    fn session_hello(&self, allow_local_platform: bool, torrent_import: bool) -> ServiceHello {
         let mut hello = self.hello.clone();
+        if torrent_import {
+            hello
+                .capabilities
+                .push(method::CAPABILITY_DAEMON_CREATE_FROM_TORRENT.to_owned());
+        }
         if allow_local_platform && crate::platform::LAUNCHES_PATHS {
             hello
                 .capabilities
@@ -3175,13 +3225,7 @@ impl RequestLanes {
             Ok(()) => None,
             Err(error) => {
                 tracing::warn!(error = %error, "RPC request lane rejected a request");
-                Some(RpcResponse::failure(
-                    id,
-                    RpcErrorObject::application(
-                        "agent RPC failed",
-                        RpcErrorData::new(ApplicationErrorCode::Unavailable, true),
-                    ),
-                ))
+                Some(not_submitted(id))
             }
         }
     }
@@ -3289,6 +3333,13 @@ mod tests {
         cancel: tokio_util::sync::CancellationToken,
         server_task: tokio::task::JoinHandle<Result<(), std::io::Error>>,
         cleanup: GatewayTestDirectory,
+    }
+
+    #[derive(Default)]
+    struct GatewayTestExtras {
+        tray_receipts: bool,
+        daemon: Option<crate::daemon_client::DaemonClient>,
+        daemon_config: Option<crate::daemon_client::DaemonClientConfig>,
     }
 
     #[tokio::test]
@@ -3484,17 +3535,36 @@ mod tests {
                 address,
                 true,
                 false,
+                GatewayTestExtras::default(),
             )
             .await
         }
 
         /// 不装配直连服务的网关（精简宿主）：不下发 `agent.deviceLink` 能力。
         async fn new_without_link(label: &str) -> Self {
-            Self::new_bound_link(label, false, false, "127.0.0.1:0", false, false).await
+            Self::new_bound_link(
+                label,
+                false,
+                false,
+                "127.0.0.1:0",
+                false,
+                false,
+                GatewayTestExtras::default(),
+            )
+            .await
         }
 
         async fn new_with_logging(label: &str) -> Self {
-            Self::new_bound_link(label, false, false, "127.0.0.1:0", true, true).await
+            Self::new_bound_link(
+                label,
+                false,
+                false,
+                "127.0.0.1:0",
+                true,
+                true,
+                GatewayTestExtras::default(),
+            )
+            .await
         }
 
         async fn new_bound_link(
@@ -3504,6 +3574,7 @@ mod tests {
             address: &str,
             attach_link: bool,
             attach_logging: bool,
+            extras: GatewayTestExtras,
         ) -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "fluxdown_agent_{label}_{}_{}",
@@ -3535,7 +3606,11 @@ mod tests {
                 ..AgentSnapshot::default()
             });
             let state = Arc::new(tokio::sync::Mutex::new(initial));
-            let daemon = Arc::new(crate::daemon_client::DaemonClient::disconnected());
+            let daemon = Arc::new(
+                extras
+                    .daemon
+                    .unwrap_or_else(crate::daemon_client::DaemonClient::disconnected),
+            );
             let cloud_client = crate::cloud::CloudClient::new(
                 "http://127.0.0.1:9".to_owned(),
                 state.clone(),
@@ -3570,9 +3645,13 @@ mod tests {
                 tokio_util::sync::CancellationToken::new(),
             ));
             let shell = crate::shell::ShellState::new(
-                crate::shell::TrayAvailability::Unavailable(
-                    fluxdown_protocol::TrayUnavailableReason::NotBuilt,
-                ),
+                if extras.tray_receipts {
+                    crate::shell::TrayAvailability::Available
+                } else {
+                    crate::shell::TrayAvailability::Unavailable(
+                        fluxdown_protocol::TrayUnavailableReason::NotBuilt,
+                    )
+                },
                 daemon.clone(),
                 events.clone(),
             );
@@ -3595,10 +3674,9 @@ mod tests {
                 )),
                 notifier: Arc::new(crate::notification::Notifier::new(dir.clone())),
             };
-            let daemon_config = crate::daemon_client::DaemonClientConfig::new(
-                "ws://127.0.0.1:9/rpc",
-                String::new(),
-            );
+            let daemon_config = extras.daemon_config.unwrap_or_else(|| {
+                crate::daemon_client::DaemonClientConfig::new("ws://127.0.0.1:9/rpc", String::new())
+            });
             let blobs = Arc::new(
                 crate::capture::DaemonBlobClient::new(&daemon_config).expect("blob client"),
             );
@@ -5303,6 +5381,249 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn torrent_import_hello_follows_the_compatible_daemon_across_reconnects() {
+        use crate::capture::tests::{
+            prove_test_daemon, send_test_daemon_hello, send_test_daemon_snapshot,
+            socket_request as daemon_request, socket_response as daemon_response,
+        };
+        use crate::daemon_client::{DaemonClient, DaemonClientConfig, DaemonClientEvent};
+        use fluxdown_protocol::{
+            APP_VERSION, CLOSE_REASON_CAPABILITIES_CHANGED, PROTOCOL_VERSION, RpcErrorData,
+            RpcErrorObject, method,
+        };
+        use serde_json::json;
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_util::sync::CancellationToken;
+
+        const TOKEN: &str = "gateway-test-torrent-capability";
+        const LEGACY_VERSION: &str = "0.0.0";
+        let capability = method::CAPABILITY_DAEMON_CREATE_FROM_TORRENT;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind daemon");
+            let address = listener.local_addr().expect("daemon address");
+            let (drop_legacy, legacy_done) = tokio::sync::oneshot::channel();
+            let (drop_current, current_done) = tokio::sync::oneshot::channel();
+            let fixture = tokio::spawn(async move {
+                let accept = async || {
+                    let (stream, _) = listener.accept().await.expect("daemon connection");
+                    let mut socket = tokio_tungstenite::accept_async(stream)
+                        .await
+                        .expect("daemon WS");
+                    prove_test_daemon(&mut socket, TOKEN).await;
+                    socket
+                };
+                if fluxdown_protocol::is_older_app_version(LEGACY_VERSION, APP_VERSION) {
+                    let mut old = accept().await;
+                    send_test_daemon_hello(&mut old, LEGACY_VERSION, Vec::new()).await;
+                    drop(old);
+                    let mut shutdown = accept().await;
+                    let request = daemon_request(&mut shutdown).await;
+                    assert_eq!(request.method, method::SYSTEM_SHUTDOWN);
+                    daemon_response(
+                        &mut shutdown,
+                        RpcResponse::failure(
+                            request.id,
+                            RpcErrorObject::application(
+                                "refusing shutdown",
+                                RpcErrorData::new(ApplicationErrorCode::Unsupported, false),
+                            ),
+                        ),
+                    )
+                    .await;
+                }
+                let mut old = accept().await;
+                send_test_daemon_hello(&mut old, LEGACY_VERSION, Vec::new()).await;
+                send_test_daemon_snapshot(&mut old).await;
+                legacy_done.await.expect("release older daemon");
+                drop(old);
+
+                let mut current = accept().await;
+                send_test_daemon_hello(&mut current, APP_VERSION, vec![capability.to_owned()])
+                    .await;
+                send_test_daemon_snapshot(&mut current).await;
+                current_done.await.expect("release current daemon");
+            });
+            let cancel = CancellationToken::new();
+            let supervisor = Arc::new(crate::supervisor::DaemonSupervisor::new(None));
+            supervisor.stop();
+            let (daemon, mut events) = DaemonClient::start_scoped(
+                DaemonClientConfig::new(format!("ws://{address}/rpc"), TOKEN),
+                supervisor,
+                cancel.clone(),
+            )
+            .expect("daemon client");
+            let harness = TestGateway::new_bound_link(
+                "torrent-import-capability",
+                false,
+                false,
+                "127.0.0.1:0",
+                false,
+                false,
+                GatewayTestExtras {
+                    daemon: Some(daemon),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let gateway_address = harness.address().await;
+            let connect_local = || {
+                harness.service.connect_local(
+                    RpcRequest::new(
+                        RequestId::Integer(1),
+                        method::SYSTEM_HELLO,
+                        Some(json!({
+                            "clientName": "embedded-test",
+                            "clientVersion": APP_VERSION,
+                            "minProtocolVersion": PROTOCOL_VERSION,
+                            "maxProtocolVersion": PROTOCOL_VERSION,
+                            "requestedRole": "agent",
+                        })),
+                    ),
+                    harness.cancel.clone(),
+                )
+            };
+            assert!(matches!(
+                events.recv().await,
+                Some(DaemonClientEvent::Snapshot(_))
+            ));
+            let mut old = connect_rpc(gateway_address, "test-official-bearer")
+                .await
+                .expect("old daemon session");
+            assert!(
+                !rpc_hello(&mut old, 1)
+                    .await
+                    .iter()
+                    .any(|item| item == capability)
+            );
+            let local = connect_local().await.expect("embedded hello");
+            assert!(
+                !local
+                    .hello()
+                    .capabilities
+                    .iter()
+                    .any(|item| item == capability)
+            );
+
+            let mut busy = connect_rpc(gateway_address, "test-official-bearer")
+                .await
+                .expect("gateway session with a pending mutation");
+            rpc_hello(&mut busy, 1).await;
+            let lock = harness.service.gateway_patch_lock.lock().await;
+            let patch = RpcRequest::new(
+                RequestId::Integer(2),
+                method::AGENT_GATEWAY_PATCH,
+                Some(json!({ "corsEnabled": false })),
+            );
+            let text = serde_json::to_string(&patch).expect("encode gateway patch");
+            busy.send(Message::Text(text.into()))
+                .await
+                .expect("send gateway patch");
+            // A different lane can respond only after the reader accepted the patch.
+            assert!(matches!(
+                socket_request(&mut busy, 3, method::AGENT_DIAGNOSTICS_REPAIR, json!({})).await,
+                RpcResponse::Failure(_)
+            ));
+
+            drop_legacy.send(()).expect("drop old daemon");
+            assert!(matches!(
+                events.recv().await,
+                Some(DaemonClientEvent::Stale)
+            ));
+            assert!(matches!(
+                events.recv().await,
+                Some(DaemonClientEvent::Snapshot(_))
+            ));
+            let Some(Ok(Message::Close(Some(close)))) = old.next().await else {
+                panic!("old daemon session should renegotiate after daemon replacement");
+            };
+            assert_eq!(close.reason.as_str(), CLOSE_REASON_CAPABILITIES_CHANGED);
+            let response = socket_request(
+                &mut busy,
+                4,
+                method::DAEMON_TASK_CREATE_FROM_TORRENT,
+                json!({"taskId": "not-submitted"}),
+            )
+            .await;
+            let RpcResponse::Failure(response) = response else {
+                panic!("the draining gateway admitted a new torrent import: {response:?}");
+            };
+            let data = response.error.data.expect("explicit admission rejection");
+            assert_eq!(data.code, ApplicationErrorCode::Unavailable);
+            assert!(data.retryable);
+            assert_eq!(
+                data.reason,
+                Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted)
+            );
+            drop(lock);
+            assert!(matches!(
+                socket_response(&mut busy, 2).await,
+                RpcResponse::Success(_)
+            ));
+            let Some(Ok(Message::Close(Some(close)))) = busy.next().await else {
+                panic!("busy session should renegotiate after reporting the mutation result");
+            };
+            assert_eq!(close.reason.as_str(), CLOSE_REASON_CAPABILITIES_CHANGED);
+            assert!(matches!(
+                local.next_event().await,
+                Err(super::LocalEventError::CapabilitiesChanged)
+            ));
+            local.close().await;
+            let mut current = connect_rpc(gateway_address, "test-official-bearer")
+                .await
+                .expect("new daemon session");
+            assert!(
+                rpc_hello(&mut current, 1)
+                    .await
+                    .iter()
+                    .any(|item| item == capability)
+            );
+            let local = connect_local().await.expect("embedded hello");
+            assert!(
+                local
+                    .hello()
+                    .capabilities
+                    .iter()
+                    .any(|item| item == capability)
+            );
+
+            drop_current.send(()).expect("drop current daemon");
+            assert!(matches!(
+                events.recv().await,
+                Some(DaemonClientEvent::Stale)
+            ));
+            let Some(Ok(Message::Close(Some(close)))) = current.next().await else {
+                panic!("current daemon session should renegotiate after daemon loss");
+            };
+            assert_eq!(close.reason.as_str(), CLOSE_REASON_CAPABILITIES_CHANGED);
+            assert!(matches!(
+                local.next_event().await,
+                Err(super::LocalEventError::CapabilitiesChanged)
+            ));
+            local.close().await;
+            let mut disconnected = connect_rpc(gateway_address, "test-official-bearer")
+                .await
+                .expect("disconnected daemon session");
+            assert!(
+                !rpc_hello(&mut disconnected, 1)
+                    .await
+                    .iter()
+                    .any(|item| item == capability)
+            );
+            disconnected
+                .close(None)
+                .await
+                .expect("close disconnected session");
+            fixture.await.expect("daemon fixture");
+            cancel.cancel();
+            harness.finish().await;
+        })
+        .await
+        .expect("capability negotiation deadline");
+    }
+
+    #[tokio::test]
     async fn hello_advertises_the_device_link_capability_only_with_a_link_service() {
         let device_link = fluxdown_protocol::method::CAPABILITY_AGENT_DEVICE_LINK;
         let with_link = TestGateway::new("hello-with-link").await;
@@ -5657,7 +5978,7 @@ mod tests {
             }
             lanes.shutdown().await;
         }
-        let remote_hello = harness.service.session_hello(false);
+        let remote_hello = harness.service.session_hello(false, false);
         for capability in [
             fluxdown_protocol::method::CAPABILITY_AGENT_OPEN_TASK_FILES,
             fluxdown_protocol::method::CAPABILITY_AGENT_COPY_TASK_FILES,

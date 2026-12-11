@@ -19,6 +19,11 @@ pub(crate) trait Caller: Send + Sync {
 #[async_trait]
 pub(crate) trait EventSource: Send {
     async fn next(&mut self) -> LinkEvent;
+
+    /// Take a transport close already observed, even if buffered events precede it.
+    fn take_close(&mut self) -> Option<CloseInfo> {
+        None
+    }
 }
 
 /// 事件流的下一项。
@@ -35,6 +40,8 @@ pub(crate) enum LinkEvent {
 pub(crate) enum CloseInfo {
     /// 服务端广播队列溢出（close code 4009）：立即重连并重拉快照，不退避。
     EventGap,
+    /// Forwarded capabilities changed. Negotiate a fresh hello.
+    CapabilitiesChanged,
     /// 服务按 `system.shutdown` 退出（close reason `service-quit`）：停止重连。
     ServiceQuit,
     /// 其余断线：指数退避后重连。

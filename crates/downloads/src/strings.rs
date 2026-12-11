@@ -18,6 +18,7 @@ pub(crate) enum GroupCountTone {
 #[derive(Clone)]
 pub(crate) struct DownloadStrings {
     pub(crate) task_edit_title: SharedString,
+    pub(crate) create_from_torrent: SharedString,
     pub(crate) category_archive: SharedString,
     pub(crate) category_audio: SharedString,
     pub(crate) category_document: SharedString,
@@ -214,6 +215,7 @@ pub(crate) struct DownloadStrings {
 impl DownloadStrings {
     pub(crate) fn from_translator(translator: &Translator) -> Self {
         Self {
+            create_from_torrent: shared(translator.text("createFromTorrentAction")),
             category_archive: shared(translator.text(keys::CATEGORY_ARCHIVE)),
             category_audio: shared(translator.text(keys::CATEGORY_AUDIO)),
             category_document: shared(translator.text(keys::CATEGORY_DOCUMENT)),

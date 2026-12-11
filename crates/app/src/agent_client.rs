@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use fluxdown_protocol::error::RSS_IMAGE_PROXY_UNVERIFIABLE_HEADER;
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
-    AgentEvent, ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, DaemonEvent, EventFrame,
-    FrameVerdict, QueueOrderEntryDto, RequestId, RpcErrorData, RpcNotification, RpcRequest,
-    RpcResponse, ServiceEvent, ServiceHello, ServiceRole, Snapshot, SnapshotBody, TablePage,
-    TableSync, TaskDto, judge_frame,
+    AgentEvent, ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, DaemonEvent, ErrorReason,
+    EventFrame, FrameVerdict, QueueOrderEntryDto, RequestId, RpcErrorData, RpcNotification,
+    RpcRequest, RpcResponse, ServiceEvent, ServiceHello, ServiceRole, Snapshot, SnapshotBody,
+    TablePage, TableSync, TaskDto, judge_frame,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -118,6 +118,7 @@ impl ClientCommand {
             | method::DAEMON_TASK_SEED_LOCAL
             | method::DAEMON_GROUP_CREATE
             | method::AGENT_CAPTURE_CREATE_GROUP
+            | method::DAEMON_TASK_CREATE_FROM_TORRENT
             | method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE => true,
             method::AGENT_CAPTURE_RESOLVE => {
                 self.params
@@ -148,6 +149,7 @@ impl SubmissionTransport {
 
 struct PendingCommand {
     ack: oneshot::Sender<Result<Value, RpcErrorData>>,
+    torrent_import: bool,
     _admission: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
@@ -587,6 +589,9 @@ async fn run_client(
                     ),
                     SnapshotBody::Daemon(_) => (0, None),
                 };
+                let create_from_torrent = capabilities
+                    .iter()
+                    .any(|capability| capability == method::CAPABILITY_DAEMON_CREATE_FROM_TORRENT);
                 if events
                     .send(AgentClientEvent::Capabilities(capabilities))
                     .await
@@ -609,6 +614,7 @@ async fn run_client(
                         cursor,
                         buffered,
                         tables,
+                        create_from_torrent,
                     },
                     PreferenceWrites::new(preferences_revision),
                     &mut submission_transport,
@@ -1140,6 +1146,7 @@ struct Bootstrap {
     buffered: Vec<EventFrame>,
     /// 快照头带待载入标记时的分页载入；`None` = 表已完整。
     tables: Option<TableSync>,
+    create_from_torrent: bool,
 }
 
 impl Bootstrap {
@@ -1150,6 +1157,7 @@ impl Bootstrap {
             cursor: (epoch.to_owned(), sequence),
             buffered: Vec::new(),
             tables: None,
+            create_from_torrent: false,
         }
     }
 }
@@ -1166,6 +1174,7 @@ async fn run_connected(
         cursor: snapshot_cursor,
         buffered,
         tables,
+        create_from_torrent,
     } = bootstrap;
     let mut next_id = 10_i64;
     let mut pending = HashMap::<i64, PendingCommand>::new();
@@ -1210,6 +1219,12 @@ async fn run_connected(
                     log::debug!("skipping cancelled unsent submission {}", command.method);
                     continue;
                 }
+                if command.method == method::DAEMON_TASK_CREATE_FROM_TORRENT && !create_from_torrent {
+                    let _ = command.ack.send(Err(RpcErrorData::new(
+                        ApplicationErrorCode::Unsupported, false,
+                    )));
+                    continue;
+                }
                 let id = next_id;
                 next_id = next_id.saturating_add(1);
                 if send_command(&mut socket, &mut pending, &mut preference_writes, id, command, Some(admission)).await.is_err() {
@@ -1239,7 +1254,8 @@ async fn run_connected(
                         if frame.reason.as_str() == CLOSE_REASON_SERVICE_QUIT =>
                     {
                         for (_, command) in pending.drain() {
-                            if command.ack.send(Err(unavailable_error())).is_err() {
+                            let error = interrupted_command(&command);
+                            if command.ack.send(Err(error)).is_err() {
                                 log::trace!("agent request receiver released before service shutdown");
                             }
                         }
@@ -1325,7 +1341,8 @@ async fn run_connected(
         }
     }
     for (_, command) in pending {
-        if command.ack.send(Err(unavailable_error())).is_err() {
+        let error = interrupted_command(&command);
+        if command.ack.send(Err(error)).is_err() {
             log::trace!("agent request response receiver already released");
         }
     }
@@ -1341,6 +1358,7 @@ async fn send_command(
     admission: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Result<(), ()> {
     preference_writes.stage(id, &command.method, command.params.as_ref());
+    let torrent_import = command.method == method::DAEMON_TASK_CREATE_FROM_TORRENT;
     let request = RpcRequest::new(RequestId::Integer(id), command.method, command.params);
     let text = serde_json::to_string(&request).map_err(|error| {
         log::error!("could not encode agent command: {error}");
@@ -1349,6 +1367,7 @@ async fn send_command(
         id,
         PendingCommand {
             ack: command.ack,
+            torrent_import,
             _admission: admission,
         },
     );
@@ -1617,6 +1636,15 @@ fn validate_url(url: &str) -> Result<(), AgentClientError> {
 
 fn unavailable_error() -> RpcErrorData {
     RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+}
+
+fn interrupted_command(command: &PendingCommand) -> RpcErrorData {
+    if command.torrent_import {
+        RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
+            .with_reason(ErrorReason::RpcReplyLost)
+    } else {
+        unavailable_error()
+    }
 }
 
 fn internal_error() -> RpcErrorData {

@@ -157,6 +157,15 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
     /// 复制链接：读 originUrl，空则回退 url（torrent 任务的 url 是哨兵）。
     public var shareUrl: String { originUrl.isEmpty ? url : originUrl }
 
+    /// 从当前主机上已完成的普通种子产物交互建任务，不要求文件位于手机。
+    public var canCreateFromTorrent: Bool {
+        let source = url.lowercased()
+        return status == .completed && !fileMissing
+            && fileName.count > 8 && fileName.lowercased().hasSuffix(".torrent")
+            && !fileName.contains(where: { $0 == "/" || $0 == "\\" || $0 == "\0" })
+            && !source.hasPrefix("magnet:") && !source.hasPrefix("torrent-file://")
+    }
+
     public var `protocol`: TaskProtocol {
         if url.hasPrefix("magnet:") || url.hasPrefix("torrent-file://") { return .bt }
         if url.hasPrefix("ed2k://") { return .ed2k }

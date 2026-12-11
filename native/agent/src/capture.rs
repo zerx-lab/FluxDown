@@ -1154,7 +1154,7 @@ pub enum BlobError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
@@ -1747,9 +1747,9 @@ mod tests {
         tokio::sync::oneshot::Sender<Result<Value, RpcErrorData>>,
     );
 
-    type TestSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+    pub(crate) type TestSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
-    async fn socket_request(socket: &mut TestSocket) -> RpcRequest {
+    pub(crate) async fn socket_request(socket: &mut TestSocket) -> RpcRequest {
         loop {
             let frame = socket
                 .next()
@@ -1762,7 +1762,7 @@ mod tests {
         }
     }
 
-    async fn socket_response(socket: &mut TestSocket, response: RpcResponse) {
+    pub(crate) async fn socket_response(socket: &mut TestSocket, response: RpcResponse) {
         socket
             .send(tokio_tungstenite::tungstenite::Message::Text(
                 serde_json::to_string(&response)
@@ -1772,12 +1772,10 @@ mod tests {
             .await
             .expect("send response");
     }
-
-    async fn authenticate_test_daemon(socket: &mut TestSocket, token: &str) {
+    pub(crate) async fn prove_test_daemon(socket: &mut TestSocket, token: &str) {
         use fluxdown_protocol::handshake::{
             AuthChallengeParams, AuthProveParams, server_proof, verify_client_proof,
         };
-        use fluxdown_protocol::{ServiceHello, ServiceRole, Snapshot, SnapshotBody};
 
         let challenge = socket_request(socket).await;
         let params: AuthChallengeParams =
@@ -1808,7 +1806,17 @@ mod tests {
             RpcResponse::success(prove.id, json!({ "authenticated": true })),
         )
         .await;
+    }
+
+    pub(crate) async fn send_test_daemon_hello(
+        socket: &mut TestSocket,
+        version: &str,
+        capabilities: Vec<String>,
+    ) {
+        use fluxdown_protocol::{ServiceHello, ServiceRole};
+
         let hello = socket_request(socket).await;
+        assert_eq!(hello.method, fluxdown_protocol::method::SYSTEM_HELLO);
         socket_response(
             socket,
             RpcResponse::success(
@@ -1816,15 +1824,21 @@ mod tests {
                 serde_json::to_value(ServiceHello::new(
                     ServiceRole::Daemon,
                     "daemon",
-                    "test",
+                    version,
                     "capture-test",
-                    Vec::new(),
+                    capabilities,
                 ))
                 .expect("hello"),
             ),
         )
         .await;
+    }
+
+    pub(crate) async fn send_test_daemon_snapshot(socket: &mut TestSocket) {
+        use fluxdown_protocol::{Snapshot, SnapshotBody};
+
         let snapshot = socket_request(socket).await;
+        assert_eq!(snapshot.method, fluxdown_protocol::method::SYSTEM_SNAPSHOT);
         socket_response(
             socket,
             RpcResponse::success(
@@ -1838,6 +1852,12 @@ mod tests {
             ),
         )
         .await;
+    }
+
+    pub(crate) async fn authenticate_test_daemon(socket: &mut TestSocket, token: &str) {
+        prove_test_daemon(socket, token).await;
+        send_test_daemon_hello(socket, "test", Vec::new()).await;
+        send_test_daemon_snapshot(socket).await;
     }
 
     /// 真实 agent RPC 传输，测试控制 daemon 完成时间与失败结果来覆盖事务状态转换。

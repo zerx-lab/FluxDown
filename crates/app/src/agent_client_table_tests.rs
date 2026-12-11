@@ -152,6 +152,7 @@ fn start(
                 cursor: (EPOCH.to_owned(), cursor),
                 buffered,
                 tables,
+                create_from_torrent: false,
             },
             PreferenceWrites::new(0),
             &mut transport,

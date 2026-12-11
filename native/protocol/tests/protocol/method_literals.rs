@@ -15,6 +15,7 @@ fn canonical_capability_literals_are_exact_and_unique() {
         "daemon.webhooks",
         "daemon.selections",
         "daemon.files",
+        "daemon.createFromTorrent",
     ];
     let agent = &[
         "agent.gateway",

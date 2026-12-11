@@ -539,20 +539,29 @@ impl DownloadManager {
     ) -> Result<Vec<String>, BtTaskOpError> {
         let stage_name = format!("{}{}", bt_downloader::BT_STAGE_PREFIX, task.task_id);
         let mut names = vec![stage_name];
-        if task.status == 3 {
+        let flat_paths = if task.status == 3 {
             names.push(task.file_name.clone());
             names.extend(self.db.load_task_artifacts(&task.task_id).await?);
-        } else if let Some(top) = self
-            .db
-            .get_config(&format!("bt_completion_top_{}", task.task_id))
-            .await?
-        {
-            names.push(top);
-        }
-        let mut seen = std::collections::HashSet::new();
-        names.retain(|name| is_safe_file_name(name) && seen.insert(name.clone()));
+            None
+        } else {
+            let flat = bt_downloader::FlatCompletionPaths::load(&self.db, &task.task_id).await?;
+            if flat.is_none()
+                && let Some(top) = self
+                    .db
+                    .get_config(&format!("bt_completion_top_{}", task.task_id))
+                    .await?
+            {
+                names.push(top);
+            }
+            flat
+        };
         let from = PathBuf::from(&task.save_dir);
         let existing = tokio::task::spawn_blocking(move || {
+            if let Some(paths) = flat_paths {
+                names.extend(paths.moved_names(&from.join(&names[0])));
+            }
+            let mut seen = std::collections::HashSet::new();
+            names.retain(|name| is_safe_file_name(name) && seen.insert(name.clone()));
             names
                 .into_iter()
                 .filter(|name| std::fs::symlink_metadata(from.join(name)).is_ok())

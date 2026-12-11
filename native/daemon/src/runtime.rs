@@ -987,6 +987,8 @@ pub fn runtime_capabilities(engine_initialized: bool) -> Vec<String> {
         fluxdown_protocol::method::CAPABILITY_DAEMON_WEBHOOKS.to_owned(),
         fluxdown_protocol::method::CAPABILITY_DAEMON_SELECTIONS.to_owned(),
         fluxdown_protocol::method::CAPABILITY_DAEMON_FILES.to_owned(),
+        #[cfg(feature = "bt")]
+        fluxdown_protocol::method::CAPABILITY_DAEMON_CREATE_FROM_TORRENT.to_owned(),
     ];
     #[cfg(feature = "plugins")]
     let capabilities = {

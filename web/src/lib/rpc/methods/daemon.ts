@@ -33,6 +33,7 @@ import type {
   DaemonCreateTasksParams,
   DaemonCreateTasksResult,
   DaemonCreateTaskParams,
+  DaemonCreateFromTorrentParams,
   DaemonDiagnosticsDescribe,
   DaemonRuntimeStatsDto,
   Ed2kServerSubRefreshResponse,
@@ -172,6 +173,9 @@ const task = {
   btStatus: (params: TaskIdParams) => call<BtStatusDto>(METHOD.DAEMON_TASK_BT_STATUS, params),
   ed2kStatus: (params: TaskIdParams) => call<Ed2kStatusDto>(METHOD.DAEMON_TASK_ED2K_STATUS, params),
   create: (params: DaemonCreateTaskParams) => call<CreatedTask>(METHOD.DAEMON_TASK_CREATE, params),
+  /** A client deadline stops waiting, not importing. Callers must not retry automatically. */
+  createFromTorrent: (params: DaemonCreateFromTorrentParams) =>
+    call<CreatedTask>(METHOD.DAEMON_TASK_CREATE_FROM_TORRENT, params),
   /** 批量建任务：一块（≤512 条）共享同一份选项，整块一个事务，按 `batchId` 幂等。 */
   createMany: (params: DaemonCreateTasksParams) =>
     call<DaemonCreateTasksResult>(METHOD.DAEMON_TASK_CREATE_MANY, params),

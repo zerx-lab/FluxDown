@@ -42,5 +42,11 @@ ed2k = ["fluxdown_engine/ed2k", "fluxdown_engine_protocol/ed2k"]
 tokio = { version = "1.52.3", features = ["test-util"] }
 zip = { version = "2", default-features = false }
 
+[target."cfg(unix)".dependencies]
+libc = "=0.2.189"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
+
 [target."cfg(windows)".build-dependencies]
 winresource.workspace = true

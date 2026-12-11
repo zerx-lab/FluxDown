@@ -293,6 +293,9 @@ impl EventSource for LocalEvents {
         match self.0.next_event().await {
             Ok(frame) => LinkEvent::Frame(Box::new(frame)),
             Err(LocalEventError::Lagged { .. }) => LinkEvent::Lagged,
+            Err(LocalEventError::CapabilitiesChanged) => {
+                LinkEvent::Closed(CloseInfo::CapabilitiesChanged)
+            }
             // agent 已停止：不会再有事件，也无从重连。
             Err(LocalEventError::Closed) => LinkEvent::Closed(CloseInfo::ServiceQuit),
         }

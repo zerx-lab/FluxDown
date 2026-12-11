@@ -79,6 +79,13 @@ data class Task(
     /** 复制链接：读 originUrl，空则回退 url（torrent 任务的 url 是哨兵）。 */
     val shareUrl: String get() = originUrl.ifEmpty { url }
 
+    /** A downloaded ordinary torrent on the connected host, not a torrent-backed BT task. */
+    val canCreateFromTorrent: Boolean
+        get() = status == TaskStatus.Completed && !fileMissing &&
+            !url.startsWith("magnet:", ignoreCase = true) && !url.startsWith("torrent-file://", ignoreCase = true) &&
+            fileName.length > 8 && fileName.endsWith(".torrent", ignoreCase = true) &&
+            fileName.none { it == '/' || it == '\\' || it == '\u0000' }
+
     /** 做种中（含排队等做种槽位）：已完成且 seeding_status ∈ {1, 8}；只对本地任务有意义。 */
     val isSeeding: Boolean
         get() = status == TaskStatus.Completed &&

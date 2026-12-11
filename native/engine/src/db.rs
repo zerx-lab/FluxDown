@@ -137,9 +137,8 @@ impl DeletionTask {
     }
 }
 
-/// 一条 `DELETE FROM config WHERE key IN (...)` 覆盖的任务数（每任务 5 个键，
-/// 参数个数保持在 SQLite 999 上限内）。
-const CONFIG_KEY_TASKS_PER_STATEMENT: usize = 180;
+/// Number of tasks per config cleanup statement (six parameters each, under SQLite's 999 limit).
+const CONFIG_KEY_TASKS_PER_STATEMENT: usize = 160;
 
 /// `$1,$2,…,$n` 占位符列表（两后端共用的编号占位符）。
 fn numbered_placeholders(n: usize) -> String {
@@ -3439,11 +3438,10 @@ impl Db {
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        // 任务级 config 行(完成幂等哨兵 bt_completion_top_<id>、HLS 断点
-        // hls_resume_<id>、独立音轨断点 hls_audio_resume_<id> 与分片过滤指纹
-        // hls_filter_<id> / hls_audio_filter_<id>)随任务一并清理,防孤儿行累积。
-        sqlx::query("DELETE FROM config WHERE key IN ($1, $2, $3, $4, $5)")
+        // Completion journals and HLS checkpoints belong to this task.
+        sqlx::query("DELETE FROM config WHERE key IN ($1, $2, $3, $4, $5, $6)")
             .bind(format!("bt_completion_top_{id}"))
+            .bind(format!("bt_completion_flat_{id}"))
             .bind(format!("hls_resume_{id}"))
             .bind(format!("hls_audio_resume_{id}"))
             .bind(format!("hls_filter_{id}"))
@@ -3503,17 +3501,17 @@ impl Db {
                 query.execute(&mut *tx).await?;
             }
 
-            // 任务级 config 行(哨兵/HLS 视频与音轨断点/分片过滤指纹)随任务清理,
-            // 防孤儿行累积。每个任务 5 个键：再分小块，参数个数保持在 SQLite 999 上限内。
+            // Clean up task-owned completion journals and HLS checkpoints.
             for keys_chunk in chunk.chunks(CONFIG_KEY_TASKS_PER_STATEMENT) {
                 let sql = format!(
                     "DELETE FROM config WHERE key IN ({})",
-                    numbered_placeholders(keys_chunk.len() * 5)
+                    numbered_placeholders(keys_chunk.len() * 6)
                 );
                 let mut query = sqlx::query(AssertSqlSafe(sql));
                 for id in keys_chunk {
                     query = query
                         .bind(format!("bt_completion_top_{id}"))
+                        .bind(format!("bt_completion_flat_{id}"))
                         .bind(format!("hls_resume_{id}"))
                         .bind(format!("hls_audio_resume_{id}"))
                         .bind(format!("hls_filter_{id}"))

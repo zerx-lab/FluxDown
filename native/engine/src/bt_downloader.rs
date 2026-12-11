@@ -3376,6 +3376,8 @@ struct CompletionLayoutInput<'a> {
     custom_name: &'a str,
     torrent_root_name: &'a str,
     reuse_top: Option<&'a str>,
+    /// Verified on retry, not moved again, when the staged source is gone.
+    reuse_flat: Option<&'a HashMap<PathBuf, String>>,
     /// 「文件已存在时」全局行为(config `file_exists_behavior`):true =
     /// overwrite——fresh dedup 对磁盘上已存在的普通最终文件保留原名,
     /// 移动阶段先删旧文件再落盘;claimed/temp 仍硬冲突。批内 `taken`
@@ -3395,6 +3397,17 @@ struct CompletionMove {
     src: PathBuf,
     dst: PathBuf,
     expected_len: u64,
+}
+
+fn torrent_wire_path(path: &Path) -> String {
+    let mut name = String::new();
+    for component in path.iter() {
+        if !name.is_empty() {
+            name.push('/');
+        }
+        name.push_str(&component.to_string_lossy());
+    }
+    name
 }
 
 struct CompletionLayout {
@@ -3582,6 +3595,7 @@ fn compute_completion_layout(
         custom_name,
         torrent_root_name,
         reuse_top,
+        reuse_flat,
         allow_overwrite,
         claimed,
     } = input;
@@ -3709,46 +3723,42 @@ fn compute_completion_layout(
         }));
     }
 
-    // Per-file flat move: covers an all-top-level flat torrent (all
-    // selected or partial) — no selected file has a sub-directory, so
-    // there is nothing for the container branch above to preserve.
-    // Dedup each basename against save_dir AND against names already chosen
-    // in this batch so two staged files cannot collide on the same dst.
+    // Partial selection of several top-level files, with no container.
+    // Reserve the prior destinations first so a fresh collision cannot
+    // displace a later sibling whose staged copy is already gone.
     // `taken` 存小写折叠名:批内两个仅大小写不同的 basename(种子内合法)
     // 在 Windows 上是同一 dst,精确比较会漏判并互相覆盖。
-    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut taken: HashSet<String> = reuse_flat
+        .into_iter()
+        .flat_map(HashMap::values)
+        .map(|name| name.to_lowercase())
+        .collect();
     let mut moves: Vec<CompletionMove> = Vec::with_capacity(selected_files.len());
     let mut top_level: Option<String> = None;
-    for (idx, file) in selected_files.iter().enumerate() {
+    for file in selected_files {
         let rel = &file.relative_path;
+        let src = stage_dir.join(rel);
         let basename = rel
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("download")
-            .to_string();
-        // For all-selected flat torrent + custom_name, rename the FIRST file
-        // only (preserves prior behavior for the single-rename UX).
-        let candidate_seed = if idx == 0 && all_selected && !custom_name.is_empty() {
-            custom_name
-        } else {
-            basename.as_str()
+            .unwrap_or("download");
+        let prior = reuse_flat.and_then(|paths| paths.get(&src));
+        let mut candidate = match prior {
+            Some(name) => name.clone(),
+            None => dedup_name_in_dir(save_dir, basename, claimed, allow_overwrite)?,
         };
-        // First dedup against the on-disk contents of save_dir.
-        let mut candidate = dedup_name_in_dir(save_dir, candidate_seed, claimed, allow_overwrite)?;
         // Then dedup against names already chosen in *this* batch.  Use a plain
         // numeric counter on the seed's stem/ext (`stem (n).ext`) rather than
         // prepending `_` to the whole candidate, which previously stacked
         // underscores (`_file (1).ext`, `__file (1).ext`, …) and corrupted the
         // base name.  This keeps the same `name (n).ext` style as
         // `dedup_name_in_dir` itself.
-        if taken.contains(&candidate.to_lowercase()) {
-            let stem = Path::new(candidate_seed)
+        if prior.is_none() && taken.contains(&candidate.to_lowercase()) {
+            let stem = Path::new(basename)
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or(candidate_seed);
-            let ext = Path::new(candidate_seed)
-                .extension()
-                .and_then(|s| s.to_str());
+                .unwrap_or(basename);
+            let ext = Path::new(basename).extension().and_then(|s| s.to_str());
             // 1..=9999 mirrors the bound in `dedup_name_in_dir`, preventing an
             // unbounded loop in the pathological all-collisions case.
             for n in 1..=9999u32 {
@@ -3776,7 +3786,6 @@ fn compute_completion_layout(
             }
         }
         taken.insert(candidate.to_lowercase());
-        let src = stage_dir.join(rel);
         let dst = save_dir.join(&candidate);
         if top_level.is_none() {
             top_level = Some(candidate.clone());
@@ -3998,6 +4007,57 @@ fn path_has_expected_file_len(path: &Path, expected_len: u64) -> bool {
     std::fs::metadata(path)
         .map(|m| m.is_file() && m.len() == expected_len)
         .unwrap_or(false)
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct FlatCompletionPaths {
+    info_hash: String,
+    names: HashMap<PathBuf, String>,
+}
+
+impl FlatCompletionPaths {
+    pub(crate) async fn load(db: &Db, task_id: &str) -> Result<Option<Self>, crate::db::DbError> {
+        Ok(db
+            .get_config(&format!("bt_completion_flat_{task_id}"))
+            .await?
+            .and_then(|text| serde_json::from_str(&text).ok()))
+    }
+
+    pub(crate) fn moved_names(self, stage_dir: &Path) -> impl Iterator<Item = String> + '_ {
+        self.names.into_iter().filter_map(move |(relative, name)| {
+            let mut components = relative.components();
+            (matches!(components.next(), Some(std::path::Component::Normal(_)))
+                && components.next().is_none()
+                && crate::naming::is_safe_filename_component(&name)
+                && !stage_dir.join(relative).exists())
+            .then_some(name)
+        })
+    }
+
+    fn retry_paths(
+        &self,
+        selected: &[CompletionFileSpec],
+        stage_dir: &Path,
+        claimed: &HashSet<String>,
+    ) -> HashMap<PathBuf, String> {
+        let mut destinations = HashSet::new();
+        selected
+            .iter()
+            .filter_map(|file| {
+                let name = self.names.get(&file.relative_path)?;
+                let folded = name.to_lowercase();
+                let src = stage_dir.join(&file.relative_path);
+                if !crate::naming::is_safe_filename_component(name)
+                    || claimed.contains(&folded)
+                    || src.exists()
+                    || !destinations.insert(folded)
+                {
+                    return None;
+                }
+                Some((src, name.clone()))
+            })
+            .collect()
+    }
 }
 
 fn move_completion_item(
@@ -6162,23 +6222,10 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                 meta.file_infos
                     .iter()
                     .enumerate()
-                    .filter(|(_, fi)| {
-                        // BEP-47 padding files are stored under a ".pad"
-                        // directory component.  Use a path-based heuristic
-                        // because FileInfos does not expose the attrs field.
-                        let name = fi.relative_filename.to_string_lossy();
-                        !name.contains("/.pad/")
-                            && !name.contains("\\.pad\\")
-                            && !fi
-                                .relative_filename
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("")
-                                .starts_with(".pad")
-                    })
+                    .filter(|(_, fi)| !fi.attrs.padding)
                     .map(|(idx, fi)| BtFileEntry {
                         index: idx as i32,
-                        path: fi.relative_filename.to_string_lossy().into_owned(),
+                        path: torrent_wire_path(&fi.relative_filename),
                         size: fi.len as i64,
                     })
                     .collect::<Vec<_>>()
@@ -6932,6 +6979,8 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                 (resolved_name.clone(), true, None)
             } else {
                 let sentinel_key = format!("bt_completion_top_{}", task_id);
+                let flat_key = format!("bt_completion_flat_{task_id}");
+                let info_hash = handle.info_hash().as_string();
                 // 「文件已存在时」全局行为(config `file_exists_behavior`,默认
                 // rename):完成时实时读库(对齐 bt_seed_enabled 先例),用户下载
                 // 途中切换也能生效。overwrite 时 fresh dedup 仅对磁盘上已存在的
@@ -6970,12 +7019,26 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                 continue;
                             }
                             if let Some(task) = db.load_task_by_id(tid).await?
+                                && task.status != STATUS_COMPLETED
                                 && task.save_dir == save_dir
                             {
                                 set.insert(value.to_lowercase());
+                                if let Some(other) = FlatCompletionPaths::load(&db, tid).await? {
+                                    set.extend(
+                                        other.names.into_values().map(|name| name.to_lowercase()),
+                                    );
+                                }
                             }
                         }
                         set
+                    };
+                    let flat_paths = if retrying_completion {
+                        FlatCompletionPaths::load(&db, &task_id)
+                            .await?
+                            .filter(|paths| paths.info_hash == info_hash)
+                            .map(|paths| paths.retry_paths(&selected_files, &stage_dir, &claimed))
+                    } else {
+                        None
                     };
                     let layout = compute_completion_layout(CompletionLayoutInput {
                         save_dir: &save_path,
@@ -6986,6 +7049,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                         custom_name: &custom_name,
                         torrent_root_name: &resolved_name,
                         reuse_top: reuse_top.as_deref(),
+                        reuse_flat: flat_paths.as_ref(),
                         allow_overwrite,
                         claimed: &claimed,
                     })?;
@@ -6995,6 +7059,31 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             if reuse_top.as_deref() != Some(layout.top_level_name.as_str()) {
                                 db.set_config(&sentinel_key, &layout.top_level_name).await?;
                             }
+                            if !layout.task_owned_container && layout.moves.len() > 1 {
+                                // Record exact destinations before any file escapes staging. The
+                                // parts sidecar is an optional seeding aid, not the retry journal.
+                                let names = selected_files
+                                    .iter()
+                                    .zip(&layout.moves)
+                                    .map(|(file, item)| {
+                                        let name =
+                                            item.dst.file_name().expect("completion basename");
+                                        (
+                                            file.relative_path.clone(),
+                                            name.to_string_lossy().into_owned(),
+                                        )
+                                    })
+                                    .collect();
+                                let paths = FlatCompletionPaths { info_hash, names };
+                                let json = serde_json::to_string(&paths).map_err(|error| {
+                                    DownloadError::Other(format!(
+                                        "record flat completion paths: {error}"
+                                    ))
+                                })?;
+                                db.set_config(&flat_key, &json).await?;
+                            } else if flat_paths.is_some() {
+                                db.delete_config(&flat_key).await?;
+                            }
                             // overwrite 模式:锁内快照「规划时点已作为普通文件存在
                             // 且被保留原名」的 dst(含容器顶层名)。移动阶段只删除
                             // 这份快照里的路径——规划后才出现的并发产物不在其列,
@@ -7003,7 +7092,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             let overwrite_dsts: HashSet<PathBuf> = if allow_overwrite {
                                 let mut set = HashSet::new();
                                 let top = save_path.join(&layout.top_level_name);
-                                if top.is_file() {
+                                if layout.task_owned_container && top.is_file() {
                                     set.insert(top);
                                 }
                                 for m in &layout.moves {
@@ -7672,11 +7761,10 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             db.update_task_status(&task_id, STATUS_COMPLETED, "")
                 .await?;
             // The completed row is durable; a leftover retry sentinel is now harmless.
-            if let Err(error) = db
-                .delete_config(&format!("bt_completion_top_{task_id}"))
-                .await
-            {
-                crate::logger::report_error("BT", "remove completion retry sentinel", &error);
+            for prefix in ["bt_completion_top_", "bt_completion_flat_"] {
+                if let Err(error) = db.delete_config(&format!("{prefix}{task_id}")).await {
+                    crate::logger::report_error("BT", "remove completion retry journal", &error);
+                }
             }
             // Send the single STATUS_COMPLETED signal with the true file name
             // and the actual seeding state so the UI reflects it immediately.
@@ -7959,6 +8047,18 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
         // acceptable since the manager layer handles session.pause() directly.
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+/// Checks that a torrent artifact has valid metainfo and at least one selectable file.
+#[must_use]
+pub fn valid_torrent_metainfo(bytes: &[u8]) -> bool {
+    librqbit::torrent_from_bytes(bytes).is_ok_and(|torrent| {
+        torrent
+            .info
+            .data
+            .validate()
+            .is_ok_and(|info| info.iter_file_details().any(|file| !file.attrs().padding))
+    })
 }
 
 /// Parse a raw `.torrent` file's file list without creating a download task.
@@ -8624,6 +8724,93 @@ mod tests {
                 },
                 progress_rx,
             )
+        }
+
+        #[test]
+        fn flat_bt_completion_publishes_even_when_parts_sidecar_cannot_be_written() {
+            let root = super::unique_test_dir("flat_completion_sidecar");
+            let save_dir = root.join("save");
+            let shared_bt = local_session(&root);
+            shared_bt.runtime_handle.block_on(async {
+                let db = Db::open(&root).await.expect("fixture DB");
+                let task_id = "selection-task";
+                db.insert_task(
+                    task_id,
+                    "torrent-file://fixture.torrent",
+                    "selection",
+                    &save_dir.to_string_lossy(),
+                    STATUS_DOWNLOADING,
+                    0,
+                    "",
+                    "",
+                    "",
+                    0,
+                )
+                .await
+                .expect("insert BT task");
+                db.set_config("bt_seed_enabled", "0")
+                    .await
+                    .expect("disable automatic seeding");
+                let torrent = local_torrent(&root, "selection", 3, 16_384).await;
+                let stage = bt_stage_dir(&save_dir.to_string_lossy(), task_id);
+                std::fs::create_dir_all(&stage).expect("staging directory");
+                let meta = probe_torrent_meta("fixture".into(), torrent.to_vec());
+                for file in &meta.files {
+                    std::fs::copy(
+                        root.join("selection").join(&file.path),
+                        stage.join(&file.path),
+                    )
+                    .expect("stage verified bytes");
+                }
+                // Make the sidecar's temp file impossible to open, even as a privileged user.
+                std::fs::create_dir_all(
+                    shared_bt
+                        .parts_sidecar_path(task_id)
+                        .with_extension("parts.tmp"),
+                )
+                .expect("block sidecar creation");
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let selector = Arc::new(DialogChoice {
+                    shared_bt: shared_bt.clone(),
+                    cancelled: cancelled.clone(),
+                    pause_on_choice: false,
+                    indices: vec![0, 1],
+                    save_dir: None,
+                    custom_name: None,
+                    seen_save_dir: Mutex::new(String::new()),
+                    observed_handle: Mutex::new(None),
+                    answer_delay: Duration::ZERO,
+                    web_seed_db: None,
+                });
+                let (mut params, _progress_rx) =
+                    inner_params(&shared_bt, &db, &save_dir, &torrent, &cancelled, selector);
+                params.pre_selected_indices = vec![0, 1];
+                tokio::time::timeout(Duration::from_secs(8), bt_download_inner(params))
+                    .await
+                    .expect("completion timed out")
+                    .expect("complete BT task");
+                let row = db
+                    .load_task_by_id(task_id)
+                    .await
+                    .unwrap()
+                    .expect("completed task");
+                assert_eq!(row.status, super::super::STATUS_COMPLETED);
+                assert_eq!(row.file_name, meta.files[0].path);
+                assert_eq!(
+                    db.load_task_artifacts(task_id).await.unwrap(),
+                    [meta.files[1].path.clone()]
+                );
+                for file in &meta.files[..2] {
+                    assert_eq!(
+                        std::fs::read(save_dir.join(&file.path)).unwrap(),
+                        std::fs::read(root.join("selection").join(&file.path)).unwrap(),
+                    );
+                }
+                assert!(!save_dir.join(&meta.files[2].path).exists());
+            });
+            shared_bt.shutdown();
+            drop(shared_bt);
+            std::fs::remove_dir_all(root).expect("remove flat completion fixture");
         }
 
         // Keep rejection and the real resume-cache lookup in the companion's live
@@ -9634,6 +9821,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn flat_bt_completion_retry_keeps_the_exact_prior_destination() {
+        use std::path::PathBuf;
+
+        let save = unique_test_dir("flat_retry_path");
+        let stage = save.join(".stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(save.join("a.bin"), b"other download").unwrap();
+        std::fs::write(save.join("a (3).bin"), b"already moved").unwrap();
+        std::fs::write(stage.join("b.bin"), b"still staged").unwrap();
+        let selected = completion_files(&["a.bin", "b.bin"]);
+        let paths = super::FlatCompletionPaths {
+            info_hash: "fixture".into(),
+            names: [
+                (PathBuf::from("a.bin"), "a (3).bin".to_owned()),
+                (PathBuf::from("b.bin"), "b.bin".to_owned()),
+            ]
+            .into(),
+        };
+        let record = serde_json::to_string(&paths).unwrap();
+        let paths: super::FlatCompletionPaths = serde_json::from_str(&record).unwrap();
+        let claimed = HashSet::new();
+        let reuse_flat = paths.retry_paths(&selected, &stage, &claimed);
+        assert_eq!(paths.moved_names(&stage).collect::<Vec<_>>(), ["a (3).bin"]);
+        let layout = super::compute_completion_layout(super::CompletionLayoutInput {
+            save_dir: &save,
+            stage_dir: &stage,
+            selected_files: &selected,
+            torrent_root_name: "unused",
+            all_selected: false,
+            is_multi_file_torrent: true,
+            custom_name: "",
+            reuse_top: Some("a (3).bin"),
+            reuse_flat: Some(&reuse_flat),
+            allow_overwrite: false,
+            claimed: &claimed,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(layout.moves[0].dst, save.join("a (3).bin"));
+        assert_eq!(layout.moves[1].dst, save.join("b.bin"));
+        std::fs::remove_dir_all(save).unwrap();
+    }
+
     // -------------------------------------------------------------------------
     // compute_completion_layout — dedup must not stack underscores (F038).
     // -------------------------------------------------------------------------
@@ -9665,6 +9896,7 @@ mod tests {
             custom_name: "",
             torrent_root_name: "Torrent",
             reuse_top: None,
+            reuse_flat: None,
             allow_overwrite: false,
             claimed: &claims,
         })
@@ -9719,6 +9951,7 @@ mod tests {
             custom_name: "",
             torrent_root_name: "Pack",
             reuse_top: None,
+            reuse_flat: None,
             allow_overwrite: false,
             claimed: &claims,
         })
@@ -9767,6 +10000,7 @@ mod tests {
                 custom_name: "我的剧集",
                 torrent_root_name: "Pack",
                 reuse_top: None,
+                reuse_flat: None,
                 allow_overwrite: false,
                 claimed: &claims,
             })
@@ -9812,6 +10046,7 @@ mod tests {
                 custom_name: typed,
                 torrent_root_name: "movie.mkv",
                 reuse_top: None,
+                reuse_flat: None,
                 allow_overwrite: false,
                 claimed: &claims,
             })
@@ -9864,6 +10099,7 @@ mod tests {
             custom_name: dirty_name,
             torrent_root_name: dirty_name,
             reuse_top: Some(dirty_name),
+            reuse_flat: None,
             allow_overwrite: false,
             claimed: &claims,
         })
@@ -9885,6 +10121,7 @@ mod tests {
             custom_name: "",
             torrent_root_name: "Movie Pack",
             reuse_top: Some("Movie Pack (1)"),
+            reuse_flat: None,
             allow_overwrite: false,
             claimed: &claims,
         })
@@ -9903,6 +10140,7 @@ mod tests {
             custom_name: "Game: Edition/v2",
             torrent_root_name: "installer.iso",
             reuse_top: Some("Game: Edition/v2.iso"),
+            reuse_flat: None,
             allow_overwrite: false,
             claimed: &claims,
         })
@@ -10019,6 +10257,7 @@ mod tests {
             custom_name: "",
             torrent_root_name: "Movie Pack",
             reuse_top: None,
+            reuse_flat: None,
             allow_overwrite: false,
             claimed: &claims,
         })
@@ -10065,6 +10304,7 @@ mod tests {
             custom_name: "",
             torrent_root_name: "Movie Pack",
             reuse_top: None,
+            reuse_flat: None,
             allow_overwrite: false,
             claimed: &claims,
         })
@@ -10113,6 +10353,7 @@ mod tests {
             custom_name: "",
             torrent_root_name: "Torrent",
             reuse_top: None,
+            reuse_flat: None,
             allow_overwrite: false,
             claimed: &claims,
         })
@@ -10159,6 +10400,7 @@ mod tests {
             custom_name: "",
             torrent_root_name: "Bad/Name:01",
             reuse_top: None,
+            reuse_flat: None,
             allow_overwrite: false,
             claimed: &claims,
         })
@@ -10194,6 +10436,7 @@ mod tests {
             custom_name: "",
             torrent_root_name: "Torrent",
             reuse_top: None,
+            reuse_flat: None,
             allow_overwrite: false,
             claimed: &claims,
         })
@@ -11519,6 +11762,7 @@ mod tests {
             custom_name: "",
             torrent_root_name: "Torrent",
             reuse_top: Some("Torrent"),
+            reuse_flat: None,
             allow_overwrite: false,
             claimed: &claims,
         })
@@ -11543,6 +11787,7 @@ mod tests {
             custom_name: "",
             torrent_root_name: "Torrent",
             reuse_top: Some("Torrent"),
+            reuse_flat: None,
             allow_overwrite: false,
             claimed: &claims,
         })
@@ -11566,6 +11811,7 @@ mod tests {
             custom_name: "",
             torrent_root_name: "Torrent",
             reuse_top: None,
+            reuse_flat: None,
             allow_overwrite: false,
             claimed: &claims,
         })
@@ -11845,6 +12091,7 @@ mod tests {
             custom_name: "",
             torrent_root_name: "movie.mkv",
             reuse_top: None,
+            reuse_flat: None,
             allow_overwrite: false,
             claimed: &claims,
         });
@@ -11996,6 +12243,7 @@ mod tests {
             custom_name: "",
             torrent_root_name: "Torrent",
             reuse_top: Some("movie.mkv"),
+            reuse_flat: None,
             allow_overwrite: false,
             claimed: &claims,
         })
@@ -12034,6 +12282,7 @@ mod tests {
             custom_name: "",
             torrent_root_name: "Torrent",
             reuse_top: Some("movie.mkv"),
+            reuse_flat: None,
             allow_overwrite: false,
             claimed: &claims,
         })
@@ -12072,6 +12321,7 @@ mod tests {
             custom_name: "",
             torrent_root_name: "Torrent",
             reuse_top: None,
+            reuse_flat: None,
             allow_overwrite: false,
             claimed: &claimed,
         })

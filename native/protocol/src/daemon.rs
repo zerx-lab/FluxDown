@@ -316,6 +316,13 @@ pub struct DaemonCreateTaskParams {
     pub category_route: Option<crate::agent::CategoryRouteDto>,
 }
 
+/// Create an interactive BT task from a completed `.torrent` artifact on this host.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DaemonCreateFromTorrentParams {
+    pub task_id: String,
+}
+
 /// `daemon.task.seedLocal` 参数：把 daemon 主机磁盘上已有的文件 / 文件夹登记为已完成并开始做种。
 /// 路径都指 daemon 所在主机上的绝对路径。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

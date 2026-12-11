@@ -183,6 +183,33 @@ async fn buffer_overflow_during_snapshot_resyncs() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn capability_refresh_during_first_sync_negotiates_a_new_hello() {
+    let connector = Arc::new(ScriptedConnector::default());
+    let (first, first_handle) = mock_link(agent_hello());
+    first_handle.close(CloseInfo::CapabilitiesChanged);
+    connector.push(Ok(first));
+
+    let mut hello = agent_hello();
+    let capability = fluxdown_protocol::method::CAPABILITY_DAEMON_CREATE_FROM_TORRENT;
+    hello.capabilities.push(capability.to_owned());
+    let (second, second_handle) = mock_link(hello);
+    second_handle.send_snapshot(5, &["a"]);
+    connector.push(Ok(second));
+
+    let (session, _driver) = open(connector, Timing::default()).await.expect("open");
+    let Some(HostSignalDto::Snapshot { snapshot }) = next(&session).await else {
+        panic!("expected a snapshot from the refreshed session");
+    };
+    assert!(
+        snapshot
+            .info
+            .capabilities
+            .iter()
+            .any(|item| item == capability)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn stale_is_emitted_only_after_the_grace_and_snapshot_follows_reconnect() {
     let connector = Arc::new(ScriptedConnector::default());
     let (first, first_handle) = mock_link(agent_hello());
@@ -410,6 +437,41 @@ async fn open_loading(
     assert!(loading.tasks.is_empty(), "no half table is exposed");
     assert_eq!(loading.task_total, total);
     (session, handle, connector)
+}
+
+#[tokio::test(start_paused = true)]
+async fn capability_refresh_during_task_paging_negotiates_a_new_hello_without_backoff() {
+    let (session, first, connector) = open_loading(2, Timing::default()).await;
+    first.send_task_page(2, &["old"], Some("old"));
+    assert_quiet(&session).await;
+    assert_eq!(
+        first.recorder.page_requests(),
+        [
+            serde_json::json!({ "section": "tasks" }),
+            serde_json::json!({ "section": "tasks", "cursor": "old" }),
+        ]
+    );
+
+    let mut hello = agent_hello();
+    let capability = fluxdown_protocol::method::CAPABILITY_DAEMON_CREATE_FROM_TORRENT;
+    hello.capabilities.push(capability.to_owned());
+    let (second, second_handle) = mock_link(hello);
+    second_handle.send_snapshot(9, &["fresh"]);
+    connector.push(Ok(second));
+
+    let before = tokio::time::Instant::now();
+    first.close(CloseInfo::CapabilitiesChanged);
+    let refreshed = snapshot_of(next(&session).await);
+    assert_eq!(before.elapsed(), Duration::ZERO, "no backoff on refresh");
+    assert!(!refreshed.tasks_loading);
+    assert_eq!(sorted_ids(&refreshed), ["fresh"]);
+    assert!(
+        refreshed
+            .info
+            .capabilities
+            .iter()
+            .any(|item| item == capability)
+    );
 }
 
 #[tokio::test(start_paused = true)]
