@@ -2779,7 +2779,15 @@ async fn run_socket(
                     && request.method == method::SYSTEM_SNAPSHOT
                 {
                     let response = service.call_with(&session, request).await;
-                    if send_json(&out, &response).await.is_err() { break; }
+                    if legacy_desktop && let RpcResponse::Success(snapshot) = &response {
+                        let Ok(text) = serde_json::to_string(&response) else { break; };
+                        let msg = WriterMessage::LegacySnapshot {
+                            frame: Message::Text(text.into()),
+                            sequence: snapshot.result["sequence"].as_u64().unwrap_or_default(),
+                            pending: service.local.shell.pending_task_windows(),
+                        };
+                        if out.send(msg).await.is_err() { break; }
+                    } else if send_json(&out, &response).await.is_err() { break; }
                     if let RpcResponse::Success(snapshot) = response {
                         ui_snapshot_sent = true;
                         if legacy_desktop {
@@ -3027,18 +3035,21 @@ async fn finish_legacy_bootstrap(
         let current = torrent_import.borrow();
         if *current != advertised_torrent_import {
             *refreshing_capabilities = true;
-            return Ok(());
         }
-        let (owner, replay) = shell.ui_snapshot_ready();
-        *launch_owner = Some(owner);
-        replay
+        if *refreshing_capabilities {
+            None
+        } else {
+            let (owner, replay) = shell.ui_snapshot_ready();
+            *launch_owner = Some(owner);
+            replay
+        }
     };
-    if let Some(replay) = replay {
-        out.send(WriterMessage::LegacyReplay(replay))
-            .await
-            .map_err(|_| ())?;
+    if *refreshing_capabilities {
+        return start_capability_drain(out, launch_owner).await;
     }
-    Ok(())
+    out.send(WriterMessage::LegacyReady(replay))
+        .await
+        .map_err(|_| ())
 }
 
 async fn start_capability_drain(
@@ -3047,12 +3058,10 @@ async fn start_capability_drain(
 ) -> Result<(), ()> {
     // Retire synchronously before waiting for space. Captures that relied on
     // this connection before retirement must precede refresh rejections and close.
-    if let Some(through) = launch_owner.take().and_then(TaskWindowOwner::stop) {
-        out.send(WriterMessage::FlushEvents(through))
-            .await
-            .map_err(|_| ())?;
-    }
-    Ok(())
+    let through = launch_owner.take().and_then(TaskWindowOwner::stop);
+    out.send(WriterMessage::CapabilityDrain(through))
+        .await
+        .map_err(|_| ())
 }
 
 /// 应答序列化后放进出站通道；写端已退出时返回 `Err`。
@@ -5728,6 +5737,39 @@ mod tests {
             }
         }
 
+        async fn next_event(socket: &mut TestSocket) -> fluxdown_protocol::EventFrame {
+            let Some(Ok(Message::Text(text))) = socket.next().await else {
+                panic!("expected a sequenced event");
+            };
+            let event: fluxdown_protocol::RpcNotification =
+                serde_json::from_str(&text).expect("event notification");
+            assert_eq!(event.method, method::SERVICE_EVENT);
+            serde_json::from_value(event.params.expect("event parameters")).expect("event frame")
+        }
+
+        async fn read_through_event(socket: &mut TestSocket, sequence: u64) {
+            loop {
+                let frame = next_event(socket).await;
+                if frame.sequence >= sequence {
+                    assert_eq!(frame.sequence, sequence);
+                    assert!(frame.event.reloads_tables());
+                    return;
+                }
+            }
+        }
+
+        async fn read_capture_launch(socket: &mut TestSocket, task_id: &str) {
+            loop {
+                if matches!(next_event(socket).await.event,
+                    fluxdown_protocol::ServiceEvent::Agent(
+                        fluxdown_protocol::AgentEvent::CaptureTasksStarted(ids)
+                    ) if ids == [task_id])
+                {
+                    return;
+                }
+            }
+        }
+
         async fn capability_close(socket: &mut TestSocket) {
             loop {
                 match socket.next().await {
@@ -6019,6 +6061,38 @@ mod tests {
                 RpcResponse::Failure(_)
             ));
 
+            let mut reloading = connect_rpc(gateway_address, "test-official-bearer")
+                .await
+                .expect("legacy desktop with follow-on table reloads");
+            selection_ui_hello(&mut reloading, "fluxdown-desktop", false).await;
+            assert!(matches!(
+                socket_request(&mut reloading, 2, method::SYSTEM_SNAPSHOT, json!({})).await,
+                RpcResponse::Success(_)
+            ));
+            let queue_page_id = read_task_pages(&mut reloading, 3).await;
+            let hub = &harness.service.events;
+            let tables = hub.inspect(|snapshot| snapshot.daemon.clone());
+            let reload = hub.replace_daemon_snapshot(tables.clone());
+            // The older client has already buffered the reload before receiving its last
+            // initial page. It will start another load immediately after that reply.
+            read_through_event(&mut reloading, reload.sequence).await;
+            assert!(matches!(
+                socket_request(&mut reloading, queue_page_id, method::SYSTEM_TASK_PAGE, json!({"section": "queue"})).await,
+                RpcResponse::Success(_)
+            ));
+            for task in ["pending-window", "window-after-mobile-snapshot"] {
+                read_capture_launch(&mut reloading, task).await;
+            }
+            assert!(
+                read_task_page(&mut reloading, queue_page_id + 1, 1, serde_json::Value::Null)
+                    .await
+                    .is_string()
+            );
+            let reload = hub.replace_daemon_snapshot(tables);
+            read_through_event(&mut reloading, reload.sequence).await;
+            shell.announce_task_window("live-during-legacy-reload".to_owned(), false);
+            read_capture_launch(&mut reloading, "live-during-legacy-reload").await;
+
             drop_legacy.send(()).expect("drop old daemon");
             assert!(matches!(
                 events.recv().await,
@@ -6068,6 +6142,7 @@ mod tests {
             capability_close(&mut paging_ui).await;
             capability_close(&mut mobile).await;
             capability_close(&mut local_mobile).await;
+            capability_close(&mut reloading).await;
             drop(lock);
             assert!(matches!(
                 socket_response(&mut busy, patch_id).await,
@@ -6106,8 +6181,8 @@ mod tests {
             id += 1;
             assert_eq!(
                 acknowledge_bootstrap(&mut current, id).await,
-                json!(["pending-window", "window-after-mobile-snapshot"]),
-                "refresh before the last legacy snapshot page must not spend the launch queue",
+                json!(["pending-window", "window-after-mobile-snapshot", "live-during-legacy-reload"]),
+                "a legacy close must leave launches buffered across successive table loads recoverable",
             );
             assert_eq!(acknowledge_bootstrap(&mut current, id + 1).await, json!([]));
             let local = connect_local().await.expect("embedded hello");

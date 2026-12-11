@@ -98,6 +98,14 @@ impl UiLaunches {
 
     /// Restore an interrupted replay ahead of any captures that arrived during the write.
     pub(super) fn restore_tasks(&mut self, mut tasks: VecDeque<String>) {
+        // An unacknowledged legacy event may have been both buffered by the
+        // writer and queued at capture time. Keep the older intent only once.
+        if !self.pending_tasks.is_empty() {
+            let restored: std::collections::HashSet<&str> =
+                tasks.iter().map(String::as_str).collect();
+            self.pending_tasks
+                .retain(|task_id| !restored.contains(task_id.as_str()));
+        }
         tasks.append(&mut self.pending_tasks);
         let overflow = tasks.len().saturating_sub(MAX_PENDING_TASKS);
         drop(tasks.drain(..overflow));

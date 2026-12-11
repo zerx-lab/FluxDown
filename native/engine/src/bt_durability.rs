@@ -42,36 +42,148 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
 /// Check the filesystem prerequisite for local NTFS write-through renames.
 #[cfg(windows)]
 pub(crate) fn require_local_ntfs(dir: &Path) -> io::Result<()> {
+    with_local_volume(dir, |dir, _| require_ntfs(dir))
+}
+
+/// Open the exact file to verify and later rename. This checks the opened leaf, not
+/// a pathname stat that could race with the open. Parent junctions can be traversed.
+/// Verify content through this handle. It has no data-write access, so callers
+/// that are publishing newly written content must flush that content separately.
+#[cfg(windows)]
+pub(crate) fn open_rename_file(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ,
+    };
+
+    rename_leaf(path)?;
+    // Omit share-write and share-delete to keep other handles from changing
+    // the contents or renaming/deleting this leaf between verification and rename.
+    // FileRenameInfo requires DELETE access to the source.
+    // https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information
+    let file = std::fs::OpenOptions::new()
+        .access_mode(GENERIC_READ | DELETE)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    with_volume_guid(&file, |_| require_ntfs(&file))?;
+    Ok(file)
+}
+
+/// Rename the same handle returned by `open_rename_file`, never a re-resolved source
+/// pathname. `dst` is a pathname, not a verified directory handle. Windows rejects
+/// cross-volume renames; with `replace == false` the OS also rejects existing targets.
+///
+/// [CreateFileW's caching contract] explicitly includes rename metadata in NTFS's
+/// write-through flush. This is not a flush of earlier buffered file data or other
+/// namespace operations, and assumes the storage stack honors write-through.
+///
+/// [CreateFileW's caching contract]: https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew#caching-behavior
+#[cfg(windows)]
+pub(crate) fn rename_open_file(file: &std::fs::File, dst: &Path, replace: bool) -> io::Result<()> {
+    use std::mem::{align_of, offset_of, size_of};
+    use std::os::windows::{ffi::OsStrExt as _, io::AsRawHandle as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle,
+    };
+
+    let leaf = rename_leaf(dst)?;
+    let parent = dst.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let dst = parent.canonicalize()?.join(leaf);
+    let name_len = dst.as_os_str().encode_wide().count();
+    if name_len > 32_767 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+
+    // FILE_RENAME_INFO has a trailing variable-length WCHAR field. Use the SDK
+    // binding offsets and align inside the allocation; the zeroed RootDirectory
+    // selects an absolute destination. FileNameLength omits the trailing NUL.
+    // https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info
+    const WCHAR: usize = size_of::<u16>();
+    const ALIGN: usize = align_of::<FILE_RENAME_INFO>();
+    const LENGTH: usize = offset_of!(FILE_RENAME_INFO, FileNameLength) / WCHAR;
+    const NAME: usize = offset_of!(FILE_RENAME_INFO, FileName) / WCHAR;
+    let len = size_of::<FILE_RENAME_INFO>() / WCHAR + name_len;
+    let mut buffer = vec![0u16; len + ALIGN / WCHAR - 1];
+    let offset = buffer.as_ptr().align_offset(ALIGN);
+    let info = &mut buffer[offset..offset + len];
+    info[0] = u16::from(replace);
+    let [a, b, c, d] = ((name_len * WCHAR) as u32).to_ne_bytes();
+    info[LENGTH] = u16::from_ne_bytes([a, b]);
+    info[LENGTH + 1] = u16::from_ne_bytes([c, d]);
+    for (unit, wide) in info[NAME..].iter_mut().zip(dst.as_os_str().encode_wide()) {
+        *unit = wide;
+    }
+
+    // SAFETY: `file` keeps the source handle live. `info` is aligned for
+    // FILE_RENAME_INFO and contains the whole declared UTF-16 name and its NUL.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            info.as_ptr().cast(),
+            (len * WCHAR) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn rename_leaf(path: &Path) -> io::Result<&std::ffi::OsStr> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    let leaf = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    // These functions rename files, not NTFS alternate data streams.
+    if leaf.encode_wide().any(|c| c == 0 || c == u16::from(b':')) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(leaf)
+}
+
+#[cfg(windows)]
+fn require_ntfs(file: &std::fs::File) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle as _;
     use std::ptr::null_mut;
     use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
 
-    with_local_volume(dir, |dir, _| {
-        let mut fs_name = [0u16; 261];
-        // SAFETY: `dir` keeps the handle live; only the writable name buffer is requested.
-        if unsafe {
-            GetVolumeInformationByHandleW(
-                dir.as_raw_handle(),
-                null_mut(),
-                0,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                fs_name.as_mut_ptr(),
-                fs_name.len() as u32,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if fs_name[..5].iter().copied().ne("NTFS\0".encode_utf16()) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "directory is not on a local NTFS volume",
-            ));
-        }
-        Ok(())
-    })
+    let mut fs_name = [0u16; 261];
+    // SAFETY: `file` keeps the handle live; only the writable name buffer is requested.
+    if unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if fs_name[..5].iter().copied().ne("NTFS\0".encode_utf16()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "path is not on a local NTFS volume",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -79,11 +191,8 @@ fn with_local_volume<T>(
     dir: &Path,
     use_volume: impl FnOnce(&std::fs::File, &[u16]) -> io::Result<T>,
 ) -> io::Result<T> {
-    use std::os::windows::{fs::OpenOptionsExt as _, io::AsRawHandle as _};
-    use windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, GetFinalPathNameByHandleW, VOLUME_NAME_GUID,
-    };
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
     // Resolve the volume through the opened directory so junctions and mounted folders
     // cannot select the volume containing the original path prefix.
@@ -94,6 +203,17 @@ fn with_local_volume<T>(
     if !dir.metadata()?.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
+    with_volume_guid(&dir, |name| use_volume(&dir, name))
+}
+
+#[cfg(windows)]
+fn with_volume_guid<T>(
+    file: &std::fs::File,
+    use_volume: impl FnOnce(&[u16]) -> io::Result<T>,
+) -> io::Result<T> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND;
+    use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_GUID};
 
     let mut stack = [0u16; 260];
     let mut heap = Vec::new();
@@ -103,10 +223,10 @@ fn with_local_volume<T>(
         } else {
             heap.as_mut_slice()
         };
-        // SAFETY: `dir` stays open and `path` provides the supplied count of writable UTF-16 units.
+        // SAFETY: `file` stays open and `path` provides the supplied count of writable UTF-16 units.
         let len = unsafe {
             GetFinalPathNameByHandleW(
-                dir.as_raw_handle(),
+                file.as_raw_handle(),
                 path.as_mut_ptr(),
                 path.len() as u32,
                 VOLUME_NAME_GUID,
@@ -117,10 +237,7 @@ fn with_local_volume<T>(
             // GetFinalPathNameByHandleW reports this for shares without volume GUIDs.
             return Err(
                 if error.raw_os_error() == Some(ERROR_PATH_NOT_FOUND as i32) {
-                    io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "directory has no local volume GUID",
-                    )
+                    io::Error::new(io::ErrorKind::Unsupported, "path has no local volume GUID")
                 } else {
                     error
                 },
@@ -128,12 +245,9 @@ fn with_local_volume<T>(
         }
         if len < path.len() {
             let name = volume_device_name(&path[..len]).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "directory has no local volume GUID",
-                )
+                io::Error::new(io::ErrorKind::Unsupported, "path has no local volume GUID")
             })?;
-            return use_volume(&dir, name);
+            return use_volume(name);
         }
         // When the buffer is too short, Windows returns the required size including NUL.
         heap.resize(len, 0);
@@ -166,7 +280,43 @@ pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::volume_device_name;
+    use super::{open_rename_file, rename_open_file, volume_device_name};
+
+    #[test]
+    fn verified_rename_keeps_the_source_bound_and_does_not_clobber() {
+        use std::{fs, io::Read as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let target = dir.path().join("目标");
+        let moved_away = dir.path().join("moved-away");
+        let source_link = dir.path().join("source-link");
+        fs::write(&source, b"verified").unwrap();
+        fs::hard_link(&source, &source_link).unwrap();
+        fs::write(&target, b"collision").unwrap();
+
+        let file = open_rename_file(&source).unwrap();
+        let mut bytes = [0; 8];
+        (&file).read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"verified");
+        assert!(fs::rename(&source, &moved_away).is_err());
+        assert_eq!(
+            rename_open_file(&file, &target, false).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"verified");
+        assert_eq!(fs::read(&target).unwrap(), b"collision");
+
+        rename_open_file(&file, &target, true).unwrap();
+        drop(file);
+        assert_eq!(
+            fs::symlink_metadata(&source).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"verified");
+        fs::write(&target, b"same file").unwrap();
+        assert_eq!(fs::read(&source_link).unwrap(), b"same file");
+    }
 
     #[test]
     fn volume_device_name_opens_volume_not_its_root_directory() {

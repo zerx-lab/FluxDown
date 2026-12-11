@@ -234,20 +234,50 @@ impl Drop for TaskWindowOwner {
     }
 }
 
-/// Until the legacy writer flushes the sequenced replay, the intent is not spent.
+/// The writer can discard a replay only after an unambiguous delivery.
 pub(crate) struct LegacyTaskReplay {
-    shell: Arc<ShellState>,
     pub(crate) through: u64,
-    tasks: VecDeque<String>,
+    pending: PendingTaskWindows,
 }
 
-impl LegacyTaskReplay {
-    pub(crate) fn written(mut self) {
+/// Launches the legacy desktop may still be buffering. There is no consumption
+/// ACK, so hand them back to the shell before it can reconnect.
+pub(crate) struct PendingTaskWindows {
+    shell: Arc<ShellState>,
+    tasks: VecDeque<String>,
+    overflowed: bool,
+}
+
+impl PendingTaskWindows {
+    pub(crate) fn remember(&mut self, task_id: &str) {
+        if self.tasks.iter().any(|id| id == task_id) {
+            return;
+        }
+        if self.tasks.len() == prompt_launch::MAX_PENDING_TASKS {
+            drop(self.tasks.pop_front());
+            if !self.overflowed {
+                tracing::warn!(
+                    capacity = prompt_launch::MAX_PENDING_TASKS,
+                    "legacy task-window replay full; retaining newest task IDs"
+                );
+                self.overflowed = true;
+            }
+        }
+        self.tasks.push_back(task_id.to_owned());
+    }
+
+    pub(crate) fn discard(&mut self) {
         self.tasks.clear();
     }
 }
 
-impl Drop for LegacyTaskReplay {
+impl LegacyTaskReplay {
+    pub(crate) fn written(mut self) {
+        self.pending.discard();
+    }
+}
+
+impl Drop for PendingTaskWindows {
     fn drop(&mut self) {
         if self.tasks.is_empty() {
             return;
@@ -349,6 +379,14 @@ impl ShellState {
         self.changed.notify_one();
     }
 
+    pub(crate) fn pending_task_windows(self: &Arc<Self>) -> PendingTaskWindows {
+        PendingTaskWindows {
+            shell: Arc::clone(self),
+            tasks: VecDeque::new(),
+            overflowed: false,
+        }
+    }
+
     /// Legacy desktops consume the same sequenced events as before. Return
     /// ownership of the replay to the WebSocket writer until they are written.
     pub(crate) fn ui_snapshot_ready(
@@ -365,9 +403,12 @@ impl ShellState {
             );
         }
         let replay = through.map(|through| LegacyTaskReplay {
-            shell: Arc::clone(self),
             through,
-            tasks,
+            pending: PendingTaskWindows {
+                shell: Arc::clone(self),
+                tasks,
+                overflowed: false,
+            },
         });
         (owner, replay)
     }

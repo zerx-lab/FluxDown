@@ -920,23 +920,67 @@ mod tests {
         assert_eq!(std::fs::read(&source).unwrap(), b"torrent");
         std::fs::remove_file(&tombstone).unwrap();
 
-        // Observing a tombstone without the saved write-through result is
-        // ambiguous and must not be settled without a real barrier.
-        std::fs::rename(&source, &tombstone).unwrap();
-        assert!(
-            recover_with(db, reject_volume_flush)
-                .await
-                .unwrap_err()
-                .contains("injected unavailable volume flush")
-        );
-        assert_eq!(std::fs::read(&tombstone).unwrap(), b"torrent");
-        assert!(db.get_config(&move_key).await.unwrap().is_some());
-        std::fs::rename(&tombstone, &source).unwrap();
-
         recover_with(db, reject_volume_flush).await.unwrap();
         assert!(!source.exists());
         assert!(!tombstone.exists());
         assert_eq!(std::fs::read(target).unwrap(), b"torrent");
         assert!(db.get_config(&move_key).await.unwrap().is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn flat_properties_windows_publishes_missing_ancestors_without_volume_flush() {
+        use task_edit::storage::recover_with;
+
+        fn reject_volume_flush(_: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::other("injected unavailable volume flush"))
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        let missing = root.path().join("new-parent");
+        let edited = missing.join("nested").join("edited");
+        let moved = root.path().join("moved");
+        let source = from.join("extra.bin");
+        let target = edited.join("extra.bin");
+        let (mut manager, _) = flat_properties_fixture(root.path(), &from).await;
+        std::fs::create_dir(&moved).unwrap();
+        let db = manager.db.clone();
+
+        let patch = save_dir_patch(&db, &edited).await;
+        let outcome = publish_flat(&manager, patch, false, reject_volume_flush).await;
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert_eq!(std::fs::read(&source).unwrap(), b"torrent");
+        assert_eq!(std::fs::read(&target).unwrap(), b"torrent");
+        let move_key = outcome.plan.key();
+        db.commit_task_edit(&outcome.session.edit, Some(&outcome.plan))
+            .await
+            .unwrap();
+        drop(outcome);
+
+        let raw = db.get_config(&move_key).await.unwrap().unwrap();
+        let journal: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let token = journal["flat"]["files"][target.to_str().unwrap()]["windows"]["token"].clone();
+        let id = uuid::Uuid::from_bytes(serde_json::from_value(token).unwrap());
+        let tombstone = from.join(format!(".fluxdown-flat-edit-{id}-retired"));
+        // Simulate an interruption after moving the source to its tombstone
+        // but before saving the result of the namespace barrier.
+        std::fs::rename(&source, &tombstone).unwrap();
+        recover_with(&db, reject_volume_flush).await.unwrap();
+        assert!(!source.exists());
+        assert!(!tombstone.exists());
+        assert!(db.get_config(&move_key).await.unwrap().is_none());
+        assert_eq!(std::fs::read(&target).unwrap(), b"torrent");
+
+        let BtMoveStart::Started(job) = manager
+            .begin_bt_move(TASK_ID, moved.to_str().unwrap(), false)
+            .await
+            .unwrap()
+        else {
+            panic!("paused torrent should start a storage move");
+        };
+        manager.finish_bt_move(job.await).await.unwrap();
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(moved.join("extra.bin")).unwrap(), b"torrent");
     }
 }

@@ -1,11 +1,14 @@
 //! Publish relocated task files without overwriting targets or removing the old copy before commit.
 use crate::db::Db;
-#[cfg(all(feature = "bt", windows))]
-use crate::{bt_downloader::publish_flat_path, bt_durability::require_local_ntfs};
 #[cfg(feature = "bt")]
 use crate::{
     bt_downloader::{FlatCompletionPaths, FlatFileStamp, FlatMoveDirs},
     bt_durability::sync_dir,
+};
+#[cfg(all(feature = "bt", windows))]
+use crate::{
+    bt_downloader::{publish_flat_path, reassert_windows_flat_binding},
+    bt_durability::require_local_ntfs,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -61,6 +64,8 @@ struct FlatEditFile {
 struct WindowsFlatEdit {
     token: [u8; 16],
     retired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tombstone: Option<FlatFileStamp>,
 }
 
 #[cfg(all(feature = "bt", windows))]
@@ -185,28 +190,15 @@ impl MovePlan {
             let (from, to) = (PathBuf::from(&self.old_dir), PathBuf::from(&self.new_dir));
             let (directories, barriers) = flat_io(move || {
                 #[cfg(windows)]
-                require_local_ntfs(&from)?;
-                let missing = missing_directories(&to)?;
+                {
+                    Ok((publish_windows_flat_directories(&from, &to)?, 0))
+                }
                 #[cfg(not(windows))]
-                let barriers = missing + 1;
-                // Write-through publication covers names in an existing directory,
-                // but cannot establish durability of newly created ancestors.
-                #[cfg(windows)]
-                let barriers = if missing == 0 {
-                    0
-                } else {
-                    let existing = to
-                        .ancestors()
-                        .nth(missing)
-                        .ok_or(std::io::ErrorKind::NotFound)?;
-                    sync_directory(existing)?;
-                    1
-                };
-                std::fs::create_dir_all(&to)?;
-                #[cfg(windows)]
-                require_local_ntfs(&to)?;
-                let directories = FlatMoveDirs::read(&from, &to)?;
-                Ok((directories, barriers))
+                {
+                    let barriers = missing_directories(&to)? + 1;
+                    std::fs::create_dir_all(&to)?;
+                    Ok((FlatMoveDirs::read(&from, &to)?, barriers))
+                }
             })
             .await?;
             self.flat.directories = Some(directories);
@@ -233,6 +225,7 @@ impl MovePlan {
                 let windows = WindowsFlatEdit {
                     token: *uuid::Uuid::new_v4().as_bytes(),
                     retired: false,
+                    tombstone: None,
                 };
                 #[cfg(windows)]
                 let private = windows.sibling(target, "copy");
@@ -540,15 +533,28 @@ impl MovePlan {
         if !owns_file(target, &file.target)? {
             return Err(flat_target_changed());
         }
-        if owns_file(source, &file.source)? {
-            let tombstone = windows.sibling(source, "retired");
-            publish_flat_path(source, &tombstone, false)?;
-            if !owns_file(&tombstone, &file.source)? || owns_file(source, &file.source)? {
+        let tombstone = windows.sibling(source, "retired");
+        let reasserted = if require_local_ntfs(from).is_ok() {
+            reassert_windows_flat_binding(&tombstone, source, |_, stamp| {
+                Ok(file.source.same_owner(stamp))
+            })?
+        } else {
+            None
+        };
+        if let Some(stamp) = reasserted {
+            if !owns_file(&tombstone, &stamp)?
+                || owns_file(source, &stamp)?
+                || owns_file(source, &file.source)?
+            {
                 return Err(flat_directories_changed());
             }
+            windows.tombstone = Some(stamp);
         } else {
-            // Seeing only a tombstone (or neither name) does not prove that
-            // MoveFileExW finished its write-through before interruption.
+            if owns_file(source, &file.source)? {
+                return Err(flat_directories_changed());
+            }
+            // A missing source without a proved tombstone still needs a real
+            // barrier. Do not infer durable retirement from absence alone.
             sync_directory(from)?;
         }
         verify_flat_directories(from, to, directories)?;
@@ -573,11 +579,12 @@ impl MovePlan {
             if !owns_file(target, &file.target)? {
                 return Err(flat_target_changed());
             }
-            if owns_file(source, &file.source)? {
+            let owner = windows.tombstone.as_ref().unwrap_or(&file.source);
+            if owns_file(source, &file.source)? || owns_file(source, owner)? {
                 return Err(flat_directories_changed());
             }
             let tombstone = windows.sibling(source, "retired");
-            if owns_file(&tombstone, &file.source)? {
+            if owns_file(&tombstone, owner)? {
                 match std::fs::remove_file(tombstone) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -656,6 +663,80 @@ fn missing_directories(path: &Path) -> std::io::Result<usize> {
         }
     }
     Err(std::io::ErrorKind::NotFound.into())
+}
+
+#[cfg(all(feature = "bt", windows))]
+fn publish_windows_flat_directories(from: &Path, to: &Path) -> std::io::Result<FlatMoveDirs> {
+    use crate::file_hash::file_identity;
+    use std::{io::ErrorKind, path::Component};
+
+    require_local_ntfs(from)?;
+    let missing = missing_directories(to)?;
+    if missing == 0 {
+        require_local_ntfs(to)?;
+        return FlatMoveDirs::read(from, to);
+    }
+    let existing = to.ancestors().nth(missing).ok_or(ErrorKind::NotFound)?;
+    let suffix = to
+        .strip_prefix(existing)
+        .map_err(|_| ErrorKind::InvalidInput)?;
+    let mut parent = existing.canonicalize()?;
+    let mut pins = Vec::with_capacity(missing + 1);
+    pins.push(open_windows_flat_directory(&parent, false)?);
+    require_local_ntfs(&parent)?;
+    for component in suffix.components() {
+        let Component::Normal(name) = component else {
+            return Err(ErrorKind::InvalidInput.into());
+        };
+        // MoveFileExW supports same-volume directory moves. Publish each
+        // empty component separately: the barrier covers the moved binding,
+        // not unrelated entries created inside a directory before the move.
+        let scratch = tempfile::tempdir_in(&parent)?;
+        let original = open_windows_flat_directory(scratch.path(), true)?;
+        let identity = file_identity(&original)?;
+        let scratch = scratch.keep();
+        parent.push(name);
+        if let Err(error) = publish_flat_path(&scratch, &parent, false) {
+            if open_windows_flat_directory(&scratch, true)
+                .and_then(|dir| file_identity(&dir))
+                .is_ok_and(|current| current == identity)
+            {
+                let _ = std::fs::remove_dir(scratch);
+            }
+            return Err(error);
+        }
+        let published = open_windows_flat_directory(&parent, false)?;
+        if file_identity(&published)? != identity {
+            return Err(flat_directories_changed());
+        }
+        // Hold each exact ancestor binding until the complete path is proved.
+        pins.push(published);
+    }
+    let directories = FlatMoveDirs::read(from, &parent)?;
+    verify_flat_directories(from, to, &directories)?;
+    Ok(directories)
+}
+
+#[cfg(all(feature = "bt", windows))]
+fn open_windows_flat_directory(path: &Path, share_delete: bool) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let directory = std::fs::OpenOptions::new()
+        .access_mode(if share_delete { 0 } else { FILE_LIST_DIRECTORY })
+        .share_mode(
+            FILE_SHARE_READ | FILE_SHARE_WRITE | if share_delete { FILE_SHARE_DELETE } else { 0 },
+        )
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = directory.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
+    Ok(directory)
 }
 
 #[cfg(feature = "bt")]

@@ -16,13 +16,13 @@ use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message};
 use fluxdown_protocol::coalesce::FrameQueue;
-use fluxdown_protocol::{EventFrame, JSONRPC_VERSION, method};
+use fluxdown_protocol::{AgentEvent, EventFrame, JSONRPC_VERSION, ServiceEvent, method};
 use futures_util::{Sink, SinkExt};
 use serde::Serialize;
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::shell::LegacyTaskReplay;
+use crate::shell::{LegacyTaskReplay, PendingTaskWindows};
 
 /// 合并后待发帧数上限。
 pub(crate) const MAX_PENDING_FRAMES: usize = 16_384;
@@ -201,9 +201,45 @@ fn event_text(frame: &EventFrame) -> Result<String, serde_json::Error> {
 
 pub(crate) enum WriterMessage {
     Frame(Message),
-    // FIFO with responses and close; the replay restores its intents if not flushed.
-    FlushEvents(u64),
+    LegacySnapshot {
+        frame: Message,
+        sequence: u64,
+        pending: PendingTaskWindows,
+    },
+    // FIFO with responses and close; restore uncertain launches before any refresh reply.
+    CapabilityDrain(Option<u64>),
+    LegacyReady(Option<LegacyTaskReplay>),
+}
+
+enum WriteBarrier {
+    CapabilityDrain(u64),
     LegacyReplay(LegacyTaskReplay),
+}
+
+impl WriteBarrier {
+    fn through(&self) -> u64 {
+        match self {
+            Self::CapabilityDrain(through) => *through,
+            Self::LegacyReplay(replay) => replay.through,
+        }
+    }
+}
+
+struct LegacyDelivery {
+    snapshot_sequence: u64,
+    ready: bool,
+    pending: PendingTaskWindows,
+    uncertain_replay: Option<LegacyTaskReplay>,
+}
+
+impl Drop for LegacyDelivery {
+    fn drop(&mut self) {
+        // Pre-ready events can reach the writer just ahead of the control message.
+        // Keep them only if this socket actually took launch ownership.
+        if !self.ready {
+            self.pending.discard();
+        }
+    }
 }
 
 /// 套接字写端。`outbox` 的消息（应答 / Pong / 关闭帧）优先且保持入队顺序，事件按队列顺序
@@ -214,37 +250,79 @@ pub(crate) async fn run_writer(
     events: EventReader,
 ) {
     let mut written = 0;
-    let mut barrier: Option<(u64, Option<LegacyTaskReplay>)> = None;
+    let mut barrier: Option<WriteBarrier> = None;
+    let mut legacy: Option<LegacyDelivery> = None;
+    let mut last_reload = 0;
     loop {
         if barrier
             .as_ref()
-            .is_some_and(|(through, _)| written >= *through)
-            && let Some((_, Some(replay))) = barrier.take()
+            .is_some_and(|barrier| written >= barrier.through())
         {
-            replay.written();
+            match barrier.take() {
+                Some(WriteBarrier::CapabilityDrain(_)) => drop(legacy.take()),
+                Some(WriteBarrier::LegacyReplay(replay)) => {
+                    if let Some(legacy) = legacy.as_mut()
+                        && last_reload > legacy.snapshot_sequence
+                    {
+                        // A reload ahead of replay may put the client back into paging.
+                        // Without a consumption ACK, a successful write doesn't spend it.
+                        legacy.uncertain_replay = Some(replay);
+                    } else {
+                        replay.written();
+                    }
+                }
+                None => {}
+            }
         }
         tokio::select! {
             biased;
             message = outbox.recv(), if barrier.is_none() => {
                 let message = match message {
                     Some(WriterMessage::Frame(message)) => message,
-                    Some(WriterMessage::FlushEvents(through)) => {
-                        barrier = Some((through, None));
+                    Some(WriterMessage::LegacySnapshot { frame, sequence, pending }) => {
+                        legacy = Some(LegacyDelivery {
+                            snapshot_sequence: sequence,
+                            ready: false,
+                            pending,
+                            uncertain_replay: None,
+                        });
+                        frame
+                    }
+                    Some(WriterMessage::CapabilityDrain(through)) => {
+                        barrier = Some(WriteBarrier::CapabilityDrain(through.unwrap_or_default()));
                         continue;
                     }
-                    Some(WriterMessage::LegacyReplay(replay)) => {
-                        barrier = Some((replay.through, Some(replay)));
+                    Some(WriterMessage::LegacyReady(replay)) => {
+                        if let Some(legacy) = legacy.as_mut() {
+                            legacy.ready = true;
+                        }
+                        barrier = replay.map(WriteBarrier::LegacyReplay);
                         continue;
                     }
                     None => return,
                 };
                 let closing = matches!(message, Message::Close(_));
+                if closing {
+                    // Restore before the peer sees the close and starts its next bootstrap.
+                    drop(legacy.take());
+                }
                 if sink.send(message).await.is_err() || closing {
                     return;
                 }
             }
             event = events.next() => match event {
                 Ok(frame) => {
+                    if frame.event.reloads_tables() {
+                        last_reload = frame.sequence;
+                    } else if let Some(legacy) = legacy.as_mut()
+                        && last_reload > legacy.snapshot_sequence
+                        && let ServiceEvent::Agent(
+                            AgentEvent::CaptureTasksStarted(ids) | AgentEvent::CaptureTasksResumed(ids)
+                        ) = &frame.event
+                        && let [task_id] = ids.as_slice()
+                    {
+                        legacy.pending.remember(task_id);
+                    }
                     let text = match event_text(&frame) {
                         Ok(text) => text,
                         Err(error) => {
@@ -271,6 +349,8 @@ pub(crate) async fn run_writer(
                         ),
                         PumpEnd::Closed => {}
                     }
+                    drop(legacy.take());
+                    drop(barrier.take());
                     let close = Message::Close(Some(CloseFrame {
                         code: 4009,
                         reason: "event-gap".into(),
@@ -367,8 +447,10 @@ mod tests {
             );
             let (owner, replay) = shell.ui_snapshot_ready();
             assert!(
-                out.try_send(WriterMessage::LegacyReplay(replay.expect("queued replay")))
-                    .is_ok(),
+                out.try_send(WriterMessage::LegacyReady(Some(
+                    replay.expect("queued replay")
+                )))
+                .is_ok(),
                 "replay barrier queued"
             );
             drop(owner);
@@ -442,9 +524,9 @@ mod tests {
         shell.announce_task_window("live".to_owned(), false);
         let (out, outbox) = mpsc::channel(2);
         assert!(
-            out.try_send(WriterMessage::FlushEvents(
+            out.try_send(WriterMessage::CapabilityDrain(Some(
                 owner.stop().expect("live sequence"),
-            ))
+            )))
             .is_ok(),
             "flush queued"
         );
