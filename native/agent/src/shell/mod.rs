@@ -241,8 +241,7 @@ pub(crate) struct LegacyTaskReplay {
     pending: PendingTaskWindows,
 }
 
-/// Launches the legacy desktop may still be buffering. There is no consumption
-/// ACK, so hand them back to the shell before it can reconnect.
+/// Launches remain recoverable until the writer can confirm delivery.
 pub(crate) struct PendingTaskWindows {
     shell: Arc<ShellState>,
     tasks: VecDeque<QueuedLaunch>,
@@ -250,6 +249,14 @@ pub(crate) struct PendingTaskWindows {
 }
 
 impl PendingTaskWindows {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &QueuedLaunch> {
+        self.tasks.iter()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
     pub(crate) fn remember(&mut self, sequence: u64, task_id: &str, resumed: bool) {
         // A legacy completion may use the start event as a compatibility
         // fallback. Restore its original resume kind and proof if interrupted.
@@ -315,7 +322,7 @@ impl LegacyTaskReplay {
 
 impl Drop for PendingTaskWindows {
     fn drop(&mut self) {
-        if self.tasks.is_empty() {
+        if self.is_empty() {
             return;
         }
         let mut launches = self.shell.launches();
@@ -429,9 +436,9 @@ impl ShellState {
         self: &Arc<Self>,
     ) -> (TaskWindowOwner, Option<LegacyTaskReplay>) {
         let mut launches = self.launches();
-        let (owner, tasks) = self.claim_task_launches(&mut launches);
+        let (owner, pending) = self.claim_task_launches(&mut launches);
         let mut through = None;
-        for entry in &tasks {
+        for entry in pending.iter() {
             let ids = vec![entry.launch.task_id().to_owned()];
             let event = match entry.launch {
                 TaskWindowLaunch::Resumed(_) if self.completed_resume(entry).is_none() => {
@@ -447,19 +454,12 @@ impl ShellState {
             }
             through = Some(sequence);
         }
-        let replay = through.map(|through| LegacyTaskReplay {
-            through,
-            pending: PendingTaskWindows {
-                shell: Arc::clone(self),
-                tasks,
-                overflowed: false,
-            },
-        });
+        let replay = through.map(|through| LegacyTaskReplay { through, pending });
         (owner, replay)
     }
 
     /// Complete bootstrap and claim pending launches under the same lock used by capture.
-    pub(crate) fn ui_bootstrap_ready(&self) -> (TaskWindowOwner, VecDeque<QueuedLaunch>) {
+    pub(crate) fn ui_bootstrap_ready(self: &Arc<Self>) -> (TaskWindowOwner, PendingTaskWindows) {
         self.claim_task_launches(&mut self.launches())
     }
 
@@ -480,9 +480,9 @@ impl ShellState {
     }
 
     fn claim_task_launches(
-        &self,
+        self: &Arc<Self>,
         launches: &mut UiLaunches,
-    ) -> (TaskWindowOwner, VecDeque<QueuedLaunch>) {
+    ) -> (TaskWindowOwner, PendingTaskWindows) {
         let owner = TaskWindowOwner {
             launches: Some(Arc::clone(&self.launches)),
             since: launches.last_live_sequence,
@@ -494,7 +494,9 @@ impl ShellState {
         {
             launches.clear_tasks();
         }
-        (owner, launches.take_tasks())
+        let mut pending = self.pending_task_windows();
+        pending.tasks = launches.take_tasks();
+        (owner, pending)
     }
 
     /// 官方 UI 断开。最后一个 UI 断开后留静默期给重连，之后若仍有待确认交互由控制循环拉起界面。
@@ -1205,7 +1207,7 @@ mod tests {
         drop(interrupted);
         let (_owner, replay) = state.ui_bootstrap_ready();
         assert!(matches!(
-            replay.front().map(|entry| &entry.launch),
+            replay.iter().next().map(|entry| &entry.launch),
             Some(TaskWindowLaunch::Resumed(id)) if id == "resumed"
         ));
         let proof: Vec<_> = replay
@@ -1218,7 +1220,6 @@ mod tests {
             "the old completed row is not a completed resume"
         );
         assert_eq!(proof[0].task_id, "resumed");
-        assert_eq!(state.completed_resume(&replay[0]).as_ref(), proof.first());
     }
 
     #[tokio::test]

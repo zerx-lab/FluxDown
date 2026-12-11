@@ -204,6 +204,10 @@ fn event_text(frame: &EventFrame) -> Result<String, serde_json::Error> {
 
 pub(crate) enum WriterMessage {
     Frame(Message),
+    UiReady {
+        frame: Message,
+        pending: PendingTaskWindows,
+    },
     LegacyHello {
         frame: Message,
         pending: PendingTaskWindows,
@@ -409,6 +413,13 @@ pub(crate) async fn run_writer(
             message = outbox.recv(), if barrier.is_none() => {
                 let message = match message {
                     Some(WriterMessage::Frame(message)) => message,
+                    Some(WriterMessage::UiReady { frame, mut pending }) => {
+                        if sink.send(frame).await.is_err() {
+                            return;
+                        }
+                        pending.discard();
+                        continue;
+                    }
                     Some(WriterMessage::LegacyHello { frame, pending }) => {
                         legacy = Some(LegacyDelivery {
                             snapshot_sequence: None,
@@ -497,6 +508,9 @@ pub(crate) async fn run_writer(
                     }
                     drop(legacy.take());
                     drop(barrier.take());
+                    // A readiness reply queued behind a barrier must restore
+                    // its launches before the peer reconnects on this close.
+                    drop(outbox);
                     let close = Message::Close(Some(CloseFrame {
                         code: 4009,
                         reason: "event-gap".into(),
@@ -782,7 +796,7 @@ mod tests {
             .await
             .expect("legacy drain completed");
             let (_next_owner, remaining) = shell.ui_bootstrap_ready();
-            let remaining: Vec<_> = remaining.into_iter().map(|entry| entry.launch).collect();
+            let remaining: Vec<_> = remaining.iter().map(|entry| &entry.launch).collect();
             if finish_page {
                 assert!(
                     remaining.is_empty(),
@@ -792,8 +806,8 @@ mod tests {
                 assert_eq!(
                     remaining,
                     [
-                        TaskWindowLaunch::Started("same-task".to_owned()),
-                        TaskWindowLaunch::Resumed("same-task".to_owned()),
+                        &TaskWindowLaunch::Started("same-task".to_owned()),
+                        &TaskWindowLaunch::Resumed("same-task".to_owned()),
                     ]
                 );
             }

@@ -2734,13 +2734,27 @@ async fn run_socket(
                         refreshing_capabilities = true;
                         if start_capability_drain(&out, &mut launch_owner).await.is_err() { break; }
                     }
-                    refresh_rejections.push(match request {
+                    let rejection = match request {
+                        Ok(request)
+                            if request.method == method::SYSTEM_PING
+                                && request.validate().is_ok()
+                                && request.params.as_ref().is_none_or(|params| {
+                                    params.as_object().is_some_and(serde_json::Map::is_empty)
+                                }) =>
+                        {
+                            // Remote mobile heartbeats must not time out while an
+                            // admitted call finishes. This does not admit UI readiness.
+                            let response = service.call_with(&session, request).await;
+                            if send_json(&out, &response).await.is_err() { break; }
+                            continue;
+                        }
                         Ok(request) => {
                             let legacy_page = legacy_desktop && request.method == method::SYSTEM_TASK_PAGE;
                             (not_submitted(request.id, fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing), legacy_page)
                         }
                         Err(error) => (RpcResponse::parse_failure(error.to_string()), false),
-                    });
+                    };
+                    refresh_rejections.push(rejection);
                     continue;
                 }
                 let request = match request {
@@ -2847,48 +2861,25 @@ async fn run_socket(
                         continue;
                     }
                     let Ok(slot) = out.reserve().await else { break; };
-                    let response = {
+                    {
                         let current = torrent_import.borrow();
-                        if *current != advertised_torrent_import {
-                            refreshing_capabilities = true;
-                            not_submitted(request.id, fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing)
-                        } else {
-                            // Reply on the control outbox so a later capability close cannot
-                            // overtake the launches as it could with the transient event stream.
-                            let launches = if launch_owner.is_some() {
-                                Default::default()
-                            } else {
-                                let (owner, launches) = service.local.shell.ui_bootstrap_ready();
-                                launch_owner = Some(owner);
-                                launches
-                            };
-                            let ids: Vec<_> = launches.iter().map(|entry| entry.launch.task_id()).collect();
-                            let mut result = serde_json::json!({"ok": true, "taskWindowIds": ids});
-                            let completed: Vec<_> = launches.iter().filter_map(|entry|
-                                service.local.shell.completed_resume(entry)
-                            ).collect();
-                            if !completed.is_empty() {
-                                result["completedTaskWindowResumes"] = serde_json::json!(completed);
-                            }
-                            if launches.iter().any(|entry| matches!(
-                                entry.launch, fluxdown_protocol::TaskWindowLaunch::Resumed(_)
-                            )) {
-                                let typed: Vec<_> = launches.into_iter().map(|entry| entry.launch).collect();
-                                result["taskWindowLaunches"] = serde_json::json!(typed);
-                            }
-                            RpcResponse::success(request.id, result)
+                        if *current == advertised_torrent_import {
+                            let Ok(message) = ui_ready_message(
+                                &service.local.shell, request.id, &mut launch_owner,
+                            ) else { break; };
+                            slot.send(message);
+                            continue;
                         }
-                    };
-                    if refreshing_capabilities {
-                        // A repeated readiness request may have raced the watch
-                        // while waiting for outbox space. Flush before rejecting it.
-                        drop(slot);
-                        if start_capability_drain(&out, &mut launch_owner).await.is_err() { break; }
-                        refresh_rejections.push((response, false));
-                    } else {
-                        let Ok(text) = serde_json::to_string(&response) else { break; };
-                        slot.send(WriterMessage::Frame(Message::Text(text.into())));
                     }
+                    // Readiness may have raced the watch while waiting for outbox
+                    // space. Retire ownership and defer the rejection as usual.
+                    drop(slot);
+                    refreshing_capabilities = true;
+                    if start_capability_drain(&out, &mut launch_owner).await.is_err() { break; }
+                    refresh_rejections.push((
+                        not_submitted(request.id, fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing),
+                        false,
+                    ));
                     continue;
                 }
                 if let Some(lanes) = &lanes {
@@ -2954,6 +2945,45 @@ async fn run_socket(
     if let Some(lanes) = lanes {
         lanes.shutdown().await;
     }
+}
+
+fn ui_ready_message(
+    shell: &Arc<ShellState>,
+    id: fluxdown_protocol::RequestId,
+    launch_owner: &mut Option<TaskWindowOwner>,
+) -> Result<WriterMessage, serde_json::Error> {
+    let pending = if launch_owner.is_some() {
+        None
+    } else {
+        let (owner, pending) = shell.ui_bootstrap_ready();
+        *launch_owner = Some(owner);
+        Some(pending)
+    };
+    let launches = || pending.iter().flat_map(|pending| pending.iter());
+    let ids: Vec<_> = launches().map(|entry| entry.launch.task_id()).collect();
+    let mut result = serde_json::json!({"ok": true, "taskWindowIds": ids});
+    let completed: Vec<_> = launches()
+        .filter_map(|entry| shell.completed_resume(entry))
+        .collect();
+    if !completed.is_empty() {
+        result["completedTaskWindowResumes"] = serde_json::json!(completed);
+    }
+    if launches().any(|entry| {
+        matches!(
+            entry.launch,
+            fluxdown_protocol::TaskWindowLaunch::Resumed(_)
+        )
+    }) {
+        let typed: Vec<_> = launches().map(|entry| &entry.launch).collect();
+        result["taskWindowLaunches"] = serde_json::json!(typed);
+    }
+    // Queue the reply ahead of any later capability close, but keep its claims
+    // recoverable until the writer flushes it.
+    let frame = Message::Text(serde_json::to_string(&RpcResponse::success(id, result))?.into());
+    Ok(match pending {
+        Some(pending) => WriterMessage::UiReady { frame, pending },
+        None => WriterMessage::Frame(frame),
+    })
 }
 
 async fn wait_legacy_snapshot(ready: &mut Option<tokio::sync::oneshot::Receiver<()>>) -> bool {
@@ -5641,6 +5671,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn modern_readiness_restores_typed_launches_until_the_reply_is_written() {
+        use axum::extract::ws::Message;
+        use fluxdown_protocol::{DaemonEvent, DaemonSnapshot, TaskDto};
+        use serde_json::json;
+
+        use super::{EventPump, run_writer, ui_ready_message};
+        use crate::daemon_client::DaemonClient;
+        use crate::event_hub::AgentEventHub;
+        use crate::shell::{ShellState, TrayAvailability};
+
+        let task = |status| -> TaskDto {
+            serde_json::from_value(json!({
+                "taskId": "resumed", "url": "https://example.test/task",
+                "fileName": "task", "saveDir": "/tmp", "status": status,
+                "downloadedBytes": 0, "totalBytes": 1, "createdAt": "1",
+            }))
+            .expect("task fixture")
+        };
+        let hub = AgentEventHub::new(AgentSnapshot {
+            daemon: DaemonSnapshot {
+                tasks: vec![task(2)],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let shell = ShellState::new(
+            TrayAvailability::Available,
+            Arc::new(DaemonClient::disconnected()),
+            hub.clone(),
+        );
+        shell.ui_connected().await;
+        let before = hub.cursor();
+        hub.apply_daemon_event(DaemonEvent::TaskChanged(task(1)));
+        hub.apply_daemon_event(DaemonEvent::TaskChanged(task(3)));
+        shell.announce_task_window("created".to_owned(), false);
+        shell.announce_task_window_since("resumed".to_owned(), true, Some(before));
+
+        // Stop once while the reply is queued, then fail the socket write.
+        // Only the third connection successfully delivers the claimed batch.
+        for (id, write_succeeds) in [
+            (1, None),
+            (2, Some(false)),
+            (3, Some(true)),
+            (4, Some(true)),
+        ] {
+            let mut owner = None;
+            let ready =
+                ui_ready_message(&shell, RequestId::Integer(id), &mut owner).expect("readiness");
+            let (out, outbox) = tokio::sync::mpsc::channel(1);
+            assert!(out.try_send(ready).is_ok(), "queue readiness reply");
+            drop(out);
+            let Some(write_succeeds) = write_succeeds else {
+                drop(outbox);
+                continue;
+            };
+            let mut written = Vec::new();
+            let sink = futures_util::sink::unfold(&mut written, |written, frame: Message| {
+                std::future::ready(if write_succeeds {
+                    written.push(frame);
+                    Ok(written)
+                } else {
+                    Err(())
+                })
+            });
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_writer(sink, outbox, EventPump::new().reader()),
+            )
+            .await
+            .expect("readiness writer finished");
+            if !write_succeeds {
+                assert!(written.is_empty());
+                continue;
+            }
+            let [Message::Text(text)] = written.as_slice() else {
+                panic!("expected one readiness reply");
+            };
+            let RpcResponse::Success(reply) = serde_json::from_str(text).expect("readiness JSON")
+            else {
+                panic!("expected successful readiness");
+            };
+            if id == 3 {
+                assert_eq!(reply.result["taskWindowIds"], json!(["created", "resumed"]));
+                assert_eq!(
+                    reply.result["taskWindowLaunches"],
+                    json!([
+                        {"kind": "started", "taskId": "created"},
+                        {"kind": "resumed", "taskId": "resumed"},
+                    ])
+                );
+                let proofs = reply.result["completedTaskWindowResumes"]
+                    .as_array()
+                    .expect("resumed completion proof");
+                assert_eq!(proofs.len(), 1);
+                assert_eq!(proofs[0]["taskId"], "resumed");
+                assert!(proofs[0]["runId"].as_str().is_some());
+            } else {
+                assert_eq!(reply.result["taskWindowIds"], json!([]));
+            }
+        }
+        shell.ui_disconnected().await;
+    }
+
+    #[tokio::test]
     async fn torrent_import_hello_follows_the_compatible_daemon_across_reconnects() {
         use crate::capture::tests::{
             prove_test_daemon, send_test_daemon_hello, send_test_daemon_snapshot,
@@ -5793,9 +5927,9 @@ mod tests {
             socket: &mut TestSocket,
             id: i64,
             name: &str,
-            params: serde_json::Value,
+            params: Option<serde_json::Value>,
         ) {
-            let request = RpcRequest::new(RequestId::Integer(id), name, Some(params));
+            let request = RpcRequest::new(RequestId::Integer(id), name, params);
             socket
                 .send(Message::Text(
                     serde_json::to_string(&request)
@@ -6229,14 +6363,14 @@ mod tests {
                 &mut busy,
                 patch_id + 2,
                 method::SYSTEM_TASK_PAGE,
-                json!({"section": "queue"}),
+                Some(json!({"section": "queue"})),
             )
             .await;
             send_drain_request(
                 &mut busy,
                 patch_id + 3,
                 method::DAEMON_TASK_CREATE_FROM_TORRENT,
-                json!({"taskId": "not-submitted"}),
+                Some(json!({"taskId": "not-submitted"})),
             )
             .await;
             wait_for_drain_reader(&mut busy).await;
@@ -6365,12 +6499,27 @@ mod tests {
                 events.recv().await,
                 Some(DaemonClientEvent::Stale)
             ));
-            send_drain_request(&mut current, id + 4, method::SYSTEM_PING, json!({})).await;
+            send_drain_request(
+                &mut current,
+                id + 4,
+                method::SYSTEM_PING,
+                Some(json!({"uiReady": true})),
+            )
+            .await;
             assert_eq!(
                 read_capture_launch(&mut current).await.task_id(),
                 "window-before-drain"
             );
-            wait_for_drain_reader(&mut current).await;
+            // The patch is still held, and the readiness request preceding the
+            // heartbeat must remain deferred until the admitted reply arrives.
+            for (offset, params) in [(5, None), (6, Some(json!({})))] {
+                send_drain_request(&mut current, id + offset, method::SYSTEM_PING, params).await;
+                let RpcResponse::Success(ping) = socket_response(&mut current, id + offset).await
+                else {
+                    panic!("plain heartbeat must respond before the held patch completes");
+                };
+                assert_eq!(ping.result, json!({"ok": true}));
+            }
             harness
                 .service
                 .local
@@ -6383,7 +6532,7 @@ mod tests {
             ));
             let RpcResponse::Failure(rejection) = socket_response(&mut current, id + 4).await
             else {
-                panic!("new requests must not be admitted during drain");
+                panic!("UI readiness must not be admitted during drain");
             };
             assert_eq!(
                 rejection.error.data.and_then(|data| data.reason),

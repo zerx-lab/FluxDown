@@ -1605,6 +1605,8 @@ struct DeleteCleanup {
     /// `None` = 库里已无此任务，不清盘。
     files: Option<DeleteFiles>,
     #[cfg(feature = "bt")]
+    db: Db,
+    #[cfg(feature = "bt")]
     bt_session: Option<Arc<SharedBtSession>>,
     #[cfg(feature = "bt")]
     app_data_dir: Arc<str>,
@@ -1617,6 +1619,8 @@ async fn run_delete_cleanup(job: DeleteCleanup) -> Result<(), downloader::Downlo
         task_id,
         files,
         #[cfg(feature = "bt")]
+        db,
+        #[cfg(feature = "bt")]
         bt_session,
         #[cfg(feature = "bt")]
         app_data_dir,
@@ -1627,6 +1631,7 @@ async fn run_delete_cleanup(job: DeleteCleanup) -> Result<(), downloader::Downlo
     let (flat_deletion, files) = {
         let mut files = files;
         let flat_deletion = std::mem::replace(&mut files.flat_deletion, Ok(None))?;
+        files.cleanup_bt_stage &= flat_deletion.is_none();
         (flat_deletion, files)
     };
     #[cfg(feature = "bt")]
@@ -1648,11 +1653,7 @@ async fn run_delete_cleanup(job: DeleteCleanup) -> Result<(), downloader::Downlo
     #[cfg(feature = "bt")]
     if let Some((paths, disposition)) = flat_deletion {
         paths
-            .cleanup_for_deletion(
-                PathBuf::from(&files.save_dir),
-                bt_downloader::bt_stage_dir(&files.save_dir, &task_id),
-                disposition,
-            )
+            .cleanup_for_deletion(&db, &task_id, &files.save_dir, disposition)
             .await?;
     }
     match tokio::time::timeout(
@@ -15988,11 +15989,7 @@ impl DownloadManager {
                     FlatDeletionDisposition::KeepOutputs
                 };
                 if let Err(error) = paths
-                    .cleanup_for_deletion(
-                        PathBuf::from(&t.save_dir),
-                        bt_downloader::bt_stage_dir(&t.save_dir, task_id),
-                        disposition,
-                    )
+                    .cleanup_for_deletion(&self.db, task_id, &t.save_dir, disposition)
                     .await
                 {
                     self.drain_queue().await;
@@ -16013,7 +16010,7 @@ impl DownloadManager {
                     audio_paths,
                     is_bt,
                     #[cfg(feature = "bt")]
-                    cleanup_bt_stage,
+                    cleanup_bt_stage: cleanup_bt_stage && !use_flat_deletion,
                     #[cfg(feature = "bt")]
                     flat_deletion: Ok(None),
                     mode: if delete_files {
@@ -16293,6 +16290,8 @@ impl DownloadManager {
             let job = DeleteCleanup {
                 task_id: task_id.clone(),
                 files,
+                #[cfg(feature = "bt")]
+                db: self.db.clone(),
                 #[cfg(feature = "bt")]
                 bt_session: self.bt_session.clone(),
                 #[cfg(feature = "bt")]
