@@ -111,10 +111,13 @@ impl PendingMove {
             }
             AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::FileMissingChanged {
                 updates,
-            })) if self.read == MoveRead::InFlight
-                && updates.iter().any(|update| update.task_id == self.task_id) =>
-            {
-                self.read = MoveRead::Superseded;
+            })) if self.read == MoveRead::InFlight => {
+                if let Some(update) = updates
+                    .iter()
+                    .rfind(|update| update.task_id == self.task_id)
+                {
+                    self.file_missing = Some(update.missing);
+                }
             }
             AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::TasksSnapshot { tasks })) => {
                 let task = tasks.iter().find(|task| task.task_id == self.task_id);
@@ -679,6 +682,50 @@ mod tests {
             assert_eq!(view.row().expect("completed row").save_dir, SUPERSEDED);
             assert!(view.last_error.is_none());
         });
+    }
+
+    #[gpui::test]
+    async fn completed_move_merges_pathless_file_status_with_persisted_path(
+        cx: &mut TestAppContext,
+    ) {
+        for missing in [false, true] {
+            let (finish_read, read_release) = futures_channel::oneshot::channel();
+            let view = window_view(
+                cx,
+                Arc::new(Port {
+                    storage_allowed: true,
+                    committed_dir: Some(PROJECT),
+                    read_release: Mutex::new(Some(read_release)),
+                    ..Port::default()
+                }),
+            );
+            begin_move(cx, &view);
+            choose_project(cx);
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    let event = WsServerMsg::FileMissingChanged {
+                        updates: vec![FileMissingUpdateDto {
+                            task_id: TASK_ID.into(),
+                            missing,
+                        }],
+                    };
+                    view.apply_event(
+                        &ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::Engine(event))),
+                        cx,
+                    );
+                });
+            });
+            finish_read.send(()).expect("read still pending");
+            cx.run_until_parked();
+            cx.read(|cx| {
+                let view = view.read(cx);
+                let row = view.row().expect("completed row");
+                assert_eq!(row.save_dir, PROJECT);
+                assert_eq!(row.file_missing, missing);
+                assert!(view.last_error.is_none());
+                assert!(!view.unconfirmed_move_paths.contains_key(TASK_ID));
+            });
+        }
     }
 
     #[gpui::test]
