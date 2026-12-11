@@ -498,7 +498,7 @@ impl Db {
         let flat = match plan {
             Some(plan) => plan
                 .flat
-                .replacement(self, &edit.updated.task_id)
+                .replacement(self, &edit.updated.task_id, &plan.old_dir, &plan.new_dir)
                 .await
                 .map_err(DbError::InvalidConfig)?,
             None => None,

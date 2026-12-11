@@ -1223,7 +1223,7 @@ async fn run_connected(
     let mut owns_capture_launches = !acknowledge_ui_ready;
     let mut refreshing_capabilities = false;
     loop {
-        if acknowledge_ui_ready && load.is_none() {
+        if !refreshing_capabilities && acknowledge_ui_ready && load.is_none() {
             acknowledge_ui_ready = false;
             let request = RpcRequest::new(
                 RequestId::Integer(UI_READY_ID),
@@ -1239,7 +1239,7 @@ async fn run_connected(
             ui_ready_deadline = Some(tokio::time::Instant::now() + TABLE_PAGE_TIMEOUT);
         }
         tokio::select! {
-            admission = submissions.gate.admit(), if !submissions.unsent.is_empty() => {
+            admission = submissions.gate.admit(), if !refreshing_capabilities && !submissions.unsent.is_empty() => {
                 let Ok(admission) = admission else { break; };
                 let Some(command) = submissions.unsent.pop_front() else { continue; };
                 if command.ack.is_closed() {
@@ -1259,7 +1259,7 @@ async fn run_connected(
                     break;
                 }
             }
-            command = commands.recv() => {
+            command = commands.recv(), if !refreshing_capabilities => {
                 let Some(command) = command else {
                     end = Ok(SessionEnd::ClientDropped);
                     break;
@@ -1274,11 +1274,11 @@ async fn run_connected(
                     break;
                 }
             }
-            () = table_load_timeout(load.as_ref().map(|active| active.deadline)) => {
+            () = table_load_timeout(load.as_ref().map(|active| active.deadline)), if !refreshing_capabilities => {
                 log::warn!("table page request timed out after {TABLE_PAGE_TIMEOUT:?}; resyncing");
                 break;
             }
-            () = table_load_timeout(ui_ready_deadline) => {
+            () = table_load_timeout(ui_ready_deadline), if !refreshing_capabilities => {
                 log::warn!("UI readiness acknowledgement timed out; reconnecting");
                 break;
             }
@@ -1305,6 +1305,14 @@ async fn run_connected(
                 {
                     let Some(params) = notification.params else { break; };
                     let Ok(mut frame) = serde_json::from_value::<EventFrame>(params) else { break; };
+                    if refreshing_capabilities {
+                        // The projection will be replaced after close; do not start another
+                        // table load or let its backlog prevent draining admitted RPC replies.
+                        if owns_capture_launches {
+                            recover_capture_frame(frame, &mut cursor, events).await;
+                        }
+                        continue;
+                    }
                     // 载入期间：只缓冲、不应用（载入完成后按序回放）。
                     if let Some(active) = load.as_mut() {
                         if let Err(error) = active.sync.push_frame(frame) {
@@ -1374,14 +1382,24 @@ async fn run_connected(
                         }
                     }
                     RpcResponse::Failure(failure) => {
+                        if !refreshing_capabilities
+                            && failure.error.data.as_ref().is_some_and(|data| {
+                                data.reason == Some(ErrorReason::RpcCapabilitiesRefreshing)
+                            })
+                        {
+                            refreshing_capabilities = true;
+                            if let Some(active) = load.take()
+                                && owns_capture_launches
+                            {
+                                recover_capture_launches(active.sync, &mut cursor, events).await;
+                            }
+                        }
                         if let Some(RequestId::Integer(id)) = failure.id {
-                            if id == UI_READY_ID && ui_ready_deadline.is_some() {
+                            if id == UI_READY_ID && ui_ready_deadline.take().is_some() {
+                                if refreshing_capabilities { continue; }
                                 break;
                             }
                             if load.as_ref().is_some_and(|active| active.request == Some(id)) {
-                                refreshing_capabilities = failure.error.data.as_ref().is_some_and(|data| {
-                                    data.reason == Some(ErrorReason::RpcCapabilitiesRefreshing)
-                                });
                                 log::warn!("table page request failed: {:?}", failure.error.data.as_ref().map(|data| data.code));
                                 break;
                             }
@@ -1403,7 +1421,7 @@ async fn run_connected(
         && owns_capture_launches
         && let Some(active) = load
     {
-        recover_capture_launches(active.sync, (&cursor.0, cursor.1), events).await;
+        recover_capture_launches(active.sync, &mut cursor, events).await;
     }
     for (_, command) in pending {
         let error = interrupted_command(&command);
@@ -1416,28 +1434,36 @@ async fn run_connected(
 
 async fn recover_capture_launches(
     sync: TableSync,
-    (epoch, mut sequence): (&str, u64),
+    cursor: &mut (String, u64),
     events: &mpsc::Sender<AgentClientEvent>,
 ) {
     for frame in sync.into_parts().backlog {
-        match judge_frame(epoch, sequence, &frame) {
-            FrameVerdict::Skip => continue,
-            FrameVerdict::Resync => break,
-            FrameVerdict::Accept => sequence = frame.sequence,
-        }
-        let event = match frame.event {
-            ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if ids.len() == 1 => {
-                AgentClientEvent::CaptureLaunches(ids)
-            }
-            ServiceEvent::Agent(AgentEvent::CaptureTasksResumed(mut ids)) if ids.len() == 1 => {
-                AgentClientEvent::CaptureResumed(ids.pop().expect("single resumed task"))
-            }
-            _ => continue,
-        };
-        if events.send(event).await.is_err() {
+        if !recover_capture_frame(frame, cursor, events).await {
             break;
         }
     }
+}
+
+async fn recover_capture_frame(
+    frame: EventFrame,
+    cursor: &mut (String, u64),
+    events: &mpsc::Sender<AgentClientEvent>,
+) -> bool {
+    match judge_frame(&cursor.0, cursor.1, &frame) {
+        FrameVerdict::Skip => return true,
+        FrameVerdict::Resync => return false,
+        FrameVerdict::Accept => cursor.1 = frame.sequence,
+    }
+    let event = match frame.event {
+        ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if ids.len() == 1 => {
+            AgentClientEvent::CaptureLaunches(ids)
+        }
+        ServiceEvent::Agent(AgentEvent::CaptureTasksResumed(mut ids)) if ids.len() == 1 => {
+            AgentClientEvent::CaptureResumed(ids.pop().expect("single resumed task"))
+        }
+        _ => return true,
+    };
+    events.send(event).await.is_ok()
 }
 
 async fn send_command(

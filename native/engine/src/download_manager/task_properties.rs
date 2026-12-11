@@ -258,7 +258,7 @@ impl DownloadManager {
         }
         self.auto_failover_pending.remove(&id);
         self.auto_failover_attempts.remove(&id);
-        if let Some(plan) = &plan
+        if let Some(plan) = plan
             && let Err(error) = plan.clean_sources(&self.db).await
         {
             crate::log_warn!("[task-edit] source cleanup failed (journal retained): {error}");
@@ -562,17 +562,27 @@ mod tests {
     use super::*;
     use crate::{
         bt_downloader::FlatFileStamp,
+        bt_durability::sync_dir,
         db::Db,
         download_manager::{BtMoveStart, DownloadManagerConfig},
     };
-    use std::sync::Arc;
+    use std::{path::Path, sync::Arc};
 
-    async fn publish_flat_copy(manager: &DownloadManager, patch: EditTask) -> TaskEditOutcome {
+    const TASK_ID: &str = "flat-properties";
+    const OWNERSHIP_KEY: &str = "bt_completion_flat_flat-properties";
+
+    async fn publish_flat(
+        manager: &DownloadManager,
+        patch: EditTask,
+        force_copy: bool,
+        sync: task_edit::storage::SyncDir,
+    ) -> TaskEditOutcome {
         let edit = task_edit::prepare(&manager.db, patch).await.unwrap();
         let mut plan = manager.edit_move_plan(&edit, true).await.unwrap();
         let guard = manager.edit_jobs.begin(&edit.original.task_id).unwrap();
-        let result = plan.publish_copy(&manager.db, &guard.token()).await;
-        assert!(result.is_ok(), "{result:?}");
+        let result = plan
+            .publish_with(&manager.db, &guard.token(), force_copy, sync)
+            .await;
         TaskEditOutcome {
             session: TaskEditSession {
                 edit,
@@ -585,15 +595,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn flat_properties_copy_preserves_ownership_for_move_storage() {
-        let root = tempfile::tempdir().unwrap();
-        let from = root.path().join("from");
-        let edited = root.path().join("edited");
-        let moved = root.path().join("moved");
+    async fn flat_properties_fixture(root: &Path, from: &Path) -> (DownloadManager, String) {
         let source = from.join("extra.bin");
-        let target = edited.join("extra.bin");
-        std::fs::create_dir(&from).unwrap();
+        std::fs::create_dir(from).unwrap();
         std::fs::write(&source, b"torrent").unwrap();
         let original = FlatFileStamp::read(&source).unwrap().unwrap();
         let ownership = serde_json::json!({
@@ -605,7 +609,7 @@ mod tests {
 
         let db = Db::connect("sqlite::memory:").await.unwrap();
         db.seed_builtin_queues().await.unwrap();
-        let id = "flat-properties";
+        let id = TASK_ID;
         let from_path = from.to_str().unwrap();
         db.insert_task(
             id,
@@ -622,17 +626,16 @@ mod tests {
         .await
         .unwrap();
         db.update_task_status(id, 2, "").await.unwrap();
-        let key = "bt_completion_flat_flat-properties";
-        db.set_config(key, &ownership).await.unwrap();
-        let mut manager = DownloadManager::new(
-            db.clone(),
+        db.set_config(OWNERSHIP_KEY, &ownership).await.unwrap();
+        let manager = DownloadManager::new(
+            db,
             DownloadManagerConfig {
                 max_concurrent: 1,
                 speed_limit_bps: 0,
                 upload_limit_bps: 0,
                 default_save_dir: from_path.to_owned(),
                 app_data_dir: String::new(),
-                data_dir: root.path().to_path_buf(),
+                data_dir: root.to_path_buf(),
                 bt_config: crate::bt_config::BtConfig {
                     enabled: false,
                     ..Default::default()
@@ -644,15 +647,43 @@ mod tests {
             Arc::new(crate::NoopSelection),
         )
         .unwrap();
-        let revision = task_edit::snapshot(&db, id).await.unwrap().revision;
-        let patch = || EditTask {
-            task_id: id.to_owned(),
-            expected_revision: revision.clone(),
+        (manager, ownership)
+    }
+
+    async fn publish_flat_copy(manager: &DownloadManager, patch: EditTask) -> TaskEditOutcome {
+        let outcome = publish_flat(manager, patch, true, sync_dir).await;
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        outcome
+    }
+
+    async fn save_dir_patch(db: &Db, edited: &Path) -> EditTask {
+        EditTask {
+            task_id: TASK_ID.to_owned(),
+            expected_revision: task_edit::snapshot(db, TASK_ID).await.unwrap().revision,
             save_dir: Some(edited.to_str().unwrap().to_owned()),
             ..Default::default()
-        };
+        }
+    }
 
-        let interrupted = publish_flat_copy(&manager, patch()).await;
+    #[tokio::test]
+    async fn flat_properties_copy_preserves_ownership_for_move_storage() {
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        let edited = root.path().join("edited");
+        let moved = root.path().join("moved");
+        let source = from.join("extra.bin");
+        let target = edited.join("extra.bin");
+        let (mut manager, ownership) = flat_properties_fixture(root.path(), &from).await;
+        std::fs::create_dir(&edited).unwrap();
+        std::fs::create_dir(&moved).unwrap();
+        let original = FlatFileStamp::read(&source).unwrap().unwrap();
+        let db = manager.db.clone();
+        let id = TASK_ID;
+        let key = OWNERSHIP_KEY;
+        let from_path = from.to_str().unwrap();
+        let patch = save_dir_patch(&db, &edited).await;
+
+        let interrupted = publish_flat_copy(&manager, patch.clone()).await;
         assert!(!original.same_owner(&FlatFileStamp::read(&target).unwrap().unwrap()));
         drop(interrupted);
         task_edit::storage::recover(&db).await.unwrap();
@@ -663,7 +694,7 @@ mod tests {
             Some(ownership.as_str())
         );
 
-        let replaced = publish_flat_copy(&manager, patch()).await;
+        let replaced = publish_flat_copy(&manager, patch.clone()).await;
         std::fs::rename(&target, edited.join("displaced")).unwrap();
         std::fs::write(&target, b"foreign").unwrap();
         assert!(
@@ -685,7 +716,7 @@ mod tests {
         .execute(db.pool())
         .await
         .unwrap();
-        let failed = publish_flat_copy(&manager, patch()).await;
+        let failed = publish_flat_copy(&manager, patch.clone()).await;
         assert!(
             manager
                 .finish_task_edit(failed)
@@ -708,7 +739,7 @@ mod tests {
             .await
             .unwrap();
 
-        let successful = publish_flat_copy(&manager, patch()).await;
+        let successful = publish_flat_copy(&manager, patch).await;
         manager.finish_task_edit(successful).await.unwrap();
         assert!(!source.exists());
         assert_eq!(std::fs::read(&target).unwrap(), b"torrent");
@@ -722,5 +753,190 @@ mod tests {
         manager.finish_bt_move(job.await).await.unwrap();
         assert!(!target.exists());
         assert_eq!(std::fs::read(moved.join("extra.bin")).unwrap(), b"torrent");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn flat_properties_destination_ancestor_sync_failure_prevents_metadata_commit() {
+        fn reject_new_parent(dir: &Path) -> std::io::Result<()> {
+            if dir.ends_with("new-parent") {
+                return Err(std::io::Error::other(
+                    "injected destination ancestor sync failure",
+                ));
+            }
+            sync_dir(dir)
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        let edited = root.path().join("new-parent/nested");
+        let source = from.join("extra.bin");
+        let target = edited.join("extra.bin");
+        let (mut manager, ownership) = flat_properties_fixture(root.path(), &from).await;
+        let db = manager.db.clone();
+        let patch = save_dir_patch(&db, &edited).await;
+        let outcome = publish_flat(&manager, patch, false, reject_new_parent).await;
+        let move_key = outcome.plan.key();
+        assert_eq!(std::fs::read(&target).unwrap(), b"torrent");
+        assert!(
+            manager
+                .finish_task_edit(outcome)
+                .await
+                .unwrap_err()
+                .contains("injected destination ancestor sync failure")
+        );
+        assert_eq!(
+            db.load_task_by_id(TASK_ID).await.unwrap().unwrap().save_dir,
+            from.to_str().unwrap()
+        );
+        assert_eq!(
+            db.get_config(OWNERSHIP_KEY).await.unwrap().as_deref(),
+            Some(ownership.as_str())
+        );
+        assert_eq!(std::fs::read(source).unwrap(), b"torrent");
+        assert!(!target.exists());
+        assert!(db.get_config(&move_key).await.unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn flat_properties_cleanup_replays_absent_unlink_after_source_sync_failure() {
+        use task_edit::storage::{recover, recover_with};
+
+        fn reject_target(dir: &Path) -> std::io::Result<()> {
+            if dir.ends_with("edited") {
+                return Err(std::io::Error::other(
+                    "injected cleanup destination sync failure",
+                ));
+            }
+            sync_dir(dir)
+        }
+
+        fn reject_source(dir: &Path) -> std::io::Result<()> {
+            if dir.ends_with("from") {
+                return Err(std::io::Error::other(
+                    "injected cleanup source sync failure",
+                ));
+            }
+            sync_dir(dir)
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        let edited = root.path().join("edited");
+        let source = from.join("extra.bin");
+        let target = edited.join("extra.bin");
+        let (manager, _) = flat_properties_fixture(root.path(), &from).await;
+        let db = &manager.db;
+        let patch = save_dir_patch(db, &edited).await;
+        let outcome = publish_flat_copy(&manager, patch).await;
+        let move_key = outcome.plan.key();
+        db.commit_task_edit(&outcome.session.edit, Some(&outcome.plan))
+            .await
+            .unwrap();
+        drop(outcome);
+
+        // Simulate an older publisher that did not record directory proofs.
+        let raw = db.get_config(&move_key).await.unwrap().unwrap();
+        let mut legacy: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        legacy["flat"]
+            .as_object_mut()
+            .unwrap()
+            .remove("directories");
+        db.set_config(&move_key, &legacy.to_string()).await.unwrap();
+        assert!(
+            recover_with(db, reject_target)
+                .await
+                .unwrap_err()
+                .contains("injected cleanup destination sync failure")
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"torrent");
+        assert!(db.get_config(&move_key).await.unwrap().is_some());
+
+        assert!(
+            recover_with(db, reject_source)
+                .await
+                .unwrap_err()
+                .contains("injected cleanup source sync failure")
+        );
+        assert!(!source.exists());
+        assert!(db.get_config(&move_key).await.unwrap().is_some());
+
+        let offline = root.path().join("offline");
+        std::fs::rename(&from, &offline).unwrap();
+        std::fs::create_dir(&from).unwrap();
+        assert!(recover(db).await.unwrap_err().contains("original storage"));
+        assert!(db.get_config(&move_key).await.unwrap().is_some());
+        std::fs::remove_dir(&from).unwrap();
+        std::fs::rename(offline, from).unwrap();
+
+        assert!(
+            recover_with(db, reject_source)
+                .await
+                .unwrap_err()
+                .contains("injected cleanup source sync failure")
+        );
+        assert!(db.get_config(&move_key).await.unwrap().is_some());
+        recover(db).await.unwrap();
+        assert!(db.get_config(&move_key).await.unwrap().is_none());
+        assert_eq!(std::fs::read(target).unwrap(), b"torrent");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn flat_properties_windows_existing_storage_retires_without_volume_flush() {
+        use task_edit::storage::recover_with;
+
+        fn reject_volume_flush(_: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::other("injected unavailable volume flush"))
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        let edited = root.path().join("edited");
+        let source = from.join("extra.bin");
+        let target = edited.join("extra.bin");
+        let (manager, _) = flat_properties_fixture(root.path(), &from).await;
+        std::fs::create_dir(&edited).unwrap();
+        let db = &manager.db;
+        let patch = save_dir_patch(db, &edited).await;
+        let outcome = publish_flat(&manager, patch, false, reject_volume_flush).await;
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        let move_key = outcome.plan.key();
+        db.commit_task_edit(&outcome.session.edit, Some(&outcome.plan))
+            .await
+            .unwrap();
+        drop(outcome);
+
+        let raw = db.get_config(&move_key).await.unwrap().unwrap();
+        let journal: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let token = journal["flat"]["files"][target.to_str().unwrap()]["windows"]["token"].clone();
+        let id = uuid::Uuid::from_bytes(serde_json::from_value(token).unwrap());
+        let tombstone = from.join(format!(".fluxdown-flat-edit-{id}-retired"));
+
+        std::fs::write(&tombstone, b"foreign").unwrap();
+        assert!(recover_with(db, reject_volume_flush).await.is_err());
+        assert_eq!(std::fs::read(&tombstone).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(&source).unwrap(), b"torrent");
+        std::fs::remove_file(&tombstone).unwrap();
+
+        // Observing a tombstone without the saved write-through result is
+        // ambiguous and must not be settled without a real barrier.
+        std::fs::rename(&source, &tombstone).unwrap();
+        assert!(
+            recover_with(db, reject_volume_flush)
+                .await
+                .unwrap_err()
+                .contains("injected unavailable volume flush")
+        );
+        assert_eq!(std::fs::read(&tombstone).unwrap(), b"torrent");
+        assert!(db.get_config(&move_key).await.unwrap().is_some());
+        std::fs::rename(&tombstone, &source).unwrap();
+
+        recover_with(db, reject_volume_flush).await.unwrap();
+        assert!(!source.exists());
+        assert!(!tombstone.exists());
+        assert_eq!(std::fs::read(target).unwrap(), b"torrent");
+        assert!(db.get_config(&move_key).await.unwrap().is_none());
     }
 }

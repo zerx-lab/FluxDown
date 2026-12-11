@@ -453,14 +453,13 @@ async fn capability_refresh_preserves_live_launches_buffered_during_reload() {
                 serde_json::to_value(response).expect("page failure"),
             )
             .await;
-        } else {
-            peer.close(Some(CloseFrame {
-                code: CloseCode::Away,
-                reason: CLOSE_REASON_CAPABILITIES_CHANGED.into(),
-            }))
-            .await
-            .expect("capabilities changed");
         }
+        peer.close(Some(CloseFrame {
+            code: CloseCode::Away,
+            reason: CLOSE_REASON_CAPABILITIES_CHANGED.into(),
+        }))
+        .await
+        .expect("capabilities changed");
         assert!(matches!(
             tokio::time::timeout(TIMEOUT, client.events.recv()).await.expect("created launch"),
             Some(AgentClientEvent::CaptureLaunches(ids)) if ids == ["created"],

@@ -45,6 +45,7 @@ use tokio_util::sync::CancellationToken;
 use crate::bt_task_files::{BtTaskOpError, TorrentFileFact};
 
 use crate::bt_config::{BtConfig, BtMseMode};
+use crate::bt_durability::sync_dir as sync_flat_move_dir;
 use crate::bt_seeding::{SeedingManager, SeedingRegistration, UnregisteredSeed};
 use crate::db::Db;
 use crate::downloader::{DownloadError, ProgressUpdate, SegmentProgressInfo};
@@ -4089,31 +4090,140 @@ struct FlatPrivatePublication {
     /// A staged file to restore, rather than a scratch copy to discard.
     source: Option<String>,
     ready: Option<FlatFileStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
     // Relocation has a separate directory proof. Older completion intents
     // without this proof must not interpret a missing name as cleanup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     storage: Option<FlatPublicationStorage>,
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 struct FlatPublicationStorage {
     save: FlatMoveDir,
     stage: Option<FlatMoveDir>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchors: Option<FlatPublicationAnchors>,
+}
+
+// One witness per save directory, shared by tasks. The second is scoped to
+// the task's staging directory and is cleaned up with it.
+const FLAT_STORAGE_ANCHOR: &str = ".fluxdown-bt-storage-anchor";
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+struct FlatPublicationAnchors {
+    save: [u8; 16],
+    stage: Option<[u8; 16]>,
+}
+
+fn read_flat_storage_anchor(path: &Path) -> std::io::Result<Option<[u8; 16]>> {
+    use std::io::Read as _;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() == 16 => {}
+        Ok(_) => return Err(flat_publication_waiting()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let mut token = [0; 16];
+    std::fs::File::open(path)?.read_exact(&mut token)?;
+    Ok(Some(token))
+}
+
+fn register_flat_storage_anchor(dir: &Path, path: &Path) -> std::io::Result<[u8; 16]> {
+    use std::io::Write as _;
+    if let Some(token) = read_flat_storage_anchor(path)? {
+        return Ok(token);
+    }
+    let token = *uuid::Uuid::new_v4().as_bytes();
+    let mut scratch = tempfile::NamedTempFile::new_in(dir)?;
+    scratch.write_all(&token)?;
+    scratch.as_file().sync_all()?;
+    let scratch = scratch.into_temp_path();
+    match publish_flat_path(scratch.as_ref(), path, false) {
+        Ok(()) => Ok(token),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_flat_storage_anchor(path)?.ok_or_else(flat_publication_waiting)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+impl FlatPublicationStorage {
+    fn stage_anchor(stage_dir: &Path, save: [u8; 16]) -> PathBuf {
+        stage_dir.join(format!(
+            "{FLAT_STORAGE_ANCHOR}-{}",
+            uuid::Uuid::from_bytes(save)
+        ))
+    }
+
+    fn register(save_dir: &Path, stage_dir: &Path, with_stage: bool) -> std::io::Result<Self> {
+        let save = FlatMoveDir::read(save_dir)?;
+        let stage = with_stage
+            .then(|| FlatMoveDir::read(stage_dir))
+            .transpose()?;
+        let save_anchor =
+            register_flat_storage_anchor(save_dir, &save_dir.join(FLAT_STORAGE_ANCHOR))?;
+        #[cfg(not(windows))]
+        sync_flat_move_dir(save_dir)?;
+        let stage_anchor = if with_stage {
+            let token = register_flat_storage_anchor(
+                stage_dir,
+                &Self::stage_anchor(stage_dir, save_anchor),
+            )?;
+            #[cfg(not(windows))]
+            sync_flat_move_dir(stage_dir)?;
+            Some(token)
+        } else {
+            None
+        };
+        let storage = Self {
+            save,
+            stage,
+            anchors: Some(FlatPublicationAnchors {
+                save: save_anchor,
+                stage: stage_anchor,
+            }),
+        };
+        if storage.verify(save_dir, stage_dir, with_stage)?
+            || (with_stage && Some(FlatMoveDir::read(stage_dir)?) != storage.stage)
+        {
+            return Err(flat_publication_waiting());
+        }
+        Ok(storage)
+    }
+
+    /// Return whether the save identity changed after verifying the same
+    /// on-volume witness and rechecking the directories observed during it.
+    fn verify(&self, save_dir: &Path, stage_dir: &Path, with_stage: bool) -> std::io::Result<bool> {
+        let save = FlatMoveDir::read(save_dir)?;
+        let stage = with_stage
+            .then(|| FlatMoveDir::read(stage_dir))
+            .transpose()?;
+        if let Some(anchors) = &self.anchors {
+            if read_flat_storage_anchor(&save_dir.join(FLAT_STORAGE_ANCHOR))? != Some(anchors.save)
+                || (with_stage
+                    && read_flat_storage_anchor(&Self::stage_anchor(stage_dir, anchors.save))?
+                        != Some(anchors.stage.ok_or_else(flat_publication_waiting)?))
+            {
+                return Err(flat_publication_waiting());
+            }
+        } else if save.identity.1 == 0 || save != self.save || (with_stage && stage != self.stage) {
+            // Legacy private intents have no witness to recognize a remount.
+            return Err(flat_publication_waiting());
+        }
+        if FlatMoveDir::read(save_dir)? != save
+            || (with_stage && Some(FlatMoveDir::read(stage_dir)?) != stage)
+        {
+            return Err(flat_publication_waiting());
+        }
+        Ok(save != self.save)
+    }
 }
 
 impl FlatPrivatePublication {
     fn verify_storage(&self, save_dir: &Path, stage_dir: &Path) -> std::io::Result<()> {
         let storage = self.storage.as_ref().ok_or_else(flat_publication_waiting)?;
-        if !storage.save.matches(save_dir)?
-            || (self.source.is_some()
-                && !storage
-                    .stage
-                    .as_ref()
-                    .ok_or_else(flat_publication_waiting)?
-                    .matches(stage_dir)?)
-        {
-            return Err(flat_publication_waiting());
-        }
+        storage.verify(save_dir, stage_dir, self.source.is_some())?;
         Ok(())
     }
 
@@ -4140,7 +4250,7 @@ fn flat_publication_waiting() -> std::io::Error {
     )
 }
 
-#[derive(PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct FlatMoveDir {
     identity: (u64, u64),
     created: Option<SystemTime>,
@@ -4178,10 +4288,6 @@ impl FlatMoveDir {
         })
     }
 
-    fn matches(&self, dir: &Path) -> std::io::Result<bool> {
-        Ok(self.identity.1 != 0 && Self::read(dir)? == *self)
-    }
-
     pub(crate) fn verify_marker_cleanup(
         dir: &Path,
         token: &[u8; 16],
@@ -4211,6 +4317,26 @@ impl FlatMoveDir {
         }
         let marker = flat_move_marker(dir, token, role);
         if has_flat_move_marker(&marker)? {
+            #[cfg(windows)]
+            if crate::bt_durability::require_local_ntfs(dir).is_ok() {
+                // Leave nonempty markers in place. The tombstone rename
+                // durably retires the proof name without requiring elevation.
+                if std::fs::read_dir(&marker)?.next().transpose()?.is_some() {
+                    return Err(std::io::ErrorKind::DirectoryNotEmpty.into());
+                }
+                let original = Self::read(&marker)?;
+                let retired = marker.with_extension("retired");
+                publish_flat_path(&marker, &retired, false)?;
+                if Self::read(&retired)? != original {
+                    return Err(flat_move_waiting());
+                }
+                std::fs::remove_dir(retired)?;
+                return if Self::read(dir)? == *self {
+                    Ok(())
+                } else {
+                    Err(flat_move_waiting())
+                };
+            }
             std::fs::remove_dir(marker)?;
         }
         sync_flat_move_dir(dir)?;
@@ -4328,6 +4454,13 @@ fn has_flat_move_marker(path: &Path) -> std::io::Result<bool> {
 }
 
 fn create_flat_move_marker(dir: &Path, path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if crate::bt_durability::require_local_ntfs(dir).is_ok() && flat_path_missing(path)? {
+        // Publish the new binding with a write-through directory rename.
+        // An existing unarmed marker has no completed write-through receipt.
+        let scratch = tempfile::tempdir_in(dir)?;
+        return publish_flat_path(scratch.path(), path, false);
+    }
     match std::fs::create_dir(path) {
         Ok(()) => {}
         Err(error)
@@ -4336,14 +4469,6 @@ fn create_flat_move_marker(dir: &Path, path: &Path) -> std::io::Result<()> {
         Err(error) => return Err(error),
     }
     sync_flat_move_dir(dir)
-}
-
-fn sync_flat_move_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
 }
 
 fn flat_move_digest(path: &Path, stamp: &FlatFileStamp) -> std::io::Result<String> {
@@ -4368,10 +4493,18 @@ struct FlatRelocation {
     directories: Option<FlatMoveDirs>,
     #[serde(default)]
     rename_to_private: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    write_through: Option<FlatWriteThrough>,
     #[serde(alias = "copy")]
     private: Option<FlatPrivatePublication>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proof: Option<FlatMoveProof>,
+}
+
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+enum FlatWriteThrough {
+    Parked,
+    Copied,
 }
 
 impl FlatRelocation {
@@ -4380,6 +4513,14 @@ impl FlatRelocation {
             .as_ref()
             .map(|private| &private.token)
             .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+    }
+
+    #[cfg(windows)]
+    fn source_tombstone(&self, from: &Path) -> std::io::Result<PathBuf> {
+        Ok(from.join(format!(
+            "{FLAT_PRIVATE_PUBLICATION_PREFIX}{}.retired",
+            uuid::Uuid::from_bytes(*self.token()?)
+        )))
     }
 
     fn markers(&self, from: &Path, to: &Path) -> std::io::Result<[PathBuf; 2]> {
@@ -4408,10 +4549,12 @@ pub(crate) struct FlatCompletionPaths {
     // Legacy `published` was only a list of names and cannot prove ownership.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     published_files: HashMap<String, FlatFileStamp>,
-    // A direct-rename intent is sufficient on Unix, where IDs survive rename.
-    // Keep reading old Windows intents, but accept only exact ID matches.
+    // The intent identifies the file; the witness identifies the storage
+    // on which either presence or absence can be trusted.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     publishing: HashMap<String, FlatFileStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct_storage: Option<FlatPublicationStorage>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     private_publications: HashMap<String, FlatPrivatePublication>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4676,31 +4819,75 @@ impl FlatCompletionPaths {
         pending.markers(from, to)
     }
 
-    fn plan_publications(&mut self, moves: &[CompletionMove]) {
-        self.publishing.extend(moves.iter().filter_map(|item| {
+    fn plan_publications(&mut self, moves: &[CompletionMove]) -> std::io::Result<()> {
+        let mut claims = moves.iter().filter_map(|item| {
             let name = item.dst.file_name()?.to_str()?;
             let stamp = FlatFileStamp::read(&item.src).ok()??;
-            (stamp.len == item.expected_len).then(|| (name.to_owned(), stamp))
-        }));
+            (stamp.len == item.expected_len).then_some((item, name, stamp))
+        });
+        if let Some((item, name, stamp)) = claims.next() {
+            let (save_dir, stage_dir) = item.flat_dirs()?;
+            self.direct_storage =
+                Some(FlatPublicationStorage::register(save_dir, stage_dir, true)?);
+            self.publishing.insert(name.to_owned(), stamp);
+            self.publishing
+                .extend(claims.map(|(_, name, stamp)| (name.to_owned(), stamp)));
+        }
+        Ok(())
+    }
+
+    fn verify_direct_storage(&self, save_dir: &Path, stage_dir: &Path) -> std::io::Result<bool> {
+        self.direct_storage
+            .as_ref()
+            .ok_or_else(flat_publication_waiting)?
+            .verify(save_dir, stage_dir, true)
     }
 
     /// Observe ownership without touching disk data (also used by Move storage's
     /// live preview). Save the reconciled journal before cleaning private files.
     pub(crate) fn reconcile(&mut self, save_dir: &Path, stage_dir: &Path) -> std::io::Result<bool> {
         // A disconnected mount (with or without a placeholder directory)
-        // cannot tell us whether a private staged file has been consumed.
+        // cannot tell us whether the original staged name was consumed.
+        let legacy_direct = !self.publishing.is_empty() && self.direct_storage.is_none();
+        let direct_remounted =
+            self.direct_storage.is_some() && self.verify_direct_storage(save_dir, stage_dir)?;
         for pending in self.private_publications.values() {
             pending.verify_storage(save_dir, stage_dir)?;
         }
+        let mut published = false;
         for (name, stamp) in self.publishing.drain() {
-            if crate::naming::is_safe_filename_component(&name)
-                && let Some(dst) = FlatFileStamp::read(&save_dir.join(&name))?
-                && stamp.same_file(&dst)
+            if !crate::naming::is_safe_filename_component(&name) {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            if let Some(dst) = FlatFileStamp::read(&save_dir.join(&name))?
+                && (stamp.same_file(&dst)
+                    || (direct_remounted
+                        && stamp.identity.1 != 0
+                        && stamp.identity.1 == dst.identity.1
+                        && stamp.same_metadata(&dst)))
             {
                 self.published_files.insert(name, dst);
+                published = true;
+            } else if legacy_direct {
+                // Old records have no mount witness; only a positive file
+                // identity at the original staged name can resolve this one.
+                let staged = self
+                    .names
+                    .iter()
+                    .filter(|(_, target)| *target == &name)
+                    .find_map(|(path, _)| {
+                        path.to_str()
+                            .filter(|part| crate::naming::is_safe_filename_component(part))
+                    });
+                if let Some(staged) = staged
+                    && FlatFileStamp::read(&stage_dir.join(staged))?
+                        .is_some_and(|current| stamp.same_file(&current))
+                {
+                    continue;
+                }
+                return Err(flat_publication_waiting());
             }
         }
-        let mut published_private = false;
         for (name, pending) in &mut self.private_publications {
             if let Some(stamp) = pending.ready.take()
                 && crate::naming::is_safe_filename_component(name)
@@ -4711,22 +4898,23 @@ impl FlatCompletionPaths {
                 // source distinguishes publication from an occupied destination.
                 let proven = if stamp.same_file(&dst) {
                     true
-                } else if stamp.same_volume_and_metadata(&dst) {
-                    match std::fs::symlink_metadata(pending.path(save_dir, stage_dir)) {
-                        Ok(_) => false,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-                        Err(error) => return Err(error),
+                } else if stamp.same_metadata(&dst)
+                    && flat_path_missing(&pending.path(save_dir, stage_dir))?
+                {
+                    match &pending.digest {
+                        Some(digest) => flat_move_digest(&save_dir.join(name), &dst)? == *digest,
+                        None => stamp.same_volume_and_metadata(&dst),
                     }
                 } else {
                     false
                 };
                 if proven {
                     self.published_files.insert(name.clone(), dst);
-                    published_private = true;
+                    published = true;
                 }
             }
         }
-        Ok(published_private)
+        Ok(published)
     }
 
     pub(crate) async fn recover(
@@ -4740,10 +4928,26 @@ impl FlatCompletionPaths {
             return Ok(self);
         }
         let (this, save_dir, stage_dir) = tokio::task::spawn_blocking(move || {
+            let had_direct = !self.publishing.is_empty();
+            let legacy_dirs = (had_direct && self.direct_storage.is_none())
+                .then(|| FlatMoveDirs::read(&stage_dir, &save_dir))
+                .transpose()?;
             if self.reconcile(&save_dir, &stage_dir)? {
                 // The final name must be durable before disarming cleanup
                 // evidence or removing an extra link to the private file.
                 sync_flat_move_dir(&save_dir)?;
+                if had_direct {
+                    sync_flat_move_dir(&stage_dir)?;
+                }
+            }
+            if let Some(dirs) = legacy_dirs
+                && FlatMoveDirs::read(&stage_dir, &save_dir)? != dirs
+            {
+                return Err(flat_publication_waiting());
+            }
+            if had_direct && self.direct_storage.is_some() {
+                self.verify_direct_storage(&save_dir, &stage_dir)?;
+                self.direct_storage = None;
             }
             for pending in self.private_publications.values() {
                 pending.verify_storage(&save_dir, &stage_dir)?;
@@ -4794,13 +4998,23 @@ impl FlatCompletionPaths {
         };
         if let Some(private) = private {
             let (save_dir, stage_dir) = item.flat_dirs()?;
-            if private.source.is_some() {
+            // Windows publishes both staged files and scratch copies with
+            // write-through renames and leaves the duplicate staging to cleanup.
+            if !cfg!(windows) {
                 sync_flat_move_dir(save_dir)?;
+                sync_flat_move_dir(stage_dir)?;
             }
-            sync_flat_move_dir(stage_dir)?;
             private.verify_storage(save_dir, stage_dir)?;
+        } else {
+            let (save_dir, stage_dir) = item.flat_dirs()?;
+            sync_flat_move_dir(save_dir)?;
+            sync_flat_move_dir(stage_dir)?;
+            self.verify_direct_storage(save_dir, stage_dir)?;
         }
         self.publishing.remove(name.as_ref());
+        if self.publishing.is_empty() {
+            self.direct_storage = None;
+        }
         self.private_publications.remove(name.as_ref());
         self.rejected.remove(name.as_ref());
         self.published_files.insert(name.into_owned(), stamp);
@@ -5018,9 +5232,28 @@ impl FlatCompletionPaths {
             return Err(std::io::ErrorKind::NotFound.into());
         }
         let published = destination.is_some();
-        if published {
+        let write_through = cfg!(windows)
+            && matches!(pending.write_through, Some(FlatWriteThrough::Parked))
+            && just_published.is_some()
+            && existing_private.is_none()
+            && flat_path_missing(&src)?;
+        let write_through_copy = cfg!(windows)
+            && matches!(pending.write_through, Some(FlatWriteThrough::Copied))
+            && pending.proof.is_some()
+            && existing_private.is_none();
+        if published && !write_through && !write_through_copy {
             // Publication must reach the destination volume before a copy
             // can be the only remaining file.
+            sync_dir(to)?;
+            #[cfg(windows)]
+            // Preflight the source before any unlink: a destination volume's
+            // flush permission says nothing about access to the source volume.
+            if source_unchanged {
+                sync_dir(from)?;
+            }
+        }
+        #[cfg(windows)]
+        if !published && existing_private.is_some() {
             sync_dir(to)?;
         }
         if let Some(private) = existing_private {
@@ -5062,8 +5295,38 @@ impl FlatCompletionPaths {
             // publication sync above also covers an earlier unlink.
             sync_dir(to)?;
         }
-        if published {
+        #[cfg(windows)]
+        let pending = self
+            .relocation
+            .as_ref()
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        #[cfg(windows)]
+        let retired_source = if published
+            && write_through_copy
+            && source_unchanged
+            && source
+                .as_ref()
+                .is_some_and(|stamp| pending.source.same_owner(stamp))
+        {
+            let tombstone = pending.source_tombstone(from)?;
+            publish_flat_path(&src, &tombstone, false)?;
+            if !FlatFileStamp::read(&tombstone)?
+                .is_some_and(|stamp| pending.source.same_owner(&stamp))
+            {
+                return Err(flat_move_unverified(&pending.name));
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(windows))]
+        let retired_source = false;
+        if published && !write_through && !retired_source {
             if source_unchanged {
+                #[cfg(windows)]
+                if write_through_copy {
+                    sync_dir(from)?;
+                }
                 std::fs::remove_file(&src)?;
             }
             // Replay can see an unlink that has not reached stable storage.
@@ -5144,6 +5407,23 @@ impl FlatCompletionPaths {
         published: bool,
         save: &dyn Fn(&Self) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
+        #[cfg(windows)]
+        if published
+            && let Some(pending) = &self.relocation
+            && matches!(pending.write_through, Some(FlatWriteThrough::Copied))
+        {
+            let tombstone = pending.source_tombstone(from)?;
+            if let Some(stamp) = FlatFileStamp::read(&tombstone)? {
+                if !pending.source.same_owner(&stamp)
+                    || pending.directories.as_ref() != Some(&FlatMoveDirs::read(from, to)?)
+                {
+                    return Err(flat_move_unverified(&pending.name));
+                }
+                // Settled confirms the public unlink. Physical cleanup can
+                // retry without ever deleting an unowned tombstone.
+                remove_flat_publication_scratch(&tombstone)?;
+            }
+        }
         let pending = self
             .relocation
             .take()
@@ -5227,10 +5507,18 @@ impl FlatCompletionPaths {
         let force_copy = false;
         let rename_to_private =
             !force_copy && directories.source.identity.0 == directories.destination.identity.0;
+        #[cfg(windows)]
+        if crate::bt_durability::require_local_ntfs(source_dir).is_err()
+            || crate::bt_durability::require_local_ntfs(dest_dir).is_err()
+        {
+            sync_flat_move_dir(source_dir)?;
+            sync_flat_move_dir(dest_dir)?;
+        }
         let private = FlatPrivatePublication {
             token: *uuid::Uuid::new_v4().as_bytes(),
             source: None,
             ready: None,
+            digest: None,
             storage: None,
         };
         let private_path = private.path(dest_dir, source_dir);
@@ -5252,6 +5540,7 @@ impl FlatCompletionPaths {
             source,
             directories: Some(directories),
             rename_to_private,
+            write_through: None,
             private: Some(private),
             proof: Some(proof),
         });
@@ -5292,7 +5581,7 @@ impl FlatCompletionPaths {
             .ok_or(std::io::ErrorKind::InvalidData)?;
         let needs_ready_stamp = private.ready.is_none();
         if needs_ready_stamp {
-            if flat_path_missing(path)? {
+            let freshly_parked = if flat_path_missing(path)? {
                 if !flat_path_missing(dst)? {
                     return Err(std::io::ErrorKind::AlreadyExists.into());
                 }
@@ -5309,8 +5598,16 @@ impl FlatCompletionPaths {
                 // Atomic no-clobber rename on platforms that support it;
                 // tempfile also supports link/unlink when rename is absent.
                 match publish_flat_path(src, path, false) {
-                    Ok(()) => {}
+                    Ok(()) => true,
                     Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+                        #[cfg(windows)]
+                        if crate::bt_durability::require_local_ntfs(flat_path_parent(src)?).is_err()
+                            || crate::bt_durability::require_local_ntfs(flat_path_parent(dst)?)
+                                .is_err()
+                        {
+                            sync_flat_move_dir(flat_path_parent(src)?)?;
+                            sync_flat_move_dir(flat_path_parent(dst)?)?;
+                        }
                         self.relocation
                             .as_mut()
                             .ok_or(std::io::ErrorKind::InvalidData)?
@@ -5321,7 +5618,9 @@ impl FlatCompletionPaths {
                     }
                     Err(error) => return Err(error),
                 }
-            }
+            } else {
+                false
+            };
             let stamp = FlatFileStamp::read(path)?.ok_or(std::io::ErrorKind::InvalidData)?;
             if destination_remounted || !pending.source.same_file(&stamp) {
                 let proven = if flat_path_missing(src)? {
@@ -5345,11 +5644,20 @@ impl FlatCompletionPaths {
                     return Err(std::io::ErrorKind::InvalidData.into());
                 }
             }
-            if pending.proof.is_some() {
+            #[cfg(windows)]
+            let write_through = crate::bt_durability::require_local_ntfs(flat_path_parent(src)?)
+                .is_ok()
+                && crate::bt_durability::require_local_ntfs(flat_path_parent(path)?).is_ok();
+            #[cfg(not(windows))]
+            let write_through = {
+                let _ = freshly_parked;
+                false
+            };
+            if !(write_through && freshly_parked) && (cfg!(windows) || pending.proof.is_some()) {
                 sync_flat_move_dir(flat_path_parent(path)?)?;
                 sync_flat_move_dir(flat_path_parent(src)?)?;
             }
-            self.arm_relocation(stamp, save)?;
+            self.arm_relocation(stamp, write_through, save)?;
         }
         if !flat_path_missing(path)? && flat_path_missing(dst)? {
             let ready = self
@@ -5395,20 +5703,37 @@ impl FlatCompletionPaths {
         {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
-        self.arm_relocation(stamp, save)?;
-        publish_flat_path(path, dst, false)
+        self.arm_relocation(stamp, false, save)?;
+        publish_flat_path(path, dst, false)?;
+        #[cfg(windows)]
+        if crate::bt_durability::require_local_ntfs(flat_path_parent(src)?).is_ok()
+            && crate::bt_durability::require_local_ntfs(flat_path_parent(dst)?).is_ok()
+        {
+            self.relocation
+                .as_mut()
+                .ok_or(std::io::ErrorKind::InvalidData)?
+                .write_through = Some(FlatWriteThrough::Copied);
+            save(self)?;
+        }
+        Ok(())
     }
 
     fn arm_relocation(
         &mut self,
         stamp: FlatFileStamp,
+        write_through_parked: bool,
         save: &dyn Fn(&Self) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        self.relocation
+        let relocation = self
+            .relocation
             .as_mut()
-            .and_then(|pending| pending.private.as_mut())
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        relocation
+            .private
+            .as_mut()
             .ok_or(std::io::ErrorKind::InvalidData)?
             .ready = Some(stamp);
+        relocation.write_through = write_through_parked.then_some(FlatWriteThrough::Parked);
         save(self)
     }
 
@@ -5511,15 +5836,27 @@ fn flat_path_parent(path: &Path) -> std::io::Result<&Path> {
     path.parent().ok_or(std::io::ErrorKind::InvalidInput.into())
 }
 
-/// tempfile calls MoveFileExW directly, unlike std's Windows path-aware
-/// rename. Canonicalize existing parents so both arguments are extended paths,
-/// including UNC paths, without requiring the destination to exist.
+#[cfg(not(windows))]
 fn publish_flat_path(src: &Path, dst: &Path, replace: bool) -> std::io::Result<()> {
     if replace {
         return std::fs::rename(src, dst);
     }
-    #[cfg(windows)]
-    fn extended_path(path: &Path) -> std::io::Result<PathBuf> {
+    let mut source = tempfile::TempPath::try_from_path(src)?;
+    source.disable_cleanup(true);
+    source
+        .persist_noclobber(dst)
+        .map_err(|failure| failure.error)
+}
+
+/// Use a write-through move, preserving no-clobber and same-volume semantics.
+/// Extended paths keep this usable for Windows paths longer than MAX_PATH.
+#[cfg(windows)]
+pub(crate) fn publish_flat_path(src: &Path, dst: &Path, replace: bool) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    fn extended_path(path: &Path) -> std::io::Result<Vec<u16>> {
         let parent = flat_path_parent(path)?;
         let parent = if parent.as_os_str().is_empty() {
             Path::new(".")
@@ -5528,30 +5865,31 @@ fn publish_flat_path(src: &Path, dst: &Path, replace: bool) -> std::io::Result<(
         };
         Ok(parent
             .canonicalize()?
-            .join(path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?))
+            .join(path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?)
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect())
     }
-    #[cfg(windows)]
     let (src, dst) = (extended_path(src)?, extended_path(dst)?);
-    #[cfg(windows)]
-    let dst = dst.as_path();
-    let mut source = tempfile::TempPath::try_from_path(src)?;
-    source.disable_cleanup(true);
+    let flags = MOVEFILE_WRITE_THROUGH
+        | if replace {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        };
     let mut budget = RETRY_SLEEP_BUDGET;
     loop {
-        match source.persist_noclobber(dst) {
-            Ok(()) => return Ok(()),
-            Err(failure) => {
-                if !cfg!(windows)
-                    || !matches!(failure.error.raw_os_error(), Some(32 | 33))
-                    || budget == 0
-                {
-                    return Err(failure.error);
-                }
-                budget -= 1;
-                source = failure.path;
-                std::thread::sleep(RETRY_DELAY);
-            }
+        // SAFETY: both buffers are NUL-terminated and live across the call.
+        if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) } != 0 {
+            return Ok(());
         }
+        let error = std::io::Error::last_os_error();
+        if !matches!(error.raw_os_error(), Some(32 | 33)) || budget == 0 {
+            return Err(error);
+        }
+        budget -= 1;
+        std::thread::sleep(RETRY_DELAY);
     }
 }
 
@@ -5570,6 +5908,9 @@ fn cleanup_private_publication(
             let restored = stage_dir.join(source);
             if flat_path_missing(&restored)? {
                 publish_flat_path(&path, &restored, false)?;
+                if cfg!(windows) && !flat_path_missing(&restored)? && flat_path_missing(&path)? {
+                    return pending.verify_storage(save_dir, stage_dir);
+                }
             }
             // A link/unlink fallback can leave both names, including on
             // replay. Never remove the private name for a different file.
@@ -5582,13 +5923,21 @@ fn cleanup_private_publication(
                 std::fs::remove_file(&path)?;
             }
         }
-    } else if let Err(error) = std::fs::remove_file(&path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(error);
+    } else {
+        #[cfg(windows)]
+        remove_flat_publication_scratch(&path.with_extension("copying"))?;
+        remove_flat_publication_scratch(&path)?;
     }
     sync_flat_move_dir(pending.parent(save_dir, stage_dir))?;
     pending.verify_storage(save_dir, stage_dir)
+}
+
+fn remove_flat_publication_scratch(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn prepare_private_publication(
@@ -5599,22 +5948,25 @@ fn prepare_private_publication(
     save: &impl Fn(&FlatCompletionPaths) -> std::io::Result<()>,
 ) -> std::io::Result<PathBuf> {
     let (save_dir, stage_dir) = item.flat_dirs()?;
-    let storage = FlatPublicationStorage {
-        save: FlatMoveDir::read(save_dir)?,
-        stage: source
-            .as_ref()
-            .map(|_| FlatMoveDir::read(stage_dir))
-            .transpose()?,
+    let storage = if let Some(storage) = &journal.direct_storage {
+        storage.verify(save_dir, stage_dir, source.is_some())?;
+        storage.clone()
+    } else {
+        FlatPublicationStorage::register(save_dir, stage_dir, source.is_some())?
     };
     let pending = FlatPrivatePublication {
         token: *uuid::Uuid::new_v4().as_bytes(),
         source,
         ready: None,
+        digest: None,
         storage: Some(storage),
     };
     let path = pending.path(save_dir, stage_dir);
     pending.verify_storage(save_dir, stage_dir)?;
     journal.publishing.remove(name);
+    if journal.publishing.is_empty() {
+        journal.direct_storage = None;
+    }
     journal
         .private_publications
         .insert(name.to_owned(), pending);
@@ -5642,11 +5994,16 @@ fn finish_private_publication(
             "staged file length changed during publication",
         ));
     }
-    journal
+    let digest = flat_move_digest(path, &stamp)?;
+    let pending = journal
         .private_publications
         .get_mut(name)
-        .ok_or(std::io::ErrorKind::InvalidData)?
-        .ready = Some(stamp);
+        .ok_or(std::io::ErrorKind::InvalidData)?;
+    // Both Windows private names were installed by a write-through rename.
+    #[cfg(not(windows))]
+    sync_flat_move_dir(flat_path_parent(path)?)?;
+    pending.ready = Some(stamp);
+    pending.digest = Some(digest);
     save(journal)?;
     let (save_dir, stage_dir) = item.flat_dirs()?;
     let pending = journal
@@ -5738,6 +6095,8 @@ fn publish_flat_completion_item(
             Err(error) => error,
         }
     } else {
+        let (save_dir, stage_dir) = item.flat_dirs()?;
+        journal.verify_direct_storage(save_dir, stage_dir)?;
         match publish_flat_path(&item.src, &item.dst, replace) {
             Ok(()) => return Ok(CompletionMoveOutcome::Moved),
             Err(error) => error,
@@ -5751,6 +6110,7 @@ fn publish_flat_completion_item(
         item.src.display()
     );
     copy_flat_completion_item(item, journal, &name, replace, save)?;
+    #[cfg(not(windows))]
     remove_completion_src_residue(&item.src);
     Ok(CompletionMoveOutcome::Moved)
 }
@@ -5765,10 +6125,21 @@ fn copy_flat_completion_item(
     // Copy on the destination volume, with the path recorded before any bytes
     // can be written. Never arm a short or interrupted copy for publication.
     let path = prepare_private_publication(item, journal, name, None, save)?;
+    #[cfg(windows)]
+    {
+        // The UUID already registers both names. Do not arm a scratch name
+        // until the namespace change itself has reached the destination disk.
+        let copying = path.with_extension("copying");
+        copy_flat_private(&item.src, &copying)?;
+        publish_flat_path(&copying, &path, false)?;
+    }
+    #[cfg(not(windows))]
     copy_flat_private(&item.src, &path)?;
     finish_private_publication(item, journal, name, &path, replace, save)?;
-    // The caller may drop the original staged copy as soon as we return.
-    sync_flat_move_dir(flat_path_parent(&item.dst)?)
+    // Unix callers may unlink the original immediately after this returns.
+    #[cfg(not(windows))]
+    sync_flat_move_dir(flat_path_parent(&item.dst)?)?;
+    Ok(())
 }
 
 fn copy_flat_private(src: &Path, path: &Path) -> std::io::Result<()> {
@@ -8811,6 +9182,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                         names,
                                         published_files: HashMap::new(),
                                         publishing: HashMap::new(),
+                                        direct_storage: None,
                                         private_publications: HashMap::new(),
                                         relocation: None,
                                         move_batch: None,
@@ -9222,11 +9594,10 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     .block_on(paths.save(&db_for_move, &tid_for_move))
                                     .map_err(std::io::Error::other)
                             };
-                            if let Some(paths) = &mut flat_journal {
-                                paths.plan_publications(&moves);
-                                if let Err(error) = save_flat(paths) {
-                                    return (0, Some(error.to_string()), None);
-                                }
+                            if let Some(paths) = &mut flat_journal
+                                && let Err(error) = paths.plan_publications(&moves).and_then(|()| save_flat(paths))
+                            {
+                                return (0, Some(error.to_string()), None);
                             }
                             // overwrite 模式:先删规划时点快照到的旧最终文件(仍是
                             // 普通文件才删;已变目录/消失则跳过),给 move 的
@@ -10636,6 +11007,7 @@ mod tests {
                         names: [(std::path::PathBuf::from(name), name.clone())].into(),
                         published_files: [(name.clone(), stamp)].into(),
                         publishing: Default::default(),
+                        direct_storage: None,
                         private_publications: Default::default(),
                         relocation: None,
                         move_batch: None,
@@ -11752,6 +12124,7 @@ mod tests {
             .into(),
             published_files: Default::default(),
             publishing: std::collections::HashMap::new(),
+            direct_storage: None,
             private_publications: Default::default(),
             relocation: None,
             move_batch: None,
@@ -11772,7 +12145,9 @@ mod tests {
             dst: published.clone(),
             expected_len: 13,
         };
-        paths.plan_publications(std::slice::from_ref(&item));
+        paths
+            .plan_publications(std::slice::from_ref(&item))
+            .unwrap();
         assert_eq!(
             super::publish_flat_completion_item(&item, &mut paths, false, false, &|_| Ok(()))
                 .unwrap(),
@@ -11888,12 +12263,13 @@ mod tests {
                 .collect(),
             published_files: HashMap::new(),
             publishing: HashMap::new(),
+            direct_storage: None,
             private_publications: HashMap::new(),
             relocation: None,
             move_batch: None,
             rejected: HashSet::new(),
         };
-        journal.plan_publications(&moves);
+        journal.plan_publications(&moves).unwrap();
         journal.save(&db, task_id).await.unwrap();
         let runtime = tokio::runtime::Handle::current();
         let writer_db = db.clone();
@@ -12047,6 +12423,67 @@ mod tests {
         assert!(!retry.contains_key(&new_stage.join("c.bin")));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_flat_publication_survives_offline_retry_and_device_renumbering() {
+        let root = tempfile::tempdir().unwrap();
+        let save_dir = root.path().join("save");
+        let task_id = "offline-direct-publication";
+        let stage_dir = super::bt_stage_dir(save_dir.to_str().unwrap(), task_id);
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        let item = super::CompletionMove {
+            src: stage_dir.join("file.bin"),
+            dst: save_dir.join("file.bin"),
+            expected_len: 7,
+        };
+        std::fs::write(&item.src, b"payload").unwrap();
+        let mut journal: super::FlatCompletionPaths =
+            serde_json::from_str(r#"{"info_hash":"fixture","names":{}}"#).unwrap();
+        journal
+            .plan_publications(std::slice::from_ref(&item))
+            .unwrap();
+        super::publish_flat_path(&item.src, &item.dst, false).unwrap();
+        // Model a reattached Unix volume with a new device number but the
+        // original on-disk file inode.
+        journal.publishing.get_mut("file.bin").unwrap().identity.0 ^= 1;
+        let storage = journal.direct_storage.as_mut().unwrap();
+        change_flat_identity(&mut storage.save.identity);
+        change_flat_identity(&mut storage.stage.as_mut().unwrap().identity);
+        let db = super::Db::connect("sqlite::memory:").await.unwrap();
+        journal.save(&db, task_id).await.unwrap();
+        let key = super::FlatCompletionPaths::config_key(task_id);
+        let durable = db.get_config(&key).await.unwrap();
+        let detached = root.path().join("unmounted");
+        std::fs::rename(&save_dir, &detached).unwrap();
+        for placeholder in [false, true] {
+            if placeholder {
+                std::fs::create_dir_all(&stage_dir).unwrap();
+                std::fs::write(&item.dst, b"payload").unwrap();
+                super::FlatPublicationStorage::register(&save_dir, &stage_dir, true).unwrap();
+            }
+            assert!(
+                super::recover_flat_completion(&db, task_id, save_dir.to_str().unwrap())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(db.get_config(&key).await.unwrap(), durable);
+        }
+        std::fs::remove_dir_all(&save_dir).unwrap();
+        std::fs::rename(&detached, &save_dir).unwrap();
+        super::recover_flat_completion(&db, task_id, save_dir.to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            super::FlatCompletionPaths::load(&db, task_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .owns_move_source("file.bin", &item.dst)
+        );
+        assert_eq!(std::fs::read(&item.dst).unwrap(), b"payload");
+        assert!(!item.src.exists());
+    }
+
     #[tokio::test]
     async fn flat_publication_waits_for_original_save_storage() {
         let root = tempfile::tempdir().unwrap();
@@ -12085,6 +12522,13 @@ mod tests {
             .get_mut("copied.bin")
             .unwrap()
             .ready = super::FlatFileStamp::read(&scratch).unwrap();
+        for pending in journal.private_publications.values_mut() {
+            let storage = pending.storage.as_mut().unwrap();
+            change_flat_identity(&mut storage.save.identity);
+            if let Some(stage) = &mut storage.stage {
+                change_flat_identity(&mut stage.identity);
+            }
+        }
         let db = super::Db::connect("sqlite::memory:").await.unwrap();
         journal.save(&db, task_id).await.unwrap();
         let key = super::FlatCompletionPaths::config_key(task_id);
@@ -12097,6 +12541,7 @@ mod tests {
                 std::fs::create_dir_all(&stage_dir).unwrap();
                 std::fs::write(&parked, b"foreign staged file").unwrap();
                 std::fs::write(&scratch, b"foreign copy").unwrap();
+                super::FlatPublicationStorage::register(&save_dir, &stage_dir, true).unwrap();
             }
             assert!(
                 super::recover_flat_completion(&db, task_id, save_dir.to_str().unwrap())
@@ -12192,6 +12637,59 @@ mod tests {
         change_flat_identity(&mut directories.destination.identity);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn flat_move_windows_write_through_copy_retires_source_without_volume_flush() {
+        let mut fixture = FlatMoveFixture::new(&["a.bin"]);
+        let from = fixture.from.as_path();
+        let to = fixture.to.as_path();
+        crate::bt_durability::require_local_ntfs(from).unwrap();
+        let src = from.join("a.bin");
+        let dst = to.join("a.bin");
+        let durable = std::cell::RefCell::new(None);
+        assert!(
+            fixture
+                .journal
+                .relocate(
+                    "a.bin",
+                    from,
+                    to,
+                    false,
+                    &|journal| {
+                        let pending = journal.relocation.as_ref().unwrap();
+                        if let Some(super::FlatMoveProof {
+                            phase: super::FlatMovePhase::Settled { published: true },
+                            ..
+                        }) = &pending.proof
+                        {
+                            let tombstone = pending.source_tombstone(from).unwrap();
+                            assert!(!src.exists());
+                            assert_eq!(std::fs::read(&tombstone).unwrap(), b"a.bin");
+                            *durable.borrow_mut() =
+                                Some((serde_json::to_vec(journal).unwrap(), tombstone));
+                            return Err(std::io::Error::other("interrupted after settling"));
+                        }
+                        Ok(())
+                    },
+                    true,
+                )
+                .is_err()
+        );
+        let (durable, tombstone) = durable.into_inner().unwrap();
+        fixture.journal = serde_json::from_slice(&durable).unwrap();
+        assert!(
+            fixture
+                .journal
+                .recover_relocation_with_sync(from, to, &|_| Ok(()), |_| panic!(
+                    "durable source retirement must not require a volume flush"
+                ),)
+                .unwrap()
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), b"a.bin");
+        assert!(!src.exists() && !tombstone.exists());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn resumed_flat_move_syncs_unlinks_before_settlement_even_on_replay() {
         let mut fixture = FlatMoveFixture::new(&["a.bin"]);
@@ -12205,6 +12703,7 @@ mod tests {
             token: *uuid::Uuid::new_v4().as_bytes(),
             source: None,
             ready: None,
+            digest: None,
             storage: None,
         };
         let private = publication.path(to, from);
@@ -12222,6 +12721,7 @@ mod tests {
             source,
             directories: Some(super::FlatMoveDirs::read(from, to).unwrap()),
             rename_to_private: false,
+            write_through: None,
             private: Some(publication),
             proof: Some(super::FlatMoveProof {
                 digest: Some(digest),
@@ -12233,6 +12733,19 @@ mod tests {
         }
         fixture.journal.relocation = Some(pending);
         let durable = serde_json::to_vec(&fixture.journal).unwrap();
+        let denied = fixture.journal.recover_relocation_with_sync(
+            from,
+            to,
+            &|_| panic!("must not settle when durability is unavailable"),
+            |_| Err(std::io::ErrorKind::PermissionDenied.into()),
+        );
+        assert_eq!(
+            denied.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(src.exists() && private.exists() && dst.exists());
+        assert_eq!(serde_json::to_vec(&fixture.journal).unwrap(), durable);
+
         let observed = std::cell::RefCell::new(Vec::new());
         let sync = |dir: &std::path::Path| {
             observed
@@ -12292,10 +12805,12 @@ mod tests {
                 source,
                 directories: Some(super::FlatMoveDirs::read(&fixture.from, &fixture.to).unwrap()),
                 rename_to_private: true,
+                write_through: None,
                 private: Some(super::FlatPrivatePublication {
                     token: *uuid::Uuid::new_v4().as_bytes(),
                     source: None,
                     ready: None,
+                    digest: None,
                     storage: None,
                 }),
                 proof: Some(super::FlatMoveProof {
@@ -12513,6 +13028,7 @@ mod tests {
             source: super::FlatFileStamp::read(&src).unwrap().unwrap(),
             directories: None,
             rename_to_private: false,
+            write_through: None,
             private: None,
             proof: None,
         });
@@ -12541,6 +13057,7 @@ mod tests {
                 token: *uuid::Uuid::new_v4().as_bytes(),
                 source: None,
                 ready: None,
+                digest: None,
                 storage: None,
             };
             let scratch = private.path(&fixture.to, &fixture.from);
@@ -12555,6 +13072,7 @@ mod tests {
                 source: super::FlatFileStamp::read(&src).unwrap().unwrap(),
                 directories: Some(super::FlatMoveDirs::read(&fixture.from, &fixture.to).unwrap()),
                 rename_to_private: false,
+                write_through: None,
                 private: Some(private),
                 proof: None,
             });
@@ -12763,6 +13281,7 @@ mod tests {
             token: *uuid::Uuid::new_v4().as_bytes(),
             source: None,
             ready: None,
+            digest: None,
             storage: None,
         };
         let scratch = copy.path(&fixture.to, &fixture.from);
@@ -12774,6 +13293,7 @@ mod tests {
             source: super::FlatFileStamp::read(&src).unwrap().unwrap(),
             directories: Some(super::FlatMoveDirs::read(&fixture.from, &fixture.to).unwrap()),
             rename_to_private: false,
+            write_through: None,
             private: Some(copy),
             proof: None,
         });
@@ -12894,12 +13414,15 @@ mod tests {
             names: HashMap::new(),
             published_files: HashMap::new(),
             publishing: HashMap::new(),
+            direct_storage: None,
             private_publications: HashMap::new(),
             relocation: None,
             move_batch: None,
             rejected: HashSet::new(),
         };
-        journal.plan_publications(std::slice::from_ref(&direct));
+        journal
+            .plan_publications(std::slice::from_ref(&direct))
+            .unwrap();
         assert_eq!(
             super::publish_flat_completion_item(&direct, &mut journal, false, false, &|_| Ok(()))
                 .unwrap(),
@@ -13738,6 +14261,13 @@ mod tests {
         std::fs::write(zero.join("stub.bin"), b"")
             .unwrap_or_else(|error| panic!("test filesystem operation failed: {error}"));
         assert!(!super::stage_dir_has_real_data(&zero));
+        let parked = zero.join(format!(
+            "{}{}",
+            super::FLAT_PRIVATE_PUBLICATION_PREFIX,
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&parked, b"").unwrap();
+        assert!(super::stage_dir_has_real_data(&zero));
 
         // Top-level non-empty file → data.
         let flat = unique_test_dir("flat");

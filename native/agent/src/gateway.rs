@@ -2645,6 +2645,7 @@ async fn run_socket(
     let mut ui_snapshot_sent = false;
     let mut launch_owner = None;
     let mut legacy_desktop = false;
+    let mut legacy_pages: Option<LegacySnapshotPages> = None;
     let mut ui_acknowledges_bootstrap = false;
     let mut torrent_import = service.daemon.torrent_import_support();
     let mut advertised_torrent_import = false;
@@ -2772,33 +2773,25 @@ async fn run_socket(
                     }
                     continue;
                 }
-                // Track selection UI snapshots for capability refresh, independently of
-                // desktop launch ownership. Modern desktops claim after paging.
-                if ui_client && !ui_snapshot_sent && request.method == method::SYSTEM_SNAPSHOT {
+                // Track selection UI snapshots independently of launch ownership, which
+                // paged desktops acquire only after the last required table page.
+                if ui_client && (!ui_snapshot_sent || legacy_pages.is_some())
+                    && request.method == method::SYSTEM_SNAPSHOT
+                {
                     let response = service.call_with(&session, request).await;
-                    let succeeded = matches!(&response, RpcResponse::Success(_));
                     if send_json(&out, &response).await.is_err() { break; }
-                    if succeeded {
+                    if let RpcResponse::Success(snapshot) = response {
                         ui_snapshot_sent = true;
                         if legacy_desktop {
-                            // Claim under the capability watch lock so a stale snapshot
-                            // leaves the replay queued. Any subsequent close is ordered
-                            // after the legacy writer's replay barrier.
-                            let replay = {
-                                let current = torrent_import.borrow();
-                                if *current == advertised_torrent_import {
-                                    let (owner, replay) = service.local.shell.ui_snapshot_ready();
-                                    launch_owner = Some(owner);
-                                    replay
-                                } else {
-                                    refreshing_capabilities = true;
-                                    None
-                                }
-                            };
-                            if let Some(replay) = replay
-                                && out.send(WriterMessage::LegacyReplay(replay)).await.is_err()
-                            {
-                                break;
+                            let pages = LegacySnapshotPages::from_snapshot(&snapshot.result);
+                            if pages.complete() {
+                                legacy_pages = None;
+                                if finish_legacy_bootstrap(
+                                    &out, &service.local.shell, &torrent_import, advertised_torrent_import,
+                                    &mut launch_owner, &mut refreshing_capabilities,
+                                ).await.is_err() { break; }
+                            } else {
+                                legacy_pages = Some(pages);
                             }
                         }
                     }
@@ -2859,17 +2852,35 @@ async fn run_socket(
                     continue;
                 }
                 if let Some(lanes) = &lanes {
+                    let expected_page = legacy_pages.as_ref()
+                        .and_then(|pages| pages.expected_request(&request));
                     if let Some(rejected) = lanes.submit(request) {
                         if send_json(&out, &rejected).await.is_err() { break; }
                     } else {
                         pending_responses += 1;
+                        if let Some(page) = expected_page
+                            && let Some(pages) = legacy_pages.as_mut()
+                        {
+                            pages.awaiting = Some(page);
+                        }
                     }
                 }
             }
             response = receive_response(&mut responses), if responses.is_some() => {
                 let Some(response) = response else { break; };
+                let finished_paging = !refreshing_capabilities
+                    && legacy_pages.as_mut().is_some_and(|pages| pages.completed_by(&response));
                 if send_json(&out, &response).await.is_err() { break; }
                 pending_responses -= 1;
+                if finished_paging {
+                    legacy_pages = None;
+                    // Queue the final page before publishing the sequenced replay. Any
+                    // refresh racing that handoff must leave the pending launches unclaimed.
+                    if finish_legacy_bootstrap(
+                        &out, &service.local.shell, &torrent_import, advertised_torrent_import,
+                        &mut launch_owner, &mut refreshing_capabilities,
+                    ).await.is_err() { break; }
+                }
             }
             () = wait_changed(&mut key_changes), if key_changes.is_some() => {
                 if !service.session_still_valid(&session.auth).await {
@@ -2903,6 +2914,131 @@ async fn run_socket(
     if let Some(lanes) = lanes {
         lanes.shutdown().await;
     }
+}
+
+// Old desktops do not acknowledge bootstrap. Follow both cursor chains from
+// their own snapshot response, without copying the task rows or changing RPC lane order.
+struct LegacySnapshotPages {
+    tasks: LegacyPageCursor,
+    queue: LegacyPageCursor,
+    awaiting: Option<(
+        fluxdown_protocol::RequestId,
+        fluxdown_protocol::TableSection,
+    )>,
+}
+
+enum LegacyPageCursor {
+    Complete,
+    More(Option<String>),
+}
+
+impl LegacySnapshotPages {
+    fn from_snapshot(result: &serde_json::Value) -> Self {
+        let daemon = &result["body"]["snapshot"]["daemon"];
+        let cursor = |key| {
+            if daemon.get(key).is_some_and(serde_json::Value::is_u64) {
+                LegacyPageCursor::More(None)
+            } else {
+                LegacyPageCursor::Complete
+            }
+        };
+        Self {
+            tasks: cursor("taskTotal"),
+            queue: cursor("queueTotal"),
+            awaiting: None,
+        }
+    }
+
+    fn complete(&self) -> bool {
+        matches!(self.tasks, LegacyPageCursor::Complete)
+            && matches!(self.queue, LegacyPageCursor::Complete)
+    }
+
+    fn expected_request(
+        &self,
+        request: &RpcRequest,
+    ) -> Option<(
+        fluxdown_protocol::RequestId,
+        fluxdown_protocol::TableSection,
+    )> {
+        use fluxdown_protocol::{TablePageParams, TableSection};
+
+        if self.awaiting.is_some() || request.method != method::SYSTEM_TASK_PAGE {
+            return None;
+        }
+        let params: TablePageParams =
+            serde::Deserialize::deserialize(request.params.as_ref()?).ok()?;
+        let cursor = match params.section {
+            TableSection::Tasks => &self.tasks,
+            TableSection::Queue => &self.queue,
+        };
+        matches!(cursor, LegacyPageCursor::More(expected) if *expected == params.cursor)
+            .then(|| (request.id.clone(), params.section))
+    }
+
+    fn completed_by(&mut self, response: &RpcResponse) -> bool {
+        use fluxdown_protocol::TableSection;
+
+        let Some((id, section)) = self.awaiting.as_ref() else {
+            return false;
+        };
+        match response {
+            RpcResponse::Success(success) if &success.id == id => {
+                let observed: Option<TableSection> = success
+                    .result
+                    .get("section")
+                    .and_then(|section| serde::Deserialize::deserialize(section).ok());
+                if observed != Some(*section) {
+                    return false;
+                }
+                let cursor = match section {
+                    TableSection::Tasks => &mut self.tasks,
+                    TableSection::Queue => &mut self.queue,
+                };
+                *cursor = match success
+                    .result
+                    .get("nextCursor")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    Some(next) => LegacyPageCursor::More(Some(next.to_owned())),
+                    None => LegacyPageCursor::Complete,
+                };
+                self.awaiting = None;
+                self.complete()
+            }
+            RpcResponse::Failure(failure) if failure.id.as_ref() == Some(id) => {
+                self.awaiting = None;
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+async fn finish_legacy_bootstrap(
+    out: &tokio::sync::mpsc::Sender<WriterMessage>,
+    shell: &Arc<ShellState>,
+    torrent_import: &tokio::sync::watch::Receiver<bool>,
+    advertised_torrent_import: bool,
+    launch_owner: &mut Option<TaskWindowOwner>,
+    refreshing_capabilities: &mut bool,
+) -> Result<(), ()> {
+    let replay = {
+        let current = torrent_import.borrow();
+        if *current != advertised_torrent_import {
+            *refreshing_capabilities = true;
+            return Ok(());
+        }
+        let (owner, replay) = shell.ui_snapshot_ready();
+        *launch_owner = Some(owner);
+        replay
+    };
+    if let Some(replay) = replay {
+        out.send(WriterMessage::LegacyReplay(replay))
+            .await
+            .map_err(|_| ())?;
+    }
+    Ok(())
 }
 
 async fn start_capability_drain(
@@ -5511,7 +5647,8 @@ mod tests {
         use crate::daemon_client::{DaemonClient, DaemonClientConfig, DaemonClientEvent};
         use fluxdown_protocol::{
             APP_VERSION, CLOSE_REASON_CAPABILITIES_CHANGED, DaemonSnapshot, PROTOCOL_VERSION,
-            RpcErrorData, RpcErrorObject, ServiceHello, TABLE_INLINE_LIMIT, TaskDto, method,
+            QueuePositionDto, RpcErrorData, RpcErrorObject, ServiceHello, TABLE_INLINE_LIMIT,
+            TaskDto, method,
         };
         use serde_json::json;
         use tokio_tungstenite::tungstenite::Message;
@@ -5578,6 +5715,17 @@ mod tests {
                 panic!("UI task page failed");
             };
             page.result["nextCursor"].clone()
+        }
+
+        async fn read_task_pages(socket: &mut TestSocket, mut id: i64) -> i64 {
+            let mut cursor = serde_json::Value::Null;
+            loop {
+                cursor = read_task_page(socket, id, TABLE_INLINE_LIMIT, cursor).await;
+                id += 1;
+                if cursor.is_null() {
+                    return id;
+                }
+            }
         }
 
         async fn capability_close(socket: &mut TestSocket) {
@@ -5729,6 +5877,11 @@ mod tests {
                         .expect("task fixture")
                         })
                         .collect(),
+                    queue_positions: vec![QueuePositionDto {
+                        task_id: "t00000".to_owned(),
+                        position: 1,
+                        order: 1,
+                    }],
                     ..DaemonSnapshot::default()
                 });
             let mut old = connect_rpc(gateway_address, "test-official-bearer")
@@ -5740,6 +5893,45 @@ mod tests {
                     .iter()
                     .any(|item| item == capability)
             );
+            let shell = &harness.service.local.shell;
+            let legacy_ui_left = shell.ui_left_generation();
+            let mut legacy = connect_rpc(gateway_address, "test-official-bearer")
+                .await
+                .expect("legacy desktop able to complete paging");
+            selection_ui_hello(&mut legacy, "fluxdown-desktop", false).await;
+            shell.announce_task_window("completed-legacy-paging".to_owned(), false);
+            let RpcResponse::Success(snapshot) =
+                socket_request(&mut legacy, 2, method::SYSTEM_SNAPSHOT, json!({})).await
+            else {
+                panic!("legacy desktop snapshot failed");
+            };
+            let snapshot_sequence = snapshot.result["sequence"].as_u64().expect("snapshot cursor");
+            let page_id = read_task_pages(&mut legacy, 3).await;
+            assert!(matches!(
+                socket_request(&mut legacy, page_id, method::SYSTEM_TASK_PAGE, json!({"section": "queue"})).await,
+                RpcResponse::Success(_)
+            ));
+            loop {
+                let Some(Ok(Message::Text(text))) = legacy.next().await else {
+                    panic!("a compatible legacy client must receive its replay after the final page");
+                };
+                let notification: fluxdown_protocol::RpcNotification =
+                    serde_json::from_str(&text).expect("legacy launch notification");
+                let frame: fluxdown_protocol::EventFrame = serde_json::from_value(
+                    notification.params.expect("legacy event params"),
+                ).expect("legacy event frame");
+                if frame.sequence > snapshot_sequence
+                    && matches!(frame.event,
+                        fluxdown_protocol::ServiceEvent::Agent(
+                            fluxdown_protocol::AgentEvent::CaptureTasksStarted(ids)
+                        ) if ids == ["completed-legacy-paging"])
+                {
+                    break;
+                }
+            }
+            legacy.close(None).await.expect("close completed legacy desktop");
+            shell.wait_ui_left_after(legacy_ui_left).await;
+
             let local = connect_local().await.expect("embedded hello");
             assert!(
                 !local
@@ -5801,11 +5993,19 @@ mod tests {
 
             let mut busy = connect_rpc(gateway_address, "test-official-bearer")
                 .await
-                .expect("gateway session with a pending mutation");
-            rpc_hello(&mut busy, 1).await;
+                .expect("legacy desktop paging its initial snapshot");
+            selection_ui_hello(&mut busy, "fluxdown-desktop", false).await;
+            let RpcResponse::Success(snapshot) =
+                socket_request(&mut busy, 2, method::SYSTEM_SNAPSHOT, json!({})).await
+            else {
+                panic!("legacy desktop snapshot failed");
+            };
+            assert_eq!(snapshot.result["body"]["snapshot"]["daemon"]["queueTotal"], 1);
+            // The legacy desktop cannot apply launch events until the queue page arrives.
+            let patch_id = read_task_pages(&mut busy, 3).await;
             let lock = harness.service.gateway_patch_lock.lock().await;
             let patch = RpcRequest::new(
-                RequestId::Integer(2),
+                RequestId::Integer(patch_id),
                 method::AGENT_GATEWAY_PATCH,
                 Some(json!({ "corsEnabled": false })),
             );
@@ -5815,7 +6015,7 @@ mod tests {
                 .expect("send gateway patch");
             // A different lane can respond only after the reader accepted the patch.
             assert!(matches!(
-                socket_request(&mut busy, 3, method::AGENT_DIAGNOSTICS_REPAIR, json!({})).await,
+                socket_request(&mut busy, patch_id + 1, method::AGENT_DIAGNOSTICS_REPAIR, json!({})).await,
                 RpcResponse::Failure(_)
             ));
 
@@ -5829,9 +6029,23 @@ mod tests {
                 Some(DaemonClientEvent::Snapshot(_))
             ));
             capability_close(&mut old).await;
+            let RpcResponse::Failure(page) = socket_request(
+                &mut busy,
+                patch_id + 2,
+                method::SYSTEM_TASK_PAGE,
+                json!({"section": "queue"}),
+            )
+            .await
+            else {
+                panic!("unfinished legacy paging must be rejected on refresh");
+            };
+            assert_eq!(
+                page.error.data.and_then(|data| data.reason),
+                Some(fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing)
+            );
             let response = socket_request(
                 &mut busy,
-                4,
+                patch_id + 3,
                 method::DAEMON_TASK_CREATE_FROM_TORRENT,
                 json!({"taskId": "not-submitted"}),
             )
@@ -5856,7 +6070,7 @@ mod tests {
             capability_close(&mut local_mobile).await;
             drop(lock);
             assert!(matches!(
-                socket_response(&mut busy, 2).await,
+                socket_response(&mut busy, patch_id).await,
                 RpcResponse::Success(_)
             ));
             capability_close(&mut busy).await;
@@ -5884,18 +6098,16 @@ mod tests {
                 socket_request(&mut current, 2, method::SYSTEM_SNAPSHOT, json!({})).await,
                 RpcResponse::Success(_)
             ));
-            let mut cursor = serde_json::Value::Null;
-            let mut id = 3;
-            loop {
-                cursor = read_task_page(&mut current, id, TABLE_INLINE_LIMIT, cursor).await;
-                id += 1;
-                if cursor.is_null() {
-                    break;
-                }
-            }
+            let mut id = read_task_pages(&mut current, 3).await;
+            assert!(matches!(
+                socket_request(&mut current, id, method::SYSTEM_TASK_PAGE, json!({"section": "queue"})).await,
+                RpcResponse::Success(_)
+            ));
+            id += 1;
             assert_eq!(
                 acknowledge_bootstrap(&mut current, id).await,
-                json!(["pending-window", "window-after-mobile-snapshot"])
+                json!(["pending-window", "window-after-mobile-snapshot"]),
+                "refresh before the last legacy snapshot page must not spend the launch queue",
             );
             assert_eq!(acknowledge_bootstrap(&mut current, id + 1).await, json!([]));
             let local = connect_local().await.expect("embedded hello");
