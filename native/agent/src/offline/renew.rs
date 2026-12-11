@@ -1,7 +1,7 @@
 //! FluxCloud 文件的签名地址会过期，交付域名也可能故障。本机任务因此失败时，按失败原因换发
 //! 地址（必要时排除故障域名），再用 `daemon.task.renewOffline` 从新地址重新下载。
 //!
-//! 由失败事件驱动；只有 daemon 明确未修改任务且仍被其他操作占用时才会延后重试。
+//! 由失败事件驱动；只重试明确未提交的冲突，以及重连后失败的只读查询。
 //! 每个本机任务在时间窗内的换发次数有上限，避免源头真的不可用时无限循环。
 
 use std::collections::{HashMap, VecDeque};
@@ -164,6 +164,7 @@ enum Indication {
     #[default]
     AwaitingFailure,
     Queued(Failure),
+    LookupFailed(Failure),
     Handled,
 }
 
@@ -171,6 +172,7 @@ pub(super) struct Job {
     pub(super) ended: CancellationToken,
     revision: AtomicI64,
     pub(super) commit_possible: AtomicBool,
+    pub(super) retry_lookup: AtomicBool,
 }
 
 impl Job {
@@ -179,10 +181,11 @@ impl Job {
             ended: CancellationToken::new(),
             revision: AtomicI64::new(revision.unwrap_or(-1)),
             commit_possible: AtomicBool::new(false),
+            retry_lookup: AtomicBool::new(false),
         }
     }
 
-    fn revision(&self) -> Option<i64> {
+    pub(super) fn revision(&self) -> Option<i64> {
         let revision = self.revision.load(Ordering::Relaxed);
         (revision >= 0).then_some(revision)
     }
@@ -200,6 +203,7 @@ struct TaskRenewal {
     running: Option<(Failure, Arc<Job>)>,
     revision: Option<i64>,
     indication: Indication,
+    reconnected: bool,
 }
 
 /// A restart starts a new attempt, even while the previous renewal RPC is
@@ -246,6 +250,19 @@ impl Queue {
         self.tasks.contains_key(id)
     }
 
+    pub(super) fn reconnected(&mut self, id: &str) {
+        let Some((id, task)) = self.tasks.get_key_value(id) else {
+            return;
+        };
+        let id = Arc::clone(id);
+        let task = self.tasks.get_mut(&id).expect("tracked task");
+        task.reconnected = true;
+        if let Indication::LookupFailed(failure) = task.indication {
+            task.indication = Indication::Queued(failure);
+            self.ready.push_back(id);
+        }
+    }
+
     pub(super) fn restarted(&mut self, id: &str) {
         if let Some(task) = self.tasks.get_mut(id) {
             if let Some((_, job)) = &task.running {
@@ -277,8 +294,12 @@ impl Queue {
         };
         if matches!(task.indication, Indication::Handled) {
             task.revision = task.revision.or_else(|| job.revision());
-            if job.ended.is_cancelled() && !job.commit_possible.load(Ordering::Relaxed) {
-                task.indication = Indication::Queued(failure);
+            if !job.commit_possible.load(Ordering::Relaxed) {
+                if job.retry_lookup.load(Ordering::Relaxed) && !task.reconnected {
+                    task.indication = Indication::LookupFailed(failure);
+                } else if job.retry_lookup.load(Ordering::Relaxed) || job.ended.is_cancelled() {
+                    task.indication = Indication::Queued(failure);
+                }
             }
         }
         match task.indication {
@@ -286,7 +307,7 @@ impl Queue {
             Indication::AwaitingFailure => {
                 self.tasks.remove(&id);
             }
-            Indication::Handled => {}
+            Indication::Handled | Indication::LookupFailed(_) => {}
         }
     }
 
@@ -299,6 +320,7 @@ impl Queue {
                 let job = Arc::new(Job::new(task.revision));
                 task.running = Some((failure, Arc::clone(&job)));
                 task.indication = Indication::Handled;
+                task.reconnected = false;
                 return Some((id, failure, job));
             }
         }

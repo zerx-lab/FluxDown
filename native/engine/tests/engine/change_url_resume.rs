@@ -44,10 +44,12 @@ enum Mode {
     RetrySegmentBody,
     RetainedSegmentFailure,
     ChecksumRecovery,
+    ChecksumInterrupted,
     MissingSegments,
     RetryStatus,
     Fresh,
     EmptySegments { preallocated: bool },
+    SinglePrefixWithEmptyPlan,
     PostCheckpoint,
     HlsFallback,
     Offline,
@@ -372,6 +374,7 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
     let post_body = (mode == Mode::PostCheckpoint).then(|| Arc::new(gen_body(SIZE_A, 4)));
     let prefix = post_body.as_ref().unwrap_or(&body_a)[..16].to_vec();
     let empty_segments = matches!(mode, Mode::EmptySegments { .. });
+    let checksum_recovery = matches!(mode, Mode::ChecksumRecovery | Mode::ChecksumInterrupted);
     let mut files = HashMap::new();
     files.insert(original.into(), body_a.clone());
     if let Some(post_body) = post_body {
@@ -485,7 +488,7 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
             file_name: "file.bin".to_string(),
             segments,
             hint_file_size: SIZE_A as i64,
-            checksum: if mode == Mode::ChecksumRecovery {
+            checksum: if checksum_recovery {
                 format!("sha256={:x}", Sha256::digest(body_a.as_slice()))
             } else {
                 String::new()
@@ -666,6 +669,17 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
             .update_task_progress(&task_id, SIZE_A as i64 + 32)
             .await
             .unwrap();
+        // The legacy rows may describe audio, not this unrelated video partial.
+        engine
+            .db
+            .insert_segments(&task_id, &[(0, 0, AUDIO_SIZE as i64 - 1)])
+            .await
+            .unwrap();
+        engine
+            .db
+            .update_segment_progress(&task_id, 0, 32)
+            .await
+            .unwrap();
     } else if completed_single {
         let done = tokio::time::timeout(Duration::from_secs(8), done_rx.recv())
             .await
@@ -722,6 +736,24 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
         engine
             .db
             .update_task_progress(&task_id, SIZE_A as i64)
+            .await
+            .unwrap();
+    }
+    if mode == Mode::SinglePrefixWithEmptyPlan {
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&partial)
+            .await
+            .unwrap();
+        assert!((16..(SIZE_A as u64)).contains(&file.metadata().await.unwrap().len()));
+        file.set_len(SIZE_A as u64).await.unwrap();
+        let middle = SIZE_A as i64 / 2;
+        engine
+            .db
+            .insert_segments(
+                &task_id,
+                &[(0, 0, middle - 1), (1, middle, SIZE_A as i64 - 1)],
+            )
             .await
             .unwrap();
     }
@@ -799,7 +831,7 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
             "test needs a sub-MiB prefix"
         );
     }
-    if mode == Mode::ChecksumRecovery {
+    if checksum_recovery {
         // A corrupted byte within the saved prefix passes size and range
         // checks but must cause the completed partial to be discarded.
         let mut file = tokio::fs::OpenOptions::new()
@@ -809,6 +841,18 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
             .unwrap();
         file.write_all(&[checkpoint[0] ^ 1]).await.unwrap();
         file.sync_data().await.unwrap();
+        if mode == Mode::ChecksumInterrupted {
+            // Fail the metadata phase after the invalid file has been unlinked.
+            let pool = fixture_db(&work_dir).await;
+            sqlx::query(
+                "CREATE TRIGGER interrupt_checksum_discard BEFORE DELETE ON task_segments
+                 BEGIN SELECT RAISE(FAIL, 'interrupted checksum cleanup'); END",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+        }
     } else if mode == Mode::MissingSegments {
         tokio::fs::remove_file(&partial).await.unwrap();
     }
@@ -844,6 +888,12 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
         engine
             .db
             .update_task_progress_monotonic(&task_id, checkpoint.len() as i64 + 32)
+            .await
+            .unwrap();
+    } else if mode == Mode::InterruptedBody {
+        engine
+            .db
+            .update_task_progress_monotonic(&task_id, persisted + 32)
             .await
             .unwrap();
     }
@@ -882,7 +932,7 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
             .unwrap();
     }
     zero_starts.store(0, Ordering::SeqCst);
-    let attempts = if matches!(mode, Mode::Unrecorded | Mode::ChecksumRecovery) {
+    let attempts = if mode == Mode::Unrecorded || checksum_recovery {
         2
     } else {
         1
@@ -920,6 +970,7 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
                     if update.status == 1
                         && update.downloaded_bytes > saved
                         && update.downloaded_bytes < SIZE_A as i64
+                        && update.transfer_bytes.is_some_and(|bytes| bytes > 0)
                     {
                         break update;
                     }
@@ -969,7 +1020,7 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
             .expect("done channel open");
         engine.manager.on_task_done(&done).await;
         let task = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
-        if mode == Mode::ChecksumRecovery && attempt == 0 {
+        if checksum_recovery && attempt == 0 {
             assert_eq!(task.status, 4);
             assert!(
                 task.error_message.contains("checksum"),
@@ -982,10 +1033,20 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
                 "must have resumed the old ranges"
             );
             assert!(!partial.exists());
-            assert!(engine.db.load_segments(&task_id).await.unwrap().is_empty());
+            if mode == Mode::ChecksumInterrupted {
+                assert!(!engine.db.load_segments(&task_id).await.unwrap().is_empty());
+                let pool = fixture_db(&work_dir).await;
+                sqlx::query("DROP TRIGGER interrupt_checksum_discard")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                pool.close().await;
+            } else {
+                assert!(engine.db.load_segments(&task_id).await.unwrap().is_empty());
+            }
             continue;
         }
-        if empty_segments || mode == Mode::ChecksumRecovery {
+        if empty_segments || checksum_recovery {
             assert!(
                 zero_starts.load(Ordering::SeqCst) > 0,
                 "must restart at zero"
@@ -1065,6 +1126,10 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
                 assert_eq!(rows[0].downloaded_bytes, SIZE_A as i64 / 2);
                 assert_eq!(rows[1].downloaded_bytes, 0);
                 assert_eq!(task.downloaded_bytes, SIZE_A as i64 / 2);
+            } else if mode == Mode::InterruptedBody {
+                assert!(before.downloaded_bytes > persisted);
+                assert_eq!(task.downloaded_bytes, persisted);
+                assert_eq!(tokio::fs::read(&partial).await.unwrap(), checkpoint);
             } else if !matches!(mode, Mode::TooShort | Mode::TooLong) {
                 assert_eq!(task.downloaded_bytes, before.downloaded_bytes);
                 assert_eq!(tokio::fs::read(&partial).await.unwrap(), checkpoint);
@@ -1266,6 +1331,32 @@ async fn checksum_rejection_discards_segment_plan_so_retry_can_restart() {
         4,
         true,
         Mode::ChecksumRecovery,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn resume_finishes_an_interrupted_checksum_discard() {
+    run(
+        "checksum-interrupted",
+        "/renew.bin",
+        4,
+        true,
+        Mode::ChecksumInterrupted,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn change_url_preserves_single_stream_prefix_with_an_unwritten_segment_plan() {
+    run(
+        "single-prefix-empty-plan",
+        "/renew.bin",
+        1,
+        true,
+        Mode::SinglePrefixWithEmptyPlan,
     )
     .await;
 }

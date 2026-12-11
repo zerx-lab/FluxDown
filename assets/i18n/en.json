@@ -3453,7 +3453,7 @@
   "webChangeUrlErrProtocolMismatch": "The new link must use the same protocol (HTTP/FTP) as the original",
   "webChangeUrlErrNotFound": "Task not found",
   "webChangeUrlPasteHint": "Paste a fresh link to the same file. If the task is paused, resume it to try the new link.",
-  "webChangeUrlProgressHint": "If FluxDown cannot verify the new source, it keeps the partial file. Use New Download to start from zero, or Re-download on a failed task to discard the partial file and retry its saved link.",
+  "webChangeUrlProgressHint": "If FluxDown cannot verify the new source, it keeps the partial file. To start over with the replacement link, paste it into New Download.",
   "webChangeUrlRestartHint": "To start over with a fresh link, use New Download.",
   "taskErrorUnverifiedSource": "The new download link could not be verified. The existing partial file was kept.",
   "errReasonChangeUrlCredentialOrigin": "This task’s credentials or request settings cannot be sent to a different origin. Use a link with the original scheme, host, and port, or start a new download.",

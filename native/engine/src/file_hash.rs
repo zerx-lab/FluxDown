@@ -165,6 +165,46 @@ pub(crate) enum PersistentFileVersion {
 }
 
 impl PersistentFileVersion {
+    /// A rename can change ctime, but cannot change the file's identity or contents.
+    pub(crate) fn same_after_rename(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Unix {
+                    device,
+                    inode,
+                    len,
+                    modified,
+                    ..
+                },
+                Self::Unix {
+                    device: other_device,
+                    inode: other_inode,
+                    len: other_len,
+                    modified: other_modified,
+                    ..
+                },
+            ) => {
+                (device, inode, len, modified)
+                    == (other_device, other_inode, other_len, other_modified)
+            }
+            (
+                Self::Windows {
+                    identity,
+                    len,
+                    modified,
+                    ..
+                },
+                Self::Windows {
+                    identity: other_identity,
+                    len: other_len,
+                    modified: other_modified,
+                    ..
+                },
+            ) => (identity, len, modified) == (other_identity, other_len, other_modified),
+            _ => false,
+        }
+    }
+
     pub(crate) async fn capture(path: &Path) -> std::io::Result<Option<Self>> {
         let metadata = match tokio::fs::symlink_metadata(path).await {
             Ok(metadata) if metadata.is_file() => metadata,

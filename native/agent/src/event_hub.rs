@@ -31,6 +31,7 @@ struct FailureAnnotations(HashMap<String, FailureAnnotation>);
 
 struct FailureAnnotation {
     url: String,
+    revision: Option<i64>,
     original: String,
     instruction: String,
     seen_in_replacement: bool,
@@ -42,11 +43,16 @@ impl FailureAnnotations {
         task_id: &str,
         status: i32,
         url: &str,
+        revision: Option<i64>,
         message: &mut String,
         replacement: bool,
     ) {
         if let Some(annotation) = self.0.get_mut(task_id) {
-            if status == 4 && url == annotation.url && *message == annotation.original {
+            if status == 4
+                && url == annotation.url
+                && revision == annotation.revision
+                && *message == annotation.original
+            {
                 message.clone_from(&annotation.instruction);
                 annotation.seen_in_replacement = replacement;
             } else {
@@ -60,9 +66,25 @@ impl FailureAnnotations {
             &task.task_id,
             task.status,
             &task.url,
+            task.offline_failure_revision,
             &mut task.error_message,
             replacement,
         );
+    }
+
+    fn changes_offline_failure(&self, event: &AgentEvent) -> bool {
+        match event {
+            AgentEvent::Daemon(DaemonEvent::TaskChanged(task)) => {
+                self.0.contains_key(&task.task_id)
+            }
+            AgentEvent::Daemon(DaemonEvent::TasksChanged(tasks)) => {
+                tasks.iter().any(|task| self.0.contains_key(&task.task_id))
+            }
+            AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::TaskProgress {
+                task_id, ..
+            })) => self.0.contains_key(task_id),
+            _ => false,
+        }
     }
 
     fn replace_tasks(&mut self, tasks: &mut [TaskDto]) {
@@ -105,7 +127,10 @@ impl FailureAnnotations {
                 } else {
                     url.as_str()
                 };
-                self.apply(task_id, *status, url, error_message, false);
+                let revision = daemon
+                    .task(task_id)
+                    .and_then(|task| task.offline_failure_revision);
+                self.apply(task_id, *status, url, revision, error_message, false);
             }
             AgentEvent::Daemon(DaemonEvent::TaskDeleted { task_id }) => {
                 self.0.remove(task_id);
@@ -695,10 +720,34 @@ impl AgentEventHub {
         self.publish(AgentEvent::DaemonSnapshotReplaced(snapshot))
     }
 
+    pub(crate) fn task_failure_matches(
+        &self,
+        task_id: &str,
+        must_exist: bool,
+        predicate: impl FnOnce(&str) -> bool,
+    ) -> Option<bool> {
+        let state = lock_or_recover(&self.state);
+        let daemon = &state.snapshot.daemon;
+        match daemon.task(task_id) {
+            Some(task) => {
+                let message = state
+                    .failure_annotations
+                    .0
+                    .get(task_id)
+                    .map_or(task.error_message.as_str(), |annotation| {
+                        annotation.original.as_str()
+                    });
+                Some(task.status == 4 && predicate(message))
+            }
+            None => (must_exist && daemon.task_total.is_none()).then_some(false),
+        }
+    }
+
     /// Retain the instruction through refreshes only while they show the same failure.
     pub(crate) fn annotate_task_failure(
         &self,
         task_id: &str,
+        revision: Option<i64>,
         matches_failure: impl FnOnce(&str) -> bool,
         message: &str,
     ) {
@@ -706,12 +755,16 @@ impl AgentEventHub {
         let Some(task) = state.snapshot.daemon.task(task_id) else {
             return;
         };
-        if task.status == 4 && matches_failure(&task.error_message) {
+        if task.status == 4
+            && task.offline_failure_revision == revision
+            && matches_failure(&task.error_message)
+        {
             let task = task.clone();
             state.failure_annotations.0.insert(
                 task_id.to_owned(),
                 FailureAnnotation {
                     url: task.url.clone(),
+                    revision,
                     original: task.error_message.clone(),
                     instruction: message.to_owned(),
                     seen_in_replacement: false,
@@ -737,6 +790,15 @@ impl AgentEventHub {
         state: &mut AgentEventState,
         mut event: AgentEvent,
     ) -> Arc<EventFrame> {
+        let offline = self.offline_events.receiver_count() > 0;
+        let original = (offline
+            && (state.failure_annotations.changes_offline_failure(&event)
+                || matches!(
+                    &event,
+                    AgentEvent::DaemonSnapshotReplaced(_)
+                        | AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(_))
+                )))
+        .then(|| event.clone());
         state
             .failure_annotations
             .apply_event(&mut event, &state.snapshot.daemon);
@@ -753,24 +815,17 @@ impl AgentEventHub {
             tray.sequence = *sequence;
             tray.apply(&event, &mut snapshot.daemon);
         }
-        let offline = self.offline_events.receiver_count() > 0;
-        let full_snapshot = offline
-            && matches!(
-                &event,
-                AgentEvent::DaemonSnapshotReplaced(_)
-                    | AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(_))
-            );
-        if full_snapshot {
-            // The renewal observer needs statuses at this exact sequence, not
-            // the paginated header or a newer projection after another failure.
+        let forward_offline = offline && original.is_none();
+        if let Some(original) = original {
+            // Observe authoritative failures at this sequence, including the
+            // complete reconnect snapshot before wire truncation.
             let _ = self.offline_events.send(Arc::new(EventFrame {
                 epoch: state.epoch.clone(),
                 sequence: state.sequence,
                 previous: None,
-                event: ServiceEvent::Agent(event.clone()),
+                event: ServiceEvent::Agent(original),
             }));
         }
-        let forward_offline = offline && !full_snapshot;
         let frame = Arc::new(EventFrame {
             epoch: state.epoch.clone(),
             sequence: state.sequence,
@@ -1228,10 +1283,50 @@ mod tests {
         hub.apply_daemon_event(DaemonEvent::TaskChanged(task.clone()));
         assert_eq!(offline_error(&hub).as_deref(), Some(OFFLINE_ERROR));
 
-        hub.annotate_task_failure("offline", |message| message == OFFLINE_ERROR, UPGRADE);
+        hub.annotate_task_failure(
+            "offline",
+            Some(1),
+            |message| message == OFFLINE_ERROR,
+            UPGRADE,
+        );
         task.error_message = "permission denied".to_owned();
         hub.apply_daemon_event(DaemonEvent::TasksChanged(vec![task]));
         assert_eq!(offline_error(&hub).as_deref(), Some("permission denied"));
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_scopes_offline_upgrade_instruction_to_the_failure_revision()
+    -> Result<(), serde_json::Error> {
+        let (hub, mut task) = annotated_offline_failure()?;
+        let mut offline = hub.subscribe_offline();
+        hub.replace_daemon_snapshot(DaemonSnapshot {
+            tasks: vec![task.clone()],
+            ..DaemonSnapshot::default()
+        });
+        assert_eq!(offline_error(&hub).as_deref(), Some(UPGRADE));
+        let frame = offline
+            .try_recv()
+            .expect("receive unchanged reconnect failure");
+        assert!(matches!(
+            &frame.event,
+            ServiceEvent::Agent(AgentEvent::DaemonSnapshotReplaced(snapshot))
+                if snapshot.tasks[0].error_message == OFFLINE_ERROR
+        ));
+
+        task.offline_failure_revision = Some(2);
+        hub.replace_daemon_snapshot(DaemonSnapshot {
+            tasks: vec![task],
+            ..DaemonSnapshot::default()
+        });
+        assert_eq!(offline_error(&hub).as_deref(), Some(OFFLINE_ERROR));
+        hub.annotate_task_failure(
+            "offline",
+            Some(1),
+            |message| message == OFFLINE_ERROR,
+            UPGRADE,
+        );
+        assert_eq!(offline_error(&hub).as_deref(), Some(OFFLINE_ERROR));
         Ok(())
     }
 
@@ -1249,10 +1344,16 @@ mod tests {
             "downloadedBytes": 0,
             "totalBytes": 100,
             "errorMessage": OFFLINE_ERROR,
+            "offlineFailureRevision": 1,
             "createdAt": "1"
         }))?;
         hub.apply_daemon_event(DaemonEvent::TaskChanged(task.clone()));
-        hub.annotate_task_failure("offline", |message| message == OFFLINE_ERROR, UPGRADE);
+        hub.annotate_task_failure(
+            "offline",
+            Some(1),
+            |message| message == OFFLINE_ERROR,
+            UPGRADE,
+        );
         Ok((hub, task))
     }
 

@@ -214,6 +214,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     source_changed INTEGER NOT NULL DEFAULT 0,
     http_resume_identity TEXT NOT NULL DEFAULT '',
     http_single_resume_bytes BIGINT NOT NULL DEFAULT 0,
+    http_checksum_discard TEXT NOT NULL DEFAULT '',
     offline_delivery TEXT NOT NULL DEFAULT '',
     offline_failure_revision BIGINT NOT NULL DEFAULT 0,
     category_route TEXT NOT NULL DEFAULT '',
@@ -524,6 +525,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     source_changed INTEGER NOT NULL DEFAULT 0,
     http_resume_identity TEXT NOT NULL DEFAULT '',
     http_single_resume_bytes BIGINT NOT NULL DEFAULT 0,
+    http_checksum_discard TEXT NOT NULL DEFAULT '',
     offline_delivery TEXT NOT NULL DEFAULT '',
     offline_failure_revision BIGINT NOT NULL DEFAULT 0,
     category_route TEXT NOT NULL DEFAULT '',
@@ -918,11 +920,13 @@ pub struct Db {
 pub(crate) struct DashRawVideo {
     pub(crate) bytes: i64,
     pub(crate) last_modified: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    source_id: String,
     version: crate::file_hash::PersistentFileVersion,
 }
 
 impl DashRawVideo {
-    fn encode(&self) -> Result<String, DbError> {
+    pub(crate) fn encode(&self) -> Result<String, DbError> {
         let value = serde_json::to_string(self)
             .map_err(|error| DbError::InvalidConfig(error.to_string()))?;
         Ok(format!("{}{value}", Db::DASH_PAIR_VIDEO_PREFIX))
@@ -941,6 +945,28 @@ impl DashRawVideo {
             .await?
             .ok_or_else(|| std::io::Error::other("relocated DASH video missing"))?;
         Ok(self)
+    }
+
+    fn source_id(url: &str) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(url.as_bytes()))
+    }
+
+    pub(crate) fn matches_source(&self, url: &str) -> bool {
+        !self.source_id.is_empty() && self.source_id == Self::source_id(url)
+    }
+
+    pub(crate) async fn renamed(&self, target: &Path) -> Result<Self, DbError> {
+        let version = crate::file_hash::PersistentFileVersion::capture(target)
+            .await?
+            .filter(|version| self.version.same_after_rename(version))
+            .ok_or_else(|| std::io::Error::other("DASH video changed during rename"))?;
+        Ok(Self {
+            bytes: self.bytes,
+            last_modified: self.last_modified.clone(),
+            source_id: self.source_id.clone(),
+            version,
+        })
     }
 }
 
@@ -1977,6 +2003,8 @@ impl Db {
             "BIGINT NOT NULL DEFAULT 0",
         )
         .await?;
+        self.add_column_if_missing("tasks", "http_checksum_discard", "TEXT NOT NULL DEFAULT ''")
+            .await?;
         self.add_column_if_missing("tasks", "offline_delivery", "TEXT NOT NULL DEFAULT ''")
             .await?;
         self.add_column_if_missing(
@@ -2358,14 +2386,54 @@ impl Db {
         Ok(())
     }
 
-    pub(crate) async fn clear_http_single_resume_bytes(
+    pub(crate) async fn http_checksum_discard(
         &self,
         task_id: &str,
+    ) -> Result<Option<crate::file_hash::PersistentFileVersion>, DbError> {
+        let marker: String =
+            sqlx::query_scalar("SELECT http_checksum_discard FROM tasks WHERE id = $1")
+                .bind(task_id)
+                .fetch_one(&self.pool)
+                .await?;
+        if marker.is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_str(&marker)
+            .map(Some)
+            .map_err(|error| DbError::InvalidConfig(error.to_string()))
+    }
+
+    pub(crate) async fn begin_http_checksum_discard(
+        &self,
+        task_id: &str,
+        version: &crate::file_hash::PersistentFileVersion,
     ) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET http_single_resume_bytes = 0 WHERE id = $1")
+        let marker = serde_json::to_string(version)
+            .map_err(|error| DbError::InvalidConfig(error.to_string()))?;
+        sqlx::query("UPDATE tasks SET http_checksum_discard = $1 WHERE id = $2")
+            .bind(marker)
             .bind(task_id)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn finish_http_checksum_discard(&self, task_id: &str) -> Result<(), DbError> {
+        let mut tx = self.begin_write().await?;
+        sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
+            .bind(task_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE tasks SET http_checksum_discard = '', downloaded_bytes = 0,
+                 http_single_resume_bytes = 0, http_resume_identity = '', source_changed = 0,
+                 orig_etag = '', orig_last_modified = '', http_partial_name = '',
+                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0 WHERE id = $1",
+        )
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2696,6 +2764,7 @@ impl Db {
                  error_message = '', completed_at = '', file_hash = '', exists_decision = '',
                  orig_etag = '', orig_last_modified = '', range_verified = 1,
                  source_changed = 0, http_resume_identity = '', http_single_resume_bytes = 0,
+                 http_checksum_discard = '',
                  http_partial_name = '', audio_partial_name = '', audio_output_name = ''
              WHERE id = $1 AND status = 3 AND file_missing IN (1, 2)",
         )
@@ -3326,6 +3395,7 @@ impl Db {
         partial: Option<(&str, &str)>,
         audio: Option<(&str, &str)>,
         audio_partial: Option<(&str, &str)>,
+        raw_video: Option<&DashRawVideo>,
     ) -> Result<(), DbError> {
         let (old_partial, new_partial) = partial.unzip();
         let (old_audio, new_audio) = audio.unzip();
@@ -3350,6 +3420,9 @@ impl Db {
         .await?;
         if let Some((old, new)) = audio {
             Self::rename_registered_artifact(&mut tx, task, Path::new(old), Path::new(new)).await?;
+        }
+        if let Some(video) = raw_video {
+            Self::relocate_dash_video_checkpoint(&mut tx, task, video).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -4267,6 +4340,7 @@ impl Db {
         path: &Path,
         bytes: i64,
         last_modified: &str,
+        source_url: &str,
     ) -> Result<(), DbError> {
         let name = crate::output::file_name(path)?;
         let version = crate::file_hash::PersistentFileVersion::capture(path)
@@ -4278,6 +4352,7 @@ impl Db {
         let video = DashRawVideo {
             bytes,
             last_modified: last_modified.to_owned(),
+            source_id: DashRawVideo::source_id(source_url),
             version,
         };
         self.record_dash_video_output(id, name, &video.encode()?)
@@ -5066,6 +5141,22 @@ impl Db {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Retire an unwritten layout without discarding an independent single-stream prefix.
+    pub(crate) async fn delete_unwritten_segment_plan(
+        &self,
+        task_id: &str,
+    ) -> Result<bool, DbError> {
+        let deleted = sqlx::query(
+            "DELETE FROM task_segments WHERE task_id = $1 AND NOT EXISTS (
+                 SELECT 1 FROM task_segments WHERE task_id = $1 AND downloaded_bytes > 0
+             )",
+        )
+        .bind(task_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(deleted.rows_affected() > 0)
     }
 
     // -----------------------------------------------------------------------
@@ -7024,6 +7115,7 @@ impl Db {
                  cookies = '', referrer = '', extra_headers = '', request_method = '',
                  orig_etag = '', orig_last_modified = '', range_verified = 1, resolver_plugin_id = '',
                  source_changed = 0, http_resume_identity = '', http_single_resume_bytes = 0,
+                 http_checksum_discard = '',
                  resp_name = '', resp_mime = '',
                  http_partial_name = '', audio_partial_name = '', audio_output_name = ''
              WHERE id = $4 AND status = 4 AND error_message <> '' AND offline_failure_revision = $7",

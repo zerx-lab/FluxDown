@@ -130,6 +130,17 @@ impl DownloadManager {
                 self.abandon_task_edit(session).await;
                 return Err(error);
             }
+            if let Err(error) = crate::downloader::recover_http_checksum_discard(
+                &self.db,
+                &id,
+                &current.save_dir,
+                &current.file_name,
+            )
+            .await
+            {
+                self.abandon_task_edit(session).await;
+                return Err(format!("move: {error}"));
+            }
             match self.edit_move_plan(&session.edit).await {
                 Ok(mut plan) => {
                     let db = self.db.clone();

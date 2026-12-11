@@ -4672,6 +4672,53 @@ async fn discard_segment_data(db: &Db, task_id: &str, path: &Path) -> Result<(),
     Ok(())
 }
 
+async fn finish_checksum_discard(
+    db: &Db,
+    task_id: &str,
+    path: &Path,
+    version: &crate::file_hash::PersistentFileVersion,
+) -> Result<(), DownloadError> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) if meta.is_file() => {
+            if crate::file_hash::PersistentFileVersion::capture(path)
+                .await?
+                .as_ref()
+                != Some(version)
+            {
+                return Err(DownloadError::UnverifiedSource);
+            }
+            tokio::fs::remove_file(path).await?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => return Err(DownloadError::UnverifiedSource),
+        Err(error) => return Err(error.into()),
+    }
+    db.finish_http_checksum_discard(task_id).await?;
+    Ok(())
+}
+
+pub(crate) async fn recover_http_checksum_discard(
+    db: &Db,
+    task_id: &str,
+    save_dir: &str,
+    file_name: &str,
+) -> Result<bool, DownloadError> {
+    let Some(version) = db.http_checksum_discard(task_id).await? else {
+        return Ok(false);
+    };
+    let name = sanitize_filename(file_name);
+    let path = Path::new(save_dir).join(format!("{name}{TEMP_EXT}"));
+    match TempFileGuard::acquire(&path, task_id).await {
+        Ok(_lease) => finish_checksum_discard(db, task_id, &path, &version).await?,
+        Err(DownloadError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Missing parent: there is nothing left to unlink.
+            db.finish_http_checksum_discard(task_id).await?;
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(true)
+}
+
 fn range_restart_failed(error: DownloadError) -> DownloadError {
     match error {
         DownloadError::Cancelled => error,
@@ -4751,18 +4798,19 @@ async fn run_download_inner(
         Vec::new()
     };
     let source_changed = p.db.task_source_changed(&p.task_id).await?;
-    let (resume_downloaded, resume_total, resume_identity) = if p.is_resume {
+    let (resume_downloaded, resume_total, resume_identity, single_prefix) = if p.is_resume {
         let task = p.db.load_task_by_id(&p.task_id).await?;
         // Display counters can be updated before the writer syncs.
         let (downloaded, total) = task.as_ref().map_or((0, 0), |task| {
             (task.downloaded_bytes.max(0), task.total_bytes.max(0))
         });
-        let has_durable_bytes = source_changed
-            && if existing_segment_rows.is_empty() {
-                p.db.http_single_resume_bytes(&p.task_id).await? > 0
-            } else {
-                existing_segment_rows.iter().any(|s| s.downloaded_bytes > 0)
-            };
+        let has_segment_data = existing_segment_rows.iter().any(|s| s.downloaded_bytes > 0);
+        let single_prefix = if source_changed && !has_segment_data {
+            p.db.http_single_resume_bytes(&p.task_id).await?
+        } else {
+            0
+        };
+        let has_durable_bytes = source_changed && (single_prefix > 0 || has_segment_data);
         let identity = if has_durable_bytes {
             let identity = p.db.http_resume_identity(&p.task_id).await?;
             if identity.len() != 64 || total <= 0 || !p.spec.is_get_like() {
@@ -4772,9 +4820,9 @@ async fn run_download_inner(
         } else {
             None
         };
-        (downloaded, total, identity)
+        (downloaded, total, identity, single_prefix)
     } else {
-        (0, 0, None)
+        (0, 0, None, 0)
     };
     let verify_replacement = resume_identity.is_some();
     let restart_changed_source = source_changed && !verify_replacement;
@@ -5108,6 +5156,17 @@ async fn run_download_inner(
     // Keep ownership through mode changes, stale-data cleanup, verification and final rename.
     let _temp_file_guard = TempFileGuard::acquire(&temp_path, &p.task_id).await?;
     clean_http_restart_for_task(&save_dir, &p.task_id).await;
+
+    if single_prefix > 0 && !existing_segment_rows.is_empty() {
+        // A cancelled switch to multiple connections may have made a plan
+        // and preallocated the file without writing any of its segments.
+        // Leave the file untouched until the single-stream writer has verified
+        // the replacement response; it will use the synced offset, not file size.
+        if !p.db.delete_unwritten_segment_plan(&p.task_id).await? {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        existing_segment_rows.clear();
+    }
 
     if restart_changed_source {
         // A changed HTML page always starts from zero. For other downloads,
@@ -5810,17 +5869,20 @@ async fn run_download_inner(
             Ok(verified) => verified,
             Err(error @ DownloadError::ChecksumMismatch(_)) => {
                 let cleanup = async {
-                    if version.is_some()
-                        && crate::file_hash::PersistentFileVersion::capture(temp_path).await?
-                            == version
+                    if let Some(version) = version
+                        && crate::file_hash::PersistentFileVersion::capture(temp_path)
+                            .await?
+                            .as_ref()
+                            == Some(&version)
                     {
-                        tokio::fs::remove_file(temp_path).await?;
-                        if range_restart.is_none() {
-                            if actual_use_segments {
-                                p.db.delete_segments(&p.task_id).await?;
-                            } else {
-                                p.db.clear_http_single_resume_bytes(&p.task_id).await?;
-                            }
+                        if range_restart.is_some() {
+                            tokio::fs::remove_file(temp_path).await?;
+                        } else {
+                            // Persist the intent before unlinking. Resume can
+                            // finish the cleanup after either side of the unlink.
+                            p.db.begin_http_checksum_discard(&p.task_id, &version)
+                                .await?;
+                            finish_checksum_discard(&p.db, &p.task_id, temp_path, &version).await?;
                         }
                     }
                     Ok::<(), DownloadError>(())
@@ -7360,6 +7422,9 @@ async fn download_single_once(
         }
         // Replace both cached geometries before the terminal frame is sent.
         downloaded = body_start;
+        if let Some(db) = checkpoint {
+            db.update_task_progress(task_id, body_start).await?;
+        }
     }
     let staged_error = match body_result {
         Ok(()) => None,

@@ -1036,6 +1036,9 @@ impl OfflineService {
                             queue,
                         )
                         .await;
+                        if renew::classify(&task.error_message).is_some() {
+                            queue.reconnected(&task.task_id);
+                        }
                     }
                 }
             }
@@ -1121,13 +1124,10 @@ impl OfflineService {
     }
 
     fn renewable_task(&self, local_id: &str, must_exist: bool) -> Option<bool> {
-        self.events.inspect(|snapshot| {
-            snapshot
-                .daemon
-                .task(local_id)
-                .map(|task| task.status == 4 && renew::classify(&task.error_message).is_some())
-                .or_else(|| (must_exist && snapshot.daemon.task_total.is_none()).then_some(false))
-        })
+        self.events
+            .task_failure_matches(local_id, must_exist, |message| {
+                renew::classify(message).is_some()
+            })
     }
 
     /// 换发地址 → 改任务地址 → 从新地址继续下载。
@@ -1170,20 +1170,24 @@ impl OfflineService {
                 biased;
                 () = cancel.cancelled() => return None,
                 () = failure_ended.cancelled() => return None,
-                result = self.daemon.call_optional(
-                    method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET, json!({ "taskId": local_id }),
+                result = self.read_renewal_fact(
+                    method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET, json!({ "taskId": local_id }), job,
                 ) => result.ok()?,
             };
             if let Some(target) = target {
                 let Some(revision) = target.get("failureRevision").and_then(Value::as_i64) else {
-                    self.renewal_requires_upgrade(local_id);
+                    self.renewal_requires_upgrade(local_id, job);
                     return None;
                 };
-                renew::classify(target.get("errorMessage")?.as_str()?)?;
+                let failure = renew::classify(target.get("errorMessage")?.as_str()?)?;
                 if !job.match_revision(revision) {
                     return None;
                 }
-                Some(Some((target.get("audioOnly")?.as_bool()?, revision)))
+                Some(Some((
+                    target.get("audioOnly")?.as_bool()?,
+                    revision,
+                    failure,
+                )))
             } else {
                 Some(None)
             }
@@ -1205,12 +1209,14 @@ impl OfflineService {
                 Some(issuance @ (_, refresh_at)) if Instant::now() < refresh_at => issuance,
                 _ => {
                     let target = renewal_target().await?;
-                    let (audio_only, revision) = match target {
-                        Some((audio_only, revision)) => (audio_only, Some(revision)),
-                        None if binding.audio_file_idx.is_none() => (false, None),
+                    let (audio_only, revision, failure) = match target {
+                        Some((audio_only, revision, failure)) => {
+                            (audio_only, Some(revision), failure)
+                        }
+                        None if binding.audio_file_idx.is_none() => (false, None, failure),
                         None => {
                             if still_current().await {
-                                self.renewal_requires_upgrade(local_id);
+                                self.renewal_requires_upgrade(local_id, job);
                             }
                             return None;
                         }
@@ -1230,9 +1236,9 @@ impl OfflineService {
                 }
             };
             if binding.audio_file_idx.is_some() {
-                let Some((audio_only, _)) = renewal_target().await? else {
+                let Some((audio_only, _, _)) = renewal_target().await? else {
                     if still_current().await {
-                        self.renewal_requires_upgrade(local_id);
+                        self.renewal_requires_upgrade(local_id, job);
                     }
                     return None;
                 };
@@ -1271,7 +1277,7 @@ impl OfflineService {
                 Ok(RenewalCommit::Stale) => return None,
                 Ok(RenewalCommit::RequiresUpgrade) => {
                     if still_current().await {
-                        self.renewal_requires_upgrade(local_id);
+                        self.renewal_requires_upgrade(local_id, job);
                     }
                     return None;
                 }
@@ -1323,10 +1329,29 @@ impl OfflineService {
         Some(changed)
     }
 
-    fn renewal_requires_upgrade(&self, task_id: &str) {
+    async fn read_renewal_fact(
+        &self,
+        method: &str,
+        params: Value,
+        job: &renew::Job,
+    ) -> Result<Option<Value>, RpcErrorData> {
+        self.daemon
+            .call_optional(method, params)
+            .await
+            .inspect_err(|error| {
+                // A disconnect can lose this reply, but a lookup cannot have
+                // changed the task. Park until a fresh daemon snapshot arrives.
+                if error.code == ApplicationErrorCode::Unavailable && error.retryable {
+                    job.retry_lookup.store(true, Ordering::Relaxed);
+                }
+            })
+    }
+
+    fn renewal_requires_upgrade(&self, task_id: &str, job: &renew::Job) {
         tracing::warn!(task = task_id, "{RENEWAL_REQUIRES_UPGRADE}");
         self.events.annotate_task_failure(
             task_id,
+            job.revision(),
             |message| renew::classify(message).is_some(),
             RENEWAL_REQUIRES_UPGRADE,
         );
@@ -1346,8 +1371,7 @@ impl OfflineService {
         let task_id = &params.task_id;
         let id = json!({ "taskId": task_id });
         let Some(task) = self
-            .daemon
-            .call_optional(method::DAEMON_TASK_GET, id.clone())
+            .read_renewal_fact(method::DAEMON_TASK_GET, id.clone(), job)
             .await?
         else {
             return Ok(RenewalCommit::RequiresUpgrade);
@@ -1366,8 +1390,7 @@ impl OfflineService {
             return Ok(RenewalCommit::RequiresUpgrade);
         }
         let Some(edit) = self
-            .daemon
-            .call_optional(method::DAEMON_TASK_EDIT_INFO, id.clone())
+            .read_renewal_fact(method::DAEMON_TASK_EDIT_INFO, id.clone(), job)
             .await?
         else {
             return Ok(RenewalCommit::RequiresUpgrade);

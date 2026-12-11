@@ -2730,7 +2730,7 @@
   "webChangeUrlErrProtocolMismatch": "新連結必須與原連結通訊協定一致（HTTP/FTP）",
   "webChangeUrlErrNotFound": "任務不存在",
   "webChangeUrlPasteHint": "請貼上同一檔案的新連結。若任務已暫停，請繼續任務以嘗試新連結。",
-  "webChangeUrlProgressHint": "如果 FluxDown 無法驗證新來源，會保留部分檔案。請使用「新增下載」從頭開始，或對失敗任務選擇「重新下載」，刪除部分檔案並重試已儲存的連結。",
+  "webChangeUrlProgressHint": "如果 FluxDown 無法驗證新來源，會保留部分檔案。若要使用替換後的連結從頭開始，請將它貼到「新增下載」。",
   "webChangeUrlRestartHint": "若要使用新連結從頭開始，請使用「新增下載」。",
   "taskErrorUnverifiedSource": "無法驗證新的下載連結。已保留原有的部分下載檔案。",
   "errReasonChangeUrlCredentialOrigin": "此任務的憑證或請求設定不能傳送至其他來源。請使用通訊協定、主機及連接埠皆與原連結相同的網址，或新增下載。",

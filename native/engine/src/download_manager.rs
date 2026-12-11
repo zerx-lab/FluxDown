@@ -911,6 +911,12 @@ fn task_url_protocol(url: &str) -> Option<&'static str> {
     }
 }
 
+fn normalize_task_url_scheme(url: &mut str) {
+    if let Some(end) = url.find("://") {
+        url[..end].make_ascii_lowercase();
+    }
+}
+
 /// webhook 载荷的临时文件名：探测前任务还没有 `file_name` 时，从来源 URL 推断。
 /// http(s)/ftp 取路径末段，磁力取 `dn=`；其余协议（本地哨兵等）给不出可靠名字，
 /// 返回空串。ed2k 在建任务时已从链接解析出文件名，不会走到这里。
@@ -14686,7 +14692,6 @@ impl DownloadManager {
                 return;
             }
         };
-        #[cfg_attr(not(feature = "plugins"), allow(unused_mut))]
         let mut task = match self.db.load_task_by_id(task_id).await {
             Ok(Some(t)) => t,
             Ok(None) => {
@@ -14720,6 +14725,30 @@ impl DownloadManager {
                 return;
             }
         };
+        if !task.checksum.is_empty() {
+            // An interrupted discard can make the in-memory checksum claim
+            // unowned while the database still describes the invalid file.
+            // Reconcile before deciding between a fresh start and a resume.
+            match downloader::recover_http_checksum_discard(
+                &self.db,
+                task_id,
+                &task.save_dir,
+                &task.file_name,
+            )
+            .await
+            {
+                Ok(true) => {
+                    task.downloaded_bytes = 0;
+                    self.checksum_preludes.remove(task_id);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    persist_task_failure(task_id, error.to_string(), &self.db, &self.progress_tx)
+                        .await;
+                    return;
+                }
+            }
+        }
         let html_only = task.html_only;
         // 任务持久化的原始 URL（拦截上下文 `sourceUrl`），早于 resolver 改写。
         let source_url = task.url.clone();
@@ -18636,7 +18665,7 @@ impl DownloadManager {
         }
         if t.file_clear_state.retains_path_only() {
             self.db
-                .rename_task_outputs(task_id, new_name, None, None, None)
+                .rename_task_outputs(task_id, new_name, None, None, None, None)
                 .await
                 .map_err(|error| format!("db: {error}"))?;
         } else {
@@ -18659,15 +18688,18 @@ impl DownloadManager {
     async fn rename_task_files(&self, t: &TaskInfo, new_name: &str) -> Result<(), String> {
         let task_id = &t.task_id;
         async fn rollback_rename(
+            db: &Db,
+            task: &TaskInfo,
+            video: Option<&crate::db::DashRawVideo>,
             paths: &[Option<(&Path, &Path)>; 4],
             moved: &[bool; 4],
             mut primary: String,
         ) -> String {
             for (index, pair) in paths.iter().enumerate().rev() {
-                if moved[index]
-                    && let Some((old, new)) = pair
-                    && let Err(error) = tokio::fs::rename(new, old).await
-                {
+                let Some((old, new)) = pair.filter(|_| moved[index]) else {
+                    continue;
+                };
+                if let Err(error) = tokio::fs::rename(new, old).await {
                     crate::logger::report_error(
                         "download-manager",
                         "roll back task rename",
@@ -18678,6 +18710,21 @@ impl DownloadManager {
                         new.display(),
                         old.display()
                     ));
+                } else if index == 0
+                    && let Some(video) = video
+                {
+                    let rebound = async {
+                        let video = video.renamed(old).await?;
+                        db.record_dash_video_output(
+                            &task.task_id,
+                            &task.file_name,
+                            &video.encode()?,
+                        )
+                        .await
+                    };
+                    if let Err(error) = rebound.await {
+                        primary.push_str(&format!("; restore DASH checkpoint: {error}"));
+                    }
                 }
             }
             primary
@@ -18737,7 +18784,11 @@ impl DownloadManager {
         ];
         let mut present = [false; 4];
         let mut moved = [false; 4];
+        let mut raw_video = None;
         if is_safe_file_name(&t.file_name) {
+            downloader::recover_http_checksum_discard(&self.db, task_id, &t.save_dir, &t.file_name)
+                .await
+                .map_err(|error| format!("rename: {error}"))?;
             // 先校对全部源/目标，任何 sidecar 冲突都不能先迁移主文件。
             for (index, pair) in paths.iter().enumerate() {
                 if let Some((old, new)) = pair {
@@ -18754,14 +18805,30 @@ impl DownloadManager {
                     }
                 }
             }
+            if present[0] && has_audio_sidecar {
+                raw_video = self
+                    .db
+                    .dash_pair_video_checkpoint(task_id)
+                    .await
+                    .map_err(|error| format!("db: {error}"))?
+                    .validated(&old_path)
+                    .await
+                    .map_err(|error| format!("rename: {error}"))?;
+            }
             for (index, pair) in paths.iter().enumerate() {
                 if present[index]
                     && let Some((old, new)) = pair
                 {
                     if let Err(error) = tokio::fs::rename(old, new).await {
-                        return Err(
-                            rollback_rename(&paths, &moved, format!("rename: {error}")).await
-                        );
+                        return Err(rollback_rename(
+                            &self.db,
+                            t,
+                            raw_video.as_ref(),
+                            &paths,
+                            &moved,
+                            format!("rename: {error}"),
+                        )
+                        .await);
                     }
                     moved[index] = true;
                 }
@@ -18777,12 +18844,32 @@ impl DownloadManager {
                 crate::output::file_name(new).ok()?,
             ))
         };
-        if let Err(error) = self
-            .db
-            .rename_task_outputs(task_id, new_name, renamed(1), renamed(2), renamed(3))
-            .await
-        {
-            return Err(rollback_rename(&paths, &moved, format!("db: {error}")).await);
+        let persist = async {
+            let new_video = match &raw_video {
+                Some(video) => Some(video.renamed(&new_path).await?),
+                None => None,
+            };
+            self.db
+                .rename_task_outputs(
+                    task_id,
+                    new_name,
+                    renamed(1),
+                    renamed(2),
+                    renamed(3),
+                    new_video.as_ref(),
+                )
+                .await
+        };
+        if let Err(error) = persist.await {
+            return Err(rollback_rename(
+                &self.db,
+                t,
+                raw_video.as_ref(),
+                &paths,
+                &moved,
+                format!("rename: {error}"),
+            )
+            .await);
         }
         Ok(())
     }
@@ -18838,7 +18925,7 @@ impl DownloadManager {
         if is_bt_url(&t.url) {
             return Err("bt-unsupported".to_string());
         }
-        let decoded_new = if crate::thunder::is_thunder_url(new_url) {
+        let mut decoded_new = if crate::thunder::is_thunder_url(new_url) {
             crate::thunder::decode_thunder_url(new_url)?
         } else {
             new_url.to_string()
@@ -18850,6 +18937,7 @@ impl DownloadManager {
         if old_protocol != new_protocol {
             return Err("protocol-mismatch".to_string());
         }
+        normalize_task_url_scheme(&mut decoded_new);
         let new_audio = match new_audio_url.map(str::trim) {
             None => None,
             Some("") => return Err("invalid-url".to_string()),
@@ -18863,7 +18951,9 @@ impl DownloadManager {
                     .await
                     .map_err(|e| format!("db: {e}"))?
                     .ok_or_else(|| "audio-unsupported".to_string())?;
-                (current != audio).then(|| audio.to_owned())
+                let mut audio = audio.to_owned();
+                normalize_task_url_scheme(&mut audio);
+                (current != audio).then_some(audio)
             }
         };
         if t.url == decoded_new && new_audio.is_none() {
@@ -19126,7 +19216,8 @@ impl DownloadManager {
             && (files.checksum_claim.is_some()
                 || primary_path.file_name().and_then(|name| name.to_str())
                     == Some(owned.http_partial_name.as_str())
-                || (owned.audio_partial_name.is_empty()
+                || (!has_audio
+                    && owned.audio_partial_name.is_empty()
                     && owned.audio_output_name.is_empty()
                     && self
                         .db
@@ -25288,7 +25379,7 @@ mod tests {
             .unwrap();
         let video = dir.join("file.bin");
         std::fs::write(&video, b"video").unwrap();
-        db.record_dash_pair_video_output(id, &video, 5, "")
+        db.record_dash_pair_video_output(id, &video, 5, "", "http://example.com/file.bin")
             .await
             .unwrap();
         db.record_audio_partial(id, "file.audio.m4a.fdownloading")
@@ -28438,7 +28529,7 @@ mod tests {
         )
         .expect("construct manager");
 
-        mgr.change_task_url("u-paused", "http://example.com/new.bin", None)
+        mgr.change_task_url("u-paused", "HtTpS://example.com/New.bin?token=A%2FB", None)
             .await
             .expect("change paused task url");
         let t = db
@@ -28446,8 +28537,11 @@ mod tests {
             .await
             .expect("load")
             .expect("task");
-        assert_eq!(t.url, "http://example.com/new.bin");
+        assert_eq!(t.url, "https://example.com/New.bin?token=A%2FB");
         assert_eq!(t.status, 2, "paused status must be left untouched");
+        let properties = crate::task_edit::snapshot(&db, "u-paused").await.unwrap();
+        assert!(properties.capabilities.request);
+        assert!(properties.capabilities.proxy);
 
         // thunder:// 新地址：落库的是解出的真实地址，且历史错误信息被清空。
         let thunder_url = "thunder://QUFodHRwOi8vZXhhbXBsZS5jb20vZmlsZS56aXBaWg==";
@@ -30056,11 +30150,24 @@ mod tests {
 
     #[tokio::test]
     async fn paused_pair_relocation_preserves_audio_and_rebinds_the_video_checkpoint() {
+        assert_paused_pair_path_edit_preserves_checkpoint(true).await;
+    }
+
+    #[tokio::test]
+    async fn standalone_pair_rename_preserves_audio_and_rebinds_the_video_checkpoint() {
+        assert_paused_pair_path_edit_preserves_checkpoint(false).await;
+    }
+
+    async fn assert_paused_pair_path_edit_preserves_checkpoint(relocate: bool) {
         use crate::task_edit::{EditTask, snapshot};
 
         let dir = unique_filetrack_test_dir("paused_pair_relocation");
         std::fs::create_dir_all(&dir).unwrap();
-        let destination = dir.join("moved");
+        let destination = if relocate {
+            dir.join("moved")
+        } else {
+            dir.clone()
+        };
         let db = Db::connect("sqlite::memory:").await.unwrap();
         let id = "paused-pair";
         insert_task_at_status(&db, id, &dir.to_string_lossy(), "old.mp4", 2).await;
@@ -30071,7 +30178,7 @@ mod tests {
         let audio_name = "old.audio.m4a.fdownloading";
         std::fs::write(&video, b"raw video").unwrap();
         std::fs::write(dir.join(audio_name), b"keep partial").unwrap();
-        db.record_dash_pair_video_output(id, &video, 9, "")
+        db.record_dash_pair_video_output(id, &video, 9, "", "http://example.com/old.mp4")
             .await
             .unwrap();
         db.record_audio_partial(id, audio_name).await.unwrap();
@@ -30083,21 +30190,25 @@ mod tests {
         db.update_task_progress(id, 21).await.unwrap();
 
         let mut manager = sched_manager(&db, 1);
-        let original = snapshot(&db, id).await.unwrap();
-        let step = manager
-            .begin_task_edit(EditTask {
-                task_id: id.into(),
-                expected_revision: original.revision,
-                save_dir: Some(destination.to_string_lossy().into_owned()),
-                file_name: Some("new.mp4".into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let super::task_properties::TaskEditStep::Started(publish) = step else {
-            panic!("paused pair relocation must start immediately");
-        };
-        manager.finish_task_edit(publish.await).await.unwrap();
+        if relocate {
+            let original = snapshot(&db, id).await.unwrap();
+            let step = manager
+                .begin_task_edit(EditTask {
+                    task_id: id.into(),
+                    expected_revision: original.revision,
+                    save_dir: Some(destination.to_string_lossy().into_owned()),
+                    file_name: Some("new.mp4".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let super::task_properties::TaskEditStep::Started(publish) = step else {
+                panic!("paused pair relocation must start immediately");
+            };
+            manager.finish_task_edit(publish.await).await.unwrap();
+        } else {
+            manager.rename_task(id, "new.mp4").await.unwrap();
+        }
 
         let moved_video = destination.join("new.mp4");
         let moved_audio = "new.audio.m4a.fdownloading";
