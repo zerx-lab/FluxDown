@@ -1397,14 +1397,19 @@ impl LinkManager {
             url: &'a str,
             save_dir: &'a str,
             file_name: &'a str,
-            #[serde(skip_serializing_if = "std::ops::Not::not")]
-            name_is_hint: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            file_name_hint: Option<&'a str>,
         }
         let plaintext = serde_json::to_vec(&TaskPayload {
             url,
             save_dir: save_dir.unwrap_or_default(),
-            file_name: file_name.unwrap_or_default(),
-            name_is_hint: name_is_hint && file_name.is_some(),
+            // Older peers ignore fileNameHint and infer a name from an empty fileName.
+            file_name: if name_is_hint {
+                ""
+            } else {
+                file_name.unwrap_or_default()
+            },
+            file_name_hint: if name_is_hint { file_name } else { None },
         })
         .unwrap_or_default();
         let reply = self

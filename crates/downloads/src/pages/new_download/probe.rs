@@ -1022,7 +1022,9 @@ mod tests {
     fn connected_probe_settings_changes_drop_stale_name_evidence() {
         use fluxdown_protocol::{AgentSnapshot, MAIN_QUEUE_ID};
 
-        for global_change in [false, true] {
+        for (global_change, preview_pending) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             with_download_view(|win, app| {
                 let submitted = Rc::new(RefCell::new(None));
                 let mut snapshot = AgentSnapshot {
@@ -1066,6 +1068,11 @@ mod tests {
                         view.ordinary_name_hint(URL, "Report", MAIN_QUEUE_ID, cx),
                         Some("Detected.zip")
                     );
+                    if preview_pending {
+                        view.submit(false, None, window, cx);
+                        assert!(view.preview_gate.is_active());
+                        assert!(submitted.borrow().is_none());
+                    }
                     if global_change {
                         snapshot
                             .daemon
@@ -1076,7 +1083,9 @@ mod tests {
                         snapshot.daemon.queues[0].default_user_agent = "PDF client".to_owned();
                     }
                     view.refresh_probe_settings(&snapshot, window, cx);
-                    view.submit(false, None, window, cx);
+                    if !preview_pending {
+                        view.submit(false, None, window, cx);
+                    }
                 });
                 app.run_until_parked();
                 assert_eq!(submitted.take(), Some(("Report".to_owned(), None)));

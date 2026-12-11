@@ -1703,6 +1703,13 @@ impl NewDownloadView {
             let mut file_name_explicit = item.file_name_explicit;
             let choice = item.capture_name;
             let mut item = item.request;
+            // Preview and the subfolder check can outlive the settings used by the probe.
+            if item.name_hint.is_some()
+                && item.name_hint.as_deref()
+                    != self.ordinary_name_hint(&item.url, &item.file_name, &common.queue_id, cx)
+            {
+                item.name_hint = None;
+            }
             match self
                 .captures
                 .iter()

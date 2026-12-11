@@ -1632,7 +1632,13 @@ impl LinkService {
         if !valid_url(url) {
             return Err(ApiError::BadRequest("invalid url".to_owned()));
         }
-        let file_name = task.file_name.trim();
+        let explicit_name = task.file_name.trim();
+        let (file_name, name_is_hint) = if explicit_name.is_empty() {
+            let hint = task.file_name_hint.as_deref().unwrap_or_default().trim();
+            (hint, !hint.is_empty())
+        } else {
+            (explicit_name, false)
+        };
         if !file_name.is_empty() && !valid_file_name(file_name) {
             return Err(ApiError::BadRequest("invalid fileName".to_owned()));
         }
@@ -1644,7 +1650,7 @@ impl LinkService {
                 url,
                 file_name,
                 resolve_receive_dir(&task.save_dir),
-                task.name_is_hint && !file_name.is_empty(),
+                name_is_hint,
             )
             .await?;
         Ok(request.seal_response(json!({ "taskId": task_id }).to_string().as_bytes()))
