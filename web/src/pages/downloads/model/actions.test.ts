@@ -21,6 +21,7 @@ function view(overrides: Partial<DownloadTaskView> = {}): DownloadTaskView {
     source: 'local',
     state: 'completed',
     fileMissing: false,
+    requestMethod: '',
     ...overrides,
   } as unknown as DownloadTaskView
 }
@@ -142,4 +143,11 @@ test('re-download never replaces a task on a legacy in-place receipt', async () 
 test('browser-only artifacts cannot be redownloaded from the host', () => {
   expect(canRedownload(view({ url: 'blob:https://example.test/id' }))).toBe(false)
   expect(canRedownload(view({ url: 'https://example.test/report.pdf', originUrl: 'data:text/plain,hi' }))).toBe(false)
+})
+
+test('only a bodyless completed download can be recreated while its file is intact', () => {
+  const url = 'https://example.test/report.pdf'
+  expect(canRedownload(view({ url }))).toBe(true)
+  expect(canRedownload(view({ url, requestMethod: 'POST' }))).toBe(false)
+  expect(canRedownload(view({ url, requestMethod: 'POST', fileMissing: true }))).toBe(true)
 })

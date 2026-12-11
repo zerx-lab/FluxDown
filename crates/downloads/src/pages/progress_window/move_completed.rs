@@ -54,6 +54,7 @@ pub(super) struct PendingMove {
     source: MoveSource,
     read: MoveRead,
     location_resolved: bool,
+    file_missing: Option<bool>,
 }
 
 impl PendingMove {
@@ -216,12 +217,16 @@ impl ProgressWindowView {
             source,
             read,
             location_resolved,
+            file_missing,
         } = pending;
         let error = match outcome {
             // An older host may ignore `persisted` and return the old live row.
-            MoveOutcome::Acknowledged(Ok(Some(task)))
+            MoveOutcome::Acknowledged(Ok(Some(mut task)))
                 if read != MoveRead::Superseded && !source.matches_submitted(&task) =>
             {
+                if let Some(missing) = file_missing {
+                    task.file_missing = missing;
+                }
                 self.unconfirmed_move_paths.remove(&task_id);
                 self.apply_event(
                     &ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(*task))),
@@ -335,6 +340,7 @@ async fn move_storage(
             },
             read: MoveRead::NotStarted,
             location_resolved: false,
+            file_missing: None,
         });
         Some(())
     }) else {
@@ -406,8 +412,8 @@ mod tests {
     };
 
     use fluxdown_protocol::{
-        AgentEvent, ApplicationErrorCode, DaemonEvent, ErrorReason, RpcErrorData, ServiceEvent,
-        TaskDto, TaskEditCapabilities, TaskEditSnapshot, WsServerMsg,
+        AgentEvent, ApplicationErrorCode, DaemonEvent, ErrorReason, FileMissingUpdateDto,
+        RpcErrorData, ServiceEvent, TaskDto, TaskEditCapabilities, TaskEditSnapshot, WsServerMsg,
     };
     use fluxdown_ui_i18n::I18nCatalog;
     use gpui::{AppContext as _, Entity, TestAppContext};
