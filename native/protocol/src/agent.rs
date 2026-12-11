@@ -531,6 +531,9 @@ pub struct RemoteTaskDto {
     /// 云端对未指定文件名的任务回 `null`，按空串处理。
     #[serde(default, deserialize_with = "null_as_default")]
     pub file_name: String,
+    /// Optional fallback separate from the legacy explicit `file_name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name_hint: Option<String>,
     #[serde(default)]
     pub status: RemoteTaskStatus,
     pub total_bytes: Option<i64>,
@@ -566,6 +569,9 @@ pub struct RemoteDispatchParams {
     /// 空 / 省略 = 由目标设备按 URL 推断。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_name: Option<String>,
+    /// Omitted or false means an explicitly provided `file_name`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub name_is_hint: bool,
     /// 目标设备上的保存目录；省略 = 目标设备的默认下载目录。必须符合目标设备的路径风格。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_dir: Option<String>,
@@ -1338,6 +1344,9 @@ pub struct LinkDispatchParams {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_name: Option<String>,
+    /// Omitted or false means an explicitly provided `file_name`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub name_is_hint: bool,
     /// 目标设备上的保存目录；省略 = 目标设备默认下载目录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_dir: Option<String>,

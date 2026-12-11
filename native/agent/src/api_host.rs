@@ -676,9 +676,10 @@ impl ApiHost for AgentApiHost {
         url: &str,
         save_dir: Option<&str>,
         file_name: Option<&str>,
+        name_is_hint: bool,
     ) -> Result<String, ApiError> {
         self.link
-            .api_dispatch(fingerprint, url, save_dir, file_name)
+            .api_dispatch(fingerprint, url, save_dir, file_name, name_is_hint)
             .await
     }
 }

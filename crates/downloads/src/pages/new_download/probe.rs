@@ -1019,6 +1019,126 @@ mod tests {
     }
 
     #[test]
+    fn connected_probe_settings_changes_drop_stale_name_evidence() {
+        use fluxdown_protocol::{AgentSnapshot, MAIN_QUEUE_ID};
+
+        for global_change in [false, true] {
+            with_download_view(|win, app| {
+                let submitted = Rc::new(RefCell::new(None));
+                let mut snapshot = AgentSnapshot {
+                    daemon_connected: true,
+                    ..AgentSnapshot::default()
+                };
+                snapshot.daemon.queues.push(
+                    serde_json::from_value(serde_json::json!({
+                        "queueId": MAIN_QUEUE_ID, "name": "Main", "speedLimitKbps": 0,
+                        "maxConcurrent": 0, "defaultSaveDir": "", "position": 0,
+                        "defaultSegments": 0, "defaultUserAgent": "",
+                    }))
+                    .expect("main queue"),
+                );
+                snapshot
+                    .daemon
+                    .config
+                    .values
+                    .insert("global_user_agent".to_owned(), "ZIP client".to_owned());
+                win.update(|view, window, cx| {
+                    view.context.queue_id = MAIN_QUEUE_ID.to_owned();
+                    view.refresh_probe_settings(&snapshot, window, cx);
+                    view.entries = vec![entry(URL)];
+                    view.auth_autofill.target = Some(URL.to_owned());
+                    view.auth_autofill.has_saved_credential = Some(false);
+                    view.save_dir
+                        .update(cx, |input, cx| input.set_value("/downloads", window, cx));
+                    apply_probe(view, "Detected.zip", window, cx);
+                    let submitted = submitted.clone();
+                    view.on_submit = Rc::new(move |submission, _, _| {
+                        let NewDownloadSubmission::Tasks { mut items, .. } = submission else {
+                            panic!("expected a task");
+                        };
+                        let item = items.pop().expect("ordinary task");
+                        *submitted.borrow_mut() = Some((item.file_name, item.name_hint));
+                    });
+                });
+                edit_name(win, "Report");
+                win.update(|view, window, cx| {
+                    assert_eq!(
+                        view.ordinary_name_hint(URL, "Report", MAIN_QUEUE_ID, cx),
+                        Some("Detected.zip")
+                    );
+                    if global_change {
+                        snapshot
+                            .daemon
+                            .config
+                            .values
+                            .insert("global_user_agent".to_owned(), "PDF client".to_owned());
+                    } else {
+                        snapshot.daemon.queues[0].default_user_agent = "PDF client".to_owned();
+                    }
+                    view.refresh_probe_settings(&snapshot, window, cx);
+                    view.submit(false, None, window, cx);
+                });
+                app.run_until_parked();
+                assert_eq!(submitted.take(), Some(("Report".to_owned(), None)));
+            });
+        }
+    }
+
+    #[test]
+    fn remote_capture_dispatch_distinguishes_browser_prefills_from_explicit_names() {
+        use crate::model::devices::{DeviceEntry, DeviceKind};
+
+        const BROWSER: &str = "Browser title.pdf";
+        const EXPLICIT: &str = "Explicit title.pdf";
+        for (explicit_out, chosen_name, manual_rename, expected, hint) in [
+            (false, false, false, BROWSER, true),
+            (true, false, false, BROWSER, false),
+            (false, true, false, EXPLICIT, false),
+            (false, false, true, EXPLICIT, false),
+        ] {
+            with_download_view(|win, _| {
+                let submitted = Rc::new(RefCell::new(None));
+                win.update(|view, window, cx| {
+                    if explicit_out {
+                        view.urls.update(cx, |input, cx| {
+                            input.set_value(format!("{URL}\n  out={BROWSER}"), window, cx);
+                        });
+                    }
+                    view.add_captures(vec![capture(URL, BROWSER, 0)], window, cx);
+                    if chosen_name {
+                        view.choose_capture_name("t".into(), EXPLICIT.into(), window, cx);
+                    }
+                    let submitted = submitted.clone();
+                    view.on_submit = Rc::new(move |submission, _, _| {
+                        let NewDownloadSubmission::Remote(mut batch) = submission else {
+                            panic!("expected a remote submission");
+                        };
+                        let item = batch.items.pop().expect("remote task");
+                        *submitted.borrow_mut() = Some((item.file_name, item.name_is_hint));
+                    });
+                });
+                if manual_rename {
+                    edit_name(win, EXPLICIT);
+                }
+                win.update(|view, window, cx| {
+                    let device = DeviceEntry {
+                        id: "remote".to_owned(),
+                        kind: DeviceKind::Cloud,
+                        link_fingerprint: None,
+                        link_online: None,
+                        label: "Remote".to_owned(),
+                        online: Some(true),
+                        default_save_dir: None,
+                        path_style: None,
+                    };
+                    view.submit_remote(&device, window, cx);
+                });
+                assert_eq!(submitted.take(), Some((Some(expected.to_owned()), hint)));
+            });
+        }
+    }
+
+    #[test]
     fn batch_capture_confirmations_keep_per_entry_name_intent() {
         const SECOND_URL: &str = "https://example.com/second.pdf";
         with_download_view(|win, app| {

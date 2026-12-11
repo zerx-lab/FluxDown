@@ -257,6 +257,8 @@ export interface SendResult {
   cancelled?: true;
   message?: string;
   channel?: SendChannel;
+  /** Confirmed acceptance across a successful batch submission. */
+  acceptedBatchItems?: number;
   /** 桌面端直接建好的任务 ID；交给桌面确认框（尚未建任务）或批量发送时为空。 */
   taskId?: string;
 }

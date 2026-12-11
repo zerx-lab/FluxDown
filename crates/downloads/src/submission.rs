@@ -59,6 +59,8 @@ pub struct RemoteItem {
     pub url: String,
     /// 空 / `None` = 由目标设备按 URL 推断。
     pub file_name: Option<String>,
+    /// The name is a browser prefill, not an explicit override.
+    pub name_is_hint: bool,
 }
 
 /// 交给云端离线下载的一条链接：除链接 / 文件名外，http(s) 来源还可带取源请求上下文
@@ -352,6 +354,7 @@ impl NewDownloadSubmission {
                                 to_device: device_id.clone(),
                                 url: item.url,
                                 file_name: item.file_name,
+                                name_is_hint: item.name_is_hint,
                                 save_dir: save_dir.clone(),
                             }))
                         }
@@ -360,6 +363,7 @@ impl NewDownloadSubmission {
                                 fingerprint: fingerprint.clone(),
                                 url: item.url,
                                 file_name: item.file_name,
+                                name_is_hint: item.name_is_hint,
                                 save_dir: save_dir.clone(),
                             }))
                         }
@@ -1046,6 +1050,7 @@ mod tests {
                 .map(|url| RemoteItem {
                     url: (*url).to_owned(),
                     file_name: None,
+                    name_is_hint: false,
                 })
                 .collect(),
             save_dir: save_dir.map(str::to_owned),
@@ -1103,6 +1108,30 @@ mod tests {
         };
         assert_eq!(params.fingerprint, "fp1");
         assert_eq!(params.save_dir.as_deref(), Some("/mnt/dl"));
+    }
+
+    #[test]
+    fn remote_submission_preserves_name_intent_for_both_routes() {
+        for target in [
+            DispatchTarget::Cloud("dev-b".to_owned()),
+            DispatchTarget::Paired("fp1".to_owned()),
+        ] {
+            let mut submission = remote(target, &["https://a/1", "https://a/2"], None);
+            submission.items[0].file_name = Some("browser.zip".to_owned());
+            submission.items[0].name_is_hint = true;
+            submission.items[1].file_name = Some("explicit.zip".to_owned());
+            let plan = NewDownloadSubmission::Remote(submission).plan();
+            let names = plan.commands.iter().map(|command| match command {
+                DownloadsCommand::RemoteDispatch(params) => {
+                    (params.file_name.as_deref(), params.name_is_hint)
+                }
+                DownloadsCommand::LinkDispatch(params) => {
+                    (params.file_name.as_deref(), params.name_is_hint)
+                }
+                _ => panic!("expected a dispatch command"),
+            });
+            assert!(names.eq([(Some("browser.zip"), true), (Some("explicit.zip"), false)]));
+        }
     }
 
     #[test]

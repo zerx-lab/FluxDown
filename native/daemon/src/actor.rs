@@ -6169,7 +6169,7 @@ mod tests {
                 .all(|r| r.task_id.is_some() && r.error.is_none())
         );
         let stored = engine.db.load_all_tasks().await.expect("load tasks");
-        assert_eq!(stored.len(), 2);
+        assert_eq!(stored.len(), 3);
         let save_dir_of = |url_tail: &str| {
             stored
                 .iter()
@@ -6184,6 +6184,12 @@ mod tests {
             save_dir_of("notes.txt").as_deref(),
             Some(base_text.as_str())
         );
+        let invoice = stored
+            .iter()
+            .find(|task| task.url.contains("response-content-disposition="))
+            .expect("Invoice task");
+        assert_eq!(invoice.file_name, "Invoice.jpg");
+        assert_eq!(invoice.save_dir, images_text);
 
         drop(engine);
         if let Err(error) = tokio::fs::remove_dir_all(dir).await {

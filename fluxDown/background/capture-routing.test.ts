@@ -361,6 +361,25 @@ if (process.env[isolated] !== "1") {
     expect(notices).toEqual([expect.objectContaining({ message: result.message })]);
   });
 
+  test.each([3, 2_002])("a quiet partial receipt reports only the unsent outer tail (%s links)", async (count) => {
+    const chunkSize = count === 3 ? count : 1_000;
+    const receipt = {
+      quiet: true, taskIds: ["known"], accepted: 1, createdCount: 1, creationUnknown: 0,
+      rejected: 1, unknown: 0, unattempted: chunkSize - 2, unsafeToReplay: true,
+    };
+    const failure = { ...rejection, data: receipt };
+    nativeBatchReplies = count === 3 ? [failure] : [{ success: true, data: { quiet: true } }, failure];
+    const urls = Array.from({ length: count }, (_, id) => `https://press.test/quiet/${id}`);
+
+    const result = await downloadManualUrls(urls, undefined, undefined, "local");
+    expect(result.success).toBe(false);
+    expect(result.message).toContain(t("notify.batchSentDetail", { count: count === 3 ? "1" : "1001" }));
+    expect(result.message).toContain(t("notify.batchNotSubmitted", { count: String(chunkSize - 2 + (count === 3 ? 0 : 2)) }));
+    expect(notices).toEqual(count === 3 ? [] : [
+      expect.objectContaining({ message: t("notify.batchNotSubmitted", { count: "2" }) }),
+    ]);
+  });
+
   test("a rejected first batch reports its reason separately from the unsent tail", async () => {
     sync.data.settings = { ...sync.data.settings as object, notifyLocalTask: false };
     nativeBatchReplies = [{ ...rejection, data: { quiet: true } }];
@@ -373,10 +392,11 @@ if (process.env[isolated] !== "1") {
     expect(nativeFrames.filter((frame) => frame.action === "batch_download").map((frame) => frame.items)).toEqual([
       urls.slice(0, 1_000).map((url) => expect.objectContaining({ url })),
     ]);
-    expect(notices).toEqual([expect.objectContaining({ message: result.message })]);
+    expect(notices).toEqual([expect.objectContaining({ message: t("notify.batchNotSubmitted", { count: "1" }) })]);
   });
 
-  test.each([false, true].flatMap((unknown) => [3, 1002].map((count) => [unknown, count] as const)))(
+  // Use tail counts distinct from the other quiet-receipt cases; notifications deduplicate identical text.
+  test.each([false, true].flatMap((unknown) => [5, 1002].map((count) => [unknown, count] as const)))(
     "the browser reports skipped links after a failed native chunk (unknown=%s, links=%s)",
     async (unknown, count) => {
       sync.data.settings = { ...sync.data.settings as object, notifyLocalTask: false };
@@ -396,7 +416,7 @@ if (process.env[isolated] !== "1") {
       expect(result.message).toContain(failure);
       expect(Boolean(result.outcomeUnknown)).toBe(unknown);
       expect(nativeFrames.filter((frame) => frame.action === "batch_download")).toHaveLength(2);
-      expect(notices).toEqual([expect.objectContaining({ message: result.message })]);
+      expect(notices).toEqual([expect.objectContaining({ message: unknown ? result.message : skipped })]);
     },
   );
 
@@ -1028,14 +1048,33 @@ if (process.env[isolated] !== "1") {
     expect(sent).toEqual([]);
   });
 
-  test("a response-only tab match cannot force Always intercept", async () => {
+  test.each(paths)("a cold worker still honors Never intercept when the cross-origin request URL is known (%s)", async (path) => {
+    local.data[profilesKey] = { "press.test": { intercept: "never" }, "cdn.test": { intercept: "always" } };
+    await currentPolicy();
+    await loadServiceWorkerScopes();
+    const page = Promise.withResolvers<string>();
+    coldTabPage = page.promise;
+    const details = { ...request("main_frame", file), initiator: undefined };
+    onBeforeRequest.emit(details);
+    headers(details, attachment);
+
+    const decision = decideDownload(download(file), path);
+    page.resolve(PAGE);
+    await decision;
+    expect(cancelled).toEqual([]);
+    expect(sent).toEqual([]);
+  });
+
+  test.each([false, true])("a response-time tab match cannot force Always intercept (known request=%s)", async (known) => {
     sync.data.settings = { enabled: true, resourceSniffing: false, interceptMode: "smart" };
     local.data[profilesKey] = { "press.test": { intercept: "always" } };
     await currentPolicy();
     await loadServiceWorkerScopes();
-    syncTabPageUrl(seq, PAGE, "document");
     const url = `https://cdn.test/page-${seq}.html`;
-    headers(request("main_frame", url), [
+    const details = { ...request("main_frame", url), initiator: undefined };
+    if (known) onBeforeRequest.emit(details);
+    syncTabPageUrl(seq, PAGE, "document");
+    headers(details, [
       { name: "Content-Disposition", value: "attachment" },
       { name: "Content-Type", value: "text/html" },
     ]);

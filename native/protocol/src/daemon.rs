@@ -3439,6 +3439,9 @@ pub struct LinkTaskRequest {
     pub save_dir: String,
     #[serde(default)]
     pub file_name: String,
+    /// Omitted or false means an explicitly provided `file_name`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub name_is_hint: bool,
 }
 
 /// 数据面链路 HMAC 鉴权凭据（从 `X-FluxLink-*` 请求头提取，非 wire body）。
@@ -3659,6 +3662,9 @@ pub struct LinkDeviceTaskRequest {
     pub save_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_name: Option<String>,
+    /// Omitted or false means an explicitly provided `file_name`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub name_is_hint: bool,
 }
 
 /// 通用 `{"ok":true}` 应答（发现开关 / 解除配对）。与 [`ResultMessage`] 的

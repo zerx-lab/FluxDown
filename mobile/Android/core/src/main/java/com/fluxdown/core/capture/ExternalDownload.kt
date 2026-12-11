@@ -191,6 +191,7 @@ data class SilentCapture(val request: CreateTaskRequest) {
                 CreateTaskRequest(
                     url = download.url,
                     fileName = download.fileName,
+                    nameIsHint = download.fileName.isNotEmpty(),
                     saveDir = saveDir,
                     offeredSaveDir = saveDir.takeIf { !fixedDestination && prefs.bool(AUTO_CATEGORY_PREF, true) },
                     unattended = prefs.bool(SKIP_SELECTION_PREF, false),

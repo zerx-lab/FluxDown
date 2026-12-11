@@ -643,8 +643,9 @@ pub trait ApiHost: Send + Sync {
         url: &str,
         save_dir: Option<&str>,
         file_name: Option<&str>,
+        name_is_hint: bool,
     ) -> Result<String, ApiError> {
-        let _ = (fingerprint, url, save_dir, file_name);
+        let _ = (fingerprint, url, save_dir, file_name, name_is_hint);
         Err(link_unsupported())
     }
 }

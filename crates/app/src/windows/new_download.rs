@@ -227,7 +227,7 @@ pub fn install_captures(cx: &mut App) {
                 );
                 sync_targets(cx);
                 sync_categories(cx, body);
-                refresh_provisional_context(cx, body);
+                refresh_dialog_context(cx, body);
                 sync_duplicate_hint(cx, None);
                 sync_captures(cx, &body.pending_captures);
             }
@@ -236,10 +236,7 @@ pub fn install_captures(cx: &mut App) {
             // agent 先替换 daemon 快照再发布已连接，此时会话快照已带 daemon 数据。
             ServiceEvent::Agent(AgentEvent::DaemonConnectionChanged(connected)) => {
                 if *connected {
-                    let latest = Desktop::global(cx).session.read(cx).latest().cloned();
-                    if let Some(body) = latest.as_deref().and_then(agent_body) {
-                        refresh_provisional_context(cx, body);
-                    }
+                    refresh_latest_dialog_context(cx);
                 }
                 sync_duplicate_hint(cx, None);
             }
@@ -276,9 +273,16 @@ pub fn install_captures(cx: &mut App) {
                 sync_targets(cx);
             }
             ServiceEvent::Agent(AgentEvent::DaemonSnapshotReplaced(_)) => {
+                refresh_latest_dialog_context(cx);
                 sync_duplicate_hint(cx, None);
             }
             ServiceEvent::Agent(AgentEvent::Daemon(event)) => {
+                if matches!(
+                    event,
+                    DaemonEvent::ConfigChanged(_) | DaemonEvent::QueuesChanged(_)
+                ) {
+                    refresh_latest_dialog_context(cx);
+                }
                 sync_duplicate_hint(cx, Some(event));
             }
             _ => {}
@@ -422,28 +426,38 @@ pub(crate) fn sync_targets(cx: &mut App) {
     }
 }
 
-/// 表单按空环境打开后 daemon 已连上：以最新快照补投影保存目录 / 队列 / 线程数 / 代理等
-/// 默认值（只覆盖用户未改动的初值），之后不再跟随。
-fn refresh_provisional_context(cx: &mut App, snapshot: &AgentSnapshot) {
+fn refresh_latest_dialog_context(cx: &mut App) {
+    let latest = Desktop::global(cx).session.read(cx).latest().cloned();
+    if let Some(body) = latest.as_deref().and_then(agent_body) {
+        refresh_dialog_context(cx, body);
+    }
+}
+
+/// Fill all defaults once for a provisional form. After connecting, follow
+/// only the queue and User-Agent settings needed to validate link probes.
+fn refresh_dialog_context(cx: &mut App, snapshot: &AgentSnapshot) {
     if !snapshot.daemon_connected {
         return;
     }
-    let form = {
-        let dispatch = cx.global::<CaptureDispatch>();
-        if !dispatch.provisional {
-            return;
-        }
-        dispatch.form.as_ref().and_then(WeakEntity::upgrade)
-    };
+    let dispatch = cx.global::<CaptureDispatch>();
+    let provisional = dispatch.provisional;
+    let form = dispatch.form.as_ref().and_then(WeakEntity::upgrade);
     let (Some(form), Some(handle)) = (form, WindowRegistry::handle(cx, &WindowKey::NewDownload))
     else {
         return;
     };
-    let context = new_download_context_from_snapshot(snapshot);
+    let context = provisional.then(|| new_download_context_from_snapshot(snapshot));
     match handle.update(cx, |_, window, cx| {
-        form.update(cx, |form, cx| form.refresh_context(context, window, cx));
+        form.update(cx, |form, cx| {
+            if let Some(context) = context {
+                form.refresh_context(context, window, cx);
+            } else {
+                form.refresh_probe_settings(snapshot, window, cx);
+            }
+        });
     }) {
-        Ok(()) => cx.global_mut::<CaptureDispatch>().provisional = false,
+        Ok(()) if provisional => cx.global_mut::<CaptureDispatch>().provisional = false,
+        Ok(()) => {}
         Err(error) => log::debug!("view or window released before lifecycle update: {error:#}"),
     }
 }

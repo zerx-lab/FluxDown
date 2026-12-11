@@ -1419,6 +1419,7 @@ pub(crate) async fn api_link_device_tasks(
             &req.url,
             req.save_dir.as_deref(),
             req.file_name.as_deref(),
+            req.name_is_hint,
         )
         .await
     {

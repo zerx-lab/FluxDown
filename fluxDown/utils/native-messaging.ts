@@ -405,6 +405,7 @@ async function nmhSendBatchDownloadLegacy(
 
   return {
     success: true,
+    acceptedBatchItems: succeeded,
     message:
       failed > 0
         ? `${succeeded}/${results.length} items sent (${failed} failed)`
@@ -464,7 +465,6 @@ export async function nmhSendBatchDownloadRequest(
         message: !receipt && sentChunks > 0 && !result.outcomeUnknown
           ? `partial batch: ${sentChunks}/${chunks.length} chunks sent, then: ${result.message}`
           : result.message,
-        data: quiet ? result.data : undefined,
       };
     }
     sentChunks += 1;

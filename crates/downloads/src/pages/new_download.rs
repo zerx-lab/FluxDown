@@ -109,6 +109,16 @@ pub struct NewDownloadQueue {
     pub default_user_agent: String,
 }
 
+impl From<&QueueDto> for NewDownloadQueue {
+    fn from(queue: &QueueDto) -> Self {
+        Self {
+            id: queue.queue_id.clone(),
+            name: queue.name.clone(),
+            default_user_agent: queue.default_user_agent.clone(),
+        }
+    }
+}
+
 /// 表单打开时的环境快照：默认值与下拉候选，由宿主从 daemon 快照 / 偏好投影。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NewDownloadContext {
@@ -267,14 +277,7 @@ pub(crate) fn build_new_download_context(
         category_save_dir_history,
         queue_id: queue_id.to_owned(),
         segments,
-        queues: queues
-            .iter()
-            .map(|queue| NewDownloadQueue {
-                id: queue.queue_id.clone(),
-                name: queue.name.clone(),
-                default_user_agent: queue.default_user_agent.clone(),
-            })
-            .collect(),
+        queues: queues.iter().map(NewDownloadQueue::from).collect(),
         global_user_agent: config.get("global_user_agent").cloned().unwrap_or_default(),
         manual_proxy_url: manual_proxy_url(config),
         category_route: fluxdown_protocol::CategoryRouteDto::from_categories(&categories),
@@ -1334,8 +1337,6 @@ impl NewDownloadView {
         self.context.queue_id = queue_id;
         self.context.segments = segments;
         self.context.queues = queues;
-        let probe_user_agent_changed = self.context.global_user_agent != global_user_agent;
-        self.context.global_user_agent = global_user_agent;
         self.context.category_route = category_route;
         self.context.category_options = category_options;
         self.context.user_agent_presets = user_agent_presets;
@@ -1370,13 +1371,59 @@ impl NewDownloadView {
             self.category_mode = CategoryMode::Auto;
         }
         self.context.manual_proxy_url = manual_proxy_url;
-        if probe_user_agent_changed {
-            self.probe.invalidate();
-            self.sync_probe(window, cx);
-        } else {
+        if !self.update_probe_user_agent(&global_user_agent, window, cx) {
             self.sync_category(window, cx);
         }
         cx.notify();
+    }
+
+    /// An open form uses current queue defaults when deciding if a link probe
+    /// observed the same request as the one about to be submitted.
+    pub fn refresh_probe_settings(
+        &mut self,
+        snapshot: &AgentSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let queues = &snapshot.daemon.queues;
+        let queues_changed = self.context.queues.len() != queues.len()
+            || self
+                .context
+                .queues
+                .iter()
+                .zip(queues)
+                .any(|(current, queue)| {
+                    current.id != queue.queue_id
+                        || current.name != queue.name
+                        || current.default_user_agent != queue.default_user_agent
+                });
+        if queues_changed {
+            self.context.queues = queues.iter().map(NewDownloadQueue::from).collect();
+        }
+        let user_agent = snapshot
+            .daemon
+            .config
+            .values
+            .get("global_user_agent")
+            .map_or("", String::as_str);
+        if self.update_probe_user_agent(user_agent, window, cx) || queues_changed {
+            cx.notify();
+        }
+    }
+
+    fn update_probe_user_agent(
+        &mut self,
+        user_agent: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.context.global_user_agent == user_agent {
+            return false;
+        }
+        user_agent.clone_into(&mut self.context.global_user_agent);
+        self.probe.invalidate();
+        self.sync_probe(window, cx);
+        true
     }
 
     /// 把一次本机提交的保存目录记入历史（偏好关闭时不记）；目录是用户手动选的且表单当前
@@ -1848,17 +1895,19 @@ impl NewDownloadView {
                 let chosen_name = capture_id
                     .as_ref()
                     .and_then(|id| self.capture_names.get(id));
-                let name = if rename.is_empty() {
-                    chosen_name.map_or(item.file_name.as_str(), SharedString::as_str)
+                let override_name = if rename.is_empty() {
+                    chosen_name.map_or("", SharedString::as_str)
                 } else {
                     &rename
                 };
+                let (name, explicit) = item.effective_name(override_name);
                 if let Some(id) = capture_id {
                     captures.push(id);
                 }
                 RemoteItem {
                     url: item.url.clone(),
                     file_name: (!name.is_empty()).then(|| name.to_owned()),
+                    name_is_hint: !name.is_empty() && !explicit,
                 }
             })
             .collect();

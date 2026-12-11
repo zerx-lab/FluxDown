@@ -134,6 +134,7 @@ async function sendBatch(
   channel: DispatchTarget | undefined,
   pageHost: string | undefined,
   remaining = 0,
+  acceptedBefore = 0,
 ): Promise<SendResult> {
   // 相同视频轨 + 音频轨只允许创建一个任务；不同清晰度/编码的 URL 保留。
   const seen = new Set<string>();
@@ -163,12 +164,15 @@ async function sendBatch(
     if (sent > 0 && (await shouldNotifyChannel("local"))) {
       notify(t("notify.downloadSent"), t("notify.batchSentDetail", { count: String(sent) }));
     }
-    if (sent === 0 && remaining > 0) {
-      const message = t("notify.batchNotSubmitted", { count: String(remaining) });
-      notify(t("notify.sendFailed"), message);
+    if (sent === 0) {
+      const message = [
+        acceptedBefore ? t("notify.batchSentDetail", { count: String(acceptedBefore) }) : undefined,
+        remaining ? t("notify.batchNotSubmitted", { count: String(remaining) }) : undefined,
+      ].filter(Boolean).join(" ") || undefined;
+      if (message) notify(t("notify.sendFailed"), message);
       return { success: false, message, channel: "local" };
     }
-    return { success: sent > 0, channel: "local" };
+    return { success: true, acceptedBatchItems: sent, channel: "local" };
   }
 
   // 预热 NMH：App 冷启动与下方逐项 cookie 收集（各 500ms 上限）并行
@@ -221,11 +225,12 @@ async function sendBatch(
   );
 
   const response = await sendBatchDownloadRequest(batchItems, channel);
-  const skipped = (response.skippedBatchItems ?? response.captureReceipt?.unattempted ?? 0)
-    + (response.success ? 0 : remaining);
-  const accepted = response.acceptedBatchItems ?? response.captureReceipt?.accepted ?? 0;
+  const receiptSkipped = response.captureReceipt?.unattempted ?? 0;
+  const skipped = (response.skippedBatchItems ?? receiptSkipped) + (response.success ? 0 : remaining);
+  const accepted = response.acceptedBatchItems ?? response.captureReceipt?.accepted ?? (response.success ? items.length : 0);
+  const totalAccepted = acceptedBefore + accepted;
   const details = [
-    accepted ? t("notify.batchSentDetail", { count: String(accepted) }) : undefined,
+    totalAccepted ? t("notify.batchSentDetail", { count: String(totalAccepted) }) : undefined,
     skipped ? t("notify.batchNotSubmitted", { count: String(skipped) }) : undefined,
   ].filter(Boolean).join(" ");
   if (response.outcomeUnknown) {
@@ -233,14 +238,15 @@ async function sendBatch(
       success: false, outcomeUnknown: true, message: notifyCaptureOutcomeUnknown(details || undefined), channel: response.channel,
     };
   }
-  const notifyOk = !hasQuietCaptureReceipt(response.data) && await shouldNotifyChannel(response.channel);
+  const quietReceipt = hasQuietCaptureReceipt(response.data);
+  const notifyOk = !quietReceipt && await shouldNotifyChannel(response.channel);
   if (response.success) {
     await incrementStat("sent");
     maybeArmTaskPollForChannel(response.channel);
     if (notifyOk) {
-      notify(t("notify.downloadSent"), t("notify.batchSentDetail", { count: String(items.length) }));
+      notify(t("notify.downloadSent"), t("notify.batchSentDetail", { count: String(accepted) }));
     }
-    return { success: true, channel: response.channel };
+    return { success: true, acceptedBatchItems: accepted, channel: response.channel };
   }
   await incrementStat("failed");
   if (details) {
@@ -248,7 +254,14 @@ async function sendBatch(
       ? t("notify.batchSubmitFailed", { message: response.message })
       : t("notify.sendFailed");
     const message = `${details} ${reason}`;
-    if (skipped || notifyOk) notify(t("notify.sendFailed"), message);
+    if (quietReceipt) {
+      const skippedOutsideReceipt = skipped - receiptSkipped;
+      if (skippedOutsideReceipt > 0) {
+        notify(t("notify.sendFailed"), t("notify.batchNotSubmitted", { count: String(skippedOutsideReceipt) }));
+      }
+    } else if (skipped || notifyOk) {
+      notify(t("notify.sendFailed"), message);
+    }
     return { success: false, message, channel: response.channel };
   }
   if (notifyOk) notify(t("notify.sendFailed"), describeSendError(response.message));
@@ -322,6 +335,7 @@ async function sendUrlChunk(
   tabId: number | undefined,
   channel: DispatchTarget | undefined,
   remaining = 0,
+  acceptedBefore = 0,
 ): Promise<SendResult> {
   const pageUrl = tabId !== undefined && tabId >= 0 ? getTabPageUrl(tabId) : "";
   const effectiveReferrer = referrer || pageUrl || undefined;
@@ -337,7 +351,10 @@ async function sendUrlChunk(
       channel,
       pageHost,
     });
-    return { success: result.success, outcomeUnknown: result.outcomeUnknown, message: result.message, channel: result.channel };
+    const message = !result.success && acceptedBefore
+      ? [t("notify.batchSentDetail", { count: String(acceptedBefore) }), result.message].filter(Boolean).join(" ")
+      : result.message;
+    return { success: result.success, outcomeUnknown: result.outcomeUnknown, message, channel: result.channel };
   }
 
   return sendBatch(
@@ -346,6 +363,7 @@ async function sendUrlChunk(
     channel,
     pageHost,
     remaining,
+    acceptedBefore,
   );
 }
 

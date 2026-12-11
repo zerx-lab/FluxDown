@@ -334,6 +334,7 @@ async function remoteSendBatchPreservingAudio(
   }
   return {
     success: true,
+    acceptedBatchItems: succeeded,
     message: failed > 0
       ? `${succeeded}/${total} items sent (${failed} failed)`
       : `${succeeded} items sent`,

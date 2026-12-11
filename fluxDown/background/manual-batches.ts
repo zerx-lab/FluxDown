@@ -12,7 +12,14 @@ interface BatchDispatch {
   chooseTarget(channel?: SendChannel): Promise<Target | null>;
   sendCandidate(tabId: number, candidateId: string, variantId: string | undefined, target: Target): Promise<SendResult>;
   sendResources(tabId: number, resourceIds: string[], target: Target): Promise<SendResult>;
-  sendUrlChunk(urls: string[], referrer: string | undefined, tabId: number | undefined, target: Target, remaining?: number): Promise<SendResult>;
+  sendUrlChunk(
+    urls: string[],
+    referrer: string | undefined,
+    tabId: number | undefined,
+    target: Target,
+    remaining?: number,
+    acceptedBefore?: number,
+  ): Promise<SendResult>;
 }
 
 export function createManualBatches({ chooseTarget, sendCandidate, sendResources, sendUrlChunk }: BatchDispatch) {
@@ -47,12 +54,14 @@ export function createManualBatches({ chooseTarget, sendCandidate, sendResources
 
       if (unique.length <= BATCH_LIMIT) return sendUrlChunk(unique, referrer, tabId, target);
       let result: SendResult = { success: true };
+      let accepted = 0;
       for (let i = 0; i < unique.length; i += BATCH_LIMIT) {
         const end = Math.min(i + BATCH_LIMIT, unique.length);
-        result = await sendUrlChunk(unique.slice(i, end), referrer, tabId, target, unique.length - end);
+        result = await sendUrlChunk(unique.slice(i, end), referrer, tabId, target, unique.length - end, accepted);
         if (!result.success) return result;
+        accepted += result.acceptedBatchItems ?? end - i;
       }
-      return result;
+      return { ...result, acceptedBatchItems: accepted };
     },
   };
 }

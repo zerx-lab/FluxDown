@@ -99,6 +99,7 @@ class ExternalDownloadTest {
         val planned = SilentCapture.plan(explicit, state(prefs))!!.request
         assertEquals(dir, planned.saveDir)
         assertEquals("file.zip", planned.fileName)
+        assertTrue(planned.nameIsHint)
         assertFalse(planned.startPaused)
         assertNull(planned.offeredSaveDir)
         val noDir = SilentCapture.plan(ExternalIntake.fromView("$link&autoStart=1")!!, state(prefs))!!.request
@@ -170,6 +171,16 @@ class ExternalDownloadTest {
     @Test fun silentPlanRequiresPreference() {
         assertNull(SilentCapture.plan(video, state(emptyMap())))
         assertNull(SilentCapture.plan(video, state(mapOf(SilentCapture.SILENT_PREF to false))))
+    }
+
+    @Test fun silentPlanUsesBrowserFilenameAsProvisional() {
+        val state = state(mapOf(SilentCapture.SILENT_PREF to true))
+        val capture = ExternalIntake.fromView("https://example.com/file", fileName = "browser.zip")!!
+        val request = SilentCapture.plan(capture, state)!!.request
+        assertEquals("browser.zip", request.fileName)
+        assertTrue(request.nameIsHint)
+        val withoutName = ExternalIntake.fromView(capture.url)!!
+        assertFalse(SilentCapture.plan(withoutName, state)!!.request.nameIsHint)
     }
 
     @Test fun silentPlanSaveDirPrecedence() {

@@ -35,6 +35,7 @@ interface RequestSource {
   pageUrl?: string;
   tabPage?: string;
   policyOrigin?: string;
+  policyFromResponse?: true;
   pendingPolicy?: Promise<void>;
   /** An independently observed origin may contradict a match without authorizing it. */
   observedOrigin?: string;
@@ -192,9 +193,9 @@ export class BrowserDownloadSourceCapture {
       this.policyResponses.get(event.requestId);
     let request = candidate?.tabId === event.tabId && candidate.currentUrl === url ? candidate : undefined;
     if (request?.consumed) return;
-    if (policyAttachment && !request?.initialUrl && !request?.policyOrigin && !request?.pendingPolicy && responsePage) {
-      // A restarted worker can receive headers without the first hop. The response's
-      // tab can establish a possible exclusion, never a first URL or a source page.
+    if (policyAttachment && !request?.policyOrigin && !request?.pendingPolicy && responsePage) {
+      // Even if the first URL is known, the source site's policy may be missing.
+      // A response-time tab lookup can establish a possible exclusion, never provenance or approval.
       const page = responsePage();
       const origin = typeof page === "string" ? httpUrl(page)?.origin : undefined;
       if (origin || page instanceof Promise) {
@@ -202,6 +203,7 @@ export class BrowserDownloadSourceCapture {
           requestId: event.requestId, tabId: event.tabId, at, currentUrl: url, redirected: false,
         };
         request = fallback;
+        fallback.policyFromResponse = true;
         fallback.policyOrigin = origin;
         if (page instanceof Promise) {
           this.pendingPolicyLookups++;
@@ -247,7 +249,7 @@ export class BrowserDownloadSourceCapture {
     return this.take(request);
   }
 
-  /** Only the cold, response-only path needs to wait for a browser tab lookup. */
+  /** Wait for response-time tab lookups before deciding whether to intercept. */
   pendingDownloadPolicy(finalUrl: string): Promise<unknown> | undefined {
     if (this.pendingPolicyLookups === 0) return undefined;
     const url = httpUrl(finalUrl)?.href;
@@ -262,7 +264,7 @@ export class BrowserDownloadSourceCapture {
   peekDownloadPolicy(originalUrl: string | undefined, finalUrl: string, startTime: string): { origin: string; exact: boolean } | undefined {
     const match = this.matchPolicyDownload(originalUrl, finalUrl, startTime);
     if (typeof match === "string") return { origin: match, exact: false };
-    if (match) return { origin: match.policyOrigin!, exact: true };
+    if (match) return { origin: match.policyOrigin!, exact: !match.policyFromResponse };
   }
 
   peekDownloadPage(originalUrl: string | undefined, finalUrl: string, referrer: string | undefined, startTime: string): string | undefined {
