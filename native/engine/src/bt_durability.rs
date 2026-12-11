@@ -155,7 +155,7 @@ fn rename_leaf(path: &Path) -> io::Result<&std::ffi::OsStr> {
 }
 
 #[cfg(windows)]
-fn require_ntfs(file: &std::fs::File) -> io::Result<()> {
+fn filesystem_name(file: &std::fs::File) -> io::Result<[u16; 261]> {
     use std::os::windows::io::AsRawHandle as _;
     use std::ptr::null_mut;
     use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
@@ -177,12 +177,62 @@ fn require_ntfs(file: &std::fs::File) -> io::Result<()> {
     {
         return Err(io::Error::last_os_error());
     }
+    Ok(fs_name)
+}
+
+#[cfg(windows)]
+fn require_ntfs(file: &std::fs::File) -> io::Result<()> {
+    let fs_name = filesystem_name(file)?;
     if fs_name[..5].iter().copied().ne("NTFS\0".encode_utf16()) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "path is not on a local NTFS volume",
         ));
     }
+    Ok(())
+}
+
+/// The directory-entry-based file IDs of these filesystems can change
+/// during rename. Do not use metadata as an identity on unknown volumes.
+#[cfg(windows)]
+pub(crate) fn rename_can_change_file_id(dir: &Path) -> io::Result<bool> {
+    with_local_volume(dir, |file, _| {
+        let fs_name = filesystem_name(file)?;
+        Ok(["FAT\0", "FAT32\0", "exFAT\0"].into_iter().any(|name| {
+            fs_name[..name.len()]
+                .iter()
+                .zip(name.bytes())
+                .all(|(&wide, ascii)| {
+                    u8::try_from(wide).is_ok_and(|unit| unit.eq_ignore_ascii_case(&ascii))
+                })
+        }))
+    })
+}
+
+/// Unlink the exact file opened and verified by the caller. The handle's
+/// DELETE access is retained until the disposition is installed.
+#[cfg(windows)]
+pub(crate) fn delete_open_file(file: std::fs::File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: the verified handle and correctly sized disposition remain
+    // valid throughout the call. Dropping the handle completes the unlink.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            std::ptr::from_ref(&disposition).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    drop(file);
     Ok(())
 }
 

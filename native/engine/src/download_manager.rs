@@ -1429,11 +1429,10 @@ async fn file_name_claimed_by_others(
 /// 同时是其它任务（`exclude` 之外）`file_name` 的名字跳过。
 async fn delete_task_artifact_files(
     db: &crate::db::Db,
-    task_id: &str,
+    names: Vec<String>,
     save_dir: &str,
     exclude: &[String],
 ) -> Result<(), downloader::DownloadError> {
-    let names = db.load_task_artifacts(task_id).await?;
     let mut first_error = None;
     for name in names {
         if is_safe_file_name(&name)
@@ -1555,6 +1554,24 @@ enum BatchDeleteMode {
     Unfinished,
 }
 
+#[cfg(feature = "bt")]
+async fn load_flat_deletion_journal(
+    db: &Db,
+    task_id: &str,
+) -> Result<Option<bt_downloader::FlatCompletionPaths>, crate::db::DbError> {
+    db.get_config(&bt_downloader::FlatCompletionPaths::config_key(task_id))
+        .await?
+        .map(|journal| {
+            // A corrupt flat journal is not permission to delete by basename.
+            serde_json::from_str(&journal).map_err(|error| {
+                crate::db::DbError::InvalidConfig(format!(
+                    "flat completion journal for {task_id}: {error}"
+                ))
+            })
+        })
+        .transpose()
+}
+
 /// 批量删除中单个任务要清理的磁盘文件；在 actor 上按整批预读的库内事实算好，
 /// spawn 之后无需再访问 manager。
 struct DeleteFiles {
@@ -1566,6 +1583,14 @@ struct DeleteFiles {
     is_bt: bool,
     #[cfg(feature = "bt")]
     cleanup_bt_stage: bool,
+    #[cfg(feature = "bt")]
+    flat_deletion: Result<
+        Option<(
+            bt_downloader::FlatCompletionPaths,
+            bt_downloader::FlatDeletionDisposition,
+        )>,
+        crate::db::DbError,
+    >,
     mode: BatchDeleteMode,
     /// 最终产物归本任务所有（已完成、未被批外任务登记、非「采纳」既有文件）。
     owns_final: bool,
@@ -1580,8 +1605,6 @@ struct DeleteCleanup {
     /// `None` = 库里已无此任务，不清盘。
     files: Option<DeleteFiles>,
     #[cfg(feature = "bt")]
-    db: Db,
-    #[cfg(feature = "bt")]
     bt_session: Option<Arc<SharedBtSession>>,
     #[cfg(feature = "bt")]
     app_data_dir: Arc<str>,
@@ -1594,14 +1617,18 @@ async fn run_delete_cleanup(job: DeleteCleanup) -> Result<(), downloader::Downlo
         task_id,
         files,
         #[cfg(feature = "bt")]
-        db,
-        #[cfg(feature = "bt")]
         bt_session,
         #[cfg(feature = "bt")]
         app_data_dir,
         file_permits,
     } = job;
     let Some(files) = files else { return Ok(()) };
+    #[cfg(feature = "bt")]
+    let (flat_deletion, files) = {
+        let mut files = files;
+        let flat_deletion = std::mem::replace(&mut files.flat_deletion, Ok(None))?;
+        (flat_deletion, files)
+    };
     #[cfg(feature = "bt")]
     if files.is_bt {
         remove_from_bt_session(
@@ -1619,8 +1646,14 @@ async fn run_delete_cleanup(job: DeleteCleanup) -> Result<(), downloader::Downlo
         downloader::DownloadError::Other(format!("file cleanup semaphore closed: {error}"))
     })?;
     #[cfg(feature = "bt")]
-    if files.is_bt && files.cleanup_bt_stage {
-        bt_downloader::recover_flat_completion(&db, &task_id, &files.save_dir).await?;
+    if let Some((paths, disposition)) = flat_deletion {
+        paths
+            .cleanup_for_deletion(
+                PathBuf::from(&files.save_dir),
+                bt_downloader::bt_stage_dir(&files.save_dir, &task_id),
+                disposition,
+            )
+            .await?;
     }
     match tokio::time::timeout(
         DELETE_FILE_CLEANUP_TIMEOUT,
@@ -15852,8 +15885,28 @@ impl DownloadManager {
             // 留下的成品，删除文件时必须跳过。
             let exclude = [task_id.to_owned()];
             let is_bt = is_bt_url(&t.url);
+            #[cfg(feature = "bt")]
+            let cleanup_bt_stage =
+                is_bt && cleanup_named_temps && (delete_files || !task_owns_final_file(t.status));
+            #[cfg(feature = "bt")]
+            let flat = if cleanup_bt_stage {
+                match load_flat_deletion_journal(&self.db, task_id).await {
+                    Ok(flat) => flat,
+                    Err(error) => {
+                        self.drain_queue().await;
+                        return Err(DeleteTaskError::Cleanup(error.into()));
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(feature = "bt")]
+            let use_flat_deletion = flat.is_some();
+            #[cfg(not(feature = "bt"))]
+            let use_flat_deletion = false;
             let checksum_claim = self.checksum_preludes.get(task_id);
-            let final_candidate = delete_files && task_owns_final_file(t.status);
+            let final_candidate =
+                delete_files && !use_flat_deletion && task_owns_final_file(t.status);
             let partial_candidate =
                 cleanup_named_temps && !is_bt && owns_main_partial(&t, checksum_claim);
             let can_remove_named_files = (final_candidate || partial_candidate)
@@ -15875,130 +15928,80 @@ impl DownloadManager {
                 )
                 .await;
 
-            if is_bt {
-                #[cfg(feature = "bt")]
-                {
-                    // Permanently remove from librqbit session (clears
-                    // persistence data and optionally deletes files via
-                    // librqbit's own cleanup).
-                    let unlink_outputs = owns_final;
-                    if let Some(ref bt) = self.bt_session {
-                        let handle_found = match bt.delete_task(task_id, unlink_outputs).await {
-                            Ok(found) => found,
-                            Err(error) => {
-                                crate::logger::report_error(
-                                    "download-manager",
-                                    "delete BT task",
-                                    &error,
-                                );
-                                self.drain_queue().await;
-                                return Err(DeleteTaskError::Cleanup(error));
-                            }
-                        };
-                        if !handle_found {
-                            // Handle not in map: the task is still in the
-                            // add_torrent phase (e.g. magnet DHT resolution)
-                            // or a reseed's local-data check is in flight.
-                            // Register a pending delete so the detached
-                            // add_torrent closure / reseed closure cleans up the
-                            // librqbit session entry (and files) once it resolves.
-                            bt.register_pending_delete(task_id, unlink_outputs).await;
-                            // 二次检查：上面 miss 与 pending 写入之间存在 await
-                            // 窗口，句柄可能恰好在此期间落位（且对方闭包的
-                            // pending 检查已经跑完拿了个空）——此时 pending 将
-                            // 永远无人消费，幽灵条目留在会话里继续做种/占位。
-                            // 消费掉自己刚写的 pending，走正常删除。
-                            if bt.cached_handle(task_id).await.is_some()
-                                && let Some(df) = bt.take_pending_delete(task_id).await
-                                && let Err(error) = bt.delete_task(task_id, df).await
-                            {
-                                crate::logger::report_error(
-                                    "download-manager",
-                                    "delete late BT handle",
-                                    &error,
-                                );
-                                self.drain_queue().await;
-                                return Err(DeleteTaskError::Cleanup(error));
-                            }
-                        }
-                    } else {
-                        // BT 会话未创建（本次启动未跑过 BT 任务）：按路径直接
-                        // 删 parts 边车（有会话时由 bt.delete_task 一并清理）。
-                        crate::bt_partfile::remove_sidecar(&crate::bt_partfile::sidecar_path(
-                            &self.app_data_dir,
-                            task_id,
-                        ));
-                    }
-                }
-                // Fallback filesystem cleanup: covers the cross-session case
-                // where the app restarted after completion (handle not in
-                // SharedBtSession.handles) and session.delete could not be
-                // called above.  We skip the outer path.exists() guard and
-                // let each operation fail silently if the path is absent.
-                // owns_final 守卫：BT 的 dedup 在完成期，未完成任务的
-                // file_name 可能撞上早前同名任务的成品目录/文件。
-                if owns_final {
-                    let path = Path::new(&t.save_dir).join(&t.file_name);
-                    if path.is_dir() {
-                        if let Err(error) = tokio::fs::remove_dir_all(&path).await
-                            && !path_is_absent(&error)
-                        {
-                            crate::logger::report_warning(
-                                "download-manager",
-                                "remove task files",
-                                &error,
-                            );
-                            if cleanup_error.is_none() {
-                                cleanup_error = Some(error.into());
-                            }
-                        }
-                    } else {
-                        if let Err(error) = tokio::fs::remove_file(&path).await
-                            && !path_is_absent(&error)
-                        {
-                            crate::logger::report_warning(
-                                "download-manager",
-                                "remove task files",
-                                &error,
-                            );
-                            if cleanup_error.is_none() {
-                                cleanup_error = Some(error.into());
-                            }
-                        }
-                    }
-                }
+            #[cfg(feature = "bt")]
+            if is_bt
+                && let Err(error) = remove_from_bt_session(
+                    task_id,
+                    self.bt_session.as_deref(),
+                    &self.app_data_dir,
+                    owns_final,
+                )
+                .await
+            {
+                crate::logger::report_error("download-manager", "delete BT task", &error);
+                self.drain_queue().await;
+                return Err(DeleteTaskError::Cleanup(error));
+            }
 
-                #[cfg(feature = "bt")]
-                if cleanup_named_temps && (delete_files || !task_owns_final_file(t.status)) {
-                    if let Err(error) =
-                        bt_downloader::recover_flat_completion(&self.db, task_id, &t.save_dir).await
-                    {
-                        self.drain_queue().await;
-                        return Err(DeleteTaskError::Cleanup(error));
-                    }
-                    let stage_dir = bt_downloader::bt_stage_dir(&t.save_dir, task_id);
-                    if stage_dir.exists() {
-                        log_info!(
-                            "[manager] delete_task {}: removing staging dir {}",
-                            task_id,
-                            stage_dir.display()
-                        );
-                        if let Err(error) = tokio::fs::remove_dir_all(&stage_dir).await
-                            && !path_is_absent(&error)
-                        {
-                            crate::logger::report_warning(
-                                "download-manager",
-                                "remove task files",
-                                &error,
-                            );
-                            if cleanup_error.is_none() {
-                                cleanup_error = Some(error.into());
+            // Filter registered flat outputs before consuming the journal. Plugin-only
+            // artifacts still use the existing name-based cleanup below.
+            let artifact_names = if delete_files {
+                Some(self.db.load_task_artifacts(task_id).await.map(|names| {
+                    #[cfg(feature = "bt")]
+                    let names = {
+                        let mut names = names;
+                        if let Some(paths) = &flat {
+                            names.retain(|name| !paths.tracks_deletion_name(name));
+                        }
+                        names
+                    };
+                    names
+                }))
+            } else {
+                None
+            };
+
+            #[cfg(feature = "bt")]
+            if let Some(paths) = flat {
+                use bt_downloader::FlatDeletionDisposition;
+
+                let disposition = if delete_files {
+                    let mut names = HashSet::new();
+                    if !t.unowned_path {
+                        for name in paths.tracked_deletion_names() {
+                            if is_safe_file_name(name)
+                                && !self.output_name_reserved(&t.save_dir, name)
+                                && !file_name_claimed_by_others(
+                                    &self.db,
+                                    &t.save_dir,
+                                    name,
+                                    &exclude,
+                                )
+                                .await
+                            {
+                                names.insert(name.to_owned());
                             }
                         }
                     }
+                    FlatDeletionDisposition::Files(names)
+                } else {
+                    FlatDeletionDisposition::KeepOutputs
+                };
+                if let Err(error) = paths
+                    .cleanup_for_deletion(
+                        PathBuf::from(&t.save_dir),
+                        bt_downloader::bt_stage_dir(&t.save_dir, task_id),
+                        disposition,
+                    )
+                    .await
+                {
+                    self.drain_queue().await;
+                    return Err(DeleteTaskError::Cleanup(error));
                 }
-            } else if cleanup_named_temps {
-                let audio_paths = if t.unowned_path {
+            }
+
+            if cleanup_named_temps {
+                let audio_paths = if is_bt || t.unowned_path {
                     [None, None]
                 } else {
                     self.audio_cleanup_paths(&t, &exclude, delete_files).await
@@ -16008,9 +16011,11 @@ impl DownloadManager {
                     checksum_claim: checksum_claim.cloned(),
                     owns_final,
                     audio_paths,
-                    is_bt: false,
+                    is_bt,
                     #[cfg(feature = "bt")]
-                    cleanup_bt_stage: false,
+                    cleanup_bt_stage,
+                    #[cfg(feature = "bt")]
+                    flat_deletion: Ok(None),
                     mode: if delete_files {
                         BatchDeleteMode::Files
                     } else {
@@ -16023,21 +16028,23 @@ impl DownloadManager {
                 if let Err(error) = remove_deleted_task_files(task_id, &files).await {
                     cleanup_error = Some(error);
                 }
-            }
-        }
-
-        // 插件登记的衍生产物（如转码 mp4）随任务文件一并删除；须在 DB 行
-        // 删除前读取登记表。
-        if delete_files
-            && let Ok(Some(t)) = self.db.load_task_by_id(task_id).await
-            && t.file_clear_state == FileClearState::None
-            && let Err(error) =
-                delete_task_artifact_files(&self.db, task_id, &t.save_dir, &[task_id.to_string()])
-                    .await
-        {
-            crate::logger::report_error("download-manager", "delete task artifacts", &error);
-            if cleanup_error.is_none() {
-                cleanup_error = Some(error);
+                if let Some(names) = artifact_names {
+                    let result = match names {
+                        Ok(names) => {
+                            delete_task_artifact_files(&self.db, names, &files.save_dir, &exclude)
+                                .await
+                        }
+                        Err(error) => Err(error.into()),
+                    };
+                    if let Err(error) = result {
+                        crate::logger::report_error(
+                            "download-manager",
+                            "delete task artifacts",
+                            &error,
+                        );
+                        cleanup_error.get_or_insert(error);
+                    }
+                }
             }
         }
 
@@ -16287,8 +16294,6 @@ impl DownloadManager {
                 task_id: task_id.clone(),
                 files,
                 #[cfg(feature = "bt")]
-                db: self.db.clone(),
-                #[cfg(feature = "bt")]
                 bt_session: self.bt_session.clone(),
                 #[cfg(feature = "bt")]
                 app_data_dir: Arc::clone(&app_data_dir),
@@ -16506,8 +16511,45 @@ impl DownloadManager {
             // 最终产物认领判定（详见 task_owns_final_file）：未完成任务的 file_name
             // 可能是未 dedup 的原始名，指向早前同名任务留下的成品。
             let is_bt = is_bt_url(&task.url);
+            #[cfg(feature = "bt")]
+            let cleanup_bt_stage =
+                is_bt && delete_partials && (delete_outputs || !task_owns_final_file(task.status));
+            #[cfg(feature = "bt")]
+            let flat_deletion = if cleanup_bt_stage {
+                use bt_downloader::FlatDeletionDisposition;
+
+                load_flat_deletion_journal(&self.db, &task.task_id)
+                    .await
+                    .map(|flat| {
+                        flat.map(|paths| {
+                            let disposition = if delete_outputs {
+                                let names = paths
+                                    .tracked_deletion_names()
+                                    .filter(|name| {
+                                        !unowned_path
+                                            && is_safe_file_name(name)
+                                            && !claimed_by_other(&task, name)
+                                            && !self.output_name_reserved(&task.save_dir, name)
+                                    })
+                                    .map(str::to_owned)
+                                    .collect();
+                                FlatDeletionDisposition::Files(names)
+                            } else {
+                                FlatDeletionDisposition::KeepOutputs
+                            };
+                            (paths, disposition)
+                        })
+                    })
+            } else {
+                Ok(None)
+            };
+            #[cfg(feature = "bt")]
+            let use_flat_deletion = !matches!(&flat_deletion, Ok(None));
+            #[cfg(not(feature = "bt"))]
+            let use_flat_deletion = false;
             let checksum_claim = self.checksum_preludes.get(&task.task_id);
-            let final_candidate = delete_outputs && task_owns_final_file(task.status);
+            let final_candidate =
+                delete_outputs && !use_flat_deletion && task_owns_final_file(task.status);
             let partial_candidate =
                 delete_partials && !is_bt && owns_main_partial(&task, checksum_claim);
             let can_remove_named_files = (final_candidate || partial_candidate)
@@ -16521,6 +16563,13 @@ impl DownloadManager {
                     .into_iter()
                     .flatten()
                     .filter(|name| is_safe_file_name(name) && !claimed_by_other(&task, name))
+                    .filter(|_name| {
+                        #[cfg(feature = "bt")]
+                        if let Ok(Some((paths, _))) = &flat_deletion {
+                            return !paths.tracks_deletion_name(_name);
+                        }
+                        true
+                    })
                     .map(|name| PathBuf::from(&task.save_dir).join(name))
                     .collect()
             } else {
@@ -16547,8 +16596,9 @@ impl DownloadManager {
             let files = DeleteFiles {
                 is_bt,
                 #[cfg(feature = "bt")]
-                cleanup_bt_stage: delete_partials
-                    && (delete_outputs || !task_owns_final_file(task.status)),
+                cleanup_bt_stage,
+                #[cfg(feature = "bt")]
+                flat_deletion,
                 mode,
                 owns_final: final_candidate
                     && can_remove_named_files
@@ -22280,6 +22330,220 @@ mod tests {
         assert!(!stage.exists());
         assert_eq!(std::fs::read(published).unwrap(), b"published");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "bt")]
+    async fn insert_flat_delete_test_task(
+        db: &Db,
+        id: &str,
+        save_dir: &str,
+        file_name: &str,
+        status: i32,
+    ) {
+        db.insert_task(
+            id,
+            "magnet:?xt=urn:btih:0123456789012345678901234567890123456789",
+            file_name,
+            save_dir,
+            1,
+            0,
+            "",
+            "",
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+        db.update_task_status(id, status, "").await.unwrap();
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn bt_delete_discards_armed_parked_output_without_publishing() {
+        use bt_downloader::{FlatCompletionPaths, FlatFileStamp, FlatMoveDir};
+
+        for (batch, delete_files) in [(false, true), (true, true), (false, false), (true, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let save_dir = dir.path().to_str().unwrap();
+            let db = Db::connect("sqlite::memory:").await.unwrap();
+            let id = "parked";
+            let name = "payload.bin";
+            insert_flat_delete_test_task(&db, id, save_dir, name, 2).await;
+            let stage = bt_downloader::bt_stage_dir(save_dir, id);
+            std::fs::create_dir_all(&stage).unwrap();
+            let observed = "observed.bin";
+            let foreign = "foreign.bin";
+            let mut intents = HashMap::new();
+            for (public_name, source) in [
+                (name, "source.bin"),
+                (observed, "observed-source.bin"),
+                (foreign, "foreign-source.bin"),
+            ] {
+                let token = uuid::Uuid::new_v4();
+                let path = if public_name == name {
+                    stage.join(format!(".fluxdown-bt-publish-{token}"))
+                } else {
+                    dir.path().join(public_name)
+                };
+                std::fs::write(&path, b"torrent bytes").unwrap();
+                let stamp = FlatFileStamp::read(&path).unwrap().unwrap();
+                if public_name == foreign {
+                    std::fs::rename(&path, path.with_extension("old")).unwrap();
+                    std::fs::write(&path, b"unrelated").unwrap();
+                }
+                intents.insert(
+                    public_name,
+                    serde_json::json!({
+                        "token": token.as_bytes(),
+                        "source": source,
+                        "staged": stamp,
+                        "ready": stamp,
+                        "storage": {
+                            "save": FlatMoveDir::read(dir.path()).unwrap(),
+                            "stage": FlatMoveDir::read(&stage).unwrap(),
+                        }
+                    }),
+                );
+            }
+            let key = FlatCompletionPaths::config_key(id);
+            let journal = serde_json::json!({
+                "info_hash": "0123456789012345678901234567890123456789",
+                "names": {"internal/payload.bin": name},
+                "private_publications": intents,
+            });
+            db.set_config(&key, &journal.to_string()).await.unwrap();
+
+            let mut manager = sched_manager(&db, 1);
+            let ids = [id.to_owned()];
+            if batch {
+                let outcome = if delete_files {
+                    manager.delete_tasks_batch(&ids, true).await
+                } else {
+                    manager.delete_unfinished_tasks(&ids).await
+                }
+                .unwrap();
+                assert_eq!((outcome.deleted, outcome.failed), (1, 0));
+            } else {
+                manager.delete_task(id, delete_files).await.unwrap();
+            }
+            assert!(
+                !dir.path().join(name).exists(),
+                "parked output was published"
+            );
+            if delete_files {
+                assert!(!dir.path().join(observed).exists());
+            } else {
+                assert_eq!(
+                    std::fs::read(dir.path().join(observed)).unwrap(),
+                    b"torrent bytes"
+                );
+            }
+            assert_eq!(
+                std::fs::read(dir.path().join(foreign)).unwrap(),
+                b"unrelated"
+            );
+            assert!(!stage.exists());
+            assert!(db.load_task_by_id(id).await.unwrap().is_none());
+            assert!(db.get_config(&key).await.unwrap().is_none());
+        }
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn bt_delete_unlinks_only_owned_allowed_flat_outputs_and_plugin_artifacts() {
+        use bt_downloader::{FlatCompletionPaths, FlatFileStamp};
+
+        for batch in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let save_dir = dir.path().to_str().unwrap();
+            let db = Db::connect("sqlite::memory:").await.unwrap();
+            let id = "published";
+            let main = "main.bin";
+            let artifact = "artifact.bin";
+            let plugin = "plugin.txt";
+            let owned = "owned.bin";
+            let protected = "protected.bin";
+            let reserved = "reserved.bin";
+            insert_flat_delete_test_task(&db, id, save_dir, main, 3).await;
+            insert_task_at_status(&db, "retained", save_dir, protected, 3).await;
+            for name in [artifact, plugin] {
+                db.add_task_artifact(id, name).await.unwrap();
+            }
+
+            let mut published = HashMap::new();
+            for name in [main, artifact, owned, protected, reserved] {
+                let path = dir.path().join(name);
+                std::fs::write(&path, b"torrent bytes").unwrap();
+                published.insert(name, FlatFileStamp::read(&path).unwrap().unwrap());
+                if matches!(name, "main.bin" | "artifact.bin") {
+                    // Keep the old object alive so this fixture cannot reuse its file ID.
+                    std::fs::rename(&path, path.with_extension("old")).unwrap();
+                    std::fs::write(&path, b"foreign").unwrap();
+                }
+            }
+            std::fs::write(dir.path().join(plugin), b"plugin bytes").unwrap();
+            let key = FlatCompletionPaths::config_key(id);
+            let journal = serde_json::json!({
+                "info_hash": "0123456789012345678901234567890123456789",
+                "names": {"internal/main.bin": main, "internal/artifact.bin": artifact},
+                "published_files": published,
+            });
+            db.set_config(&key, &journal.to_string()).await.unwrap();
+
+            let mut manager = sched_manager(&db, 1);
+            lock_reserved(&manager.reserved_temp_paths)
+                .insert(download_temp_path(save_dir, reserved));
+            if batch {
+                let outcome = manager
+                    .delete_tasks_batch(&[id.to_owned()], true)
+                    .await
+                    .unwrap();
+                assert_eq!((outcome.deleted, outcome.failed), (1, 0));
+            } else {
+                manager.delete_task(id, true).await.unwrap();
+            }
+            for name in [main, artifact] {
+                assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"foreign");
+            }
+            for name in [protected, reserved] {
+                assert_eq!(
+                    std::fs::read(dir.path().join(name)).unwrap(),
+                    b"torrent bytes"
+                );
+            }
+            for name in [owned, plugin] {
+                assert!(!dir.path().join(name).exists(), "{name} survived deletion");
+            }
+            assert!(db.load_task_by_id(id).await.unwrap().is_none());
+            assert!(db.get_config(&key).await.unwrap().is_none());
+        }
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn bt_delete_preserves_files_and_records_when_flat_journal_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let save_dir = dir.path().to_str().unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let id = "corrupt";
+        let name = "main.bin";
+        insert_flat_delete_test_task(&db, id, save_dir, name, 3).await;
+        let key = bt_downloader::FlatCompletionPaths::config_key(id);
+        db.set_config(&key, "{").await.unwrap();
+        let output = dir.path().join(name);
+        std::fs::write(&output, b"unverified").unwrap();
+
+        let mut manager = sched_manager(&db, 1);
+        assert!(manager.delete_task(id, true).await.is_err());
+        insert_task_at_status(&db, "sibling", save_dir, "sibling.bin", 4).await;
+        let outcome = manager
+            .delete_tasks_batch(&[id.to_owned(), "sibling".to_owned()], true)
+            .await
+            .unwrap();
+        assert_eq!((outcome.deleted, outcome.failed), (1, 1));
+        assert!(db.load_task_by_id(id).await.unwrap().is_some());
+        assert_eq!(db.get_config(&key).await.unwrap().as_deref(), Some("{"));
+        assert_eq!(std::fs::read(output).unwrap(), b"unverified");
     }
 
     /// 已完成记录保留期契约：保留期 0 什么都不做；开启后只删超期的已完成记录，

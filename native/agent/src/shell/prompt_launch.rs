@@ -23,6 +23,7 @@ use fluxdown_protocol::TaskWindowLaunch;
 pub(crate) struct QueuedLaunch {
     pub(crate) sequence: u64,
     pub(crate) launch: TaskWindowLaunch,
+    pub(crate) resume_after: Option<u64>,
 }
 
 /// 拉起后 / 最后一个 UI 断开后不为确认拉起界面的静默期。
@@ -42,12 +43,20 @@ pub(super) struct UiLaunches {
     prompt_attempts: u32,
     pub(super) ready_clients: usize,
     pub(super) last_live_sequence: Option<u64>,
+    pub(super) resume_origins: VecDeque<(u64, u64)>,
     task_attempts: u32,
     pending_tasks: VecDeque<QueuedLaunch>,
     dropped_tasks: usize,
 }
 
 impl UiLaunches {
+    pub(super) fn remember_resume_origin(&mut self, sequence: u64, after: u64) {
+        if self.resume_origins.len() == MAX_PENDING_TASKS {
+            let _evicted = self.resume_origins.pop_front();
+        }
+        self.resume_origins.push_back((sequence, after));
+    }
+
     /// 有待确认交互且没有 UI 连接时，现在是否应为确认拉起界面。
     pub(super) fn prompt_due(&self, now: Instant) -> bool {
         self.running == 0
@@ -169,6 +178,7 @@ mod tests {
         QueuedLaunch {
             sequence: 0,
             launch: TaskWindowLaunch::Started(task_id.to_owned()),
+            resume_after: None,
         }
     }
 

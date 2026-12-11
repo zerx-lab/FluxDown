@@ -201,6 +201,9 @@ impl AgentSession {
                                 TaskWindowLaunch::Resumed(id) => {
                                     crate::progress_windows::external_resumed(id, cx);
                                 }
+                                TaskWindowLaunch::CompletedResume(resume) => {
+                                    crate::progress_windows::completed_external_resume(resume, cx);
+                                }
                             }
                         }
                     });

@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 use fluxdown_protocol::shortcuts::GlobalShortcutsStatusDto;
 use fluxdown_protocol::{
-    AgentEvent, AgentPreferencesDto, AgentSnapshot, DaemonEvent, ServiceEvent, ShellStatusDto,
-    TaskWindowLaunch, TrayUnavailableReason, method,
+    AgentEvent, AgentPreferencesDto, AgentSnapshot, CompletedTaskWindowResume, DaemonEvent,
+    ServiceEvent, ShellStatusDto, TaskWindowLaunch, TrayUnavailableReason, method,
 };
 use serde_json::Value;
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -251,12 +251,23 @@ pub(crate) struct PendingTaskWindows {
 
 impl PendingTaskWindows {
     pub(crate) fn remember(&mut self, sequence: u64, task_id: &str, resumed: bool) {
+        // A legacy completion may use the start event as a compatibility
+        // fallback. Restore its original resume kind and proof if interrupted.
+        let resume_after = self
+            .shell
+            .launches()
+            .resume_origins
+            .iter()
+            .rev()
+            .find_map(|(sent, after)| (*sent == sequence).then_some(*after));
+        let resumed = resumed || resume_after.is_some();
         if let Some(index) = self.tasks.iter().position(|entry| {
             entry.launch.task_id() == task_id
                 && matches!(entry.launch, TaskWindowLaunch::Resumed(_)) == resumed
         }) && let Some(mut entry) = self.tasks.remove(index)
         {
             entry.sequence = sequence;
+            entry.resume_after = resume_after.or(entry.resume_after);
             self.tasks.push_back(entry);
             return;
         }
@@ -272,6 +283,7 @@ impl PendingTaskWindows {
         }
         self.tasks.push_back(QueuedLaunch {
             sequence,
+            resume_after,
             launch: if resumed {
                 TaskWindowLaunch::Resumed(task_id.to_owned())
             } else {
@@ -422,10 +434,18 @@ impl ShellState {
         for entry in &tasks {
             let ids = vec![entry.launch.task_id().to_owned()];
             let event = match entry.launch {
-                TaskWindowLaunch::Started(_) => AgentEvent::CaptureTasksStarted(ids),
-                TaskWindowLaunch::Resumed(_) => AgentEvent::CaptureTasksResumed(ids),
+                TaskWindowLaunch::Resumed(_) if self.completed_resume(entry).is_none() => {
+                    AgentEvent::CaptureTasksResumed(ids)
+                }
+                // Old clients have no resume-proof field. For a newly proven
+                // completion, use the existing idempotent cold-launch event.
+                _ => AgentEvent::CaptureTasksStarted(ids),
             };
-            through = Some(self.events.publish(event).sequence);
+            let sequence = self.events.publish(event).sequence;
+            if let Some(after) = entry.resume_after {
+                launches.remember_resume_origin(sequence, after);
+            }
+            through = Some(sequence);
         }
         let replay = through.map(|through| LegacyTaskReplay {
             through,
@@ -441,6 +461,22 @@ impl ShellState {
     /// Complete bootstrap and claim pending launches under the same lock used by capture.
     pub(crate) fn ui_bootstrap_ready(&self) -> (TaskWindowOwner, VecDeque<QueuedLaunch>) {
         self.claim_task_launches(&mut self.launches())
+    }
+
+    pub(crate) fn completed_resume(
+        &self,
+        entry: &QueuedLaunch,
+    ) -> Option<CompletedTaskWindowResume> {
+        let TaskWindowLaunch::Resumed(task_id) = &entry.launch else {
+            return None;
+        };
+        let run_id = self
+            .events
+            .completed_run_after(task_id, entry.resume_after?)?;
+        Some(CompletedTaskWindowResume {
+            task_id: task_id.clone(),
+            run_id,
+        })
     }
 
     fn claim_task_launches(
@@ -556,6 +592,15 @@ impl ShellState {
     /// Register the single-task launch and publish its live notification atomically
     /// with respect to desktop bootstrap and retirement.
     pub(crate) fn announce_task_window(&self, task_id: String, resumed: bool) {
+        self.announce_task_window_since(task_id, resumed, None);
+    }
+
+    pub(crate) fn announce_task_window_since(
+        &self,
+        task_id: String,
+        resumed: bool,
+        resume_after: Option<u64>,
+    ) {
         let mut launches = self.launches();
         let enabled = has_desktop_session(self.availability)
             && self
@@ -579,10 +624,14 @@ impl ShellState {
             AgentEvent::CaptureTasksStarted(ids)
         };
         let frame = self.events.publish(event);
+        if let Some(after) = resume_after {
+            launches.remember_resume_origin(frame.sequence, after);
+        }
         if let Some(launch) = queued {
             launches.queue_task(QueuedLaunch {
                 sequence: frame.sequence,
                 launch,
+                resume_after,
             });
         } else if enabled {
             launches.last_live_sequence = Some(frame.sequence);
@@ -1065,6 +1114,7 @@ mod tests {
         state.launches().queue_task(QueuedLaunch {
             sequence: 0,
             launch: TaskWindowLaunch::Started("before-hello".to_owned()),
+            resume_after: None,
         });
         state.ui_connected().await;
         state.announce_task_window("during-hello".to_owned(), false);
@@ -1106,6 +1156,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_resume_proves_a_new_completed_run_and_survives_legacy_requeue() {
+        let task = |id, status| -> fluxdown_protocol::TaskDto {
+            serde_json::from_value(serde_json::json!({
+                "taskId": id, "url": "https://example.test/task",
+                "fileName": "task", "saveDir": "/tmp", "status": status,
+                "downloadedBytes": 0, "totalBytes": 1, "createdAt": "1",
+            }))
+            .expect("task fixture")
+        };
+        let events = AgentEventHub::new(AgentSnapshot {
+            daemon: fluxdown_protocol::DaemonSnapshot {
+                tasks: vec![task("resumed", 2), task("already-completed", 3)],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let state = ShellState::new(
+            TrayAvailability::Available,
+            Arc::new(DaemonClient::disconnected()),
+            events.clone(),
+        );
+        state.ui_connected().await;
+        let before = events.cursor();
+        events.apply_daemon_event(DaemonEvent::TaskChanged(task("resumed", 1)));
+        events.apply_daemon_event(DaemonEvent::TaskChanged(task("resumed", 3)));
+        events.apply_daemon_event(DaemonEvent::TaskChanged(task("already-completed", 3)));
+        for id in ["resumed", "already-completed"] {
+            state.announce_task_window_since(id.to_owned(), true, Some(before));
+        }
+
+        let mut receiver = events.subscribe();
+        let (owner, replay) = state.ui_snapshot_ready();
+        let ready = receiver.try_recv().expect("completed legacy resume");
+        assert!(matches!(&ready.event,
+            ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if *ids == ["resumed"]
+        ));
+        let old = receiver.try_recv().expect("unproven resume");
+        assert!(matches!(&old.event,
+            ServiceEvent::Agent(AgentEvent::CaptureTasksResumed(ids)) if *ids == ["already-completed"]
+        ));
+
+        let mut interrupted = state.pending_task_windows();
+        interrupted.remember(ready.sequence, "resumed", false);
+        interrupted.remember(old.sequence, "already-completed", true);
+        replay.expect("legacy frames written").written();
+        drop(owner);
+        drop(interrupted);
+        let (_owner, replay) = state.ui_bootstrap_ready();
+        assert!(matches!(
+            replay.front().map(|entry| &entry.launch),
+            Some(TaskWindowLaunch::Resumed(id)) if id == "resumed"
+        ));
+        let proof: Vec<_> = replay
+            .iter()
+            .filter_map(|entry| state.completed_resume(entry))
+            .collect();
+        assert_eq!(
+            proof.len(),
+            1,
+            "the old completed row is not a completed resume"
+        );
+        assert_eq!(proof[0].task_id, "resumed");
+        assert_eq!(state.completed_resume(&replay[0]).as_ref(), proof.first());
+    }
+
+    #[tokio::test]
     async fn disabling_both_windows_clears_unshown_task_intents() {
         let events = AgentEventHub::new(AgentSnapshot {
             preferences: preferences(&[
@@ -1122,6 +1238,7 @@ mod tests {
         state.launches().queue_task(QueuedLaunch {
             sequence: 0,
             launch: TaskWindowLaunch::Started("before-disabled".to_owned()),
+            resume_after: None,
         });
         state.refresh().await;
         assert!(state.launches().take_tasks().is_empty());

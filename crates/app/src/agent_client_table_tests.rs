@@ -365,6 +365,7 @@ async fn capture_launches_are_claimed_after_paging_and_survive_the_following_clo
                 {"kind": "started", "taskId": "t0001"},
                 {"kind": "resumed", "taskId": "t0000"},
             ],
+            "completedTaskWindowResumes": [{"taskId": "t0000", "runId": "epoch:19"}],
         }),
     )
     .await;
@@ -386,8 +387,8 @@ async fn capture_launches_are_claimed_after_paging_and_survive_the_following_clo
         matches!(event, Some(AgentClientEvent::CaptureLaunches(launches))
         if matches!(launches.as_slice(), [
             fluxdown_protocol::TaskWindowLaunch::Started(started),
-            fluxdown_protocol::TaskWindowLaunch::Resumed(resumed),
-        ] if started == "t0001" && resumed == "t0000"))
+            fluxdown_protocol::TaskWindowLaunch::CompletedResume(resumed),
+        ] if started == "t0001" && resumed.task_id == "t0000" && resumed.run_id == "epoch:19"))
     );
     let result = tokio::time::timeout(TIMEOUT, client.task)
         .await

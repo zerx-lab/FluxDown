@@ -1,10 +1,11 @@
 //! agent 自有状态与 daemon 缓存的原子投影和事件序列。
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, DaemonEvent, DaemonSnapshot, EventFrame, ServiceEvent, Snapshot,
-    SnapshotBody, apply_agent_event,
+    SnapshotBody, WsServerMsg, apply_agent_event,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -13,13 +14,93 @@ use uuid::Uuid;
 /// `Arc<EventFrame>`（约 40B / 槽）而不是内联帧（约 600B / 槽），8192 槽常驻约 0.3MB；
 /// 每个订阅者 `recv` 也只是引用计数加一，不再深拷贝整帧。
 const EVENT_CAPACITY: usize = 8192;
+const RECENT_TASK_RUN_CAPACITY: usize = 1024;
 
 struct AgentEventState {
     epoch: String,
     sequence: u64,
     snapshot: AgentSnapshot,
+    /// Sequence of a real transition into a new run, not a completion snapshot.
+    recent_task_runs: VecDeque<ObservedTaskRun>,
     #[cfg(all(feature = "desktop", any(windows, test)))]
     tray: TrayRound,
+}
+
+struct ObservedTaskRun {
+    task_id: String,
+    started: u64,
+    completed: bool,
+}
+
+impl AgentEventState {
+    fn observe_run_transitions(&mut self, event: &AgentEvent) {
+        match event {
+            AgentEvent::Daemon(DaemonEvent::TaskChanged(task)) => {
+                self.observe_run(&task.task_id, task.status);
+            }
+            AgentEvent::Daemon(DaemonEvent::TasksChanged(tasks)) => {
+                for task in tasks {
+                    self.observe_run(&task.task_id, task.status);
+                }
+            }
+            AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::TaskProgress {
+                task_id,
+                status,
+                ..
+            })) => {
+                self.observe_run(task_id, *status);
+            }
+            AgentEvent::Daemon(DaemonEvent::TaskDeleted { task_id }) => {
+                self.recent_task_runs.retain(|run| run.task_id != *task_id);
+            }
+            AgentEvent::Daemon(DaemonEvent::TasksDeleted { task_ids }) => {
+                self.recent_task_runs
+                    .retain(|run| !task_ids.contains(&run.task_id));
+            }
+            _ => {}
+        }
+    }
+
+    fn observe_run(&mut self, task_id: &str, status: i32) {
+        if status == 3 {
+            if let Some(run) = self
+                .recent_task_runs
+                .iter_mut()
+                .rev()
+                .find(|run| run.task_id == task_id)
+            {
+                run.completed = true;
+            }
+            return;
+        }
+        if !matches!(status, 0 | 1 | 5)
+            || !self
+                .snapshot
+                .daemon
+                .task(task_id)
+                .is_some_and(|task| matches!(task.status, 2..=4))
+        {
+            return;
+        }
+        let previous = self
+            .recent_task_runs
+            .iter()
+            .position(|run| run.task_id == task_id);
+        let task_id =
+            if let Some(run) = previous.and_then(|index| self.recent_task_runs.remove(index)) {
+                run.task_id
+            } else {
+                if self.recent_task_runs.len() == RECENT_TASK_RUN_CAPACITY {
+                    drop(self.recent_task_runs.pop_front());
+                }
+                task_id.to_owned()
+            };
+        self.recent_task_runs.push_back(ObservedTaskRun {
+            task_id,
+            started: self.sequence,
+            completed: false,
+        });
+    }
 }
 
 #[cfg(all(feature = "desktop", any(windows, test)))]
@@ -381,6 +462,7 @@ impl AgentEventHub {
                 epoch: Uuid::new_v4().to_string(),
                 sequence: 0,
                 snapshot,
+                recent_task_runs: VecDeque::new(),
                 #[cfg(all(feature = "desktop", any(windows, test)))]
                 tray: TrayRound::default(),
             })),
@@ -452,6 +534,24 @@ impl AgentEventHub {
     pub fn inspect<R>(&self, read: impl FnOnce(&AgentSnapshot) -> R) -> R {
         let state = lock_or_recover(&self.state);
         read(&state.snapshot)
+    }
+
+    pub(crate) fn cursor(&self) -> u64 {
+        lock_or_recover(&self.state).sequence
+    }
+
+    pub(crate) fn completed_run_after(&self, task_id: &str, after: u64) -> Option<String> {
+        let state = lock_or_recover(&self.state);
+        let task = state.snapshot.daemon.task(task_id)?;
+        if task.status != 3 {
+            return None;
+        }
+        let run = state
+            .recent_task_runs
+            .iter()
+            .rev()
+            .find(|run| run.task_id == task_id && run.started > after && run.completed)?;
+        Some(format!("{}:{}", state.epoch, run.started))
     }
 
     #[cfg(all(feature = "desktop", any(windows, test)))]
@@ -594,8 +694,9 @@ impl AgentEventHub {
     /// 分页取表，进程内消费者读 [`Self::inspect`] 的完整投影。
     pub fn publish(&self, event: AgentEvent) -> Arc<EventFrame> {
         let mut state = lock_or_recover(&self.state);
-        apply_agent_event(&mut state.snapshot, &event);
         state.sequence = state.sequence.saturating_add(1);
+        state.observe_run_transitions(&event);
+        apply_agent_event(&mut state.snapshot, &event);
         #[cfg(all(feature = "desktop", any(windows, test)))]
         {
             let AgentEventState {

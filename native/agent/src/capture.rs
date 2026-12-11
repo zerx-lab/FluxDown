@@ -341,13 +341,25 @@ impl CaptureService {
         outcome.map(|()| json!({ "taskIds": task_ids }))
     }
 
+    pub(crate) fn task_window_cursor(&self) -> u64 {
+        self.events.cursor()
+    }
+
     /// 插件页面脚本调用开始的任务（`daemon.plugin.pageInvoke` 应答）按单任务静默捕获同一规则
     /// 登记：恰好一个任务开始时才拉起 / 通知官方 UI 弹提示窗口；新建发 `CaptureTasksStarted`，
     /// 恢复已有任务发 `CaptureTasksResumed`。一次开始多个与批量捕获一样不弹。
-    pub fn announce_page_started(&self, created: &[String], resumed: &[String]) {
+    pub fn announce_page_started(
+        &self,
+        created: &[String],
+        resumed: &[String],
+        resume_after: Option<u64>,
+    ) {
         match (created, resumed) {
             ([task_id], []) => self.shell.announce_task_window(task_id.clone(), false),
-            ([], [task_id]) => self.shell.announce_task_window(task_id.clone(), true),
+            ([], [task_id]) => {
+                self.shell
+                    .announce_task_window_since(task_id.clone(), true, resume_after)
+            }
             _ => {}
         }
     }
@@ -2157,19 +2169,19 @@ pub(crate) mod tests {
             let (mut events, _) = capture.events.subscribe_and_snapshot();
             let ids = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
 
-            capture.announce_page_started(&ids(&["new"]), &[]);
+            capture.announce_page_started(&ids(&["new"]), &[], None);
             assert!(matches!(
                 &events.try_recv().expect("created notification").event,
                 ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if *ids == ["new"]
             ));
-            capture.announce_page_started(&[], &ids(&["old"]));
+            capture.announce_page_started(&[], &ids(&["old"]), None);
             assert!(matches!(
                 &events.try_recv().expect("resumed notification").event,
                 ServiceEvent::Agent(AgentEvent::CaptureTasksResumed(ids)) if *ids == ["old"]
             ));
-            capture.announce_page_started(&ids(&["a"]), &ids(&["b"]));
-            capture.announce_page_started(&ids(&["a", "b"]), &[]);
-            capture.announce_page_started(&[], &[]);
+            capture.announce_page_started(&ids(&["a"]), &ids(&["b"]), None);
+            capture.announce_page_started(&ids(&["a", "b"]), &[], None);
+            capture.announce_page_started(&[], &[], None);
             assert!(events.try_recv().is_err(), "multi-start must stay silent");
 
             stop.send(()).expect("stop test daemon");

@@ -11,9 +11,10 @@ use fluxdown_protocol::error::RSS_IMAGE_PROXY_UNVERIFIABLE_HEADER;
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
     AgentEvent, ApplicationErrorCode, CLOSE_REASON_CAPABILITIES_CHANGED, CLOSE_REASON_SERVICE_QUIT,
-    ErrorReason, EventFrame, FrameVerdict, QueueOrderEntryDto, RequestId, RpcErrorData,
-    RpcNotification, RpcRequest, RpcResponse, ServiceEvent, ServiceHello, ServiceRole, Snapshot,
-    SnapshotBody, TablePage, TableSync, TaskDto, TaskWindowLaunch, judge_frame,
+    CompletedTaskWindowResume, ErrorReason, EventFrame, FrameVerdict, QueueOrderEntryDto,
+    RequestId, RpcErrorData, RpcNotification, RpcRequest, RpcResponse, ServiceEvent, ServiceHello,
+    ServiceRole, Snapshot, SnapshotBody, TablePage, TableSync, TaskDto, TaskWindowLaunch,
+    judge_frame,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -1345,13 +1346,21 @@ async fn run_connected(
                                 struct UiReadyReply {
                                     task_window_ids: Vec<String>,
                                     task_window_launches: Option<Vec<TaskWindowLaunch>>,
+                                    #[serde(default)]
+                                    completed_task_window_resumes: Vec<CompletedTaskWindowResume>,
                                 }
                                 let Ok(reply) = serde_json::from_value::<UiReadyReply>(success.result)
                                 else { break; };
                                 owns_capture_launches = true;
-                                let launches = reply.task_window_launches.unwrap_or_else(|| {
+                                let mut launches = reply.task_window_launches.unwrap_or_else(|| {
                                     reply.task_window_ids.into_iter().map(TaskWindowLaunch::Started).collect()
                                 });
+                                // A confirmed later run owns the completed row, not an older
+                                // start that happened to be queued for the same task ID.
+                                for completed in reply.completed_task_window_resumes {
+                                    launches.retain(|launch| launch.task_id() != completed.task_id);
+                                    launches.push(TaskWindowLaunch::CompletedResume(completed));
+                                }
                                 if !launches.is_empty()
                                     && events.send(AgentClientEvent::CaptureLaunches(launches)).await.is_err()
                                 {

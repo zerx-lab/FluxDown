@@ -576,6 +576,7 @@ pub enum AgentEvent {
 pub enum TaskWindowLaunch {
     Started(String),
     Resumed(String),
+    CompletedResume(CompletedTaskWindowResume),
 }
 
 impl TaskWindowLaunch {
@@ -583,8 +584,17 @@ impl TaskWindowLaunch {
     pub fn task_id(&self) -> &str {
         match self {
             Self::Started(id) | Self::Resumed(id) => id,
+            Self::CompletedResume(resume) => &resume.task_id,
         }
     }
+}
+
+/// Evidence that a queued external resume already finished before UI delivery.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletedTaskWindowResume {
+    pub task_id: String,
+    pub run_id: String,
 }
 
 /// `service.event` notification 的事件主体。
