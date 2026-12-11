@@ -480,6 +480,10 @@ async fn torrent_import_admitted_before_page_refresh_receives_its_reply() {
                     .expect("establish that the client has read past the rejection");
                     assert!(matches!(
                         event_rx.recv().await,
+                        Some(super::AgentClientEvent::UiReady(launches)) if launches.is_empty()
+                    ));
+                    assert!(matches!(
+                        event_rx.recv().await,
                         Some(super::AgentClientEvent::Event(_))
                     ));
                     assert!(matches!(event_rx.recv().await,

@@ -40,6 +40,10 @@ impl ObservedTaskRun {
 
 impl AgentEventState {
     fn observe_run_transitions(&mut self, event: &AgentEvent) {
+        if event.replaces_daemon_snapshot() {
+            self.recent_task_runs.clear();
+            return;
+        }
         match event {
             AgentEvent::Daemon(DaemonEvent::TaskChanged(task)) => {
                 self.observe_run(&task.task_id, task.status);
@@ -754,6 +758,54 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn daemon_replacement_does_not_reuse_a_previously_completed_run() {
+        use super::{AgentEventHub, AgentSnapshot, DaemonEvent, DaemonSnapshot, SnapshotBody};
+
+        let task = |status| -> fluxdown_protocol::TaskDto {
+            serde_json::from_value(serde_json::json!({
+                "taskId": "task", "url": "https://example.test/task",
+                "fileName": "task", "saveDir": "/tmp", "status": status,
+                "downloadedBytes": 0, "totalBytes": 1, "createdAt": "1",
+            }))
+            .expect("task fixture")
+        };
+        for replace_from_agent in [true, false] {
+            let hub = AgentEventHub::new(AgentSnapshot::default());
+            hub.apply_daemon_event(DaemonEvent::TaskChanged(task(2)));
+            let before = hub.cursor();
+            hub.apply_daemon_event(DaemonEvent::TaskChanged(task(1)));
+            hub.apply_daemon_event(DaemonEvent::TaskChanged(task(3)));
+            let (old_run, _) = hub
+                .completed_run_after("task", before)
+                .expect("observed run");
+
+            let replacement = DaemonSnapshot {
+                tasks: vec![task(1)],
+                ..Default::default()
+            };
+            if replace_from_agent {
+                hub.replace_daemon_snapshot(replacement);
+            } else {
+                hub.apply_daemon_event(DaemonEvent::SnapshotReplaced(replacement));
+            }
+            hub.apply_daemon_event(DaemonEvent::TaskChanged(task(3)));
+            assert!(hub.completed_run_after("task", before).is_none());
+            let SnapshotBody::Agent(header) = hub.wire_snapshot().body else {
+                panic!("agent snapshot");
+            };
+            assert!(!header.task_window_completed_runs.contains_key("task"));
+
+            let before_new = hub.cursor();
+            hub.apply_daemon_event(DaemonEvent::TaskChanged(task(1)));
+            hub.apply_daemon_event(DaemonEvent::TaskChanged(task(3)));
+            let (new_run, _) = hub
+                .completed_run_after("task", before_new)
+                .expect("new observed run");
+            assert_ne!(old_run, new_run);
+        }
+    }
+
     #[cfg(feature = "desktop")]
     fn acknowledge_current(hub: &AgentEventHub, seen: &[&str]) {
         let snapshot = hub.snapshot();

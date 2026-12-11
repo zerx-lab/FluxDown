@@ -1558,8 +1558,10 @@ enum BatchDeleteMode {
 async fn load_flat_deletion_journal(
     db: &Db,
     task_id: &str,
+    cleanup_stage: bool,
 ) -> Result<Option<bt_downloader::FlatCompletionPaths>, crate::db::DbError> {
-    db.get_config(&bt_downloader::FlatCompletionPaths::config_key(task_id))
+    let flat: Option<bt_downloader::FlatCompletionPaths> = db
+        .get_config(&bt_downloader::FlatCompletionPaths::config_key(task_id))
         .await?
         .map(|journal| {
             // A corrupt flat journal is not permission to delete by basename.
@@ -1569,7 +1571,21 @@ async fn load_flat_deletion_journal(
                 ))
             })
         })
-        .transpose()
+        .transpose()?;
+    if cleanup_stage {
+        return Ok(flat);
+    }
+    if flat
+        .as_ref()
+        .is_some_and(bt_downloader::FlatCompletionPaths::deletion_pending)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "finish the interrupted file deletion before removing the task record",
+        )
+        .into());
+    }
+    Ok(None)
 }
 
 /// 批量删除中单个任务要清理的磁盘文件；在 actor 上按整批预读的库内事实算好，
@@ -15890,8 +15906,8 @@ impl DownloadManager {
             let cleanup_bt_stage =
                 is_bt && cleanup_named_temps && (delete_files || !task_owns_final_file(t.status));
             #[cfg(feature = "bt")]
-            let flat = if cleanup_bt_stage {
-                match load_flat_deletion_journal(&self.db, task_id).await {
+            let flat = if is_bt {
+                match load_flat_deletion_journal(&self.db, task_id, cleanup_bt_stage).await {
                     Ok(flat) => flat,
                     Err(error) => {
                         self.drain_queue().await;
@@ -16514,10 +16530,10 @@ impl DownloadManager {
             let cleanup_bt_stage =
                 is_bt && delete_partials && (delete_outputs || !task_owns_final_file(task.status));
             #[cfg(feature = "bt")]
-            let flat_deletion = if cleanup_bt_stage {
+            let flat_deletion = if is_bt {
                 use bt_downloader::FlatDeletionDisposition;
 
-                load_flat_deletion_journal(&self.db, &task.task_id)
+                load_flat_deletion_journal(&self.db, &task.task_id, cleanup_bt_stage)
                     .await
                     .map(|flat| {
                         flat.map(|paths| {
@@ -22516,6 +22532,53 @@ mod tests {
             assert!(db.load_task_by_id(id).await.unwrap().is_none());
             assert!(db.get_config(&key).await.unwrap().is_none());
         }
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn bt_record_only_deletion_cannot_discard_an_armed_output_retirement() {
+        use bt_downloader::{FlatCompletionPaths, FlatFileStamp, FlatMoveDir};
+
+        let root = tempfile::tempdir().unwrap();
+        let save_dir = root.path().to_str().unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let id = "armed-output-delete";
+        let name = "main.bin";
+        insert_flat_delete_test_task(&db, id, save_dir, name, 3).await;
+        let token = uuid::Uuid::new_v4();
+        let tombstone = root
+            .path()
+            .join(format!(".fluxdown-bt-output-retired-{token}"));
+        std::fs::write(&tombstone, b"torrent payload").unwrap();
+        let key = FlatCompletionPaths::config_key(id);
+        let journal = serde_json::json!({
+            "info_hash": "fixture",
+            "names": {"main.bin": name},
+            "output_retirement": {
+                "name": name,
+                "token": token.as_bytes(),
+                "parent": FlatMoveDir::read(root.path()).unwrap(),
+                "entry": FlatFileStamp::read(&tombstone).unwrap().unwrap(),
+                "settled": false
+            }
+        })
+        .to_string();
+        db.set_config(&key, &journal).await.unwrap();
+
+        let mut manager = sched_manager(&db, 1);
+        assert!(manager.delete_task(id, false).await.is_err());
+        let outcome = manager
+            .delete_tasks_batch(&[id.to_owned()], false)
+            .await
+            .unwrap();
+        assert_eq!((outcome.deleted, outcome.failed), (0, 1));
+        assert_eq!(
+            db.get_config(&key).await.unwrap().as_deref(),
+            Some(journal.as_str())
+        );
+        assert!(db.load_task_by_id(id).await.unwrap().is_some());
+        assert_eq!(std::fs::read(&tombstone).unwrap(), b"torrent payload");
+        assert!(!root.path().join(name).exists());
     }
 
     #[cfg(feature = "bt")]

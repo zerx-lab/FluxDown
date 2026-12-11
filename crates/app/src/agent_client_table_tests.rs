@@ -383,13 +383,11 @@ async fn capture_launches_are_claimed_after_paging_and_survive_the_following_clo
     let event = tokio::time::timeout(TIMEOUT, client.events.recv())
         .await
         .expect("launch in time");
-    assert!(
-        matches!(event, Some(AgentClientEvent::CaptureLaunches(launches))
+    assert!(matches!(event, Some(AgentClientEvent::UiReady(launches))
         if matches!(launches.as_slice(), [
             fluxdown_protocol::TaskWindowLaunch::Started(started),
             fluxdown_protocol::TaskWindowLaunch::CompletedResume(resumed),
-        ] if started == "t0001" && resumed.task_id == "t0000" && resumed.run_id == "epoch:19" && resumed.sequence == Some(20)))
-    );
+        ] if started == "t0001" && resumed.task_id == "t0000" && resumed.run_id == "epoch:19" && resumed.sequence == Some(20))));
     let result = tokio::time::timeout(TIMEOUT, client.task)
         .await
         .expect("connection ends")
@@ -413,6 +411,10 @@ async fn capability_refresh_preserves_live_launches_buffered_during_reload() {
             let ready = next_request(&mut peer).await;
             assert_eq!(ready["params"], json!({"uiReady": true}));
             reply(&mut peer, &ready, json!({"ok": true, "taskWindowIds": []})).await;
+            assert!(matches!(
+                tokio::time::timeout(TIMEOUT, client.events.recv()).await.expect("bootstrap delivery"),
+                Some(AgentClientEvent::UiReady(launches)) if launches.is_empty()
+            ));
         }
 
         let mut server = Server::with_tasks(2, 5);

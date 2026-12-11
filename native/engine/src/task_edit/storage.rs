@@ -1,15 +1,17 @@
 //! Publish relocated task files without overwriting targets or removing the old copy before commit.
 use crate::db::Db;
+#[cfg(all(feature = "bt", windows))]
+use crate::{
+    bt_downloader::reassert_windows_flat_binding,
+    bt_durability::{
+        open_rename_directory, open_rename_file, rename_open_file, require_local_ntfs,
+    },
+    file_hash::file_identity,
+};
 #[cfg(feature = "bt")]
 use crate::{
     bt_downloader::{FlatCompletionPaths, FlatFileStamp, FlatMoveDirs},
     bt_durability::sync_dir,
-};
-#[cfg(all(feature = "bt", windows))]
-use crate::{
-    bt_downloader::{publish_flat_path, reassert_windows_flat_binding},
-    bt_durability::{open_rename_file, rename_open_file, require_local_ntfs},
-    file_hash::file_identity,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -212,32 +214,38 @@ impl MovePlan {
         }
         self.save(db).await?;
         #[cfg(feature = "bt")]
-        let destination_barriers = if self
+        let tracks_flat_destination = if self
             .pairs
             .iter()
             .any(|(source, _)| self.flat.tracks(source))
         {
             let (from, to) = (PathBuf::from(&self.old_dir), PathBuf::from(&self.new_dir));
-            let (directories, barriers) = flat_io(move || {
+            let directories = flat_io(move || {
                 #[cfg(windows)]
                 {
-                    Ok((publish_windows_flat_directories(&from, &to)?, 0))
+                    require_local_ntfs(&from)?;
+                    with_windows_move_destination(&to, |published| {
+                        let directories = FlatMoveDirs::read(&from, published)?;
+                        verify_flat_directories(&from, &to, &directories)?;
+                        Ok(directories)
+                    })
                 }
                 #[cfg(not(windows))]
                 {
-                    let barriers = missing_directories(&to)? + 1;
+                    // Flush after publication, so the same pass also persists
+                    // the new file names in the destination directory.
                     std::fs::create_dir_all(&to)?;
-                    Ok((FlatMoveDirs::read(&from, &to)?, barriers))
+                    FlatMoveDirs::read(&from, &to)
                 }
             })
             .await?;
             self.flat.directories = Some(directories);
-            Some(barriers)
+            true
         } else {
-            None
+            false
         };
         #[cfg(feature = "bt")]
-        let needs_directory = destination_barriers.is_none();
+        let needs_directory = !tracks_flat_destination;
         #[cfg(not(feature = "bt"))]
         let needs_directory = true;
         if needs_directory {
@@ -357,15 +365,14 @@ impl MovePlan {
             }
         }
         #[cfg(feature = "bt")]
-        if let Some(barriers) = destination_barriers {
+        if tracks_flat_destination {
             let (from, to) = (PathBuf::from(&self.old_dir), PathBuf::from(&self.new_dir));
             let directories = flat_io(move || {
+                #[cfg(windows)]
+                let _ = sync_directory;
                 let directories = FlatMoveDirs::read(&from, &to)?;
-                // Flush the published name, then each parent holding a newly
-                // created directory entry, before SQLite can point at the target.
-                for dir in to.ancestors().take(barriers) {
-                    sync_directory(dir)?;
-                }
+                #[cfg(not(windows))]
+                sync_move_destination(&to, sync_directory)?;
                 verify_flat_directories(&from, &to, &directories)?;
                 Ok(directories)
             })
@@ -742,7 +749,45 @@ async fn flat_io<T: Send + 'static>(
         .map_err(|e| format!("move: {e}"))
 }
 
+/// Persist a Move Storage destination before any journal can refer to it.
+/// This does not depend on the source existing, including for empty moves.
 #[cfg(feature = "bt")]
+pub(crate) fn prepare_move_destination(
+    to: &Path,
+    #[cfg(not(windows))] sync_directory: SyncDir,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        with_windows_move_destination(to, |_| Ok(()))
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::create_dir_all(to)?;
+        sync_move_destination(to, sync_directory)
+    }
+}
+
+#[cfg(all(feature = "bt", not(windows)))]
+fn sync_move_destination(to: &Path, sync_directory: SyncDir) -> std::io::Result<()> {
+    let resolved = to.canonicalize()?;
+    // An earlier attempt may have created the entire chain before a barrier
+    // failed. Existence does not establish which of the parent entries stuck.
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt as _;
+    #[cfg(unix)]
+    let device = resolved.metadata()?.dev();
+    for dir in resolved.ancestors() {
+        #[cfg(unix)]
+        if dir.metadata()?.dev() != device {
+            // The destination's mount root has no entry in the parent FS.
+            break;
+        }
+        sync_directory(dir)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "bt", windows))]
 fn missing_directories(path: &Path) -> std::io::Result<usize> {
     for (missing, ancestor) in path.ancestors().enumerate() {
         match std::fs::metadata(ancestor) {
@@ -755,16 +800,13 @@ fn missing_directories(path: &Path) -> std::io::Result<usize> {
 }
 
 #[cfg(all(feature = "bt", windows))]
-fn publish_windows_flat_directories(from: &Path, to: &Path) -> std::io::Result<FlatMoveDirs> {
-    use crate::file_hash::file_identity;
+fn with_windows_move_destination<T>(
+    to: &Path,
+    finish: impl FnOnce(&Path) -> std::io::Result<T>,
+) -> std::io::Result<T> {
     use std::{io::ErrorKind, path::Component};
 
-    require_local_ntfs(from)?;
     let missing = missing_directories(to)?;
-    if missing == 0 {
-        require_local_ntfs(to)?;
-        return FlatMoveDirs::read(from, to);
-    }
     let existing = to.ancestors().nth(missing).ok_or(ErrorKind::NotFound)?;
     let suffix = to
         .strip_prefix(existing)
@@ -772,20 +814,24 @@ fn publish_windows_flat_directories(from: &Path, to: &Path) -> std::io::Result<F
     let mut parent = existing.canonicalize()?;
     let mut pins = Vec::with_capacity(missing + 1);
     pins.push(open_windows_flat_directory(&parent, false)?);
+    // Unsupported filesystems fail closed; do not require a privileged
+    // volume handle for ordinary local NTFS or create directories elsewhere.
     require_local_ntfs(&parent)?;
     for component in suffix.components() {
         let Component::Normal(name) = component else {
             return Err(ErrorKind::InvalidInput.into());
         };
-        // MoveFileExW supports same-volume directory moves. Publish each
-        // empty component separately: the barrier covers the moved binding,
-        // not unrelated entries created inside a directory before the move.
+        // Publish each component with its own no-clobber write-through rename.
+        // An interrupted attempt can only leave a prefix published this way;
+        // retrying from that prefix does not skip a deferred ancestor barrier.
         let scratch = tempfile::tempdir_in(&parent)?;
-        let original = open_windows_flat_directory(scratch.path(), true)?;
+        let original = open_rename_directory(scratch.path())?;
         let identity = file_identity(&original)?;
         let scratch = scratch.keep();
         parent.push(name);
-        if let Err(error) = publish_flat_path(&scratch, &parent, false) {
+        let result = rename_open_file(&original, &parent, false);
+        drop(original);
+        if let Err(error) = result {
             if open_windows_flat_directory(&scratch, true)
                 .and_then(|dir| file_identity(&dir))
                 .is_ok_and(|current| current == identity)
@@ -802,9 +848,10 @@ fn publish_windows_flat_directories(from: &Path, to: &Path) -> std::io::Result<F
         // Hold each exact ancestor binding until the complete path is proved.
         pins.push(published);
     }
-    let directories = FlatMoveDirs::read(from, &parent)?;
-    verify_flat_directories(from, to, &directories)?;
-    Ok(directories)
+    if to.canonicalize()? != parent {
+        return Err(flat_directories_changed());
+    }
+    finish(&parent)
 }
 
 #[cfg(all(feature = "bt", windows))]

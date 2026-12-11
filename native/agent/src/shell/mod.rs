@@ -671,7 +671,7 @@ impl ShellState {
             };
             task_id
         };
-        // Pass the first ID to keep the process alive as before. Bootstrap replay is idempotent.
+        // Older desktops need the first ID as a fallback; current desktops claim the queue at readiness.
         let resident_args = ["--capture", "--progress-task", task_id.as_str()];
         let foreground_args = ["--progress-task", task_id.as_str()];
         let args = if self.resident() {

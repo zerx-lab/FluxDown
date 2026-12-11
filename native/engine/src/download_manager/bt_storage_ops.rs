@@ -24,6 +24,7 @@ use crate::bt_task_files::{
 use crate::db::Db;
 use crate::logger::{log_info, log_warn};
 use crate::model::TaskInfo;
+use crate::task_edit::storage::{SyncDir, prepare_move_destination};
 use crate::task_jobs::TaskJobGuard;
 
 /// 移动期间做种任务显示的说明。
@@ -430,7 +431,13 @@ impl DownloadManager {
         resume_after: bool,
     ) -> Result<BtMoveStart, BtTaskOpError> {
         let started = self
-            .begin_bt_move_inner(task_id, save_dir, resume_after)
+            .begin_bt_move_inner(task_id, save_dir, resume_after, |to| {
+                prepare_move_destination(
+                    to,
+                    #[cfg(not(windows))]
+                    crate::bt_durability::sync_dir,
+                )
+            })
             .await;
         // 为这次搬移暂停的下载，搬移没开始就恢复原状。
         if resume_after && matches!(started, Ok(BtMoveStart::Unchanged) | Err(_)) {
@@ -444,6 +451,7 @@ impl DownloadManager {
         task_id: &str,
         save_dir: &str,
         resume_after: bool,
+        prepare_destination: SyncDir,
     ) -> Result<BtMoveStart, BtTaskOpError> {
         let task = self.load_bt_task_for_op(task_id).await?;
         let to = bt_downloader::normalize_save_dir(save_dir);
@@ -534,9 +542,18 @@ impl DownloadManager {
         // 下载循环已退出：此刻的条目才是最终要搬的，再查一遍后建目标目录。
         let (names, track_flat) = self.bt_move_names(&task, true).await?;
         self.check_bt_move_target(&from, &to_path, &names).await?;
-        bt_downloader::ensure_save_dir(&to_path)
+        tokio::task::spawn_blocking(move || prepare_destination(&to_path))
             .await
-            .map_err(|error| BtTaskOpError::Operation(error.to_string()))?;
+            .map_err(|error| {
+                BtTaskOpError::Operation(format!(
+                    "cannot prepare destination folder '{to}': {error}"
+                ))
+            })?
+            .map_err(|error| {
+                BtTaskOpError::Operation(format!(
+                    "cannot prepare destination folder '{to}': {error}"
+                ))
+            })?;
 
         let guard = self.begin_move_guard(task_id)?;
         let reseed = task.status == 3
@@ -622,12 +639,21 @@ impl DownloadManager {
     ) -> Result<(Vec<String>, bool), BtTaskOpError> {
         let stage_name = format!("{}{}", bt_downloader::BT_STAGE_PREFIX, task.task_id);
         let mut names = vec![stage_name];
+        let flat = bt_downloader::FlatCompletionPaths::load(&self.db, &task.task_id).await?;
+        if flat
+            .as_ref()
+            .is_some_and(bt_downloader::FlatCompletionPaths::deletion_pending)
+        {
+            return Err(BtTaskOpError::StateConflict(
+                "finish the interrupted file deletion before changing the save directory"
+                    .to_owned(),
+            ));
+        }
         let flat_paths = if task.status == 3 {
             names.push(task.file_name.clone());
             names.extend(self.db.load_task_artifacts(&task.task_id).await?);
             None
         } else {
-            let flat = bt_downloader::FlatCompletionPaths::load(&self.db, &task.task_id).await?;
             if flat
                 .as_ref()
                 .is_some_and(bt_downloader::FlatCompletionPaths::relocation_pending)
@@ -1384,7 +1410,7 @@ mod tests {
     async fn empty_bt_move_changes_missing_old_save_directory() {
         let root = tempfile::tempdir().unwrap();
         let from = root.path().join("removed");
-        let to = root.path().join("new");
+        let to = root.path().join("new-parent/new");
         let from_path = from.to_str().unwrap();
         let to_path = to.to_str().unwrap();
         let task_id = "empty-flat-move";
@@ -1431,6 +1457,37 @@ mod tests {
             Arc::new(crate::NoopSelection),
         )
         .unwrap();
+        #[cfg(unix)]
+        {
+            fn reject_parent(dir: &Path) -> std::io::Result<()> {
+                if dir.ends_with("new-parent") {
+                    return Err(std::io::Error::other(
+                        "injected destination barrier failure",
+                    ));
+                }
+                crate::bt_durability::sync_dir(dir)
+            }
+
+            let key = bt_move::journal_key(task_id);
+            // The first attempt creates the whole chain. The second must
+            // still require the ancestor barrier despite the existing leaf.
+            for _ in 0..2 {
+                let result = manager
+                    .begin_bt_move_inner(task_id, to_path, false, |to| {
+                        prepare_move_destination(to, reject_parent)
+                    })
+                    .await;
+                assert!(matches!(result, Err(BtTaskOpError::Operation(message))
+                        if message.contains("injected destination barrier failure")));
+                assert!(to.is_dir());
+                assert!(db.get_config(&key).await.unwrap().is_none());
+                assert!(!manager.bt_moves.is_running(task_id));
+                assert_eq!(
+                    db.load_task_by_id(task_id).await.unwrap().unwrap().save_dir,
+                    from_path
+                );
+            }
+        }
         let BtMoveStart::Started(job) = manager
             .begin_bt_move(task_id, to_path, false)
             .await

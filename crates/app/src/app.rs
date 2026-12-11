@@ -17,14 +17,14 @@ use fluxdown_ui_i18n::{I18nCatalog, I18nError, Translator, system_locale};
 use fluxdown_ui_settings::{SettingsStore, SettingsView, SlotVisibility, component_locale};
 use fluxdown_ui_shell::ShellView;
 use gpui::{App, AppContext as _, Entity, Global, WeakEntity};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::agent_client::{AgentClient, AgentClientConfig, AgentClientError};
 use crate::assets::DesktopAssets;
 use crate::instance_ipc::{self, ActivateMessage, ActivationRequest, Endpoint};
 use crate::launch::{self, LaunchOptions};
 use crate::service_bootstrap::ServiceBootstrap;
-use crate::session::{AgentSession, SessionSignal, attach};
+use crate::session::{AgentSession, SessionSignal, TaskLaunchBootstrap, attach};
 use crate::settings_port::AgentSettingsPort;
 use crate::windows::WindowRegistry;
 
@@ -399,9 +399,8 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
                     } else if message.activate {
                         crate::windows::main::reveal(cx);
                     }
-                    // 窗口动作之后再判定：唤起时刚打开的主窗口应先就位，进度窗口按它是否在场决定。
                     if let Some(task_id) = message.progress_task {
-                        crate::progress_windows::user_started_on_launch(task_id, cx);
+                        drop(wait_for_task_launch(task_id, cx));
                     }
                 });
                 if acknowledgement.send(()).is_err() {
@@ -425,12 +424,6 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
             after_session_settled(cx, crate::update_notices::show_installed);
         }
         crate::progress_windows::install(cx);
-        if launch.capture_only
-            && let Some(task_id) = launch.progress_task.clone()
-        {
-            // 须先于下方「无待确认即退出」登记：意图的界面保活会推迟那次退出。
-            crate::progress_windows::user_started_on_launch(task_id, cx);
-        }
 
         if launch.settings {
             after_session_settled(cx, crate::windows::settings::open);
@@ -439,7 +432,11 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
         } else if launch.capture_only {
             // 由 agent 为待确认交互拉起：不开主窗口；确认窗口随快照 / 事件打开，全部关闭后由
             // 窗口注册表退出。启动链接提交完成后若首个快照里已无待确认项，直接退出。
-            quit_when_nothing_to_confirm(launch_submissions, cx);
+            let task_launch = launch
+                .progress_task
+                .clone()
+                .map(|task_id| wait_for_task_launch(task_id, cx));
+            quit_when_nothing_to_confirm(launch_submissions, task_launch, cx);
         } else if launch.minimized {
             // 开机自启且托盘不可见（agent 判定没有其它入口时才拉起）：会话就绪后开最小化主窗口，
             // 新窗口不抢焦点。
@@ -463,10 +460,10 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
         if !launch.capture_only
             && let Some(task_id) = launch.progress_task.clone()
         {
-            // 非驻留拉起会同时打开主窗口：排在上面的开窗决定之后登记（同一快照信号里后执行），
-            // 进度窗口才不会先弹出又被随后打开的主窗口盖住。
+            // Older agents still use the CLI intent. Let the primary window's
+            // startup decision run first so it does not cover the progress view.
             after_session_settled(cx, move |cx| {
-                crate::progress_windows::user_started_on_launch(task_id, cx);
+                drop(wait_for_task_launch(task_id, cx));
             });
         }
         // 主窗口的首帧 / 快照订阅先注册，捕获确认后开，避免主窗口覆盖待确认窗口。
@@ -623,25 +620,75 @@ fn after_session_settled(cx: &mut App, run: impl FnOnce(&mut App) + 'static) {
     }));
 }
 
+/// A modern agent owns the launch. Keep its cold process alive for delivery
+/// without arming the CLI ID against a snapshot that may already be completed.
+fn wait_for_task_launch(task_id: String, cx: &mut App) -> oneshot::Receiver<()> {
+    let (done, wait) = oneshot::channel();
+    let session = Desktop::global(cx).session.clone();
+    let finish = |bootstrap: TaskLaunchBootstrap,
+                  task_id: String,
+                  done: oneshot::Sender<()>,
+                  cx: &mut App| {
+        if let Some(task_id) = bootstrap.legacy_task(task_id) {
+            crate::progress_windows::user_started_on_launch(task_id, cx);
+        }
+        let _sent = done.send(());
+    };
+    let bootstrap = session.read(cx).task_launch_bootstrap();
+    if bootstrap != TaskLaunchBootstrap::Waiting {
+        finish(bootstrap, task_id, done, cx);
+        return wait;
+    }
+    let subscription = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let holder = std::rc::Rc::clone(&subscription);
+    let mut launch = Some((task_id, done));
+    *subscription.borrow_mut() = Some(cx.observe(&session, move |session, cx| {
+        let bootstrap = session.read(cx).task_launch_bootstrap();
+        if bootstrap != TaskLaunchBootstrap::Waiting
+            && let Some((task_id, done)) = launch.take()
+        {
+            finish(bootstrap, task_id, done, cx);
+            holder.borrow_mut().take();
+        }
+    }));
+    wait
+}
+
 /// `--capture`：启动链接提交完、首个快照也已派发确认窗口后仍没有任何窗口（请求已被别处处理
 /// 或已按默认值超时）时退出，避免留下无窗口、无托盘的界面进程。
-fn quit_when_nothing_to_confirm(submissions: tokio::sync::oneshot::Receiver<()>, cx: &mut App) {
-    cx.spawn(async move |cx| {
+fn quit_when_nothing_to_confirm(
+    submissions: oneshot::Receiver<()>,
+    task_launch: Option<oneshot::Receiver<()>>,
+    cx: &mut App,
+) {
+    let wait_for_launch = task_launch.is_some();
+    let quit = cx.spawn(async move |cx| {
         if submissions.await.is_err() {
             // 后台提交任务随客户端关闭；仍继续执行既有无窗口退出判定。
             log::debug!("capture submission completion sender released");
         }
+        if let Some(task_launch) = task_launch {
+            let _delivered = task_launch.await;
+        }
         cx.update(|cx| {
-            after_first_snapshot(cx, |cx| {
-                cx.defer(|cx| {
-                    if WindowRegistry::open_count(cx) == 0 {
-                        crate::lifecycle::quit_ui(cx);
-                    }
-                });
-            });
+            if wait_for_launch {
+                quit_capture_if_empty(cx);
+            } else {
+                after_first_snapshot(cx, |cx| cx.defer(quit_capture_if_empty));
+            }
         });
-    })
-    .detach();
+    });
+    if wait_for_launch {
+        crate::lifecycle::keep_alive(cx, quit).detach();
+    } else {
+        quit.detach();
+    }
+}
+
+fn quit_capture_if_empty(cx: &mut App) {
+    if WindowRegistry::open_count(cx) == 0 {
+        crate::lifecycle::quit_ui(cx);
+    }
 }
 
 /// 已有快照立即执行，否则等首个快照到达后执行一次。

@@ -56,8 +56,10 @@ pub enum AgentClientEvent {
     Snapshot(Box<Snapshot>),
     Event(Box<EventFrame>),
     Stale,
-    /// Queued or recovered task-window launches, independent of the table projection.
+    /// Live task-window launches recovered while the projection was reloading.
     CaptureLaunches(Vec<TaskWindowLaunch>),
+    /// Bootstrap owns task-window launches after readiness, even when the claim is empty.
+    UiReady(Vec<TaskWindowLaunch>),
     /// 本进程刚拉起了 agent（后台服务冷启动）：首个快照要等 agent 装配完成。
     ServiceStarting,
     Fatal(RpcErrorData),
@@ -1365,9 +1367,7 @@ async fn run_connected(
                                     launches.retain(|launch| launch.task_id() != completed.task_id);
                                     launches.push(TaskWindowLaunch::CompletedResume(completed));
                                 }
-                                if !launches.is_empty()
-                                    && events.send(AgentClientEvent::CaptureLaunches(launches)).await.is_err()
-                                {
+                                if events.send(AgentClientEvent::UiReady(launches)).await.is_err() {
                                     break;
                                 }
                                 continue;

@@ -4117,6 +4117,10 @@ struct FlatPrivatePublication {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     staged: Option<FlatFileStamp>,
     ready: Option<FlatFileStamp>,
+    // Deletion found a live staged or scratch binding before purging it.
+    // Its later absence cannot be used as evidence of publication.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    deletion_disarmed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<String>,
     // Relocation has a separate directory proof. Older completion intents
@@ -4293,6 +4297,25 @@ impl FlatPrivatePublication {
         ))
     }
 
+    fn deletion_bindings_consumed(
+        &self,
+        save_dir: &Path,
+        stage_dir: &Path,
+    ) -> std::io::Result<bool> {
+        let private = self.path(save_dir, stage_dir);
+        if !flat_path_missing(&private)? {
+            return Ok(false);
+        }
+        if let Some(source) = &self.source {
+            if !crate::naming::is_safe_filename_component(source) {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            flat_path_missing(&stage_dir.join(source))
+        } else {
+            flat_path_missing(&private.with_extension("copying"))
+        }
+    }
+
     fn matches_delete_binding(
         &self,
         path: &Path,
@@ -4356,26 +4379,26 @@ impl FlatPrivatePublication {
     }
 }
 
+#[cfg(all(test, unix))]
+std::thread_local! {
+    static MODEL_FAT_DELETION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(windows)]
+fn flat_deletion_rename_can_change_file_id(save_dir: &Path) -> std::io::Result<bool> {
+    crate::bt_durability::rename_can_change_file_id(save_dir)
+}
+
+#[cfg(not(windows))]
+fn flat_deletion_rename_can_change_file_id(_save_dir: &Path) -> std::io::Result<bool> {
+    #[cfg(all(test, unix))]
+    let modeled_fat = MODEL_FAT_DELETION.get();
+    #[cfg(not(all(test, unix)))]
+    let modeled_fat = false;
+    Ok(modeled_fat)
+}
+
 fn remove_flat_deletion_output(path: &Path, stamp: &FlatFileStamp) -> std::io::Result<()> {
-    #[cfg(windows)]
-    if crate::bt_durability::require_local_ntfs(flat_path_parent(path)?).is_ok() {
-        let file = match crate::bt_durability::open_rename_file(path) {
-            Ok(file) => file,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
-                ) =>
-            {
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
-        if stamp.same_owner(&FlatFileStamp::from_file(&file)?) {
-            return crate::bt_durability::delete_open_file(file);
-        }
-        return Ok(());
-    }
     if FlatFileStamp::read(path)?.is_some_and(|current| stamp.same_owner(&current)) {
         remove_flat_publication_scratch(path)?;
     }
@@ -4913,6 +4936,50 @@ impl FlatStagePurge {
     }
 }
 
+/// At most one verified public name is being retired by explicit deletion.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct FlatOutputRetirement {
+    name: String,
+    token: [u8; 16],
+    parent: FlatMoveDir,
+    entry: FlatFileStamp,
+    settled: bool,
+}
+
+#[cfg(windows)]
+impl FlatOutputRetirement {
+    fn tombstone(&self, parent: &Path) -> PathBuf {
+        parent.join(format!(
+            ".fluxdown-bt-output-retired-{}",
+            uuid::Uuid::from_bytes(self.token)
+        ))
+    }
+}
+
+#[cfg(windows)]
+struct FlatOutputParent {
+    path: PathBuf,
+    binding: FlatMoveDir,
+    _pin: std::fs::File,
+}
+
+#[cfg(windows)]
+impl FlatOutputParent {
+    fn pin(save_dir: &Path) -> std::io::Result<Self> {
+        let path = save_dir.canonicalize()?;
+        let pin = crate::bt_durability::pin_stage_parent(&path)?;
+        let binding = FlatStageRetirement::entry(&pin)?;
+        if binding.identity.1 == 0 || FlatMoveDir::read(save_dir)? != binding {
+            return Err(flat_publication_waiting());
+        }
+        Ok(Self {
+            path,
+            binding,
+            _pin: pin,
+        })
+    }
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 pub(crate) struct FlatCompletionPaths {
     info_hash: String,
@@ -4936,6 +5003,8 @@ pub(crate) struct FlatCompletionPaths {
     // A receipt never authorizes another recursive purge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stage_purge: Option<FlatStagePurge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_retirement: Option<FlatOutputRetirement>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     rejected: HashSet<String>,
 }
@@ -5004,6 +5073,9 @@ impl FlatCompletionPaths {
         resume: bool,
         save: &dyn Fn(&Self) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
+        if self.deletion_pending() {
+            return Err(flat_publication_waiting());
+        }
         if self.move_batch.is_none() {
             let mut names = names
                 .iter()
@@ -5248,7 +5320,7 @@ impl FlatCompletionPaths {
     /// Observe ownership without touching disk data (also used by Move storage's
     /// live preview). Save the reconciled journal before cleaning private files.
     pub(crate) fn reconcile(&mut self, save_dir: &Path, stage_dir: &Path) -> std::io::Result<bool> {
-        if self.stage_purge.is_some() {
+        if self.deletion_pending() {
             return Err(flat_publication_waiting());
         }
         // A disconnected mount (with or without a placeholder directory)
@@ -5311,7 +5383,7 @@ impl FlatCompletionPaths {
                 let local_ntfs = false;
                 let proven = if stamp.same_file(&dst) {
                     true
-                } else if !flat_path_missing(&pending.path(save_dir, stage_dir))? {
+                } else if !pending.deletion_bindings_consumed(save_dir, stage_dir)? {
                     false
                 } else if local_ntfs {
                     #[cfg(windows)]
@@ -5454,7 +5526,7 @@ impl FlatCompletionPaths {
         save_dir: PathBuf,
         stage_dir: PathBuf,
     ) -> Result<Self, DownloadError> {
-        if self.stage_purge.is_some() {
+        if self.deletion_pending() {
             return Err(flat_publication_waiting().into());
         }
         if self.publishing.is_empty() && self.private_publications.is_empty() {
@@ -5527,6 +5599,15 @@ impl FlatCompletionPaths {
             || self.names.values().any(|own_name| own_name == name)
     }
 
+    pub(crate) fn deletion_pending(&self) -> bool {
+        self.stage_purge.is_some()
+            || self.output_retirement.is_some()
+            || self
+                .private_publications
+                .values()
+                .any(|pending| pending.deletion_disarmed)
+    }
+
     /// Delete never restores or publishes a private staged file. Keep the
     /// journal until the caller deletes the task row after successful cleanup.
     pub(crate) async fn cleanup_for_deletion(
@@ -5559,7 +5640,7 @@ impl FlatCompletionPaths {
         save_dir: &Path,
         stage_dir: &Path,
         disposition: FlatDeletionDisposition,
-        save: impl FnMut(&Self) -> std::io::Result<()>,
+        mut save: impl FnMut(&Self) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         if self.relocation.is_some() || self.move_batch.is_some() {
             return Err(flat_move_waiting());
@@ -5568,7 +5649,10 @@ impl FlatCompletionPaths {
         let mut has_stage_witness = self.direct_storage.is_some();
         let mut anchor = None;
         #[cfg(windows)]
-        let mut stage_storage = self.direct_storage.as_ref();
+        let mut stage_anchors = self
+            .direct_storage
+            .as_ref()
+            .and_then(|storage| storage.anchors.clone());
         let direct_remounted = if let Some(storage) = &self.direct_storage {
             anchor = storage.deletion_anchor(stage_dir);
             storage.verify_for_deletion(save_dir, stage_dir, true, finishing)?
@@ -5587,7 +5671,7 @@ impl FlatCompletionPaths {
                 anchor = storage.deletion_anchor(stage_dir);
                 #[cfg(windows)]
                 if anchor.is_some() {
-                    stage_storage = Some(storage);
+                    stage_anchors = storage.anchors.clone();
                 }
             }
             if !finishing || pending.source.is_none() {
@@ -5615,13 +5699,16 @@ impl FlatCompletionPaths {
             FlatStageCleanup::Unanchored
         };
         #[cfg(windows)]
-        let fallback = match crate::bt_durability::require_local_ntfs(save_dir) {
-            Ok(()) if !finishing || !matches!(stage_cleanup, FlatStageCleanup::Absent) => None,
-            Err(error)
-                if error.kind() != std::io::ErrorKind::Unsupported
-                    || matches!(stage_cleanup, FlatStageCleanup::Retiring) =>
-            {
-                return Err(error);
+        let local_ntfs = match crate::bt_durability::require_local_ntfs(save_dir) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => false,
+            Err(error) => return Err(error),
+        };
+        #[cfg(windows)]
+        let fallback = match local_ntfs {
+            true if !finishing || !matches!(stage_cleanup, FlatStageCleanup::Absent) => None,
+            false if matches!(stage_cleanup, FlatStageCleanup::Retiring) => {
+                return Err(std::io::ErrorKind::Unsupported.into());
             }
             // Non-NTFS storage (or a legacy already-unlinked NTFS stage)
             // needs a working volume barrier. Prove it before deleting.
@@ -5637,18 +5724,62 @@ impl FlatCompletionPaths {
         };
         #[cfg(not(any(unix, windows)))]
         crate::bt_durability::sync_dir(save_dir)?;
-        if let FlatDeletionDisposition::Files(names) = disposition {
+        let names = match disposition {
+            FlatDeletionDisposition::Files(names) => Some(names),
+            FlatDeletionDisposition::KeepOutputs => None,
+        };
+        #[cfg(windows)]
+        let mut names = names;
+        #[cfg(windows)]
+        let output_parent = if local_ntfs
+            && (self.output_retirement.is_some() || names.as_ref().is_some_and(|n| !n.is_empty()))
+        {
+            Some(FlatOutputParent::pin(save_dir)?)
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        if let Some(pending) = self.output_retirement.as_ref() {
+            let parent = output_parent
+                .as_ref()
+                .ok_or(std::io::ErrorKind::Unsupported)?;
+            let permitted = names
+                .as_mut()
+                .is_some_and(|names| names.remove(&pending.name));
+            if !pending.settled && !permitted {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "finish the interrupted output deletion before keeping its files",
+                ));
+            }
+            self.finish_output_retirement(parent, None, &mut save)?;
+        }
+        #[cfg(not(windows))]
+        if self.output_retirement.is_some() {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        if let Some(names) = names {
             // Prove public ownership before deleting any scratch name.
             for name in names {
                 if !crate::naming::is_safe_filename_component(&name) {
                     continue;
                 }
                 if let Some((path, stamp)) =
-                    self.deletion_output(save_dir, &name, direct_remounted)?
+                    self.deletion_output(save_dir, stage_dir, &name, direct_remounted)?
                 {
+                    #[cfg(windows)]
+                    if let Some(parent) = &output_parent {
+                        self.retire_output(parent, name, &stamp, &mut save)?;
+                        continue;
+                    }
                     remove_flat_deletion_output(&path, &stamp)?;
                 }
             }
+        }
+        // Removing staging ourselves cannot provide evidence that an
+        // interrupted publication consumed one of its own private names.
+        if self.disarm_deletion_proofs(save_dir, stage_dir)? {
+            save(&self)?;
         }
         for pending in self.private_publications.values() {
             if pending.source.is_none() {
@@ -5672,12 +5803,9 @@ impl FlatCompletionPaths {
             }
             None => {
                 let anchors = match &stage_cleanup {
-                    FlatStageCleanup::Witnessed { purge, .. } if !purge.link => {
-                        stage_storage.and_then(|storage| storage.anchors.clone())
-                    }
+                    FlatStageCleanup::Witnessed { purge, .. } if !purge.link => stage_anchors,
                     _ => None,
                 };
-                let mut save = save;
                 return self.finish_stage_ntfs(
                     stage_cleanup,
                     save_dir,
@@ -5698,6 +5826,101 @@ impl FlatCompletionPaths {
             save,
             sync_parent,
         )
+    }
+
+    #[cfg(windows)]
+    fn retire_output(
+        &mut self,
+        parent: &FlatOutputParent,
+        name: String,
+        stamp: &FlatFileStamp,
+        save: &mut impl FnMut(&Self) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        use crate::bt_durability::open_rename_file;
+
+        let file = match open_rename_file(&parent.path.join(&name)) {
+            Ok(file) => file,
+            // A foreign reparse point/nonfile or absence is not ours.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let entry = FlatFileStamp::from_file(&file)?;
+        if !stamp.same_owner(&entry) {
+            return Ok(());
+        }
+        self.output_retirement = Some(FlatOutputRetirement {
+            name,
+            token: *uuid::Uuid::new_v4().as_bytes(),
+            parent: parent.binding.clone(),
+            entry,
+            settled: false,
+        });
+        save(self)?;
+        self.finish_output_retirement(parent, Some(file), save)
+    }
+
+    #[cfg(windows)]
+    fn finish_output_retirement(
+        &mut self,
+        parent: &FlatOutputParent,
+        opened: Option<std::fs::File>,
+        save: &mut impl FnMut(&Self) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        use crate::bt_durability::{delete_open_file, open_rename_file, rename_open_file};
+
+        let pending = self
+            .output_retirement
+            .as_mut()
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        if pending.parent != parent.binding
+            || !crate::naming::is_safe_filename_component(&pending.name)
+        {
+            return Err(flat_publication_waiting());
+        }
+        let tombstone = pending.tombstone(&parent.path);
+        if pending.settled {
+            let file = match open_rename_file(&tombstone) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            if !pending.entry.same_owner(&FlatFileStamp::from_file(&file)?) {
+                return Err(flat_publication_waiting());
+            }
+            return delete_open_file(file);
+        }
+        let public = parent.path.join(&pending.name);
+        let file = if let Some(file) = opened {
+            file
+        } else {
+            let parked = flat_path_missing(&public)?;
+            let file = open_rename_file(if parked { &tombstone } else { &public })?;
+            if !pending.entry.same_owner(&FlatFileStamp::from_file(&file)?) {
+                return Err(flat_publication_waiting());
+            }
+            if parked {
+                // Reassert the retirement using the exact journaled file.
+                // Appearance of either name is not a durability receipt.
+                rename_open_file(&file, &public, false)?;
+            }
+            file
+        };
+        rename_open_file(&file, &tombstone, false)?;
+        if !flat_path_missing(&public)? {
+            return Err(flat_publication_waiting());
+        }
+        pending.entry = FlatFileStamp::from_file(&file)?;
+        pending.settled = true;
+        // Replay no longer needs this private name once the binding is durable.
+        save(self)?;
+        delete_open_file(file)
     }
 
     fn finish_stage_unlink(
@@ -5992,39 +6215,93 @@ impl FlatCompletionPaths {
         Ok(())
     }
 
+    fn disarm_deletion_proofs(
+        &mut self,
+        save_dir: &Path,
+        stage_dir: &Path,
+    ) -> std::io::Result<bool> {
+        let mut changed = false;
+        for pending in self.private_publications.values_mut() {
+            if pending.ready.is_some()
+                && !pending.deletion_disarmed
+                && !pending.deletion_bindings_consumed(save_dir, stage_dir)?
+            {
+                pending.deletion_disarmed = true;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
     fn deletion_output(
         &self,
         save_dir: &Path,
+        stage_dir: &Path,
         name: &str,
         direct_remounted: bool,
     ) -> std::io::Result<Option<(PathBuf, FlatFileStamp)>> {
         let path = save_dir.join(name);
-        let Some(observed) = FlatFileStamp::read(&path)? else {
+        let observed = FlatFileStamp::read(&path)?;
+        let ready = self
+            .private_publications
+            .get(name)
+            .and_then(|pending| Some((pending, pending.ready.as_ref()?)));
+        if let Some(stamp) = &observed {
+            if self
+                .published_files
+                .get(name)
+                .is_some_and(|owned| owned.same_owner(stamp))
+                || self.publishing.get(name).is_some_and(|staged| {
+                    staged.same_file(stamp)
+                        || (direct_remounted
+                            && staged.identity.1 != 0
+                            && staged.identity.1 == stamp.identity.1
+                            && staged.same_metadata(stamp))
+                })
+            {
+                return Ok(observed.map(|stamp| (path, stamp)));
+            }
+            if let Some((pending, ready)) = ready
+                && pending.matches_delete_binding(&path, stamp, ready)?
+            {
+                return Ok(observed.map(|stamp| (path, stamp)));
+            }
+        }
+        let Some((pending, ready)) = ready else {
             return Ok(None);
         };
-        if self
-            .published_files
-            .get(name)
-            .is_some_and(|owned| owned.same_owner(&observed))
-            || self.publishing.get(name).is_some_and(|staged| {
-                staged.same_file(&observed)
-                    || (direct_remounted
-                        && staged.identity.1 != 0
-                        && staged.identity.1 == observed.identity.1
-                        && staged.same_metadata(&observed))
-            })
+        if pending.deletion_disarmed
+            || (observed.is_none() && flat_path_missing(&path)?)
+            || !pending.deletion_bindings_consumed(save_dir, stage_dir)?
         {
-            return Ok(Some((path, observed)));
+            return Ok(None);
         }
-        if let Some(pending) = self.private_publications.get(name)
-            && let Some(ready) = &pending.ready
-            && pending.matches_delete_binding(&path, &observed, ready)?
-        {
-            return Ok(Some((path, observed)));
+        if let Some(observed) = observed {
+            let rename_changes_id = flat_deletion_rename_can_change_file_id(save_dir)?;
+            // A different nonzero ID on the same stable-ID volume is a
+            // replacement, not an ambiguous interrupted publication.
+            if !rename_changes_id
+                && ready.identity.0 == observed.identity.0
+                && ready.identity.1 != 0
+                && observed.identity.1 != 0
+                && ready.identity.1 != observed.identity.1
+            {
+                return Ok(None);
+            }
+            // Only FAT/exFAT may substitute consumed names, matching metadata
+            // and content for an ID, on already verified storage.
+            if rename_changes_id
+                && ready.same_volume_and_metadata(&observed)
+                && let Some(digest) = &pending.digest
+                && flat_move_digest(&path, &observed)? == *digest
+            {
+                return Ok(Some((path, observed)));
+            }
         }
-        // Metadata alone does not authorize deletion, even on filesystems
-        // that change the ID on a successful publication.
-        Ok(None)
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("could not verify ownership of interrupted flat publication '{name}'"),
+        ))
     }
 
     fn record_published(&mut self, item: &CompletionMove) -> std::io::Result<()> {
@@ -6586,6 +6863,7 @@ impl FlatCompletionPaths {
             source: None,
             staged: None,
             ready: None,
+            deletion_disarmed: false,
             digest: None,
             storage: None,
         };
@@ -7256,6 +7534,7 @@ fn prepare_private_publication(
         source,
         staged,
         ready: None,
+        deletion_disarmed: false,
         digest,
         storage: Some(storage),
     };
@@ -10563,6 +10842,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                         relocation: None,
                                         move_batch: None,
                                         stage_purge: None,
+                                        output_retirement: None,
                                         rejected: HashSet::new(),
                                     };
                                     if let Some(previous) = previous_flat {
@@ -12398,6 +12678,7 @@ mod tests {
                         relocation: None,
                         move_batch: None,
                         stage_purge: None,
+                        output_retirement: None,
                         rejected: Default::default(),
                     }
                     .save(&db, task_id)
@@ -13516,6 +13797,7 @@ mod tests {
             relocation: None,
             move_batch: None,
             stage_purge: None,
+            output_retirement: None,
             rejected: Default::default(),
         };
         let mut record = serde_json::to_value(&paths).unwrap();
@@ -13656,6 +13938,7 @@ mod tests {
             relocation: None,
             move_batch: None,
             stage_purge: None,
+            output_retirement: None,
             rejected: HashSet::new(),
         };
         journal.plan_publications(&moves).unwrap();
@@ -14233,6 +14516,9 @@ mod tests {
             };
             let mut receipt = String::new();
             let result = paths.delete_flat_files(save_dir, &stage_dir, disposition(), |paths| {
+                if paths.stage_purge.is_none() {
+                    return Ok(());
+                }
                 // Exercise the legacy no-anchor retry on both platforms.
                 let mut legacy: FlatCompletionPaths =
                     serde_json::from_str(&paths.encode().unwrap()).unwrap();
@@ -14296,6 +14582,7 @@ mod tests {
                 source: Some("staged.bin".into()),
                 staged: None,
                 ready: None,
+                deletion_disarmed: false,
                 digest: None,
                 storage: Some(storage),
             };
@@ -14322,6 +14609,185 @@ mod tests {
                 .unwrap();
             assert!(!stage_dir.exists());
             assert_eq!(std::fs::read(&public).unwrap(), b"payload");
+        }
+    }
+
+    #[cfg(unix)]
+    fn delete_files_with_modeled_rename(
+        paths: super::FlatCompletionPaths,
+        save_dir: &std::path::Path,
+        stage_dir: &std::path::Path,
+        modeled_fat: bool,
+        save: impl FnMut(&super::FlatCompletionPaths) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let previous = super::MODEL_FAT_DELETION.replace(modeled_fat);
+        let result = paths.delete_flat_files(
+            save_dir,
+            stage_dir,
+            super::FlatDeletionDisposition::Files(["public.bin".into()].into()),
+            save,
+        );
+        super::MODEL_FAT_DELETION.set(previous);
+        result
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flat_delete_files_proves_consumed_fat_publications_only_on_known_storage() {
+        use super::{FlatCompletionPaths, FlatFileStamp, FlatPrivatePublication};
+
+        for (staged, modeled_fat, proof) in [
+            (true, true, "valid"),
+            (false, true, "valid"),
+            (false, false, "valid"),
+            (false, true, "missing digest"),
+            (false, true, "wrong digest"),
+            (false, true, "changed metadata"),
+            (true, true, "replaced storage"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let save_dir = root.path();
+            let stage_dir = save_dir.join("stage");
+            std::fs::create_dir(&stage_dir).unwrap();
+            let storage =
+                super::FlatPublicationStorage::register(save_dir, &stage_dir, staged).unwrap();
+            let public = save_dir.join("public.bin");
+            std::fs::write(&public, b"payload").unwrap();
+            let mut ready = FlatFileStamp::read(&public).unwrap().unwrap();
+            let digest = match proof {
+                "missing digest" => None,
+                "wrong digest" => Some("not the recorded digest".into()),
+                _ => Some(super::flat_move_digest(&public, &ready).unwrap()),
+            };
+            // Only the journaled, pre-rename ID differs from the real ID.
+            ready.identity.1 ^= 1;
+            if proof == "changed metadata" {
+                ready.len += 1;
+            }
+            if proof == "replaced storage" {
+                std::fs::remove_file(save_dir.join(super::FLAT_STORAGE_ANCHOR)).unwrap();
+            }
+            let mut paths: FlatCompletionPaths =
+                serde_json::from_str(r#"{"info_hash":"fixture","names":{}}"#).unwrap();
+            paths.private_publications.insert(
+                "public.bin".into(),
+                FlatPrivatePublication {
+                    token: *uuid::Uuid::new_v4().as_bytes(),
+                    source: staged.then(|| "original.bin".into()),
+                    staged: None,
+                    ready: Some(ready),
+                    deletion_disarmed: false,
+                    digest,
+                    storage: Some(storage),
+                },
+            );
+            let result =
+                delete_files_with_modeled_rename(paths, save_dir, &stage_dir, modeled_fat, |_| {
+                    Ok(())
+                });
+            if modeled_fat && proof == "valid" {
+                result.unwrap();
+                assert!(!public.exists() && !stage_dir.exists());
+            } else if !modeled_fat && proof == "valid" {
+                result.unwrap();
+                assert_eq!(std::fs::read(&public).unwrap(), b"payload");
+                assert!(!stage_dir.exists());
+            } else {
+                let expected = if proof == "replaced storage" {
+                    std::io::ErrorKind::NotFound
+                } else {
+                    std::io::ErrorKind::InvalidData
+                };
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    expected,
+                    "{proof}, FAT={modeled_fat}"
+                );
+                assert_eq!(std::fs::read(&public).unwrap(), b"payload");
+                assert!(stage_dir.is_dir());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flat_delete_files_preserves_foreign_output_after_disarming_live_fat_bindings() {
+        use super::{FlatCompletionPaths, FlatFileStamp, FlatPrivatePublication};
+
+        for binding in [
+            "parked",
+            "original",
+            "ready copy",
+            "copying",
+            "unarmed copy",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let save_dir = root.path();
+            let stage_dir = save_dir.join("stage");
+            std::fs::create_dir(&stage_dir).unwrap();
+            let storage =
+                super::FlatPublicationStorage::register(save_dir, &stage_dir, true).unwrap();
+            let public = save_dir.join("public.bin");
+            std::fs::write(&public, b"foreign").unwrap();
+            let mut pending = FlatPrivatePublication {
+                token: *uuid::Uuid::new_v4().as_bytes(),
+                source: matches!(binding, "parked" | "original").then(|| "original.bin".into()),
+                staged: None,
+                ready: None,
+                deletion_disarmed: false,
+                digest: None,
+                storage: Some(storage),
+            };
+            let private = pending.path(save_dir, &stage_dir);
+            let live = match binding {
+                "original" => stage_dir.join("original.bin"),
+                "copying" => private.with_extension("copying"),
+                _ => private,
+            };
+            std::fs::write(&live, b"payload").unwrap();
+            if binding == "copying" {
+                // Model a matching foreign collision while the scratch copy
+                // is still at its initial name.
+                let mut ready = FlatFileStamp::read(&public).unwrap().unwrap();
+                pending.digest = Some(super::flat_move_digest(&public, &ready).unwrap());
+                ready.identity.1 ^= 1;
+                pending.ready = Some(ready);
+            } else if binding != "unarmed copy" {
+                let ready = FlatFileStamp::read(&live).unwrap().unwrap();
+                pending.digest = Some(super::flat_move_digest(&live, &ready).unwrap());
+                pending.ready = Some(ready);
+            }
+            let mut paths: FlatCompletionPaths =
+                serde_json::from_str(r#"{"info_hash":"fixture","names":{}}"#).unwrap();
+            paths
+                .private_publications
+                .insert("public.bin".into(), pending);
+
+            let mut receipt = None;
+            delete_files_with_modeled_rename(paths, save_dir, &stage_dir, true, |paths| {
+                if receipt.is_none() {
+                    if binding != "unarmed copy" {
+                        assert!(
+                            live.exists(),
+                            "{binding} was retired before saving its receipt"
+                        );
+                    }
+                    receipt = Some(paths.encode().unwrap());
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(std::fs::read(&public).unwrap(), b"foreign");
+            if binding == "copying" {
+                // Only Windows uses and purges the initial `.copying` name.
+                std::fs::remove_file(&live).unwrap();
+            }
+            assert!(!live.exists());
+            let retry = serde_json::from_str(&receipt.unwrap()).unwrap();
+            delete_files_with_modeled_rename(retry, save_dir, &stage_dir, true, |_| Ok(()))
+                .unwrap();
+            assert_eq!(std::fs::read(&public).unwrap(), b"foreign");
+            assert!(!stage_dir.exists());
         }
     }
 
@@ -15063,6 +15529,7 @@ mod tests {
             ready: None,
             digest: None,
             storage: None,
+            deletion_disarmed: false,
         };
         let private = publication.path(to, from);
         super::copy_flat_private(&src, &private).unwrap();
@@ -15171,6 +15638,7 @@ mod tests {
                     ready: None,
                     digest: None,
                     storage: None,
+                    deletion_disarmed: false,
                 }),
                 proof: Some(super::FlatMoveProof {
                     digest: Some(digest.clone()),
@@ -15419,6 +15887,7 @@ mod tests {
                 ready: None,
                 digest: None,
                 storage: None,
+                deletion_disarmed: false,
             };
             let scratch = private.path(&fixture.to, &fixture.from);
             std::fs::write(&scratch, if published { b"a.bin" } else { b"short" }).unwrap();
@@ -15644,6 +16113,7 @@ mod tests {
             ready: None,
             digest: None,
             storage: None,
+            deletion_disarmed: false,
         };
         let scratch = copy.path(&fixture.to, &fixture.from);
         let src = fixture.from.join("a.bin");
@@ -15744,6 +16214,88 @@ mod tests {
             serde_json::from_slice(&saved.into_inner()).unwrap();
         assert_ne!(reloaded.published_files["a.bin"].identity, original);
         assert!(reloaded.owns_move_source("a.bin", &restored));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn flat_delete_ntfs_requires_armed_and_settled_output_retirement() {
+        use super::{FlatCompletionPaths, FlatDeletionDisposition, FlatFileStamp};
+
+        for fail_after_park in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            crate::bt_durability::require_local_ntfs(dir).unwrap();
+            let stage = dir.join("stage");
+            let public = dir.join("output.bin");
+            std::fs::write(&public, b"torrent payload").unwrap();
+            let mut paths: FlatCompletionPaths =
+                serde_json::from_str(r#"{"info_hash":"fixture","names":{}}"#).unwrap();
+            paths.published_files.insert(
+                "output.bin".into(),
+                FlatFileStamp::read(&public).unwrap().unwrap(),
+            );
+            let files = || FlatDeletionDisposition::Files(["output.bin".into()].into());
+            let mut armed = String::new();
+            let mut tombstone = super::PathBuf::new();
+            let result = paths.delete_flat_files(dir, &stage, files(), |paths| {
+                let pending = paths.output_retirement.as_ref().unwrap();
+                tombstone = pending.tombstone(dir);
+                if pending.settled {
+                    assert!(!public.exists());
+                    assert_eq!(std::fs::read(&tombstone)?, b"torrent payload");
+                } else {
+                    assert_eq!(std::fs::read(&public)?, b"torrent payload");
+                    assert!(!tombstone.exists());
+                    if fail_after_park {
+                        armed = paths.encode().unwrap();
+                        return Ok(());
+                    }
+                }
+                Err(std::io::ErrorKind::Interrupted.into())
+            });
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+            if !fail_after_park {
+                assert_eq!(std::fs::read(&public).unwrap(), b"torrent payload");
+                assert!(!tombstone.exists());
+                continue;
+            }
+            assert!(!public.exists());
+            assert_eq!(std::fs::read(&tombstone).unwrap(), b"torrent payload");
+
+            // A foreign occupant cannot be displaced to reassert retirement.
+            std::fs::write(&public, b"foreign").unwrap();
+            let load_armed = || serde_json::from_str::<FlatCompletionPaths>(&armed).unwrap();
+            assert!(
+                load_armed()
+                    .delete_flat_files(dir, &stage, files(), |_| unreachable!())
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&public).unwrap(), b"foreign");
+            assert_eq!(std::fs::read(&tombstone).unwrap(), b"torrent payload");
+            std::fs::remove_file(&public).unwrap();
+
+            let mut settled = String::new();
+            let result = load_armed().delete_flat_files(dir, &stage, files(), |paths| {
+                assert!(paths.output_retirement.as_ref().unwrap().settled);
+                assert!(!public.exists());
+                assert_eq!(std::fs::read(&tombstone)?, b"torrent payload");
+                settled = paths.encode().unwrap();
+                Err(std::io::ErrorKind::Interrupted.into())
+            });
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+            std::fs::write(&public, b"new foreign output").unwrap();
+            let retry: FlatCompletionPaths = serde_json::from_str(&settled).unwrap();
+            retry
+                .delete_flat_files(
+                    dir,
+                    &stage,
+                    FlatDeletionDisposition::KeepOutputs,
+                    |_| unreachable!(),
+                )
+                .unwrap();
+            assert_eq!(std::fs::read(&public).unwrap(), b"new foreign output");
+            assert!(!tombstone.exists());
+        }
     }
 
     #[cfg(windows)]
@@ -15899,6 +16451,7 @@ mod tests {
             relocation: None,
             move_batch: None,
             stage_purge: None,
+            output_retirement: None,
             rejected: HashSet::new(),
         };
         journal

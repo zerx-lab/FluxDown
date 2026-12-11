@@ -664,6 +664,15 @@ impl DaemonEvent {
 }
 
 impl AgentEvent {
+    /// A replacement snapshot does not prove that a task stayed in the same run.
+    #[must_use]
+    pub fn replaces_daemon_snapshot(&self) -> bool {
+        matches!(
+            self,
+            Self::DaemonSnapshotReplaced(_) | Self::Daemon(DaemonEvent::SnapshotReplaced(_))
+        )
+    }
+
     /// 广播 / 线上形态：见 [`DaemonEvent::into_wire`]；`DaemonSnapshotReplaced` 同样去掉表。
     #[must_use]
     pub fn into_wire(self) -> Self {
@@ -818,6 +827,9 @@ pub fn apply_queue_order(
 
 /// 将同源 agent 增量应用于完整 DTO 投影；daemon 与桌面会话共享此规则。
 pub fn apply_agent_event(snapshot: &mut AgentSnapshot, event: &AgentEvent) {
+    if event.replaces_daemon_snapshot() {
+        snapshot.task_window_completed_runs.clear();
+    }
     match event {
         AgentEvent::Daemon(event) => apply_daemon_event(&mut snapshot.daemon, event),
         AgentEvent::DaemonSnapshotReplaced(daemon) => snapshot.daemon.clone_from(daemon),
