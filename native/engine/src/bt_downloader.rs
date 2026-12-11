@@ -3376,7 +3376,7 @@ struct CompletionLayoutInput<'a> {
     custom_name: &'a str,
     torrent_root_name: &'a str,
     reuse_top: Option<&'a str>,
-    /// Verified on retry, not moved again, when the staged source is gone.
+    /// Keep previously published names, even when replacing damaged data.
     reuse_flat: Option<&'a HashMap<PathBuf, String>>,
     /// 「文件已存在时」全局行为(config `file_exists_behavior`):true =
     /// overwrite——fresh dedup 对磁盘上已存在的普通最终文件保留原名,
@@ -4028,18 +4028,47 @@ impl FlatFileStamp {
         let file = std::fs::File::open(path)?;
         let meta = file.metadata()?;
         let identity = crate::file_hash::file_identity(&file)?;
-        if identity.1 == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "the filesystem does not report a usable file ID",
-            ));
-        }
         Ok(Some(Self {
             identity,
             len: meta.len(),
             created: meta.created().ok(),
             modified: meta.modified().ok(),
         }))
+    }
+
+    fn same_file(&self, other: &Self) -> bool {
+        self.identity.1 != 0 && self == other
+    }
+
+    fn same_volume_and_metadata(&self, other: &Self) -> bool {
+        self.identity.0 == other.identity.0
+            && self.len == other.len
+            && self.created == other.created
+            && self.modified == other.modified
+    }
+}
+
+/// The UUID is registered before touching this private path. Once `ready` is
+/// saved, only publication may consume it until reconciliation.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct FlatPrivatePublication {
+    token: [u8; 16],
+    /// A staged file to restore, rather than a scratch copy to discard.
+    source: Option<String>,
+    ready: Option<FlatFileStamp>,
+}
+
+impl FlatPrivatePublication {
+    fn path(&self, save_dir: &Path, stage_dir: &Path) -> PathBuf {
+        let parent = if self.source.is_some() {
+            stage_dir
+        } else {
+            save_dir
+        };
+        parent.join(format!(
+            ".fluxdown-bt-publish-{}",
+            uuid::Uuid::from_bytes(self.token)
+        ))
     }
 }
 
@@ -4051,10 +4080,14 @@ pub(crate) struct FlatCompletionPaths {
     // Only successful publications establish ownership for Move storage.
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     published: HashSet<String>,
-    // Written before publishing an exact staged file, never inferred from a
-    // missing source or an occupied destination. The stamp survives a rename.
+    // A direct-rename intent is sufficient on Unix, where IDs survive rename.
+    // Keep reading old Windows intents, but accept only exact ID matches.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     publishing: HashMap<String, FlatFileStamp>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    private_publications: HashMap<String, FlatPrivatePublication>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    rejected: HashSet<String>,
 }
 
 impl FlatCompletionPaths {
@@ -4082,19 +4115,78 @@ impl FlatCompletionPaths {
         }));
     }
 
-    /// Promote interrupted publications before a storage move can change their
-    /// file identity (e.g. a cross-volume move). Plans never establish ownership.
-    pub(crate) fn reconcile(&mut self, save_dir: &Path) -> std::io::Result<bool> {
-        let intents = std::mem::take(&mut self.publishing);
-        let changed = !intents.is_empty();
-        for (name, stamp) in intents {
+    /// Observe ownership without touching disk data (also used by Move storage's
+    /// live preview). Save the reconciled journal before cleaning private files.
+    pub(crate) fn reconcile(&mut self, save_dir: &Path, stage_dir: &Path) -> std::io::Result<()> {
+        for (name, stamp) in self.publishing.drain() {
             if crate::naming::is_safe_filename_component(&name)
-                && FlatFileStamp::read(&save_dir.join(&name))?.as_ref() == Some(&stamp)
+                && FlatFileStamp::read(&save_dir.join(&name))?
+                    .is_some_and(|dst| stamp.same_file(&dst))
             {
                 self.published.insert(name);
             }
         }
-        Ok(changed)
+        for (name, pending) in &mut self.private_publications {
+            if let Some(stamp) = pending.ready.take()
+                && crate::naming::is_safe_filename_component(name)
+                && let Some(dst) = FlatFileStamp::read(&save_dir.join(name))?
+            {
+                // Windows filesystems such as FAT can change the file ID when
+                // a directory entry moves. The consumed, journaled private
+                // source distinguishes publication from an occupied destination.
+                let proven = if stamp.same_file(&dst) {
+                    true
+                } else if stamp.same_volume_and_metadata(&dst) {
+                    match std::fs::symlink_metadata(pending.path(save_dir, stage_dir)) {
+                        Ok(_) => false,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    false
+                };
+                if proven {
+                    self.published.insert(name.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn recover(
+        mut self,
+        db: &Db,
+        task_id: &str,
+        save_dir: PathBuf,
+        stage_dir: PathBuf,
+    ) -> Result<Self, DownloadError> {
+        if self.publishing.is_empty() && self.private_publications.is_empty() {
+            return Ok(self);
+        }
+        let (this, save_dir, stage_dir) = tokio::task::spawn_blocking(move || {
+            self.reconcile(&save_dir, &stage_dir)?;
+            Ok::<_, std::io::Error>((self, save_dir, stage_dir))
+        })
+        .await
+        .map_err(|error| DownloadError::Other(error.to_string()))??;
+        // Disarm the intents durably before removing a private source, so
+        // another interruption cannot make cleanup look like publication.
+        this.save(db, task_id).await?;
+        if this.private_publications.is_empty() {
+            return Ok(this);
+        }
+        let this = tokio::task::spawn_blocking(move || {
+            let mut this = this;
+            for pending in this.private_publications.values() {
+                cleanup_private_publication(pending, &save_dir, &stage_dir)?;
+            }
+            this.private_publications.clear();
+            Ok::<_, std::io::Error>(this)
+        })
+        .await
+        .map_err(|error| DownloadError::Other(error.to_string()))??;
+        this.save(db, task_id).await?;
+        Ok(this)
     }
 
     fn record_published(&mut self, dst: &Path) -> bool {
@@ -4102,8 +4194,24 @@ impl FlatCompletionPaths {
             .file_name()
             .expect("flat completion basename")
             .to_string_lossy();
-        let was_publishing = self.publishing.remove(name.as_ref()).is_some();
+        let was_publishing = self.publishing.remove(name.as_ref()).is_some()
+            | self.private_publications.remove(name.as_ref()).is_some()
+            | self.rejected.remove(name.as_ref());
         self.published.insert(name.into_owned()) || was_publishing
+    }
+
+    fn can_verify_destination(&self, item: &CompletionMove) -> bool {
+        let name = item.dst.file_name().expect("flat completion basename");
+        !self.rejected.contains(name.to_string_lossy().as_ref())
+            && path_has_expected_file_len(&item.dst, item.expected_len)
+    }
+
+    fn reject_destinations(&mut self, paths: &HashSet<PathBuf>) {
+        self.rejected.extend(
+            paths
+                .iter()
+                .filter_map(|path| Some(path.file_name()?.to_str()?.to_owned())),
+        );
     }
 
     pub(crate) fn moved_names(&self) -> impl Iterator<Item = String> + '_ {
@@ -4130,7 +4238,8 @@ impl FlatCompletionPaths {
                 if !crate::naming::is_safe_filename_component(name)
                     || !self.published.contains(name)
                     || claimed.contains(&folded)
-                    || !path_has_expected_file_len(&save_dir.join(name), file.len)
+                    || !std::fs::symlink_metadata(save_dir.join(name))
+                        .is_ok_and(|metadata| metadata.is_file())
                     || !destinations.insert(folded)
                 {
                     return None;
@@ -4141,13 +4250,155 @@ impl FlatCompletionPaths {
     }
 }
 
+pub(crate) async fn recover_flat_completion(
+    db: &Db,
+    task_id: &str,
+    save_dir: &str,
+) -> Result<(), DownloadError> {
+    if let Some(paths) = FlatCompletionPaths::load(db, task_id).await? {
+        paths
+            .recover(
+                db,
+                task_id,
+                PathBuf::from(save_dir),
+                bt_stage_dir(save_dir, task_id),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// tempfile calls MoveFileExW directly, unlike std's Windows path-aware
+/// rename. Canonicalize existing parents so both arguments are extended paths,
+/// including UNC paths, without requiring the destination to exist.
+fn publish_flat_path(src: &Path, dst: &Path, replace: bool) -> std::io::Result<()> {
+    if replace {
+        return std::fs::rename(src, dst);
+    }
+    #[cfg(windows)]
+    fn extended_path(path: &Path) -> std::io::Result<PathBuf> {
+        let parent = path.parent().expect("publication parent");
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        Ok(parent
+            .canonicalize()?
+            .join(path.file_name().expect("publication basename")))
+    }
+    #[cfg(windows)]
+    let (src, dst) = (extended_path(src)?, extended_path(dst)?);
+    let mut source = tempfile::TempPath::try_from_path(src)?;
+    source.disable_cleanup(true);
+    let mut budget = RETRY_SLEEP_BUDGET;
+    loop {
+        match source.persist_noclobber(&dst) {
+            Ok(()) => return Ok(()),
+            Err(failure) => {
+                if !cfg!(windows)
+                    || !matches!(failure.error.raw_os_error(), Some(32 | 33))
+                    || budget == 0
+                {
+                    return Err(failure.error);
+                }
+                budget -= 1;
+                source = failure.path;
+                std::thread::sleep(RETRY_DELAY);
+            }
+        }
+    }
+}
+
+fn cleanup_private_publication(
+    pending: &FlatPrivatePublication,
+    save_dir: &Path,
+    stage_dir: &Path,
+) -> std::io::Result<()> {
+    let path = pending.path(save_dir, stage_dir);
+    if let Some(source) = &pending.source {
+        if path.try_exists()? && crate::naming::is_safe_filename_component(source) {
+            publish_flat_path(&path, &stage_dir.join(source), false)?;
+        }
+    } else if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn prepare_private_publication(
+    item: &CompletionMove,
+    journal: &mut FlatCompletionPaths,
+    name: &str,
+    source: Option<String>,
+    save: &impl Fn(&FlatCompletionPaths) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
+    let pending = FlatPrivatePublication {
+        token: *uuid::Uuid::new_v4().as_bytes(),
+        source,
+        ready: None,
+    };
+    let path = pending.path(
+        item.dst.parent().expect("flat completion parent"),
+        item.src.parent().expect("flat staging parent"),
+    );
+    journal.publishing.remove(name);
+    journal
+        .private_publications
+        .insert(name.to_owned(), pending);
+    save(journal)?;
+    Ok(path)
+}
+
+fn finish_private_publication(
+    item: &CompletionMove,
+    journal: &mut FlatCompletionPaths,
+    name: &str,
+    path: &Path,
+    replace: bool,
+    save: &impl Fn(&FlatCompletionPaths) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let stamp = FlatFileStamp::read(path)?.ok_or(std::io::ErrorKind::NotFound)?;
+    if stamp.len != item.expected_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "staged file length changed during publication",
+        ));
+    }
+    journal
+        .private_publications
+        .get_mut(name)
+        .expect("registered private publication")
+        .ready = Some(stamp);
+    save(journal)?;
+    publish_flat_path(path, &item.dst, replace)?;
+    // tempfile's Unix link/unlink fallback reports success even when unlink
+    // fails. Keep the journal entry until the scratch file is actually gone.
+    #[cfg(not(windows))]
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn publish_flat_completion_item(
     item: &CompletionMove,
     journal: &mut FlatCompletionPaths,
     dst_verified: bool,
-    save: impl FnOnce(&FlatCompletionPaths) -> std::io::Result<()>,
+    replace: bool,
+    save: &impl Fn(&FlatCompletionPaths) -> std::io::Result<()>,
 ) -> std::io::Result<CompletionMoveOutcome> {
-    if dst_verified && path_has_expected_file_len(&item.dst, item.expected_len) {
+    if dst_verified {
+        if !path_has_expected_file_len(&item.dst, item.expected_len) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "published file changed after verification",
+            ));
+        }
         if item.src.exists() {
             remove_completion_src_residue(&item.src);
         }
@@ -4156,8 +4407,11 @@ fn publish_flat_completion_item(
     let Some(stamp) = FlatFileStamp::read(&item.src)? else {
         return Ok(CompletionMoveOutcome::MissingSource);
     };
-    let name = item.dst.file_name().expect("flat completion basename");
-    let name = name.to_string_lossy();
+    let name = item
+        .dst
+        .file_name()
+        .expect("flat completion basename")
+        .to_string_lossy();
     if journal.publishing.get(name.as_ref()) != Some(&stamp) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -4165,34 +4419,48 @@ fn publish_flat_completion_item(
         ));
     }
 
-    let mut source = tempfile::TempPath::try_from_path(&item.src)?;
-    source.disable_cleanup(true);
-    let mut budget = RETRY_SLEEP_BUDGET;
-    let error = loop {
-        match source.persist_noclobber(&item.dst) {
-            Ok(()) => return Ok(CompletionMoveOutcome::Moved),
-            Err(failure) => {
-                if failure.error.kind() == std::io::ErrorKind::AlreadyExists {
-                    return Err(failure.error);
+    let error = if cfg!(windows) {
+        // Keep the staged data on its volume until the final rename. If that
+        // rename cannot go through, restore the staged name before copying.
+        let source = item
+            .src
+            .file_name()
+            .expect("staged basename")
+            .to_string_lossy();
+        let private =
+            prepare_private_publication(item, journal, &name, Some(source.into_owned()), save)?;
+        match publish_flat_path(&item.src, &private, false) {
+            Ok(()) => {
+                match finish_private_publication(item, journal, &name, &private, replace, save) {
+                    Ok(()) => return Ok(CompletionMoveOutcome::Moved),
+                    Err(error) => {
+                        journal
+                            .private_publications
+                            .get_mut(name.as_ref())
+                            .expect("private staged file")
+                            .ready = None;
+                        save(journal)?;
+                        publish_flat_path(&private, &item.src, false)?;
+                        error
+                    }
                 }
-                if !cfg!(windows)
-                    || !matches!(failure.error.raw_os_error(), Some(32 | 33))
-                    || budget == 0
-                {
-                    break failure.error;
-                }
-                budget -= 1;
-                source = failure.path;
-                std::thread::sleep(RETRY_DELAY);
             }
+            Err(error) => error,
+        }
+    } else {
+        match publish_flat_path(&item.src, &item.dst, replace) {
+            Ok(()) => return Ok(CompletionMoveOutcome::Moved),
+            Err(error) => error,
         }
     };
-
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        return Err(error);
+    }
     log_info!(
         "[BT] flat publication copying '{}' after rename failed: {error}",
         item.src.display()
     );
-    copy_flat_completion_item(item, journal, name.into_owned(), save)?;
+    copy_flat_completion_item(item, journal, &name, replace, save)?;
     remove_completion_src_residue(&item.src);
     Ok(CompletionMoveOutcome::Moved)
 }
@@ -4200,29 +4468,21 @@ fn publish_flat_completion_item(
 fn copy_flat_completion_item(
     item: &CompletionMove,
     journal: &mut FlatCompletionPaths,
-    name: String,
-    save: impl FnOnce(&FlatCompletionPaths) -> std::io::Result<()>,
+    name: &str,
+    replace: bool,
+    save: &impl Fn(&FlatCompletionPaths) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    // If a live handle or a mount boundary prevents rename, copy privately on
-    // the destination volume. A short or interrupted copy is never published.
-    let parent = item.dst.parent().expect("flat completion parent");
-    let copy = tempfile::Builder::new()
-        .prefix(".fluxdown-bt-copy-")
-        .tempfile_in(parent)?;
-    let len = std::fs::copy(&item.src, copy.path())?;
-    if len != item.expected_len {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "staged file length changed during copy",
-        ));
-    }
-    copy.as_file().sync_all()?;
-    let copy = copy.into_temp_path();
-    let stamp = FlatFileStamp::read(&copy)?.ok_or(std::io::ErrorKind::NotFound)?;
-    journal.publishing.insert(name, stamp);
-    save(journal)?;
-    copy.persist_noclobber(&item.dst)
-        .map_err(|failure| failure.error)
+    // Copy on the destination volume, with the path recorded before any bytes
+    // can be written. Never arm a short or interrupted copy for publication.
+    let path = prepare_private_publication(item, journal, name, None, save)?;
+    let copy = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    std::fs::copy(&item.src, &path)?;
+    copy.sync_all()?;
+    drop(copy);
+    finish_private_publication(item, journal, name, &path, replace, save)
 }
 
 fn move_completion_item(
@@ -4985,7 +5245,7 @@ async fn verify_staged_pieces(
     true_selection: Vec<i32>,
     completion_moves: Vec<CompletionMove>,
     dst_fallbacks: HashSet<PathBuf>,
-) -> Result<VerifyOutcome, String> {
+) -> Result<(VerifyOutcome, HashSet<PathBuf>), String> {
     tokio::task::spawn_blocking(move || {
         let select_all = true_selection.is_empty() || true_selection.iter().any(|&i| i < 0);
         let selected: HashSet<usize> = true_selection.iter().map(|&i| i as usize).collect();
@@ -5012,12 +5272,23 @@ async fn verify_staged_pieces(
                         selected: select_all || selected.contains(&i),
                     })
                     .collect();
-                verify_pieces_core(
+                let outcome = verify_pieces_core(
                     meta.lengths(),
                     &files,
                     || false,
                     |piece| meta.info.piece_verifier(piece),
-                )
+                );
+                let rejected = outcome
+                    .damaged_files
+                    .iter()
+                    .filter_map(|&index| match &files[index].source {
+                        VerifySource::File(path) if dst_fallbacks.contains(path) => {
+                            Some(path.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                (outcome, rejected)
             })
             .map_err(|e| format!("metadata unavailable: {e}"))
     })
@@ -5794,6 +6065,10 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
     let had_existing_handle = existing_handle.is_some();
     let selection_strategy =
         decide_bt_selection_strategy(skip_file_selection, &pre_selected_indices);
+
+    // Restore any private staged file and discard partial copies before rqbit
+    // can recreate missing staging paths or consume space in the save folder.
+    recover_flat_completion(&db, &task_id, &save_dir).await?;
 
     // -----------------------------------------------------------------------
     // Phase 1: Send initial file name from dn= parameter so user sees something
@@ -7203,19 +7478,6 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                     } else {
                         None
                     };
-                    let previous_flat = if let Some(mut paths) = previous_flat {
-                        let save_path = save_path.clone();
-                        Some(
-                            tokio::task::spawn_blocking(move || {
-                                paths.reconcile(&save_path)?;
-                                Ok::<_, std::io::Error>(paths)
-                            })
-                            .await
-                            .map_err(|error| DownloadError::Other(error.to_string()))??,
-                        )
-                    } else {
-                        None
-                    };
                     let flat_paths = previous_flat.as_ref().map(|paths| {
                         paths.retry_paths(&selected_files, &save_path, &stage_dir, &claimed)
                     });
@@ -7251,13 +7513,18 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                             )
                                         })
                                         .collect();
-                                    let paths = FlatCompletionPaths {
+                                    let mut paths = FlatCompletionPaths {
                                         info_hash,
                                         names,
-                                        published: previous_flat
-                                            .map_or_else(HashSet::new, |paths| paths.published),
+                                        published: HashSet::new(),
                                         publishing: HashMap::new(),
+                                        private_publications: HashMap::new(),
+                                        rejected: HashSet::new(),
                                     };
+                                    if let Some(previous) = previous_flat {
+                                        paths.published = previous.published;
+                                        paths.rejected = previous.rejected;
+                                    }
                                     paths.save(&db, &task_id).await?;
                                     Some(paths)
                                 } else {
@@ -7371,10 +7638,11 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     .moves
                                     .iter()
                                     .filter(|m| {
-                                        if flat_journal.is_some() {
+                                        if let Some(journal) = &flat_journal {
                                             flat_paths
                                                 .as_ref()
                                                 .is_some_and(|paths| paths.contains_key(&m.src))
+                                                && journal.can_verify_destination(m)
                                         } else {
                                             !m.src.exists() && m.dst.exists()
                                         }
@@ -7437,7 +7705,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                 )
                                 .await
                                 {
-                                    Ok(outcome) if outcome.bad.is_empty() => {
+                                    Ok((outcome, _)) if outcome.bad.is_empty() => {
                                         log_info!(
                                             "[BT] task={} piece verification passed ({} hashed, {} skipped) in {:.1}s",
                                             short_id(&task_id),
@@ -7457,8 +7725,14 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                         }
                                         dst_fallback_candidates
                                     }
-                                    Ok(outcome) => {
+                                    Ok((outcome, rejected)) => {
                                         cleanup_preflight_dirs(&preflight_created_dirs);
+                                        if !rejected.is_empty()
+                                            && let Some(paths) = &mut flat_journal
+                                        {
+                                            paths.reject_destinations(&rejected);
+                                            paths.save(&db, &task_id).await?;
+                                        }
                                         let preview: Vec<u32> =
                                             outcome.bad.iter().take(16).copied().collect();
                                         log_info!(
@@ -7684,7 +7958,17 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             for item in &moves {
                                 let dst_verified = verified_existing_dsts.contains(&item.dst);
                                 let outcome = if let Some(paths) = &mut flat_journal {
-                                    publish_flat_completion_item(item, paths, dst_verified, &save_flat)
+                                    let replace = flat_paths
+                                        .as_ref()
+                                        .and_then(|reuse| reuse.get(&item.src))
+                                        .is_some_and(|name| {
+                                            item.dst
+                                                .file_name()
+                                                .is_some_and(|dst| dst == name.as_str())
+                                        });
+                                    publish_flat_completion_item(
+                                        item, paths, dst_verified, replace, &save_flat,
+                                    )
                                 } else {
                                     move_completion_item(
                                         &item.src,
@@ -8965,6 +9249,17 @@ mod tests {
 
         #[test]
         fn flat_bt_completion_publishes_even_when_parts_sidecar_cannot_be_written() {
+            exercise_flat_bt_completion(false);
+        }
+
+        #[test]
+        fn flat_bt_completion_retries_corrupt_destination_from_repaired_staging() {
+            exercise_flat_bt_completion(true);
+        }
+
+        fn exercise_flat_bt_completion(retry_corrupt: bool) {
+            use super::super::FlatCompletionPaths;
+
             let root = super::unique_test_dir("flat_completion_sidecar");
             let save_dir = root.join("save");
             let shared_bt = local_session(&root);
@@ -8999,6 +9294,29 @@ mod tests {
                     )
                     .expect("stage verified bytes");
                 }
+                if retry_corrupt {
+                    let name = &meta.files[0].path;
+                    let info_hash = TorrentSource::TorrentFileBytes(torrent.to_vec())
+                        .info_hash_hex()
+                        .expect("fixture info hash");
+                    let mut bytes = std::fs::read(stage.join(name)).unwrap();
+                    bytes[0] ^= 1;
+                    std::fs::write(save_dir.join(name), bytes).unwrap();
+                    db.set_config(&format!("bt_completion_top_{task_id}"), name)
+                        .await
+                        .unwrap();
+                    FlatCompletionPaths {
+                        info_hash,
+                        names: [(std::path::PathBuf::from(name), name.clone())].into(),
+                        published: [name.clone()].into(),
+                        publishing: Default::default(),
+                        private_publications: Default::default(),
+                        rejected: Default::default(),
+                    }
+                    .save(&db, task_id)
+                    .await
+                    .unwrap();
+                }
                 // Make the sidecar's temp file impossible to open, even as a privileged user.
                 std::fs::create_dir_all(
                     shared_bt
@@ -9019,6 +9337,24 @@ mod tests {
                     answer_delay: Duration::ZERO,
                     web_seed_db: None,
                 });
+                if retry_corrupt {
+                    let (mut params, _progress_rx) = inner_params(
+                        &shared_bt,
+                        &db,
+                        &save_dir,
+                        &torrent,
+                        &cancelled,
+                        selector.clone(),
+                    );
+                    params.pre_selected_indices = vec![0, 1];
+                    let error =
+                        tokio::time::timeout(Duration::from_secs(8), bt_download_inner(params))
+                            .await
+                            .expect("verification timed out")
+                            .err()
+                            .expect("corrupt destination must not be reused");
+                    assert!(error.to_string().contains("piece verification failed"));
+                }
                 let (mut params, _progress_rx) =
                     inner_params(&shared_bt, &db, &save_dir, &torrent, &cancelled, selector);
                 params.pre_selected_indices = vec![0, 1];
@@ -10078,6 +10414,8 @@ mod tests {
             .into(),
             published: HashSet::new(),
             publishing: std::collections::HashMap::new(),
+            private_publications: Default::default(),
+            rejected: Default::default(),
         };
         let record = serde_json::to_string(&paths).unwrap();
         let legacy_paths: super::FlatCompletionPaths = serde_json::from_str(&record).unwrap();
@@ -10146,8 +10484,13 @@ mod tests {
         let task_id = "interrupted-flat";
         let stage = super::bt_stage_dir(old_path, task_id);
         std::fs::create_dir_all(&stage).unwrap();
-        let selected =
-            completion_files_with_len(&[("a.bin", 3), ("b.bin", 3), ("c.bin", 3), ("d.bin", 3)]);
+        let selected = completion_files_with_len(&[
+            ("a.bin", 3),
+            ("b.bin", 3),
+            ("c.bin", 3),
+            ("d.bin", 3),
+            ("e.bin", 3),
+        ]);
         let moves: Vec<_> = selected
             .iter()
             .map(|file| super::CompletionMove {
@@ -10156,7 +10499,7 @@ mod tests {
                 expected_len: file.len,
             })
             .collect();
-        for (item, bytes) in moves.iter().zip([b"aaa", b"bbb", b"ccc", b"ddd"]) {
+        for (item, bytes) in moves.iter().zip([b"aaa", b"bbb", b"ccc", b"ddd", b"eee"]) {
             std::fs::write(&item.src, bytes).unwrap();
         }
 
@@ -10168,14 +10511,15 @@ mod tests {
             "c.bin",
             old_path,
             1,
-            12,
+            15,
             "",
             crate::model::MAIN_QUEUE_ID,
             "",
-            4,
+            5,
         )
         .await
         .unwrap();
+        db.update_task_status(task_id, 2, "").await.unwrap();
         db.set_config(&format!("bt_completion_top_{task_id}"), "c.bin")
             .await
             .unwrap();
@@ -10192,35 +10536,72 @@ mod tests {
                 .collect(),
             published: HashSet::new(),
             publishing: HashMap::new(),
+            private_publications: HashMap::new(),
+            rejected: HashSet::new(),
         };
         journal.plan_publications(&moves);
         journal.save(&db, task_id).await.unwrap();
         let runtime = tokio::runtime::Handle::current();
         let writer_db = db.clone();
-        tokio::task::spawn_blocking({
+        let (partial_copy, parked_source) = tokio::task::spawn_blocking({
             let moves = moves.clone();
             move || {
+                let save = |paths: &super::FlatCompletionPaths| {
+                    runtime
+                        .block_on(paths.save(&writer_db, task_id))
+                        .map_err(std::io::Error::other)
+                };
                 assert_eq!(
-                    super::publish_flat_completion_item(&moves[0], &mut journal, false, |_| {
-                        unreachable!("same-volume rename needs no new proof")
-                    })
+                    super::publish_flat_completion_item(
+                        &moves[0],
+                        &mut journal,
+                        false,
+                        false,
+                        &save
+                    )
                     .unwrap(),
                     super::CompletionMoveOutcome::Moved
                 );
                 // Stop after the copy's atomic publication but before removing
                 // the staged source or recording either as published.
-                super::copy_flat_completion_item(
-                    &moves[1],
+                super::copy_flat_completion_item(&moves[1], &mut journal, "b.bin", false, &save)
+                    .unwrap();
+                // Model a filesystem that changed the file ID at publication.
+                journal
+                    .private_publications
+                    .get_mut("b.bin")
+                    .unwrap()
+                    .ready
+                    .as_mut()
+                    .unwrap()
+                    .identity
+                    .1 ^= 1;
+                let partial_copy = super::prepare_private_publication(
+                    &moves[3],
                     &mut journal,
-                    "b.bin".into(),
-                    |paths| {
-                        assert!(!moves[1].dst.exists());
-                        runtime
-                            .block_on(paths.save(&writer_db, task_id))
-                            .map_err(std::io::Error::other)
-                    },
+                    "d.bin",
+                    None,
+                    &save,
                 )
                 .unwrap();
+                std::fs::write(&partial_copy, b"d").unwrap();
+                let parked_source = super::prepare_private_publication(
+                    &moves[4],
+                    &mut journal,
+                    "e.bin",
+                    Some("e.bin".into()),
+                    &save,
+                )
+                .unwrap();
+                std::fs::rename(&moves[4].src, &parked_source).unwrap();
+                // An armed but unconsumed source is not proof of publication,
+                // even if an unrelated destination has matching metadata.
+                std::fs::write(&moves[4].dst, b"eee").unwrap();
+                let mut stamp = super::FlatFileStamp::read(&moves[4].dst).unwrap().unwrap();
+                stamp.identity.1 ^= 1;
+                journal.private_publications.get_mut("e.bin").unwrap().ready = Some(stamp);
+                save(&journal).unwrap();
+                (partial_copy, parked_source)
             }
         })
         .await
@@ -10257,13 +10638,22 @@ mod tests {
         manager.finish_bt_move(job.await).await.unwrap();
         assert!(!moves[0].dst.exists());
         assert!(!moves[1].dst.exists());
+        assert!(!moves[3].dst.exists());
+        assert!(
+            !partial_copy.exists(),
+            "the interrupted copy leaked in the old save directory"
+        );
         assert_eq!(std::fs::read(&moves[2].dst).unwrap(), b"ccc");
         assert!(!new_dir.join("c.bin").exists());
+        assert_eq!(std::fs::read(&moves[4].dst).unwrap(), b"eee");
+        assert!(!new_dir.join("e.bin").exists());
         assert_eq!(std::fs::read(new_dir.join("a.bin")).unwrap(), b"aaa");
         assert_eq!(std::fs::read(new_dir.join("b.bin")).unwrap(), b"bbb");
         let new_stage = super::bt_stage_dir(new_path, task_id);
         assert_eq!(std::fs::read(new_stage.join("d.bin")).unwrap(), b"ddd");
         assert_eq!(std::fs::read(new_stage.join("b.bin")).unwrap(), b"bbb");
+        assert_eq!(std::fs::read(new_stage.join("e.bin")).unwrap(), b"eee");
+        assert!(!new_stage.join(parked_source.file_name().unwrap()).exists());
         let reloaded = super::FlatCompletionPaths::load(&db, task_id)
             .await
             .unwrap()
@@ -10276,6 +10666,51 @@ mod tests {
             );
         }
         assert!(!retry.contains_key(&new_stage.join("c.bin")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn flat_torrent_publication_accepts_windows_long_paths() {
+        use std::collections::HashMap;
+        use std::os::windows::ffi::OsStrExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let segment = "long".repeat(24);
+        let save = root.path().join(&segment).join(&segment).join(&segment);
+        let stage = save.join(".stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let make_move = |name: &str| {
+            let src = stage.join(name);
+            let dst = save.join(name);
+            assert!(dst.as_os_str().encode_wide().count() > 260);
+            std::fs::write(&src, b"payload").unwrap();
+            super::CompletionMove {
+                src,
+                dst,
+                expected_len: 7,
+            }
+        };
+        let direct = make_move("direct");
+        let copied = make_move("copied");
+        let mut journal = super::FlatCompletionPaths {
+            info_hash: "fixture".into(),
+            names: HashMap::new(),
+            published: HashSet::new(),
+            publishing: HashMap::new(),
+            private_publications: HashMap::new(),
+            rejected: HashSet::new(),
+        };
+        journal.plan_publications(std::slice::from_ref(&direct));
+        assert_eq!(
+            super::publish_flat_completion_item(&direct, &mut journal, false, false, &|_| Ok(()))
+                .unwrap(),
+            super::CompletionMoveOutcome::Moved
+        );
+        super::copy_flat_completion_item(&copied, &mut journal, "copied", false, &|_| Ok(()))
+            .unwrap();
+        assert!(!direct.src.exists());
+        assert_eq!(std::fs::read(&direct.dst).unwrap(), b"payload");
+        assert_eq!(std::fs::read(&copied.dst).unwrap(), b"payload");
     }
 
     // -------------------------------------------------------------------------

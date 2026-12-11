@@ -260,6 +260,9 @@ impl DownloadManager {
                 .collect::<Vec<_>>()
         });
         let options = self.register_bt_download(&bt, &task).await;
+        bt_downloader::recover_flat_completion(&self.db, task_id, &task.save_dir)
+            .await
+            .map_err(|error| BtTaskOpError::Operation(error.to_string()))?;
         let stage = bt_downloader::bt_stage_dir(&task.save_dir, task_id);
         let handle = bt
             .add_paused_for_check(
@@ -557,35 +560,35 @@ impl DownloadManager {
             flat
         };
         let from = PathBuf::from(&task.save_dir);
-        let (existing, recovered) = tokio::task::spawn_blocking(move || {
-            let mut recovered = None;
+        let stage = from.join(&names[0]);
+        let flat_paths = match flat_paths {
+            Some(paths) if settled => Some(
+                paths
+                    .recover(&self.db, &task.task_id, from.clone(), stage.clone())
+                    .await
+                    .map_err(|error| BtTaskOpError::Operation(error.to_string()))?,
+            ),
+            paths => paths,
+        };
+        tokio::task::spawn_blocking(move || {
             if let Some(mut paths) = flat_paths {
-                let changed = paths.reconcile(&from)?;
-                names.extend(paths.moved_names());
-                if settled && changed {
-                    recovered = Some(paths);
+                if !settled {
+                    paths.reconcile(&from, &stage)?;
                 }
+                names.extend(paths.moved_names());
             }
             let mut seen = std::collections::HashSet::new();
             names.retain(|name| is_safe_file_name(name) && seen.insert(name.clone()));
-            let existing = names
-                .into_iter()
-                .filter(|name| std::fs::symlink_metadata(from.join(name)).is_ok())
-                .collect::<Vec<_>>();
-            Ok::<_, std::io::Error>((existing, recovered))
+            Ok::<_, std::io::Error>(
+                names
+                    .into_iter()
+                    .filter(|name| std::fs::symlink_metadata(from.join(name)).is_ok())
+                    .collect(),
+            )
         })
         .await
         .map_err(|error| BtTaskOpError::Operation(format!("listing task data failed: {error}")))?
-        .map_err(|error| BtTaskOpError::Operation(format!("checking task data failed: {error}")))?;
-        // The preview can race live completion. Persist reconciled ownership only
-        // after its writer has stopped, and before a move can change file identity.
-        if let Some(paths) = recovered {
-            paths
-                .save(&self.db, &task.task_id)
-                .await
-                .map_err(|error| BtTaskOpError::Operation(error.to_string()))?;
-        }
-        Ok(existing)
+        .map_err(|error| BtTaskOpError::Operation(format!("checking task data failed: {error}")))
     }
 
     /// 把搬移作业的结果落库，并恢复任务原来的运行状态：成功则在新位置，失败（已回滚）则在

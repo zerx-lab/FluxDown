@@ -1556,7 +1556,7 @@ enum BatchDeleteMode {
 }
 
 /// 批量删除中单个任务要清理的磁盘文件；在 actor 上按整批预读的库内事实算好，
-/// spawn 之后无需再访问 manager 或数据库。
+/// spawn 之后无需再访问 manager。
 struct DeleteFiles {
     save_dir: String,
     file_name: String,
@@ -1580,6 +1580,8 @@ struct DeleteCleanup {
     /// `None` = 库里已无此任务，不清盘。
     files: Option<DeleteFiles>,
     #[cfg(feature = "bt")]
+    db: Db,
+    #[cfg(feature = "bt")]
     bt_session: Option<Arc<SharedBtSession>>,
     #[cfg(feature = "bt")]
     app_data_dir: Arc<str>,
@@ -1591,6 +1593,8 @@ async fn run_delete_cleanup(job: DeleteCleanup) -> Result<(), downloader::Downlo
     let DeleteCleanup {
         task_id,
         files,
+        #[cfg(feature = "bt")]
+        db,
         #[cfg(feature = "bt")]
         bt_session,
         #[cfg(feature = "bt")]
@@ -1614,6 +1618,10 @@ async fn run_delete_cleanup(job: DeleteCleanup) -> Result<(), downloader::Downlo
     let _permit = file_permits.acquire().await.map_err(|error| {
         downloader::DownloadError::Other(format!("file cleanup semaphore closed: {error}"))
     })?;
+    #[cfg(feature = "bt")]
+    if files.is_bt && files.cleanup_bt_stage {
+        bt_downloader::recover_flat_completion(&db, &task_id, &files.save_dir).await?;
+    }
     match tokio::time::timeout(
         DELETE_FILE_CLEANUP_TIMEOUT,
         remove_deleted_task_files(&task_id, &files),
@@ -15945,6 +15953,12 @@ impl DownloadManager {
 
                 #[cfg(feature = "bt")]
                 if cleanup_named_temps && (delete_files || !task_owns_final_file(t.status)) {
+                    if let Err(error) =
+                        bt_downloader::recover_flat_completion(&self.db, task_id, &t.save_dir).await
+                    {
+                        self.drain_queue().await;
+                        return Err(DeleteTaskError::Cleanup(error));
+                    }
                     let stage_dir = bt_downloader::bt_stage_dir(&t.save_dir, task_id);
                     if stage_dir.exists() {
                         log_info!(
@@ -16237,6 +16251,8 @@ impl DownloadManager {
             let job = DeleteCleanup {
                 task_id: task_id.clone(),
                 files,
+                #[cfg(feature = "bt")]
+                db: self.db.clone(),
                 #[cfg(feature = "bt")]
                 bt_session: self.bt_session.clone(),
                 #[cfg(feature = "bt")]
