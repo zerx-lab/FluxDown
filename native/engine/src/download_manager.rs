@@ -15757,6 +15757,19 @@ impl DownloadManager {
                 "the task's data is being moved; delete it when the move has finished".to_owned(),
             )));
         }
+        #[cfg(feature = "bt")]
+        if self
+            .db
+            .get_config(&crate::bt_move::journal_key(task_id))
+            .await
+            .map_err(|error| DeleteTaskError::Record(error.into()))?
+            .is_some()
+        {
+            return Err(DeleteTaskError::Record(downloader::DownloadError::Other(
+                "the task's data move is unfinished; finish moving its data before deleting it"
+                    .to_owned(),
+            )));
+        }
         self.auto_retry_counts.remove(task_id);
         #[cfg(feature = "plugins")]
         self.intercept_retry_counts.remove(task_id);
@@ -16156,22 +16169,40 @@ impl DownloadManager {
         task_ids: &[String],
         mode: BatchDeleteMode,
     ) -> Result<BatchDeleteOutcome, crate::db::DbError> {
-        // 数据搬移中的任务不删（文件正分散在新旧两处），按删除失败计。
-        let moving = task_ids
+        // Keep both active moves and recoverable split moves out of file cleanup.
+        #[cfg(feature = "bt")]
+        let pending_moves = if task_ids.is_empty() {
+            Vec::new()
+        } else {
+            self.db
+                .list_config_with_prefix(crate::bt_move::JOURNAL_PREFIX)
+                .await?
+        };
+        #[cfg(feature = "bt")]
+        let pending: HashSet<&str> = pending_moves
             .iter()
-            .filter(|task_id| self.bt_move_running(task_id))
-            .count();
+            .filter_map(|(key, _)| key.strip_prefix(crate::bt_move::JOURNAL_PREFIX))
+            .collect();
+        let can_delete = |id: &str| {
+            #[cfg(feature = "bt")]
+            if pending.contains(id) {
+                return false;
+            }
+            !self.bt_move_running(id)
+        };
+        let requested = task_ids.len();
         let kept: Vec<String>;
-        let task_ids = if moving > 0 {
+        let task_ids = if task_ids.iter().all(|id| can_delete(id)) {
+            task_ids
+        } else {
             kept = task_ids
                 .iter()
-                .filter(|task_id| !self.bt_move_running(task_id))
+                .filter(|id| can_delete(id))
                 .cloned()
                 .collect();
             kept.as_slice()
-        } else {
-            task_ids
         };
+        let moving = requested - task_ids.len();
         if task_ids.is_empty() {
             return Ok(BatchDeleteOutcome {
                 failed: moving,
@@ -25668,6 +25699,72 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(dir).expect("remove deletion fixture");
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn unfinished_bt_move_preserves_parked_file_and_journals_on_delete() {
+        let dir = tempfile::tempdir().expect("create torrent fixture");
+        let db = Db::connect("sqlite::memory:")
+            .await
+            .expect("connect database");
+        let mut manager = sched_manager(&db, 1);
+        let id = "parked-torrent";
+        let save_dir = dir.path().to_str().expect("fixture directory");
+        db.insert_task(
+            id,
+            "torrent-file://fixture.torrent",
+            "main.bin",
+            save_dir,
+            1,
+            7,
+            "",
+            crate::model::MAIN_QUEUE_ID,
+            "",
+            0,
+        )
+        .await
+        .expect("insert torrent");
+        db.update_task_status(id, 4, "").await.expect("fail move");
+        let parked = dir.path().join(".fluxdown-bt-publish-test");
+        std::fs::write(&parked, b"torrent").expect("park only copy");
+        let move_key = crate::bt_move::journal_key(id);
+        let ownership_key = format!("bt_completion_flat_{id}");
+        db.set_config(&move_key, "move intent")
+            .await
+            .expect("store move");
+        db.set_config(&ownership_key, "parked identity")
+            .await
+            .expect("store ownership");
+
+        for delete_files in [false, true] {
+            let error = manager
+                .delete_task(id, delete_files)
+                .await
+                .expect_err("unfinished move blocks deletion");
+            assert!(error.to_string().contains("move is unfinished"));
+            insert_task_at_status(&db, "sibling", save_dir, "sibling.bin", 4).await;
+            let outcome = manager
+                .delete_tasks_batch(&[id.to_owned(), "sibling".to_owned()], delete_files)
+                .await
+                .expect("batch delete");
+            assert_eq!((outcome.deleted, outcome.failed), (1, 1));
+        }
+        let outcome = manager
+            .delete_unfinished_tasks(&[id.to_owned()])
+            .await
+            .expect("delete unfinished");
+        assert_eq!((outcome.deleted, outcome.failed), (0, 1));
+        assert!(db.load_task_by_id(id).await.unwrap().is_some());
+        assert_eq!(
+            db.get_config(&move_key).await.unwrap().as_deref(),
+            Some("move intent")
+        );
+        assert_eq!(
+            db.get_config(&ownership_key).await.unwrap().as_deref(),
+            Some("parked identity")
+        );
+        assert_eq!(std::fs::read(parked).unwrap(), b"torrent");
     }
 
     /// 失败任务的文件名在本机不可能存在（组件超长，`remove_file` 返回

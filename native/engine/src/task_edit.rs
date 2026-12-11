@@ -488,12 +488,21 @@ impl Db {
     pub(crate) async fn commit_task_edit(
         &self,
         edit: &PreparedEdit,
-        moved: &[(std::path::PathBuf, std::path::PathBuf)],
+        plan: Option<&storage::MovePlan>,
     ) -> Result<(), DbError> {
         let props = serde_json::to_string(&edit.updated.properties)
             .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
         let headers = serde_json::to_string(&edit.headers)
             .map_err(|_| DbError::InvalidConfig("task headers encoding failed".into()))?;
+        #[cfg(feature = "bt")]
+        let flat = match plan {
+            Some(plan) => plan
+                .flat
+                .replacement(self, &edit.updated.task_id)
+                .await
+                .map_err(DbError::InvalidConfig)?,
+            None => None,
+        };
         let mut tx = self.pool().begin().await?;
         // An unchanged field must not overwrite a name concurrently bound by the start prelude.
         let result = sqlx::query("UPDATE tasks SET name_inferred = CASE WHEN $11 AND file_name <> $1 THEN 0 ELSE name_inferred END,
@@ -512,8 +521,24 @@ impl Db {
         if result.rows_affected() != 1 {
             return Err(sqlx::Error::RowNotFound.into());
         }
-        for (old, new) in moved {
-            Self::rename_registered_artifact(&mut tx, &edit.updated.task_id, old, new).await?;
+        if let Some(plan) = plan {
+            for (old, new) in &plan.pairs {
+                Self::rename_registered_artifact(&mut tx, &edit.updated.task_id, old, new).await?;
+            }
+        }
+        #[cfg(feature = "bt")]
+        if let Some((key, old, new)) = flat {
+            let updated = sqlx::query("UPDATE config SET value = $1 WHERE key = $2 AND value = $3")
+                .bind(new)
+                .bind(key)
+                .bind(old)
+                .execute(&mut *tx)
+                .await?;
+            if updated.rows_affected() != 1 {
+                return Err(DbError::InvalidConfig(
+                    "flat torrent ownership journal changed during task edit".into(),
+                ));
+            }
         }
         if let Some(profile) = &edit.profile {
             insert_inline_credential(&mut tx, profile).await?;

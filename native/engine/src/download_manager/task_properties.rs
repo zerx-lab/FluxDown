@@ -47,6 +47,11 @@ impl DownloadManager {
             return Err("edit-busy".into());
         }
         let edit = task_edit::prepare(&self.db, patch).await?;
+        #[cfg(feature = "bt")]
+        if edit.relocate && super::is_bt_url(&edit.original.url) && self.bt_move_pending(&id).await
+        {
+            return Err("edit-busy".into());
+        }
         if edit.original.file_name != edit.updated.file_name
             || edit.original.save_dir != edit.updated.save_dir
         {
@@ -65,7 +70,7 @@ impl DownloadManager {
             return Err("edit-busy".into());
         }
         if edit.relocate {
-            self.edit_move_plan(&edit).await?;
+            self.edit_move_plan(&edit, false).await?;
         }
         let active = self.active_tasks.contains_key(&id) || matches!(edit.original.status, 1 | 5);
         let future = edit.updated.properties.scheduled_at > crate::auth::now_unix();
@@ -130,7 +135,7 @@ impl DownloadManager {
                 self.abandon_task_edit(session).await;
                 return Err(error);
             }
-            match self.edit_move_plan(&session.edit).await {
+            match self.edit_move_plan(&session.edit, true).await {
                 Ok(mut plan) => {
                     let db = self.db.clone();
                     Ok(TaskEditStep::Started(Box::pin(async move {
@@ -209,8 +214,7 @@ impl DownloadManager {
             reseed,
         } = session;
         let id = edit.updated.task_id.clone();
-        let moved = plan.as_ref().map_or(&[][..], |plan| plan.pairs.as_slice());
-        if let Err(error) = self.db.commit_task_edit(&edit, moved).await {
+        if let Err(error) = self.db.commit_task_edit(&edit, plan.as_ref()).await {
             let mut error = format!("db: {error:#}");
             if let Some(plan) = &plan
                 && let Err(rollback) = plan.rollback(&self.db).await
@@ -273,7 +277,11 @@ impl DownloadManager {
         Ok(())
     }
 
-    async fn edit_move_plan(&self, edit: &PreparedEdit) -> Result<MovePlan, String> {
+    async fn edit_move_plan(
+        &self,
+        edit: &PreparedEdit,
+        _settled: bool,
+    ) -> Result<MovePlan, String> {
         let old = &edit.original;
         let new = &edit.updated;
         if !old.file_name.is_empty() && !is_safe_file_name(&old.file_name) {
@@ -285,12 +293,19 @@ impl DownloadManager {
         let new_path = new_dir.join(&new.file_name);
         let mut candidates = Vec::new();
         #[cfg(feature = "bt")]
+        let mut flat_names = std::collections::HashSet::new();
+        #[cfg(feature = "bt")]
         if super::is_bt_url(&old.url) {
-            let (names, _) = self
-                .bt_move_names(old, true)
+            let (names, track_flat) = self
+                .bt_move_names(old, _settled)
                 .await
                 .map_err(|e| format!("move: {e:#}"))?;
+            let stage = format!("{}{}", crate::bt_downloader::BT_STAGE_PREFIX, old.task_id);
             for name in names {
+                // The staging directory is not a published flat file.
+                if track_flat && name != stage {
+                    flat_names.insert(name.clone());
+                }
                 candidates.push((old_dir.join(&name), new_dir.join(name)));
             }
         }
@@ -404,6 +419,8 @@ impl DownloadManager {
             new_name: new.file_name.clone(),
             pairs,
             created: Vec::new(),
+            #[cfg(feature = "bt")]
+            flat: task_edit::storage::FlatEditCopies::new(flat_names),
         })
     }
 
@@ -536,5 +553,174 @@ async fn resolve_directory(path: &std::path::Path) -> Result<PathBuf, String> {
             }
             Err(error) => return Err(format!("move: {error}")),
         }
+    }
+}
+
+#[cfg(all(test, feature = "bt"))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::{
+        bt_downloader::FlatFileStamp,
+        db::Db,
+        download_manager::{BtMoveStart, DownloadManagerConfig},
+    };
+    use std::sync::Arc;
+
+    async fn publish_flat_copy(manager: &DownloadManager, patch: EditTask) -> TaskEditOutcome {
+        let edit = task_edit::prepare(&manager.db, patch).await.unwrap();
+        let mut plan = manager.edit_move_plan(&edit, true).await.unwrap();
+        let guard = manager.edit_jobs.begin(&edit.original.task_id).unwrap();
+        let result = plan.publish_copy(&manager.db, &guard.token()).await;
+        assert!(result.is_ok(), "{result:?}");
+        TaskEditOutcome {
+            session: TaskEditSession {
+                edit,
+                guard,
+                resume_after: false,
+                reseed: false,
+            },
+            plan,
+            result,
+        }
+    }
+
+    #[tokio::test]
+    async fn flat_properties_copy_preserves_ownership_for_move_storage() {
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        let edited = root.path().join("edited");
+        let moved = root.path().join("moved");
+        let source = from.join("extra.bin");
+        let target = edited.join("extra.bin");
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(&source, b"torrent").unwrap();
+        let original = FlatFileStamp::read(&source).unwrap().unwrap();
+        let ownership = serde_json::json!({
+            "info_hash": "fixture",
+            "names": {},
+            "published_files": {"extra.bin": &original},
+        })
+        .to_string();
+
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        let id = "flat-properties";
+        let from_path = from.to_str().unwrap();
+        db.insert_task(
+            id,
+            "torrent-file://test.torrent",
+            "main.bin",
+            from_path,
+            1,
+            7,
+            "",
+            crate::model::MAIN_QUEUE_ID,
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+        db.update_task_status(id, 2, "").await.unwrap();
+        let key = "bt_completion_flat_flat-properties";
+        db.set_config(key, &ownership).await.unwrap();
+        let mut manager = DownloadManager::new(
+            db.clone(),
+            DownloadManagerConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: from_path.to_owned(),
+                app_data_dir: String::new(),
+                data_dir: root.path().to_path_buf(),
+                bt_config: crate::bt_config::BtConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                proxy_config: Default::default(),
+                user_agent: String::new(),
+            },
+            Arc::new(crate::NoopSink),
+            Arc::new(crate::NoopSelection),
+        )
+        .unwrap();
+        let revision = task_edit::snapshot(&db, id).await.unwrap().revision;
+        let patch = || EditTask {
+            task_id: id.to_owned(),
+            expected_revision: revision.clone(),
+            save_dir: Some(edited.to_str().unwrap().to_owned()),
+            ..Default::default()
+        };
+
+        let interrupted = publish_flat_copy(&manager, patch()).await;
+        assert!(!original.same_owner(&FlatFileStamp::read(&target).unwrap().unwrap()));
+        drop(interrupted);
+        task_edit::storage::recover(&db).await.unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), b"torrent");
+        assert!(!target.exists());
+        assert_eq!(
+            db.get_config(key).await.unwrap().as_deref(),
+            Some(ownership.as_str())
+        );
+
+        let replaced = publish_flat_copy(&manager, patch()).await;
+        std::fs::rename(&target, edited.join("displaced")).unwrap();
+        std::fs::write(&target, b"foreign").unwrap();
+        assert!(
+            manager
+                .finish_task_edit(replaced)
+                .await
+                .unwrap_err()
+                .contains("target changed")
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(&source).unwrap(), b"torrent");
+        std::fs::remove_file(&target).unwrap();
+
+        sqlx::query(
+            "CREATE TRIGGER reject_flat_edit BEFORE UPDATE OF value ON config \
+             WHEN NEW.key = 'bt_completion_flat_flat-properties' \
+             BEGIN SELECT RAISE(ABORT, 'injected flat journal failure'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let failed = publish_flat_copy(&manager, patch()).await;
+        assert!(
+            manager
+                .finish_task_edit(failed)
+                .await
+                .unwrap_err()
+                .contains("injected flat journal failure")
+        );
+        assert_eq!(
+            db.load_task_by_id(id).await.unwrap().unwrap().save_dir,
+            from_path
+        );
+        assert_eq!(
+            db.get_config(key).await.unwrap().as_deref(),
+            Some(ownership.as_str())
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"torrent");
+        assert!(!target.exists());
+        sqlx::query("DROP TRIGGER reject_flat_edit")
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        let successful = publish_flat_copy(&manager, patch()).await;
+        manager.finish_task_edit(successful).await.unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"torrent");
+        let BtMoveStart::Started(job) = manager
+            .begin_bt_move(id, moved.to_str().unwrap(), false)
+            .await
+            .unwrap()
+        else {
+            panic!("paused torrent should start a storage move");
+        };
+        manager.finish_bt_move(job.await).await.unwrap();
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(moved.join("extra.bin")).unwrap(), b"torrent");
     }
 }

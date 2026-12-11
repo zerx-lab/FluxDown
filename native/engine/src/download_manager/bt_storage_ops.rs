@@ -570,6 +570,15 @@ impl DownloadManager {
             None
         } else {
             let flat = bt_downloader::FlatCompletionPaths::load(&self.db, &task.task_id).await?;
+            if flat
+                .as_ref()
+                .is_some_and(bt_downloader::FlatCompletionPaths::relocation_pending)
+            {
+                return Err(BtTaskOpError::StateConflict(
+                    "finish the interrupted flat move before changing the save directory"
+                        .to_owned(),
+                ));
+            }
             if flat.is_none()
                 && let Some(top) = self
                     .db
@@ -876,7 +885,7 @@ async fn execute_move(
     journal: &MoveJournal,
     resume: bool,
 ) -> Result<usize, MoveError> {
-    let flat = if journal.track_flat != Some(false) {
+    let flat = if journal.track_flat != Some(false) || journal.names.is_empty() {
         bt_downloader::FlatCompletionPaths::load(db, task_id)
             .await
             .map_err(|error| MoveError::Split(format!("load flat completion identity: {error}")))?
@@ -888,6 +897,19 @@ async fn execute_move(
             "the flat move's file ownership journal is missing".to_owned(),
         ));
     }
+    if journal.names.is_empty() {
+        if flat
+            .as_ref()
+            .is_none_or(|paths| !paths.relocation_pending())
+        {
+            return Ok(0);
+        }
+        if journal.track_flat == Some(false) {
+            return Err(MoveError::Split(
+                "an interrupted flat relocation is not covered by this move journal".to_owned(),
+            ));
+        }
+    }
     let legacy_without_ownership = journal.track_flat.is_none() && flat.is_none();
     let from = PathBuf::from(&journal.from);
     let to = PathBuf::from(&journal.to);
@@ -897,7 +919,7 @@ async fn execute_move(
     let task_id = task_id.to_owned();
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        bt_downloader::FlatMoveDirs::read(&from, &to)
+        let directories = bt_downloader::FlatMoveDirs::read(&from, &to)
             .map_err(|error| MoveError::Split(format!("check storage directories: {error}")))?;
         let save = |paths: &bt_downloader::FlatCompletionPaths| {
             runtime
@@ -905,7 +927,7 @@ async fn execute_move(
                 .map_err(std::io::Error::other)
         };
         let mut flat = flat;
-        bt_move::move_entries_with_flat_journal(
+        let moved = bt_move::move_entries_with_flat_journal(
             &from,
             &to,
             &names,
@@ -918,7 +940,17 @@ async fn execute_move(
                 #[cfg(test)]
                 force_copy: false,
             }),
-        )
+        )?;
+        if flat.is_some()
+            && bt_downloader::FlatMoveDirs::read(&from, &to)
+                .map_err(|error| MoveError::Split(format!("check storage directories: {error}")))?
+                != directories
+        {
+            return Err(MoveError::Split(
+                "the storage directories changed during the flat move".to_owned(),
+            ));
+        }
+        Ok(moved)
     })
     .await
     .map_err(|error| MoveError::Split(format!("move worker failed: {error}")))?
@@ -986,6 +1018,116 @@ fn canonicalize_lenient(path: &Path) -> std::io::Result<PathBuf> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn empty_bt_move_changes_missing_old_save_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("removed");
+        let to = root.path().join("new");
+        let from_path = from.to_str().unwrap();
+        let to_path = to.to_str().unwrap();
+        let task_id = "empty-flat-move";
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        db.insert_task(
+            task_id,
+            "torrent-file://test.torrent",
+            "main.bin",
+            from_path,
+            1,
+            0,
+            "",
+            crate::model::MAIN_QUEUE_ID,
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+        db.update_task_status(task_id, 2, "").await.unwrap();
+        db.set_config(
+            &format!("bt_completion_flat_{task_id}"),
+            r#"{"info_hash":"fixture","names":{}}"#,
+        )
+        .await
+        .unwrap();
+        let mut manager = DownloadManager::new(
+            db.clone(),
+            super::super::DownloadManagerConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: from_path.to_owned(),
+                app_data_dir: String::new(),
+                data_dir: root.path().to_path_buf(),
+                bt_config: crate::bt_config::BtConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                proxy_config: Default::default(),
+                user_agent: String::new(),
+            },
+            Arc::new(crate::NoopSink),
+            Arc::new(crate::NoopSelection),
+        )
+        .unwrap();
+        let BtMoveStart::Started(job) = manager
+            .begin_bt_move(task_id, to_path, false)
+            .await
+            .unwrap()
+        else {
+            panic!("the paused task should allow changing its save directory");
+        };
+        manager.finish_bt_move(job.await).await.unwrap();
+        let task = db.load_task_by_id(task_id).await.unwrap().unwrap();
+        assert_eq!(task.save_dir, to_path);
+        assert_eq!(task.status, 2);
+        assert!(to.is_dir());
+        assert!(!from.exists());
+        assert!(!manager.bt_move_pending(task_id).await);
+    }
+
+    #[tokio::test]
+    async fn empty_bt_move_does_not_skip_an_in_flight_relocation() {
+        let root = tempfile::tempdir().unwrap();
+        let to = root.path().join("to");
+        std::fs::create_dir(&to).unwrap();
+        let mut journal = MoveJournal {
+            from: root.path().join("offline").to_str().unwrap().to_owned(),
+            to: to.to_str().unwrap().to_owned(),
+            names: Vec::new(),
+            reseed: false,
+            track_flat: Some(true),
+        };
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let flat = r#"{
+            "info_hash":"fixture",
+            "names":{},
+            "relocation":{
+                "name":"extra.bin",
+                "reverse":false,
+                "source":{"identity":[3,7],"len":4},
+                "private":null
+            }
+        }"#;
+        db.set_config("bt_completion_flat_pending", flat)
+            .await
+            .unwrap();
+
+        for track_flat in [Some(true), None, Some(false)] {
+            journal.track_flat = track_flat;
+            assert!(matches!(
+                execute_move(&db, "pending", &journal, true).await,
+                Err(MoveError::Split(_))
+            ));
+        }
+        assert_eq!(
+            db.get_config("bt_completion_flat_pending")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(flat)
+        );
+    }
 
     #[tokio::test]
     async fn unfinished_flat_move_blocks_retry_and_keeps_its_protection_after_status_change() {

@@ -169,7 +169,7 @@ pub(crate) fn move_entries_with_flat_journal(
                 )
                 .and_then(|moved| {
                     if resume && !moved {
-                        flat.paths.check_relocated_source(name, from, to)?;
+                        flat.paths.check_relocated_destination(name, to)?;
                     }
                     Ok(moved)
                 });
