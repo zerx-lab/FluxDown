@@ -37,6 +37,43 @@ struct MoveMarkerCleanup<'a> {
     token: [u8; 16],
     from: std::borrow::Cow<'a, str>,
     to: std::borrow::Cow<'a, str>,
+    #[serde(default)]
+    directories: [Option<bt_downloader::FlatMoveDir>; 2],
+    #[serde(default)]
+    removed: [bool; 2],
+}
+
+impl MoveMarkerCleanup<'_> {
+    fn clean(&mut self, save: impl Fn(&Self) -> std::io::Result<()>) -> std::io::Result<()> {
+        for (index, (dir, role)) in [(&self.from, "from"), (&self.to, "to")]
+            .into_iter()
+            .enumerate()
+        {
+            if self.removed[index] {
+                continue;
+            }
+            let dir = Path::new(dir.as_ref());
+            let observed = bt_downloader::FlatMoveDir::verify_marker_cleanup(
+                dir,
+                &self.token,
+                role,
+                self.directories[index].as_ref(),
+            )?;
+            if self.directories[index].as_ref() != Some(&observed) {
+                // A surviving marker proves a remount. Persist the current
+                // directory's identity before removing that last evidence.
+                self.directories[index] = Some(observed);
+                save(self)?;
+            }
+            self.directories[index]
+                .as_ref()
+                .expect("verified cleanup directory")
+                .clean_marker(dir, &self.token, role)?;
+            self.removed[index] = true;
+            save(self)?;
+        }
+        Ok(())
+    }
 }
 
 /// [`DownloadManager::begin_bt_move`] 的结果。
@@ -890,13 +927,15 @@ async fn commit_move_journal(
     let new_save_dir = moved.then_some(journal.to.as_str());
     if journal.track_flat != Some(false)
         && let Some(mut flat) = bt_downloader::FlatCompletionPaths::load(db, task_id).await?
-        && let Some(token) = flat.take_move_batch()
+        && let Some((token, directories)) = flat.take_move_batch()
     {
         let cleanup_key = format!("{MOVE_CLEANUP_PREFIX}{}", uuid::Uuid::from_bytes(token));
         let cleanup = MoveMarkerCleanup {
             token,
             from: journal.from.as_str().into(),
             to: journal.to.as_str().into(),
+            directories: directories.map(Some),
+            removed: [false; 2],
         };
         let flat_json = flat
             .encode()
@@ -928,11 +967,23 @@ async fn commit_move_journal(
 }
 
 async fn clean_move_markers(db: &Db, key: &str, cleanup: MoveMarkerCleanup<'_>) {
-    let from = cleanup.from.into_owned();
-    let to = cleanup.to.into_owned();
-    let token = cleanup.token;
+    let mut cleanup = MoveMarkerCleanup {
+        from: cleanup.from.into_owned().into(),
+        to: cleanup.to.into_owned().into(),
+        token: cleanup.token,
+        directories: cleanup.directories,
+        removed: cleanup.removed,
+    };
+    let db_handle = db.clone();
+    let cleanup_key = key.to_owned();
+    let runtime = tokio::runtime::Handle::current();
     match tokio::task::spawn_blocking(move || {
-        bt_downloader::cleanup_flat_move_markers(Path::new(&from), Path::new(&to), &token)
+        cleanup.clean(|cleanup| {
+            let text = serde_json::to_string(cleanup).map_err(std::io::Error::other)?;
+            runtime
+                .block_on(db_handle.set_config(&cleanup_key, &text))
+                .map_err(std::io::Error::other)
+        })
     })
     .await
     {
@@ -1193,7 +1244,53 @@ mod tests {
                 .owns_move_source(name, &to.join(name))
         );
 
+        let detached_from = root.path().join("unmounted-from");
+        let detached_to = root.path().join("unmounted-to");
+        std::fs::rename(&from, &detached_from).unwrap();
+        std::fs::rename(&to, &detached_to).unwrap();
+        recover_move_marker_cleanups(&db).await;
+        assert_eq!(
+            db.list_config_with_prefix(MOVE_CLEANUP_PREFIX)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        std::fs::create_dir(&to).unwrap();
+        recover_move_marker_cleanups(&db).await;
+        let cleanups = db
+            .list_config_with_prefix(MOVE_CLEANUP_PREFIX)
+            .await
+            .unwrap();
+        assert_eq!(cleanups.len(), 1);
+        let mut cleanup: MoveMarkerCleanup<'_> = serde_json::from_str(&cleanups[0].1).unwrap();
+        assert_eq!(cleanup.removed, [true, false]);
+        assert!(detached_to.join(to_marker.file_name().unwrap()).is_dir());
+        std::fs::remove_dir(&to).unwrap();
+        std::fs::rename(&detached_to, &to).unwrap();
+
         std::fs::remove_file(&foreign).unwrap();
+        // Simulate new directory IDs and a stop after unlink but before
+        // recording completion. The last durable state must already know
+        // the current directory, so retry can accept the absent marker.
+        cleanup.directories.swap(0, 1);
+        let durable = std::cell::RefCell::new(String::new());
+        assert!(
+            cleanup
+                .clean(|state| {
+                    if state.removed[1] {
+                        return Err(std::io::Error::other("interrupted after unlink"));
+                    }
+                    assert!(to_marker.is_dir());
+                    *durable.borrow_mut() = serde_json::to_string(state).unwrap();
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!to_marker.exists());
+        db.set_config(&cleanups[0].0, &durable.into_inner())
+            .await
+            .unwrap();
         recover_move_marker_cleanups(&db).await;
         assert!(!to_marker.exists());
         assert!(

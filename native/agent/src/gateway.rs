@@ -2644,6 +2644,7 @@ async fn run_socket(
     let mut ui_client = false;
     let mut ui_snapshot_sent = false;
     let mut ui_ready = false;
+    let mut legacy_desktop = false;
     let mut ui_acknowledges_bootstrap = false;
     let mut torrent_import = service.daemon.torrent_import_support();
     let mut advertised_torrent_import = false;
@@ -2736,8 +2737,14 @@ async fn run_socket(
                         Ok(hello) => {
                             ready = true;
                             ui_client = declares_selection_ui(&hello);
-                            ui_acknowledges_bootstrap = ui_client && hello.capabilities.iter()
-                                .any(|capability| capability == method::CAPABILITY_CLIENT_UI_READY);
+                            ui_acknowledges_bootstrap = session.allow_local_platform && ui_client
+                                && hello.capabilities.iter()
+                                    .any(|capability| capability == method::CAPABILITY_CLIENT_UI_READY);
+                            // Selection-only peers include mobile and web. Only the known
+                            // legacy desktop client expects launch replay after its snapshot.
+                            legacy_desktop = session.allow_local_platform && ui_client
+                                && !ui_acknowledges_bootstrap
+                                && hello.client_name == "fluxdown-desktop";
                             if ui_client { service.ui_connected().await; }
                             let (receiver, session_lanes, response_rx) = service.open_session(&session);
                             events.attach(receiver, MAX_PENDING_FRAMES);
@@ -2761,15 +2768,15 @@ async fn run_socket(
                     }
                     continue;
                 }
-                // Legacy UIs expect replay after the snapshot; negotiated UIs acknowledge
-                // completed paging separately. Capability refresh only waits for the snapshot.
+                // Track selection UI snapshots for capability refresh, independently of
+                // desktop launch ownership. Modern desktops claim after paging.
                 if ui_client && !ui_snapshot_sent && request.method == method::SYSTEM_SNAPSHOT {
                     let response = service.call_with(&session, request).await;
                     let succeeded = matches!(&response, RpcResponse::Success(_));
                     if send_json(&out, &response).await.is_err() { break; }
                     if succeeded {
                         ui_snapshot_sent = true;
-                        if !ui_acknowledges_bootstrap {
+                        if legacy_desktop {
                             // A stale legacy bootstrap must leave the launches for the next UI.
                             let current = torrent_import.borrow();
                             if *current == advertised_torrent_import {
@@ -5464,6 +5471,7 @@ mod tests {
 
         async fn selection_ui_hello(
             socket: &mut TestSocket,
+            client_name: &str,
             acknowledges_bootstrap: bool,
         ) -> ServiceHello {
             let mut capabilities = vec![method::CAPABILITY_CLIENT_SELECTIONS];
@@ -5475,7 +5483,7 @@ mod tests {
                 1,
                 method::SYSTEM_HELLO,
                 json!({
-                    "clientName": "task-window-test", "clientVersion": APP_VERSION,
+                    "clientName": client_name, "clientVersion": APP_VERSION,
                     "minProtocolVersion": PROTOCOL_VERSION, "maxProtocolVersion": PROTOCOL_VERSION,
                     "requestedRole": "agent", "capabilities": capabilities,
                 }),
@@ -5617,6 +5625,9 @@ mod tests {
                 },
             )
             .await;
+            harness
+                .patch_gateway(json!({"userToken": "flux2026abc"}))
+                .await;
             let gateway_address = harness.address().await;
             let connect_local = || {
                 harness.service.connect_local(
@@ -5624,7 +5635,7 @@ mod tests {
                         RequestId::Integer(1),
                         method::SYSTEM_HELLO,
                         Some(json!({
-                            "clientName": "embedded-test",
+                            "clientName": "fluxdown-android",
                             "clientVersion": APP_VERSION,
                             "minProtocolVersion": PROTOCOL_VERSION,
                             "maxProtocolVersion": PROTOCOL_VERSION,
@@ -5675,7 +5686,7 @@ mod tests {
             let mut stale_ui = connect_rpc(gateway_address, "test-official-bearer")
                 .await
                 .expect("UI waiting for its first snapshot");
-            let hello = selection_ui_hello(&mut stale_ui, false).await;
+            let hello = selection_ui_hello(&mut stale_ui, "fluxdown-desktop", false).await;
             assert!(!hello.capabilities.iter().any(|item| item == capability));
             harness
                 .service
@@ -5685,7 +5696,7 @@ mod tests {
             let mut paging_ui = connect_rpc(gateway_address, "test-official-bearer")
                 .await
                 .expect("UI waiting for more task pages");
-            let hello = selection_ui_hello(&mut paging_ui, true).await;
+            let hello = selection_ui_hello(&mut paging_ui, "fluxdown-desktop", true).await;
             assert!(!hello.capabilities.iter().any(|item| item == capability));
             let RpcResponse::Success(snapshot) =
                 socket_request(&mut paging_ui, 2, method::SYSTEM_SNAPSHOT, json!({})).await
@@ -5698,6 +5709,21 @@ mod tests {
                     .await
                     .is_string()
             );
+
+            let mut mobile = connect_rpc(gateway_address, "flux2026abc")
+                .await
+                .expect("remote mobile session");
+            selection_ui_hello(&mut mobile, "fluxdown-android", false).await;
+            assert!(matches!(
+                socket_request(&mut mobile, 2, method::SYSTEM_SNAPSHOT, json!({})).await,
+                RpcResponse::Success(_)
+            ));
+            assert_rpc_alive(&mut mobile, 3).await;
+            harness
+                .service
+                .local
+                .shell
+                .launch_for_task_windows("window-after-mobile-snapshot");
 
             let mut busy = connect_rpc(gateway_address, "test-official-bearer")
                 .await
@@ -5761,6 +5787,10 @@ mod tests {
                 panic!("refresh must close an unfinished bootstrap without waiting for readiness");
             };
             assert_eq!(close.reason.as_str(), CLOSE_REASON_CAPABILITIES_CHANGED);
+            let Some(Ok(Message::Close(Some(close)))) = mobile.next().await else {
+                panic!("mobile should also renegotiate after its snapshot");
+            };
+            assert_eq!(close.reason.as_str(), CLOSE_REASON_CAPABILITIES_CHANGED);
             drop(lock);
             assert!(matches!(
                 socket_response(&mut busy, 2).await,
@@ -5788,7 +5818,7 @@ mod tests {
             let mut current = connect_rpc(gateway_address, "test-official-bearer")
                 .await
                 .expect("new daemon session");
-            let hello = selection_ui_hello(&mut current, true).await;
+            let hello = selection_ui_hello(&mut current, "fluxdown-desktop", true).await;
             assert!(hello.capabilities.iter().any(|item| item == capability));
             assert!(matches!(
                 socket_request(&mut current, 2, method::SYSTEM_SNAPSHOT, json!({})).await,
@@ -5805,7 +5835,7 @@ mod tests {
             }
             assert_eq!(
                 acknowledge_bootstrap(&mut current, id).await,
-                json!(["pending-window"])
+                json!(["pending-window", "window-after-mobile-snapshot"])
             );
             assert_eq!(acknowledge_bootstrap(&mut current, id + 1).await, json!([]));
             let local = connect_local().await.expect("embedded hello");
@@ -5834,7 +5864,7 @@ mod tests {
             let mut disconnected = connect_rpc(gateway_address, "test-official-bearer")
                 .await
                 .expect("disconnected daemon session");
-            let hello = selection_ui_hello(&mut disconnected, true).await;
+            let hello = selection_ui_hello(&mut disconnected, "fluxdown-desktop", true).await;
             assert!(!hello.capabilities.iter().any(|item| item == capability));
             assert!(matches!(
                 socket_request(&mut disconnected, 2, method::SYSTEM_SNAPSHOT, json!({})).await,
