@@ -1438,11 +1438,15 @@ impl LinkManager {
         let json: serde_json::Value = serde_json::from_slice(&reply).map_err(|_| {
             dispatch_delivery_uncertain(LinkError::Io("malformed dispatch reply".into()))
         })?;
-        if json.get("taskId").is_none()
-            && let Some(refusal) = json.get("validationError")
-            && let Ok(refusal) = LinkTaskRefusal::deserialize(refusal)
-        {
-            return Err(refusal.into_error());
+        if let Some(refusal) = json.get("validationError") {
+            if json.get("taskId").is_none()
+                && let Ok(refusal) = LinkTaskRefusal::deserialize(refusal)
+            {
+                return Err(refusal.into_error());
+            }
+            return Err(dispatch_delivery_uncertain(LinkError::Io(
+                "invalid dispatch refusal receipt".into(),
+            )));
         }
         let task_id = json
             .get("taskId")

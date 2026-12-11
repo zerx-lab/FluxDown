@@ -107,10 +107,7 @@ impl CloudApi {
             .await
     }
 
-    pub(crate) async fn dispatch_remote(
-        &self,
-        body: Value,
-    ) -> Result<Value, super::client::CloudRequestFailure> {
+    pub(crate) async fn dispatch_remote(&self, body: Value) -> Result<Value, CloudRequestFailure> {
         self.client
             .authenticated_with_delivery(
                 Method::POST,
@@ -869,7 +866,7 @@ impl CloudApi {
 
     /// 离线下载 `/api/v1/offline/*`（需登录）：路径与正文由 `crate::offline` 组装并校验；`epoch`
     /// 由调用方取一次，后续写本机绑定时用同一纪元确认会话没被换。`timeout` 给上传种子这类大请求体
-    /// 单独的总超时（含 401 刷新后的重放）。
+    /// 单独的总超时；建任务不在 401 后重发。
     pub(crate) async fn offline_request<P: Serialize, R: serde::de::DeserializeOwned>(
         &self,
         method: Method,

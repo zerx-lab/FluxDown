@@ -822,7 +822,7 @@ async fn unverifiable_dispatch_receipts_are_uncertain_and_never_promote_the_hint
     let secret = vec![7u8; 32];
     let storage = Arc::new(MemoryLinkStorage::default());
 
-    // 三种不可验证的「成功」响应：明文 JSON、缺方案头的密文、AAD 绑定了别的 nonce 的密文。
+    // 拒绝不可验证的响应，以及同时声称成功和拒绝的回执。
     let replies: Vec<(&str, PostHandler)> = vec![
         (
             "plaintext",
@@ -850,6 +850,17 @@ async fn unverifiable_dispatch_receipts_are_uncertain_and_never_promote_the_hint
                 sealed_reply(&secret, &other, &peer_fp(), br#"{"taskId":"replayed"}"#)
             })
         }),
+        ("conflicting-receipt", {
+            let secret = secret.clone();
+            Arc::new(move |request: &SeenRequest| {
+                sealed_reply(
+                    &secret,
+                    request,
+                    &peer_fp(),
+                    br#"{"taskId":"x","validationError":"daemonNotSent"}"#,
+                )
+            })
+        }),
     ];
     for (label, handler) in replies {
         let peer = FakePeer::start(peer_fp(), Some(2), handler).await;
@@ -864,11 +875,7 @@ async fn unverifiable_dispatch_receipts_are_uncertain_and_never_promote_the_hint
             .await
             .unwrap_err();
         assert!(
-            matches!(
-                &error,
-                LinkError::DispatchDeliveryUncertain(cause)
-                    if matches!(**cause, LinkError::Unauthorized)
-            ),
+            matches!(&error, LinkError::DispatchDeliveryUncertain(_)),
             "{label}: {error:?}"
         );
         // 攻击者靠冒用指纹得到的地址不能被写成首选候选。

@@ -148,6 +148,7 @@ impl SubmissionTransport {
 
 struct PendingCommand {
     ack: oneshot::Sender<Result<Value, RpcErrorData>>,
+    dispatch: bool,
     _admission: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
@@ -1244,6 +1245,11 @@ async fn run_connected(
             }
             command = commands.recv() => {
                 let Some(command) = command else { return Ok(SessionEnd::ClientDropped); };
+                if command.ack.is_closed()
+                    && method::dispatch_task_id_pointer(&command.method).is_some()
+                {
+                    continue;
+                }
                 if command.is_submission() {
                     submissions.unsent.push_back(command);
                     continue;
@@ -1339,10 +1345,15 @@ async fn run_connected(
                                 break;
                             }
                             preference_writes.settle(id, None);
-                            if let Some(command) = pending.remove(&id)
-                                && command.ack.send(Err(failure.error.data.unwrap_or_else(internal_error))).is_err()
-                            {
-                                log::trace!("agent request receiver released before failure reply");
+                            if let Some(command) = pending.remove(&id) {
+                                let error = if command.dispatch {
+                                    dispatch_rpc_error(failure.error)
+                                } else {
+                                    failure.error.data.unwrap_or_else(internal_error)
+                                };
+                                if command.ack.send(Err(error)).is_err() {
+                                    log::trace!("agent request receiver released before failure reply");
+                                }
                             }
                         }
                     }
@@ -1367,6 +1378,7 @@ async fn send_command(
     admission: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Result<(), ()> {
     preference_writes.stage(id, &command.method, command.params.as_ref());
+    let dispatch = method::dispatch_task_id_pointer(&command.method).is_some();
     let request = RpcRequest::new(RequestId::Integer(id), command.method, command.params);
     let text = serde_json::to_string(&request).map_err(|error| {
         log::error!("could not encode agent command: {error}");
@@ -1375,6 +1387,7 @@ async fn send_command(
         id,
         PendingCommand {
             ack: command.ack,
+            dispatch,
             _admission: admission,
         },
     );
@@ -1647,6 +1660,17 @@ fn unavailable_error() -> RpcErrorData {
 
 fn internal_error() -> RpcErrorData {
     RpcErrorData::new(ApplicationErrorCode::Internal, false)
+}
+
+fn dispatch_rpc_error(error: fluxdown_protocol::RpcErrorObject) -> RpcErrorData {
+    if error.is_dispatch_delivery_uncertain() {
+        RpcErrorData::dispatch_delivery_uncertain()
+    } else {
+        error.data.unwrap_or_else(|| {
+            RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
+                .with_reason(ErrorReason::DispatchNotDelivered)
+        })
+    }
 }
 
 fn protocol_error() -> RpcErrorData {

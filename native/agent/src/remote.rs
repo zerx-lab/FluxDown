@@ -1939,9 +1939,6 @@ impl RemoteTaskService {
             state
                 .remote_bindings
                 .retain(|remote_id, _| live.contains(remote_id.as_str()));
-            state
-                .remote_pending_creates
-                .retain(|remote_id| live.contains(remote_id.as_str()));
             let bindings = &state.remote_bindings;
             runtime
                 .bound_at
@@ -2872,19 +2869,29 @@ mod tests {
 
     #[tokio::test]
     async fn missing_daemon_receipt_is_persisted_and_never_replayed() {
-        let harness = Harness::with_daemon("unconfirmed_receipt", command_mock).await;
+        let harness = Harness::with_daemon("unconfirmed_receipt", |router| {
+            command_mock(router).route(
+                "/api/v1/tasks/remote",
+                get(|| async { axum::Json(json!({"tasks": []})) }),
+            )
+        })
+        .await;
         let task = remote_task(json!({
             "id": "r1", "toDevice": "device-1", "fromDevice": "device-2",
             "url": "https://example.com/a.bin", "status": "pending",
             "saveDir": harness.dir.join("incoming"),
         }));
-        harness.state.lock().await.remote_tasks.push(task);
+        harness.state.lock().await.remote_tasks.push(task.clone());
 
         // The recording daemon answers create with an empty result.
         harness.service.accept_pending_dispatches().await;
         let saved = harness.store.load().await.expect("load receipt journal");
         assert!(saved.remote_pending_creates.contains("r1"));
         assert!(!saved.remote_bindings.contains_key("r1"));
+        // A snapshot may omit a row before a delayed dispatch event arrives.
+        // An absent projection is not proof that the write was never made.
+        harness.service.refresh_snapshot().await.unwrap();
+        harness.state.lock().await.remote_tasks.push(task);
         harness.service.accept_pending_dispatches().await;
         assert_eq!(harness.daemon_calls.lock().await.len(), 1);
         let statuses = harness.mock.statuses.lock().await;
@@ -5756,36 +5763,55 @@ mod tests {
 
         let posts = Arc::new(AtomicUsize::new(0));
         let request_count = posts.clone();
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refresh_count = refreshes.clone();
         let harness = Harness::new("dispatch_receipt", move |router| {
-            router.route(
-                "/api/v1/tasks/dispatch",
-                post(move |axum::Json(body): axum::Json<Value>| {
-                    let request_count = request_count.clone();
-                    async move {
-                        request_count.fetch_add(1, Ordering::Relaxed);
-                        let status = match body["toDevice"].as_str().expect("target") {
-                            "offline" => {
-                                return (
-                                    StatusCode::CONFLICT,
-                                    axum::Json(json!({"code": "target_device_offline"})),
-                                );
-                            }
-                            "rejected" => StatusCode::FORBIDDEN,
-                            "timeout" => StatusCode::REQUEST_TIMEOUT,
-                            "gateway" => StatusCode::BAD_GATEWAY,
-                            "missing-id" => StatusCode::OK,
-                            other => panic!("unexpected dispatch target: {other}"),
-                        };
-                        (status, axum::Json(json!({"task": {"id": ""}})))
-                    }
-                }),
-            )
+            router
+                .route(
+                    "/api/v1/tasks/dispatch",
+                    post(move |axum::Json(body): axum::Json<Value>| {
+                        let request_count = request_count.clone();
+                        async move {
+                            request_count.fetch_add(1, Ordering::Relaxed);
+                            let status = match body["toDevice"].as_str().expect("target") {
+                                "offline" => {
+                                    return (
+                                        StatusCode::CONFLICT,
+                                        axum::Json(json!({"code": "target_device_offline"})),
+                                    );
+                                }
+                                "rejected" => {
+                                    return (
+                                        StatusCode::FORBIDDEN,
+                                        axum::Json(json!({"code": "task_device_mismatch"})),
+                                    );
+                                }
+                                "proxy-forbidden" => StatusCode::FORBIDDEN,
+                                "proxy-unauthorized" => StatusCode::UNAUTHORIZED,
+                                "timeout" => StatusCode::REQUEST_TIMEOUT,
+                                "gateway" => StatusCode::BAD_GATEWAY,
+                                "missing-id" => StatusCode::OK,
+                                other => panic!("unexpected dispatch target: {other}"),
+                            };
+                            (status, axum::Json(json!({"task": {"id": ""}})))
+                        }
+                    }),
+                )
+                .route(
+                    "/api/v1/auth/refresh",
+                    post(move || async move {
+                        refresh_count.fetch_add(1, Ordering::Relaxed);
+                        StatusCode::UNAUTHORIZED
+                    }),
+                )
         })
         .await;
 
         for (target, expected) in [
-            ("rejected", ErrorReason::DispatchNotDelivered),
+            ("rejected", ErrorReason::TaskDeviceMismatch),
             ("offline", ErrorReason::TargetDeviceOffline),
+            ("proxy-forbidden", ErrorReason::DispatchDeliveryUncertain),
+            ("proxy-unauthorized", ErrorReason::DispatchDeliveryUncertain),
             ("timeout", ErrorReason::DispatchDeliveryUncertain),
             ("gateway", ErrorReason::DispatchDeliveryUncertain),
             ("missing-id", ErrorReason::DispatchDeliveryUncertain),
@@ -5803,7 +5829,8 @@ mod tests {
             let data = error.into_rpc_error().confirm_dispatch_rejection();
             assert_eq!(data.reason, Some(expected), "{target}");
         }
-        assert_eq!(posts.load(Ordering::Relaxed), 5);
+        assert_eq!(posts.load(Ordering::Relaxed), 7);
+        assert_eq!(refreshes.load(Ordering::Relaxed), 0);
         assert!(harness.service.tasks().await.is_empty());
         harness.finish().await;
     }

@@ -468,10 +468,6 @@ impl OfflineService {
                 timeout,
             )
             .await;
-        let uncertain = || {
-            RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
-                .with_reason(ErrorReason::DispatchDeliveryUncertain)
-        };
         let created = match result {
             Ok(created) if !created.task.id.trim().is_empty() => {
                 if let Some(outcome) = outcome {
@@ -479,7 +475,7 @@ impl OfflineService {
                 }
                 created
             }
-            Ok(_) => return Err(uncertain()),
+            Ok(_) => return Err(RpcErrorData::dispatch_delivery_uncertain()),
             Err(CloudRequestFailure::NotDelivered(error)) => {
                 if let Some(outcome) = outcome {
                     *outcome = CaptureOutcome::Failed;
@@ -489,7 +485,7 @@ impl OfflineService {
             }
             Err(CloudRequestFailure::Uncertain(error)) => {
                 tracing::warn!(%error, "offline creation receipt could not be verified");
-                return Err(uncertain());
+                return Err(RpcErrorData::dispatch_delivery_uncertain());
             }
         };
         let local = self.local_files().await;

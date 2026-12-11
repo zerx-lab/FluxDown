@@ -15,8 +15,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use fluxdown_protocol::method::{SERVICE_EVENT, SYSTEM_PING, dispatch_task_id_pointer};
 use fluxdown_protocol::{
-    ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, ErrorReason, EventFrame, INTERNAL_ERROR_CODE,
-    RequestId, RpcErrorData, RpcErrorObject, RpcRequest, RpcResponse, ServiceHello,
+    ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, ErrorReason, EventFrame, RequestId,
+    RpcErrorData, RpcErrorObject, RpcRequest, RpcResponse, ServiceHello,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -32,7 +32,7 @@ use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 use crate::error::{ErrorCodeDto, FluxError, HostErrorDto};
 use crate::link::{
     Caller, CloseInfo, ConnectFailure, Connector as LinkConnector, Established, EventSource,
-    LinkEvent,
+    LinkEvent, call_result, uncertain_dispatch,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -275,10 +275,6 @@ struct RemoteCaller {
     next_id: AtomicI64,
 }
 
-fn uncertain_dispatch(message: impl Into<String>) -> FluxError {
-    RpcErrorObject::application(message, RpcErrorData::dispatch_delivery_uncertain()).into()
-}
-
 impl RemoteCaller {
     async fn round_trip(&self, request: RpcRequest) -> Result<RpcResponse, FluxError> {
         let dispatch = dispatch_task_id_pointer(&request.method).is_some();
@@ -316,31 +312,8 @@ impl RemoteCaller {
 impl Caller for RemoteCaller {
     async fn call(&self, method: &str, params: Option<Value>) -> Result<Value, FluxError> {
         let id = RequestId::Integer(self.next_id.fetch_add(1, Ordering::Relaxed));
-        let receipt = dispatch_task_id_pointer(method);
-        match self.round_trip(RpcRequest::new(id, method, params)).await? {
-            RpcResponse::Success(success)
-                if receipt.is_some_and(|pointer| {
-                    !success
-                        .result
-                        .pointer(pointer)
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| !id.trim().is_empty())
-                }) =>
-            {
-                Err(uncertain_dispatch("dispatch receipt has no task ID"))
-            }
-            RpcResponse::Success(success) => Ok(success.result),
-            RpcResponse::Failure(failure)
-                if receipt.is_some()
-                    && failure.error.data.as_ref().map_or(
-                        failure.error.code == INTERNAL_ERROR_CODE,
-                        RpcErrorData::is_ambiguous_legacy_dispatch_failure,
-                    ) =>
-            {
-                Err(uncertain_dispatch(failure.error.message))
-            }
-            RpcResponse::Failure(failure) => Err(failure.error.into()),
-        }
+        let response = self.round_trip(RpcRequest::new(id, method, params)).await?;
+        call_result(method, response)
     }
 }
 
@@ -514,8 +487,15 @@ fn dispatch(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Duration;
+
     use fluxdown_protocol::method::AGENT_LINK_DISPATCH;
+    use tokio::sync::mpsc;
+    use tokio::time::timeout;
+
+    use super::{Caller, FluxError, PendingMap, RemoteCaller, normalize_endpoint};
 
     #[tokio::test]
     async fn a_queued_dispatch_can_be_uncertain_but_a_closed_queue_proves_refusal() {

@@ -43,6 +43,10 @@ const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 pub(super) const DISPATCH_PATH: &str = "/api/v1/tasks/dispatch";
 pub(crate) const OFFLINE_TASKS_PATH: &str = "/api/v1/offline/tasks";
 
+fn requires_create_receipt(method: &Method, path: &str) -> bool {
+    *method == Method::POST && matches!(path, DISPATCH_PATH | OFFLINE_TASKS_PATH)
+}
+
 /// 提问 SSE 等响应头的基础时限。
 const STREAM_HEADERS_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -92,7 +96,7 @@ pub struct CloudClient {
     default_base_url: String,
     base_url: Arc<RwLock<String>>,
     http: Arc<LazyHttpClient>,
-    no_redirect_http: Arc<LazyHttpClient>,
+    create_http: Arc<LazyHttpClient>,
     stream_http: Arc<LazyHttpClient>,
     /// WebSocket 握手专用：Upgrade 只存在于 HTTP/1.1，禁用 ALPN 协商 h2。
     ws_http: Arc<LazyHttpClient>,
@@ -154,7 +158,7 @@ impl CloudClient {
                 .tcp_keepalive(Some(TCP_KEEPALIVE))
         };
         let http = LazyHttpClient::new(request_client);
-        let no_redirect_http = LazyHttpClient::new(move || {
+        let create_http = LazyHttpClient::new(move || {
             request_client()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
@@ -182,7 +186,7 @@ impl CloudClient {
             base_url: Arc::new(RwLock::new(default_base_url.clone())),
             default_base_url,
             http: Arc::new(http),
-            no_redirect_http: Arc::new(no_redirect_http),
+            create_http: Arc::new(create_http),
             stream_http: Arc::new(stream_http),
             ws_http: Arc::new(ws_http),
             state,
@@ -416,6 +420,22 @@ impl CloudClient {
     ) -> Result<R, CloudRequestFailure> {
         use CloudRequestFailure::{NotDelivered, Uncertain};
         let attempted = self.fresh_access_token(epoch).await.map_err(NotDelivered)?;
+        if requires_create_receipt(&method, path) {
+            // A proxy can send a 401 after forwarding the write. Do not replay a
+            // creation POST even when other authenticated requests would refresh.
+            let response = self
+                .send_body_once(method, path, body, Some(&attempted), timeout)
+                .await?;
+            let result = decode(response).await.map_err(|error| {
+                if error.proves_create_refusal() {
+                    NotDelivered(error)
+                } else {
+                    Uncertain(error)
+                }
+            })?;
+            drop(self.lock_epoch(epoch).await.map_err(Uncertain)?);
+            return Ok(result);
+        }
         let response = self
             .send_body_once(
                 method.clone(),
@@ -436,29 +456,8 @@ impl CloudClient {
         } else {
             response
         };
-        let status = response.status();
-        // Only explicit rejections mean the mutation did not happen. A timeout,
-        // proxy failure, or invalid success receipt leaves delivery unverified.
-        let classify = if matches!(
-            status,
-            StatusCode::BAD_REQUEST
-                | StatusCode::UNAUTHORIZED
-                | StatusCode::FORBIDDEN
-                | StatusCode::NOT_FOUND
-                | StatusCode::METHOD_NOT_ALLOWED
-                | StatusCode::CONFLICT
-                | StatusCode::GONE
-                | StatusCode::PAYLOAD_TOO_LARGE
-                | StatusCode::UNSUPPORTED_MEDIA_TYPE
-                | StatusCode::UNPROCESSABLE_ENTITY
-                | StatusCode::TOO_MANY_REQUESTS
-        ) {
-            NotDelivered
-        } else {
-            Uncertain
-        };
-        let result = decode(response).await.map_err(classify);
-        drop(self.lock_epoch(epoch).await.map_err(classify)?);
+        let result = decode(response).await.map_err(Uncertain);
+        drop(self.lock_epoch(epoch).await.map_err(Uncertain)?);
         result
     }
 
@@ -1213,10 +1212,8 @@ impl CloudClient {
         timeout: Option<Duration>,
     ) -> Result<reqwest::Response, CloudRequestFailure> {
         let (device_id, device_name, platform) = self.device_identity().await;
-        let receipt_required =
-            path == DISPATCH_PATH || (path == OFFLINE_TASKS_PATH && method == Method::POST);
-        let http = if receipt_required {
-            &self.no_redirect_http
+        let http = if requires_create_receipt(&method, path) {
+            &self.create_http
         } else {
             &self.http
         };
@@ -1259,13 +1256,6 @@ impl CloudClient {
             }
         })?;
         self.observe_server_clock(&response, sent_at, unix_ms());
-        // A redirect can follow a committed mutation, so never interpret its
-        // destination's response (including a 401) as permission to replay.
-        if receipt_required && response.status().is_redirection() {
-            return Err(CloudRequestFailure::Uncertain(
-                response_error(response).await,
-            ));
-        }
         Ok(response)
     }
 }
@@ -1637,6 +1627,38 @@ impl CloudError {
             unreachable: false,
             issues: None,
         }
+    }
+
+    /// A status alone may be generated by an intermediary. Require a known
+    /// Cloud refusal code as well, rather than trusting arbitrary 4xx bodies.
+    fn proves_create_refusal(&self) -> bool {
+        matches!(
+            (self.status, self.code.as_deref()),
+            (
+                Some(400 | 422),
+                Some("invalidArgument" | "validation_error")
+            ) | (Some(401), Some("unauthorized"))
+                | (
+                    Some(403),
+                    Some(
+                        "account_disabled"
+                            | "sync_device_untrusted"
+                            | "task_device_mismatch"
+                            | "offline_disabled"
+                    )
+                )
+                | (Some(403 | 409), Some("offline_quota_exceeded"))
+                | (Some(409), Some("target_device_offline"))
+                | (
+                    Some(403 | 422),
+                    Some(
+                        "offline_source_invalid"
+                            | "offline_source_unsupported"
+                            | "offline_content_blocked"
+                    )
+                )
+                | (Some(429), Some("rate_limited"))
+        )
     }
 
     /// 云端错误码 / HTTP 状态 → 稳定的细分原因（契约 §3）。网络类失败为 `cloudUnreachable`。

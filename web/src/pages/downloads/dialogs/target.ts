@@ -2,7 +2,13 @@
 
 import { isAbsolutePath } from '../../../lib/rpc'
 import { RpcError, TRANSPORT_ERROR_CODE } from '../../../lib/rpc/error'
-import { INVALID_PARAMS_CODE, INVALID_REQUEST_CODE, METHOD_NOT_FOUND_CODE, PARSE_ERROR_CODE } from '../../../lib/rpc/protocol/error'
+import {
+  APPLICATION_ERROR_CODE,
+  INVALID_PARAMS_CODE,
+  INVALID_REQUEST_CODE,
+  METHOD_NOT_FOUND_CODE,
+  PARSE_ERROR_CODE,
+} from '../../../lib/rpc/protocol/error'
 import type {
   CloudDevice,
   LinkDeviceInfo,
@@ -102,24 +108,27 @@ export function linkDispatchParams(fingerprint: string, input: DispatchInput, sa
 
 function isDispatchDeliveryUncertain(error: unknown): boolean {
   if (!(error instanceof RpcError)) return true
-  if (error.replyLost || error.reason === 'dispatchDeliveryUncertain') return true
-  if (error.code === TRANSPORT_ERROR_CODE ||
-    error.reason === 'dispatchNotDelivered' || error.reason === 'targetDeviceOffline' ||
+  if (error.replyLost) return true
+  if (error.code === TRANSPORT_ERROR_CODE) return false
+  if (error.code !== APPLICATION_ERROR_CODE) {
+    return error.data !== undefined || ![PARSE_ERROR_CODE, INVALID_REQUEST_CODE, METHOD_NOT_FOUND_CODE, INVALID_PARAMS_CODE].includes(error.code)
+  }
+  if (error.reason === 'dispatchDeliveryUncertain') return true
+  if (error.reason === 'dispatchNotDelivered' || error.reason === 'targetDeviceOffline' ||
     error.reason === 'rateLimited') return false
   if (error.reason === 'pairingNotFluxDown' ||
     (error.appCode === 'unauthorized' &&
       (error.reason === 'peerNotPaired' || error.reason === 'peerClockSkew'))) return true
   switch (error.appCode) {
-    case 'unavailable':
-    case 'timeout':
-    case 'cancelled':
-    case 'internal':
-      return true
-    case undefined:
-      // Only a known JSON-RPC rejection proves the method was not executed.
-      return ![PARSE_ERROR_CODE, INVALID_REQUEST_CODE, METHOD_NOT_FOUND_CODE, INVALID_PARAMS_CODE].includes(error.code)
-    default:
+    case 'protocolIncompatible':
+    case 'unauthorized':
+    case 'invalidArgument':
+    case 'notFound':
+    case 'conflict':
+    case 'unsupported':
       return false
+    default:
+      return true
   }
 }
 

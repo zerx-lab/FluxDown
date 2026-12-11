@@ -58,11 +58,11 @@ enum Dispatcher {
         let url = item.entry.url
         // 独立直连条目 / 挂接直连在线的云条目走局域网直连（一次性投递），否则走云。
         if let fingerprint = target.dispatchFingerprint {
-            _ = try await agent.linkDispatch(
+            try await agent.linkDispatch(
                 LinkDispatchParams(fingerprint: fingerprint, url: url, fileName: item.fileName, saveDir: saveDir)
             )
         } else {
-            _ = try await agent.remoteDispatch(
+            try await agent.remoteDispatch(
                 RemoteDispatchParams(toDevice: target.deviceId, url: url, fileName: item.fileName, saveDir: saveDir)
             )
         }

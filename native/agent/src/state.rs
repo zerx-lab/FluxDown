@@ -244,7 +244,7 @@ pub struct AgentState {
     pub remote_tasks: Vec<RemoteTaskDto>,
     /// 已接单的远程任务 → 本机 daemon 任务；持久化以防重启后重复建任务，并恢复进度绑定。
     pub remote_bindings: BTreeMap<String, String>,
-    /// Cloud dispatches possibly received by the daemon but not yet bound to a local task.
+    /// Unconfirmed daemon creates, independent of the current cloud task projection.
     pub remote_pending_creates: BTreeSet<String>,
     /// 取回到本机的离线文件：本机 daemon 任务 id → 云端任务文件（当前账号）。
     pub offline_bindings: BTreeMap<String, OfflineBinding>,

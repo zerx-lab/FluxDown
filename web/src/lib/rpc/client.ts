@@ -703,6 +703,10 @@ class RpcConnection {
     if (!pending) return
     this.pending.delete(id)
     clearTimeout(pending.timer)
+    if ('error' in record && 'result' in record) {
+      pending.reject(transportError('RPC response contains both a result and an error', 'unavailable', pending.method, true))
+      return
+    }
     if ('error' in record && typeof record.error === 'object' && record.error !== null) {
       const error = record.error as { code?: number; message?: string; data?: RpcErrorData }
       pending.reject(

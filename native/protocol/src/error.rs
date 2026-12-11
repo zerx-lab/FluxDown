@@ -373,6 +373,22 @@ pub struct RpcErrorObject {
 }
 
 impl RpcErrorObject {
+    /// Only understood refusals prove that a dispatch can safely be retried.
+    #[must_use]
+    pub fn is_dispatch_delivery_uncertain(&self) -> bool {
+        match (self.code, &self.data) {
+            (APPLICATION_ERROR_CODE, Some(data)) => data.is_dispatch_delivery_uncertain(),
+            (
+                PARSE_ERROR_CODE
+                | INVALID_REQUEST_CODE
+                | METHOD_NOT_FOUND_CODE
+                | INVALID_PARAMS_CODE,
+                None,
+            ) => false,
+            _ => true,
+        }
+    }
+
     /// 创建带稳定 FluxDown 应用错误详情的错误对象。
     #[must_use]
     pub fn application(message: impl Into<String>, data: RpcErrorData) -> Self {

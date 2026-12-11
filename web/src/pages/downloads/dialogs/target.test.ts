@@ -208,6 +208,8 @@ describe('目标列表', () => {
       ['not-delivered', unavailable('dispatchNotDelivered')],
       ['uncertain', unavailable('dispatchDeliveryUncertain')],
       ['offline', unavailable('targetDeviceOffline')],
+      ['broken-error', new RpcError({ code: -32000, message: 'malformed failure' })],
+      ['invalid-params', new RpcError({ code: -32602, message: 'invalid params' })],
     ] as const
     const sent: string[] = []
     const result = await dispatchSequentially(responses, async ([item, reply]) => {
@@ -217,7 +219,7 @@ describe('目标列表', () => {
     }, new AbortController().signal, () => {})
     expect(sent).toEqual(responses.map(([item]) => item))
     expect(result.ok).toBe(1)
-    expect(result.uncertain).toBe(5)
-    expect(result.failed.map(({ item: [item] }) => item)).toEqual(['not-connected', 'not-delivered', 'offline'])
+    expect(result.uncertain).toBe(6)
+    expect(result.failed.map(({ item: [item] }) => item)).toEqual(['not-connected', 'not-delivered', 'offline', 'invalid-params'])
   })
 })
