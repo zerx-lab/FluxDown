@@ -98,11 +98,56 @@ class PublicDownloadGuideTest {
     fun finalWriteGateResumesSameImportAfterReconnect() = runBlocking {
         val state = MutableStateFlow(ready.copy(connection = Connection.Stale))
         val handoff = async(start = CoroutineStart.UNDISPATCHED) {
-            state.awaitTorrentWrite({ true }) { error("Transient disconnect is not terminal") }
+            state.awaitTorrentWrite({ true }, onFailure = { error("Transient disconnect is not terminal") })
         }
         assertFalse(handoff.isCompleted)
         state.value = ready
         assertSame(ready, handoff.await())
+    }
+
+    @Test(timeout = 5_000)
+    fun externalTorrentRetriesOnlyNonDispatchAndOnlyAfterANewSnapshot() = runBlocking {
+        val head = Any()
+        val next = Any()
+        val queue = ExternalTorrentQueue<Any>({}, {}, {}, { false })
+        queue.enqueue(head)
+        queue.enqueue(next)
+        val state = MutableStateFlow(ready.copy(snapshotGeneration = 1))
+        var attempts = 0
+        val submission = async(start = CoroutineStart.UNDISPATCHED) {
+            val result = TorrentImport.createAfterSnapshot(
+                beforeCreate = { afterSnapshot ->
+                    state.awaitTorrentWrite(
+                        isCurrent = { queue.pending.firstOrNull() === head },
+                        onFailure = { throw it },
+                        afterSnapshot = afterSnapshot,
+                    )?.snapshotGeneration
+                },
+                create = {
+                    TorrentImport.createOnce {
+                        attempts++
+                        throw HostException(
+                            HostErrorCode.Unavailable,
+                            reason = if (attempts == 1) "rpcRequestNotSubmitted" else "rpcReplyLost",
+                        )
+                    }
+                },
+            )
+            queue.complete(head)
+            result
+        }
+        assertSame(head, queue.pending.first())
+        assertEquals(1, attempts)
+        state.value = state.value.copy(configRevision = 1)
+        yield()
+        assertSame(head, queue.pending.first())
+        assertEquals(1, attempts)
+
+        // Graceful capability refresh is fast enough to publish Live -> Live.
+        state.value = state.value.copy(snapshotGeneration = 2)
+        assertEquals(false, submission.await())
+        assertEquals(2, attempts)
+        assertEquals(listOf(next), queue.pending.toList())
     }
 
     @Test fun partialTaskTableDoesNotSuppressGuide() {

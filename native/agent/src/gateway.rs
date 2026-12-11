@@ -2757,8 +2757,15 @@ async fn run_socket(
                     let succeeded = matches!(&response, RpcResponse::Success(_));
                     if send_json(&out, &response).await.is_err() { break; }
                     if succeeded {
-                        service.local.shell.ui_snapshot_ready();
-                        ui_snapshot_ready = true;
+                        // Hold the watch read while consuming transient launches. A stale
+                        // bootstrap must leave them for the next UI session.
+                        let current = torrent_import.borrow();
+                        if *current == advertised_torrent_import {
+                            service.local.shell.ui_snapshot_ready();
+                            ui_snapshot_ready = true;
+                        } else {
+                            refreshing_capabilities = true;
+                        }
                     }
                     continue;
                 }
@@ -5388,12 +5395,50 @@ mod tests {
         };
         use crate::daemon_client::{DaemonClient, DaemonClientConfig, DaemonClientEvent};
         use fluxdown_protocol::{
-            APP_VERSION, CLOSE_REASON_CAPABILITIES_CHANGED, PROTOCOL_VERSION, RpcErrorData,
-            RpcErrorObject, method,
+            APP_VERSION, AgentEvent, CLOSE_REASON_CAPABILITIES_CHANGED, EventFrame,
+            PROTOCOL_VERSION, RpcErrorData, RpcErrorObject, ServiceEvent, ServiceHello, method,
         };
         use serde_json::json;
         use tokio_tungstenite::tungstenite::Message;
         use tokio_util::sync::CancellationToken;
+
+        async fn selection_ui_hello(socket: &mut TestSocket) -> ServiceHello {
+            let RpcResponse::Success(hello) = socket_request(
+                socket,
+                1,
+                method::SYSTEM_HELLO,
+                json!({
+                    "clientName": "task-window-test", "clientVersion": APP_VERSION,
+                    "minProtocolVersion": PROTOCOL_VERSION, "maxProtocolVersion": PROTOCOL_VERSION,
+                    "requestedRole": "agent", "capabilities": [method::CAPABILITY_CLIENT_SELECTIONS]
+                }),
+            )
+            .await
+            else {
+                panic!("selection UI hello failed");
+            };
+            serde_json::from_value(hello.result).expect("selection UI hello")
+        }
+
+        async fn answer_ui_subscriptions(
+            daemon: &mut crate::capture::tests::TestSocket,
+            mut done: tokio::sync::oneshot::Receiver<()>,
+        ) {
+            loop {
+                tokio::select! {
+                    released = &mut done => {
+                        released.expect("release daemon");
+                        return;
+                    }
+                    request = daemon_request(daemon) => {
+                        assert!(matches!(request.method.as_str(),
+                            method::DAEMON_SELECTION_SUBSCRIBE | method::DAEMON_SELECTION_UNSUBSCRIBE
+                        ));
+                        daemon_response(daemon, RpcResponse::success(request.id, json!({}))).await;
+                    }
+                }
+            }
+        }
 
         const TOKEN: &str = "gateway-test-torrent-capability";
         const LEGACY_VERSION: &str = "0.0.0";
@@ -5436,14 +5481,14 @@ mod tests {
                 let mut old = accept().await;
                 send_test_daemon_hello(&mut old, LEGACY_VERSION, Vec::new()).await;
                 send_test_daemon_snapshot(&mut old).await;
-                legacy_done.await.expect("release older daemon");
+                answer_ui_subscriptions(&mut old, legacy_done).await;
                 drop(old);
 
                 let mut current = accept().await;
                 send_test_daemon_hello(&mut current, APP_VERSION, vec![capability.to_owned()])
                     .await;
                 send_test_daemon_snapshot(&mut current).await;
-                current_done.await.expect("release current daemon");
+                answer_ui_subscriptions(&mut current, current_done).await;
             });
             let cancel = CancellationToken::new();
             let supervisor = Arc::new(crate::supervisor::DaemonSupervisor::new(None));
@@ -5463,6 +5508,7 @@ mod tests {
                 false,
                 GatewayTestExtras {
                     daemon: Some(daemon),
+                    tray_receipts: true,
                     ..Default::default()
                 },
             )
@@ -5479,6 +5525,7 @@ mod tests {
                             "minProtocolVersion": PROTOCOL_VERSION,
                             "maxProtocolVersion": PROTOCOL_VERSION,
                             "requestedRole": "agent",
+                            "capabilities": [method::CAPABILITY_CLIENT_SELECTIONS],
                         })),
                     ),
                     harness.cancel.clone(),
@@ -5505,6 +5552,12 @@ mod tests {
                     .iter()
                     .any(|item| item == capability)
             );
+            let mut stale_ui = connect_rpc(gateway_address, "test-official-bearer")
+                .await
+                .expect("UI waiting for its first snapshot");
+            let hello = selection_ui_hello(&mut stale_ui).await;
+            assert!(!hello.capabilities.iter().any(|item| item == capability));
+            harness.service.local.shell.launch_for_task_windows("pending-window");
 
             let mut busy = connect_rpc(gateway_address, "test-official-bearer")
                 .await
@@ -5556,6 +5609,14 @@ mod tests {
                 data.reason,
                 Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted)
             );
+            assert!(matches!(
+                socket_request(&mut stale_ui, 2, method::SYSTEM_SNAPSHOT, json!({})).await,
+                RpcResponse::Success(_)
+            ));
+            let Some(Ok(Message::Close(Some(close)))) = stale_ui.next().await else {
+                panic!("stale UI should close without consuming the window launch");
+            };
+            assert_eq!(close.reason.as_str(), CLOSE_REASON_CAPABILITIES_CHANGED);
             drop(lock);
             assert!(matches!(
                 socket_response(&mut busy, 2).await,
@@ -5566,6 +5627,12 @@ mod tests {
             };
             assert_eq!(close.reason.as_str(), CLOSE_REASON_CAPABILITIES_CHANGED);
             assert!(matches!(
+                local
+                    .call(RpcRequest::new(RequestId::Integer(2), method::SYSTEM_SNAPSHOT, None))
+                    .await,
+                RpcResponse::Success(_)
+            ));
+            assert!(matches!(
                 local.next_event().await,
                 Err(super::LocalEventError::CapabilitiesChanged)
             ));
@@ -5573,12 +5640,25 @@ mod tests {
             let mut current = connect_rpc(gateway_address, "test-official-bearer")
                 .await
                 .expect("new daemon session");
+            let hello = selection_ui_hello(&mut current).await;
+            assert!(hello.capabilities.iter().any(|item| item == capability));
+            let RpcResponse::Success(snapshot) =
+                socket_request(&mut current, 2, method::SYSTEM_SNAPSHOT, json!({})).await
+            else {
+                panic!("reconnected UI snapshot failed");
+            };
+            let Some(Ok(Message::Text(event))) = current.next().await else {
+                panic!("reconnected UI should get the queued window launch");
+            };
+            let event: serde_json::Value = serde_json::from_str(&event).expect("event JSON");
+            let frame: EventFrame = serde_json::from_value(event["params"].clone()).expect("event");
             assert!(
-                rpc_hello(&mut current, 1)
-                    .await
-                    .iter()
-                    .any(|item| item == capability)
+                frame.sequence > snapshot.result["sequence"].as_u64().expect("snapshot sequence")
             );
+            assert!(matches!(
+                frame.event,
+                ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if ids == ["pending-window"]
+            ));
             let local = connect_local().await.expect("embedded hello");
             assert!(
                 local

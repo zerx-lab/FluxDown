@@ -120,12 +120,15 @@ impl LocalConnection {
         }
         match response.await {
             Ok(response) => {
-                if initial_snapshot
-                    && matches!(&response, RpcResponse::Success(_))
-                    && !self.snapshot_ready.swap(true, Ordering::AcqRel)
-                {
-                    // 事件订阅早于快照请求，重放晚于快照生成；与 WebSocket 路径相同。
-                    self.service.local.shell.ui_snapshot_ready();
+                if initial_snapshot && matches!(&response, RpcResponse::Success(_)) {
+                    let torrent_import = self.service.daemon.torrent_import_support();
+                    let current = torrent_import.borrow();
+                    if *current == self.advertised_torrent_import
+                        && !self.snapshot_ready.swap(true, Ordering::AcqRel)
+                    {
+                        // 同 WebSocket：订阅早于快照，且过期会话不得消费等待重放的意图。
+                        self.service.local.shell.ui_snapshot_ready();
+                    }
                 }
                 with_id(response, caller_id)
             }

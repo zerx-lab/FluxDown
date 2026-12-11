@@ -558,7 +558,7 @@ impl DownloadManager {
         let from = PathBuf::from(&task.save_dir);
         let existing = tokio::task::spawn_blocking(move || {
             if let Some(paths) = flat_paths {
-                names.extend(paths.moved_names(&from.join(&names[0])));
+                names.extend(paths.moved_names());
             }
             let mut seen = std::collections::HashSet::new();
             names.retain(|name| is_safe_file_name(name) && seen.insert(name.clone()));

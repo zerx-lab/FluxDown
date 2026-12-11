@@ -96,6 +96,7 @@ internal suspend fun Flow<HostState>.awaitHostOutcome(): HostState =
 internal suspend fun StateFlow<HostState>.awaitTorrentWrite(
     isCurrent: () -> Boolean,
     onFailure: (HostException) -> Unit,
+    afterSnapshot: Long? = null,
 ): HostState? {
     while (isCurrent()) {
         val latest = value
@@ -104,8 +105,11 @@ internal suspend fun StateFlow<HostState>.awaitTorrentWrite(
             onFailure(connection.error)
             return null
         }
-        if (!latest.isReadOnly) return latest
-        awaitHostOutcome()
+        if (!latest.isReadOnly && latest.snapshotGeneration != afterSnapshot) return latest
+        first {
+            !isCurrent() || it.connection is Connection.Failed ||
+                (!it.isReadOnly && it.snapshotGeneration != afterSnapshot)
+        }
     }
     return null
 }
@@ -378,8 +382,8 @@ internal class ExternalTorrentQueue<T : Any>(
         return true
     }
 
-    fun cancelWaiting(head: T, state: HostState) {
-        if (!state.isReadOnly || state.connection is Connection.Failed) return
+    fun cancelWaiting(head: T, state: HostState, waitingForReconnect: Boolean = false) {
+        if (state.connection is Connection.Failed || (!waitingForReconnect && !state.isReadOnly)) return
         if (!removeHead(head)) return
         cancelClose()
         closeIfIdle()
@@ -470,19 +474,21 @@ private fun ExternalTorrentGuideSheet(
     guide: ExternalTorrentGuide?,
     state: HostState,
     host: HostRef,
+    waitingForReconnect: Boolean,
     onSkip: () -> Unit,
     onCancel: () -> Unit,
 ) {
     val resolved = guide?.resolved != false
+    val waitingForHost = waitingForReconnect || state.isReadOnly
     FluxSheet(
-        visible = !resolved || state.isReadOnly,
+        visible = !resolved || waitingForHost,
         onDismissRequest = if (resolved) onCancel else onSkip,
         dismissible = guide?.saving != true,
         title = str(if (resolved) R.string.mobileTorrentImportPending else R.string.defaultSaveDir),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (resolved) {
-                if (state.isReadOnly) {
+                if (waitingForHost) {
                     FluxBanner(str(R.string.mobileTorrentImportWaitingForHost), kind = FluxBannerKind.Warn)
                     FluxButton(str(R.string.cancel), onClick = onCancel, enabled = guide?.saving != true)
                 }
@@ -534,6 +540,7 @@ private fun ExternalDownloadStage(
     val appDir = remember(context) { defaultLocalSaveDir(context).path }
     var guide by remember(head) { mutableStateOf<ExternalTorrentGuide?>(null) }
     var creating by remember(head) { mutableStateOf(false) }
+    var waitingForReconnect by remember(head) { mutableStateOf(false) }
     CompositionLocalProvider(
         LocalFluxOverlays provides overlays,
         LocalTaskActions provides actions,
@@ -547,6 +554,7 @@ private fun ExternalDownloadStage(
                     guide = activeGuide,
                     state = state.value,
                     host = host.value,
+                    waitingForReconnect = waitingForReconnect,
                     onSkip = {
                         if (activeGuide != null && guide === activeGuide) {
                             activeGuide.dismiss(container.store.state.value, container.host.value)
@@ -554,7 +562,7 @@ private fun ExternalDownloadStage(
                     },
                     onCancel = {
                         if (!creating && guide === activeGuide && activeGuide?.saving != true) {
-                            torrents.cancelWaiting(head, container.store.state.value)
+                            torrents.cancelWaiting(head, container.store.state.value, waitingForReconnect)
                         }
                     },
                 )
@@ -594,9 +602,10 @@ private fun ExternalDownloadStage(
                 overlays.toast(context.hostErrorText(error, container.host.value), FluxToastKind.Error)
             }
         }
-        suspend fun awaitWritable(): HostState? = container.store.state.awaitTorrentWrite(
+        suspend fun awaitWritable(afterSnapshot: Long? = null): HostState? = container.store.state.awaitTorrentWrite(
             isCurrent = { torrents.pending.firstOrNull() === head },
             onFailure = ::fail,
+            afterSnapshot = afterSnapshot,
         )
         val ready = awaitWritable() ?: return@LaunchedEffect
         suspend fun submit(saveDir: String) {
@@ -611,12 +620,15 @@ private fun ExternalDownloadStage(
                 saveDir = saveDir,
                 queueId = "",
                 startPaused = false,
-                beforeCreate = {
-                    if (awaitWritable() == null) false
-                    else {
-                        creating = true
-                        true
+                beforeCreate = { afterSnapshot ->
+                    if (afterSnapshot != null) {
+                        creating = false
+                        waitingForReconnect = true
                     }
+                    awaitWritable(afterSnapshot)?.also {
+                        waitingForReconnect = false
+                        creating = true
+                    }?.snapshotGeneration
                 },
             ).let { if (it > 0) onSubmitted() }
             torrents.complete(head)

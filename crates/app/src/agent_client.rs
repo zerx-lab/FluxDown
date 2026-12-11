@@ -1207,12 +1207,11 @@ async fn run_connected(
         &mut preference_writes,
     )
     .await?;
+    let mut end = Err(());
     loop {
         tokio::select! {
             admission = submissions.gate.admit(), if !submissions.unsent.is_empty() => {
-                let admission = admission.map_err(|error| {
-                    log::error!("submission transport admission failed: {:?}", error.code);
-                })?;
+                let Ok(admission) = admission else { break; };
                 let Some(command) = submissions.unsent.pop_front() else { continue; };
                 if command.ack.is_closed() {
                     // 调用方已取消（future 被丢弃）：未发出的提交不再发送，释放准入。
@@ -1232,7 +1231,10 @@ async fn run_connected(
                 }
             }
             command = commands.recv() => {
-                let Some(command) = command else { return Ok(SessionEnd::ClientDropped); };
+                let Some(command) = command else {
+                    end = Ok(SessionEnd::ClientDropped);
+                    break;
+                };
                 if command.is_submission() {
                     submissions.unsent.push_back(command);
                     continue;
@@ -1253,13 +1255,8 @@ async fn run_connected(
                     Some(Ok(Message::Close(Some(frame))))
                         if frame.reason.as_str() == CLOSE_REASON_SERVICE_QUIT =>
                     {
-                        for (_, command) in pending.drain() {
-                            let error = interrupted_command(&command);
-                            if command.ack.send(Err(error)).is_err() {
-                                log::trace!("agent request receiver released before service shutdown");
-                            }
-                        }
-                        return Ok(SessionEnd::ServiceQuit);
+                        end = Ok(SessionEnd::ServiceQuit);
+                        break;
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
                     _ => break,
@@ -1279,7 +1276,7 @@ async fn run_connected(
                     }
                     preference_writes.overlay_frame(&mut frame);
                     let reload = reload_totals(&frame.event);
-                    let accepted = forward_event(frame, &mut cursor, events).await?;
+                    let Ok(accepted) = forward_event(frame, &mut cursor, events).await else { break; };
                     if accepted
                         && let Some((tasks, queue)) = reload
                     {
@@ -1292,7 +1289,7 @@ async fn run_connected(
                     }
                     continue;
                 }
-                let response = serde_json::from_str::<RpcResponse>(&text).map_err(|_| ())?;
+                let Ok(response) = serde_json::from_str::<RpcResponse>(&text) else { break; };
                 match response {
                     RpcResponse::Success(success) => {
                         if let RequestId::Integer(id) = success.id {
@@ -1346,7 +1343,7 @@ async fn run_connected(
             log::trace!("agent request response receiver already released");
         }
     }
-    Err(())
+    end
 }
 
 async fn send_command(

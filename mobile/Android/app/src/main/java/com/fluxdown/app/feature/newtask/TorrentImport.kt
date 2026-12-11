@@ -34,7 +34,7 @@ object TorrentImport {
         queueId: String,
         startPaused: Boolean,
         session: HostSession = container.session,
-        beforeCreate: (suspend () -> Boolean)? = null,
+        beforeCreate: (suspend (afterSnapshot: Long?) -> Long?)? = null,
     ): Int {
         if (uris.isEmpty()) return 0
         if (beforeCreate == null && container.store.state.value.isReadOnly) {
@@ -63,17 +63,20 @@ object TorrentImport {
                 continue
             }
             val params = TorrentFile.createParams(data, dir, queueId, startPaused)
-            if (beforeCreate != null && !beforeCreate()) break
-            // On Main, check after both suspension points and before entering the native session.
-            if (container.session !== session) {
-                overlays.toast(context.str(R.string.mobileDownloadDraftHostChanged), FluxToastKind.Warn)
-                break
+            val attempt: suspend () -> Boolean? = attempt@{
+                // The host can switch while reading the file or waiting for a reconnect.
+                if (container.session !== session) {
+                    overlays.toast(context.str(R.string.mobileDownloadDraftHostChanged), FluxToastKind.Warn)
+                    return@attempt null
+                }
+                createOnce { session.callUnit(HostMethod.daemonTaskCreate, params) }
             }
             try {
-                if (createOnce { session.callUnit(HostMethod.daemonTaskCreate, params) }) {
-                    created++
-                } else {
-                    unconfirmed = true
+                val confirmed = if (beforeCreate == null) attempt() else createAfterSnapshot(beforeCreate, attempt)
+                when (confirmed) {
+                    true -> created++
+                    false -> unconfirmed = true
+                    null -> break
                 }
             } catch (e: HostException) {
                 overlays.toast(
@@ -93,6 +96,23 @@ object TorrentImport {
             overlays.toast(text, FluxToastKind.Success)
         }
         return created
+    }
+
+    /** A definite rejection keeps the external queue head until a newer host snapshot arrives. */
+    internal suspend fun createAfterSnapshot(
+        beforeCreate: suspend (afterSnapshot: Long?) -> Long?,
+        create: suspend () -> Boolean?,
+    ): Boolean? {
+        var afterSnapshot: Long? = null
+        while (true) {
+            val generation = beforeCreate(afterSnapshot) ?: return null
+            try {
+                return create()
+            } catch (error: HostException) {
+                if (error.reason != "rpcRequestNotSubmitted") throw error
+                afterSnapshot = generation
+            }
+        }
     }
 
     /** A lost reply is not a rejection. Never repeat this non-idempotent create. */

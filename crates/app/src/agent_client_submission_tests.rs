@@ -251,6 +251,144 @@ async fn reject(peer: &mut Peer, request: &Value) {
 }
 
 #[test]
+fn definite_non_dispatch_does_not_suspend_downloads_after_reconnect() {
+    use fluxdown_protocol::{
+        ApplicationErrorCode, ErrorReason, RpcErrorData, RpcErrorObject, RpcResponse,
+    };
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (client, mut commands) = test_client(&runtime);
+            let port = AgentDownloadsPort::new(client.clone());
+            let (events, _event_rx) = mpsc::channel(8);
+            let mut transport = SubmissionTransport::new(client.submissions.clone());
+            client.submissions.set_ready(true);
+
+            let (socket, mut peer) = connected_pair().await;
+            let first = tokio::spawn(port.execute(create_command("not-submitted")));
+            let rejection = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(ErrorReason::RpcRequestNotSubmitted);
+            let (_, session) = tokio::join!(
+                async {
+                    let first = request(&mut peer, method::DAEMON_TASK_CREATE).await;
+                    let response = RpcResponse::failure(
+                        serde_json::from_value(first["id"].clone()).expect("request ID"),
+                        RpcErrorObject::application("not dispatched", rejection.clone()),
+                    );
+                    peer.send(Message::Text(
+                        serde_json::to_string(&response)
+                            .expect("rejection JSON")
+                            .into(),
+                    ))
+                    .await
+                    .expect("rejection reply");
+                    peer.close(None).await.expect("refresh close");
+                },
+                run_connected(
+                    socket,
+                    &mut commands,
+                    &events,
+                    Bootstrap::at("old", 0),
+                    PreferenceWrites::new(0),
+                    &mut transport,
+                ),
+            );
+            assert!(session.is_err(), "peer closed for refresh");
+            assert!(matches!(first.await.expect("first create"), Err(error) if error == rejection));
+            assert!(client.submissions.interruption.borrow().is_none());
+
+            let (socket, mut peer) = connected_pair().await;
+            let next = tokio::spawn(port.execute(create_command("next")));
+            let (_, _) = tokio::join!(
+                async {
+                    let sent = request(&mut peer, method::DAEMON_TASK_CREATE).await;
+                    assert_eq!(
+                        sent["params"]["request"]["url"],
+                        "https://example.test/next"
+                    );
+                    reply(&mut peer, &sent, json!({"taskId": "next"})).await;
+                    let result = next.await.expect("next create").expect("create succeeded");
+                    assert_eq!(result.created_task_ids(), ["next"]);
+                    peer.close(None).await.expect("close reconnected socket");
+                },
+                run_connected(
+                    socket,
+                    &mut commands,
+                    &events,
+                    Bootstrap::at("new", 0),
+                    PreferenceWrites::new(0),
+                    &mut transport,
+                ),
+            );
+        })
+        .await
+        .expect("a fresh create should run without ResumeAll");
+    });
+}
+
+#[test]
+fn torrent_import_resync_reports_lost_reply_for_event_gaps_and_bad_responses() {
+    use fluxdown_protocol::{AgentEvent, ErrorReason, EventFrame, ServiceEvent};
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let gap = EventFrame {
+                epoch: "test".to_owned(),
+                sequence: 3,
+                previous: None,
+                event: ServiceEvent::Agent(AgentEvent::DaemonConnectionChanged(true)),
+            };
+            let gap = json!({
+                "jsonrpc": "2.0", "method": method::SERVICE_EVENT, "params": gap,
+            })
+            .to_string();
+            for invalid in [gap, r#"{"jsonrpc":"2.0","id":10}"#.to_owned()] {
+                let (client, mut commands) = test_client(&runtime);
+                let port = AgentDownloadsPort::new(client.clone());
+                let (events, _event_rx) = mpsc::channel(8);
+                let mut transport = SubmissionTransport::new(client.submissions.clone());
+                client.submissions.set_ready(true);
+                let (socket, mut peer) = connected_pair().await;
+                let import = tokio::spawn(port.execute(DownloadsCommand::CreateFromTorrent {
+                    task_id: "completed-torrent".to_owned(),
+                }));
+                let (_, session) = tokio::join!(
+                    async {
+                        let sent =
+                            request(&mut peer, method::DAEMON_TASK_CREATE_FROM_TORRENT).await;
+                        assert_eq!(sent["params"]["taskId"], "completed-torrent");
+                        peer.send(Message::Text(invalid.into()))
+                            .await
+                            .expect("resync frame");
+                    },
+                    run_connected(
+                        socket,
+                        &mut commands,
+                        &events,
+                        Bootstrap {
+                            create_from_torrent: true,
+                            ..Bootstrap::at("test", 0)
+                        },
+                        PreferenceWrites::new(0),
+                        &mut transport,
+                    ),
+                );
+                assert!(session.is_err(), "bad frame must resync");
+                let Err(error) = import.await.expect("import response") else {
+                    panic!("torrent import did not receive a success reply");
+                };
+                assert_eq!(error.reason, Some(ErrorReason::RpcReplyLost));
+                assert!(!error.retryable);
+            }
+        })
+        .await
+        .expect("both resyncs settle pending requests");
+    });
+}
+
+#[test]
 fn queued_unsent_create_survives_disconnect_and_pause_overtakes_it() {
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
     runtime.block_on(async {

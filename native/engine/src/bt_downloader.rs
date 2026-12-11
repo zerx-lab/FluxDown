@@ -4013,6 +4013,10 @@ fn path_has_expected_file_len(path: &Path, expected_len: u64) -> bool {
 pub(crate) struct FlatCompletionPaths {
     info_hash: String,
     names: HashMap<PathBuf, String>,
+    // Planned names reserve destinations and support verified completion retries.
+    // Only successful publications establish ownership for Move storage.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    published: HashSet<String>,
 }
 
 impl FlatCompletionPaths {
@@ -4023,15 +4027,23 @@ impl FlatCompletionPaths {
             .and_then(|text| serde_json::from_str(&text).ok()))
     }
 
-    pub(crate) fn moved_names(self, stage_dir: &Path) -> impl Iterator<Item = String> + '_ {
-        self.names.into_iter().filter_map(move |(relative, name)| {
-            let mut components = relative.components();
-            (matches!(components.next(), Some(std::path::Component::Normal(_)))
-                && components.next().is_none()
-                && crate::naming::is_safe_filename_component(&name)
-                && !stage_dir.join(relative).exists())
-            .then_some(name)
-        })
+    async fn save(&self, db: &Db, key: &str) -> Result<(), DownloadError> {
+        let json = serde_json::to_string(self).map_err(|error| {
+            DownloadError::Other(format!("record flat completion paths: {error}"))
+        })?;
+        db.set_config(key, &json).await?;
+        Ok(())
+    }
+
+    fn record_published(&mut self, dst: &Path) -> bool {
+        let name = dst.file_name().expect("flat completion basename");
+        self.published.insert(name.to_string_lossy().into_owned())
+    }
+
+    pub(crate) fn moved_names(self) -> impl Iterator<Item = String> {
+        self.published
+            .into_iter()
+            .filter(|name| crate::naming::is_safe_filename_component(name))
     }
 
     fn retry_paths(
@@ -7032,14 +7044,16 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                         }
                         set
                     };
-                    let flat_paths = if retrying_completion {
+                    let previous_flat = if retrying_completion {
                         FlatCompletionPaths::load(&db, &task_id)
                             .await?
                             .filter(|paths| paths.info_hash == info_hash)
-                            .map(|paths| paths.retry_paths(&selected_files, &stage_dir, &claimed))
                     } else {
                         None
                     };
+                    let flat_paths = previous_flat
+                        .as_ref()
+                        .map(|paths| paths.retry_paths(&selected_files, &stage_dir, &claimed));
                     let layout = compute_completion_layout(CompletionLayoutInput {
                         save_dir: &save_path,
                         stage_dir: &stage_dir,
@@ -7059,31 +7073,36 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             if reuse_top.as_deref() != Some(layout.top_level_name.as_str()) {
                                 db.set_config(&sentinel_key, &layout.top_level_name).await?;
                             }
-                            if !layout.task_owned_container && layout.moves.len() > 1 {
-                                // Record exact destinations before any file escapes staging. The
-                                // parts sidecar is an optional seeding aid, not the retry journal.
-                                let names = selected_files
-                                    .iter()
-                                    .zip(&layout.moves)
-                                    .map(|(file, item)| {
-                                        let name =
-                                            item.dst.file_name().expect("completion basename");
-                                        (
-                                            file.relative_path.clone(),
-                                            name.to_string_lossy().into_owned(),
-                                        )
-                                    })
-                                    .collect();
-                                let paths = FlatCompletionPaths { info_hash, names };
-                                let json = serde_json::to_string(&paths).map_err(|error| {
-                                    DownloadError::Other(format!(
-                                        "record flat completion paths: {error}"
-                                    ))
-                                })?;
-                                db.set_config(&flat_key, &json).await?;
-                            } else if flat_paths.is_some() {
-                                db.delete_config(&flat_key).await?;
-                            }
+                            let flat_journal =
+                                if !layout.task_owned_container && layout.moves.len() > 1 {
+                                    // Record exact destinations before any file escapes staging. The
+                                    // parts sidecar is an optional seeding aid, not the retry journal.
+                                    let names = selected_files
+                                        .iter()
+                                        .zip(&layout.moves)
+                                        .map(|(file, item)| {
+                                            let name =
+                                                item.dst.file_name().expect("completion basename");
+                                            (
+                                                file.relative_path.clone(),
+                                                name.to_string_lossy().into_owned(),
+                                            )
+                                        })
+                                        .collect();
+                                    let paths = FlatCompletionPaths {
+                                        info_hash,
+                                        names,
+                                        published: previous_flat
+                                            .map_or_else(HashSet::new, |paths| paths.published),
+                                    };
+                                    paths.save(&db, &flat_key).await?;
+                                    Some(paths)
+                                } else {
+                                    if previous_flat.is_some() {
+                                        db.delete_config(&flat_key).await?;
+                                    }
+                                    None
+                                };
                             // overwrite 模式:锁内快照「规划时点已作为普通文件存在
                             // 且被保留原名」的 dst(含容器顶层名)。移动阶段只删除
                             // 这份快照里的路径——规划后才出现的并发产物不在其列,
@@ -7104,7 +7123,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             } else {
                                 HashSet::new()
                             };
-                            Some((layout, retrying_completion, overwrite_dsts))
+                            Some((layout, retrying_completion, overwrite_dsts, flat_journal))
                         }
                     }
                 };
@@ -7123,7 +7142,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                 Some("empty file selection".to_owned()),
                             )
                         }
-                        Some((layout, retrying_completion, overwrite_dsts)) => {
+                        Some((layout, retrying_completion, overwrite_dsts, mut flat_journal)) => {
                             let move_count = layout.moves.len();
                             // 前置预检目标父目录：在跑分钟级的全量 SHA1 校验之前先验证
                             // 目标路径合法且可创建，非法路径/只读卷/权限不足等硬错 0 秒失败（#1349）。
@@ -7435,6 +7454,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             let move_result = tokio::task::spawn_blocking(move || {
                             let mut succeeded = 0usize;
                             let mut first_error: Option<String> = None;
+                            let mut journal_changed = false;
                             // overwrite 模式:先删规划时点快照到的旧最终文件(仍是
                             // 普通文件才删;已变目录/消失则跳过),给 move 的
                             // create_new 原子占名让路。删除失败不中止——对应 move
@@ -7475,6 +7495,9 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                             item.dst.display(),
                                         );
                                         succeeded += 1;
+                                        if let Some(paths) = &mut flat_journal {
+                                            journal_changed |= paths.record_published(&item.dst);
+                                        }
                                     }
                                     Ok(CompletionMoveOutcome::PriorSuccess) => {
                                         log_info!(
@@ -7510,13 +7533,14 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     }
                                 }
                             }
-                            (succeeded, first_error)
+                            let updated_journal = if journal_changed { flat_journal } else { None };
+                            (succeeded, first_error, updated_journal)
                         })
                         .await;
                             // spawn_blocking 内部 panic → JoinError。保守按全部失败处理
                             // (succeeded=0 → all_ok=false → 走 STATUS_ERROR 分支),
                             // 决不会把未落盘任务标成已完成。
-                            let (succeeded, first_error) = match move_result {
+                            let (succeeded, first_error, updated_flat_journal) = match move_result {
                                 Ok(res) => res,
                                 Err(join_err) => {
                                     log_info!(
@@ -7527,9 +7551,13 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     (
                                         0,
                                         Some(format!("completion move task panicked: {join_err}")),
+                                        None,
                                     )
                                 }
                             };
+                            if let Some(paths) = updated_flat_journal {
+                                paths.save(&db, &flat_key).await?;
+                            }
                             let all_ok = move_count > 0 && succeeded == move_count;
                             if all_ok {
                                 log_info!(
@@ -9829,22 +9857,51 @@ mod tests {
         let stage = save.join(".stage");
         std::fs::create_dir_all(&stage).unwrap();
         std::fs::write(save.join("a.bin"), b"other download").unwrap();
-        std::fs::write(save.join("a (3).bin"), b"already moved").unwrap();
+        std::fs::write(stage.join("a.bin"), b"already moved").unwrap();
         std::fs::write(stage.join("b.bin"), b"still staged").unwrap();
-        let selected = completion_files(&["a.bin", "b.bin"]);
-        let paths = super::FlatCompletionPaths {
+        let selected = completion_files_with_len(&[("a.bin", 13), ("b.bin", 12)]);
+        let mut paths = super::FlatCompletionPaths {
             info_hash: "fixture".into(),
             names: [
                 (PathBuf::from("a.bin"), "a (3).bin".to_owned()),
                 (PathBuf::from("b.bin"), "b.bin".to_owned()),
             ]
             .into(),
+            published: HashSet::new(),
         };
         let record = serde_json::to_string(&paths).unwrap();
+        let legacy_paths: super::FlatCompletionPaths = serde_json::from_str(&record).unwrap();
+        assert_eq!(
+            legacy_paths.moved_names().next(),
+            None,
+            "plans alone confer no ownership"
+        );
+
+        let published = save.join("a (3).bin");
+        assert_eq!(
+            super::move_completion_item(&stage.join("a.bin"), &published, 13, false, false, false)
+                .unwrap(),
+            super::CompletionMoveOutcome::Moved
+        );
+        paths.record_published(&published);
+        let blocked = save.join("b.bin");
+        std::fs::write(&blocked, b"blocks overwrite").unwrap();
+        assert!(
+            super::move_completion_item(&stage.join("b.bin"), &blocked, 12, false, false, false,)
+                .is_err()
+        );
+        // The user can rename a staged file after the publish failure. Its
+        // absence must not cause Move storage to pick up the unrelated file.
+        std::fs::rename(stage.join("b.bin"), stage.join("renamed.bin")).unwrap();
+        let record = serde_json::to_string(&paths).unwrap();
+        let paths: super::FlatCompletionPaths = serde_json::from_str(&record).unwrap();
+        assert_eq!(paths.moved_names().collect::<Vec<_>>(), ["a (3).bin"]);
+
+        std::fs::remove_file(blocked).unwrap();
+        std::fs::rename(stage.join("renamed.bin"), stage.join("b.bin")).unwrap();
         let paths: super::FlatCompletionPaths = serde_json::from_str(&record).unwrap();
         let claimed = HashSet::new();
         let reuse_flat = paths.retry_paths(&selected, &stage, &claimed);
-        assert_eq!(paths.moved_names(&stage).collect::<Vec<_>>(), ["a (3).bin"]);
         let layout = super::compute_completion_layout(super::CompletionLayoutInput {
             save_dir: &save,
             stage_dir: &stage,
