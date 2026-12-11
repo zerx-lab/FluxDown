@@ -72,9 +72,6 @@ impl UiLaunches {
 
     /// 记录尚无就绪 UI 接收的单任务意图；下载请求已逐个建成独立 ID。
     pub(super) fn queue_task(&mut self, launch: QueuedLaunch) {
-        if self.pending_tasks.is_empty() {
-            self.task_attempts = 0;
-        }
         if self.pending_tasks.len() == MAX_PENDING_TASKS {
             drop(self.pending_tasks.pop_front());
             self.dropped_tasks = self.dropped_tasks.saturating_add(1);
@@ -107,14 +104,17 @@ impl UiLaunches {
         Some(task_id)
     }
 
-    pub(super) fn take_tasks(&mut self) -> VecDeque<QueuedLaunch> {
+    /// Transfer the retry budget with the batch until delivery is confirmed.
+    pub(super) fn take_tasks(&mut self) -> (VecDeque<QueuedLaunch>, u32) {
         self.report_dropped_tasks();
-        self.task_attempts = 0;
-        std::mem::take(&mut self.pending_tasks)
+        (
+            std::mem::take(&mut self.pending_tasks),
+            std::mem::take(&mut self.task_attempts),
+        )
     }
 
     /// Restore an interrupted replay ahead of any captures that arrived during the write.
-    pub(super) fn restore_tasks(&mut self, mut tasks: VecDeque<QueuedLaunch>) {
+    pub(super) fn restore_tasks(&mut self, mut tasks: VecDeque<QueuedLaunch>, attempts: u32) {
         // An unacknowledged legacy event may have been both buffered by the
         // writer and queued at capture time. Keep the older intent only once.
         if !self.pending_tasks.is_empty() {
@@ -123,10 +123,14 @@ impl UiLaunches {
             self.pending_tasks
                 .retain(|entry| !restored.contains(&entry.launch));
         }
+        let restored = tasks.len();
         tasks.append(&mut self.pending_tasks);
         let overflow = tasks.len().saturating_sub(MAX_PENDING_TASKS);
         drop(tasks.drain(..overflow));
         self.dropped_tasks = self.dropped_tasks.saturating_add(overflow);
+        if overflow < restored {
+            self.task_attempts = self.task_attempts.max(attempts);
+        }
         self.pending_tasks = tasks;
     }
 
@@ -267,7 +271,7 @@ mod tests {
         }
         assert_eq!(spawned, 1);
         assert!(!launches.task_due(start + HOLD * 30));
-        let tasks = launches.take_tasks();
+        let (tasks, _) = launches.take_tasks();
         assert_eq!(tasks.len(), 1000);
         assert_eq!(
             tasks.front().map(|entry| entry.launch.task_id()),
@@ -278,7 +282,7 @@ mod tests {
             Some("task-999")
         );
         assert!(
-            launches.take_tasks().is_empty(),
+            launches.take_tasks().0.is_empty(),
             "reconnect must not replay old IDs"
         );
     }
@@ -296,7 +300,7 @@ mod tests {
             assert!(!launches.task_due(now));
         }
         assert!(!launches.task_due(start + HOLD * 30));
-        assert_eq!(launches.take_tasks().len(), 4);
+        assert_eq!(launches.take_tasks().0.len(), 4);
         launches.queue_task(started("new-cohort"));
         launches.ui_left(start + HOLD * 30);
         assert!(!launches.task_due(start + HOLD * 30));
@@ -314,7 +318,7 @@ mod tests {
         }
         assert_eq!(launches.pending_tasks.len(), MAX_PENDING_TASKS);
         assert_eq!(launches.dropped_tasks, 5);
-        let tasks = launches.take_tasks();
+        let (tasks, _) = launches.take_tasks();
         assert_eq!(
             tasks.front().map(|entry| entry.launch.task_id()),
             Some("task-5")
@@ -323,7 +327,7 @@ mod tests {
         assert_eq!(launches.dropped_tasks, 0);
         launches.queue_task(started("disabled"));
         launches.clear_tasks();
-        assert!(launches.take_tasks().is_empty());
+        assert!(launches.take_tasks().0.is_empty());
         assert!(!launches.task_due(Instant::now()));
     }
 }

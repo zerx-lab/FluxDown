@@ -21,6 +21,25 @@ pub use bt_guard::{
 };
 
 const RSS_TASK_REMOVED: &str = "task_removed";
+const CONFIG_UPSERT: &str = "INSERT INTO config (key, value) VALUES ($1, $2)
+    ON CONFLICT (key) DO UPDATE SET value = excluded.value";
+
+// A cancelled durable write must not return a differently configured SQLite
+// connection to the pool.
+#[cfg(feature = "bt")]
+struct SqliteFullSync {
+    connection: PoolConnection<Any>,
+    restored: bool,
+}
+
+#[cfg(feature = "bt")]
+impl Drop for SqliteFullSync {
+    fn drop(&mut self) {
+        if !self.restored {
+            self.connection.close_on_drop();
+        }
+    }
+}
 
 #[derive(Error, Debug)]
 pub enum DbError {
@@ -4089,14 +4108,53 @@ impl Db {
 
     /// Set a config value (insert or update).
     pub async fn set_config(&self, key: &str, value: &str) -> Result<(), DbError> {
-        sqlx::query(
-            "INSERT INTO config (key, value) VALUES ($1, $2)
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        )
-        .bind(key)
-        .bind(value)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query(CONFIG_UPSERT)
+            .bind(key)
+            .bind(value)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Commit a recovery record before the caller discards filesystem proof.
+    #[cfg(feature = "bt")]
+    pub(crate) async fn set_config_durable(&self, key: &str, value: &str) -> Result<(), DbError> {
+        match self.backend {
+            Backend::Sqlite => {
+                let mut checkout = SqliteFullSync {
+                    connection: self.pool.acquire().await?,
+                    restored: false,
+                };
+                // In WAL mode FULL syncs the WAL at each commit. Apply it
+                // only to this checkout, not the rest of the engine's writes.
+                sqlx::query("PRAGMA synchronous=FULL")
+                    .execute(&mut *checkout.connection)
+                    .await?;
+                let written = sqlx::query(CONFIG_UPSERT)
+                    .bind(key)
+                    .bind(value)
+                    .execute(&mut *checkout.connection)
+                    .await;
+                let restored = sqlx::query("PRAGMA synchronous=NORMAL")
+                    .execute(&mut *checkout.connection)
+                    .await;
+                checkout.restored = restored.is_ok();
+                written?;
+                restored?;
+            }
+            Backend::Postgres => {
+                let mut tx = self.pool.begin().await?;
+                sqlx::query("SET LOCAL synchronous_commit = on")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(CONFIG_UPSERT)
+                    .bind(key)
+                    .bind(value)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+            }
+        }
         Ok(())
     }
 

@@ -245,6 +245,7 @@ pub(crate) struct LegacyTaskReplay {
 pub(crate) struct PendingTaskWindows {
     shell: Arc<ShellState>,
     tasks: VecDeque<QueuedLaunch>,
+    task_attempts: u32,
     overflowed: bool,
 }
 
@@ -301,6 +302,7 @@ impl PendingTaskWindows {
 
     pub(crate) fn discard(&mut self) {
         self.tasks.clear();
+        self.task_attempts = 0;
     }
 
     pub(crate) fn delivered_before(&mut self, sequence: u64) {
@@ -331,7 +333,7 @@ impl Drop for PendingTaskWindows {
             .events
             .inspect(|snapshot| task_windows_enabled(&snapshot.preferences))
         {
-            launches.restore_tasks(std::mem::take(&mut self.tasks));
+            launches.restore_tasks(std::mem::take(&mut self.tasks), self.task_attempts);
         }
         self.shell.changed.notify_one();
     }
@@ -426,6 +428,7 @@ impl ShellState {
         PendingTaskWindows {
             shell: Arc::clone(self),
             tasks: VecDeque::new(),
+            task_attempts: 0,
             overflowed: false,
         }
     }
@@ -495,7 +498,7 @@ impl ShellState {
             launches.clear_tasks();
         }
         let mut pending = self.pending_task_windows();
-        pending.tasks = launches.take_tasks();
+        (pending.tasks, pending.task_attempts) = launches.take_tasks();
         (owner, pending)
     }
 
@@ -1223,6 +1226,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_readiness_keeps_the_same_task_relaunch_budget() {
+        use axum::extract::ws::Message;
+        use prompt_launch::{HOLD, MAX_PROMPT_ATTEMPTS};
+
+        use crate::event_pump::{EventPump, WriterMessage, run_writer};
+
+        let state = ShellState::new(
+            TrayAvailability::Available,
+            Arc::new(DaemonClient::disconnected()),
+            AgentEventHub::new(AgentSnapshot::default()),
+        );
+        let queue = |id: &str| {
+            state.launches().queue_task(QueuedLaunch {
+                sequence: 0,
+                launch: TaskWindowLaunch::Started(id.to_owned()),
+                resume_after: None,
+            });
+        };
+        queue("original");
+        let pump = EventPump::new();
+        let mut now = Instant::now();
+        for _ in 0..MAX_PROMPT_ATTEMPTS {
+            assert_eq!(
+                state.launches().begin_task(now).as_deref(),
+                Some("original")
+            );
+            let (owner, pending) = state.ui_bootstrap_ready();
+            let (out, outbox) = mpsc::channel(1);
+            assert!(
+                out.try_send(WriterMessage::UiReady {
+                    frame: Message::Text("readiness reply".into()),
+                    pending,
+                })
+                .is_ok()
+            );
+            drop(out);
+            let sink = futures_util::sink::unfold((), |(), _: Message| {
+                std::future::ready(Err::<(), ()>(()))
+            });
+            run_writer(sink, outbox, pump.reader()).await;
+            drop(owner);
+            state.launches().finished();
+            now += HOLD;
+        }
+        assert!(
+            state.launches().begin_task(now).is_none(),
+            "repeated failed readiness writes must not relaunch past the budget"
+        );
+        let (owner, mut reply) = state.ui_bootstrap_ready();
+        assert_eq!(
+            reply.iter().map(|entry| entry.launch.task_id()).next(),
+            Some("original"),
+            "a manually reopened desktop still receives the exhausted batch"
+        );
+        reply.discard();
+        drop(reply);
+        drop(owner);
+        queue("next");
+        assert_eq!(state.launches().begin_task(now).as_deref(), Some("next"));
+    }
+
+    #[tokio::test]
     async fn disabling_both_windows_clears_unshown_task_intents() {
         let events = AgentEventHub::new(AgentSnapshot {
             preferences: preferences(&[
@@ -1242,9 +1307,9 @@ mod tests {
             resume_after: None,
         });
         state.refresh().await;
-        assert!(state.launches().take_tasks().is_empty());
+        assert!(state.launches().take_tasks().0.is_empty());
         state.announce_task_window("while-disabled".to_owned(), false);
-        assert!(state.launches().take_tasks().is_empty());
+        assert!(state.launches().take_tasks().0.is_empty());
         let (mut receiver, _) = events.subscribe_and_snapshot();
         state.ui_connected().await;
         let (owner, replay) = state.ui_snapshot_ready();

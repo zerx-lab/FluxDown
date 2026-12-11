@@ -2705,8 +2705,7 @@ async fn run_socket(
             }
             // 写端已退出（写失败或 4009 已发出）：连接结束。
             () = out.closed() => break,
-            // Stop admitting requests. Bound deferred rejections without blocking
-            // already admitted replies from draining.
+            // Stop admitting work, but keep reading the remote heartbeat.
             () = wait_torrent_import_change(&mut torrent_import, advertised_torrent_import), if ready && (!ui_client || ui_snapshot_sent) && !refreshing_capabilities => {
                 refreshing_capabilities = true;
                 if start_capability_drain(&out, &mut launch_owner).await.is_err() { break; }
@@ -2718,7 +2717,7 @@ async fn run_socket(
                     &mut launch_owner, &mut refreshing_capabilities,
                 ).await.is_err() { break; }
             }
-            incoming = incoming_frames.next(), if refresh_rejections.len() < OUTBOX_CAPACITY => {
+            incoming = incoming_frames.next() => {
                 let text = match incoming {
                     Some(Ok(Message::Text(text))) => text,
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
@@ -2748,6 +2747,9 @@ async fn run_socket(
                             if send_json(&out, &response).await.is_err() { break; }
                             continue;
                         }
+                        // Excess work was not admitted. The capability close fails it
+                        // after admitted replies drain, without blocking heartbeat intake.
+                        _ if refresh_rejections.len() >= OUTBOX_CAPACITY => continue,
                         Ok(request) => {
                             let legacy_page = legacy_desktop && request.method == method::SYSTEM_TASK_PAGE;
                             (not_submitted(request.id, fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing), legacy_page)
@@ -6499,9 +6501,11 @@ mod tests {
                 events.recv().await,
                 Some(DaemonClientEvent::Stale)
             ));
+            let max_deferred = i64::try_from(super::OUTBOX_CAPACITY).expect("rejection limit");
+            let first_rejected = id + 4;
             send_drain_request(
                 &mut current,
-                id + 4,
+                first_rejected,
                 method::SYSTEM_PING,
                 Some(json!({"uiReady": true})),
             )
@@ -6510,11 +6514,21 @@ mod tests {
                 read_capture_launch(&mut current).await.task_id(),
                 "window-before-drain"
             );
-            // The patch is still held, and the readiness request preceding the
-            // heartbeat must remain deferred until the admitted reply arrives.
-            for (offset, params) in [(5, None), (6, Some(json!({})))] {
-                send_drain_request(&mut current, id + offset, method::SYSTEM_PING, params).await;
-                let RpcResponse::Success(ping) = socket_response(&mut current, id + offset).await
+            // The patch remains held while the rejection buffer fills and overflows.
+            let first_heartbeat = first_rejected + max_deferred + 3;
+            for rejected_id in first_rejected + 1..first_heartbeat {
+                send_drain_request(
+                    &mut current,
+                    rejected_id,
+                    method::SYSTEM_TASK_PAGE,
+                    Some(json!({"section": "queue"})),
+                )
+                .await;
+            }
+            for (offset, params) in [(0, None), (1, Some(json!({})))] {
+                let heartbeat = first_heartbeat + offset;
+                send_drain_request(&mut current, heartbeat, method::SYSTEM_PING, params).await;
+                let RpcResponse::Success(ping) = socket_response(&mut current, heartbeat).await
                 else {
                     panic!("plain heartbeat must respond before the held patch completes");
                 };
@@ -6530,14 +6544,17 @@ mod tests {
                 socket_response(&mut current, id + 2).await,
                 RpcResponse::Success(_)
             ));
-            let RpcResponse::Failure(rejection) = socket_response(&mut current, id + 4).await
-            else {
-                panic!("UI readiness must not be admitted during drain");
-            };
-            assert_eq!(
-                rejection.error.data.and_then(|data| data.reason),
-                Some(fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing)
-            );
+            for rejected_id in first_rejected..first_rejected + max_deferred {
+                let RpcResponse::Failure(rejection) =
+                    socket_response(&mut current, rejected_id).await
+                else {
+                    panic!("readiness and page requests must not be admitted during drain");
+                };
+                assert_eq!(
+                    rejection.error.data.and_then(|data| data.reason),
+                    Some(fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing)
+                );
+            }
             capability_close(&mut current).await;
             assert!(matches!(
                 local.next_event().await,
