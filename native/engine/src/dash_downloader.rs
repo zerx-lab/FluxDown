@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -978,11 +979,14 @@ async fn probe_track(
             {
                 // Neither the URL nor Content-Length identifies the representation.
                 // Use the probe body as evidence without rewriting the saved track.
+                let received = AtomicI64::new(0);
                 let verification = tokio::select! {
                     biased;
-                    _ = p.cancel_token.cancelled() => return Err(DownloadError::Cancelled),
-                    result = full_track_matches(p, resp, path, video) => result,
+                    _ = p.cancel_token.cancelled() => None,
+                    result = full_track_matches(p, resp, path, video, &received) => Some(result),
                 };
+                report_track_verification(p, video.bytes, &received, false).await;
+                let verification = verification.ok_or(DownloadError::Cancelled)?;
                 const UNVERIFIED: &str =
                     "video source could not be verified: retained direct-pair checkpoints";
                 match verification {
@@ -1012,6 +1016,7 @@ async fn full_track_matches(
     response: reqwest::Response,
     path: &Path,
     video: &DashRawVideo,
+    received: &AtomicI64,
 ) -> std::io::Result<bool> {
     let encoding = crate::downloader::detect_content_encoding(response.headers());
     let mut remaining = video.bytes as u64;
@@ -1019,23 +1024,40 @@ async fn full_track_matches(
         return Ok(false);
     }
     let mut file = BufReader::new(File::open(path).await?);
-    let mut stream = crate::downloader::maybe_decompress_stream(response.bytes_stream(), encoding);
+    let raw = response.bytes_stream().inspect(|result| {
+        if let Ok(chunk) = result {
+            received.fetch_add(chunk.len() as i64, Ordering::Relaxed);
+        }
+    });
+    let mut stream = crate::downloader::maybe_decompress_stream(raw, encoding);
+    let period = std::time::Duration::from_millis(200);
+    let mut samples = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    report_track_verification(p, video.bytes, received, true).await;
     loop {
-        let Some(chunk) = tokio::time::timeout(SEGMENT_IDLE_TIMEOUT, stream.next())
-            .await
+        let read = tokio::time::timeout(SEGMENT_IDLE_TIMEOUT, stream.next());
+        tokio::pin!(read);
+        let chunk = loop {
+            tokio::select! {
+                _ = samples.tick() => report_track_verification(p, video.bytes, received, true).await,
+                result = &mut read => break result,
+            }
+        };
+        let Some(chunk) = chunk
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "DASH video stalled"))?
         else {
             return Ok(remaining == 0 && video.matches_file(path).await?);
         };
         let chunk = chunk?;
         let mut n = chunk.len() as u64;
-        if n > remaining {
-            return Ok(false);
-        }
-        remaining -= n;
+        let too_long = n > remaining;
         while n != 0 {
             n -= p.speed_limiter.consume(n).await;
         }
+        if too_long {
+            return Ok(false);
+        }
+        remaining -= chunk.len() as u64;
 
         let mut remote = chunk.as_ref();
         while !remote.is_empty() {
@@ -1048,6 +1070,33 @@ async fn full_track_matches(
             remote = &remote[n..];
         }
     }
+}
+
+async fn report_track_verification(
+    p: &DownloadParams,
+    retained: i64,
+    received: &AtomicI64,
+    active: bool,
+) {
+    let _ = p
+        .progress_tx
+        .send(ProgressUpdate {
+            task_id: p.task_id.clone(),
+            downloaded_bytes: retained,
+            transfer_bytes: Some(received.load(Ordering::Relaxed)),
+            end_transfer_measurement: !active,
+            status: 1,
+            runtime: Some(TaskRuntime {
+                task_id: p.task_id.clone(),
+                sampled_at_ms: chrono::Utc::now().timestamp_millis(),
+                sample_sequence: crate::transfer_activity::next_sample_sequence(),
+                active_transfers: Some(u32::from(active)),
+                parallelism_limit: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await;
 }
 
 fn track_probe_from_headers(
@@ -1163,7 +1212,7 @@ async fn download_track_best_effort(
                     // Keep the checkpoint but expose the delivery error so the
                     // offline agent can issue a new address for this track.
                     return Err(DownloadError::Other(format!(
-                        "HTTP {status}: retained direct-track checkpoint"
+                        "HTTP status {status}: retained direct-track checkpoint"
                     )));
                 }
                 return Err(DownloadError::Other(format!(
@@ -1544,7 +1593,7 @@ async fn run_track_pair_inner(
             return Err(error);
         }
         let reason = match video_probe.rejected {
-            Some(status) => format!("HTTP {status}"),
+            Some(status) => format!("HTTP status {status}"),
             None => "video track length could not be verified".to_string(),
         };
         return Err(DownloadError::Other(format!(
@@ -4813,6 +4862,8 @@ mod tests {
                 false,
             );
             let audio_url = format!("http://{address}/audio");
+            let (progress_tx, mut progress) = tokio::sync::mpsc::channel(32);
+            p.progress_tx = progress_tx;
             for resume in [false, true] {
                 p.is_resume = resume;
                 let spec = run_spec(&p);
@@ -4820,7 +4871,23 @@ mod tests {
                     .await
                     .unwrap_err();
                 assert!(error.to_string().contains("403"), "{error}");
+                if !resume {
+                    while progress.try_recv().is_ok() {}
+                }
             }
+            let samples: Vec<_> = std::iter::from_fn(|| progress.try_recv().ok())
+                .filter(|sample| sample.transfer_bytes.is_some())
+                .collect();
+            assert!(
+                samples
+                    .iter()
+                    .any(|sample| { sample.runtime.as_ref().unwrap().active_transfers == Some(1) })
+            );
+            let last = samples.last().expect("verification transfer sample");
+            assert_eq!(last.transfer_bytes, Some(9));
+            assert!(last.end_transfer_measurement);
+            assert_eq!(last.runtime.as_ref().unwrap().active_transfers, Some(0));
+            assert!(samples.iter().all(|sample| sample.downloaded_bytes == 9));
             assert_eq!(std::fs::read(dir.join("out.mp4")).unwrap(), b"raw video");
             assert_eq!(
                 db.load_task_by_id(&p.task_id)
@@ -4924,6 +4991,62 @@ mod tests {
                 db.load_segments(&p.task_id).await.unwrap()[0].downloaded_bytes,
                 13
             );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_pair_probe_503_is_retriable_without_discarding_audio() {
+        for rejected in ["/audio", "/video"] {
+            let (address, hits) = serve_response(move |request| {
+                if request_target(request) == rejected {
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec()
+                } else {
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/9\r\nContent-Length: 1\r\nConnection: close\r\n\r\nr"
+                        .to_vec()
+                }
+            })
+            .await;
+            let dir = scratch_dir("retry_pair_probe");
+            let db = dash_db(&dir).await;
+            let p = dash_params(
+                &format!("http://{address}/video"),
+                &dir,
+                &db,
+                crate::intercept::noop(),
+                true,
+            );
+            let video = dir.join("out.mp4");
+            std::fs::write(&video, b"raw video").unwrap();
+            db.record_dash_pair_video_output(&p.task_id, &video, 9, "")
+                .await
+                .unwrap();
+            let audio_name = "out.audio.m4a.fdownloading";
+            let audio = dir.join(audio_name);
+            std::fs::write(&audio, b"audio partial").unwrap();
+            db.record_audio_partial(&p.task_id, audio_name)
+                .await
+                .unwrap();
+            db.insert_segments(&p.task_id, &[(0, 0, 19)]).await.unwrap();
+            db.update_segment_progress(&p.task_id, 0, 13).await.unwrap();
+
+            let error =
+                super::run_track_pair_inner(&p, &run_spec(&p), &format!("http://{address}/audio"))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+            assert!(error.contains("503"), "{error}");
+            assert!(
+                crate::download_manager::is_retriable_error(&error),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(audio).unwrap(), b"audio partial");
+            assert_eq!(
+                db.load_segments(&p.task_id).await.unwrap()[0].downloaded_bytes,
+                13
+            );
+            assert_eq!(hit_targets(&hits).last().unwrap(), rejected);
             std::fs::remove_dir_all(dir).unwrap();
         }
     }

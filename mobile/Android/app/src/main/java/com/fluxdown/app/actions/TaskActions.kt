@@ -309,13 +309,7 @@ class TaskActions(
             FluxDialogSpec(
                 title = s(R.string.mobileChangeUrl),
                 icon = FluxIcons.Link,
-                message = s(
-                    if (task.shareUrl.startsWith("ftp://", ignoreCase = true)) {
-                        R.string.webChangeUrlRestartHint
-                    } else {
-                        R.string.webChangeUrlProgressHint
-                    },
-                ),
+                message = s(changeUrlRecoveryHint(task)),
                 buttons = emptyList(),
                 body = { TextPrompt("", s(R.string.webChangeUrlPlaceholder), mono = true) { url ->
                     if (url != task.shareUrl) {
@@ -731,3 +725,10 @@ fun superSeedingChange(tasks: List<Task>, enabled: Boolean): List<Task> = tasks.
 
 /** 限速输入只收数字，最多 15 位（始终在 [BtTaskLimits.MAX_KIB] 内）。 */
 internal fun limitDigits(text: String): String = text.filter { it in '0'..'9' }.take(15)
+
+internal fun changeUrlRecoveryHint(task: Task): Int =
+    if (task.url.startsWith("ftp://", ignoreCase = true)) {
+        R.string.webChangeUrlRestartHint
+    } else {
+        R.string.webChangeUrlProgressHint
+    }

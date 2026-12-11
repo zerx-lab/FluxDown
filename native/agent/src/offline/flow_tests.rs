@@ -901,12 +901,10 @@ async fn offline_pair_renewal_issues_only_the_outstanding_audio_address() {
         )
         .await;
     let renewed = fixture.state.lock().await.offline_bindings[&id].clone();
-    fixture
-        .daemon
-        .failure_messages
-        .lock()
-        .unwrap()
-        .insert(id.clone(), "HTTP 503".into());
+    fixture.daemon.failure_messages.lock().unwrap().insert(
+        id.clone(),
+        "HTTP status 503 Service Unavailable: retained direct-track checkpoint".into(),
+    );
     assert_eq!(renewed.domain_id, initial.domain_id);
     assert_ne!(renewed.audio_domain_id, initial.audio_domain_id);
     fixture

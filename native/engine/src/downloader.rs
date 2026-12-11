@@ -343,6 +343,8 @@ pub struct ProgressUpdate {
     /// `Some` 时测速与宿主流量统计都以它为准，`downloaded_bytes` 只表示进度：
     /// 先整段缓冲、再按序写盘的协议（HLS）落盘计数只能按段跳变，拿它测速会锯齿。
     pub transfer_bytes: Option<i64>,
+    /// Final sample before switching back to measuring traffic from written bytes.
+    pub end_transfer_measurement: bool,
     /// Speculative replacement progress is visible but must never be persisted.
     pub staged_download: bool,
     pub total_bytes: i64,

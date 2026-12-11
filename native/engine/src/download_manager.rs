@@ -19291,7 +19291,15 @@ impl DownloadManager {
         path: &Path,
         task_id: &str,
     ) -> Result<Option<crate::temp_file_guard::TempFileGuard>, downloader::DownloadError> {
-        let lease = crate::temp_file_guard::TempFileGuard::acquire(path, task_id).await?;
+        let lease = match crate::temp_file_guard::TempFileGuard::acquire(path, task_id).await {
+            Ok(lease) => lease,
+            Err(downloader::DownloadError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         match tokio::fs::symlink_metadata(path).await {
             Ok(metadata) => Ok(metadata.is_file().then_some(lease)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -20532,7 +20540,11 @@ pub async fn progress_reporter(
         // Always send if this update carries a newly resolved file_name.
         let has_new_name = !update.file_name.is_empty();
 
-        if should_send || has_new_name || update.download_baseline.is_some() {
+        if should_send
+            || has_new_name
+            || update.download_baseline.is_some()
+            || update.end_transfer_measurement
+        {
             // Terminal states (completed / error / paused) should report zero
             // speed so the UI doesn't show a stale EMA value. Active seeders keep
             // their upload speed so the list/detail panels remain accurate.
@@ -20592,6 +20604,12 @@ pub async fn progress_reporter(
                     seeding_message: update.seeding_message.clone(),
                     seeding_time_secs: update.seeding_time_secs,
                 });
+                if update.end_transfer_measurement {
+                    sink.emit(EngineEvent::TaskTransferMeasurementEnded {
+                        task_id: update.task_id.clone(),
+                    });
+                    state.last_transfer_bytes = None;
+                }
             }
             if let Some(mut runtime) = state.cached_runtime.clone() {
                 if is_terminal {
@@ -22105,6 +22123,34 @@ mod tests {
         if let Err(error) = std::fs::remove_dir_all(&dir) {
             eprintln!("cleanup {}: {error}", dir.display());
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_dash_probe_schedules_automatic_retry() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let id = "dash-probe";
+        insert_paused_task_in_queue(&db, id, MAIN_QUEUE_ID).await;
+        db.update_task_status(
+            id,
+            4,
+            "HTTP status 503 Service Unavailable: retained direct-track checkpoint",
+        )
+        .await
+        .unwrap();
+        let mut manager = sched_manager(&db, 1);
+        manager.set_max_auto_retries(1);
+        occupy_slot(&mut manager, id, 1, MAIN_QUEUE_ID, false);
+
+        manager
+            .on_task_done(&TaskDone::finished(id.into(), 1))
+            .await;
+
+        assert!(
+            manager
+                .retry_pending_task_ids()
+                .iter()
+                .any(|pending| pending == id)
+        );
     }
 
     #[tokio::test]
@@ -25458,6 +25504,47 @@ mod tests {
         assert_eq!(std::fs::read(unrelated).unwrap(), b"someone else's file");
         assert!(!audio.exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_renewal_succeeds_after_registered_partial_directory_is_removed() {
+        let dir = unique_filetrack_test_dir("offline_missing_directory");
+        std::fs::create_dir_all(&dir).unwrap();
+        let save_dir = dir.to_string_lossy();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let id = "offline-missing-directory";
+        insert_task_at_status(&db, id, &save_dir, "file.bin", 4).await;
+        db.set_task_unattended(id).await.unwrap();
+        db.update_task_status(id, 4, "HTTP 403").await.unwrap();
+        db.record_http_partial(id, "file.bin.fdownloading")
+            .await
+            .unwrap();
+        db.commit_http_single_progress(id, 4).await.unwrap();
+        std::fs::write(download_temp_path(&save_dir, "file.bin"), b"part").unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut manager = sched_manager(&db, 1);
+        let _progress = manager.take_progress_rx().unwrap();
+        occupy_slot(&mut manager, "another-task", 0, MAIN_QUEUE_ID, false);
+
+        let replacement = "https://example.com/reissued.bin";
+        let outcome = manager
+            .renew_offline_delivery(
+                id,
+                1,
+                Some(downloader::OfflineDeliverySource {
+                    url: replacement.into(),
+                    headers: HashMap::new(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, OfflineRenewalOutcome::Renewed);
+        let task = db.load_task_by_id(id).await.unwrap().unwrap();
+        assert_eq!(task.url, replacement);
+        assert_eq!(task.status, 0);
+        assert_eq!(task.downloaded_bytes, 0);
     }
 
     #[tokio::test]
@@ -30721,6 +30808,45 @@ mod tests {
                 ],
             );
         }
+    }
+
+    #[tokio::test]
+    async fn final_verification_sample_flushes_before_returning_to_written_bytes() {
+        let (tx, rx) = mpsc::channel(8);
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let sink = Arc::new(RecordingSink::new());
+        let handle = tokio::spawn(progress_reporter(rx, db, sink.clone()));
+        for (transfer_bytes, end_transfer_measurement) in [(0, false), (9, true)] {
+            tx.send(ProgressUpdate {
+                task_id: "dash".into(),
+                downloaded_bytes: 12,
+                status: 1,
+                transfer_bytes: Some(transfer_bytes),
+                end_transfer_measurement,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        handle.await.unwrap();
+
+        let events = sink.events();
+        let handoff = events
+            .iter()
+            .position(|event| matches!(event, EngineEvent::TaskTransferMeasurementEnded { .. }))
+            .expect("verification must hand accounting back to the audio download");
+        assert!(matches!(
+            &events[..handoff],
+            [
+                ..,
+                EngineEvent::TaskTransferred { bytes: 9, .. },
+                EngineEvent::TaskProgress {
+                    downloaded_bytes: 12,
+                    ..
+                }
+            ]
+        ));
     }
 
     /// 落盘字节按段跳变(HLS 整段缓冲后写盘)时,速度与宿主流量都跟随接收字节:
