@@ -879,7 +879,10 @@ pub(crate) mod tests {
                 .lock()
                 .expect("seen lock")
                 .push((identity.to_string(), stage, value));
-            self.replies.get(&(identity.to_string(), stage)).cloned().unwrap_or(Ok(None))
+            self.replies
+                .get(&(identity.to_string(), stage))
+                .cloned()
+                .unwrap_or(Ok(None))
         }
     }
 
@@ -1416,6 +1419,54 @@ pub(crate) mod tests {
                 .iter()
                 .any(|n| n.contains("ffmpegArgs 需要 ffmpeg 权限"))
         );
+    }
+
+    #[tokio::test]
+    async fn remux_direct_products_reject_streaming_manifests() {
+        let (db, notes) = notes_with_task().await;
+        let task = task();
+        let cancel = CancellationToken::new();
+        let workspace = RemuxWorkspace::new(
+            &db,
+            &task.id,
+            &std::env::temp_dir(),
+            Path::new("a.ts"),
+            None,
+            &cancel,
+        )
+        .await
+        .expect("create remux workspace");
+        let playlist =
+            b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nsegment.ts\n#EXT-X-ENDLIST\n";
+        std::fs::write(workspace.root().join("segment.ts"), b"segment").expect("write segment");
+        for (output, content) in [
+            ("stream.M3U8", playlist.as_slice()),
+            ("playlist.bin", playlist.as_slice()),
+            (
+                "output/dash.bin",
+                br#"<?xml version="1.0"?>
+                    <!-- DASH -->
+                    <d:MPD xmlns:d="urn:mpeg:dash:schema:mpd:2011"/>"#
+                    .as_slice(),
+            ),
+            (
+                "output/hds.bin",
+                br#"<manifest xmlns="http://ns.adobe.com/f4m/1.0"/>"#.as_slice(),
+            ),
+            (
+                "output/Manifest",
+                b"<SmoothStreamingMedia MajorVersion=\"2\" MinorVersion=\"1\"/>".as_slice(),
+            ),
+        ] {
+            std::fs::write(workspace.root().join(output), content).expect("write plugin output");
+            let reply = serde_json::json!({"output": output, "fileName": "movie.mp4"}).to_string();
+            let ic = ScriptedInterceptor::new(vec![entry("h@h", &[InterceptStage::Remux], false)])
+                .reply("h@h", InterceptStage::Remux, Ok(Some(reply.as_str())));
+            let decision = run_remux(&ic, &notes, &cancel, remux_input(&task, &workspace))
+                .await
+                .expect("invalid products fall back to engine remux");
+            assert!(matches!(decision, RemuxDecision::Plan(_)), "{output}");
+        }
     }
 
     #[tokio::test]

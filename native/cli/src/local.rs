@@ -62,11 +62,9 @@ pub async fn run_add_local(args: AddArgs, json: bool, data_dir: &Path) -> Result
         ),
         other => ClientError::new(other.to_string(), ExitCode::Unknown),
     })?;
-    let default_save_dir = resolve_default_save_dir(&db).await?;
-    let save_dir = args
-        .dir
-        .filter(|dir| !dir.trim().is_empty())
-        .unwrap_or_else(|| default_save_dir.clone());
+    let explicit_dir = args.dir.filter(|dir| !dir.trim().is_empty());
+    let default_save_dir = resolve_default_save_dir(&db, explicit_dir.as_deref()).await?;
+    let save_dir = explicit_dir.unwrap_or_else(|| default_save_dir.clone());
 
     // 3) 构造引擎（NoopSink/NoopSelection：无 UI 交互，HLS 取最高码率、BT 全下）。
     let sink: Arc<dyn EventSink> = Arc::new(NoopSink);
@@ -213,25 +211,28 @@ pub async fn run_add_local(args: AddArgs, json: bool, data_dir: &Path) -> Result
 /// Untracked files may be reused from this root, not from arbitrary destinations.
 ///
 /// `db` 必须是已持有写入者租约的句柄，避免在别的引擎正在使用的库上执行 schema 初始化。
-async fn resolve_default_save_dir(db: &Db) -> Result<String, ClientError> {
-    let mut save_dir = db
+async fn resolve_default_save_dir(
+    db: &Db,
+    explicit_dir: Option<&str>,
+) -> Result<String, ClientError> {
+    let save_dir = db
         .get_config("default_save_dir")
         .await
         .ok()
         .flatten()
         .unwrap_or_default();
-    if save_dir.trim().is_empty() {
-        save_dir = std::env::current_dir()
-            .map_err(|e| {
-                ClientError::new(
-                    format!("cannot resolve current dir: {e}"),
-                    ExitCode::Unknown,
-                )
-            })?
-            .to_string_lossy()
-            .into_owned();
+    if !save_dir.trim().is_empty() {
+        return Ok(save_dir);
     }
-    Ok(save_dir)
+    match std::env::current_dir() {
+        Ok(dir) => Ok(dir.to_string_lossy().into_owned()),
+        // An absolute destination can work without a default untracked-file reuse root.
+        Err(_) if explicit_dir.is_some_and(|dir| Path::new(dir).is_absolute()) => Ok(String::new()),
+        Err(e) => Err(ClientError::new(
+            format!("cannot resolve current dir: {e}"),
+            ExitCode::Unknown,
+        )),
+    }
 }
 
 /// status=4 的最佳努力退出码。引擎 `error_message` 是非稳定的人类可读串，故只识别

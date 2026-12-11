@@ -1298,8 +1298,8 @@ pub(crate) async fn plugin_stage(
     }
 }
 
-/// Accept a regular file in `scratchDir` or directly at the workspace root.
-/// Staged inputs and files outside the workspace are never products.
+/// Accept a self-contained regular file in `scratchDir` or at the workspace root.
+/// Staged inputs, external files, and streaming manifests are never products.
 pub(crate) async fn resolve_product(
     workspace: &RemuxWorkspace,
     rel: &str,
@@ -1337,7 +1337,70 @@ pub(crate) async fn resolve_product(
     if !within_output && !at_root {
         return Err(format!("output '{rel}' 位于输出目录之外"));
     }
+    if is_streaming_manifest(&resolved, meta.len())
+        .await
+        .map_err(|e| format!("output '{rel}' 无法读取: {e}"))?
+    {
+        return Err(format!(
+            "output '{rel}' is a streaming manifest; a single self-contained output file is required"
+        ));
+    }
     Ok(resolved)
+}
+
+async fn is_streaming_manifest(path: &Path, len: u64) -> io::Result<bool> {
+    use tokio::io::AsyncReadExt;
+
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["m3u", "m3u8", "mpd", "f4m", "ism", "isml"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+    {
+        return Ok(true);
+    }
+    // Explicit muxer selection can write a manifest under an arbitrary name.
+    let mut head = [0; SNIFF_BYTES as usize];
+    let head = &mut head[..len.min(SNIFF_BYTES) as usize];
+    tokio::fs::File::open(path).await?.read_exact(head).await?;
+    Ok(is_manifest_header(head))
+}
+
+fn is_manifest_header(head: &[u8]) -> bool {
+    use quick_xml::events::Event;
+    use quick_xml::name::ResolveResult;
+    use quick_xml::reader::NsReader;
+
+    let head = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    let head = head.trim_ascii_start();
+    if let Some(rest) = head.strip_prefix(b"#EXTM3U") {
+        return rest.first().is_none_or(u8::is_ascii_whitespace);
+    }
+    if !head.starts_with(b"<") {
+        return false;
+    }
+    let mut xml = NsReader::from_reader(head);
+    loop {
+        match xml.read_resolved_event() {
+            Ok((namespace, Event::Start(tag) | Event::Empty(tag))) => {
+                return match tag.local_name().as_ref() {
+                    b"MPD" | b"SmoothStreamingMedia" => true,
+                    b"manifest" => matches!(
+                        namespace,
+                        ResolveResult::Bound(ns)
+                            if matches!(ns.as_ref(), b"http://ns.adobe.com/f4m/1.0" | b"http://ns.adobe.com/f4m/2.0")
+                    ),
+                    _ => false,
+                };
+            }
+            Ok((_, Event::Decl(_) | Event::PI(_) | Event::Comment(_) | Event::DocType(_))) => {}
+            Ok((_, Event::Text(text))) if text.trim_ascii().is_empty() => {}
+            _ => return false,
+        }
+    }
 }
 
 /// 相对路径安全：非空、无控制字符、非绝对 / 盘符、无空段 / `.` / `..`。
