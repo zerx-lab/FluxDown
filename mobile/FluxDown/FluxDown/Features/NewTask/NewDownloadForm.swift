@@ -112,7 +112,8 @@ final class NewDownloadForm {
 
     var captureBlocksRemote: Bool {
         guard let capture, entries.contains(where: { $0.url == capture.link }) else { return false }
-        return !capture.portable || !advanced.modified(single: entries.count == 1, singleHttp: true).isEmpty
+        return !capture.portable || advanced.saveSiteAuth || entries.contains { !$0.checksum.isEmpty }
+            || !advanced.modified(single: true, singleHttp: true).isEmpty
     }
     /// 远端保存目录（与 `saveDir` 各自保留，来回切换目标不互相覆盖）；空 = 目标设备默认目录。
     var remoteSaveDir = ""

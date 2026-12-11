@@ -1847,6 +1847,16 @@ pub enum RequestBody {
     },
 }
 
+/// Browser-supplied fallback values, not headers captured from the original request.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CaptureRoutingHints {
+    /// The scalar `referrer` came from the page URL, not a captured Referer header.
+    pub page_referrer: bool,
+    /// The sender added the `User-Agent` header after finding no captured or configured UA.
+    pub fallback_user_agent: bool,
+}
+
 /// 外部下载请求载荷（浏览器扩展 / 油猴脚本 / aria2 兼容层）。
 ///
 /// 由宿主的「外部下载」通道消费：缓存请求事务 → 弹出快速下载确认框 →
@@ -1897,6 +1907,14 @@ pub struct DownloadRequest {
     /// 空/缺省 = 普通单 URL 下载。
     #[serde(rename = "audioUrl", default)]
     pub audio_url: Option<String>,
+    /// Internal browser capture metadata; older senders omit it and retain all request context.
+    #[serde(
+        rename = "routingHints",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "openapi", schema(ignore))]
+    pub routing_hints: Option<CaptureRoutingHints>,
 }
 
 // ---------------------------------------------------------------------------

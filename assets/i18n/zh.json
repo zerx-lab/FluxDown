@@ -3547,7 +3547,7 @@
   "downloadToOfflineHint": "该设备当前离线，上线后才会开始下载。",
   "downloadToRemoteOptionsIgnored": "仅发送链接、文件名和保存目录；其余高级选项只对本服务器生效。",
   "captureDeviceRules": "接管下载设备规则",
-  "captureDeviceRulesDesc": "按文件扩展名将接管下载下发到其他设备。优先使用第一条匹配规则；手动添加的链接不参与匹配，接管来源指定的保存目录优先。需要原请求的 Referer、Cookie 或其他请求设置的下载会留在本机确认。",
+  "captureDeviceRulesDesc": "按文件扩展名将接管下载下发到其他设备。规则仅在当前主机生效，优先使用第一条匹配规则；手动添加的链接不参与匹配，接管来源指定的保存目录优先。不会下发浏览器补充的来源页和用户代理；带有原始请求头或 Cookie 的下载会留在当前主机确认。",
   "captureDeviceRuleAdd": "添加规则",
   "captureDeviceRuleEdit": "编辑规则",
   "captureDeviceRuleExtension": "扩展名（用逗号分隔）",

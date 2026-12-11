@@ -230,7 +230,6 @@ pub const SYNC_SETTING_SPECS: &[SettingSpec] = &[
     spec!("download.global_user_agent", Daemon, "global_user_agent"),
     spec!("download.notify_on_complete", Agent),
     spec!("download.silent_download", Agent),
-    spec!("download.capture_device_rules", Agent),
     spec!("download.keep_awake", Agent),
     spec!("bt.enabled", Daemon, "bt_enabled"),
     spec!("bt.enable_dht", Daemon, "bt_enable_dht"),
@@ -852,6 +851,7 @@ mod tests {
         assert!(setting_spec("ui.show_sidebar_status").is_some());
         // 侧栏「设备区」显隐是设备本地偏好，永不入目录。
         assert!(setting_spec("ui.show_sidebar_devices").is_none());
+        assert!(setting_spec("download.capture_device_rules").is_none());
     }
 
     #[test]

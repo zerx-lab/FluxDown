@@ -61,6 +61,8 @@ export interface DownloadRequest {
   referrer?: string;
   cookies?: string;
   headers?: Record<string, string>;
+  /** Synthetic local replay hints. Actual request headers are never marked. */
+  routingHints?: { pageReferrer?: boolean; fallbackUserAgent?: boolean };
   fileSize?: number;
   mimeType?: string;
   /**

@@ -41,7 +41,9 @@ pub fn capture_device_rule(line: &str) -> Option<(&str, &str)> {
         && !id.is_empty()
         && !id.contains([':', '='])
         && !id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
-        && extensions.split(',').all(|value| capture_extension(value).is_some()))
+        && extensions
+            .split(',')
+            .all(|value| capture_extension(value).is_some()))
     .then_some((extensions.trim(), target))
 }
 

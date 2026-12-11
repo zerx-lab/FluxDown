@@ -1171,6 +1171,7 @@ const onDownloadHeadersBlocking = (
         await sendToFluxDown({
           url: details.url,
           referrer,
+          pageReferrer: true,
           filename: cleanFilename,
           fileSize: itemInfo.fileSize,
           mimeType: itemInfo.mime,

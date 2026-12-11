@@ -53,7 +53,9 @@ object CaptureDeviceRules {
     fun canDispatch(download: ExternalDownload): Boolean =
         authority(download.url)?.contains('@') == false &&
             download.url.none { it == '\\' || it.isWhitespace() || it.isISOControl() } &&
-            download.cookies.isBlank() && download.referrer.isBlank() && download.headers.isEmpty() &&
+            download.cookies.isBlank() && (download.referrer.isBlank() || download.pageReferrerHint) &&
+            (download.headers.isEmpty() ||
+                (download.fallbackUserAgentHint && download.headers.size == 1 && "User-Agent" in download.headers)) &&
             !download.hasUnusableRoutingContext && download.saveDir.isNullOrBlank()
 
     fun targets(state: HostState): List<DispatchTarget> {

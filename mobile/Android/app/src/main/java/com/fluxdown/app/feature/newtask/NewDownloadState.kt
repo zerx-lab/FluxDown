@@ -151,6 +151,11 @@ internal class NewDownloadState(
             external[entry.url]?.let { it.routingTargetId != null && !CaptureDeviceRules.canDispatch(it) } == true
         }
 
+    val routedUnreadableContext: Boolean
+        get() = entries.any { entry ->
+            external[entry.url]?.let { it.routingTargetId != null && it.hasUnusableRoutingContext } == true
+        }
+
     val routedDispatchFailed: Boolean
         get() = entries.any { external[it.url]?.routingDispatchFailed == true }
 
@@ -221,10 +226,19 @@ internal class NewDownloadState(
         return targetId?.let { id -> DeviceRules.resolveTarget(id, targets) }
     }
 
-    fun remoteContextSupported(): Boolean =
-        !routedContextRequired &&
-            (!hasRoutedEntries || advanced.modified(single = entries.size == 1, singleHttp = true).isEmpty()) &&
-            (!hasInferredTarget || entries.size == 1)
+    fun remoteContextSupported(): Boolean {
+        if (routedContextRequired || (hasInferredTarget && entries.size != 1)) return false
+        if (!hasRoutedEntries) return true
+        if (advanced.saveSiteAuth || entries.any { it.checksum.isNotEmpty() }) return false
+        val primary = primaryUrl?.let(external::get)?.takeIf { entries.any { entry -> entry.url == it.url } }
+        return advanced.modified(single = true, singleHttp = true).all { field ->
+            when (field) {
+                AdvancedItem.Referrer -> primary?.pageReferrerHint == true && advanced.referrer == primary.referrer
+                AdvancedItem.UserAgent -> primary?.fallbackUserAgentHint == true && advanced.userAgent == primary.headers[USER_AGENT]
+                else -> false
+            }
+        }
+    }
 
     /**
      * 下发条目：单条链接时重命名优先于 `out=`；空名交给目标设备推断。

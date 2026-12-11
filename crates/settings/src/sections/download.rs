@@ -10,8 +10,8 @@ use gpui::{App, ParentElement, SharedString, Styled, Window, prelude::FluentBuil
 use gpui_component::{Disableable as _, h_flex, switch::Switch};
 
 use super::{
-    SectionContext, aria2_options, auto_quantity, capture_device_rules, categories, rate_limit, retention,
-    site_request_headers, site_user_agent_rules, user_agent,
+    SectionContext, aria2_options, auto_quantity, capture_device_rules, categories, rate_limit,
+    retention, site_request_headers, site_user_agent_rules, user_agent,
 };
 use crate::ui::{
     Control, Explain, SettingsPage, SettingsSection, SettingsTab, body_text, meta_text,

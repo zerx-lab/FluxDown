@@ -3242,64 +3242,103 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn silent_suffix_rule_delivers_url_only_and_keeps_original_referer_local() {
+    async fn silent_suffix_rule_drops_only_browser_replay_hints() {
         use crate::capture::{CaptureOrigin, CaptureService};
 
         let harness = Harness::new("capture_suffix_route", |router| {
-            router.route("/api/v1/tasks/dispatch", post(
-                |State(state): State<Arc<RemoteMockState>>, axum::Json(request): axum::Json<Value>| async move {
-                    state.commands.lock().await.push(request.clone());
-                    axum::Json(json!({
-                        "id": "routed-task",
-                        "url": request["url"],
-                        "fromDevice": request["deviceId"],
-                        "toDevice": request["toDevice"],
-                        "status": "pending",
-                    }))
-                }
-            ))
-        }).await;
+            router.route(
+                "/api/v1/tasks/dispatch",
+                post(
+                    |State(state): State<Arc<RemoteMockState>>,
+                     axum::Json(request): axum::Json<Value>| async move {
+                        state.commands.lock().await.push(request.clone());
+                        axum::Json(json!({
+                            "id": "routed-task",
+                            "url": request["url"],
+                            "fromDevice": request["deviceId"],
+                            "toDevice": request["toDevice"],
+                            "status": "pending",
+                        }))
+                    },
+                ),
+            )
+        })
+        .await;
         let events = harness.service.events.clone();
-        events.publish(AgentEvent::CloudDevicesChanged(vec![serde_json::from_value(json!({
+        events.publish(AgentEvent::CloudDevicesChanged(vec![device(json!({
             "id": "phone-roster-row",
             "deviceId": "phone",
             "name": "Phone",
-        })).unwrap()]));
-        events.publish(AgentEvent::PreferencesChanged(fluxdown_protocol::AgentPreferencesDto {
-            revision: 1,
-            values: [
-                ("download.silent_download".to_owned(), json!(true)),
-                ("download.capture_device_rules".to_owned(), json!("pdf,zip=cloud:phone")),
-            ].into(),
-        }));
+        }))]));
+        events.publish(AgentEvent::PreferencesChanged(
+            fluxdown_protocol::AgentPreferencesDto {
+                revision: 1,
+                values: [
+                    ("download.silent_download".to_owned(), json!(true)),
+                    (
+                        "download.capture_device_rules".to_owned(),
+                        json!("pdf,zip=cloud:phone"),
+                    ),
+                ]
+                .into(),
+            },
+        ));
         let daemon = harness.service.daemon.clone();
         let shell = crate::shell::ShellState::new(
-            crate::shell::TrayAvailability::Unavailable(fluxdown_protocol::TrayUnavailableReason::NotBuilt),
+            crate::shell::TrayAvailability::Unavailable(
+                fluxdown_protocol::TrayUnavailableReason::NotBuilt,
+            ),
             daemon.clone(),
             events.clone(),
         );
-        let capture = Arc::new(CaptureService::new(daemon, events, shell)
-            .with_dispatch(harness.service.clone(), None));
+        let capture = Arc::new(
+            CaptureService::new(daemon, events, shell).with_dispatch(harness.service.clone(), None),
+        );
         let url = "https://example.test/file.zip";
-        let request = serde_json::from_value(json!({"url": url, "fileSize": -1})).unwrap();
-        let receipt = capture.submit(request, CaptureOrigin::External).await.unwrap();
+        let referer = "https://example.test/source-page";
+        let request = serde_json::from_value(json!({
+            "url": url,
+            "fileSize": -1,
+            "referrer": referer,
+            "headers": { "User-Agent": "fallback UA" },
+            "routingHints": { "pageReferrer": true, "fallbackUserAgent": true },
+        }))
+        .unwrap();
+        let receipt = capture
+            .submit(request, CaptureOrigin::External)
+            .await
+            .unwrap();
         assert_eq!(receipt["dispatchedCount"], 1);
         assert!(capture.list().await.is_empty());
 
-        let referer = "https://example.test/private-page";
-        let request = serde_json::from_value(json!({"url": url, "referrer": referer})).unwrap();
-        capture.submit(request, CaptureOrigin::External).await.unwrap();
+        let request = serde_json::from_value(json!({
+            "url": url,
+            "referrer": referer,
+            "headers": { "Referer": referer, "User-Agent": "fallback UA" },
+            "routingHints": { "pageReferrer": true, "fallbackUserAgent": true },
+        }))
+        .unwrap();
+        capture
+            .submit(request, CaptureOrigin::External)
+            .await
+            .unwrap();
         let pending = capture.list().await;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].referrer, referer);
-        assert_eq!(pending[0].routing_error.as_deref(), Some("captureRoutingContextRequired"));
-        assert_eq!(*harness.mock.commands.lock().await, vec![json!({
-            "deviceId": "device-1",
-            "toDevice": "phone",
-            "url": url,
-            "fileName": null,
-            "saveDir": null,
-        })]);
+        assert_eq!(
+            pending[0].routing_error.as_deref(),
+            Some("captureRoutingContextRequired")
+        );
+        assert_eq!(
+            *harness.mock.commands.lock().await,
+            vec![json!({
+                "deviceId": "device-1",
+                "toDevice": "phone",
+                "url": url,
+                "fileName": null,
+                "saveDir": null,
+            })]
+        );
         drop(capture);
         harness.finish().await;
     }

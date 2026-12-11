@@ -39,6 +39,8 @@ export function withRuleHeaders(url: string, pageUrl: string, headers: Record<st
 export interface SendInput {
   url: string;
   referrer?: string;
+  /** True only when referrer came from page metadata rather than the download/request. */
+  pageReferrer?: boolean;
   filename?: string;
   fileSize?: number;
   mimeType?: string;
@@ -202,14 +204,17 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   extraHeaders = withRuleHeaders(url, referrer || "", extraHeaders);
 
   // #610：所有下载路径统一兜底补上浏览器真实 UA。
-  extraHeaders = withBrowserUserAgent(extraHeaders) ?? extraHeaders;
+  const replayHeaders = withBrowserUserAgent(extraHeaders) ?? extraHeaders;
+  const fallbackUserAgent = replayHeaders !== extraHeaders;
+  const pageReferrer = Boolean(referrer && input.pageReferrer);
 
   const request: DownloadRequest = {
     url,
     filename: filename || "",
     referrer: referrer || "",
     cookies: cookieString,
-    headers: Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
+    headers: Object.keys(replayHeaders).length > 0 ? replayHeaders : undefined,
+    routingHints: pageReferrer || fallbackUserAgent ? { pageReferrer, fallbackUserAgent } : undefined,
     fileSize,
     mimeType,
     method: reqRecord.method,

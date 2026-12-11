@@ -1,9 +1,9 @@
 use super::{CaptureError, CaptureOutcome, CaptureService};
-use fluxdown_protocol::{
-    AgentSnapshot, ApplicationErrorCode, CreateTaskRequest, DownloadRequest,
-    RemoteDispatchParams, RpcErrorData,
-};
 use fluxdown_protocol::capture_link::{capture_device_rule, capture_extension};
+use fluxdown_protocol::{
+    AgentSnapshot, ApplicationErrorCode, CreateTaskRequest, DownloadRequest, RemoteDispatchParams,
+    RpcErrorData,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -16,7 +16,10 @@ pub(super) struct Dispatch {
 
 fn http_url(raw: &str) -> Option<reqwest::Url> {
     let raw = raw.trim();
-    if !raw.contains("://") || raw.contains('\\') || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+    if !raw.contains("://")
+        || raw.contains('\\')
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
         return None;
     }
     let url = reqwest::Url::parse(raw).ok()?;
@@ -31,7 +34,8 @@ pub(super) fn target<'a>(rules: &'a str, request: &DownloadRequest) -> Option<&'
     let name = request.filename.trim();
     let decoded;
     let name = if name.is_empty() {
-        decoded = fluxdown_protocol::capture_link::percent_decode(url.path_segments()?.next_back()?);
+        decoded =
+            fluxdown_protocol::capture_link::percent_decode(url.path_segments()?.next_back()?);
         decoded.as_str()
     } else {
         name
@@ -42,28 +46,52 @@ pub(super) fn target<'a>(rules: &'a str, request: &DownloadRequest) -> Option<&'
     }
     rules.lines().find_map(|line| {
         let (extensions, target) = capture_device_rule(line)?;
-        extensions.split(',').filter_map(capture_extension)
+        extensions
+            .split(',')
+            .filter_map(capture_extension)
             .any(|extension| suffix.eq_ignore_ascii_case(extension))
             .then_some(target)
     })
 }
 
+pub(super) fn is_fallback_ua(name: &str) -> bool {
+    name == "User-Agent"
+}
+
 pub(super) fn portable(request: &DownloadRequest) -> bool {
+    let hints = request.routing_hints.unwrap_or_default();
     http_url(&request.url).is_some_and(|url| url.username().is_empty() && url.password().is_none())
         && request.cookies.trim().is_empty()
-        && request.referrer.trim().is_empty()
-        && request.headers.as_ref().is_none_or(std::collections::HashMap::is_empty)
-        && request.method.as_deref().is_none_or(|method| method.eq_ignore_ascii_case("GET"))
+        && (request.referrer.trim().is_empty() || hints.page_referrer)
+        && request.headers.as_ref().is_none_or(|headers| {
+            headers.is_empty()
+                || (hints.fallback_user_agent
+                    && headers.len() == 1
+                    && headers.keys().all(|name| is_fallback_ua(name)))
+        })
+        && request
+            .method
+            .as_deref()
+            .is_none_or(|method| method.eq_ignore_ascii_case("GET"))
         && request.body.is_none()
         && request.audio_url.as_deref().is_none_or(str::is_empty)
 }
 
 pub(super) fn available(snapshot: &AgentSnapshot, target: &str) -> bool {
     if let Some(id) = target.strip_prefix("cloud:") {
-        !snapshot.session.as_ref().is_some_and(|session| session.device.device_id == id)
-            && snapshot.cloud_devices.iter().any(|device| !device.is_current && device.device_id == id)
+        !snapshot
+            .session
+            .as_ref()
+            .is_some_and(|session| session.device.device_id == id)
+            && snapshot
+                .cloud_devices
+                .iter()
+                .any(|device| !device.is_current && device.device_id == id)
     } else if let Some(id) = target.strip_prefix("link:") {
-        snapshot.linked_devices.iter().any(|device| !device.revoked && device.fingerprint == id)
+        snapshot
+            .linked_devices
+            .iter()
+            .any(|device| !device.revoked && device.fingerprint == id)
     } else {
         false
     }
@@ -79,40 +107,77 @@ impl CaptureService {
 
     /// Errors after handing a mutation to the baseline transport cannot safely invite
     /// replay: the transport does not always distinguish rejection from lost receipts.
-    async fn dispatch_routed(&self, target: &str, request: &DownloadRequest, file_name: &str, save_dir: Option<&str>) -> Result<bool, CaptureError> {
-        if !portable(request) || !self.route_available(target) {
-            return Err(CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::Unavailable, false)));
+    async fn dispatch_routed(
+        &self,
+        target: &str,
+        request: &DownloadRequest,
+        file_name: &str,
+        save_dir: Option<&str>,
+    ) -> Result<bool, CaptureError> {
+        let unavailable =
+            || CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::Unavailable, false));
+        let dispatch = self.dispatch.as_ref().ok_or_else(unavailable)?;
+        if !self.events.inspect(|snapshot| available(snapshot, target)) {
+            return Err(unavailable());
         }
-        let dispatch = self.dispatch.as_ref().expect("an available route has a dispatcher");
-        let name = if file_name.trim().is_empty() { request.filename.trim() } else { file_name.trim() };
+        let name = if file_name.trim().is_empty() {
+            request.filename.trim()
+        } else {
+            file_name.trim()
+        };
         let name = (!name.is_empty()).then_some(name);
         let delivered = if let Some(id) = target.strip_prefix("link:") {
-            match dispatch.link.as_ref().expect("an available link route has a link service")
-                .dispatch(id, request.url.trim(), name, save_dir).await
+            let link = dispatch.link.as_ref().ok_or_else(unavailable)?;
+            match link.dispatch(id, request.url.trim(), name, save_dir).await {
+                Ok(_) => true,
+                Err(
+                    crate::link::LinkOpError::Invalid(_)
+                    | crate::link::LinkOpError::SaveDirUnavailable,
+                )
+                | Err(crate::link::LinkOpError::Link(
+                    fluxdown_link::LinkError::NotPaired
+                    | fluxdown_link::LinkError::PeerOutdated
+                    | fluxdown_link::LinkError::Unreachable
+                    | fluxdown_link::LinkError::Unavailable,
+                )) => {
+                    return Err(CaptureError::Daemon(RpcErrorData::new(
+                        ApplicationErrorCode::Unavailable,
+                        false,
+                    )));
+                }
+                Err(_) => false,
+            }
+        } else if let Some(id) = target.strip_prefix("cloud:") {
+            match dispatch
+                .remote
+                .dispatch(RemoteDispatchParams {
+                    to_device: id.to_owned(),
+                    url: request.url.trim().to_owned(),
+                    file_name: name.map(str::to_owned),
+                    save_dir: save_dir.map(str::to_owned),
+                })
+                .await
             {
                 Ok(_) => true,
-                Err(crate::link::LinkOpError::Invalid(_) | crate::link::LinkOpError::SaveDirUnavailable)
-                | Err(crate::link::LinkOpError::Link(
-                    fluxdown_link::LinkError::NotPaired | fluxdown_link::LinkError::PeerOutdated
-                    | fluxdown_link::LinkError::Unreachable | fluxdown_link::LinkError::Unavailable,
-                )) => return Err(CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::Unavailable, false))),
+                Err(crate::remote::RemoteError::InvalidArgument { .. }) => {
+                    return Err(CaptureError::Daemon(RpcErrorData::new(
+                        ApplicationErrorCode::InvalidArgument,
+                        false,
+                    )));
+                }
+                Err(crate::remote::RemoteError::Cloud(error))
+                    if !error.unreachable
+                        && matches!(error.status, Some(400 | 401 | 403 | 404 | 422)) =>
+                {
+                    return Err(CaptureError::Daemon(RpcErrorData::new(
+                        ApplicationErrorCode::Unavailable,
+                        false,
+                    )));
+                }
                 Err(_) => false,
             }
         } else {
-            match dispatch.remote.dispatch(RemoteDispatchParams {
-                to_device: target["cloud:".len()..].to_owned(),
-                url: request.url.trim().to_owned(),
-                file_name: name.map(str::to_owned),
-                save_dir: save_dir.map(str::to_owned),
-            }).await {
-                Ok(_) => true,
-                Err(crate::remote::RemoteError::InvalidArgument { .. }) =>
-                    return Err(CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false))),
-                Err(crate::remote::RemoteError::Cloud(error))
-                    if !error.unreachable && matches!(error.status, Some(400 | 401 | 403 | 404 | 422)) =>
-                    return Err(CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::Unavailable, false))),
-                Err(_) => false,
-            }
+            return Err(unavailable());
         };
         Ok(delivered)
     }
@@ -125,45 +190,86 @@ impl CaptureService {
         target: String,
         form: Option<CreateTaskRequest>,
     ) -> Result<Value, CaptureError> {
-        let invalid = || CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false));
+        self.resolve_route(transaction_id, target, form, false)
+            .await
+    }
+
+    pub(super) async fn resolve_route(
+        self: &Arc<Self>,
+        transaction_id: &str,
+        target: String,
+        form: Option<CreateTaskRequest>,
+        silent: bool,
+    ) -> Result<Value, CaptureError> {
+        let invalid = || {
+            CaptureError::Daemon(RpcErrorData::new(
+                ApplicationErrorCode::InvalidArgument,
+                false,
+            ))
+        };
         if form.as_ref().is_some_and(|form| {
-            !form.cookies.trim().is_empty() || !form.referrer.trim().is_empty()
-                || !form.user_agent.trim().is_empty() || !form.http_user.is_empty()
+            !form.cookies.trim().is_empty()
+                || !form.referrer.trim().is_empty()
+                || !form.user_agent.trim().is_empty()
+                || !form.http_user.is_empty()
                 || !form.http_password.is_empty()
-                || form.headers.as_ref().is_some_and(|headers| !headers.is_empty())
-                || !form.proxy_url.trim().is_empty() || !form.checksum.trim().is_empty()
-                || form.segments != 0 || !form.queue_id.is_empty()
-                || form.start_paused || form.ignore_tls_errors || form.save_site_auth
-                || form.method.is_some() || form.body.is_some() || form.audio_url.is_some()
+                || form
+                    .headers
+                    .as_ref()
+                    .is_some_and(|headers| !headers.is_empty())
+                || !form.proxy_url.trim().is_empty()
+                || !form.checksum.trim().is_empty()
+                || form.segments != 0
+                || !form.queue_id.is_empty()
+                || form.start_paused
+                || form.ignore_tls_errors
+                || form.save_site_auth
+                || form.method.is_some()
+                || form.body.is_some()
+                || form.audio_url.is_some()
                 || form.torrent_b64.is_some()
         }) {
             return Err(invalid());
         }
         let (request, claim) = {
             let mut pending = self.pending.lock().await;
-            let transaction = pending.iter_mut()
-                .find(|tx| tx.public.transaction_id == transaction_id)
+            let transaction = pending
+                .iter_mut()
+                .find(|tx| {
+                    tx.settling_silently == silent && tx.public.transaction_id == transaction_id
+                })
                 .ok_or(CaptureError::NotFound)?;
-            if (transaction.public.suggested_target.is_none() && transaction.public.routing_error.is_none())
+            if (transaction.public.suggested_target.is_none()
+                && transaction.public.routing_error.is_none())
                 || !portable(&transaction.request)
             {
                 return Err(invalid());
             }
-            let claim = transaction.group_creation.get_or_insert_with(Default::default)
-                .clone().try_lock_owned().map_err(|_| CaptureError::Busy)?;
+            let claim = transaction
+                .group_creation
+                .get_or_insert_with(Default::default)
+                .clone()
+                .try_lock_owned()
+                .map_err(|_| CaptureError::Busy)?;
             (transaction.request.clone(), claim)
         };
         let service = Arc::clone(self);
         let id = transaction_id.to_owned();
         tokio::spawn(async move {
             let name = form.as_ref().map_or("", |form| form.file_name.as_str());
-            let dir = form.as_ref().map(|form| form.save_dir.trim()).filter(|dir| !dir.is_empty());
+            let dir = form
+                .as_ref()
+                .map(|form| form.save_dir.trim())
+                .filter(|dir| !dir.is_empty());
             let result = service.dispatch_routed(&target, &request, name, dir).await;
             let mut pending = service.pending.lock().await;
             let delivered = match result {
                 Ok(delivered) => delivered,
                 Err(error) => {
-                    if let Some(row) = pending.iter_mut().find(|row| row.public.transaction_id == id) {
+                    if let Some(row) = pending
+                        .iter_mut()
+                        .find(|row| row.public.transaction_id == id)
+                    {
                         row.public.routing_error = Some("captureRoutingDispatchFailed".to_owned());
                         row.settling_silently = false;
                     }
@@ -182,17 +288,24 @@ impl CaptureService {
             } else {
                 json!({"accepted": true})
             })
-        }).await.map_err(|_| CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::Internal, false)))?
+        })
+        .await
+        .map_err(|_| {
+            CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::Internal, false))
+        })?
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{DownloadRequest, portable, target};
+    use serde_json::json;
 
     #[test]
     fn filename_precedes_decoded_path_and_credentials_block_delivery() {
-        let mut request: DownloadRequest = serde_json::from_value(json!({"url": "https://host.test/patch%2EZIP?next=a.exe"})).unwrap();
+        let mut request: DownloadRequest =
+            serde_json::from_value(json!({"url": "https://host.test/patch%2EZIP?next=a.exe"}))
+                .unwrap();
         let rules = "..zip=link:bad\n.pdf, .ZIP=link:paired\nzip=cloud:second";
         assert_eq!(target(rules, &request), Some("link:paired"));
         request.filename = "manual.exe".into();
@@ -224,7 +337,9 @@ mod tests {
 
     #[test]
     fn explicit_local_directory_and_non_http_requests_do_not_route() {
-        let mut request: DownloadRequest = serde_json::from_value(json!({"url": "https://host.test/a.zip", "saveDir": "/local"})).unwrap();
+        let mut request: DownloadRequest =
+            serde_json::from_value(json!({"url": "https://host.test/a.zip", "saveDir": "/local"}))
+                .unwrap();
         let rules = "zip=link:paired";
         assert_eq!(target(rules, &request), None);
         request.save_dir.clear();

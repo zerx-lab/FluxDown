@@ -64,8 +64,15 @@ nonisolated struct ExternalCapture: Hashable {
     var routingIssue: CaptureRoutingIssue?
 
     init(_ url: URL) {
-        let query = url.scheme?.lowercased() == "fluxdown"
-            ? URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [] : []
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let query: [URLQueryItem]
+        if url.scheme?.lowercased() == "fluxdown", let encoded = components?.percentEncodedQuery {
+            // Form encoding represents spaces with `+`; a literal plus is `%2B`.
+            components?.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%20")
+            query = components?.queryItems ?? []
+        } else {
+            query = []
+        }
         let nestedURL = query.first(where: { $0.name == "url" })?.value
         link = nestedURL.flatMap { $0.isEmpty ? nil : $0 } ?? url.absoluteString
         var seen = Set<String>()

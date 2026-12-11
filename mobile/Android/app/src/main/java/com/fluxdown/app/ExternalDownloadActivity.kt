@@ -331,6 +331,7 @@ class ExternalDownloadActivity : ComponentActivity() {
             referer = intent.getStringExtra(EXTRA_REFERER),
             fileName = intent.getStringExtra(EXTRA_FILE_NAME),
             headersJson = intent.getStringExtra(EXTRA_HEADERS),
+            routingHintsJson = intent.getStringExtra(EXTRA_CAPTURE_ROUTING_HINTS),
         )
         else -> null
     }
@@ -354,6 +355,7 @@ class ExternalDownloadActivity : ComponentActivity() {
         /** 浏览器扩展在 Android 上经 `intent:` URI 附带的建议文件名与完整请求头（JSON 对象），同 `fluxDown/utils/android-intent.ts`。 */
         const val EXTRA_FILE_NAME = "com.fluxdown.extra.FILE_NAME"
         const val EXTRA_HEADERS = "com.fluxdown.extra.HEADERS"
+        const val EXTRA_CAPTURE_ROUTING_HINTS = "com.fluxdown.extra.CAPTURE_ROUTING_HINTS"
     }
 }
 

@@ -242,6 +242,11 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
     }
     fun submit(startPaused: Boolean, queueId: String) {
         if (form.submitting || form.rangeLimitExceeded) return
+        if (form.routedUnreadableContext) {
+            haptics.reject()
+            overlays.toast(context.str(R.string.captureRoutingContextRequired), FluxToastKind.Warn)
+            return
+        }
         if (form.unavailableCaptureTarget(null)) {
             haptics.reject()
             overlays.toast(context.str(R.string.captureRoutingTargetUnavailable), FluxToastKind.Warn)
@@ -1167,6 +1172,7 @@ private fun NewDownloadFooter(
     val selected = queues.firstOrNull { it.queueId == form.queueId } ?: queues.firstOrNull()
     val startLabel = if (count > 1) str(R.string.startBatchDownload, "count" to count) else str(R.string.startDownload)
     val submitEnabled = !form.submitting && !form.rangeLimitExceeded && !form.unavailableCaptureTarget(target) &&
+        !form.routedUnreadableContext &&
         (target == null || form.remoteContextSupported())
     if (target != null) {
         // 下发只有「立即开始」：没有队列，也没有稍后下载（同 iOS / GPUI）

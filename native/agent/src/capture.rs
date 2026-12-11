@@ -226,15 +226,19 @@ impl CaptureService {
         let Some(target) = routing::target(rules, request) else {
             return RouteSuggestion::default();
         };
-        let error = if !routing::portable(request) {
-            Some("captureRoutingContextRequired")
-        } else if !self.route_available(target) {
+        if !routing::portable(request) {
+            return RouteSuggestion {
+                target: None,
+                error: Some("captureRoutingContextRequired"),
+            };
+        }
+        let error = if !self.route_available(target) {
             Some("captureRoutingTargetUnavailable")
         } else {
             None
         };
         RouteSuggestion {
-            target: (error != Some("captureRoutingContextRequired")).then(|| target.to_owned()),
+            target: Some(target.to_owned()),
             error,
         }
     }
@@ -315,21 +319,34 @@ impl CaptureService {
             None
         } else {
             self.events.inspect(|snapshot| {
-                snapshot.preferences.values.get(routing::RULES_PREF)
+                snapshot
+                    .preferences
+                    .values
+                    .get(routing::RULES_PREF)
                     .and_then(Value::as_str)
                     .filter(|rules| !rules.trim().is_empty())
                     .map(str::to_owned)
             })
         };
         if let Some(rules) = rules {
-            let suggestions: Vec<_> = requests.iter().map(|request| self.suggest_route(&rules, request)).collect();
-            if suggestions.iter().any(|suggestion| suggestion.target.is_some() || suggestion.error.is_some()) {
+            let suggestions: Vec<_> = requests
+                .iter()
+                .map(|request| self.suggest_route(&rules, request))
+                .collect();
+            if suggestions
+                .iter()
+                .any(|suggestion| suggestion.target.is_some() || suggestion.error.is_some())
+            {
                 let service = Arc::clone(self);
                 return tokio::spawn(async move {
-                    service.finish_routed(requests, origin, policy, route, suggestions).await
-                }).await.map_err(|_| CaptureError::Daemon(RpcErrorData::new(
-                    ApplicationErrorCode::Internal, false,
-                )))?;
+                    service
+                        .finish_routed(requests, origin, policy, route, suggestions)
+                        .await
+                })
+                .await
+                .map_err(|_| {
+                    CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::Internal, false))
+                })?;
             }
         }
         if origin == CaptureOrigin::SystemOpen && policy.silent {
@@ -363,43 +380,68 @@ impl CaptureService {
         // Admit the entire batch before any mutation. Ordinary no-rule submissions
         // never enter this path and retain the baseline creation behavior.
         let single = requests.len() == 1;
-        let receipt = self.enqueue_routed(requests, route.as_ref(), suggestions.into_iter(), policy.silent).await?;
+        let ids = self
+            .enqueue_routed(
+                requests,
+                route.as_ref(),
+                suggestions.into_iter(),
+                policy.silent,
+            )
+            .await?;
         if !policy.silent {
-            return Ok(receipt);
+            return Ok(json!({ "transactionIds": ids }));
         }
-        let ids = receipt["transactionIds"].as_array().expect("enqueue receipt");
         let mut task_ids = Vec::new();
         let mut dispatched = 0;
         let mut uncertain = 0;
-        for id in ids {
-            let id = id.as_str().expect("transaction id");
-            let Some((target, blocked)) = self.pending.lock().await.iter()
-                .find(|tx| tx.public.transaction_id == id)
-                .map(|tx| (tx.public.suggested_target.clone(), tx.public.routing_error.is_some()))
+        for id in &ids {
+            let Some(target) = self
+                .pending
+                .lock()
+                .await
+                .iter()
+                .find(|tx| tx.settling_silently && tx.public.transaction_id == *id)
+                .map(|tx| tx.public.suggested_target.clone())
             else {
                 continue;
             };
-            if let (Some(target), false) = (target, blocked) {
-                if let Ok(result) = self.resolve_routed(id, target, None).await {
+            if let Some(target) = target {
+                if let Ok(result) = self.resolve_route(id, target, None, true).await {
                     if result["deliveryStatus"] == "uncertain" {
                         uncertain += 1;
                     } else {
                         dispatched += 1;
                     }
                 }
-            } else if !blocked {
+            } else {
                 // Unmatched rows still honor the source host's silent defaults.
-                let Ok(transaction) = self.take_pending(id, Some(CaptureOutcome::InFlight)).await else {
-                    continue; // A concurrently confirming UI already owns this row.
+                let Ok(transaction) = self
+                    .take_pending(id, Some(CaptureOutcome::InFlight), true)
+                    .await
+                else {
+                    continue;
                 };
                 let (dir, local_route) = if origin == CaptureOrigin::SystemOpen {
                     (None, None)
                 } else {
-                    (policy.remembered_save_dir.as_deref(), route.as_ref().filter(|_| policy.auto_category))
+                    (
+                        policy.remembered_save_dir.as_deref(),
+                        route.as_ref().filter(|_| policy.auto_category),
+                    )
                 };
-                match self.create_all(vec![transaction.request], dir, policy.skip_selection, local_route, single).await {
+                match self
+                    .create_all(
+                        vec![transaction.request],
+                        dir,
+                        policy.skip_selection,
+                        local_route,
+                        single,
+                    )
+                    .await
+                {
                     Ok(result) => {
-                        task_ids.extend(result["taskIds"].as_array().into_iter().flatten().cloned());
+                        task_ids
+                            .extend(result["taskIds"].as_array().into_iter().flatten().cloned());
                         self.record_outcome(id, CaptureOutcome::Accepted);
                     }
                     // The baseline daemon transport has no delivery classification.
@@ -505,7 +547,15 @@ impl CaptureService {
         requests: Vec<DownloadRequest>,
         route: Option<&CategoryRouteDto>,
     ) -> Result<Value, CaptureError> {
-        self.enqueue_routed(requests, route, std::iter::repeat_with(RouteSuggestion::default), false).await
+        let ids = self
+            .enqueue_routed(
+                requests,
+                route,
+                std::iter::repeat_with(RouteSuggestion::default),
+                false,
+            )
+            .await?;
+        Ok(json!({ "transactionIds": ids }))
     }
 
     async fn enqueue_routed(
@@ -514,7 +564,7 @@ impl CaptureService {
         route: Option<&CategoryRouteDto>,
         suggestions: impl Iterator<Item = RouteSuggestion> + Send,
         silent: bool,
-    ) -> Result<Value, CaptureError> {
+    ) -> Result<Vec<String>, CaptureError> {
         let transaction_ids = {
             let mut pending = self.pending.lock().await;
             if pending.len() + requests.len() > CAPTURE_CAPACITY {
@@ -526,6 +576,19 @@ impl CaptureService {
                 let mut public = pending_capture_dto(&request);
                 public.suggested_target = suggestion.target;
                 public.routing_error = suggestion.error.map(str::to_owned);
+                // The original request still carries these hints for a local confirmation.
+                if public.suggested_target.is_some()
+                    && let Some(hints) = request.routing_hints
+                {
+                    if hints.page_referrer {
+                        public.referrer.clear();
+                    }
+                    if hints.fallback_user_agent {
+                        public
+                            .header_names
+                            .retain(|name| !routing::is_fallback_ua(name));
+                    }
+                }
                 if let Some(plan) = &category {
                     public.save_dir.clone_from(&plan.prefill);
                 }
@@ -542,7 +605,7 @@ impl CaptureService {
             transaction_ids
         };
         self.publish().await;
-        Ok(json!({ "transactionIds": transaction_ids }))
+        Ok(transaction_ids)
     }
 
     /// 用户选定的本机 `.torrent`（已上传为 daemon blob）直接建任务；`options.unattended`
@@ -589,7 +652,10 @@ impl CaptureService {
             .lock()
             .await
             .iter()
-            .find(|transaction| !transaction.settling_silently && transaction.public.transaction_id == transaction_id)
+            .find(|transaction| {
+                !transaction.settling_silently
+                    && transaction.public.transaction_id == transaction_id
+            })
             .ok_or(CaptureError::NotFound)?
             .request
             .clone();
@@ -638,7 +704,10 @@ impl CaptureService {
             let mut pending = self.pending.lock().await;
             let transaction = pending
                 .iter_mut()
-                .find(|transaction| !transaction.settling_silently && transaction.public.transaction_id == transaction_id)
+                .find(|transaction| {
+                    !transaction.settling_silently
+                        && transaction.public.transaction_id == transaction_id
+                })
                 .ok_or(CaptureError::NotFound)?;
             let mut request = merge_group_request(transaction.request.clone(), request, &context)?;
             // 任务组落在默认目录：预填的是按捕获名（多为分享页地址）算出的分类目录，不代表组内
@@ -785,7 +854,11 @@ impl CaptureService {
 
     fn publish_pending(&self, pending: &VecDeque<CaptureTransaction>) {
         self.events.publish(AgentEvent::PendingCapturesChanged(
-            pending.iter().filter(|tx| !tx.settling_silently).map(|tx| tx.public.clone()).collect(),
+            pending
+                .iter()
+                .filter(|tx| !tx.settling_silently)
+                .map(|tx| tx.public.clone())
+                .collect(),
         ));
     }
 }
@@ -796,7 +869,7 @@ impl CaptureService {
         &self,
         transaction_id: &str,
     ) -> Result<CaptureTransaction, CaptureError> {
-        self.take_pending(transaction_id, None).await
+        self.take_pending(transaction_id, None, false).await
     }
 
     /// 同 [`remove_pending`](Self::remove_pending)；`interim` 在出队的同一把锁内记下，
@@ -805,13 +878,14 @@ impl CaptureService {
         &self,
         transaction_id: &str,
         interim: Option<CaptureOutcome>,
+        silent: bool,
     ) -> Result<CaptureTransaction, CaptureError> {
         let transaction = {
             let mut pending = self.pending.lock().await;
             let index = pending
                 .iter()
                 .position(|transaction| {
-                    (!transaction.settling_silently || interim == Some(CaptureOutcome::InFlight))
+                    transaction.settling_silently == silent
                         && transaction.public.transaction_id == transaction_id
                 })
                 .ok_or(CaptureError::NotFound)?;
@@ -838,7 +912,7 @@ impl CaptureService {
         &self,
         transaction_id: &str,
     ) -> Result<DownloadRequest, CaptureError> {
-        self.take_pending(transaction_id, Some(CaptureOutcome::InFlight))
+        self.take_pending(transaction_id, Some(CaptureOutcome::InFlight), false)
             .await
             .map(|transaction| transaction.request)
     }
@@ -948,6 +1022,7 @@ fn split_batch(request: DownloadRequest) -> Vec<DownloadRequest> {
             method: None,
             body: None,
             audio_url: None,
+            routing_hints: None,
         })
         .collect()
 }
@@ -1353,14 +1428,24 @@ mod tests {
             "download.silent_download": true,
             "download.capture_device_rules": "zip=cloud:phone",
         }));
-        let mut request: DownloadRequest = serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
+        let mut request: DownloadRequest =
+            serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
         request.cookies = "sid=secret".to_owned();
         request.headers = Some([("Authorization".to_owned(), "Bearer secret".to_owned())].into());
-        let result = capture.submit(request.clone(), CaptureOrigin::External).await.expect("confirmation");
+        let result = capture
+            .submit(request.clone(), CaptureOrigin::External)
+            .await
+            .expect("confirmation");
         let pending = capture.pending.lock().await;
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].public.transaction_id, result["transactionIds"][0]);
-        assert_eq!(pending[0].public.routing_error.as_deref(), Some("captureRoutingContextRequired"));
+        assert_eq!(
+            pending[0].public.transaction_id,
+            result["transactionIds"][0]
+        );
+        assert_eq!(
+            pending[0].public.routing_error.as_deref(),
+            Some("captureRoutingContextRequired")
+        );
         assert_eq!(pending[0].public.suggested_target, None);
         assert_eq!(pending[0].request.cookies, request.cookies);
         assert_eq!(pending[0].request.headers, request.headers);
@@ -1372,11 +1457,18 @@ mod tests {
             "download.silent_download": true,
             "download.capture_device_rules": "zip=link:missing",
         }));
-        let request = serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
-        let result = capture.submit(request, CaptureOrigin::External).await.expect("confirmation");
+        let request =
+            serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
+        let result = capture
+            .submit(request, CaptureOrigin::External)
+            .await
+            .expect("confirmation");
         assert_eq!(result["transactionIds"].as_array().unwrap().len(), 1);
         let pending = capture.list().await;
-        assert_eq!(pending[0].routing_error.as_deref(), Some("captureRoutingTargetUnavailable"));
+        assert_eq!(
+            pending[0].routing_error.as_deref(),
+            Some("captureRoutingTargetUnavailable")
+        );
     }
 
     #[tokio::test]
@@ -1385,8 +1477,14 @@ mod tests {
             "download.silent_download": true,
             "download.capture_device_rules": "apk=link:phone",
         }));
-        let request = serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
-        assert!(capture.submit(request, CaptureOrigin::External).await.is_err());
+        let request =
+            serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
+        assert!(
+            capture
+                .submit(request, CaptureOrigin::External)
+                .await
+                .is_err()
+        );
         assert!(capture.list().await.is_empty());
     }
 
@@ -1691,6 +1789,7 @@ mod tests {
                 raw: "k=v".to_owned(),
             }),
             audio_url: Some("https://example.com/a.m4a".to_owned()),
+            routing_hints: None,
         }
     }
 

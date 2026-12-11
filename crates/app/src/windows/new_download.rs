@@ -5,7 +5,11 @@
 //! 端口），捕获条目经 `agent.capture.resolve` 确认；表单释放时未确认的捕获一并忽略。
 //! 成功后关窗并在主窗口 toast。
 
-use std::{collections::{HashMap, HashSet}, rc::Rc, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+};
 
 use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, CaptureResolveParams, CloudDevice, DaemonEvent, LinkDeviceInfo,
@@ -45,7 +49,6 @@ struct CaptureDispatch {
     /// 不带配置 / 队列 / 运行时目录），daemon 连上后需补投影一次。
     provisional: bool,
     handed: HashSet<String>,
-    retry_routed: HashSet<String>,
     capture_routing: Option<(Option<String>, Option<String>)>,
     cloud_devices: Vec<CloudDevice>,
     cloud_user: Option<String>,
@@ -441,28 +444,32 @@ fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
                 .iter()
                 .any(|capture| &capture.transaction_id == transaction_id)
         });
-        dispatch.retry_routed.retain(|id| pending.iter().any(|capture| &capture.transaction_id == id));
-        for capture in pending {
-            if capture.routing_error.as_deref() == Some("captureRoutingDispatchFailed")
-                && dispatch.retry_routed.remove(&capture.transaction_id)
-            {
-                dispatch.handed.remove(&capture.transaction_id);
-            }
-        }
         let form = dispatch.form.as_ref().and_then(WeakEntity::upgrade);
-        let first = pending.iter().find(|capture| !dispatch.handed.contains(&capture.transaction_id));
+        let first = pending
+            .iter()
+            .find(|capture| !dispatch.handed.contains(&capture.transaction_id));
         let routing = if form.is_some() {
             dispatch.capture_routing.clone()
         } else {
-            first.map(|capture| (capture.suggested_target.clone(), capture.routing_error.clone()))
+            first.map(|capture| {
+                (
+                    capture.suggested_target.clone(),
+                    capture.routing_error.clone(),
+                )
+            })
         };
-        let mut urls = pending.iter().filter(|capture| dispatch.handed.contains(&capture.transaction_id))
-            .map(|capture| capture.url.as_str()).collect::<HashSet<_>>();
+        let mut urls = pending
+            .iter()
+            .filter(|capture| dispatch.handed.contains(&capture.transaction_id))
+            .map(|capture| capture.url.as_str())
+            .collect::<HashSet<_>>();
         let fresh = pending
             .iter()
             .filter(|capture| {
                 let compatible = match &routing {
-                    Some((target, error)) => capture.suggested_target == *target && capture.routing_error == *error,
+                    Some((target, error)) => {
+                        capture.suggested_target == *target && capture.routing_error == *error
+                    }
                     None => capture.suggested_target.is_none() && capture.routing_error.is_none(),
                 };
                 compatible
@@ -473,8 +480,13 @@ fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
             .cloned()
             .collect::<Vec<_>>();
         let mut groups = HashMap::<_, HashMap<_, usize>>::new();
-        for capture in pending.iter().filter(|capture| !dispatch.handed.contains(&capture.transaction_id)) {
-            let urls = groups.entry((&capture.suggested_target, &capture.routing_error)).or_default();
+        for capture in pending
+            .iter()
+            .filter(|capture| !dispatch.handed.contains(&capture.transaction_id))
+        {
+            let urls = groups
+                .entry((&capture.suggested_target, &capture.routing_error))
+                .or_default();
             *urls.entry(capture.url.as_str()).or_default() += 1;
         }
         let remaining = groups.values().filter_map(|urls| urls.values().max()).sum();
@@ -514,9 +526,18 @@ fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
     open_with(cx, context, fresh, remaining);
 }
 
-fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<PendingCaptureDto>, remaining: usize) {
-    let capture_routing = captures.first()
-        .map(|capture| (capture.suggested_target.clone(), capture.routing_error.clone()));
+fn open_with(
+    cx: &mut App,
+    mut context: NewDownloadContext,
+    captures: Vec<PendingCaptureDto>,
+    remaining: usize,
+) {
+    let capture_routing = captures.first().map(|capture| {
+        (
+            capture.suggested_target.clone(),
+            capture.routing_error.clone(),
+        )
+    });
     context.offline_available = offline_available(cx);
     let initial_urls = context.initial_urls.clone();
     let desktop = Desktop::global(cx);
@@ -581,8 +602,12 @@ fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<Pendin
             cx.observe_release(&form, move |form, cx| {
                 ignore_captures(form.take_captures(), &port, cx);
                 cx.defer(|cx| {
-                    let pending = Desktop::global(cx).session.read(cx).agent_snapshot()
-                        .map(|snapshot| snapshot.pending_captures.clone()).unwrap_or_default();
+                    let pending = Desktop::global(cx)
+                        .session
+                        .read(cx)
+                        .agent_snapshot()
+                        .map(|snapshot| snapshot.pending_captures.clone())
+                        .unwrap_or_default();
                     sync_captures(cx, &pending);
                 });
             })
@@ -707,7 +732,9 @@ fn submit_offline(items: Vec<OfflineItem>, port: &AgentDownloadsPort, cx: &mut A
 ///（外部捕获拉起的界面没有主窗口，关表单即最后一个窗口）。
 fn submit(submission: NewDownloadSubmission, port: &Arc<AgentDownloadsPort>, cx: &mut App) {
     let routed = match &submission {
-        NewDownloadSubmission::Remote(remote) => remote.items.iter()
+        NewDownloadSubmission::Remote(remote) => remote
+            .items
+            .iter()
             .filter_map(|item| item.capture_route.as_ref().map(|(id, _)| id.clone()))
             .collect::<Vec<_>>(),
         _ => Vec::new(),
@@ -763,9 +790,16 @@ fn submit(submission: NewDownloadSubmission, port: &Arc<AgentDownloadsPort>, cx:
         }
         cx.update(|cx| {
             if !ok && !routed.is_empty() {
-                cx.global_mut::<CaptureDispatch>().retry_routed.extend(routed);
-                let pending = Desktop::global(cx).session.read(cx).agent_snapshot()
-                    .map(|snapshot| snapshot.pending_captures.clone()).unwrap_or_default();
+                let dispatch = cx.global_mut::<CaptureDispatch>();
+                for id in routed {
+                    dispatch.handed.remove(&id);
+                }
+                let pending = Desktop::global(cx)
+                    .session
+                    .read(cx)
+                    .agent_snapshot()
+                    .map(|snapshot| snapshot.pending_captures.clone())
+                    .unwrap_or_default();
                 sync_captures(cx, &pending);
             }
             let main = match WindowRegistry::handle(cx, &WindowKey::Main) {

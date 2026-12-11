@@ -59,6 +59,16 @@ describe("buildAndroidIntentUrl", () => {
     expect(parsed.extras.get(ANDROID_EXTRA.userAgent)).toBe("UA/1");
   });
 
+  test("a marked browser fallback retains the original request for local use", () => {
+    const headers = { "User-Agent": "Fallback UA" };
+    const routingHints = { pageReferrer: true, fallbackUserAgent: true };
+    const referrer = "https://host.test/page";
+    const parsed = parseIntentUri(buildAndroidIntentUrl({ url: "https://host.test/a.zip", headers, referrer, routingHints })!);
+    expect(parsed.extras.get(ANDROID_EXTRA.referer)).toBe(referrer);
+    expect(JSON.parse(parsed.extras.get(ANDROID_EXTRA.headers)!)).toEqual(headers);
+    expect(JSON.parse(parsed.extras.get(ANDROID_EXTRA.routingHints)!)).toEqual(routingHints);
+  });
+
   test("magnet and ed2k keep their scheme and escape '#'", () => {
     const magnet = parseIntentUri(
       buildAndroidIntentUrl({ url: "MAGNET:?xt=urn:btih:abc&dn=C#%20Book" })!,

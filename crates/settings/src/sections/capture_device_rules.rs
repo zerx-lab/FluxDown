@@ -139,7 +139,11 @@ pub(crate) fn group(ctx: &SectionContext) -> SettingsSection {
                         .iter()
                         .find(|choice| choice.target == target)
                         .map_or_else(
-                            || translator.text("captureRoutingDeviceUnavailable").to_owned(),
+                            || {
+                                translator
+                                    .text("captureRoutingDeviceUnavailable")
+                                    .to_owned()
+                            },
                             |choice| choice.label.clone(),
                         );
                     let existing = Existing {
@@ -301,7 +305,13 @@ impl Render for Editor {
             .as_ref()
             .and_then(|target| choices.iter().find(|choice| &choice.target == target))
             .map_or_else(
-                || text(if current.is_some() { "captureRoutingDeviceUnavailable" } else { "captureDeviceRuleTarget" }),
+                || {
+                    text(if current.is_some() {
+                        "captureRoutingDeviceUnavailable"
+                    } else {
+                        "captureDeviceRuleTarget"
+                    })
+                },
                 |choice| choice.label.clone().into(),
             );
         let disabled = state.is_read_only() || state.preference_pending(PREF);
@@ -309,7 +319,9 @@ impl Render for Editor {
             .as_ref()
             .is_some_and(|target| choices.iter().any(|choice| &choice.target == target));
         let suffix = self.suffix.read(cx).value();
-        let valid = suffix.split(',').all(|value| capture_extension(value).is_some());
+        let valid = suffix
+            .split(',')
+            .all(|value| capture_extension(value).is_some());
         let show_error = !suffix.trim().is_empty() && !valid;
         let view = cx.weak_entity();
         let theme = active_theme(cx);
@@ -397,7 +409,11 @@ impl Render for Editor {
 impl Editor {
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let suffix = self.suffix.read(cx).value();
-        let Some(extensions) = suffix.split(',').map(capture_extension).collect::<Option<Vec<_>>>() else {
+        let Some(extensions) = suffix
+            .split(',')
+            .map(capture_extension)
+            .collect::<Option<Vec<_>>>()
+        else {
             return;
         };
         let Some(target) = self.target.as_deref() else {
@@ -430,7 +446,7 @@ mod tests {
             index: 1,
             line: " .APK = cloud:one ".to_owned(),
         };
-        assert_eq!(rule(&existing.line), Some(("APK", "cloud:one")));
+        assert_eq!(rule(&existing.line), Some((".APK", "cloud:one")));
         assert_eq!(rule("..apk=cloud:one"), None);
         assert_eq!(rule("exe=link:"), None);
         assert_eq!(

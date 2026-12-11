@@ -6,6 +6,7 @@ import com.fluxdown.core.protocol.CategoryRules
 import com.fluxdown.core.protocol.CustomCategoryDto
 import com.fluxdown.core.protocol.Json
 import com.fluxdown.core.protocol.JsonValue
+import com.fluxdown.core.protocol.boolOrNull
 import com.fluxdown.core.protocol.jsonObject
 import com.fluxdown.core.protocol.jsonObjectOmitNulls
 import com.fluxdown.core.protocol.objOrNull
@@ -29,6 +30,8 @@ data class ExternalDownload(
     val hasUnusableRoutingContext: Boolean = false,
     val routingTargetId: String? = null,
     val routingDispatchFailed: Boolean = false,
+    val pageReferrerHint: Boolean = false,
+    val fallbackUserAgentHint: Boolean = false,
 ) {
     /**
      * 命中分类（且该分类配置了目录）的保存目录，规则同 agent `capture.rs::with_category_dir`：
@@ -82,18 +85,24 @@ object ExternalIntake {
         referer: String? = null,
         fileName: String? = null,
         headersJson: String? = null,
+        routingHintsJson: String? = null,
     ): ExternalDownload? {
         val raw = data?.trim().orEmpty()
         if (raw.isEmpty()) return null
         if (raw.startsWith(PROTOCOL_PREFIX, ignoreCase = true)) return fromProtocol(raw)
-        val headers = LinkedHashMap(decodeHeaders(headersJson))
+        val headerFields = headersJson?.takeIf { it.length <= MAX_HEADERS_JSON_LEN }?.let(Json::parseOrNull).objOrNull
+        val headers = decodeHeaderFields(headerFields)
         val ua = userAgent?.trim().orEmpty()
         if (ua.isNotEmpty() && headers.keys.none { it.equals("User-Agent", ignoreCase = true) } && headers.size < MAX_HEADERS) {
             headers["User-Agent"] = ua.take(MAX_HEADER_VALUE_LEN)
         }
+        val hints = routingHintsJson?.takeIf { it.length <= 128 }?.let(Json::parseOrNull).objOrNull
         return normalize(raw, fileName.orEmpty(), cookie.orEmpty(), referer.orEmpty(), headers)?.copy(
-            hasUnusableRoutingContext = headers.isEmpty() && !headersJson.isNullOrBlank() &&
-                Json.parseOrNull(headersJson).objOrNull?.isEmpty() != true,
+            hasUnusableRoutingContext = !headersJson.isNullOrBlank() &&
+                (headerFields == null ||
+                    headerFields.any { (name, value) -> value.stringOrNull == null || name !in headers }),
+            pageReferrerHint = hints?.get("pageReferrer").boolOrNull == true,
+            fallbackUserAgentHint = hints?.get("fallbackUserAgent").boolOrNull == true,
         )
     }
 
@@ -110,7 +119,11 @@ object ExternalIntake {
      */
     fun decodeHeaders(json: String?): Map<String, String> {
         if (json.isNullOrEmpty() || json.length > MAX_HEADERS_JSON_LEN) return emptyMap()
-        val fields = Json.parseOrNull(json).objOrNull ?: return emptyMap()
+        return decodeHeaderFields(Json.parseOrNull(json).objOrNull)
+    }
+
+    private fun decodeHeaderFields(fields: Map<String, JsonValue>?): LinkedHashMap<String, String> {
+        if (fields == null) return LinkedHashMap()
         val out = LinkedHashMap<String, String>()
         for ((key, value) in fields) {
             if (out.size >= MAX_HEADERS) break

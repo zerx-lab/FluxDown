@@ -149,7 +149,7 @@ impl LinkProbe {
 impl NewDownloadView {
     /// 链接 / 捕获变化后同步探测：满足条件才（防抖后）发请求，其余情况清除状态。
     pub(super) fn sync_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.inferred_capture_target.is_some() && self.target != super::DispatchTarget::Local {
+        if self.target != super::DispatchTarget::Local && self.has_routed_capture() {
             self.probe.retarget(None, ProbeStatus::Idle);
             self.sync_rename(window, cx);
             return;
@@ -466,10 +466,18 @@ mod tests {
                 let mut pending = capture(URL, "", 0);
                 pending.suggested_target = Some("cloud:phone".to_owned());
                 view.add_captures(vec![pending], window, cx);
-                assert_eq!(view.target, super::super::DispatchTarget::Cloud("phone".to_owned()));
+                assert_eq!(
+                    view.target,
+                    super::super::DispatchTarget::Cloud("phone".to_owned())
+                );
                 view.set_targets(Vec::new(), window, cx);
-                assert!(!view.can_submit(cx), "a missing inferred device must not become a local submission");
-                view.urls.update(cx, |input, cx| input.set_value("https://example.com/another.zip", window, cx));
+                assert!(
+                    !view.can_submit(cx),
+                    "a missing inferred device must not become a local submission"
+                );
+                view.urls.update(cx, |input, cx| {
+                    input.set_value("https://example.com/another.zip", window, cx)
+                });
                 view.refresh_entries(window, cx);
                 assert_eq!(view.target, super::super::DispatchTarget::Local);
                 assert!(view.inferred_capture_target.is_none());

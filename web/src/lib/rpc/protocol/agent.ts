@@ -707,7 +707,7 @@ export interface PendingCaptureDto {
   /** 携带的请求头名（不含值）。 */
   headerNames: string[];
   suggestedTarget?: string;
-  routingError?: 'captureRoutingContextRequired' | 'captureRoutingTargetUnavailable';
+  routingError?: 'captureRoutingContextRequired' | 'captureRoutingTargetUnavailable' | 'captureRoutingDispatchFailed';
 }
 
 /** 只读捕获预解析；不消费事务，原 URL/method/body/audioUrl 不可被表单覆盖。 */

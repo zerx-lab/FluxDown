@@ -3,6 +3,7 @@ package com.fluxdown.core.capture
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CaptureDeviceRulesTest {
@@ -24,6 +25,20 @@ class CaptureDeviceRulesTest {
             request.copy(url = "https://user:secret@host.test/a.zip"),
             request.copy(url = "https://host.test\\other/a.zip"),
         )) assertFalse(CaptureDeviceRules.canDispatch(protected))
+    }
+
+    @Test fun onlyMarkedBrowserFallbackContextCanBeDiscarded() {
+        val request = ExternalIntake.fromView(
+            "https://host.test/a.zip",
+            referer = "https://host.test/page",
+            headersJson = """{"User-Agent":"Fallback UA"}""",
+            routingHintsJson = """{"pageReferrer":true,"fallbackUserAgent":true}""",
+        )!!
+        assertTrue(CaptureDeviceRules.canDispatch(request))
+        assertFalse(CaptureDeviceRules.canDispatch(request.copy(pageReferrerHint = false)))
+        assertFalse(CaptureDeviceRules.canDispatch(request.copy(fallbackUserAgentHint = false)))
+        assertFalse(CaptureDeviceRules.canDispatch(request.copy(cookies = "sid=1")))
+        assertFalse(CaptureDeviceRules.canDispatch(request.copy(headers = request.headers + ("Referer" to request.referrer))))
     }
 
     @Test fun malformedOrUnsupportedEnvelopeContextIsNotReclassifiedAsPortable() {

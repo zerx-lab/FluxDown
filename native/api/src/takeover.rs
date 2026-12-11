@@ -52,6 +52,7 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<DownloadRequest, String> {
             method: None,
             body: None,
             audio_url: None,
+            routing_hints: None,
         });
     }
 
@@ -104,6 +105,7 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<DownloadRequest, String> {
             method: None,
             body: None,
             audio_url: None,
+            routing_hints: None,
         });
     }
 

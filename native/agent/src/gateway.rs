@@ -1624,10 +1624,14 @@ impl GatewayService {
                 tracing::debug!(error = %error, "rejected capture resolve params");
                 RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
             })?;
-        if params.accepted && let Some(target) = params.route_target {
-            return capture_value(self.capture.resolve_routed(
-                &params.transaction_id, target, params.request,
-            ).await);
+        if params.accepted
+            && let Some(target) = params.route_target
+        {
+            return capture_value(
+                self.capture
+                    .resolve_routed(&params.transaction_id, target, params.request)
+                    .await,
+            );
         }
         capture_value(
             self.capture
@@ -1713,6 +1717,7 @@ impl GatewayService {
             method: None,
             body: None,
             audio_url: None,
+            routing_hints: None,
         };
         let options = crate::capture::TorrentCreateOptions {
             unattended: params.silent,

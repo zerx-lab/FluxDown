@@ -347,38 +347,40 @@ impl NewDownloadSubmission {
                     .into_iter()
                     .filter_map(|item| {
                         if let Some((transaction_id, route_target)) = item.capture_route {
-                            return Some(DownloadsCommand::CaptureResolve(Box::new(CaptureResolveParams {
-                                transaction_id,
-                                accepted: true,
-                                failed: false,
-                                disable_category_route: true,
-                                route_target: Some(route_target),
-                                request: Some(CreateTaskRequest {
-                                    url: item.url,
-                                    file_name: item.file_name.unwrap_or_default(),
-                                    save_dir: save_dir.clone().unwrap_or_default(),
-                                    ..Default::default()
-                                }),
-                            })));
+                            return Some(DownloadsCommand::CaptureResolve(Box::new(
+                                CaptureResolveParams {
+                                    transaction_id,
+                                    accepted: true,
+                                    failed: false,
+                                    disable_category_route: true,
+                                    route_target: Some(route_target),
+                                    request: Some(CreateTaskRequest {
+                                        url: item.url,
+                                        file_name: item.file_name.unwrap_or_default(),
+                                        save_dir: save_dir.clone().unwrap_or_default(),
+                                        ..Default::default()
+                                    }),
+                                },
+                            )));
                         }
                         match &target {
-                        DispatchTarget::Cloud(device_id) => {
-                            Some(DownloadsCommand::RemoteDispatch(RemoteDispatchParams {
-                                to_device: device_id.clone(),
-                                url: item.url,
-                                file_name: item.file_name,
-                                save_dir: save_dir.clone(),
-                            }))
-                        }
-                        DispatchTarget::Paired(fingerprint) => {
-                            Some(DownloadsCommand::LinkDispatch(LinkDispatchParams {
-                                fingerprint: fingerprint.clone(),
-                                url: item.url,
-                                file_name: item.file_name,
-                                save_dir: save_dir.clone(),
-                            }))
-                        }
-                        DispatchTarget::Local => None,
+                            DispatchTarget::Cloud(device_id) => {
+                                Some(DownloadsCommand::RemoteDispatch(RemoteDispatchParams {
+                                    to_device: device_id.clone(),
+                                    url: item.url,
+                                    file_name: item.file_name,
+                                    save_dir: save_dir.clone(),
+                                }))
+                            }
+                            DispatchTarget::Paired(fingerprint) => {
+                                Some(DownloadsCommand::LinkDispatch(LinkDispatchParams {
+                                    fingerprint: fingerprint.clone(),
+                                    url: item.url,
+                                    file_name: item.file_name,
+                                    save_dir: save_dir.clone(),
+                                }))
+                            }
+                            DispatchTarget::Local => None,
                         }
                     })
                     .collect();
@@ -655,7 +657,9 @@ impl SubmissionReport {
         if self.delivery_uncertain {
             return SubmitNotice {
                 ok: false,
-                message: translator.text("captureRoutingDeliveryUncertain").to_owned(),
+                message: translator
+                    .text("captureRoutingDeliveryUncertain")
+                    .to_owned(),
             };
         }
         let strings = NewDownloadStrings::from_translator(translator);
