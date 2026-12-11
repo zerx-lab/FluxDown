@@ -439,8 +439,7 @@ async fn open_loading(
     (session, handle, connector)
 }
 
-#[tokio::test(start_paused = true)]
-async fn capability_refresh_during_task_paging_negotiates_a_new_hello_without_backoff() {
+async fn assert_paging_capability_refresh(refresh: impl FnOnce(&LinkHandle)) {
     let (session, first, connector) = open_loading(2, Timing::default()).await;
     first.send_task_page(2, &["old"], Some("old"));
     assert_quiet(&session).await;
@@ -460,7 +459,7 @@ async fn capability_refresh_during_task_paging_negotiates_a_new_hello_without_ba
     connector.push(Ok(second));
 
     let before = tokio::time::Instant::now();
-    first.close(CloseInfo::CapabilitiesChanged);
+    refresh(&first);
     let refreshed = snapshot_of(next(&session).await);
     assert_eq!(before.elapsed(), Duration::ZERO, "no backoff on refresh");
     assert!(!refreshed.tasks_loading);
@@ -472,6 +471,29 @@ async fn capability_refresh_during_task_paging_negotiates_a_new_hello_without_ba
             .iter()
             .any(|item| item == capability)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn capability_refresh_during_task_paging_negotiates_a_new_hello_without_backoff() {
+    assert_paging_capability_refresh(|link| link.close(CloseInfo::CapabilitiesChanged)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn task_page_capability_rejection_reconnects_before_the_close_arrives() {
+    use fluxdown_protocol::{ApplicationErrorCode, ErrorReason, RpcErrorData, RpcErrorObject};
+
+    assert_paging_capability_refresh(|link| {
+        // Only the rejection arrives: the gateway may still be draining another request.
+        let rejection = RpcErrorObject::application(
+            "agent RPC request not submitted",
+            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(ErrorReason::RpcCapabilitiesRefreshing),
+        );
+        link.pages
+            .send(Err(rejection.into()))
+            .expect("task page rejection");
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]

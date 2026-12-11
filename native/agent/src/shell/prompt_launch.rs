@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 pub(super) const HOLD: Duration = Duration::from_secs(1);
 /// 待确认交互不变时为确认拉起界面的次数上限。
 pub(super) const MAX_PROMPT_ATTEMPTS: u32 = 3;
-/// 等待官方 UI 首个快照完成的单任务意图上限；不会为每项启动进程或定时器。
+/// Pending single-task intent limit while waiting for an official UI to finish bootstrap.
 pub(super) const MAX_PENDING_TASKS: usize = 1024;
 
 #[derive(Debug, Default)]
@@ -77,7 +77,7 @@ impl UiLaunches {
             && self.hold_until.is_none_or(|until| now >= until)
     }
 
-    /// 仅首个 ID 通过命令行传递以保活；其余 ID 在首个快照后由事件重放交付。
+    /// Only the first ID is passed on the command line; bootstrap delivers the remaining IDs.
     pub(super) fn begin_task(&mut self, now: Instant) -> Option<String> {
         if !self.task_due(now) {
             return None;

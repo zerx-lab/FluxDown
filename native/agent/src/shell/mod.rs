@@ -16,6 +16,7 @@ mod show_window;
 #[cfg(feature = "desktop")]
 mod tray_model;
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -208,7 +209,7 @@ fn has_desktop_session(availability: TrayAvailability) -> bool {
 pub struct ShellState {
     availability: TrayAvailability,
     ui_clients: AtomicUsize,
-    /// 已订阅事件且取得初始快照的官方 UI；hello 本身不足以安全接收瞬时任务意图。
+    /// Official UIs that have finished bootstrap (or received the snapshot on older clients).
     ready_ui_clients: AtomicUsize,
     resident: AtomicBool,
     tray_visible: AtomicBool,
@@ -288,22 +289,30 @@ impl ShellState {
         self.changed.notify_one();
     }
 
-    /// 初始快照成功应答后才重放：订阅早于快照，重放 sequence 严格晚于快照。
-    /// 与捕获入队共用同一把锁，避免就绪切换间隙漏掉意图；每个 ID 单独发布，消费后即移除。
+    /// Legacy peers receive queued launches as events sequenced after their initial snapshot.
     pub fn ui_snapshot_ready(&self) {
         let mut launches = self.launches();
+        for task_id in self.claim_task_launches(&mut launches) {
+            self.events
+                .publish(AgentEvent::CaptureTasksStarted(vec![task_id]));
+        }
+    }
+
+    /// Complete bootstrap and claim pending launches under the same lock used by capture.
+    pub(crate) fn ui_bootstrap_ready(&self) -> VecDeque<String> {
+        self.claim_task_launches(&mut self.launches())
+    }
+
+    fn claim_task_launches(&self, launches: &mut UiLaunches) -> VecDeque<String> {
         self.ready_ui_clients.fetch_add(1, Ordering::AcqRel);
         if !self
             .events
             .inspect(|snapshot| task_windows_enabled(&snapshot.preferences))
         {
             launches.clear_tasks();
-            return;
+            return VecDeque::new();
         }
-        for task_id in launches.take_tasks() {
-            self.events
-                .publish(AgentEvent::CaptureTasksStarted(vec![task_id]));
-        }
+        launches.take_tasks()
     }
 
     /// 官方 UI 断开。最后一个 UI 断开后留静默期给重连，之后若仍有待确认交互由控制循环拉起界面。
@@ -402,7 +411,7 @@ impl ShellState {
     }
 
     /// 单任务捕获需要进度或完成提示时登记意图；批量捕获不调用此入口。
-    /// hello 后尚未取快照的 UI 仍需补投，已就绪 UI 则继续消费原始 CaptureTasksStarted。
+    /// UIs still bootstrapping need replay; ready UIs consume the original capture event.
     pub fn launch_for_task_windows(&self, task_id: &str) {
         if !has_desktop_session(self.availability) {
             return;
@@ -444,7 +453,7 @@ impl ShellState {
             };
             task_id
         };
-        // 首项保活兼容现有命令行；首个快照后也会重放，UI 必须幂等消费。
+        // Pass the first ID to keep the process alive as before. Bootstrap replay is idempotent.
         let resident_args = ["--capture", "--progress-task", task_id.as_str()];
         let foreground_args = ["--progress-task", task_id.as_str()];
         let args = if self.resident() {

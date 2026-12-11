@@ -434,8 +434,8 @@ impl Driver {
                 return SyncOutcome::End(SessionEnd::Stop(Stop::fatal(error.into())));
             }
             Ok(Err(error)) => {
-                if let Some(info) = events.take_close() {
-                    return SyncOutcome::End(end_for_close(info));
+                if let Some(end) = end_for_rpc_error(&error, events) {
+                    return SyncOutcome::End(end);
                 }
                 return SyncOutcome::End(SessionEnd::Reconnect {
                     immediate: false,
@@ -650,8 +650,8 @@ impl Driver {
                     return Err(LiveEnd::End(SessionEnd::Stop(Stop::fatal(error.into()))));
                 }
                 Ok(Err(error)) => {
-                    if let Some(info) = events.take_close() {
-                        return Err(LiveEnd::End(end_for_close(info)));
+                    if let Some(end) = end_for_rpc_error(&error, events) {
+                        return Err(LiveEnd::End(end));
                     }
                     return Err(reconnect_end(
                         false,
@@ -692,6 +692,14 @@ fn resync_loop() -> SessionEnd {
         immediate: false,
         reason: "too many consecutive resyncs".to_owned(),
     }
+}
+
+fn end_for_rpc_error(error: &FluxError, events: &mut dyn EventSource) -> Option<SessionEnd> {
+    if matches!(error, FluxError::Rpc { reason: Some(reason), .. } if reason == "rpcCapabilitiesRefreshing")
+    {
+        return Some(SessionEnd::CapabilitiesChanged);
+    }
+    events.take_close().map(end_for_close)
 }
 
 fn end_for_close(info: CloseInfo) -> SessionEnd {

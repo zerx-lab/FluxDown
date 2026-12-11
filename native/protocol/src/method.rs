@@ -1,6 +1,8 @@
 //! 本机服务 JSON-RPC 方法名与能力标识。
 
 pub const SYSTEM_HELLO: &str = "system.hello";
+/// Negotiated desktop UIs can acknowledge completed bootstrap with `{ "uiReady": true }`;
+/// the reply then includes `taskWindowIds`. See [`CAPABILITY_CLIENT_UI_READY`].
 pub const SYSTEM_PING: &str = "system.ping";
 pub const SYSTEM_SNAPSHOT: &str = "system.snapshot";
 /// 分页拉取 `system.snapshot` / 重载事件宣告「待载入」的任务表与队列位置表
@@ -606,6 +608,9 @@ pub const CAPABILITY_AGENT_COPY_TASK_FILES: &str = "agent.copyTaskFiles";
 /// 宿主支持 FluxCloud 离线下载（`agent.offline.*`）；旧宿主没有，客户端据此隐藏入口。
 pub const CAPABILITY_AGENT_OFFLINE: &str = "agent.offline";
 pub const CAPABILITY_CLIENT_SELECTIONS: &str = "client.selections";
+/// Desktop acknowledges completed bootstrap paging with [`SYSTEM_PING`].
+/// The gateway echoes this capability only when it negotiated the acknowledgement.
+pub const CAPABILITY_CLIENT_UI_READY: &str = "client.uiReady";
 
 /// 规范ALL_METHODS。
 pub const ALL_METHODS: &[&str] = &[
@@ -1038,4 +1043,5 @@ pub const AGENT_CAPABILITIES: &[&str] = &[
 ];
 
 /// 规范CLIENT_CAPABILITIES。
-pub const CLIENT_CAPABILITIES: &[&str] = &[CAPABILITY_CLIENT_SELECTIONS];
+pub const CLIENT_CAPABILITIES: &[&str] =
+    &[CAPABILITY_CLIENT_SELECTIONS, CAPABILITY_CLIENT_UI_READY];

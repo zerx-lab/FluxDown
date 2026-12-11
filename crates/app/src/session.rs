@@ -189,6 +189,14 @@ impl AgentSession {
                     }
                 }
                 AgentClientEvent::Capabilities(capabilities) => self.capabilities = capabilities,
+                AgentClientEvent::CaptureLaunches(ids) => {
+                    // Let preceding snapshot and replay signals populate the window tracker first.
+                    App::defer(cx, move |cx| {
+                        for id in ids {
+                            crate::progress_windows::user_started_on_launch(id, cx);
+                        }
+                    });
+                }
                 AgentClientEvent::Stale => self.go_stale(cx),
                 AgentClientEvent::TablesLoaded(loaded) => {
                     let installed = self

@@ -4157,10 +4157,28 @@ fn flat_path_missing(path: &Path) -> std::io::Result<bool> {
 }
 
 /// Unlike dev/ino, these markers follow the directories across an unmount.
+/// All tracked entries share these two markers until the outer move commits.
 /// They are registered before creation and armed before any file can move.
 #[derive(serde::Deserialize, serde::Serialize)]
-struct FlatMoveProof {
+struct FlatMoveBatch {
+    token: [u8; 16],
+    directories: FlatMoveDirs,
+    armed: bool,
+    files: HashMap<String, FlatMoveEntry>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct FlatMoveEntry {
     digest: String,
+    at_destination: bool,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct FlatMoveProof {
+    // Old or standalone relocations own their proof. Batch relocations borrow
+    // the digest and directory markers from the move-wide record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
     phase: FlatMovePhase,
 }
 
@@ -4176,6 +4194,30 @@ fn flat_move_marker(dir: &Path, token: &[u8; 16], role: &str) -> PathBuf {
         ".fluxdown-bt-move-{}-{role}",
         uuid::Uuid::from_bytes(*token)
     ))
+}
+
+fn flat_move_markers(from: &Path, to: &Path, token: &[u8; 16]) -> [PathBuf; 2] {
+    [
+        flat_move_marker(from, token, "from"),
+        flat_move_marker(to, token, "to"),
+    ]
+}
+
+pub(crate) fn cleanup_flat_move_markers(
+    from: &Path,
+    to: &Path,
+    token: &[u8; 16],
+) -> std::io::Result<()> {
+    for (dir, marker) in [from, to]
+        .into_iter()
+        .zip(flat_move_markers(from, to, token))
+    {
+        if has_flat_move_marker(&marker)? {
+            std::fs::remove_dir(marker)?;
+        }
+        sync_flat_move_dir(dir)?;
+    }
+    Ok(())
 }
 
 fn has_flat_move_marker(path: &Path) -> std::io::Result<bool> {
@@ -4241,7 +4283,210 @@ impl FlatRelocation {
             .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
     }
 
-    fn matches_file(
+    fn markers(&self, from: &Path, to: &Path) -> std::io::Result<[PathBuf; 2]> {
+        Ok(flat_move_markers(from, to, self.token()?))
+    }
+}
+
+fn flat_move_waiting() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "flat move is waiting for its original source and destination directories",
+    )
+}
+
+fn flat_move_unverified(name: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("could not verify the flat move file '{name}' at its source or destination"),
+    )
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct FlatCompletionPaths {
+    info_hash: String,
+    names: HashMap<PathBuf, String>,
+    // Legacy `published` was only a list of names and cannot prove ownership.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    published_files: HashMap<String, FlatFileStamp>,
+    // A direct-rename intent is sufficient on Unix, where IDs survive rename.
+    // Keep reading old Windows intents, but accept only exact ID matches.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    publishing: HashMap<String, FlatFileStamp>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    private_publications: HashMap<String, FlatPrivatePublication>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relocation: Option<FlatRelocation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    move_batch: Option<FlatMoveBatch>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    rejected: HashSet<String>,
+}
+
+impl FlatCompletionPaths {
+    pub(crate) async fn load(db: &Db, task_id: &str) -> Result<Option<Self>, crate::db::DbError> {
+        Ok(db
+            .get_config(&Self::config_key(task_id))
+            .await?
+            .and_then(|text| serde_json::from_str(&text).ok()))
+    }
+
+    pub(crate) async fn save(&self, db: &Db, task_id: &str) -> Result<(), DownloadError> {
+        let json = self.encode().map_err(|error| {
+            DownloadError::Other(format!("record flat completion paths: {error}"))
+        })?;
+        db.set_config(&Self::config_key(task_id), &json).await?;
+        Ok(())
+    }
+
+    pub(crate) fn config_key(task_id: &str) -> String {
+        format!("bt_completion_flat_{task_id}")
+    }
+
+    pub(crate) fn encode(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    pub(crate) fn take_move_batch(&mut self) -> Option<[u8; 16]> {
+        self.move_batch.take().map(|batch| batch.token)
+    }
+
+    pub(crate) fn prepare_move_batch(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        names: &[String],
+        stage: &Path,
+        resume: bool,
+        save: &dyn Fn(&Self) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        if self.move_batch.is_none() {
+            let mut names = names
+                .iter()
+                .filter(|name| self.published_files.contains_key(*name) && from.join(name) != stage)
+                .peekable();
+            if names.peek().is_none() {
+                return Ok(());
+            }
+            let directories = FlatMoveDirs::read(from, to)?;
+            let mut prepared = Vec::new();
+            for name in names {
+                let src = from.join(name);
+                let (path, stamp, at_destination) = match self.owned_file(name, &src)? {
+                    Some(stamp) => (src, stamp, false),
+                    None if resume => {
+                        let dst = to.join(name);
+                        let stamp = self
+                            .owned_file(name, &dst)?
+                            .ok_or_else(|| flat_move_unverified(name))?;
+                        (dst, stamp, true)
+                    }
+                    // No longer ours before a fresh move touched any files.
+                    // Leave it in place, as when the preview omits it.
+                    None => continue,
+                };
+                let digest = flat_move_digest(&path, &stamp)?;
+                prepared.push((
+                    name,
+                    stamp,
+                    FlatMoveEntry {
+                        digest,
+                        at_destination,
+                    },
+                ));
+            }
+            if FlatMoveDirs::read(from, to)? != directories {
+                return Err(flat_move_waiting());
+            }
+            let mut files = HashMap::with_capacity(prepared.len());
+            for (name, stamp, entry) in prepared {
+                *self
+                    .published_files
+                    .get_mut(name)
+                    .expect("tracked flat file") = stamp;
+                files.insert(name.clone(), entry);
+            }
+            self.move_batch = Some(FlatMoveBatch {
+                token: *uuid::Uuid::new_v4().as_bytes(),
+                directories,
+                armed: false,
+                files,
+            });
+            save(self)?;
+        }
+        let batch = self
+            .move_batch
+            .as_ref()
+            .expect("registered flat move batch");
+        let directories = FlatMoveDirs::read(from, to)?;
+        let source_changed = directories.source != batch.directories.source;
+        let destination_changed = directories.destination != batch.directories.destination;
+        for (dir, marker, changed) in [
+            (
+                from,
+                flat_move_marker(from, &batch.token, "from"),
+                source_changed,
+            ),
+            (
+                to,
+                flat_move_marker(to, &batch.token, "to"),
+                destination_changed,
+            ),
+        ] {
+            if !batch.armed && !changed {
+                create_flat_move_marker(dir, &marker)?;
+            }
+            if !has_flat_move_marker(&marker)? {
+                return Err(flat_move_waiting());
+            }
+        }
+        let mut refreshed = Vec::new();
+        if source_changed || destination_changed {
+            for (name, entry) in &batch.files {
+                let (dir, changed) = if entry.at_destination {
+                    (to, destination_changed)
+                } else {
+                    (from, source_changed)
+                };
+                if !changed {
+                    continue;
+                }
+                let path = dir.join(name);
+                let recorded = &self.published_files[name];
+                let observed =
+                    FlatFileStamp::read(&path)?.ok_or_else(|| flat_move_unverified(name))?;
+                if !recorded.same_metadata(&observed)
+                    || flat_move_digest(&path, &observed)? != entry.digest
+                {
+                    return Err(flat_move_unverified(name));
+                }
+                if !recorded.same_file(&observed) {
+                    refreshed.push((name.as_str(), observed));
+                }
+            }
+        }
+        if FlatMoveDirs::read(from, to)? != directories {
+            return Err(flat_move_waiting());
+        }
+        if !batch.armed || source_changed || destination_changed {
+            for (name, stamp) in refreshed {
+                *self
+                    .published_files
+                    .get_mut(name)
+                    .expect("tracked flat file") = stamp;
+            }
+            let batch = self
+                .move_batch
+                .as_mut()
+                .expect("registered flat move batch");
+            batch.armed = true;
+            batch.directories = directories;
+            save(self)?;
+        }
+        Ok(())
+    }
+
+    fn relocation_matches_file(
         &self,
         path: &Path,
         recorded: &FlatFileStamp,
@@ -4260,55 +4505,38 @@ impl FlatRelocation {
         if !fallback {
             return Ok(false);
         }
-        match &self.proof {
-            Some(proof) => Ok(flat_move_digest(path, observed)? == proof.digest),
+        let pending = self.relocation.as_ref().expect("registered relocation");
+        let digest = pending
+            .proof
+            .as_ref()
+            .and_then(|proof| proof.digest.as_deref())
+            .or_else(|| {
+                self.move_batch
+                    .as_ref()
+                    .and_then(|batch| batch.files.get(&pending.name))
+                    .map(|entry| entry.digest.as_str())
+            });
+        match digest {
+            Some(digest) => Ok(flat_move_digest(path, observed)? == digest),
             None => Ok(!directory_changed),
         }
     }
 
-    fn markers(&self, from: &Path, to: &Path) -> std::io::Result<[PathBuf; 2]> {
-        let token = self.token()?;
-        Ok([
-            flat_move_marker(from, token, "from"),
-            flat_move_marker(to, token, "to"),
-        ])
-    }
-}
-
-#[derive(serde::Deserialize, serde::Serialize)]
-pub(crate) struct FlatCompletionPaths {
-    info_hash: String,
-    names: HashMap<PathBuf, String>,
-    // Legacy `published` was only a list of names and cannot prove ownership.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    published_files: HashMap<String, FlatFileStamp>,
-    // A direct-rename intent is sufficient on Unix, where IDs survive rename.
-    // Keep reading old Windows intents, but accept only exact ID matches.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    publishing: HashMap<String, FlatFileStamp>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    private_publications: HashMap<String, FlatPrivatePublication>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    relocation: Option<FlatRelocation>,
-    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
-    rejected: HashSet<String>,
-}
-
-impl FlatCompletionPaths {
-    pub(crate) async fn load(db: &Db, task_id: &str) -> Result<Option<Self>, crate::db::DbError> {
-        Ok(db
-            .get_config(&format!("bt_completion_flat_{task_id}"))
-            .await?
-            .and_then(|text| serde_json::from_str(&text).ok()))
-    }
-
-    pub(crate) async fn save(&self, db: &Db, task_id: &str) -> Result<(), DownloadError> {
-        let json = serde_json::to_string(self).map_err(|error| {
-            DownloadError::Other(format!("record flat completion paths: {error}"))
-        })?;
-        db.set_config(&format!("bt_completion_flat_{task_id}"), &json)
-            .await?;
-        Ok(())
+    fn relocation_markers(&self, from: &Path, to: &Path) -> std::io::Result<[PathBuf; 2]> {
+        let pending = self.relocation.as_ref().expect("registered relocation");
+        if let Some(batch) = &self.move_batch
+            && pending
+                .proof
+                .as_ref()
+                .is_some_and(|proof| proof.digest.is_none())
+        {
+            if pending.reverse {
+                let [original, target] = flat_move_markers(to, from, &batch.token);
+                return Ok([target, original]);
+            }
+            return Ok(flat_move_markers(from, to, &batch.token));
+        }
+        pending.markers(from, to)
     }
 
     fn plan_publications(&mut self, moves: &[CompletionMove]) {
@@ -4485,10 +4713,10 @@ impl FlatCompletionPaths {
         }) = &pending.proof
         {
             let published = *published;
-            let (dir, remounted, role) = if published {
-                (to, destination_remounted, "to")
+            let (dir, remounted) = if published {
+                (to, destination_remounted)
             } else {
-                (from, source_remounted, "from")
+                (from, source_remounted)
             };
             let path = dir.join(&pending.name);
             let recorded = self
@@ -4497,9 +4725,9 @@ impl FlatCompletionPaths {
                 .ok_or(std::io::ErrorKind::InvalidData)?;
             let observed = FlatFileStamp::read(&path)?.ok_or(std::io::ErrorKind::NotFound)?;
             if remounted {
-                let marker = flat_move_marker(dir, pending.token()?, role);
-                if !has_flat_move_marker(&marker)?
-                    || !pending.matches_file(&path, recorded, &observed, true, false)?
+                let markers = self.relocation_markers(from, to)?;
+                if !has_flat_move_marker(&markers[usize::from(published)])?
+                    || !self.relocation_matches_file(&path, recorded, &observed, true, false)?
                 {
                     return Err(std::io::ErrorKind::InvalidData.into());
                 }
@@ -4512,7 +4740,7 @@ impl FlatCompletionPaths {
             } else if !recorded.same_owner(&observed) {
                 return Err(std::io::ErrorKind::InvalidData.into());
             }
-            self.finish_relocation(from, to, save)?;
+            self.finish_relocation(from, to, published, save)?;
             return Ok(published);
         }
         let src = from.join(&pending.name);
@@ -4559,7 +4787,7 @@ impl FlatCompletionPaths {
                             just_published
                                 .as_ref()
                                 .is_some_and(|current| current.same_file(&stamp))
-                                || pending.matches_file(
+                                || self.relocation_matches_file(
                                     &dst,
                                     ready,
                                     &stamp,
@@ -4582,7 +4810,7 @@ impl FlatCompletionPaths {
         let source = FlatFileStamp::read(&src)?;
         let source_unchanged = match &source {
             Some(stamp) => {
-                pending.matches_file(&src, &pending.source, stamp, source_remounted, false)?
+                self.relocation_matches_file(&src, &pending.source, stamp, source_remounted, false)?
             }
             None => false,
         };
@@ -4616,7 +4844,13 @@ impl FlatCompletionPaths {
             {
                 let stamp =
                     FlatFileStamp::read(&private)?.ok_or(std::io::ErrorKind::InvalidData)?;
-                if !pending.matches_file(&private, ready, &stamp, destination_remounted, false)? {
+                if !self.relocation_matches_file(
+                    &private,
+                    ready,
+                    &stamp,
+                    destination_remounted,
+                    false,
+                )? {
                     return Err(std::io::ErrorKind::InvalidData.into());
                 }
             }
@@ -4650,7 +4884,7 @@ impl FlatCompletionPaths {
             proof.phase = FlatMovePhase::Settled { published };
             save(self)?;
         }
-        self.finish_relocation(from, to, save)?;
+        self.finish_relocation(from, to, published, save)?;
         Ok(published)
     }
 
@@ -4671,17 +4905,12 @@ impl FlatCompletionPaths {
                     recorded.destination != directories.destination,
                 )
             });
-        let waiting = || {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "flat move is waiting for its original source and destination directories",
-            )
-        };
+
         match pending.proof.as_ref().map(|proof| &proof.phase) {
-            None if changed.0 || changed.1 => Err(waiting()),
+            None if changed.0 || changed.1 => Err(flat_move_waiting()),
             None | Some(FlatMovePhase::Settled { .. }) => Ok(changed),
             Some(phase) => {
-                let markers = pending.markers(from, to)?;
+                let markers = self.relocation_markers(from, to)?;
                 if *phase == FlatMovePhase::Preparing && !changed.0 && !changed.1 {
                     for (dir, marker) in [from, to].into_iter().zip(&markers) {
                         create_flat_move_marker(dir, marker)?;
@@ -4691,7 +4920,7 @@ impl FlatCompletionPaths {
                     || !has_flat_move_marker(&markers[1])?
                     || FlatMoveDirs::read(from, to)? != *directories
                 {
-                    return Err(waiting());
+                    return Err(flat_move_waiting());
                 }
                 if *phase == FlatMovePhase::Preparing {
                     self.relocation
@@ -4710,26 +4939,42 @@ impl FlatCompletionPaths {
         &mut self,
         from: &Path,
         to: &Path,
+        published: bool,
         save: &dyn Fn(&Self) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        let pending = self
-            .relocation
-            .as_ref()
-            .expect("relocation being reconciled");
-        if pending.proof.is_some() {
-            // Settlement is durable. Remove only the empty directories
-            // reserved by this intent, never any user data.
-            for (dir, marker) in [from, to].into_iter().zip(pending.markers(from, to)?) {
-                if has_flat_move_marker(&marker)? {
-                    std::fs::remove_dir(marker)?;
-                    sync_flat_move_dir(dir)?;
-                }
-            }
-        }
         let pending = self.relocation.take().expect("relocation being reconciled");
+        // Settle the batch's expected side and disarm the per-file intent in
+        // one journal write. The move-wide markers remain armed.
+        let old_side = if published {
+            self.move_batch
+                .as_mut()
+                .and_then(|batch| batch.files.get_mut(&pending.name))
+                .map(|entry| std::mem::replace(&mut entry.at_destination, !pending.reverse))
+        } else {
+            None
+        };
         if let Err(error) = save(self) {
+            if let Some(old_side) = old_side {
+                self.move_batch
+                    .as_mut()
+                    .expect("registered flat move batch")
+                    .files
+                    .get_mut(&pending.name)
+                    .expect("tracked flat file")
+                    .at_destination = old_side;
+            }
             self.relocation = Some(pending);
             return Err(error);
+        }
+        // Only old standalone intents have their own markers. Clearing the
+        // intent must be durable before cleanup can remove its evidence.
+        if pending
+            .proof
+            .as_ref()
+            .is_some_and(|proof| proof.digest.is_some())
+            && let Err(error) = cleanup_flat_move_markers(from, to, pending.token()?)
+        {
+            log_warn!("[BT] clean obsolete flat move markers: {error}");
         }
         Ok(())
     }
@@ -4746,9 +4991,24 @@ impl FlatCompletionPaths {
         let (source_dir, dest_dir) = if reverse { (to, from) } else { (from, to) };
         let src = source_dir.join(name);
         let dst = dest_dir.join(name);
+        let batch_entry = self
+            .move_batch
+            .as_ref()
+            .and_then(|batch| batch.files.get(name));
+        if self.move_batch.is_some()
+            && batch_entry.is_none_or(|entry| entry.at_destination != reverse)
+        {
+            return Ok(false);
+        }
         let Some(source) = self.owned_file(name, &src)? else {
+            if batch_entry.is_some() {
+                return Err(flat_move_unverified(name));
+            }
             return Ok(false);
         };
+        if batch_entry.is_some() && !self.published_files[name].same_file(&source) {
+            return Err(flat_move_unverified(name));
+        }
         let directories = FlatMoveDirs::read(source_dir, dest_dir)?;
         if !flat_path_missing(&dst)? {
             return Err(std::io::ErrorKind::AlreadyExists.into());
@@ -4764,8 +5024,16 @@ impl FlatCompletionPaths {
         };
         let private_path = private.path(dest_dir, source_dir);
         let proof = FlatMoveProof {
-            digest: flat_move_digest(&src, &source)?,
-            phase: FlatMovePhase::Preparing,
+            digest: if batch_entry.is_some() {
+                None
+            } else {
+                Some(flat_move_digest(&src, &source)?)
+            },
+            phase: if batch_entry.is_some() {
+                FlatMovePhase::Armed
+            } else {
+                FlatMovePhase::Preparing
+            },
         };
         self.relocation = Some(FlatRelocation {
             name: name.to_owned(),
@@ -4812,7 +5080,13 @@ impl FlatCompletionPaths {
                     return Err(std::io::ErrorKind::AlreadyExists.into());
                 }
                 let current = FlatFileStamp::read(src)?.ok_or(std::io::ErrorKind::InvalidData)?;
-                if !pending.matches_file(src, &pending.source, &current, source_remounted, false)? {
+                if !self.relocation_matches_file(
+                    src,
+                    &pending.source,
+                    &current,
+                    source_remounted,
+                    false,
+                )? {
                     return Err(std::io::ErrorKind::InvalidData.into());
                 }
                 // Atomic no-clobber rename on platforms that support it;
@@ -4834,7 +5108,7 @@ impl FlatCompletionPaths {
             let stamp = FlatFileStamp::read(path)?.ok_or(std::io::ErrorKind::InvalidData)?;
             if (destination_remounted || !pending.source.same_file(&stamp))
                 && (!flat_path_missing(src)?
-                    || !pending.matches_file(
+                    || !self.relocation_matches_file(
                         path,
                         &pending.source,
                         &stamp,
@@ -4858,7 +5132,7 @@ impl FlatCompletionPaths {
                 .and_then(|private| private.ready.as_ref())
                 .expect("armed private rename");
             let stamp = FlatFileStamp::read(path)?.ok_or(std::io::ErrorKind::InvalidData)?;
-            if !pending.matches_file(
+            if !self.relocation_matches_file(
                 path,
                 ready,
                 &stamp,
@@ -4911,13 +5185,17 @@ impl FlatCompletionPaths {
     pub(crate) fn check_relocated_destination(&self, name: &str, to: &Path) -> std::io::Result<()> {
         // A resumed journaled output may already be at the destination.
         // Never treat an unverifiable source as moved just because it exists.
+        if self
+            .move_batch
+            .as_ref()
+            .is_some_and(|batch| !batch.files.contains_key(name))
+        {
+            return Ok(());
+        }
         if let Some(owner) = self.published_files.get(name)
             && !FlatFileStamp::read(&to.join(name))?.is_some_and(|stamp| owner.same_owner(&stamp))
         {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "could not verify the flat move file at its source or destination",
-            ));
+            return Err(flat_move_unverified(name));
         }
         Ok(())
     }
@@ -8259,6 +8537,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                         publishing: HashMap::new(),
                                         private_publications: HashMap::new(),
                                         relocation: None,
+                                        move_batch: None,
                                         rejected: HashSet::new(),
                                     };
                                     if let Some(previous) = previous_flat {
@@ -10083,6 +10362,7 @@ mod tests {
                         publishing: Default::default(),
                         private_publications: Default::default(),
                         relocation: None,
+                        move_batch: None,
                         rejected: Default::default(),
                     }
                     .save(&db, task_id)
@@ -11199,6 +11479,7 @@ mod tests {
             publishing: std::collections::HashMap::new(),
             private_publications: Default::default(),
             relocation: None,
+            move_batch: None,
             rejected: Default::default(),
         };
         let mut record = serde_json::to_value(&paths).unwrap();
@@ -11334,6 +11615,7 @@ mod tests {
             publishing: HashMap::new(),
             private_publications: HashMap::new(),
             relocation: None,
+            move_batch: None,
             rejected: HashSet::new(),
         };
         journal.plan_publications(&moves);
@@ -11543,6 +11825,131 @@ mod tests {
                 }),
             )
         }
+    }
+
+    fn change_flat_identity(identity: &mut (u64, u64)) {
+        // exFAT can change the volume and file IDs across a remount.
+        identity.0 ^= 1;
+        identity.1 ^= 1;
+    }
+
+    fn change_flat_directory_identities(directories: &mut super::FlatMoveDirs) {
+        change_flat_identity(&mut directories.source.identity);
+        change_flat_identity(&mut directories.destination.identity);
+    }
+
+    #[test]
+    fn resumed_flat_move_revalidates_moved_unmoved_and_in_flight_siblings() {
+        let mut fixture = FlatMoveFixture::new(&["moved", "in-flight", "unmoved"]);
+        let durable = std::cell::RefCell::new(Vec::new());
+        assert!(matches!(
+            fixture.run(false, &|journal| {
+                if journal.relocation.as_ref().is_some_and(|pending| {
+                    pending.name == "in-flight"
+                        && pending.proof.as_ref().is_some_and(|proof| {
+                            proof.phase == (super::FlatMovePhase::Settled { published: true })
+                        })
+                }) {
+                    return Err(std::io::Error::other("interrupted before settlement"));
+                }
+                *durable.borrow_mut() = journal.encode().unwrap().into_bytes();
+                Ok(())
+            }),
+            Err(crate::bt_move::MoveError::Split(_))
+        ));
+        assert_eq!(std::fs::read(fixture.to.join("moved")).unwrap(), b"moved");
+        assert_eq!(
+            std::fs::read(fixture.to.join("in-flight")).unwrap(),
+            b"in-flight"
+        );
+        assert_eq!(
+            std::fs::read(fixture.from.join("unmoved")).unwrap(),
+            b"unmoved"
+        );
+        fixture.journal = serde_json::from_slice(&durable.into_inner()).unwrap();
+        for stamp in fixture.journal.published_files.values_mut() {
+            change_flat_identity(&mut stamp.identity);
+        }
+        let batch = fixture.journal.move_batch.as_mut().unwrap();
+        change_flat_directory_identities(&mut batch.directories);
+        let pending = fixture.journal.relocation.as_mut().unwrap();
+        change_flat_directory_identities(pending.directories.as_mut().unwrap());
+        change_flat_identity(&mut pending.source.identity);
+        let ready = pending.private.as_mut().unwrap().ready.as_mut().unwrap();
+        change_flat_identity(&mut ready.identity);
+
+        let occupied = fixture.to.join("unmoved");
+        std::fs::write(&occupied, b"foreign").unwrap();
+        assert!(matches!(
+            fixture.run(true, &|_| Ok(())),
+            Err(crate::bt_move::MoveError::Split(message)) if message.contains("unmoved")
+        ));
+        for name in ["moved", "in-flight"] {
+            assert!(
+                fixture
+                    .journal
+                    .owns_move_source(name, &fixture.to.join(name))
+            );
+        }
+        assert!(
+            fixture
+                .journal
+                .owns_move_source("unmoved", &fixture.from.join("unmoved"))
+        );
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"foreign");
+        std::fs::remove_file(&occupied).unwrap();
+        assert_eq!(fixture.run(true, &|_| Ok(())), Ok(1));
+        assert_eq!(std::fs::read(occupied).unwrap(), b"unmoved");
+        assert!(!fixture.from.join("unmoved").exists());
+
+        // The worker finished, but the outer journal can still be replayed
+        // if the process stops before committing the new task location.
+        let batch = fixture.journal.move_batch.as_mut().unwrap();
+        change_flat_directory_identities(&mut batch.directories);
+        for stamp in fixture.journal.published_files.values_mut() {
+            change_flat_identity(&mut stamp.identity);
+        }
+        assert_eq!(fixture.run(true, &|_| Ok(())), Ok(0));
+        for name in &fixture.names {
+            let path = fixture.to.join(name);
+            assert!(fixture.journal.owns_move_source(name, &path));
+            assert_eq!(std::fs::read(path).unwrap(), name.as_bytes());
+        }
+    }
+
+    #[test]
+    fn settled_flat_move_keeps_markers_when_clearing_intent_fails() {
+        let mut fixture = FlatMoveFixture::new(&["a.bin"]);
+        let durable = std::cell::RefCell::new(Vec::new());
+        let result = fixture.journal.relocate(
+            "a.bin",
+            &fixture.from,
+            &fixture.to,
+            false,
+            &|journal| {
+                if journal.relocation.is_none() {
+                    return Err(std::io::Error::other(
+                        "interrupted before clearing settlement",
+                    ));
+                }
+                *durable.borrow_mut() = journal.encode().unwrap().into_bytes();
+                Ok(())
+            },
+            false,
+        );
+        assert!(result.is_err());
+        fixture.journal = serde_json::from_slice(&durable.into_inner()).unwrap();
+        let pending = fixture.journal.relocation.as_mut().unwrap();
+        let markers = pending.markers(&fixture.from, &fixture.to).unwrap();
+        assert!(markers.iter().all(|marker| marker.is_dir()));
+        change_flat_directory_identities(pending.directories.as_mut().unwrap());
+        let stamp = fixture.journal.published_files.get_mut("a.bin").unwrap();
+        change_flat_identity(&mut stamp.identity);
+        assert_eq!(fixture.run(true, &|_| Ok(())), Ok(0));
+        assert!(markers.iter().all(|marker| !marker.exists()));
+        let dst = fixture.to.join("a.bin");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"a.bin");
+        assert!(fixture.journal.owns_move_source("a.bin", &dst));
     }
 
     #[cfg(unix)]
@@ -11783,7 +12190,8 @@ mod tests {
         ));
         assert_eq!(std::fs::read(&src).unwrap(), b"b.bin");
         assert!(!dst.exists());
-        assert_eq!(std::fs::read(fixture.to.join("a.bin")).unwrap(), b"a.bin");
+        assert_eq!(std::fs::read(fixture.from.join("a.bin")).unwrap(), b"a.bin");
+        assert!(!fixture.to.join("a.bin").exists());
     }
 
     #[test]
@@ -11938,6 +12346,7 @@ mod tests {
             publishing: HashMap::new(),
             private_publications: HashMap::new(),
             relocation: None,
+            move_batch: None,
             rejected: HashSet::new(),
         };
         journal.plan_publications(std::slice::from_ref(&direct));

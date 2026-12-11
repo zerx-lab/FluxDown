@@ -149,6 +149,9 @@ pub(crate) fn move_entries_with_flat_journal(
         flat.paths
             .recover_relocation(from, to, flat.save)
             .map_err(|error| MoveError::Split(format!("recover flat file relocation: {error}")))?;
+        flat.paths
+            .prepare_move_batch(from, to, names, flat.stage, resume, flat.save)
+            .map_err(|error| MoveError::Split(format!("prepare flat move: {error}")))?;
     }
     let mut moved: Vec<&String> = Vec::new();
     for name in names {

@@ -29,6 +29,16 @@ use crate::task_jobs::TaskJobGuard;
 /// 移动期间做种任务显示的说明。
 const MOVING_MESSAGE: &str = "moving data";
 
+// This journal is never an active move and does not block retry or deletion.
+const MOVE_CLEANUP_PREFIX: &str = "bt_flat_move_cleanup_";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct MoveMarkerCleanup<'a> {
+    token: [u8; 16],
+    from: std::borrow::Cow<'a, str>,
+    to: std::borrow::Cow<'a, str>,
+}
+
 /// [`DownloadManager::begin_bt_move`] 的结果。
 pub enum BtMoveStart {
     /// 目标就是当前保存目录：无事可做。
@@ -643,11 +653,7 @@ impl DownloadManager {
         };
         let (result, restore) = match result {
             Ok(moved) => {
-                if let Err(error) = self
-                    .db
-                    .set_task_location(&task_id, &journal.to, &task.file_name)
-                    .await
-                {
+                if let Err(error) = commit_move_journal(&self.db, &task_id, &journal, true).await {
                     drop(guard);
                     return Err(BtTaskOpError::Operation(format!(
                         "the data was moved but the new location could not be saved ({error:#}); it is saved on the next start"
@@ -659,7 +665,6 @@ impl DownloadManager {
                     moved,
                     journal.to
                 );
-                self.drop_move_journal(&key).await;
                 (Ok(()), true)
             }
             Err(MoveError::RolledBack(message)) => {
@@ -668,11 +673,11 @@ impl DownloadManager {
                     task_id,
                     message
                 );
-                self.drop_move_journal(&key).await;
+                commit_move_journal(&self.db, &task_id, &journal, false).await?;
                 (Err(BtTaskOpError::Operation(message)), true)
             }
             Err(MoveError::Conflict(name)) => {
-                self.drop_move_journal(&key).await;
+                commit_move_journal(&self.db, &task_id, &journal, false).await?;
                 (
                     Err(BtTaskOpError::Conflict(format!(
                         "'{name}' already exists in the destination folder"
@@ -714,7 +719,6 @@ impl DownloadManager {
 
     async fn drop_move_journal(&self, key: &str) {
         if let Err(error) = self.db.delete_config(key).await {
-            // 留下的日志在下次启动时按「已搬完」处理，只是多一次空跑。
             crate::logger::report_warning("download-manager", "drop move journal", &error);
         }
     }
@@ -812,10 +816,7 @@ impl DownloadManager {
             let result = execute_move(&self.db, task_id, &journal, true).await;
             match result {
                 Ok(moved) => {
-                    if let Err(error) = self
-                        .db
-                        .set_task_location(task_id, &journal.to, &task.file_name)
-                        .await
+                    if let Err(error) = commit_move_journal(&self.db, task_id, &journal, true).await
                     {
                         crate::logger::report_error("download-manager", "save moved task", &error);
                         continue;
@@ -826,7 +827,6 @@ impl DownloadManager {
                         journal.to,
                         moved
                     );
-                    self.drop_move_journal(&key).await;
                 }
                 Err(error) => {
                     let message = format!(
@@ -846,6 +846,7 @@ impl DownloadManager {
                 }
             }
         }
+        recover_move_marker_cleanups(&self.db).await;
     }
 }
 
@@ -877,6 +878,100 @@ fn move_job(
             guard,
         }
     })
+}
+
+async fn commit_move_journal(
+    db: &Db,
+    task_id: &str,
+    journal: &MoveJournal,
+    moved: bool,
+) -> Result<(), BtTaskOpError> {
+    let key = bt_move::journal_key(task_id);
+    let new_save_dir = moved.then_some(journal.to.as_str());
+    if journal.track_flat != Some(false)
+        && let Some(mut flat) = bt_downloader::FlatCompletionPaths::load(db, task_id).await?
+        && let Some(token) = flat.take_move_batch()
+    {
+        let cleanup_key = format!("{MOVE_CLEANUP_PREFIX}{}", uuid::Uuid::from_bytes(token));
+        let cleanup = MoveMarkerCleanup {
+            token,
+            from: journal.from.as_str().into(),
+            to: journal.to.as_str().into(),
+        };
+        let flat_json = flat
+            .encode()
+            .map_err(|error| BtTaskOpError::Operation(error.to_string()))?;
+        let cleanup_json = serde_json::to_string(&cleanup)
+            .map_err(|error| BtTaskOpError::Operation(error.to_string()))?;
+        // The location, removal of active proof and registration for cleanup
+        // must commit together. Cleanup can then stop between removals without
+        // making a subsequent startup re-verify the completed move.
+        db.commit_bt_move_journal(
+            task_id,
+            new_save_dir,
+            &key,
+            &[
+                (
+                    &bt_downloader::FlatCompletionPaths::config_key(task_id),
+                    &flat_json,
+                ),
+                (&cleanup_key, &cleanup_json),
+            ],
+        )
+        .await?;
+        clean_move_markers(db, &cleanup_key, cleanup).await;
+    } else {
+        db.commit_bt_move_journal(task_id, new_save_dir, &key, &[])
+            .await?;
+    }
+    Ok(())
+}
+
+async fn clean_move_markers(db: &Db, key: &str, cleanup: MoveMarkerCleanup<'_>) {
+    let from = cleanup.from.into_owned();
+    let to = cleanup.to.into_owned();
+    let token = cleanup.token;
+    match tokio::task::spawn_blocking(move || {
+        bt_downloader::cleanup_flat_move_markers(Path::new(&from), Path::new(&to), &token)
+    })
+    .await
+    {
+        Ok(Ok(())) => {
+            if let Err(error) = db.delete_config(key).await {
+                crate::logger::report_warning(
+                    "download-manager",
+                    "drop move marker cleanup",
+                    &error,
+                );
+            }
+        }
+        Ok(Err(error)) => {
+            crate::logger::report_warning("download-manager", "clean move markers", &error);
+        }
+        Err(error) => {
+            crate::logger::report_warning("download-manager", "join move marker cleanup", &error);
+        }
+    }
+}
+
+async fn recover_move_marker_cleanups(db: &Db) {
+    match db.list_config_with_prefix(MOVE_CLEANUP_PREFIX).await {
+        Ok(cleanups) => {
+            for (key, text) in cleanups {
+                match serde_json::from_str(&text) {
+                    Ok(cleanup) => clean_move_markers(db, &key, cleanup).await,
+                    Err(error) => crate::logger::report_warning(
+                        "download-manager",
+                        "read move marker cleanup",
+                        &error,
+                    ),
+                }
+            }
+        }
+        Err(error) => {
+            crate::logger::report_warning("download-manager", "load move marker cleanups", &error);
+        }
+    }
 }
 
 async fn execute_move(
@@ -1018,6 +1113,97 @@ fn canonicalize_lenient(path: &Path) -> std::io::Result<PathBuf> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn interrupted_flat_marker_cleanup_does_not_reopen_committed_move() {
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        let to = root.path().join("to");
+        std::fs::create_dir(&from).unwrap();
+        std::fs::create_dir(&to).unwrap();
+        let name = "owned.bin";
+        let from_file = from.join(name);
+        std::fs::write(&from_file, b"torrent").unwrap();
+        let from_path = from.to_str().unwrap();
+        let to_path = to.to_str().unwrap();
+        let task_id = "marker-cleanup";
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        db.insert_task(
+            task_id,
+            "torrent-file://fixture.torrent",
+            name,
+            from_path,
+            1,
+            7,
+            "",
+            crate::model::MAIN_QUEUE_ID,
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+        let key = bt_move::journal_key(task_id);
+        let flat_key = bt_downloader::FlatCompletionPaths::config_key(task_id);
+        let stamp = bt_downloader::FlatFileStamp::read(&from_file)
+            .unwrap()
+            .unwrap();
+        let flat = serde_json::json!({
+            "info_hash": "fixture",
+            "names": {},
+            "published_files": { (name): stamp },
+        });
+        db.set_config(&flat_key, &flat.to_string()).await.unwrap();
+        let journal = MoveJournal {
+            from: from_path.to_owned(),
+            to: to_path.to_owned(),
+            names: vec![name.to_owned()],
+            reseed: false,
+            track_flat: Some(true),
+        };
+        db.set_config(&key, &journal.encode()).await.unwrap();
+        assert_eq!(execute_move(&db, task_id, &journal, false).await, Ok(1));
+        let marker = |dir: &Path| {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.is_dir())
+                .unwrap()
+        };
+        let from_marker = marker(&from);
+        let to_marker = marker(&to);
+        let foreign = to_marker.join("foreign");
+        std::fs::write(&foreign, b"do not delete").unwrap();
+        // Cleanup removes the first marker but cannot remove the second.
+        commit_move_journal(&db, task_id, &journal, true)
+            .await
+            .unwrap();
+        assert!(!from_marker.exists());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"do not delete");
+        assert_eq!(db.get_config(&key).await.unwrap(), None);
+        assert_eq!(
+            db.load_task_by_id(task_id).await.unwrap().unwrap().save_dir,
+            to_path
+        );
+        assert!(
+            bt_downloader::FlatCompletionPaths::load(&db, task_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .owns_move_source(name, &to.join(name))
+        );
+
+        std::fs::remove_file(&foreign).unwrap();
+        recover_move_marker_cleanups(&db).await;
+        assert!(!to_marker.exists());
+        assert!(
+            db.list_config_with_prefix(MOVE_CLEANUP_PREFIX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(std::fs::read(to.join(name)).unwrap(), b"torrent");
+    }
 
     #[tokio::test]
     async fn empty_bt_move_changes_missing_old_save_directory() {

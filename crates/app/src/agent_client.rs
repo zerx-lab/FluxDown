@@ -44,6 +44,7 @@ const HANDSHAKE_EVENT_BUFFER_LIMIT: usize = 65_536;
 /// （23 万任务约 115 页，不会被握手的 15s 总时限误杀），只有「一页迟迟不来」才判定失败并
 /// 整体重连重新载入。
 const TABLE_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
+const UI_READY_ID: i64 = 3;
 
 type Socket = WebSocketStream<AgentStream>;
 
@@ -54,6 +55,8 @@ pub enum AgentClientEvent {
     Snapshot(Box<Snapshot>),
     Event(Box<EventFrame>),
     Stale,
+    /// Queued task-window launches returned after bootstrap.
+    CaptureLaunches(Vec<String>),
     /// 本进程刚拉起了 agent（后台服务冷启动）：首个快照要等 agent 装配完成。
     ServiceStarting,
     Fatal(RpcErrorData),
@@ -592,6 +595,9 @@ async fn run_client(
                 let create_from_torrent = capabilities
                     .iter()
                     .any(|capability| capability == method::CAPABILITY_DAEMON_CREATE_FROM_TORRENT);
+                let acknowledge_ui_ready = capabilities
+                    .iter()
+                    .any(|capability| capability == method::CAPABILITY_CLIENT_UI_READY);
                 if events
                     .send(AgentClientEvent::Capabilities(capabilities))
                     .await
@@ -615,6 +621,7 @@ async fn run_client(
                         buffered,
                         tables,
                         create_from_torrent,
+                        acknowledge_ui_ready,
                     },
                     PreferenceWrites::new(preferences_revision),
                     &mut submission_transport,
@@ -1087,7 +1094,7 @@ async fn handshake(
         "minProtocolVersion": fluxdown_protocol::MIN_PROTOCOL_VERSION,
         "maxProtocolVersion": fluxdown_protocol::PROTOCOL_VERSION,
         "requestedRole": "agent",
-        "capabilities": [method::CAPABILITY_CLIENT_SELECTIONS]
+        "capabilities": [method::CAPABILITY_CLIENT_SELECTIONS, method::CAPABILITY_CLIENT_UI_READY]
     });
     let hello_value = call_on_socket(
         &mut socket,
@@ -1147,6 +1154,7 @@ struct Bootstrap {
     /// 快照头带待载入标记时的分页载入；`None` = 表已完整。
     tables: Option<TableSync>,
     create_from_torrent: bool,
+    acknowledge_ui_ready: bool,
 }
 
 impl Bootstrap {
@@ -1158,6 +1166,7 @@ impl Bootstrap {
             buffered: Vec::new(),
             tables: None,
             create_from_torrent: false,
+            acknowledge_ui_ready: false,
         }
     }
 }
@@ -1175,6 +1184,7 @@ async fn run_connected(
         buffered,
         tables,
         create_from_torrent,
+        mut acknowledge_ui_ready,
     } = bootstrap;
     let mut next_id = 10_i64;
     let mut pending = HashMap::<i64, PendingCommand>::new();
@@ -1208,7 +1218,23 @@ async fn run_connected(
     )
     .await?;
     let mut end = Err(());
+    let mut ui_ready_deadline = None;
     loop {
+        if acknowledge_ui_ready && load.is_none() {
+            acknowledge_ui_ready = false;
+            let request = RpcRequest::new(
+                RequestId::Integer(UI_READY_ID),
+                method::SYSTEM_PING,
+                Some(serde_json::json!({ "uiReady": true })),
+            );
+            let Ok(text) = serde_json::to_string(&request) else {
+                break;
+            };
+            if socket.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+            ui_ready_deadline = Some(tokio::time::Instant::now() + TABLE_PAGE_TIMEOUT);
+        }
         tokio::select! {
             admission = submissions.gate.admit(), if !submissions.unsent.is_empty() => {
                 let Ok(admission) = admission else { break; };
@@ -1247,6 +1273,10 @@ async fn run_connected(
             }
             () = table_load_timeout(load.as_ref().map(|active| active.deadline)) => {
                 log::warn!("table page request timed out after {TABLE_PAGE_TIMEOUT:?}; resyncing");
+                break;
+            }
+            () = table_load_timeout(ui_ready_deadline) => {
+                log::warn!("UI readiness acknowledgement timed out; reconnecting");
                 break;
             }
             incoming = socket.next() => {
@@ -1293,6 +1323,20 @@ async fn run_connected(
                 match response {
                     RpcResponse::Success(success) => {
                         if let RequestId::Integer(id) = success.id {
+                            if id == UI_READY_ID && ui_ready_deadline.take().is_some() {
+                                #[derive(serde::Deserialize)]
+                                #[serde(rename_all = "camelCase")]
+                                struct UiReadyReply { task_window_ids: Vec<String> }
+                                let Ok(UiReadyReply { task_window_ids: ids }) =
+                                    serde_json::from_value(success.result)
+                                else { break; };
+                                if !ids.is_empty()
+                                    && events.send(AgentClientEvent::CaptureLaunches(ids)).await.is_err()
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
                             if let Some(active) = load.as_mut().filter(|active| active.request == Some(id)) {
                                 active.request = None;
                                 let accepted = serde_json::from_value::<TablePage>(success.result)
@@ -1321,6 +1365,9 @@ async fn run_connected(
                     }
                     RpcResponse::Failure(failure) => {
                         if let Some(RequestId::Integer(id)) = failure.id {
+                            if id == UI_READY_ID && ui_ready_deadline.is_some() {
+                                break;
+                            }
                             if load.as_ref().is_some_and(|active| active.request == Some(id)) {
                                 log::warn!("table page request failed: {:?}", failure.error.data.as_ref().map(|data| data.code));
                                 break;

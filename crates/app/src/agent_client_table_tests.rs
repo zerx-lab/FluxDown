@@ -138,6 +138,7 @@ fn start(
     cursor: u64,
     buffered: Vec<EventFrame>,
     tables: Option<TableSync>,
+    acknowledge_ui_ready: bool,
 ) -> Client {
     let (commands, mut command_rx) = mpsc::channel(16);
     let (events_tx, events) = mpsc::channel(4096);
@@ -153,6 +154,7 @@ fn start(
                 buffered,
                 tables,
                 create_from_torrent: false,
+                acknowledge_ui_ready,
             },
             PreferenceWrites::new(0),
             &mut transport,
@@ -255,7 +257,7 @@ async fn paging_after_handshake_converges_with_changes_arriving_mid_paging() {
     let changed = server.mutate(DaemonEvent::TaskChanged(task(&task_id(7), 3)));
     assert_eq!(changed.sequence, 11);
     let sync = TableSync::new(EPOCH, 10, Some(2_500), None).expect("tables to load");
-    let mut client = start(socket, 10, vec![stale, changed], Some(sync));
+    let mut client = start(socket, 10, vec![stale, changed], Some(sync), false);
 
     // 第一页（2000 行）。
     let first = next_page_request(&mut peer).await;
@@ -306,13 +308,89 @@ async fn paging_after_handshake_converges_with_changes_arriving_mid_paging() {
     client.task.abort();
 }
 
+#[tokio::test]
+async fn capture_launches_are_claimed_after_paging_and_survive_the_following_close() {
+    use fluxdown_protocol::CLOSE_REASON_CAPABILITIES_CHANGED;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    let (socket, mut peer) = connected_pair().await;
+    let server = Server::with_tasks(2, 5);
+    let sync = TableSync::new(EPOCH, 5, Some(2), None).expect("tables to load");
+    let mut client = start(socket, 5, Vec::new(), Some(sync), true);
+    let first = next_page_request(&mut peer).await;
+    reply(
+        &mut peer,
+        &first,
+        server.page(&json!({"section": "tasks", "limit": 1})),
+    )
+    .await;
+    let second = next_page_request(&mut peer).await;
+
+    let (ack, received) = oneshot::channel();
+    client
+        .commands
+        .send(ClientCommand {
+            method: method::SYSTEM_PING.to_owned(),
+            params: None,
+            ack,
+        })
+        .await
+        .expect("ping during paging");
+    let ping = next_request(&mut peer).await;
+    assert_eq!(ping["method"], method::SYSTEM_PING);
+    assert!(
+        ping["params"].is_null(),
+        "readiness must wait for the last page"
+    );
+    reply(&mut peer, &ping, json!({"ok": true})).await;
+    assert!(
+        tokio::time::timeout(TIMEOUT, received)
+            .await
+            .expect("ping reply in time")
+            .expect("ping reply")
+            .is_ok()
+    );
+
+    reply(&mut peer, &second, server.page(&second["params"])).await;
+    let ready = next_request(&mut peer).await;
+    assert_eq!(ready["method"], method::SYSTEM_PING);
+    assert_eq!(ready["params"], json!({"uiReady": true}));
+    reply(
+        &mut peer,
+        &ready,
+        json!({"ok": true, "taskWindowIds": ["t0001"]}),
+    )
+    .await;
+    peer.close(Some(CloseFrame {
+        code: CloseCode::Away,
+        reason: CLOSE_REASON_CAPABILITIES_CHANGED.into(),
+    }))
+    .await
+    .expect("close after successful readiness");
+
+    let mut mirror = header_mirror(2);
+    mirror.next(&mut client).await;
+    assert_eq!(mirror.log, ["loaded:5"]);
+    mirror.assert_matches(&server);
+    let event = tokio::time::timeout(TIMEOUT, client.events.recv())
+        .await
+        .expect("launch in time");
+    assert!(matches!(event, Some(AgentClientEvent::CaptureLaunches(ids)) if ids == ["t0001"]));
+    let result = tokio::time::timeout(TIMEOUT, client.task)
+        .await
+        .expect("connection ends")
+        .expect("task joined");
+    assert!(result.is_err());
+    assert!(client.events.try_recv().is_err(), "no duplicate launch");
+}
+
 /// 连接循环里收到 `TablesReloading`：就地翻页，期间在途命令的应答照常路由，载入中途发出的
 /// 命令同样；载入期间到达的事件缓冲到载入完成之后。
 #[tokio::test]
 async fn reload_in_the_connection_loop_routes_command_replies_and_defers_later_frames() {
     let (socket, mut peer) = connected_pair().await;
     let mut server = Server::with_tasks(2_100, 20);
-    let mut client = start(socket, 20, Vec::new(), None);
+    let mut client = start(socket, 20, Vec::new(), None, false);
     let mut mirror = Mirror {
         snapshot: server.snapshot.clone(),
         log: Vec::new(),
@@ -398,7 +476,7 @@ async fn reload_in_the_connection_loop_routes_command_replies_and_defers_later_f
 async fn page_from_another_epoch_aborts_the_connection_for_resync() {
     let (socket, mut peer) = connected_pair().await;
     let sync = TableSync::new(EPOCH, 5, Some(3), None).expect("tables to load");
-    let client = start(socket, 5, Vec::new(), Some(sync));
+    let client = start(socket, 5, Vec::new(), Some(sync), false);
     let request = next_page_request(&mut peer).await;
     let page = TablePage {
         epoch: "restarted".to_owned(),
@@ -427,7 +505,7 @@ async fn page_from_another_epoch_aborts_the_connection_for_resync() {
 async fn stalled_cursor_and_rejected_page_request_abort_for_resync() {
     let (socket, mut peer) = connected_pair().await;
     let sync = TableSync::new(EPOCH, 5, Some(4_000), None).expect("tables to load");
-    let client = start(socket, 5, Vec::new(), Some(sync));
+    let client = start(socket, 5, Vec::new(), Some(sync), false);
     let page = |next: Option<&str>| TablePage {
         epoch: EPOCH.to_owned(),
         sequence: 5,
@@ -460,7 +538,7 @@ async fn stalled_cursor_and_rejected_page_request_abort_for_resync() {
 
     let (socket, mut peer) = connected_pair().await;
     let sync = TableSync::new(EPOCH, 5, Some(3), None).expect("tables to load");
-    let client = start(socket, 5, Vec::new(), Some(sync));
+    let client = start(socket, 5, Vec::new(), Some(sync), false);
     let request = next_page_request(&mut peer).await;
     send(
         &mut peer,

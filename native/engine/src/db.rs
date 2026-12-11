@@ -5878,6 +5878,42 @@ impl Db {
         Ok(())
     }
 
+    /// Commit a BT storage move (or discard a rolled-back move) while
+    /// replacing its active proof with a cleanup-only record, if any.
+    #[cfg(feature = "bt")]
+    pub(crate) async fn commit_bt_move_journal(
+        &self,
+        task_id: &str,
+        new_save_dir: Option<&str>,
+        journal_key: &str,
+        config_updates: &[(&str, &str)],
+    ) -> Result<(), DbError> {
+        let mut tx = self.begin_write().await?;
+        if let Some(save_dir) = new_save_dir {
+            sqlx::query("UPDATE tasks SET save_dir = $1 WHERE id = $2")
+                .bind(save_dir)
+                .bind(task_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for (key, value) in config_updates {
+            sqlx::query(
+                "INSERT INTO config (key, value) VALUES ($1, $2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(*key)
+            .bind(*value)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("DELETE FROM config WHERE key = $1")
+            .bind(journal_key)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// 多条目清单裂变为任务组（外部无 UI 入口的自动裂变多条目分支，D6）：
     /// 单事务内建组行 + 改写母任务 + 批量插入兄弟任务（复制母行的队列/代理/
     /// TLS 策略/分段数/resolver 插件绑定/请求上下文列），失败整体回滚
