@@ -87,6 +87,7 @@ macro_rules! select_cleanup_tasks {
 /// Source metadata for the failed attempt selected by offline renewal.
 pub struct OfflineRenewalTarget {
     pub audio_only: bool,
+    pub failed_audio: bool,
     pub failure_revision: i64,
     pub error_message: String,
     pub domain: Option<crate::downloader::OfflineDeliveryDomain>,
@@ -225,6 +226,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     http_checksum_discard TEXT NOT NULL DEFAULT '',
     offline_delivery TEXT NOT NULL DEFAULT '',
     offline_failure_revision BIGINT NOT NULL DEFAULT 0,
+    offline_failure_audio INTEGER NOT NULL DEFAULT 0,
     category_route TEXT NOT NULL DEFAULT '',
     request_method TEXT NOT NULL DEFAULT '',
     edit_properties TEXT NOT NULL DEFAULT '{}',
@@ -536,6 +538,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     http_checksum_discard TEXT NOT NULL DEFAULT '',
     offline_delivery TEXT NOT NULL DEFAULT '',
     offline_failure_revision BIGINT NOT NULL DEFAULT 0,
+    offline_failure_audio INTEGER NOT NULL DEFAULT 0,
     category_route TEXT NOT NULL DEFAULT '',
     request_method TEXT NOT NULL DEFAULT '',
     edit_properties TEXT NOT NULL DEFAULT '{}',
@@ -2013,6 +2016,12 @@ impl Db {
             "BIGINT NOT NULL DEFAULT 0",
         )
         .await?;
+        self.add_column_if_missing(
+            "tasks",
+            "offline_failure_audio",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+        .await?;
         // 外部捕获的分类目录路由（JSON，见 `category_route.rs`；空 = 保存目录即最终目录）。
         self.add_column_if_missing("tasks", "category_route", "TEXT NOT NULL DEFAULT ''")
             .await?;
@@ -2582,11 +2591,41 @@ impl Db {
         status: i32,
         error_message: &str,
     ) -> Result<(), DbError> {
+        self.write_task_status(id, status, error_message, None)
+            .await
+    }
+
+    pub(crate) async fn record_dash_failure(
+        &self,
+        id: &str,
+        error_message: &str,
+        failed_audio: bool,
+    ) -> Result<(), DbError> {
+        self.write_task_status(id, 4, error_message, Some(failed_audio))
+            .await
+    }
+
+    async fn write_task_status(
+        &self,
+        id: &str,
+        status: i32,
+        error_message: &str,
+        failed_audio: Option<bool>,
+    ) -> Result<(), DbError> {
+        // Store attribution with the terminal status, never as a live hint
+        // that could outlast the failure revision. Zero means unattributed.
+        let failure_audio = failed_audio.map_or(0_i32, |audio| if audio { 1 } else { -1 });
         sqlx::query(
             "UPDATE tasks SET status = $1, error_message = $2,
                  offline_failure_revision = CASE
-                     WHEN unattended <> 0 AND $1 = 4 AND (status <> 4 OR error_message <> $2)
+                     WHEN unattended <> 0 AND $1 = 4 AND (status <> 4 OR error_message <> $2
+                         OR ($5 <> 0 AND offline_failure_audio <> $5))
                      THEN offline_failure_revision + 1 ELSE offline_failure_revision END,
+                 offline_failure_audio = CASE
+                     WHEN unattended = 0 OR $1 <> 4 THEN 0
+                     WHEN $5 <> 0 THEN $5
+                     WHEN status = 4 AND error_message = $2 THEN offline_failure_audio
+                     ELSE 0 END,
                  completed_at = CASE
                      WHEN $1 = 3 AND completed_at = '' THEN $3
                      WHEN $1 IN (0, 1, 5) THEN ''
@@ -2599,6 +2638,7 @@ impl Db {
         .bind(error_message)
         .bind(chrono_now())
         .bind(id)
+        .bind(failure_audio)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -7032,6 +7072,7 @@ impl Db {
             "UPDATE tasks SET url = $1, source_changed = 1,
                  offline_failure_revision = CASE WHEN unattended <> 0 AND status = 4
                      THEN offline_failure_revision + 1 ELSE offline_failure_revision END,
+                 offline_failure_audio = 0,
                  http_resume_identity = CASE WHEN request_method <> '' THEN '!' ELSE http_resume_identity END,
                  request_method = '', resolver_plugin_id = '', offline_delivery = '' WHERE id = $2",
         )
@@ -7068,17 +7109,20 @@ impl Db {
         &self,
         id: &str,
     ) -> Result<Option<OfflineRenewalTarget>, DbError> {
-        let revision: Option<i64> = sqlx::query_scalar(
-            "SELECT offline_failure_revision FROM tasks
+        let revision: Option<(i64, i32)> = sqlx::query_as(
+            "SELECT offline_failure_revision, offline_failure_audio FROM tasks
              WHERE id = $1 AND status = 4 AND error_message <> ''",
         )
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
-        let Some(failure_revision) = revision else {
+        let Some((failure_revision, failure_audio)) = revision else {
             return Ok(None);
         };
         let audio_only = self.offline_audio_renewal_base(id).await?.is_some();
+        // Legacy failures lack attribution. For those only, retain the old
+        // checkpoint-based choice of which delivery domain to exclude.
+        let failed_audio = failure_audio == 1 || (failure_audio == 0 && audio_only);
         // The source and error must still belong to the revision whose
         // retained-video checkpoint we inspected.
         let row: Option<(String, String, String)> = sqlx::query_as(
@@ -7088,7 +7132,7 @@ impl Db {
         )
         .bind(id)
         .bind(failure_revision)
-        .bind(i32::from(audio_only))
+        .bind(i32::from(failed_audio))
         .fetch_optional(&self.pool)
         .await?;
         let Some((error_message, active_url, stored)) = row else {
@@ -7100,6 +7144,7 @@ impl Db {
             .and_then(|source| source.domain);
         Ok(Some(OfflineRenewalTarget {
             audio_only,
+            failed_audio,
             failure_revision,
             error_message,
             domain,
@@ -7157,6 +7202,7 @@ impl Db {
                  status = 0, file_missing = $5, downloaded_bytes = $6,
                  total_bytes = CASE WHEN $5 = 4 THEN 0 ELSE total_bytes END,
                  src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0,
+                 offline_failure_audio = 0,
                  error_message = '', completed_at = '', file_hash = '', exists_decision = 'rename',
                  cookies = '', referrer = '', extra_headers = '', request_method = '',
                  orig_etag = '', orig_last_modified = '', range_verified = 1, resolver_plugin_id = '',

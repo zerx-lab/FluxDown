@@ -182,6 +182,7 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         | ErrorReason::OfflineTaskBusy
         | ErrorReason::OfflineTargetChanged
         | ErrorReason::RpcReplyLost
+        | ErrorReason::RpcNotDispatched
         | ErrorReason::Unknown => return None,
     })
 }
@@ -331,6 +332,16 @@ mod tests {
             error_key(&offline, ErrorContext::Sync),
             "cloudSyncErrorNetwork"
         );
+        assert_eq!(
+            error_key(&offline, ErrorContext::General),
+            "localServiceDisconnected"
+        );
+    }
+
+    #[test]
+    fn rpc_not_dispatched_uses_unavailable_fallback() {
+        let offline = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+            .with_reason(ErrorReason::RpcNotDispatched);
         assert_eq!(
             error_key(&offline, ErrorContext::General),
             "localServiceDisconnected"

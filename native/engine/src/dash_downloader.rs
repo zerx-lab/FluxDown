@@ -265,7 +265,8 @@ pub(crate) async fn run_dash_download_with_identity(
     active_identity: Option<&std::sync::Arc<crate::downloader::ActiveRequestIdentity>>,
 ) {
     let task_id_log = params.task_id.clone();
-    let result = match run_dash_download_inner(&params, active_identity).await {
+    let mut failed_audio = false;
+    let result = match run_dash_download_inner(&params, active_identity, &mut failed_audio).await {
         Ok(total) => {
             // 插件后处理与分类目录复核：成功写状态 3 前执行；替换文件时只更新 total
             // （文件名与目录随后从 DB 读取）。
@@ -325,7 +326,11 @@ pub(crate) async fn run_dash_download_with_identity(
         Err(e) => {
             let msg = e.to_string();
             crate::logger::report_error("dash-download", "run task", &e);
-            if let Err(db_error) = params.db.update_task_status(&params.task_id, 4, &msg).await {
+            if let Err(db_error) = params
+                .db
+                .record_dash_failure(&params.task_id, &msg, failed_audio)
+                .await
+            {
                 crate::logger::report_error(
                     "dash-download",
                     "persist terminal error status",
@@ -591,6 +596,7 @@ async fn remove_file_logged(path: &Path) {
 async fn run_dash_download_inner(
     p: &DownloadParams,
     active_identity: Option<&std::sync::Arc<crate::downloader::ActiveRequestIdentity>>,
+    failed_audio: &mut bool,
 ) -> Result<i64, DownloadError> {
     tracing::info!(task_id = %p.task_id, resume = p.is_resume, "DASH task starting");
 
@@ -629,7 +635,7 @@ async fn run_dash_download_inner(
     if let Some(audio_url) = p.audio_url.as_deref()
         && !audio_url.is_empty()
     {
-        return run_track_pair_inner(p, &spec, audio_url).await;
+        return run_track_pair_inner(p, &spec, audio_url, failed_audio).await;
     }
 
     // 相对 BaseURL/SegmentTemplate 必须以清单的最终 URL(重定向后)为基准解析。
@@ -1470,6 +1476,7 @@ async fn run_track_pair_inner(
     p: &DownloadParams,
     spec: &std::sync::Arc<DownloadSpec>,
     audio_url: &str,
+    failed_audio: &mut bool,
 ) -> Result<i64, DownloadError> {
     tracing::info!(task_id = %p.task_id, "DASH using direct audio/video tracks");
 
@@ -1608,7 +1615,9 @@ async fn run_track_pair_inner(
             "video track length could not be verified: retained direct-pair checkpoints".into(),
         ));
     }
-    let mut audio_probe = probe_track(p, spec, audio_url, None).await?;
+    let mut audio_probe = probe_track(p, spec, audio_url, None)
+        .await
+        .inspect_err(|_| *failed_audio = true)?;
     if p.cancel_token.is_cancelled() {
         return Err(DownloadError::Cancelled);
     }
@@ -1784,7 +1793,8 @@ async fn run_track_pair_inner(
             total_bytes,
             &mut progress_state,
         )
-        .await?
+        .await
+        .inspect_err(|_| *failed_audio = true)?
     };
     // 终态校准：任务级总大小 = 两轨实际字节合计。coordinator 的任务级写入已被
     // owns_task_total=false 门控，此处是唯一权威落点——同时兜住「探测失败、
@@ -4130,9 +4140,10 @@ mod tests {
         db.record_audio_partial("other", stale).await.unwrap();
 
         let spec = run_spec(&p);
+        let mut failed_audio = false;
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            super::run_track_pair_inner(&p, &spec, &audio_url),
+            super::run_track_pair_inner(&p, &spec, &audio_url, &mut failed_audio),
         )
         .await
         .unwrap();
@@ -4205,7 +4216,8 @@ mod tests {
                     && request.to_ascii_lowercase().contains("range: bytes=16-")
             })
         };
-        let resume = super::run_track_pair_inner(&p, &spec, &audio_url);
+        let mut failed_audio = false;
+        let resume = super::run_track_pair_inner(&p, &spec, &audio_url, &mut failed_audio);
         tokio::pin!(resume);
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::select! {
@@ -4875,7 +4887,7 @@ mod tests {
             for resume in [false, true] {
                 p.is_resume = resume;
                 let spec = run_spec(&p);
-                let error = super::run_track_pair_inner(&p, &spec, &audio_url)
+                let error = super::run_track_pair_inner(&p, &spec, &audio_url, &mut false)
                     .await
                     .unwrap_err();
                 assert!(error.to_string().contains("403"), "{error}");
@@ -4959,9 +4971,10 @@ mod tests {
             );
             let video = dir.join("out.mp4");
             let audio_url = format!("http://{address}/audio");
-            let initial_error = super::run_track_pair_inner(&p, &run_spec(&p), &audio_url)
-                .await
-                .unwrap_err();
+            let initial_error =
+                super::run_track_pair_inner(&p, &run_spec(&p), &audio_url, &mut false)
+                    .await
+                    .unwrap_err();
             assert!(initial_error.to_string().contains("403"), "{initial_error}");
             let audio_name = "out.audio.m4a.fdownloading";
             let audio = dir.join(audio_name);
@@ -4976,7 +4989,7 @@ mod tests {
             changed.store(true, Ordering::Relaxed);
             p.is_resume = true;
             p.url = format!("http://{address}{retry_path}");
-            let error = super::run_track_pair_inner(&p, &run_spec(&p), &audio_url)
+            let error = super::run_track_pair_inner(&p, &run_spec(&p), &audio_url, &mut false)
                 .await
                 .unwrap_err();
             assert!(
@@ -5044,10 +5057,14 @@ mod tests {
             db.insert_segments(&p.task_id, &[(0, 0, 19)]).await.unwrap();
             db.update_segment_progress(&p.task_id, 0, 13).await.unwrap();
 
-            let error =
-                super::run_track_pair_inner(&p, &run_spec(&p), &format!("http://{address}/audio"))
-                    .await
-                    .unwrap_err();
+            let error = super::run_track_pair_inner(
+                &p,
+                &run_spec(&p),
+                &format!("http://{address}/audio"),
+                &mut false,
+            )
+            .await
+            .unwrap_err();
             assert!(
                 matches!(&error, super::DownloadError::TrackProbeRejected { status: actual, .. } if *actual == status),
                 "{error}"

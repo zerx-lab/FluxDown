@@ -54,7 +54,7 @@ enum Mode {
     HlsFallback,
     Offline,
     OfflinePair,
-    OfflineAudio,
+    OfflineAudio { remove_video: bool },
 }
 
 fn gen_body(len: usize, seed: u64) -> Vec<u8> {
@@ -163,16 +163,19 @@ async fn serve(
             .await;
         return;
     }
-    if mode == Mode::OfflineAudio
+    if let Mode::OfflineAudio { remove_video } = mode
         && ((replacing && req.path == ORIGINAL)
             || (req.path == "/old-audio.bin" && req.range != Some((0, Some(0)))))
     {
         if req.path == ORIGINAL {
             zero_starts.fetch_add(1, Ordering::SeqCst);
         }
-        let _ignored = stream
-            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await;
+        let response: &[u8] = if remove_video && req.path == "/old-audio.bin" {
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        } else {
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        };
+        let _ignored = stream.write_all(response).await;
         return;
     }
     let expected_key = if req.path == "/audio.bin" {
@@ -181,7 +184,10 @@ async fn serve(
         "new"
     };
     if replacing
-        && matches!(mode, Mode::Offline | Mode::OfflinePair | Mode::OfflineAudio)
+        && matches!(
+            mode,
+            Mode::Offline | Mode::OfflinePair | Mode::OfflineAudio { .. }
+        )
         && req.delivery_key.as_deref() != Some(expected_key)
     {
         let _ignored = stream
@@ -207,8 +213,8 @@ async fn serve(
         "/a.bin?edition=new" => "ETag: \"edition-b\"\r\n",
         _ => "ETag: \"edition-a\"\r\n",
     };
-    let server_time = if mode == Mode::OfflineAudio {
-        let time = if req.path == ORIGINAL {
+    let server_time = if matches!(mode, Mode::OfflineAudio { .. }) {
+        let time = if matches!(req.path.as_str(), ORIGINAL | "/a.bin?edition=new") {
             VIDEO_LAST_MODIFIED
         } else {
             AUDIO_LAST_MODIFIED
@@ -394,7 +400,8 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
         Arc::new(gen_body(SIZE_A, 2)),
     );
     files.insert("/audio.bin".into(), Arc::new(gen_body(AUDIO_SIZE, 3)));
-    if mode == Mode::OfflineAudio {
+    let offline_audio = matches!(mode, Mode::OfflineAudio { .. });
+    if offline_audio {
         files.insert("/old-audio.bin".into(), files["/audio.bin"].clone());
     }
     let files = Arc::new(files);
@@ -408,7 +415,7 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let offline = matches!(mode, Mode::Offline | Mode::OfflinePair | Mode::OfflineAudio);
+    let offline = offline_audio || matches!(mode, Mode::Offline | Mode::OfflinePair);
     let completed_single = segments == 1 && matches!(mode, Mode::Full | Mode::ChangedTotal);
     let replacement_addr = if offline {
         let alternate = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -442,7 +449,7 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
                     starts.clone(),
                     replacing.clone(),
                     mode,
-                    !completed_single && mode != Mode::OfflineAudio,
+                    !completed_single && !offline_audio,
                     segment_body_retry.clone(),
                 ));
             }
@@ -494,10 +501,11 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
                 String::new()
             },
             start_paused: empty_segments
-                || matches!(mode, Mode::Fresh | Mode::OfflinePair | Mode::OfflineAudio),
+                || offline_audio
+                || matches!(mode, Mode::Fresh | Mode::OfflinePair),
             method: (mode == Mode::PostCheckpoint).then(|| "POST".into()),
             unattended_selection: offline,
-            audio_url: matches!(mode, Mode::OfflinePair | Mode::OfflineAudio)
+            audio_url: (offline_audio || mode == Mode::OfflinePair)
                 .then(|| format!("http://{addr}/old-audio.bin")),
             extra_headers: if offline {
                 HashMap::from([("X-Fd-Key".into(), "old".into())])
@@ -510,7 +518,7 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
         .expect("create_task");
 
     let replacement = format!("http://{replacement_addr}{replacement}");
-    if mode == Mode::OfflineAudio {
+    if let Mode::OfflineAudio { remove_video } = mode {
         engine.manager.set_use_server_time(true);
         engine
             .db
@@ -537,15 +545,17 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
                 .unwrap(),
             OfflineRenewalOutcome::Renewed,
         );
-        let done = tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+        let failure_timeout = Duration::from_secs(if remove_video { 12 } else { 5 });
+        let done = tokio::time::timeout(failure_timeout, done_rx.recv())
             .await
             .unwrap()
             .unwrap();
         engine.manager.on_task_done(&done).await;
         let failed = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
         assert_eq!(failed.status, 4);
+        let expected_status = if remove_video { "503" } else { "403" };
         assert!(
-            failed.error_message.contains("403"),
+            failed.error_message.contains(expected_status),
             "{}",
             failed.error_message
         );
@@ -556,25 +566,61 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
             .unwrap()
             .unwrap();
         assert!(target.audio_only);
+        assert!(target.failed_audio);
         assert_eq!(target.failure_revision, failed.offline_failure_revision);
-        assert_eq!(target.domain.unwrap().id.as_deref(), Some("/old-audio.bin"));
+        assert_eq!(
+            target
+                .domain
+                .as_ref()
+                .and_then(|domain| domain.id.as_deref()),
+            Some("/old-audio.bin")
+        );
         assert_eq!(
             tokio::fs::read(work_dir.join(&failed.file_name))
                 .await
                 .unwrap(),
             *body_a
         );
+        let target = if remove_video {
+            tokio::fs::remove_file(work_dir.join(&failed.file_name))
+                .await
+                .unwrap();
+            let changed = engine
+                .db
+                .offline_renewal_target(&task_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!changed.audio_only);
+            assert!(changed.failed_audio);
+            assert_eq!(changed.failure_revision, target.failure_revision);
+            assert_eq!(changed.error_message, target.error_message);
+            assert_eq!(
+                changed
+                    .domain
+                    .as_ref()
+                    .and_then(|domain| domain.id.as_deref()),
+                Some("/old-audio.bin")
+            );
+            changed
+        } else {
+            target
+        };
 
-        // Both old URLs are now unusable; the renewed audio uses a different
-        // origin and key. Not even a metadata request should hit old video.
+        // The old URLs are now unusable. Renewed tracks use a different
+        // origin and keys; a retained video must not hit its old URL at all.
         replacing.store(true, Ordering::SeqCst);
         zero_starts.store(0, Ordering::SeqCst);
         let outcome = engine
             .manager
             .renew_offline_delivery(
                 &task_id,
-                failed.offline_failure_revision,
-                None,
+                target.failure_revision,
+                (!target.audio_only).then(|| OfflineDeliverySource {
+                    url: format!("http://{replacement_addr}/a.bin?edition=new"),
+                    headers: HashMap::from([("X-Fd-Key".into(), "new".into())]),
+                    domain: None,
+                }),
                 Some(OfflineDeliverySource {
                     url: replacement,
                     headers: HashMap::from([("X-Fd-Key".into(), "audio".into())]),
@@ -591,17 +637,24 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
         engine.manager.on_task_done(&done).await;
         let completed = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
         assert_eq!(completed.status, 3, "{}", completed.error_message);
-        assert_eq!(completed.file_name, failed.file_name);
+        if !remove_video {
+            assert_eq!(completed.file_name, failed.file_name);
+        }
         assert_eq!(
             zero_starts.load(Ordering::SeqCst),
-            1,
-            "only audio should be requested"
+            if remove_video { 2 } else { 1 },
+            "only renewed tracks should be requested"
         );
+        let video_path = if remove_video {
+            "/a.bin?edition=new"
+        } else {
+            original
+        };
         assert_eq!(
             tokio::fs::read(work_dir.join(&completed.file_name))
                 .await
                 .unwrap(),
-            *body_a
+            *files[video_path]
         );
         let video_mtime: std::time::SystemTime =
             chrono::DateTime::parse_from_rfc2822(VIDEO_LAST_MODIFIED)
@@ -1424,5 +1477,27 @@ async fn offline_track_renewal_restarts_both_tracks_without_reusing_the_old_vide
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "binds a local port; run with --ignored"]
 async fn offline_audio_expiry_renews_only_audio_without_reprobing_video() {
-    run("offline-audio", "/audio.bin", 4, true, Mode::OfflineAudio).await;
+    run(
+        "offline-audio",
+        "/audio.bin",
+        4,
+        true,
+        Mode::OfflineAudio {
+            remove_video: false,
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn offline_audio_503_keeps_failed_domain_when_missing_video_requires_both_tracks() {
+    run(
+        "offline-audio-missing-video",
+        "/audio.bin",
+        4,
+        true,
+        Mode::OfflineAudio { remove_video: true },
+    )
+    .await;
 }

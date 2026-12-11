@@ -1200,14 +1200,17 @@ impl OfflineService {
                 Some(issuance @ (_, refresh_at)) if Instant::now() < refresh_at => issuance,
                 _ => {
                     let target = renewal_target().await?;
-                    let (audio_only, revision, failure, domain) = match target {
+                    let (audio_only, failed_audio, revision, failure, domain) = match target {
                         Some((target, failure)) => (
                             target.audio_only,
+                            target.failed_audio.unwrap_or(target.audio_only),
                             Some(target.failure_revision),
                             failure,
                             target.domain,
                         ),
-                        None if binding.audio_file_idx.is_none() => (false, None, failure, None),
+                        None if binding.audio_file_idx.is_none() => {
+                            (false, false, None, failure, None)
+                        }
                         None => {
                             if still_current().await {
                                 self.renewal_requires_upgrade(local_id, job);
@@ -1220,7 +1223,7 @@ impl OfflineService {
                         // whose reply (and binding update) was lost.
                         match &domain {
                             Some(domain) => domain.id.as_deref(),
-                            None if audio_only => binding.audio_domain_id.as_deref(),
+                            None if failed_audio => binding.audio_domain_id.as_deref(),
                             None => binding.domain_id.as_deref(),
                         }
                     } else {

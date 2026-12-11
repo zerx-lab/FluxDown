@@ -590,6 +590,7 @@ impl DaemonService {
                     .ok_or_else(not_found)?;
                 Ok(json!(fluxdown_protocol::daemon::OfflineRenewalTarget {
                     audio_only: target.audio_only,
+                    failed_audio: Some(target.failed_audio),
                     failure_revision: target.failure_revision,
                     error_message: target.error_message,
                     domain: target.domain.map(|domain| {

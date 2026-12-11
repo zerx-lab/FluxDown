@@ -192,6 +192,7 @@ struct ScriptedDaemon {
     next_target_error: Mutex<Option<oneshot::Receiver<RpcErrorData>>>,
     busy_renewal_task: std::sync::Mutex<Option<String>>,
     audio_only_renewal: AtomicBool,
+    failed_audio_renewal: AtomicBool,
     failure_revision: AtomicUsize,
     failure_messages: std::sync::Mutex<HashMap<String, String>>,
     installed_sources: Mutex<HashMap<String, Value>>,
@@ -295,13 +296,22 @@ impl OfflineDaemon for ScriptedDaemon {
                 "failureRevision": self.failure_revision.load(Ordering::SeqCst).max(1),
                 "errorMessage": error_message,
             });
+            let failed_audio = self.failed_audio_renewal.load(Ordering::SeqCst);
+            if failed_audio {
+                target["failedAudio"] = json!(true);
+            }
             if let Some(domain) =
                 self.installed_sources
                     .lock()
                     .await
                     .get(&task_id)
                     .and_then(|sources| {
-                        sources[if audio_only { "audio" } else { "primary" }].get("domain")
+                        sources[if failed_audio || audio_only {
+                            "audio"
+                        } else {
+                            "primary"
+                        }]
+                        .get("domain")
                     })
             {
                 target["domain"] = domain.clone();
@@ -1462,7 +1472,7 @@ async fn offline_renewal_reconnects_to_a_new_failed_revision_after_lost_reply() 
 #[tokio::test]
 async fn offline_renewal_excludes_the_installed_track_domain_after_a_lost_reply() {
     const DELIVERY_ERROR: &str = "HTTP status 503 Service Unavailable";
-    for audio_only in [false, true] {
+    for (audio_only, failed_audio) in [(false, false), (true, true), (false, true)] {
         let fixture = Fixture::start(true).await;
         fixture.mock.track_pair.store(true, Ordering::SeqCst);
         let id = fixture
@@ -1479,7 +1489,7 @@ async fn offline_renewal_excludes_the_installed_track_domain_after_a_lost_reply(
         let initial = fixture.wait_for(renew, 1).await;
         let installed = &initial[0];
         assert_eq!(installed["expectedFailureRevision"], 1);
-        let track = if audio_only { "audio" } else { "primary" };
+        let track = if failed_audio { "audio" } else { "primary" };
         let active_domain = installed[track]["domain"]["id"].as_str().unwrap();
         // Commit both addresses to the daemon before disconnecting. The
         // agent's primary and audio binding may both still be stale.
@@ -1501,6 +1511,10 @@ async fn offline_renewal_excludes_the_installed_track_domain_after_a_lost_reply(
             .daemon
             .audio_only_renewal
             .store(audio_only, Ordering::SeqCst);
+        fixture
+            .daemon
+            .failed_audio_renewal
+            .store(failed_audio, Ordering::SeqCst);
         fixture.daemon.failure_revision.store(2, Ordering::SeqCst);
         fixture
             .daemon
@@ -1524,6 +1538,71 @@ async fn offline_renewal_excludes_the_installed_track_domain_after_a_lost_reply(
             assert_eq!(retries[0]["file"], "1");
         }
     }
+}
+
+#[tokio::test]
+async fn offline_pair_renewal_excludes_failed_audio_binding_when_both_tracks_are_needed() {
+    let fixture = Fixture::start(true).await;
+    fixture.mock.track_pair.store(true, Ordering::SeqCst);
+    let id = fixture
+        .service
+        .fetch(fixture.fetch_all())
+        .await
+        .unwrap()
+        .task_ids
+        .remove(0);
+    let binding = fixture.state.lock().await.offline_bindings[&id].clone();
+    let failed_domain = binding.audio_domain_id.as_deref().unwrap();
+    assert_ne!(binding.domain_id.as_deref(), Some(failed_domain));
+    // On the first failure the daemon knows the track, but only the binding
+    // has the initial issuance's domain.
+    fixture
+        .daemon
+        .failed_audio_renewal
+        .store(true, Ordering::SeqCst);
+    fixture.daemon.failure_revision.store(2, Ordering::SeqCst);
+    fixture
+        .daemon
+        .failure_messages
+        .lock()
+        .unwrap()
+        .insert(id.clone(), "HTTP status 503 Service Unavailable".into());
+
+    assert!(
+        fixture
+            .service
+            .renew(
+                &id,
+                renew::Failure::Delivery,
+                &fixture.cancel,
+                &renew::Job::new(Some(2)),
+            )
+            .await
+            .is_some()
+    );
+    let changes = fixture
+        .daemon
+        .calls_of(method::DAEMON_TASK_RENEW_OFFLINE)
+        .await;
+    let [change] = changes.as_slice() else {
+        panic!("expected one renewal");
+    };
+    assert_eq!(change["expectedFailureRevision"], 2);
+    assert!(change["primary"]["url"].is_string());
+    assert!(change["audio"]["url"].is_string());
+    let queries = fixture.mock.url_queries.lock().unwrap();
+    let mut files: Vec<_> = queries[2..]
+        .iter()
+        .map(|query| {
+            assert_eq!(
+                query.get("exclude").map(String::as_str),
+                Some(failed_domain)
+            );
+            query["file"].as_str()
+        })
+        .collect();
+    files.sort_unstable();
+    assert_eq!(files, ["0", "1"]);
 }
 
 #[tokio::test]

@@ -128,6 +128,8 @@ export type ErrorReason =
   | 'syncCredentialRequired'
   | 'syncFeatureMissing'
   | 'storageUnavailable'
+  | 'rpcReplyLost'
+  | 'rpcNotDispatched'
   | 'unknown';
 
 /** Safe plugin diagnostics mirrored from `fluxdown_protocol::PluginFailureDetail`. */

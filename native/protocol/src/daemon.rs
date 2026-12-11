@@ -2719,11 +2719,14 @@ pub struct OfflineDeliveryDomain {
     pub id: Option<String>,
 }
 
-/// The track and delivery domain to renew for this failed attempt.
+/// Renewal scope and failed delivery metadata for one failed attempt.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OfflineRenewalTarget {
     pub audio_only: bool,
+    /// Independent of `audio_only`; absent on daemons that predate track attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_audio: Option<bool>,
     pub failure_revision: i64,
     pub error_message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
