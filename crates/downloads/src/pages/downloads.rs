@@ -163,7 +163,6 @@ pub struct DownloadHostActions {
     pub on_user_started: Option<UserStartHook>,
     /// Whether the connected host negotiated support for importing finished torrent artifacts.
     pub supports_create_from_torrent: Option<Rc<dyn Fn(&App) -> bool>>,
-    pub own_submission: Option<SubmissionOwner>,
     /// 点击插件任务右键命令：`(插件 identity, 命令 id, 任务 id 列表)`。
     pub run_plugin_command: Option<PluginCommandRunner>,
     /// 取插件详情 tab 内容：`(tab, 任务 id)`；同一 `(tab 下标, 任务)` 的视图由详情面板缓存，

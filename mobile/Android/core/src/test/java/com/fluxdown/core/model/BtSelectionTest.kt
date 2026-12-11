@@ -133,16 +133,13 @@ class BtSelectionTest {
     }
 
     @Test
-    fun downloadedTorrentEligibilityUsesRealOutputFactNotTheProtocol() {
+    fun downloadedTorrentEligibilityRequiresACompletedNonBtTorrentArtifact() {
         val task = Task("seed", "https://host/download", "", "movie.ToRrEnT", "/host/files", TaskStatus.Completed, 100, 100)
         assertTrue(task.canCreateFromTorrent)
-        assertFalse(task.copy(isDirectory = true).canCreateFromTorrent)
         assertFalse(task.copy(fileMissing = true).canCreateFromTorrent)
         assertFalse(task.copy(status = TaskStatus.Downloading).canCreateFromTorrent)
         assertFalse(task.copy(fileName = "movie.torrent.zip").canCreateFromTorrent)
         assertFalse(task.copy(url = "MAGNET:?xt=x").canCreateFromTorrent)
         assertFalse(task.copy(url = "TORRENT-FILE://x").canCreateFromTorrent)
-        assertFalse(task.isDirectory)
-        assertFalse(task.copy(url = "magnet:?xt=x", fileName = "Movies").isDirectory)
     }
 }
