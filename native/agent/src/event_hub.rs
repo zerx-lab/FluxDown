@@ -819,12 +819,12 @@ impl AgentEventHub {
         if let Some(original) = original {
             // Observe authoritative failures at this sequence, including the
             // complete reconnect snapshot before wire truncation.
-            let _ = self.offline_events.send(Arc::new(EventFrame {
+            drop(self.offline_events.send(Arc::new(EventFrame {
                 epoch: state.epoch.clone(),
                 sequence: state.sequence,
                 previous: None,
                 event: ServiceEvent::Agent(original),
-            }));
+            })));
         }
         let frame = Arc::new(EventFrame {
             epoch: state.epoch.clone(),
@@ -833,7 +833,7 @@ impl AgentEventHub {
             event: ServiceEvent::Agent(event.into_wire()),
         });
         if forward_offline {
-            let _ = self.offline_events.send(Arc::clone(&frame));
+            drop(self.offline_events.send(Arc::clone(&frame)));
         }
         // 无订阅者时快照仍需更新，但无需入队，也不逐事件刷生命周期日志。
         if self.events.receiver_count() > 0 && self.events.send(Arc::clone(&frame)).is_err() {

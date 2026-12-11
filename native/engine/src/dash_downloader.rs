@@ -1097,8 +1097,7 @@ async fn report_track_verification(
     received: &AtomicI64,
     active: bool,
 ) {
-    let _ = p
-        .progress_tx
+    if p.progress_tx
         .send(ProgressUpdate {
             task_id: p.task_id.clone(),
             downloaded_bytes: retained,
@@ -1115,7 +1114,11 @@ async fn report_track_verification(
             }),
             ..Default::default()
         })
-        .await;
+        .await
+        .is_err()
+    {
+        tracing::debug!("download progress receiver closed");
+    }
 }
 
 fn track_probe_from_headers(

@@ -251,15 +251,14 @@ impl Queue {
     }
 
     pub(super) fn reconnected(&mut self, id: &str) {
-        let Some((id, task)) = self.tasks.get_key_value(id) else {
+        let Some(task) = self.tasks.get_mut(id) else {
             return;
         };
-        let id = Arc::clone(id);
-        let task = self.tasks.get_mut(&id).expect("tracked task");
         task.reconnected = true;
         if let Indication::RetryOnReconnect(failure) = task.indication {
             task.indication = Indication::Queued(failure);
-            self.ready.push_back(id);
+            self.ready
+                .extend(self.tasks.get_key_value(id).map(|(key, _)| Arc::clone(key)));
         }
     }
 

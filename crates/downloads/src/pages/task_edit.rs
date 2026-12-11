@@ -205,8 +205,7 @@ impl UrlForm {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(strings.change_url_placeholder.clone())
+            InputState::new(window, cx).placeholder(strings.change_url_placeholder.clone())
         });
         let watch = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {

@@ -601,7 +601,7 @@ impl DaemonService {
             method::DAEMON_TASK_RENEW_OFFLINE => {
                 require_local_agent(is_local_agent)?;
                 let params =
-                    parse_params::<fluxdown_protocol::daemon::RenewOfflineTaskParams>(params)?;
+                    parse_params::<Box<fluxdown_protocol::daemon::RenewOfflineTaskParams>>(params)?;
                 if let Some(primary) = &params.primary {
                     self.demo_guard(&primary.url)?;
                 }

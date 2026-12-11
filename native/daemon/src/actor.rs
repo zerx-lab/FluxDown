@@ -172,7 +172,7 @@ pub enum ActorOperation {
         url: String,
         audio_url: Option<String>,
     },
-    RenewOfflineTask(fluxdown_protocol::daemon::RenewOfflineTaskParams),
+    RenewOfflineTask(Box<fluxdown_protocol::daemon::RenewOfflineTaskParams>),
     SetTaskSegments {
         task_id: String,
         segments: i32,
@@ -1962,6 +1962,7 @@ async fn execute_operation(
                     }),
                 }
             }
+            let params = *params;
             let outcome = engine
                 .manager
                 .renew_offline_delivery(
