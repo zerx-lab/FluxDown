@@ -21,6 +21,7 @@ use crate::bt_task_files::{
     BtTaskOpError, format_rename_table, normalize_rename, parse_rename_table, rename_staged_file,
     with_renames,
 };
+use crate::db::Db;
 use crate::logger::{log_info, log_warn};
 use crate::model::TaskInfo;
 use crate::task_jobs::TaskJobGuard;
@@ -413,11 +414,13 @@ impl DownloadManager {
                 journal.to
             );
             return Ok(BtMoveStart::Started(move_job(
+                self.db.clone(),
                 task_id.to_owned(),
                 journal,
                 resume_after,
                 guard,
                 true,
+                task.status != 3,
             )));
         }
         if !bt_downloader::save_dirs_differ(&task.save_dir, &to).await {
@@ -506,11 +509,13 @@ impl DownloadManager {
             journal.to
         );
         Ok(BtMoveStart::Started(move_job(
+            self.db.clone(),
             task_id.to_owned(),
             journal,
             resume_after,
             guard,
             false,
+            task.status != 3,
         )))
     }
 
@@ -575,7 +580,7 @@ impl DownloadManager {
                 if !settled {
                     paths.reconcile(&from, &stage)?;
                 }
-                names.extend(paths.moved_names());
+                names.extend(paths.moved_names(&from)?);
             }
             let mut seen = std::collections::HashSet::new();
             names.retain(|name| is_safe_file_name(name) && seen.insert(name.clone()));
@@ -779,14 +784,7 @@ impl DownloadManager {
                 self.drop_move_journal(&key).await;
                 continue;
             };
-            let from = PathBuf::from(&journal.from);
-            let to = PathBuf::from(&journal.to);
-            let names = journal.names.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                bt_move::move_entries(&from, &to, &names, true)
-            })
-            .await
-            .unwrap_or_else(|error| Err(MoveError::Split(format!("move worker failed: {error}"))));
+            let result = execute_move(&self.db, task_id, &journal, true, task.status != 3).await;
             match result {
                 Ok(moved) => {
                     if let Err(error) = self
@@ -837,23 +835,16 @@ pub(super) fn session_renames(
 }
 
 fn move_job(
+    db: Db,
     task_id: String,
     journal: MoveJournal,
     resume_after: bool,
     guard: TaskJobGuard,
     resume: bool,
+    track_flat: bool,
 ) -> BtMoveJob {
     Box::pin(async move {
-        let from = PathBuf::from(&journal.from);
-        let to = PathBuf::from(&journal.to);
-        let names = journal.names.clone();
-        let result =
-            tokio::task::spawn_blocking(move || bt_move::move_entries(&from, &to, &names, resume))
-                .await
-                // 工作线程中途崩溃：不知道挪到了哪一步，按分散处理、保留日志。
-                .unwrap_or_else(|error| {
-                    Err(MoveError::Split(format!("move worker failed: {error}")))
-                });
+        let result = execute_move(&db, &task_id, &journal, resume, track_flat).await;
         BtMoveOutcome {
             task_id,
             journal,
@@ -862,6 +853,45 @@ fn move_job(
             guard,
         }
     })
+}
+
+async fn execute_move(
+    db: &Db,
+    task_id: &str,
+    journal: &MoveJournal,
+    resume: bool,
+    track_flat: bool,
+) -> Result<usize, MoveError> {
+    let flat = if track_flat {
+        bt_downloader::FlatCompletionPaths::load(db, task_id)
+            .await
+            .map_err(|error| MoveError::Split(format!("load flat completion identity: {error}")))?
+    } else {
+        None
+    };
+    let from = PathBuf::from(&journal.from);
+    let to = PathBuf::from(&journal.to);
+    let stage = bt_downloader::bt_stage_dir(&journal.from, task_id);
+    let names = journal.names.clone();
+    let (moved, flat) = tokio::task::spawn_blocking(move || {
+        let mut flat = flat;
+        let moved = bt_move::move_entries_with_flat_journal(
+            &from,
+            &to,
+            &names,
+            resume,
+            flat.as_mut().map(|paths| (paths, stage.as_path())),
+        )?;
+        Ok::<_, MoveError>((moved, flat))
+    })
+    .await
+    .map_err(|error| MoveError::Split(format!("move worker failed: {error}")))??;
+    if let Some(flat) = flat {
+        flat.save(db, task_id)
+            .await
+            .map_err(|error| MoveError::Split(format!("save moved file identity: {error}")))?;
+    }
+    Ok(moved)
 }
 
 /// 目标目录不能落在要搬的条目里面（按规范化路径比较，挡住符号链接 / 大小写别名），也不能是

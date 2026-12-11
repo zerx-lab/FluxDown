@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::bt_downloader::{move_path, move_path_with_file_replace};
+use crate::bt_downloader::{FlatCompletionPaths, move_path, move_path_with_file_replace};
 use crate::logger::log_warn;
 
 /// 搬移日志在 config 表里的键前缀，后接任务 ID。
@@ -123,15 +123,38 @@ pub fn move_entries(
     names: &[String],
     resume: bool,
 ) -> Result<usize, MoveError> {
+    move_entries_with_flat_journal(from, to, names, resume, None)
+}
+
+pub(crate) fn move_entries_with_flat_journal(
+    from: &Path,
+    to: &Path,
+    names: &[String],
+    resume: bool,
+    mut flat: Option<(&mut FlatCompletionPaths, &Path)>,
+) -> Result<usize, MoveError> {
     let mut moved: Vec<&String> = Vec::new();
     for name in names {
         let src = from.join(name);
+        if let Some((paths, stage)) = &flat
+            && src != *stage
+            && !paths.owns_move_source(name, &src)
+        {
+            continue;
+        }
         if std::fs::symlink_metadata(&src).is_err() {
             continue;
         }
         let dst = to.join(name);
         match move_entry(&src, &dst, resume) {
-            Ok(()) => moved.push(name),
+            Ok(()) => {
+                if let Some((paths, stage)) = &mut flat
+                    && src != *stage
+                {
+                    paths.record_relocated(name, &dst);
+                }
+                moved.push(name);
+            }
             Err(failure) => {
                 let reason = format!(
                     "failed to move '{}' to '{}': {}",
