@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from 'bun:test'
 import { canCopyTaskFiles, canOpenTaskFile, canRedownload, canRevealTaskFile, isDownloadable, redownloadViews } from './actions'
 import type { DownloadTaskView } from './task'
 import { CAPABILITY_AGENT_COPY_TASK_FILES, CAPABILITY_AGENT_OPEN_TASK_FILES, rpc, rpcStore } from '../../../lib/rpc'
@@ -110,23 +110,32 @@ describe('actions task file permissions', () => {
 })
 
 test('re-download never replaces a task on a legacy in-place receipt', async () => {
-  const restart = spyOn(rpc.daemon.task, 'restartFile').mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce(true)
-  const create = spyOn(rpc.daemon.task, 'create').mockResolvedValue({ taskId: 'replacement' })
+  const restarts: Parameters<typeof rpc.daemon.task.restartFile>[0][] = []
+  const creates: Parameters<typeof rpc.daemon.task.create>[0][] = []
+  spyOn(rpc.daemon.task, 'restartFile').mockImplementation(async (params) => {
+    restarts.push(params)
+    return restarts.length === 1 ? { ok: true } : true
+  })
+  spyOn(rpc.daemon.task, 'create').mockImplementation(async (params) => {
+    creates.push(params)
+    return { taskId: 'replacement' }
+  })
   try {
     const url = 'https://example.test/report.pdf'
     const dto = { taskId: 't1', url, originUrl: '', fileName: 'report.pdf', saveDir: '/reports' } as NonNullable<DownloadTaskView['dto']>
     const tasks = [view({ url, dto })]
     expect(await redownloadViews(tasks)).toBe(true)
-    expect(create).not.toHaveBeenCalled()
+    expect(creates).toHaveLength(0)
     expect(await redownloadViews(tasks)).toBe(true)
-    expect(restart).toHaveBeenLastCalledWith({ taskId: 't1', recreateIfPresent: true })
-    expect(create).toHaveBeenCalledWith({
-      request: expect.objectContaining({ url, fileName: 'report.pdf', saveDir: '/reports' }),
+    const restart = { taskId: 't1', recreateIfPresent: true }
+    expect(restarts).toEqual([restart, restart])
+    expect(creates).toHaveLength(1)
+    expect(creates[0]).toMatchObject({
+      request: { url, fileName: 'report.pdf', saveDir: '/reports' },
       freshDownload: true,
     })
   } finally {
-    restart.mockRestore()
-    create.mockRestore()
+    jest.restoreAllMocks()
   }
 })
 
