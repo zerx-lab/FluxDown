@@ -25,7 +25,7 @@ use serde::Serialize;
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::shell::{LegacyTaskReplay, PendingTaskWindows};
+use crate::shell::{DesktopLaunchGate, LegacyTaskReplay, PendingTaskWindows};
 
 /// 合并后待发帧数上限。
 pub(crate) const MAX_PENDING_FRAMES: usize = 16_384;
@@ -55,6 +55,7 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     wake: Notify,
+    desktop_launches: DesktopLaunchGate,
 }
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -83,6 +84,7 @@ impl EventPump {
                     end: None,
                 }),
                 wake: Notify::new(),
+                desktop_launches: DesktopLaunchGate::default(),
             }),
             task: None,
         }
@@ -93,6 +95,10 @@ impl EventPump {
         EventReader {
             shared: Arc::clone(&self.shared),
         }
+    }
+
+    pub(crate) fn desktop_launch_gate(&self) -> &DesktopLaunchGate {
+        &self.shared.desktop_launches
     }
 
     /// 开始转发；已经在转发时忽略（一条连接只订阅一次）。
@@ -420,6 +426,8 @@ pub(crate) async fn run_writer(
     let mut written = 0;
     let mut barrier: Option<WriteBarrier> = None;
     let mut legacy: Option<LegacyDelivery> = None;
+    let mut readiness_written = false;
+    let mut deferred_live = None;
     loop {
         if barrier
             .as_ref()
@@ -443,6 +451,7 @@ pub(crate) async fn run_writer(
                             return;
                         }
                         pending.discard();
+                        readiness_written = true;
                         continue;
                     }
                     Some(WriterMessage::LegacyHello { frame, pending }) => {
@@ -500,8 +509,29 @@ pub(crate) async fn run_writer(
                     return;
                 }
             }
-            event = events.next() => match event {
-                Ok(frame) => {
+            event = async {
+                match deferred_live.take() {
+                    Some(frame) => Ok(frame),
+                    None => events.next().await,
+                }
+            }, if deferred_live.is_none() || readiness_written => match event {
+                Ok(mut frame) => {
+                    if let ServiceEvent::Agent(
+                        AgentEvent::CaptureTasksStarted(ids) | AgentEvent::CaptureTasksResumed(ids),
+                    ) = &mut frame.event
+                        && ids.len() == 1
+                    {
+                        let gate = &events.shared.desktop_launches;
+                        if !gate.owns_live(frame.sequence) {
+                            // Preserve the cursor without publishing a second launch.
+                            ids.clear();
+                        } else if !readiness_written && gate.negotiated() {
+                            // A post-claim event may reach us before the
+                            // readiness reply. Keep it ahead of later events.
+                            deferred_live = Some(frame);
+                            continue;
+                        }
+                    }
                     if let Some(legacy) = legacy.as_mut() {
                         legacy.observe(&frame);
                     }
@@ -666,7 +696,7 @@ mod tests {
             .await
             .expect("writer completed the queued close or hit the write failure");
             assert!(matches!(&frames[0], Message::Text(text) if text.as_str() == "snapshot reply"));
-            let (_next_owner, remaining) = shell.ui_bootstrap_ready();
+            let (_next_owner, remaining) = shell.ui_bootstrap_ready(None);
             if fail_write {
                 assert_eq!(frames.len(), 1);
                 assert!(
@@ -707,49 +737,90 @@ mod tests {
             Arc::new(DaemonClient::disconnected()),
             hub.clone(),
         );
-        let mut pump = EventPump::new();
-        pump.attach(hub.subscribe(), MAX_PENDING_FRAMES);
-        let (owner, pending) = shell.ui_bootstrap_ready();
-        assert!(pending.is_empty());
+        shell.ui_connected().await;
+        let pump = EventPump::new();
+        let mut broadcast = hub.subscribe();
+        let gate = pump.desktop_launch_gate();
+        gate.begin_bootstrap();
+        let (owner, pending) = shell.ui_bootstrap_ready(Some(gate));
         shell.announce_task_window("live".to_owned(), false);
-        let (out, outbox) = mpsc::channel(2);
-        assert!(
-            out.try_send(WriterMessage::CapabilityDrain(Some(
-                owner.stop().expect("live sequence"),
-            )))
-            .is_ok(),
-            "flush queued"
-        );
-        assert!(
-            out.try_send(WriterMessage::Frame(Message::Text(
-                "refresh rejection".into(),
-            )))
-            .is_ok(),
-            "refresh rejection queued"
-        );
-        drop(out);
+        let live = broadcast.try_recv().expect("live event");
+        lock(&pump.shared.state)
+            .queue
+            .push(Arc::unwrap_or_clone(live));
+        let (out, outbox) = mpsc::channel(3);
         let mut written = Vec::new();
-        let sink = futures_util::sink::unfold(&mut written, |written, message| {
-            written.push(message);
-            std::future::ready(Ok::<_, ()>(written))
-        });
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            run_writer(sink, outbox, pump.reader()),
-        )
-        .await
-        .expect("drain flushed");
-        let [Message::Text(launch), Message::Text(rejection)] = written.as_slice() else {
-            panic!("launch and rejection must both be written");
+        {
+            let sink = futures_util::sink::unfold(&mut written, |written, message| {
+                written.push(message);
+                std::future::ready(Ok::<_, ()>(written))
+            });
+            let mut writer = std::pin::pin!(run_writer(sink, outbox, pump.reader()));
+            // Force the post-claim event to reach the writer before readiness.
+            assert!(futures_util::poll!(&mut writer).is_pending());
+            assert!(
+                out.try_send(WriterMessage::UiReady {
+                    id: fluxdown_protocol::RequestId::Integer(1),
+                    pending,
+                })
+                .is_ok()
+            );
+            let through = owner.stop(Some(gate)).expect("live sequence");
+            shell.announce_task_window("queued-during-drain".to_owned(), true);
+            let queued = broadcast.try_recv().expect("capture during drain");
+            lock(&pump.shared.state)
+                .queue
+                .push(Arc::unwrap_or_clone(queued));
+            assert!(
+                out.try_send(WriterMessage::CapabilityDrain(Some(through)))
+                    .is_ok()
+            );
+            // The writer can still send projection frames while admitted RPCs drain.
+            assert!(futures_util::poll!(&mut writer).is_pending());
+            assert!(
+                out.try_send(WriterMessage::Frame(Message::Text(
+                    "refresh rejection".into(),
+                )))
+                .is_ok()
+            );
+            drop(out);
+            tokio::time::timeout(Duration::from_secs(2), writer)
+                .await
+                .expect("drain flushed");
+        }
+        let [
+            Message::Text(ready),
+            Message::Text(live),
+            Message::Text(queued),
+            Message::Text(rejection),
+        ] = written.as_slice()
+        else {
+            panic!("readiness, projected launches, and rejection must be written in order");
         };
-        let notification: fluxdown_protocol::RpcNotification =
-            serde_json::from_str(launch).expect("launch notification before rejection");
-        let frame: EventFrame = serde_json::from_value(notification.params.expect("event params"))
-            .expect("event frame");
-        assert!(matches!(frame.event,
+        let RpcResponse::Success(ready) = serde_json::from_str(ready).expect("readiness reply")
+        else {
+            panic!("expected success");
+        };
+        assert_eq!(ready.id, fluxdown_protocol::RequestId::Integer(1));
+        let decode_event = |text: &str| -> EventFrame {
+            let notification: fluxdown_protocol::RpcNotification =
+                serde_json::from_str(text).expect("launch notification");
+            serde_json::from_value(notification.params.expect("event params")).expect("event frame")
+        };
+        assert!(matches!(decode_event(live).event,
             ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if ids == ["live"]
         ));
+        assert!(matches!(decode_event(queued).event,
+            ServiceEvent::Agent(AgentEvent::CaptureTasksResumed(ids)) if ids.is_empty()
+        ));
         assert_eq!(rejection.as_str(), "refresh rejection");
+        let (_owner, pending) = shell.ui_bootstrap_ready(None);
+        assert!(
+            pending
+                .iter()
+                .map(|entry| entry.launch.task_id())
+                .eq(["queued-during-drain"])
+        );
     }
 
     #[tokio::test]
@@ -765,14 +836,14 @@ mod tests {
             );
             let mut pump = EventPump::new();
             pump.attach(hub.subscribe(), MAX_PENDING_FRAMES);
-            let (owner, _) = shell.ui_bootstrap_ready();
+            let (owner, _) = shell.ui_bootstrap_ready(None);
             hub.apply_daemon_event(DaemonEvent::TablesReloading {
                 tasks: Some(1),
                 queue: None,
             });
             shell.announce_task_window("same-task".to_owned(), false);
             shell.announce_task_window("same-task".to_owned(), true);
-            let through = owner.stop().expect("live launch sequence");
+            let through = owner.stop(None).expect("live launch sequence");
             let (ready, _ready_reply) = tokio::sync::oneshot::channel();
             let page = if finish_page {
                 WriterMessage::LegacyPage {
@@ -820,7 +891,7 @@ mod tests {
             )
             .await
             .expect("legacy drain completed");
-            let (_next_owner, remaining) = shell.ui_bootstrap_ready();
+            let (_next_owner, remaining) = shell.ui_bootstrap_ready(None);
             let remaining: Vec<_> = remaining.iter().map(|entry| &entry.launch).collect();
             if finish_page {
                 assert!(

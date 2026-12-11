@@ -17,7 +17,7 @@ mod show_window;
 mod tray_model;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -206,6 +206,36 @@ fn has_desktop_session(availability: TrayAvailability) -> bool {
     )
 }
 
+/// A negotiated desktop receives transient launches only while it owns them.
+pub(crate) struct DesktopLaunchGate {
+    first_live: AtomicU64,
+    through: AtomicU64,
+}
+
+impl Default for DesktopLaunchGate {
+    fn default() -> Self {
+        Self {
+            first_live: AtomicU64::new(0),
+            through: AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
+impl DesktopLaunchGate {
+    pub(crate) fn begin_bootstrap(&self) {
+        self.first_live.store(u64::MAX, Ordering::Release);
+    }
+
+    pub(crate) fn negotiated(&self) -> bool {
+        self.first_live.load(Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn owns_live(&self, sequence: u64) -> bool {
+        let first = self.first_live.load(Ordering::Acquire);
+        first != u64::MAX && sequence >= first && sequence <= self.through.load(Ordering::Acquire)
+    }
+}
+
 /// A desktop may receive live launch events only while this registration is held.
 pub(crate) struct TaskWindowOwner {
     launches: Option<Arc<Mutex<UiLaunches>>>,
@@ -215,14 +245,20 @@ pub(crate) struct TaskWindowOwner {
 impl TaskWindowOwner {
     /// Capture publishes under the same lock. Everything before retirement may
     /// have relied on this desktop; everything after can no longer rely on it.
-    pub(crate) fn stop(mut self) -> Option<u64> {
-        self.release()
+    pub(crate) fn stop(mut self, gate: Option<&DesktopLaunchGate>) -> Option<u64> {
+        self.release(gate)
     }
 
-    fn release(&mut self) -> Option<u64> {
+    fn release(&mut self, gate: Option<&DesktopLaunchGate>) -> Option<u64> {
         let shared = self.launches.take()?;
         let mut launches = lock_launches(&shared);
         launches.ready_clients -= 1;
+        if let Some(gate) = gate {
+            gate.through.store(
+                launches.last_live_sequence.unwrap_or_default(),
+                Ordering::Release,
+            );
+        }
         launches
             .last_live_sequence
             .filter(|sequence| Some(*sequence) != self.since)
@@ -231,7 +267,7 @@ impl TaskWindowOwner {
 
 impl Drop for TaskWindowOwner {
     fn drop(&mut self) {
-        let _ = self.release();
+        let _ = self.release(None);
     }
 }
 
@@ -466,9 +502,17 @@ impl ShellState {
         (owner, replay)
     }
 
-    /// Complete bootstrap and claim pending launches under the same lock used by capture.
-    pub(crate) fn ui_bootstrap_ready(self: &Arc<Self>) -> (TaskWindowOwner, PendingTaskWindows) {
-        self.claim_task_launches(&mut self.launches())
+    /// Claim pending launches under the same lock used by capture.
+    pub(crate) fn ui_bootstrap_ready(
+        self: &Arc<Self>,
+        gate: Option<&DesktopLaunchGate>,
+    ) -> (TaskWindowOwner, PendingTaskWindows) {
+        let mut launches = self.launches();
+        if let Some(gate) = gate {
+            gate.first_live
+                .store(self.events.cursor().saturating_add(1), Ordering::Release);
+        }
+        self.claim_task_launches(&mut launches)
     }
 
     fn completed_resume(&self, entry: &QueuedLaunch) -> Option<CompletedTaskWindowResume> {
@@ -1142,7 +1186,7 @@ mod tests {
         replay.expect("legacy replay").written();
         state.announce_task_window("already-ready".to_owned(), false);
         let live = receiver.try_recv().expect("live launch before drain");
-        assert_eq!(owner.stop(), Some(live.sequence));
+        assert_eq!(owner.stop(None), Some(live.sequence));
         // The transport is still present during drain, but it no longer owns launches.
         state.announce_task_window("during-reconnect".to_owned(), true);
         state.ui_disconnected().await;
@@ -1211,7 +1255,7 @@ mod tests {
         replay.expect("legacy frames written").written();
         drop(owner);
         drop(interrupted);
-        let (_owner, replay) = state.ui_bootstrap_ready();
+        let (_owner, replay) = state.ui_bootstrap_ready(None);
         assert!(matches!(
             replay.iter().next().map(|entry| &entry.launch),
             Some(TaskWindowLaunch::Resumed(id)) if id == "resumed"
@@ -1255,7 +1299,7 @@ mod tests {
                 state.launches().begin_task(now).as_deref(),
                 Some("original")
             );
-            let (owner, pending) = state.ui_bootstrap_ready();
+            let (owner, pending) = state.ui_bootstrap_ready(None);
             let (out, outbox) = mpsc::channel(1);
             assert!(
                 out.try_send(WriterMessage::UiReady {
@@ -1277,7 +1321,7 @@ mod tests {
             state.launches().begin_task(now).is_none(),
             "repeated failed readiness writes must not relaunch past the budget"
         );
-        let (owner, mut reply) = state.ui_bootstrap_ready();
+        let (owner, mut reply) = state.ui_bootstrap_ready(None);
         assert_eq!(
             reply.iter().map(|entry| entry.launch.task_id()).next(),
             Some("original"),

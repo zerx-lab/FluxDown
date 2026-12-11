@@ -311,10 +311,14 @@ async fn paging_after_handshake_converges_with_changes_arriving_mid_paging() {
 #[tokio::test]
 async fn capture_launches_are_claimed_after_paging_and_survive_the_following_close() {
     use fluxdown_protocol::CLOSE_REASON_CAPABILITIES_CHANGED;
+    use fluxdown_ui_downloads::{
+        ProgressWindowEffect, ProgressWindowPrefs, ProgressWindowTracker, StartOrigin,
+        WindowContext,
+    };
     use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 
     let (socket, mut peer) = connected_pair().await;
-    let server = Server::with_tasks(2, 5);
+    let mut server = Server::with_tasks(2, 5);
     let sync = TableSync::new(EPOCH, 5, Some(2), None).expect("tables to load");
     let mut client = start(socket, 5, Vec::new(), Some(sync), true);
     let first = next_page_request(&mut peer).await;
@@ -351,6 +355,31 @@ async fn capture_launches_are_claimed_after_paging_and_survive_the_following_clo
             .is_ok()
     );
 
+    let target = task_id(0);
+    publish(
+        &mut peer,
+        &server.mutate(DaemonEvent::TaskChanged(task(&target, 1))),
+    )
+    .await;
+    server.sequence += 1;
+    publish(
+        &mut peer,
+        &EventFrame {
+            epoch: EPOCH.to_owned(),
+            sequence: server.sequence,
+            previous: None,
+            // The negotiated gateway preserves the cursor but withholds the
+            // task ID from the transient path until this desktop owns it.
+            event: ServiceEvent::Agent(AgentEvent::CaptureTasksResumed(Vec::new())),
+        },
+    )
+    .await;
+    publish(
+        &mut peer,
+        &server.mutate(DaemonEvent::TaskChanged(task(&target, 3))),
+    )
+    .await;
+
     reply(&mut peer, &second, server.page(&second["params"])).await;
     let ready = next_request(&mut peer).await;
     assert_eq!(ready["method"], method::SYSTEM_PING);
@@ -365,7 +394,7 @@ async fn capture_launches_are_claimed_after_paging_and_survive_the_following_clo
                 {"kind": "started", "taskId": "t0001"},
                 {"kind": "resumed", "taskId": "t0000"},
             ],
-            "completedTaskWindowResumes": [{"taskId": "t0000", "runId": "epoch:19", "sequence": 20}],
+            "completedTaskWindowResumes": [{"taskId": target, "runId": "e:6", "sequence": server.sequence}],
         }),
     )
     .await;
@@ -379,15 +408,63 @@ async fn capture_launches_are_claimed_after_paging_and_survive_the_following_clo
     let mut mirror = header_mirror(2);
     mirror.next(&mut client).await;
     assert_eq!(mirror.log, ["loaded:5"]);
+    let mut tracker = ProgressWindowTracker::default();
+    let prefs = ProgressWindowPrefs {
+        progress: false,
+        completion: true,
+    };
+    let mut early_toast = None;
+    for _ in 0..3 {
+        let Some(AgentClientEvent::Event(frame)) =
+            tokio::time::timeout(TIMEOUT, client.events.recv())
+                .await
+                .expect("replayed frame")
+        else {
+            panic!("paging must replay the task events before readiness");
+        };
+        match &frame.event {
+            ServiceEvent::Agent(AgentEvent::CaptureTasksResumed(ids)) => {
+                if let [id] = ids.as_slice() {
+                    assert!(tracker.arm_restart(id, StartOrigin::External));
+                }
+            }
+            ServiceEvent::Agent(AgentEvent::Daemon(event @ DaemonEvent::TaskChanged(task))) => {
+                apply_daemon_event(&mut mirror.snapshot, event);
+                if let Some(effect) =
+                    tracker.observe(&task.task_id, task.status, WindowContext::default(), prefs)
+                {
+                    early_toast = Some(effect);
+                }
+            }
+            other => panic!("unexpected replayed event: {other:?}"),
+        }
+    }
     mirror.assert_matches(&server);
     let event = tokio::time::timeout(TIMEOUT, client.events.recv())
         .await
         .expect("launch in time");
-    assert!(matches!(event, Some(AgentClientEvent::UiReady(launches))
-        if matches!(launches.as_slice(), [
-            fluxdown_protocol::TaskWindowLaunch::Started(started),
-            fluxdown_protocol::TaskWindowLaunch::CompletedResume(resumed),
-        ] if started == "t0001" && resumed.task_id == "t0000" && resumed.run_id == "epoch:19" && resumed.sequence == Some(20))));
+    let Some(AgentClientEvent::UiReady(launches)) = event else {
+        panic!("readiness must deliver the queued batch");
+    };
+    let [
+        fluxdown_protocol::TaskWindowLaunch::Started(started),
+        fluxdown_protocol::TaskWindowLaunch::CompletedResume(resumed),
+    ] = launches.as_slice()
+    else {
+        panic!("a completed resumed run must have one typed proof");
+    };
+    assert_eq!(started, "t0001");
+    assert_eq!(resumed.task_id, target);
+    assert_eq!(resumed.sequence, Some(server.sequence));
+    assert!(tracker.arm_completed_resume(&resumed.task_id, resumed.run_id.clone()));
+    // A pre-readiness toast, if any, has already been dismissed: only the
+    // readiness proof may notify for this run.
+    let ready_toast = tracker.observe(&resumed.task_id, 3, WindowContext::default(), prefs);
+    assert_eq!(
+        (early_toast, ready_toast),
+        (None, Some(ProgressWindowEffect::OpenCompletion))
+    );
+    assert!(!tracker.arm_completed_resume(&resumed.task_id, resumed.run_id.clone()));
     let result = tokio::time::timeout(TIMEOUT, client.task)
         .await
         .expect("connection ends")

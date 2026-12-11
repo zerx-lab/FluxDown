@@ -544,10 +544,10 @@ impl DownloadManager {
         self.check_bt_move_target(&from, &to_path, &names).await?;
         tokio::task::spawn_blocking(move || {
             #[cfg(windows)]
-            if !track_flat && to_path.is_dir() {
-                // An existing destination for the legacy mover needs
-                // neither flat publication nor a new durable directory chain.
-                return Ok(());
+            if !track_flat {
+                // The legacy mover does not use NTFS flat-publication
+                // receipts. Keep ordinary folder creation on its path.
+                return std::fs::create_dir_all(&to_path);
             }
             prepare_destination(&to_path)
         })
@@ -1512,69 +1512,73 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn untracked_bt_move_to_existing_folder_does_not_require_ntfs_preparation() {
-        let root = tempfile::tempdir().unwrap();
-        let from = root.path().join("old");
-        let to = root.path().join("existing");
-        std::fs::create_dir(&from).unwrap();
-        std::fs::create_dir(&to).unwrap();
-        std::fs::write(from.join("main.bin"), b"torrent data").unwrap();
-        let from_path = from.to_str().unwrap();
-        let to_path = to.to_str().unwrap();
-        let task_id = "completed-untracked-move";
-        let db = Db::connect("sqlite::memory:").await.unwrap();
-        db.seed_builtin_queues().await.unwrap();
-        db.insert_task(
-            task_id,
-            "torrent-file://test.torrent",
-            "main.bin",
-            from_path,
-            1,
-            0,
-            "",
-            crate::model::MAIN_QUEUE_ID,
-            "",
-            0,
-        )
-        .await
-        .unwrap();
-        db.update_task_status(task_id, 3, "").await.unwrap();
-        let mut manager = DownloadManager::new(
-            db.clone(),
-            super::super::DownloadManagerConfig {
-                max_concurrent: 1,
-                speed_limit_bps: 0,
-                upload_limit_bps: 0,
-                default_save_dir: from_path.to_owned(),
-                app_data_dir: String::new(),
-                data_dir: root.path().to_path_buf(),
-                bt_config: crate::bt_config::BtConfig {
-                    enabled: false,
-                    ..Default::default()
-                },
-                proxy_config: Default::default(),
-                user_agent: String::new(),
-            },
-            Arc::new(crate::NoopSink),
-            Arc::new(crate::NoopSelection),
-        )
-        .unwrap();
-        let BtMoveStart::Started(job) = manager
-            .begin_bt_move_inner(task_id, to_path, false, |_| {
-                Err(std::io::ErrorKind::Unsupported.into())
-            })
+    async fn untracked_bt_move_does_not_require_ntfs_preparation() {
+        for existing in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let from = root.path().join("old");
+            let to = root.path().join("existing");
+            std::fs::create_dir(&from).unwrap();
+            if existing {
+                std::fs::create_dir(&to).unwrap();
+            }
+            std::fs::write(from.join("main.bin"), b"torrent data").unwrap();
+            let from_path = from.to_str().unwrap();
+            let to_path = to.to_str().unwrap();
+            let task_id = "completed-untracked-move";
+            let db = Db::connect("sqlite::memory:").await.unwrap();
+            db.seed_builtin_queues().await.unwrap();
+            db.insert_task(
+                task_id,
+                "torrent-file://test.torrent",
+                "main.bin",
+                from_path,
+                1,
+                0,
+                "",
+                crate::model::MAIN_QUEUE_ID,
+                "",
+                0,
+            )
             .await
-            .unwrap()
-        else {
-            panic!("an untracked move to an existing directory should start");
-        };
-        manager.finish_bt_move(job.await).await.unwrap();
-        assert!(!from.join("main.bin").exists());
-        assert_eq!(std::fs::read(to.join("main.bin")).unwrap(), b"torrent data");
-        assert_eq!(
-            db.load_task_by_id(task_id).await.unwrap().unwrap().save_dir,
-            to_path
-        );
+            .unwrap();
+            db.update_task_status(task_id, 3, "").await.unwrap();
+            let mut manager = DownloadManager::new(
+                db.clone(),
+                super::super::DownloadManagerConfig {
+                    max_concurrent: 1,
+                    speed_limit_bps: 0,
+                    upload_limit_bps: 0,
+                    default_save_dir: from_path.to_owned(),
+                    app_data_dir: String::new(),
+                    data_dir: root.path().to_path_buf(),
+                    bt_config: crate::bt_config::BtConfig {
+                        enabled: false,
+                        ..Default::default()
+                    },
+                    proxy_config: Default::default(),
+                    user_agent: String::new(),
+                },
+                Arc::new(crate::NoopSink),
+                Arc::new(crate::NoopSelection),
+            )
+            .unwrap();
+            let BtMoveStart::Started(job) = manager
+                .begin_bt_move_inner(task_id, to_path, false, |_| {
+                    Err(std::io::ErrorKind::Unsupported.into())
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("an untracked move should start without NTFS preparation");
+            };
+            manager.finish_bt_move(job.await).await.unwrap();
+            assert!(!from.join("main.bin").exists());
+            assert_eq!(std::fs::read(to.join("main.bin")).unwrap(), b"torrent data");
+            assert_eq!(
+                db.load_task_by_id(task_id).await.unwrap().unwrap().save_dir,
+                to_path
+            );
+        }
     }
 
     #[tokio::test]
