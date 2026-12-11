@@ -779,15 +779,37 @@ mod tests {
     fn deferred_capture_on_this_device_does_not_inherit_the_previous_drafts_credentials() {
         const MANUAL_URL: &str = "https://private.example.test/old.zip";
         const CAPTURE_REFERRER: &str = "https://example.com/new-source";
-        with_download_context_submit(
-            NewDownloadContext {
-                save_dir: "/downloads".into(),
-                initial_urls: vec![MANUAL_URL.into()],
-                ..Default::default()
-            },
-            Rc::new(|_, _, _| {}),
-            |win| {
-                win.update(|view, window, cx| {
+        let mut app = TestApp::new();
+        let translator = app.update(|cx| {
+            gpui_component::init(cx);
+            fluxdown_ui_theme::init(cx);
+            let catalog = I18nCatalog::load_embedded().expect("catalog");
+            cx.new(|_| catalog.translator("en"))
+        });
+        let mut downloads = None;
+        let window = app.open_window(|window, cx| {
+            let view = cx.new(|cx| {
+                NewDownloadView::new(
+                    translator,
+                    NewDownloadContext {
+                        save_dir: "/downloads".into(),
+                        initial_urls: vec![MANUAL_URL.into()],
+                        ..Default::default()
+                    },
+                    Arc::new(Offline),
+                    Rc::new(|_, _, _| {}),
+                    |_| None,
+                    window,
+                    cx,
+                )
+            });
+            downloads = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let downloads = downloads.unwrap();
+        app.update(|cx| {
+            cx.update_window(window.handle().into(), |_, window, cx| {
+                downloads.update(cx, |view, cx| {
                     for (field, value) in [
                         (&view.http_user, "old-user"),
                         (&view.http_password, "old-password"),
@@ -834,8 +856,9 @@ mod tests {
                     assert!(!request.save_site_auth);
                     assert!(request.headers.is_none());
                 });
-            },
-        );
+            })
+            .unwrap();
+        });
     }
 
     #[test]
