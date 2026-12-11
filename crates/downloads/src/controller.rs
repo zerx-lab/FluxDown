@@ -770,7 +770,11 @@ impl DownloadsController {
         self.store
             .local()
             .iter()
-            .filter(|row| row.state == TaskState::Failed && row.request_method.is_empty())
+            .filter(|row| {
+                row.state == TaskState::Failed
+                    && row.request_method.is_empty()
+                    && !crate::components::task_table::is_browser_only_url(&row.url)
+            })
             .map(|row| DownloadsCommand::Resume {
                 task_id: row.key.task_id().to_owned(),
             })

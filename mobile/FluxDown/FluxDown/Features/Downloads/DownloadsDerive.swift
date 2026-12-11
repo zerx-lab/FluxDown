@@ -322,7 +322,7 @@ struct DownloadsDeriver {
             visual: visual,
             kind: kind,
             progressBar: Self.progressBar(task: task, visual: visual, runtime: runtime),
-            ring: Self.ring(visual: visual, status: task.status),
+            ring: Self.ring(visual: visual, status: task.status, isBrowserOnly: task.isBrowserOnlyUrl),
             ringProgress: Self.ringProgress(task: task, visual: visual),
             eta: visual == .downloading ? Format.etaSeconds(downloaded: task.downloadedBytes, total: task.totalBytes, speed: down) : nil,
             activeTransfers: runtime?.activeTransfers.map { Int($0) },
@@ -403,13 +403,13 @@ struct DownloadsDeriver {
     }
 
     /// 行尾圆环字形（§1.3）；未知状态不可控，无圆环。
-    static func ring(visual: TaskVisual, status: TaskStatus) -> RingGlyph? {
+    static func ring(visual: TaskVisual, status: TaskStatus, isBrowserOnly: Bool = false) -> RingGlyph? {
         guard status != .unknown else { return nil }
         switch visual {
         case .downloading, .pending, .queued: return .pause
         case .preparing, .verifying: return .preparing
         case .paused: return .resume
-        case .failed: return .retry
+        case .failed: return isBrowserOnly ? nil : .retry
         case .missing: return .redownload
         case .seeding, .completed: return .open
         }

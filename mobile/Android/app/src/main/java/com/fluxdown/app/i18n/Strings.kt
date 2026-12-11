@@ -26,6 +26,8 @@ fun Context.str(@StringRes id: Int, vararg args: Pair<String, Any?>): String = g
 private fun TaskErrorMessage.stringRes(): Int = when (this) {
     TaskErrorMessage.PostOnlyEndpoint -> R.string.taskErrorPostOnlyEndpoint
     TaskErrorMessage.PostOnlyResume -> R.string.taskErrorPostOnlyResume
+    TaskErrorMessage.BrowserOnlyResume -> R.string.taskErrorBrowserOnlyResume
+    TaskErrorMessage.BrowserHandoffSourceMissing -> R.string.taskErrorBrowserHandoffSourceMissing
     TaskErrorMessage.UnexpectedHtml -> R.string.taskErrorUnexpectedHtml
     TaskErrorMessage.HtmlChanged -> R.string.taskErrorHtmlChanged
 }

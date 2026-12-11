@@ -7,7 +7,7 @@ import { APPLICATION_ERROR_CODE, METHOD, REMOTE_COMMAND_MANY_MAX, RpcError } fro
 import type { RemoteCommandManyParams, RemoteCommandManyResult, RemoteCommandParams } from '../../../lib/rpc'
 import { rpcErrorText } from '../../../lib/rpcErrorText'
 import type { TFunction } from '../../../i18n'
-import { canResumeSeeding } from './task'
+import { canResumeSeeding, isBrowserOnlyUrl } from './task'
 import type { DownloadTaskView } from './task'
 
 export type LocalTaskAction = 'pause' | 'resume' | 'delete'
@@ -54,6 +54,7 @@ export function planTaskCommand(views: readonly DownloadTaskView[], action: Loca
     if (!remoteCan(view, action)) continue
     if (view.source === 'local') {
       if (action === 'resume' && view.state === 'completed' && !canResumeSeeding(view)) continue
+      if (action === 'resume' && view.state === 'failed' && isBrowserOnlyUrl(view.url)) continue
       if (!seen.has(view.taskId)) {
         seen.add(view.taskId)
         localIds.push(view.taskId)

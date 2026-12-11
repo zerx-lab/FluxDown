@@ -1634,6 +1634,15 @@ pub const POST_ONLY_ENDPOINT_MESSAGE: &str =
 /// 匹配本地化，改动须同步各端。
 pub const POST_ONLY_RESUME_MESSAGE: &str = "This task was started by a browser POST request and cannot be resumed; start it again from the browser";
 
+/// 由浏览器本地链接（`blob:` / `data:`）发起的代管任务无法由下载引擎恢复 / 重试时的错误文案。
+/// 客户端按全文匹配本地化（GPUI / Web / Android / iOS 镜像同一字符串），改动须同步各端。
+pub const BROWSER_ONLY_RESUME_MESSAGE: &str = "This task was started from a browser-only link (blob:/data:) and cannot be resumed; start it again from the browser";
+
+/// 浏览器代管下载完成、FluxDown 归档搬移前源文件已不在磁盘上时的错误文案。
+/// 扩展侧 `browser-handoff.ts` 与四端客户端镜像同一字符串，改动须同步各端。
+pub const BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE: &str =
+    "The downloaded file was moved or deleted before archiving";
+
 /// 探测失败中「服务端主动拒绝」的类别，决定下一轮请求头如何自适应。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProbeRejection {

@@ -409,6 +409,7 @@ class TaskActions(
         task.status == TaskStatus.Completed && task.fileMissing -> confirmRedownload(task)
         task.status == TaskStatus.Completed && tryOpenFile && isLocalHost() -> openOrShowDetails(task)
         task.status == TaskStatus.Completed -> showDetails(task)
+        task.status == TaskStatus.Failed && task.isBrowserOnlyUrl -> showDetails(task)
         task.status == TaskStatus.Paused || task.status == TaskStatus.Failed -> resume(listOf(task.taskId))
         else -> pause(listOf(task.taskId))
     }

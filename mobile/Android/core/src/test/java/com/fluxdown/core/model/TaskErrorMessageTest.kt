@@ -16,6 +16,14 @@ class TaskErrorMessageTest {
             TaskErrorMessage.match("  This task was started by a browser POST request and cannot be resumed; start it again from the browser\n")?.i18nKey,
         )
         assertEquals(
+            "taskErrorBrowserOnlyResume",
+            TaskErrorMessage.match("This task was started from a browser-only link (blob:/data:) and cannot be resumed; start it again from the browser")?.i18nKey,
+        )
+        assertEquals(
+            "taskErrorBrowserHandoffSourceMissing",
+            TaskErrorMessage.match("The downloaded file was moved or deleted before archiving")?.i18nKey,
+        )
+        assertEquals(
             "taskErrorUnexpectedHtml",
             TaskErrorMessage.match(" server returned HTML page (Content-Type: text/html), redirected to /login\n")?.i18nKey,
         )

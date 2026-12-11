@@ -13,7 +13,7 @@ import type { MenuEntry } from '../../../ui'
 import { downloadViewsFiles, isDownloadable, openGroupFolder, pauseViews, resumeViews } from '../model/actions'
 import { remoteCan } from '../model/batchPlan'
 import { notePointerActivity } from '../model/rowOrder'
-import { canResumeSeeding, formatBytes, formatDateTime, isSeeding, MAX_ETA_SECS, PROTOCOL_LABEL, sourceSite } from '../model/task'
+import { canResumeSeeding, formatBytes, formatDateTime, isBrowserOnlyUrl, isSeeding, MAX_ETA_SECS, PROTOCOL_LABEL, sourceSite } from '../model/task'
 import type { DownloadTaskView } from '../model/task'
 import {
   COLUMN_LABEL_KEY,
@@ -149,7 +149,9 @@ function RowActions({ view, labels, selected }: { view: DownloadTaskView; labels
       if (remoteCan(view, 'resume')) buttons.push({ key: 'resume', label: labels.resume, icon: Play, run: () => void resumeViews([view]) })
       break
     case 'failed':
-      if (remoteCan(view, 'resume')) buttons.push({ key: 'retry', label: labels.resume, icon: RotateCw, run: () => void resumeViews([view]) })
+      if (remoteCan(view, 'resume') && !isBrowserOnlyUrl(view.url)) {
+        buttons.push({ key: 'retry', label: labels.resume, icon: RotateCw, run: () => void resumeViews([view]) })
+      }
       break
     case 'completed':
       if (isSeeding(view)) {

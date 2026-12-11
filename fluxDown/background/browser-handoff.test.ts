@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
+  BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE,
   basenameFromBrowserPath,
   isBrowserDownloadReadyToStart,
   isBrowserOnlyScheme,
   isSkippedBrowserHandoffItem,
+  shouldNotifyFallbackOnArchiveFailure,
 } from "@/utils/download-source";
 import {
   carryAcrossRedirect,
@@ -139,5 +141,23 @@ describe("browser-handoff helpers", () => {
     expect(
       isSkippedBrowserHandoffItem({ state: "complete", startTime: ago(1) }, now),
     ).toBe(false);
+  });
+
+  test("shouldNotifyFallbackOnArchiveFailure suppresses fallback toast when source file is gone", () => {
+    expect(
+      shouldNotifyFallbackOnArchiveFailure(BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE, true),
+    ).toBe(false);
+    expect(
+      shouldNotifyFallbackOnArchiveFailure(`  ${BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE}\n`, undefined),
+    ).toBe(false);
+    expect(
+      shouldNotifyFallbackOnArchiveFailure("move browser download file: permission denied", false),
+    ).toBe(false);
+    expect(
+      shouldNotifyFallbackOnArchiveFailure("move browser download file: permission denied", true),
+    ).toBe(true);
+    expect(
+      shouldNotifyFallbackOnArchiveFailure("rpc timeout", undefined),
+    ).toBe(true);
   });
 });

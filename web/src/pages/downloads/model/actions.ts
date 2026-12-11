@@ -21,7 +21,7 @@ import { toastRpcError } from '../../../lib/rpcToast'
 import { rpcErrorKind, rpcErrorText } from '../../../lib/rpcErrorText'
 import { planTaskCommand, remoteTaskIds, runRemoteCommands, summarizeRemote } from './batchPlan'
 import { folderAnchorMember } from './groupTree'
-import { PLUGIN_ERROR_PREFIX, copyableShareUrl } from './task'
+import { PLUGIN_ERROR_PREFIX, copyableShareUrl, isBrowserOnlyUrl } from './task'
 import { pieceEndsParams, pieceOrderTargets, pieceSequentialParams, superSeedingTargets } from './taskEdit'
 import type { DownloadTaskView } from './task'
 
@@ -537,7 +537,8 @@ export function retryFailedInGroup(views: readonly DownloadTaskView[], groupId: 
         view.source === 'local' &&
         view.groupId === groupId &&
         view.state === 'failed' &&
-        view.requestMethod === '',
+        view.requestMethod === '' &&
+        !isBrowserOnlyUrl(view.url),
     ),
   )
 }
@@ -547,7 +548,10 @@ export function retryFailedViews(views: readonly DownloadTaskView[]): Promise<bo
   return resumeViews(
     views.filter(
       (view) =>
-        view.source === 'local' && view.state === 'failed' && view.requestMethod === '',
+        view.source === 'local' &&
+        view.state === 'failed' &&
+        view.requestMethod === '' &&
+        !isBrowserOnlyUrl(view.url),
     ),
   )
 }

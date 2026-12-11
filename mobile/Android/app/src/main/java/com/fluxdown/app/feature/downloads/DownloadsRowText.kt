@@ -42,6 +42,8 @@ internal class RowText(c: Context) {
     val failed = c.str(R.string.statusError)
     private val errorPostOnlyEndpoint = c.str(R.string.taskErrorPostOnlyEndpoint)
     private val errorPostOnlyResume = c.str(R.string.taskErrorPostOnlyResume)
+    private val errorBrowserOnlyResume = c.str(R.string.taskErrorBrowserOnlyResume)
+    private val errorBrowserHandoffSourceMissing = c.str(R.string.taskErrorBrowserHandoffSourceMissing)
     private val errorUnexpectedHtml = c.str(R.string.taskErrorUnexpectedHtml)
     private val errorHtmlChanged = c.str(R.string.taskErrorHtmlChanged)
 
@@ -49,6 +51,8 @@ internal class RowText(c: Context) {
     fun taskError(raw: String): String = when (TaskErrorMessage.match(raw)) {
         TaskErrorMessage.PostOnlyEndpoint -> errorPostOnlyEndpoint
         TaskErrorMessage.PostOnlyResume -> errorPostOnlyResume
+        TaskErrorMessage.BrowserOnlyResume -> errorBrowserOnlyResume
+        TaskErrorMessage.BrowserHandoffSourceMissing -> errorBrowserHandoffSourceMissing
         TaskErrorMessage.UnexpectedHtml -> errorUnexpectedHtml
         TaskErrorMessage.HtmlChanged -> errorHtmlChanged
         null -> raw

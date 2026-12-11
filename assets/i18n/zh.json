@@ -484,6 +484,8 @@
   "threadsChangeRejected": "已完成的任务无法修改线程数。",
   "taskErrorPostOnlyEndpoint": "该链接仅支持 POST 请求（HTTP 405）。请在浏览器中重新发起下载，由 FluxDown 按原始请求接管。",
   "taskErrorPostOnlyResume": "该任务需由浏览器重新发起（仅支持 POST），无法继续或重试。",
+  "taskErrorBrowserOnlyResume": "该任务来自浏览器本地链接（blob:/data:），无法继续或重试，请回到浏览器重新发起。",
+  "taskErrorBrowserHandoffSourceMissing": "归档前下载文件已被移动或删除。",
   "configuredThreads": "线程数",
   "activeSegments": "活跃分段",
   "renameOptional": "重命名",

@@ -1028,6 +1028,12 @@ async fn browser_hosted_missing_or_moved_source_marks_task_failed() {
         )
         .await
         .unwrap();
+    assert!(
+        h.engine
+            .manager
+            .report_browser_download_progress(&deleted_task_id, 4, 5, Some(1024))
+            .await
+    );
     tokio::fs::remove_file(&deleted_path).await.unwrap();
 
     let err = h
@@ -1036,8 +1042,9 @@ async fn browser_hosted_missing_or_moved_source_marks_task_failed() {
         .complete_browser_download(&deleted_task_id, &deleted_path, None)
         .await
         .unwrap_err();
-    assert!(
-        err.contains("stat browser download file"),
+    assert_eq!(
+        err,
+        fluxdown_engine::downloader::BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE,
         "unexpected error: {err}"
     );
     let deleted_task = h
@@ -1051,12 +1058,14 @@ async fn browser_hosted_missing_or_moved_source_marks_task_failed() {
         deleted_task.status, 4,
         "deleted source must mark task Failed(4) instead of leaving Downloading(1)"
     );
-    assert!(
-        deleted_task
-            .error_message
-            .contains("stat browser download file")
+    assert_eq!(
+        deleted_task.downloaded_bytes, 4,
+        "archiving failure must preserve last reported browser progress instead of resetting to 0"
     );
-
+    assert_eq!(
+        deleted_task.error_message,
+        fluxdown_engine::downloader::BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE
+    );
     // Case 2: source file moved elsewhere before archiving
     let orig_path = browser_dir.join("moved_report.pdf");
     let moved_path = browser_dir.join("relocated_report.pdf");
@@ -1086,8 +1095,9 @@ async fn browser_hosted_missing_or_moved_source_marks_task_failed() {
         .complete_browser_download(&moved_task_id, &orig_path, None)
         .await
         .unwrap_err();
-    assert!(
-        move_err.contains("stat browser download file"),
+    assert_eq!(
+        move_err,
+        fluxdown_engine::downloader::BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE,
         "unexpected error: {move_err}"
     );
     let moved_task = h
@@ -1098,10 +1108,9 @@ async fn browser_hosted_missing_or_moved_source_marks_task_failed() {
         .unwrap()
         .unwrap();
     assert_eq!(moved_task.status, 4);
-    assert!(
-        moved_task
-            .error_message
-            .contains("stat browser download file")
+    assert_eq!(
+        moved_task.error_message,
+        fluxdown_engine::downloader::BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE
     );
 
     h.cleanup().await;
@@ -1152,7 +1161,10 @@ async fn browser_hosted_blob_fail_refuses_resume() {
         .unwrap()
         .unwrap();
     assert_eq!(after.status, 4);
-    assert!(after.error_message.contains("browser"));
+    assert_eq!(
+        after.error_message,
+        fluxdown_engine::downloader::BROWSER_ONLY_RESUME_MESSAGE
+    );
     assert!(h.requests().is_empty());
     h.cleanup().await;
 }

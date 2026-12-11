@@ -229,6 +229,8 @@ internal fun RemoteTaskRow(entry: RemoteRowEntry, style: RowStyle, flowIndex: In
         statusError = str(R.string.statusError),
         errorPostOnlyEndpoint = str(R.string.taskErrorPostOnlyEndpoint),
         errorPostOnlyResume = str(R.string.taskErrorPostOnlyResume),
+        errorBrowserOnlyResume = str(R.string.taskErrorBrowserOnlyResume),
+        errorBrowserHandoffSourceMissing = str(R.string.taskErrorBrowserHandoffSourceMissing),
         errorUnexpectedHtml = str(R.string.taskErrorUnexpectedHtml),
         errorHtmlChanged = str(R.string.taskErrorHtmlChanged),
         statusCompleted = str(R.string.statusCompleted),
@@ -474,6 +476,8 @@ private data class RemoteRowStrings(
     val statusUnknown: String,
     val errorPostOnlyEndpoint: String,
     val errorPostOnlyResume: String,
+    val errorBrowserOnlyResume: String,
+    val errorBrowserHandoffSourceMissing: String,
     val errorUnexpectedHtml: String,
     val errorHtmlChanged: String,
 ) {
@@ -481,6 +485,8 @@ private data class RemoteRowStrings(
         when (TaskErrorMessage.match(it)) {
             TaskErrorMessage.PostOnlyEndpoint -> errorPostOnlyEndpoint
             TaskErrorMessage.PostOnlyResume -> errorPostOnlyResume
+            TaskErrorMessage.BrowserOnlyResume -> errorBrowserOnlyResume
+            TaskErrorMessage.BrowserHandoffSourceMissing -> errorBrowserHandoffSourceMissing
             TaskErrorMessage.UnexpectedHtml -> errorUnexpectedHtml
             TaskErrorMessage.HtmlChanged -> errorHtmlChanged
             null -> it

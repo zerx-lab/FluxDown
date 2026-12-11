@@ -166,13 +166,16 @@ internal fun DownloadRow(
     val file by rememberLocalFileAvailability(item.task, view.localHost)
     val opensFile = file == LocalFileAvailability.RegularFile
     val tryOpenFile = file.canTryOpen
-    val startActions = remember(item.visual, item.boosted, text, actions, tryOpenFile) {
+    val browserOnlyFailed = item.task.status == TaskStatus.Failed && item.task.isBrowserOnlyUrl
+    val startActions = remember(item.visual, item.boosted, browserOnlyFailed, text, actions, tryOpenFile) {
         buildList {
-            add(
-                FluxSwipeAction(ringLabelOf(text, item.visual, tryOpenFile), primaryIconOf(item.visual, tryOpenFile), FluxSwipeTone.Accent) {
-                    actions.primary(latest.task, tryOpenFile)
-                },
-            )
+            if (!browserOnlyFailed) {
+                add(
+                    FluxSwipeAction(ringLabelOf(text, item.visual, tryOpenFile), primaryIconOf(item.visual, tryOpenFile), FluxSwipeTone.Accent) {
+                        actions.primary(latest.task, tryOpenFile)
+                    },
+                )
+            }
             val st = item.task.status
             if (st == TaskStatus.Downloading || st == TaskStatus.Pending) {
                 add(

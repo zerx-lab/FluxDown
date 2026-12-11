@@ -26,10 +26,12 @@ import { t } from "@/utils/i18n";
 import { logError, logWarn } from "@/utils/error-log";
 import { hasDownloadsApi, peekAndroidPlatform } from "@/utils/platform";
 import {
+  BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE,
   basenameFromBrowserPath,
   isBrowserDownloadReadyToStart,
   isBrowserOnlyScheme,
   isSkippedBrowserHandoffItem,
+  shouldNotifyFallbackOnArchiveFailure,
 } from "@/utils/download-source";
 import {
   BROWSER_HANDOFF_PROTOCOL_VERSION,
@@ -147,7 +149,7 @@ async function settleComplete(
     );
     await nmhBrowserDownloadFail({
       taskId: entry.taskId,
-      error: "downloaded file was moved or deleted before archiving",
+      error: BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE,
       canceled: false,
     }).catch(() => {});
     cleanupTracked(entry.downloadId);
@@ -196,23 +198,38 @@ async function settleComplete(
         logWarn("[FluxDown] browser-handoff: erase browser history failed:", e);
       }
     } else {
-      // 归档失败：保留浏览器下载目录里的原文件，绝不删除，同时明确通知用户。
       logWarn(
-        "[FluxDown] browser-handoff: desktop archive failed, file kept in browser downloads:",
+        "[FluxDown] browser-handoff: desktop archive failed:",
         res.message,
       );
-      notify(t("notify.fallbackBrowser"), finalFilename || sourcePath);
+      const latestExists = await checkBrowserFileExists(entry.downloadId);
+      if (shouldNotifyFallbackOnArchiveFailure(res.message, latestExists)) {
+        notify(t("notify.fallbackBrowser"), finalFilename || sourcePath);
+      }
     }
   } catch (e) {
     logError("[FluxDown] browser-handoff: complete RPC threw:", e);
+    const errorMessage = e instanceof Error ? e.message : String(e);
     await nmhBrowserDownloadFail({
       taskId: entry.taskId,
-      error: e instanceof Error ? e.message : String(e),
+      error: errorMessage,
       canceled: false,
     }).catch(() => {});
-    notify(t("notify.fallbackBrowser"), finalFilename || sourcePath);
+    const latestExists = await checkBrowserFileExists(entry.downloadId);
+    if (shouldNotifyFallbackOnArchiveFailure(errorMessage, latestExists)) {
+      notify(t("notify.fallbackBrowser"), finalFilename || sourcePath);
+    }
   } finally {
     cleanupTracked(entry.downloadId);
+  }
+}
+
+async function checkBrowserFileExists(downloadId: number): Promise<boolean | undefined> {
+  try {
+    const items = await browser.downloads.search({ id: downloadId });
+    return items[0]?.exists;
+  } catch {
+    return undefined;
   }
 }
 

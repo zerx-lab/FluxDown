@@ -52,7 +52,7 @@ import {
   revealTaskFile,
 } from '../model/actions'
 import { remoteCan } from '../model/batchPlan'
-import { canPause, canResumeSeeding, isSeeding } from '../model/task'
+import { canPause, canResumeSeeding, isBrowserOnlyUrl, isSeeding } from '../model/task'
 import type { DownloadTaskView } from '../model/task'
 import { anyActive, anyResumable } from '../model/groupTree'
 import type { GroupCounts } from '../model/groupTree'
@@ -72,7 +72,9 @@ interface TaskMenuContext {
 }
 
 const resumeApplies = (view: DownloadTaskView): boolean =>
-  (view.state !== 'completed' ? view.state !== 'downloading' : canResumeSeeding(view)) && remoteCan(view, 'resume')
+  (view.state !== 'completed'
+    ? view.state !== 'downloading' && !(view.state === 'failed' && isBrowserOnlyUrl(view.url))
+    : canResumeSeeding(view)) && remoteCan(view, 'resume')
 
 const pauseApplies = (view: DownloadTaskView): boolean => canPause(view) && remoteCan(view, 'pause')
 

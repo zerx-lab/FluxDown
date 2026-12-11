@@ -97,9 +97,16 @@ data class Task(
         get() = status == TaskStatus.Downloading || status == TaskStatus.Pending ||
             status == TaskStatus.Preparing || isSeeding
 
-    /** 可恢复：已暂停 / 失败，或可恢复做种的已完成任务。 */
+    /** `blob:` / `data:` 链接只存在于发起它的浏览器标签页上下文，引擎无法恢复或重试。 */
+    val isBrowserOnlyUrl: Boolean
+        get() {
+            val trimmed = url.trimStart()
+            return trimmed.startsWith("blob:", ignoreCase = true) || trimmed.startsWith("data:", ignoreCase = true)
+        }
+
+    /** 可恢复：已暂停 / 失败（排除浏览器本地链接），或可恢复做种的已完成任务。 */
     val canResume: Boolean
-        get() = status == TaskStatus.Paused || status == TaskStatus.Failed || canResumeSeeding
+        get() = status == TaskStatus.Paused || (status == TaskStatus.Failed && !isBrowserOnlyUrl) || canResumeSeeding
 
     val protocol: TaskProtocol
         get() = when {

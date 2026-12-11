@@ -1,9 +1,11 @@
 import { expect, test } from 'bun:test'
-import { HTML_RESPONSE_CHANGED_MESSAGE, POST_ONLY_ENDPOINT_MESSAGE, POST_ONLY_RESUME_MESSAGE, UNEXPECTED_HTML_PREFIX, localizeTaskError, taskErrorKey } from './taskError'
+import { BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE, BROWSER_ONLY_RESUME_MESSAGE, HTML_RESPONSE_CHANGED_MESSAGE, POST_ONLY_ENDPOINT_MESSAGE, POST_ONLY_RESUME_MESSAGE, UNEXPECTED_HTML_PREFIX, localizeTaskError, taskErrorKey } from './taskError'
 
 test('引擎稳定错误消息映射到 i18n key，其余原样', () => {
   expect(taskErrorKey(POST_ONLY_ENDPOINT_MESSAGE)).toBe('taskErrorPostOnlyEndpoint')
   expect(taskErrorKey(`  ${POST_ONLY_RESUME_MESSAGE}\n`)).toBe('taskErrorPostOnlyResume')
+  expect(taskErrorKey(BROWSER_ONLY_RESUME_MESSAGE)).toBe('taskErrorBrowserOnlyResume')
+  expect(taskErrorKey(` ${BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE}\n`)).toBe('taskErrorBrowserHandoffSourceMissing')
   expect(taskErrorKey('connection reset')).toBeNull()
   expect(taskErrorKey(`${POST_ONLY_ENDPOINT_MESSAGE} extra`)).toBeNull()
   expect(localizeTaskError((key) => `L:${key}`, POST_ONLY_ENDPOINT_MESSAGE)).toBe('L:taskErrorPostOnlyEndpoint')

@@ -90,6 +90,8 @@ pub(crate) struct DownloadStrings {
     pub(crate) status_error: SharedString,
     pub(crate) task_error_post_only_endpoint: SharedString,
     pub(crate) task_error_post_only_resume: SharedString,
+    pub(crate) task_error_browser_only_resume: SharedString,
+    pub(crate) task_error_browser_handoff_source_missing: SharedString,
     task_error_unexpected_html: SharedString,
     task_error_html_changed: SharedString,
     pub(crate) status_incomplete: SharedString,
@@ -294,6 +296,10 @@ impl DownloadStrings {
             status_error: shared(translator.text(keys::STATUS_ERROR)),
             task_error_post_only_endpoint: shared(translator.text("taskErrorPostOnlyEndpoint")),
             task_error_post_only_resume: shared(translator.text("taskErrorPostOnlyResume")),
+            task_error_browser_only_resume: shared(translator.text("taskErrorBrowserOnlyResume")),
+            task_error_browser_handoff_source_missing: shared(
+                translator.text("taskErrorBrowserHandoffSourceMissing"),
+            ),
             task_error_unexpected_html: shared(translator.text("taskErrorUnexpectedHtml")),
             task_error_html_changed: shared(translator.text("taskErrorHtmlChanged")),
             status_incomplete: shared(translator.text("tabDownloading")),
@@ -1196,6 +1202,10 @@ impl DownloadStrings {
         match raw.trim() {
             POST_ONLY_ENDPOINT_MESSAGE => &self.task_error_post_only_endpoint,
             POST_ONLY_RESUME_MESSAGE => &self.task_error_post_only_resume,
+            BROWSER_ONLY_RESUME_MESSAGE => &self.task_error_browser_only_resume,
+            BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE => {
+                &self.task_error_browser_handoff_source_missing
+            }
             HTML_RESPONSE_CHANGED_MESSAGE => &self.task_error_html_changed,
             _ => raw,
         }
@@ -1207,6 +1217,11 @@ const POST_ONLY_ENDPOINT_MESSAGE: &str =
     "This link only accepts POST requests (HTTP 405); start the download from the browser";
 /// 镜像引擎 `native/engine/src/downloader.rs` 的 `POST_ONLY_RESUME_MESSAGE`；改动须同步。
 const POST_ONLY_RESUME_MESSAGE: &str = "This task was started by a browser POST request and cannot be resumed; start it again from the browser";
+/// 镜像引擎 `native/engine/src/downloader.rs` 的 `BROWSER_ONLY_RESUME_MESSAGE`；改动须同步。
+const BROWSER_ONLY_RESUME_MESSAGE: &str = "This task was started from a browser-only link (blob:/data:) and cannot be resumed; start it again from the browser";
+/// 镜像引擎 `native/engine/src/downloader.rs` 的 `BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE`；改动须同步。
+const BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE: &str =
+    "The downloaded file was moved or deleted before archiving";
 
 // Stable messages persisted by the engine; the first prefix also matches existing failed tasks.
 const UNEXPECTED_HTML_PREFIX: &str = "server returned HTML page (Content-Type: ";
@@ -1325,6 +1340,14 @@ mod tests {
         assert_eq!(
             strings.task_error_text(&format!("{}\n", super::POST_ONLY_RESUME_MESSAGE)),
             translator.text("taskErrorPostOnlyResume")
+        );
+        assert_eq!(
+            strings.task_error_text(super::BROWSER_ONLY_RESUME_MESSAGE),
+            translator.text("taskErrorBrowserOnlyResume")
+        );
+        assert_eq!(
+            strings.task_error_text(super::BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE),
+            translator.text("taskErrorBrowserHandoffSourceMissing")
         );
         let error = fluxdown_protocol::RpcErrorData::new(
             fluxdown_protocol::ApplicationErrorCode::Conflict,

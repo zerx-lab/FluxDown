@@ -484,6 +484,8 @@
   "threadsChangeRejected": "Cannot change the thread count of a completed task.",
   "taskErrorPostOnlyEndpoint": "This link only accepts POST requests (HTTP 405). Start the download again from the browser so FluxDown can take it over with the original request.",
   "taskErrorPostOnlyResume": "This task was started by a browser POST request and can't be resumed or retried. Start it again from the browser (POST only).",
+  "taskErrorBrowserOnlyResume": "This task was started from a browser-only link (blob:/data:) and can't be resumed or retried. Start it again from the browser.",
+  "taskErrorBrowserHandoffSourceMissing": "The downloaded file was moved or deleted before archiving.",
   "configuredThreads": "Thread count",
   "activeSegments": "Active segments",
   "renameOptional": "Rename",

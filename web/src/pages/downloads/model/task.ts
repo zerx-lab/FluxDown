@@ -182,6 +182,11 @@ export function canResumeSeeding(view: SeedingFacts): boolean {
   )
 }
 
+/** `blob:` / `data:` 链接只存在于发起它的浏览器标签页上下文，引擎无法恢复或重试。 */
+export function isBrowserOnlyUrl(url: string | null | undefined): boolean {
+  return typeof url === 'string' && /^(blob|data):/i.test(url.trim())
+}
+
 const REMOTE_STATUS: Record<RemoteTaskDto['status'], number> = {
   pending: 0,
   accepted: 0,

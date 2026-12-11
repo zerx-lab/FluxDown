@@ -14,6 +14,14 @@ enum class TaskErrorMessage(val raw: String, val i18nKey: String) {
         "This task was started by a browser POST request and cannot be resumed; start it again from the browser",
         "taskErrorPostOnlyResume",
     ),
+    BrowserOnlyResume(
+        "This task was started from a browser-only link (blob:/data:) and cannot be resumed; start it again from the browser",
+        "taskErrorBrowserOnlyResume",
+    ),
+    BrowserHandoffSourceMissing(
+        "The downloaded file was moved or deleted before archiving",
+        "taskErrorBrowserHandoffSourceMissing",
+    ),
     UnexpectedHtml(
         "server returned HTML page (Content-Type: ",
         "taskErrorUnexpectedHtml",

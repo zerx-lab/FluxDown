@@ -321,7 +321,8 @@ final class DownloadsModel {
         for task in store.state.tasks where selection.contains(task.taskId) {
             caps.hasLocal = true
             switch task.status {
-            case .paused, .failed: caps.resumeIds.append(task.taskId)
+            case .paused: caps.resumeIds.append(task.taskId)
+            case .failed: if !task.isBrowserOnlyUrl { caps.resumeIds.append(task.taskId) }
             case .downloading, .pending, .preparing: caps.pauseIds.append(task.taskId)
             case .completed:
                 if task.presentsSeeding {

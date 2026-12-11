@@ -190,6 +190,13 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
     public var isUserStoppedSeed: Bool {
         status == .completed && seedingStatus == .userStopped && !fileMissing
     }
+
+    /// `blob:` / `data:` 链接只存在于发起它的浏览器标签页上下文，引擎无法恢复或重试。
+    public var isBrowserOnlyUrl: Bool {
+        let trimmed = url.drop(while: \.isWhitespace)
+        let head = trimmed.prefix(5).lowercased()
+        return head == "blob:" || head == "data:"
+    }
 }
 
 extension Sequence<DownloadTask> {

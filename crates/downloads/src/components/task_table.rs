@@ -483,6 +483,8 @@ pub(crate) struct TaskMenuFacts {
     pub(crate) bt_super_seeding: bool,
     /// `url` 是 http(s) / ftp 链接（引擎 `change_task_url` 仅接受这些源）。
     pub(crate) url_replaceable: bool,
+    /// `url` 是 `blob:` / `data:` 浏览器本地链接（引擎无法恢复或重试）。
+    pub(crate) is_browser_only: bool,
     /// 失败态、错误消息带插件重试前缀且非任务组成员（组成员的原始链接是分享页，daemon 拒绝忽略重试）。
     pub(crate) is_plugin_retry_error: bool,
     /// 已完成但产物已不在下载目录（文件跟踪扫描结果）。
@@ -536,6 +538,11 @@ pub(crate) fn is_bt_url(url: &str) -> bool {
 /// 引擎 `change_task_url` 接受的源：http(s) / ftp。
 fn is_replaceable_url(url: &str) -> bool {
     url_has_prefix(url, &["http://", "https://", "ftp://"])
+}
+
+/// `blob:` / `data:` 链接只存在于发起它的浏览器标签页上下文，引擎无法恢复或重试。
+pub(crate) fn is_browser_only_url(url: &str) -> bool {
+    url_has_prefix(url.trim(), &["blob:", "data:"])
 }
 
 impl TaskMenuFacts {
@@ -615,6 +622,7 @@ pub(crate) fn task_menu_facts_for(store: &TaskStore, key: &RowKey) -> Option<Tas
         is_torrent_sentinel: row.url.starts_with("torrent-file://"),
         is_bt: is_bt_url(&row.url),
         url_replaceable: is_replaceable_url(&row.url),
+        is_browser_only: is_browser_only_url(&row.url),
         is_plugin_retry_error: row.state == TaskState::Failed
             && row.group_id.is_empty()
             && row.error_message.starts_with(PLUGIN_ERROR_PREFIX),
@@ -718,7 +726,8 @@ pub(crate) fn context_menu_items(selection: &[TaskMenuFacts]) -> Vec<MenuEntry> 
 fn resume_applies(task: &TaskMenuFacts) -> bool {
     task.controllable
         && (task.can_resume_seeding
-            || !matches!(task.state, TaskState::Completed | TaskState::Downloading))
+            || (!matches!(task.state, TaskState::Completed | TaskState::Downloading)
+                && !(task.state == TaskState::Failed && task.is_browser_only)))
 }
 
 /// 「暂停」会作用到该任务。失败的本机任务也可暂停：撤销已排程的自动重试，
@@ -4306,7 +4315,9 @@ impl SelectionTally {
         );
         adjust(
             &mut self.resumable,
-            matches!(row.state, TaskState::Paused | TaskState::Failed) || row.can_resume_seeding(),
+            row.state == TaskState::Paused
+                || (row.state == TaskState::Failed && !is_browser_only_url(&row.url))
+                || row.can_resume_seeding(),
         );
     }
 
@@ -4381,7 +4392,9 @@ pub(crate) fn row_actions(
     let primary = match task.state {
         TaskState::Downloading | TaskState::Pending => Some(RowAction::Pause),
         TaskState::Paused => Some(RowAction::Resume),
-        TaskState::Failed => is_local.then_some(RowAction::Retry),
+        TaskState::Failed => {
+            (is_local && !is_browser_only_url(&task.url)).then_some(RowAction::Retry)
+        }
         TaskState::Completed => (is_local && !task.file_missing).then_some(RowAction::Open),
     };
     let seeding = if task.is_seeding() {
@@ -4427,7 +4440,8 @@ fn task_command(row: &DownloadTaskView, action: ToolbarCommand) -> Option<Downlo
     }
     Some(match action {
         ToolbarCommand::Resume
-            if row.state == TaskState::Completed && !row.can_resume_seeding() =>
+            if (row.state == TaskState::Completed && !row.can_resume_seeding())
+                || (row.state == TaskState::Failed && is_browser_only_url(&row.url)) =>
         {
             return None;
         }
@@ -8068,6 +8082,19 @@ mod tests {
             actions(TaskState::Failed, true),
             [RowAction::Retry, RowAction::Reveal]
         );
+        // blob:/data: 浏览器本地链接无法由引擎重试：失败行不提供行内「重试」。
+        let mut blob_failed = local_view(4, 0, false);
+        blob_failed.url = "blob:https://app.example/1234".to_owned();
+        assert_eq!(
+            row_actions(&blob_failed, true, false).collect::<Vec<_>>(),
+            [RowAction::Reveal]
+        );
+        let mut data_failed = local_view(4, 0, false);
+        data_failed.url = "DATA:text/csv;base64,YSxi".to_owned();
+        assert_eq!(
+            row_actions(&data_failed, true, false).collect::<Vec<_>>(),
+            [RowAction::Reveal]
+        );
         assert_eq!(
             actions(TaskState::Completed, true),
             [RowAction::Open, RowAction::Reveal]
@@ -8230,6 +8257,7 @@ mod context_menu_tests {
             bt_first_last_pieces_first: false,
             bt_super_seeding: false,
             url_replaceable: true,
+            is_browser_only: false,
             is_plugin_retry_error: false,
             file_missing: false,
             is_seeding: false,
@@ -8241,6 +8269,16 @@ mod context_menu_tests {
     #[test]
     fn empty_selection_has_no_menu_items() {
         assert!(context_menu_items(&[]).is_empty());
+    }
+
+    #[test]
+    fn failed_browser_only_task_omits_resume_from_context_menu() {
+        let mut blob_failed = task(true, TaskState::Failed);
+        blob_failed.is_browser_only = true;
+        assert!(!context_menu_items(&[blob_failed]).contains(&MenuEntry::Resume));
+
+        let normal_failed = task(true, TaskState::Failed);
+        assert!(context_menu_items(&[normal_failed]).contains(&MenuEntry::Resume));
     }
 
     #[test]

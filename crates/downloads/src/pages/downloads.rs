@@ -1825,6 +1825,7 @@ impl DownloadView {
                 task.group_id == group_id
                     && task.state == TaskState::Failed
                     && task.request_method.is_empty()
+                    && !crate::components::task_table::is_browser_only_url(&task.url)
             })
             .map(|task| DownloadsCommand::Resume {
                 task_id: task.key.task_id().to_owned(),
