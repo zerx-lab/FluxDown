@@ -19,6 +19,7 @@ struct RootView: View {
     @State private var previousTab: AppTab = .downloads
     /// 最近一次呈现的 Sheet（`onDismiss` 时判断是否为被划走的选择请求）。
     @State private var presented: SheetRoute?
+    @State private var externalConfirmations: [(hostID: String, capture: ExternalCapture)] = []
 
     var body: some View {
         if let actions {
@@ -104,6 +105,8 @@ struct RootView: View {
     private func sheetContent(_ route: SheetRoute) -> some View {
         switch route {
         case let .newDownload(prefill): NewDownloadSheet(prefill: prefill)
+        case let .externalDownload(capture, _):
+            NewDownloadSheet(prefill: capture.link, capture: capture, remainingGroups: externalConfirmations.count)
         case .activity: ActivitySheet()
         case .addHost: AddHostSheet()
         case let .moveToQueue(ids): MoveToQueueSheet(taskIds: ids)
@@ -124,6 +127,15 @@ struct RootView: View {
     private func presentNextSelection() {
         let router = container.router
         guard router.sheet == nil else { return }
+        while !externalConfirmations.isEmpty {
+            let next = externalConfirmations.removeFirst()
+            guard next.hostID == container.host.id else {
+                container.toasts.show(text: L("mobileDownloadDraftHostChanged"), tone: .warning)
+                continue
+            }
+            router.sheet = .externalDownload(next.capture, UUID())
+            return
+        }
         let pending = container.store.state.selections.presentable
         router.dismissedSelections.formIntersection(pending.map(\.requestId))
         if let next = pending.first(where: { !router.dismissedSelections.contains($0.requestId) }) {
@@ -147,6 +159,11 @@ struct RootView: View {
         }
     }
 
+    private func confirm(_ capture: ExternalCapture, hostID: String) {
+        externalConfirmations.append((hostID, capture))
+        presentNextSelection()
+    }
+
     /// N4：`fluxdown://…?url=` 唤起 → 预填「新建下载」（full 另接 `magnet:` / `ed2k://`）；
     /// N3：「文件」App 里「用 FluxDown 打开」文件 → full 直接导入 `.torrent`，store 与不支持的文件一律给出提示。
     private func handle(_ url: URL) {
@@ -160,14 +177,58 @@ struct RootView: View {
             #endif
             return
         }
-        var link = url.absoluteString
-        if url.scheme?.lowercased() == "fluxdown",
-           let item = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "url" }),
-           let value = item.value, !value.isEmpty {
-            link = value
-        }
+        var capture = ExternalCapture(url)
+        let state = container.store.state
+        let prefs = state.preferences
+        let rule = capture.route(prefs.string(CaptureDeviceRule.preferenceKey, default: ""))
+        let live = state.connection == .live
+        let targets = DeviceRules.dispatchTargets(
+            cloud: state.cloudDevices,
+            link: state.linkDevices,
+            cloudPresenceKnown: CloudPresence.isKnown(AgentSections().connection(state), localReady: live),
+            localReady: live, mergePaired: false
+        )
+        let target = capture.portable && live
+            ? rule.flatMap { DeviceRules.resolveTarget(id: $0, in: targets) } : nil
         container.router.tab = .downloads
-        container.router.openNewDownload(prefill: link)
+        let hostID = container.host.id
+        if let target, capture.autoStart != false, prefs.bool("download.silent_download", default: false) {
+            let agent = container.agent
+            let item = DispatchItem(entry: UrlEntry(url: capture.link),
+                                    fileName: capture.fileName.isEmpty ? nil : capture.fileName)
+            Task {
+                guard container.host.id == hostID else {
+                    container.toasts.show(text: L("mobileDownloadDraftHostChanged"), tone: .warning)
+                    return
+                }
+                guard container.store.state.connection == .live else {
+                    var confirmation = capture
+                    confirmation.targetId = rule
+                    confirm(confirmation, hostID: hostID)
+                    return
+                }
+                let summary = await Dispatcher.run([item], to: target, saveDir: nil, agent: agent, preserveUncertainty: true)
+                if summary.failures > 0, container.host.id == hostID {
+                    var confirmation = capture
+                    confirmation.targetId = rule
+                    confirmation.routingIssue = .dispatchFailed
+                    confirm(confirmation, hostID: hostID)
+                    return
+                }
+                if summary.uncertain > 0 || summary.failures > 0 {
+                    container.toasts.show(text: L("captureRoutingDeliveryUncertain"), tone: .warning)
+                }
+            }
+            return
+        }
+        capture.targetId = capture.portable ? rule : nil
+        if rule != nil && !capture.portable { capture.routingIssue = .contextRequired }
+        if container.router.sheet == nil, rule == nil, capture.fileName.isEmpty, capture.saveDir.isEmpty,
+           capture.cookies.isEmpty, capture.referrer.isEmpty, capture.headers.isEmpty, !capture.unsupported {
+            container.router.openNewDownload(prefill: capture.link)
+        } else {
+            confirm(capture, hostID: hostID)
+        }
     }
 }
 

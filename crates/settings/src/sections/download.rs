@@ -10,7 +10,7 @@ use gpui::{App, ParentElement, SharedString, Styled, Window, prelude::FluentBuil
 use gpui_component::{Disableable as _, h_flex, switch::Switch};
 
 use super::{
-    SectionContext, aria2_options, auto_quantity, categories, rate_limit, retention,
+    SectionContext, aria2_options, auto_quantity, capture_device_rules, categories, rate_limit, retention,
     site_request_headers, site_user_agent_rules, user_agent,
 };
 use crate::ui::{
@@ -35,8 +35,11 @@ pub(crate) fn page(ctx: &SectionContext, cx: &mut App) -> SettingsPage {
         FluxIcon::Download,
     )
     .tab(
-        SettingsTab::new("general", ctx.t("settingsTabGeneral"))
-            .sections([save_location_section(ctx), behavior_section(ctx, cx)]),
+        SettingsTab::new("general", ctx.t("settingsTabGeneral")).sections([
+            save_location_section(ctx),
+            behavior_section(ctx, cx),
+            capture_device_rules::group(ctx),
+        ]),
     )
     .tab(
         SettingsTab::new("connection", ctx.t("settingsTabConnection")).sections([

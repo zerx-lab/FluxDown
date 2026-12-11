@@ -11,6 +11,9 @@ import UniformTypeIdentifiers
 struct NewDownloadSheet: View {
     let prefill: String
 
+    var capture: ExternalCapture? = nil
+    var remainingGroups = 0
+
     @Environment(AppContainer.self) private var container
     @Environment(\.dismiss) private var dismiss
     @State private var draft: (hostID: String, form: NewDownloadForm)?
@@ -18,7 +21,7 @@ struct NewDownloadSheet: View {
     var body: some View {
         Group {
             if let draft {
-                NewDownloadContent(form: draft.form, hostID: draft.hostID, close: { dismiss() })
+                NewDownloadContent(form: draft.form, hostID: draft.hostID, remainingGroups: remainingGroups, close: { dismiss() })
             } else {
                 Color.clear
             }
@@ -26,7 +29,7 @@ struct NewDownloadSheet: View {
         .task {
             if draft == nil {
                 container.supersedeHostRestore()
-                draft = (container.host.id, NewDownloadForm(prefill: prefill, state: container.store.state))
+                draft = (container.host.id, NewDownloadForm(prefill: prefill, state: container.store.state, capture: capture))
             }
         }
         // 关闭 Sheet 即取消进行中的清单预解析（在途 RPC 的晚到结果被忽略）。
@@ -37,6 +40,7 @@ struct NewDownloadSheet: View {
 private struct NewDownloadContent: View {
     @Bindable var form: NewDownloadForm
     let hostID: String
+    let remainingGroups: Int
     let close: () -> Void
 
     @Environment(AppContainer.self) private var container
@@ -75,7 +79,7 @@ private struct NewDownloadContent: View {
             cloud: state.cloudDevices,
             link: state.linkDevices,
             cloudPresenceKnown: CloudPresence.isKnown(sections.connection(state), localReady: live),
-            localReady: live
+            localReady: live, mergePaired: form.capture?.targetId == nil && form.capture?.routingIssue == nil
         )
     }
 
@@ -83,6 +87,7 @@ private struct NewDownloadContent: View {
         let entries = form.entries
         let targets = dispatchTargets
         let target = form.target(in: targets)
+        let unavailable = unavailableCaptureTarget(target)
         NavigationStack(path: $path) {
             ScrollViewReader { proxy in
                 Form {
@@ -90,8 +95,20 @@ private struct NewDownloadContent: View {
                     if let probe = form.probe { probeSection(probe) }
                     #endif
                     linksSection(entries, remote: target != nil)
+                    if remainingGroups > 0 {
+                        Text(L("captureRoutingGroupsRemaining", ["count": remainingGroups])).font(.footnote)
+                    }
+                    if unavailable {
+                        Banner(text: L("captureRoutingTargetUnavailable"), tone: .warning, slim: true)
+                    } else if form.captureUnreadableContext || (target != nil && form.captureBlocksRemote) {
+                        Banner(text: L("captureRoutingContextRequired"), tone: .warning, slim: true)
+                    } else if let issue = form.capture?.routingIssue {
+                        Banner(text: L(issue.messageKey), tone: .warning, slim: true)
+                    } else if form.inferredCaptureTarget && entries.count > 1 {
+                        Banner(text: L("captureRoutingMixedDraft"), tone: .warning, slim: true)
+                    }
                     if !entries.isEmpty { previewSection(entries) }
-                    if !targets.isEmpty { targetSection(targets, selected: target) }
+                    if !targets.isEmpty || unavailable { targetSection(targets, selected: target) }
                     if let target {
                         remoteDestinationSection(entries, target: target)
                         dispatchStatusSection
@@ -365,6 +382,9 @@ private struct NewDownloadContent: View {
     private func targetSection(_ targets: [DispatchTarget], selected: DispatchTarget?) -> some View {
         Section {
             Picker(L("downloadTo"), selection: targetChoice(selected)) {
+                if unavailableCaptureTarget(selected) {
+                    Text(L("captureRoutingDeviceUnavailable")).tag("unavailable").disabled(true)
+                }
                 Text(hostTargetLabel).tag(Self.hostTargetTag)
                 ForEach(targets) { target in
                     Text(targetLabel(target)).tag(target.id)
@@ -375,6 +395,7 @@ private struct NewDownloadContent: View {
         } footer: {
             if let selected {
                 VStack(alignment: .leading, spacing: 4) {
+                    if form.inferredCaptureTarget { Text(L("captureRoutingByRule")) }
                     if let presence = presenceHint(selected) { Text(presence) }
                     Text(L("downloadToRemoteOptionsIgnored"))
                 }
@@ -412,12 +433,17 @@ private struct NewDownloadContent: View {
         }
     }
 
-    /// 所选目标消失（登出 / 解除配对）时读作当前主机。
+    private func unavailableCaptureTarget(_ selected: DispatchTarget?) -> Bool {
+        form.capture != nil && form.targetId != nil && selected == nil &&
+            (form.captureTargetEdited || form.inferredCaptureTarget)
+    }
+
     private func targetChoice(_ selected: DispatchTarget?) -> Binding<String> {
         Binding(
-            get: { selected?.id ?? Self.hostTargetTag },
+            get: { selected?.id ?? (unavailableCaptureTarget(selected) ? "unavailable" : Self.hostTargetTag) },
             set: { value in
                 form.targetId = value == Self.hostTargetTag ? nil : value
+                form.captureTargetEdited = true
                 dispatchFailure = nil
             }
         )
@@ -691,12 +717,17 @@ private struct NewDownloadContent: View {
         let startLabel = entries.count > 1
             ? L("startBatchDownload", ["count": entries.count])
             : L("startDownload")
+        let inferred = form.inferredCaptureTarget
         let canSubmit = !form.submitting && form.probe == nil && !entries.isEmpty
+            && !unavailableCaptureTarget(target)
+            && (!inferred || entries.count == 1)
+            && (target == nil || !form.captureBlocksRemote)
+            && !form.captureUnreadableContext
         if let target {
             // 下发只有「立即开始」：没有队列，也没有稍后下载（同 GPUI）。
             ToolbarSpacer(.flexible, placement: .bottomBar)
             ToolbarItem(placement: .bottomBar) {
-                startButton(startLabel) { submitRemote(target) }
+                startButton(startLabel, action: { submitRemote(target) })
                     .disabled(!canSubmit)
             }
         } else {
@@ -748,7 +779,7 @@ private struct NewDownloadContent: View {
             ToolbarSpacer(.fixed, placement: .bottomBar)
         }
         ToolbarItem(placement: .bottomBar) {
-            startButton(startLabel) { submit(startPaused: false, queueId: queueId) }
+            startButton(startLabel, action: { submit(startPaused: false, queueId: queueId) })
                 .disabled(!canSubmit)
         }
     }
@@ -775,6 +806,11 @@ private struct NewDownloadContent: View {
     private func reject() { FluxHaptic.error.play() }
 
     private func submit(startPaused: Bool, queueId: String) {
+        guard !form.captureUnreadableContext, !form.inferredCaptureTarget, !unavailableCaptureTarget(nil) else {
+            reject()
+            container.toasts.show(text: L(form.captureUnreadableContext ? "captureRoutingContextRequired" : "captureRoutingTargetUnavailable"), tone: .warning)
+            return
+        }
         guard !form.submitting, form.probe == nil else { return }
         guard container.host.id == hostID else {
             reject()
@@ -903,6 +939,12 @@ private struct NewDownloadContent: View {
     /// 全部成功关闭表单；有失败时只把失败的链接留在文本框里，成功的不会被重复下发。
     private func submitRemote(_ target: DispatchTarget) {
         guard !form.submitting, form.probe == nil else { return }
+        guard !form.captureBlocksRemote, !form.captureUnreadableContext,
+              !form.inferredCaptureTarget || form.entries.count == 1 else {
+            reject()
+            container.toasts.show(text: L("captureRoutingContextRequired"), tone: .warning)
+            return
+        }
         guard container.host.id == hostID else {
             reject()
             container.toasts.show(text: L("mobileDownloadDraftHostChanged"), tone: .warning)
@@ -935,11 +977,14 @@ private struct NewDownloadContent: View {
         let agent = container.agent
         let toasts = container.toasts
         Task {
-            let summary = await Dispatcher.run(items, to: target, saveDir: saveDir, agent: agent) { done in
+            let summary = await Dispatcher.run(items, to: target, saveDir: saveDir, agent: agent, preserveUncertainty: form.capture != nil) { done in
                 dispatchProgress = (done, items.count)
             }
             dispatchProgress = nil
             form.submitting = false
+            if summary.failures > 0, summary.uncertain > 0 {
+                toasts.show(text: L("captureRoutingDeliveryUncertain"), tone: .warning)
+            }
             guard let failure = Dispatcher.announce(summary, target: target, toasts: toasts) else {
                 close()
                 return

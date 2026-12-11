@@ -163,6 +163,7 @@ object DeviceRules {
         link: List<LinkDevice>,
         cloudPresenceKnown: Boolean,
         localReady: Boolean,
+        mergePaired: Boolean = true,
     ): List<DispatchTarget> {
         val seenCloud = HashSet<String>()
         val cloudTargets = ArrayList<DispatchTarget>(cloud.size)
@@ -188,7 +189,7 @@ object DeviceRules {
             val style = PathStyle.effective(d.pathStyle, d.platform)
             val slot = d.cloudDeviceId?.takeIf { it.isNotEmpty() }?.let { cloudIndex[it] }
             val host = slot?.let { cloudTargets[it] }
-            if (slot != null && host != null && host.linkFingerprint == null) {
+            if (mergePaired && slot != null && host != null && host.linkFingerprint == null) {
                 cloudTargets[slot] = host.copy(
                     online = mergeOnline(host.online, linkOnline),
                     defaultSaveDir = host.defaultSaveDir ?: saveDir,

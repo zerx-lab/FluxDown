@@ -26,6 +26,9 @@ data class ExternalDownload(
     val headers: Map<String, String> = emptyMap(),
     val saveDir: String? = null,
     val autoStart: Boolean? = null,
+    val hasUnusableRoutingContext: Boolean = false,
+    val routingTargetId: String? = null,
+    val routingDispatchFailed: Boolean = false,
 ) {
     /**
      * 命中分类（且该分类配置了目录）的保存目录，规则同 agent `capture.rs::with_category_dir`：
@@ -56,6 +59,7 @@ object ExternalIntake {
 
     private const val PROTOCOL_PREFIX = "fluxdown://"
 
+    private val ROUTING_FIELDS = setOf("url", "filename", "saveDir", "dir", "cookies", "referrer", "headers", "autoStart")
     /** 首个可下载链接：magnet / ed2k / http(s) / ftp（空白含 Unicode 空格）。 */
     private val urlPattern = Regex(
         """(magnet:\?[^\s\p{Z}\uFEFF]+|ed2k://[^\s\p{Z}\uFEFF]+|(?:https?|ftp)://[^\s\p{Z}\uFEFF]+)""",
@@ -87,7 +91,10 @@ object ExternalIntake {
         if (ua.isNotEmpty() && headers.keys.none { it.equals("User-Agent", ignoreCase = true) } && headers.size < MAX_HEADERS) {
             headers["User-Agent"] = ua.take(MAX_HEADER_VALUE_LEN)
         }
-        return normalize(raw, fileName.orEmpty(), cookie.orEmpty(), referer.orEmpty(), headers)
+        return normalize(raw, fileName.orEmpty(), cookie.orEmpty(), referer.orEmpty(), headers)?.copy(
+            hasUnusableRoutingContext = headers.isEmpty() && !headersJson.isNullOrBlank() &&
+                Json.parseOrNull(headersJson).objOrNull?.isEmpty() != true,
+        )
     }
 
     /** 从文本中提取首个可下载链接；无匹配返回 null。 */
@@ -137,6 +144,12 @@ object ExternalIntake {
             ?.copy(
                 saveDir = saveDir,
                 autoStart = params["autoStart"]?.let { it == "1" },
+                hasUnusableRoutingContext = params.keys.any {
+                    it !in ROUTING_FIELDS
+                } || (!params["headers"].isNullOrBlank() &&
+                    Json.parseOrNull(params["headers"]).objOrNull?.let { fields ->
+                        fields.values.any { it.stringOrNull == null }
+                    } != false),
             )
     }
 

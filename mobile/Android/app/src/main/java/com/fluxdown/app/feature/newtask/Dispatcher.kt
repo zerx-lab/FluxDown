@@ -23,6 +23,7 @@ internal data class DispatchSummary(
     val failures: Int,
     val firstError: HostException?,
     val failedEntries: List<UrlEntry>,
+    val uncertain: Int = 0,
 )
 
 /** 下发结果的提示：[toast] 一次性提示；[failure] 非 null = 表单内联失败说明（失败的链接留在文本框里供重试）。 */
@@ -39,9 +40,11 @@ internal object Dispatcher {
         saveDir: String?,
         session: HostSession,
         isSessionCurrent: () -> Boolean,
+        preserveUncertainty: Boolean = false,
         progress: (Int) -> Unit,
     ): DispatchSummary {
         var successes = 0
+        var uncertain = 0
         var firstError: HostException? = null
         val failed = ArrayList<UrlEntry>()
         for ((index, item) in items.withIndex()) {
@@ -57,12 +60,16 @@ internal object Dispatcher {
                 dispatch(item, target, saveDir, session)
                 successes++
             } catch (e: HostException) {
-                failed += item.entry
-                if (firstError == null) firstError = e
+                if (preserveUncertainty && (e.code == HostErrorCode.Unavailable || e.code == HostErrorCode.Timeout || e.code == HostErrorCode.Cancelled || e.code == HostErrorCode.Internal)) {
+                    uncertain++
+                } else {
+                    failed += item.entry
+                    if (firstError == null) firstError = e
+                }
             }
             progress(index + 1)
         }
-        return DispatchSummary(successes, failed.size, firstError, failed)
+        return DispatchSummary(successes, failed.size, firstError, failed, uncertain)
     }
 
     private suspend fun dispatch(item: DispatchItem, target: DispatchTarget, saveDir: String?, session: HostSession) {
@@ -78,6 +85,9 @@ internal object Dispatcher {
 
     /** 全部成功 → 成功提示；部分失败 → 警告提示 + 内联说明；全部失败 → 只给内联说明。 */
     fun outcome(context: Context, summary: DispatchSummary, target: DispatchTarget): DispatchOutcome {
+        if (summary.failures == 0 && summary.uncertain > 0) {
+            return DispatchOutcome(context.str(R.string.captureRoutingDeliveryUncertain), partial = false, failure = null)
+        }
         val device = target.name
         if (summary.failures == 0) {
             val text = when {

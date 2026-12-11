@@ -57,6 +57,7 @@ pub struct RemoteItem {
     pub url: String,
     /// 空 / `None` = 由目标设备按 URL 推断。
     pub file_name: Option<String>,
+    pub capture_route: Option<(String, String)>,
 }
 
 /// 交给云端离线下载的一条链接：除链接 / 文件名外，http(s) 来源还可带取源请求上下文
@@ -286,6 +287,7 @@ impl NewDownloadSubmission {
                                 accepted: true,
                                 failed: false,
                                 disable_category_route,
+                                route_target: None,
                                 request: Some(capture.request),
                             }))
                         })
@@ -343,7 +345,23 @@ impl NewDownloadSubmission {
                 let direct = matches!(target, DispatchTarget::Paired(_));
                 let commands = items
                     .into_iter()
-                    .filter_map(|item| match &target {
+                    .filter_map(|item| {
+                        if let Some((transaction_id, route_target)) = item.capture_route {
+                            return Some(DownloadsCommand::CaptureResolve(Box::new(CaptureResolveParams {
+                                transaction_id,
+                                accepted: true,
+                                failed: false,
+                                disable_category_route: true,
+                                route_target: Some(route_target),
+                                request: Some(CreateTaskRequest {
+                                    url: item.url,
+                                    file_name: item.file_name.unwrap_or_default(),
+                                    save_dir: save_dir.clone().unwrap_or_default(),
+                                    ..Default::default()
+                                }),
+                            })));
+                        }
+                        match &target {
                         DispatchTarget::Cloud(device_id) => {
                             Some(DownloadsCommand::RemoteDispatch(RemoteDispatchParams {
                                 to_device: device_id.clone(),
@@ -361,6 +379,7 @@ impl NewDownloadSubmission {
                             }))
                         }
                         DispatchTarget::Local => None,
+                        }
                     })
                     .collect();
                 // 捕获链接已经下发：忽略 agent 里对应的待确认事务，避免悬挂到超时。
@@ -370,6 +389,7 @@ impl NewDownloadSubmission {
                         accepted: false,
                         failed: false,
                         disable_category_route: true,
+                        route_target: None,
                         request: None,
                     }))
                 }));
@@ -591,6 +611,7 @@ pub struct SubmissionReport {
     cancelled: bool,
     /// 未提交（取消 / 连接中断后放弃）或结果无法确认的条目数。
     not_submitted: usize,
+    delivery_uncertain: bool,
 }
 
 /// 提交完成后给用户的提示。
@@ -631,6 +652,12 @@ impl SubmissionReport {
     ///（按 `reason`，缺失再按码）。
     #[must_use]
     pub fn notice(&self, translator: &Translator) -> SubmitNotice {
+        if self.delivery_uncertain {
+            return SubmitNotice {
+                ok: false,
+                message: translator.text("captureRoutingDeliveryUncertain").to_owned(),
+            };
+        }
         let strings = NewDownloadStrings::from_translator(translator);
         let summary = &self.summary;
         let reason = summary
@@ -703,11 +730,15 @@ struct Run {
     created_task_ids: Vec<String>,
     cancelled: bool,
     not_submitted: usize,
+    delivery_uncertain: bool,
 }
 
 impl Run {
     fn record_command(&mut self, creates: bool, result: Result<DownloadsResult, RpcErrorData>) {
         self.summary.record(&result);
+        if let Ok(DownloadsResult::Value(value)) = &result {
+            self.delivery_uncertain |= value["deliveryStatus"] == "uncertain";
+        }
         if creates && let Ok(result) = &result {
             self.created_task_ids.extend(result.created_task_ids());
         }
@@ -748,6 +779,7 @@ fn capture_rejection(command: &DownloadsCommand) -> Option<DownloadsCommand> {
                 accepted: false,
                 failed: false,
                 disable_category_route: true,
+                route_target: None,
                 request: None,
             })),
         ),
@@ -997,6 +1029,7 @@ where
         remote,
         cancelled: run.cancelled,
         not_submitted: run.not_submitted,
+        delivery_uncertain: run.delivery_uncertain,
     }
 }
 
@@ -1034,6 +1067,7 @@ mod tests {
                 .map(|url| RemoteItem {
                     url: (*url).to_owned(),
                     file_name: None,
+                    capture_route: None,
                 })
                 .collect(),
             save_dir: save_dir.map(str::to_owned),

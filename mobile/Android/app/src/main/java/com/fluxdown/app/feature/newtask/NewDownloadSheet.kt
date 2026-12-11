@@ -129,19 +129,21 @@ private class OpenTracker {
  * [onSubmitted]：任务已全部建成、Sheet 即将关闭（外部唤起入口据此保活本机下载）。
  */
 @Composable
-fun NewDownloadSheet(route: SheetRoute.NewDownload?, onDismiss: () -> Unit, onSubmitted: () -> Unit = {}) {
+fun NewDownloadSheet(route: SheetRoute.NewDownload?, onDismiss: () -> Unit, onSubmitted: () -> Unit = {}, remainingCaptureGroups: Int = 0) {
     val tracker = remember { OpenTracker() }
     if (route != null && !tracker.wasOpen) tracker.generation++
     tracker.wasOpen = route != null
     if (route != null) tracker.route = route
     if (tracker.generation == 0) return
     key(tracker.generation) {
-        NewDownloadSheetImpl(visible = route != null, route = tracker.route, onDismiss = onDismiss, onSubmitted = onSubmitted)
+        NewDownloadSheetImpl(visible = route != null, route = tracker.route, onDismiss = onDismiss,
+            onSubmitted = onSubmitted, remainingCaptureGroups = remainingCaptureGroups)
     }
 }
 
 @Composable
-private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload, onDismiss: () -> Unit, onSubmitted: () -> Unit) {
+private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload, onDismiss: () -> Unit,
+    onSubmitted: () -> Unit, remainingCaptureGroups: Int) {
     val container = LocalAppContainer.current
     val overlays = LocalFluxOverlays.current
     val actions = LocalTaskActions.current
@@ -188,9 +190,10 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
     val linkDevices by remember { derivedStateOf { host.value.linkDevices } }
     val live by remember { derivedStateOf { host.value.connection == Connection.Live } }
     val connectionRaw by remember { derivedStateOf { host.value.sections[HostSection.agentCloudConnection] } }
-    val targets = remember(cloudDevices, linkDevices, live, connectionRaw) {
+    val routed = form.hasRoutedEntries
+    val targets = remember(cloudDevices, linkDevices, live, connectionRaw, routed) {
         val connection = CloudConnectionDto.fromJson(Json.parseOrNull(connectionRaw))
-        DeviceRules.dispatchTargets(cloudDevices, linkDevices, CloudPresence.isKnown(connection, live), live)
+        DeviceRules.dispatchTargets(cloudDevices, linkDevices, CloudPresence.isKnown(connection, live), live, mergePaired = !routed)
     }
     val target = form.target(targets)
 
@@ -239,6 +242,11 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
     }
     fun submit(startPaused: Boolean, queueId: String) {
         if (form.submitting || form.rangeLimitExceeded) return
+        if (form.unavailableCaptureTarget(null)) {
+            haptics.reject()
+            overlays.toast(context.str(R.string.captureRoutingTargetUnavailable), FluxToastKind.Warn)
+            return
+        }
         val state = container.store.state.value
         if (container.host.value.id != draftHostId) {
             haptics.reject()
@@ -307,6 +315,11 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
     /** 「下载到」其他设备：逐条下发链接 / 文件名 / 保存目录；全部成功关闭，有失败时只把失败的链接留在文本框里。 */
     fun submitRemote(target: DispatchTarget) {
         if (form.submitting || form.rangeLimitExceeded) return
+        if (!form.remoteContextSupported()) {
+            haptics.reject()
+            form.dispatchFailure = context.str(R.string.captureRoutingContextRequired)
+            return
+        }
         if (container.store.state.value.isReadOnly) {
             haptics.reject()
             overlays.toast(s.readOnly, FluxToastKind.Error, FluxIcons.WifiOff)
@@ -336,7 +349,10 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
         form.dispatchFailure = null
         form.dispatchProgress = 0 to items.size
         container.appScope.launch {
-            val summary = Dispatcher.run(items, target, saveDir, session, isSessionCurrent = { container.session === session }) { done ->
+            val summary = Dispatcher.run(items, target, saveDir, session,
+                isSessionCurrent = { container.session === session && container.host.value.id == draftHostId },
+                preserveUncertainty = form.hasRoutedEntries,
+            ) { done ->
                 form.dispatchProgress = done to items.size
             }
             form.dispatchProgress = null
@@ -345,11 +361,14 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
             when {
                 outcome.failure == null -> {
                     haptics.confirm()
-                    outcome.toast?.let { overlays.toast(it, FluxToastKind.Success, FluxIcons.Send) }
+                    outcome.toast?.let { overlays.toast(it, if (summary.uncertain > 0) FluxToastKind.Warn else FluxToastKind.Success, FluxIcons.Send) }
                     dismiss()
                 }
                 else -> {
                     haptics.reject()
+                    if (summary.uncertain > 0) {
+                        overlays.toast(context.str(R.string.captureRoutingDeliveryUncertain), FluxToastKind.Warn)
+                    }
                     if (outcome.partial) outcome.toast?.let { overlays.toast(it, FluxToastKind.Warn) }
                     form.retain(summary.failedEntries)
                     form.dispatchFailure = outcome.failure
@@ -363,7 +382,13 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
         onDismissRequest = ::requestClose,
         detent = FluxSheetDetent.Full,
         title = str(R.string.newDownload),
-        header = { FluxSheetHeader(title = str(R.string.newDownload), onClose = ::requestClose) },
+        header = {
+            FluxSheetHeader(
+                title = str(R.string.newDownload),
+                subtitle = if (remainingCaptureGroups > 0) str(R.string.captureRoutingGroupsRemaining, "count" to remainingCaptureGroups) else null,
+                onClose = ::requestClose,
+            )
+        },
         footer = {
             NewDownloadFooter(form, target, needsDirectory, ::submit, onSubmitRemote = { target?.let(::submitRemote) })
         },
@@ -711,7 +736,18 @@ private fun NewDownloadContent(
         }
 
         // 下载到：当前主机 / 云账号其他设备 / 局域网已配对设备
-        if (targets.isNotEmpty()) {
+        val routeWarning = when {
+            form.unavailableCaptureTarget(target) -> R.string.captureRoutingTargetUnavailable
+            form.routedContextRequired -> R.string.captureRoutingContextRequired
+            form.hasInferredTarget && form.entries.size > 1 -> R.string.captureRoutingMixedDraft
+            target != null && !form.remoteContextSupported() -> R.string.captureRoutingContextRequired
+            form.routedDispatchFailed -> R.string.captureRoutingDispatchFailed
+            else -> null
+        }
+        if (routeWarning != null) {
+            FluxBanner(text = str(routeWarning), kind = FluxBannerKind.Warn, slim = true)
+        }
+        if (targets.isNotEmpty() || form.unavailableCaptureTarget(target)) {
             TargetSelect(form, targets, target, hostRef, enabled = !busy)
         }
         if (target != null) {
@@ -859,7 +895,7 @@ private fun TargetSelect(
     fun detail(t: DispatchTarget): String = if (t.isCloud) status(t) else "$localTag · ${status(t)}"
 
     fun choose(id: String?) {
-        form.targetId = id
+        form.chooseTarget(id)
         form.dispatchFailure = null
     }
 
@@ -894,10 +930,11 @@ private fun TargetSelect(
             false -> if (selected.isCloud) offlineCloud else offlineLink
             null -> unknown
         }
-        listOfNotNull(presence, optionsIgnored).joinToString("\n")
+        listOfNotNull(str(R.string.captureRoutingByRule).takeIf { form.hasInferredTarget }, presence, optionsIgnored).joinToString("\n")
     }
     MenuSelect(
-        value = selected?.let { "${it.name} · ${detail(it)}" } ?: hostLabel,
+        value = selected?.let { "${it.name} · ${detail(it)}" }
+            ?: if (form.unavailableCaptureTarget(selected)) str(R.string.captureRoutingDeviceUnavailable) else hostLabel,
         label = str(R.string.downloadTo),
         hint = hint,
         leadingIcon = when {
@@ -1129,7 +1166,8 @@ private fun NewDownloadFooter(
     val count = form.entries.size
     val selected = queues.firstOrNull { it.queueId == form.queueId } ?: queues.firstOrNull()
     val startLabel = if (count > 1) str(R.string.startBatchDownload, "count" to count) else str(R.string.startDownload)
-    val submitEnabled = !form.submitting && !form.rangeLimitExceeded
+    val submitEnabled = !form.submitting && !form.rangeLimitExceeded && !form.unavailableCaptureTarget(target) &&
+        (target == null || form.remoteContextSupported())
     if (target != null) {
         // 下发只有「立即开始」：没有队列，也没有稍后下载（同 iOS / GPUI）
         FluxSheetFooter {

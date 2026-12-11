@@ -5,7 +5,7 @@
 //! 端口），捕获条目经 `agent.capture.resolve` 确认；表单释放时未确认的捕获一并忽略。
 //! 成功后关窗并在主窗口 toast。
 
-use std::{collections::HashSet, rc::Rc, sync::Arc};
+use std::{collections::{HashMap, HashSet}, rc::Rc, sync::Arc};
 
 use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, CaptureResolveParams, CloudDevice, DaemonEvent, LinkDeviceInfo,
@@ -45,6 +45,8 @@ struct CaptureDispatch {
     /// 不带配置 / 队列 / 运行时目录），daemon 连上后需补投影一次。
     provisional: bool,
     handed: HashSet<String>,
+    retry_routed: HashSet<String>,
+    capture_routing: Option<(Option<String>, Option<String>)>,
     cloud_devices: Vec<CloudDevice>,
     cloud_user: Option<String>,
     cloud_connected: bool,
@@ -94,7 +96,7 @@ fn main_downloads(cx: &mut App) -> Option<gpui::Entity<fluxdown_ui_downloads::Do
 }
 
 pub fn open(cx: &mut App, context: NewDownloadContext) {
-    open_with(cx, context, Vec::new());
+    open_with(cx, context, Vec::new(), 0);
 }
 
 /// 系统打开的链接被 agent 拒绝时在主窗口 toast（含启动时已发生的失败）；文案按错误原因取，
@@ -432,19 +434,51 @@ fn refresh_provisional_context(cx: &mut App, snapshot: &AgentSnapshot) {
 /// 对齐 agent 的待确认列表：已消失的事务从表单移除（链接行保留为普通链接），新事务追加
 /// 进现有表单并置前；没有表单时以快照投影的环境开一个。
 fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
-    let (form, fresh) = {
+    let (form, fresh, remaining) = {
         let dispatch = cx.global_mut::<CaptureDispatch>();
         dispatch.handed.retain(|transaction_id| {
             pending
                 .iter()
                 .any(|capture| &capture.transaction_id == transaction_id)
         });
+        dispatch.retry_routed.retain(|id| pending.iter().any(|capture| &capture.transaction_id == id));
+        for capture in pending {
+            if capture.routing_error.as_deref() == Some("captureRoutingDispatchFailed")
+                && dispatch.retry_routed.remove(&capture.transaction_id)
+            {
+                dispatch.handed.remove(&capture.transaction_id);
+            }
+        }
+        let form = dispatch.form.as_ref().and_then(WeakEntity::upgrade);
+        let first = pending.iter().find(|capture| !dispatch.handed.contains(&capture.transaction_id));
+        let routing = if form.is_some() {
+            dispatch.capture_routing.clone()
+        } else {
+            first.map(|capture| (capture.suggested_target.clone(), capture.routing_error.clone()))
+        };
+        let mut urls = pending.iter().filter(|capture| dispatch.handed.contains(&capture.transaction_id))
+            .map(|capture| capture.url.as_str()).collect::<HashSet<_>>();
         let fresh = pending
             .iter()
-            .filter(|capture| dispatch.handed.insert(capture.transaction_id.clone()))
+            .filter(|capture| {
+                let compatible = match &routing {
+                    Some((target, error)) => capture.suggested_target == *target && capture.routing_error == *error,
+                    None => capture.suggested_target.is_none() && capture.routing_error.is_none(),
+                };
+                compatible
+                    && !dispatch.handed.contains(&capture.transaction_id)
+                    && urls.insert(capture.url.as_str())
+                    && dispatch.handed.insert(capture.transaction_id.clone())
+            })
             .cloned()
             .collect::<Vec<_>>();
-        (dispatch.form.as_ref().and_then(WeakEntity::upgrade), fresh)
+        let mut groups = HashMap::<_, HashMap<_, usize>>::new();
+        for capture in pending.iter().filter(|capture| !dispatch.handed.contains(&capture.transaction_id)) {
+            let urls = groups.entry((&capture.suggested_target, &capture.routing_error)).or_default();
+            *urls.entry(capture.url.as_str()).or_default() += 1;
+        }
+        let remaining = groups.values().filter_map(|urls| urls.values().max()).sum();
+        (form, fresh, remaining)
     };
     let mut fresh = Some(fresh);
     if let (Some(form), Some(handle)) = (form, WindowRegistry::handle(cx, &WindowKey::NewDownload))
@@ -454,6 +488,7 @@ fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
             let arrived = !fresh.is_empty();
             form.update(cx, |form, cx| {
                 form.retain_captures(pending, window, cx);
+                form.set_capture_groups_remaining(remaining, cx);
                 if arrived {
                     form.add_captures(fresh, window, cx);
                 }
@@ -476,10 +511,12 @@ fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
         .agent_snapshot()
         .map(new_download_context_from_snapshot)
         .unwrap_or_default();
-    open_with(cx, context, fresh);
+    open_with(cx, context, fresh, remaining);
 }
 
-fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<PendingCaptureDto>) {
+fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<PendingCaptureDto>, remaining: usize) {
+    let capture_routing = captures.first()
+        .map(|capture| (capture.suggested_target.clone(), capture.routing_error.clone()));
     context.offline_available = offline_available(cx);
     let initial_urls = context.initial_urls.clone();
     let desktop = Desktop::global(cx);
@@ -535,16 +572,25 @@ fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<Pendin
                 )
                 .with_offline_submit(on_offline_submit)
             });
-            if !captures.is_empty() {
-                form.update(cx, |form, cx| form.add_captures(captures, window, cx));
-            }
+            form.update(cx, |form, cx| {
+                form.set_capture_groups_remaining(remaining, cx);
+                if !captures.is_empty() {
+                    form.add_captures(captures, window, cx);
+                }
+            });
             cx.observe_release(&form, move |form, cx| {
                 ignore_captures(form.take_captures(), &port, cx);
+                cx.defer(|cx| {
+                    let pending = Desktop::global(cx).session.read(cx).agent_snapshot()
+                        .map(|snapshot| snapshot.pending_captures.clone()).unwrap_or_default();
+                    sync_captures(cx, &pending);
+                });
             })
             .detach();
             let dispatch = cx.default_global::<CaptureDispatch>();
             dispatch.form = Some(form.downgrade());
             dispatch.provisional = provisional;
+            dispatch.capture_routing = capture_routing;
             let window_view = cx.new(|cx| {
                 AuxiliaryWindowView::new(translator, keys::NEW_DOWNLOAD, form.into(), cx)
                     .content_paints_panes()
@@ -602,6 +648,7 @@ fn ignore_transactions(
                 accepted: false,
                 failed,
                 disable_category_route: true,
+                route_target: None,
                 request: None,
             },
         )));
@@ -659,6 +706,12 @@ fn submit_offline(items: Vec<OfflineItem>, port: &AgentDownloadsPort, cx: &mut A
 /// toast（成功 / 失败 / 下发汇总文案由下载能力按 `reason` 生成）。界面退出前等提交送达
 ///（外部捕获拉起的界面没有主窗口，关表单即最后一个窗口）。
 fn submit(submission: NewDownloadSubmission, port: &Arc<AgentDownloadsPort>, cx: &mut App) {
+    let routed = match &submission {
+        NewDownloadSubmission::Remote(remote) => remote.items.iter()
+            .filter_map(|item| item.capture_route.as_ref().map(|(id, _)| id.clone()))
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
     let mut main = Desktop::global(cx)
         .main_downloads
         .as_ref()
@@ -709,6 +762,12 @@ fn submit(submission: NewDownloadSubmission, port: &Arc<AgentDownloadsPort>, cx:
             return;
         }
         cx.update(|cx| {
+            if !ok && !routed.is_empty() {
+                cx.global_mut::<CaptureDispatch>().retry_routed.extend(routed);
+                let pending = Desktop::global(cx).session.read(cx).agent_snapshot()
+                    .map(|snapshot| snapshot.pending_captures.clone()).unwrap_or_default();
+                sync_captures(cx, &pending);
+            }
             let main = match WindowRegistry::handle(cx, &WindowKey::Main) {
                 Some(main) => main,
                 // 成功时静默结束；失败则打开主窗口承载错误提示，否则用户无从得知。

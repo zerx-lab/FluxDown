@@ -31,6 +31,28 @@ pub fn is_capture_url(value: &str) -> bool {
         .any(|scheme| lower.starts_with(scheme))
 }
 
+/// Parse a capture-device rule. Comma-separated extensions share one exact destination.
+#[must_use]
+pub fn capture_device_rule(line: &str) -> Option<(&str, &str)> {
+    let (extensions, target) = line.split_once('=')?;
+    let target = target.trim();
+    let (kind, id) = target.split_once(':')?;
+    (matches!(kind, "cloud" | "link")
+        && !id.is_empty()
+        && !id.contains([':', '='])
+        && !id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        && extensions.split(',').all(|value| capture_extension(value).is_some()))
+    .then_some((extensions.trim(), target))
+}
+
+/// Validated filename extension, without its optional leading dot.
+#[must_use]
+pub fn capture_extension(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let value = value.strip_prefix('.').unwrap_or(value);
+    (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric())).then_some(value)
+}
+
 /// `fluxdown:` 深链 → 实际下载链接：`fluxdown://download?url=<encoded>`（Firefox 等
 /// 会规整成 `fluxdown://download/?url=`）或 `fluxdown:<url>`；其他 scheme 原样返回。
 ///

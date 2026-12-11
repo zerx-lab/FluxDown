@@ -1,11 +1,12 @@
 // 新建下载「下载到」目标：本服务器 / 云账号其他设备 / 已配对局域网设备的纯规则（校验、下发参数、汇总）。
 
-import { isAbsolutePath } from '../../../lib/rpc'
+import { isAbsolutePath } from '../../../lib/rpc/protocol/agent'
 import type {
   CloudDevice,
   LinkDeviceInfo,
   LinkDispatchParams,
   PathStyle,
+  PendingCaptureDto,
   RemoteDispatchParams,
 } from '../../../lib/rpc'
 import { mergeDevices } from '../model/devices'
@@ -37,8 +38,9 @@ export function buildRemoteTargets(
   cloudDevices: readonly CloudDevice[],
   linkedDevices: readonly LinkDeviceInfo[],
   presence: { cloud: boolean; local: boolean },
+  mergePaired = true,
 ): RemoteTarget[] {
-  return mergeDevices(cloudDevices, linkedDevices, presence).map((entry) => ({
+  return mergeDevices(cloudDevices, linkedDevices, presence, mergePaired).map((entry) => ({
     ...entry,
     value: `${entry.kind}:${entry.id}`,
   }))
@@ -51,6 +53,62 @@ export function resolveTargetValue(value: string, targets: readonly RemoteTarget
   if (!value.startsWith('link:')) return null
   const fingerprint = value.slice('link:'.length)
   return targets.find((item) => item.kind === 'cloud' && item.linkFingerprint === fingerprint) ?? null
+}
+
+/** A device dispatch carries no browser request context. Resolve the live alias,
+ * not merely its prefix, so roster removal cannot silently redirect a capture. */
+export function captureAllowsRemote(
+  capture: PendingCaptureDto,
+  target: RemoteTarget,
+  targets: readonly RemoteTarget[],
+  explicitChoice = false,
+): boolean {
+  if (capture.suggestedTarget === undefined && capture.routingError === undefined) return true
+  if (capture.routingError === 'captureRoutingContextRequired' ||
+    capture.hasCookies || capture.referrer.trim() || capture.headerNames.length > 0) return false
+  return explicitChoice || !capture.suggestedTarget ||
+    resolveTargetValue(capture.suggestedTarget, targets)?.value === target.value
+}
+
+function captureGroupKey(capture: PendingCaptureDto): string {
+  return JSON.stringify([capture.suggestedTarget, capture.routingError, capture.saveDir])
+}
+
+/** Different rule destinations use successive openings of the existing dialog.
+ * Do not put an automatic route onto an unrelated manual draft. */
+export function captureGroup(
+  fresh: readonly PendingCaptureDto[],
+  current: readonly PendingCaptureDto[],
+  emptyDraft: boolean,
+): PendingCaptureDto[] {
+  const anchor = current[0] ?? (emptyDraft ? fresh[0] : undefined)
+  const urls = new Set(current.map((capture) => capture.url))
+  return fresh.filter((capture) => {
+    const matches = anchor
+      ? captureGroupKey(capture) === captureGroupKey(anchor)
+      : capture.suggestedTarget === undefined && capture.routingError === undefined
+    if (!matches || urls.has(capture.url)) return false
+    urls.add(capture.url)
+    return true
+  })
+}
+
+/** Each dialog can represent a URL only once. Repeated captures need separate confirmations. */
+export function remainingCaptureGroups(captures: readonly PendingCaptureDto[]): number {
+  const groups = new Map<string, Map<string, number>>()
+  for (const capture of captures) {
+    const key = captureGroupKey(capture)
+    let urls = groups.get(key)
+    if (!urls) groups.set(key, urls = new Map())
+    urls.set(capture.url, (urls.get(capture.url) ?? 0) + 1)
+  }
+  let count = 0
+  for (const urls of groups.values()) {
+    let max = 0
+    for (const copies of urls.values()) max = Math.max(max, copies)
+    count += max
+  }
+  return count
 }
 
 /** 下发路由：独立直连或挂接且直连在线 → 直连一次性投递；否则走云。 */

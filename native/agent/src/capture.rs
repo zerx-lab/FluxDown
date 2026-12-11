@@ -122,6 +122,8 @@ struct CaptureTransaction {
     category: Option<CategoryPlan>,
     /// 按需分配；owned guard 跨 daemon 调用存活，避免重入或旧 resolve 重复建任务。
     group_creation: Option<Arc<Mutex<()>>>,
+    /// Do not offer confirmation while the silent path owns the row.
+    settling_silently: bool,
 }
 
 /// 捕获方未指定保存目录时交给 daemon 的分类路由：引擎按初始名定初始目录，下载完成、最终
@@ -178,9 +180,18 @@ fn offered_save_dir(snapshot: &AgentSnapshot, policy: &ExternalPolicy) -> String
     }
 }
 
+mod routing;
+
+#[derive(Default)]
+struct RouteSuggestion {
+    target: Option<String>,
+    error: Option<&'static str>,
+}
+
 pub struct CaptureService {
     daemon: Arc<DaemonClient>,
     events: AgentEventHub,
+    dispatch: Option<routing::Dispatch>,
     pending: Mutex<VecDeque<CaptureTransaction>>,
     /// 静默建成单个任务且没有就绪 UI 时按需拉起官方 UI 承载进度 / 完成提示（待确认捕获的
     /// 拉起由外壳控制循环按快照电平触发，见 `shell::prompt_launch`）。
@@ -195,9 +206,36 @@ impl CaptureService {
         Self {
             daemon,
             events,
+            dispatch: None,
             pending: Mutex::new(VecDeque::new()),
             shell,
             outcomes: std::sync::Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub(crate) fn with_dispatch(
+        mut self,
+        remote: Arc<crate::remote::RemoteTaskService>,
+        link: Option<Arc<crate::link::LinkService>>,
+    ) -> Self {
+        self.dispatch = Some(routing::Dispatch { remote, link });
+        self
+    }
+
+    fn suggest_route(&self, rules: &str, request: &DownloadRequest) -> RouteSuggestion {
+        let Some(target) = routing::target(rules, request) else {
+            return RouteSuggestion::default();
+        };
+        let error = if !routing::portable(request) {
+            Some("captureRoutingContextRequired")
+        } else if !self.route_available(target) {
+            Some("captureRoutingTargetUnavailable")
+        } else {
+            None
+        };
+        RouteSuggestion {
+            target: (error != Some("captureRoutingContextRequired")).then(|| target.to_owned()),
+            error,
         }
     }
 
@@ -245,7 +283,7 @@ impl CaptureService {
     /// 自动分类关闭时不授权分类路由；开启时由 daemon 按初始名与最终文件名确定分类目录，
     /// 上次目录仅用作未命中分类时的基准目录。确认路径仍按捕获名预填分类目录，不受子开关影响。
     pub async fn submit(
-        &self,
+        self: &Arc<Self>,
         request: DownloadRequest,
         origin: CaptureOrigin,
     ) -> Result<Value, CaptureError> {
@@ -255,7 +293,7 @@ impl CaptureService {
     /// 多个请求作为一个整体按 [`submit`](Self::submit) 的规则分流：确认队列容量按整批检查，
     /// 放不下时整批拒绝且不留下任何半入队的事务，入队后只发布一次队列变更。
     pub async fn submit_many(
-        &self,
+        self: &Arc<Self>,
         requests: Vec<DownloadRequest>,
         origin: CaptureOrigin,
     ) -> Result<Value, CaptureError> {
@@ -273,9 +311,30 @@ impl CaptureService {
         if requests.is_empty() {
             return Ok(json!({ "taskIds": [] }));
         }
+        let rules = if origin == CaptureOrigin::Prompt {
+            None
+        } else {
+            self.events.inspect(|snapshot| {
+                snapshot.preferences.values.get(routing::RULES_PREF)
+                    .and_then(Value::as_str)
+                    .filter(|rules| !rules.trim().is_empty())
+                    .map(str::to_owned)
+            })
+        };
+        if let Some(rules) = rules {
+            let suggestions: Vec<_> = requests.iter().map(|request| self.suggest_route(&rules, request)).collect();
+            if suggestions.iter().any(|suggestion| suggestion.target.is_some() || suggestion.error.is_some()) {
+                let service = Arc::clone(self);
+                return tokio::spawn(async move {
+                    service.finish_routed(requests, origin, policy, route, suggestions).await
+                }).await.map_err(|_| CaptureError::Daemon(RpcErrorData::new(
+                    ApplicationErrorCode::Internal, false,
+                )))?;
+            }
+        }
         if origin == CaptureOrigin::SystemOpen && policy.silent {
             return self
-                .create_all(requests, None, policy.skip_selection, None)
+                .create_all(requests, None, policy.skip_selection, None, true)
                 .await;
         }
         if origin == CaptureOrigin::External && policy.silent {
@@ -286,10 +345,78 @@ impl CaptureService {
                     save_dir,
                     policy.skip_selection,
                     route.as_ref().filter(|_| policy.auto_category),
+                    true,
                 )
                 .await;
         }
         self.enqueue(requests, route.as_ref()).await
+    }
+
+    async fn finish_routed(
+        self: &Arc<Self>,
+        requests: Vec<DownloadRequest>,
+        origin: CaptureOrigin,
+        policy: ExternalPolicy,
+        route: Option<CategoryRouteDto>,
+        suggestions: Vec<RouteSuggestion>,
+    ) -> Result<Value, CaptureError> {
+        // Admit the entire batch before any mutation. Ordinary no-rule submissions
+        // never enter this path and retain the baseline creation behavior.
+        let single = requests.len() == 1;
+        let receipt = self.enqueue_routed(requests, route.as_ref(), suggestions.into_iter(), policy.silent).await?;
+        if !policy.silent {
+            return Ok(receipt);
+        }
+        let ids = receipt["transactionIds"].as_array().expect("enqueue receipt");
+        let mut task_ids = Vec::new();
+        let mut dispatched = 0;
+        let mut uncertain = 0;
+        for id in ids {
+            let id = id.as_str().expect("transaction id");
+            let Some((target, blocked)) = self.pending.lock().await.iter()
+                .find(|tx| tx.public.transaction_id == id)
+                .map(|tx| (tx.public.suggested_target.clone(), tx.public.routing_error.is_some()))
+            else {
+                continue;
+            };
+            if let (Some(target), false) = (target, blocked) {
+                if let Ok(result) = self.resolve_routed(id, target, None).await {
+                    if result["deliveryStatus"] == "uncertain" {
+                        uncertain += 1;
+                    } else {
+                        dispatched += 1;
+                    }
+                }
+            } else if !blocked {
+                // Unmatched rows still honor the source host's silent defaults.
+                let Ok(transaction) = self.take_pending(id, Some(CaptureOutcome::InFlight)).await else {
+                    continue; // A concurrently confirming UI already owns this row.
+                };
+                let (dir, local_route) = if origin == CaptureOrigin::SystemOpen {
+                    (None, None)
+                } else {
+                    (policy.remembered_save_dir.as_deref(), route.as_ref().filter(|_| policy.auto_category))
+                };
+                match self.create_all(vec![transaction.request], dir, policy.skip_selection, local_route, single).await {
+                    Ok(result) => {
+                        task_ids.extend(result["taskIds"].as_array().into_iter().flatten().cloned());
+                        self.record_outcome(id, CaptureOutcome::Accepted);
+                    }
+                    // The baseline daemon transport has no delivery classification.
+                    // Never offer a replay after an admitted mixed batch mutation.
+                    Err(_) => {
+                        uncertain += 1;
+                        self.record_outcome(id, CaptureOutcome::Accepted);
+                    }
+                }
+            }
+        }
+        Ok(json!({
+            "transactionIds": ids,
+            "taskIds": task_ids,
+            "dispatchedCount": dispatched,
+            "uncertainCount": uncertain,
+        }))
     }
 
     /// 直接建任务（不经确认）。建成的任务随后以 [`AgentEvent::CaptureTasksStarted`] 通知官方
@@ -300,8 +427,9 @@ impl CaptureService {
         fallback_save_dir: Option<&str>,
         unattended: bool,
         route: Option<&CategoryRouteDto>,
+        notify_single: bool,
     ) -> Result<Value, CaptureError> {
-        let single_request = requests.len() == 1;
+        let single_request = notify_single && requests.len() == 1;
         let mut task_ids = Vec::with_capacity(requests.len());
         let mut started = Vec::with_capacity(requests.len());
         let mut outcome = Ok(());
@@ -377,24 +505,38 @@ impl CaptureService {
         requests: Vec<DownloadRequest>,
         route: Option<&CategoryRouteDto>,
     ) -> Result<Value, CaptureError> {
+        self.enqueue_routed(requests, route, std::iter::repeat_with(RouteSuggestion::default), false).await
+    }
+
+    async fn enqueue_routed(
+        &self,
+        requests: Vec<DownloadRequest>,
+        route: Option<&CategoryRouteDto>,
+        suggestions: impl Iterator<Item = RouteSuggestion> + Send,
+        silent: bool,
+    ) -> Result<Value, CaptureError> {
         let transaction_ids = {
             let mut pending = self.pending.lock().await;
             if pending.len() + requests.len() > CAPTURE_CAPACITY {
                 return Err(CaptureError::Full);
             }
             let mut transaction_ids = Vec::with_capacity(requests.len());
-            for request in requests {
+            for (request, suggestion) in requests.into_iter().zip(suggestions) {
                 let category = CategoryPlan::of(&request, route);
                 let mut public = pending_capture_dto(&request);
+                public.suggested_target = suggestion.target;
+                public.routing_error = suggestion.error.map(str::to_owned);
                 if let Some(plan) = &category {
                     public.save_dir.clone_from(&plan.prefill);
                 }
                 transaction_ids.push(public.transaction_id.clone());
+                let settling_silently = silent && public.routing_error.is_none();
                 pending.push_back(CaptureTransaction {
                     public,
                     request,
                     category,
                     group_creation: None,
+                    settling_silently,
                 });
             }
             transaction_ids
@@ -430,6 +572,7 @@ impl CaptureService {
             .lock()
             .await
             .iter()
+            .filter(|transaction| !transaction.settling_silently)
             .map(|transaction| transaction.public.clone())
             .collect()
     }
@@ -446,7 +589,7 @@ impl CaptureService {
             .lock()
             .await
             .iter()
-            .find(|transaction| transaction.public.transaction_id == transaction_id)
+            .find(|transaction| !transaction.settling_silently && transaction.public.transaction_id == transaction_id)
             .ok_or(CaptureError::NotFound)?
             .request
             .clone();
@@ -495,7 +638,7 @@ impl CaptureService {
             let mut pending = self.pending.lock().await;
             let transaction = pending
                 .iter_mut()
-                .find(|transaction| transaction.public.transaction_id == transaction_id)
+                .find(|transaction| !transaction.settling_silently && transaction.public.transaction_id == transaction_id)
                 .ok_or(CaptureError::NotFound)?;
             let mut request = merge_group_request(transaction.request.clone(), request, &context)?;
             // 任务组落在默认目录：预填的是按捕获名（多为分享页地址）算出的分类目录，不代表组内
@@ -637,8 +780,13 @@ impl CaptureService {
     }
 
     async fn publish(&self) {
-        self.events
-            .publish(AgentEvent::PendingCapturesChanged(self.list().await));
+        self.publish_pending(&*self.pending.lock().await);
+    }
+
+    fn publish_pending(&self, pending: &VecDeque<CaptureTransaction>) {
+        self.events.publish(AgentEvent::PendingCapturesChanged(
+            pending.iter().filter(|tx| !tx.settling_silently).map(|tx| tx.public.clone()).collect(),
+        ));
     }
 }
 
@@ -662,7 +810,10 @@ impl CaptureService {
             let mut pending = self.pending.lock().await;
             let index = pending
                 .iter()
-                .position(|transaction| transaction.public.transaction_id == transaction_id)
+                .position(|transaction| {
+                    (!transaction.settling_silently || interim == Some(CaptureOutcome::InFlight))
+                        && transaction.public.transaction_id == transaction_id
+                })
                 .ok_or(CaptureError::NotFound)?;
             if pending[index]
                 .group_creation
@@ -764,6 +915,8 @@ fn pending_capture_dto(request: &DownloadRequest) -> PendingCaptureDto {
         save_dir: request.save_dir.clone(),
         has_cookies: !request.cookies.trim().is_empty() || cookie_header,
         header_names,
+        suggested_target: None,
+        routing_error: None,
     }
 }
 
@@ -1179,7 +1332,7 @@ mod tests {
     }
 
     /// 断开的 daemon：静默路径的建任务调用必然失败，从而可观察「没有入确认队列」。
-    fn service(prefs: serde_json::Value) -> CaptureService {
+    fn service(prefs: serde_json::Value) -> Arc<CaptureService> {
         let daemon = std::sync::Arc::new(crate::daemon_client::DaemonClient::disconnected());
         let mut snapshot = AgentSnapshot::default();
         snapshot.preferences.values = preferences(prefs);
@@ -1191,7 +1344,50 @@ mod tests {
             daemon.clone(),
             events.clone(),
         );
-        CaptureService::new(daemon, events, shell)
+        Arc::new(CaptureService::new(daemon, events, shell))
+    }
+
+    #[tokio::test]
+    async fn device_rules_keep_browser_context_in_the_source_confirmation() {
+        let capture = service(json!({
+            "download.silent_download": true,
+            "download.capture_device_rules": "zip=cloud:phone",
+        }));
+        let mut request: DownloadRequest = serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
+        request.cookies = "sid=secret".to_owned();
+        request.headers = Some([("Authorization".to_owned(), "Bearer secret".to_owned())].into());
+        let result = capture.submit(request.clone(), CaptureOrigin::External).await.expect("confirmation");
+        let pending = capture.pending.lock().await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].public.transaction_id, result["transactionIds"][0]);
+        assert_eq!(pending[0].public.routing_error.as_deref(), Some("captureRoutingContextRequired"));
+        assert_eq!(pending[0].public.suggested_target, None);
+        assert_eq!(pending[0].request.cookies, request.cookies);
+        assert_eq!(pending[0].request.headers, request.headers);
+    }
+
+    #[tokio::test]
+    async fn unavailable_rule_target_prompts_instead_of_silently_creating_locally() {
+        let capture = service(json!({
+            "download.silent_download": true,
+            "download.capture_device_rules": "zip=link:missing",
+        }));
+        let request = serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
+        let result = capture.submit(request, CaptureOrigin::External).await.expect("confirmation");
+        assert_eq!(result["transactionIds"].as_array().unwrap().len(), 1);
+        let pending = capture.list().await;
+        assert_eq!(pending[0].routing_error.as_deref(), Some("captureRoutingTargetUnavailable"));
+    }
+
+    #[tokio::test]
+    async fn nonmatching_rules_keep_the_existing_silent_local_path() {
+        let capture = service(json!({
+            "download.silent_download": true,
+            "download.capture_device_rules": "apk=link:phone",
+        }));
+        let request = serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
+        assert!(capture.submit(request, CaptureOrigin::External).await.is_err());
+        assert!(capture.list().await.is_empty());
     }
 
     #[test]
@@ -1537,6 +1733,7 @@ mod tests {
                 request,
                 category: None,
                 group_creation: None,
+                settling_silently: false,
             });
         capture.publish().await;
         id
@@ -1624,7 +1821,7 @@ mod tests {
                 ..get_capture()
             },
         ] {
-            let capture = Arc::new(service(json!({})));
+            let capture = service(json!({}));
             let id = queued_capture(&capture, request.clone()).await;
             let preview = capture
                 .preview(
@@ -1663,7 +1860,7 @@ mod tests {
 
     #[tokio::test]
     async fn offline_takeover_reports_pending_until_settled_and_failures_are_not_rejections() {
-        let capture = Arc::new(service(json!({})));
+        let capture = service(json!({}));
         let status = |capture: Arc<CaptureService>, id: String| async move {
             capture.statuses(std::slice::from_ref(&id)).await[&id].clone()
         };
@@ -1693,7 +1890,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_group_items_and_failed_creation_do_not_consume_capture() {
-        let capture = Arc::new(service(json!({})));
+        let capture = service(json!({}));
         let id = queued_capture(&capture, get_capture()).await;
         for (name, path, token) in [
             ("", "", "opaque"),

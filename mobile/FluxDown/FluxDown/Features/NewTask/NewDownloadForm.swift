@@ -98,6 +98,22 @@ final class NewDownloadForm {
     var probe: ManifestProbe?
     /// 「下载到」所选远端目标的 ``DispatchTarget/id``；nil = 当前主机。
     var targetId: String?
+    let capture: ExternalCapture?
+    var captureTargetEdited = false
+
+    var captureUnreadableContext: Bool {
+        capture?.unsupported == true && entries.contains { $0.url == capture?.link }
+    }
+
+    var inferredCaptureTarget: Bool {
+        guard !captureTargetEdited, let capture, targetId != nil, targetId == capture.targetId else { return false }
+        return entries.contains { $0.url == capture.link }
+    }
+
+    var captureBlocksRemote: Bool {
+        guard let capture, entries.contains(where: { $0.url == capture.link }) else { return false }
+        return !capture.portable || !advanced.modified(single: entries.count == 1, singleHttp: true).isEmpty
+    }
     /// 远端保存目录（与 `saveDir` 各自保留，来回切换目标不互相覆盖）；空 = 目标设备默认目录。
     var remoteSaveDir = ""
     let advanced = AdvancedState()
@@ -109,7 +125,9 @@ final class NewDownloadForm {
     @ObservationIgnored private let initialSaveDir: String
     @ObservationIgnored private let initialQueueId: String
 
-    init(prefill: String, state: HostState) {
+    init(prefill: String, state: HostState, capture: ExternalCapture? = nil) {
+        self.capture = capture
+        targetId = capture?.targetId
         let cfg = state.config
         let queue = cfg["default_queue_id"].flatMap { id in state.queues.contains { $0.queueId == id } ? id : nil }
             ?? state.queues.first { $0.queueId == TaskQueue.main }?.queueId
@@ -132,6 +150,10 @@ final class NewDownloadForm {
         customThreads = min(max(segments, 1), maxThreads)
         if let restoredDir = categoryState.select(mode, offered: dir, options: options, predicted: nil) {
             saveDir = restoredDir
+        }
+        if let capture, !capture.saveDir.isEmpty {
+            _ = categoryState.select(.none, offered: dir, options: options, predicted: nil)
+            saveDir = capture.saveDir
         }
     }
 
@@ -220,6 +242,7 @@ final class NewDownloadForm {
     /// 当前选中的远端目标；目标已不在候选里（登出 / 解除配对）时回落到当前主机。
     func target(in targets: [DispatchTarget]) -> DispatchTarget? {
         guard let targetId else { return nil }
+        if !captureTargetEdited, let capture, targetId == capture.targetId, !inferredCaptureTarget { return nil }
         return DeviceRules.resolveTarget(id: targetId, in: targets)
     }
 
@@ -229,7 +252,8 @@ final class NewDownloadForm {
         let list = entries
         let renamed = list.count == 1 ? manualFilename : nil
         return list.map { entry in
-            let name = renamed ?? entry.fileName
+            let capturedName = capture?.link == entry.url ? capture?.fileName : nil
+            let name = renamed ?? capturedName.flatMap { $0.isEmpty ? nil : $0 } ?? entry.fileName
             return DispatchItem(entry: entry, fileName: name.isEmpty ? nil : name)
         }
     }
@@ -264,20 +288,22 @@ final class NewDownloadForm {
         let renamed = single ? manualFilename : nil
         let threadsOk = Self.threadsApplicable(list)
         return list.map { e in
-            CreateTaskRequest(
+            let external = capture.flatMap { $0.link == e.url ? $0 : nil }
+            let capturedName = (external?.fileName).flatMap { $0.isEmpty ? nil : $0 }
+            return CreateTaskRequest(
                 url: e.url,
-                fileName: renamed ?? e.fileName,
+                fileName: renamed ?? capturedName ?? e.fileName,
                 saveDir: saveDir.trimmingCharacters(in: .whitespacesAndNewlines),
                 segments: threadsOk ? Int32(segments) : 0,
                 queueId: queue,
                 startPaused: startPaused,
-                cookies: adv.cookie.trimmingCharacters(in: .whitespacesAndNewlines),
-                referrer: adv.referrer.trimmingCharacters(in: .whitespacesAndNewlines),
+                cookies: adv.cookie.isEmpty ? external?.cookies ?? "" : adv.cookie.trimmingCharacters(in: .whitespacesAndNewlines),
+                referrer: adv.referrer.isEmpty ? external?.referrer ?? "" : adv.referrer.trimmingCharacters(in: .whitespacesAndNewlines),
                 userAgent: adv.userAgent.trimmingCharacters(in: .whitespacesAndNewlines),
                 proxyUrl: proxy,
                 checksum: panelChecksum.isEmpty ? e.checksum : panelChecksum,
                 ignoreTlsErrors: adv.ignoreTls,
-                headers: headers,
+                headers: (external?.headers ?? [:]).merging(headers) { _, edited in edited },
                 httpUser: authOk ? adv.httpUser.trimmingCharacters(in: .whitespacesAndNewlines) : "",
                 httpPassword: authOk ? adv.httpPassword : "",
                 saveSiteAuth: authOk && adv.saveSiteAuth,

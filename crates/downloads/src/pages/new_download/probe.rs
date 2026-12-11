@@ -149,6 +149,11 @@ impl LinkProbe {
 impl NewDownloadView {
     /// 链接 / 捕获变化后同步探测：满足条件才（防抖后）发请求，其余情况清除状态。
     pub(super) fn sync_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inferred_capture_target.is_some() && self.target != super::DispatchTarget::Local {
+            self.probe.retarget(None, ProbeStatus::Idle);
+            self.sync_rename(window, cx);
+            return;
+        }
         if self.offline {
             // 离线下载由云端取源，不在本机探测（探测请求不带表单的鉴权，也会白耗一次性链接）：
             // 只保留与当前链接对应的已出结果的探测（及捕获自带的信息），其余作废；切回直连时
@@ -379,6 +384,8 @@ mod tests {
             save_dir: String::new(),
             has_cookies: false,
             header_names: Vec::new(),
+            suggested_target: None,
+            routing_error: None,
         }
     }
 
@@ -439,6 +446,35 @@ mod tests {
             )
         });
         check(&mut win);
+    }
+
+    #[test]
+    fn inferred_capture_target_does_not_leak_to_replacement_links() {
+        with_download_view(|win| {
+            win.update(|view, window, cx| {
+                let target = super::super::DeviceEntry {
+                    id: "phone".to_owned(),
+                    kind: super::super::DeviceKind::Cloud,
+                    link_fingerprint: None,
+                    link_online: None,
+                    label: "Phone".to_owned(),
+                    online: Some(true),
+                    default_save_dir: None,
+                    path_style: None,
+                };
+                view.set_targets(vec![target], window, cx);
+                let mut pending = capture(URL, "", 0);
+                pending.suggested_target = Some("cloud:phone".to_owned());
+                view.add_captures(vec![pending], window, cx);
+                assert_eq!(view.target, super::super::DispatchTarget::Cloud("phone".to_owned()));
+                view.set_targets(Vec::new(), window, cx);
+                assert!(!view.can_submit(cx), "a missing inferred device must not become a local submission");
+                view.urls.update(cx, |input, cx| input.set_value("https://example.com/another.zip", window, cx));
+                view.refresh_entries(window, cx);
+                assert_eq!(view.target, super::super::DispatchTarget::Local);
+                assert!(view.inferred_capture_target.is_none());
+            });
+        });
     }
 
     #[test]

@@ -32,6 +32,9 @@ import com.fluxdown.app.actions.LocalTaskActions
 import com.fluxdown.app.actions.TaskActions
 import com.fluxdown.app.data.DeviceSettings
 import com.fluxdown.app.feature.devices.hostErrorText
+import com.fluxdown.app.feature.newtask.DispatchItem
+import com.fluxdown.app.feature.newtask.Dispatcher
+import com.fluxdown.app.feature.newtask.UrlEntry
 import com.fluxdown.app.feature.newtask.NewDownloadSheet
 import com.fluxdown.app.feature.newtask.PublicDownloadGuide
 import com.fluxdown.app.feature.newtask.TorrentImport
@@ -48,6 +51,7 @@ import com.fluxdown.app.ui.ExternalLocalDirectory.SilentDestination
 import com.fluxdown.app.ui.defaultLocalSaveDir
 import com.fluxdown.app.ui.externalLocalDirectory
 import com.fluxdown.app.ui.isLocalDirWritable
+import com.fluxdown.core.capture.CaptureDeviceRules
 import com.fluxdown.core.capture.ExternalDownload
 import com.fluxdown.core.capture.ExternalIntake
 import com.fluxdown.core.capture.SilentCapture
@@ -175,6 +179,7 @@ class ExternalDownloadActivity : ComponentActivity() {
                 ExternalDownloadStage(
                     failure = silentFailure,
                     unwritableDir = unwritableDir,
+                    remainingGroups = confirmations.remainingGroups,
                     onUnwritableShown = { unwritableDir = null },
                     torrents = torrents,
                     onFailureShown = { silentFailure = null },
@@ -221,6 +226,41 @@ class ExternalDownloadActivity : ComponentActivity() {
         val host = container.host.value
         val session = container.session
         val plan = SilentCapture.plan(request, state)?.request
+        val prefs = state.preferences
+        val rule = CaptureDeviceRules.targetId(prefs.string(CaptureDeviceRules.PREFERENCE_KEY, ""), request)
+        if (rule != null) {
+            val routedRequest = request.copy(routingTargetId = rule)
+            val portable = CaptureDeviceRules.canDispatch(request)
+            val target = rule.takeIf { portable }?.let { CaptureDeviceRules.target(it, state) }
+            if (target != null && !state.isReadOnly && prefs.bool(SilentCapture.SILENT_PREF, false) &&
+                request.autoStart != false && torrents.pending.isEmpty() &&
+                container.session === session && container.host.value == host
+            ) {
+                val summary = Dispatcher.run(
+                    listOf(DispatchItem(UrlEntry(request.url), request.fileName.takeIf(String::isNotBlank))),
+                    target, null, session,
+                    { container.session === session && container.host.value == host },
+                    preserveUncertainty = true,
+                ) {}
+                if (summary.failures > 0 && container.session === session && container.host.value == host) {
+                    val current = navigator.sheet as? SheetRoute.NewDownload
+                    confirmations.offer(current?.external,
+                        ExternalConfirmation(routedRequest.copy(routingDispatchFailed = true), targetId = rule),
+                        current?.external?.routingTargetId != null)?.let(::showConfirmation)
+                    return
+                }
+                if (summary.uncertain > 0 || summary.failures > 0) {
+                    android.widget.Toast.makeText(this, getString(R.string.captureRoutingDeliveryUncertain), android.widget.Toast.LENGTH_LONG).show()
+                }
+                torrents.closeIfIdle()
+                return
+            }
+            val current = navigator.sheet as? SheetRoute.NewDownload
+            confirmations.offer(current?.external,
+                ExternalConfirmation(routedRequest, targetId = rule.takeIf { portable }),
+                current?.external?.routingTargetId != null)?.let(::showConfirmation)
+            return
+        }
         val local = host is HostRef.Local
         val explicitDir = request.saveDir
         var unwritableDir: String? = null
@@ -259,13 +299,14 @@ class ExternalDownloadActivity : ComponentActivity() {
                 }
             }
         }
-        val current = (navigator.sheet as? SheetRoute.NewDownload)?.external
-        confirmations.offer(current, ExternalConfirmation(request, unwritableDir))?.let(::showConfirmation)
+        val current = navigator.sheet as? SheetRoute.NewDownload
+        confirmations.offer(current?.external, ExternalConfirmation(request, unwritableDir),
+            current?.external?.routingTargetId != null)?.let(::showConfirmation)
     }
 
     private fun showConfirmation(confirmation: ExternalConfirmation) {
         unwritableDir = confirmation.unwritableDir
-        navigator.openSheet(SheetRoute.NewDownload(external = confirmation.request))
+        navigator.openSheet(SheetRoute.NewDownload(external = confirmation.request, targetId = confirmation.targetId))
     }
 
     private fun advanceConfirmation() {
@@ -328,21 +369,28 @@ private fun trustedDownloadRoots(state: HostState): Sequence<String> = sequence 
     prefs.string(SilentCapture.LAST_SAVE_DIR_PREF, "").takeIf { it.isNotBlank() }?.let { yield(it) }
 }
 
-internal data class ExternalConfirmation(val request: ExternalDownload, val unwritableDir: String? = null)
+internal data class ExternalConfirmation(
+    val request: ExternalDownload,
+    val unwritableDir: String? = null,
+    val targetId: String? = null,
+)
 
 internal class ExternalConfirmationQueue {
     private val pending = ArrayDeque<ExternalConfirmation>()
+    val remainingGroups: Int get() = remaining
+    private var remaining by mutableStateOf(0)
     private var closing = false
 
     fun hasOtherSheet(sheetOpen: Boolean): Boolean = sheetOpen || closing
 
-    fun offer(current: ExternalDownload?, incoming: ExternalConfirmation): ExternalConfirmation? {
+    fun offer(current: ExternalDownload?, incoming: ExternalConfirmation, currentRouted: Boolean = false): ExternalConfirmation? {
         val request = incoming.request
         if (closing || pending.isNotEmpty() ||
-            (current != null && (current.saveDir != null || current.autoStart == true ||
-                request.saveDir != null || request.autoStart == true))
+            (current != null && (currentRouted || incoming.request.routingTargetId != null || current.saveDir != null ||
+                current.autoStart == true || request.saveDir != null || request.autoStart == true))
         ) {
             pending.addLast(incoming)
+            remaining = pending.size
             return null
         }
         return incoming
@@ -354,7 +402,7 @@ internal class ExternalConfirmationQueue {
 
     fun afterClosing(): ExternalConfirmation? {
         closing = false
-        return pending.removeFirstOrNull()
+        return pending.removeFirstOrNull().also { remaining = pending.size }
     }
 }
 
@@ -507,6 +555,7 @@ private fun ExternalTorrentGuideSheet(
 private fun ExternalDownloadStage(
     failure: HostException?,
     unwritableDir: String?,
+    remainingGroups: Int,
     onUnwritableShown: () -> Unit,
     torrents: ExternalTorrentQueue<PendingTorrent>,
     onFailureShown: () -> Unit,
@@ -540,7 +589,8 @@ private fun ExternalDownloadStage(
         LocalFluxPortal provides portal,
     ) {
         Box(Modifier.fillMaxSize()) {
-            NewDownloadSheet(route = nav.sheet as? SheetRoute.NewDownload, onDismiss = onDismiss, onSubmitted = onSubmitted)
+            NewDownloadSheet(route = nav.sheet as? SheetRoute.NewDownload, onDismiss = onDismiss,
+                onSubmitted = onSubmitted, remainingCaptureGroups = remainingGroups)
             val activeGuide = guide
             if (head != null && !creating && state.value.connection !is Connection.Failed) key(head) {
                 ExternalTorrentGuideSheet(
