@@ -173,6 +173,7 @@ internal fun TaskDto.toCore() = Task(
     groupId = groupId,
     rssSourceId = rssSourceId,
     fileMissing = fileMissing,
+    isDirectory = isDirectory,
     autoRoute = autoRoute,
     sourceBytes = SourceBytes(cdn = sourceCdn, proxy = sourceProxy, nic = sourceNic),
     uploadedBytes = uploadedBytes,
@@ -184,6 +185,7 @@ internal fun TaskDto.toCore() = Task(
     btDownloadLimitBps = btDownloadLimitBps,
     seedUploadLimitBps = seedUploadLimitBps,
     btSuperSeeding = btSuperSeeding,
+    duplicateDownload = duplicateDownload,
 )
 
 internal fun SegmentDto.toCore() = Segment(

@@ -221,11 +221,9 @@ const task = {
   /** BT 完整性校验：耗时与数据量成正比，使用 6 小时超时。 */
   verify: (params: TaskIdParams) =>
     call<TaskVerifyResult>(METHOD.DAEMON_TASK_VERIFY, params, { timeoutMs: SLOW_DISK_TIMEOUT_MS }),
-  /** 已完成任务的文件哈希：读整个文件，耗时与文件大小成正比。 */
-  hash: (taskId: string, algorithm: string) => {
-    const params: DaemonTaskHashParams = { taskId, algorithm }
-    return call<TaskHashResult>(METHOD.DAEMON_TASK_HASH, params, { timeoutMs: SLOW_DISK_TIMEOUT_MS })
-  },
+  /** 已完成任务的文件哈希；提供期望值时始终重新读整个文件核对。 */
+  hash: (params: DaemonTaskHashParams) =>
+    call<TaskHashResult>(METHOD.DAEMON_TASK_HASH, params, { timeoutMs: SLOW_DISK_TIMEOUT_MS }),
   /** 批量操作：一次请求、整批只推一次任务快照（逐条调用会撞上 agent 的通道上限）。 */
   pauseMany: (taskIds: string[]) => {
     const params: TaskIdsParams = { taskIds };

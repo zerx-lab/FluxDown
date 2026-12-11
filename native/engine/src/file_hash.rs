@@ -1,9 +1,8 @@
 //! 已完成任务落盘文件的哈希（`daemon.task.hash` 与「下载完成后计算哈希」）。
 //!
 //! 结果以与任务 `checksum` 相同的 `algo=hex` 形式存入 `tasks.file_hash`，随任务行发布。
-//! 只哈希单个常规文件：多文件 BT 的产物是目录，不支持。计算在阻塞线程上进行，写回只在
-//! 宿主 actor 内由 [`crate::download_manager::DownloadManager::commit_file_hash`] 完成，
-//! 以计算开始时的 `completed_at` 作代际：期间任务被重新下载则结果作废。
+//! 只哈希单个常规文件。读盘和写回在 actor 外进行，以计算开始时的 `completed_at`
+//! 作代际；宿主 actor 只发布仍属于同一完成记录的结果。
 
 use std::io::Read;
 use std::path::Path;
@@ -62,16 +61,25 @@ impl HashAlgorithm {
     }
 }
 
+/// 已记录的实际摘要及本次核对的结论（只计算时无结论）。
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileHashResult {
+    pub file_hash: String,
+    pub matches: Option<bool>,
+}
+
 /// 哈希无法开始或中途终止。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FileHashError {
     #[error("task not found")]
     NotFound,
+    #[error("expected hash must contain exactly {0} hexadecimal digits")]
+    InvalidExpectedHash(usize),
     #[error("only completed tasks whose download is a single existing file can be hashed")]
     NotEligible,
     #[error("a hash is already being computed for this task")]
     Busy,
-    #[error("the task changed while its file was being hashed")]
+    #[error("the task or its file changed while the file was being hashed")]
     Stale,
     #[error("hashing cancelled")]
     Cancelled,
@@ -79,13 +87,17 @@ pub enum FileHashError {
     Failed(String),
 }
 
-/// 一次哈希作业的结果，回流宿主 actor 由 `commit_file_hash` 写回。
+/// 一次哈希作业的结果，回流宿主 actor 发布任务行。
 #[derive(Debug)]
 pub struct FileHashOutcome {
     pub(crate) task_id: String,
     /// 计算开始时任务的 `completed_at`（写回代际）。
     pub(crate) completed_at: String,
-    /// 成功时为 `algo=hex`。
+    pub(crate) save_dir: String,
+    pub(crate) file_name: String,
+    pub(crate) expected_hash: Option<String>,
+    pub(crate) guard: crate::task_jobs::TaskJobGuard,
+    /// The digest (`algo=hex`) already recorded by the worker.
     pub(crate) result: Result<String, FileHashError>,
 }
 
@@ -95,6 +107,41 @@ impl FileHashOutcome {
     pub fn task_id(&self) -> &str {
         &self.task_id
     }
+
+    pub(crate) async fn persist(
+        &self,
+        db: &crate::db::Db,
+        path: std::path::PathBuf,
+        spec: &str,
+        verified: VerifiedFile,
+    ) -> Result<(), FileHashError> {
+        let token = self.guard.token();
+        let _publication = tokio::select! {
+            biased;
+            () = token.cancelled() => return Err(FileHashError::Cancelled),
+            guard = db.lock_reuse_publication() => guard,
+        };
+        // Keep the original file handle alive through the conditional update.
+        let _verified = tokio::task::spawn_blocking(move || {
+            verified.recheck(&path)?;
+            Ok::<_, FileHashError>(verified)
+        })
+        .await
+        .map_err(|error| FileHashError::Failed(format!("hash identity check failed: {error}")))??;
+        if token.is_cancelled() {
+            return Err(FileHashError::Cancelled);
+        }
+        let updated = db
+            .commit_task_file_hash(
+                &self.task_id,
+                &self.completed_at,
+                (&self.save_dir, &self.file_name),
+                spec,
+            )
+            .await
+            .map_err(|error| FileHashError::Failed(format!("{error:#}")))?;
+        updated.then_some(()).ok_or(FileHashError::Stale)
+    }
 }
 
 /// 读取缓冲：与校验和路径一致的 1 MiB。
@@ -102,6 +149,7 @@ const READ_CHUNK: usize = 1024 * 1024;
 
 /// 阻塞地计算 `path` 的摘要，返回小写十六进制；每读一块轮询一次 `is_cancelled`。
 /// 路径不存在或不是常规文件（目录产物）为 [`FileHashError::NotEligible`]。
+#[cfg(test)]
 pub(crate) fn hash_file(
     path: &Path,
     algorithm: HashAlgorithm,
@@ -115,33 +163,233 @@ pub(crate) fn hash_open_file(
     algorithm: HashAlgorithm,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<(String, std::fs::File), FileHashError> {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(FileHashError::NotEligible);
+    hash_verified_file(path, algorithm, is_cancelled)
+        .map(|(digest, verified)| (digest, verified.file))
+}
+
+/// Keep the handle alive to pin the original identity, and keep the version
+/// read before hashing to detect subsequent writes to that same file.
+#[derive(Debug)]
+pub(crate) struct VerifiedFile {
+    file: std::fs::File,
+    version: std::fs::Metadata,
+}
+
+pub(crate) fn hash_verified_file(
+    path: &Path,
+    algorithm: HashAlgorithm,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<(String, VerifiedFile), FileHashError> {
+    let before = std::fs::metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            FileHashError::NotEligible
+        } else {
+            hash_io_error("stat", path, error)
         }
-        // Windows 打开目录即失败：按目录产物处理，而不是报读盘错误。
-        Err(_) if path.is_dir() => return Err(FileHashError::NotEligible),
-        Err(error) => {
-            return Err(FileHashError::Failed(format!(
-                "open {}: {error}",
-                path.display()
-            )));
-        }
-    };
-    let meta = file
-        .metadata()
-        .map_err(|error| FileHashError::Failed(format!("stat {}: {error}", path.display())))?;
-    if !meta.is_file() {
+    })?;
+    if !before.is_file() {
         return Err(FileHashError::NotEligible);
     }
-    let digest = match algorithm {
+    let file = std::fs::File::open(path).map_err(|error| hash_io_error("open", path, error))?;
+    let opened = file
+        .metadata()
+        .map_err(|error| hash_io_error("stat", path, error))?;
+    if !same_file_version(&before, &opened) {
+        return Err(FileHashError::Stale);
+    }
+    let hash = match algorithm {
         HashAlgorithm::Md5 => digest_reader::<md5::Md5>(&file, &is_cancelled),
         HashAlgorithm::Sha1 => digest_reader::<sha1::Sha1>(&file, &is_cancelled),
         HashAlgorithm::Sha256 => digest_reader::<sha2::Sha256>(&file, &is_cancelled),
         HashAlgorithm::Sha512 => digest_reader::<sha2::Sha512>(&file, &is_cancelled),
     }?;
-    Ok((digest, file))
+    let verified = VerifiedFile {
+        file,
+        version: opened,
+    };
+    verified.recheck(path)?;
+    Ok((hash, verified))
+}
+
+impl VerifiedFile {
+    pub(crate) fn capture(path: &Path) -> Result<Self, FileHashError> {
+        let before =
+            std::fs::symlink_metadata(path).map_err(|error| hash_io_error("stat", path, error))?;
+        if !before.is_file() {
+            return Err(FileHashError::NotEligible);
+        }
+        let file = std::fs::File::open(path).map_err(|error| hash_io_error("open", path, error))?;
+        let version = file
+            .metadata()
+            .map_err(|error| hash_io_error("stat", path, error))?;
+        if !same_file_version(&before, &version) {
+            return Err(FileHashError::Stale);
+        }
+        let captured = Self { file, version };
+        captured
+            .recheck_stage(path)
+            .map_err(|error| hash_io_error("identify", path, error))?;
+        Ok(captured)
+    }
+
+    /// Destructive staging operations must not act on a symlink, even if it
+    /// happens to resolve to the file we observed.
+    pub(crate) fn recheck_stage(&self, path: &Path) -> std::io::Result<()> {
+        let current = std::fs::symlink_metadata(path)?;
+        if !same_file_version(&self.version, &current) {
+            return Err(std::io::Error::other(FileHashError::Stale));
+        }
+        #[cfg(not(unix))]
+        {
+            let file = std::fs::File::open(path)?;
+            if !same_file_version(&self.version, &file.metadata()?)
+                || !same_file(&self.file, &file)?
+            {
+                return Err(std::io::Error::other(FileHashError::Stale));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn same_version(&self, other: &Self) -> std::io::Result<bool> {
+        if !same_file_version(&self.version, &other.version) {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        return Ok(true);
+        #[cfg(not(unix))]
+        same_file(&self.file, &other.file)
+    }
+
+    pub(crate) fn recheck(&self, path: &Path) -> Result<(), FileHashError> {
+        self.recheck_metadata(path).map(drop)
+    }
+
+    pub(crate) fn recheck_metadata(&self, path: &Path) -> Result<std::fs::Metadata, FileHashError> {
+        let stale_if_missing = |operation, error: std::io::Error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                FileHashError::Stale
+            } else {
+                hash_io_error(operation, path, error)
+            }
+        };
+        let current = std::fs::metadata(path).map_err(|error| stale_if_missing("stat", error))?;
+        if !same_file_version(&self.version, &current) {
+            return Err(FileHashError::Stale);
+        }
+        // Unix metadata already includes the device and inode. Windows needs
+        // an open handle to check the volume and file index.
+        #[cfg(not(unix))]
+        {
+            let file =
+                std::fs::File::open(path).map_err(|error| stale_if_missing("open", error))?;
+            let opened = file
+                .metadata()
+                .map_err(|error| stale_if_missing("stat", error))?;
+            if !same_file_version(&self.version, &opened)
+                || !same_file(&self.file, &file)
+                    .map_err(|error| hash_io_error("identify", path, error))?
+            {
+                return Err(FileHashError::Stale);
+            }
+        }
+        Ok(current)
+    }
+}
+
+/// A durable file stamp; replacing a file or editing it in place need not
+/// change either its modification time or length.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum PersistentFileVersion {
+    Unix {
+        device: u64,
+        inode: u64,
+        len: u64,
+        modified: (i64, i64),
+        changed: (i64, i64),
+    },
+    Windows {
+        identity: (u32, u32, u32),
+        len: u64,
+        modified: i64,
+        changed: i64,
+    },
+}
+
+impl PersistentFileVersion {
+    pub(crate) fn of(file: &std::fs::File) -> std::io::Result<Self> {
+        let metadata = file.metadata()?;
+        #[cfg(unix)]
+        {
+            Ok(Self::unix(&metadata))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle as _;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+            };
+            let identity = windows_file_identity(file)?;
+            let mut info = std::mem::MaybeUninit::<FILE_BASIC_INFO>::uninit();
+            // SAFETY: the file handle is live and the buffer is sized for FileBasicInfo.
+            if unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle() as _,
+                    FileBasicInfo,
+                    info.as_mut_ptr().cast(),
+                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                )
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: the successful query initialized the complete buffer.
+            let info = unsafe { info.assume_init() };
+            Ok(Self::Windows {
+                identity,
+                len: metadata.len(),
+                modified: info.LastWriteTime,
+                changed: info.ChangeTime,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = metadata;
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    #[cfg(unix)]
+    fn unix(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self::Unix {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            len: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_file_identity(file: &std::fs::File) -> std::io::Result<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: the borrowed handle is live and the output is read only on success.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: success means the API initialized the complete output.
+    let info = unsafe { info.assume_init() };
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
 }
 
 pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result<bool> {
@@ -153,33 +401,35 @@ pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle as _;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-        };
-        let identity = |file: &std::fs::File| {
-            let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-            // SAFETY: the borrowed handle is live and the output is read only on success.
-            if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) }
-                == 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: GetFileInformationByHandle returned non-zero, which per its contract
-            // means it wrote the whole BY_HANDLE_FILE_INFORMATION behind `info`.
-            let info = unsafe { info.assume_init() };
-            Ok((
-                info.dwVolumeSerialNumber,
-                info.nFileIndexHigh,
-                info.nFileIndexLow,
-            ))
-        };
-        Ok(identity(a)? == identity(b)?)
+        Ok(windows_file_identity(a)? == windows_file_identity(b)?)
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (a, b);
         Ok(false)
+    }
+}
+
+fn hash_io_error(operation: &str, path: &Path, error: std::io::Error) -> FileHashError {
+    FileHashError::Failed(format!("{operation} {}: {error}", path.display()))
+}
+
+pub(crate) fn same_file_version(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        a.is_file()
+            && b.is_file()
+            && PersistentFileVersion::unix(a) == PersistentFileVersion::unix(b)
+    }
+    #[cfg(not(unix))]
+    {
+        a.is_file()
+            && b.is_file()
+            && a.len() == b.len()
+            && a.modified()
+                .is_ok_and(|time| b.modified().is_ok_and(|other| other == time))
+            && a.created()
+                .is_ok_and(|time| b.created().is_ok_and(|other| other == time))
     }
 }
 

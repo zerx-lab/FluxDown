@@ -5,13 +5,18 @@
 //! 行为），或插件以 `ffmpegArgs` 全权指定编解码参数。单轨最终总能退回「原样定稿」，扩展名
 //! 跟随嗅探到的真实容器，绝不把 WebM / TS 内容标成 `.mp4`。
 
+use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
 use crate::downloader::{DownloadError, DownloadParams, TEMP_EXT};
+use crate::file_hash::PersistentFileVersion;
 use crate::logger::{log_info, log_warn};
 
 /// daemon 配置键（值域见 `fluxdown_protocol::MEDIA_OUTPUT_CONTAINERS`）。
@@ -404,7 +409,7 @@ pub(crate) struct MuxInputs<'a> {
     pub task_id: &'a str,
     pub video: &'a Path,
     pub audio: Option<&'a Path>,
-    /// 产物临时文件与自定义参数的工作目录（= 保存目录 / 牢笼根）。
+    /// 保存目录：仅引擎内置封装步骤在此处工作。
     pub work_dir: &'a Path,
     /// 产物临时文件名的主干。
     pub stem: &'a str,
@@ -412,6 +417,7 @@ pub(crate) struct MuxInputs<'a> {
     /// 产物预估大小（ENOSPC 预检）。
     pub expected_bytes: u64,
     pub cancel: &'a CancellationToken,
+    pub workspace: Option<&'a Arc<RemuxWorkspace>>,
 }
 
 /// 产出结果。
@@ -446,22 +452,26 @@ pub(crate) async fn produce(
                 let Some(ffmpeg) = inputs.ffmpeg else {
                     continue;
                 };
-                let tmp = temp_output(inputs, &spec.ext);
-                ffmpeg_mux(
-                    ffmpeg,
-                    inputs.video,
-                    inputs.audio,
-                    &tmp,
-                    spec,
-                    inputs.expected_bytes,
-                    inputs.work_dir,
-                    inputs.cancel,
-                )
-                .await
-                .map(|()| Produced::File {
-                    path: tmp,
-                    ext: spec.ext.clone(),
-                })
+                if matches!(spec.args, MuxArgs::Custom(_)) {
+                    produce_custom(inputs, ffmpeg, spec).await
+                } else {
+                    let tmp = temp_output(inputs, &spec.ext);
+                    ffmpeg_mux(
+                        ffmpeg,
+                        inputs.video,
+                        inputs.audio,
+                        &tmp,
+                        spec,
+                        inputs.expected_bytes,
+                        inputs.work_dir,
+                        inputs.cancel,
+                    )
+                    .await
+                    .map(|()| Produced::File {
+                        path: tmp,
+                        ext: spec.ext.clone(),
+                    })
+                }
             }
             Step::StreamingMp4 => streaming_mp4(inputs).await.map(|path| Produced::File {
                 path,
@@ -501,6 +511,45 @@ pub(crate) async fn produce(
             .next()
             .unwrap_or_else(|| "没有可用的输出方式（需要 ffmpeg）".to_string()),
     ))
+}
+
+async fn produce_custom(
+    inputs: &MuxInputs<'_>,
+    ffmpeg: &Path,
+    spec: &MuxSpec,
+) -> Result<Produced, DownloadError> {
+    let workspace = inputs
+        .workspace
+        .ok_or_else(|| DownloadError::Other("custom mux requires a remux workspace".into()))?;
+    tokio::select! {
+        () = inputs.cancel.cancelled() => return Err(DownloadError::Cancelled),
+        result = workspace.prepare_from(inputs.video) => result?,
+    }
+    let relative = format!(
+        "{}/{}.mux.{}",
+        RemuxWorkspace::OUTPUT_DIR,
+        uuid::Uuid::new_v4(),
+        spec.ext
+    );
+    let output = workspace.root().join(&relative);
+    ffmpeg_mux(
+        ffmpeg,
+        Path::new(workspace.video()),
+        inputs.audio.and(workspace.audio().map(Path::new)),
+        &output,
+        spec,
+        inputs.expected_bytes,
+        workspace.root(),
+        inputs.cancel,
+    )
+    .await?;
+    let path = resolve_product(workspace, &relative)
+        .await
+        .map_err(DownloadError::Other)?;
+    Ok(Produced::File {
+        path,
+        ext: spec.ext.clone(),
+    })
 }
 
 /// 记录输出格式回退的 warning 活动。
@@ -619,7 +668,7 @@ fn copy_map_args(ext: &str, has_audio: bool) -> &'static [&'static str] {
 /// 清理 `output`。`expected_bytes` 为产物预估大小：封装期间输入与产物并存，空间不足时提前
 /// 返回错误，由调用方走降级路径。
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn ffmpeg_mux(
+async fn ffmpeg_mux(
     ffmpeg: &Path,
     video: &Path,
     audio: Option<&Path>,
@@ -743,6 +792,7 @@ async fn run_ffmpeg(
     let mut cmd = tokio::process::Command::new(ffmpeg);
     crate::proc::no_console_window(&mut cmd);
     cmd.current_dir(work_dir)
+        .env_remove("FFREPORT")
         .arg("-nostdin")
         .arg("-y")
         .arg("-i")
@@ -758,19 +808,44 @@ async fn run_ffmpeg(
         .kill_on_drop(true);
 
     let started = std::time::Instant::now();
-    let result = tokio::select! {
-        _ = cancel.cancelled() => {
-            remove_temp(output).await;
-            Err(DownloadError::Cancelled)
-        }
-        res = cmd.output() => match res {
-            Ok(o) => Ok(o),
-            Err(e) => {
-                remove_temp(output).await;
-                Err(DownloadError::Other(format!("failed to run ffmpeg: {e}")))
+    let result = async {
+        use tokio::io::AsyncReadExt;
+
+        let process_error = |error| DownloadError::Other(format!("failed to run ffmpeg: {error}"));
+        let mut child = cmd.spawn().map_err(process_error)?;
+        let mut pipe = child.stderr.take();
+        let mut stderr = Vec::new();
+        let status = tokio::select! {
+            () = cancel.cancelled() => {
+                // Don't release the workspace until the process has stopped writing.
+                child.kill().await.map_err(process_error)?;
+                return Err(DownloadError::Cancelled);
             }
-        }
-    };
+            result = async {
+                tokio::try_join!(child.wait(), async {
+                    if let Some(pipe) = &mut pipe {
+                        pipe.read_to_end(&mut stderr).await?;
+                    }
+                    Ok(())
+                })
+            } => match result {
+                Ok((status, ())) => status,
+                Err(error) => {
+                    let _ = child.kill().await;
+                    return Err(process_error(error));
+                }
+            }
+        };
+        Ok(std::process::Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        })
+    }
+    .await;
+    if result.is_err() {
+        remove_temp(output).await;
+    }
     tracing::info!(
         separate_audio = audio.is_some(),
         outcome = match &result {
@@ -797,6 +872,239 @@ pub(crate) async fn sibling_avoid(p: &DownloadParams) -> std::collections::HashS
 // 插件 `remux` 阶段
 // ---------------------------------------------------------------------------
 
+type WorkspaceLock = tokio::sync::Mutex<()>;
+static WORKSPACE_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<WorkspaceLock>>>> =
+    LazyLock::new(Mutex::default);
+
+fn workspace_lock(scratch: &Path) -> Arc<WorkspaceLock> {
+    let mut locks = WORKSPACE_LOCKS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(lock) = locks.get(scratch).and_then(Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    let lock = Arc::new(WorkspaceLock::default());
+    locks.insert(scratch.to_owned(), Arc::downgrade(&lock));
+    lock
+}
+
+const SCRATCH_OWNER: &str = ".owner";
+
+pub(crate) fn scratch_receipt_key(task_id: &str) -> String {
+    format!("remux_workspace_{task_id}")
+}
+
+fn scratch_path(save_dir: &Path, nonce: uuid::Uuid) -> PathBuf {
+    save_dir.join(format!(".fdremux-{nonce}"))
+}
+
+#[derive(Deserialize, Serialize)]
+struct ScratchReceipt {
+    save_dir: PathBuf,
+    nonce: String,
+    owner: PersistentFileVersion,
+}
+
+fn create_scratch(path: &Path) -> io::Result<std::fs::File> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    let marker = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path.join(SCRATCH_OWNER))?;
+    fs2::FileExt::try_lock_exclusive(&marker)?;
+    Ok(marker)
+}
+
+fn open_scratch_marker(path: &Path) -> io::Result<std::fs::File> {
+    if !std::fs::symlink_metadata(path)?.is_dir() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let marker = path.join(SCRATCH_OWNER);
+    if !std::fs::symlink_metadata(&marker)?.is_file() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    std::fs::OpenOptions::new().read(true).write(true).open(marker)
+}
+
+fn remove_owned_scratch(path: &Path, owner: &std::fs::File) -> io::Result<()> {
+    let marker = open_scratch_marker(path)?;
+    if crate::file_hash::same_file(&marker, owner)? {
+        std::fs::remove_dir_all(path)?;
+    }
+    Ok(())
+}
+
+fn reclaim_scratch(path: &Path, expected: &PersistentFileVersion) -> io::Result<()> {
+    let marker = match open_scratch_marker(path) {
+        Ok(marker) => marker,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if &PersistentFileVersion::of(&marker)? != expected {
+        return Ok(());
+    }
+    // A second process may still be using the same workspace.
+    fs2::FileExt::try_lock_exclusive(&marker)?;
+    remove_owned_scratch(path, &marker)
+}
+
+/// Private tool working directory. Tracks are copied lazily and never linked
+/// into it. A same-task retry waits for any detached tool or copy to finish.
+#[derive(Debug)]
+pub struct RemuxWorkspace {
+    root: PathBuf,
+    scratch: PathBuf,
+    owner: std::fs::File,
+    video: RemuxTrack,
+    audio: Option<RemuxTrack>,
+    prepared: Mutex<bool>,
+    _lease: tokio::sync::OwnedMutexGuard<()>,
+}
+
+#[derive(Debug)]
+struct RemuxTrack {
+    source: PathBuf,
+    relative: String,
+}
+
+impl RemuxWorkspace {
+    pub(crate) const OUTPUT_DIR: &'static str = "output";
+
+    pub(crate) async fn new(
+        db: &Db,
+        task_id: &str,
+        save_dir: &Path,
+        video: &Path,
+        audio: Option<&Path>,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<Self>, DownloadError> {
+        let track = |role, path: &Path| {
+            Ok::<_, io::Error>(RemuxTrack {
+                relative: format!("inputs/{role}/{}", crate::output::file_name(path)?),
+                source: path.to_owned(),
+            })
+        };
+        let video = track("video", video)?;
+        let audio = audio.map(|path| track("audio", path)).transpose()?;
+        let save_dir = tokio::fs::canonicalize(save_dir).await?;
+        let lock_key = save_dir.join(format!(".fdremux-{}", hex::encode(Sha256::digest(task_id))));
+        let lease = tokio::select! {
+            () = cancel.cancelled() => return Err(DownloadError::Cancelled),
+            lease = workspace_lock(&lock_key).lock_owned() => lease,
+        };
+        // Only a receipt in our task database can identify abandoned scratch.
+        let receipt = scratch_receipt_key(task_id);
+        let previous = db
+            .get_config(&receipt)
+            .await?
+            .and_then(|value| serde_json::from_str::<ScratchReceipt>(&value).ok())
+            .filter(|receipt| receipt.save_dir == save_dir);
+        let nonce = uuid::Uuid::new_v4();
+        let scratch = scratch_path(&save_dir, nonce);
+        let (workspace, new_receipt) = tokio::task::spawn_blocking(move || {
+            if let Some(previous) = previous
+                && let Ok(previous_nonce) = uuid::Uuid::parse_str(&previous.nonce)
+            {
+                reclaim_scratch(&scratch_path(&save_dir, previous_nonce), &previous.owner)?;
+            }
+            let owner = create_scratch(&scratch)?;
+            let workspace = Arc::new(Self {
+                root: scratch.join("work"),
+                scratch,
+                owner,
+                video,
+                audio,
+                prepared: Mutex::new(false),
+                _lease: lease,
+            });
+            std::fs::create_dir(&workspace.root)?;
+            std::fs::create_dir(workspace.root.join(Self::OUTPUT_DIR))?;
+            let new_receipt = serde_json::to_string(&ScratchReceipt {
+                save_dir,
+                nonce: nonce.to_string(),
+                owner: PersistentFileVersion::of(&workspace.owner)?,
+            })
+            .map_err(io::Error::other)?;
+            Ok::<_, io::Error>((workspace, new_receipt))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        db.set_config(&receipt, &new_receipt).await?;
+        Ok(workspace)
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn video(&self) -> &str {
+        &self.video.relative
+    }
+
+    pub(crate) fn audio(&self) -> Option<&str> {
+        self.audio.as_ref().map(|track| track.relative.as_str())
+    }
+
+    #[cfg(feature = "plugins")]
+    pub(crate) async fn prepare(self: &Arc<Self>) -> std::io::Result<()> {
+        self.prepare_from(&self.video.source).await
+    }
+
+    async fn prepare_from(self: &Arc<Self>, video: &Path) -> std::io::Result<()> {
+        if self.prepared.try_lock().is_ok_and(|prepared| *prepared) {
+            return Ok(());
+        }
+        let workspace = Arc::clone(self);
+        // HLS may have published the raw video under its final name before
+        // making a single-track attempt.
+        let video = (video != self.video.source).then(|| video.to_owned());
+        tokio::task::spawn_blocking(move || {
+            let mut prepared = workspace
+                .prepared
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if !*prepared {
+                let stage = |track: &RemuxTrack, source: &Path| -> std::io::Result<()> {
+                    let destination = workspace.root.join(&track.relative);
+                    if let Some(parent) = destination.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::copy(source, destination)?;
+                    Ok(())
+                };
+                stage(
+                    &workspace.video,
+                    video.as_deref().unwrap_or(&workspace.video.source),
+                )?;
+                if let Some(audio) = &workspace.audio {
+                    stage(audio, &audio.source)?;
+                }
+                *prepared = true;
+            }
+            Ok(())
+        })
+        .await?
+    }
+}
+
+impl Drop for RemuxWorkspace {
+    fn drop(&mut self) {
+        if let Err(error) = remove_owned_scratch(&self.scratch, &self.owner)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            crate::logger::report_warning("media-output", "remove_remux_scratch", &error);
+        }
+    }
+}
+
 /// [`plugin_stage`] 的输入（绝对路径）。
 pub(crate) struct StageInput<'a> {
     pub protocol: crate::intercept::ProtocolKind,
@@ -812,8 +1120,11 @@ pub(crate) struct StageInput<'a> {
 /// 插件 `remux` 阶段的结果。
 pub(crate) enum StageOutcome {
     /// 引擎按方案封装。
-    Plan(OutputPlan),
-    /// 插件自产成品（已校验，位于保存目录内）；调用方经 [`adopt_product`] 定稿。
+    Plan {
+        plan: OutputPlan,
+        workspace: Option<Arc<RemuxWorkspace>>,
+    },
+    /// 插件自产成品（已校验，位于独立工作区内）；调用方经 [`adopt_product`] 定稿。
     Product(Product),
 }
 
@@ -821,12 +1132,11 @@ pub(crate) enum StageOutcome {
 pub(crate) struct Product {
     pub path: PathBuf,
     pub file_name: String,
-    scratch: PathBuf,
+    _workspace: Arc<RemuxWorkspace>,
 }
 
 /// 调用声明了 `remux` 的插件（无则直接返回全局方案）。`cancel` 取消（暂停 / 删除）返回
-/// `Cancelled`，输入原样保留供续传；插件中止返回其错误。临时目录在返回 `Plan` / 错误前
-/// 删除，`Product` 时由 [`adopt_product`] 删除。
+/// `Cancelled`，输入原样保留供续传；插件中止返回其错误。
 pub(crate) async fn plugin_stage(
     p: &DownloadParams,
     input: StageInput<'_>,
@@ -836,16 +1146,13 @@ pub(crate) async fn plugin_stage(
     use crate::intercept::{ActivityNotes, InterceptStage, ctx, drive, wants};
 
     if !wants(p.interceptor.as_ref(), InterceptStage::Remux) {
-        return Ok(StageOutcome::Plan(global.clone()));
+        return Ok(StageOutcome::Plan {
+            plan: global.clone(),
+            workspace: None,
+        });
     }
-    let scratch_name = scratch_dir_name(&p.task_id);
-    let scratch = input.save_dir.join(&scratch_name);
-    if let Err(error) = tokio::fs::create_dir_all(&scratch).await {
-        return Err(DownloadError::Other(format!(
-            "failed to create remux scratch directory {}: {error}",
-            scratch.display()
-        )));
-    }
+    let workspace =
+        RemuxWorkspace::new(&p.db, &p.task_id, input.save_dir, input.video, input.audio, cancel).await?;
     let notes = ActivityNotes::of(p);
     let task = ctx::task_ctx(p, input.protocol);
     let decision = drive::run_remux(
@@ -854,14 +1161,11 @@ pub(crate) async fn plugin_stage(
         cancel,
         drive::RemuxInput {
             task: &task,
-            save_dir: input.save_dir,
-            video: input.video,
-            audio: input.audio,
             source: input.source,
             file_name: input.file_name,
             total_bytes: input.total_bytes,
             ffmpeg_available: input.ffmpeg_available,
-            scratch_dir: &scratch_name,
+            workspace: &workspace,
             plan: global.clone(),
         },
     )
@@ -871,72 +1175,56 @@ pub(crate) async fn plugin_stage(
             Ok(StageOutcome::Product(Product {
                 path,
                 file_name,
-                scratch,
+                _workspace: workspace,
             }))
         }
-        Ok(drive::RemuxDecision::Plan(plan)) => {
-            remove_scratch(&scratch).await;
-            Ok(StageOutcome::Plan(plan))
-        }
-        Ok(drive::RemuxDecision::Cancelled) => {
-            remove_scratch(&scratch).await;
-            Err(DownloadError::Cancelled)
-        }
-        Err(abort) => {
-            remove_scratch(&scratch).await;
-            Err(abort.into())
-        }
+        Ok(drive::RemuxDecision::Plan(plan)) => Ok(StageOutcome::Plan {
+            workspace: plan.ffmpeg_args.is_some().then_some(workspace),
+            plan,
+        }),
+        Ok(drive::RemuxDecision::Cancelled) => Err(DownloadError::Cancelled),
+        Err(abort) => Err(abort.into()),
     }
 }
 
-/// 本任务 `remux` 阶段的临时目录名（保存目录下的隐藏目录）。
-fn scratch_dir_name(task_id: &str) -> String {
-    let id: String = task_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .take(64)
-        .collect();
-    format!(".fdremux-{id}")
-}
-
-async fn remove_scratch(scratch: &Path) {
-    if let Err(error) = tokio::fs::remove_dir_all(scratch).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        crate::logger::report_warning("media-output", "remove_remux_scratch", &error);
-    }
-}
-
-/// 校验插件返回的成品路径：相对保存目录的安全路径，解析后（含符号链接）仍在保存目录内，
-/// 是普通文件且不是任何输入本身。返回规范化后的绝对路径。
+/// Accept a regular file in `scratchDir` or directly at the workspace root.
+/// Staged inputs and files outside the workspace are never products.
 pub(crate) async fn resolve_product(
-    save_dir: &Path,
+    workspace: &RemuxWorkspace,
     rel: &str,
-    inputs: &[&Path],
 ) -> Result<PathBuf, String> {
     if !safe_relative_path(rel) {
         return Err(format!("output '{rel}' 不是安全的相对路径"));
     }
-    let joined = save_dir.join(rel);
+    let normalized;
+    let rel_path = if rel.contains('\\') {
+        normalized = rel.replace('\\', "/");
+        Path::new(&normalized)
+    } else {
+        Path::new(rel)
+    };
+    let root_level = rel_path.components().count() == 1;
+    let output_local = rel_path.starts_with(RemuxWorkspace::OUTPUT_DIR);
+    if !root_level && !output_local {
+        return Err(format!("output '{rel}' 位于输出目录之外"));
+    }
+    let joined = workspace.root().join(rel_path);
     let meta = tokio::fs::symlink_metadata(&joined)
         .await
         .map_err(|_| format!("output '{rel}' 不存在"))?;
     if !meta.is_file() {
         return Err(format!("output '{rel}' 不是普通文件"));
     }
-    let root = tokio::fs::canonicalize(save_dir)
+    let root = tokio::fs::canonicalize(workspace.root())
         .await
-        .map_err(|e| format!("保存目录无法解析: {e}"))?;
+        .map_err(|e| format!("工作区无法解析: {e}"))?;
     let resolved = tokio::fs::canonicalize(&joined)
         .await
         .map_err(|e| format!("output '{rel}' 无法解析: {e}"))?;
-    if !resolved.starts_with(&root) || resolved == root {
-        return Err(format!("output '{rel}' 位于保存目录之外"));
-    }
-    for input in inputs {
-        if tokio::fs::canonicalize(input).await.ok().as_deref() == Some(resolved.as_path()) {
-            return Err(format!("output '{rel}' 不能是输入文件本身"));
-        }
+    let within_output = output_local && resolved.starts_with(root.join(RemuxWorkspace::OUTPUT_DIR));
+    let at_root = root_level && resolved.parent() == Some(root.as_path());
+    if !within_output && !at_root {
+        return Err(format!("output '{rel}' 位于输出目录之外"));
     }
     Ok(resolved)
 }
@@ -949,8 +1237,7 @@ fn safe_relative_path(rel: &str) -> bool {
     if rel.starts_with(['/', '\\']) {
         return false;
     }
-    let bytes = rel.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+    if rel.contains(':') {
         return false;
     }
     rel.split(['/', '\\'])
@@ -969,57 +1256,81 @@ pub(crate) fn product_file_name(file_name: &str, output: &Path) -> String {
     }
 }
 
-/// 把插件成品定稿为最终文件：`replaceable`（DASH 已定稿的视频轨）与目标同名时直接替换它，
-/// 否则按不覆盖语义占名（冲突编号改名）。写回 DB 文件名与大小、删除临时目录，返回
-/// `(最终路径, 大小)`；输入文件由调用方随后删除。
+/// Call under the publication lock. Invalidate before replacing the raw path:
+/// even a crash after rename must not let a same-length product resume as raw.
+pub(crate) async fn replace_dash_raw_track(
+    db: &Db,
+    checkpoint: &str,
+    src: &Path,
+    raw: &Path,
+) -> Result<(), DownloadError> {
+    let previous = db.get_config(checkpoint).await?;
+    db.delete_config(checkpoint).await?;
+    if let Err(error) = tokio::fs::rename(src, raw).await {
+        if let Some(previous) = previous {
+            db.set_config(checkpoint, &previous).await?;
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// 把插件成品定稿为最终文件。目标等于原始 DASH 视频轨时直接替换它；否则按不覆盖语义占名。
+/// 写回 DB 文件名与大小、删除临时目录，返回受保护的最终路径和大小；输入由调用方随后删除。
 pub(crate) async fn adopt_product(
     p: &DownloadParams,
     save_dir: &Path,
     product: Product,
-    replaceable: Option<&Path>,
+    raw_track: Option<&Path>,
     avoid: &std::collections::HashSet<String>,
-) -> Result<(PathBuf, i64), DownloadError> {
+) -> Result<(std::sync::Arc<Path>, i64), DownloadError> {
     let target = save_dir.join(&product.file_name);
-    let claimed = if replaceable == Some(target.as_path()) {
-        tokio::fs::rename(&product.path, &target)
-            .await
-            .map(|()| product.file_name.clone())
-            .map_err(DownloadError::Io)
+    let publication = crate::download_manager::content_reuse::ReusePublication::lock(&p.db).await;
+    if publication.is_protected(&product.path).await {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "remux product is used by another download",
+        )
+        .into());
+    }
+    if let Some(raw) = raw_track {
+        publication.ensure_not_moving(raw).await?;
+    }
+    let size = i64::try_from(tokio::fs::metadata(&product.path).await?.len()).unwrap_or(i64::MAX);
+    let checkpoint = raw_track.map(|_| format!("hls_resume_{}", p.task_id));
+    let name = if let Some(raw) = raw_track.filter(|raw| *raw == target.as_path()) {
+        if crate::download_manager::content_reuse::is_linked_path(&p.db, raw, &[]).await {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "raw DASH track is shared").into());
+        }
+        if let Some(key) = checkpoint.as_deref() {
+            replace_dash_raw_track(&p.db, key, &product.path, raw).await?;
+        }
+        product.file_name
     } else {
-        crate::downloader::claim_final_name(
+        crate::downloader::claim_output_name_locked(
+            &publication,
             &product.path,
             save_dir,
             &product.file_name,
             &p.overwrite,
             avoid,
+            false,
         )
-        .await
+        .await?
     };
-    let result = match claimed {
-        Ok(name) => {
-            let path = save_dir.join(&name);
-            let size = match tokio::fs::metadata(&path).await {
-                Ok(meta) => i64::try_from(meta.len()).unwrap_or(i64::MAX),
-                Err(error) => {
-                    remove_scratch(&product.scratch).await;
-                    return Err(error.into());
-                }
-            };
-            match p.db.update_task_file_info(&p.task_id, &name, size).await {
-                Ok(()) => Ok((path, size)),
-                Err(error) => {
-                    // 任务记录仍指向旧名，删除任务时不会清理这份成品：立即移除。
-                    if replaceable != Some(path.as_path()) {
-                        remove_temp(&path).await;
-                    }
-                    Err(error.into())
-                }
-            }
+    let path = save_dir.join(&name);
+    let recorded = match checkpoint.as_deref() {
+        Some(checkpoint) => p.db.record_dash_final_output(&p.task_id, &name, size, checkpoint).await,
+        None => p.db.update_task_file_info(&p.task_id, &name, size).await,
+    };
+    if let Err(error) = recorded {
+        // An alternate name still has no owner if publication was rejected.
+        if raw_track != Some(path.as_path()) {
+            remove_temp(&path).await;
         }
-        Err(error) => Err(error),
-    };
-    remove_scratch(&product.scratch).await;
-    result
+        return Err(error.into());
+    }
+    Ok((publication.protect_intermediate(path), size))
 }
 
 #[cfg(test)]
@@ -1275,28 +1586,186 @@ mod tests {
             "movie.mkv"
         );
         assert_eq!(product_file_name("movie.mp4", Path::new("out")), "movie");
-        assert_eq!(scratch_dir_name("ab-12/..\\x"), ".fdremux-ab-12x");
     }
 
     #[tokio::test]
-    async fn product_must_stay_inside_save_dir() {
-        let root = std::env::temp_dir().join(format!("fd-media-output-{}", std::process::id()));
-        let save = root.join("save");
-        std::fs::create_dir_all(&save).unwrap();
-        std::fs::write(save.join("video.ts"), b"v").unwrap();
-        std::fs::write(save.join("out.mkv"), b"o").unwrap();
-        std::fs::write(root.join("outside.mkv"), b"x").unwrap();
-        let video = save.join("video.ts");
+    async fn remux_product_excludes_staged_and_external_files() {
+        let save = std::env::temp_dir().join(format!("fd-media-output-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&save).unwrap();
+        let video = save.join("input.ts");
+        std::fs::write(&video, b"v").unwrap();
+        let cancel = CancellationToken::new();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let workspace = RemuxWorkspace::new(&db, "product", &save, &video, None, &cancel)
+            .await
+            .unwrap();
+        workspace.prepare_from(&video).await.unwrap();
+        let output = workspace.root().join(RemuxWorkspace::OUTPUT_DIR);
+        std::fs::write(workspace.root().join("legacy.mkv"), b"legacy").unwrap();
+        std::fs::write(output.join("out.mkv"), b"o").unwrap();
+        std::fs::write(save.join("outside.mkv"), b"x").unwrap();
 
-        assert!(resolve_product(&save, "out.mkv", &[&video]).await.is_ok());
-        assert!(resolve_product(&save, "video.ts", &[&video]).await.is_err());
-        assert!(resolve_product(&save, "../outside.mkv", &[]).await.is_err());
-        assert!(resolve_product(&save, "missing.mkv", &[]).await.is_err());
+        assert!(resolve_product(&workspace, "legacy.mkv").await.is_ok());
+        assert!(resolve_product(&workspace, "output/out.mkv").await.is_ok());
+        assert!(
+            resolve_product(&workspace, workspace.video())
+                .await
+                .is_err()
+        );
+        assert!(resolve_product(&workspace, "../outside.mkv").await.is_err());
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(root.join("outside.mkv"), save.join("link.mkv")).unwrap();
-            assert!(resolve_product(&save, "link.mkv", &[]).await.is_err());
+            use std::os::unix::fs::symlink;
+            symlink(save.join("outside.mkv"), workspace.root().join("link.mkv")).unwrap();
+            symlink(workspace.root().join("inputs"), output.join("alias")).unwrap();
+            assert!(resolve_product(&workspace, "link.mkv").await.is_err());
+            assert!(
+                resolve_product(&workspace, "output/alias/video/input.ts")
+                    .await
+                    .is_err()
+            );
         }
-        std::fs::remove_dir_all(&root).unwrap();
+        drop(workspace);
+        std::fs::remove_dir_all(save).unwrap();
+    }
+
+    #[tokio::test]
+    async fn remux_retry_reclaims_only_its_abandoned_workspace() {
+        let save = std::env::temp_dir().join(format!("fd-remux-retry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&save).unwrap();
+        let video = save.join("input.ts");
+        std::fs::write(&video, b"current").unwrap();
+        let cancel = CancellationToken::new();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let nonce = uuid::Uuid::new_v4();
+        let save = std::fs::canonicalize(save).unwrap();
+        let abandoned = scratch_path(&save, nonce);
+        let marker = create_scratch(&abandoned).unwrap();
+        std::fs::write(abandoned.join("partial"), b"partial copy").unwrap();
+        db.set_config(
+            &scratch_receipt_key("retry"),
+            &serde_json::to_string(&ScratchReceipt {
+                save_dir: save.clone(),
+                nonce: nonce.to_string(),
+                owner: PersistentFileVersion::of(&marker).unwrap(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        drop(marker);
+        let unrelated = save.join(format!(".fdremux-{}", hex::encode(Sha256::digest("retry"))));
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::write(unrelated.join("sentinel"), b"unrelated directory").unwrap();
+        let replaced_nonce = uuid::Uuid::new_v4();
+        let replaced = scratch_path(&save, replaced_nonce);
+        let original = create_scratch(&replaced).unwrap();
+        db.set_config(
+            &scratch_receipt_key("other task"),
+            &serde_json::to_string(&ScratchReceipt {
+                save_dir: save.clone(),
+                nonce: replaced_nonce.to_string(),
+                owner: PersistentFileVersion::of(&original).unwrap(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        drop(original);
+        std::fs::rename(&replaced, save.join("moved-scratch")).unwrap();
+        std::fs::create_dir(&replaced).unwrap();
+        std::fs::write(replaced.join(SCRATCH_OWNER), []).unwrap();
+        std::fs::write(replaced.join("sentinel"), b"replacement").unwrap();
+        let other = RemuxWorkspace::new(&db, "other task", &save, &video, None, &cancel)
+            .await
+            .unwrap();
+        other.prepare_from(&video).await.unwrap();
+
+        let retry = RemuxWorkspace::new(&db, "retry", &save, &video, None, &cancel)
+            .await
+            .unwrap();
+        retry.prepare_from(&video).await.unwrap();
+        assert!(!abandoned.exists());
+        assert_eq!(
+            std::fs::read(unrelated.join("sentinel")).unwrap(),
+            b"unrelated directory"
+        );
+        assert_eq!(
+            std::fs::read(replaced.join("sentinel")).unwrap(),
+            b"replacement"
+        );
+        assert_eq!(
+            std::fs::read(retry.root().join(retry.video())).unwrap(),
+            b"current"
+        );
+        assert_eq!(
+            std::fs::read(other.root().join(other.video())).unwrap(),
+            b"current"
+        );
+        let retry_scratch = retry.scratch.clone();
+        drop(retry);
+        assert!(!retry_scratch.exists());
+        drop(other);
+        std::fs::remove_dir_all(save).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn declarative_remux_keeps_secondary_outputs_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let save = std::env::temp_dir().join(format!("fd-remux-plan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&save).unwrap();
+        let ffmpeg = save.join("ffmpeg");
+        std::fs::write(
+            &ffmpeg,
+            "#!/bin/sh\nfor output do :; done\ncat \"$4\" > \"$output\" && printf scratch > shared.bin\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let temp = save.join("movie.ts.part");
+        let published = save.join("movie.ts");
+        let shared = save.join("shared.bin");
+        std::fs::write(&temp, b"video").unwrap();
+        std::fs::write(&shared, b"shared download").unwrap();
+        let cancel = CancellationToken::new();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let workspace = RemuxWorkspace::new(&db, "custom", &save, &temp, None, &cancel)
+            .await
+            .unwrap();
+        // HLS moves the source before a single-track conversion.
+        std::fs::rename(temp, &published).unwrap();
+        let global = plan("mp4");
+        let custom = global
+            .with_override(None, None, Some(&["-c".into(), "copy".into()]), true)
+            .unwrap()
+            .unwrap();
+        let (result, _) = produce(
+            &MuxInputs {
+                task_id: "custom",
+                video: &published,
+                audio: None,
+                work_dir: &save,
+                stem: "movie",
+                ffmpeg: Some(&ffmpeg),
+                expected_bytes: 5,
+                cancel: &cancel,
+                workspace: Some(&workspace),
+            },
+            &plan_steps(&custom, &global, SourceFormat::Mp4, false, true),
+        )
+        .await
+        .unwrap();
+        let Produced::File { path, .. } = result else {
+            panic!("custom mux did not produce a file");
+        };
+        assert_eq!(std::fs::read(path).unwrap(), b"video");
+        assert_eq!(
+            std::fs::read(workspace.root().join("shared.bin")).unwrap(),
+            b"scratch"
+        );
+        assert_eq!(std::fs::read(shared).unwrap(), b"shared download");
+        drop(workspace);
+        std::fs::remove_dir_all(save).unwrap();
     }
 }

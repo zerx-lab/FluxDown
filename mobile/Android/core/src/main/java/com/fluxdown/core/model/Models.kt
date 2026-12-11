@@ -75,6 +75,10 @@ data class Task(
     val seedUploadLimitBps: Long = 0,
     /** 超级做种：完成（做种）后才实际生效。缺省 / 旧快照为 false。 */
     val btSuperSeeding: Boolean = false,
+    /** Actual output directory confirmed by the engine; never inferred from protocol or filename. */
+    val isDirectory: Boolean = false,
+    /** 自动按内容去重复用现有文件；任务仍为已完成。 */
+    val duplicateDownload: Boolean = false,
 ) {
     /** 复制链接：读 originUrl，空则回退 url（torrent 任务的 url 是哨兵）。 */
     val shareUrl: String get() = originUrl.ifEmpty { url }

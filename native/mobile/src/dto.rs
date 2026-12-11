@@ -35,6 +35,7 @@ pub struct TaskDto {
     pub group_id: String,
     pub rss_source_id: String,
     pub file_missing: bool,
+    pub is_directory: bool,
     pub auto_route: String,
     pub source_cdn: i64,
     pub source_proxy: i64,
@@ -53,6 +54,8 @@ pub struct TaskDto {
     pub seed_upload_limit_bps: i64,
     /// 超级做种（`daemon.task.setSuperSeeding`）。
     pub bt_super_seeding: bool,
+    /// 自动按内容去重复用现有文件；任务仍为已完成。
+    pub duplicate_download: bool,
     /// 浏览器捕获的非 GET HTTP 方法（如 `"POST"`；普通 GET 为空）。
     pub request_method: String,
 }
@@ -75,6 +78,7 @@ impl From<&proto::TaskDto> for TaskDto {
             group_id: task.group_id.clone(),
             rss_source_id: task.rss_source_id.clone(),
             file_missing: task.file_missing,
+            is_directory: task.is_directory,
             auto_route: task.auto_route.clone(),
             source_cdn: task.source_bytes.cdn_bytes,
             source_proxy: task.source_bytes.proxy_bytes,
@@ -88,6 +92,7 @@ impl From<&proto::TaskDto> for TaskDto {
             bt_download_limit_bps: task.bt_download_limit_bps,
             seed_upload_limit_bps: task.seed_upload_limit_bps,
             bt_super_seeding: task.bt_super_seeding,
+            duplicate_download: task.duplicate_download,
             request_method: task.request_method.clone(),
         }
     }
@@ -1037,6 +1042,28 @@ mod tests {
             (dto.source_cdn, dto.source_proxy, dto.source_nic),
             (1, 2, 3)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn task_dto_keeps_duplicate_download_completed() -> Result<(), serde_json::Error> {
+        let duplicate = task_json(json!({ "status": 3, "duplicateDownload": true }))?;
+        let dto = TaskDto::from(&duplicate);
+        assert_eq!(dto.status, 3);
+        assert!(dto.duplicate_download);
+
+        let older_host = task_json(json!({ "status": 3 }))?;
+        assert!(!TaskDto::from(&older_host).duplicate_download);
+        Ok(())
+    }
+
+    #[test]
+    fn task_dto_keeps_browser_request_method() -> Result<(), serde_json::Error> {
+        let captured = task_json(json!({ "requestMethod": "POST" }))?;
+        assert_eq!(TaskDto::from(&captured).request_method, "POST");
+
+        let ordinary = task_json(json!({}))?;
+        assert!(TaskDto::from(&ordinary).request_method.is_empty());
         Ok(())
     }
 

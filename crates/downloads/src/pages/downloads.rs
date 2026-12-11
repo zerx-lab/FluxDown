@@ -1444,7 +1444,7 @@ impl DownloadView {
         match self.detail.clone() {
             Some(detail) if detail.read(cx).task_id() == task_id => return,
             Some(detail) => {
-                detail.update(cx, |detail, cx| detail.set_task(task_id, cx));
+                detail.update(cx, |detail, cx| detail.set_task(task_id, window, cx));
             }
             None => {
                 let plugin_tabs = self.plugin_tabs.clone();

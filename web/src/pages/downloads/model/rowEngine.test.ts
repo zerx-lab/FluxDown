@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import { applyDaemonEvents, installTasks } from '../../../lib/rpc/apply'
 import type { DaemonEvent, DaemonSnapshot, QueuePositionDto, RemoteTaskDto, TaskDto, TaskRuntimeDto } from '../../../lib/rpc'
+import { normalizeTask } from '../../../lib/rpc/normalize'
+import { statusLabel } from '../table/text'
 import { CategoryIndex, builtinDefaults } from './categories'
 import { SidebarCounts } from './counts'
 import { FILTER_ALL, LOCAL_DEVICE, STATUS_FILTERS, sameSelection, selectionMatches } from './filters'
@@ -466,6 +468,29 @@ describe('RowEngine 基本语义', () => {
     expect(progressed.contentVersion).toBe(first.contentVersion + 1)
     expect(progressed.rows[1]?.view.downloadedBytes).toBe(500)
     expect(progressed.rows[0]).toBe(first.rows[0])
+  })
+
+  test('duplicate download updates a visible completed row without changing its filter, count or order', () => {
+    const a = normalizeTask(task('a', { status: 3, createdAt: '1' }))
+    const b = normalizeTask(task('b', { status: 3, createdAt: '2' }))
+    const snapshot = { tasks: [a, b], taskRuntime: {}, pendingSelections: [] } as unknown as DaemonSnapshot
+    const filter = { status: 'completed', category: null } as const
+    const input = (tasks: readonly TaskDto[]) => base(tasks, { selection: { kind: 'download', filter }, sortKey: 'status' })
+    const engine = new RowEngine()
+    const first = engine.update(input(snapshot.tasks), clock())
+    const before = engine.viewOf('l:a')!
+    expect(statusLabel((key) => key, before)).toBe('statusCompleted')
+
+    const updated = applyDaemonEvents(snapshot, [{ type: 'taskChanged', data: { ...a, duplicateDownload: true } }])
+    const next = engine.update(input(updated.tasks), clock({ now: 10_100 }))
+    const after = engine.viewOf('l:a')!
+    expect(statusLabel((key) => key, after)).toBe('statusDuplicateDownload')
+    expect(after).not.toBe(before)
+    expect(next.contentVersion).toBe(first.contentVersion + 1)
+    expect(next.rows).toBe(first.rows)
+    expect(keys(next)).toEqual(['l:b', 'l:a'])
+    expect(next.rows[1]?.view).toBe(after)
+    expect(next.counts.filter(filter)).toBe(2)
   })
 
   test('保存目录变化使目录分组投影失效', () => {

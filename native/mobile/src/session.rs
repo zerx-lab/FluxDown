@@ -251,6 +251,7 @@ pub(crate) fn routed_create_params(
         torrent_blob_id: None,
         // 交互式：声明了 client.selections，需要选择时请求会推到本 UI；免打扰由调用方声明。
         unattended,
+        fresh_download: false,
         hint_file_size: None,
         name_hint: None,
         category_route,

@@ -86,6 +86,7 @@ pub(crate) struct DownloadStrings {
     pub(crate) sidebar_queues: SharedString,
     pub(crate) status_all: SharedString,
     pub(crate) status_completed: SharedString,
+    status_duplicate_download: SharedString,
     pub(crate) status_downloading: SharedString,
     pub(crate) status_error: SharedString,
     pub(crate) task_error_post_only_endpoint: SharedString,
@@ -292,6 +293,7 @@ impl DownloadStrings {
             sidebar_queues: shared(translator.text(keys::SIDEBAR_QUEUES)),
             status_all: shared(translator.text(keys::TAB_ALL)),
             status_completed: shared(translator.text(keys::STATUS_COMPLETED)),
+            status_duplicate_download: shared(translator.text("statusDuplicateDownload")),
             status_downloading: shared(translator.text(keys::STATUS_DOWNLOADING)),
             status_error: shared(translator.text(keys::STATUS_ERROR)),
             task_error_post_only_endpoint: shared(translator.text("taskErrorPostOnlyEndpoint")),
@@ -555,6 +557,8 @@ impl DownloadStrings {
             } else {
                 self.status_seeding.clone()
             }
+        } else if task.state == crate::model::TaskState::Completed && task.duplicate_download {
+            self.status_duplicate_download.clone()
         } else {
             self.state_label(task.state)
         }

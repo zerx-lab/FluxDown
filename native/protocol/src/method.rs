@@ -61,9 +61,10 @@ pub const DAEMON_TASK_SET_PIECE_PICKING: &str = "daemon.task.setPiecePicking";
 /// 非已完成 BT 任务返回 `invalidArgument`，任务不存在返回 `notFound`。
 pub const DAEMON_TASK_VERIFY: &str = "daemon.task.verify";
 /// 已完成任务落盘文件的哈希（`DaemonTaskHashParams` → `TaskHashResult`）：读整个文件计算
-/// 摘要并记入任务的 `fileHash`（随任务行发布）。慢方法：耗时与文件大小成正比，同一任务同时
-/// 只跑一个（`conflict`）；未完成 / 文件丢失 / 产物不是单个文件返回 `invalidArgument`，计算
-/// 期间任务被重新下载返回 `taskStateConflict`，任务不存在返回 `notFound`。
+/// 摘要并记入任务的 `fileHash`（随任务行发布）。提供 `expectedHex` 时另返回 `matches`；
+/// 摘要不匹配仍是成功结果。慢方法，同一任务同时只跑一个（`conflict`）；期望摘要非法、
+/// 未完成、文件丢失或产物不是单个文件返回 `invalidArgument`，核对期间任务或文件变化返回
+/// `taskStateConflict`，任务不存在返回 `notFound`。
 pub const DAEMON_TASK_HASH: &str = "daemon.task.hash";
 /// 本机做种（`DaemonSeedLocalParams` → `{taskId}`）：把 daemon 主机上已有的文件 / 文件夹
 /// （可选现成 `.torrent`）登记为已完成并开始做种。无现成种子时需要为数据做哈希，慢方法；

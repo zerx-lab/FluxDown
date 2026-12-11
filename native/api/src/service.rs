@@ -18,7 +18,7 @@ use fluxdown_protocol::daemon::{
     LinkPingInfo, MarketEntryDto, PluginAuthRequest, PluginAuthResponse, PluginDto, QueueDto,
     ResolvePreviewRequest, ResolvePreviewResponse, RssItemActionRequest, RssItemDto, RssSourceDto,
     RssValidateRequest, RssValidateResponse, SiteAuthCredentialDto, SiteAuthEntryDto,
-    SiteAuthSaveRequest, TaskDto,
+    SiteAuthSaveRequest, TaskDto, VerifyTaskHashRequest, VerifyTaskHashResponse,
 };
 
 /// 404 fallback 响应的 message —— 请求命中了未注册的路由（例如管理 API 分组
@@ -137,6 +137,19 @@ pub trait ApiHost: Send + Sync {
         let _ = (task_id, url);
         Err(ApiError::Internal(
             "task url change not supported by this host".to_string(),
+        ))
+    }
+
+    /// 重新读取已完成任务的单个落盘文件，仅保存实际摘要。
+    ///
+    /// 仅当实际完成了比较才返回成功；不匹配返回 `matches: false`，不是操作错误。
+    async fn verify_task_hash(
+        &self,
+        _task_id: &str,
+        _request: VerifyTaskHashRequest,
+    ) -> Result<VerifyTaskHashResponse, ApiError> {
+        Err(ApiError::Internal(
+            "task hash verification not supported by this host".to_string(),
         ))
     }
 

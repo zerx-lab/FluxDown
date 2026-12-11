@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
+use crate::download_manager::content_reuse::ReusePublication;
 use crate::downloader::{
     BUF_WRITER_CAPACITY, DB_SAVE_INTERVAL_SECS, DownloadError, DownloadParams, FileInfo,
     ProgressUpdate, SegmentProgressInfo, TEMP_EXT,
@@ -76,6 +77,18 @@ pub struct FtpUrl {
     pub username: String,
     pub password: String,
     pub path: String,
+}
+
+impl FtpUrl {
+    pub(crate) fn file_name(&self) -> String {
+        self.path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(sanitize_filename)
+            .or_else(|| extract_from_url(&format!("ftp://{}{}", self.host, self.path)))
+            .unwrap_or_else(|| "download".to_string())
+    }
 }
 
 pub fn parse_ftp_url(url: &str) -> Result<FtpUrl, DownloadError> {
@@ -498,14 +511,7 @@ fn resolve_ftp_info_sync(
         String::new()
     };
 
-    let file_name = ftp_url
-        .path
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .map(sanitize_filename)
-        .or_else(|| extract_from_url(&format!("ftp://{}{}", ftp_url.host, ftp_url.path)))
-        .unwrap_or_else(|| "download".to_string());
+    let file_name = ftp_url.file_name();
 
     let supports_range = total_bytes > 0;
 
@@ -533,6 +539,7 @@ fn resolve_ftp_info_sync(
         last_modified,
         // FTP has no Content-Encoding concept.
         content_encoding_compressed: false,
+        sha256: None,
     })
 }
 
@@ -820,20 +827,21 @@ async fn verify_ftp_rest_honoured(
 pub async fn run_ftp_download(params: DownloadParams) {
     let task_id_log = params.task_id.clone();
     let result = match run_ftp_download_inner(&params).await {
-        Ok(total) => {
-            match crate::downloader::finalize_output(&params, crate::intercept::ProtocolKind::Ftp)
-                .await
+        Ok((total, file_name, landed)) => {
+            match crate::downloader::finalize_output(
+                &params,
+                crate::intercept::ProtocolKind::Ftp,
+                Some(landed),
+            )
+            .await
             {
                 Ok(replaced) => {
-                    let (total, renamed) = match replaced {
-                        Some((name, size)) => (size, Some(name)),
-                        None => (total, None),
-                    };
+                    let (file_name, total) = replaced.unwrap_or((file_name, total));
                     params
                         .db
                         .update_task_status(&params.task_id, 3, "")
                         .await
-                        .map(|()| (total, renamed))
+                        .map(|()| (total, file_name))
                         .map_err(DownloadError::Db)
                 }
                 Err(e) => Err(e),
@@ -843,7 +851,7 @@ pub async fn run_ftp_download(params: DownloadParams) {
     };
 
     match result {
-        Ok((total, renamed)) => {
+        Ok((total, file_name)) => {
             log_info!(
                 "[ftp-download] task {} completed, total={} bytes",
                 task_id_log,
@@ -857,7 +865,7 @@ pub async fn run_ftp_download(params: DownloadParams) {
                     total_bytes: total,
                     status: 3,
                     error_message: String::new(),
-                    file_name: renamed.unwrap_or_default(),
+                    file_name,
                     segment_details: None,
                     ..Default::default()
                 })
@@ -966,7 +974,9 @@ async fn compute_ftp_segments(p: &DownloadParams, info: &FileInfo) -> i32 {
     result
 }
 
-async fn run_ftp_download_inner(p: &DownloadParams) -> Result<i64, DownloadError> {
+async fn run_ftp_download_inner(
+    p: &DownloadParams,
+) -> Result<(i64, String, Arc<Path>), DownloadError> {
     log_info!("[ftp-download] task {} starting", p.task_id);
 
     // Transition to status=5 (preparing) — probing FTP server, resolving file info
@@ -1357,22 +1367,40 @@ async fn run_ftp_download_inner(p: &DownloadParams) -> Result<i64, DownloadError
         }
     };
 
-    tokio::fs::rename(&temp_path, &dest_path)
-        .await
-        .map_err(|e| {
-            DownloadError::Other(format!(
-                "failed to rename {} → {}: {}",
-                temp_path.display(),
-                dest_path.display(),
-                e
-            ))
-        })?;
+    let avoid =
+        p.db.list_active_sibling_file_names(&p.save_dir, &p.task_id)
+            .await?
+            .into_iter()
+            .map(|name| name.to_lowercase())
+            .collect();
+    let publication = ReusePublication::lock(&p.db).await;
+    let chosen = crate::downloader::claim_output_name_locked(
+        &publication,
+        &temp_path,
+        &save_dir,
+        &actual_name,
+        &p.overwrite,
+        &avoid,
+        false,
+    )
+    .await?;
+    let landed = save_dir.join(&chosen);
+    if chosen != actual_name
+        && let Err(error) = p.db.set_task_file_name(&p.task_id, &chosen).await
+    {
+        if let Err(rollback) = crate::downloader::claim_rename(&landed, &temp_path).await {
+            crate::logger::report_error("ftp-download", "roll back output publication", &rollback);
+        }
+        return Err(error.into());
+    }
+    let landed = publication.protect_intermediate(landed);
+    drop(publication);
 
     if p.use_server_time {
-        crate::downloader::apply_server_mtime(&dest_path, &info.last_modified, &p.task_id).await;
+        crate::downloader::apply_server_mtime(&landed, &info.last_modified, &p.task_id).await;
     }
 
-    Ok(actual_total)
+    Ok((actual_total, chosen, landed))
 }
 
 // ---------------------------------------------------------------------------
@@ -2728,7 +2756,7 @@ mod tests {
         Arc<std::sync::atomic::AtomicUsize>,
         Arc<std::sync::Mutex<Vec<String>>>,
     )> {
-        spawn_fake_ftp_with_options(refuse_pasv, reject_retr, false, payload, mdtm)
+        spawn_fake_ftp_with_options(refuse_pasv, reject_retr, false, payload, mdtm, None)
     }
 
     /// 同 [`spawn_fake_ftp_with_mdtm`]；`reject_rest` 时 REST 回 502（服务器不支持断点续传）。
@@ -2739,6 +2767,7 @@ mod tests {
         reject_rest: bool,
         payload: &'static [u8],
         mdtm: Option<&'static str>,
+        late_collision: Option<PathBuf>,
     ) -> std::io::Result<(
         u16,
         Arc<std::sync::atomic::AtomicUsize>,
@@ -2756,6 +2785,7 @@ mod tests {
                 let Ok(control) = control else { return };
                 conn_count.fetch_add(1, Ordering::SeqCst);
                 let seen = Arc::clone(&seen);
+                let late_collision = late_collision.clone();
                 std::thread::spawn(move || {
                     let Ok(reader_half) = control.try_clone() else {
                         return;
@@ -2816,6 +2846,12 @@ mod tests {
                             }
                             "RETR" if reject_retr => "550 no such file\r\n".to_string(),
                             "RETR" => {
+                                if let Some(path) = &late_collision
+                                    && let Err(error) = std::fs::write(path, b"existing output")
+                                {
+                                    tracing::error!(%error, "creating the late FTP name collision");
+                                    return;
+                                }
                                 if let Err(error) =
                                     control.write_all(b"150 opening data connection\r\n")
                                 {
@@ -2854,13 +2890,33 @@ mod tests {
     #[tokio::test]
     async fn completion_persistence_failure_publishes_error()
     -> Result<(), Box<dyn std::error::Error>> {
+        assert_ftp_persistence_failure(false).await
+    }
+
+    #[tokio::test]
+    async fn ftp_late_rename_persistence_failure_restores_resumable_partial()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_ftp_persistence_failure(true).await
+    }
+
+    async fn assert_ftp_persistence_failure(
+        late_rename: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!(
             "fluxdown_ftp_completion_failure_{}",
             uuid::Uuid::new_v4()
         ));
         tokio::fs::create_dir_all(&dir).await?;
         let db_url = crate::db::sqlite_url(&dir.join("completion.db"));
-        let (port, _, _) = spawn_fake_ftp(false, false, b"completed-file")?;
+        let occupied = dir.join("file.bin");
+        let (port, _, _) = spawn_fake_ftp_with_options(
+            false,
+            false,
+            false,
+            b"completed-file",
+            None,
+            late_rename.then(|| occupied.clone()),
+        )?;
         let mut engine = crate::Engine::new(
             crate::EngineConfig {
                 max_concurrent: 1,
@@ -2879,8 +2935,15 @@ mod tests {
         )
         .await?;
         let injector = sqlx::AnyPool::connect(&db_url).await?;
-        sqlx::query("CREATE TRIGGER reject_completion BEFORE UPDATE OF status ON tasks WHEN NEW.status = 3 BEGIN SELECT RAISE(FAIL, 'completion write rejected'); END")
-            .execute(&injector).await?;
+        let trigger = if late_rename {
+            "CREATE TRIGGER reject_completion BEFORE UPDATE OF file_name ON tasks
+             WHEN NEW.file_name <> OLD.file_name
+             BEGIN SELECT RAISE(FAIL, 'completion write rejected'); END"
+        } else {
+            "CREATE TRIGGER reject_completion BEFORE UPDATE OF status ON tasks
+             WHEN NEW.status = 3 BEGIN SELECT RAISE(FAIL, 'completion write rejected'); END"
+        };
+        sqlx::query(trigger).execute(&injector).await?;
         let mut done_rx = engine.manager.take_done_rx().expect("done receiver");
         let mut progress_rx = engine
             .manager
@@ -2905,10 +2968,23 @@ mod tests {
         let task = engine.db.load_task_by_id(&id).await?.expect("task remains");
         assert_eq!(task.status, 4, "worker exit must not leave a running row");
         assert!(task.error_message.contains("completion write rejected"));
-        assert_eq!(
-            tokio::fs::read(dir.join("file.bin")).await?,
-            b"completed-file"
-        );
+        assert_eq!(task.file_name, "file.bin");
+        if late_rename {
+            assert_eq!(tokio::fs::read(&occupied).await?, b"existing output");
+            let partial = dir.join(format!("file.bin{}", super::TEMP_EXT));
+            assert_eq!(tokio::fs::read(partial).await?, b"completed-file");
+            let mut outputs = tokio::fs::read_dir(&dir).await?;
+            while let Some(output) = outputs.next_entry().await? {
+                let path = output.path();
+                assert!(
+                    path == occupied || path.extension().is_none_or(|ext| ext != "bin"),
+                    "download must not be stranded at {}",
+                    path.display()
+                );
+            }
+        } else {
+            assert_eq!(tokio::fs::read(occupied).await?, b"completed-file");
+        }
         let mut terminal_error = None;
         while let Ok(progress) = progress_rx.try_recv() {
             assert_ne!(
@@ -2942,12 +3018,21 @@ mod tests {
         use_server_time: bool,
         mdtm: Option<&'static str>,
         payload: &'static [u8],
+        collide: bool,
     ) -> Result<(PathBuf, PathBuf, Vec<String>), Box<dyn std::error::Error>> {
         let dir =
             std::env::temp_dir().join(format!("fluxdown_ftp_server_time_{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&dir).await?;
         let db_url = crate::db::sqlite_url(&dir.join("server_time.db"));
-        let (port, _, commands) = spawn_fake_ftp_with_mdtm(false, false, payload, mdtm)?;
+        let occupied = dir.join("file.bin");
+        let (port, _, commands) = spawn_fake_ftp_with_options(
+            false,
+            false,
+            false,
+            payload,
+            mdtm,
+            collide.then(|| occupied.clone()),
+        )?;
         let mut engine = crate::Engine::new(
             crate::EngineConfig {
                 max_concurrent: 1,
@@ -2967,6 +3052,10 @@ mod tests {
         .await?;
         engine.manager.set_use_server_time(use_server_time);
         let mut done_rx = engine.manager.take_done_rx().expect("done receiver");
+        let mut progress_rx = engine
+            .manager
+            .take_progress_rx()
+            .expect("progress receiver");
         let id = engine
             .manager
             .create_task(crate::download_manager::NewTaskSpec {
@@ -2991,9 +3080,25 @@ mod tests {
         engine.manager.shutdown().await;
         drop(engine);
         let seen = commands.lock().map(|c| c.clone()).unwrap_or_default();
-        let file = dir.join("file.bin");
+        let file = dir.join(&task.file_name);
+        if collide {
+            assert_ne!(file, occupied, "a late collision must choose a new name");
+            assert_eq!(tokio::fs::read(&occupied).await?, b"existing output");
+            let terminal = std::iter::from_fn(|| progress_rx.try_recv().ok())
+                .find(|progress| progress.status == 3)
+                .expect("completion event");
+            assert_eq!(terminal.file_name, task.file_name);
+        }
         assert_eq!(tokio::fs::read(&file).await?, payload);
         Ok((dir, file, seen))
+    }
+
+    #[tokio::test]
+    async fn ftp_completion_reports_final_name_after_late_collision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _, _) = run_ftp_task_with_server_time(false, None, b"new payload", true).await?;
+        remove_test_dir(&dir).await;
+        Ok(())
     }
 
     async fn remove_test_dir(dir: &Path) {
@@ -3008,7 +3113,8 @@ mod tests {
     async fn server_time_applies_mdtm_to_completed_file() -> Result<(), Box<dyn std::error::Error>>
     {
         let (dir, file, seen) =
-            run_ftp_task_with_server_time(true, Some("20260318122819"), b"mdtm-payload").await?;
+            run_ftp_task_with_server_time(true, Some("20260318122819"), b"mdtm-payload", false)
+                .await?;
         let mtime = std::fs::metadata(&file)?.modified()?;
         assert_eq!(
             mtime,
@@ -3024,7 +3130,8 @@ mod tests {
     async fn server_time_without_mdtm_support_keeps_local_time()
     -> Result<(), Box<dyn std::error::Error>> {
         let before = std::time::SystemTime::now() - Duration::from_secs(5);
-        let (dir, file, seen) = run_ftp_task_with_server_time(true, None, b"no-mdtm").await?;
+        let (dir, file, seen) =
+            run_ftp_task_with_server_time(true, None, b"no-mdtm", false).await?;
         assert!(std::fs::metadata(&file)?.modified()? >= before);
         assert!(seen.iter().any(|c| c.starts_with("MDTM")), "{seen:?}");
         remove_test_dir(&dir).await;
@@ -3036,7 +3143,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let before = std::time::SystemTime::now() - Duration::from_secs(5);
         let (dir, file, seen) =
-            run_ftp_task_with_server_time(false, Some("20260318122819"), b"disabled").await?;
+            run_ftp_task_with_server_time(false, Some("20260318122819"), b"disabled", false)
+                .await?;
         assert!(std::fs::metadata(&file)?.modified()? >= before);
         assert!(!seen.iter().any(|c| c.starts_with("MDTM")), "{seen:?}");
         remove_test_dir(&dir).await;
@@ -3473,7 +3581,7 @@ mod tests {
         let dest = dir.join("file.bin.fdownloading");
         tokio::fs::write(&dest, b"abc").await?;
         let db = single_stream_db("rest", PAYLOAD.len() as i64, 3).await?;
-        let (port, _, _) = spawn_fake_ftp_with_options(false, false, true, PAYLOAD, None)?;
+        let (port, _, _) = spawn_fake_ftp_with_options(false, false, true, PAYLOAD, None, None)?;
         let cancel = tokio_util::sync::CancellationToken::new();
 
         let first = run_single_stream(

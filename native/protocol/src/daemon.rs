@@ -300,6 +300,9 @@ pub struct DaemonCreateTaskParams {
     pub torrent_blob_id: Option<String>,
     #[serde(default)]
     pub unattended: bool,
+    /// Explicit Re-download: transfer the bytes instead of adopting an existing artifact.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fresh_download: bool,
     /// 调用方已知的文件大小（字节，`>0` 才生效；缺省 / 非正数 = 未知）。
     /// 浏览器扩展对一次性 URL 已拿到 Content-Length 时透传，引擎据此创建任务。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,6 +376,9 @@ pub struct DaemonTaskHashParams {
     pub task_id: String,
     /// 摘要算法：[`crate::HASH_ALGORITHMS`] 之一（也接受 `sha-256` 等带连字符写法）。
     pub algorithm: String,
+    /// 核对时提供算法对应的十六进制摘要；省略则仅计算。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_hex: Option<String>,
 }
 
 /// `daemon.task.hash` 结果。
@@ -382,6 +388,27 @@ pub struct DaemonTaskHashParams {
 pub struct TaskHashResult {
     /// 记入任务的哈希，格式同 [`TaskDto::file_hash`]。
     pub file_hash: String,
+    /// 仅在提供期望摘要时返回；不匹配不是 RPC 错误。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matches: Option<bool>,
+}
+
+/// `POST /api/v1/tasks/{id}/verify` 及 MCP `download_verify` 的摘要参数。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyTaskHashRequest {
+    pub algorithm: String,
+    pub expected_hex: String,
+}
+
+/// 下载产物的实际摘要及与期望值比较的结果。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyTaskHashResponse {
+    pub file_hash: String,
+    pub matches: bool,
 }
 
 /// `daemon.task.seedLocal` 结果。`duplicate = true` 表示同一个种子（info hash）已被另一任务
@@ -1938,6 +1965,12 @@ pub struct TaskDto {
     /// 文件跟踪：completed 任务的目标文件是否已丢失（被删除/移动）。默认 false。
     #[serde(default, skip_serializing_if = "is_false")]
     pub file_missing: bool,
+    /// The completed primary artifact is a directory; never inferred from its name.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_directory: bool,
+    /// Completed by associating this record with a verified existing file.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub duplicate_download: bool,
     /// 任务结束时间，Unix 秒级时间戳（空 = 尚未完成）。
     /// 记录下载真正完成（status→3）的时刻，不含插件 hook 后处理耗时。
     #[serde(default, skip_serializing_if = "String::is_empty")]

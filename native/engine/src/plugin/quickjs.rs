@@ -11,7 +11,6 @@
 //!   `tokio::time::timeout`（不依赖 QuickJS 检查点，覆盖 await 挂起）。
 //! - 脚本以 **classic script** 加载（`Context::eval`，非 ESM），入口函数挂 `globalThis`。
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -812,7 +811,7 @@ pub(super) fn inject_bridge(
     retry_task_id: Option<String>,
     artifact_task_id: Option<String>,
     ffmpeg_permitted: bool,
-    ffmpeg_root: Option<PathBuf>,
+    ffmpeg_root: Option<crate::intercept::FileScope>,
     ytdlp_permitted: bool,
     auth_permitted: bool,
     private_network_allowed: bool,

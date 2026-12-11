@@ -1150,6 +1150,19 @@ struct DownloadsRowTextTests {
         #expect(try line(makeTask("a", .failed)) == StatusLine(text: "statusError", tone: .failure))
     }
 
+    @Test func duplicateDownloadRemainsCompletedAndPreservesMissingFileWarning() throws {
+        var duplicate = makeTask("a", .completed, downloaded: 10, total: 10, completedAt: 100)
+        duplicate.duplicateDownload = true
+        let completed = try item(duplicate)
+        #expect(completed.ring == .open)
+        #expect(echo.status(completed, fields: allFields) == StatusLine(text: "statusDuplicateDownload", tone: .secondary))
+
+        duplicate.fileMissing = true
+        let missing = try item(duplicate)
+        #expect(missing.ring == .redownload)
+        #expect(echo.status(missing, fields: allFields) == StatusLine(text: "statusFileMissing · statusDuplicateDownload", tone: .warning))
+    }
+
     #if FULL_FLAVOR
     @Test func seedingShowsUploadSpeed() throws {
         let seeding = try item(makeTask("a", .completed, seeding: .seeding)) { $0.speeds["a"] = LiveSpeed(down: 0, up: 640 * 1024) }

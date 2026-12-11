@@ -29,7 +29,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::service::ApiHost;
-use fluxdown_protocol::daemon::{CreateTaskRequest, RssSourceDto};
+use fluxdown_protocol::daemon::{CreateTaskRequest, RssSourceDto, VerifyTaskHashRequest};
 
 /// 服务端声明支持的 MCP 协议版本（初始化时若客户端未指定则回退到此值）。
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -180,6 +180,19 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "download_verify",
+            "description": "Read a completed task's single downloaded file from disk and compare its digest to an expected value. Tasks with multiple downloaded files are not supported. Saves only the actual digest without changing the task's download checksum, and returns `{ fileHash, matches }`, where matches can be false. This is not BitTorrent piece verification.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "taskId": str_prop("ID of the completed task, as returned by download_list."),
+                    "algorithm": str_prop("Digest algorithm: md5, sha1, sha256 or sha512 (case-insensitive; SHA-256-style names are also accepted)."),
+                    "expectedHex": str_prop("Expected digest as bare hexadecimal of the selected algorithm's length. Case and surrounding whitespace are ignored.")
+                },
+                "required": ["taskId", "algorithm", "expectedHex"]
+            }
+        },
+        {
             "name": "queue_list",
             "description": "List the named download queues and their settings — concurrency limit, speed limit and default directory. Takes no arguments; returns `{ queues }`. Use a queue's ID as the `queueId` of download_add or rss_add.",
             "inputSchema": { "type": "object", "properties": {} }
@@ -220,9 +233,9 @@ fn tool_definitions() -> Value {
 /// 派发 `tools/call`：解析 `{ name, arguments }`，执行工具，包装为 MCP 工具结果。
 async fn tools_call(id: &Value, params: &Value, host: &dyn ApiHost) -> Value {
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+    let args = params.get("arguments").unwrap_or(&Value::Null);
 
-    match call_tool(name, &args, host).await {
+    match call_tool(name, args, host).await {
         Ok(payload) => rpc_ok(id, tool_result(&payload, false)),
         Err(msg) => rpc_ok(id, tool_result(&Value::String(msg), true)),
     }
@@ -351,6 +364,16 @@ async fn call_tool(name: &str, args: &Value, host: &dyn ApiHost) -> Result<Value
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "removed": task_id, "deletedFiles": delete_files }))
         }
+        "download_verify" => {
+            let task_id = require_task_id(args)?;
+            let req = VerifyTaskHashRequest::deserialize(args)
+                .map_err(|e| format!("invalid arguments: {e}"))?;
+            let result = host
+                .verify_task_hash(task_id, req)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!(result))
+        }
         "queue_list" => {
             let queues = host.list_queues().await.map_err(|e| e.to_string())?;
             Ok(json!({ "queues": queues }))
@@ -439,7 +462,7 @@ mod tests {
     use super::*;
     use crate::service::{ApiError, ApiHost};
     use async_trait::async_trait;
-    use fluxdown_protocol::daemon::{DownloadRequest, QueueDto, TaskDto};
+    use fluxdown_protocol::daemon::{DownloadRequest, QueueDto, TaskDto, VerifyTaskHashResponse};
     use std::sync::Mutex;
 
     /// 记录调用的假宿主。
@@ -473,6 +496,8 @@ mod tests {
             checksum: String::new(),
             ignore_tls_errors: false,
             file_missing: false,
+            is_directory: false,
+            duplicate_download: false,
             completed_at: String::new(),
             file_hash: String::new(),
             referrer: String::new(),
@@ -534,6 +559,27 @@ mod tests {
         async fn continue_task(&self, id: &str) -> Result<(), ApiError> {
             self.record(&format!("continue:{id}"));
             Ok(())
+        }
+        async fn verify_task_hash(
+            &self,
+            id: &str,
+            req: VerifyTaskHashRequest,
+        ) -> Result<VerifyTaskHashResponse, ApiError> {
+            self.record(&format!(
+                "verify:{id}:{}:{}",
+                req.algorithm, req.expected_hex
+            ));
+            let actual = "d41d8cd98f00b204e9800998ecf8427e";
+            match id {
+                "done" => Ok(VerifyTaskHashResponse {
+                    file_hash: format!("md5={actual}"),
+                    matches: req.expected_hex.trim().eq_ignore_ascii_case(actual),
+                }),
+                "busy" => Err(ApiError::Conflict(
+                    "a hash is already being computed for this task".to_string(),
+                )),
+                _ => Err(ApiError::NotFound),
+            }
         }
         async fn pause_all(&self) -> Result<(), ApiError> {
             self.record("pause_all");
@@ -612,10 +658,18 @@ mod tests {
             .await
             .unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         assert!(tools.iter().any(|t| t["name"] == "download_add"));
         // 每个工具都必须带 inputSchema。
         assert!(tools.iter().all(|t| t["inputSchema"].is_object()));
+        let verify = tools
+            .iter()
+            .find(|t| t["name"] == "download_verify")
+            .unwrap();
+        assert_eq!(
+            verify["inputSchema"]["required"],
+            json!(["taskId", "algorithm", "expectedHex"])
+        );
     }
 
     #[tokio::test]
@@ -742,6 +796,55 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(host.calls.lock().unwrap()[0], "delete:t1:true");
+    }
+
+    #[tokio::test]
+    async fn tools_call_download_verify_distinguishes_mismatch_from_error() {
+        let host = FakeHost::default();
+        for (id, expected, matches) in [
+            ("done", " D41D8CD98F00B204E9800998ECF8427E ", Some(true)),
+            ("done", "00000000000000000000000000000000", Some(false)),
+            ("busy", "00000000000000000000000000000000", None),
+        ] {
+            let body = json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {"name": "download_verify", "arguments": {
+                    "taskId": id, "algorithm": "md5", "expectedHex": expected,
+                }},
+            });
+            let resp = call(&host, &body.to_string()).await.unwrap();
+            let result = &resp["result"];
+            let payload: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            match matches {
+                Some(matches) => {
+                    assert_eq!(result["isError"], false);
+                    assert_eq!(
+                        payload,
+                        json!({
+                            "fileHash": "md5=d41d8cd98f00b204e9800998ecf8427e", "matches": matches,
+                        })
+                    );
+                }
+                None => {
+                    assert_eq!(result["isError"], true);
+                    assert_eq!(payload, "a hash is already being computed for this task");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tools_call_download_verify_requires_an_expected_hash() {
+        let host = FakeHost::default();
+        let resp = call(
+            &host,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"download_verify","arguments":{"taskId":"done","algorithm":"md5"}}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(host.calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

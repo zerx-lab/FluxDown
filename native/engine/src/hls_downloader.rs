@@ -47,9 +47,10 @@ use tokio::sync::{Mutex, OnceCell, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::dash_downloader::{build_audio_path, effective_ffmpeg, ffmpeg_usable};
+use crate::download_manager::content_reuse::ReusePublication;
 use crate::downloader::{
     ActiveRequestIdentity, DB_SAVE_INTERVAL_SECS, DownloadError, DownloadParams, DownloadSpec,
-    ProgressUpdate, RequestSpec, TEMP_EXT, claim_final_name, claim_output_name,
+    ProgressUpdate, RequestSpec, TEMP_EXT, claim_output_name_locked,
 };
 use crate::events::EventSink;
 use crate::intercept::ctx::{
@@ -1265,15 +1266,18 @@ pub(crate) async fn run_hls_download_with_identity(
     let result = match result {
         // 完成前先跑插件后处理(未声明 finalize 阶段时零调用)与分类目录复核;成功后才写
         // 状态 3。转封装已在 inner 内完成,复核看到的是最终的 `.mp4` / `.ts`。
-        Ok(total) => match crate::downloader::finalize_output(&params, ProtocolKind::Hls).await {
-            Ok(replaced) => params
-                .db
-                .update_task_status(&params.task_id, 3, "")
-                .await
-                .map(|()| (total, replaced))
-                .map_err(DownloadError::Db),
-            Err(error) => Err(error),
-        },
+        Ok((total, landed)) => {
+            match crate::downloader::finalize_output(&params, ProtocolKind::Hls, Some(landed)).await
+            {
+                Ok(replaced) => params
+                    .db
+                    .update_task_status(&params.task_id, 3, "")
+                    .await
+                    .map(|()| (total, replaced))
+                    .map_err(DownloadError::Db),
+                Err(error) => Err(error),
+            }
+        }
         Err(error) => Err(error),
     };
 
@@ -1533,7 +1537,7 @@ async fn run_hls_download_inner(
     p: &DownloadParams,
     discard: &CancellationToken,
     active_identity: Option<&Arc<ActiveRequestIdentity>>,
-) -> Result<i64, DownloadError> {
+) -> Result<(i64, Arc<Path>), DownloadError> {
     tracing::info!(task_id = %p.task_id, resume = p.is_resume, "HLS task starting");
 
     // Transition to status=5 (preparing)
@@ -1568,7 +1572,7 @@ async fn run_hls_download_with_ffmpeg(
     ffmpeg: Option<PathBuf>,
     discard: &CancellationToken,
     active_identity: Option<&Arc<ActiveRequestIdentity>>,
-) -> Result<i64, DownloadError> {
+) -> Result<(i64, Arc<Path>), DownloadError> {
     // 续传检查点先于解析读取:(1) 据此沿用上次所选变体、不再重复弹窗并保证
     // 续传前后是同一画质;(2) 已有检查点说明此 URL 早已确认是 HLS,之后解析
     // 失败必须按真实错误上报,不能退回普通 HTTP 下载把清单文本当文件存下。
@@ -2796,7 +2800,7 @@ struct FinalizeInput {
     audio_bytes: i64,
 }
 
-/// 点播下载与直播录制共用的收尾:音轨 mux → 占名改名 → TS→MP4 remux,返回最终字节数。
+/// 点播下载与直播录制共用的收尾:音轨 mux → 占名改名 → TS→MP4 remux,返回大小与受保护的成品路径。
 ///
 /// 调用方必须已 flush 并关闭视频 temp 文件。`cancel` 只约束 ffmpeg mux / remux:
 /// 点播沿用任务令牌(暂停/取消时保留 temp 供续传);直播被用户停止时任务令牌已
@@ -2805,7 +2809,7 @@ async fn finalize_recording(
     p: &DownloadParams,
     input: FinalizeInput,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<i64, DownloadError> {
+) -> Result<(i64, Arc<Path>), DownloadError> {
     let started = std::time::Instant::now();
     let result = finalize_recording_inner(p, input, cancel).await;
     tracing::info!(
@@ -2825,7 +2829,7 @@ async fn finalize_recording_inner(
     p: &DownloadParams,
     input: FinalizeInput,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<i64, DownloadError> {
+) -> Result<(i64, Arc<Path>), DownloadError> {
     use crate::media_output::{OutputPlan, SourceFormat, StageInput, StageOutcome};
 
     let FinalizeInput {
@@ -2861,7 +2865,7 @@ async fn finalize_recording_inner(
     let avoid = sibling_avoid(p).await;
 
     // 插件 remux 阶段:暂停/取消时 temp 与续传检查点原样保留。
-    let plan = match crate::media_output::plugin_stage(
+    let (plan, workspace) = match crate::media_output::plugin_stage(
         p,
         StageInput {
             protocol: crate::intercept::ProtocolKind::Hls,
@@ -2878,14 +2882,14 @@ async fn finalize_recording_inner(
     )
     .await?
     {
-        StageOutcome::Plan(plan) => plan,
+        StageOutcome::Plan { plan, workspace } => (plan, workspace),
         StageOutcome::Product(product) => {
             let (path, size) =
                 crate::media_output::adopt_product(p, &save_dir, product, None, &avoid).await?;
             discard_recording_temps(p, &temp_path, audio_temp_path.as_deref(), &resume_seg_key)
                 .await;
             send_output_frame(p, &path, size).await;
-            return Ok(size);
+            return Ok((size, path));
         }
     };
 
@@ -2905,6 +2909,7 @@ async fn finalize_recording_inner(
                 expected_bytes: total_written,
                 ffmpeg: ffmpeg_bin,
                 steps: &steps,
+                workspace: workspace.as_ref(),
                 video_resume_key: &resume_seg_key,
                 avoid: &avoid,
             },
@@ -2919,54 +2924,67 @@ async fn finalize_recording_inner(
                     muxed_path.display()
                 );
                 send_output_frame(p, &muxed_path, muxed_size).await;
-                return Ok(muxed_size);
+                return Ok((muxed_size, muxed_path));
             }
             Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
             Err(error) => separate_audio = Some((audio_temp, error)),
         }
     }
 
-    // Clean up HLS resume marker on successful completion
+    // 完成期占名:与 HTTP/ED2K 相同的 create_new 不覆盖语义。原名被占用时
+    // dedup 换名(overwrite 策略只对原名删除旧文件),并把最终文件名写回 DB。
+    let (chosen, dest_path) = {
+        let publication = ReusePublication::lock(&p.db).await;
+        let chosen = claim_output_name_locked(
+            &publication,
+            &temp_path,
+            &save_dir,
+            &actual_name,
+            &p.overwrite,
+            &avoid,
+            separate_audio.is_some(),
+        )
+        .await
+        .map_err(|e| {
+            DownloadError::Other(format!(
+                "failed to rename {} -> {}: {}",
+                temp_path.display(),
+                dest_path.display(),
+                e
+            ))
+        })?;
+        let path = if chosen == actual_name {
+            dest_path
+        } else {
+            save_dir.join(&chosen)
+        };
+        if chosen != actual_name
+            && let Err(error) = p.db.set_task_file_name(&p.task_id, &chosen).await
+        {
+            if let Err(rollback) = crate::downloader::claim_rename(&path, &temp_path).await {
+                crate::logger::report_error(
+                    "hls-download",
+                    "roll back output publication",
+                    &rollback,
+                );
+            }
+            return Err(error.into());
+        }
+        // The actual TS name may differ from the startup reservation, and
+        // resumed recordings need not have one at all. Protect only this
+        // path while remux is in progress, not unrelated reuse candidates.
+        (chosen, publication.protect_intermediate(path))
+    };
     if let Err(error) = p.db.delete_config(&resume_seg_key).await {
         crate::logger::report_warning("hls-download", "remove_checkpoint", &error);
     }
-
-    // 完成期占名:与 HTTP/ED2K 相同的 create_new 不覆盖语义。原名被占用时
-    // dedup 换名(overwrite 策略只对原名删除旧文件),并把最终文件名写回 DB。
-    let chosen = claim_output_name(
-        &temp_path,
-        &save_dir,
-        &actual_name,
-        &p.overwrite,
-        &avoid,
-        separate_audio.is_some(),
-    )
-    .await
-    .map_err(|e| {
-        DownloadError::Other(format!(
-            "failed to rename {} -> {}: {}",
-            temp_path.display(),
-            dest_path.display(),
-            e
-        ))
-    })?;
-    let dest_path = if chosen == actual_name {
-        dest_path
-    } else {
+    if chosen != actual_name {
         log_info!(
             "[hls-download] task {} destination '{}' is taken; finalized as '{}'",
             p.task_id,
             actual_name,
             chosen
         );
-        if let Err(e) = p.db.set_task_file_name(&p.task_id, &chosen).await {
-            log_info!(
-                "[hls-download] task {} failed to persist renamed file '{}': {}",
-                p.task_id,
-                chosen,
-                e
-            );
-        }
         if p.progress_tx
             .send(ProgressUpdate {
                 task_id: p.task_id.clone(),
@@ -2984,8 +3002,7 @@ async fn finalize_recording_inner(
         {
             tracing::debug!("download progress receiver closed");
         }
-        save_dir.join(&chosen)
-    };
+    }
 
     log_info!(
         "[hls-download] task {} renamed {} -> {}",
@@ -3001,6 +3018,7 @@ async fn finalize_recording_inner(
         p,
         &dest_path,
         &steps,
+        workspace.as_ref(),
         ffmpeg.as_deref(),
         cancel,
         separate_audio.is_some(),
@@ -3037,7 +3055,7 @@ async fn finalize_recording_inner(
                 if let Some((audio_temp, error)) = separate_audio {
                     retain_separate_audio(p, audio_temp, &converted.path, &avoid, error).await?;
                 }
-                return Ok(out_size);
+                return Ok((out_size, converted.path));
             }
             Err(e) => {
                 log_info!(
@@ -3068,7 +3086,7 @@ async fn finalize_recording_inner(
     if let Some((audio_temp, error)) = separate_audio {
         retain_separate_audio(p, audio_temp, &dest_path, &avoid, error).await?;
     }
-    Ok(downloaded_bytes)
+    Ok((downloaded_bytes, dest_path))
 }
 
 /// 收尾改名后的文件名帧(状态仍为下载中;外层持久化完成状态后才发终帧)。
@@ -3140,16 +3158,8 @@ async fn retain_separate_audio(
             desired.display()
         )));
     };
-    let audio = claim_final_name(
-        audio_temp,
-        dir,
-        name,
-        &crate::file_exists::OverwritePolicy::Never,
-        avoid,
-    )
-    .await?;
-    let audio = dir.join(audio);
-    output::register_audio_publication(&p.db, &p.task_id, audio_temp, &audio).await?;
+    let audio =
+        output::publish_numbered_audio(&p.db, &p.task_id, audio_temp, dir, name, avoid).await?;
     crate::dash_downloader::record_audio_output(p, &audio).await?;
     if let Err(error) = p.db.delete_config(&audio_resume_key(&p.task_id)).await {
         crate::logger::report_warning("hls-download", "remove_audio_checkpoint", &error);
@@ -3174,8 +3184,8 @@ async fn retain_separate_audio(
 
 /// [`convert_single`] 的产物。
 struct Converted {
-    /// 最终文件。
-    path: PathBuf,
+    /// 最终文件，落库或回滚前不得复用。
+    path: Arc<Path>,
     /// 产物就是原文件改名(原样定稿换扩展名,如 fMP4 的 `.ts` → `.mp4`)。
     moved_source: bool,
 }
@@ -3183,10 +3193,12 @@ struct Converted {
 /// 把已定稿的单轨 `src` 按 `steps` 转封装 / 改扩展名,按占名协议落到 `<stem>.<ext>`。
 /// 无需改动、取消或失败时返回 `None`(保留 `src` 按原名完成)。转封装产物不删除 `src`,
 /// 由调用方在落库后清理。
+#[allow(clippy::too_many_arguments)]
 async fn convert_single(
     p: &DownloadParams,
     src: &Path,
     steps: &[crate::media_output::Step],
+    workspace: Option<&Arc<crate::media_output::RemuxWorkspace>>,
     ffmpeg: Option<&Path>,
     cancel: &tokio_util::sync::CancellationToken,
     companion_audio: bool,
@@ -3206,6 +3218,7 @@ async fn convert_single(
             ffmpeg,
             expected_bytes,
             cancel,
+            workspace,
         },
         steps,
     )
@@ -3240,7 +3253,9 @@ async fn convert_single(
     };
     let moved_source = from == src;
     let desired = format!("{stem}.{ext}");
-    match claim_output_name(
+    let publication = ReusePublication::lock(&p.db).await;
+    match claim_output_name_locked(
+        &publication,
         &from,
         parent,
         &desired,
@@ -3253,7 +3268,7 @@ async fn convert_single(
         Ok(chosen) => {
             log_info!("[hls] task {} output finalized as '{}'", p.task_id, chosen);
             Some(Converted {
-                path: parent.join(chosen),
+                path: publication.protect_intermediate(parent.join(chosen)),
                 moved_source,
             })
         }
@@ -3951,20 +3966,21 @@ struct MuxPair<'a> {
     expected_bytes: i64,
     ffmpeg: &'a Path,
     steps: &'a [crate::media_output::Step],
+    workspace: Option<&'a Arc<crate::media_output::RemuxWorkspace>>,
     video_resume_key: &'a str,
     avoid: &'a std::collections::HashSet<String>,
 }
 
 /// 把视频与音轨的 temp 文件按输出方案用 ffmpeg 封装,占名落盘后清理两份 temp 与
-/// 续传检查点,返回 `(产物路径, 产物字节数)`。
+/// 续传检查点,返回 `(受保护的产物路径, 产物字节数)`。
 ///
-/// 产物先写临时名,再按 [`claim_final_name`] 的不覆盖语义占名为 `<stem>.<ext>`。
+/// 产物先写临时名,再以不覆盖语义占名为 `<stem>.<ext>`。
 /// 失败或取消时两份 temp 原样保留,由调用方回退(仅视频)或续传。
 async fn mux_video_audio(
     p: &DownloadParams,
     pair: MuxPair<'_>,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<(PathBuf, i64), DownloadError> {
+) -> Result<(Arc<Path>, i64), DownloadError> {
     let save_dir = Path::new(&p.save_dir);
     let stem = Path::new(pair.actual_name)
         .file_stem()
@@ -3980,6 +3996,7 @@ async fn mux_video_audio(
             ffmpeg: Some(pair.ffmpeg),
             expected_bytes: u64::try_from(pair.expected_bytes).unwrap_or(0),
             cancel,
+            workspace: pair.workspace,
         },
         pair.steps,
     )
@@ -3993,18 +4010,28 @@ async fn mux_video_audio(
         crate::media_output::record_warning(p, message).await;
     }
     let desired = format!("{stem}.{ext}");
-    let chosen =
-        match claim_final_name(&mux_tmp, save_dir, &desired, &p.overwrite, pair.avoid).await {
-            Ok(name) => name,
-            Err(e) => {
-                if let Err(error) = tokio::fs::remove_file(&mux_tmp).await
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
-                }
-                return Err(e);
+    let publication = ReusePublication::lock(&p.db).await;
+    let chosen = match claim_output_name_locked(
+        &publication,
+        &mux_tmp,
+        save_dir,
+        &desired,
+        &p.overwrite,
+        pair.avoid,
+        false,
+    )
+    .await
+    {
+        Ok(name) => name,
+        Err(e) => {
+            if let Err(error) = tokio::fs::remove_file(&mux_tmp).await
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
             }
-        };
+            return Err(e);
+        }
+    };
     let muxed_path = save_dir.join(&chosen);
     let muxed_size = tokio::fs::metadata(&muxed_path)
         .await
@@ -4023,6 +4050,8 @@ async fn mux_video_audio(
         }
         return Err(DownloadError::Db(e));
     }
+    let muxed_path = publication.protect_intermediate(muxed_path);
+    drop(publication);
     discard_recording_temps(
         p,
         pair.video_temp,
@@ -4844,7 +4873,7 @@ async fn run_live_recording(
     p: &DownloadParams,
     rec: LiveRecording,
     discard: &CancellationToken,
-) -> Result<i64, DownloadError> {
+) -> Result<(i64, Arc<Path>), DownloadError> {
     let LiveRecording {
         segments,
         media_sequence,
@@ -6916,6 +6945,7 @@ v360.m3u8\n\
                 ffmpeg,
                 expected_bytes,
                 cancel: &cancel,
+                workspace: None,
             },
             &steps,
         )
@@ -7763,6 +7793,87 @@ v360.m3u8\n\
     }
 
     #[tokio::test]
+    async fn converted_hls_output_survives_competing_overwrite_before_finalize()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = scratch_dir("converted_hls_finalize");
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let task_id = "t-converted";
+        let url = "http://127.0.0.1/v.m3u8";
+        db.insert_task(
+            task_id,
+            url,
+            "v.ts",
+            &dir.to_string_lossy(),
+            0,
+            0,
+            "",
+            "",
+            "",
+            0,
+        )
+        .await?;
+        let params = vod_params(
+            task_id,
+            url,
+            &dir,
+            &db,
+            scripted(
+                InterceptStage::Finalize,
+                r#"{"replaceWith":"processed.mp4"}"#,
+            ),
+        )?;
+        let temp = dir.join("v.ts.fdownloading");
+        tokio::fs::write(&temp, b"recorded").await?;
+        let (_, landed) = super::finalize_recording(
+            &params,
+            super::FinalizeInput {
+                temp_path: temp,
+                dest_path: dir.join("v.ts"),
+                save_dir: dir.clone(),
+                audio_temp_path: None,
+                ffmpeg: None,
+                actual_name: "v.ts".into(),
+                resume_key: format!("hls_resume_{task_id}"),
+                is_fmp4: true,
+                downloaded_bytes: 8,
+                audio_bytes: 0,
+            },
+            &params.cancel_token,
+        )
+        .await?;
+
+        let competing = dir.join("challenger.fdownloading");
+        tokio::fs::write(&competing, b"competing output").await?;
+        let publication = super::ReusePublication::lock(&db).await;
+        let chosen = crate::downloader::claim_output_name_locked(
+            &publication,
+            &competing,
+            &dir,
+            "v.mp4",
+            &crate::file_exists::OverwritePolicy::Any,
+            &Default::default(),
+            false,
+        )
+        .await?;
+        drop(publication);
+        assert_ne!(chosen, "v.mp4");
+        assert_eq!(tokio::fs::read(dir.join("v.mp4")).await?, b"recorded");
+        tokio::fs::write(dir.join("processed.mp4"), b"processed").await?;
+        assert_eq!(
+            crate::downloader::finalize_output(&params, super::ProtocolKind::Hls, Some(landed))
+                .await?,
+            Some(("processed.mp4".into(), 9))
+        );
+        assert!(!dir.join("v.mp4").exists());
+        assert_eq!(
+            tokio::fs::read(dir.join(chosen)).await?,
+            b"competing output"
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn failed_vod_queues_the_saved_prefix_before_its_failure_frame()
     -> Result<(), Box<dyn std::error::Error>> {
         let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
@@ -7847,7 +7958,7 @@ v360.m3u8\n\
             scripted(InterceptStage::Segments, r#"{"drop":[6]}"#),
         )?;
 
-        let total = tokio::time::timeout(
+        let (total, _) = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             super::run_hls_download_inner(&params, &super::CancellationToken::new(), None),
         )
@@ -8027,7 +8138,8 @@ v360.m3u8\n\
         .await
         .ok();
         head_gate.add_permits(1);
-        let total = tokio::time::timeout(std::time::Duration::from_secs(30), download).await???;
+        let (total, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), download).await???;
 
         assert!(
             all_later_requested,
@@ -8105,7 +8217,7 @@ v360.m3u8\n\
         params.speed_limiter = crate::speed_limiter::SpeedLimiter::new(65_536);
         params.speed_limiter.spawn_refill_task();
         params.progress_tx = progress_tx;
-        let result = tokio::time::timeout(
+        let (result, _) = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             super::run_hls_download_inner(&params, &super::CancellationToken::new(), None),
         )
@@ -8258,7 +8370,7 @@ v360.m3u8\n\
             scripted(InterceptStage::Segments, &rewrite),
         )?;
 
-        let total = tokio::time::timeout(
+        let (total, _) = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             super::run_hls_download_inner(&params, &super::CancellationToken::new(), None),
         )
@@ -8512,7 +8624,7 @@ v360.m3u8\n\
             Some(r#"{"setHeaders":{"X-Token":"new"}}"#),
         )?;
 
-        let total = tokio::time::timeout(
+        let (total, _) = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             super::run_hls_download_inner(&params, &super::CancellationToken::new(), None),
         )

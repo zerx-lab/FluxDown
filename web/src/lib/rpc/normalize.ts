@@ -31,6 +31,8 @@ const TASK_DEFAULTS: Omit<TaskDto, TaskDtoRequiredKey> = Object.freeze({
   checksum: '',
   ignoreTlsErrors: false,
   fileMissing: false,
+  isDirectory: false,
+  duplicateDownload: false,
   completedAt: '',
   fileHash: '',
   referrer: '',

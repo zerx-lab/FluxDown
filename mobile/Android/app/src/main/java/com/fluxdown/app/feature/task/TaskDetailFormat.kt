@@ -37,7 +37,7 @@ internal fun Task.siteLabel(): String {
 
 /** 状态词（详情英雄头与字段表共用）。 */
 @Composable
-internal fun statusWord(visual: TaskVisualState, queuePosition: Int): String = when (visual) {
+internal fun statusWord(visual: TaskVisualState, queuePosition: Int, duplicateDownload: Boolean): String = when (visual) {
     TaskVisualState.Downloading -> str(R.string.statusDownloading)
     TaskVisualState.Queued -> str(R.string.subtitleQueued, "pos" to queuePosition)
     TaskVisualState.Pending -> str(R.string.statusPending)
@@ -45,8 +45,11 @@ internal fun statusWord(visual: TaskVisualState, queuePosition: Int): String = w
     TaskVisualState.Verifying -> str(R.string.statusVerifying)
     TaskVisualState.Paused -> str(R.string.statusPaused)
     TaskVisualState.Failed -> str(R.string.statusError)
-    TaskVisualState.Completed -> str(R.string.statusCompleted)
-    TaskVisualState.Missing -> str(R.string.statusFileMissing)
+    TaskVisualState.Completed -> str(if (duplicateDownload) R.string.statusDuplicateDownload else R.string.statusCompleted)
+    TaskVisualState.Missing -> {
+        val missing = str(R.string.statusFileMissing)
+        if (duplicateDownload) "$missing · ${str(R.string.statusDuplicateDownload)}" else missing
+    }
     TaskVisualState.Seeding -> str(R.string.statusSeeding)
 }
 

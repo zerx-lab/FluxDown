@@ -725,6 +725,7 @@ impl DaemonService {
                     .execute(ActorOperation::HashTask {
                         task_id: params.task_id,
                         algorithm,
+                        expected_hex: params.expected_hex,
                     })
                     .await
                 {
@@ -2277,6 +2278,7 @@ impl DaemonService {
                 hint_file_size: params.hint_file_size.filter(|size| *size > 0).unwrap_or(0),
                 name_hint: params.name_hint.unwrap_or_default(),
                 unattended: params.unattended,
+                fresh_download: params.fresh_download,
                 category_route: params.category_route,
             })
             .await;

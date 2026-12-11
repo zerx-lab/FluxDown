@@ -2640,7 +2640,7 @@ impl DownloadTableDelegate {
             FileKind::Image => &strings.category_image,
             FileKind::Archive | FileKind::DiskImage => &strings.category_archive,
             FileKind::Application | FileKind::Mobile => &strings.category_program,
-            FileKind::Other => &strings.category_other,
+            FileKind::Other | FileKind::Directory => &strings.category_other,
         }
         .clone()
     }
@@ -7383,6 +7383,58 @@ mod tests {
         assert!(delegate.set_viewport_width(1400.));
         let _ = delegate.apply_file_name_width();
         assert!(!delegate.viewport_needs_sync(1400.));
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_download_refreshes_completed_status_without_changing_row_order()
+    -> Result<(), I18nError> {
+        let mut delegate = delegate(&[3, 3, 2])?;
+        delegate.set_filter(TableFilter::Download(DownloadFilter::status(
+            DownloadStatusFilter::Completed,
+        )));
+        delegate.refresh_view();
+        let before = delegate.visible_task_keys();
+        let mut task: fluxdown_protocol::TaskDto = serde_json::from_value(serde_json::json!({
+            "taskId": "t0", "url": "https://example.com/file", "fileName": "f0.bin",
+            "saveDir": "/tmp", "status": 3, "downloadedBytes": 0, "totalBytes": 1,
+            "createdAt": "100", "queueId": "main", "duplicateDownload": true
+        }))
+        .expect("task");
+        let row = DownloadTaskView::local(&task, None, false);
+
+        assert_eq!(
+            delegate.status_label(&delegate.store.local()[0]).as_ref(),
+            delegate.strings.status_completed.as_ref()
+        );
+        delegate.store.set_local(0, row);
+        assert!(delegate.refresh_view());
+        assert_eq!(delegate.visible_task_keys(), before);
+        let rows = delegate.store.local();
+        assert_eq!(
+            delegate.status_label(&rows[0]).as_ref(),
+            "Duplicate download"
+        );
+        assert_eq!(
+            delegate
+                .strings
+                .task_status_text(&rows[0], &delegate.store)
+                .as_ref(),
+            "Duplicate download"
+        );
+
+        task.file_missing = true;
+        let missing = DownloadTaskView::local(&task, None, false);
+        assert_eq!(
+            delegate.status_label(&missing).as_ref(),
+            delegate.strings.status_file_missing.as_ref()
+        );
+        task.status = 2;
+        let paused = DownloadTaskView::local(&task, None, false);
+        assert_eq!(
+            delegate.status_label(&paused).as_ref(),
+            delegate.strings.status_paused.as_ref()
+        );
         Ok(())
     }
 

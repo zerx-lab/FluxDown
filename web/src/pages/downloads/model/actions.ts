@@ -15,7 +15,7 @@ import {
   rpc,
   rpcStore,
 } from '../../../lib/rpc'
-import type { CreateTaskRequest, RemoteCommandParams } from '../../../lib/rpc'
+import type { CreateTaskRequest, RemoteCommandParams, TaskHashResult } from '../../../lib/rpc'
 import { confirmDialog, toast } from '../../../ui'
 import { toastRpcError } from '../../../lib/rpcToast'
 import { rpcErrorKind, rpcErrorText } from '../../../lib/rpcErrorText'
@@ -243,7 +243,7 @@ export function canRedownload(view: DownloadTaskView): boolean {
   )
 }
 
-/** 删除（含文件）后按原参数重建。 */
+/** 按原参数重建并重新传输，不复用磁盘上的相同内容。 */
 export function redownloadViews(views: readonly DownloadTaskView[]): Promise<boolean> {
   return guardedAll(
     views.filter(canRedownload).map((view) => async () => {
@@ -264,7 +264,7 @@ export function redownloadViews(views: readonly DownloadTaskView[]): Promise<boo
         startPaused: false,
       }
       await rpc.daemon.task.delete({ taskId: dto.taskId, deleteFiles: true })
-      await rpc.daemon.task.create({ request })
+      await rpc.daemon.task.create({ request, freshDownload: true })
     }),
   )
 }
@@ -504,23 +504,34 @@ export async function verifyTaskIntegrity(view: DownloadTaskView): Promise<void>
   }
 }
 
-/**
- * 计算已完成任务的文件哈希。成功不提示（行随 TaskChanged 更新）；失败按冲突原因提示，
- * `notify = false`（详情打开即算）不提示，行内回落为「计算」按钮。
- */
-export async function computeTaskFileHash(view: DownloadTaskView, algorithm: string, notify = true): Promise<void> {
+export type TaskFileHashReply = { result: TaskHashResult } | { error: string }
+
+/** 手动计算使用通知，核对失败由发起核对的输入行显示原因。 */
+export async function computeTaskFileHash(
+  view: DownloadTaskView,
+  algorithm: string,
+  { expectedHex, notify = true }: { expectedHex?: string; notify?: boolean } = {},
+): Promise<TaskFileHashReply> {
   const name = view.name
   try {
-    await rpc.daemon.task.hash(view.taskId, algorithm)
-  } catch (error) {
-    if (!notify) return
-    if (error instanceof RpcError && error.is('conflict') && error.reason === 'taskStateConflict') {
-      toast.error(t('fileHashChanged', { name }))
-    } else if (error instanceof RpcError && error.is('conflict') && !error.reason) {
-      toast.warning(t('fileHashBusy', { name }))
-    } else {
-      toast.error(t('fileHashFailed', { name, error: rpcErrorText(error, t) }))
+    const result = await rpc.daemon.task.hash({ taskId: view.taskId, algorithm, expectedHex })
+    if (expectedHex !== undefined && typeof result.matches !== 'boolean') {
+      return { error: t('fileHashVerificationUnavailable') }
     }
+    return { result }
+  } catch (error) {
+    const conflict = error instanceof RpcError && error.is('conflict')
+    const busy = conflict && !error.reason
+    const message = conflict && error.reason === 'taskStateConflict'
+      ? t('fileHashChanged', { name })
+      : busy
+        ? t('fileHashBusy', { name })
+        : t('fileHashFailed', { name, error: rpcErrorText(error, t) })
+    if (notify && expectedHex === undefined) {
+      if (busy) toast.warning(message)
+      else toast.error(message)
+    }
+    return { error: message }
   }
 }
 

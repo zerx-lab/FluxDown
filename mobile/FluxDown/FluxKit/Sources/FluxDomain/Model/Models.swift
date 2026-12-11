@@ -79,6 +79,8 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
     public var groupId: String
     public var rssSourceId: String
     public var fileMissing: Bool
+    /// 引擎确认的真实产物目录；不能按协议或文件名推断。旧主机缺省 false。
+    public var isDirectory: Bool
     public var autoRoute: String
     public var sourceBytes: SourceBytes
     public var uploadedBytes: Int64
@@ -95,6 +97,8 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
     public var seedUploadLimitBps: Int64
     /// 超级做种（`daemon.task.setSuperSeeding`）。旧主机缺省 false。
     public var btSuperSeeding: Bool
+    /// 自动按内容去重复用现有文件；任务仍为已完成。
+    public var duplicateDownload: Bool
 
     public init(
         taskId: String,
@@ -112,6 +116,7 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
         groupId: String = "",
         rssSourceId: String = "",
         fileMissing: Bool = false,
+        isDirectory: Bool = false,
         autoRoute: String = "",
         sourceBytes: SourceBytes = SourceBytes(),
         uploadedBytes: Int64 = 0,
@@ -122,7 +127,8 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
         btFirstLastPiecesFirst: Bool = false,
         btDownloadLimitBps: Int64 = 0,
         seedUploadLimitBps: Int64 = 0,
-        btSuperSeeding: Bool = false
+        btSuperSeeding: Bool = false,
+        duplicateDownload: Bool = false
     ) {
         self.taskId = taskId
         self.url = url
@@ -139,6 +145,7 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
         self.groupId = groupId
         self.rssSourceId = rssSourceId
         self.fileMissing = fileMissing
+        self.isDirectory = isDirectory
         self.autoRoute = autoRoute
         self.sourceBytes = sourceBytes
         self.uploadedBytes = uploadedBytes
@@ -150,6 +157,7 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
         self.btDownloadLimitBps = btDownloadLimitBps
         self.seedUploadLimitBps = seedUploadLimitBps
         self.btSuperSeeding = btSuperSeeding
+        self.duplicateDownload = duplicateDownload
     }
 
     public var id: String { taskId }

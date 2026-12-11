@@ -1,14 +1,15 @@
 //! 下载拦截平面的插件侧：按任务挑选匹配插件，并把各阶段调用转给脚本运行时。
 
 use crate::logger::log_warn;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use super::{
     EXTERNAL_TOOL_HOOK_BUDGET, LoadedPlugin, PluginManager, build_typed_settings_json, value_of,
 };
-use crate::intercept::{InterceptStage, InterceptorEntry, TaskEgressView, TaskInterceptor};
+use crate::intercept::{
+    FileScope, InterceptStage, InterceptorEntry, TaskEgressView, TaskInterceptor,
+};
 use crate::plugin::audit::PluginAuditRow;
 use crate::plugin::call_egress::CallEgress;
 use crate::plugin::manifest::{
@@ -88,7 +89,7 @@ impl PluginManager {
         task_id: &str,
         stage: InterceptStage,
         arg_json: String,
-        file_root: Option<PathBuf>,
+        file_root: Option<FileScope>,
         egress: Option<Arc<CallEgress>>,
     ) -> Result<Option<String>, PluginError> {
         let (manifest, streak, source, dev_mode) = {
@@ -463,7 +464,7 @@ impl TaskInterceptor for PluginTaskInterceptor {
         identity: &str,
         stage: InterceptStage,
         arg_json: String,
-        file_root: Option<PathBuf>,
+        file_root: Option<FileScope>,
     ) -> Result<Option<String>, String> {
         let pm = self.pm.clone();
         let task_id = self.task_id.clone();

@@ -79,6 +79,7 @@ pub enum ActorOperation {
         /// 参照文件名（浏览器捕获的原始名），见 `DaemonCreateTaskParams::name_hint`。
         name_hint: String,
         unattended: bool,
+        fresh_download: bool,
         /// 分类目录路由，见 `DaemonCreateTaskParams::category_route`。
         category_route: Option<fluxdown_protocol::CategoryRouteDto>,
     },
@@ -244,6 +245,7 @@ pub enum ActorOperation {
     HashTask {
         task_id: String,
         algorithm: fluxdown_engine::file_hash::HashAlgorithm,
+        expected_hex: Option<String>,
     },
     CreateQueue {
         name: String,
@@ -757,7 +759,7 @@ async fn run_actor(
             event = next_worker_event(&mut receivers.done, &mut redownload_timers) => match event {
                 WorkerEvent::Done(done) => {
                     arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
-                    let request = if done.phase == fluxdown_engine::download_manager::TaskDonePhase::Finished
+                    let request = if matches!(done.phase, fluxdown_engine::download_manager::TaskDonePhase::Finished)
                         && redownloads.get(&done.task_id)
                             .is_some_and(|request| request.generation == done.generation)
                     {
@@ -1299,8 +1301,16 @@ async fn dispatch_operation(
                 }
             }
         }
-        ActorOperation::HashTask { task_id, algorithm } => {
-            match engine.manager.file_hash_future(&task_id, algorithm).await {
+        ActorOperation::HashTask {
+            task_id,
+            algorithm,
+            expected_hex,
+        } => {
+            match engine
+                .manager
+                .file_hash_future(&task_id, algorithm, expected_hex.as_deref())
+                .await
+            {
                 Ok(future) => {
                     let maintenance_tx = maintenance_tx.clone();
                     tokio::spawn(async move {
@@ -1432,6 +1442,7 @@ async fn execute_operation(
             hint_file_size,
             name_hint,
             unattended,
+            fresh_download,
             category_route,
         } => {
             let request = *request;
@@ -1481,6 +1492,7 @@ async fn execute_operation(
                     http_password: request.http_password,
                     save_site_auth: request.save_site_auth,
                     unattended_selection: unattended,
+                    fresh_download,
                     category_route: category_route
                         .map(fluxdown_engine_protocol::category_route_to_engine),
                     ..Default::default()
@@ -2591,8 +2603,11 @@ async fn commit_maintenance(
                 .manager
                 .commit_file_hash(outcome)
                 .await
-                .map(|file_hash| {
-                    ActorResult::TaskHash(fluxdown_protocol::TaskHashResult { file_hash })
+                .map(|result| {
+                    ActorResult::TaskHash(fluxdown_protocol::TaskHashResult {
+                        file_hash: result.file_hash,
+                        matches: result.matches,
+                    })
                 })
                 .map_err(file_hash_error);
             if ack.send(result).is_err() {
@@ -2993,7 +3008,9 @@ fn file_hash_error(error: fluxdown_engine::file_hash::FileHashError) -> ActorErr
     use fluxdown_engine::file_hash::FileHashError;
     match error {
         FileHashError::NotFound => ActorError::NotFound,
-        FileHashError::NotEligible => ActorError::InvalidArgument(error.to_string()),
+        FileHashError::NotEligible | FileHashError::InvalidExpectedHash(_) => {
+            ActorError::InvalidArgument(error.to_string())
+        }
         FileHashError::Busy => ActorError::Conflict(error.to_string()),
         // 取消只来自删除 / 重新下载 / 关停：对调用方即「任务已变化」，不是计算失败。
         FileHashError::Stale | FileHashError::Cancelled => {
@@ -3023,7 +3040,7 @@ fn log_auto_file_hash_error(task_id: &str, error: &fluxdown_engine::file_hash::F
         | FileHashError::NotEligible => {
             tracing::debug!(task_id, %error, "auto file hash discarded");
         }
-        FileHashError::Busy | FileHashError::Failed(_) => {
+        FileHashError::Busy | FileHashError::InvalidExpectedHash(_) | FileHashError::Failed(_) => {
             tracing::warn!(task_id, %error, "auto file hash failed");
         }
     }
@@ -3944,6 +3961,10 @@ fn batch_delete_result(
     >,
 ) -> Result<usize, ActorError> {
     match result {
+        Ok(outcome) if outcome.shared_outputs_failed > 0 => Err(ActorError::Operation(format!(
+            "{} task record(s) deleted, {} task(s) kept, and {} shared output(s) could not be removed",
+            outcome.deleted, outcome.failed, outcome.shared_outputs_failed
+        ))),
         Ok(outcome) if outcome.failed == 0 => Ok(outcome.deleted),
         Ok(outcome) => Err(ActorError::TaskFilesKept {
             in_use: outcome.files_in_use,
@@ -4455,6 +4476,7 @@ mod tests {
             hint_file_size: 0,
             name_hint: String::new(),
             unattended: false,
+            fresh_download: false,
             category_route: None,
         };
         let reason = |result: Result<super::ActorResult, ActorError>| match result {
@@ -5092,6 +5114,71 @@ mod tests {
         desktop_redownload_while_worker_is_finishing(true).await;
     }
 
+    #[tokio::test]
+    async fn desktop_redownload_keeps_shared_file_owned_by_another_task() {
+        use std::sync::Arc;
+
+        use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
+
+        let dir = std::env::temp_dir().join(format!("fluxdown_shared_{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&dir).await.unwrap();
+        let save_dir = dir.to_string_lossy().into_owned();
+        let mut engine = Engine::new(
+            EngineConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: save_dir.clone(),
+                app_data_dir: save_dir.clone(),
+                bt_config: Default::default(),
+                proxy_config: Default::default(),
+                user_agent: String::new(),
+                data_dir_override: Some(dir.clone()),
+                database_url: None,
+            },
+            Arc::new(NoopSink),
+            Arc::new(NoopSelection),
+        )
+        .await
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/shared.bin", listener.local_addr().unwrap());
+        let original = dir.join("shared.bin");
+        tokio::fs::write(&original, b"original").await.unwrap();
+        for task_id in ["owner", "duplicate"] {
+            engine
+                .db
+                .insert_task(task_id, &url, "shared.bin", &save_dir, 1, 8, "", "", "", 3)
+                .await
+                .unwrap();
+        }
+        engine
+            .db
+            .set_exists_decision("duplicate", "sha256-reuse")
+            .await
+            .unwrap();
+        let events = crate::event_hub::DaemonEventHub::new(Default::default(), 32);
+        let result = super::execute_operation(
+            ActorOperation::RestartMissingFile {
+                task_id: "duplicate".into(),
+                recreate_if_present: true,
+            },
+            &mut engine,
+            &events,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(result, super::ActorResult::Boolean(false)));
+        assert!(engine.db.load_task_by_id("duplicate").await.unwrap().is_some());
+        let owner = engine.db.load_task_by_id("owner").await.unwrap().unwrap();
+        assert_eq!((owner.status, owner.file_name.as_str()), (3, "shared.bin"));
+        assert_eq!(tokio::fs::read(&original).await.unwrap(), b"original");
+        engine.manager.shutdown().await;
+        drop(engine);
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
     async fn desktop_redownload_while_worker_is_finishing(worker_finishes: bool) {
         use std::{sync::Arc, time::Duration};
 
@@ -5352,6 +5439,42 @@ mod tests {
                 .is_some(),
             "task record is kept"
         );
+        assert!(dir.join("locked.bin").join("payload").exists());
+
+        // With all references selected, shared cleanup takes place after the
+        // record transaction. A failed unlink must not claim either row survived.
+        engine
+            .db
+            .insert_task(
+                "duplicate",
+                "https://example.invalid/duplicate.bin",
+                "locked.bin",
+                &dir_text,
+                8,
+                0,
+                "",
+                "",
+                "",
+                3,
+            )
+            .await
+            .expect("insert duplicate");
+        let result = execute_operation(
+            ActorOperation::DeleteTasks {
+                task_ids: vec!["done".to_owned(), "duplicate".to_owned()],
+                delete_files: true,
+            },
+            &mut engine,
+            &events,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ActorError::Operation(message)) if message.contains("2 task record(s) deleted")
+        ));
+        for id in ["done", "duplicate"] {
+            assert!(engine.db.load_task_by_id(id).await.unwrap().is_none());
+        }
         assert!(dir.join("locked.bin").join("payload").exists());
 
         drop(engine);
@@ -5858,6 +5981,7 @@ mod tests {
             ActorOperation::HashTask {
                 task_id: "done".to_owned(),
                 algorithm: sha256,
+                expected_hex: None,
             },
             ack,
             &mut engine,
@@ -5873,7 +5997,10 @@ mod tests {
         let expected =
             "sha256=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".to_owned();
         match response.await.expect("hash acknowledged") {
-            Ok(super::ActorResult::TaskHash(result)) => assert_eq!(result.file_hash, expected),
+            Ok(super::ActorResult::TaskHash(result)) => {
+                assert_eq!(result.file_hash, expected);
+                assert_eq!(result.matches, None, "legacy requests only compute");
+            }
             _ => panic!("completed single-file task must be hashed"),
         }
         let done = engine
@@ -5884,10 +6011,47 @@ mod tests {
             .expect("done exists");
         assert_eq!(done.file_hash, expected);
 
+        // Matching the previous hash is not enough: explicit verification reads the file again.
+        tokio::fs::write(dir.join("hello.txt"), b"world")
+            .await
+            .expect("replace landed bytes");
+        let (ack, response) = tokio::sync::oneshot::channel();
+        super::dispatch_operation(
+            ActorOperation::HashTask {
+                task_id: "done".to_owned(),
+                algorithm: sha256,
+                expected_hex: Some(expected.strip_prefix("sha256=").unwrap().to_uppercase()),
+            },
+            ack,
+            &mut engine,
+            &events,
+            &maintenance_tx,
+        )
+        .await;
+        let event = maintenance_rx.recv().await.expect("verification result");
+        super::commit_maintenance(event, &mut engine, &events, &maintenance_tx).await;
+        let Ok(super::ActorResult::TaskHash(result)) = response.await.expect("verification acknowledged")
+        else {
+            panic!("a mismatch is a successful verification");
+        };
+        assert_eq!(result.matches, Some(false));
+        assert_eq!(
+            result.file_hash,
+            "sha256=486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7"
+        );
+        let verified = engine
+            .db
+            .load_task_by_id("done")
+            .await
+            .expect("load verified task")
+            .expect("verified task exists");
+        assert_eq!(verified.file_hash, result.file_hash);
+        assert_eq!(verified.checksum, done.checksum);
+
         // 计算期间任务被重新下载：结果作废，不写回。
         let job = engine
             .manager
-            .file_hash_future("again", sha256)
+            .file_hash_future("again", sha256, None)
             .await
             .expect("eligible");
         engine
@@ -5920,6 +6084,7 @@ mod tests {
                 ActorOperation::HashTask {
                     task_id: task_id.to_owned(),
                     algorithm: sha256,
+                    expected_hex: None,
                 },
                 ack,
                 &mut engine,

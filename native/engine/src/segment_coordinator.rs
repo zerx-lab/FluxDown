@@ -1969,6 +1969,20 @@ pub async fn run_coordinated_download(
     if file_layout.preallocates() {
         preallocate_file_len(dest, effective_total_bytes as u64, &temp_file_guard).await?;
     }
+    // Snapshot the preallocation before workers run; never unlink a different file.
+    let reuse_stage = if spec
+        .reuse
+        .as_ref()
+        .is_some_and(|reuse| reuse.may_check_response())
+    {
+        let path = dest.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::file_hash::VerifiedFile::capture(&path))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    } else {
+        None
+    };
     let split_window = file_layout.split_window();
 
     // ----- 3. Shared state for progress reporting ---------------------------
@@ -2559,6 +2573,12 @@ pub async fn run_coordinated_download(
                     }
 
                     Some(WorkerEvent::Failed { worker_id, seg_index, error }) => {
+                        if matches!(error, DownloadError::ReusedFile { .. }) {
+                            worker_cancel.cancel();
+                            worker_assign_txs.clear();
+                            final_error = Some(error);
+                            break;
+                        }
                         // 段失败即其响应流已断；若正是开放式首段则解除跟踪
                         //（重派 assignment 均为闭区间，不再具备开放式语义）。
                         if open_ended_streaming == Some(seg_index) {
@@ -4134,6 +4154,13 @@ pub async fn run_coordinated_download(
     flush_source_bytes(db, task_id, spawn_gen, source_peak, &mut source_flushed).await;
 
     if let Some(err) = final_error {
+        if matches!(err, DownloadError::ReusedFile { .. }) {
+            if let Some(stage) = reuse_stage {
+                crate::download_manager::content_reuse::discard_staged_file(task_id, dest, stage)
+                    .await;
+            }
+            crate::downloader::discard_reused_segments(db, task_id).await;
+        }
         return Err(err);
     }
 
@@ -5575,6 +5602,9 @@ async fn do_segment_with_retry(
                 attempts = 0;
             }
             Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+            Err(e @ (DownloadError::UnexpectedHtml(_) | DownloadError::ReusedFile { .. })) => {
+                return Err(e);
+            }
             // 文件版本变化：重试必然拿到同样的 200（validator 永不再匹配），且旧数据
             // 已作废。立即返回，让 coordinator 走 Path B → run_download_inner 清空临时
             // 文件 + 重下新版本；绝不当瞬时错误退避重试（那会空烧退避并误入串行降级
@@ -5931,6 +5961,11 @@ async fn do_segment(
         }
     };
     let resp = resp.error_for_status()?;
+    let html_check = spec.check_html_response(&resp, url, &reqwest::Method::GET);
+    let safe_for_reuse = html_check.is_ok();
+    if plain_first || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        html_check?;
+    }
     spec.confirm(&used);
     // 记录 SYS 租约实际连接的 HTTPS 对端（域名取跟随重定向后的最终 URL）。
     if sys_lease
@@ -5945,6 +5980,16 @@ async fn do_segment(
         });
     }
     spec.persist_confirmed_ua(&used, db, task_id).await;
+    if safe_for_reuse
+        && sys_lease
+        && scope.owns_task_total
+        && actual_start == 0
+        && (resp.status() == reqwest::StatusCode::OK
+            || crate::downloader::parse_content_range_start(resp.headers()) == Some(0))
+        && let Some(reuse) = &spec.reuse
+    {
+        reuse.check_response(db, task_id, cancel, &resp).await?;
+    }
     if reuse_redirect && direct.is_none() && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         request_path.learn_redirect(url, resp.url().as_str());
     }
@@ -6026,7 +6071,7 @@ async fn do_segment(
         // 忽略/不支持 Range 时对 `bytes=0-` 返回整文件），直接采用——写循环按
         // 共享预算截断，行为与 206 无异。不置 conn_sensitive、不记录单连接
         // 缓存（这条流本身就是最优路径；其余 worker 的非 206 照常走信号路径）。
-        let accepted_open_ended_200 = open_ended
+        let accepted_open_ended_200 = safe_for_reuse && open_ended
             && actual_start == 0
             && resp.status() == reqwest::StatusCode::OK
             && request_end >= seg_end;
@@ -6692,7 +6737,9 @@ async fn do_segment(
 /// During shutdown only local persistence failures can replace a normal cancellation.
 fn record_shutdown_worker_event(event: WorkerEvent, final_error: &mut Option<DownloadError>) {
     if let WorkerEvent::Failed { error, .. } = event {
-        if matches!(error, DownloadError::Io(_) | DownloadError::Db(_)) {
+        if matches!(error, DownloadError::ReusedFile { .. }) {
+            *final_error = Some(error);
+        } else if matches!(error, DownloadError::Io(_) | DownloadError::Db(_)) {
             if matches!(final_error, None | Some(DownloadError::Cancelled)) {
                 *final_error = Some(error);
             } else {
@@ -6764,6 +6811,36 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn committed_reuse_wins_over_sibling_failure_during_worker_drain() {
+        let mut outcome = Some(DownloadError::Other("sibling segment failed".into()));
+        super::record_shutdown_worker_event(
+            super::WorkerEvent::Failed {
+                worker_id: 0,
+                seg_index: 0,
+                error: DownloadError::ReusedFile {
+                    size: 8,
+                    name: "existing.bin".into(),
+                    save_dir: "existing-directory".into(),
+                    after_transfer: false,
+                },
+            },
+            &mut outcome,
+        );
+        super::record_shutdown_worker_event(
+            super::WorkerEvent::Failed {
+                worker_id: 2,
+                seg_index: 2,
+                error: DownloadError::Io(std::io::Error::other("sibling checkpoint failed")),
+            },
+            &mut outcome,
+        );
+        assert!(matches!(
+            outcome,
+            Some(DownloadError::ReusedFile { size: 8, name, .. }) if name == "existing.bin"
+        ));
+    }
 
     #[tokio::test]
     async fn preallocate_file_len_preserves_data_and_never_shrinks_existing_file() {

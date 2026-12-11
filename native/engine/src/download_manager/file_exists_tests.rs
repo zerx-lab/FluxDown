@@ -544,18 +544,64 @@ async fn matching_checksum_does_not_override_rename_or_overwrite() {
         ),
     ] {
         fx.mgr.set_file_exists_behavior(behavior);
-        fx.write_existing(name, b"abc");
-        let mut spec = fx.spec(name);
-        spec.checksum = CHECKSUM.into();
-        let id = fx.mgr.create_task(spec).await.expect("create");
-        fx.pump_until_status(&id, 3).await;
-        assert_eq!(fx.name(&id).await, expected);
-        assert!(!fx.mgr.has_unowned_existing_path(&id).await);
-        assert_eq!(
-            std::fs::read(fx.dir.join(expected)).expect("written file"),
-            b"abc"
-        );
+        for (prefix, hint, checksum) in [
+            ("", -1, CHECKSUM),
+            ("known-", 3, CHECKSUM),
+            ("staged-", 3, ""),
+        ] {
+            let name = format!("{prefix}{name}");
+            let expected = format!("{prefix}{expected}");
+            fx.write_existing(&name, b"abc");
+            let mut spec = fx.spec(&name);
+            spec.hint_file_size = hint;
+            spec.checksum = checksum.into();
+            let id = fx.mgr.create_task(spec).await.expect("create");
+            fx.pump_until_status(&id, 3).await;
+            assert_eq!(fx.name(&id).await, expected);
+            assert!(!fx.mgr.has_unowned_existing_path(&id).await);
+            assert_eq!(
+                std::fs::read(fx.dir.join(expected)).expect("written file"),
+                b"abc"
+            );
+        }
     }
+    server.abort();
+    assert!(server.await.expect_err("server aborted").is_cancelled());
+    std::fs::remove_dir_all(&fx.dir).expect("cleanup");
+}
+
+#[tokio::test]
+async fn recreated_redownload_keeps_fresh_bytes_despite_matching_local_files() {
+    let (selector, _) = FakeSelector::new(false);
+    let mut fx = fixture("fresh_recreate", 1, selector, FileExistsBehavior::Skip).await;
+    let (url, server) = checksum_fixture_server();
+    fx.base_url = url;
+    fx.write_existing("history.bin", b"abc");
+    for (name, checksum, start_paused, expected) in [
+        ("fresh.bin", CHECKSUM, false, "fresh.bin"),
+        ("history.bin", "", true, "history (1).bin"),
+    ] {
+        let mut spec = fx.spec(name);
+        // Size and expected digest would allow reusing history.bin before any HTTP request.
+        spec.hint_file_size = 3;
+        spec.checksum = checksum.into();
+        spec.start_paused = start_paused;
+        spec.fresh_download = true;
+        let id = fx.mgr.create_task(spec).await.expect("create fresh task");
+        if start_paused {
+            fx.mgr.resume_task(&id).await;
+        }
+        fx.pump_until_status(&id, 3).await;
+        let task = fx.db.load_task_by_id(&id).await.unwrap().unwrap();
+        assert_eq!(task.file_name, expected);
+        assert!(!task.duplicate_download);
+        assert_eq!(std::fs::read(fx.dir.join(expected)).unwrap(), b"abc");
+        fx.pump_until("fresh task retired", |manager| {
+            !manager.active_tasks.contains_key(&id)
+        })
+        .await;
+    }
+    assert_eq!(std::fs::read(fx.dir.join("history.bin")).unwrap(), b"abc");
     server.abort();
     assert!(server.await.expect_err("server aborted").is_cancelled());
     std::fs::remove_dir_all(&fx.dir).expect("cleanup");
@@ -1408,7 +1454,7 @@ async fn batch_delete_uses_the_name_claimed_when_the_worker_exits() {
     );
     assert!(
         fx.db
-            .reset_missing_task_for_restart(&id)
+            .reset_missing_task_for_restart(&id, false)
             .await
             .expect("queue restart")
     );
@@ -1488,7 +1534,9 @@ async fn checksum_task_does_not_reuse_or_remove_a_replaced_partial() {
                 hls_http_fallback: false,
             })),
         );
-        std::fs::rename(&path, fx.dir.join("old-partial")).expect("move original partial aside");
+        // Keep the old inode available without presenting it as a finished reuse candidate.
+        let displaced = fx.dir.join(format!("old-partial{}", downloader::TEMP_EXT));
+        std::fs::rename(&path, &displaced).expect("move original partial aside");
         fx.write_existing(&partial, b"xyz");
 
         if restart {
@@ -1510,6 +1558,10 @@ async fn checksum_task_does_not_reuse_or_remove_a_replaced_partial() {
         assert_eq!(
             std::fs::read(&path).expect("preserve sibling partial"),
             b"xyz"
+        );
+        assert_eq!(
+            std::fs::read(displaced).expect("preserve original inode"),
+            b"abc"
         );
         server.abort();
         assert!(server.await.expect_err("server aborted").is_cancelled());
@@ -1783,6 +1835,10 @@ async fn check_hls_fallback_resume(restart: bool) {
     })
     .await;
     assert_eq!(fx.status(&id).await, 2);
+    // The pause flushes buffered bytes. The on-disk prefix can exceed the
+    // minimum observed above before the cancellation reaches the worker.
+    let persisted = std::fs::metadata(&partial).expect("paused partial").len() as usize;
+    assert!((MIB..=PREFIX).contains(&persisted));
     if restart {
         fx.mgr.shutdown().await;
         let (selector, _answers) = FakeSelector::new(false);
@@ -1792,7 +1848,10 @@ async fn check_hls_fallback_resume(restart: bool) {
 
     fx.mgr.resume_task(&id).await;
     fx.pump_until_status(&id, 3).await;
-    assert_eq!(requests.try_recv().expect("positive Range offset"), MIB);
+    assert_eq!(
+        requests.try_recv().expect("positive Range offset"),
+        persisted
+    );
     assert_eq!(fx.name(&id).await, name);
     assert!(!partial.exists());
     assert_eq!(
@@ -2195,16 +2254,17 @@ async fn single_stream_failure_before_first_byte_leaves_no_partial_and_name_is_r
     let (selector, _answers) = FakeSelector::new(false);
     let mut fx = fixture("pre_byte_fail", 1, selector, FileExistsBehavior::Rename).await;
     fx.mgr.set_max_auto_retries(0);
-    let (url, healthy, server) = flaky_body_server(b"hello", false);
-    fx.base_url = url;
     for recreate in [false, true] {
+        // Distinct payloads keep completed-content reuse from masking name allocation.
+        let body = if recreate { b"world" } else { b"hello" };
+        let (url, healthy, server) = flaky_body_server(body, false);
+        fx.base_url = url;
         let name = if recreate {
             "recreate.bin"
         } else {
             "resume.bin"
         };
         let partial = fx.dir.join(format!("{name}{}", downloader::TEMP_EXT));
-        healthy.store(false, Ordering::SeqCst);
         let mut spec = fx.spec(name);
         spec.segments = 1;
         let id = fx.mgr.create_task(spec).await.expect("start single stream");
@@ -2235,12 +2295,12 @@ async fn single_stream_failure_before_first_byte_leaves_no_partial_and_name_is_r
         assert_eq!(fx.name(&id).await, name, "the name must not be dodged");
         assert_eq!(
             std::fs::read(fx.dir.join(name)).expect("completed output"),
-            b"hello"
+            body
         );
         assert!(!partial.exists(), "completion consumes the partial");
+        server.abort();
+        assert!(server.await.expect_err("abort server").is_cancelled());
     }
-    server.abort();
-    assert!(server.await.expect_err("abort server").is_cancelled());
     fx.mgr.shutdown().await;
     std::fs::remove_dir_all(fx.dir).expect("remove fixture");
 }

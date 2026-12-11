@@ -198,7 +198,7 @@ The two exceptions: [`flux.task.requestRetry`](#fluxtaskrequestretryopts) (insid
 
 ### `intercept(ctx)`
 
-The task interceptor entry point, called only when the manifest declares `interceptors.entry` (and `permissions` includes `"intercept"`). One global function handles every subscribed stage; dispatch on `ctx.stage` (`prepare`, `probed`, `refresh`, `selectVariant`, `selectPeriod`, `segments`, `liveSegments`, `remux`, `finalize`, `failed`). Return `null` / `undefined` for no change. Contexts, results and the `RequestPatch` rules are in the [interceptors guide](/docs/en/plugins/interceptors-guide/); in TypeScript use `defineInterceptors` from `fluxdown-plugin-sdk/runtime`. Calls share the resolve pool and circuit breaker; `remux` and `finalize` calls from a plugin with the `ffmpeg` or `ytdlp` permission run under the longer post-processing budget. In `remux`, `flux.ffmpeg` / `flux.ffprobe` and `flux.task.recordArtifact` also work, jailed to `ctx.saveDir`.
+The task interceptor entry point, called only when the manifest declares `interceptors.entry` (and `permissions` includes `"intercept"`). One global function handles every subscribed stage; dispatch on `ctx.stage` (`prepare`, `probed`, `refresh`, `selectVariant`, `selectPeriod`, `segments`, `liveSegments`, `remux`, `finalize`, `failed`). Return `null` / `undefined` for no change. Contexts, results and the `RequestPatch` rules are in the [interceptors guide](/docs/en/plugins/interceptors-guide/); in TypeScript use `defineInterceptors` from `fluxdown-plugin-sdk/runtime`. Calls share the resolve pool and circuit breaker; `remux` and `finalize` calls from a plugin with the `ffmpeg` or `ytdlp` permission run under the longer post-processing budget. In `remux`, `flux.ffmpeg` / `flux.ffprobe` work in `ctx.saveDir`, while `flux.task.recordArtifact` registers files in `ctx.task.saveDir`.
 
 ### `authenticate(ctx)`
 
@@ -474,7 +474,7 @@ For one-shot entries the object is a snapshot built at call time. In `main` it i
 
 ### `flux.task.recordArtifact(name)`
 
-`await flux.task.recordArtifact('video.srt')` — register a file your `onDone` hook created next to the download as a **derived artifact** of the task: when the user deletes the task **and its files**, the artifact is deleted too. `onDone` only; elsewhere the call rejects with `flux.task.recordArtifact 仅 onDone 钩子可用`.
+`await flux.task.recordArtifact('video.srt')` registers a file already next to the download as a **derived artifact** of the task. When the user deletes the task **and its files**, the artifact is deleted too. Available in `onDone` and in the `remux` and `finalize` interceptor stages; elsewhere the call rejects with `flux.task.recordArtifact 仅 onDone 钩子可用`.
 
 `name` must be a bare file name in the task's save folder:
 
@@ -482,7 +482,7 @@ For one-shot entries the object is a snapshot built at call time. In `main` it i
 - starts with the stem of the task's main file (the name without extension) — an unrelated file cannot be registered;
 - the file must already exist in the save folder.
 
-Violations reject with `recordArtifact: …`. Write the file first (typically with `flux.ffmpeg.run`), then record it.
+Violations reject with `recordArtifact: …`. In `remux`, this checks `ctx.task.saveDir`, not the private `ctx.saveDir`. To publish a finished file from the private workspace, return it as `output` instead.
 
 ### `flux.ffmpeg`
 

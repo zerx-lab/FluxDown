@@ -276,6 +276,9 @@ impl DownloadManager {
     async fn edit_move_plan(&self, edit: &PreparedEdit) -> Result<MovePlan, String> {
         let old = &edit.original;
         let new = &edit.updated;
+        if old.status == 3 && self.has_unowned_existing_path(&old.task_id).await {
+            return Err("shared-source-file".into());
+        }
         if !old.file_name.is_empty() && !is_safe_file_name(&old.file_name) {
             return Err("invalid-original-name".into());
         }
@@ -283,7 +286,14 @@ impl DownloadManager {
         let new_dir = PathBuf::from(&new.save_dir);
         let old_path = old_dir.join(&old.file_name);
         let new_path = new_dir.join(&new.file_name);
+        let require_primary = old.status == 3;
+        if require_primary && old.file_name.is_empty() {
+            return Err("missing-source-file".into());
+        }
         let mut candidates = Vec::new();
+        if !old.file_name.is_empty() && (require_primary || !super::is_bt_url(&old.url)) {
+            candidates.push((old_path.clone(), new_path.clone()));
+        }
         #[cfg(feature = "bt")]
         if super::is_bt_url(&old.url) {
             for name in self
@@ -291,22 +301,29 @@ impl DownloadManager {
                 .await
                 .map_err(|e| format!("move: {e:#}"))?
             {
-                candidates.push((old_dir.join(&name), new_dir.join(name)));
+                if !require_primary || name != old.file_name {
+                    candidates.push((old_dir.join(&name), new_dir.join(name)));
+                }
             }
         }
-        if !super::is_bt_url(&old.url) && !old.file_name.is_empty() {
-            candidates.push((old_path.clone(), new_path.clone()));
+        if !super::is_bt_url(&old.url) && require_primary {
+            // On completion, the old video/HTTP checkpoint and basename no
+            // longer claim a partial. Audio companions have explicit paths.
+            let owned = self
+                .db
+                .load_cleanup_task(&old.task_id)
+                .await
+                .map_err(|e| format!("db: {e:#}"))?
+                .ok_or("not-found")?;
+            for name in [owned.audio_output_name, owned.audio_partial_name] {
+                if is_safe_file_name(&name) {
+                    candidates.push((old_dir.join(&name), new_dir.join(name)));
+                }
+            }
+        } else if !super::is_bt_url(&old.url) && !old.file_name.is_empty() {
             candidates.push((
-                PathBuf::from(format!(
-                    "{}{}",
-                    old_path.display(),
-                    crate::downloader::TEMP_EXT
-                )),
-                PathBuf::from(format!(
-                    "{}{}",
-                    new_path.display(),
-                    crate::downloader::TEMP_EXT
-                )),
+                super::download_temp_path(&old.save_dir, &old.file_name),
+                super::download_temp_path(&new.save_dir, &new.file_name),
             ));
             if crate::hls_downloader::is_hls_url(&old.url)
                 || crate::dash_downloader::is_dash_url(&old.url)
@@ -392,7 +409,11 @@ impl DownloadManager {
                     }
                     pairs.push((source, target));
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if require_primary && source == old_path {
+                        return Err("missing-source-file".into());
+                    }
+                }
                 Err(e) => return Err(format!("move: {e}")),
             }
         }

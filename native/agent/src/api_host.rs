@@ -10,20 +10,21 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use fluxdown_api::service::{ApiError, ApiHost, LiveSpeed, TaskEvent};
+use fluxdown_protocol::daemon::{VerifyTaskHashRequest, VerifyTaskHashResponse};
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
     ApplicationErrorCode, BtGuardEntriesAddParams, BtGuardEntriesListDto, BtGuardEntriesListParams,
     BtGuardEntriesRemoveDto, BtGuardEntriesRemoveParams, BtGuardEntryDto, BtGuardEventsListDto,
     BtGuardEventsListParams, BtGuardStateDto, ChangeTaskUrlParams, CreateGroupRequest,
     CreateGroupResponse, CreateTaskRequest, DaemonConfigPatch, DaemonCreateTaskParams,
-    DownloadRequest, GroupDto, InstallPluginDevRequest, InstalledPlugin, LinkAuth,
-    LinkCodeResponse, LinkDeviceInfo, LinkDiscoveredPeer, LinkPairBeginResponse,
+    DaemonTaskHashParams, DownloadRequest, GroupDto, InstallPluginDevRequest, InstalledPlugin,
+    LinkAuth, LinkCodeResponse, LinkDeviceInfo, LinkDiscoveredPeer, LinkPairBeginResponse,
     LinkPairConfirmOutcome, LinkPairConfirmRequest, LinkPairHelloRequest, LinkPairHelloResponse,
     LinkPairRevealRequest, LinkPairRevealResponse, LinkPingInfo, MarketEntryDto,
     MarketInstallRequest, PluginAuthRequest, PluginAuthResponse, PluginDto, QueueDto,
     ResolvePreviewRequest, ResolvePreviewResponse, RpcErrorObject, RssItemActionRequest,
     RssItemDto, RssSourceDto, RssValidateRequest, RssValidateResponse, SiteAuthCredentialDto,
-    SiteAuthEntryDto, SiteAuthGetParams, SiteAuthSaveRequest, TaskDto,
+    SiteAuthEntryDto, SiteAuthGetParams, SiteAuthSaveRequest, TaskDto, TaskHashResult,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -147,6 +148,7 @@ impl ApiHost for AgentApiHost {
                     request,
                     torrent_blob_id: None,
                     unattended: false,
+                    fresh_download: false,
                     hint_file_size: None,
                     name_hint: None,
                     category_route: None,
@@ -205,6 +207,24 @@ impl ApiHost for AgentApiHost {
             .await
             .map(|_| ())
             .map_err(|error| engine_code_error(error, RenameCodes::ChangeUrl))
+    }
+
+    async fn verify_task_hash(
+        &self,
+        task_id: &str,
+        request: VerifyTaskHashRequest,
+    ) -> Result<VerifyTaskHashResponse, ApiError> {
+        let result = self
+            .rpc(
+                method::DAEMON_TASK_HASH,
+                DaemonTaskHashParams {
+                    task_id: task_id.to_owned(),
+                    algorithm: request.algorithm,
+                    expected_hex: Some(request.expected_hex),
+                },
+            )
+            .await?;
+        verified_task_hash(result)
     }
 
     async fn pause_all(&self) -> Result<(), ApiError> {
@@ -683,6 +703,18 @@ pub(crate) fn object_error(error: RpcErrorObject) -> ApiError {
     }
 }
 
+fn verified_task_hash(result: TaskHashResult) -> Result<VerifyTaskHashResponse, ApiError> {
+    let Some(matches) = result.matches else {
+        return Err(ApiError::Internal(
+            "daemon returned no hash verification result".to_owned(),
+        ));
+    };
+    Ok(VerifyTaskHashResponse {
+        file_hash: result.file_hash,
+        matches,
+    })
+}
+
 /// 配置版本冲突时 daemon 报告的当前版本。
 fn conflict_revision(error: &RpcErrorObject) -> Option<u64> {
     let data = error.data.as_ref()?;
@@ -755,7 +787,10 @@ mod tests {
     use fluxdown_api::service::ApiError;
     use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, RpcErrorObject};
 
-    use super::{RenameCodes, blob_error, conflict_revision, engine_code_error, object_error};
+    use super::{
+        RenameCodes, blob_error, conflict_revision, engine_code_error, object_error,
+        verified_task_hash,
+    };
     use crate::capture::BlobError;
 
     fn internal(message: &str) -> RpcErrorObject {
@@ -846,6 +881,25 @@ mod tests {
             data: None,
         };
         assert!(matches!(object_error(bare), ApiError::Internal(m) if m == "method not found"));
+    }
+
+    #[test]
+    fn verify_task_hash_requires_comparison_from_daemon() {
+        let file_hash = "md5=d41d8cd98f00b204e9800998ecf8427e";
+        let old = serde_json::from_value(serde_json::json!({ "fileHash": file_hash })).unwrap();
+        assert!(matches!(
+            verified_task_hash(old),
+            Err(ApiError::Internal(message)) if message == "daemon returned no hash verification result"
+        ));
+        for matches in [true, false] {
+            let new = serde_json::from_value(serde_json::json!({
+                "fileHash": file_hash, "matches": matches,
+            }))
+            .unwrap();
+            let result = verified_task_hash(new).unwrap();
+            assert_eq!(result.file_hash, file_hash);
+            assert_eq!(result.matches, matches);
+        }
     }
 
     #[test]

@@ -108,7 +108,7 @@ internal fun GeneralTab(modelOf: () -> DetailModel?) {
     val unfinished = model.visual != TaskVisualState.Completed && model.visual != TaskVisualState.Seeding && model.visual != TaskVisualState.Missing
     val path = "${task.saveDir.trimEnd('/')}/${task.fileName}"
     GlassSection(Modifier.fluxFlowIn(2)) {
-        row { FluxKeyValue(str(R.string.infoStatus), statusWord(model.visual, model.queuePosition)) }
+        row { FluxKeyValue(str(R.string.infoStatus), statusWord(model.visual, model.queuePosition, task.duplicateDownload)) }
         if (task.totalBytes > 0) row { FluxKeyValue(str(R.string.infoSize), Format.bytes(task.totalBytes).toString()) }
         if (unfinished) row {
             val usesFragments = model.hlsFragments != null

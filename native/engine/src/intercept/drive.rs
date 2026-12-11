@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -16,8 +17,11 @@ use super::ctx::{
 use super::patch::{
     RequestPatch, RequestTarget, apply_request_patch, check_refresh_patch, request_snapshot,
 };
-use super::{ActivityNotes, InterceptAbort, InterceptStage, InterceptorEntry, TaskInterceptor};
+use super::{
+    ActivityNotes, FileScope, InterceptAbort, InterceptStage, InterceptorEntry, TaskInterceptor,
+};
 use crate::db::Db;
+use crate::download_manager::content_reuse::{ReusePublication, is_linked_path};
 use crate::logger::log_warn;
 
 /// 单次插件调用的结果。
@@ -49,7 +53,7 @@ pub(crate) async fn invoke<T: DeserializeOwned>(
     stage: InterceptStage,
     mut arg: serde_json::Value,
     cancel: Option<&CancellationToken>,
-    file_root: Option<&Path>,
+    file_root: Option<FileScope>,
 ) -> Invoke<T> {
     if let serde_json::Value::Object(map) = &mut arg {
         map.insert(
@@ -61,12 +65,7 @@ pub(crate) async fn invoke<T: DeserializeOwned>(
         Ok(j) => j,
         Err(e) => return Invoke::Failed(format!("上下文序列化失败: {e}")),
     };
-    let call = ic.call(
-        &entry.identity,
-        stage,
-        json,
-        file_root.map(Path::to_path_buf),
-    );
+    let call = ic.call(&entry.identity, stage, json, file_root);
     let result = match cancel {
         Some(token) => {
             tokio::select! {
@@ -524,11 +523,15 @@ async fn replace_output(
     input: &FinalizeInput<'_>,
     current: &str,
     name: &str,
-) -> Result<Option<i64>, String> {
+) -> Result<Option<(i64, Arc<Path>)>, String> {
     if !super::patch::valid_file_name(name) {
         return Err("replaceWith 非法".to_string());
     }
+    let publication = ReusePublication::lock(input.db).await;
     let target = input.save_dir.join(name);
+    if publication.is_moving(&target).await {
+        return Err("replacement file is being moved".to_owned());
+    }
     let meta = match tokio::fs::metadata(&target).await {
         Ok(m) if m.is_file() => m,
         _ => return Err("replaceWith 指向的文件不存在".to_string()),
@@ -536,7 +539,11 @@ async fn replace_output(
     if name == current {
         return Ok(None);
     }
-    match tokio::fs::remove_file(input.save_dir.join(current)).await {
+    let old = input.save_dir.join(current);
+    if publication.is_moving(&old).await || is_linked_path(input.db, &old, &[]).await {
+        return Err("原文件被其他下载使用".to_string());
+    }
+    match tokio::fs::remove_file(old).await {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("删除原文件失败: {e}")),
@@ -544,15 +551,10 @@ async fn replace_output(
     let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
     input
         .db
-        .update_task_file_info(input.task_id, name, size)
+        .replace_task_output(input.task_id, name, size)
         .await
         .map_err(|e| format!("更新文件信息失败: {e}"))?;
-    input
-        .db
-        .set_task_file_name_with_source(input.task_id, name, false)
-        .await
-        .map_err(|e| format!("更新文件名失败: {e}"))?;
-    Ok(Some(size))
+    Ok(Some((size, publication.protect_intermediate(target))))
 }
 
 /// `finalize`：依次执行；`replaceWith` 生效后下一个插件看到新文件。返回最终
@@ -562,12 +564,20 @@ pub async fn run_finalize(
     notes: &ActivityNotes,
     cancel: &CancellationToken,
     input: FinalizeInput<'_>,
+    lease: &mut Option<Arc<Path>>,
 ) -> Result<Option<(String, i64)>, InterceptAbort> {
     let stage = InterceptStage::Finalize;
     let mut name = input.file_name.clone();
     let mut size = input.total_bytes;
     let mut replaced: Option<(String, i64)> = None;
     let save_dir = input.save_dir.to_string_lossy().into_owned();
+    if lease.is_none() {
+        *lease = Some(
+            ReusePublication::lock(input.db)
+                .await
+                .protect_intermediate(input.save_dir.join(&name)),
+        );
+    }
     for entry in entries_for(ic, stage) {
         let ctx = FinalizeCtx {
             task: input.task,
@@ -590,7 +600,7 @@ pub async fn run_finalize(
             stage,
             arg,
             Some(cancel),
-            Some(input.save_dir.as_path()),
+            Some(input.save_dir.clone().into()),
         )
         .await
         {
@@ -604,7 +614,8 @@ pub async fn run_finalize(
                 }
                 if let Some(next) = r.replace_with {
                     match replace_output(&input, &name, &next).await {
-                        Ok(Some(new_size)) => {
+                        Ok(Some((new_size, replacement_lease))) => {
+                            *lease = Some(replacement_lease);
                             notes
                                 .add(format!("插件 {} 将下载文件替换为 {next}", entry.identity))
                                 .await;
@@ -630,18 +641,14 @@ pub async fn run_finalize(
     Ok(replaced)
 }
 
-/// `remux` 的输入：媒体文件均为绝对路径（上下文里换成相对 `save_dir`）。
+/// `remux` 的输入：轨道和输出路径都相对独立工作区。
 pub struct RemuxInput<'a> {
     pub task: &'a TaskCtx,
-    pub save_dir: &'a Path,
-    pub video: &'a Path,
-    pub audio: Option<&'a Path>,
     pub source: crate::media_output::SourceFormat,
     pub file_name: &'a str,
     pub total_bytes: i64,
     pub ffmpeg_available: bool,
-    /// 相对 `save_dir` 的临时目录（调用方已创建）。
-    pub scratch_dir: &'a str,
+    pub workspace: &'a Arc<crate::media_output::RemuxWorkspace>,
     /// 全局设置的方案。
     pub plan: crate::media_output::OutputPlan,
 }
@@ -650,17 +657,10 @@ pub struct RemuxInput<'a> {
 pub enum RemuxDecision {
     /// 引擎按方案封装（全局设置 + 插件声明式覆盖）。
     Plan(crate::media_output::OutputPlan),
-    /// 插件自产成品：`path` 已校验位于保存目录内，`file_name` 为最终文件名。
+    /// 插件自产成品：`path` 已校验位于独立工作区的成品位置。
     Product { path: PathBuf, file_name: String },
     /// 任务被暂停 / 删除。
     Cancelled,
-}
-
-fn relative_to(save_dir: &Path, path: &Path) -> String {
-    path.strip_prefix(save_dir)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .into_owned()
 }
 
 /// `remux`：依次执行；后一个插件看到前面声明式覆盖后的方案，首个返回成品的插件胜出。
@@ -672,21 +672,20 @@ pub async fn run_remux(
 ) -> Result<RemuxDecision, InterceptAbort> {
     let stage = InterceptStage::Remux;
     let mut plan = input.plan;
-    let save_dir = input.save_dir.to_string_lossy().into_owned();
-    let video = relative_to(input.save_dir, input.video);
-    let audio = input.audio.map(|a| relative_to(input.save_dir, a));
-    let inputs: Vec<&Path> = std::iter::once(input.video).chain(input.audio).collect();
+    let save_dir = input.workspace.root().to_string_lossy().into_owned();
+    let video = input.workspace.video();
+    let audio = input.workspace.audio();
     for entry in entries_for(ic, stage) {
         let ctx = RemuxCtx {
             task: input.task,
             save_dir: save_dir.clone(),
-            video: video.clone(),
-            audio: audio.clone(),
+            video: video.to_owned(),
+            audio: audio.map(str::to_owned),
             source_format: input.source.as_str(),
             file_name: input.file_name.to_string(),
             total_bytes: input.total_bytes,
             ffmpeg_available: input.ffmpeg_available,
-            scratch_dir: input.scratch_dir.to_string(),
+            scratch_dir: crate::media_output::RemuxWorkspace::OUTPUT_DIR.to_string(),
             output: &plan,
         };
         let arg = match ctx_value(&ctx) {
@@ -696,18 +695,24 @@ pub async fn run_remux(
                 continue;
             }
         };
-        let result =
-            match invoke::<RemuxResult>(ic, entry, stage, arg, Some(cancel), Some(input.save_dir))
-                .await
-            {
-                Invoke::Value(r) => r,
-                Invoke::Nothing => continue,
-                Invoke::Failed(e) => {
-                    tolerate(notes, entry, stage, e).await?;
-                    continue;
-                }
-                Invoke::Cancelled => return Ok(RemuxDecision::Cancelled),
-            };
+        let result = match invoke::<RemuxResult>(
+            ic,
+            entry,
+            stage,
+            arg,
+            Some(cancel),
+            Some(FileScope::Remux(Arc::clone(input.workspace))),
+        )
+        .await
+        {
+            Invoke::Value(r) => r,
+            Invoke::Nothing => continue,
+            Invoke::Failed(e) => {
+                tolerate(notes, entry, stage, e).await?;
+                continue;
+            }
+            Invoke::Cancelled => return Ok(RemuxDecision::Cancelled),
+        };
         if let Some(message) = result.fail {
             return Err(InterceptAbort {
                 identity: entry.identity.clone(),
@@ -716,12 +721,7 @@ pub async fn run_remux(
             });
         }
         if let Some(output) = result.output {
-            let product = match crate::media_output::resolve_product(
-                input.save_dir,
-                &output,
-                &inputs,
-            )
-            .await
+            let product = match crate::media_output::resolve_product(input.workspace, &output).await
             {
                 Ok(path) => path,
                 Err(e) => {
@@ -824,11 +824,12 @@ pub(crate) mod tests {
     use crate::downloader::RequestSpec;
     use crate::events::{EngineEvent, EventSink};
     use crate::intercept::ProtocolKind;
+    use crate::media_output::RemuxWorkspace;
 
     /// 按 `(identity, stage)` 返回预设结果的拦截器，并记录收到的上下文。
     pub(crate) struct ScriptedInterceptor {
         pub entries: Vec<InterceptorEntry>,
-        pub replies: HashMap<(String, InterceptStage), Result<Option<String>, String>>,
+        replies: HashMap<(String, InterceptStage), Result<Option<String>, String>>,
         pub seen: Mutex<Vec<(String, InterceptStage, serde_json::Value)>>,
     }
 
@@ -870,7 +871,7 @@ pub(crate) mod tests {
             identity: &str,
             stage: InterceptStage,
             arg_json: String,
-            _file_root: Option<PathBuf>,
+            _file_root: Option<FileScope>,
         ) -> Result<Option<String>, String> {
             let value: serde_json::Value =
                 serde_json::from_str(&arg_json).map_err(|e| e.to_string())?;
@@ -878,10 +879,7 @@ pub(crate) mod tests {
                 .lock()
                 .expect("seen lock")
                 .push((identity.to_string(), stage, value));
-            self.replies
-                .get(&(identity.to_string(), stage))
-                .cloned()
-                .unwrap_or(Ok(None))
+            self.replies.get(&(identity.to_string(), stage)).cloned().unwrap_or(Ok(None))
         }
     }
 
@@ -1028,6 +1026,47 @@ pub(crate) mod tests {
             "{err}"
         );
         assert!(spec.extra_headers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn finalize_rejects_same_name_replacement_if_output_disappeared() {
+        let (db, notes) = notes_with_task().await;
+        let save_dir =
+            std::env::temp_dir().join(format!("finalize-reused-name-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&save_dir).await.unwrap();
+        let task = task();
+        let file = save_dir.join(&task.file_name);
+        tokio::fs::write(&file, b"downloaded").await.unwrap();
+        let ic = ScriptedInterceptor::new(vec![entry("a@b", &[InterceptStage::Finalize], true)])
+            .reply(
+                "a@b",
+                InterceptStage::Finalize,
+                Ok(Some(r#"{"replaceWith":"a.bin"}"#)),
+            );
+        let cancel = CancellationToken::new();
+        let input = || FinalizeInput {
+            task: &task,
+            db: &db,
+            task_id: &task.id,
+            save_dir: save_dir.clone(),
+            file_name: task.file_name.clone(),
+            total_bytes: 10,
+            audio_path: None,
+        };
+        let mut lease = None;
+        assert!(
+            run_finalize(&ic, &notes, &cancel, input(), &mut lease)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        tokio::fs::remove_file(file).await.unwrap();
+        let error = run_finalize(&ic, &notes, &cancel, input(), &mut lease)
+            .await
+            .expect_err("missing replacement must fail");
+        assert_eq!(error.stage, InterceptStage::Finalize);
+        assert!(error.message.contains("replaceWith"));
+        tokio::fs::remove_dir(save_dir).await.unwrap();
     }
 
     fn items(ids: &[u64]) -> Vec<SegmentItem> {
@@ -1297,17 +1336,14 @@ pub(crate) mod tests {
         assert!(notes.iter().any(|n| n.ends_with("select 超出范围")));
     }
 
-    fn remux_input<'a>(task: &'a TaskCtx, save_dir: &'a Path, video: &'a Path) -> RemuxInput<'a> {
+    fn remux_input<'a>(task: &'a TaskCtx, workspace: &'a Arc<RemuxWorkspace>) -> RemuxInput<'a> {
         RemuxInput {
             task,
-            save_dir,
-            video,
-            audio: None,
             source: crate::media_output::SourceFormat::Ts,
             file_name: "a.ts",
             total_bytes: 1,
             ffmpeg_available: true,
-            scratch_dir: ".fdremux-t1",
+            workspace,
             plan: crate::media_output::OutputPlan::global("mp4"),
         }
     }
@@ -1338,13 +1374,22 @@ pub(crate) mod tests {
             Ok(Some(r#"{"ffmpegArgs":["-c:v","copy","-c:a","aac"]}"#)),
         );
         let task = task();
-        let save = Path::new("/tmp");
-        let video = save.join("a.ts");
+        let save = std::env::temp_dir();
+        let workspace = RemuxWorkspace::new(
+            &db,
+            &task.id,
+            &save,
+            Path::new("a.ts"),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("create remux workspace");
         let decision = run_remux(
             &ic,
             &notes,
             &CancellationToken::new(),
-            remux_input(&task, save, &video),
+            remux_input(&task, &workspace),
         )
         .await
         .expect("remux");
@@ -1364,7 +1409,7 @@ pub(crate) mod tests {
         // 后一个插件看到前面覆盖后的方案。
         let second = ic.seen.lock().expect("seen")[1].2.clone();
         assert_eq!(second["output"]["container"], "mkv");
-        assert_eq!(second["video"], "a.ts");
+        assert_eq!(second["video"], "inputs/video/a.ts");
         let notes = plugin_notes(&db).await;
         assert!(
             notes
@@ -1374,16 +1419,25 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn remux_product_must_stay_inside_save_dir_and_fail_aborts() {
-        let (_db, notes) = notes_with_task().await;
+    async fn remux_product_must_stay_inside_workspace_and_fail_aborts() {
+        let (db, notes) = notes_with_task().await;
         let root = std::env::temp_dir().join(format!("fd-drive-remux-{}", std::process::id()));
         let save = root.join("save");
-        std::fs::create_dir_all(save.join(".fdremux-t1")).expect("create scratch");
+        std::fs::create_dir_all(&save).expect("create save directory");
         std::fs::write(save.join("a.ts"), b"v").expect("write video");
-        std::fs::write(save.join(".fdremux-t1/out.mkv"), b"o").expect("write product");
-        std::fs::write(root.join("outside.mkv"), b"x").expect("write outside");
+        let workspace = RemuxWorkspace::new(
+            &db,
+            "product",
+            &save,
+            &save.join("a.ts"),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("create remux workspace");
+        std::fs::write(workspace.root().join("out.mkv"), b"o").expect("write legacy product");
+        std::fs::write(save.join("outside.mkv"), b"x").expect("write outside");
         let task = task();
-        let video = save.join("a.ts");
 
         let ic = ScriptedInterceptor::new(vec![
             entry("a@a", &[InterceptStage::Remux], false),
@@ -1398,18 +1452,18 @@ pub(crate) mod tests {
         .reply(
             "b@b",
             InterceptStage::Remux,
-            Ok(Some(r#"{"output":"a.ts"}"#)),
+            Ok(Some(r#"{"output":"inputs/video/a.ts"}"#)),
         )
         .reply(
             "c@c",
             InterceptStage::Remux,
-            Ok(Some(r#"{"output":".fdremux-t1/out.mkv"}"#)),
+            Ok(Some(r#"{"output":"out.mkv"}"#)),
         );
         let decision = run_remux(
             &ic,
             &notes,
             &CancellationToken::new(),
-            remux_input(&task, &save, &video),
+            remux_input(&task, &workspace),
         )
         .await
         .expect("remux");
@@ -1429,13 +1483,14 @@ pub(crate) mod tests {
             &failing,
             &notes,
             &CancellationToken::new(),
-            remux_input(&task, &save, &video),
+            remux_input(&task, &workspace),
         )
         .await
         .err()
         .expect("fail must abort");
         assert_eq!(abort.identity, "f@f");
         assert_eq!(abort.message, "不支持的编码");
+        drop(workspace);
         std::fs::remove_dir_all(&root).expect("remove fixture");
     }
 }
