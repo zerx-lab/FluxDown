@@ -3,6 +3,7 @@
  * `label` / `desc` 是 `common.nav` 的键;路径为无语言前缀的规范路径,渲染时经 `navHref()` 本地化。
  */
 import {
+  Activity,
   Braces,
   HeartHandshake,
   Heart,
@@ -49,6 +50,7 @@ export const PRODUCT_LINKS: NavLink[] = [
 
 export const COMMUNITY_LINKS: NavLink[] = [
   { label: "announcements", desc: "announcementsDesc", path: "/announcements", icon: Megaphone },
+  { label: "activity", desc: "activityDesc", path: "/activity", icon: Activity },
   { label: "feedback", desc: "feedbackDesc", path: "/feedback", icon: MessageSquare },
   { label: "featureVote", desc: "featureVoteDesc", path: "/feature-vote", icon: Vote },
   { label: "contribute", desc: "contributeDesc", path: `/${CONTRIBUTE_OVERVIEW}`, docs: true, icon: HeartHandshake },

@@ -1,0 +1,365 @@
+---
+/**
+ * 首页「公开研发实时脉搏带」：紧接 Stats 下方，引导用户进入 /activity 工作看板。
+ * 优先读取与 WorkboardApp 共享的 sessionStorage 缓存（fd:activity:workboard:v2），
+ * 未命中时静默拉取 /api/activity 并绘制 14 天迷你提交柱状图与核心工作量数字。
+ */
+import { ArrowRight, Heart } from "lucide-react";
+import { home } from "@/i18n/messages/home";
+import { href } from "@/i18n/routing";
+import type { Lang } from "@/i18n/config";
+
+interface Props {
+  lang: Lang;
+}
+const { lang } = Astro.props;
+const t = home[lang].workboardBanner;
+const targetUrl = href("/activity", lang);
+---
+
+<section class="frame">
+  <div class="rule"></div>
+  <div class="wb-home-wrap">
+    <a href={targetUrl} class="wb-home-banner spot spot-edge" data-wb-banner>
+      <div class="wb-home-sheen" aria-hidden="true"></div>
+
+      <div class="wb-home-left">
+        <div class="wb-home-tags">
+          <span class="wb-home-live">
+            <span class="wb-home-dot" aria-hidden="true"></span>
+            <span class="mono">{t.eyebrow}</span>
+          </span>
+          <span class="wb-home-building mono" data-wb-building hidden>
+            <span class="wb-home-dot wb-home-dot--warn" aria-hidden="true"></span>
+            {t.buildingNow}
+          </span>
+        </div>
+        <h2 class="wb-home-title">{t.title}</h2>
+        <p class="wb-home-desc">{t.desc}</p>
+      </div>
+
+      <div class="wb-home-mid" data-wb-preview hidden>
+        {/* 14 天迷你提交节奏柱状图（拉取数据后按真实每日提交填充高度） */}
+        <div class="wb-home-spark" data-wb-spark aria-hidden="true">
+          {Array.from({ length: 14 }, () => <span class="wb-home-bar" />)}
+        </div>
+        <div class="wb-home-metrics">
+          <div class="wb-home-metric">
+            <strong class="mono tabular-nums" data-wb-commits>—</strong>
+            <span>{t.commitsLabel}</span>
+          </div>
+          <span class="wb-home-div"></span>
+          <div class="wb-home-metric">
+            <strong class="mono tabular-nums text-ok" data-wb-lines>—</strong>
+            <span>{t.linesLabel}</span>
+          </div>
+          <span class="wb-home-div"></span>
+          <div class="wb-home-metric">
+            <strong class="mono tabular-nums" data-wb-streak>—</strong>
+            <span>{t.streakLabel}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="wb-home-right">
+        <span class="wb-home-cta">
+          <Heart size={14} strokeWidth={2} className="wb-home-heart" aria-hidden="true" />
+          <span>{t.cta}</span>
+          <ArrowRight size={15} strokeWidth={2} className="wb-home-arrow" aria-hidden="true" />
+        </span>
+      </div>
+    </a>
+  </div>
+</section>
+
+<script>
+  import { withBase } from "@/lib/base";
+  import { formatCompactNumber, type ActivityPayload } from "@/lib/activity";
+
+  const CACHE_KEY = "fd:activity:workboard:v2";
+  const CACHE_TTL = 5 * 60 * 1000;
+
+  function hydrate(data: ActivityPayload) {
+    const banner = document.querySelector<HTMLElement>("[data-wb-banner]");
+    if (banner) {
+      const commitsEl = banner.querySelector<HTMLElement>("[data-wb-commits]");
+      const linesEl = banner.querySelector<HTMLElement>("[data-wb-lines]");
+      const streakEl = banner.querySelector<HTMLElement>("[data-wb-streak]");
+      const buildingEl = banner.querySelector<HTMLElement>("[data-wb-building]");
+      const sparkEl = banner.querySelector<HTMLElement>("[data-wb-spark]");
+
+      if (commitsEl) commitsEl.textContent = formatCompactNumber(data.summary.last30d.commits);
+      if (linesEl) linesEl.textContent = `+${formatCompactNumber(data.summary.last30d.additions)}`;
+      if (streakEl) streakEl.textContent = String(data.summary.currentStreak);
+
+      const running = data.actions?.available && data.actions.runs.some((run) => run.status === "in_progress");
+      if (buildingEl) buildingEl.hidden = !running;
+
+      if (sparkEl && Array.isArray(data.daily) && data.daily.length > 0) {
+        const recent = data.daily.slice(-14);
+        const max = Math.max(1, ...recent.map((d) => d.commits));
+        const bars = sparkEl.querySelectorAll<HTMLElement>(".wb-home-bar");
+        recent.forEach((d, idx) => {
+          const bar = bars[idx];
+          if (!bar) return;
+          const pct = d.commits > 0 ? Math.max(16, Math.round((d.commits / max) * 100)) : 8;
+          bar.style.setProperty("--h", `${pct}%`);
+          bar.dataset.active = d.commits > 0 ? "1" : "0";
+        });
+        const preview = banner.querySelector<HTMLElement>("[data-wb-preview]");
+        if (preview) preview.hidden = false;
+      }
+    }
+
+    // 同步更新首屏 Hero 里的小工作看板胶囊数字
+    const heroPill = document.querySelector<HTMLElement>("[data-hero-workboard-count]");
+    if (heroPill) {
+      const tpl = heroPill.dataset.template;
+      const formatted = formatCompactNumber(data.summary.last30d.commits);
+      if (tpl) {
+        heroPill.textContent = tpl.replace("{n}", formatted);
+        heroPill.hidden = false;
+      }
+    }
+  }
+
+  function loadActivity() {
+    try {
+      const raw = window.sessionStorage.getItem(CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { savedAt?: number; data?: ActivityPayload };
+        if (parsed?.data) {
+          hydrate(parsed.data);
+          if (typeof parsed.savedAt === "number" && Date.now() - parsed.savedAt <= CACHE_TTL) {
+            return;
+          }
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    fetch(withBase("/api/activity"))
+      .then((res) => (res.ok ? (res.json() as Promise<ActivityPayload>) : null))
+      .then((data) => {
+        if (!data?.summary) return;
+        hydrate(data);
+        try {
+          window.sessionStorage.setItem(CACHE_KEY, JSON.stringify({ savedAt: Date.now(), data }));
+        } catch {
+          // ignore
+        }
+      })
+      .catch(() => {});
+  }
+
+  loadActivity();
+</script>
+
+<style>
+  .wb-home-wrap {
+    padding: clamp(16px, 2.4vw, 24px) clamp(16px, 3vw, 32px);
+  }
+  .wb-home-banner [hidden] {
+    display: none;
+  }
+  .wb-home-right {
+    grid-column: -2 / -1;
+  }
+  .wb-home-banner {
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1.15fr) auto;
+    align-items: center;
+    gap: 18px 28px;
+    padding: clamp(18px, 2.6vw, 26px) clamp(20px, 3vw, 30px);
+    border-radius: 16px;
+    border: 1px solid var(--line);
+    background:
+      radial-gradient(ellipse 46% 95% at 88% 50%, color-mix(in oklch, var(--accent) 9%, transparent), transparent 72%),
+      radial-gradient(ellipse 40% 80% at 12% 20%, color-mix(in oklch, var(--ok) 7%, transparent), transparent 70%),
+      var(--bg-elev);
+    overflow: hidden;
+    text-decoration: none;
+    transition: border-color 180ms, transform 180ms var(--ease-out), box-shadow 180ms;
+  }
+  .wb-home-banner:hover {
+    border-color: color-mix(in oklch, var(--accent) 45%, var(--line-strong));
+    transform: translateY(-1px);
+    box-shadow: var(--shadow-float);
+  }
+  @media (max-width: 960px) {
+    .wb-home-banner {
+      grid-template-columns: 1fr;
+      gap: 16px;
+    }
+  }
+
+  .wb-home-sheen {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(110deg, transparent 32%, color-mix(in oklch, var(--fg) 5%, transparent) 50%, transparent 68%);
+    transform: translateX(-100%);
+    transition: transform 650ms var(--ease-out);
+    pointer-events: none;
+  }
+  .wb-home-banner:hover .wb-home-sheen {
+    transform: translateX(100%);
+  }
+
+  .wb-home-left {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+  .wb-home-tags {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .wb-home-live,
+  .wb-home-building {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--fg-muted);
+  }
+  .wb-home-building {
+    padding: 2px 8px;
+    border-radius: 999px;
+    color: color-mix(in oklch, var(--warn) 76%, var(--fg));
+    background: color-mix(in oklch, var(--warn) 14%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in oklch, var(--warn) 36%, transparent) inset;
+  }
+  .wb-home-dot {
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 999px;
+    background: var(--ok);
+    box-shadow: 0 0 0 3px color-mix(in oklch, var(--ok) 24%, transparent);
+    animation: wb-home-pulse 2.2s ease-in-out infinite;
+  }
+  .wb-home-dot--warn {
+    background: var(--warn);
+    box-shadow: 0 0 0 3px color-mix(in oklch, var(--warn) 26%, transparent);
+  }
+  @keyframes wb-home-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.5; transform: scale(0.84); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .wb-home-dot { animation: none; }
+    .wb-home-sheen { display: none; }
+  }
+
+  .wb-home-title {
+    font-size: clamp(18px, 2vw, 22px);
+    font-weight: 620;
+    letter-spacing: -0.02em;
+    color: var(--fg);
+    line-height: 1.25;
+  }
+  .wb-home-desc {
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--fg-muted);
+    max-inline-size: 46ch;
+  }
+
+  .wb-home-mid {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    background: var(--bg-sunken);
+    box-shadow: 0 0 0 1px var(--line) inset;
+  }
+  .wb-home-spark {
+    display: grid;
+    grid-template-columns: repeat(14, minmax(0, 1fr));
+    align-items: end;
+    gap: 4px;
+    block-size: 38px;
+  }
+  .wb-home-bar {
+    block-size: var(--h, 30%);
+    border-radius: 3px;
+    background: color-mix(in oklch, var(--accent) 55%, var(--bg-elev));
+    transition: block-size 360ms var(--ease-out), background-color 180ms;
+  }
+  .wb-home-bar[data-active="0"] {
+    background: var(--line-strong);
+    opacity: 0.45;
+  }
+  .wb-home-banner:hover .wb-home-bar[data-active="1"],
+  .wb-home-banner:hover .wb-home-bar:not([data-active="0"]) {
+    background: var(--accent);
+  }
+
+  .wb-home-metrics {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .wb-home-metric {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-inline-size: 0;
+  }
+  .wb-home-metric strong {
+    font-size: 15px;
+    font-weight: 620;
+    color: var(--fg);
+    line-height: 1.15;
+  }
+  .wb-home-metric span {
+    font-size: 11px;
+    color: var(--fg-subtle);
+    white-space: nowrap;
+  }
+  .wb-home-div {
+    inline-size: 1px;
+    block-size: 22px;
+    background: var(--line);
+    flex-shrink: 0;
+  }
+
+  .wb-home-right {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+  }
+  .wb-home-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 40px;
+    padding-inline: 16px;
+    border-radius: 10px;
+    font-size: 13.5px;
+    font-weight: 580;
+    color: var(--bg-elev);
+    background: var(--fg);
+    white-space: nowrap;
+    box-shadow: 0 4px 12px -4px oklch(0 0 0 / 0.25);
+    transition: opacity 150ms, transform 150ms;
+  }
+  .wb-home-heart {
+    color: oklch(0.74 0.18 350);
+    fill: oklch(0.74 0.18 350 / 0.35);
+  }
+  .wb-home-arrow {
+    transition: transform 180ms var(--ease-out);
+  }
+  .wb-home-banner:hover .wb-home-arrow {
+    transform: translateX(3px);
+  }
+</style>

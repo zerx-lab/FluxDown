@@ -132,6 +132,13 @@ const versions = [
           {t.compare}
           <ArrowRight size={12} strokeWidth={2} />
         </a>
+        <span class="opacity-40">/</span>
+        <a href={href("/activity", lang)} class="hero-workboard">
+          <span class="hero-workboard-dot" aria-hidden="true"></span>
+          <span data-hero-workboard-count data-template={t.workboardCommits("{n}")} hidden></span>
+          <span>{t.workboard}</span>
+          <ArrowRight size={12} strokeWidth={2} />
+        </a>
       </div>
     </div>
   </div>
@@ -335,6 +342,29 @@ const versions = [
     syntax: "<angle>";
     inherits: false;
     initial-value: 0deg;
+  }
+  .hero-workboard {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    max-inline-size: 100%;
+    min-block-size: 32px;
+    padding-inline: 0.8rem;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--bg-elev);
+    color: var(--accent-ink);
+  }
+  .hero-workboard:is(:hover, :focus-visible) {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .hero-workboard-dot {
+    inline-size: 7px;
+    block-size: 7px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    background: var(--ok);
   }
   .hero-compare {
     position: relative;

@@ -6,6 +6,7 @@
 import Layout from "@/layouts/Layout.astro";
 import Hero from "@/components/home/Hero.astro";
 import Stats from "@/components/home/Stats.astro";
+import WorkboardBanner from "@/components/home/WorkboardBanner.astro";
 import Engine from "@/components/home/Engine.astro";
 import Protocols from "@/components/home/Protocols.astro";
 import Native from "@/components/home/Native.astro";
@@ -27,6 +28,7 @@ const t = home[lang];
 <Layout lang={lang} title={t.meta.title} description={t.meta.description}>
   <Hero lang={lang} />
   <Stats lang={lang} />
+  <WorkboardBanner lang={lang} />
   <Engine lang={lang} />
   <Protocols lang={lang} />
   <Native lang={lang} />
