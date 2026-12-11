@@ -105,7 +105,7 @@ const NMH_UNREACHABLE_MESSAGES = new Set<string>([
 
 function isNmhUnreachable(response: ApiResponse): boolean {
   return (
-    !response.success &&
+    !response.success && !response.outcomeUnknown &&
     typeof response.message === "string" &&
     NMH_UNREACHABLE_MESSAGES.has(response.message)
   );
@@ -240,13 +240,14 @@ const TRACK_PAIR_FANOUT_CONCURRENCY = 6;
 
 /**
  * 服务端 /download/batch 把整批 URL 共用「首个非空」的 cookies/referrer/headers，
- * 且丢弃 filename/fileSize/mimeType/method/body/audioUrl。因此只有上下文完全相同、
+ * 且丢弃 filename/fileSize/mimeType/method/body/audioUrl/browserSource。因此只有上下文完全相同、
  * 且不带这些逐条字段的条目才能安全合并为一次批量 POST；其余逐条 POST /download，
  * 避免 A 站的 Cookie/Authorization 被发往批内其他主机。
  */
 function batchContextKey(item: BatchDownloadItem): string | null {
   if (
     item.audioUrl ||
+    item.browserSource ||
     item.filename ||
     item.mimeType ||
     item.method ||
@@ -307,9 +308,12 @@ async function remoteSendBatchPreservingAudio(
   // 通知，用户手动重试会把已接受的条目重复创建）。批量 POST 是单个 HTTP
   // 调用，拿不到内部逐条结果，只能按该次调用的成败整体计数。
   let succeeded = 0;
-  results.forEach((result, i) => {
+  for (let i = 0; i < results.length; i++) {
+    const result = results[i];
+    // A whole-batch retry is unsafe even if every other unit succeeded.
+    if (result.outcomeUnknown) return result;
     if (result.success) succeeded += units[i].size;
-  });
+  }
   const total = items.length;
   const failed = total - succeeded;
 

@@ -17,14 +17,14 @@ use fluxdown_ui_downloads::{
     OfflineItem, SubmissionHooks, SubmitNotice, new_download_context_from_snapshot,
     new_download_targets, run_submission,
 };
-use fluxdown_ui_i18n::keys;
+use fluxdown_ui_i18n::{Translator, keys};
 use fluxdown_ui_offline::OfflineLink;
 use fluxdown_ui_shell::{AuxiliaryWindowView, auxiliary_window_options};
 use gpui::{App, AppContext as _, Global, WeakEntity, WindowBounds, px, size};
 use gpui_component::{Root, WindowExt as _};
 
 use crate::{
-    app::Desktop,
+    app::{CaptureSubmissionFailure, Desktop},
     downloads_port::AgentDownloadsPort,
     lifecycle,
     session::{SessionSignal, agent_body},
@@ -97,48 +97,61 @@ pub fn open(cx: &mut App, context: NewDownloadContext) {
     open_with(cx, context, Vec::new());
 }
 
-/// 系统打开的链接被 agent 拒绝时在主窗口 toast（含启动时已发生的失败）；文案按错误原因取，
-/// 分享链接的原因（本机分享、分享方离线、已过期……）与接收窗口一致。
-fn install_capture_failure_notices(cx: &mut App) {
-    let mut failures = Desktop::global(cx)
-        .client
-        .submissions
-        .capture_failure
-        .subscribe();
-    cx.spawn(async move |cx| {
-        let mut pending = failures.borrow_and_update().clone();
-        loop {
-            if pending.take().is_some() {
-                cx.update(|cx| {
-                    crate::windows::main::reveal(cx);
-                    let Some(main) = WindowRegistry::handle(cx, &WindowKey::Main) else {
-                        return;
-                    };
-                    let message = Desktop::global(cx)
-                        .translator
-                        .read(cx)
-                        .text("localServiceActionFailed")
-                        .to_owned();
-                    if let Err(error) = main.update(cx, |_, window, cx| {
-                        window.push_notification(toast::error(message), cx);
-                    }) {
-                        log::error!("could not display capture failure: {error:#}");
-                    }
-                });
-            }
-            if failures.changed().await.is_err() {
-                log::debug!("capture failure notification channel closed");
-                break;
-            }
-            pending = failures.borrow_and_update().clone();
+/// Show only failures the agent did not report, or results we could not confirm.
+pub(crate) fn show_capture_failure(failure: CaptureSubmissionFailure, cx: &mut App) {
+    let target = match failure {
+        CaptureSubmissionFailure::Single | CaptureSubmissionFailure::SingleUnknown => None,
+        _ => WindowRegistry::handle(cx, &WindowKey::NewDownload),
+    }
+    .or_else(|| WindowRegistry::handle(cx, &WindowKey::Main))
+    .or_else(|| {
+        crate::windows::main::open(cx);
+        WindowRegistry::handle(cx, &WindowKey::Main)
+    });
+    if let Some(target) = target {
+        let message = capture_failure_message(failure, Desktop::global(cx).translator.read(cx));
+        post_capture_failure_toast(target, message, cx);
+    }
+}
+
+fn capture_failure_message(failure: CaptureSubmissionFailure, translator: &Translator) -> String {
+    let not_added =
+        |count: usize| translator.text_with("quietBatchNotAdded", &[("count", &count.to_string())]);
+    match failure {
+        CaptureSubmissionFailure::Single => translator.text("localServiceActionFailed").to_owned(),
+        CaptureSubmissionFailure::BatchNotAdded(count) => not_added(count),
+        CaptureSubmissionFailure::SingleUnknown
+        | CaptureSubmissionFailure::BatchUnknown { not_added: 0 } => {
+            translator.text("captureBatchResultUnknown").to_owned()
         }
-    })
-    .detach();
+        CaptureSubmissionFailure::BatchUnknown { not_added: count } => {
+            let unknown = translator.text("captureBatchResultUnknown");
+            format!("{}\n{unknown}", not_added(count))
+        }
+    }
+}
+
+pub(super) fn post_capture_failure_toast(
+    target: gpui::AnyWindowHandle,
+    message: String,
+    cx: &mut App,
+) {
+    if let Err(error) = target.update(cx, |_, window, cx| {
+        let mut toast = toast::error(message);
+        if !window.is_visible() {
+            // Foreground requests can be denied by the window manager; don't expire
+            // the only feedback before the user can see it.
+            toast = toast.autohide(false);
+        }
+        super::bring_to_front(window, cx);
+        window.push_notification(toast, cx);
+    }) {
+        log::error!("could not display capture failure: {error:#}");
+    }
 }
 
 /// 订阅会话：待确认捕获出现 → 追加进新建下载表单（必要时打开）；启动时回放快照。
 pub fn install_captures(cx: &mut App) {
-    install_capture_failure_notices(cx);
     cx.set_global(CaptureDispatch::default());
     let mut interruptions = Desktop::global(cx)
         .client
@@ -147,35 +160,41 @@ pub fn install_captures(cx: &mut App) {
         .subscribe();
     cx.spawn(async move |cx| {
         loop {
+            let interruption = interruptions.borrow_and_update().clone();
+            if let Some(interruption) = interruption {
+                cx.update(|cx| {
+                    crate::windows::main::reveal(cx);
+                    let Some(main) = WindowRegistry::handle(cx, &WindowKey::Main) else {
+                        return;
+                    };
+                    let translator = Desktop::global(cx).translator.read(cx);
+                    let message = translator.text("downloadImportInterrupted");
+                    let notification = if let Some(url) = interruption.url {
+                        let copy_label = translator.text("copyUrl").to_owned();
+                        toast::error(format!("{message}\n{url}")).action(move |_, _, _| {
+                            let url = url.clone();
+                            gpui_component::button::Button::new("copy-interrupted-download")
+                                .label(copy_label.clone())
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        url.clone(),
+                                    ));
+                                })
+                        })
+                    } else {
+                        toast::error(message.to_owned())
+                    };
+                    if let Err(error) = main.update(cx, |_, window, cx| {
+                        window.push_notification(notification, cx);
+                    }) {
+                        log::error!("could not display download import interruption: {error:#}");
+                    }
+                });
+            }
             if interruptions.changed().await.is_err() {
                 log::debug!("download import notification channel closed");
                 break;
             }
-            let Some(source) = interruptions.borrow_and_update().clone() else {
-                continue;
-            };
-            cx.update(|cx| {
-                crate::windows::main::reveal(cx);
-                let Some(main) = WindowRegistry::handle(cx, &WindowKey::Main) else {
-                    return;
-                };
-                let translator = Desktop::global(cx).translator.read(cx);
-                let message = format!("{}\n{source}", translator.text("downloadImportInterrupted"));
-                let copy_label = translator.text("copyUrl").to_owned();
-                let notification = toast::error(message).action(move |_, _, _| {
-                    let source = source.clone();
-                    gpui_component::button::Button::new("copy-interrupted-download")
-                        .label(copy_label.clone())
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(source.clone()));
-                        })
-                });
-                if let Err(error) = main.update(cx, |_, window, cx| {
-                    window.push_notification(notification, cx);
-                }) {
-                    log::error!("could not display download import interruption: {error:#}");
-                }
-            });
         }
     })
     .detach();
@@ -602,6 +621,7 @@ fn ignore_transactions(
                 accepted: false,
                 failed,
                 disable_category_route: true,
+                file_name_explicit: false,
                 request: None,
             },
         )));
@@ -748,7 +768,30 @@ fn submit(submission: NewDownloadSubmission, port: &Arc<AgentDownloadsPort>, cx:
 mod presence_tests {
     use fluxdown_protocol::AgentSnapshot;
 
-    use super::{CaptureDispatch, duplicate_scope_from_snapshot};
+    use super::{
+        CaptureDispatch, CaptureSubmissionFailure, capture_failure_message,
+        duplicate_scope_from_snapshot,
+    };
+
+    #[test]
+    fn receipt_text_distinguishes_not_added_from_an_unknown_outcome() {
+        let catalog = fluxdown_ui_i18n::I18nCatalog::load_embedded().unwrap();
+        let translator = catalog.translator("en");
+        let text = |failure| capture_failure_message(failure, &translator);
+        let unknown = "Could not confirm which downloads were added. Check the download list before sending again.";
+        assert_eq!(
+            text(CaptureSubmissionFailure::BatchNotAdded(2)),
+            "Not added: 2"
+        );
+        assert_eq!(
+            text(CaptureSubmissionFailure::BatchUnknown { not_added: 0 }),
+            unknown
+        );
+        assert_eq!(
+            text(CaptureSubmissionFailure::BatchUnknown { not_added: 2 }),
+            format!("Not added: 2\n{unknown}"),
+        );
+    }
 
     #[test]
     fn duplicate_scope_requires_a_connected_host_and_complete_task_table() {

@@ -73,6 +73,9 @@ pub enum ApiError {
     /// 宿主正在关闭（命令通道已断）→ 503。
     #[error("app shutting down")]
     Unavailable,
+    /// The capture may have been accepted, but the daemon did not confirm it → 503.
+    #[error("download outcome unknown; check the download list before retrying")]
+    CaptureOutcomeUnknown,
     /// 业务状态冲突（如重命名活跃任务）→ 409。消息为稳定错误码字符串，
     /// 原样透传给客户端做 i18n 映射。
     #[error("{0}")]

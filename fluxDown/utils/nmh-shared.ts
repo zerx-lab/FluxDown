@@ -23,6 +23,12 @@ type SharedFailure = "native_messaging_unavailable" | "timeout" | "port disconne
 /** 主机应答（原样）或连接层失败。 */
 export type SharedReply = Record<string, unknown>;
 
+/** A capture reached the agent but the daemon did not confirm its outcome. */
+export function hasUnknownCaptureOutcome(data: unknown): boolean {
+  return data !== null && typeof data === "object" &&
+    "outcomeUnknown" in data && data.outcomeUnknown === true;
+}
+
 export interface SharedChannelOptions {
   /** 建立一条新的 NMH 连接（`runtime.connectNative`），API 不可用时抛错。 */
   connect: () => NmhPortLike;
@@ -102,11 +108,13 @@ export function createSharedChannel(options: SharedChannelOptions): SharedChanne
         connected = true;
       }
     } else {
-      if (reply.message === "app_not_running") connected = false;
+      const unknown = hasUnknownCaptureOutcome(reply.data);
+      if (!unknown && reply.message === "app_not_running") connected = false;
       options.record({
         event: "native.request_failed",
         action: request.action,
-        detail: reply.message === "app_not_running" ? "app_not_running" : "host_rejected_request",
+        detail: unknown ? "capture_outcome_unknown"
+          : reply.message === "app_not_running" ? "app_not_running" : "host_rejected_request",
       });
     }
     request.resolve(reply);

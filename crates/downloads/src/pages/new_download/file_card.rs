@@ -73,7 +73,8 @@ impl NewDownloadView {
                                             .text_ellipsis_middle(),
                                     ),
                             )
-                            .children(duplicate),
+                            .children(duplicate)
+                            .children(self.render_capture_name_candidates(cx)),
                     ),
             ),
         )

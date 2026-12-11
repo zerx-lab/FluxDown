@@ -12,7 +12,7 @@ interface BatchDispatch {
   chooseTarget(channel?: SendChannel): Promise<Target | null>;
   sendCandidate(tabId: number, candidateId: string, variantId: string | undefined, target: Target): Promise<SendResult>;
   sendResources(tabId: number, resourceIds: string[], target: Target): Promise<SendResult>;
-  sendUrlChunk(urls: string[], referrer: string | undefined, tabId: number | undefined, target: Target): Promise<SendResult>;
+  sendUrlChunk(urls: string[], referrer: string | undefined, tabId: number | undefined, target: Target, remaining?: number): Promise<SendResult>;
 }
 
 export function createManualBatches({ chooseTarget, sendCandidate, sendResources, sendUrlChunk }: BatchDispatch) {
@@ -25,11 +25,11 @@ export function createManualBatches({ chooseTarget, sendCandidate, sendResources
       let failure: SendResult | undefined;
       for (const { candidateId, variantId } of candidates) {
         const result = await sendCandidate(tabId, candidateId, variantId, target);
-        if (!result.success) failure ??= result;
+        if (!result.success && (!failure || result.outcomeUnknown)) failure = result;
       }
       if (resourceIds.length > 0) {
         const result = await sendResources(tabId, resourceIds, target);
-        if (!result.success) failure ??= result;
+        if (!result.success && (!failure || result.outcomeUnknown)) failure = result;
       }
       return failure ?? { success: true };
     },
@@ -48,7 +48,8 @@ export function createManualBatches({ chooseTarget, sendCandidate, sendResources
       if (unique.length <= BATCH_LIMIT) return sendUrlChunk(unique, referrer, tabId, target);
       let result: SendResult = { success: true };
       for (let i = 0; i < unique.length; i += BATCH_LIMIT) {
-        result = await sendUrlChunk(unique.slice(i, i + BATCH_LIMIT), referrer, tabId, target);
+        const end = Math.min(i + BATCH_LIMIT, unique.length);
+        result = await sendUrlChunk(unique.slice(i, end), referrer, tabId, target, unique.length - end);
         if (!result.success) return result;
       }
       return result;

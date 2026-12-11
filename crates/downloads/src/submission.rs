@@ -48,6 +48,8 @@ const CANCEL_GRACE: Duration = Duration::from_secs(3);
 #[derive(Clone, Debug)]
 pub struct CapturedTask {
     pub transaction_id: String,
+    /// The user picked a name in the single-download form, even if it matches the browser name.
+    pub file_name_explicit: bool,
     pub request: CreateTaskRequest,
 }
 
@@ -284,6 +286,7 @@ impl NewDownloadSubmission {
                             DownloadsCommand::CaptureResolve(Box::new(CaptureResolveParams {
                                 transaction_id: capture.transaction_id,
                                 accepted: true,
+                                file_name_explicit: capture.file_name_explicit,
                                 failed: false,
                                 disable_category_route,
                                 request: Some(capture.request),
@@ -368,6 +371,7 @@ impl NewDownloadSubmission {
                     DownloadsCommand::CaptureResolve(Box::new(CaptureResolveParams {
                         transaction_id,
                         accepted: false,
+                        file_name_explicit: false,
                         failed: false,
                         disable_category_route: true,
                         request: None,
@@ -614,6 +618,13 @@ impl SubmissionReport {
         self.summary.has_failure()
     }
 
+    pub(crate) fn outcome_unknown(&self) -> bool {
+        self.summary
+            .first_error
+            .as_ref()
+            .is_some_and(|error| error.reason == Some(fluxdown_protocol::ErrorReason::RpcReplyLost))
+    }
+
     /// 用户取消了导入（已创建的任务保留）。
     #[must_use]
     pub fn cancelled(&self) -> bool {
@@ -746,6 +757,7 @@ fn capture_rejection(command: &DownloadsCommand) -> Option<DownloadsCommand> {
             DownloadsCommand::CaptureResolve(Box::new(CaptureResolveParams {
                 transaction_id: params.transaction_id.clone(),
                 accepted: false,
+                file_name_explicit: false,
                 failed: false,
                 disable_category_route: true,
                 request: None,
@@ -1068,7 +1080,8 @@ mod tests {
         )));
         assert!(plan.best_effort.iter().any(|command| matches!(
             command,
-            DownloadsCommand::CaptureResolve(params) if !params.accepted && params.transaction_id == "cap-1"
+            DownloadsCommand::CaptureResolve(params)
+                if !params.accepted && !params.file_name_explicit && params.transaction_id == "cap-1"
         )));
         assert!(plan.best_effort.iter().any(|command| matches!(
             command,
@@ -1323,6 +1336,7 @@ mod tests {
                 url: "https://a/x".to_owned(),
                 file_name: "ignored.bin".to_owned(),
                 checksum: "md5=ff".to_owned(),
+                ..UrlEntry::default()
             }],
             &DraftOptions {
                 rename: "renamed.bin".to_owned(),
@@ -1335,7 +1349,7 @@ mod tests {
         );
         let submission = NewDownloadSubmission::Tasks {
             common: Box::new(built.common),
-            items: built.items,
+            items: built.items.into_iter().map(|item| item.request).collect(),
             captures: Vec::new(),
             category_route: None,
             last_category_mode: "auto".to_owned(),
@@ -1653,22 +1667,28 @@ mod tests {
             items: Vec::new(),
             captures: vec![CapturedTask {
                 transaction_id: "cap-1".to_owned(),
-                request: blank_request(""),
+                file_name_explicit: true,
+                request: CreateTaskRequest {
+                    file_name: "selected.zip".to_owned(),
+                    ..blank_request("")
+                },
             }],
             category_route: None,
             last_category_mode: "none".to_owned(),
             offered_save_dir: String::new(),
             subfolder_base: None,
         };
-        let resolved = RefCell::new(Vec::<(String, bool)>::new());
+        let resolved = RefCell::new(Vec::new());
         let category_preferences = RefCell::new(Vec::new());
         let report = block_on(run_submission(
             submission,
             |command| {
                 if let DownloadsCommand::CaptureResolve(params) = &command {
-                    resolved
-                        .borrow_mut()
-                        .push((params.transaction_id.clone(), params.accepted));
+                    resolved.borrow_mut().push((
+                        params.transaction_id.clone(),
+                        params.accepted,
+                        params.file_name_explicit,
+                    ));
                 }
                 if let DownloadsCommand::SetLocalPreference { key, value } = &command
                     && *key == LAST_CATEGORY_MODE_PREF
@@ -1681,7 +1701,7 @@ mod tests {
         ));
         assert!(report.cancelled());
         assert_eq!(report.not_submitted(), 1);
-        assert_eq!(resolved.into_inner(), [("cap-1".to_owned(), false)]);
+        assert_eq!(resolved.into_inner(), [("cap-1".to_owned(), false, false)]);
         assert!(category_preferences.into_inner().is_empty());
     }
 
@@ -1845,14 +1865,22 @@ mod tests {
     }
 
     #[test]
-    fn capture_confirmation_disables_category_route_after_manual_directory_choice() {
-        fn disable_flag(route: Option<CategoryRouteDto>, save_dir: &str) -> bool {
-            let plan = NewDownloadSubmission::Tasks {
+    fn capture_confirmation_preserves_filename_and_category_intent() {
+        fn confirmation(
+            route: Option<CategoryRouteDto>,
+            save_dir: &str,
+            file_name_explicit: bool,
+        ) -> Box<CaptureResolveParams> {
+            let mut plan = NewDownloadSubmission::Tasks {
                 common: Box::new(blank_request(save_dir)),
                 items: Vec::new(),
                 captures: vec![CapturedTask {
                     transaction_id: "capture".to_owned(),
-                    request: blank_request(save_dir),
+                    file_name_explicit,
+                    request: CreateTaskRequest {
+                        file_name: "browser.zip".to_owned(),
+                        ..blank_request(save_dir)
+                    },
                 }],
                 category_route: route,
                 last_category_mode: "auto".to_owned(),
@@ -1860,14 +1888,26 @@ mod tests {
                 subfolder_base: None,
             }
             .plan();
-            let Some(DownloadsCommand::CaptureResolve(params)) = plan.commands.first() else {
+            let Some(DownloadsCommand::CaptureResolve(params)) = plan.commands.pop() else {
                 panic!("capture confirmation command");
             };
-            params.disable_category_route
+            params
         }
 
-        assert!(!disable_flag(Some(route()), "/downloads"));
-        assert!(disable_flag(None, "/data/video"));
+        let automatic = confirmation(Some(route()), "/downloads", false);
+        assert!(!automatic.disable_category_route);
+        assert!(!automatic.file_name_explicit);
+
+        let selected = confirmation(None, "/data/video", true);
+        assert!(selected.disable_category_route);
+        assert!(selected.file_name_explicit);
+        assert_eq!(
+            selected
+                .request
+                .expect("confirmed download request")
+                .file_name,
+            "browser.zip"
+        );
     }
 
     #[test]

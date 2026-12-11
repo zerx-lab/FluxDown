@@ -7,8 +7,10 @@ import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { parseContentDispositionFilename, readDispositionHeader } from "@/utils/filename";
 import { hostOf } from "@/rules/url";
-import { isDownloadContentType, responseDownloadCache, urlHost } from "./intercept";
+import { isDownloadContentType, isInterceptActive, responseDownloadCache, urlHost } from "./intercept";
 import type { ResponseDownloadInfo } from "./intercept";
+import { browserDownloadSource } from "./browser-download-source";
+import { downloadNameHints } from "./download-name-hints";
 import { extractAuthFromCache } from "./request-cache";
 import { recordRuleHit } from "./rule-hits";
 import { getEngine } from "./rules-store";
@@ -79,10 +81,16 @@ function sniffAllowed(tabId: number, pageUrl: string): boolean {
 
 function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetails): void {
   // 只关注主框架导航（sub_frame、xhr 等交给正常 download 流程处理）
-  if (details.type !== "main_frame" || !details.responseHeaders) return;
-  const h = parseHeaders(details.responseHeaders);
-  const isAttachment = h.contentDisposition.toLowerCase().startsWith("attachment");
-  if (!isAttachment && !isDownloadContentType(h.contentType)) return;
+  if (details.type !== "main_frame") return;
+  const activeResponse = isInterceptActive() && details.statusCode >= 200 && details.statusCode < 300;
+  const h = details.responseHeaders ? parseHeaders(details.responseHeaders) : undefined;
+  const isAttachment = h?.contentDisposition.toLowerCase().startsWith("attachment") ?? false;
+  const downloadResponse = h !== undefined && (isAttachment || isDownloadContentType(h.contentType));
+  if (activeResponse) browserDownloadSource.observeResponse(details, downloadResponse);
+  if (!h || !downloadResponse) return;
+  if (activeResponse) {
+    downloadNameHints.observeDownloadResponse(details.requestId, details.tabId, details.url);
+  }
 
   const dispositionFilename = parseContentDispositionFilename(
     h.contentDisposition,
@@ -127,9 +135,27 @@ function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetail
 }
 
 function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): void {
-  if (details.tabId < 0 || !details.responseHeaders) return;
+  if (isInterceptActive() && details.statusCode >= 200 && details.statusCode < 300 &&
+      details.method !== "OPTIONS" && (details.type === "sub_frame" || details.type === "other")) {
+    browserDownloadSource.observeResponse(details);
+    // An <a download> response can be inline MIME with no Content-Disposition.
+    // Observe competing "other" responses too: the DownloadItem has no request ID.
+    if (details.type === "other") {
+      downloadNameHints.observeDownloadResponse(details.requestId, details.tabId, details.url);
+    }
+  }
+  if (!details.responseHeaders) return;
   // 跳过非成功响应（重定向、客户端/服务器错误）
   if (details.statusCode < 200 || details.statusCode >= 400) return;
+  // Competing sub-frame attachment responses also make a DownloadItem ambiguous.
+  const headers = isInterceptActive() && details.statusCode < 300 && details.type === "sub_frame"
+    ? parseHeaders(details.responseHeaders)
+    : undefined;
+  if (headers && (headers.contentDisposition.toLowerCase().startsWith("attachment") ||
+      isDownloadContentType(headers.contentType))) {
+    downloadNameHints.observeDownloadResponse(details.requestId, details.tabId, details.url);
+  }
+  if (details.tabId < 0) return;
   const { documentUrl, originUrl } = details as Browser.webRequest.OnHeadersReceivedDetails & {
     documentUrl?: string;
     originUrl?: string;
@@ -137,7 +163,7 @@ function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): 
   const pageUrl = documentUrl || originUrl || "";
   if (!sniffAllowed(details.tabId, pageUrl)) return;
 
-  const h = parseHeaders(details.responseHeaders);
+  const h = headers ?? parseHeaders(details.responseHeaders);
   const isAttachment = h.contentDisposition.toLowerCase().startsWith("attachment");
   const engine = getEngine();
   const effectivePageUrl = getTabPageUrl(details.tabId) || pageUrl;

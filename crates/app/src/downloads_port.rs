@@ -1,11 +1,30 @@
 use std::sync::Arc;
 
 use base64::Engine as _;
-use fluxdown_protocol::method;
+use fluxdown_protocol::{daemon::BrowserSource, method};
 use fluxdown_ui_downloads::{DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture};
 use serde_json::{Value, json};
 
 use crate::agent_client::AgentClient;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserSourceProjection {
+    browser_source: Option<BrowserSource>,
+}
+
+async fn load_browser_source(
+    client: &AgentClient,
+    task_id: &str,
+) -> Result<Option<BrowserSource>, fluxdown_protocol::RpcErrorData> {
+    let projection: BrowserSourceProjection = client
+        .call(
+            method::DAEMON_TASK_EDIT_INFO,
+            Some(json!({ "taskId": task_id, "browserSourceOnly": true })),
+        )
+        .await?;
+    Ok(projection.browser_source)
+}
 
 pub struct AgentDownloadsPort {
     client: Arc<AgentClient>,
@@ -24,10 +43,12 @@ pub(crate) struct SubmissionGate {
     state: tokio::sync::watch::Sender<SubmissionState>,
     boundary: Arc<tokio::sync::Mutex<()>>,
     controls: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-    pub(crate) interruption: tokio::sync::watch::Sender<Option<String>>,
-    /// 系统打开 / 拖入的链接或种子文件被 agent 拒绝（分享链接解析失败、不支持等）：
-    /// 界面据此提示用户，而不是静默什么都不发生。每次发送都会唤醒订阅者。
-    pub(crate) capture_failure: tokio::sync::watch::Sender<Option<fluxdown_protocol::RpcErrorData>>,
+    pub(crate) interruption: tokio::sync::watch::Sender<Option<SubmissionInterruption>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubmissionInterruption {
+    pub(crate) url: Option<String>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -59,7 +80,6 @@ impl Default for SubmissionGate {
             boundary: Arc::new(tokio::sync::Mutex::new(())),
             controls: std::sync::Mutex::new(None),
             interruption: tokio::sync::watch::channel(None).0,
-            capture_failure: tokio::sync::watch::channel(None).0,
         }
     }
 }
@@ -115,6 +135,15 @@ impl SubmissionGate {
         let revision = self.begin_control(true);
         self.complete_control(revision, false, false);
         revision
+    }
+
+    pub(crate) fn interrupt(&self, url: Option<String>) {
+        self.pause();
+        self.interruption
+            .send_replace(Some(SubmissionInterruption { url }));
+        log::warn!(
+            "download import suspended after an uncertain response; the command will not be retried"
+        );
     }
 
     #[cfg(test)]
@@ -204,7 +233,6 @@ impl DownloadsPort for AgentDownloadsPort {
         let revision = (pause || resume).then(|| self.client.submissions.begin_control(pause));
         let turn = revision.map(|_| self.client.submissions.control_turn());
         let client = self.client.clone();
-        let operation = self.execute_rpc(command);
         Box::pin(async move {
             let done = if let Some((previous, done)) = turn {
                 if let Some(previous) = previous
@@ -221,7 +249,14 @@ impl DownloadsPort for AgentDownloadsPort {
             } else {
                 None
             };
-            let result = operation.await;
+            // Read provenance before restartFile can delete the original. A lookup
+            // failure cannot have submitted a download, so don't suspend imports.
+            let browser_source = if let DownloadsCommand::Redownload(_, task_id) = &command {
+                load_browser_source(&client, task_id).await?
+            } else {
+                None
+            };
+            let result = Self::execute_rpc(client.clone(), command, browser_source).await;
             if let Some(revision) = revision {
                 client
                     .submissions
@@ -238,11 +273,7 @@ impl DownloadsPort for AgentDownloadsPort {
             {
                 // The server may have committed this command. Never retry it;
                 // retain the remaining list until explicit ResumeAll after reconnect.
-                client.submissions.pause();
-                client.submissions.interruption.send_replace(source);
-                log::warn!(
-                    "download import suspended after an unavailable response; the uncertain command will not be retried"
-                );
+                client.submissions.interrupt(source);
             }
             if let Some(done) = done
                 && done.send(()).is_err()
@@ -255,8 +286,11 @@ impl DownloadsPort for AgentDownloadsPort {
 }
 
 impl AgentDownloadsPort {
-    fn execute_rpc(&self, command: DownloadsCommand) -> PortFuture<DownloadsResult> {
-        let client = self.client.clone();
+    fn execute_rpc(
+        client: Arc<AgentClient>,
+        command: DownloadsCommand,
+        browser_source: Option<BrowserSource>,
+    ) -> PortFuture<DownloadsResult> {
         Box::pin(async move {
             let (method, params) = match command {
                 DownloadsCommand::TaskEditInfo { task_id } => {
@@ -528,6 +562,8 @@ impl AgentDownloadsPort {
                             unattended: false,
                             hint_file_size: None,
                             name_hint: None,
+                            name_is_hint: false,
+                            browser_source,
                             category_route: None,
                         })?,
                     )

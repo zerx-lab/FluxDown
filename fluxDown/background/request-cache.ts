@@ -6,8 +6,12 @@
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { logWarn } from "@/utils/error-log";
+import { browserDownloadSource } from "./browser-download-source";
+import { downloadNameHints } from "./download-name-hints";
 import { carryAcrossRedirect, recordCapturedRequest } from "./request-record";
+import { peekCachedSettings } from "./settings-cache";
 import type { CapturedBody, RequestRecordCache } from "./request-record";
+import { getTabPageUrl } from "./tab-state";
 
 // 请求头缓存（Cookie / Authorization）；兼作「该 URL 确有网络请求」的证据（见 sawNetworkRequest）。
 export const requestHeaderCache = new Map<
@@ -16,6 +20,8 @@ export const requestHeaderCache = new Map<
 >();
 
 export const requestRecordCache: RequestRecordCache = new Map();
+let observesRedirects = false;
+
 // ArrayBuffer → base64 字符串（chrome.webRequest 抓到的 raw body 是 ArrayBuffer）。
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -77,9 +83,28 @@ function captureBody(
   return undefined;
 }
 
+function observeRequest(details: Browser.webRequest.OnBeforeRequestDetails): void {
+  const pageUrl = getTabPageUrl(details.tabId);
+  browserDownloadSource.beginRequest(details, pageUrl);
+  const other = details.type === "other";
+  if (observesRedirects && details.method === "GET" && details.tabId >= 0 &&
+      (details.type === "main_frame" || (other && details.frameId === 0))) {
+    const { originUrl, documentUrl, initiator } = details as typeof details & {
+      originUrl?: string;
+      documentUrl?: string;
+      initiator?: string;
+    };
+    downloadNameHints.beginNavigation(
+      details.requestId, details.tabId, details.url, pageUrl, originUrl || documentUrl, initiator, other,
+    );
+  }
+}
+
 function onBeforeRequestHandler(
   details: Browser.webRequest.OnBeforeRequestDetails,
+  captureActive: boolean,
 ): Browser.webRequest.BlockingResponse | undefined {
+  if (captureActive) observeRequest(details);
   if (!shouldCaptureRequest(details)) {
     // 无 body 的 GET 是该 URL 的最新真实事务——清除同 URL 的陈旧非 GET
     // 记录（如先前的 CORS 预检 OPTIONS 或已过期的 form POST），确保
@@ -93,7 +118,18 @@ function onBeforeRequestHandler(
   return undefined;
 }
 
-function onBeforeRedirectHandler(details: Browser.webRequest.OnBeforeRedirectDetails): void {
+function onBeforeRedirectHandler(
+  details: Browser.webRequest.OnBeforeRedirectDetails,
+  captureActive: boolean,
+): void {
+  if (captureActive) {
+    browserDownloadSource.observeRedirect(details, details.redirectUrl);
+    if (details.tabId >= 0 && (details.type === "main_frame" ||
+        (details.type === "other" && details.frameId === 0 && details.method === "GET"))) {
+      downloadNameHints.observeRedirect(details.requestId);
+    }
+  }
+  if (details.type === "other") return;
   carryAcrossRedirect(
     requestRecordCache,
     details.url,
@@ -239,12 +275,14 @@ export function extractAuthFromCache(
 }
 
 /** 同步注册 webRequest 监听与周期清理；由 startBackground 调用一次。 */
-export function installRequestCache(): void {
+export function installRequestCache(isInterceptActive: () => boolean): void {
+  // Keep capture disabled even when a settings change temporarily invalidates the cache.
+  const captureActive = () => isInterceptActive() && peekCachedSettings()?.enabled !== false;
   try {
     // 只有导航（表单 POST 触发下载）才可能产生下载项；XHR/fetch 的请求体
     // （上传分块、埋点）捕获后永远用不上，却要做 O(body) 的复制与 base64。
     browser.webRequest.onBeforeRequest.addListener(
-      onBeforeRequestHandler as any,
+      (details) => onBeforeRequestHandler(details, captureActive()),
       { urls: ["<all_urls>"], types: ["main_frame", "sub_frame"] },
       ["requestBody"] as any,
     );
@@ -259,16 +297,44 @@ export function installRequestCache(): void {
   }
 
   try {
-    browser.webRequest.onBeforeRedirect.addListener(onBeforeRedirectHandler, {
-      urls: ["<all_urls>"],
-      types: ["main_frame", "sub_frame"],
-    });
+    // Chromium reports link downloads as "other"; bind their metadata without capturing bodies.
+    browser.webRequest.onBeforeRequest.addListener(
+      (details) => {
+        if (details.method !== "OPTIONS" && captureActive()) observeRequest(details);
+        return undefined;
+      },
+      { urls: ["<all_urls>"], types: ["other"] },
+    );
+  } catch (e) {
+    logWarn("[FluxDown] Failed to register download source listener:", e);
+  }
+
+  const sourceFilter: Browser.webRequest.RequestFilter = {
+    urls: ["<all_urls>"], types: ["main_frame", "sub_frame", "other"],
+  };
+  try {
+    browser.webRequest.onBeforeRedirect.addListener(
+      (details) => onBeforeRedirectHandler(details, captureActive()),
+      sourceFilter,
+    );
+    observesRedirects = true;
   } catch (e) {
     logWarn("[FluxDown] Failed to register onBeforeRedirect listener:", e);
   }
 
+  const finishSourceRequest = ({ requestId }: { requestId: string }) =>
+    browserDownloadSource.finishRequest(requestId);
+  try {
+    browser.webRequest.onCompleted.addListener(finishSourceRequest, sourceFilter);
+    browser.webRequest.onErrorOccurred.addListener(finishSourceRequest, sourceFilter);
+  } catch (e) {
+    logWarn("[FluxDown] Failed to register request completion listeners:", e);
+  }
+
   // requestRecordCache 周期清理（与 requestHeaderCache 同步策略）
   setInterval(() => {
+    downloadNameHints.pruneExpired();
+    browserDownloadSource.pruneExpired();
     const now = Date.now();
     for (const [k, rec] of requestRecordCache) {
       if (now - rec.ts > 60_000) {

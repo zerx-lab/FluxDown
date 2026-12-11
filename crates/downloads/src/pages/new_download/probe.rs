@@ -98,6 +98,10 @@ pub(super) enum RenameEdit {
     Automatic(SharedString),
     Cleared,
     Custom,
+    Capture {
+        transaction_id: SharedString,
+        name: SharedString,
+    },
 }
 
 /// 预探测状态。`generation` 每次目标变化递增，过期的异步结果据此丢弃。
@@ -123,6 +127,23 @@ impl LinkProbe {
         }
     }
 
+    pub(super) fn observed_file_name(&self) -> Option<&str> {
+        match &self.status {
+            ProbeStatus::Found(info) if !info.file_name.is_empty() => Some(info.file_name.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn observed_file_name_for(&self, url: &str) -> Option<&str> {
+        self.observed_file_name()
+            .filter(|_| self.target.as_deref() == Some(url))
+    }
+
+    pub(super) fn name_hint_for(&self, url: &str, file_name: &str) -> Option<&str> {
+        self.observed_file_name_for(url)
+            .filter(|name| *name != file_name)
+    }
+
     /// 作废进行中的探测并切到新状态。
     fn retarget(&mut self, target: Option<String>, status: ProbeStatus) {
         self.generation += 1;
@@ -139,10 +160,7 @@ impl LinkProbe {
         if !entry.file_name.is_empty() {
             return &entry.file_name;
         }
-        match &self.status {
-            ProbeStatus::Found(info) => &info.file_name,
-            _ => "",
-        }
+        self.observed_file_name().unwrap_or_default()
     }
 }
 
@@ -288,10 +306,24 @@ impl NewDownloadView {
 
     /// Only an explicit single-download edit overrides the entry name or engine naming.
     pub(super) fn rename_value(&self, cx: &App) -> String {
-        if self.entries.len() != 1 || !matches!(self.rename_edit, RenameEdit::Custom) {
-            return String::new();
+        if self.entries.len() == 1
+            && match &self.rename_edit {
+                RenameEdit::Custom => true,
+                RenameEdit::Capture { transaction_id, .. } => {
+                    self.is_current_capture(transaction_id)
+                }
+                _ => false,
+            }
+        {
+            self.rename.read(cx).value().trim().to_owned()
+        } else {
+            String::new()
         }
-        self.rename.read(cx).value().trim().to_owned()
+    }
+
+    pub(super) fn is_current_capture(&self, transaction_id: &str) -> bool {
+        self.single_capture()
+            .is_some_and(|capture| capture.transaction_id == transaction_id)
     }
 
     pub(super) fn rename_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -317,6 +349,14 @@ impl NewDownloadView {
 
     /// Refresh the editable suggestion without overwriting manual input.
     pub(super) fn sync_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let RenameEdit::Capture {
+            transaction_id,
+            name,
+        } = &self.rename_edit
+            && !self.is_current_capture(transaction_id)
+        {
+            self.rename_edit = RenameEdit::Automatic(name.clone());
+        }
         if let RenameEdit::Automatic(previous) = &mut self.rename_edit {
             let detected = self.probe.file_name(&self.entries);
             if detected != previous.as_str() {
@@ -345,20 +385,23 @@ impl NewDownloadView {
 
 #[cfg(test)]
 mod tests {
-    use std::{rc::Rc, sync::Arc};
+    use std::{cell::RefCell, future::ready, rc::Rc, sync::Arc};
 
     use fluxdown_protocol::{
-        ApplicationErrorCode, CategoryRouteDto, CategoryRuleDto, LinkProbeResult, LinkProbeVerdict,
-        PendingCaptureDto, RpcErrorData,
+        ApplicationErrorCode, CaptureResolveParams, CategoryRouteDto, CategoryRuleDto,
+        LinkProbeResult, LinkProbeVerdict, PendingCaptureDto, ResolvePreviewResponse, RpcErrorData,
     };
     use fluxdown_ui_i18n::I18nCatalog;
-    use gpui::{App, AppContext as _, Context, TestApp, TestAppWindow, Window};
-    use gpui_component::input::InputEvent;
+    use gpui::{
+        App, AppContext as _, Context, EntityInputHandler as _, TestApp, TestAppWindow, Window,
+    };
+    use gpui_component::input::{InputEvent, Position};
 
     use super::{NewDownloadView, ProbeInfo, ProbePlan, ProbeStatus, probe_plan, status_from};
     use crate::{
         controller::{DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture},
         model::new_download::{UrlEntry, build_requests},
+        submission::{NewDownloadSubmission, SubmissionHooks, run_submission},
     };
 
     fn entry(url: &str) -> UrlEntry {
@@ -374,21 +417,37 @@ mod tests {
             url: url.to_owned(),
             file_name: file_name.to_owned(),
             created_at_unix_ms: 0,
+            name_hints: None,
             file_size,
             referrer: String::new(),
             save_dir: String::new(),
             has_cookies: false,
             header_names: Vec::new(),
+            plain_get: false,
         }
     }
 
     const URL: &str = "https://example.com/download.zip";
 
-    struct Offline;
+    struct NoManifest;
 
-    impl DownloadsPort for Offline {
-        fn execute(&self, _: DownloadsCommand) -> PortFuture<DownloadsResult> {
-            Box::pin(async { Err(RpcErrorData::new(ApplicationErrorCode::Internal, false)) })
+    impl DownloadsPort for NoManifest {
+        fn execute(&self, command: DownloadsCommand) -> PortFuture<DownloadsResult> {
+            Box::pin(async move {
+                match command {
+                    DownloadsCommand::ResolvePreview { request, .. } => {
+                        Ok(DownloadsResult::Preview(Box::new(ResolvePreviewResponse {
+                            name: String::new(),
+                            source_url: request.url,
+                            error: String::new(),
+                            plugin_id: String::new(),
+                            items: Vec::new(),
+                            archive_metadata: None,
+                        })))
+                    }
+                    _ => Err(RpcErrorData::new(ApplicationErrorCode::Internal, false)),
+                }
+            })
         }
     }
 
@@ -396,7 +455,7 @@ mod tests {
         assert_eq!(&*view.rename.read(cx).value(), visible);
         let built = build_requests(&view.entries, &view.draft_options(false, None, cx));
         let item = built.items.first().expect("single download request");
-        assert_eq!(item.file_name, submitted);
+        assert_eq!(item.request.file_name, submitted);
     }
 
     fn apply_probe(
@@ -405,11 +464,11 @@ mod tests {
         window: &mut Window,
         cx: &mut Context<NewDownloadView>,
     ) {
-        view.probe
-            .retarget(Some(URL.to_owned()), ProbeStatus::Probing);
+        let url = view.entries[0].url.clone();
+        view.probe.retarget(Some(url.clone()), ProbeStatus::Probing);
         view.finish_probe(
             view.probe.generation,
-            URL.to_owned(),
+            url,
             Some(ProbeStatus::Found(ProbeInfo {
                 file_name: name.to_owned(),
                 total_bytes: 100,
@@ -419,7 +478,8 @@ mod tests {
         );
     }
 
-    fn with_download_view(check: impl FnOnce(&mut TestAppWindow<NewDownloadView>)) {
+    fn with_download_view(check: impl FnOnce(&mut TestAppWindow<NewDownloadView>, &mut TestApp)) {
+        let port = Arc::new(NoManifest);
         let mut app = TestApp::new();
         let translator = app.update(|cx| {
             gpui_component::init(cx);
@@ -431,19 +491,19 @@ mod tests {
             NewDownloadView::new(
                 translator,
                 Default::default(),
-                Arc::new(Offline),
+                port,
                 Rc::new(|_, _, _| {}),
                 |_| None,
                 window,
                 cx,
             )
         });
-        check(&mut win);
+        check(&mut win, &mut app);
     }
 
     #[test]
     fn offline_mode_never_probes_and_direct_mode_resumes() {
-        with_download_view(|win| {
+        with_download_view(|win, _| {
             win.update(|view, window, cx| {
                 view.entries = vec![entry(URL)];
                 view.offline = true;
@@ -465,7 +525,7 @@ mod tests {
 
     #[test]
     fn probe_preserves_a_manual_draft_matching_the_detected_name() {
-        with_download_view(|win| {
+        with_download_view(|win, _| {
             const DRAFT: &str = "报告  版本.7z.001";
             win.update(|view, _, _| view.entries = vec![entry(URL)]);
             edit_name(win, DRAFT);
@@ -483,7 +543,7 @@ mod tests {
         const NAME: &str = "Detected.zip";
         const PADDED: &str = "  Detected.zip  ";
 
-        with_download_view(|win| {
+        with_download_view(|win, _| {
             win.update(|view, window, cx| {
                 view.entries = vec![entry(URL)];
                 apply_probe(view, NAME, window, cx);
@@ -505,7 +565,7 @@ mod tests {
         const DRAFT: &str = "  My  file.zip  ";
         const SUGGESTION: &str = "وثيقة.pdf";
 
-        with_download_view(|win| {
+        with_download_view(|win, _| {
             win.update(|view, window, cx| {
                 view.context.category_route = Some(CategoryRouteDto {
                     rules: vec![CategoryRuleDto {
@@ -549,7 +609,7 @@ mod tests {
     #[test]
     fn per_entry_names_survive_a_single_to_batch_transition() {
         const ENTRY_NAME: &str = "表示名.tar.gz";
-        with_download_view(|win| {
+        with_download_view(|win, _| {
             win.update(|view, window, cx| {
                 view.entries = vec![UrlEntry {
                     file_name: ENTRY_NAME.to_owned(),
@@ -570,7 +630,7 @@ mod tests {
                 let names: Vec<_> = built
                     .items
                     .iter()
-                    .map(|item| item.file_name.as_str())
+                    .map(|item| item.request.file_name.as_str())
                     .collect();
                 assert_eq!(names, [ENTRY_NAME, "Second.zip"]);
             });
@@ -582,6 +642,290 @@ mod tests {
             view.rename.update(cx, |input, cx| {
                 input.replace_all(text.to_owned(), window, cx)
             });
+        });
+    }
+
+    #[test]
+    fn capture_suggestions_expire_without_clearing_manual_renames() {
+        const CHOSEN: &str = "From the page title.zip";
+        const TYPED: &str = "My manual name.pdf";
+        for same_url in [true, false] {
+            for manual in [true, false] {
+                with_download_view(|win, _| {
+                    let mut replacement = capture(URL, "replacement.pdf", 0);
+                    replacement.transaction_id = "replacement".to_owned();
+                    win.update(|view, window, cx| {
+                        view.add_captures(
+                            vec![capture(URL, "download.zip", 0), replacement.clone()],
+                            window,
+                            cx,
+                        );
+                        view.choose_capture_name("t".into(), CHOSEN.into(), window, cx);
+                        view.refresh_entries(window, cx);
+                        assert_name(view, cx, CHOSEN, CHOSEN);
+                    });
+                    if manual {
+                        edit_name(win, TYPED);
+                    }
+                    win.update(|view, window, cx| {
+                        if same_url {
+                            // A different capture can replace the original even for the same URL.
+                            view.retain_captures(&[replacement], window, cx);
+                        } else {
+                            view.urls.update(cx, |input, cx| {
+                                input.replace_all("https://example.net/unrelated", window, cx);
+                            });
+                        }
+                    });
+                    win.update(|view, _, cx| {
+                        if manual {
+                            assert_name(view, cx, TYPED, TYPED);
+                        } else {
+                            let automatic = if same_url { "replacement.pdf" } else { "" };
+                            assert_name(view, cx, automatic, "");
+                        }
+                    });
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn capture_confirmation_preserves_explicit_out_matching_the_generated_name() {
+        const NAME: &str = "公告.pdf";
+        #[derive(Clone, Copy)]
+        enum Edit {
+            Unrelated,
+            QueuedComments,
+            ImeComment,
+            CanceledImeComment,
+            ImeCommittedIdentically,
+            ImeRestoredOnCancel { was_explicit: bool },
+            TypedBeforeCapture,
+            ReplacedIdentically,
+            AppendedIdentically,
+            Chosen,
+            Cleared,
+            OriginalCaptureExpires,
+        }
+        for (edit, expected) in [
+            (Edit::Unrelated, ("t", false, "")),
+            (Edit::QueuedComments, ("t", false, "")),
+            (Edit::ImeComment, ("t", false, "")),
+            (Edit::CanceledImeComment, ("t", false, "")),
+            (Edit::ImeCommittedIdentically, ("t", true, NAME)),
+            (
+                Edit::ImeRestoredOnCancel {
+                    was_explicit: false,
+                },
+                ("t", false, ""),
+            ),
+            (
+                Edit::ImeRestoredOnCancel { was_explicit: true },
+                ("t", true, NAME),
+            ),
+            (Edit::TypedBeforeCapture, ("t", true, NAME)),
+            (Edit::ReplacedIdentically, ("t", true, NAME)),
+            (Edit::AppendedIdentically, ("t", true, NAME)),
+            (Edit::Chosen, ("t", true, NAME)),
+            (Edit::Cleared, ("t", false, "")),
+            (Edit::OriginalCaptureExpires, ("later", false, NAME)),
+        ] {
+            with_download_view(|win, app| {
+                let text = format!("{URL}\n  out={NAME}");
+                if matches!(
+                    edit,
+                    Edit::TypedBeforeCapture | Edit::ImeRestoredOnCancel { was_explicit: true }
+                ) {
+                    win.update(|view, window, cx| {
+                        view.urls.update(cx, |input, cx| {
+                            input.replace_all(text.clone(), window, cx);
+                        });
+                    });
+                }
+                let confirmations = win.update(|view, window, cx| {
+                    let mut later = capture(URL, "later.pdf", 0);
+                    later.transaction_id = "later".to_owned();
+                    view.add_captures(vec![capture(URL, NAME, 0), later.clone()], window, cx);
+                    if matches!(edit, Edit::OriginalCaptureExpires) {
+                        view.retain_captures(&[later], window, cx);
+                    }
+                    view.save_dir
+                        .update(cx, |input, cx| input.set_value("/downloads", window, cx));
+                    record_capture_resolutions(view)
+                });
+                win.update(|view, window, cx| match edit {
+                    Edit::Unrelated => view.urls.update(cx, |input, cx| {
+                        input.insert("# note: ✓\n", window, cx);
+                    }),
+                    Edit::QueuedComments => view.urls.update(cx, |input, cx| {
+                        input.insert("# first\n", window, cx);
+                        input.insert("# second: ✓\n", window, cx);
+                    }),
+                    Edit::ImeComment => view.urls.update(cx, |input, cx| {
+                        input.set_cursor_position(Position::new(1, u32::MAX), window, cx);
+                        input.insert("\n# ", window, cx);
+                        input.replace_and_mark_text_in_range(None, "n", Some(1..1), window, cx);
+                        input.replace_text_in_range(None, "你", window, cx);
+                    }),
+                    Edit::CanceledImeComment => view.urls.update(cx, |input, cx| {
+                        input.insert("# before\n", window, cx);
+                        input.set_cursor_position(Position::new(2, u32::MAX), window, cx);
+                        input.insert("\n# after ", window, cx);
+                        input.set_cursor_position(Position::new(0, u32::MAX), window, cx);
+                        input.replace_and_mark_text_in_range(None, "n", None, window, cx);
+                        input.replace_and_mark_text_in_range(None, "", None, window, cx);
+                        input.set_cursor_position(Position::new(3, u32::MAX), window, cx);
+                        input.replace_and_mark_text_in_range(None, "n", None, window, cx);
+                        input.replace_text_in_range(None, "你", window, cx);
+                    }),
+                    Edit::ImeCommittedIdentically | Edit::ImeRestoredOnCancel { .. } => {
+                        view.urls.update(cx, |input, cx| {
+                            let start = URL.len() + "\n  out=".len();
+                            input.set_selected_range(start..start + "公告".len(), cx);
+                            input.replace_and_mark_text_in_range(None, "gonggao", None, window, cx);
+                            if matches!(edit, Edit::ImeRestoredOnCancel { .. }) {
+                                input
+                                    .replace_and_mark_text_in_range(None, "公告", None, window, cx);
+                                input.unmark_text(window, cx);
+                            } else {
+                                input.replace_text_in_range(None, "公告", window, cx);
+                            }
+                        })
+                    }
+                    Edit::ReplacedIdentically => view.urls.update(cx, |input, cx| {
+                        input.replace_all(text, window, cx);
+                    }),
+                    Edit::AppendedIdentically => view.urls.update(cx, |input, cx| {
+                        input.set_cursor_position(Position::new(1, u32::MAX), window, cx);
+                        input.insert(format!("\n  out={NAME}"), window, cx);
+                    }),
+                    Edit::Chosen | Edit::Cleared => {
+                        view.choose_capture_name("t".into(), NAME.into(), window, cx)
+                    }
+                    _ => {}
+                });
+                if matches!(edit, Edit::Cleared) {
+                    edit_name(win, "  ");
+                }
+                win.update(|view, window, cx| view.submit(false, None, window, cx));
+                app.run_until_parked();
+                let confirmations = confirmations.borrow();
+                let [resolved] = confirmations.as_slice() else {
+                    panic!("expected one capture confirmation");
+                };
+                assert!(resolved.accepted);
+                assert_eq!(
+                    (
+                        resolved.transaction_id.as_str(),
+                        resolved.file_name_explicit,
+                        resolved
+                            .request
+                            .as_ref()
+                            .expect("confirmed request")
+                            .file_name
+                            .as_str(),
+                    ),
+                    expected,
+                );
+            });
+        }
+    }
+
+    fn record_capture_resolutions(
+        view: &mut NewDownloadView,
+    ) -> Rc<RefCell<Vec<CaptureResolveParams>>> {
+        let confirmations = Rc::new(RefCell::new(Vec::new()));
+        let sent = confirmations.clone();
+        view.on_submit = Rc::new(move |submission, _, cx| {
+            let sent = sent.clone();
+            cx.spawn(async move |_| {
+                let report = run_submission(
+                    submission,
+                    |command| {
+                        if let DownloadsCommand::CaptureResolve(params) = command {
+                            sent.borrow_mut().push(*params);
+                        }
+                        Box::pin(ready(Ok(DownloadsResult::Unit)))
+                    },
+                    SubmissionHooks::new(|_| ready(())),
+                )
+                .await;
+                assert!(!report.failed());
+            })
+            .detach();
+        });
+        confirmations
+    }
+
+    #[test]
+    fn preview_fallback_keeps_the_out_name_when_its_capture_disappears() {
+        const NAME: &str = "Invoice.pdf";
+        with_download_view(|win, app| {
+            let submitted = Rc::new(RefCell::new(None));
+            win.update(|view, window, cx| {
+                view.add_captures(vec![capture(URL, NAME, 0)], window, cx);
+                view.save_dir
+                    .update(cx, |input, cx| input.set_value("/downloads", window, cx));
+                let submitted = submitted.clone();
+                view.on_submit = Rc::new(move |submission, _, _| {
+                    let NewDownloadSubmission::Tasks {
+                        mut items,
+                        captures,
+                        ..
+                    } = submission
+                    else {
+                        panic!("expected a task");
+                    };
+                    assert!(captures.is_empty());
+                    *submitted.borrow_mut() = Some(items.pop().expect("fallback task").file_name);
+                });
+                view.submit(false, None, window, cx);
+                view.retain_captures(&[], window, cx);
+            });
+            app.run_until_parked();
+            assert_eq!(submitted.take().as_deref(), Some(NAME));
+        });
+    }
+
+    #[test]
+    fn batch_capture_confirmations_keep_per_entry_name_intent() {
+        const SECOND_URL: &str = "https://example.com/second.pdf";
+        with_download_view(|win, app| {
+            let confirmations = win.update(|view, window, cx| {
+                view.urls.update(cx, |input, cx| {
+                    input.set_value(format!("{SECOND_URL}\n  out=Edited.pdf"), window, cx);
+                });
+                let mut second = capture(SECOND_URL, "Edited.pdf", 0);
+                second.transaction_id = "second".to_owned();
+                view.add_captures(vec![capture(URL, "first.pdf", 0), second], window, cx);
+                view.save_dir
+                    .update(cx, |input, cx| input.set_value("/downloads", window, cx));
+                let confirmations = record_capture_resolutions(view);
+                view.submit(false, None, window, cx);
+                confirmations
+            });
+            app.run_until_parked();
+            let confirmations = confirmations.borrow();
+            let result = confirmations
+                .iter()
+                .map(|params| {
+                    (
+                        params.transaction_id.as_str(),
+                        params.file_name_explicit,
+                        params
+                            .request
+                            .as_ref()
+                            .expect("confirmed request")
+                            .file_name
+                            .as_str(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                result,
+                [("second", true, "Edited.pdf"), ("t", false, "first.pdf")]
+            );
         });
     }
 

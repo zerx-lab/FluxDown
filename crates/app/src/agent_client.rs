@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 use fluxdown_protocol::error::RSS_IMAGE_PROXY_UNVERIFIABLE_HEADER;
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
-    AgentEvent, ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, DaemonEvent, EventFrame,
-    FrameVerdict, QueueOrderEntryDto, RequestId, RpcErrorData, RpcNotification, RpcRequest,
-    RpcResponse, ServiceEvent, ServiceHello, ServiceRole, Snapshot, SnapshotBody, TablePage,
-    TableSync, TaskDto, judge_frame,
+    AgentEvent, ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, DaemonEvent, ErrorReason,
+    EventFrame, FrameVerdict, QueueOrderEntryDto, RequestId, RpcErrorData, RpcNotification,
+    RpcRequest, RpcResponse, ServiceEvent, ServiceHello, ServiceRole, Snapshot, SnapshotBody,
+    TablePage, TableSync, TaskDto,
+    capture_link::{batch_urls, system_open_batch_outcome_unknown},
+    judge_frame,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -104,29 +106,103 @@ pub struct AgentClientConfig {
     pub bearer_path: PathBuf,
 }
 
+#[derive(Debug)]
+pub(crate) enum CaptureReply {
+    Rpc(Result<Value, RpcErrorData>),
+    /// The sending connection did not advertise batches. No item reached the wire.
+    Legacy(Vec<Value>),
+}
+
+impl CaptureReply {
+    pub(crate) fn into_rpc_result(self) -> Result<Value, RpcErrorData> {
+        match self {
+            Self::Rpc(result) => result,
+            Self::Legacy(_) => Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false)),
+        }
+    }
+}
+
+pub(crate) fn capture_rpc_outcome_unknown(error: &RpcErrorData, unreceipted_wrapper: bool) -> bool {
+    // A single-request wrapper may have already created earlier URLs when a
+    // later one fails; this RPC has no receipt for the URLs preceding the error.
+    error.reason == Some(ErrorReason::RpcReplyLost)
+        || (unreceipted_wrapper && error.reason != Some(ErrorReason::RpcRequestNotSubmitted))
+}
+
 struct ClientCommand {
+    // Classified before enqueueing; on a capable agent a mixed batch is indivisible.
+    submission: SubmissionKind,
     method: String,
     params: Option<Value>,
-    ack: oneshot::Sender<Result<Value, RpcErrorData>>,
+    ack: oneshot::Sender<CaptureReply>,
 }
 
 impl ClientCommand {
-    fn is_submission(&self) -> bool {
-        match self.method.as_str() {
+    fn new(method: String, params: Option<Value>, ack: oneshot::Sender<CaptureReply>) -> Self {
+        Self {
+            submission: SubmissionKind::classify(&method, params.as_ref()),
+            method,
+            params,
+            ack,
+        }
+    }
+
+    fn for_connection(mut self, capture_batch: bool) -> Option<Self> {
+        if !capture_batch
+            && self.method == method::AGENT_CAPTURE_SUBMIT
+            && let Some(Value::Array(items)) = self
+                .params
+                .as_mut()
+                .and_then(|params| params.get_mut("items"))
+        {
+            let reply = CaptureReply::Legacy(std::mem::take(items));
+            if self.ack.send(reply).is_err() {
+                log::trace!("capture batch receiver already released");
+            }
+            None
+        } else {
+            Some(self)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubmissionKind {
+    Ungated,
+    Gated,
+    InterruptOnUnknown,
+}
+
+impl SubmissionKind {
+    fn classify(method_name: &str, params: Option<&Value>) -> Self {
+        match method_name {
             method::DAEMON_TASK_CREATE
             | method::DAEMON_TASK_CREATE_MANY
             | method::DAEMON_TASK_SEED_LOCAL
             | method::DAEMON_GROUP_CREATE
-            | method::AGENT_CAPTURE_CREATE_GROUP
-            | method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE => true,
-            method::AGENT_CAPTURE_RESOLVE => {
-                self.params
-                    .as_ref()
+            | method::AGENT_CAPTURE_CREATE_GROUP => Self::Gated,
+            method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE => Self::InterruptOnUnknown,
+            method::AGENT_CAPTURE_SUBMIT
+                if params
+                    .and_then(|params| params.get("items"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| item.get("path").is_some_and(Value::is_string))
+                    }) =>
+            {
+                Self::InterruptOnUnknown
+            }
+            method::AGENT_CAPTURE_RESOLVE
+                if params
                     .and_then(|params| params.get("accepted"))
                     .and_then(Value::as_bool)
-                    == Some(true)
+                    == Some(true) =>
+            {
+                Self::Gated
             }
-            _ => false,
+            _ => Self::Ungated,
         }
     }
 }
@@ -147,8 +223,61 @@ impl SubmissionTransport {
 }
 
 struct PendingCommand {
-    ack: oneshot::Sender<Result<Value, RpcErrorData>>,
-    _admission: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ack: oneshot::Sender<CaptureReply>,
+    legacy_capture_receipt: bool,
+    unreceipted_wrapper: bool,
+    admission: Option<SubmissionAdmission>,
+}
+
+impl PendingCommand {
+    fn finish(mut self, mut result: Result<Value, RpcErrorData>) {
+        // These older agents used the same untagged error for both an unavailable
+        // daemon and a lost daemon reply after submitting a URL or torrent.
+        if self.legacy_capture_receipt
+            && let Err(error) = &mut result
+            && error.code == ApplicationErrorCode::Unavailable
+            && error.retryable
+            && error.reason.is_none()
+        {
+            error.reason = Some(ErrorReason::RpcReplyLost);
+        }
+        if let Some(admission) = &mut self.admission
+            && admission.interrupt_on_drop.is_some()
+        {
+            let unknown = match &result {
+                Ok(response) => system_open_batch_outcome_unknown(response),
+                Err(error) => capture_rpc_outcome_unknown(error, self.unreceipted_wrapper),
+            };
+            if unknown {
+                drop(self.admission.take());
+            } else {
+                admission.interrupt_on_drop = None;
+            }
+        }
+        if self.ack.send(CaptureReply::Rpc(result)).is_err() {
+            log::trace!("agent request response receiver already released");
+        }
+    }
+}
+
+struct SubmissionAdmission {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    interrupt_on_drop: Option<SubmissionInterruption>,
+}
+
+struct SubmissionInterruption {
+    gate: Arc<crate::downloads_port::SubmissionGate>,
+    path: Option<String>,
+}
+
+impl Drop for SubmissionAdmission {
+    fn drop(&mut self) {
+        if let Some(SubmissionInterruption { gate, path, .. }) = self.interrupt_on_drop.take() {
+            // Pause before releasing admission, even if the caller was cancelled
+            // or the connection exited without an RPC response.
+            gate.interrupt(path);
+        }
+    }
 }
 
 pub struct AgentClient {
@@ -247,18 +376,26 @@ impl AgentClient {
                 .map(serde_json::to_value)
                 .transpose()
                 .map_err(|_| internal_error())?;
-            let (ack, response) = oneshot::channel();
-            commands
-                .send(ClientCommand {
-                    method: method_name,
-                    params,
-                    ack,
-                })
+            let value = enqueue_command(commands, method_name, params, false)
                 .await
-                .map_err(|_| unavailable_error())?;
-            let value = response.await.map_err(|_| unavailable_error())??;
+                .into_rpc_result()?;
             serde_json::from_value(value).map_err(|_| internal_error())
         })
+    }
+
+    pub(crate) async fn call_system_open(
+        &self,
+        method_name: &'static str,
+        params: Value,
+        gated: bool,
+    ) -> CaptureReply {
+        enqueue_command(
+            self.commands.clone(),
+            method_name.to_owned(),
+            Some(params),
+            gated,
+        )
+        .await
     }
 
     /// 在客户端自有 tokio 运行时上运行后台任务（单实例激活监听等）。
@@ -335,6 +472,28 @@ impl AgentClient {
         });
         Box::pin(async move { receive.await.map_err(|_| unavailable_error())? })
     }
+}
+
+async fn enqueue_command(
+    commands: mpsc::Sender<ClientCommand>,
+    method_name: String,
+    params: Option<Value>,
+    gated: bool,
+) -> CaptureReply {
+    let (ack, response) = oneshot::channel();
+    let mut command = ClientCommand::new(method_name, params, ack);
+    if gated {
+        // All chunks and legacy fallbacks of a mixed open share the same gate.
+        command.submission = SubmissionKind::InterruptOnUnknown;
+    }
+    if commands.send(command).await.is_err() {
+        return CaptureReply::Rpc(Err(
+            unavailable_error().with_reason(ErrorReason::RpcRequestNotSubmitted)
+        ));
+    }
+    response
+        .await
+        .unwrap_or_else(|_| CaptureReply::Rpc(Err(unavailable_error())))
 }
 
 async fn fetch_rss_image(
@@ -587,6 +746,9 @@ async fn run_client(
                     ),
                     SnapshotBody::Daemon(_) => (0, None),
                 };
+                let capture_batch = capabilities
+                    .iter()
+                    .any(|capability| capability == method::CAPABILITY_AGENT_SYSTEM_OPEN_BATCH);
                 if events
                     .send(AgentClientEvent::Capabilities(capabilities))
                     .await
@@ -609,6 +771,7 @@ async fn run_client(
                         cursor,
                         buffered,
                         tables,
+                        capture_batch,
                     },
                     PreferenceWrites::new(preferences_revision),
                     &mut submission_transport,
@@ -1140,6 +1303,7 @@ struct Bootstrap {
     buffered: Vec<EventFrame>,
     /// 快照头带待载入标记时的分页载入；`None` = 表已完整。
     tables: Option<TableSync>,
+    capture_batch: bool,
 }
 
 impl Bootstrap {
@@ -1150,6 +1314,7 @@ impl Bootstrap {
             cursor: (epoch.to_owned(), sequence),
             buffered: Vec::new(),
             tables: None,
+            capture_batch: false,
         }
     }
 }
@@ -1166,6 +1331,7 @@ async fn run_connected(
         cursor: snapshot_cursor,
         buffered,
         tables,
+        capture_batch,
     } = bootstrap;
     let mut next_id = 10_i64;
     let mut pending = HashMap::<i64, PendingCommand>::new();
@@ -1210,21 +1376,36 @@ async fn run_connected(
                     log::debug!("skipping cancelled unsent submission {}", command.method);
                     continue;
                 }
+                let Some(command) = command.for_connection(capture_batch) else { continue; };
                 let id = next_id;
                 next_id = next_id.saturating_add(1);
-                if send_command(&mut socket, &mut pending, &mut preference_writes, id, command, Some(admission)).await.is_err() {
+                let torrent_file = command.method == method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE;
+                let interrupt_on_drop = (command.submission == SubmissionKind::InterruptOnUnknown)
+                    .then(|| SubmissionInterruption {
+                        gate: submissions.gate.clone(),
+                        // A batch cannot identify the path of an uncertain item.
+                        path: torrent_file
+                            .then(|| command.params.as_ref()?.get("path")?.as_str().map(str::to_owned))
+                            .flatten(),
+                    });
+                let admission = SubmissionAdmission {
+                    _guard: admission,
+                    interrupt_on_drop,
+                };
+                if send_command(&mut socket, &mut pending, &mut preference_writes, id, command, Some(admission), capture_batch).await.is_err() {
                     break;
                 }
             }
             command = commands.recv() => {
                 let Some(command) = command else { return Ok(SessionEnd::ClientDropped); };
-                if command.is_submission() {
+                if command.submission != SubmissionKind::Ungated {
                     submissions.unsent.push_back(command);
                     continue;
                 }
+                let Some(command) = command.for_connection(capture_batch) else { continue; };
                 let id = next_id;
                 next_id = next_id.saturating_add(1);
-                if send_command(&mut socket, &mut pending, &mut preference_writes, id, command, None).await.is_err() {
+                if send_command(&mut socket, &mut pending, &mut preference_writes, id, command, None, capture_batch).await.is_err() {
                     break;
                 }
             }
@@ -1239,9 +1420,7 @@ async fn run_connected(
                         if frame.reason.as_str() == CLOSE_REASON_SERVICE_QUIT =>
                     {
                         for (_, command) in pending.drain() {
-                            if command.ack.send(Err(unavailable_error())).is_err() {
-                                log::trace!("agent request receiver released before service shutdown");
-                            }
+                            command.finish(Err(reply_lost_error()));
                         }
                         return Ok(SessionEnd::ServiceQuit);
                     }
@@ -1263,7 +1442,9 @@ async fn run_connected(
                     }
                     preference_writes.overlay_frame(&mut frame);
                     let reload = reload_totals(&frame.event);
-                    let accepted = forward_event(frame, &mut cursor, events).await?;
+                    let Ok(accepted) = forward_event(frame, &mut cursor, events).await else {
+                        break;
+                    };
                     if accepted
                         && let Some((tasks, queue)) = reload
                     {
@@ -1276,7 +1457,9 @@ async fn run_connected(
                     }
                     continue;
                 }
-                let response = serde_json::from_str::<RpcResponse>(&text).map_err(|_| ())?;
+                let Ok(response) = serde_json::from_str::<RpcResponse>(&text) else {
+                    break;
+                };
                 match response {
                     RpcResponse::Success(success) => {
                         if let RequestId::Integer(id) = success.id {
@@ -1299,10 +1482,8 @@ async fn run_connected(
                                 continue;
                             }
                             preference_writes.settle(id, Some(&success.result));
-                            if let Some(command) = pending.remove(&id)
-                                && command.ack.send(Ok(success.result)).is_err()
-                            {
-                                log::trace!("agent request receiver released before success reply");
+                            if let Some(command) = pending.remove(&id) {
+                                command.finish(Ok(success.result));
                             }
                         }
                     }
@@ -1313,10 +1494,8 @@ async fn run_connected(
                                 break;
                             }
                             preference_writes.settle(id, None);
-                            if let Some(command) = pending.remove(&id)
-                                && command.ack.send(Err(failure.error.data.unwrap_or_else(internal_error))).is_err()
-                            {
-                                log::trace!("agent request receiver released before failure reply");
+                            if let Some(command) = pending.remove(&id) {
+                                command.finish(Err(failure.error.data.unwrap_or_else(internal_error)));
                             }
                         }
                     }
@@ -1325,9 +1504,7 @@ async fn run_connected(
         }
     }
     for (_, command) in pending {
-        if command.ack.send(Err(unavailable_error())).is_err() {
-            log::trace!("agent request response receiver already released");
-        }
+        command.finish(Err(reply_lost_error()));
     }
     Err(())
 }
@@ -1338,9 +1515,28 @@ async fn send_command(
     preference_writes: &mut PreferenceWrites,
     id: i64,
     command: ClientCommand,
-    admission: Option<tokio::sync::OwnedMutexGuard<()>>,
+    admission: Option<SubmissionAdmission>,
+    capture_batch: bool,
 ) -> Result<(), ()> {
     preference_writes.stage(id, &command.method, command.params.as_ref());
+    let silent_link_submit = command.method == method::AGENT_CAPTURE_SUBMIT
+        && command
+            .params
+            .as_ref()
+            .and_then(|params| params["silent"].as_bool())
+            == Some(true);
+    let legacy_capture_receipt = !capture_batch
+        && (command.method == method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE || silent_link_submit);
+    let unreceipted_wrapper = silent_link_submit
+        && admission
+            .as_ref()
+            .is_some_and(|admission| admission.interrupt_on_drop.is_some())
+        && command.params.as_ref().is_some_and(|params| {
+            params.get("items").is_none()
+                && params["request"]["url"]
+                    .as_str()
+                    .is_some_and(|url| batch_urls(url).nth(1).is_some())
+        });
     let request = RpcRequest::new(RequestId::Integer(id), command.method, command.params);
     let text = serde_json::to_string(&request).map_err(|error| {
         log::error!("could not encode agent command: {error}");
@@ -1349,7 +1545,9 @@ async fn send_command(
         id,
         PendingCommand {
             ack: command.ack,
-            _admission: admission,
+            legacy_capture_receipt,
+            unreceipted_wrapper,
+            admission,
         },
     );
     socket
@@ -1617,6 +1815,10 @@ fn validate_url(url: &str) -> Result<(), AgentClientError> {
 
 fn unavailable_error() -> RpcErrorData {
     RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+}
+
+fn reply_lost_error() -> RpcErrorData {
+    unavailable_error().with_reason(ErrorReason::RpcReplyLost)
 }
 
 fn internal_error() -> RpcErrorData {

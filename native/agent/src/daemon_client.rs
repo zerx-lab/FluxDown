@@ -1233,7 +1233,11 @@ async fn run_connected(
     };
     let outcome = drive_link(&mut socket, commands, events, &mut link).await;
     for (id, ack) in link.pending {
-        if ack.send(Err(unavailable_object())).is_err() {
+        let error = unavailable_error().with_reason(fluxdown_protocol::ErrorReason::RpcReplyLost);
+        if ack
+            .send(Err(RpcErrorObject::application("daemon reply lost", error)))
+            .is_err()
+        {
             tracing::trace!(
                 id,
                 "pending daemon caller dropped its response receiver during disconnect"

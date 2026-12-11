@@ -376,6 +376,31 @@ struct PasteTarget {
     selections: Vec<CursorSelection>,
 }
 
+/// A splice from the last announced document to the current IME preedit.
+struct ImeComposition {
+    original: Rope,
+    start: usize,
+    old_end: usize,
+    new_end: usize,
+}
+
+impl ImeComposition {
+    fn include_edit(&mut self, start: usize, old_end: usize, new_end: usize) {
+        self.start = self.start.min(start);
+        self.old_end += old_end.saturating_sub(self.new_end);
+        self.new_end = new_end + self.new_end.saturating_sub(old_end);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.start == self.old_end && self.start == self.new_end
+    }
+
+    fn changes_text(&self, text: &Rope) -> bool {
+        self.old_end != self.new_end
+            || self.original.slice(self.start..self.old_end) != text.slice(self.start..self.new_end)
+    }
+}
+
 /// Caret positioning geometry from the input's latest prepaint.
 ///
 /// Stashed during prepaint so caret-anchored popups can position themselves
@@ -495,8 +520,7 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) selected_word_range: Option<CursorSelection>,
     /// The marked range is the temporary insert text on IME typing.
     pub(super) ime_marked_range: Option<CursorSelection>,
-    /// Text before an unannounced IME composition, until the next change.
-    ime_original_text: Option<Rope>,
+    ime_composition: Option<ImeComposition>,
     pub(super) last_layout: Option<LastLayout>,
     /// Fresh caret geometry stashed during prepaint for caret-anchored popups.
     ///
@@ -1054,7 +1078,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             selections: Selections::default(),
             selected_word_range: None,
             ime_marked_range: None,
-            ime_original_text: None,
+            ime_composition: None,
             input_bounds: Bounds::default(),
             selecting: false,
             touch_selection: Default::default(),
@@ -1361,7 +1385,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.set_ignoring(true);
         self.emit_events = false;
         self.replace_text(content.text().clone(), window, cx);
-        self.ime_original_text = None;
+        self.ime_composition = None;
         self.install_tokens(content);
         self.undo_manager.set_ignoring(false);
         self.emit_events = true;
@@ -1762,11 +1786,33 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     /// Report the change with its own snapshot before the legacy notification.
     fn emit_change(&mut self, cx: &mut Context<Self>) {
-        if let Some(original) = self.ime_original_text.take() {
-            self.last_input_edits = vec![(
-                Self::full_input_edit(&original, &self.text),
+        if let Some(mut composition) = self.ime_composition.take()
+            && !composition.is_empty()
+        {
+            // Preedit updates were not announced. Compose them with the commit
+            // using the actual replaced range, even if the text is unchanged.
+            for (edit, _) in &self.last_input_edits {
+                composition.include_edit(edit.start_byte, edit.old_end_byte, edit.new_end_byte);
+            }
+            let ImeComposition {
+                original,
+                start,
+                old_end,
+                new_end,
+                ..
+            } = composition;
+            self.last_input_edits.clear();
+            self.last_input_edits.push((
+                InputEdit {
+                    start_byte: start,
+                    old_end_byte: old_end,
+                    new_end_byte: new_end,
+                    start_position: original.offset_to_point(start),
+                    old_end_position: original.offset_to_point(old_end),
+                    new_end_position: self.text.offset_to_point(new_end),
+                },
                 self.text.clone(),
-            )];
+            ));
         }
         cx.emit(InputEditsEvent {
             edits: self.last_input_edits.clone(),
@@ -5057,10 +5103,17 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         // Unmarking keeps the preedit as committed text, which marked edits
         // never reported. Android keyboards compose every word and often end
         // with only this call (hiding the keyboard, moving the caret).
-        if self.ime_original_text.as_ref() == Some(&self.text) {
-            self.ime_original_text = None;
-        } else if self.ime_original_text.is_some() && self.emit_events {
+        // Some keyboards restore the selected text before unmarking a canceled
+        // composition. That does not commit an edit to the original document.
+        if self.emit_events
+            && self
+                .ime_composition
+                .as_ref()
+                .is_some_and(|composition| composition.changes_text(&self.text))
+        {
             self.emit_change(cx);
+        } else {
+            self.ime_composition = None;
         }
         if had_marked_range {
             cx.notify();
@@ -5396,8 +5449,16 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             }
         }
 
-        if self.ime_original_text.is_none() {
-            self.ime_original_text = Some(old_text.clone());
+        let new_end = range.start + new_text.len();
+        if let Some(composition) = &mut self.ime_composition {
+            composition.include_edit(range.start, range.end, new_end);
+        } else {
+            self.ime_composition = Some(ImeComposition {
+                original: old_text.clone(),
+                start: range.start,
+                old_end: range.end,
+                new_end,
+            });
         }
         M::adjust_annotations(self, &range, new_text.len());
         if let Some(diagnostics) = self.mode.diagnostics_mut() {
@@ -5428,6 +5489,14 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             // Cancel selection, when cancel IME input.
             self.set_cursor_to(range.start);
             self.ime_marked_range = None;
+            if self
+                .ime_composition
+                .as_ref()
+                .is_some_and(ImeComposition::is_empty)
+            {
+                // A canceled insertion leaves no edit to carry into a later composition.
+                self.ime_composition = None;
+            }
         } else {
             self.ime_marked_range = Some((range.start..range.start + new_text.len()).into());
             let new_range = new_selected_range_utf16

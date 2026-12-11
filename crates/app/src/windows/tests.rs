@@ -21,7 +21,7 @@ fn open(cx: &mut App, key: WindowKey) -> Option<WindowHandle<TestView>> {
     })
 }
 
-fn app() -> TestApp {
+fn app_with_registry(main: bool) -> TestApp {
     let mut app = TestApp::new();
     app.update(|cx| {
         gpui_component::init(cx);
@@ -36,10 +36,16 @@ fn app() -> TestApp {
             // These tests do not persist bounds or connect to an agent.
             _quit_sub: Subscription::new(|| {}),
         });
-        // Keep a user window alive so closing settings does not exit the app.
-        assert!(open(cx, WindowKey::Main).is_some());
+        if main {
+            // Keep a user window alive so closing settings does not exit the app.
+            assert!(open(cx, WindowKey::Main).is_some());
+        }
     });
     app
+}
+
+fn app() -> TestApp {
+    app_with_registry(true)
 }
 
 #[test]
@@ -86,6 +92,69 @@ fn settings_open_from_another_window_focuses_existing_instance() {
     app.read(|cx| {
         assert_eq!(cx.windows().len(), 2);
         assert_eq!(cx.active_window(), Some(settings.into()));
+    });
+}
+
+#[test]
+fn background_main_open_does_not_take_focus_from_a_selection() {
+    let mut app = app_with_registry(false);
+    app.update(|cx| {
+        let selection = open(cx, WindowKey::Selection("pending".into())).unwrap();
+        selection
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        assert_eq!(cx.active_window(), Some(selection.into()));
+        assert!(!WindowRegistry::is_open(cx, &WindowKey::Main));
+        assert!(
+            super::main::open_main_window(cx, false, |_, _| {}, |_, cx| cx.new(|_| TestView))
+                .is_some()
+        );
+        assert!(
+            super::main::open_main_window(
+                cx,
+                false,
+                |_, _| {},
+                |_, _| -> gpui::Entity<TestView> {
+                    panic!("a background open must not recreate an existing main window")
+                }
+            )
+            .is_none()
+        );
+    });
+    app.read(|cx| {
+        assert_eq!(
+            WindowRegistry::key_of(cx, cx.active_window().unwrap().window_id()),
+            Some(WindowKey::Selection("pending".into()))
+        );
+        assert!(WindowRegistry::is_open(cx, &WindowKey::Main));
+        assert_eq!(cx.windows().len(), 2);
+    });
+}
+
+#[gpui::test]
+fn capture_receipt_activates_a_hidden_toast_window(cx: &mut gpui::TestAppContext) {
+    use gpui::WindowVisibility;
+    use gpui_component::Root;
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        fluxdown_ui_theme::init(cx);
+    });
+    let toast_window = cx.add_window(|window, cx| Root::new(cx.new(|_| TestView), window, cx));
+    let other = cx.add_window(|_, _| TestView);
+    cx.simulate_window_visibility_change(toast_window.into(), WindowVisibility::Hidden);
+
+    cx.update(|cx| {
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        assert_eq!(cx.active_window(), Some(other.into()));
+        super::new_download::post_capture_failure_toast(
+            toast_window.into(),
+            "Not added: 2".into(),
+            cx,
+        );
+        assert_eq!(cx.active_window(), Some(toast_window.into()));
     });
 }
 

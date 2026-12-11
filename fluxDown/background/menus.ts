@@ -148,7 +148,7 @@ async function downloadContextElement(tabId: number, channel: DispatchTarget | u
   if (!row) return false;
   const variantId = row.playingVariantId ?? undefined;
   const result = await downloadCandidate(tabId, row.candidate.id, variantId, channel);
-  return result.success;
+  return result.success || result.outcomeUnknown === true;
 }
 
 async function handleMenuClick(info: Browser.contextMenus.OnClickData, tab?: Browser.tabs.Tab): Promise<void> {
@@ -179,9 +179,9 @@ async function handleMenuClick(info: Browser.contextMenus.OnClickData, tab?: Bro
         return;
       }
       const result = await sendToFluxDown({ url: selectionUrl, referrer, channel });
-      if (!result.success) {
+      if (!result.success && !result.outcomeUnknown) {
         // magnet:/ed2k: 无法回退浏览器原生下载，只提示失败。
-        if (/^https?:/i.test(selectionUrl)) await fallbackAfterSendFailure(selectionUrl, undefined, false, channel);
+        if (/^https?:/i.test(selectionUrl)) await fallbackAfterSendFailure(result, selectionUrl, undefined, false, channel);
         else notify(t("notify.sendFailed"), selectionUrl);
       }
       return;
@@ -229,8 +229,8 @@ async function handleMenuClick(info: Browser.contextMenus.OnClickData, tab?: Bro
 
   const result = await sendToFluxDown({ url: downloadUrl, referrer, channel });
   // 成功提示已收敛到 sendToFluxDown 内部统一发送，此处只处理失败回退。
-  if (!result.success) {
-    if (/^(https?|ftp):/i.test(downloadUrl)) await fallbackAfterSendFailure(downloadUrl, undefined, false, channel);
+  if (!result.success && !result.outcomeUnknown) {
+    if (/^(https?|ftp):/i.test(downloadUrl)) await fallbackAfterSendFailure(result, downloadUrl, undefined, false, channel);
     else notify(t("notify.sendFailed"), downloadUrl);
   }
 }

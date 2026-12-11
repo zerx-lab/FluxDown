@@ -22,8 +22,9 @@
 
 import { browser } from "wxt/browser";
 import { recordConnectionDiagnostic } from "./connection-diagnostics";
+import type { DownloadNameHints } from "./download-name-hints";
 import type { NmhPortLike } from "./nmh-dedicated";
-import { createSharedChannel } from "./nmh-shared";
+import { createSharedChannel, hasUnknownCaptureOutcome } from "./nmh-shared";
 
 export const NMH_NAME = "com.fluxdown.nmh";
 
@@ -55,9 +56,18 @@ export type RequestBody =
   | { kind: "formData"; fields: Record<string, string[]> }
   | { kind: "raw"; bytesB64: string; contentType?: string };
 
+/** Provenance from the browser's download flow; not HTTP referrer or replay inputs. */
+export interface BrowserDownloadSource {
+  pageUrl?: string;
+  firstUrl?: string;
+}
+
 export interface DownloadRequest {
   url: string;
   filename?: string;
+  /** Optional alternatives collected from the same browser interaction; never override filename. */
+  nameHints?: DownloadNameHints;
+  browserSource?: BrowserDownloadSource;
   referrer?: string;
   cookies?: string;
   headers?: Record<string, string>;
@@ -82,6 +92,10 @@ export interface DownloadRequest {
 
 export interface ApiResponse {
   success: boolean;
+  /** The request may have taken effect; do not retry or fall back. */
+  outcomeUnknown?: true;
+  /** Number of items in later native chunks that were never submitted. */
+  skippedBatchItems?: number;
   message?: string;
   taskId?: string;
   /**
@@ -98,15 +112,21 @@ export interface ApiResponse {
   data?: unknown;
 }
 
+/** The desktop agent owns quiet receipts; avoid a second browser notification. */
+export function hasQuietCaptureReceipt(data: unknown): boolean {
+  return data !== null && typeof data === "object" && "quiet" in data && data.quiet === true;
+}
+
 /**
- * 批量下载条目——nmhSendBatchDownloadRequest 的入参形状，字段名与单条
- * DownloadRequest 完全一致，经 toBatchWireItem 精简后随 batch_download
+ * 批量下载条目——nmhSendBatchDownloadRequest 的入参形状，沿用单条字段名，
+ * 不承载单次浏览器点击的 nameHints；经 toBatchWireItem 精简后随 batch_download
  * action 一次性发出（含 method/body：与单条协议同构，App 侧按 URL 缓存恢复）。
  */
 export interface BatchDownloadItem {
   url: string;
   audioUrl?: string;
   filename?: string;
+  browserSource?: BrowserDownloadSource;
   referrer?: string;
   cookies?: string;
   headers?: Record<string, string>;
@@ -168,6 +188,7 @@ async function sendMessage(
   const reply = await shared.send(action, payload, timeoutMs);
   return {
     success: reply.success === true,
+    outcomeUnknown: hasUnknownCaptureOutcome(reply.data) ? true : undefined,
     message: typeof reply.message === "string" ? reply.message : undefined,
     taskId: typeof reply.taskId === "string" ? reply.taskId : undefined,
     tasks: Array.isArray(reply.tasks) ? (reply.tasks as TaskBrief[]) : undefined,
@@ -187,7 +208,7 @@ async function sendWithRetry(
   timeoutMs: number = REQUEST_TIMEOUT_MS,
 ): Promise<ApiResponse> {
   const result = await sendMessage(action, payload, timeoutMs);
-  if (result.success) return result;
+  if (result.success || result.outcomeUnknown) return result;
 
   // Retry once on transient failures (gets a fresh NMH process that auto-launches App)
   const retryable =
@@ -274,6 +295,7 @@ function toBatchWireItem(item: BatchDownloadItem): Record<string, any> {
   const wire: Record<string, any> = { url: item.url };
   if (item.audioUrl) wire.audioUrl = item.audioUrl;
   if (item.filename) wire.filename = item.filename;
+  if (item.browserSource) wire.browserSource = item.browserSource;
   const referrer = sanitizeReferrer(item.referrer);
   if (referrer) wire.referrer = referrer;
   if (item.cookies) wire.cookies = item.cookies;
@@ -337,6 +359,7 @@ async function nmhSendBatchDownloadLegacy(
         url: item.url,
         audioUrl: item.audioUrl,
         filename: item.filename || "",
+        browserSource: item.browserSource,
         referrer: item.referrer || "",
         cookies: item.cookies,
         headers: item.headers,
@@ -348,6 +371,9 @@ async function nmhSendBatchDownloadLegacy(
       }),
     ),
   );
+
+  const unknown = results.find((r) => r.status === "fulfilled" && r.value.outcomeUnknown);
+  if (unknown?.status === "fulfilled") return unknown.value;
 
   const succeeded = results.filter(
     (r) => r.status === "fulfilled" && r.value.success,
@@ -408,25 +434,32 @@ export async function nmhSendBatchDownloadRequest(
   const chunks = chunkBatchWireItems(items.map(toBatchWireItem));
 
   let sentChunks = 0;
+  let sentItems = 0;
+  let quiet = true;
   const transactionIds: string[] = [];
   for (const chunk of chunks) {
     const result = await sendWithRetry("batch_download", { items: chunk });
-    if (!result.success) {
-      // 部分成功守卫优先于一切回退：已有分块送达后,无论何种失败都不能
-      // 触发「全量重发」类兜底(legacy 逐条 / 远程改投都会重复已建任务)。
-      if (sentChunks > 0) {
-        return {
-          success: false,
-          message: `partial batch: ${sentChunks}/${chunks.length} chunks sent, then: ${result.message}`,
-        };
+    if (result.outcomeUnknown || !result.success) {
+      const skipped = items.length - sentItems - chunk.length;
+      if (result.outcomeUnknown) {
+        return skipped > 0 ? { ...result, skippedBatchItems: skipped } : result;
       }
-      if (result.message?.includes("unknown action")) {
+      // Never replay already-submitted chunks through legacy or remote delivery.
+      if (sentChunks === 0 && result.message?.includes("unknown action")) {
         return nmhSendBatchDownloadLegacy(items);
       }
-      return result;
+      const response = sentChunks === 0 ? result : {
+        success: false,
+        message: `partial batch: ${sentChunks}/${chunks.length} chunks sent, then: ${result.message}`,
+        data: quiet && hasQuietCaptureReceipt(result.data) ? { quiet: true } : undefined,
+      };
+      // Desktop receipts cannot cover chunks the native host never received.
+      return skipped > 0 ? { ...response, data: undefined, skippedBatchItems: skipped } : response;
     }
     sentChunks += 1;
+    sentItems += chunk.length;
     const data = result.data;
+    quiet &&= hasQuietCaptureReceipt(data);
     if (data && typeof data === "object" && "transactionIds" in data && Array.isArray(data.transactionIds)) {
       for (const id of data.transactionIds) if (typeof id === "string") transactionIds.push(id);
     }
@@ -435,7 +468,7 @@ export async function nmhSendBatchDownloadRequest(
   return {
     success: true,
     message: `${items.length} items sent`,
-    data: transactionIds.length > 0 ? { transactionIds } : undefined,
+    data: quiet ? { quiet: true } : transactionIds.length > 0 ? { transactionIds } : undefined,
   };
 }
 

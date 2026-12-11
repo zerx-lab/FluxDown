@@ -19,6 +19,8 @@
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { cancelBeforeFilenameResolution } from "@/utils/download-cancellation";
+import type { DownloadNameHints } from "@/utils/download-name-hints";
+import type { BrowserDownloadSource } from "@/utils/native-messaging";
 import { browserOnlyReason, isDownloadHistoryItem, isReplayableUrl } from "@/utils/download-source";
 import type { NetworkEvidence, ServiceWorkerScopes } from "@/utils/download-source";
 import {
@@ -28,9 +30,11 @@ import {
   readDispositionHeader,
   resolveDownloadFilename,
 } from "@/utils/filename";
-import { shouldIntercept } from "@/utils/settings";
+import { downloadInterceptionDecision, shouldIntercept } from "@/utils/settings";
 import type { DownloadItemInfo } from "@/utils/settings";
 import { hasActiveBypass, isAppKnownDown } from "./breaker";
+import { browserDownloadSource } from "./browser-download-source";
+import { downloadNameHints } from "./download-name-hints";
 import { linkCapture } from "./link-capture";
 import { sleep } from "./notify";
 import type { DispatchTarget } from "@/utils/download-dispatch";
@@ -62,22 +66,6 @@ export interface ResponseDownloadInfo {
   ts: number;
 }
 export const responseDownloadCache = new Map<string, ResponseDownloadInfo>();
-
-/**
- * 发起下载导航的标签页当前页面 URL，只供站点配置（never / always）判定。
- * 跨域 CDN 下载在来源站 `Referrer-Policy: same-origin`（Nexus Mods 等）时没有 referrer，
- * downloadItem.referrer 为空；tab-state 记录的页面 URL 不受该策略影响。
- * 不得当 Referer 发给引擎。
- */
-function sourcePageUrlOf(urls: readonly (string | undefined)[]): string | undefined {
-  for (const u of urls) {
-    const tabId = u ? responseDownloadCache.get(u)?.tabId : undefined;
-    if (tabId === undefined || tabId < 0) continue;
-    const pageUrl = getTabPageUrl(tabId);
-    if (pageUrl) return pageUrl;
-  }
-  return undefined;
-}
 
 /** 下载 URL 的主机名（TLD 先验）；非法 URL 返回 undefined。 */
 export function urlHost(url: string): string | undefined {
@@ -347,6 +335,18 @@ async function startFallbackInterception(
   }
 }
 
+// Firefox's DownloadItem.url is the final channel URL, not the first hop.
+function fallbackFirstUrl(url: string, finalUrl: string): string | undefined {
+  return import.meta.env.FIREFOX && url === finalUrl ? undefined : url;
+}
+
+function takeFallbackEvidence(firstUrl: string | undefined, finalUrl: string, referrer: string | undefined, startTime: string) {
+  const source = browserDownloadSource.takeDownload(firstUrl, finalUrl, referrer, startTime);
+  const hintUrl = firstUrl ?? (source && (source.firstUrl ?? finalUrl));
+  const hints = hintUrl ? downloadNameHints.takeDownload(hintUrl, finalUrl, referrer, startTime) : undefined;
+  return [hints, source] as const;
+}
+
 /** 路径A：基于 responseDownloadCache 的响应头数据做拦截判断 */
 async function handleResponseCacheHit(
   downloadId: number,
@@ -377,9 +377,12 @@ async function handleResponseCacheHit(
 
   // 优先使用 finalUrl（重定向后的真实 URL）
   const fallbackAUrl = (originalItem as any).finalUrl || url;
+  const firstUrl = fallbackFirstUrl(url, fallbackAUrl);
   if (isBrowserOnly([url, fallbackAUrl], await loadServiceWorkerScopes())) return;
 
   const dispositionFilename = await resolveResponseDispositionFilename(rc);
+  const profiles = await getCachedProfiles();
+  if (handledDownloads.has(downloadId)) return;
   const itemInfo: DownloadItemInfo = {
     url,
     fileSize: rc.contentLength > 0 ? rc.contentLength : -1,
@@ -392,13 +395,17 @@ async function handleResponseCacheHit(
         rc.contentType,
       ) || undefined,
     referrerUrl: originalItem.referrer || undefined,
-    pageUrl: getTabPageUrl(rc.tabId) || undefined,
+    requestPolicy: browserDownloadSource.peekDownloadPolicy(firstUrl, fallbackAUrl, originalItem.startTime),
+    sourcePageUrl: browserDownloadSource.peekDownloadPage(firstUrl, fallbackAUrl, originalItem.referrer, originalItem.startTime),
   };
 
-  const intercept = shouldIntercept(itemInfo, settings, await getCachedProfiles());
-  console.log("[FluxDown] Path A shouldIntercept:", intercept, itemInfo);
-  if (!intercept) return;
-  if (handledDownloads.has(downloadId)) return;
+  const decision = downloadInterceptionDecision(itemInfo, settings, profiles);
+  console.log("[FluxDown] Path A interception decision:", decision, itemInfo);
+  if (decision === "excluded") {
+    browserDownloadSource.retireDownload(firstUrl, fallbackAUrl, originalItem.startTime);
+    handledDownloads.set(downloadId, "released");
+  }
+  if (decision !== "intercept") return;
 
   // Bug R2-5 修复：用 try/finally 确保无论 executeFallbackIntercept 是否抛出，
   // responseDownloadCache 中对应 URL 的条目都会被清理，防止再次下载同 URL 命中旧缓存
@@ -410,6 +417,7 @@ async function handleResponseCacheHit(
       itemInfo,
       // 重定向场景：传入原始 URL，让 sendToFluxDown 可回退查找 headers 缓存
       fallbackAUrl !== url ? url : undefined,
+      ...takeFallbackEvidence(firstUrl, fallbackAUrl, originalItem.referrer, originalItem.startTime),
     );
   } finally {
     responseDownloadCache.delete(url);
@@ -473,12 +481,23 @@ async function handleDownloadMetaHit(
     (freshItem as any).finalUrl ||
     (originalItem as any).finalUrl ||
     itemInfo.url;
+  const firstUrl = fallbackFirstUrl(url, fallbackDownloadUrl);
   if (isBrowserOnly([url, fallbackDownloadUrl], await loadServiceWorkerScopes())) return;
-
-  const intercept = shouldIntercept(itemInfo, settings, await getCachedProfiles());
-  console.log("[FluxDown] Path B shouldIntercept:", intercept, itemInfo);
-  if (!intercept) return;
+  const profiles = await getCachedProfiles();
   if (handledDownloads.has(downloadId)) return;
+  // A fresh finalUrl can also match another tab's response; policy needs request-correlated evidence.
+  itemInfo.requestPolicy = browserDownloadSource.peekDownloadPolicy(firstUrl, fallbackDownloadUrl, originalItem.startTime);
+  itemInfo.sourcePageUrl = browserDownloadSource.peekDownloadPage(
+    firstUrl, fallbackDownloadUrl, itemInfo.referrerUrl, originalItem.startTime,
+  );
+
+  const decision = downloadInterceptionDecision(itemInfo, settings, profiles);
+  console.log("[FluxDown] Path B interception decision:", decision, itemInfo);
+  if (decision === "excluded") {
+    browserDownloadSource.retireDownload(firstUrl, fallbackDownloadUrl, originalItem.startTime);
+    handledDownloads.set(downloadId, "released");
+  }
+  if (decision !== "intercept") return;
 
   await executeFallbackIntercept(
     downloadId,
@@ -487,6 +506,7 @@ async function handleDownloadMetaHit(
     itemInfo,
     // 重定向场景：传入原始 URL，让 sendToFluxDown 可回退查找 headers 缓存
     fallbackDownloadUrl !== url ? url : undefined,
+    ...takeFallbackEvidence(firstUrl, fallbackDownloadUrl, itemInfo.referrerUrl, originalItem.startTime),
   );
 }
 
@@ -496,14 +516,16 @@ async function handleDownloadMetaHit(
  * 先取消再发送：先发送会让浏览器下载在异步等待期间继续，小文件可能在 cancel 前完成，
  * 导致「双下载」；Firefox 没有 onDeterminingFilename，兜底层是唯一拦截路径，尤为明显。
  * 发送只需取消已生效，不必等抹除完成（抹除只清下载列表残留，Firefox 上需轮询等终态再重试确认）。
- * 若发送失败，通过 fallbackToBrowserDownload 重新发起浏览器下载。
+ * 若发送被拒或不可达，才按失败策略决定是否重新发起浏览器下载。
  */
 async function executeFallbackIntercept(
   downloadId: number,
   url: string,
   referrer: string | undefined,
   itemInfo: DownloadItemInfo,
-  originalUrl?: string,
+  originalUrl: string | undefined,
+  nameHints: DownloadNameHints | undefined,
+  source: BrowserDownloadSource | undefined,
 ) {
   // 非 GET/HEAD（主要是表单 POST）：浏览器已拿到响应流，绝不 cancel 再重放（#1381）。
   const nonGet = peekRequestRecord(url);
@@ -541,20 +563,20 @@ async function executeFallbackIntercept(
   void eraseWhenSettled(downloadId);
 
   // 再发送到 FluxDown
-  let sendOk = false;
+  let outcome: Awaited<ReturnType<typeof sendToFluxDown>> | undefined;
   try {
-    sendOk = (
-      await sendToFluxDown({
-        url,
-        referrer,
-        filename: cleanFilename,
-        fileSize: itemInfo.fileSize,
-        mimeType: itemInfo.mime,
-        originalUrl,
-        origin: "intercept",
-        downloadId,
-      })
-    ).success;
+    outcome = await sendToFluxDown({
+      url,
+      referrer,
+      filename: cleanFilename,
+      nameHints,
+      browserSource: source,
+      fileSize: itemInfo.fileSize,
+      mimeType: itemInfo.mime,
+      originalUrl,
+      origin: "intercept",
+      downloadId,
+    });
   } catch (e) {
     logError(
       "[FluxDown] executeFallbackIntercept: sendToFluxDown threw:",
@@ -562,14 +584,7 @@ async function executeFallbackIntercept(
     );
   }
 
-  if (!sendOk) {
-    // 发送失败，先 ping 确认 App 是否在线再决定是否回退
-    logWarn(
-      "[FluxDown] executeFallbackIntercept: send failed, checking app status before fallback:",
-      url,
-    );
-    await fallbackAfterSendFailure(url, cleanFilename);
-  }
+  await fallbackAfterSendFailure(outcome, url, cleanFilename);
 }
 
 // === 第二层：onDeterminingFilename（主拦截） ===
@@ -604,6 +619,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     suggest();
   };
   const releaseToBrowser = () => {
+    browserDownloadSource.retireDownload(url, downloadUrl, downloadItem.startTime);
     handledDownloads.set(downloadItem.id, "released");
     resolveFilename();
   };
@@ -620,7 +636,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       resolveFilename,
       async (id) => (await browser.downloads.search({ id }))[0]?.state,
     );
-  const collectItemInfo = (): {
+  const collectItemInfo = (includeSource = false): {
     itemInfo: DownloadItemInfo;
     referrer: string | undefined;
   } => {
@@ -639,7 +655,12 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         mime,
         filename,
         referrerUrl: referrer,
-        pageUrl: sourcePageUrlOf([url, downloadUrl]),
+        requestPolicy: includeSource
+          ? browserDownloadSource.peekDownloadPolicy(url, downloadUrl, downloadItem.startTime)
+          : undefined,
+        sourcePageUrl: includeSource
+          ? browserDownloadSource.peekDownloadPage(url, downloadUrl, referrer, downloadItem.startTime)
+          : undefined,
       },
       referrer,
     };
@@ -670,6 +691,13 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         return;
       }
 
+      const nameHints = manual ? undefined : downloadNameHints.takeDownload(
+        url, downloadUrl, referrer, downloadItem.startTime,
+      );
+      const source = manual ? undefined : browserDownloadSource.takeDownload(
+        url, downloadUrl, referrer, downloadItem.startTime,
+      );
+
       const cachedResponse =
         [downloadUrl, url]
           .map((u) => responseDownloadCache.get(u))
@@ -683,37 +711,35 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         downloadUrl,
         itemInfo.mime,
       );
-      const sendOk = (
-        await sendToFluxDown({
-          url: downloadUrl,
-          referrer,
-          filename: cleanFilename,
-          fileSize: itemInfo.fileSize,
-          mimeType: itemInfo.mime,
-          // finalUrl is the engine target; original url remains a cache fallback
-          // for request headers and captured form transactions.
-          originalUrl: downloadUrl !== url ? url : undefined,
-          origin: manual ? undefined : "intercept",
-          downloadId: downloadItem.id,
-          channel: manual?.channel,
-        })
-      ).success;
-      if (!sendOk) {
-        await fallbackAfterSendFailure(downloadUrl, cleanFilename, false, manual?.channel).catch(
-          (error) =>
-            logError(
-              "[FluxDown] failed to restore browser download after send failure:",
-              error,
-            ),
-        );
-      }
+      const outcome = await sendToFluxDown({
+        url: downloadUrl,
+        referrer,
+        filename: cleanFilename,
+        nameHints,
+        browserSource: source,
+        fileSize: itemInfo.fileSize,
+        mimeType: itemInfo.mime,
+        // finalUrl is the engine target; original url remains a cache fallback
+        // for request headers and captured form transactions.
+        originalUrl: downloadUrl !== url ? url : undefined,
+        origin: manual ? undefined : "intercept",
+        downloadId: downloadItem.id,
+        channel: manual?.channel,
+      });
+      await fallbackAfterSendFailure(outcome, downloadUrl, cleanFilename, false, manual?.channel).catch(
+        (error) =>
+          logError(
+            "[FluxDown] failed to restore browser download after send failure:",
+            error,
+          ),
+      );
     } catch (error) {
       logError(
         "[FluxDown] onDeterminingFilename interception failed:",
         error,
       );
       if (cancellationSucceeded) {
-        await fallbackAfterSendFailure(downloadUrl, cleanFilename, false, manual?.channel).catch(
+        await fallbackAfterSendFailure(undefined, downloadUrl, cleanFilename, false, manual?.channel).catch(
           (fallbackError) =>
             logError(
               "[FluxDown] failed to restore browser download after interception error:",
@@ -741,10 +767,12 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         return;
       }
 
-      const { itemInfo, referrer } = collectItemInfo();
-      if (!shouldIntercept(itemInfo, settings, await getCachedProfiles())) {
-        // 元数据不全时的「不拦截」不是最终结论：留给兜底层拿到完整元数据后重判
-        if (itemInfo.mime || itemInfo.filename) releaseToBrowser();
+      const profiles = await getCachedProfiles();
+      const { itemInfo, referrer } = collectItemInfo(true);
+      const decision = downloadInterceptionDecision(itemInfo, settings, profiles);
+      if (decision !== "intercept") {
+        // A site exclusion is final; other decisions may need the fallback's fuller metadata.
+        if (decision === "excluded" || itemInfo.mime || itemInfo.filename) releaseToBrowser();
         else handBackToFallback();
         return;
       }
@@ -838,9 +866,14 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     return true;
   }
 
+  const handled = handledDownloads.get(downloadItem.id);
+  if (handled === "released") {
+    resolveFilename();
+    return;
+  }
   // The onCreated fallback already owns this item. Cancel first here as well,
   // otherwise suggest could launch Save As while that capture is in flight.
-  if (handledDownloads.get(downloadItem.id) === "fallback") {
+  if (handled === "fallback") {
     console.log(
       "[FluxDown] onDeterminingFilename: already handled by fallback, cancelling:",
       downloadItem.id,
@@ -893,8 +926,9 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       return;
     }
 
-    const { itemInfo, referrer } = collectItemInfo();
-    if (shouldIntercept(itemInfo, cachedSettings, cachedProfiles)) {
+    const { itemInfo, referrer } = collectItemInfo(true);
+    const decision = downloadInterceptionDecision(itemInfo, cachedSettings, cachedProfiles);
+    if (decision === "intercept") {
       const nonGet = peekRequestRecord(downloadUrl);
       if (nonGet?.method) {
         releaseToBrowser();
@@ -929,7 +963,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
 
     // Complete metadata lets us immediately hand non-matching downloads back.
     // Otherwise wait for the same metadata/settings path used during cold start.
-    if (itemInfo.mime || itemInfo.filename) {
+    if (decision === "excluded" || itemInfo.mime || itemInfo.filename) {
       releaseToBrowser();
       downloadItemCache.delete(downloadItem.id);
       return;
@@ -1152,6 +1186,8 @@ const onDownloadHeadersBlocking = (
   // fire-and-forget：blocking 回调必须尽快返回（cancel 同步返回）；原始字节
   // 文件名需要发起页字符集先验时，异步取回后再重解码并发送。
   // 发送失败时回退浏览器下载。
+  const nameHints = downloadNameHints.takeNavigation(details.requestId, details.tabId);
+  const source = browserDownloadSource.takeNavigation(details);
   void (async () => {
     const decodedFilename = await decodeDispositionWithPageCharset(
       contentDisposition,
@@ -1167,29 +1203,23 @@ const onDownloadHeadersBlocking = (
       contentType,
     );
     try {
-      const ok = (
-        await sendToFluxDown({
-          url: details.url,
-          referrer,
-          filename: cleanFilename,
-          fileSize: itemInfo.fileSize,
-          mimeType: itemInfo.mime,
-          origin: "intercept",
-        })
-      ).success;
-      if (!ok) {
-        logWarn(
-          "[FluxDown] Firefox blocking: send failed, falling back to browser download:",
-          details.url,
-        );
-        await fallbackAfterSendFailure(details.url, cleanFilename);
-      }
+      const outcome = await sendToFluxDown({
+        url: details.url,
+        referrer,
+        filename: cleanFilename,
+        nameHints,
+        browserSource: source,
+        fileSize: itemInfo.fileSize,
+        mimeType: itemInfo.mime,
+        origin: "intercept",
+      });
+      await fallbackAfterSendFailure(outcome, details.url, cleanFilename);
     } catch (e) {
       logError(
         "[FluxDown] Firefox blocking: sendToFluxDown threw:",
         e,
       );
-      await fallbackAfterSendFailure(details.url, cleanFilename).catch(
+      await fallbackAfterSendFailure(undefined, details.url, cleanFilename).catch(
         () => {},
       );
     }
@@ -1287,6 +1317,10 @@ const blockingHeadersEvent = browser.webRequest.onHeadersReceived as unknown as 
 export function setInterceptListenersActive(active: boolean): void {
   if (active === interceptListenersActive) return;
   interceptListenersActive = active;
+  if (!active) {
+    downloadNameHints.clear();
+    browserDownloadSource.clear();
+  }
   if (downloadsApi?.onDeterminingFilename) {
     if (active) downloadsApi.onDeterminingFilename.addListener(handleDeterminingFilename);
     else downloadsApi.onDeterminingFilename.removeListener(handleDeterminingFilename);

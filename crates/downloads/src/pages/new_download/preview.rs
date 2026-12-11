@@ -1,4 +1,4 @@
-use std::{rc::Rc, time::Duration};
+use std::{collections::HashSet, rc::Rc, time::Duration};
 
 use fluxdown_protocol::{
     ApplicationErrorCode, CreateGroupRequest, CreateTaskRequest, ResolvePreviewResponse,
@@ -12,10 +12,10 @@ use gpui::{
 };
 use gpui_component::{WindowExt as _, button::Button, v_flex};
 
-use super::NewDownloadView;
+use super::{CaptureLookup, NewDownloadView, RenameEdit, SubfolderDestination, UA_PRESET_DEFAULT};
 use crate::{
     controller::{DownloadsCommand, DownloadsResult},
-    model::new_download::BuiltRequests,
+    model::new_download::{BuiltRequests, append_entries_tracking_prefills, capture_entry},
     pages::manifest::ManifestView,
     strings::error_text,
     submission::{NewDownloadSubmission, SubmissionHooks, run_submission},
@@ -23,24 +23,48 @@ use crate::{
 
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(90);
 
+pub(super) struct PendingPreview {
+    built: BuiltRequests,
+    source: PreviewSource,
+    subfolder: Option<SubfolderDestination>,
+}
+
+struct PreviewSource {
+    transaction_id: Option<String>,
+    text_len: usize,
+    capture_ids: HashSet<String>,
+}
+
 impl NewDownloadView {
     pub(super) fn start_preview(
         &mut self,
+        built: BuiltRequests,
         request: CreateTaskRequest,
+        subfolder: Option<SubfolderDestination>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let generation = self.preview_gate.begin();
         let transaction_id = self
-            .captures
-            .iter()
-            .find(|capture| capture.url == request.url)
+            .capture_for(&request.url)
             .map(|capture| capture.transaction_id.clone());
         let future = self.port.execute(DownloadsCommand::ResolvePreview {
-            request: Box::new(request.clone()),
+            request: Box::new(request),
             transaction_id: transaction_id.clone(),
         });
-        self.preview_request = Some((request, transaction_id));
+        self.preview_request = Some(PendingPreview {
+            built,
+            source: PreviewSource {
+                transaction_id,
+                text_len: self.urls.read(cx).value().trim_end().len(),
+                capture_ids: self
+                    .captures
+                    .iter()
+                    .map(|capture| capture.transaction_id.clone())
+                    .collect(),
+            },
+            subfolder,
+        });
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = future.await;
@@ -78,7 +102,12 @@ impl NewDownloadView {
         if !self.preview_gate.finish(generation) {
             return;
         }
-        let Some((request, transaction_id)) = self.preview_request.take() else {
+        let Some(PendingPreview {
+            built,
+            source,
+            subfolder,
+        }) = self.preview_request.take()
+        else {
             return;
         };
         let manifest = match result {
@@ -107,8 +136,20 @@ impl NewDownloadView {
             }
         };
         match manifest {
-            Some(manifest) => self.show_manifest(manifest, request, transaction_id, window, cx),
-            None => self.submit_requests(BuiltRequests::from_single(request), window, cx),
+            Some(manifest) => self.show_manifest(
+                manifest,
+                built.request_for(&built.items[0]),
+                source,
+                window,
+                cx,
+            ),
+            None => self.submit_requests(
+                built,
+                CaptureLookup::Preview(source.transaction_id),
+                subfolder,
+                window,
+                cx,
+            ),
         }
     }
 
@@ -116,29 +157,37 @@ impl NewDownloadView {
         &mut self,
         manifest: ResolvePreviewResponse,
         request: CreateTaskRequest,
-        transaction_id: Option<String>,
+        source: PreviewSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let weak = cx.entity().downgrade();
         let context = request.clone();
+        let source = Rc::new(source);
+        let back_source = source.clone();
         let submit = Rc::new(move |group, window: &mut Window, cx: &mut App| {
             let Ok(()) = weak.update(cx, |this, cx| {
-                this.submit_group(group, context.clone(), transaction_id.clone(), window, cx);
+                this.submit_group(group, context.clone(), source.clone(), window, cx);
             }) else {
                 // 表单释放后不提交。
                 return;
             };
         });
         let weak = cx.entity().downgrade();
-        let back = Rc::new(move |_window: &mut Window, cx: &mut App| {
-            let Ok(()) = weak.update(cx, |this, cx| {
-                this.manifest = None;
-                cx.notify();
-            }) else {
-                return;
-            };
-        });
+        let back = Rc::new(
+            move |unconfirmed: bool, window: &mut Window, cx: &mut App| {
+                let Ok(()) = weak.update(cx, |this, cx| {
+                    if unconfirmed {
+                        this.leave_submitted_manifest(&back_source, window, cx);
+                    } else {
+                        this.manifest = None;
+                        cx.notify();
+                    }
+                }) else {
+                    return;
+                };
+            },
+        );
         self.manifest = Some(cx.new(|cx| {
             ManifestView::new(
                 self.translator.clone(),
@@ -163,7 +212,7 @@ impl NewDownloadView {
         &mut self,
         request: CreateGroupRequest,
         context: CreateTaskRequest,
-        transaction_id: Option<String>,
+        source: Rc<PreviewSource>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -176,7 +225,7 @@ impl NewDownloadView {
         let submission = NewDownloadSubmission::Group {
             request: Box::new(request),
             context: Box::new(context),
-            transaction_id: transaction_id.clone(),
+            transaction_id: source.transaction_id.clone(),
             last_category_mode: crate::model::save_dir_category::category_mode_preference(
                 &self.category_mode,
             ),
@@ -189,6 +238,16 @@ impl NewDownloadView {
             )
             .await;
             let Ok(()) = this.update_in(cx, |this, window, cx| {
+                if report.outcome_unknown() {
+                    if let Some(id) = &source.transaction_id {
+                        this.captures
+                            .retain(|capture| &capture.transaction_id != id);
+                    }
+                    if let Some(manifest) = &this.manifest {
+                        manifest.update(cx, |view, cx| view.mark_submission_unconfirmed(cx));
+                    }
+                    return;
+                }
                 if report.failed() {
                     if let Some(manifest) = &this.manifest {
                         manifest.update(cx, |view, cx| view.set_submitting(false, cx));
@@ -198,11 +257,11 @@ impl NewDownloadView {
                         cx,
                     );
                 } else {
-                    if let Some(id) = &transaction_id {
+                    if let Some(id) = &source.transaction_id {
                         this.captures
                             .retain(|capture| &capture.transaction_id != id);
                     }
-                    window.remove_window();
+                    this.leave_submitted_manifest(&source, window, cx);
                 }
             }) else {
                 // agent 已接管建组；关窗不重复提交，也不恢复已成功消费的捕获。
@@ -210,6 +269,76 @@ impl NewDownloadView {
             };
         })
         .detach();
+    }
+
+    fn leave_submitted_manifest(
+        &mut self,
+        source: &PreviewSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The editor has been hidden since preview started. Only external appends can
+        // follow the submitted text; never expose that original text as a fresh draft.
+        let text = self.urls.read(cx).value();
+        let remaining = text[source.text_len..].trim_start_matches('\n');
+        // Older captures belong to the previous editor, including rows removed
+        // by the user. Keep them only for cleanup on close, not URL matching.
+        self.discarded_captures
+            .extend(self.captures.extract_if(.., |capture| {
+                source.capture_ids.contains(&capture.transaction_id)
+            }));
+        if remaining.is_empty() && self.captures.is_empty() {
+            window.remove_window();
+            return;
+        }
+        let offset = text.len() - remaining.len();
+        self.capture_name_prefills.retain_mut(|range| {
+            if range.start < offset {
+                return false;
+            }
+            range.start -= offset;
+            range.end -= offset;
+            true
+        });
+        // A newly arrived capture can share the group source URL. Its row was
+        // coalesced on append, so materialize it now that the old source is gone.
+        let remaining = append_entries_tracking_prefills(
+            remaining,
+            self.captures
+                .iter()
+                .map(|capture| capture_entry(&capture.url, &capture.file_name)),
+            &mut self.literal_urls,
+            Some(&mut self.capture_name_prefills),
+        );
+        self.manifest = None;
+        // Request-scoped overrides belong to the submitted source, not the new links.
+        self.rename_edit = RenameEdit::Automatic(Default::default());
+        self.use_subfolder = false;
+        self.auth_autofill = Default::default();
+        self.save_site_auth = false;
+        self.referrer_filled = None;
+        self.proxy_choice = super::ProxyChoice::FollowGlobal;
+        self.ignore_tls_errors = false;
+        self.hint_fill = Default::default();
+        self.headers.clear();
+        self.ua_preset = UA_PRESET_DEFAULT.to_owned();
+        for input in [
+            &self.rename,
+            &self.http_user,
+            &self.http_password,
+            &self.referrer,
+            &self.user_agent,
+            &self.checksum,
+        ] {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.cookie
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.urls.update(cx, |input, cx| {
+            input.set_value(remaining, window, cx);
+            input.focus(window, cx);
+        });
+        self.refresh_entries(window, cx);
     }
 
     pub(super) fn render_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -243,5 +372,124 @@ impl NewDownloadView {
                         cx.notify();
                     })),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+    use fluxdown_protocol::PendingCaptureDto;
+    use fluxdown_ui_i18n::I18nCatalog;
+    use gpui::{AppContext as _, TestApp};
+
+    use super::{DownloadsCommand, DownloadsResult, NewDownloadSubmission, NewDownloadView};
+    use crate::{
+        controller::{DownloadsPort, PortFuture},
+        model::new_download::{DraftOptions, UrlEntry, build_requests},
+    };
+
+    struct NoManifest;
+
+    impl DownloadsPort for NoManifest {
+        fn execute(&self, command: DownloadsCommand) -> PortFuture<DownloadsResult> {
+            Box::pin(async move {
+                if let DownloadsCommand::ResolvePreview { request, .. } = command {
+                    Ok(DownloadsResult::Preview(Box::new(
+                        fluxdown_protocol::ResolvePreviewResponse {
+                            name: String::new(),
+                            source_url: request.url,
+                            error: String::new(),
+                            plugin_id: String::new(),
+                            items: Vec::new(),
+                            archive_metadata: None,
+                        },
+                    )))
+                } else {
+                    Ok(DownloadsResult::Unit)
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn preview_fallback_keeps_the_original_capture_or_creates_an_ordinary_task() {
+        const URL: &str = "https://example.test/resource";
+        let capture = |id: &str, name: &str| PendingCaptureDto {
+            transaction_id: id.into(),
+            url: URL.into(),
+            file_name: name.into(),
+            created_at_unix_ms: 0,
+            name_hints: None,
+            file_size: 0,
+            referrer: String::new(),
+            save_dir: String::new(),
+            has_cookies: false,
+            header_names: Vec::new(),
+            plain_get: false,
+        };
+
+        for (initial, original_survives) in [(Some("A"), true), (Some("A"), false), (None, false)] {
+            let mut app = TestApp::new();
+            let translator = app.update(|cx| {
+                gpui_component::init(cx);
+                fluxdown_ui_theme::init(cx);
+                let catalog = I18nCatalog::load_embedded().expect("catalog");
+                cx.new(|_| catalog.translator("en"))
+            });
+            let submitted = Rc::new(RefCell::new(None));
+            let mut window = app.open_window(|window, cx| {
+                NewDownloadView::new(
+                    translator,
+                    Default::default(),
+                    Arc::new(NoManifest),
+                    Rc::new({
+                        let submitted = submitted.clone();
+                        move |submission, _, _| *submitted.borrow_mut() = Some(submission)
+                    }),
+                    |_| None,
+                    window,
+                    cx,
+                )
+            });
+            window.update(|view, window, cx| {
+                view.captures
+                    .extend(initial.map(|id| capture(id, "browser.zip")));
+                let built = build_requests(
+                    &[UrlEntry {
+                        url: URL.into(),
+                        file_name: "browser.zip".into(),
+                        file_name_prefilled: true,
+                        ..Default::default()
+                    }],
+                    &DraftOptions::default(),
+                );
+                let request = built.request_for(&built.items[0]);
+                view.start_preview(built, request, None, window, cx);
+                view.captures.clear();
+                view.captures.push(capture("B", "different.zip"));
+                if original_survives {
+                    view.captures.push(capture("A", "browser.zip"));
+                }
+            });
+            let Some(NewDownloadSubmission::Tasks {
+                items, captures, ..
+            }) = submitted.borrow_mut().take()
+            else {
+                panic!("empty preview must submit its draft");
+            };
+            if original_survives {
+                assert!(items.is_empty());
+                assert_eq!(captures.len(), 1);
+                assert_eq!(captures[0].transaction_id, "A");
+            } else {
+                assert!(
+                    captures.is_empty(),
+                    "do not confirm the replacement capture"
+                );
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].file_name, "browser.zip");
+            }
+        }
     }
 }

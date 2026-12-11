@@ -210,6 +210,8 @@ impl ImportBatch {
                 .map(|item| CreateTaskItem {
                     url: item.url,
                     file_name: item.file_name,
+                    name_hint: None,
+                    name_is_hint: false,
                     checksum: item.checksum,
                 })
                 .collect(),

@@ -149,6 +149,8 @@ impl ApiHost for AgentApiHost {
                     unattended: false,
                     hint_file_size: None,
                     name_hint: None,
+                    name_is_hint: false,
+                    browser_source: None,
                     category_route: None,
                 },
             )
@@ -225,11 +227,14 @@ impl ApiHost for AgentApiHost {
         if request.url.lines().all(|line| line.trim().is_empty()) {
             return Err(ApiError::BadRequest("url is required".to_owned()));
         }
-        self.capture
-            .submit(request, crate::capture::CaptureOrigin::External)
-            .await
-            .map(|_| ())
-            .map_err(capture_error)
+        let submission = self
+            .capture
+            .submit_with_receipt(vec![request], crate::capture::CaptureOrigin::External)
+            .await;
+        if submission.unsafe_to_replay {
+            return Err(ApiError::CaptureOutcomeUnknown);
+        }
+        submission.result.map(|_| ()).map_err(capture_error)
     }
 
     async fn get_config(&self) -> Result<HashMap<String, String>, ApiError> {

@@ -734,30 +734,33 @@ fn result_response(status: StatusCode, success: bool, message: &str) -> Response
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        if let ApiError::LinkAuth(reason) = &self {
-            return link_auth_failure(*reason);
-        }
         let status = match &self {
             ApiError::NotFound => StatusCode::NOT_FOUND,
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
-            ApiError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-            ApiError::Unauthorized | ApiError::LinkAuth(_) => StatusCode::UNAUTHORIZED,
-            ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        match &self {
-            ApiError::Internal(_) => {
-                tracing::error!(error = %self, "local API request failed");
-            }
             ApiError::Unavailable => {
                 tracing::warn!(error = %self, "local API host unavailable");
+                StatusCode::SERVICE_UNAVAILABLE
             }
-            ApiError::NotFound
-            | ApiError::BadRequest(_)
-            | ApiError::Conflict(_)
-            | ApiError::Unauthorized
-            | ApiError::LinkAuth(_) => {}
-        }
+            ApiError::CaptureOutcomeUnknown => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({
+                        "success": false,
+                        "message": self.to_string(),
+                        "data": { "outcomeUnknown": true },
+                    })),
+                )
+                    .into_response();
+            }
+            ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
+            ApiError::LinkAuth(reason) => return link_auth_failure(*reason),
+            ApiError::Internal(_) => {
+                tracing::error!(error = %self, "local API request failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
         result_response(status, false, &self.to_string())
     }
 }

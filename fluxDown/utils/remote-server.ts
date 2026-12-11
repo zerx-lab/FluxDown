@@ -21,6 +21,7 @@ import type {
   DownloadRequest,
   BatchDownloadItem,
 } from "./native-messaging";
+import { hasUnknownCaptureOutcome } from "./nmh-shared";
 
 /** remote-server 所需的最小配置（对应 FluxDownSettings 的 remoteUrl/remoteToken 子集） */
 export interface RemoteServerConfig {
@@ -101,6 +102,13 @@ async function postJson(
     string,
     unknown
   > | null;
+  if (data?.success === false && hasUnknownCaptureOutcome(data.data)) {
+    return {
+      success: false,
+      outcomeUnknown: true,
+      message: typeof data.message === "string" ? data.message : undefined,
+    };
+  }
 
   if (!resp.ok) {
     return {

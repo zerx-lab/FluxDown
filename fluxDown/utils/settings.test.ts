@@ -63,6 +63,27 @@ describe("shouldIntercept 站点配置", () => {
     ).toBe(false);
   });
 
+  test("never：恢复出的来源页优先于允许接管的 CDN 和当前标签页", () => {
+    const profiles = { "source.test": profile("never"), "cdn.test": profile("always") };
+    const item = { url: "https://cdn.test/a.zip", pageUrl: "https://other.test/" };
+    expect(shouldIntercept(item, settings, profiles)).toBe(true);
+    expect(shouldIntercept({
+      ...item,
+      sourcePageUrl: "https://source.test/releases?version=2",
+    }, settings, profiles)).toBe(false);
+  });
+
+  test("an agreed request origin can only apply Never intercept without exact attribution", () => {
+    const origin = "https://source.test";
+    const item = { url: "https://cdn.test/page", mime: "text/html", requestPolicy: { origin, exact: false } };
+    const always = { "source.test": profile("always") };
+    expect(shouldIntercept(item, settings, always)).toBe(false);
+    expect(shouldIntercept({ ...item, requestPolicy: { origin, exact: true } }, settings, always)).toBe(true);
+    expect(shouldIntercept(item, { ...settings, interceptMode: "all" }, {
+      "source.test": profile("never"),
+    })).toBe(false);
+  });
+
   test("标签页 URL 无法解析时忽略，按下载 URL 判定", () => {
     expect(shouldIntercept({ url: "https://cdn.other.net/a.zip", pageUrl: "not a url" }, settings, {})).toBe(true);
   });

@@ -4,9 +4,9 @@
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { profileFor } from "@/utils/site-profiles";
-import { sendBatchDownloadRequest, sendDownloadRequest, warmupNativeHost, isUnreachableFailure } from "@/utils/download-dispatch";
+import { sendDownloadRequest, warmupNativeHost, isUnreachableFailure } from "@/utils/download-dispatch";
 import type { DispatchTarget } from "@/utils/download-dispatch";
-import type { DownloadRequest } from "@/utils/native-messaging";
+import { hasQuietCaptureReceipt, type DownloadRequest } from "@/utils/native-messaging";
 import { extractCleanFilename } from "@/utils/filename";
 import { t } from "@/utils/i18n";
 import { allowBypass, claimAppDownNotice, markAppDown, markAppUp, probeAppReachable } from "./breaker";
@@ -40,6 +40,8 @@ export interface SendInput {
   url: string;
   referrer?: string;
   filename?: string;
+  nameHints?: DownloadRequest["nameHints"];
+  browserSource?: DownloadRequest["browserSource"];
   fileSize?: number;
   mimeType?: string;
   /** 重定向前的 URL：用于回退查找 headers / 请求事务缓存。 */
@@ -110,14 +112,14 @@ const failedPostRecords = new Map<string, { body?: CapturedBody }>();
 // 区分处理；条目在下次发送同一 URL 或回退消费时清除，数量封顶防泄漏。
 const rejectedSends = new Map<
   string,
-  { message?: string; notified: boolean }
+  { message?: string; noticeHandled: boolean }
 >();
 const REJECT_NOTIFY_INTERVAL_MS = 30_000;
 let _lastRejectNotifyAt = 0;
 
 // ===== 自动拦截的短窗去重（#1048） =====
 // 一次点击在部分 Chromium 分支会产生两个 download item，按 id 互斥拦不住；
-// 同 method + URL + 请求体在发送中 / 成功后 3s 内再次自动发送，复用第一次的结果（调用方照常取消多余的下载项）。
+// 同 method + URL + 请求体在发送中 / 成功或结局未知后 3s 内再次自动发送，复用第一次的结果。
 const INTERCEPT_DEDUPE_WINDOW_MS = 3000;
 const interceptDeduper = createSendDeduper<SendOutcome>(INTERCEPT_DEDUPE_WINDOW_MS);
 
@@ -207,6 +209,8 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   const request: DownloadRequest = {
     url,
     filename: filename || "",
+    ...(input.origin === "intercept" && input.nameHints ? { nameHints: input.nameHints } : {}),
+    ...(input.origin === "intercept" && input.browserSource ? { browserSource: input.browserSource } : {}),
     referrer: referrer || "",
     cookies: cookieString,
     headers: Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
@@ -221,7 +225,14 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   rejectedSends.delete(url);
   failedPostRecords.delete(url);
   const response = await sendDownloadRequest(request, channel);
-  const notifyOk = await shouldNotifyChannel(response.channel);
+  if (response.outcomeUnknown) {
+    logWarn("[FluxDown] sendToFluxDown: download outcome unknown:", url);
+    return {
+      success: false, outcomeUnknown: true, message: notifyCaptureOutcomeUnknown(), channel: response.channel,
+    };
+  }
+  const quietReceipt = hasQuietCaptureReceipt(response.data);
+  const notifyOk = !quietReceipt && (await shouldNotifyChannel(response.channel));
 
   if (response.success) {
     // 发送成功 → 本机 App 在线，立即解除可用性熔断；远程成功不代表本机在线。
@@ -245,13 +256,21 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   }
   if (!isUnreachableFailure(response)) {
     if (rejectedSends.size >= 64) rejectedSends.clear();
-    rejectedSends.set(url, { message: response.message, notified: notifyOk });
+    // A quiet receipt delegates the notice to the desktop, even when the browser retries.
+    rejectedSends.set(url, { message: response.message, noticeHandled: quietReceipt || notifyOk });
   }
   if (reqRecord.method) {
     if (failedPostRecords.size >= 32) failedPostRecords.clear();
     failedPostRecords.set(url, { body: reqRecord.body });
   }
   return { success: false, message: response.message, channel: response.channel };
+}
+
+export function notifyCaptureOutcomeUnknown(prefix?: string): string {
+  const detail = t("notify.captureOutcomeUnknown");
+  const message = prefix ? `${prefix} ${detail}` : detail;
+  notify(t("panel.download"), message);
+  return message;
 }
 
 /**
@@ -379,39 +398,36 @@ export async function fallbackToBrowserDownload(
 /**
  * sendToFluxDown 失败后的智能回退。
  *
- * 失败分两类：
- * - 业务拒绝（App/远端明确回了失败：队列满、鉴权失败、建任务失败…）：请求没有
- *   被处理，直接回退浏览器下载，不探活、不动熔断器（App 明明在线）。
- * - 不可达/超时/未知：NMH 通信存在瞬态失败，消息可能已送达 App 但响应丢失，
- *   直接回退会导致"双下载"。此时先 ping：在线 → 视为已送达，跳过回退；
- *   不可达 → 回退并启动熔断。
+ * - 结局未知：任务可能已创建，不重试、不回退。
+ * - 业务拒绝：按设置决定是否回退，不探活、不动熔断器。
+ * - 传输故障：先探活；在线则跳过回退，不可达时回退并启动熔断。
  */
 export async function fallbackAfterSendFailure(
+  outcome: SendResult | undefined,
   url: string,
   filename?: string,
   silent = false,
   channel?: DispatchTarget,
 ): Promise<void> {
+  if (outcome?.success || outcome?.outcomeUnknown) return;
   const rejection = rejectedSends.get(url);
   rejectedSends.delete(url);
   // 显式通道（用户手动选「本机 / 远程」）：失败只通知，不探活、不熔断、不回退浏览器下载。
   if (channel) {
-    if (rejection && !rejection.notified) {
+    if (rejection && !rejection.noticeHandled) {
       notify(t("notify.sendFailed"), describeSendError(rejection.message));
     }
     return;
   }
   if (rejection) {
     const { fallbackOnReject } = await getCachedSettings();
-    const now = Date.now();
-    // 回退关闭时只通知：用户明确不希望被拒绝的下载落回浏览器。
-    const mustNotify = !fallbackOnReject && !rejection.notified;
-    if (
-      mustNotify ||
-      (!silent && !rejection.notified && now - _lastRejectNotifyAt > REJECT_NOTIFY_INTERVAL_MS)
-    ) {
-      _lastRejectNotifyAt = now;
-      notify(t("notify.sendFailed"), describeSendError(rejection.message));
+    if (!rejection.noticeHandled) {
+      const now = Date.now();
+      // 回退关闭时只通知：用户明确不希望被拒绝的下载落回浏览器。
+      if (!fallbackOnReject || (!silent && now - _lastRejectNotifyAt > REJECT_NOTIFY_INTERVAL_MS)) {
+        _lastRejectNotifyAt = now;
+        notify(t("notify.sendFailed"), describeSendError(rejection.message));
+      }
     }
     if (!fallbackOnReject) return;
     logWarn(

@@ -256,7 +256,7 @@ fn created(outcomes: &[BatchItemOutcome]) -> Vec<String> {
     outcomes
         .iter()
         .map(|outcome| match outcome {
-            BatchItemOutcome::Created(id) => id.clone(),
+            BatchItemOutcome::Created(id) | BatchItemOutcome::Existing(id) => id.clone(),
             BatchItemOutcome::Rejected(reason) => panic!("unexpected rejection: {reason}"),
         })
         .collect()

@@ -74,7 +74,10 @@ async function download(call: DownloadCall): Promise<{ ok: boolean; message?: st
     fileSize: 0,
     pageHost: hostOf(call.referrer),
   });
-  return outcome.success ? { ok: true } : { ok: false, message: describeSendError(outcome.message) };
+  return outcome.success ? { ok: true } : {
+    ok: false,
+    message: outcome.outcomeUnknown ? outcome.message : describeSendError(outcome.message),
+  };
 }
 
 async function addMedia(call: AddMediaCall): Promise<number> {

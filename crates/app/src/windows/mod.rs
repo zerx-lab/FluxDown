@@ -264,7 +264,7 @@ impl WindowRegistry {
 
 /// 请求激活应用与窗口；前台切换最终由系统决定，并不保证强制置前。
 ///
-/// - macOS：应用激活与 `makeKeyAndOrderFront` 是不同操作，都经 GPUI 请求。
+/// - macOS：应用激活与 `makeKeyAndOrderFront` 是不同操作；后者前先恢复最小化的窗口。
 /// - Windows：GPUI 调用 `SetForegroundWindow`，仍受系统前台策略约束。
 /// - X11：发送 `_NET_ACTIVE_WINDOW`；额外请求 urgency 提示。
 /// - Wayland：申请 xdg-activation token，合成器可拒绝；GPUI 0.3.7 的

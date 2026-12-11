@@ -1,0 +1,961 @@
+import { beforeEach, expect, mock, spyOn, test } from "bun:test";
+import type { Browser } from "wxt/browser";
+import { createStorageArea } from "@/utils/storage-mock.test-util";
+import type { ApiResponse } from "@/utils/native-messaging";
+import type { SendInput } from "./sender";
+import { REMOTE_SETTINGS_KEY } from "@/utils/remote-settings";
+
+// Bun's module mocks are process-wide. Exercise the real listeners without replacing
+// the browser used by other test files (or depending on which file runs first).
+const isolated = "FLUXDOWN_CAPTURE_ROUTING_TEST";
+if (process.env[isolated] !== "1") {
+  test.each(["Chromium", "Firefox"])("browser capture routing and policy (%s)", async (engine) => {
+    const firefox = engine === "Firefox";
+    const filter = firefox ? ["-t", "^Firefox"] : [];
+    const child = Bun.spawn([process.execPath, "test", ...filter, import.meta.path], {
+      env: { ...process.env, FIREFOX: firefox ? "1" : "", [isolated]: "1" },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const output = await new Response(child.stderr).text();
+    if (await child.exited) throw new Error(output);
+  });
+} else {
+  type Request = Browser.webRequest.OnBeforeRequestDetails;
+  type Redirect = Browser.webRequest.OnBeforeRedirectDetails;
+  type Response = Browser.webRequest.OnHeadersReceivedDetails;
+  type Item = Browser.downloads.DownloadItem & { finalUrl?: string };
+  type Sender = Browser.runtime.MessageSender;
+
+  function event<Args extends unknown[]>(typeOf?: (first: Args[0]) => string) {
+    const listeners = new Map<(...args: Args) => unknown, string[] | undefined>();
+    return {
+      addListener: (listener: (...args: Args) => unknown, filter?: { types?: string[] }) => {
+        listeners.set(listener, filter?.types);
+      },
+      removeListener: (listener: (...args: Args) => unknown) => listeners.delete(listener),
+      emit(...args: Args) {
+        let result: unknown;
+        for (const [listener, types] of listeners) {
+          if (!types || types.includes(typeOf!(args[0]))) {
+            const value = listener(...args);
+            if (value !== undefined) result = value;
+          }
+        }
+        return result;
+      },
+    };
+  }
+
+  const onMessage = event<[unknown, Sender, (reply: unknown) => void]>();
+  const onBeforeRequest = event<[Request]>((details) => details.type);
+  const onBeforeRedirect = event<[Redirect]>((details) => details.type);
+  const onHeadersReceived = event<[Response]>((details) => details.type);
+  const onCompleted = event<[Request]>((details) => details.type);
+  const onErrorOccurred = event<[Request]>((details) => details.type);
+  const onCreated = event<[Item]>();
+  const onDeterminingFilename = event<[Item, () => void]>();
+  const onChanged = event<[Record<string, unknown>, string]>();
+  const local = createStorageArea();
+  const sync = createStorageArea();
+  const syncGet = sync.get;
+  const localGet = local.get;
+  const profilesKey = "fluxdown_site_profiles";
+  let settingsReady: Promise<void> | undefined;
+  let profilesReady: Promise<void> | undefined;
+  sync.get = async (key) => {
+    await settingsReady;
+    return syncGet(key);
+  };
+  local.get = async (key) => {
+    if (key === profilesKey) await profilesReady;
+    return localGet(key);
+  };
+
+  const sent: SendInput[] = [];
+  const nativeFrames: Array<Record<string, unknown>> = [];
+  const cancelled: number[] = [];
+  const retried: Browser.downloads.DownloadOptions[] = [];
+  const notices: { title: string; message: string }[] = [];
+  const rejection = { success: false, message: "queue_full" } satisfies ApiResponse;
+  const lostReply = { success: false, message: "app_not_running", data: { outcomeUnknown: true } };
+  let useWireDelivery: boolean;
+  let nativeBatchReplies: ApiResponse[];
+  let nativeDownloadReply: ApiResponse;
+  let searched: Item | undefined;
+  mock.module("wxt/browser", () => ({
+    browser: {
+      runtime: {
+        onMessage,
+        getPlatformInfo: async () => ({ os: "linux" }),
+        connectNative() {
+          const replies = event<[unknown]>();
+          return {
+            onMessage: replies,
+            onDisconnect: event(),
+            disconnect() {},
+            postMessage(frame: Record<string, unknown>) {
+              nativeFrames.push(frame);
+              const { action, msg_id } = frame;
+              const reply = action === "download" ? nativeDownloadReply
+                : action === "batch_download" ? nativeBatchReplies.shift()
+                : { success: true };
+              queueMicrotask(() => replies.emit({ ...reply, msg_id }));
+            },
+          };
+        },
+      },
+      storage: { sync, local, onChanged },
+      webRequest: { onBeforeRequest, onBeforeRedirect, onHeadersReceived, onCompleted, onErrorOccurred, onSendHeaders: event() },
+      cookies: { getAll: async () => [] },
+      notifications: {
+        create: (opts: { title: string; message: string }) => { notices.push(opts); },
+      },
+      downloads: {
+        onCreated, onDeterminingFilename: process.env.FIREFOX ? undefined : onDeterminingFilename,
+        onChanged: event(),
+        cancel: async (id: number) => {
+          cancelled.push(id);
+          if (searched?.id === id) searched = { ...searched, state: "interrupted" };
+        },
+        download: async (opts: Browser.downloads.DownloadOptions) => { retried.push(opts); return 1; },
+        erase: async ({ id }: { id: number }) => {
+          if (searched?.id === id) searched = undefined;
+          return [];
+        },
+        search: async ({ id }: { id: number }) => searched?.id === id ? [searched] : [],
+      },
+    },
+  }));
+  const notify = await import("./notify");
+  spyOn(notify, "sleep").mockImplementation(async () => {});
+
+  const { browserDownloadSource } = await import("./browser-download-source");
+  const { downloadNameHints } = await import("./download-name-hints");
+  const { installIntercept, isInterceptActive, responseDownloadCache, setInterceptListenersActive } = await import("./intercept");
+  const { installMessages } = await import("./messages");
+  const { installRequestCache, requestRecordCache } = await import("./request-cache");
+  const { recordCapturedRequest } = await import("./request-record");
+  const { getCachedProfiles, getCachedSettings, installSettingsCacheListener } = await import("./settings-cache");
+  const { installSniff } = await import("./sniff");
+  const { loadServiceWorkerScopes } = await import("./sw-scopes");
+  const { syncTabPageUrl } = await import("./tab-state");
+  const sender = await import("./sender");
+  const { sendToFluxDown, fallbackAfterSendFailure } = sender;
+  const { downloadManualUrls } = await import("./downloads");
+  const { effectiveRemoteMode, sendBatchDownloadRequest } = await import("@/utils/download-dispatch");
+  const { t } = await import("@/utils/i18n");
+  spyOn(sender, "sendToFluxDown").mockImplementation(async (input) => {
+    sent.push(input);
+    if (useWireDelivery) return sendToFluxDown(input);
+    return { success: true };
+  });
+  installSettingsCacheListener();
+  installRequestCache(isInterceptActive);
+  installSniff();
+  installMessages();
+  installIntercept();
+
+  const PAGE = "https://press.test/announcements?year=2026";
+  let seq = 0;
+  let href = "";
+  let file = "";
+  beforeEach(() => {
+    seq++;
+    href = `https://press.test/get?id=${seq}`;
+    file = `https://cdn.test/notice-${seq}.txt`;
+    settingsReady = profilesReady = undefined;
+    sync.data = { settings: { enabled: true, resourceSniffing: false, interceptMode: "all" } };
+    local.data[profilesKey] = {};
+    delete local.data[REMOTE_SETTINGS_KEY];
+    delete local.data.stats;
+    onChanged.emit({ settings: {} }, "sync");
+    onChanged.emit({ [profilesKey]: {} }, "local");
+    sent.length = cancelled.length = 0;
+    retried.length = notices.length = 0;
+    nativeFrames.length = 0;
+    nativeBatchReplies = [];
+    useWireDelivery = false;
+    nativeDownloadReply = { ...rejection, data: { quiet: true } };
+    searched = undefined;
+    responseDownloadCache.clear();
+    setInterceptListenersActive(false);
+    setInterceptListenersActive(true);
+  });
+
+  function click(url = href, frameId = 0): Promise<unknown> {
+    return new Promise((resolve, reject) => {
+      const reply = onMessage.emit({
+        action: "downloadLinkClick", href: url, linkText: "December notice", pageTitle: "Announcements",
+        pageUrl: "https://not-the-sender.test/",
+      }, { url: PAGE, frameId, tab: { id: seq, url: PAGE } } as Sender, resolve);
+      if (process.env.FIREFOX) Promise.resolve(reply).then(resolve, reject);
+    });
+  }
+
+  function request(type: Request["type"], url: string, requestId = `request-${seq}`): Request {
+    return {
+      type, requestId, url, tabId: seq, frameId: 0, method: "GET", initiator: "https://press.test",
+    } as Request;
+  }
+
+  function headers(details: Request, responseHeaders: Browser.webRequest.HttpHeader[] = []) {
+    return onHeadersReceived.emit({ ...details, statusCode: 200, responseHeaders } as Response);
+  }
+
+  function download(url: string, finalUrl = url, referrer?: string): Item {
+    return {
+      id: seq, url, finalUrl, referrer, startTime: new Date().toISOString(), state: "in_progress",
+      fileSize: 128, mime: "text/plain", filename: "notice.txt",
+    } as Item;
+  }
+
+  function holdPolicies() {
+    const settings = Promise.withResolvers<void>();
+    const profiles = Promise.withResolvers<void>();
+    settingsReady = settings.promise;
+    profilesReady = profiles.promise;
+    return () => { settings.resolve(); profiles.resolve(); };
+  }
+
+  const drain = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const currentPolicy = () => Promise.all([getCachedSettings(), getCachedProfiles()]);
+
+  const paths = ["cached fallback", "metadata fallback", "warm filename", "cold filename"] as const;
+  type InterceptPath = (typeof paths)[number];
+  const attachment = [{ name: "Content-Type", value: "application/octet-stream" }];
+
+  async function decideDownload(item: Item, path: InterceptPath): Promise<void> {
+    searched = item;
+    if (path === "cached fallback" || path === "metadata fallback") {
+      if (path === "metadata fallback") responseDownloadCache.delete(item.finalUrl ?? item.url);
+      onCreated.emit(item);
+      await drain();
+      return;
+    }
+
+    const suggest = mock(() => {});
+    if (path === "cold filename") {
+      const releasePolicy = holdPolicies();
+      onChanged.emit({ [profilesKey]: {} }, "local");
+      onDeterminingFilename.emit(item, suggest);
+      releasePolicy();
+      expect(suggest).not.toHaveBeenCalled();
+    } else {
+      onDeterminingFilename.emit(item, suggest);
+    }
+    await drain();
+    expect(suggest).toHaveBeenCalledTimes(cancelled.includes(item.id) ? 0 : 1);
+  }
+
+  test.each([
+    { fallbackOnReject: true, channel: undefined },
+    { fallbackOnReject: false, channel: undefined },
+    { fallbackOnReject: true, channel: "local" as const },
+  ])("quiet desktop rejection preserves browser retry policy: %o", async ({ fallbackOnReject, channel }) => {
+    sync.data.settings = { ...sync.data.settings as object, fallbackOnReject, notifyLocalTask: true };
+
+    const outcome = await sendToFluxDown({ url: href, origin: "intercept", channel });
+    expect(outcome).toMatchObject(rejection);
+    await fallbackAfterSendFailure(outcome, href, "report.pdf", false, channel);
+
+    expect(notices).toEqual([]);
+    expect(retried).toEqual(fallbackOnReject && !channel ? [{
+      url: href,
+      filename: "report.pdf",
+    }] : []);
+  });
+
+  test("an unowned desktop rejection is reported when browser fallback is disabled", async () => {
+    sync.data.settings = { ...sync.data.settings as object, fallbackOnReject: false, notifyLocalTask: false };
+    nativeDownloadReply = rejection;
+
+    const outcome = await sendToFluxDown({ url: href, origin: "intercept" });
+    expect(outcome).toMatchObject(rejection);
+    await fallbackAfterSendFailure(outcome, href);
+
+    expect(notices).toEqual([expect.objectContaining({ message: expect.stringContaining("queue_full") })]);
+    expect(retried).toEqual([]);
+  });
+
+  test("a lost GET capture stays cancelled without retry, fallback, or a success claim", async () => {
+    useWireDelivery = true;
+    nativeDownloadReply = lostReply;
+    sync.data.settings = { ...sync.data.settings as object, fallbackOnReject: true, notifyLocalTask: false };
+    const remoteUrl = "https://remote.test";
+    const remoteToken = "test-token";
+    local.data[REMOTE_SETTINGS_KEY] = {
+      remoteUrl, remoteToken, remoteMode: "fallback",
+      remoteVerified: new Bun.CryptoHasher("sha256")
+        .update(JSON.stringify([remoteUrl, remoteToken])).digest("hex"),
+    };
+    const remoteFetch = spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ success: true }));
+    const item = download(href, href, PAGE);
+    try {
+      expect(await effectiveRemoteMode()).toBe("fallback");
+      for (const id of [item.id, item.id + 1000]) {
+        searched = { ...item, id };
+        onDeterminingFilename.emit(searched, () => {});
+        await drain();
+      }
+      expect(cancelled).toEqual([item.id, item.id + 1000]);
+      expect(nativeFrames.filter((frame) => frame.action === "download")).toEqual([
+        expect.objectContaining({ url: href }),
+      ]);
+      expect(retried).toEqual([]);
+      expect(remoteFetch).not.toHaveBeenCalled();
+      expect(local.data.stats).toBeUndefined();
+      expect(notices).toEqual([expect.objectContaining({ message: t("notify.captureOutcomeUnknown") })]);
+    } finally {
+      remoteFetch.mockRestore();
+    }
+  });
+
+  test("a browser POST response is not cancelled or replayed", async () => {
+    const item = download(href, href, PAGE);
+    recordCapturedRequest(requestRecordCache, href, "POST", {
+      kind: "formData", fields: { id: ["42"] },
+    }, Date.now());
+    await decideDownload(item, "cold filename");
+    expect(cancelled).toEqual([]);
+    expect(sent).toEqual([]);
+    expect(retried).toEqual([]);
+  });
+
+  test("a lost native batch chunk remains unknown after an earlier chunk succeeded", async () => {
+    nativeBatchReplies = [{ success: true }, lostReply];
+    const items = Array.from({ length: 2_001 }, (_, id) => ({ url: `https://press.test/item/${id}` }));
+    expect(await sendBatchDownloadRequest(items, "local")).toMatchObject({
+      success: false, outcomeUnknown: true, skippedBatchItems: 1, channel: "local",
+    });
+    expect(nativeFrames.map((frame) => frame.action)).toEqual(["batch_download", "batch_download"]);
+  });
+
+  test("a rejected first batch reports its reason separately from the unsent tail", async () => {
+    sync.data.settings = { ...sync.data.settings as object, notifyLocalTask: false };
+    nativeBatchReplies = [{ ...rejection, data: { quiet: true } }];
+    const urls = Array.from({ length: 1_001 }, (_, id) => `https://press.test/download/${id}`);
+    const result = await downloadManualUrls(urls, undefined, undefined, "local");
+
+    expect(result.success).toBe(false);
+    expect(result.message).toContain(rejection.message);
+    expect(result.message).toContain(t("notify.batchNotSubmitted", { count: "1" }));
+    expect(nativeFrames.filter((frame) => frame.action === "batch_download").map((frame) => frame.items)).toEqual([
+      urls.slice(0, 1_000).map((url) => expect.objectContaining({ url })),
+    ]);
+    expect(notices).toEqual([expect.objectContaining({ message: result.message })]);
+  });
+
+  test.each([false, true].flatMap((unknown) => [3, 1002].map((count) => [unknown, count] as const)))(
+    "the browser reports skipped links after a failed native chunk (unknown=%s, links=%s)",
+    async (unknown, count) => {
+      sync.data.settings = { ...sync.data.settings as object, notifyLocalTask: false };
+      nativeBatchReplies = [
+        { success: true, data: { quiet: true } },
+        unknown ? lostReply : { ...rejection, data: { quiet: true } },
+      ];
+      const query = "x".repeat(360 * 1024);
+      const urls = [1, 2, 3].map((id) => `https://press.test/item/${id}?${query}`);
+      for (let id = 3; id < count; id++) urls.push(`https://press.test/short/${id}`);
+      const skipped = t("notify.batchNotSubmitted", { count: String(count - 2) });
+      const failure = unknown ? t("notify.captureOutcomeUnknown") : rejection.message;
+
+      const result = await downloadManualUrls(urls, undefined, undefined, "local");
+      expect(result.success).toBe(false);
+      expect(result.message).toContain(skipped);
+      expect(result.message).toContain(failure);
+      expect(Boolean(result.outcomeUnknown)).toBe(unknown);
+      expect(nativeFrames.filter((frame) => frame.action === "batch_download")).toHaveLength(2);
+      expect(notices).toEqual([expect.objectContaining({ message: result.message })]);
+    },
+  );
+
+  test.each([false, true])("remote HTTP interception only falls back after a definite rejection (unknown=%s)", async (unknown) => {
+    useWireDelivery = true;
+    sync.data.settings = { ...sync.data.settings as object, fallbackOnReject: true, notifyRemoteTask: false };
+    const remoteUrl = "https://remote.test";
+    const remoteToken = "test-token";
+    local.data[REMOTE_SETTINGS_KEY] = {
+      remoteUrl, remoteToken, remoteMode: "always",
+      remoteVerified: new Bun.CryptoHasher("sha256")
+        .update(JSON.stringify([remoteUrl, remoteToken])).digest("hex"),
+    };
+    const remoteFetch = spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json(unknown ? lostReply : rejection, { status: 503 }));
+    try {
+      expect(await effectiveRemoteMode()).toBe("always");
+      const item = download(href);
+      searched = item;
+      onDeterminingFilename.emit(item, () => {});
+      await drain();
+
+      expect(cancelled).toEqual([item.id]);
+      expect(remoteFetch).toHaveBeenCalledTimes(1);
+      expect(remoteFetch.mock.calls[0]?.[0]).toBe(`${remoteUrl}/download`);
+      expect(nativeFrames).toEqual([]);
+      expect(retried.map((retry) => retry.url)).toEqual(unknown ? [] : [href]);
+    } finally {
+      remoteFetch.mockRestore();
+    }
+  });
+
+  test.each([false, true])("a lost remote HTTP batch stays unknown (mixed delivery=%s)", async (mixed) => {
+    const items = [{ url: href }, { url: file }];
+    const remote = { remoteUrl: "https://remote.test", remoteToken: "test-token" };
+    const remoteFetch = spyOn(globalThis, "fetch").mockImplementation(async (input) =>
+      String(input).endsWith("/download/batch")
+        ? Response.json(lostReply, { status: 503 })
+        : Response.json({ success: true }));
+    try {
+      expect(await sendBatchDownloadRequest(
+        mixed ? [...items, { url: PAGE, filename: "page.txt" }] : items,
+        remote,
+      )).toMatchObject({ success: false, outcomeUnknown: true, channel: "remote" });
+      expect(remoteFetch.mock.calls.map(([url]) => url).sort()).toEqual([
+        ...(mixed ? [`${remote.remoteUrl}/download`] : []),
+        `${remote.remoteUrl}/download/batch`,
+      ]);
+    } finally {
+      remoteFetch.mockRestore();
+    }
+  });
+
+  test("a cold Chromium worker binds an other link before policy loads, including an inline response after redirect", async () => {
+    const releasePolicy = holdPolicies();
+    const subframeReply = click(href, 2);
+    const reply = click();
+    const unrelated = request("other", "https://press.test/favicon", `unrelated-${seq}`);
+    onBeforeRequest.emit(unrelated);
+    onBeforeRedirect.emit({ ...unrelated, statusCode: 302, redirectUrl: href } as Redirect);
+    onBeforeRequest.emit({ ...unrelated, url: href });
+    onBeforeRequest.emit({ ...request("other", href, `subframe-${seq}`), frameId: 2 });
+    const first = request("other", href);
+    onBeforeRequest.emit(first);
+    onBeforeRedirect.emit({ ...first, statusCode: 302, redirectUrl: file } as Redirect);
+    const last = request("other", file);
+    onBeforeRequest.emit(last);
+    headers(last, [{ name: "Content-Type", value: "text/plain" }]);
+    const item = download(href, file, PAGE);
+    const suggest = mock(() => {});
+    onDeterminingFilename.emit(item, suggest);
+    expect(browserDownloadSource.peekDownloadPage(href, file, undefined, item.startTime)).toBeUndefined();
+    expect(downloadNameHints.takeDownload(href, file, PAGE, item.startTime)).toBeUndefined();
+
+    releasePolicy();
+    expect(await subframeReply).toEqual({ ok: false });
+    expect(await reply).toEqual({ ok: true });
+    await drain();
+    expect(cancelled).toEqual([item.id]);
+    expect(sent).toMatchObject([{
+      url: file, originalUrl: href, referrer: PAGE,
+      nameHints: { linkText: "December notice", pageTitle: "Announcements" },
+      browserSource: { pageUrl: PAGE, firstUrl: href },
+    }]);
+  });
+
+  test.each(["before disabling", "while disabled", "while disabled with invalidated settings"])(
+    "redirect overflow %s does not suppress a new click after re-enabling",
+    async (phase) => {
+      async function setEnabled(enabled: boolean) {
+        sync.data.settings = { ...sync.data.settings as object, enabled };
+        onChanged.emit({ settings: {} }, "sync");
+        setInterceptListenersActive((await getCachedSettings()).enabled);
+      }
+
+      await currentPolicy();
+      if (phase !== "before disabling") await setEnabled(false);
+      if (phase === "while disabled with invalidated settings") onChanged.emit({ settings: {} }, "sync");
+      for (let i = 0; i < 65; i++) {
+        const details = request("other", "https://press.test/redirect", `redirect-${seq}-${i}`);
+        onBeforeRedirect.emit({ ...details, statusCode: 302, redirectUrl: file } as Redirect);
+      }
+      if (phase === "before disabling") await setEnabled(false);
+      await setEnabled(true);
+
+      expect(await click()).toEqual({ ok: true });
+      const details = request("other", href);
+      onBeforeRequest.emit(details);
+      headers(details, [{ name: "Content-Type", value: "text/plain" }]);
+      onDeterminingFilename.emit(download(href, href, PAGE), () => {});
+      await drain();
+      expect(sent).toMatchObject([{
+        url: href,
+        nameHints: { linkText: "December notice", pageTitle: "Announcements" },
+      }]);
+    },
+  );
+
+  test.each(["disabled", "source excluded", "target excluded"])(
+    "cold click is not exposed when %s",
+    async (policy) => {
+      const releasePolicy = holdPolicies();
+      const url = policy === "target excluded" ? file : href;
+      if (policy === "disabled") sync.data.settings = { ...sync.data.settings as object, enabled: false };
+      if (policy !== "disabled") {
+        local.data[profilesKey] = { [new URL(policy === "target excluded" ? url : PAGE).hostname]: { intercept: "never" } };
+      }
+      const reply = click(url);
+      const details = request("main_frame", url);
+      onBeforeRequest.emit(details);
+      headers(details, [{ name: "Content-Type", value: "application/octet-stream" }]);
+      const item = download(url, url, PAGE);
+      releasePolicy();
+      expect(await reply).toEqual({ ok: false });
+      expect(browserDownloadSource.peekDownloadPage(url, url, undefined, item.startTime)).toBeUndefined();
+      expect(downloadNameHints.takeDownload(url, url, PAGE, item.startTime)).toBeUndefined();
+    },
+  );
+
+  test.each(["A: recovered source", "B: recovered source", "A: known tab", "B: known referrer"])(
+    "fallback preserves a site exclusion through a late filename event (%s)",
+    async (path) => {
+      const recovered = path.endsWith("recovered source");
+      const type = path.startsWith("A") ? "main_frame" : "other";
+      const details = request(type, file);
+      const excludedTab = path.endsWith("known tab");
+      if (recovered) {
+        await currentPolicy();
+        syncTabPageUrl(seq, PAGE, "document");
+        expect(await click(file)).toEqual({ ok: true });
+        onBeforeRequest.emit(details);
+      }
+      local.data[profilesKey] = { "press.test": { intercept: "never" }, "cdn.test": { intercept: "always" } };
+      onChanged.emit({ [profilesKey]: {} }, "local");
+      await currentPolicy();
+      syncTabPageUrl(seq, excludedTab ? PAGE : "https://different.test/", "document");
+      if (!recovered) onBeforeRequest.emit(details);
+      headers(details, [{ name: "Content-Type", value: "application/octet-stream" }]);
+      const item = download(file);
+      searched = path.endsWith("known referrer") ? { ...item, referrer: PAGE } : item;
+      if (recovered) {
+        expect(browserDownloadSource.peekDownloadPage(file, file, undefined, item.startTime)).toBe(PAGE);
+      }
+      onCreated.emit(item);
+      await drain();
+      expect(cancelled).toEqual([]);
+
+      responseDownloadCache.delete(file);
+      const suggest = mock(() => {});
+      onDeterminingFilename.emit(item, suggest);
+      await drain();
+      expect(suggest).toHaveBeenCalledTimes(1);
+      expect(cancelled).toEqual([]);
+      expect(sent).toEqual([]);
+    },
+  );
+
+  test.each(["fallback", "filename"])("a slow cross-origin attachment respects the source site's exclusion (%s)", async (path) => {
+    local.data[profilesKey] = { "press.test": { intercept: "never" }, "cdn.test": { intercept: "always" } };
+    await currentPolicy();
+    syncTabPageUrl(seq, PAGE, "document");
+
+    let now = Date.now();
+    const clock = spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const details = request("main_frame", file);
+      onBeforeRequest.emit(details);
+      now += 61_000;
+      browserDownloadSource.pruneExpired();
+      headers(details, [{ name: "Content-Disposition", value: "attachment; filename=notice.txt" }]);
+      onCompleted.emit(details);
+
+      const item = { ...download(file), startTime: new Date(now).toISOString() };
+      searched = item;
+      const suggest = mock(() => {});
+      if (path === "fallback") onCreated.emit(item);
+      else onDeterminingFilename.emit(item, suggest);
+      await drain();
+
+      if (path === "filename") expect(suggest).toHaveBeenCalledTimes(1);
+      expect(cancelled).toEqual([]);
+      expect(sent).toEqual([]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  const longAttachmentPaths = process.env.FIREFOX ? ["cached fallback", "metadata fallback"] as const : paths;
+  test.each(longAttachmentPaths)(
+    `${process.env.FIREFOX ? "Firefox" : "Chromium"} keeps Never intercept for a long attachment redirect without Referer (%s)`,
+    async (path) => {
+      local.data[profilesKey] = { "press.test": { intercept: "never" } };
+      await currentPolicy();
+      await loadServiceWorkerScopes();
+      syncTabPageUrl(seq, PAGE, "document");
+
+      const finalUrl = `${file}?token=${"x".repeat(8_192)}`;
+      const first = request("main_frame", `https://mirror.test/download/${seq}`);
+      const last = { ...first, url: finalUrl };
+      onBeforeRequest.emit(first);
+      onBeforeRedirect.emit({ ...first, statusCode: 302, redirectUrl: finalUrl } as Redirect);
+      onBeforeRequest.emit(last);
+      headers(last, [{ name: "Content-Disposition", value: "attachment; filename=notice.txt" }]);
+      onCompleted.emit(last);
+      syncTabPageUrl(seq, "https://different.test/", "document");
+
+      const item = process.env.FIREFOX ? download(finalUrl) : download(first.url, finalUrl);
+      await decideDownload(item, path);
+      expect(cancelled).toEqual([]);
+      expect(sent).toEqual([]);
+    },
+  );
+
+  test.each(["cached fallback", "metadata fallback", "filename"])(
+    "an attachment keeps its original Never intercept policy under unrelated response pressure (%s)",
+    async (path) => {
+      local.data[profilesKey] = { "press.test": { intercept: "never" }, "cdn.test": { intercept: "always" } };
+      await currentPolicy();
+      syncTabPageUrl(seq, PAGE, "document");
+      const details = request("main_frame", file);
+      onBeforeRequest.emit(details);
+      headers(details, [{ name: "Content-Disposition", value: "attachment; filename=notice.txt" }]);
+      const item = download(file);
+      syncTabPageUrl(seq, "https://different.test/", "document");
+      for (let i = 0; i < 80; i++) {
+        const other = request("other", `https://busy.test/${seq}/${i}`, `noise-${seq}-${i}`);
+        onBeforeRequest.emit(other);
+        headers(other);
+      }
+
+      if (path === "metadata fallback") responseDownloadCache.delete(file);
+      searched = item;
+      const suggest = mock(() => {});
+      if (path === "filename") onDeterminingFilename.emit(item, suggest);
+      else onCreated.emit(item);
+      await drain();
+
+      if (path === "filename") expect(suggest).toHaveBeenCalledTimes(1);
+      expect(cancelled).toEqual([]);
+      expect(sent).toEqual([]);
+    },
+  );
+
+  test.each(paths)("a failed navigation cannot hide its no-Referer retry's exclusion (%s)", async (path) => {
+    local.data[profilesKey] = { "press.test": { intercept: "never" }, "cdn.test": { intercept: "always" } };
+    await currentPolicy();
+    await loadServiceWorkerScopes();
+    syncTabPageUrl(seq, PAGE, "document");
+
+    let now = Date.now();
+    const clock = spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const failed = request("main_frame", file, `failed-${seq}`);
+      onBeforeRequest.emit(failed);
+      now += 10;
+      onErrorOccurred.emit(failed);
+      now += 10;
+
+      const retry = request("main_frame", file);
+      onBeforeRequest.emit(retry);
+      headers(retry, attachment);
+      onCompleted.emit(retry);
+
+      await decideDownload({ ...download(file), startTime: new Date(now).toISOString() }, path);
+      expect(cancelled).toEqual([]);
+      expect(sent).toEqual([]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test.each(paths)("a redirected attachment keeps its policy through pre-header provenance pressure (%s)", async (path) => {
+    local.data[profilesKey] = { "press.test": { intercept: "never" }, "cdn.test": { intercept: "always" } };
+    await currentPolicy();
+    await loadServiceWorkerScopes();
+    syncTabPageUrl(seq, PAGE, "document");
+
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const original = `https://cdn.test/get/${seq}`;
+      const details = request("main_frame", original);
+      onBeforeRequest.emit(details);
+      syncTabPageUrl(seq, "https://different.test/", "document");
+      for (let i = 0; i < 300; i++) {
+        const other = request("other", `https://busy.test/${seq}/${i}`, `noise-${seq}-${i}`);
+        onBeforeRequest.emit(other);
+        headers(other);
+      }
+
+      onBeforeRedirect.emit({ ...details, statusCode: 302, redirectUrl: file } as Redirect);
+      const redirected = { ...details, url: file };
+      onBeforeRequest.emit(redirected);
+      headers(redirected, attachment);
+      onCompleted.emit(redirected);
+
+      const item = { ...download(original, file), startTime: new Date(now).toISOString() };
+      await decideDownload(item, path);
+      expect(cancelled).toEqual([]);
+      expect(sent).toEqual([]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test.each(paths)("successive no-Referer attachments respect Never intercept (%s)", async (path) => {
+    local.data[profilesKey] = { "press.test": { intercept: "never" }, "cdn.test": { intercept: "always" } };
+    await currentPolicy();
+    await loadServiceWorkerScopes();
+    syncTabPageUrl(seq, PAGE, "document");
+
+    let now = Date.now();
+    const clock = spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      for (let i = 0; i < 3; i++) {
+        const details = request("main_frame", file, `repeat-${seq}-${i}`);
+        onBeforeRequest.emit(details);
+        headers(details, attachment);
+        onCompleted.emit(details);
+        if (i === 1) {
+          // Even when only the policy join survives, releasing it must not poison the repeat.
+          for (let j = 0; j < 80; j++) headers(request("other", `https://busy.test/${seq}/${j}`, `noise-${seq}-${j}`));
+        }
+        const item = { ...download(file), id: 10_000 + seq * 10 + i, startTime: new Date(now).toISOString() };
+        await decideDownload(item, path);
+        expect(cancelled).toEqual([]);
+        expect(sent).toEqual([]);
+        now += 100;
+      }
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test.each(paths.flatMap((path) => [false, true].map((responded) => [path, responded] as const)))(
+    "same-origin no-Referer attachments keep Never intercept under response pressure (%s, second response=%s)",
+    async (path, responded) => {
+      local.data[profilesKey] = { "press.test": { intercept: "never" }, "cdn.test": { intercept: "always" } };
+      await currentPolicy();
+      await loadServiceWorkerScopes();
+
+      const first = request("main_frame", file);
+      const second = { ...request("main_frame", file, `second-${seq}`), tabId: 1_000 + seq };
+      syncTabPageUrl(first.tabId, PAGE, "document");
+      syncTabPageUrl(second.tabId, `${PAGE}&tab=second`, "document");
+      onBeforeRequest.emit(first);
+      onBeforeRequest.emit(second);
+      headers(first, attachment);
+      if (responded) headers(second, attachment);
+      const item = download(file);
+      for (let i = 0; i < 80; i++) headers(request("other", `https://busy.test/agreement/${seq}/${i}`, `noise-${i}`));
+
+      await decideDownload(item, path);
+      expect(cancelled).toEqual([]);
+      expect(sent).toEqual([]);
+    },
+  );
+
+  test.each(paths.flatMap((path) => [false, true].map((responseSeen) => [path, responseSeen] as const)))(
+    "an ambiguous same-URL download cannot inherit another tab's exclusion (%s, second response=%s)",
+    async (path, responseSeen) => {
+      local.data[profilesKey] = { "press.test": { intercept: "never" } };
+      await currentPolicy();
+      await loadServiceWorkerScopes();
+      const excludedTab = 1_000 + seq;
+      syncTabPageUrl(excludedTab, PAGE, "document");
+      const unrelated = { ...request("main_frame", file, `excluded-${seq}`), tabId: excludedTab, originUrl: PAGE };
+      onBeforeRequest.emit(unrelated);
+      headers(unrelated, attachment);
+      for (let i = 0; i < 80; i++) {
+        headers(request("other", `https://busy.test/${seq}/${i}`, `noise-${seq}-${i}`));
+      }
+
+      const allowedPage = "https://allowed.test/";
+      const allowed = { ...request("other", file), originUrl: allowedPage, initiator: allowedPage };
+      onBeforeRequest.emit(allowed);
+      if (responseSeen) headers(allowed, [{ name: "Content-Type", value: "text/plain" }]);
+      const item = download(file);
+      await decideDownload(item, path);
+
+      expect(cancelled).toEqual([item.id]);
+      expect(sent).toMatchObject([{ url: file, origin: "intercept" }]);
+      expect(sent[0].browserSource).toBeUndefined();
+    },
+  );
+
+  test.each(paths.flatMap((path) => ["never", "always"].map((policy) => [path, policy] as const)))(
+    "an originless competitor permits a possible Never without supplying provenance (%s, %s)",
+    async (path, policy) => {
+      local.data[profilesKey] = { "press.test": { intercept: policy } };
+      await currentPolicy();
+      await loadServiceWorkerScopes();
+      const navigation = request("main_frame", file);
+      syncTabPageUrl(navigation.tabId, PAGE, "document");
+      onBeforeRequest.emit(navigation);
+      onBeforeRequest.emit({
+        ...request("other", file, `originless-${seq}`), tabId: navigation.tabId + 1_000,
+        originUrl: undefined, initiator: undefined,
+      });
+      headers(navigation, attachment);
+      const item = download(file);
+      await decideDownload(item, path);
+      expect(cancelled).toEqual(policy === "never" ? [] : [item.id]);
+      if (policy === "always") expect(sent).toMatchObject([{ url: file, browserSource: undefined }]);
+      else expect(sent).toEqual([]);
+    },
+  );
+
+  test.each([false, true])("only exact request evidence can force Always intercept (competing=%s)", async (competing) => {
+    sync.data.settings = { enabled: true, resourceSniffing: false, interceptMode: "smart" };
+    local.data[profilesKey] = { "press.test": { intercept: "always" } };
+    await currentPolicy();
+    await loadServiceWorkerScopes();
+    const url = "https://cdn.test/page-" + seq;
+    const navigation = request("main_frame", url);
+    syncTabPageUrl(navigation.tabId, PAGE, "document");
+    onBeforeRequest.emit(navigation);
+    if (competing) {
+      onBeforeRequest.emit({
+        ...request("other", url, "originless-always-" + seq), tabId: navigation.tabId + 1_000,
+        originUrl: undefined, initiator: undefined,
+      });
+    }
+    headers(navigation, [
+      { name: "Content-Disposition", value: "attachment" },
+      { name: "Content-Type", value: "text/html" },
+    ]);
+    const item = { ...download(url), mime: "text/html", filename: "page.html" };
+    await decideDownload(item, "cached fallback");
+    expect(cancelled).toEqual(competing ? [] : [item.id]);
+    expect(sent).toHaveLength(competing ? 0 : 1);
+  });
+
+  if (process.env.FIREFOX) {
+    test.each(["cached fallback", "metadata fallback"] as const)(
+      "Firefox final-only redirect keeps the click's filename suggestions and browser source (%s)",
+      async (path) => {
+        syncTabPageUrl(seq, PAGE, "document");
+        expect(await click()).toEqual({ ok: true });
+        const releasePolicy = holdPolicies();
+        onChanged.emit({ settings: {} }, "sync");
+        onChanged.emit({ [profilesKey]: {} }, "local");
+        const first = { ...request("main_frame", href), originUrl: PAGE };
+        onBeforeRequest.emit(first);
+        onBeforeRedirect.emit({ ...first, statusCode: 302, redirectUrl: file } as Redirect);
+        const last = { ...first, url: file };
+        onBeforeRequest.emit(last);
+        expect(headers(last, attachment)).toBeUndefined();
+        releasePolicy();
+
+        const item = download(file, file, PAGE);
+        delete item.finalUrl;
+        await decideDownload(item, path);
+        expect(cancelled).toEqual([item.id]);
+        expect(sent).toMatchObject([{
+          url: file, originalUrl: undefined, referrer: PAGE,
+          browserSource: { pageUrl: PAGE, firstUrl: href },
+          nameHints: { linkText: "December notice", pageTitle: "Announcements" },
+        }]);
+      },
+    );
+
+    test.each(
+      (["cached fallback", "metadata fallback"] as const)
+        .flatMap((path) => [false, true].map((competing) => [path, competing] as const)),
+    )("Firefox final-only redirect applies Never intercept with a possible matching origin (%s, competing=%s)",
+      async (path, competing) => {
+        local.data[profilesKey] = { "press.test": { intercept: "never" }, "cdn.test": { intercept: "always" } };
+        await loadServiceWorkerScopes();
+        syncTabPageUrl(seq, PAGE, "document");
+        const releasePolicy = holdPolicies();
+        const first = request("main_frame", href);
+        onBeforeRequest.emit(first);
+        onBeforeRedirect.emit({ ...first, statusCode: 302, redirectUrl: file } as Redirect);
+        const last = { ...first, url: file };
+        onBeforeRequest.emit(last);
+        expect(headers(last, attachment)).toBeUndefined();
+        if (competing) {
+          const other = { ...request("other", file, `competing-${seq}`), tabId: seq + 1000 };
+          onBeforeRequest.emit(other);
+        }
+        releasePolicy();
+
+        const item = download(file);
+        delete item.finalUrl;
+        await decideDownload(item, path);
+        expect(cancelled).toEqual([]);
+        expect(sent).toEqual([]);
+      },
+    );
+
+    test.each(["cached fallback", "metadata fallback"] as const)(
+      "Firefox cold blocking defers same-origin exclusion agreement to download interception (%s)",
+      async (path) => {
+        local.data[profilesKey] = { "press.test": { intercept: "never" }, "cdn.test": { intercept: "always" } };
+        await loadServiceWorkerScopes();
+        const releasePolicy = holdPolicies();
+        const first = request("main_frame", file);
+        const second = { ...request("main_frame", file, `second-${seq}`), tabId: 1_000 + seq };
+        for (const details of [first, second]) {
+          syncTabPageUrl(details.tabId, `${PAGE}&tab=${details.tabId}`, "document");
+          onBeforeRequest.emit(details);
+          expect(headers(details, attachment)).toBeUndefined();
+        }
+        releasePolicy();
+        await decideDownload(download(file), path);
+        expect(cancelled).toEqual([]);
+        expect(sent).toEqual([]);
+      },
+    );
+
+    test("Firefox blocking leaves repeated exclusions to the browser but cancels the same URL from an allowed tab", async () => {
+      local.data[profilesKey] = { "press.test": { intercept: "never" }, "cdn.test": { intercept: "always" } };
+      await currentPolicy();
+      await loadServiceWorkerScopes();
+      syncTabPageUrl(seq, PAGE, "document");
+
+      let now = Date.now();
+      const clock = spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        for (let i = 0; i < 2; i++) {
+          const details = request("main_frame", file, `firefox-repeat-${i}`);
+          onBeforeRequest.emit(details);
+          expect(headers(details, attachment)).toBeUndefined();
+          onCompleted.emit(details);
+          const item = { ...download(file), id: 10_000 + i, startTime: new Date(now).toISOString() };
+          await decideDownload(item, "cached fallback");
+          expect(cancelled).toEqual([]);
+          expect(sent).toEqual([]);
+          now += 100;
+        }
+
+        const allowedPage = "https://allowed.test/";
+        const allowed = {
+          ...request("main_frame", file, "firefox-allowed"),
+          tabId: seq + 1_000, originUrl: allowedPage, initiator: allowedPage,
+        };
+        syncTabPageUrl(allowed.tabId, allowedPage, "document");
+        onBeforeRequest.emit(allowed);
+        expect(headers(allowed, attachment)).toEqual({ cancel: true });
+        await drain();
+        expect(sent).toMatchObject([{ url: file, origin: "intercept", referrer: allowedPage }]);
+        expect(cancelled).toEqual([]);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+  }
+
+  test("fallback B ignores an unrelated tab's cached response for a newly revealed final URL", async () => {
+    local.data[profilesKey] = { "press.test": { intercept: "never" } };
+    await currentPolicy();
+    const unrelatedTab = 1000 + seq;
+    syncTabPageUrl(unrelatedTab, PAGE, "document");
+    const unrelated = { ...request("main_frame", file), tabId: unrelatedTab, originUrl: PAGE };
+    onBeforeRequest.emit(unrelated);
+    headers(unrelated, [{ name: "Content-Type", value: "application/octet-stream" }]);
+
+    const url = `https://download.test/redirect/${seq}`;
+    const item = { ...download(url), finalUrl: undefined };
+    searched = { ...item, finalUrl: file };
+    onCreated.emit(item);
+    await drain();
+
+    expect(cancelled).toEqual([item.id]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ url: file, originalUrl: url, origin: "intercept" });
+    expect(sent[0].referrer).toBeUndefined();
+    expect(sent[0].browserSource).toBeUndefined();
+    expect(sent[0].nameHints).toBeUndefined();
+  });
+}

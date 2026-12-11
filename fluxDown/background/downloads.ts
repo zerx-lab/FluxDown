@@ -8,7 +8,7 @@ import type { DispatchTarget } from "@/utils/download-dispatch";
 import { extractCleanFilename } from "@/utils/filename";
 import { t } from "@/utils/i18n";
 import { candidateFilename, defaultCandidateVariant } from "@/utils/media-candidates";
-import type { BatchDownloadItem } from "@/utils/native-messaging";
+import { hasQuietCaptureReceipt, type BatchDownloadItem } from "@/utils/native-messaging";
 import { isAndroidPlatform } from "@/utils/platform";
 import { getCachedSettings } from "./settings-cache";
 import { notify, sleep } from "./notify";
@@ -18,6 +18,7 @@ import type { SendResult } from "./protocol";
 import { extractAuthFromCache, requestHeaderCache, withBrowserUserAgent } from "./request-cache";
 import {
   describeSendError,
+  notifyCaptureOutcomeUnknown,
   openProtocolUrl,
   resolveSaveDir,
   sendToFluxDown,
@@ -84,6 +85,7 @@ export async function downloadCandidate(
   });
   return {
     success: result.success,
+    outcomeUnknown: result.outcomeUnknown,
     message: result.success ? undefined : result.message ?? t("notify.sendFailed"),
     channel: result.channel,
   };
@@ -110,7 +112,7 @@ export async function downloadPlayingMedia(): Promise<void> {
     return;
   }
   const result = await downloadCandidate(tab.id, row.candidate.id, row.playingVariantId ?? undefined, channel);
-  if (!result.success) notify(t("shortcut.downloadTitle"), result.message ?? t("notify.sendFailed"));
+  if (!result.success && !result.outcomeUnknown) notify(t("shortcut.downloadTitle"), result.message ?? t("notify.sendFailed"));
 }
 
 interface BatchInput {
@@ -131,6 +133,7 @@ async function sendBatch(
   tabId: number | undefined,
   channel: DispatchTarget | undefined,
   pageHost: string | undefined,
+  remaining = 0,
 ): Promise<SendResult> {
   // 相同视频轨 + 音频轨只允许创建一个任务；不同清晰度/编码的 URL 保留。
   const seen = new Set<string>();
@@ -159,6 +162,11 @@ async function sendBatch(
     await incrementStat(sent > 0 ? "sent" : "failed");
     if (sent > 0 && (await shouldNotifyChannel("local"))) {
       notify(t("notify.downloadSent"), t("notify.batchSentDetail", { count: String(sent) }));
+    }
+    if (sent === 0 && remaining > 0) {
+      const message = t("notify.batchNotSubmitted", { count: String(remaining) });
+      notify(t("notify.sendFailed"), message);
+      return { success: false, message, channel: "local" };
     }
     return { success: sent > 0, channel: "local" };
   }
@@ -213,7 +221,16 @@ async function sendBatch(
   );
 
   const response = await sendBatchDownloadRequest(batchItems, channel);
-  const notifyOk = await shouldNotifyChannel(response.channel);
+  const skipped = (response.skippedBatchItems ?? 0) + (response.success ? 0 : remaining);
+  const skippedMessage = skipped
+    ? t("notify.batchNotSubmitted", { count: String(skipped) })
+    : undefined;
+  if (response.outcomeUnknown) {
+    return {
+      success: false, outcomeUnknown: true, message: notifyCaptureOutcomeUnknown(skippedMessage), channel: response.channel,
+    };
+  }
+  const notifyOk = !hasQuietCaptureReceipt(response.data) && await shouldNotifyChannel(response.channel);
   if (response.success) {
     await incrementStat("sent");
     maybeArmTaskPollForChannel(response.channel);
@@ -223,6 +240,15 @@ async function sendBatch(
     return { success: true, channel: response.channel };
   }
   await incrementStat("failed");
+  if (skippedMessage) {
+    // The receiver's failure covers the attempted chunk, not later unattempted links.
+    const reason = response.message
+      ? t("notify.batchSubmitFailed", { message: response.message })
+      : t("notify.sendFailed");
+    const message = `${skippedMessage} ${reason}`;
+    notify(t("notify.sendFailed"), message);
+    return { success: false, message, channel: response.channel };
+  }
   if (notifyOk) notify(t("notify.sendFailed"), describeSendError(response.message));
   return { success: false, message: response.message, channel: response.channel };
 }
@@ -253,7 +279,7 @@ export async function downloadResources(
       channel,
       pageHost,
     });
-    return { success: result.success, message: result.message, channel: result.channel };
+    return { success: result.success, outcomeUnknown: result.outcomeUnknown, message: result.message, channel: result.channel };
   }
   return sendBatch(
     resources.map((r) => ({
@@ -293,6 +319,7 @@ async function sendUrlChunk(
   referrer: string | undefined,
   tabId: number | undefined,
   channel: DispatchTarget | undefined,
+  remaining = 0,
 ): Promise<SendResult> {
   const pageUrl = tabId !== undefined && tabId >= 0 ? getTabPageUrl(tabId) : "";
   const effectiveReferrer = referrer || pageUrl || undefined;
@@ -308,7 +335,7 @@ async function sendUrlChunk(
       channel,
       pageHost,
     });
-    return { success: result.success, message: result.message, channel: result.channel };
+    return { success: result.success, outcomeUnknown: result.outcomeUnknown, message: result.message, channel: result.channel };
   }
 
   return sendBatch(
@@ -316,6 +343,7 @@ async function sendUrlChunk(
     tabId,
     channel,
     pageHost,
+    remaining,
   );
 }
 
@@ -351,6 +379,7 @@ export async function handoffPage(tabId: number): Promise<SendResult> {
   const result = await sendToFluxDown({ url: pageUrl, referrer: pageUrl, fileSize: 0, channel });
   return {
     success: result.success,
+    outcomeUnknown: result.outcomeUnknown,
     message: result.message,
     channel: result.channel,
     taskId: result.channel === "local" ? createdTaskId(result.data) : undefined,

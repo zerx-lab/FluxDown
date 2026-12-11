@@ -54,8 +54,8 @@ test("a link selection over the per-request cap keeps one destination and sends 
   expect(await actions.downloadManualUrls(links, referrer, tabId)).toEqual(sent);
   expect(chooseTarget).toHaveBeenCalledTimes(1);
   expect(sendUrlChunk.mock.calls).toEqual([
-    [links.slice(0, 1000), referrer, tabId, remote],
-    [links.slice(1000), referrer, tabId, remote],
+    [links.slice(0, 1000), referrer, tabId, remote, 1],
+    [links.slice(1000), referrer, tabId, remote, 0],
   ]);
 });
 
@@ -73,5 +73,5 @@ test("a rejected link chunk stops the batch without choosing another destination
 
   expect(await actions.downloadManualUrls(links, referrer, tabId)).toEqual(rejected);
   expect(chooseTarget).toHaveBeenCalledTimes(1);
-  expect(sendUrlChunk.mock.calls).toEqual([[links.slice(0, 1000), referrer, tabId, remote]]);
+  expect(sendUrlChunk.mock.calls).toEqual([[links.slice(0, 1000), referrer, tabId, remote, 1]]);
 });

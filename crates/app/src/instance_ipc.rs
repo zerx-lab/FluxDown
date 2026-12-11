@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use fluxdown_protocol::capture_link::SystemOpenTarget;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
@@ -34,16 +35,66 @@ pub struct ActivateMessage {
     pub urls: Vec<String>,
     #[serde(default)]
     pub files: Vec<PathBuf>,
+    // Keep the legacy URL/file fields so an older primary can still accept the open.
+    // Older senders omit the positions and retain their original URL-then-file order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub torrent_positions: Vec<usize>,
+    /// Implicit main-window reveal; suppressed when the captured inputs expand to a batch.
     #[serde(default)]
     pub activate: bool,
+    /// `--activate-existing` overrides quiet batch focus policy.
+    #[serde(default)]
+    pub force_activate: bool,
     #[serde(default)]
     pub settings: bool,
     /// 打开新建下载窗口（`--new-download`）。
     #[serde(default)]
     pub new_download: bool,
+    /// 在已有主实例打开下载页的「失败」过滤器。
+    #[serde(default)]
+    pub failed_downloads: bool,
     /// agent 为静默建成的任务拉起界面时携带（`--progress-task`）：主实例按用户开始处理该任务。
     #[serde(default)]
     pub progress_task: Option<String>,
+}
+
+impl ActivateMessage {
+    pub(crate) fn with_targets(mut self, targets: Vec<SystemOpenTarget>) -> Self {
+        for (position, target) in targets.into_iter().enumerate() {
+            match target {
+                SystemOpenTarget::Link(url) => self.urls.push(url),
+                SystemOpenTarget::Torrent(path) => {
+                    self.files.push(path);
+                    self.torrent_positions.push(position);
+                }
+            }
+        }
+        self
+    }
+
+    pub(crate) fn take_targets(&mut self) -> impl Iterator<Item = SystemOpenTarget> + use<> {
+        let mut urls = std::mem::take(&mut self.urls).into_iter();
+        let mut files = std::mem::take(&mut self.files).into_iter();
+        let mut positions = std::mem::take(&mut self.torrent_positions)
+            .into_iter()
+            .peekable();
+        let mut position = 0;
+        std::iter::from_fn(move || {
+            let torrent = positions.next_if_eq(&position).is_some();
+            position += 1;
+            if torrent {
+                files.next().map(SystemOpenTarget::Torrent)
+            } else {
+                urls.next()
+                    .map(SystemOpenTarget::Link)
+                    .or_else(|| files.next().map(SystemOpenTarget::Torrent))
+            }
+        })
+    }
+
+    pub(crate) fn reveals_main(&self, capture_batch: bool) -> bool {
+        self.force_activate || (self.activate && !capture_batch)
+    }
 }
 
 /// 已排入 UI 事件泵的激活请求；仅在 UI 实际处理后确认给次实例。
@@ -423,6 +474,8 @@ mod tests {
     #[cfg(unix)]
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use fluxdown_protocol::capture_link::SystemOpenTarget;
+
     use super::{ActivateMessage, LISTENER_RETRY_MAX, SendError, listener_retry_delay};
     #[cfg(unix)]
     use super::{Endpoint, Listener, send_to_primary};
@@ -450,9 +503,12 @@ mod tests {
         let message = ActivateMessage {
             urls: vec!["https://a/b".to_owned()],
             files: vec!["/tmp/x.torrent".into()],
+            torrent_positions: vec![0],
             activate: true,
+            force_activate: true,
             settings: true,
             new_download: true,
+            failed_downloads: true,
             progress_task: Some("task-1".to_owned()),
         };
         let json = serde_json::to_string(&message).expect("serialize");
@@ -464,6 +520,19 @@ mod tests {
             serde_json::from_str::<ActivateMessage>("{}").expect("parse empty"),
             ActivateMessage::default()
         );
+        let mut legacy = serde_json::from_str::<ActivateMessage>(
+            r#"{"urls":["magnet:?xt=abc"],"files":["/tmp/x.torrent"]}"#,
+        )
+        .expect("parse legacy open");
+        let mut targets = legacy.take_targets();
+        assert!(
+            matches!(targets.next(), Some(SystemOpenTarget::Link(url)) if url == "magnet:?xt=abc")
+        );
+        assert!(matches!(
+            targets.next(),
+            Some(SystemOpenTarget::Torrent(path)) if path.as_path() == std::path::Path::new("/tmp/x.torrent")
+        ));
+        assert!(targets.next().is_none());
     }
 
     #[cfg(unix)]
@@ -476,9 +545,12 @@ mod tests {
         let sent = ActivateMessage {
             urls: vec!["magnet:?xt=abc".to_owned()],
             files: Vec::new(),
+            torrent_positions: Vec::new(),
             activate: true,
+            force_activate: false,
             settings: true,
             new_download: false,
+            failed_downloads: true,
             progress_task: None,
         };
         let sender_endpoint = endpoint.clone();
