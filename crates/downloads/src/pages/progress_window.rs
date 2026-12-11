@@ -8,12 +8,14 @@
 //! 多项通过上一项 / 下一项浏览；删除或打开一项仅移除该项，最后一项处理完再请求关窗。
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
 mod completions;
+mod move_completed;
 
 pub use completions::COMPLETION_WINDOW_LIMIT;
 use completions::CompletedTasks;
@@ -22,8 +24,8 @@ use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, DaemonEvent, ServiceEvent, TaskRuntimeDto, WsServerMsg,
 };
 use fluxdown_ui_components::{
-    BusyExt as _, ControlExt as _, FluxIcon, IconControlExt as _, card, check_row, tabular_numbers,
-    tooltip_view,
+    BusyExt as _, BusyHold, ControlExt as _, FluxIcon, IconControlExt as _, card, check_row,
+    tabular_numbers, tooltip_view,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::{Pane, active_theme};
@@ -109,6 +111,15 @@ enum HandOffKind {
     Folder,
 }
 
+// While one action owns the artifact, competing completion controls cannot act on a stale path.
+#[derive(PartialEq, Eq)]
+enum FileAction {
+    Copy,
+    ConfirmDelete,
+    Delete,
+    Move,
+}
+
 pub struct ProgressWindowView {
     task_id: String,
     controller: DownloadsController,
@@ -125,6 +136,10 @@ pub struct ProgressWindowView {
     handing_off: Option<HandOffKind>,
     /// 会关窗的交接中执行打开命令的任务，等宿主取走（见 [`ProgressWindowEvent::HandOffStarted`]）。
     hand_off_task: Option<Task<()>>,
+    file_action: Option<FileAction>,
+    move_busy_hold: BusyHold,
+    unconfirmed_move_paths: HashMap<String, (String, String)>,
+    moved_task: Option<String>,
     /// 删除确认框里「同时删除已下载的文件」的勾选状态（每次打开确认框重置为不删）。
     delete_files: bool,
     /// 刚把产物复制到剪贴板的任务（按钮显示已复制）；完成集合切到下一项后自然失效。
@@ -164,6 +179,10 @@ impl ProgressWindowView {
             closed: false,
             handing_off: None,
             hand_off_task: None,
+            file_action: None,
+            move_busy_hold: BusyHold::default(),
+            unconfirmed_move_paths: HashMap::new(),
+            moved_task: None,
             delete_files: false,
             last_error: None,
             copied_task: None,
@@ -222,6 +241,11 @@ impl ProgressWindowView {
             cx.notify();
             return;
         }
+        self.unconfirmed_move_paths.retain(|task_id, (dir, name)| {
+            self.controller
+                .task_dto(task_id)
+                .is_some_and(|task| task.save_dir == *dir && task.file_name == *name)
+        });
         if !self.refresh_completed() {
             self.close(cx);
             return;
@@ -297,6 +321,10 @@ impl ProgressWindowView {
 
     // ---- 动作 ----
 
+    fn actions_blocked(&self) -> bool {
+        self.closed || self.handing_off.is_some() || self.file_action.is_some()
+    }
+
     /// 执行命令；成功后 `close_after` 指定的任务视为处理完毕：完成集合里还有其它任务时切到
     /// 下一项，否则关窗（`None` = 保持窗口）。
     fn run(
@@ -305,11 +333,15 @@ impl ProgressWindowView {
         close_after: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let deleting = matches!(&command, DownloadsCommand::Delete { .. });
         let future = self.port.execute(command);
         cx.spawn(async move |this, cx| {
             let result = future.await;
 
             let Ok(()) = this.update(cx, |this, cx| {
+                if deleting {
+                    this.file_action = None;
+                }
                 if let Err(error) = result {
                     // 按 reason 给出原因（如删除时文件被占用、任务已保留）。
                     this.last_error = Some(SharedString::from(error_text(
@@ -342,7 +374,7 @@ impl ProgressWindowView {
         task_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.closed || self.handing_off.is_some() {
+        if self.actions_blocked() {
             return;
         }
         self.handing_off = Some(kind);
@@ -390,6 +422,9 @@ impl ProgressWindowView {
     }
 
     fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        if self.actions_blocked() {
+            return;
+        }
         let Some(active) = self
             .row()
             .map(|row| matches!(row.state, TaskState::Downloading | TaskState::Pending))
@@ -407,6 +442,9 @@ impl ProgressWindowView {
 
     /// 停止：暂停任务（保留进度，可稍后继续）并关窗。
     fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.actions_blocked() {
+            return;
+        }
         let task_id = self.task_id.clone();
         self.run(
             DownloadsCommand::Pause {
@@ -419,6 +457,9 @@ impl ProgressWindowView {
 
     /// 删除：二次确认，由用户勾选是否同时删除已下载的文件（默认保留）。
     fn confirm_delete(&mut self, task_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.actions_blocked() {
+            return;
+        }
         let Some(name) = self
             .controller
             .store()
@@ -427,6 +468,8 @@ impl ProgressWindowView {
         else {
             return;
         };
+        self.file_action = Some(FileAction::ConfirmDelete);
+        cx.notify();
         self.delete_files = false;
         let title = self.strings.delete_task.clone();
         let ok_label = self.strings.delete.clone();
@@ -445,6 +488,7 @@ impl ProgressWindowView {
             });
             let toggle = this.clone();
             let submit = this.clone();
+            let cancel = this.clone();
             let task_id = task_id.clone();
             dialog
                 .title(fluxdown_ui_components::dialog_title(title.clone(), cx))
@@ -472,6 +516,13 @@ impl ProgressWindowView {
                     // 视图释放后没有提交命令，不能让确认框报告成功。
                     submit
                         .update(cx, |this, cx| {
+                            if this.closed
+                                || this.file_action != Some(FileAction::ConfirmDelete)
+                                || this.task_id != task_id
+                            {
+                                return;
+                            }
+                            this.file_action = Some(FileAction::Delete);
                             let command = DownloadsCommand::Delete {
                                 task_id: task_id.clone(),
                                 delete_files: this.delete_files,
@@ -479,6 +530,16 @@ impl ProgressWindowView {
                             this.run(command, Some(task_id.clone()), cx);
                         })
                         .is_ok()
+                })
+                .on_close(move |_, _, cx| {
+                    let Ok(()) = cancel.update(cx, |this, cx| {
+                        if this.file_action == Some(FileAction::ConfirmDelete) {
+                            this.file_action = None;
+                            cx.notify();
+                        }
+                    }) else {
+                        return;
+                    };
                 })
         });
     }
@@ -490,6 +551,7 @@ impl ProgressWindowView {
             .control_icon(cx)
             .icon(FluxIcon::Trash2)
             .tooltip(self.strings.delete_task.clone())
+            .disabled(self.actions_blocked())
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.confirm_delete(task_id.clone(), window, cx);
             }))
@@ -519,12 +581,22 @@ impl ProgressWindowView {
 
     /// 产物以文件 / 文件夹写入系统剪贴板（经 agent，见 `pages/task_copy.rs`）；不关窗，按钮改为已复制。
     fn copy_to_clipboard(&mut self, task_id: String, cx: &mut Context<Self>) {
+        if self.actions_blocked() {
+            return;
+        }
+        self.file_action = Some(FileAction::Copy);
+        cx.notify();
         let future = self.port.execute(DownloadsCommand::CopyTaskFiles {
             task_ids: vec![task_id.clone()],
         });
         cx.spawn(async move |this, cx| {
             let result = future.await;
             let Ok(()) = this.update(cx, |this, cx| {
+                this.file_action = None;
+                cx.notify();
+                if this.task_id != task_id {
+                    return;
+                }
                 match result {
                     Ok(_) => {
                         this.copied_task = Some(task_id);
@@ -541,7 +613,6 @@ impl ProgressWindowView {
                         this.last_error = Some(this.t(cx, key));
                     }
                 }
-                cx.notify();
             }) else {
                 // 视图已释放，结束回调而不再更新状态。
                 return;
@@ -579,6 +650,9 @@ impl ProgressWindowView {
         track_move: bool,
         cx: &App,
     ) -> Option<ExternalDragPayload> {
+        if self.actions_blocked() || self.unconfirmed_move_paths.contains_key(&self.task_id) {
+            return None;
+        }
         let Ok(metadata) = std::fs::metadata(path) else {
             self.request_drag_rescan(None, cx);
             return None;
@@ -640,8 +714,11 @@ impl ProgressWindowView {
         file: Option<(PathBuf, bool)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.actions_blocked() || self.unconfirmed_move_paths.contains_key(&self.task_id) {
+            return icon.into_any_element();
+        }
         let compositor = cx.compositor_name();
-        let Some((path, is_dir)) =
+        let Some((_, is_dir)) =
             file.filter(|_| completion_drag_supported(std::env::consts::OS, compositor))
         else {
             return icon.into_any_element();
@@ -660,13 +737,21 @@ impl ProgressWindowView {
         icon.id("progress-drag-file")
             .cursor(CursorStyle::OpenHand)
             .tooltip(move |window, cx| tooltip_view(tip.clone(), window, cx))
-            .on_drag(path, move |_, offset, _, cx| {
+            .on_drag(self.task_id.clone(), move |_, offset, _, cx| {
                 cx.new(|_| preview.at_offset(offset))
             })
-            .external_drag_payload(move |path: &PathBuf, window, cx| {
+            .external_drag_payload(move |task_id: &String, window, cx| {
                 let payload = view.upgrade().and_then(|view| {
                     view.update(cx, |this, cx| {
-                        this.resolve_drag_payload(path, track_move, cx)
+                        if this.task_id != *task_id {
+                            return None;
+                        }
+                        // The icon may have been rendered before the latest task update.
+                        let path = this
+                            .row()
+                            .filter(|row| row.has_local_file())?
+                            .local_file_path()?;
+                        this.resolve_drag_payload(&path, track_move, cx)
                     })
                 });
                 if payload.is_none() {
@@ -1213,6 +1298,7 @@ impl ProgressWindowView {
                     .outline()
                     .control(cx)
                     .label(self.t(cx, "progressWindowStop"))
+                    .disabled(self.actions_blocked())
                     .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
             )
             .child(
@@ -1229,6 +1315,7 @@ impl ProgressWindowView {
                     } else {
                         self.strings.resume.clone()
                     })
+                    .disabled(self.actions_blocked())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
             )
             .into_any_element()
@@ -1240,7 +1327,12 @@ impl ProgressWindowView {
             .control_icon(cx)
             .icon(FluxIcon::AppWindow)
             .tooltip(self.t(cx, "progressWindowOpenMain"))
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(ProgressWindowEvent::OpenMainWindow)))
+            .disabled(self.actions_blocked())
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !this.actions_blocked() {
+                    cx.emit(ProgressWindowEvent::OpenMainWindow);
+                }
+            }))
             .into_any_element()
     }
 
@@ -1306,6 +1398,7 @@ impl ProgressWindowView {
                     ),
             );
         let icon = self.with_completed_icon_drag(icon, row, file, cx);
+        let save_dir = SharedString::from(row.save_dir.clone());
 
         v_flex()
             .child(
@@ -1339,13 +1432,34 @@ impl ProgressWindowView {
                             )
                             .child(
                                 div()
-                                    .truncate()
+                                    .id("completed-save-dir")
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis_middle()
                                     .text_size(tokens.typography.xs.size)
                                     .line_height(tokens.typography.xs.line_height)
                                     .text_color(extended.colors.text_tertiary)
-                                    .child(SharedString::from(row.save_dir.clone())),
+                                    .child(save_dir.clone())
+                                    .tooltip(move |window, cx| {
+                                        tooltip_view(save_dir.clone(), window, cx)
+                                    }),
                             ),
                     ),
+            )
+            .when(
+                self.moved_task.as_deref() == Some(self.task_id.as_str()),
+                |this| {
+                    this.child(
+                        div()
+                            .px(tokens.spacing.lg)
+                            .pt(tokens.spacing.sm)
+                            .text_size(tokens.typography.xs.size)
+                            .line_height(tokens.typography.xs.line_height)
+                            .text_color(extended.colors.success)
+                            .child(self.t(cx, "taskEditSaved")),
+                    )
+                },
             )
             .when_some(self.last_error.clone(), |this, error| {
                 this.child(Self::render_error(1, error, cx))
@@ -1376,9 +1490,14 @@ impl ProgressWindowView {
         };
         // 被点的按钮转圈表示正在打开（进行中本身拦截点击，不再置灰），另一个禁用。
         let busy = |kind| self.handing_off == Some(kind);
-        let blocked = |kind| self.handing_off.is_some_and(|current| current != kind);
+        let blocked = |kind| {
+            self.closed
+                || self.file_action.is_some()
+                || self.handing_off.is_some_and(|current| current != kind)
+        };
         Self::footer(cx)
             .justify_end()
+            .flex_wrap()
             .child(div().flex_1().child(self.render_delete_button(cx)))
             .child(
                 Button::new("progress-copy-file")
@@ -1386,12 +1505,13 @@ impl ProgressWindowView {
                     .control_icon(cx)
                     .icon(copy_icon)
                     .tooltip(copy_tooltip)
-                    .disabled(missing)
+                    .disabled(missing || self.actions_blocked())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.copy_to_clipboard(copy_id.clone(), cx);
                     })),
             )
             .child(self.render_open_main_button(cx))
+            .child(self.render_move_button(missing, cx))
             .child(
                 Button::new("progress-open-folder")
                     .outline()

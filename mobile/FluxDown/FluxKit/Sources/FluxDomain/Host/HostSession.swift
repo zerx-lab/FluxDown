@@ -22,6 +22,8 @@ public protocol HostSession: AnyObject, Sendable {
 
     // daemon.task.*
     func createTask(_ request: CreateTaskRequest) async throws(HostError) -> String
+    /// Restart on the owning host; `request` is used only if the host requires recreation.
+    func redownloadTask(_ taskId: String, request: CreateTaskRequest) async throws(HostError) -> String
     func pause(_ taskId: String) async throws(HostError)
     func resume(_ taskId: String) async throws(HostError)
     func delete(_ taskId: String, deleteFiles: Bool) async throws(HostError)

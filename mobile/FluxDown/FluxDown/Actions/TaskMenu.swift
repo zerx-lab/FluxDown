@@ -228,12 +228,12 @@ private struct TaskActionDialogs: ViewModifier {
                 isPresented: binding { if case .redownload = $0 { return true } else { return false } },
                 presenting: actions.dialog
             ) { dialog in
-                if case let .redownload(task) = dialog {
+                if case let .redownload(task, owner) = dialog {
                     Button(L("cancel"), role: .cancel) {}
-                    Button(L("redownloadTask")) { actions.redownload(task) }
+                    Button(L("redownloadTask")) { actions.redownload(task, owner: owner) }
                 }
             } message: { dialog in
-                if case let .redownload(task) = dialog {
+                if case let .redownload(task, _) = dialog {
                     Text(L("mobileRedownloadMessage", ["fileName": task.fileName]))
                 }
             }

@@ -370,10 +370,12 @@ async fn skip_answer_adopts_existing_file_and_delete_recreate_keeps_it() {
         .delete_task(&id, true)
         .await
         .expect("delete adopted task");
-    fx.mgr.set_file_exists_behavior(FileExistsBehavior::Rename);
+    fx.mgr.set_file_exists_behavior(FileExistsBehavior::Skip);
+    let mut replacement = fx.spec("a.bin");
+    replacement.fresh_download = true;
     let recreated = fx
         .mgr
-        .create_task(fx.spec("a.bin"))
+        .create_task(replacement)
         .await
         .expect("recreate");
     assert_ne!(recreated, id);
@@ -388,6 +390,8 @@ async fn skip_answer_adopts_existing_file_and_delete_recreate_keeps_it() {
         b"abc"
     );
     server.abort();
+    fx.mgr.shutdown().await;
+    std::fs::remove_dir_all(fx.dir).expect("remove fixture");
 }
 
 fn checksum_fixture_server() -> (String, tokio::task::JoinHandle<()>) {
@@ -1867,6 +1871,26 @@ async fn never_started_task_resumed_honours_global_skip() {
     fx.mgr.resume_task(&id).await;
     fx.pump_until_status(&id, 3).await;
     assert_eq!(fx.decision(&id).await, ExistsDecision::Skip.as_db());
+}
+
+#[tokio::test]
+async fn paused_fresh_download_does_not_adopt_a_colliding_file() {
+    let (selector, _answers) = FakeSelector::new(false);
+    let mut fx = fixture("fresh-later", 1, selector, FileExistsBehavior::Skip).await;
+    let (url, server) = checksum_fixture_server();
+    fx.base_url = url;
+    fx.write_existing("a.bin", b"mine");
+    let mut spec = fx.spec("a.bin");
+    spec.fresh_download = true;
+    spec.start_paused = true;
+    let id = fx.mgr.create_task(spec).await.expect("create");
+    fx.mgr.resume_task(&id).await;
+    fx.pump_until_status(&id, 3).await;
+    assert_eq!(std::fs::read(fx.dir.join("a.bin")).unwrap(), b"mine");
+    assert_eq!(std::fs::read(fx.dir.join("a (1).bin")).unwrap(), b"abc");
+    server.abort();
+    fx.mgr.shutdown().await;
+    std::fs::remove_dir_all(fx.dir).expect("remove fixture");
 }
 
 #[tokio::test]

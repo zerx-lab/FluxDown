@@ -23,6 +23,9 @@ pub struct TaskProperties {
     pub scheduled_at: i64,
     /// Reference to this task's own protected request material (never projected).
     pub(crate) credential_ref: String,
+    /// Explicit re-download must not adopt an existing artifact, even after restart.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) fresh_download: bool,
 }
 
 /// A validated partial update; omitted fields retain their existing values.
@@ -214,7 +217,15 @@ pub async fn snapshot(db: &Db, task_id: &str) -> Result<EditSnapshot, String> {
         .await
         .map_err(|e| format!("credentials: {e:#}"))?;
     let revision = revision(&task, &context).map_err(|e| format!("db: {e:#}"))?;
-    let capabilities = capabilities(&task);
+    let mut capabilities = capabilities(&task);
+    if task.status == 3
+        && db.get_exists_decision(task_id).await.map_or(true, |value| {
+            crate::file_exists::ExistsDecision::from_db(&value).has_unowned_path()
+        })
+    {
+        capabilities.storage = false;
+        capabilities.rename = false;
+    }
     let mut headers = context.2;
     for (name, value) in &mut headers {
         if secret_header(name) {
@@ -501,7 +512,9 @@ impl Db {
             file_name = CASE WHEN $11 THEN $1 ELSE file_name END,
             save_dir = CASE WHEN $12 THEN $2 ELSE save_dir END,
             proxy_url = $3, segments = $4, edit_properties = $5,
-            cookies = $6, referrer = $7, extra_headers = $8, exists_decision = '', bt_download_limit_bps = $9
+            cookies = $6, referrer = $7, extra_headers = $8,
+            exists_decision = CASE WHEN $11 OR $12 THEN '' ELSE exists_decision END,
+            bt_download_limit_bps = $9
             WHERE id = $10")
             .bind(&edit.updated.file_name).bind(&edit.updated.save_dir).bind(&edit.updated.proxy_url)
             .bind(edit.updated.segments).bind(props).bind(&edit.cookies).bind(&edit.referrer).bind(headers)

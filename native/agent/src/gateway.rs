@@ -1758,19 +1758,25 @@ impl GatewayService {
             .and_then(to_value)
     }
 
+    async fn persisted_artifact_task(
+        &self,
+        task_id: String,
+    ) -> Result<fluxdown_protocol::TaskDto, RpcErrorData> {
+        self.daemon
+            .call(
+                fluxdown_protocol::method::DAEMON_TASK_GET,
+                Some(serde_json::json!({ "taskId": task_id, "persisted": true })),
+            )
+            .await
+    }
+
     async fn platform_task(
         &self,
         params: serde_json::Value,
         reveal: bool,
     ) -> Result<serde_json::Value, RpcErrorData> {
         let task_id = required_string(&params, "taskId")?;
-        let task: fluxdown_protocol::TaskDto = self
-            .daemon
-            .call(
-                fluxdown_protocol::method::DAEMON_TASK_GET,
-                Some(serde_json::json!({ "taskId": task_id })),
-            )
-            .await?;
+        let task = self.persisted_artifact_task(task_id).await?;
         platform_blocking(move || {
             if reveal {
                 crate::platform::reveal_task(&task)
@@ -1803,14 +1809,7 @@ impl GatewayService {
         task_ids.dedup();
         let mut tasks = Vec::with_capacity(task_ids.len());
         for task_id in task_ids {
-            let task: fluxdown_protocol::TaskDto = self
-                .daemon
-                .call(
-                    fluxdown_protocol::method::DAEMON_TASK_GET,
-                    Some(serde_json::json!({ "taskId": task_id })),
-                )
-                .await?;
-            tasks.push(task);
+            tasks.push(self.persisted_artifact_task(task_id).await?);
         }
         platform_blocking(move || crate::platform::copy_task_files(&tasks))
             .await

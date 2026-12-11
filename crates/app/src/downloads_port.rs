@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use base64::Engine as _;
-use fluxdown_protocol::method;
+use fluxdown_protocol::{daemon::TaskRestartFileOutcome, method};
 use fluxdown_ui_downloads::{DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture};
 use serde_json::{Value, json};
 
@@ -259,6 +259,15 @@ impl AgentDownloadsPort {
         let client = self.client.clone();
         Box::pin(async move {
             let (method, params) = match command {
+                DownloadsCommand::ReadPersistedTask { task_id } => {
+                    let task = client
+                        .call(
+                            method::DAEMON_TASK_GET,
+                            Some(json!({ "taskId": task_id, "persisted": true })),
+                        )
+                        .await?;
+                    return Ok(DownloadsResult::PersistedTask(Box::new(task)));
+                }
                 DownloadsCommand::TaskEditInfo { task_id } => {
                     let snapshot: fluxdown_protocol::TaskEditSnapshot = client
                         .call(
@@ -511,14 +520,14 @@ impl AgentDownloadsPort {
                     (method::DAEMON_QUEUE_BOOST, json!({ "id": task_id }))
                 }
                 DownloadsCommand::Redownload(request, task_id) => {
-                    let recreate: bool = client
+                    let outcome: TaskRestartFileOutcome = client
                         .call(
                             method::DAEMON_TASK_RESTART_FILE,
                             Some(json!({ "taskId": task_id, "recreateIfPresent": true })),
                         )
                         .await?;
-                    if !recreate {
-                        return Ok(DownloadsResult::Unit);
+                    if outcome == TaskRestartFileOutcome::RestartedInPlace {
+                        return Ok(DownloadsResult::RestartedInPlace);
                     }
                     (
                         method::DAEMON_TASK_CREATE,
@@ -526,6 +535,7 @@ impl AgentDownloadsPort {
                             request: *request,
                             torrent_blob_id: None,
                             unattended: false,
+                            fresh_download: true,
                             hint_file_size: None,
                             name_hint: None,
                             category_route: None,

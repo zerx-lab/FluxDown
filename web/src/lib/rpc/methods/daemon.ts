@@ -177,6 +177,9 @@ const task = {
     call<DaemonCreateTasksResult>(METHOD.DAEMON_TASK_CREATE_MANY, params),
   pause: (params: TaskIdParams) => call<OkResult>(METHOD.DAEMON_TASK_PAUSE, params),
   resume: (params: TaskIdParams) => call<OkResult>(METHOD.DAEMON_TASK_RESUME, params),
+  /** `true` authorizes recreation; legacy hosts return `{ ok: true }` after restarting in place. */
+  restartFile: (params: TaskIdParams & { recreateIfPresent: true }) =>
+    call<boolean | OkResult>(METHOD.DAEMON_TASK_RESTART_FILE, params),
   rename: (params: TaskRenameParams) => call<OkResult>(METHOD.DAEMON_TASK_RENAME, params),
   changeUrl: (params: TaskChangeUrlParams) =>
     call<OkResult>(METHOD.DAEMON_TASK_CHANGE_URL, params),

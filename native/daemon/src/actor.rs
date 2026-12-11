@@ -79,6 +79,7 @@ pub enum ActorOperation {
         /// 参照文件名（浏览器捕获的原始名），见 `DaemonCreateTaskParams::name_hint`。
         name_hint: String,
         unattended: bool,
+        fresh_download: bool,
         /// 分类目录路由，见 `DaemonCreateTaskParams::category_route`。
         category_route: Option<fluxdown_protocol::CategoryRouteDto>,
     },
@@ -1432,6 +1433,7 @@ async fn execute_operation(
             hint_file_size,
             name_hint,
             unattended,
+            fresh_download,
             category_route,
         } => {
             let request = *request;
@@ -1481,6 +1483,7 @@ async fn execute_operation(
                     http_password: request.http_password,
                     save_site_auth: request.save_site_auth,
                     unattended_selection: unattended,
+                    fresh_download,
                     category_route: category_route
                         .map(fluxdown_engine_protocol::category_route_to_engine),
                     ..Default::default()
@@ -4455,6 +4458,7 @@ mod tests {
             hint_file_size: 0,
             name_hint: String::new(),
             unattended: false,
+            fresh_download: false,
             category_route: None,
         };
         let reason = |result: Result<super::ActorResult, ActorError>| match result {

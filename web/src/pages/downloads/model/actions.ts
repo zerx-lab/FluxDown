@@ -234,21 +234,26 @@ export async function confirmIgnorePluginRetry(taskId: string): Promise<boolean>
   return ok ? guarded(() => rpc.daemon.plugin.ignoreRetry({ taskId })) : false
 }
 
-/** 可重新下载：本地已完成 / 失败且非 `torrent-file://` 哨兵。 */
+/** Only replayable completed or failed tasks on the connected host can be redownloaded. */
 export function canRedownload(view: DownloadTaskView): boolean {
   return (
     view.source === 'local' &&
     (view.state === 'completed' || view.state === 'failed') &&
+    !isBrowserOnlyUrl(view.url) &&
+    !isBrowserOnlyUrl(view.originUrl) &&
     !view.url.startsWith('torrent-file://')
   )
 }
 
-/** 删除（含文件）后按原参数重建。 */
+/** Let the host restart in place or authorize recreating the task. */
 export function redownloadViews(views: readonly DownloadTaskView[]): Promise<boolean> {
   return guardedAll(
     views.filter(canRedownload).map((view) => async () => {
       const dto = view.dto
       if (!dto) return
+      const receipt = await rpc.daemon.task.restartFile({ taskId: dto.taskId, recreateIfPresent: true })
+      if (receipt === false || (typeof receipt === 'object' && receipt?.ok === true)) return
+      if (receipt !== true) throw new Error('Restart was not acknowledged')
       const request: CreateTaskRequest = {
         url: dto.originUrl === '' ? dto.url : dto.originUrl,
         fileName: dto.fileName,
@@ -263,8 +268,7 @@ export function redownloadViews(views: readonly DownloadTaskView[]): Promise<boo
         ignoreTlsErrors: dto.ignoreTlsErrors,
         startPaused: false,
       }
-      await rpc.daemon.task.delete({ taskId: dto.taskId, deleteFiles: true })
-      await rpc.daemon.task.create({ request })
+      await rpc.daemon.task.create({ request, freshDownload: true })
     }),
   )
 }

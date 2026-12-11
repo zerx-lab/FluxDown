@@ -1993,6 +1993,7 @@ struct PreludeCtx {
     support: crate::file_exists::AskSupport,
     html_only: bool,
     restart_missing: bool,
+    fresh_download: bool,
 }
 
 /// 协议对「文件已存在」询问/跳过的支持程度。
@@ -2357,7 +2358,7 @@ async fn finalize_start_file_name(
             }
         };
         use crate::file_exists::{AskSupport, ExistsDecision};
-        let requires_checksum = !ctx.restart_missing && !params.checksum.is_empty();
+        let requires_checksum = !ctx.fresh_download && !params.checksum.is_empty();
         let mut decision = if existing.is_some() || requires_checksum {
             match params.db.get_exists_decision(&params.task_id).await {
                 Ok(value) => ExistsDecision::from_db(&value),
@@ -2467,7 +2468,7 @@ async fn finalize_start_file_name(
                 unattended: params.unattended,
                 can_prompt: params.selector.can_prompt(),
             };
-            if ctx.restart_missing {
+            if ctx.fresh_download {
                 // Explicit redownload cannot adopt an unrelated file as its result.
                 // An explicit Overwrite still follows the normal new-download policy.
                 if facts.decision == crate::file_exists::ExistsDecision::Skip {
@@ -3323,6 +3324,8 @@ pub struct NewTaskSpec {
     /// 参照文件名（浏览器捕获时浏览器定下的原始名；空 = 无）。`file_name` 是缺类型
     /// 扩展名的显式名时借它的扩展名补全，见 [`naming::complete_extension_offline`]。
     pub name_hint: String,
+    /// Explicit re-download bypasses URL deduplication and file adoption.
+    pub fresh_download: bool,
     /// 分段数（<=0 = 自动）。
     pub segments: i32,
     /// 浏览器 cookies（空 = 无）。
@@ -3482,6 +3485,7 @@ struct PreparedTask {
     origin_url: String,
     save_dir: String,
     file_name: String,
+    fresh_download: bool,
     /// hint 稍后下载任务的 URL 推断占位名及其「推断」标记；随创建行一并落库。
     provisional_name: Option<(String, bool)>,
     segments: i32,
@@ -3583,6 +3587,7 @@ impl PreparedTask {
             torrent_file_bytes: &self.torrent_file_bytes,
             bt_sequential: self.bt_sequential,
             bt_first_last_pieces_first: self.bt_first_last_pieces_first,
+            fresh_download: self.fresh_download,
             ..Default::default()
         }
     }
@@ -11418,6 +11423,7 @@ impl DownloadManager {
         let properties = crate::task_edit::TaskProperties {
             user_agent: source.properties.user_agent,
             auth_ref: source.properties.auth_ref,
+            fresh_download: source.properties.fresh_download,
             credential_ref: profile
                 .as_ref()
                 .map(|profile| profile.auth_ref.clone())
@@ -11552,9 +11558,9 @@ impl DownloadManager {
         &self,
         specs: &[NewTaskSpec],
     ) -> Result<CreateBatchContext, DbError> {
-        let comparable = specs
-            .iter()
-            .any(|spec| spec.torrent_file_bytes.is_empty() && !spec.url.is_empty());
+        let comparable = specs.iter().any(|spec| {
+            !spec.fresh_download && spec.torrent_file_bytes.is_empty() && !spec.url.is_empty()
+        });
         let dedup = if comparable
             && self.db.get_config("dedup_same_url").await?.as_deref() == Some("true")
         {
@@ -11588,6 +11594,7 @@ impl DownloadManager {
             save_dir,
             file_name,
             name_hint,
+            fresh_download,
             segments,
             cookies,
             referrer,
@@ -11650,7 +11657,8 @@ impl DownloadManager {
             return PrepareOutcome::Rejected(CreateRejection::UnsupportedProtocol);
         }
         // URL 去重（config `dedup_same_url`，默认关闭）：种子上传没有真实 URL 可比较。
-        if torrent_file_bytes.is_empty()
+        if !fresh_download
+            && torrent_file_bytes.is_empty()
             && !url.is_empty()
             && let Some(active) = &context.dedup
             && let Some(existing_id) = active.get(&normalize_url_for_dedup(&url))
@@ -11873,6 +11881,7 @@ impl DownloadManager {
             bt_first_last_pieces_first: is_bt && self.bt_config.first_last_pieces_first,
             category_route,
             request_method,
+            fresh_download,
         }))
     }
 
@@ -13572,6 +13581,7 @@ impl DownloadManager {
                         support,
                         html_only: false,
                         restart_missing: false,
+                        fresh_download: task_properties.fresh_download,
                     }),
                     reserved_set,
                     checksum_prelude,
@@ -14155,12 +14165,19 @@ impl DownloadManager {
         {
             return Err(unavailable());
         }
+        if is_browser_only_scheme(&task.url) || is_browser_only_scheme(&task.origin_url) {
+            return Err(downloader::DownloadError::BrowserRequestRequired);
+        }
         let pending = task.file_clear_state == FileClearState::Pending;
         if task.file_clear_state == FileClearState::RestartPending {
             self.resume_task(task_id).await;
             return Ok(true);
         }
         if !pending && (task.status != 3 || !task.file_missing || is_bt_url(&task.url)) {
+            // A replacement create cannot replay the captured request body.
+            if !task.request_method.is_empty() {
+                return Err(downloader::DownloadError::BrowserRequestRequired);
+            }
             return Ok(false);
         }
         if pending {
@@ -15538,6 +15555,7 @@ impl DownloadManager {
                         support,
                         html_only,
                         restart_missing,
+                        fresh_download: restart_missing || task.properties.fresh_download,
                     }),
                     reserved_set,
                     checksum_prelude,
@@ -29407,6 +29425,162 @@ mod tests {
         assert_eq!(cleared.status, 3);
         assert_eq!(cleared.file_clear_state, FileClearState::Cleared);
         assert_eq!(cleared.file_name, "renamed.bin");
+    }
+
+    #[tokio::test]
+    async fn browser_only_redownload_never_authorizes_recreation() {
+        let dir = FiletrackTestDir::new("browser_only_redownload");
+        let output = dir.0.join("done.bin");
+        std::fs::write(&output, b"original").unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.insert_task(
+            "done",
+            "blob:https://example.com/artifact",
+            "done.bin",
+            dir.0.to_str().unwrap(),
+            1,
+            8,
+            "",
+            MAIN_QUEUE_ID,
+            "",
+            3,
+        )
+        .await
+        .unwrap();
+        let mut manager = sched_manager(&db, 1);
+        assert!(matches!(
+            manager.try_restart_missing_task_file("done").await,
+            Err(downloader::DownloadError::BrowserRequestRequired)
+        ));
+        assert_eq!(db.load_task_by_id("done").await.unwrap().unwrap().status, 3);
+        assert_eq!(std::fs::read(output).unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    async fn moving_completed_missing_source_never_relinks_to_destination() {
+        let dir = unique_filetrack_test_dir("move_missing_completed_source");
+        let destination = dir.join("destination");
+        std::fs::create_dir_all(&destination).unwrap();
+        let unrelated = destination.join("done.bin");
+        std::fs::write(&unrelated, b"unrelated").unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let mut manager = sched_manager(&db, 1);
+        let save_dir = dir.to_string_lossy();
+        insert_task_at_status(&db, "done", &save_dir, "done.bin", 3).await;
+        let patch = crate::task_edit::storage_move(&db, "done", &destination.to_string_lossy())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            manager.begin_task_edit(patch).await,
+            Err(error) if error == "missing-source-file"
+        ));
+        let task = db.load_task_by_id("done").await.unwrap().unwrap();
+        assert_eq!(task.save_dir, save_dir);
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"unrelated");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn moving_completed_task_leaves_unowned_partials_at_the_source() {
+        let dir = FiletrackTestDir::new("move_completed_with_foreign_partial");
+        let save_dir = dir.0.to_str().unwrap();
+        let destination = dir.0.join("destination");
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let mut manager = sched_manager(&db, 1);
+        let id = "done";
+        let name = "movie.mp4";
+        insert_task_at_status(&db, id, save_dir, name, 1).await;
+        let primary = dir.0.join(name);
+        let stale_partial_name = format!("{name}{}", downloader::TEMP_EXT);
+        db.record_http_partial(id, &stale_partial_name)
+            .await
+            .unwrap();
+        db.update_task_progress(id, 8).await.unwrap();
+        db.update_task_status(id, 3, "").await.unwrap();
+        db.save_audio_url(id, "https://example.com/audio.m4a")
+            .await
+            .unwrap();
+        let sibling = dir.0.join(&stale_partial_name);
+        let foreign_audio_name = format!("movie.audio.m4a{}", downloader::TEMP_EXT);
+        let foreign_audio = dir.0.join(&foreign_audio_name);
+        let audio_name = "movie-audio.m4a";
+        db.record_audio_output(id, audio_name).await.unwrap();
+        std::fs::write(&primary, b"finished").unwrap();
+        std::fs::write(&sibling, b"unrelated video partial").unwrap();
+        std::fs::write(&foreign_audio, b"unrelated audio partial").unwrap();
+        std::fs::write(dir.0.join(audio_name), b"owned audio").unwrap();
+
+        let patch = crate::task_edit::storage_move(&db, id, destination.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let TaskEditStep::Started(relocate) = manager.begin_task_edit(patch).await.unwrap() else {
+            panic!("moving a completed task must relocate its registered files");
+        };
+        manager.finish_task_edit(relocate.await).await.unwrap();
+
+        assert_eq!(std::fs::read(destination.join(name)).unwrap(), b"finished");
+        assert_eq!(
+            std::fs::read(destination.join(audio_name)).unwrap(),
+            b"owned audio"
+        );
+        assert!(!primary.exists());
+        assert!(!dir.0.join(audio_name).exists());
+        assert_eq!(std::fs::read(sibling).unwrap(), b"unrelated video partial");
+        assert_eq!(
+            std::fs::read(foreign_audio).unwrap(),
+            b"unrelated audio partial"
+        );
+        assert!(!destination.join(stale_partial_name).exists());
+        assert!(!destination.join(foreign_audio_name).exists());
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn moving_completed_bt_task_requires_its_primary_artifact() {
+        let temp = FiletrackTestDir::new("move_missing_completed_bt");
+        let source = temp.0.join("source");
+        let destination = temp.0.join("destination");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        let unrelated = destination.join("payload");
+        std::fs::write(&unrelated, b"unrelated destination file").unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let id = "vanished-bt-artifact";
+        let save_dir = source.to_string_lossy();
+        db.insert_task(
+            id,
+            "torrent-file://local",
+            "payload",
+            &save_dir,
+            1,
+            0,
+            "",
+            MAIN_QUEUE_ID,
+            "",
+            3,
+        )
+        .await
+        .unwrap();
+        let snapshot = crate::task_edit::snapshot(&db, id).await.unwrap();
+        let patch = crate::task_edit::EditTask {
+            task_id: id.to_owned(),
+            expected_revision: snapshot.revision,
+            save_dir: Some(destination.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let mut manager = sched_manager(&db, 1);
+        assert!(matches!(
+            manager.begin_task_edit(patch).await,
+            Err(error) if error == "missing-source-file"
+        ));
+        let task = db.load_task_by_id(id).await.unwrap().unwrap();
+        assert_eq!(task.save_dir, save_dir);
+        assert_eq!(
+            std::fs::read(unrelated).unwrap(),
+            b"unrelated destination file"
+        );
     }
 
     #[tokio::test]

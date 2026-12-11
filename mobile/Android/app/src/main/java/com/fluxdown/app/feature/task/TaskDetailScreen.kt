@@ -54,7 +54,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -105,11 +104,11 @@ import com.fluxdown.fluxui.material.fluxFlowIn
 import com.fluxdown.fluxui.material.rememberFlowInGate
 import com.fluxdown.fluxui.overlay.FluxBanner
 import com.fluxdown.fluxui.overlay.FluxBannerKind
-import com.fluxdown.fluxui.overlay.FluxOverlayState
-import com.fluxdown.fluxui.overlay.LocalFluxOverlays
 import com.fluxdown.fluxui.theme.FluxScaleGroup
 import com.fluxdown.fluxui.theme.FluxText
 import com.fluxdown.fluxui.theme.FluxTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.floor
 
@@ -304,9 +303,7 @@ private fun DetailHero(modelOf: () -> DetailModel?, gate: FlowInGate) {
     val task = model.task
     val c = FluxTheme.colors
     val type = FluxTheme.type
-    val context = LocalContext.current
     val actions = LocalTaskActions.current
-    val overlays = LocalFluxOverlays.current
     val hostRef by LocalAppContainer.current.host.collectAsStateWithLifecycle()
     val remoteHost = hostRef is HostRef.Remote
     val category = model.category
@@ -359,7 +356,7 @@ private fun DetailHero(modelOf: () -> DetailModel?, gate: FlowInGate) {
         }
 
         Spacer(Modifier.height(18.dp))
-        ActionRow(model, remoteHost, context, actions, overlays)
+        ActionRow(model, remoteHost, actions)
 
         when (model.visual) {
             TaskVisualState.Failed -> {
@@ -522,18 +519,22 @@ private fun heroChips(model: DetailModel): List<Pair<String, String>> {
 }
 
 internal fun detailCanOpenFile(file: LocalFileAvailability): Boolean =
-    file == LocalFileAvailability.RegularFile
+    file.canOpen
 
 @Composable
 private fun ActionRow(
     model: DetailModel,
     remoteHost: Boolean,
-    context: android.content.Context,
     actions: TaskActions,
-    overlays: FluxOverlayState,
 ) {
     val task = model.task
     val file by rememberLocalFileAvailability(task, !remoteHost)
+    var canShowFolder by remember(remoteHost, task.saveDir) { mutableStateOf(false) }
+    if (!remoteHost) {
+        LaunchedEffect(task.saveDir) {
+            canShowFolder = withContext(Dispatchers.IO) { actions.canOpenFolder(task.saveDir) }
+        }
+    }
     val completed = model.visual == TaskVisualState.Completed || model.visual == TaskVisualState.Seeding
     val primaryLabel: String
     val primaryIcon: ImageVector
@@ -543,7 +544,7 @@ private fun ActionRow(
             primaryIcon = FluxIcons.RotateCw
         }
         TaskVisualState.Completed, TaskVisualState.Seeding -> {
-            primaryLabel = str(R.string.openFile)
+            primaryLabel = str(if (file == LocalFileAvailability.Directory) R.string.openFolder else R.string.openFile)
             primaryIcon = FluxIcons.ExternalLink
         }
         TaskVisualState.Paused -> {
@@ -570,7 +571,6 @@ private fun ActionRow(
         if (!completed) actions.primary(task, tryOpenFile = false)
         else if (detailCanOpenFile(file)) actions.open(task)
     }
-    val onFolder: () -> Unit = { if (!context.openFolder(task.saveDir)) actions.shareLink(task) }
     val onMore: () -> Unit = {
         actions.showTaskMenu(moreBounds, task, model.boosted, file)
     }
@@ -585,7 +585,9 @@ private fun ActionRow(
         if (primaryEnabled || file == LocalFileAvailability.Pending) {
             FluxActionTile(primaryLabel, primaryIcon, onPrimary, tile, prominent = true, enabled = primaryEnabled)
         }
-        if (!remoteHost) FluxActionTile(folderLabel, FluxIcons.FolderOpen, onFolder, tile)
+        if (canShowFolder) {
+            FluxActionTile(folderLabel, FluxIcons.FolderOpen, { actions.openContainingFolder(task) }, tile)
+        }
         FluxActionTile(shareShort, FluxIcons.Share2, { actions.shareLink(task) }, tile, contentDescription = shareLabel)
         FluxActionTile(
             moreShort,

@@ -1020,6 +1020,7 @@ pub struct NewTaskRow<'a> {
     pub bt_sequential: bool,
     pub bt_first_last_pieces_first: bool,
     pub(crate) html_only: bool,
+    pub(crate) fresh_download: bool,
     pub(crate) edit_properties: Option<&'a str>,
     pub(crate) inline_credentials: Option<&'a crate::auth::AuthProfile>,
 }
@@ -2084,6 +2085,20 @@ impl Db {
                     first
                 }
             };
+            let fresh_properties;
+            let properties = if row.fresh_download {
+                let mut properties: crate::task_edit::TaskProperties =
+                    serde_json::from_str(row.edit_properties.unwrap_or("{}")).map_err(|error| {
+                        DbError::InvalidConfig(format!("decode task properties: {error}"))
+                    })?;
+                properties.fresh_download = true;
+                fresh_properties = serde_json::to_string(&properties).map_err(|error| {
+                    DbError::InvalidConfig(format!("encode task properties: {error}"))
+                })?;
+                fresh_properties.as_str()
+            } else {
+                row.edit_properties.unwrap_or("{}")
+            };
             sqlx::query(
                 "INSERT INTO tasks (id, url, file_name, name_inferred, save_dir, segments, status, error_message, \
                  created_at, proxy_url, queue_id, checksum, ignore_tls_errors, queue_order, cookies, referrer, \
@@ -2123,7 +2138,7 @@ impl Db {
             .bind(i32::from(row.bt_sequential))
             .bind(i32::from(row.bt_first_last_pieces_first))
             .bind(i32::from(row.html_only))
-            .bind(row.edit_properties.unwrap_or("{}"))
+            .bind(properties)
             .execute(&mut *tx)
             .await?;
             if let Some(profile) = row.inline_credentials {
@@ -2580,6 +2595,23 @@ impl Db {
         if updated == 0 {
             tx.rollback().await?;
             return Ok(false);
+        }
+        let raw: String = sqlx::query_scalar("SELECT edit_properties FROM tasks WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let mut properties: crate::task_edit::TaskProperties = serde_json::from_str(&raw)
+            .map_err(|error| DbError::InvalidConfig(format!("decode task properties: {error}")))?;
+        if !properties.fresh_download {
+            properties.fresh_download = true;
+            let properties = serde_json::to_string(&properties).map_err(|error| {
+                DbError::InvalidConfig(format!("encode task properties: {error}"))
+            })?;
+            sqlx::query("UPDATE tasks SET edit_properties = $1 WHERE id = $2")
+                .bind(properties)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
         }
         sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
             .bind(id)
@@ -5889,7 +5921,7 @@ impl Db {
         let mut tx = self.begin_write().await?;
         let row = sqlx::query(
             "SELECT url, proxy_url, queue_id, ignore_tls_errors, segments, resolver_plugin_id, \
-             cookies, referrer, extra_headers, queue_order FROM tasks WHERE id = $1",
+             cookies, referrer, extra_headers, queue_order, edit_properties FROM tasks WHERE id = $1",
         )
         .bind(&spec.mother_task_id)
         .fetch_one(&mut *tx)
@@ -5904,6 +5936,21 @@ impl Db {
         let referrer: String = row.try_get("referrer").unwrap_or_default();
         let extra_headers: String = row.try_get("extra_headers").unwrap_or_default();
         let base_order: i32 = row.try_get("queue_order").unwrap_or(0);
+        let properties: crate::task_edit::TaskProperties =
+            serde_json::from_str(row.try_get::<&str, _>("edit_properties")?)
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+        // Children inherit the fresh-download intent, not the parent's task overrides.
+        let fresh_properties;
+        let edit_properties = if properties.fresh_download {
+            fresh_properties = serde_json::to_string(&crate::task_edit::TaskProperties {
+                fresh_download: true,
+                ..Default::default()
+            })
+            .map_err(|error| DbError::InvalidConfig(format!("encode task properties: {error}")))?;
+            fresh_properties.as_str()
+        } else {
+            "{}"
+        };
 
         let now = chrono_now();
         sqlx::query(
@@ -5938,8 +5985,8 @@ impl Db {
             sqlx::query(
                 "INSERT INTO tasks (id, url, file_name, save_dir, status, segments, total_bytes, \
                  created_at, proxy_url, queue_id, checksum, ignore_tls_errors, queue_order, \
-                 group_id, resolver_item, resolver_plugin_id, cookies, referrer, extra_headers) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '', $11, $12, $13, $14, $15, $16, $17, $18)",
+                 group_id, resolver_item, resolver_plugin_id, cookies, referrer, extra_headers, edit_properties) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '', $11, $12, $13, $14, $15, $16, $17, $18, $19)",
             )
             .bind(&sib.id)
             .bind(&url)
@@ -5959,6 +6006,7 @@ impl Db {
             .bind(&cookies)
             .bind(&referrer)
             .bind(&extra_headers)
+            .bind(edit_properties)
             .execute(&mut *tx)
             .await?;
         }
@@ -7923,6 +7971,11 @@ mod tests {
         db.set_task_resolver("mother", "test@plugin")
             .await
             .expect("set resolver");
+        sqlx::query("UPDATE tasks SET edit_properties = $1 WHERE id = 'mother'")
+            .bind(r#"{"freshDownload":true,"category":"private-parent-setting"}"#)
+            .execute(db.pool())
+            .await
+            .expect("set mother's download intent");
 
         let spec = FissionSpec {
             group_id: "g1".to_string(),
@@ -7979,6 +8032,8 @@ mod tests {
         assert_eq!(sibling.url, "https://pan.example.com/s/x");
         assert!(sibling.ignore_tls_errors);
         assert_eq!(sibling.segments, 2);
+        assert!(sibling.properties.fresh_download);
+        assert!(sibling.properties.category.is_empty());
         assert_eq!(
             db.get_task_resolver_item("sib1").await.expect("sib item"),
             "f2"

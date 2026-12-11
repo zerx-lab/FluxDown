@@ -2266,7 +2266,7 @@ impl DownloadView {
         self.execute_commands(commands, cx);
     }
 
-    /// 选中集合中可重新下载的本地任务（完成 / 失败且非 `torrent-file://` 哨兵）。
+    /// Selected local completed/failed tasks with a replayable URL.
     pub(crate) fn redownload_commands(&self, cx: &Context<Self>) -> Vec<DownloadsCommand> {
         let selected = self.table_state.read(cx).delegate().selected_keys();
         selected
@@ -2277,6 +2277,7 @@ impl DownloadView {
                 let row = self.controller.store().get(key)?;
                 if !matches!(row.state, TaskState::Completed | TaskState::Failed)
                     || row.url.starts_with("torrent-file://")
+                    || crate::components::task_table::is_browser_only_url(&row.url)
                 {
                     return None;
                 }
@@ -2286,6 +2287,9 @@ impl DownloadView {
                     });
                 }
                 let dto = self.controller.task_dto(task_id)?;
+                if crate::components::task_table::is_browser_only_url(&dto.origin_url) {
+                    return None;
+                }
                 let request = fluxdown_protocol::CreateTaskRequest {
                     url: if dto.origin_url.is_empty() {
                         dto.url.clone()

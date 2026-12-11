@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { canCopyTaskFiles, canOpenTaskFile, canRevealTaskFile, isDownloadable } from './actions'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { canCopyTaskFiles, canOpenTaskFile, canRedownload, canRevealTaskFile, isDownloadable, redownloadViews } from './actions'
 import type { DownloadTaskView } from './task'
-import { CAPABILITY_AGENT_COPY_TASK_FILES, CAPABILITY_AGENT_OPEN_TASK_FILES, rpcStore } from '../../../lib/rpc'
+import { CAPABILITY_AGENT_COPY_TASK_FILES, CAPABILITY_AGENT_OPEN_TASK_FILES, rpc, rpcStore } from '../../../lib/rpc'
 import type { ServiceHello } from '../../../lib/rpc'
 
 function mockHello(capabilities: string[]): ServiceHello {
@@ -107,4 +107,30 @@ describe('actions task file permissions', () => {
       expect(canCopyTaskFiles([view({}), view({ taskId: 't2', source: 'remote' })])).toBe(false)
     })
   })
+})
+
+test('re-download never replaces a task on a legacy in-place receipt', async () => {
+  const restart = spyOn(rpc.daemon.task, 'restartFile').mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce(true)
+  const create = spyOn(rpc.daemon.task, 'create').mockResolvedValue({ taskId: 'replacement' })
+  try {
+    const url = 'https://example.test/report.pdf'
+    const dto = { taskId: 't1', url, originUrl: '', fileName: 'report.pdf', saveDir: '/reports' } as NonNullable<DownloadTaskView['dto']>
+    const tasks = [view({ url, dto })]
+    expect(await redownloadViews(tasks)).toBe(true)
+    expect(create).not.toHaveBeenCalled()
+    expect(await redownloadViews(tasks)).toBe(true)
+    expect(restart).toHaveBeenLastCalledWith({ taskId: 't1', recreateIfPresent: true })
+    expect(create).toHaveBeenCalledWith({
+      request: expect.objectContaining({ url, fileName: 'report.pdf', saveDir: '/reports' }),
+      freshDownload: true,
+    })
+  } finally {
+    restart.mockRestore()
+    create.mockRestore()
+  }
+})
+
+test('browser-only artifacts cannot be redownloaded from the host', () => {
+  expect(canRedownload(view({ url: 'blob:https://example.test/id' }))).toBe(false)
+  expect(canRedownload(view({ url: 'https://example.test/report.pdf', originUrl: 'data:text/plain,hi' }))).toBe(false)
 })

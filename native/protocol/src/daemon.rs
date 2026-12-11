@@ -300,6 +300,9 @@ pub struct DaemonCreateTaskParams {
     pub torrent_blob_id: Option<String>,
     #[serde(default)]
     pub unattended: bool,
+    /// Explicit re-download: do not deduplicate or adopt an existing artifact.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fresh_download: bool,
     /// 调用方已知的文件大小（字节，`>0` 才生效；缺省 / 非正数 = 未知）。
     /// 浏览器扩展对一次性 URL 已拿到 Content-Length 时透传，引擎据此创建任务。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -314,6 +317,53 @@ pub struct DaemonCreateTaskParams {
     /// 的基准目录（空 = daemon 默认）。缺省 = 保存目录即最终目录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category_route: Option<crate::agent::CategoryRouteDto>,
+}
+
+/// Outcome of `daemon.task.restartFile` with `recreateIfPresent` enabled.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(try_from = "RestartFileReply")]
+pub enum TaskRestartFileOutcome {
+    RestartedInPlace,
+    Recreate,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RestartFileReply {
+    Recreate(bool),
+    Legacy { ok: bool },
+}
+
+impl TryFrom<RestartFileReply> for TaskRestartFileOutcome {
+    type Error = &'static str;
+
+    fn try_from(reply: RestartFileReply) -> Result<Self, Self::Error> {
+        match reply {
+            RestartFileReply::Recreate(true) => Ok(Self::Recreate),
+            RestartFileReply::Recreate(false) | RestartFileReply::Legacy { ok: true } => {
+                Ok(Self::RestartedInPlace)
+            }
+            RestartFileReply::Legacy { ok: false } => Err("restart not acknowledged"),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn restart_file_receipts_only_allow_recreation_on_true() {
+    use TaskRestartFileOutcome::{Recreate, RestartedInPlace};
+
+    for (wire, outcome) in [
+        ("true", Recreate),
+        ("false", RestartedInPlace),
+        (r#"{"ok":true}"#, RestartedInPlace),
+    ] {
+        assert_eq!(
+            serde_json::from_str::<TaskRestartFileOutcome>(wire).unwrap(),
+            outcome
+        );
+    }
+    assert!(serde_json::from_str::<TaskRestartFileOutcome>(r#"{"ok":false}"#).is_err());
 }
 
 /// `daemon.task.seedLocal` 参数：把 daemon 主机磁盘上已有的文件 / 文件夹登记为已完成并开始做种。

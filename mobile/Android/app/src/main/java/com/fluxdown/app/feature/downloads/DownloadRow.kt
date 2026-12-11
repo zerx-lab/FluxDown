@@ -194,8 +194,8 @@ internal fun DownloadRow(
     }
 
     val customActions = if (a11y) {
-        remember(item, text, actions, conflict, opensFile) {
-            val menu = actions.menuItems(item.task, item.boosted, opensFile) { nav.enterSelection(id) }
+        remember(item, text, actions, conflict, file) {
+            val menu = actions.menuItems(item.task, item.boosted, file) { nav.enterSelection(id) }
                 .filterIsInstance<FluxMenuItem.Action>()
                 .map { a -> CustomAccessibilityAction(a.label) { a.onClick(); true } }
             if (conflict) menu + CustomAccessibilityAction(text.conflictTooltip) { nav.reopenFileConflicts(); true } else menu

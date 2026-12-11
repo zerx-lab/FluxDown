@@ -1,5 +1,6 @@
 package com.fluxdown.app.feature.task
 
+import com.fluxdown.app.actions.LocalFileAvailability
 import com.fluxdown.app.actions.initialLocalFileAvailability
 import com.fluxdown.app.actions.openableLocalFile
 import com.fluxdown.app.actions.probeLocalFileAvailability
@@ -27,6 +28,18 @@ class TaskDetailOpenFileTest {
 
         assertFalse(detailCanOpenFile(task.initialLocalFileAvailability(localHost = true)))
         assertFalse(detailCanOpenFile(task.probeLocalFileAvailability(localHost = true)))
+    }
+
+    @Test fun completedTorrentFolderUsesTheFolderViewerOnlyWhenLocalAndAccessible() {
+        val folder = files.newFolder("multi-file.iso")
+        val task = completed(folder)
+        val available = task.probeLocalFileAvailability(localHost = true) { it == folder.path }
+        assertEquals(LocalFileAvailability.Directory, available)
+        assertTrue(detailCanOpenFile(available))
+        assertFalse(available.canTryOpen)
+        assertFalse(detailCanOpenFile(task.probeLocalFileAvailability(localHost = false) { true }))
+        val http = task.copy(url = "https://example.com/multi-file.iso")
+        assertFalse(detailCanOpenFile(http.probeLocalFileAvailability(localHost = true) { true }))
     }
 
     @Test fun regularFileOffersOpenFileOnlyAfterProbe() {

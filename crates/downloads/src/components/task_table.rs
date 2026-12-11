@@ -38,7 +38,7 @@ use crate::{
     components::{
         conflict_badge::conflict_badge, file_icon::task_file_icon, task_drag::DraggedTasks,
     },
-    controller::DownloadsCommand,
+    controller::{DownloadsCommand, DownloadsResult},
     deletion::{MIN_BATCH_DELETE, split_local_deletes},
     model::{
         CategoryIndex, DownloadFilter, DownloadTaskView, RowChange, RowId, RowKey,
@@ -699,6 +699,7 @@ pub(crate) fn context_menu_items(selection: &[TaskMenuFacts]) -> Vec<MenuEntry> 
         task.is_local
             && matches!(task.state, TaskState::Completed | TaskState::Failed)
             && !task.is_torrent_sentinel
+            && !task.is_browser_only
     }) {
         items.push(MenuEntry::Redownload);
     }
@@ -5512,6 +5513,9 @@ impl DownloadView {
                         (&interactive_start, &on_user_started)
                     {
                         cx.update(|cx| match &result {
+                            Ok(DownloadsResult::RestartedInPlace) => {
+                                hook(UserStartIntent::RestartSucceeded(task_id.clone()), cx);
+                            }
                             Ok(result) if *creates_new => {
                                 let created = result.created_task_ids();
                                 if let [created_id] = created.as_slice() {
@@ -5623,6 +5627,89 @@ mod tests {
         let mut delegate = DownloadTableDelegate::new(strings, store);
         delegate.refresh_view();
         Ok(delegate)
+    }
+
+    #[test]
+    fn redownload_in_place_confirms_the_original_tasks_start() -> Result<(), I18nError> {
+        use std::{cell::RefCell, sync::Arc};
+
+        use gpui::{AppContext as _, TestApp};
+        use gpui_component::Root;
+
+        use crate::{
+            DownloadView, DownloadsPort, DownloadsResult, PortFuture, UserStartIntent,
+            pages::downloads::DownloadHostActions,
+        };
+
+        struct RestartPort;
+        impl DownloadsPort for RestartPort {
+            fn execute(&self, command: DownloadsCommand) -> PortFuture<DownloadsResult> {
+                Box::pin(async move {
+                    Ok(match command {
+                        DownloadsCommand::Redownload(..) => DownloadsResult::RestartedInPlace,
+                        _ => DownloadsResult::Unit,
+                    })
+                })
+            }
+        }
+
+        let catalog = I18nCatalog::load_embedded()?;
+        let mut app = TestApp::new();
+        let translator = app.update(|cx| {
+            gpui_component::init(cx);
+            fluxdown_ui_theme::init(cx);
+            cx.new(|_| catalog.translator("en"))
+        });
+        let started = Rc::new(RefCell::new(Vec::new()));
+        let mut downloads = None;
+        let mut window = app.open_window(|window, cx| {
+            let view =
+                cx.new(|cx| DownloadView::new(translator, Arc::new(RestartPort), window, cx));
+            downloads = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = downloads.expect("download view");
+        window.update(|_, _, cx| {
+            view.update(cx, |view, cx| {
+                view.replace_snapshot(
+                    &fluxdown_protocol::AgentSnapshot {
+                        daemon_connected: true,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                view.set_host_actions(DownloadHostActions {
+                    on_user_started: Some(Rc::new({
+                        let started = started.clone();
+                        move |intent, _| started.borrow_mut().push(intent)
+                    })),
+                    ..DownloadHostActions::default()
+                });
+                let request = serde_json::from_value(serde_json::json!({
+                    "url": "https://example.test/shared.bin"
+                }))
+                .expect("redownload request");
+                view.execute_commands(
+                    vec![DownloadsCommand::Redownload(
+                        Box::new(request),
+                        "finished".into(),
+                    )],
+                    cx,
+                );
+            });
+        });
+        app.run_until_parked();
+        assert_eq!(
+            started.borrow().as_slice(),
+            [
+                UserStartIntent::RestartRequested {
+                    task_id: "finished".into(),
+                    replaces_task: true,
+                },
+                UserStartIntent::RestartSucceeded("finished".into()),
+            ]
+        );
+        Ok(())
     }
 
     #[test]
@@ -8474,6 +8561,10 @@ mod context_menu_tests {
 
         let remote = task(false, TaskState::Completed);
         assert!(!context_menu_items(&[remote]).contains(&MenuEntry::Redownload));
+
+        let mut browser_only = task(true, TaskState::Completed);
+        browser_only.is_browser_only = true;
+        assert!(!context_menu_items(&[browser_only]).contains(&MenuEntry::Redownload));
     }
 
     #[test]
