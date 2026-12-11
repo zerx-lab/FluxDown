@@ -48,7 +48,7 @@ struct TaskMenuItems: View {
         }
         piecePickingSection
         Section {
-            if actions.canRedownload(task) {
+            if task.canRedownload {
                 Button(L("redownloadTask"), systemImage: FluxSymbol.retry) { actions.confirmRedownload(task) }
             }
             Button(L("copyUrl"), systemImage: FluxSymbol.copy) { actions.copyLink(task) }

@@ -3202,7 +3202,7 @@ impl Db {
         Ok(())
     }
 
-    pub(crate) async fn rename_registered_artifact(
+    pub(crate) async fn rename_output_registrations(
         tx: &mut sqlx::Transaction<'_, Any>,
         task_id: &str,
         old: &Path,
@@ -3213,6 +3213,18 @@ impl Db {
             new.file_name().and_then(|name| name.to_str()),
         ) && old != new
         {
+            sqlx::query(
+                "UPDATE tasks SET
+                     http_partial_name = CASE WHEN http_partial_name = $3 THEN $1 ELSE http_partial_name END,
+                     audio_output_name = CASE WHEN audio_output_name = $3 THEN $1 ELSE audio_output_name END,
+                     audio_partial_name = CASE WHEN audio_partial_name = $3 THEN $1 ELSE audio_partial_name END
+                 WHERE id = $2 AND (http_partial_name = $3 OR audio_output_name = $3 OR audio_partial_name = $3)",
+            )
+            .bind(new)
+            .bind(task_id)
+            .bind(old)
+            .execute(&mut **tx)
+            .await?;
             sqlx::query(
                 "UPDATE task_artifacts SET file_name = $1 WHERE task_id = $2 AND file_name = $3",
             )
@@ -3229,33 +3241,18 @@ impl Db {
         &self,
         task: &str,
         name: &str,
-        partial: Option<(&str, &str)>,
-        audio: Option<(&str, &str)>,
-        audio_partial: Option<(&str, &str)>,
+        moved: &[Option<(&Path, &Path)>],
     ) -> Result<(), DbError> {
-        let (old_partial, new_partial) = partial.unzip();
-        let (old_audio, new_audio) = audio.unzip();
-        let (old_audio_partial, new_audio_partial) = audio_partial.unzip();
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "UPDATE tasks SET file_name = $1, name_inferred = 0, exists_decision = '',
-                 http_partial_name = CASE WHEN http_partial_name = $2 THEN $3 ELSE http_partial_name END,
-                 audio_output_name = CASE WHEN audio_output_name = $4 THEN $5 ELSE audio_output_name END,
-                 audio_partial_name = CASE WHEN audio_partial_name = $6 THEN $7 ELSE audio_partial_name END
-             WHERE id = $8",
+            "UPDATE tasks SET file_name = $1, name_inferred = 0, exists_decision = '' WHERE id = $2",
         )
         .bind(name)
-        .bind(old_partial)
-        .bind(new_partial)
-        .bind(old_audio)
-        .bind(new_audio)
-        .bind(old_audio_partial)
-        .bind(new_audio_partial)
         .bind(task)
         .execute(&mut *tx)
         .await?;
-        if let Some((old, new)) = audio {
-            Self::rename_registered_artifact(&mut tx, task, Path::new(old), Path::new(new)).await?;
+        for &(old, new) in moved.iter().flatten() {
+            Self::rename_output_registrations(&mut tx, task, old, new).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -3633,6 +3630,21 @@ impl Db {
                 .fetch_all(&self.pool)
                 .await?;
         Ok(rows)
+    }
+
+    pub(crate) async fn has_task_artifact(
+        &self,
+        task_id: &str,
+        name: &str,
+    ) -> Result<bool, DbError> {
+        Ok(
+            sqlx::query("SELECT 1 FROM task_artifacts WHERE task_id = $1 AND file_name = $2")
+                .bind(task_id)
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await?
+                .is_some(),
+        )
     }
 
     pub(crate) async fn record_http_partial(&self, task: &str, name: &str) -> Result<(), DbError> {

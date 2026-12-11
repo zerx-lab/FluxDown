@@ -57,6 +57,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+/** Re-download uses the connected host. Browser-only and torrent-file URLs cannot be replayed. */
+internal val Task.canRedownload: Boolean
+    get() = (status == TaskStatus.Completed || status == TaskStatus.Failed) &&
+        !isBrowserOnlyUrl && !url.startsWith("torrent-file://")
+
+/** Recreate from the current source, not the original link retained for sharing. */
+internal fun Task.redownloadRequest(): CreateTaskRequest = CreateTaskRequest(
+    url = url,
+    fileName = fileName,
+    saveDir = saveDir,
+    queueId = queueId,
+)
+
 internal enum class LocalFileAvailability {
     Pending, RegularFile, Directory, Unavailable;
 
@@ -271,15 +284,10 @@ class TaskActions(
         onDone()
     }) { if (ids.size == 1) delete(ids[0], withFiles) else deleteMany(ids, withFiles) }
 
-    /** Re-download uses the connected host. Browser-only and torrent-file URLs cannot be replayed. */
-    fun canRedownload(task: Task): Boolean =
-        (task.status == TaskStatus.Completed || task.status == TaskStatus.Failed) &&
-            !task.isBrowserOnlyUrl && !task.url.startsWith("torrent-file://")
-
     /** The task's host decides whether to restart in place or recreate. */
     fun confirmRedownload(task: Task) {
         if (!guard()) return
-        if (!canRedownload(task)) {
+        if (!task.canRedownload) {
             haptics.reject()
             overlays.toast(s(R.string.mobileFileNotFound), FluxToastKind.Warn, FluxIcons.FileWarning)
             return
@@ -303,15 +311,7 @@ class TaskActions(
         run({
             overlays.toast(s(R.string.mobileDownloadStarted), FluxToastKind.Accent, FluxIcons.RotateCw)
         }) {
-            owner.redownloadTask(
-                task.taskId,
-                CreateTaskRequest(
-                    url = task.shareUrl,
-                    fileName = task.fileName,
-                    saveDir = task.saveDir,
-                    queueId = task.queueId,
-                ),
-            )
+            owner.redownloadTask(task.taskId, task.redownloadRequest())
         }
     }
 
@@ -485,7 +485,7 @@ class TaskActions(
             if (items.isNotEmpty() && size > beforeEdit) add(FluxMenuItem.Divider)
             addAll(items)
         }
-        if (canRedownload(task)) add(FluxMenuItem.Action(s(R.string.redownloadTask), { confirmRedownload(task) }, FluxIcons.RotateCw))
+        if (task.canRedownload) add(FluxMenuItem.Action(s(R.string.redownloadTask), { confirmRedownload(task) }, FluxIcons.RotateCw))
         add(FluxMenuItem.Action(s(R.string.copyUrl), { copyLink(task) }, FluxIcons.Copy))
         add(FluxMenuItem.Action(s(R.string.mobileShareLink), { shareLink(task) }, FluxIcons.Share2))
         if (st != TaskStatus.Completed) add(FluxMenuItem.Action(s(R.string.moveToQueueAction), { moveToQueue(listOf(task.taskId)) }, FluxIcons.Rows3))

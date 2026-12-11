@@ -526,7 +526,7 @@ impl Db {
             return Err(sqlx::Error::RowNotFound.into());
         }
         for (old, new) in moved {
-            Self::rename_registered_artifact(&mut tx, &edit.updated.task_id, old, new).await?;
+            Self::rename_output_registrations(&mut tx, &edit.updated.task_id, old, new).await?;
         }
         if let Some(profile) = &edit.profile {
             insert_inline_credential(&mut tx, profile).await?;

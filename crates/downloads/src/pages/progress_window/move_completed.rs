@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use fluxdown_protocol::{
-    AgentEvent, ApplicationErrorCode, DaemonEvent, EditTaskParams, RpcErrorData, ServiceEvent,
-    TaskDto,
+    AgentEvent, ApplicationErrorCode, DaemonEvent, DaemonSnapshot, EditTaskParams, ErrorReason,
+    RpcErrorData, ServiceEvent, TaskDto, WsServerMsg,
 };
 use fluxdown_ui_components::{BusyExt as _, ControlExt as _, FluxIcon};
-use gpui::{AsyncApp, Context, PathPromptOptions, WeakEntity};
+use gpui::{AsyncApp, Context, PathPromptOptions, SharedString, WeakEntity};
 use gpui_component::{Disableable as _, button::Button};
 
 use super::{FileAction, ProgressWindowView};
@@ -13,6 +13,7 @@ use crate::{
     controller::{DownloadsCommand, DownloadsPort, DownloadsResult},
     model::TaskState,
     strings::error_text,
+    submission::is_uncertain,
 };
 
 enum MoveError {
@@ -21,13 +22,106 @@ enum MoveError {
 }
 
 enum MoveOutcome {
-    Moved(Box<TaskDto>),
-    Deleted,
-    RefreshFailed {
-        error: MoveError,
-        source: (String, String),
-        previous: (String, String),
-    },
+    Acknowledged(Result<Option<Box<TaskDto>>, MoveError>),
+    Indeterminate(MoveError),
+}
+
+pub(super) struct MoveSource {
+    submitted: (String, String),
+    displayed: (String, String),
+}
+
+impl MoveSource {
+    fn matches_submitted(&self, task: &TaskDto) -> bool {
+        task.save_dir == self.submitted.0 && task.file_name == self.submitted.1
+    }
+
+    pub(super) fn matches(&self, task: &TaskDto) -> bool {
+        self.matches_submitted(task)
+            || (task.save_dir == self.displayed.0 && task.file_name == self.displayed.1)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum MoveRead {
+    NotStarted,
+    InFlight,
+    Superseded,
+}
+
+pub(super) struct PendingMove {
+    task_id: String,
+    source: MoveSource,
+    read: MoveRead,
+    location_resolved: bool,
+}
+
+impl PendingMove {
+    fn observe_task(&mut self, task: Option<&TaskDto>) {
+        // A task fact received while the read is in flight wins over the reply.
+        // An explicit deletion also rules out resurrecting the task with a later read.
+        if self.read == MoveRead::InFlight || task.is_none() {
+            self.read = MoveRead::Superseded;
+        }
+        self.location_resolved |= task.is_none_or(|task| !self.source.matches(task));
+    }
+
+    pub(super) fn observe_snapshot(&mut self, snapshot: &DaemonSnapshot) {
+        if snapshot.task_total.is_none() {
+            let task = snapshot.task(&self.task_id);
+            self.observe_task(task);
+        }
+    }
+
+    pub(super) fn observe_event(&mut self, event: &ServiceEvent) {
+        let ServiceEvent::Agent(event) = event else {
+            return;
+        };
+        match event {
+            AgentEvent::DaemonSnapshotReplaced(snapshot)
+            | AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(snapshot)) => {
+                self.observe_snapshot(snapshot);
+            }
+            AgentEvent::Daemon(DaemonEvent::TaskChanged(task)) if task.task_id == self.task_id => {
+                self.observe_task(Some(task));
+            }
+            AgentEvent::Daemon(DaemonEvent::TasksChanged(tasks)) => {
+                if let Some(task) = tasks.iter().find(|task| task.task_id == self.task_id) {
+                    self.observe_task(Some(task));
+                }
+            }
+            AgentEvent::Daemon(DaemonEvent::TaskDeleted { task_id })
+                if *task_id == self.task_id =>
+            {
+                self.observe_task(None);
+            }
+            AgentEvent::Daemon(DaemonEvent::TasksDeleted { task_ids })
+                if task_ids.contains(&self.task_id) =>
+            {
+                self.observe_task(None);
+            }
+            AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::TaskProgress {
+                task_id,
+                status: 4,
+                error_message,
+                ..
+            })) if *task_id == self.task_id && error_message == "deleted" => {
+                self.observe_task(None);
+            }
+            AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::FileMissingChanged {
+                updates,
+            })) if self.read == MoveRead::InFlight
+                && updates.iter().any(|update| update.task_id == self.task_id) =>
+            {
+                self.read = MoveRead::Superseded;
+            }
+            AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::TasksSnapshot { tasks })) => {
+                let task = tasks.iter().find(|task| task.task_id == self.task_id);
+                self.observe_task(task);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl ProgressWindowView {
@@ -63,34 +157,18 @@ impl ProgressWindowView {
             let result = move_storage(&this, cx, port.as_ref(), &task_id).await;
             let Ok(()) = this.update(cx, |view, cx| {
                 view.file_action = None;
+                let pending = view.pending_move.take();
                 cx.notify();
-                if view.closed || view.task_id != task_id {
+                if view.closed {
                     return;
                 }
                 match result {
                     Ok(None) => {} // Cancelled or no directory change.
-                    Ok(Some(outcome)) => view.reconcile_committed_move(&task_id, outcome, cx),
-                    Err(error) => {
-                        view.moved_task = None;
-                        view.last_error = Some(match error {
-                            MoveError::Rpc(error)
-                                if error.code == ApplicationErrorCode::Conflict
-                                    && error.reason.is_none() =>
-                            {
-                                view.t(cx, "progressWindowMoveConflict")
-                            }
-                            MoveError::Rpc(error) => {
-                                let translator = view.translator.read(cx);
-                                translator
-                                    .text_with(
-                                        "taskEditSaveFailed",
-                                        &[("error", &error_text(translator, &error))],
-                                    )
-                                    .into()
-                            }
-                            MoveError::Message(key) => view.t(cx, key),
-                        });
+                    Ok(Some(outcome)) => {
+                        view.reconcile_move(pending.expect("submitted move"), outcome, cx);
                     }
+                    Err(error) if view.task_id == task_id => view.show_move_error(error, cx),
+                    Err(_) => {}
                 }
             }) else {
                 // The window was released while the move was pending.
@@ -100,55 +178,91 @@ impl ProgressWindowView {
         .detach();
     }
 
-    fn reconcile_committed_move(
+    fn show_move_error(&mut self, error: MoveError, cx: &Context<Self>) {
+        self.moved_task = None;
+        self.last_error = Some(match error {
+            MoveError::Rpc(error) if error.code == ApplicationErrorCode::Conflict => {
+                match error.reason {
+                    Some(ErrorReason::TaskStateConflict) => {
+                        self.t(cx, "progressWindowMoveStateConflict")
+                    }
+                    None => self.t(cx, "progressWindowMoveConflict"),
+                    _ => self.move_rpc_error(&error, cx),
+                }
+            }
+            MoveError::Rpc(error) => self.move_rpc_error(&error, cx),
+            MoveError::Message(key) => self.t(cx, key),
+        });
+    }
+
+    fn move_rpc_error(&self, error: &RpcErrorData, cx: &Context<Self>) -> SharedString {
+        let translator = self.translator.read(cx);
+        translator
+            .text_with(
+                "taskEditSaveFailed",
+                &[("error", &error_text(translator, error))],
+            )
+            .into()
+    }
+
+    fn reconcile_move(
         &mut self,
-        task_id: &str,
+        pending: PendingMove,
         outcome: MoveOutcome,
         cx: &mut Context<Self>,
     ) {
-        match outcome {
-            MoveOutcome::Moved(task) => {
-                self.unconfirmed_move_paths.remove(task_id);
+        let PendingMove {
+            task_id,
+            source,
+            read,
+            location_resolved,
+        } = pending;
+        let error = match outcome {
+            // An older host may ignore `persisted` and return the old live row.
+            MoveOutcome::Acknowledged(Ok(Some(task)))
+                if read != MoveRead::Superseded && !source.matches_submitted(&task) =>
+            {
+                self.unconfirmed_move_paths.remove(&task_id);
                 self.apply_event(
                     &ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(*task))),
                     cx,
                 );
+                None
             }
-            MoveOutcome::Deleted => self.apply_event(
-                &ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskDeleted {
-                    task_id: task_id.to_owned(),
-                })),
-                cx,
-            ),
-            MoveOutcome::RefreshFailed {
-                error,
-                source,
-                previous,
-            } => {
-                // TaskChanged can confirm the path before the read fails.
-                // Only quarantine a path we had before submitting the edit.
-                if let Some(task) = self.controller.task_dto(task_id)
-                    && ((task.save_dir == source.0 && task.file_name == source.1)
-                        || (task.save_dir == previous.0 && task.file_name == previous.1))
-                {
-                    self.unconfirmed_move_paths.insert(
-                        task_id.to_owned(),
-                        (task.save_dir.clone(), task.file_name.clone()),
-                    );
-                    self.moved_task = Some(task_id.to_owned());
-                    self.copied_task = None;
-                    self.last_error = Some(match error {
-                        MoveError::Rpc(error) => error_text(self.translator.read(cx), &error).into(),
-                        MoveError::Message(key) => self.t(cx, key),
-                    });
-                    return;
+            MoveOutcome::Acknowledged(Ok(None)) if read != MoveRead::Superseded => {
+                self.apply_event(
+                    &ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskDeleted {
+                        task_id: task_id.clone(),
+                    })),
+                    cx,
+                );
+                None
+            }
+            MoveOutcome::Acknowledged(result) if !location_resolved => {
+                self.unconfirmed_move_paths.insert(task_id.clone(), source);
+                Some(match result {
+                    Err(MoveError::Rpc(error)) => {
+                        error_text(self.translator.read(cx), &error).into()
+                    }
+                    Err(MoveError::Message(key)) => self.t(cx, key),
+                    Ok(_) => self.t(cx, "taskEditUnexpectedResult"),
+                })
+            }
+            MoveOutcome::Acknowledged(_) => None,
+            MoveOutcome::Indeterminate(error) => {
+                if !location_resolved {
+                    self.unconfirmed_move_paths.insert(task_id.clone(), source);
                 }
+                if self.task_id == task_id {
+                    self.show_move_error(error, cx);
+                }
+                return;
             }
-        }
-        if self.move_target_is_current(task_id) {
-            self.moved_task = Some(task_id.to_owned());
+        };
+        if self.move_target_is_current(&task_id) {
+            self.moved_task = Some(task_id);
             self.copied_task = None;
-            self.last_error = None;
+            self.last_error = error;
         }
     }
 }
@@ -207,15 +321,25 @@ async fn move_storage(
     if save_dir.is_empty() || save_dir.trim() != save_dir {
         return Err(MoveError::Message("progressWindowMoveUnsupportedPath"));
     }
-    let Ok(Some(previous)) = view.update(cx, |view, _| {
-        view.move_target_is_current(task_id)
-            .then(|| view.controller.task_dto(task_id))
-            .flatten()
-            .map(|task| (task.save_dir.clone(), task.file_name.clone()))
+    let submitted = (snapshot.save_dir, snapshot.file_name);
+    let Ok(Some(())) = view.update(cx, |view, _| {
+        if !view.move_target_is_current(task_id) {
+            return None;
+        }
+        let task = view.controller.task_dto(task_id)?;
+        view.pending_move = Some(PendingMove {
+            task_id: task_id.to_owned(),
+            source: MoveSource {
+                submitted,
+                displayed: (task.save_dir.clone(), task.file_name.clone()),
+            },
+            read: MoveRead::NotStarted,
+            location_resolved: false,
+        });
+        Some(())
     }) else {
         return Ok(None);
     };
-    let source = (snapshot.save_dir, snapshot.file_name);
     match port
         .execute(DownloadsCommand::EditTask(Box::new(EditTaskParams {
             task_id: snapshot.task_id,
@@ -224,41 +348,51 @@ async fn move_storage(
             ..EditTaskParams::default()
         })))
         .await
-        .map_err(MoveError::Rpc)?
     {
-        DownloadsResult::Unit => {
-            Ok(Some(read_committed_task(port, task_id, source, previous).await))
+        Ok(DownloadsResult::Unit) => {
+            let Ok(true) = view.update(cx, |view, _| {
+                if view.closed {
+                    return false;
+                }
+                let pending = view.pending_move.as_mut().expect("submitted move");
+                if pending.read == MoveRead::Superseded {
+                    return false;
+                }
+                pending.read = MoveRead::InFlight;
+                true
+            }) else {
+                return Ok(None);
+            };
+            Ok(Some(MoveOutcome::Acknowledged(
+                read_committed_task(port, task_id).await,
+            )))
         }
-        _ => Err(MoveError::Message("taskEditUnexpectedResult")),
+        // A pending request can receive Unavailable when its connection drops.
+        // Unlike a definite rejection, this does not prove the edit did not run.
+        Err(error) if is_uncertain(&error) => {
+            Ok(Some(MoveOutcome::Indeterminate(MoveError::Rpc(error))))
+        }
+        Err(error) => Err(MoveError::Rpc(error)),
+        Ok(_) => Ok(Some(MoveOutcome::Indeterminate(MoveError::Message(
+            "taskEditUnexpectedResult",
+        )))),
     }
 }
 
 async fn read_committed_task(
     port: &dyn DownloadsPort,
     task_id: &str,
-    source: (String, String),
-    previous: (String, String),
-) -> MoveOutcome {
-    let error = match port
+) -> Result<Option<Box<TaskDto>>, MoveError> {
+    match port
         .execute(DownloadsCommand::ReadPersistedTask {
             task_id: task_id.to_owned(),
         })
         .await
     {
-        Ok(DownloadsResult::PersistedTask(task))
-            if task.task_id == task_id && (task.save_dir != source.0 || task.file_name != source.1) =>
-        {
-            return MoveOutcome::Moved(task);
-        }
-        // An older host may ignore `persisted` and return the old live row.
-        Ok(_) => MoveError::Message("taskEditUnexpectedResult"),
-        Err(error) if error.code == ApplicationErrorCode::NotFound => return MoveOutcome::Deleted,
-        Err(error) => MoveError::Rpc(error),
-    };
-    MoveOutcome::RefreshFailed {
-        error,
-        source,
-        previous,
+        Ok(DownloadsResult::PersistedTask(task)) if task.task_id == task_id => Ok(Some(task)),
+        Ok(_) => Err(MoveError::Message("taskEditUnexpectedResult")),
+        Err(error) if error.code == ApplicationErrorCode::NotFound => Ok(None),
+        Err(error) => Err(MoveError::Rpc(error)),
     }
 }
 
@@ -270,8 +404,8 @@ mod tests {
     };
 
     use fluxdown_protocol::{
-        AgentEvent, ApplicationErrorCode, DaemonEvent, RpcErrorData, ServiceEvent, TaskDto,
-        TaskEditCapabilities, TaskEditSnapshot, WsServerMsg,
+        AgentEvent, ApplicationErrorCode, DaemonEvent, ErrorReason, RpcErrorData, ServiceEvent,
+        TaskDto, TaskEditCapabilities, TaskEditSnapshot, WsServerMsg,
     };
     use fluxdown_ui_i18n::I18nCatalog;
     use gpui::{AppContext as _, Entity, TestAppContext};
@@ -289,8 +423,9 @@ mod tests {
     struct Port {
         calls: Mutex<Vec<DownloadsCommand>>,
         storage_allowed: bool,
-        conflict: bool,
+        edit_error: Option<RpcErrorData>,
         committed_dir: Option<&'static str>,
+        read_error: Option<ApplicationErrorCode>,
         read_release: Mutex<Option<futures_channel::oneshot::Receiver<()>>>,
     }
 
@@ -315,13 +450,18 @@ mod tests {
                         },
                     })))
                 }
-                DownloadsCommand::EditTask(_) if self.conflict => {
-                    Err(RpcErrorData::new(ApplicationErrorCode::Conflict, false))
+                DownloadsCommand::EditTask(_) if self.edit_error.is_some() => {
+                    Err(self.edit_error.clone().expect("edit error"))
                 }
                 DownloadsCommand::ReadPersistedTask { .. } => self
                     .committed_dir
                     .map(|dir| DownloadsResult::PersistedTask(Box::new(task(dir))))
-                    .ok_or_else(|| RpcErrorData::new(ApplicationErrorCode::Unavailable, false)),
+                    .ok_or_else(|| {
+                        RpcErrorData::new(
+                            self.read_error.unwrap_or(ApplicationErrorCode::Unavailable),
+                            false,
+                        )
+                    }),
                 _ => Ok(DownloadsResult::Unit),
             };
             let read_release = if matches!(&command, DownloadsCommand::ReadPersistedTask { .. }) {
@@ -479,7 +619,9 @@ mod tests {
             view.update(cx, |view, cx| {
                 assert!(view.actions_blocked());
                 view.apply_event(
-                    &ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(task(PROJECT)))),
+                    &ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(task(
+                        PROJECT,
+                    )))),
                     cx,
                 );
             });
@@ -492,6 +634,147 @@ mod tests {
                 let existing = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
                 assert!(view.resolve_drag_payload(&existing, false, cx).is_some());
                 assert!(view.last_error.is_none());
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn completed_move_keeps_newer_location_when_persisted_read_is_stale(
+        cx: &mut TestAppContext,
+    ) {
+        let (finish_read, read_release) = futures_channel::oneshot::channel();
+        let view = window_view(
+            cx,
+            Arc::new(Port {
+                storage_allowed: true,
+                committed_dir: Some(PROJECT),
+                read_release: Mutex::new(Some(read_release)),
+                ..Port::default()
+            }),
+        );
+        begin_move(cx, &view);
+        choose_project(cx);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.apply_event(
+                    &ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(task(
+                        SUPERSEDED,
+                    )))),
+                    cx,
+                );
+            });
+        });
+        finish_read.send(()).expect("read still pending");
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.row().expect("completed row").save_dir, SUPERSEDED);
+            assert!(view.last_error.is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn completed_move_ignores_not_found_read_after_newer_task_event(cx: &mut TestAppContext) {
+        let (finish_read, read_release) = futures_channel::oneshot::channel();
+        let view = window_view(
+            cx,
+            Arc::new(Port {
+                storage_allowed: true,
+                read_error: Some(ApplicationErrorCode::NotFound),
+                read_release: Mutex::new(Some(read_release)),
+                ..Port::default()
+            }),
+        );
+        begin_move(cx, &view);
+        choose_project(cx);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.apply_event(
+                    &ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(task(
+                        PROJECT,
+                    )))),
+                    cx,
+                );
+            });
+        });
+        finish_read.send(()).expect("read still pending");
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.row().expect("completed row").save_dir, PROJECT);
+            assert!(!view.closed);
+        });
+    }
+
+    #[gpui::test]
+    async fn completed_move_does_not_resurrect_deleted_task_while_loading(cx: &mut TestAppContext) {
+        let (finish_read, read_release) = futures_channel::oneshot::channel();
+        let view = window_view(
+            cx,
+            Arc::new(Port {
+                storage_allowed: true,
+                committed_dir: Some(PROJECT),
+                read_release: Mutex::new(Some(read_release)),
+                ..Port::default()
+            }),
+        );
+        begin_move(cx, &view);
+        choose_project(cx);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                for event in [
+                    DaemonEvent::TablesReloading {
+                        tasks: None,
+                        queue: Some(1),
+                    },
+                    DaemonEvent::TaskDeleted {
+                        task_id: TASK_ID.to_owned(),
+                    },
+                ] {
+                    view.apply_event(&ServiceEvent::Agent(AgentEvent::Daemon(event)), cx);
+                }
+            });
+        });
+        finish_read.send(()).expect("read still pending");
+        cx.run_until_parked();
+        cx.read(|cx| assert!(view.read(cx).row().is_none()));
+    }
+
+    #[gpui::test]
+    async fn completed_move_lost_reply_guards_drag_until_authoritative_path_change(
+        cx: &mut TestAppContext,
+    ) {
+        let view = window_view(
+            cx,
+            Arc::new(Port {
+                storage_allowed: true,
+                edit_error: Some(RpcErrorData::new(ApplicationErrorCode::Unavailable, true)),
+                ..Port::default()
+            }),
+        );
+        begin_move(cx, &view);
+        choose_project(cx);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                let existing = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+                assert!(!view.actions_blocked());
+                assert!(view.moved_task.is_none());
+                assert!(view.resolve_drag_payload(&existing, true, cx).is_none());
+                view.apply_event(
+                    &ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(task(
+                        SOURCE,
+                    )))),
+                    cx,
+                );
+                assert!(view.resolve_drag_payload(&existing, true, cx).is_none());
+                view.apply_event(
+                    &ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(task(
+                        PROJECT,
+                    )))),
+                    cx,
+                );
+                assert_eq!(view.row().expect("completed row").save_dir, PROJECT);
+                assert!(view.resolve_drag_payload(&existing, false, cx).is_some());
             });
         });
     }
@@ -545,24 +828,35 @@ mod tests {
 
     #[gpui::test]
     async fn completed_move_conflict_preserves_the_original_location(cx: &mut TestAppContext) {
-        let port = Arc::new(Port {
-            storage_allowed: true,
-            conflict: true,
-            ..Port::default()
-        });
-        let view = window_view(cx, port);
-        begin_move(cx, &view);
-        choose_project(cx);
-        cx.read(|cx| {
-            let view = view.read(cx);
-            assert_eq!(view.row().expect("completed row").save_dir, SOURCE);
-            assert_eq!(
-                view.last_error,
-                Some(view.t(cx, "progressWindowMoveConflict"))
+        for (reason, message) in [
+            (None, "progressWindowMoveConflict"),
+            (
+                Some(ErrorReason::TaskStateConflict),
+                "progressWindowMoveStateConflict",
+            ),
+        ] {
+            let mut error = RpcErrorData::new(ApplicationErrorCode::Conflict, false);
+            error.reason = reason;
+            let view = window_view(
+                cx,
+                Arc::new(Port {
+                    storage_allowed: true,
+                    edit_error: Some(error),
+                    ..Port::default()
+                }),
             );
-            assert!(view.moved_task.is_none());
-            assert!(!view.actions_blocked());
-        });
+            begin_move(cx, &view);
+            choose_project(cx);
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    assert_eq!(view.row().expect("completed row").save_dir, SOURCE);
+                    assert_eq!(view.last_error, Some(view.t(cx, message)));
+                    assert!(view.moved_task.is_none());
+                    let existing = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+                    assert!(view.resolve_drag_payload(&existing, false, cx).is_some());
+                });
+            });
+        }
     }
 
     #[gpui::test]

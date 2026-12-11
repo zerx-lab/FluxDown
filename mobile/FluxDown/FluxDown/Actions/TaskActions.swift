@@ -3,6 +3,24 @@ import FluxUI
 import SwiftUI
 import UIKit
 
+nonisolated extension DownloadTask {
+    /// 浏览器专用链接和 torrent 文件哨兵不可重放；store 构建也不重新下载 P2P。
+    var canRedownload: Bool {
+        guard status == .completed || status == .failed,
+              !isBrowserOnlyUrl, !url.hasPrefix("torrent-file://") else { return false }
+        #if FULL_FLAVOR
+        return true
+        #else
+        return !P2PLink.isP2P(url)
+        #endif
+    }
+
+    /// Recreate from the current source, not the original link retained for sharing.
+    var redownloadRequest: CreateTaskRequest {
+        CreateTaskRequest(url: url, fileName: fileName, saveDir: saveDir, queueId: queueId)
+    }
+}
+
 /// 需要确认 / 输入的任务对话框（由根视图的 `.taskActionDialogs()` 统一呈现）。
 /// 删除确认不在此列：它由触发视图挂载的 alert 承担（见 `taskDeleteHost()`）。
 nonisolated enum TaskDialog: Identifiable {
@@ -146,21 +164,9 @@ final class TaskActions {
         }
     }
 
-    /// 可重新下载：已完成 / 失败，且 url 不是 `torrent-file://` 哨兵（GPUI `redownload_commands` 同规则）；
-    /// store 构建不含 P2P，magnet / ed2k 任务也不可重新下载。
-    func canRedownload(_ task: DownloadTask) -> Bool {
-        guard task.status == .completed || task.status == .failed,
-              !task.isBrowserOnlyUrl, !task.url.hasPrefix("torrent-file://") else { return false }
-        #if FULL_FLAVOR
-        return true
-        #else
-        return !P2PLink.isP2P(task.url)
-        #endif
-    }
-
     func confirmRedownload(_ task: DownloadTask) {
         guard guardWritable() else { return }
-        guard canRedownload(task) else {
+        guard task.canRedownload else {
             toasts.show(text: L("mobileFileNotFound"), tone: .warning, systemImage: "exclamationmark.triangle")
             return
         }
@@ -173,12 +179,7 @@ final class TaskActions {
         run(onSuccess: { [toasts] in
             toasts.show(text: L("mobileDownloadStarted"), tone: .success, systemImage: FluxSymbol.retry)
         }) { session throws(HostError) in
-            _ = try await session.redownloadTask(task.taskId, request: CreateTaskRequest(
-                url: task.originUrl.isEmpty ? task.url : task.originUrl,
-                fileName: task.fileName,
-                saveDir: task.saveDir,
-                queueId: task.queueId
-            ))
+            _ = try await session.redownloadTask(task.taskId, request: task.redownloadRequest)
         }
     }
 

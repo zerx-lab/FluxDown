@@ -379,9 +379,14 @@ private fun DetailHero(modelOf: () -> DetailModel?, gate: FlowInGate) {
                     text = "${task.saveDir.trimEnd('/')}/${task.fileName}",
                     kind = FluxBannerKind.Warn,
                     title = str(R.string.statusFileMissing),
-                    actions = {
-                        FluxButton(str(R.string.redownloadTask), { actions.confirmRedownload(task) }, variant = ButtonVariant.Primary, size = ButtonSize.Xs, icon = FluxIcons.RotateCw)
-                    },
+                    actions = if (model.showsMissingFileRedownload) {
+                        {
+                            FluxButton(
+                                str(R.string.redownloadTask), { actions.confirmRedownload(task) },
+                                variant = ButtonVariant.Primary, size = ButtonSize.Xs, icon = FluxIcons.RotateCw,
+                            )
+                        }
+                    } else null,
                 )
             }
             else -> Unit
@@ -566,7 +571,11 @@ private fun ActionRow(
     val shareShort = str(R.string.detailActionShare)
     val moreShort = str(R.string.detailActionMore)
     var moreBounds by remember { mutableStateOf(Rect.Zero) }
-    val primaryEnabled = !completed || detailCanOpenFile(file)
+    val primaryEnabled = when (model.visual) {
+        TaskVisualState.Missing -> model.showsMissingFileRedownload
+        TaskVisualState.Completed, TaskVisualState.Seeding -> detailCanOpenFile(file)
+        else -> true
+    }
     val onPrimary: () -> Unit = {
         if (!completed) actions.primary(task, tryOpenFile = false)
         else if (detailCanOpenFile(file)) actions.open(task)
@@ -582,7 +591,7 @@ private fun ActionRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         val tile = Modifier.weight(1f).fillMaxHeight()
-        if (primaryEnabled || file == LocalFileAvailability.Pending) {
+        if (primaryEnabled || (completed && file == LocalFileAvailability.Pending)) {
             FluxActionTile(primaryLabel, primaryIcon, onPrimary, tile, prominent = true, enabled = primaryEnabled)
         }
         if (canShowFolder) {

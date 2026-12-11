@@ -921,6 +921,7 @@
   "progressWindowStop": "Stop",
   "progressWindowOpenMain": "Open main window",
   "progressWindowMoveConflict": "A file with the same name may already exist in the destination, or the task may have changed. Choose another folder or try again.",
+  "progressWindowMoveStateConflict": "The task may have changed, or its file may be missing. Check the file at its original location and try again. If it is missing, restore it or re-download it.",
   "progressWindowMoveUnsupportedPath": "This folder’s path cannot be used as a download location. Choose another folder.",
   "progressWindowDragFile": "Drag the icon to drop the file into a folder or another app",
   "progressWindowDragFolder": "Drag the icon to drop the downloaded folder into another folder or app",

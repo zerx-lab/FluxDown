@@ -19,6 +19,7 @@ mod move_completed;
 
 pub use completions::COMPLETION_WINDOW_LIMIT;
 use completions::CompletedTasks;
+use move_completed::{MoveSource, PendingMove};
 
 use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, DaemonEvent, ServiceEvent, TaskRuntimeDto, WsServerMsg,
@@ -138,7 +139,8 @@ pub struct ProgressWindowView {
     hand_off_task: Option<Task<()>>,
     file_action: Option<FileAction>,
     move_busy_hold: BusyHold,
-    unconfirmed_move_paths: HashMap<String, (String, String)>,
+    pending_move: Option<PendingMove>,
+    unconfirmed_move_paths: HashMap<String, MoveSource>,
     moved_task: Option<String>,
     /// 删除确认框里「同时删除已下载的文件」的勾选状态（每次打开确认框重置为不删）。
     delete_files: bool,
@@ -181,6 +183,7 @@ impl ProgressWindowView {
             hand_off_task: None,
             file_action: None,
             move_busy_hold: BusyHold::default(),
+            pending_move: None,
             unconfirmed_move_paths: HashMap::new(),
             moved_task: None,
             delete_files: false,
@@ -241,10 +244,10 @@ impl ProgressWindowView {
             cx.notify();
             return;
         }
-        self.unconfirmed_move_paths.retain(|task_id, (dir, name)| {
+        self.unconfirmed_move_paths.retain(|task_id, source| {
             self.controller
                 .task_dto(task_id)
-                .is_some_and(|task| task.save_dir == *dir && task.file_name == *name)
+                .is_some_and(|task| source.matches(task))
         });
         if !self.refresh_completed() {
             self.close(cx);
@@ -269,10 +272,16 @@ impl ProgressWindowView {
             cx.notify();
             return;
         }
+        if let Some(pending) = &mut self.pending_move {
+            pending.observe_snapshot(&snapshot.daemon);
+        }
         self.refresh(cx);
     }
 
     pub fn apply_event(&mut self, event: &ServiceEvent, cx: &mut Context<Self>) {
+        if let Some(pending) = &mut self.pending_move {
+            pending.observe_event(event);
+        }
         if let ServiceEvent::Agent(AgentEvent::Daemon(daemon_event)) = event
             && self.completed.is_none()
             && match daemon_event {

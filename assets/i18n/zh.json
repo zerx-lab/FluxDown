@@ -921,6 +921,7 @@
   "progressWindowStop": "停止",
   "progressWindowOpenMain": "打开主界面",
   "progressWindowMoveConflict": "目标目录可能已有同名文件，或任务已发生变更。请选择其他目录或重试。",
+  "progressWindowMoveStateConflict": "任务可能已变更，或文件已丢失。请检查原位置的文件后重试；若文件丢失，请恢复文件或重新下载。",
   "progressWindowMoveUnsupportedPath": "此目录路径不能用作下载位置，请选择其他目录。",
   "progressWindowDragFile": "拖动图标，把文件拖到文件夹或其他应用",
   "progressWindowDragFolder": "拖动图标，把下载的文件夹拖到其他文件夹或应用",

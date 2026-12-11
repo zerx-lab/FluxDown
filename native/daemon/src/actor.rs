@@ -5774,6 +5774,18 @@ mod tests {
             !dir.join("disc.iso").exists(),
             "source removed after commit"
         );
+        tokio::fs::remove_file(target.join("disc.iso"))
+            .await
+            .expect("simulate file removed after task completed");
+        let next_target = dir.join("another destination");
+        let result = move_to(&next_target).await;
+        assert!(
+            matches!(result, Err(ActorError::TaskStateConflict(message))
+                if message.contains("Restore it to its original location")),
+            "missing source should require restoring the file, not changing the destination"
+        );
+        assert!(!next_target.exists());
+
         let task = engine
             .db
             .load_task_by_id("ed2k")
