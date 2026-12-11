@@ -1675,7 +1675,7 @@ impl GatewayService {
         let mut creation_unknown = 0;
         let (mut quiet_rejected, mut quiet_unattempted) = (0, 0);
         let mut items = items.into_iter();
-        while let Some(mut item) = items.next() {
+        for mut item in items.by_ref() {
             if item.get("path").is_none() {
                 let request = match self.open_associations.intercept(&item).and_then(|ignored| {
                     if ignored {

@@ -8,8 +8,8 @@ use tokio::{net::TcpStream, sync::mpsc};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 use super::{
-    AgentClient, AgentClientConfig, Bootstrap, ClientCommand, PreferenceWrites,
-    ServiceBootstrap, Socket, SubmissionTransport, run_connected,
+    AgentClient, AgentClientConfig, Bootstrap, ClientCommand, PreferenceWrites, ServiceBootstrap,
+    Socket, SubmissionTransport, run_connected,
 };
 use crate::downloads_port::AgentDownloadsPort;
 use fluxdown_ui_downloads::{

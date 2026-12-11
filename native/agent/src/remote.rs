@@ -5749,10 +5749,13 @@ mod tests {
                 .await
                 .expect("dispatch download");
             // The recording daemon replies without a task ID after capturing create parameters.
-            let _ = harness
-                .service
-                .create_local_task(&dispatched.task, None, epoch)
-                .await;
+            assert!(
+                harness
+                    .service
+                    .create_local_task(&dispatched.task, None, epoch)
+                    .await
+                    .is_err()
+            );
         }
         let calls = harness.daemon_calls.lock().await;
         let names = calls
