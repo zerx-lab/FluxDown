@@ -64,6 +64,8 @@ export type ErrorReason =
   | 'taskFilesInUse'
   | 'taskFilesNotDeleted'
   | 'taskFileClearPending'
+  | 'changeUrlCredentialOrigin'
+  | 'changeUrlCheckpoint'
   | 'browserRequestRequired'
   | 'taskRestartTimeout'
   | 'rssImageProxyUnverifiable'

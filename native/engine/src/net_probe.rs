@@ -298,6 +298,10 @@ impl DownloadManager {
                 let (cookies, referrer, headers) = crate::task_edit::request_context(db, &task)
                     .await
                     .map_err(|error| MeasureError::Failed(format!("{error:#}")))?;
+                let delivery = db
+                    .load_offline_delivery(task_id)
+                    .await
+                    .map_err(|error| MeasureError::Failed(format!("{error:#}")))?;
                 let persisted_ua = headers
                     .iter()
                     .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
@@ -314,6 +318,7 @@ impl DownloadManager {
                         cookies,
                         referrer,
                         extra_headers: headers,
+                        offline_delivery: (!delivery.is_empty()).then(|| Arc::from(delivery)),
                         ..RequestSpec::default()
                     },
                     active_ua: None,
@@ -969,6 +974,121 @@ async fn sample_peak(shared: &Shared, done: &AtomicBool) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn task_route_probe_keeps_issued_headers_only_on_the_issuing_origin() {
+        use std::collections::HashMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn request_headers(listener: &TcpListener) -> (tokio::net::TcpStream, String) {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            (
+                stream,
+                String::from_utf8(head).unwrap().to_ascii_lowercase(),
+            )
+        }
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let foreign = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issued_url = format!("http://{}/issued", origin.local_addr().unwrap());
+        let audio_url = format!("http://{}/audio", foreign.local_addr().unwrap());
+        let db = crate::db::Db::connect("sqlite::memory:").await.unwrap();
+        let id = "offline-probe";
+        db.insert_task(
+            id,
+            "https://example.test/expired",
+            "track.bin",
+            "/tmp",
+            0,
+            0,
+            "",
+            "",
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+        db.set_task_unattended(id).await.unwrap();
+        db.update_task_status(id, 4, "HTTP 403").await.unwrap();
+        let delivery = serde_json::to_string(&[
+            crate::downloader::OfflineDeliverySource {
+                url: issued_url.clone(),
+                headers: HashMap::from([("X-Fd-Key".into(), "video".into())]),
+            },
+            crate::downloader::OfflineDeliverySource {
+                url: audio_url.clone(),
+                headers: HashMap::from([("X-Fd-Key".into(), "audio".into())]),
+            },
+        ])
+        .unwrap();
+        assert!(
+            db.reset_offline_delivery(id, &issued_url, &audio_url, &delivery, None)
+                .await
+                .unwrap()
+        );
+        let manager = DownloadManager::new(
+            db,
+            crate::download_manager::DownloadManagerConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: "/tmp".into(),
+                app_data_dir: String::new(),
+                data_dir: std::env::temp_dir(),
+                bt_config: Default::default(),
+                proxy_config: ProxyConfig::default(),
+                user_agent: String::new(),
+            },
+            Arc::new(crate::NoopSink),
+            Arc::new(crate::NoopSelection),
+        )
+        .unwrap();
+        let source = manager
+            .measure_source(&MeasureRequest {
+                task_id: Some(id.into()),
+                ..MeasureRequest::default()
+            })
+            .await
+            .unwrap();
+        let prepared = prepare_config(
+            &source,
+            "direct".into(),
+            ProxyConfig::default(),
+            String::new(),
+            "",
+        )
+        .unwrap();
+
+        let server = async {
+            for (path, target) in [("/issued", "/same"), ("/same", audio_url.as_str())] {
+                let (mut stream, head) = request_headers(&origin).await;
+                assert!(head.starts_with(&format!("get {path} ")), "{head}");
+                assert!(head.lines().any(|line| line == "x-fd-key: video"), "{head}");
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            let (mut stream, head) = request_headers(&foreign).await;
+            assert!(head.starts_with("get /audio "), "{head}");
+            assert!(!head.contains("x-fd-key"), "{head}");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest")
+                .await
+                .unwrap();
+        };
+        let (_, result) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(server, open_range(&prepared, &source, 0))
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap().text().await.unwrap(), "test");
+    }
 
     #[test]
     fn routes_parse_keywords_and_credential_free_proxies() {

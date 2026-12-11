@@ -3,6 +3,7 @@
 use crate::{
     auth,
     db::{Db, DbError},
+    file_exists::ExistsDecision,
     model::TaskInfo,
 };
 use serde::{Deserialize, Serialize};
@@ -494,23 +495,72 @@ impl Db {
             .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
         let headers = serde_json::to_string(&edit.headers)
             .map_err(|_| DbError::InvalidConfig("task headers encoding failed".into()))?;
+        let name_changed = edit.original.file_name != edit.updated.file_name;
+        let dir_changed = edit.original.save_dir != edit.updated.save_dir;
+        let moved_partial = moved
+            .iter()
+            .filter_map(|(from, to)| Some((from.file_name()?.to_str()?, to.file_name()?.to_str()?)))
+            .find(|(from, to)| {
+                from.strip_suffix(crate::downloader::TEMP_EXT)
+                    == Some(edit.original.file_name.as_str())
+                    && to.strip_suffix(crate::downloader::TEMP_EXT)
+                        == Some(edit.updated.file_name.as_str())
+            });
         let mut tx = self.pool().begin().await?;
         // An unchanged field must not overwrite a name concurrently bound by the start prelude.
+        // Metadata-only edits do not change the output's collision policy.
         let result = sqlx::query("UPDATE tasks SET name_inferred = CASE WHEN $11 AND file_name <> $1 THEN 0 ELSE name_inferred END,
             category_route = CASE WHEN $12 AND save_dir <> $2 THEN '' ELSE category_route END,
             file_name = CASE WHEN $11 THEN $1 ELSE file_name END,
             save_dir = CASE WHEN $12 THEN $2 ELSE save_dir END,
             proxy_url = $3, segments = $4, edit_properties = $5,
-            cookies = $6, referrer = $7, extra_headers = $8, exists_decision = '', bt_download_limit_bps = $9
+            cookies = $6, referrer = $7, extra_headers = $8,
+            exists_decision = CASE WHEN NOT ($11 OR $12)
+                OR (status = 3 AND exists_decision = $13) THEN exists_decision ELSE '' END,
+            bt_download_limit_bps = $9
             WHERE id = $10")
             .bind(&edit.updated.file_name).bind(&edit.updated.save_dir).bind(&edit.updated.proxy_url)
             .bind(edit.updated.segments).bind(props).bind(&edit.cookies).bind(&edit.referrer).bind(headers)
             .bind(edit.updated.bt_download_limit_bps).bind(&edit.updated.task_id)
-            .bind(edit.original.file_name != edit.updated.file_name)
-            .bind(edit.original.save_dir != edit.updated.save_dir)
+            .bind(name_changed).bind(dir_changed)
+            .bind(ExistsDecision::Skip.as_db())
             .execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             return Err(sqlx::Error::RowNotFound.into());
+        }
+        if name_changed || dir_changed {
+            if let Some((old_partial, new_partial)) = moved_partial {
+                sqlx::query("UPDATE tasks SET http_partial_name = $1 WHERE id = $2 AND http_partial_name = $3")
+                    .bind(new_partial)
+                    .bind(&edit.updated.task_id)
+                    .bind(old_partial)
+                    .execute(&mut *tx)
+                    .await?;
+            } else {
+                // The checkpoint describes bytes in the old directory, not a file with
+                // the same basename that happens to exist in the new directory.
+                sqlx::query(
+                    "DELETE FROM task_segments WHERE task_id = $1 AND EXISTS (
+                         SELECT 1 FROM tasks WHERE id = $1 AND status <> 3 AND http_resume_identity <> ''
+                     )",
+                )
+                .bind(&edit.updated.task_id)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE tasks SET http_partial_name = '', http_resume_identity = '',
+                         http_single_resume_bytes = 0,
+                         downloaded_bytes = CASE WHEN status = 3 THEN downloaded_bytes ELSE 0 END,
+                         src_cdn_bytes = CASE WHEN status = 3 THEN src_cdn_bytes ELSE 0 END,
+                         src_proxy_bytes = CASE WHEN status = 3 THEN src_proxy_bytes ELSE 0 END,
+                         src_nic_bytes = CASE WHEN status = 3 THEN src_nic_bytes ELSE 0 END
+                     WHERE id = $1 AND
+                         (http_partial_name <> '' OR http_resume_identity <> '' OR http_single_resume_bytes <> 0)",
+                )
+                .bind(&edit.updated.task_id)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
         for (old, new) in moved {
             Self::rename_registered_artifact(&mut tx, &edit.updated.task_id, old, new).await?;

@@ -2696,6 +2696,30 @@ pub struct ChangeTaskUrlParams {
     pub audio_url: Option<String>,
 }
 
+/// Change Link could not verify the replacement without risking existing bytes.
+pub const UNVERIFIED_SOURCE_ERROR: &str = "download address changed; the existing partial file was kept because the new source could not be verified";
+
+/// One authoritatively issued download address and its origin-bound headers.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineDeliverySource {
+    pub url: String,
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, String>,
+}
+
+/// Internal `daemon.task.renewOffline` parameters; never forwarded by the agent gateway.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenewOfflineTaskParams {
+    pub task_id: String,
+    /// Omitted only when renewing the outstanding audio of a direct pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<OfflineDeliverySource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<OfflineDeliverySource>,
+}
+
 /// `daemon.task.setSegments` 参数：修改未完成任务的线程（分段）数，已下进度保留。
 ///
 /// `segments <= 0` = 自动；上限 [`crate::MAX_TASK_SEGMENTS`]。下载中任务由引擎

@@ -22,24 +22,29 @@ mod resolve;
 mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine as _;
+use fluxdown_protocol::daemon::{OfflineDeliverySource, RenewOfflineTaskParams};
 use fluxdown_protocol::{
-    AgentEvent, ApplicationErrorCode, ChangeTaskUrlParams, CreateGroupResponse, CreateTaskRequest,
-    DaemonCreateTaskParams, DaemonEvent, DownloadRequest, ErrorReason, GroupItemRequest,
-    METHOD_NOT_FOUND_CODE, OfflineCreateParams, OfflineCreateResultDto, OfflineFetchParams,
-    OfflineFetchResultDto, OfflineHttpRequestDto, OfflineListParams, OfflinePhase, OfflineQuotaDto,
-    OfflineSourceKind, OfflineTaskDto, OfflineTaskPageDto, ResolvePreviewRequest,
-    ResolveSourceResponse, RpcErrorData, ServiceEvent, SiteAuthCredentialDto, WsServerMsg, method,
+    APPLICATION_ERROR_CODE, AgentEvent, ApplicationErrorCode, ChangeTaskUrlParams,
+    CreateGroupResponse, CreateTaskRequest, DaemonCreateTaskParams, DaemonEvent, DownloadRequest,
+    ErrorReason, GroupItemRequest, METHOD_NOT_FOUND_CODE, OfflineCreateParams,
+    OfflineCreateResultDto, OfflineFetchParams, OfflineFetchResultDto, OfflineHttpRequestDto,
+    OfflineListParams, OfflinePhase, OfflineQuotaDto, OfflineSourceKind, OfflineTaskDto,
+    OfflineTaskPageDto, ResolvePreviewRequest, ResolveSourceResponse, RpcErrorData, RpcErrorObject,
+    ServiceEvent, SiteAuthCredentialDto, TaskDto, TaskEditSnapshot, WsServerMsg, method,
 };
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use reqwest::Method;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::cloud::{CloudApi, CloudError, RequestEpoch, encode_path_segment};
@@ -51,6 +56,13 @@ use crate::state::{AgentState, OfflineBinding, StateStore};
 #[async_trait::async_trait]
 pub(crate) trait OfflineDaemon: Send + Sync {
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcErrorData>;
+
+    /// `None` means the peer definitively did not dispatch this method.
+    async fn call_optional(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Option<Value>, RpcErrorData>;
 }
 
 #[async_trait::async_trait]
@@ -58,20 +70,57 @@ impl OfflineDaemon for DaemonClient {
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcErrorData> {
         self.call_detailed::<Value, Value>(method, Some(params))
             .await
-            .map_err(|error| {
-                // 对端不认识这个方法（旧版 daemon）：协议级错误不带应用错误详情，归一为
-                // `Unsupported`，调用方据此回退。
-                if error.code == METHOD_NOT_FOUND_CODE && error.data.is_none() {
-                    tracing::debug!(method, "offline daemon method not supported");
-                    return RpcErrorData::new(ApplicationErrorCode::Unsupported, false);
-                }
-                tracing::warn!(method, code = error.code, "offline daemon call failed");
-                error
-                    .data
-                    .unwrap_or_else(|| RpcErrorData::new(ApplicationErrorCode::Internal, false))
-            })
+            .map_err(|error| offline_daemon_error(method, error))
+    }
+
+    async fn call_optional(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Option<Value>, RpcErrorData> {
+        match self
+            .call_detailed::<Value, Value>(method, Some(params))
+            .await
+        {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if method_missing(&error) => Ok(None),
+            Err(error) => Err(offline_daemon_error(method, error)),
+        }
     }
 }
+
+fn method_missing(error: &RpcErrorObject) -> bool {
+    (error.code == METHOD_NOT_FOUND_CODE && error.data.is_none())
+        // Older FluxDown builds rejected unknown methods with a structured application error.
+        || (error.code == APPLICATION_ERROR_CODE
+            && error.message == "method is not supported by this daemon build"
+            && error.data.as_ref()
+                == Some(&RpcErrorData::new(ApplicationErrorCode::Unsupported, false)))
+}
+
+fn offline_daemon_error(method: &str, error: RpcErrorObject) -> RpcErrorData {
+    if method_missing(&error) {
+        tracing::debug!(method, "offline daemon method not supported");
+        return RpcErrorData::new(ApplicationErrorCode::Unsupported, false);
+    }
+    let data = error
+        .data
+        .unwrap_or_else(|| RpcErrorData::new(ApplicationErrorCode::Internal, false));
+    // Legacy changeUrl returns these exact errors before touching task state.
+    if method == method::DAEMON_TASK_CHANGE_URL
+        && data.code == ApplicationErrorCode::Internal
+        && matches!(error.message.as_str(), "task-active" | "edit-busy")
+    {
+        return RpcErrorData::new(ApplicationErrorCode::Conflict, true)
+            .with_reason(ErrorReason::OfflineTaskBusy);
+    }
+    if !renew::precommit_busy(&data) {
+        tracing::warn!(method, code = error.code, "offline daemon call failed");
+    }
+    data
+}
+
+const RENEWAL_REQUIRES_UPGRADE: &str = "This download service cannot safely refresh the offline download link. Update FluxDown and restart its download service.";
 
 /// 外部捕获事务的单次消费（`agent.offline.create` 的 `captureId`）；测试以内存实现替换。
 #[async_trait::async_trait]
@@ -152,6 +201,7 @@ pub struct OfflineService {
     state: Arc<tokio::sync::Mutex<AgentState>>,
     store: Arc<StateStore>,
     attempts: renew::Attempts,
+    renewal_attempt: tokio::sync::Mutex<()>,
 }
 
 /// 一次取回共用的上下文。
@@ -167,6 +217,19 @@ struct GroupMember {
     idx: u32,
     domain_id: Option<String>,
     item: GroupItemRequest,
+}
+
+struct RenewedDelivery {
+    params: RenewOfflineTaskParams,
+    // None means this track was not renewed; Some(None) means no domain was issued.
+    primary_domain: Option<Option<String>>,
+    audio_domain: Option<Option<String>>,
+}
+
+enum RenewalCommit {
+    Applied,
+    Stale,
+    RequiresUpgrade,
 }
 
 /// 一个待建的本机取回任务：单个文件，或视频 + 音频分轨对（本机引擎的轨对下载器负责合并成一个
@@ -198,6 +261,7 @@ impl OfflineService {
             state,
             store,
             attempts: renew::Attempts::default(),
+            renewal_attempt: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -670,15 +734,15 @@ impl OfflineService {
                 .saturating_add(audio.as_ref().map_or(0, |(_, audio)| issued_size(audio)))
         };
         // 引擎对分轨的两路取源共用同一组请求头：两次签发的同名头必须一致才能配成一个本机任务。
-        let (audio_idx, audio_url, headers) = match audio {
+        let (audio_idx, audio_url, audio_domain, headers) = match audio {
             Some((audio_idx, audio)) => {
                 let headers = shared_headers(video.headers, audio.headers).ok_or_else(|| {
                     tracing::warn!("FluxCloud issued conflicting headers for the two tracks");
                     delivery_unavailable()
                 })?;
-                (Some(audio_idx), Some(audio.url), headers)
+                (Some(audio_idx), Some(audio.url), audio.domain_id, headers)
             }
-            None => (None, None, video.headers),
+            None => (None, None, None, video.headers),
         };
         let mut request = json!({ "url": video.url, "fileName": file_name });
         if let Some(dir) = &save_dir {
@@ -732,6 +796,7 @@ impl OfflineService {
                 file_idx: idx,
                 audio_file_idx: audio_idx,
                 domain_id: video.domain_id,
+                audio_domain_id: audio_domain,
             },
         );
         Ok(local_id)
@@ -819,6 +884,7 @@ impl OfflineService {
                         file_idx: idx,
                         audio_file_idx: None,
                         domain_id,
+                        audio_domain_id: None,
                     },
                 );
                 Ok(local_id)
@@ -877,82 +943,101 @@ impl OfflineService {
         })
     }
 
-    /// 续签循环：观察 daemon 任务失败 / 删除事件；换发串行执行，不与事件接收互相阻塞。
+    /// 观察 daemon 任务失败 / 删除事件；每个任务独立退避，实际换发仍串行执行。
     pub async fn run(self: Arc<Self>, cancel: CancellationToken) {
-        let mut frames = self.events.subscribe();
-        let (queue, mut jobs) = mpsc::unbounded_channel::<(String, renew::Failure)>();
-        let worker = {
-            let this = Arc::clone(&self);
-            let cancel = cancel.clone();
-            tokio::spawn(async move {
-                loop {
-                    let first = tokio::select! {
-                        () = cancel.cancelled() => return,
-                        job = jobs.recv() => job,
-                    };
-                    let Some(first) = first else {
-                        return;
-                    };
-                    // 同一次失败常同时带来进度帧与任务事实两条事件：合并已排队的同任务请求。
-                    let mut batch = vec![first];
-                    while let Ok(job) = jobs.try_recv() {
-                        batch.push(job);
-                    }
-                    for (local_id, failure) in renew::coalesce(batch) {
-                        this.renew(&local_id, failure).await;
-                    }
-                }
-            })
-        };
-        loop {
-            let frame = tokio::select! {
+        let cancel = cancel.child_token();
+        let mut frames = self.events.subscribe_offline();
+        let mut queue = renew::Queue::default();
+        let mut pending = FuturesUnordered::new();
+        'observe: loop {
+            let first = tokio::select! {
                 () = cancel.cancelled() => break,
-                frame = frames.recv() => frame,
-            };
-            match frame {
-                Ok(frame) => self.observe(&frame.event, &queue).await,
-                // 丢帧只会错过续签时机：用户重新开始任务时会再次失败并触发续签。
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::debug!(skipped, "offline renewal observer lagged");
+                frame = frames.recv() => Some(frame.map_err(|error| match error {
+                    RecvError::Closed => TryRecvError::Closed,
+                    RecvError::Lagged(skipped) => TryRecvError::Lagged(skipped),
+                })),
+                Some((local_id, changed)) = pending.next() => {
+                    queue.completed(local_id);
+                    if changed == Some(true) {
+                        self.persist().await;
+                    }
+                    None
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+            };
+            // 同一次失败常同时带来进度帧与任务事实两条事件，先合并已到达的通知。
+            let buffered = frames.len();
+            let batch = first
+                .into_iter()
+                .chain((0..buffered).map(|_| frames.try_recv()));
+            for frame in batch {
+                match frame {
+                    Ok(frame) => self.observe(&frame.event, &mut queue).await,
+                    Err(TryRecvError::Lagged(skipped)) => {
+                        queue.lagged();
+                        tracing::debug!(skipped, "offline renewal observer lagged");
+                    }
+                    Err(TryRecvError::Closed) => break 'observe,
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+            while let Some((local_id, failure, ended)) = queue.next() {
+                let (this, cancel) = (&self, &cancel);
+                pending.push(async move {
+                    let changed = this.renew(&local_id, failure, cancel, &ended).await;
+                    (local_id, changed)
+                });
             }
         }
-        drop(queue);
-        if let Err(error) = worker.await {
-            tracing::debug!(error = %error, "offline renewal worker ended abnormally");
+        cancel.cancel();
+        while let Some((_, changed)) = pending.next().await {
+            if changed == Some(true) {
+                self.persist().await;
+            }
         }
     }
 
-    async fn observe(
-        &self,
-        event: &ServiceEvent,
-        queue: &mpsc::UnboundedSender<(String, renew::Failure)>,
-    ) {
-        let ServiceEvent::Agent(AgentEvent::Daemon(event)) = event else {
-            return;
-        };
+    async fn observe(&self, event: &ServiceEvent, queue: &mut renew::Queue) {
         match event {
-            DaemonEvent::Engine(WsServerMsg::TaskProgress {
-                task_id,
-                status: 4,
-                error_message,
-                ..
-            }) => self.consider(task_id, error_message, queue).await,
-            DaemonEvent::TaskChanged(task) if task.status == 4 => {
-                self.consider(&task.task_id, &task.error_message, queue)
+            ServiceEvent::Agent(
+                AgentEvent::DaemonSnapshotReplaced(snapshot)
+                | AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(snapshot)),
+            ) => {
+                // A reconnect may reveal a restart without an incremental progress event.
+                // Rows still failed are not evidence of a new attempt.
+                for task in &snapshot.tasks {
+                    if task.status != 4 {
+                        queue.restarted(&task.task_id);
+                    }
+                }
+            }
+            ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::Engine(
+                WsServerMsg::TaskProgress {
+                    task_id,
+                    status,
+                    error_message,
+                    ..
+                },
+            ))) => self.consider(task_id, *status, error_message, queue).await,
+            ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(task))) => {
+                self.consider(&task.task_id, task.status, &task.error_message, queue)
                     .await;
             }
-            DaemonEvent::TasksChanged(tasks) => {
-                for task in tasks.iter().filter(|task| task.status == 4) {
-                    self.consider(&task.task_id, &task.error_message, queue)
+            ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TasksChanged(tasks))) => {
+                for task in tasks {
+                    self.consider(&task.task_id, task.status, &task.error_message, queue)
                         .await;
                 }
             }
-            DaemonEvent::TaskDeleted { task_id } => {
+            ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskDeleted { task_id })) => {
+                queue.restarted(task_id);
                 self.unbind(std::slice::from_ref(task_id)).await;
             }
-            DaemonEvent::TasksDeleted { task_ids } => self.unbind(task_ids).await,
+            ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TasksDeleted { task_ids })) => {
+                for task_id in task_ids {
+                    queue.restarted(task_id);
+                }
+                self.unbind(task_ids).await;
+            }
             _ => {}
         }
     }
@@ -960,9 +1045,16 @@ impl OfflineService {
     async fn consider(
         &self,
         local_id: &str,
+        status: i32,
         error_message: &str,
-        queue: &mpsc::UnboundedSender<(String, renew::Failure)>,
+        queue: &mut renew::Queue,
     ) {
+        if status != 4 {
+            // The engine publishes the restart and subsequent failure in FIFO
+            // order, independently of the renewal RPC response.
+            queue.restarted(local_id);
+            return;
+        }
         // 删除哨兵（状态 4 + "deleted"）不是失败。
         if error_message == "deleted" {
             return;
@@ -979,52 +1071,308 @@ impl OfflineService {
         {
             return;
         }
-        if queue.send((local_id.to_owned(), failure)).is_err() {
-            tracing::debug!("offline renewal worker stopped");
-        }
+        queue.failed(Arc::from(local_id), failure);
     }
 
-    /// 换发地址 → 改任务地址 → 继续下载。
-    async fn renew(&self, local_id: &str, failure: renew::Failure) {
-        // 排队期间任务可能已被用户处理（删除 / 重新开始）：只在仍是可续签的失败时动手。
-        let current = self.events.inspect(|snapshot| {
+    fn renewable_task(&self, local_id: &str, must_exist: bool) -> Option<bool> {
+        self.events.inspect(|snapshot| {
             snapshot
                 .daemon
-                .tasks
-                .iter()
-                .find(|task| task.task_id == local_id)
+                .task(local_id)
                 .map(|task| task.status == 4 && renew::classify(&task.error_message).is_some())
-        });
+                .or_else(|| (must_exist && snapshot.daemon.task_total.is_none()).then_some(false))
+        })
+    }
+
+    /// 换发地址 → 改任务地址 → 从新地址继续下载。
+    /// `Some` confirms daemon acceptance and says whether a binding needs persisting.
+    async fn renew(
+        &self,
+        local_id: &str,
+        failure: renew::Failure,
+        cancel: &CancellationToken,
+        failure_ended: &CancellationToken,
+    ) -> Option<bool> {
+        // 排队期间任务可能已被用户处理（删除 / 重新开始）：只在仍是可续签的失败时动手。
+        let current = self.renewable_task(local_id, false);
         if current == Some(false) {
-            return;
+            return None;
         }
+        let epoch = self.cloud.request_epoch();
+        if !self.cloud.is_authenticated().await {
+            return None;
+        }
+        let state = self.cloud.lock_epoch(epoch).await.ok()?;
+        let binding = state.offline_bindings.get(local_id).cloned()?;
+        drop(state);
+
+        let still_current = || async {
+            match self.cloud.lock_epoch(epoch).await {
+                Ok(state)
+                    if !failure_ended.is_cancelled()
+                        && state.offline_bindings.get(local_id) == Some(&binding) =>
+                {
+                    // A progress frame or a table reload can leave the row unavailable.
+                    self.renewable_task(local_id, current.is_some()) != Some(false)
+                }
+                _ => false,
+            }
+        };
+        let renewal_target = || async {
+            let target = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return None,
+                () = failure_ended.cancelled() => return None,
+                result = self.daemon.call_optional(
+                    method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET, json!({ "taskId": local_id }),
+                ) => result.ok()?,
+            };
+            match target {
+                Some(target) => Some(Some(target.get("audioOnly")?.as_bool()?)),
+                None => Some(None),
+            }
+        };
+        let mut delay = renew::FIRST_BUSY_RETRY_DELAY;
+        let mut pending = None;
+        let delivery = loop {
+            // Only active attempts take the slot; a busy task releases it before backoff.
+            let slot = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return None,
+                () = failure_ended.cancelled() => return None,
+                slot = self.renewal_attempt.lock() => slot,
+            };
+            if !still_current().await || cancel.is_cancelled() {
+                return None;
+            }
+            let (issued, refresh_at) = match pending.take() {
+                Some(issuance @ (_, refresh_at)) if Instant::now() < refresh_at => issuance,
+                _ => {
+                    let audio_only = if binding.audio_file_idx.is_some() {
+                        let Some(audio_only) = renewal_target().await? else {
+                            if still_current().await {
+                                self.renewal_requires_upgrade(local_id);
+                            }
+                            return None;
+                        };
+                        audio_only
+                    } else {
+                        false
+                    };
+                    let issued = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return None,
+                        () = failure_ended.cancelled() => return None,
+                        issued = self.issue_renewal(local_id, failure, &binding, audio_only, epoch) => issued,
+                    };
+                    let issued = issued?;
+                    let refresh_at = Instant::now() + renew::MAX_PENDING_ISSUANCE_AGE;
+                    (issued, refresh_at)
+                }
+            };
+            if binding.audio_file_idx.is_some() {
+                let Some(audio_only) = renewal_target().await? else {
+                    if still_current().await {
+                        self.renewal_requires_upgrade(local_id);
+                    }
+                    return None;
+                };
+                if audio_only != issued.params.primary.is_none() {
+                    // The retained track changed before submission. Discard these URLs
+                    // and spend another issuance only if the failure remains active.
+                    continue;
+                }
+            }
+            if !still_current().await || cancel.is_cancelled() {
+                return None;
+            }
+            let params = serde_json::to_value(&issued.params).ok()?;
+            // Cancellation can abandon the reply, but an RPC that reached the daemon may commit.
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return None,
+                result = async {
+                    match self.daemon.call_optional(method::DAEMON_TASK_RENEW_OFFLINE, params).await? {
+                        Some(_) => Ok(RenewalCommit::Applied),
+                        None => self.renew_legacy(&issued.params, still_current()).await,
+                    }
+                } => result,
+            };
+            drop(slot);
+            match result {
+                Ok(RenewalCommit::Applied) => break issued,
+                Ok(RenewalCommit::Stale) => return None,
+                Ok(RenewalCommit::RequiresUpgrade) => {
+                    if still_current().await {
+                        self.renewal_requires_upgrade(local_id);
+                    }
+                    return None;
+                }
+                Err(error)
+                    if error.code == ApplicationErrorCode::Conflict
+                        && error.retryable
+                        && error.reason == Some(ErrorReason::OfflineTargetChanged) =>
+                {
+                    continue;
+                }
+                Err(error) if renew::precommit_busy(&error) => pending = Some((issued, refresh_at)),
+                // A lost reply (or other error) does not prove that the task was unchanged.
+                Err(_) => return None,
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return None,
+                () = failure_ended.cancelled() => return None,
+                () = tokio::time::sleep(delay) => {}
+            }
+            delay = (delay * 2).min(renew::MAX_BUSY_RETRY_DELAY);
+        };
+        let changed = match self.cloud.lock_epoch(epoch).await {
+            Ok(mut state) => state
+                .offline_bindings
+                .get_mut(local_id)
+                .filter(|current| **current == binding)
+                .is_some_and(|binding| {
+                    let mut changed = false;
+                    if let Some(domain) = delivery.primary_domain {
+                        changed |= binding.domain_id != domain;
+                        binding.domain_id = domain;
+                    }
+                    if let Some(domain) = delivery.audio_domain {
+                        changed |= binding.audio_domain_id != domain;
+                        binding.audio_domain_id = domain;
+                    }
+                    changed
+                }),
+            Err(error) => {
+                tracing::debug!(%error, "session changed during offline renewal");
+                false
+            }
+        };
+        Some(changed)
+    }
+
+    fn renewal_requires_upgrade(&self, task_id: &str) {
+        tracing::warn!(task = task_id, "{RENEWAL_REQUIRES_UPGRADE}");
+        self.events.annotate_task_failure(
+            task_id,
+            |message| renew::classify(message).is_some(),
+            RENEWAL_REQUIRES_UPGRADE,
+        );
+    }
+
+    async fn renew_legacy(
+        &self,
+        params: &RenewOfflineTaskParams,
+        still_current: impl Future<Output = bool>,
+    ) -> Result<RenewalCommit, RpcErrorData> {
+        // Legacy changeUrl does not update credentials, cannot atomically change two
+        // tracks, and can reuse old bytes without proving they match the new URL.
+        let Some(primary) = params.primary.as_ref().filter(|_| params.audio.is_none()) else {
+            return Ok(RenewalCommit::RequiresUpgrade);
+        };
+        let task_id = &params.task_id;
+        let id = json!({ "taskId": task_id });
+        let Some(task) = self
+            .daemon
+            .call_optional(method::DAEMON_TASK_GET, id.clone())
+            .await?
+        else {
+            return Ok(RenewalCommit::RequiresUpgrade);
+        };
+        let Ok(task) = serde_json::from_value::<TaskDto>(task) else {
+            return Ok(RenewalCommit::RequiresUpgrade);
+        };
+        if task.status != 4 || renew::classify(&task.error_message).is_none() {
+            return Ok(RenewalCommit::Stale);
+        }
+        if task.downloaded_bytes != 0
+            || !task.properties.auth_ref.is_empty()
+            || !task.request_method.is_empty()
+            || !task.referrer.is_empty()
+        {
+            return Ok(RenewalCommit::RequiresUpgrade);
+        }
+        let Some(edit) = self
+            .daemon
+            .call_optional(method::DAEMON_TASK_EDIT_INFO, id.clone())
+            .await?
+        else {
+            return Ok(RenewalCommit::RequiresUpgrade);
+        };
+        let Ok(edit) = serde_json::from_value::<TaskEditSnapshot>(edit) else {
+            return Ok(RenewalCommit::RequiresUpgrade);
+        };
+        if edit.cookies_configured
+            || !edit.properties.auth_ref.is_empty()
+            || edit.headers != primary.headers
+            || edit.headers.values().any(|value| value == "********")
+        {
+            return Ok(RenewalCommit::RequiresUpgrade);
+        }
+        let edit_url = if task.origin_url.is_empty() {
+            &task.url
+        } else {
+            &task.origin_url
+        };
+        if &edit.url != edit_url
+            || edit.file_name != task.file_name
+            || edit.save_dir != task.save_dir
+        {
+            return Ok(RenewalCommit::Stale);
+        }
+        if !renew::legacy_source_safe(&task, primary).await {
+            return Ok(RenewalCommit::RequiresUpgrade);
+        }
+        if !still_current.await {
+            return Ok(RenewalCommit::Stale);
+        }
+        let change = json!(ChangeTaskUrlParams {
+            task_id: task_id.clone(),
+            url: primary.url.clone(),
+            audio_url: None,
+        });
+        if self
+            .daemon
+            .call_optional(method::DAEMON_TASK_CHANGE_URL, change)
+            .await?
+            .is_none()
+        {
+            return Ok(RenewalCommit::RequiresUpgrade);
+        }
+        // URL change has committed. Do not treat a failed resume as permission to replay it.
+        if let Err(error) = self.daemon.call(method::DAEMON_TASK_RESUME, id).await {
+            tracing::warn!(task = task_id, code = ?error.code, "could not resume offline task after updating its link");
+        }
+        Ok(RenewalCommit::Applied)
+    }
+
+    async fn issue_renewal(
+        &self,
+        local_id: &str,
+        failure: renew::Failure,
+        binding: &OfflineBinding,
+        audio_only: bool,
+        epoch: RequestEpoch,
+    ) -> Option<RenewedDelivery> {
+        let exclude = match failure {
+            renew::Failure::Delivery if audio_only => binding.audio_domain_id.as_deref(),
+            renew::Failure::Delivery => binding.domain_id.as_deref(),
+            renew::Failure::Expired => None,
+        };
         if !self.attempts.allow(local_id, Instant::now()) {
             tracing::info!(
                 task = local_id,
                 "offline download address renewal skipped (limit)"
             );
-            return;
+            return None;
         }
-        if !self.cloud.is_authenticated().await {
-            return;
-        }
-        let epoch = self.cloud.request_epoch();
-        let Some(binding) = self
-            .state
-            .lock()
-            .await
-            .offline_bindings
-            .get(local_id)
-            .cloned()
-        else {
-            return;
-        };
-        let exclude = match failure {
-            renew::Failure::Delivery => binding.domain_id.as_deref(),
-            renew::Failure::Expired => None,
-        };
-        let (issued, audio) = match self
-            .issue_urls(
+        let issued = if let Some(idx) = binding.audio_file_idx.filter(|_| audio_only) {
+            self.issue_url(&binding.task_id, idx, exclude, epoch)
+                .await
+                .map(|audio| (None, Some(audio)))
+        } else {
+            self.issue_urls(
                 &binding.task_id,
                 binding.file_idx,
                 binding.audio_file_idx,
@@ -1032,7 +1380,9 @@ impl OfflineService {
                 epoch,
             )
             .await
-        {
+            .map(|(primary, audio)| (Some(primary), audio.map(|(_, audio)| audio)))
+        };
+        let (primary, audio) = match issued {
             Ok(issued) => issued,
             Err(error) => {
                 tracing::info!(
@@ -1043,56 +1393,39 @@ impl OfflineService {
                 );
                 // 云端任务 / 文件已不存在（删除或过期清理）：不再尝试。
                 if error.code == ApplicationErrorCode::NotFound {
-                    self.unbind(&[local_id.to_owned()]).await;
+                    let removed = match self.cloud.lock_epoch(epoch).await {
+                        Ok(mut state) if state.offline_bindings.get(local_id) == Some(binding) => {
+                            state.offline_bindings.remove(local_id).is_some()
+                        }
+                        _ => false,
+                    };
+                    if removed {
+                        self.persist().await;
+                    }
                 }
-                return;
+                return None;
             }
         };
-        let change = ChangeTaskUrlParams {
-            task_id: local_id.to_owned(),
-            url: issued.url,
-            audio_url: audio.map(|(_, audio)| audio.url),
+        let source = |issued: cloud::CloudFileUrl| {
+            (
+                OfflineDeliverySource {
+                    url: issued.url,
+                    headers: issued.headers.into_iter().collect(),
+                },
+                issued.domain_id,
+            )
         };
-        let change = match serde_json::to_value(change) {
-            Ok(change) => change,
-            Err(error) => {
-                tracing::warn!(error = %error, "encoding offline address change failed");
-                return;
-            }
-        };
-        if self
-            .daemon
-            .call(method::DAEMON_TASK_CHANGE_URL, change)
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let changed = match self.cloud.lock_epoch(epoch).await {
-            Ok(mut state) => state
-                .offline_bindings
-                .get_mut(local_id)
-                .is_some_and(|binding| {
-                    let changed = binding.domain_id != issued.domain_id;
-                    binding.domain_id = issued.domain_id;
-                    changed
-                }),
-            Err(error) => {
-                tracing::debug!(%error, "session changed during offline renewal");
-                false
-            }
-        };
-        if changed {
-            self.persist().await;
-        }
-        // 失败已在 daemon 调用处记录；任务停在失败态，用户手动继续时会再次触发续签。
-        if let Err(error) = self
-            .daemon
-            .call(method::DAEMON_TASK_RESUME, json!({ "taskId": local_id }))
-            .await
-        {
-            tracing::debug!(task = local_id, code = ?error.code, "offline task left failed after renewal");
-        }
+        let (primary, primary_domain) = primary.map(source).unzip();
+        let (audio, audio_domain) = audio.map(source).unzip();
+        Some(RenewedDelivery {
+            params: RenewOfflineTaskParams {
+                task_id: local_id.to_owned(),
+                primary,
+                audio,
+            },
+            primary_domain,
+            audio_domain,
+        })
     }
 
     /// 本机任务已删除：去掉对应绑定。

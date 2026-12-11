@@ -94,6 +94,7 @@ pub(crate) struct DownloadStrings {
     pub(crate) task_error_browser_handoff_source_missing: SharedString,
     task_error_unexpected_html: SharedString,
     task_error_html_changed: SharedString,
+    task_error_unverified_source: SharedString,
     pub(crate) status_incomplete: SharedString,
     pub(crate) status_paused: SharedString,
     pub(crate) status_seeding: SharedString,
@@ -302,6 +303,7 @@ impl DownloadStrings {
             ),
             task_error_unexpected_html: shared(translator.text("taskErrorUnexpectedHtml")),
             task_error_html_changed: shared(translator.text("taskErrorHtmlChanged")),
+            task_error_unverified_source: shared(translator.text("taskErrorUnverifiedSource")),
             status_incomplete: shared(translator.text("tabDownloading")),
             status_paused: shared(translator.text(keys::STATUS_PAUSED)),
             status_seeding: shared(translator.text("statusSeeding")),
@@ -1125,6 +1127,8 @@ pub(crate) fn error_text(
         ErrorReason::TaskFilesInUse => Some("errReasonTaskFilesInUse"),
         ErrorReason::TaskFilesNotDeleted => Some("errReasonTaskFilesNotDeleted"),
         ErrorReason::TaskFileClearPending => Some("errReasonTaskFileClearPending"),
+        ErrorReason::ChangeUrlCredentialOrigin => Some("errReasonChangeUrlCredentialOrigin"),
+        ErrorReason::ChangeUrlCheckpoint => Some("errReasonChangeUrlCheckpoint"),
         ErrorReason::BrowserRequestRequired => Some("taskErrorPostOnlyResume"),
         ErrorReason::TaskRestartTimeout => Some("errReasonTaskRestartTimeout"),
         ErrorReason::CloudUnreachable => Some("accountErrorNetwork"),
@@ -1207,6 +1211,9 @@ impl DownloadStrings {
                 &self.task_error_browser_handoff_source_missing
             }
             HTML_RESPONSE_CHANGED_MESSAGE => &self.task_error_html_changed,
+            fluxdown_protocol::daemon::UNVERIFIED_SOURCE_ERROR => {
+                &self.task_error_unverified_source
+            }
             _ => raw,
         }
     }
@@ -1328,7 +1335,7 @@ mod tests {
     }
 
     #[test]
-    fn post_only_errors_are_localized_and_others_pass_through()
+    fn known_task_errors_are_localized_and_others_pass_through()
     -> Result<(), fluxdown_ui_i18n::I18nError> {
         let catalog = fluxdown_ui_i18n::I18nCatalog::load_embedded()?;
         let translator = catalog.translator("en");
@@ -1357,6 +1364,10 @@ mod tests {
         assert_eq!(
             super::error_text(&translator, &error),
             translator.text("taskErrorPostOnlyResume")
+        );
+        assert_eq!(
+            strings.task_error_text(fluxdown_protocol::daemon::UNVERIFIED_SOURCE_ERROR),
+            translator.text("taskErrorUnverifiedSource")
         );
         assert_eq!(strings.task_error_text("disk full"), "disk full");
         Ok(())

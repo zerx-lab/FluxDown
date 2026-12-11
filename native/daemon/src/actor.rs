@@ -7,7 +7,7 @@ use base64::Engine as _;
 use fluxdown_engine::Engine;
 use fluxdown_engine::download_manager::{
     BT_DISABLED_MESSAGE, BatchItemOutcome, BoostError, CreateGroupSpec, CreateRejection,
-    FileExistsBehavior, NewTaskSpec, TaskDone, UNSUPPORTED_PROTOCOL_MESSAGE,
+    FileExistsBehavior, NewTaskSpec, OfflineRenewalOutcome, TaskDone, UNSUPPORTED_PROTOCOL_MESSAGE,
     rejects_unsupported_protocol,
 };
 #[cfg(feature = "plugins")]
@@ -172,6 +172,7 @@ pub enum ActorOperation {
         url: String,
         audio_url: Option<String>,
     },
+    RenewOfflineTask(fluxdown_protocol::daemon::RenewOfflineTaskParams),
     SetTaskSegments {
         task_id: String,
         segments: i32,
@@ -478,6 +479,19 @@ pub enum ActorError {
         "Restore the original save location and retry Delete File Only before editing the path"
     )]
     TaskFileClearPending,
+    #[error(
+        "{}",
+        fluxdown_engine::download_manager::CHANGE_URL_CREDENTIAL_ORIGIN_ERROR
+    )]
+    ChangeUrlCredentialOrigin,
+    #[error("{}", fluxdown_engine::download_manager::CHANGE_URL_CHECKPOINT_ERROR)]
+    ChangeUrlCheckpoint,
+    #[error("Offline delivery was not changed: file operations are busy")]
+    OfflinePublicationBusy,
+    #[error("Offline delivery was not changed: the previous task operation is still finishing")]
+    OfflineTaskBusy,
+    #[error("Offline delivery was not changed: the retained video no longer matches the renewal target")]
+    OfflineTargetChanged,
     /// 删除被拒：任务文件删不掉，任务记录已保留（`in_use` = 文件正被其他程序占用）。
     #[error("{message}")]
     TaskFilesKept { in_use: bool, message: String },
@@ -1925,7 +1939,42 @@ async fn execute_operation(
             .manager
             .change_task_url(&task_id, &url, audio_url.as_deref())
             .await
-            .map_err(ActorError::Operation)?,
+            .map_err(|error| match error.as_str() {
+                fluxdown_engine::download_manager::CHANGE_URL_CREDENTIAL_ORIGIN_ERROR => {
+                    ActorError::ChangeUrlCredentialOrigin
+                }
+                fluxdown_engine::download_manager::CHANGE_URL_CHECKPOINT_ERROR => {
+                    ActorError::ChangeUrlCheckpoint
+                }
+                _ => ActorError::Operation(error),
+            })?,
+        ActorOperation::RenewOfflineTask(params) => {
+            fn source(
+                source: fluxdown_protocol::daemon::OfflineDeliverySource,
+            ) -> fluxdown_engine::downloader::OfflineDeliverySource {
+                fluxdown_engine::downloader::OfflineDeliverySource {
+                    url: source.url,
+                    headers: source.headers,
+                }
+            }
+            let outcome = engine
+                .manager
+                .renew_offline_delivery(
+                    &params.task_id,
+                    params.primary.map(source),
+                    params.audio.map(source),
+                )
+                .await
+                .map_err(ActorError::Operation)?;
+            match outcome {
+                OfflineRenewalOutcome::Renewed => {}
+                OfflineRenewalOutcome::PublicationBusy => {
+                    return Err(ActorError::OfflinePublicationBusy);
+                }
+                OfflineRenewalOutcome::TaskBusy => return Err(ActorError::OfflineTaskBusy),
+                OfflineRenewalOutcome::TargetChanged => return Err(ActorError::OfflineTargetChanged),
+            }
+        }
         ActorOperation::SetTaskSegments { task_id, segments } => {
             let updated = engine
                 .manager

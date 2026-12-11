@@ -176,6 +176,12 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         | ErrorReason::NotifyTargetInvalid
         | ErrorReason::SoundUnplayable
         | ErrorReason::RssImageProxyUnverifiable
+        | ErrorReason::ChangeUrlCredentialOrigin
+        | ErrorReason::ChangeUrlCheckpoint
+        | ErrorReason::OfflinePublicationBusy
+        | ErrorReason::OfflineTaskBusy
+        | ErrorReason::OfflineTargetChanged
+        | ErrorReason::RpcReplyLost
         | ErrorReason::Unknown => return None,
     })
 }

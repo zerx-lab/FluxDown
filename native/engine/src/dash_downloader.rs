@@ -5,6 +5,7 @@ use reqwest::Client;
 use tokio::fs::File;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
+use crate::db::DashPairVideoCheckpoint;
 use crate::downloader::{
     DB_SAVE_INTERVAL_SECS, DownloadError, DownloadParams, DownloadSpec, ProgressUpdate,
     RequestSpec, TEMP_EXT,
@@ -144,6 +145,7 @@ struct SegmentDownloadContext<'a> {
     /// 块级 DB 进度持久化（5s 节流，单调写入防进度回退）。
     db: &'a crate::db::Db,
     sink: &'a dyn EventSink,
+    offline_pair: bool,
 }
 
 impl SegmentDownloadContext<'_> {
@@ -249,6 +251,7 @@ fn request_ctx<'a>(
         progress_tx: &p.progress_tx,
         db: &p.db,
         sink: p.sink.as_ref(),
+        offline_pair: p.audio_url.is_some() && p.spec.offline_delivery.is_some(),
     }
 }
 
@@ -816,6 +819,7 @@ async fn run_dash_download_inner(
         &mut progress_state,
         Some(DashTrack::Video),
         DashTrack::Video,
+        "",
     )
     .await?;
 
@@ -867,6 +871,7 @@ async fn run_dash_download_inner(
                     &mut progress_state,
                     Some(DashTrack::Audio),
                     DashTrack::Audio,
+                    "",
                 )
                 .await
                 {
@@ -949,11 +954,12 @@ struct TrackProbe {
     len: Option<i64>,
     /// 响应的 `Last-Modified`（空串 = 未提供或探测失败），供「使用服务器文件时间」。
     last_modified: String,
+    rejected: Option<reqwest::StatusCode>,
+    transport: Option<DownloadError>,
 }
 
 /// 用 `Range: bytes=0-0` 探测轨道全长（解析 `Content-Range: bytes 0-0/N` 的 N）
-/// 并顺带记下 `Last-Modified`。除身份切换外不重试，失败返回空结果（调用方退化为
-/// 未知大小 / 无服务器时间）。
+/// 并顺带记下 `Last-Modified`。探测失败时保留原因，让调用方在不能回退单流时上报。
 async fn probe_track(
     p: &DownloadParams,
     spec: &DownloadSpec,
@@ -962,29 +968,45 @@ async fn probe_track(
     // 轨自身即同源基准：探测按该轨的请求身份发出，不做跨源凭据过滤。
     let ctx = request_ctx(p, spec, url);
     match ctx.send(DashRequest::TrackProbe, url, Some("0-0")).await {
-        Ok(resp) => Ok(track_probe_from_headers(resp.headers())),
-        // 取消由调用方随后的取消检查甄别；插件要求中止的错误须传播为任务失败。
-        Err(SendFailure::Abort(DownloadError::Cancelled)) | Err(SendFailure::Transient(_)) => {
-            Ok(TrackProbe::default())
+        Ok(resp) if resp.status().is_success() => {
+            Ok(track_probe_from_headers(resp.status(), resp.headers()))
         }
+        Ok(resp) => Ok(TrackProbe {
+            rejected: Some(resp.status()),
+            ..TrackProbe::default()
+        }),
+        Err(SendFailure::Transient(error)) => Ok(TrackProbe {
+            transport: Some(error),
+            ..TrackProbe::default()
+        }),
         Err(SendFailure::Abort(e)) => Err(e),
     }
 }
 
-fn track_probe_from_headers(headers: &reqwest::header::HeaderMap) -> TrackProbe {
-    // 形如 "bytes 0-0/240334643"；"*" 表示服务器未知全长。
-    let len = headers
-        .get(reqwest::header::CONTENT_RANGE)
+fn track_probe_from_headers(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> TrackProbe {
+    // Only a response to the requested byte proves the representation's length.
+    let len = (status == reqwest::StatusCode::PARTIAL_CONTENT)
+        .then(|| headers.get(reqwest::header::CONTENT_RANGE))
+        .flatten()
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.rsplit('/').next())
-        .and_then(|total| total.parse::<i64>().ok())
+        .and_then(|v| v.split_once('/'))
+        .filter(|(range, _)| range.eq_ignore_ascii_case("bytes 0-0"))
+        .and_then(|(_, total)| total.parse::<i64>().ok())
         .filter(|n| *n > 0);
     let last_modified = headers
         .get(reqwest::header::LAST_MODIFIED)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    TrackProbe { len, last_modified }
+    TrackProbe {
+        len,
+        last_modified,
+        rejected: None,
+        transport: None,
+    }
 }
 
 /// 轨对模式的单轨下载调度：优先多段并发，条件不满足或多段被服务器拒绝时
@@ -1004,11 +1026,12 @@ async fn download_track_best_effort(
     dest_path: &Path,
     role: DashTrack,
     may_resume_legacy_audio: bool,
-    track_len: Option<i64>,
+    probe: &mut TrackProbe,
     progress_base: i64,
     pair_total: i64,
     progress_state: &mut ProgressState,
 ) -> Result<(i64, PathBuf), DownloadError> {
+    let track_len = probe.len;
     if let Some(len) = track_len
         && len > MULTI_SEGMENT_TRACK_THRESHOLD
         && p.spec.is_get_like()
@@ -1023,6 +1046,7 @@ async fn download_track_best_effort(
             len,
             progress_base,
             pair_total,
+            &probe.last_modified,
         )
         .await
         {
@@ -1052,9 +1076,7 @@ async fn download_track_best_effort(
             Err(e) => return Err(e),
         }
     } else {
-        // C1 防线：cancel 与「探测失败」在 probe_track 里同为未知全长。
-        // 暂停绝不能落进破坏性单流回退（清行 + File::create 截断 temp），
-        // 先显式甄别取消。
+        // 暂停不能落进破坏性单流回退（清行 + File::create 截断 temp）。
         if p.cancel_token.is_cancelled() {
             return Err(DownloadError::Cancelled);
         }
@@ -1066,6 +1088,16 @@ async fn download_track_best_effort(
         if track_len.is_none() {
             let existing = p.db.load_segments(&p.task_id).await?;
             if !existing.is_empty() {
+                if let Some(error) = probe.transport.take() {
+                    return Err(error);
+                }
+                if let Some(status) = probe.rejected {
+                    // Keep the checkpoint but expose the delivery error so the
+                    // offline agent can issue a new address for this track.
+                    return Err(DownloadError::Other(format!(
+                        "HTTP {status}: retained direct-track checkpoint"
+                    )));
+                }
                 return Err(DownloadError::Other(format!(
                     "track probe failed with {} resumable segment row(s) retained; \
                      refusing single-stream fallback that would destroy resume state",
@@ -1087,6 +1119,7 @@ async fn download_track_best_effort(
         progress_state,
         None,
         role,
+        &probe.last_modified,
     )
     .await
 }
@@ -1116,6 +1149,7 @@ async fn download_track_coordinated(
     track_len: i64,
     progress_base: i64,
     pair_total: i64,
+    last_modified: &str,
 ) -> Result<(i64, PathBuf), DownloadError> {
     let temp_path = PathBuf::from(format!("{}{}", dest_path.display(), TEMP_EXT));
     let _audio_lease = if role == DashTrack::Audio {
@@ -1198,7 +1232,16 @@ async fn download_track_coordinated(
         Ok(final_total) => {
             // 本轨完成：段行使命结束，清掉（下一轨/完成态不再引用）。
             p.db.delete_segments(&p.task_id).await?;
-            let final_path = finalize_track_rename(p, &temp_path, dest_path, role).await?;
+            let final_path = finalize_track_rename(
+                p,
+                &temp_path,
+                dest_path,
+                role,
+                None,
+                final_total,
+                last_modified,
+            )
+            .await?;
             Ok((final_total, final_path))
         }
         // 取消 = 暂停：保留段行 + 临时文件，resume 经 coordinator
@@ -1221,6 +1264,9 @@ async fn finalize_track_rename(
     temp: &Path,
     dest: &Path,
     role: DashTrack,
+    video_checkpoint: Option<&DashCheckpoint>,
+    bytes: i64,
+    last_modified: &str,
 ) -> Result<PathBuf, DownloadError> {
     if role == DashTrack::Audio {
         let name = output::file_name(dest)?;
@@ -1260,24 +1306,30 @@ async fn finalize_track_rename(
         !p.is_resume,
     )
     .await?;
-    if chosen == name {
-        return Ok(dest.to_path_buf());
+    let track = save_dir.join(&chosen);
+    // The actual filename and raw-track checkpoint must describe the same file.
+    let recorded = if let Some(checkpoint) = video_checkpoint {
+        p.db.record_dash_video_output(&p.task_id, &chosen, &checkpoint.encode())
+            .await
+    } else {
+        p.db.record_dash_pair_video_output(&p.task_id, &track, bytes, last_modified)
+            .await
+    };
+    if let Err(error) = recorded {
+        if let Err(rollback) = crate::downloader::claim_rename(&track, temp).await {
+            crate::logger::report_error("dash-download", "roll back video publication", &rollback);
+        }
+        return Err(error.into());
     }
-    log_info!(
-        "[dash-download] task {} destination '{}' is taken; finalized as '{}'",
-        p.task_id,
-        name,
-        chosen
-    );
-    if let Err(e) = p.db.set_task_file_name(&p.task_id, &chosen).await {
+    if chosen != name {
         log_info!(
-            "[dash-download] task {} failed to persist renamed file '{}': {}",
+            "[dash-download] task {} destination '{}' is taken; finalized as '{}'",
             p.task_id,
-            chosen,
-            e
+            name,
+            chosen
         );
     }
-    Ok(save_dir.join(chosen))
+    Ok(track)
 }
 
 /// 离散音视频轨对下载旁路：`p.url` 为视频轨、`audio_url` 为音频轨，两条均为
@@ -1317,6 +1369,42 @@ async fn run_track_pair_inner(
     let save_dir = PathBuf::from(&p.save_dir);
     let dest_path = save_dir.join(&auto_name);
 
+    // Before raw-video checkpoints existed, either form of registered audio
+    // proves that video had been published. A finalized checkpoint is never
+    // eligible for this fallback, even if its audio cleanup was interrupted.
+    let (video_checkpoint, audio_partial) = if p.is_resume {
+        (
+            p.db.dash_pair_video_checkpoint(&p.task_id).await?,
+            p.db.audio_partial_name(&p.task_id).await?,
+        )
+    } else {
+        (DashPairVideoCheckpoint::Finalized, String::new())
+    };
+    let offline = p.spec.offline_delivery.is_some();
+    let legacy_audio = if !offline && matches!(&video_checkpoint, DashPairVideoCheckpoint::Legacy) {
+        let audio_path = build_audio_path(&dest_path);
+        let name = output::file_name(&audio_path)?;
+        audio_partial.strip_suffix(TEMP_EXT) == Some(name)
+            || (p.db.audio_output_name(&p.task_id).await? == name
+                && output::regular_file_bytes(&audio_path).await?.is_some())
+    } else {
+        false
+    };
+    let unverified = match &video_checkpoint {
+        DashPairVideoCheckpoint::Unverified(bytes) if !offline => Some(*bytes),
+        _ => None,
+    };
+    let validated = video_checkpoint.validated(&dest_path).await?;
+    let published_video = if let Some(video) = &validated {
+        Some(video.bytes)
+    } else if unverified.is_some() || legacy_audio {
+        output::regular_file_bytes(&dest_path)
+            .await?
+            .filter(|size| unverified.is_none_or(|expected| *size == expected))
+    } else {
+        None
+    };
+
     // 只更新文件名，不触碰 total_bytes：resume 再入时 total 已是有意义的
     // 轨对合计，若像旧代码那样 update_task_file_info(name, 0) 会在任一
     // re-probe 失败时把总量永久归零（C5），拖垮暂停/重启后的分布图比例尺。
@@ -1331,7 +1419,7 @@ async fn run_track_pair_inner(
     if p.progress_tx
         .send(ProgressUpdate {
             task_id: p.task_id.clone(),
-            downloaded_bytes: 0,
+            downloaded_bytes: published_video.filter(|_| !legacy_audio).unwrap_or(0),
             total_bytes: 0,
             status: 1,
             error_message: String::new(),
@@ -1350,8 +1438,39 @@ async fn run_track_pair_inner(
     // 探测成功本身就是服务器履行 Range 请求（206 + Content-Range）的硬证据，
     // 下方据此决定该轨能否走多段并发；失败（配额型端点等）自动保持单流。
     let started = std::time::Instant::now();
-    let video_probe = probe_track(p, spec, &p.url).await?;
-    let audio_probe = probe_track(p, spec, audio_url).await?;
+    let mut video_probe = match validated.filter(|_| offline) {
+        Some(video) => TrackProbe {
+            len: Some(video.bytes),
+            last_modified: video.last_modified,
+            ..TrackProbe::default()
+        },
+        None => probe_track(p, spec, &p.url).await?,
+    };
+    if p.cancel_token.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
+    if published_video.is_some()
+        && video_probe.len.is_none()
+        && p.db.has_segment_checkpoint(&p.task_id).await?
+    {
+        // A re-resolved URL may have changed, but without a remote length we
+        // cannot establish that. Retry without touching the completed video
+        // or allowing the video downloader to consume the audio's segments.
+        if let Some(error) = video_probe.transport.take() {
+            return Err(error);
+        }
+        let reason = match video_probe.rejected {
+            Some(status) => format!("HTTP {status}"),
+            None => "video track length could not be verified".to_string(),
+        };
+        return Err(DownloadError::Other(format!(
+            "{reason}: retained direct-pair checkpoints"
+        )));
+    }
+    let mut audio_probe = probe_track(p, spec, audio_url).await?;
+    if p.cancel_token.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
     let (video_len, audio_len) = (video_probe.len, audio_probe.len);
     tracing::info!(
         task_id = %p.task_id,
@@ -1394,26 +1513,14 @@ async fn run_track_pair_inner(
         rewritten: None,
     }];
 
-    // 轨级真续传：视频轨完成判定（文件系统真值）。dest 只在整轨成功后才由
-    // rename 产生（单流/多段皆然），且 mux 只在两轨齐备后发生——因此
-    // 「dest 存在 + 无 .fdownloading 临时文件 + 大小与本次探测精确相等」
-    // 即视频轨已完成，跳过重下（暂停在音频阶段的任务 resume 不再重下 1GB
-    // 视频轨）。探测失败（video_len 未知）绝不跳过——无法与 mux 产物/旧画质
-    // 残留区分，宁可重下不可错拼。
-    let video_temp = PathBuf::from(format!("{}{}", dest_path.display(), TEMP_EXT));
-    let video_done = match (p.is_resume, video_len) {
-        (true, Some(v)) => {
-            !tokio::fs::try_exists(&video_temp).await.unwrap_or(false)
-                && tokio::fs::metadata(&dest_path)
-                    .await
-                    .map(|m| m.len() as i64 == v)
-                    .unwrap_or(false)
+    // Non-offline pairs may be re-resolved on resume. Keep the remote-length
+    // check for them and for legacy pairs before recording the raw track.
+    let completed_video = published_video.filter(|bytes| video_len == Some(*bytes));
+    let (video_bytes, dest_path) = if let Some(v) = completed_video {
+        if legacy_audio {
+            p.db.record_dash_pair_video_output(&p.task_id, &dest_path, v, &video_probe.last_modified)
+                .await?;
         }
-        _ => false,
-    };
-
-    let (video_bytes, dest_path) = if video_done {
-        let v = video_len.unwrap_or(0);
         log_info!(
             "[dash-download] task {} video track already complete ({} bytes) — skipping",
             p.task_id,
@@ -1444,6 +1551,26 @@ async fn run_track_pair_inner(
         }
         (v, dest_path)
     } else {
+        if !audio_partial.is_empty() {
+            // The published video is invalid. Discard the registered audio
+            // partial and retire its rows before the video takes over that table.
+            let name = Path::new(&audio_partial);
+            if name.file_name() != Some(name.as_os_str()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid registered audio partial name",
+                )
+                .into());
+            }
+            let path = save_dir.join(name);
+            let _lease = crate::temp_file_guard::TempFileGuard::acquire(&path, &p.task_id).await?;
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            p.db.discard_dash_audio_checkpoint(&p.task_id).await?;
+        }
         download_track_best_effort(
             p,
             spec,
@@ -1452,7 +1579,7 @@ async fn run_track_pair_inner(
             &dest_path,
             DashTrack::Video,
             false,
-            video_len,
+            &mut video_probe,
             0,
             total_bytes,
             &mut progress_state,
@@ -1486,14 +1613,14 @@ async fn run_track_pair_inner(
         }
         _ => false,
     };
-    let audio_bytes = if audio_done {
+    let (audio_bytes, audio_path) = if audio_done {
         let a = audio_len.unwrap_or(0);
         log_info!(
             "[dash-download] task {} audio track already complete ({} bytes) — skipping",
             p.task_id,
             a
         );
-        a
+        (a, audio_path)
     } else {
         download_track_best_effort(
             p,
@@ -1504,14 +1631,13 @@ async fn run_track_pair_inner(
             DashTrack::Audio,
             // Only when video was already complete on entry can surviving
             // task-level segment rows belong to the interrupted audio track.
-            video_done,
-            audio_len,
+            completed_video.is_some(),
+            &mut audio_probe,
             video_bytes,
             total_bytes,
             &mut progress_state,
         )
         .await?
-        .0
     };
     // 终态校准：任务级总大小 = 两轨实际字节合计。coordinator 的任务级写入已被
     // owns_task_total=false 门控，此处是唯一权威落点——同时兜住「探测失败、
@@ -1578,6 +1704,9 @@ async fn run_track_pair_inner(
         video_bytes + audio_bytes,
     )
     .await?;
+    // A same-size remux product must not count as retained raw video on retry.
+    p.db.set_config(&dash_resume_key(&p.task_id), crate::db::Db::DASH_FINALIZED_CHECKPOINT)
+        .await?;
     if !mux_succeeded {
         tracing::warn!(task_id = %p.task_id, "DASH direct-track mux failed; keeping separate audio and video");
         record_audio_output(p, &audio_path).await?;
@@ -2724,6 +2853,7 @@ async fn download_track(
     progress_state: &mut ProgressState,
     resume_track: Option<DashTrack>,
     role: DashTrack,
+    last_modified: &str,
 ) -> Result<(i64, PathBuf), DownloadError> {
     // 薄包装: 计算临时文件路径;无检查点的轨道在内部任意错误路径(取消/分段
     // 失败/flush/rename)退出后统一 best-effort 异步清理 .fdownloading 临时文件,
@@ -2759,14 +2889,21 @@ async fn download_track(
         progress_state,
         resume_track,
         role,
+        last_modified,
     )
     .await;
-    if result.is_err()
-        && resume_track.is_none()
-        && let Err(error) = tokio::fs::remove_file(&temp_path).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        crate::logger::report_warning("dash-download", "remove_temporary_file", &error);
+    if result.is_err() && resume_track.is_none() {
+        if role == DashTrack::Audio {
+            if let Err(error) =
+                output::remove_muxed_audio(&p.db, &p.task_id, &temp_path, true).await
+            {
+                crate::logger::report_warning("dash-download", "remove_temporary_audio", &error);
+            }
+        } else if let Err(error) = tokio::fs::remove_file(&temp_path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            crate::logger::report_warning("dash-download", "remove_temporary_file", &error);
+        }
     }
     tracing::info!(
         task_id = %p.task_id,
@@ -2799,6 +2936,7 @@ async fn download_track_inner(
     progress_state: &mut ProgressState,
     resume_track: Option<DashTrack>,
     role: DashTrack,
+    last_modified: &str,
 ) -> Result<(i64, PathBuf), DownloadError> {
     output::ensure_parent(temp_path).await?;
 
@@ -2973,8 +3111,6 @@ async fn download_track_inner(
     file.flush().await?;
     drop(file);
 
-    let final_path = finalize_track_rename(p, temp_path, dest_path, role).await?;
-
     if let Some(track) = resume_track {
         checkpoint.set(
             track,
@@ -2983,6 +3119,19 @@ async fn download_track_inner(
                 fingerprint,
             },
         );
+    }
+    let video_checkpoint = (resume_track == Some(DashTrack::Video)).then_some(&checkpoint);
+    let final_path = finalize_track_rename(
+        p,
+        temp_path,
+        dest_path,
+        role,
+        video_checkpoint,
+        total_track,
+        last_modified,
+    )
+    .await?;
+    if resume_track == Some(DashTrack::Audio) {
         save_dash_checkpoint(p, &checkpoint).await?;
     }
 
@@ -3074,7 +3223,18 @@ async fn open_segment(
     ctx.send(DashRequest::Segment, url, range)
         .await?
         .error_for_status()
-        .map_err(|e| SendFailure::Transient(DownloadError::from(e)))
+        .map_err(|error| {
+            let expired = ctx.offline_pair
+                && matches!(
+                    error.status().map(|status| status.as_u16()),
+                    Some(401 | 403 | 404 | 410)
+                );
+            if expired {
+                SendFailure::Abort(error.into())
+            } else {
+                SendFailure::Transient(error.into())
+            }
+        })
 }
 
 /// Stream a single segment's response directly to file with speed limiting and
@@ -3726,6 +3886,7 @@ mod tests {
                 12,
                 12,
                 24,
+                "",
             )
         };
         let without_checkpoint = run().await;
@@ -3822,6 +3983,7 @@ mod tests {
             &mut fresh_progress(),
             Some(DashTrack::Video),
             DashTrack::Video,
+            "",
         )
         .await
         .expect("first run");
@@ -3844,6 +4006,7 @@ mod tests {
             &mut fresh_progress(),
             Some(DashTrack::Video),
             DashTrack::Video,
+            "",
         )
         .await
         .expect("second run");
@@ -3983,6 +4146,7 @@ mod tests {
             &mut fresh_progress(),
             Some(DashTrack::Video),
             DashTrack::Video,
+            "",
         )
         .await
         .expect("download after refresh");
@@ -4048,6 +4212,7 @@ mod tests {
             &mut fresh_progress(),
             Some(DashTrack::Video),
             DashTrack::Video,
+            "",
         )
         .await
         .expect_err("refresh abort fails the task");
@@ -4336,6 +4501,7 @@ mod tests {
 
     #[test]
     fn track_probe_reads_length_and_last_modified() {
+        use reqwest::StatusCode;
         use reqwest::header::{CONTENT_RANGE, HeaderMap, HeaderValue, LAST_MODIFIED};
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -4346,14 +4512,17 @@ mod tests {
             LAST_MODIFIED,
             HeaderValue::from_static("Wed, 18 Mar 2026 12:28:19 GMT"),
         );
-        let probe = super::track_probe_from_headers(&headers);
+        let probe = super::track_probe_from_headers(StatusCode::PARTIAL_CONTENT, &headers);
         assert_eq!(probe.len, Some(240_334_643));
         assert_eq!(probe.last_modified, "Wed, 18 Mar 2026 12:28:19 GMT");
+        let full_response = super::track_probe_from_headers(StatusCode::OK, &headers);
+        assert_eq!(full_response.len, None);
+        assert_eq!(full_response.last_modified, probe.last_modified);
 
         // 全长未知（`*`）不影响服务器时间；无 Last-Modified 时为空串。
         let mut unknown = HeaderMap::new();
         unknown.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 0-0/*"));
-        let probe = super::track_probe_from_headers(&unknown);
+        let probe = super::track_probe_from_headers(StatusCode::PARTIAL_CONTENT, &unknown);
         assert_eq!(probe.len, None);
         assert!(probe.last_modified.is_empty());
     }

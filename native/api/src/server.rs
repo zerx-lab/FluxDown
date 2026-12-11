@@ -1847,7 +1847,7 @@ pub(crate) async fn api_rename_task(
         (status = 200, description = "已更换", body = fluxdown_protocol::daemon::ResultMessage),
         (status = 400, description = "地址非法（message 为错误码 `invalid-url` 或 thunder 解码错误原文）", body = fluxdown_protocol::daemon::ResultMessage),
         (status = 404, description = "任务不存在", body = fluxdown_protocol::daemon::ResultMessage),
-        (status = 409, description = "业务拒绝（message 为错误码 `task-active` / `task-completed` / `bt-unsupported` / `protocol-unsupported` / `protocol-mismatch`）", body = fluxdown_protocol::daemon::ResultMessage),
+        (status = 409, description = "业务拒绝（message 为错误码 `task-active` / `task-completed` / `bt-unsupported` / `protocol-unsupported` / `protocol-mismatch` / `credential-origin-mismatch` / `checkpoint-unsupported`）", body = fluxdown_protocol::daemon::ResultMessage),
         (status = 401, description = "token 无效", body = fluxdown_protocol::daemon::ResultMessage),
     ),
     security(("bearerAuth" = []), ("tokenHeader" = []))

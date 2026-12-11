@@ -4,8 +4,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { byteUnit, useFileSizeUnits } from '../../../lib/fileSizeUnits'
 import { useT } from '../../../i18n'
+import type { TFunction } from '../../../i18n'
 import { RpcError, TASK_STATUS, rpc, useTask, useTasksLoading } from '../../../lib/rpc'
-import { rpcErrorText } from '../../../lib/rpcErrorText'
+import { RPC_ERROR_KEYS, rpcErrorKind, rpcErrorText } from '../../../lib/rpcErrorText'
 import type { TaskDto } from '../../../lib/rpc'
 import { ThreadsRiskCallout } from '../../../lib/ThreadsRiskCallout'
 import { ConfirmFooter, Dialog, FieldError, FieldHint, Form, FormField, Input, Spinner, toast } from '../../../ui'
@@ -33,6 +34,8 @@ const CHANGE_URL_ERRORS: Readonly<Record<string, string>> = {
   'bt-unsupported': 'webChangeUrlErrBtUnsupported',
   'protocol-unsupported': 'webChangeUrlErrProtocolUnsupported',
   'protocol-mismatch': 'webChangeUrlErrProtocolMismatch',
+  'credential-origin-mismatch': 'errReasonChangeUrlCredentialOrigin',
+  'checkpoint-unsupported': 'errReasonChangeUrlCheckpoint',
   'not-found': 'webChangeUrlErrNotFound',
 }
 
@@ -53,6 +56,8 @@ function SingleFieldDialog({
   errors,
   timeoutKey,
   onClose,
+  afterField,
+  describeError = rpcErrorText,
 }: {
   title: string
   label: string
@@ -64,6 +69,8 @@ function SingleFieldDialog({
   errors: Readonly<Record<string, string>>
   timeoutKey?: string
   onClose: () => void
+  afterField?: string
+  describeError?: (error: unknown, t: TFunction) => string
 }) {
   const t = useT()
   const [value, setValue] = useState(initial)
@@ -84,7 +91,7 @@ function SingleFieldDialog({
       onClose()
     } catch (err) {
       const key = err instanceof RpcError && err.is('timeout') && timeoutKey ? timeoutKey : mapEngineError(err, errors)
-      setError(key ? t(key) : rpcErrorText(err, t))
+      setError(key ? t(key) : describeError(err, t))
       setPending(false)
     }
   }
@@ -107,11 +114,15 @@ function SingleFieldDialog({
             autoFocus
             autoComplete="off"
             onFocus={(event) => event.target.select()}
-            onChange={(event) => setValue(event.target.value)}
+            onChange={(event) => {
+              setValue(event.target.value)
+              setError('')
+            }}
           />
         </FormField>
         {hint ? <FieldHint>{hint}</FieldHint> : null}
         {error ? <FieldError className="break-all">{error}</FieldError> : null}
+        {afterField ? <FieldHint>{afterField}</FieldHint> : null}
         {/* 让回车提交：隐藏的提交按钮 */}
         <button type="submit" className="hidden" tabIndex={-1} aria-hidden />
       </Form>
@@ -186,15 +197,29 @@ function ChangeUrlBody({ taskId, url, failed }: { taskId: string; url: string; f
       label={t('webChangeUrlLabel')}
       placeholder={t('webChangeUrlPlaceholder')}
       okLabel={t('webChangeUrl')}
-      initial={url}
+      initial=""
+      hint={t('webChangeUrlPasteHint')}
+      afterField={t(/^https?:\/\//i.test(url) ? 'webChangeUrlProgressHint' : 'webChangeUrlRestartHint')}
+      describeError={describeChangeUrlError}
       errors={CHANGE_URL_ERRORS}
       onClose={closeChangeUrl}
       submit={async (next) => {
+        if (next === url) return
         await rpc.daemon.task.changeUrl({ taskId, url: next })
         await resumeIfFailed(taskId, failed)
       }}
     />
   )
+}
+
+// Older hosts can include the URL or request credentials in diagnostic messages.
+function describeChangeUrlError(error: unknown, t: TFunction): string {
+  if (!(error instanceof RpcError)) return t('localServiceActionFailed')
+  switch (error.data?.reason) {
+    case 'changeUrlCredentialOrigin': return t('errReasonChangeUrlCredentialOrigin')
+    case 'changeUrlCheckpoint': return t('errReasonChangeUrlCheckpoint')
+    default: return t(RPC_ERROR_KEYS[rpcErrorKind(error)])
+  }
 }
 
 

@@ -885,6 +885,11 @@ pub const BT_DISABLED_MESSAGE: &str = UNSUPPORTED_PROTOCOL_MESSAGE;
 pub const UNSUPPORTED_PROTOCOL_MESSAGE: &str =
     "unsupported link: protocol not available in this build";
 
+/// Stored credentials cannot move to another request origin.
+pub const CHANGE_URL_CREDENTIAL_ORIGIN_ERROR: &str = "credential-origin-mismatch";
+/// The saved transfer plan cannot be resumed with this source.
+pub const CHANGE_URL_CHECKPOINT_ERROR: &str = "checkpoint-unsupported";
+
 /// URL 去重比较前的归一化：只剥离 fragment（`#` 之后的部分）与首尾空白。
 /// 下载链接的 fragment 极少携带语义（网页锚点惯例），刻意不处理 query——
 /// 部分 CDN 签名 URL 用不同 query token 分发同一份内容，一并折叠会把两个
@@ -896,9 +901,10 @@ fn normalize_url_for_dedup(url: &str) -> String {
 /// 任务地址的换源协议分类：仅 http(s)/ftp 允许 [`DownloadManager::change_task_url`]
 /// 换源，其余协议（ed2k/磁力/本地哨兵等）返回 `None`。
 fn task_url_protocol(url: &str) -> Option<&'static str> {
-    if url.starts_with("http://") || url.starts_with("https://") {
+    let (scheme, _) = url.split_once("://")?;
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
         Some("http")
-    } else if is_ftp_url(url) {
+    } else if scheme.eq_ignore_ascii_case("ftp") {
         Some("ftp")
     } else {
         None
@@ -1528,6 +1534,18 @@ impl DeleteTaskError {
     pub fn is_file_in_use(&self) -> bool {
         matches!(self, Self::Cleanup(error) if is_file_in_use_error(error))
     }
+}
+
+/// Whether [`DownloadManager::renew_offline_delivery`] committed an issuance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OfflineRenewalOutcome {
+    Renewed,
+    /// A failed task still has a worker or edit in flight; nothing changed.
+    TaskBusy,
+    /// A temporary file lease was busy; no task state or files changed.
+    PublicationBusy,
+    /// The retained video changed before the new addresses could be installed.
+    TargetChanged,
 }
 
 /// 文件正被其他程序占用：Windows 共享 / 锁冲突（`ERROR_SHARING_VIOLATION` = 32、
@@ -2895,6 +2913,20 @@ async fn run_http_family_task(run: HttpFamilyRun) {
     let panic_db = params.db.clone();
     let panic_progress_tx = params.progress_tx.clone();
     let mut params = params;
+    if params.unattended {
+        match params.db.load_offline_delivery(&task_id).await {
+            Ok(sources) => {
+                params.spec.offline_delivery = (!sources.is_empty()).then(|| Arc::from(sources));
+            }
+            Err(error) => {
+                persist_task_failure(&task_id, error.to_string(), &panic_db, &panic_progress_tx)
+                    .await;
+                finish_worker_reservation(checksum_prelude.as_ref()).await;
+                send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+                return;
+            }
+        }
+    }
     // 拦截阶段的插件请求跟随任务出口（Prepare 用起跑出口；改道 / PAC 后再同步一次）。
     crate::intercept::sync_egress(&params);
     // HTML saves replay the stored request, without resolver or Prepare patches.
@@ -4005,6 +4037,12 @@ impl PendingQueue {
 
     fn get(&self, index: usize) -> Option<&QueuedTask> {
         self.items.get(index)
+    }
+
+    fn reload_on_start(&mut self, task_id: &str) {
+        if let Some(queued) = self.items.iter_mut().find(|q| q.task_id == task_id) {
+            queued.is_resume = true;
+        }
     }
 
     fn push_back(&mut self, queued: QueuedTask) {
@@ -14198,11 +14236,11 @@ impl DownloadManager {
         if let Err(error) = self.db.reset_task_speed_history(task_id).await {
             crate::logger::report_error("download-manager", "reset speed history", &error);
         }
-        self.resume_restarted_task(task_id).await;
+        self.resume_restarted_task(task_id, 0).await;
         Ok(true)
     }
 
-    async fn resume_restarted_task(&mut self, task_id: &str) {
+    async fn resume_restarted_task(&mut self, task_id: &str, baseline: i64) {
         // 内存态复位：重试配额/failover 标记/退避占用全部作废。
         self.auto_retry_counts.remove(task_id);
         #[cfg(feature = "plugins")]
@@ -14217,8 +14255,8 @@ impl DownloadManager {
             .progress_tx
             .send(ProgressUpdate {
                 task_id: task_id.to_owned(),
-                downloaded_bytes: 0,
-                download_baseline: Some(0),
+                downloaded_bytes: baseline,
+                download_baseline: Some(baseline),
                 status: 0,
                 ..Default::default()
             })
@@ -18749,12 +18787,11 @@ impl DownloadManager {
         Ok(())
     }
 
-    /// 更换任务下载源地址（旧链接失效但内容不变的场景），保留已下载分段与
-    /// 进度：`task_segments` 按 `task_id` 索引，与 `url` 无关，续传直接沿用
-    /// 既有 `downloaded_bytes` 从新地址继续。返回稳定错误码（供前端映射
-    /// i18n）：`invalid-url` / `task-active` / `task-completed` /
-    /// `bt-unsupported` / `not-found` / `protocol-unsupported` /
-    /// `protocol-mismatch`，thunder 链接解码失败透传其错误文本。
+    /// 更换任务下载源地址。HTTP 只在实际数据响应证实同一版本时复用断点；
+    /// 无证据时保留原断点。返回稳定错误码（供前端映射 i18n）：
+    /// `invalid-url` / `task-active` / `task-completed` / `bt-unsupported` /
+    /// `not-found` / `protocol-unsupported` / `protocol-mismatch` /
+    /// `credential-origin-mismatch` / `checkpoint-unsupported`。
     ///
     /// 约束与行为：
     /// - 仅接受非活跃、非完成任务：downloading(1)/preparing(5) 与
@@ -18765,14 +18802,8 @@ impl DownloadManager {
     /// - 新地址若是 `thunder://` 链接先解出真实地址；解出/原始地址都必须
     ///   是 http(s) 或 ftp，且协议分类须与旧地址一致（HTTP↔HTTP、
     ///   FTP↔FTP）——跨协议换源等价于建新任务，不在本方法范围内。
-    /// - 写入新地址后清空历史 `error_message`（状态不变）并重置自动重试/
-    ///   failover 配额，给新地址一次干净的重试预算；同时清空首次 probe 记录的
-    ///   ETag/Last-Modified 基线——新源几乎必然给出不同 validator，不清会在
-    ///   续传首个 206 上触发 `VersionChanged` 清盘重下，与「换链续传」目的
-    ///   相悖（内容一致性此后由 Content-Range 总大小与可选 checksum 兜底）；
-    ///   同时置 `source_changed`：下次续传探测后零容差比对新旧大小，不一致（换成了
-    ///   另一个文件，含只差几百 KB 的新版本）即清空进度从头下载，见
-    ///   `Db::settle_source_change`；大小完全一致时沿用进度（内容是否相同无从判定）。
+    /// - HTTP 保留原响应证据，供实际 Range 响应验证。FTP 沿用独立的换源规则。
+    /// - 旧地址的请求体不能用于新地址；受保护的凭据不能迁移到不同源。
     ///   不主动切换任务状态——续传或重试由调用方另行触发。
     /// - `new_audio_url`：视频 + 音频轨对任务同时换音频地址（与旧地址同协议分类）；只对已有
     ///   音轨的任务有效，否则 `audio-unsupported`。`None` = 音轨地址不变。
@@ -18838,6 +18869,63 @@ impl DownloadManager {
         if t.url == decoded_new && new_audio.is_none() {
             return Ok(());
         }
+        if old_protocol == "http" {
+            let audio = self
+                .db
+                .load_audio_url(task_id)
+                .await
+                .map_err(|error| format!("db: {error:#}"))?;
+            let primary = std::iter::once((t.url.as_str(), decoded_new.as_str()));
+            let mut crosses_origin = false;
+            for (old, new) in primary.chain(audio.as_deref().zip(new_audio.as_deref())) {
+                let old_url = reqwest::Url::parse(old).map_err(|_| "invalid-url".to_owned())?;
+                let new_url = reqwest::Url::parse(new).map_err(|_| "invalid-url".to_owned())?;
+                if !new_url.username().is_empty() || new_url.password().is_some() {
+                    return Err("invalid-url".to_owned());
+                }
+                crosses_origin |= !crate::credential_scope::same_origin(&old_url, &new_url);
+            }
+            if crosses_origin {
+                let (cookies, referrer, headers) = crate::task_edit::stored_context(&self.db, &t)
+                    .await
+                    .map_err(|error| format!("db: {error:#}"))?;
+                if !cookies.is_empty()
+                    || !referrer.is_empty()
+                    || headers
+                        .keys()
+                        .any(|name| !name.eq_ignore_ascii_case("user-agent"))
+                    || !t.properties.auth_ref.is_empty()
+                {
+                    return Err(CHANGE_URL_CREDENTIAL_ORIGIN_ERROR.to_owned());
+                }
+            }
+            let resolver_item = self
+                .db
+                .get_task_resolver_item(task_id)
+                .await
+                .map_err(|error| format!("db: {error:#}"))?;
+            let manifest_or_pair = audio.is_some()
+                || hls_downloader::is_hls_url(&decoded_new)
+                || dash_downloader::is_dash_url(&t.url)
+                || dash_downloader::is_dash_url(&decoded_new);
+            // A playlist-looking old URL can have been handled by the plain
+            // HTTP writer. Only actual HTTP checkpoint evidence overrides its suffix.
+            if !resolver_item.is_empty()
+                || ((manifest_or_pair || hls_downloader::is_hls_url(&t.url))
+                    && !self
+                        .never_started(&t)
+                        .await
+                        .map_err(|error| format!("db: {error:#}"))?
+                    && (manifest_or_pair
+                        || !self
+                            .db
+                            .has_http_download_checkpoint(task_id)
+                            .await
+                            .map_err(|error| format!("db: {error:#}"))?))
+            {
+                return Err(CHANGE_URL_CHECKPOINT_ERROR.to_owned());
+            }
+        }
         if let Some(audio) = &new_audio
             && let Err(e) = self.db.save_audio_url(task_id, audio).await
         {
@@ -18863,7 +18951,9 @@ impl DownloadManager {
                 e
             );
         }
-        if let Err(e) = self.db.set_task_validator(task_id, "", "").await {
+        if old_protocol != "http"
+            && let Err(e) = self.db.set_task_validator(task_id, "", "").await
+        {
             log_info!(
                 "[manager] change_task_url {} clear validator error: {}",
                 task_id,
@@ -18884,6 +18974,7 @@ impl DownloadManager {
         self.auto_failover_attempts.remove(task_id);
         // 换上的是普通链接（库里的非 GET 方法已随换源清空）：旧表单事务不再适用。
         self.replayable_requests.remove(task_id);
+        self.pending_queue.reload_on_start(task_id);
         log_info!(
             "[manager] change_task_url {}: '{}' -> '{}'",
             task_id,
@@ -18892,6 +18983,220 @@ impl DownloadManager {
         );
         self.send_tasks_snapshot().await;
         Ok(())
+    }
+
+    /// Install fresh delivery URLs without trusting their bytes to match an old partial.
+    pub async fn renew_offline_delivery(
+        &mut self,
+        task_id: &str,
+        primary: Option<downloader::OfflineDeliverySource>,
+        audio: Option<downloader::OfflineDeliverySource>,
+    ) -> Result<OfflineRenewalOutcome, String> {
+        fn checked(
+            mut source: downloader::OfflineDeliverySource,
+        ) -> Result<downloader::OfflineDeliverySource, String> {
+            let url = reqwest::Url::parse(&source.url).map_err(|_| "invalid-url")?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || hls_downloader::is_hls_url(url.as_str())
+                || dash_downloader::is_dash_url(url.as_str())
+            {
+                return Err("invalid-url".into());
+            }
+            if source.headers.iter().any(|(name, value)| {
+                !name
+                    .get(..2)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-"))
+                    || reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err()
+                    || reqwest::header::HeaderValue::from_str(value).is_err()
+            }) {
+                return Err("invalid-delivery-headers".into());
+            }
+            source.url = url.to_string();
+            Ok(source)
+        }
+
+        let task = self
+            .db
+            .load_task_by_id(task_id)
+            .await
+            .map_err(|e| format!("db: {e}"))?
+            .ok_or("not-found")?;
+        if task.status != 4
+            || task.error_message.is_empty()
+            || task_url_protocol(&task.url) != Some("http")
+            || !task.properties.auth_ref.is_empty()
+            || !task.properties.credential_ref.is_empty()
+            || !self
+                .db
+                .is_task_unattended(task_id)
+                .await
+                .map_err(|e| format!("db: {e}"))?
+        {
+            return Err("offline-task-not-renewable".into());
+        }
+        if self.redownload_worker_generation(task_id).is_some()
+            || self.edit_jobs.is_running(task_id)
+        {
+            return Ok(OfflineRenewalOutcome::TaskBusy);
+        }
+        let has_audio = self
+            .db
+            .load_audio_url(task_id)
+            .await
+            .map_err(|e| format!("db: {e}"))?
+            .is_some();
+        if has_audio != audio.is_some() || (primary.is_none() && audio.is_none()) {
+            return Err("audio-unsupported".into());
+        }
+        let primary = primary.map(checked).transpose()?;
+        let audio = audio.map(checked).transpose()?;
+        let primary_url = primary
+            .as_ref()
+            .map_or(task.url.as_str(), |source| source.url.as_str());
+        if audio
+            .as_ref()
+            .is_some_and(|source| source.url == primary_url)
+        {
+            return Err("invalid-url".into());
+        }
+
+        let db_error = |error: crate::db::DbError| format!("db: {error}");
+        let video_bytes = if has_audio {
+            self.db
+                .offline_audio_renewal_base(task_id)
+                .await
+                .map_err(db_error)?
+        } else {
+            None
+        };
+        if primary.is_none() != video_bytes.is_some() {
+            // The retained video may have changed since the agent queried the target.
+            return Ok(OfflineRenewalOutcome::TargetChanged);
+        }
+        let retained_primary = if video_bytes.is_some() {
+            self.db
+                .load_offline_delivery(task_id)
+                .await
+                .map_err(db_error)?
+                .into_iter()
+                .find(|source| source.url == primary_url)
+        } else {
+            None
+        };
+        let delivery = match (
+            primary.as_ref().or(retained_primary.as_ref()),
+            audio.as_ref(),
+        ) {
+            (Some(primary), Some(audio)) => serde_json::to_string(&[primary, audio]),
+            (Some(source), None) | (None, Some(source)) => serde_json::to_string(&[source]),
+            (None, None) => return Err("invalid-url".into()),
+        }
+        .map_err(|_| "invalid-delivery-headers")?;
+
+        // Generic task progress includes completed video bytes and audio checkpoints.
+        // It is not evidence for deleting the primary temporary file.
+        let ids = [task.task_id];
+        let mut plans = self
+            .plan_batch_deletion(&ids, BatchDeleteMode::KeepOutputs)
+            .await
+            .map_err(|e| format!("db: {e}"))?;
+        let mut files = plans.remove(task_id).ok_or("not-found")?;
+        let owned = self
+            .db
+            .load_cleanup_task(task_id)
+            .await
+            .map_err(db_error)?
+            .ok_or("not-found")?;
+        let primary_path = download_temp_path(&files.save_dir, &files.file_name);
+        files.owns_partial = files.owns_partial
+            && video_bytes.is_none()
+            && self
+                .db
+                .dash_pair_video_bytes(task_id)
+                .await
+                .map_err(db_error)?
+                .is_none()
+            && (files.checksum_claim.is_some()
+                || primary_path.file_name().and_then(|name| name.to_str())
+                    == Some(owned.http_partial_name.as_str())
+                || (owned.audio_partial_name.is_empty()
+                    && owned.audio_output_name.is_empty()
+                    && self
+                        .db
+                        .has_written_segment_checkpoint(task_id)
+                        .await
+                        .map_err(db_error)?));
+        let primary_lease = if files.owns_partial {
+            match Self::offline_partial_lease(&primary_path, task_id).await {
+                Ok(lease) => lease,
+                Err(downloader::DownloadError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Ok(OfflineRenewalOutcome::PublicationBusy);
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        } else {
+            None
+        };
+        files.owns_partial = primary_lease.is_some();
+        let audio_lease = if let Some(path) = files.audio_paths[0].as_ref() {
+            match Self::offline_partial_lease(path, task_id).await {
+                Ok(lease) => lease,
+                Err(downloader::DownloadError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Ok(OfflineRenewalOutcome::PublicationBusy);
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        } else {
+            None
+        };
+        if audio_lease.is_none() {
+            files.audio_paths[0] = None;
+        }
+        if !self
+            .db
+            .reset_offline_delivery(
+                task_id,
+                primary_url,
+                audio.as_ref().map_or("", |source| &source.url),
+                &delivery,
+                video_bytes,
+            )
+            .await
+            .map_err(|e| format!("db: {e}"))?
+        {
+            return Err("offline-task-not-renewable".into());
+        }
+        // Only unlink after the durable reset; cleanup failure must not make
+        // an already committed issuance look uncommitted.
+        if let Err(error) = remove_deleted_task_files(task_id, &files).await {
+            crate::logger::report_warning(
+                "download-manager",
+                "clean renewed offline partial",
+                &error,
+            );
+        }
+        drop((primary_lease, audio_lease));
+        self.checksum_preludes.remove(task_id);
+        self.replayable_requests.remove(task_id);
+        self.pending_queue.reload_on_start(task_id);
+        self.resume_restarted_task(task_id, video_bytes.unwrap_or(0))
+            .await;
+        Ok(OfflineRenewalOutcome::Renewed)
+    }
+
+    async fn offline_partial_lease(
+        path: &Path,
+        task_id: &str,
+    ) -> Result<Option<crate::temp_file_guard::TempFileGuard>, downloader::DownloadError> {
+        let lease = crate::temp_file_guard::TempFileGuard::acquire(path, task_id).await?;
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(metadata) => Ok(metadata.is_file().then_some(lease)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Move a task to a different queue and broadcast the updated queue list.
@@ -24854,6 +25159,242 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn offline_renewal_database_failure_keeps_both_partials_and_checkpoints() {
+        let (dir, db, injector) = sqlite_fault_fixture("offline_checkpoint_failure").await;
+        let id = "offline-atomic";
+        insert_task_at_status(&db, id, &dir.to_string_lossy(), "file.bin", 4).await;
+        db.set_task_unattended(id).await.unwrap();
+        db.update_task_status(id, 4, "HTTP 403").await.unwrap();
+        db.save_audio_url(id, "https://example.com/old-audio")
+            .await
+            .unwrap();
+        db.record_http_partial(id, "file.bin.fdownloading")
+            .await
+            .unwrap();
+        db.commit_http_single_progress(id, 4).await.unwrap();
+        db.record_audio_partial(id, "file.audio.m4a.fdownloading")
+            .await
+            .unwrap();
+        db.insert_segments(id, &[(0, 0, 15)]).await.unwrap();
+        db.update_segment_progress(id, 0, 4).await.unwrap();
+        let filter = format!("hls_filter_{id}");
+        db.set_config(&filter, "previous filter").await.unwrap();
+        let primary = dir.join("file.bin.fdownloading");
+        let audio = dir.join("file.audio.m4a.fdownloading");
+        std::fs::write(&primary, b"video").unwrap();
+        std::fs::write(&audio, b"audio").unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_checkpoint_reset BEFORE DELETE ON config
+             WHEN OLD.key = 'hls_filter_offline-atomic'
+             BEGIN SELECT RAISE(FAIL, 'checkpoint reset denied'); END",
+        )
+        .execute(&injector)
+        .await
+        .unwrap();
+
+        let mut manager = sched_manager(&db, 1);
+        let new_source = |url: &str| downloader::OfflineDeliverySource {
+            url: url.into(),
+            headers: HashMap::new(),
+        };
+        let result = manager
+            .renew_offline_delivery(
+                id,
+                Some(new_source("https://example.com/new-video")),
+                Some(new_source("https://example.com/new-audio")),
+            )
+            .await;
+        assert!(result.unwrap_err().contains("checkpoint reset denied"));
+        let task = db.load_task_by_id(id).await.unwrap().unwrap();
+        assert_eq!(task.url, "http://example.com/file.bin");
+        assert_eq!(task.status, 4);
+        assert_eq!(task.downloaded_bytes, 4);
+        assert_eq!(db.load_segments(id).await.unwrap()[0].downloaded_bytes, 4);
+        assert_eq!(std::fs::read(primary).unwrap(), b"video");
+        assert_eq!(std::fs::read(audio).unwrap(), b"audio");
+        injector.close().await;
+        drop((manager, db));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_renewal_clears_pair_checkpoint_without_unlinking_unowned_video_partial() {
+        let dir = unique_filetrack_test_dir("offline_pair_ownership");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let id = "offline-pair";
+        insert_task_at_status(&db, id, &dir.to_string_lossy(), "file.bin", 4).await;
+        db.set_task_unattended(id).await.unwrap();
+        db.update_task_status(id, 4, "HTTP 403").await.unwrap();
+        db.update_task_progress(id, 5).await.unwrap();
+        db.save_audio_url(id, "https://example.com/old-audio")
+            .await
+            .unwrap();
+        let video = dir.join("file.bin");
+        std::fs::write(&video, b"video").unwrap();
+        db.record_dash_pair_video_output(id, &video, 5, "")
+            .await
+            .unwrap();
+        db.record_audio_partial(id, "file.audio.m4a.fdownloading")
+            .await
+            .unwrap();
+        db.insert_segments(id, &[(0, 0, 15)]).await.unwrap();
+        db.update_segment_progress(id, 0, 4).await.unwrap();
+        let unrelated = dir.join("file.bin.fdownloading");
+        let audio = dir.join("file.audio.m4a.fdownloading");
+        std::fs::write(&unrelated, b"someone else's file").unwrap();
+        std::fs::write(&audio, b"old audio").unwrap();
+
+        let mut manager = sched_manager(&db, 1);
+        let _progress = manager.take_progress_rx().unwrap();
+        occupy_slot(&mut manager, "another-task", 0, MAIN_QUEUE_ID, false);
+        let new_source = |url: &str| downloader::OfflineDeliverySource {
+            url: url.into(),
+            headers: HashMap::new(),
+        };
+        let stale = manager
+            .renew_offline_delivery(
+                id,
+                Some(new_source("https://example.com/new-video")),
+                Some(new_source("https://example.com/new-audio")),
+            )
+            .await;
+        assert_eq!(stale.unwrap(), OfflineRenewalOutcome::TargetChanged);
+        assert_eq!(db.load_segments(id).await.unwrap()[0].downloaded_bytes, 4);
+        assert_eq!(std::fs::read(&audio).unwrap(), b"old audio");
+
+        // Replace the video with an identically sized file and preserve its
+        // mtime, so neither length nor mtime can detect the substitution.
+        let modified = std::fs::metadata(&video).unwrap().modified().unwrap();
+        std::fs::rename(&video, dir.join("original.bin")).unwrap();
+        std::fs::write(&video, b"other").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&video)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let invalid = manager
+            .renew_offline_delivery(id, None, Some(new_source("https://example.com/new-audio")))
+            .await;
+        assert_eq!(invalid.unwrap(), OfflineRenewalOutcome::TargetChanged);
+        assert_eq!(db.load_segments(id).await.unwrap()[0].downloaded_bytes, 4);
+        assert_eq!(std::fs::read(&audio).unwrap(), b"old audio");
+
+        let outcome = manager
+            .renew_offline_delivery(
+                id,
+                Some(new_source("https://example.com/new-video")),
+                Some(new_source("https://example.com/new-audio")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, OfflineRenewalOutcome::Renewed);
+        let task = db.load_task_by_id(id).await.unwrap().unwrap();
+        assert_eq!(task.file_clear_state, FileClearState::RestartPending);
+        assert_eq!(task.downloaded_bytes, 0);
+        assert!(
+            db.get_config(&format!("hls_resume_{id}"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(db.load_segments(id).await.unwrap().is_empty());
+        assert_eq!(std::fs::read(video).unwrap(), b"other");
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"someone else's file");
+        assert!(!audio.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_renewal_publication_busy_preserves_task_and_owned_partial() {
+        let dir = unique_filetrack_test_dir("offline_busy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let save_dir = dir.to_string_lossy();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let id = "offline";
+        insert_task_at_status(&db, id, &save_dir, "file.bin", 4).await;
+        db.set_task_unattended(id).await.unwrap();
+        db.update_task_status(id, 4, "HTTP 403").await.unwrap();
+        db.record_http_partial(id, "file.bin.fdownloading")
+            .await
+            .unwrap();
+        db.commit_http_single_progress(id, 4).await.unwrap();
+        let partial = download_temp_path(&save_dir, "file.bin");
+        std::fs::write(&partial, b"part").unwrap();
+        let mut manager = sched_manager(&db, 1);
+        let gate = crate::temp_file_guard::TempFileGuard::acquire(&partial, "other-writer")
+            .await
+            .unwrap();
+
+        let outcome = manager
+            .renew_offline_delivery(
+                id,
+                Some(downloader::OfflineDeliverySource {
+                    url: "https://example.com/reissued.bin".into(),
+                    headers: HashMap::new(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, OfflineRenewalOutcome::PublicationBusy);
+        let task = db.load_task_by_id(id).await.unwrap().unwrap();
+        assert_eq!(task.url, "http://example.com/file.bin");
+        assert_eq!(task.status, 4);
+        assert_eq!(task.error_message, "HTTP 403");
+        assert_eq!(task.downloaded_bytes, 4);
+        assert_eq!(std::fs::read(&partial).unwrap(), b"part");
+        drop(gate);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_renewal_can_retry_after_the_failed_worker_finishes() {
+        let dir = unique_filetrack_test_dir("offline_failed_worker");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let id = "offline-failed-worker";
+        insert_task_at_status(&db, id, &dir.to_string_lossy(), "file.bin", 4).await;
+        db.set_task_unattended(id).await.unwrap();
+        db.update_task_status(id, 4, "HTTP 403").await.unwrap();
+        let mut manager = sched_manager(&db, 1);
+        let _progress = manager.take_progress_rx().unwrap();
+        occupy_slot(&mut manager, "another-task", 0, MAIN_QUEUE_ID, false);
+        occupy_slot(&mut manager, id, 7, MAIN_QUEUE_ID, false);
+        let renewed_url = "https://example.com/renewed";
+        let source = || {
+            Some(downloader::OfflineDeliverySource {
+                url: renewed_url.into(),
+                headers: HashMap::new(),
+            })
+        };
+
+        let outcome = manager
+            .renew_offline_delivery(id, source(), None)
+            .await
+            .unwrap();
+        assert_eq!(outcome, OfflineRenewalOutcome::TaskBusy);
+        let task = db.load_task_by_id(id).await.unwrap().unwrap();
+        assert_eq!(task.url, "http://example.com/file.bin");
+        assert_eq!(task.error_message, "HTTP 403");
+
+        manager
+            .on_task_done(&TaskDone::finished(id.to_owned(), 7))
+            .await;
+        let outcome = manager
+            .renew_offline_delivery(id, source(), None)
+            .await
+            .unwrap();
+        assert_eq!(outcome, OfflineRenewalOutcome::Renewed);
+        let task = db.load_task_by_id(id).await.unwrap().unwrap();
+        assert_eq!(task.url, renewed_url);
+        assert_eq!(task.status, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn pause_database_failure_keeps_barrier_until_matching_done() {
         let (dir, db, injector) = sqlite_fault_fixture("pause_barrier_failure").await;
         insert_task_at_status(&db, "pause-db", &dir.to_string_lossy(), "file.bin", 1).await;
@@ -27866,6 +28407,46 @@ mod tests {
         {
             // Windows 上 DB 句柄可能仍持有目录；清理不改变行为断言结果。
             crate::logger::report_warning("download-manager-test", "remove test directory", &error);
+        }
+    }
+
+    #[tokio::test]
+    async fn change_task_url_reports_credential_and_checkpoint_rejections() {
+        let dir = FiletrackTestDir::new("change_url_resume_rejections");
+        let save_dir = dir.0.to_str().unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let mut manager = sched_manager(&db, 1);
+
+        for (id, url, replacement, error) in [
+            (
+                "protected",
+                "https://example.com/file.bin",
+                "https://other.example/file.bin",
+                "credential-origin-mismatch",
+            ),
+            (
+                "manifest",
+                "https://example.com/old.mpd",
+                "https://example.com/new.mpd",
+                "checkpoint-unsupported",
+            ),
+        ] {
+            db.insert_task(id, url, "file.bin", save_dir, 1, 16, "", "", "", 2)
+                .await
+                .unwrap();
+            if id == "protected" {
+                db.set_task_request_context(id, "", "https://example.com/downloads", "")
+                    .await
+                    .unwrap();
+            } else {
+                db.update_task_progress(id, 8).await.unwrap();
+            }
+            assert_eq!(
+                manager.change_task_url(id, replacement, None).await,
+                Err(error.to_owned())
+            );
+            let unchanged = db.load_task_by_id(id).await.unwrap().unwrap();
+            assert_eq!(unchanged.url, url);
         }
     }
 

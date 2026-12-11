@@ -37,6 +37,10 @@ pub const DAEMON_TASK_RESUME: &str = "daemon.task.resume";
 pub const DAEMON_TASK_RENAME: &str = "daemon.task.rename";
 /// 更换任务下载源地址（`{taskId, url}`，语义同旧 `PUT /api/v1/tasks/{id}/url`）。
 pub const DAEMON_TASK_CHANGE_URL: &str = "daemon.task.changeUrl";
+/// Install freshly issued FluxCloud delivery addresses and restart the failed fetch (local agent only).
+pub const DAEMON_TASK_RENEW_OFFLINE: &str = "daemon.task.renewOffline";
+/// Whether a failed FluxCloud pair's published video allows renewing audio alone.
+pub const DAEMON_TASK_OFFLINE_RENEWAL_TARGET: &str = "daemon.task.offlineRenewalTarget";
 /// 修改任务线程数（`SetTaskSegmentsParams`），已下进度保留；完成或不存在的任务返回 `not-found`。
 pub const DAEMON_TASK_SET_SEGMENTS: &str = "daemon.task.setSegments";
 /// 修改任务代理并立即重建活跃连接（`SetTaskProxyParams`），不重启宿主。
@@ -621,6 +625,8 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_TASK_RESUME,
     DAEMON_TASK_RENAME,
     DAEMON_TASK_CHANGE_URL,
+    DAEMON_TASK_RENEW_OFFLINE,
+    DAEMON_TASK_OFFLINE_RENEWAL_TARGET,
     DAEMON_TASK_SET_SEGMENTS,
     DAEMON_TASK_SET_PROXY,
     DAEMON_TASK_EDIT_INFO,

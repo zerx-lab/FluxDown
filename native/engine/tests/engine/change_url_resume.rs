@@ -1,28 +1,58 @@
-//! 换源续传回归：浏览器扩展 hint 任务下到一半后 `change_task_url`。
-//!
-//! - 换成**另一个**文件（只小 300 KiB，落在 CDN 漂移容差内）：必须真实探测新链接、
-//!   丢弃旧进度从头下载，成品逐字节等于新文件（修复前：沿用 hint 跳过探测，旧大小
-//!   被当作新大小，分段越过新文件 EOF 持续 416 卡死，或拼成新旧混合文件）。
-//! - 换成**同一文件**的新链接（CDN 签名过期场景）：沿用进度续传，成品等于原文件。
-//!
-//! 运行：`cargo test -p fluxdown_engine --test engine change_url_resume -- --ignored`
+//! A replacement URL must prove that it can continue the existing HTTP checkpoint.
+//! Run with `cargo test -p fluxdown_engine --test engine change_url_resume -- --ignored`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fluxdown_engine::bt_config::BtConfig;
+use fluxdown_engine::download_manager::OfflineRenewalOutcome;
+use fluxdown_engine::downloader::OfflineDeliverySource;
 use fluxdown_engine::proxy_config::ProxyConfig;
 use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 
-const SIZE_A: usize = 8 * 1024 * 1024;
-/// 新文件只小 300 KiB：< 1 MiB 漂移容差，修复前会被当成「同一文件」。
-const SIZE_B: usize = SIZE_A - 300 * 1024;
+const SIZE_A: usize = 2 * 1024 * 1024;
+const SIZE_B: usize = SIZE_A + 1024;
+const TEMP_FILE: &str = "file.bin.fdownloading";
+const AUDIO_SIZE: usize = 96 * 1024;
+const ORIGINAL: &str = "/a.bin?X-Amz-Signature=old";
+const RETRY_PREFIX: usize = 384 * 1024;
+const ORIGINAL_HLS: &str = "/old.m3u8";
+const VIDEO_LAST_MODIFIED: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
+const AUDIO_LAST_MODIFIED: &str = "Thu, 22 Oct 2015 07:28:00 GMT";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Normal,
+    Unrecorded,
+    LiveAhead,
+    VolatileOnly,
+    LostSyncedBytes,
+    Full,
+    ChangedTotal,
+    Chunked,
+    TooLong,
+    TooShort,
+    InterruptedBody,
+    RetrySegmentBody,
+    ChecksumRecovery,
+    MissingSegments,
+    RetryStatus,
+    Fresh,
+    EmptySegments { preallocated: bool },
+    PostCheckpoint,
+    HlsFallback,
+    Offline,
+    OfflinePair,
+    OfflineAudio,
+}
 
 fn gen_body(len: usize, seed: u64) -> Vec<u8> {
     let mut x = seed.max(1);
@@ -41,6 +71,7 @@ struct Request {
     method: String,
     path: String,
     range: Option<(usize, Option<usize>)>,
+    delivery_key: Option<String>,
 }
 
 async fn read_request(stream: &mut TcpStream) -> Option<Request> {
@@ -62,45 +93,130 @@ async fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let method = first.next()?.to_string();
     let path = first.next()?.to_string();
     let mut range = None;
+    let mut delivery_key = None;
     for line in lines {
-        if let Some((name, value)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("range")
-        {
-            let (s, e) = value.trim().strip_prefix("bytes=")?.split_once('-')?;
-            let end = if e.trim().is_empty() {
-                None
-            } else {
-                Some(e.trim().parse().ok()?)
-            };
-            range = Some((s.trim().parse().ok()?, end));
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("x-fd-key") {
+                delivery_key = Some(value.trim().to_owned());
+            }
+            if name.eq_ignore_ascii_case("range") {
+                let (s, e) = value.trim().strip_prefix("bytes=")?.split_once('-')?;
+                let end = if e.trim().is_empty() {
+                    None
+                } else {
+                    Some(e.trim().parse().ok()?)
+                };
+                range = Some((s.trim().parse().ok()?, end));
+            }
         }
     }
     Some(Request {
         method,
         path,
         range,
+        delivery_key,
     })
 }
 
-/// 按路径分发文件；慢速发送（16 KiB / 20 ms）留出暂停窗口。`zero_starts` 统计
-/// 「从字节 0 开始」的数据请求数（用于判定是否从头重下）。
+#[derive(Default)]
+struct SegmentBodyRetry {
+    ranges: Mutex<Vec<(usize, usize)>>,
+    interrupt_first: Notify,
+    serve_retry: Notify,
+}
+
+// The original response stops before EOF so pausing is deterministic.
+// A distinct entry URL can redirect to the exact same final URL for valid continuation.
 async fn serve(
     mut stream: TcpStream,
     files: Arc<HashMap<String, Arc<Vec<u8>>>>,
     zero_starts: Arc<AtomicUsize>,
+    replacing: Arc<AtomicBool>,
+    mode: Mode,
+    hold_original: bool,
+    segment_body_retry: Option<Arc<SegmentBodyRetry>>,
 ) {
     let Some(req) = read_request(&mut stream).await else {
         return;
     };
-    let Some(body) = files.get(&req.path) else {
+    let replacing = replacing.load(Ordering::SeqCst);
+    if req.path == "/renew.bin" {
+        let original = if mode == Mode::HlsFallback {
+            ORIGINAL_HLS
+        } else {
+            ORIGINAL
+        };
+        let head = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {original}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ignored = stream.write_all(head.as_bytes()).await;
+        return;
+    }
+    if replacing && mode == Mode::RetryStatus {
+        let _ignored = stream
+            .write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return;
+    }
+    if mode == Mode::OfflineAudio
+        && ((replacing && req.path == ORIGINAL)
+            || (req.path == "/old-audio.bin" && req.range != Some((0, Some(0)))))
+    {
+        if req.path == ORIGINAL {
+            zero_starts.fetch_add(1, Ordering::SeqCst);
+        }
+        let _ignored = stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    }
+    let expected_key = if req.path == "/audio.bin" {
+        "audio"
+    } else {
+        "new"
+    };
+    if replacing
+        && matches!(mode, Mode::Offline | Mode::OfflinePair | Mode::OfflineAudio)
+        && req.delivery_key.as_deref() != Some(expected_key)
+    {
+        let _ignored = stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    }
+    let body_path = if mode == Mode::PostCheckpoint && req.method == "POST" && req.path == ORIGINAL
+    {
+        "/post-body"
+    } else {
+        req.path.as_str()
+    };
+    let Some(body) = files.get(body_path) else {
         let _ignored = stream
             .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
         return;
     };
     let total = body.len();
-    let common =
-        "Accept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nConnection: close";
+    let validator = match req.path.as_str() {
+        "/weak.bin" | "/larger.bin" => "",
+        "/a.bin?edition=new" => "ETag: \"edition-b\"\r\n",
+        _ => "ETag: \"edition-a\"\r\n",
+    };
+    let server_time = if mode == Mode::OfflineAudio {
+        let time = if req.path == ORIGINAL {
+            VIDEO_LAST_MODIFIED
+        } else {
+            AUDIO_LAST_MODIFIED
+        };
+        format!("Last-Modified: {time}\r\n")
+    } else {
+        String::new()
+    };
+    let common = format!(
+        "Accept-Ranges: bytes\r\n{validator}{server_time}Content-Type: application/octet-stream\r\nConnection: close"
+    );
     if req.method.eq_ignore_ascii_case("HEAD") {
         let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n{common}\r\n\r\n");
         let _ignored = stream.write_all(head.as_bytes()).await;
@@ -121,34 +237,95 @@ async fn serve(
         None => (0, total - 1, "200 OK"),
     };
     let chunk = &body[start..=end];
-    if start == 0 && chunk.len() > 1 {
-        zero_starts.fetch_add(1, Ordering::SeqCst);
-    }
+    let zero_attempt =
+        (start == 0 && chunk.len() > 1).then(|| zero_starts.fetch_add(1, Ordering::SeqCst));
+    let advertised_total = total + usize::from(replacing && mode == Mode::ChangedTotal);
     let range_header = if req.range.is_some() {
-        format!("Content-Range: bytes {start}-{end}/{total}\r\n")
+        format!("Content-Range: bytes {start}-{end}/{advertised_total}\r\n")
     } else {
         String::new()
     };
-    let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{range_header}{common}\r\n\r\n",
-        chunk.len()
-    );
+    let chunked = replacing && matches!(mode, Mode::Chunked | Mode::TooLong | Mode::TooShort);
+    let framing = if chunked {
+        "Transfer-Encoding: chunked".to_owned()
+    } else {
+        format!("Content-Length: {}", chunk.len())
+    };
+    let first_attempt = if let Some(retry) = &segment_body_retry
+        && replacing
+        && req.range.is_some()
+        && chunk.len() > 1
+    {
+        let mut ranges = retry.ranges.lock().unwrap();
+        ranges.push((start, end));
+        Some(ranges.len() == 1)
+    } else {
+        None
+    };
+    if first_attempt == Some(false)
+        && let Some(retry) = &segment_body_retry
+    {
+        retry.serve_retry.notified().await;
+    }
+    let head = format!("HTTP/1.1 {status}\r\n{framing}\r\n{range_header}{common}\r\n\r\n");
     if stream.write_all(head.as_bytes()).await.is_err() {
         return;
     }
-    for piece in chunk.chunks(16 * 1024) {
+    if chunked {
+        let len = chunk.len() - usize::from(mode == Mode::TooShort);
+        if stream
+            .write_all(format!("{len:X}\r\n").as_bytes())
+            .await
+            .is_err()
+            || stream.write_all(&chunk[..len]).await.is_err()
+        {
+            return;
+        }
+        let ending: &[u8] = if mode == Mode::TooLong {
+            b"\r\n1\r\nx\r\n0\r\n\r\n"
+        } else {
+            b"\r\n0\r\n\r\n"
+        };
+        let _ignored = stream.write_all(ending).await;
+        return;
+    }
+    if first_attempt == Some(true)
+        && let Some(retry) = &segment_body_retry
+    {
+        stream.write_all(&chunk[..chunk.len() / 2]).await.unwrap();
+        retry.interrupt_first.notified().await;
+        return;
+    }
+    if replacing && mode == Mode::InterruptedBody {
+        let _ignored = stream.write_all(&chunk[..chunk.len() / 2]).await;
+        return;
+    }
+    // The playlist parser must see EOF on the first request before falling back.
+    let reading_playlist = mode == Mode::HlsFallback && zero_attempt == Some(0);
+    for (index, piece) in chunk.chunks(16 * 1024).enumerate() {
         if stream.write_all(piece).await.is_err() {
             return;
         }
-        if chunk.len() > 4096 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        if hold_original
+            && !replacing
+            && !reading_playlist
+            && index == 23
+            && chunk.len() > 384 * 1024
+        {
+            // Hold the body before EOF until pause closes this request; polling
+            // durable progress must never race a completed fixture download.
+            if let Err(error) = stream.read(&mut [0u8; 1]).await {
+                assert!(matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                ));
+            }
+            return;
         }
     }
 }
 
-/// 建 hint 任务下载 `/a.bin` → 暂停 → 换到 `new_path` → 恢复到完成，返回
-/// （成品字节，恢复后从 0 起的数据请求数，换源前已下字节）。
-async fn run(name: &str, new_path: &str) -> (Vec<u8>, usize, i64) {
+async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool, mode: Mode) {
     let work_dir = std::env::temp_dir().join(format!("fluxdown_cu_{name}_{}", std::process::id()));
     if let Err(error) = tokio::fs::remove_dir_all(&work_dir).await {
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
@@ -156,21 +333,78 @@ async fn run(name: &str, new_path: &str) -> (Vec<u8>, usize, i64) {
     tokio::fs::create_dir_all(&work_dir).await.unwrap();
 
     let body_a = Arc::new(gen_body(SIZE_A, 1));
+    let hls = mode == Mode::HlsFallback;
+    let original = if hls { ORIGINAL_HLS } else { ORIGINAL };
+    let post_body = (mode == Mode::PostCheckpoint).then(|| Arc::new(gen_body(SIZE_A, 4)));
+    let prefix = post_body.as_ref().unwrap_or(&body_a)[..16].to_vec();
+    let empty_segments = matches!(mode, Mode::EmptySegments { .. });
     let mut files = HashMap::new();
-    files.insert("/a.bin".to_string(), body_a.clone());
-    files.insert("/a-resigned.bin".to_string(), body_a.clone());
-    files.insert("/b.bin".to_string(), Arc::new(gen_body(SIZE_B, 2)));
+    files.insert(original.into(), body_a.clone());
+    if let Some(post_body) = post_body {
+        files.insert("/post-body".into(), post_body);
+    }
+    if empty_segments {
+        files.insert("/larger.bin".into(), Arc::new(gen_body(SIZE_B, 5)));
+    }
+    files.insert(
+        "/a.bin?X-Amz-Signature=new".into(),
+        Arc::new(gen_body(SIZE_A, 2)),
+    );
+    files.insert("/weak.bin".into(), body_a.clone());
+    files.insert("/b.bin".into(), body_a.clone());
+    files.insert(
+        "/a.bin?edition=new".to_string(),
+        Arc::new(gen_body(SIZE_A, 2)),
+    );
+    files.insert("/audio.bin".into(), Arc::new(gen_body(AUDIO_SIZE, 3)));
+    if mode == Mode::OfflineAudio {
+        files.insert("/old-audio.bin".into(), files["/audio.bin"].clone());
+    }
     let files = Arc::new(files);
     let zero_starts = Arc::new(AtomicUsize::new(0));
+    let replacing = Arc::new(AtomicBool::new(false));
+    let segment_body_retry =
+        (mode == Mode::RetrySegmentBody).then(|| Arc::new(SegmentBodyRetry::default()));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let offline = matches!(mode, Mode::Offline | Mode::OfflinePair | Mode::OfflineAudio);
+    let completed_single = segments == 1 && matches!(mode, Mode::Full | Mode::ChangedTotal);
+    let replacement_addr = if offline {
+        let alternate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let alternate_addr = alternate.local_addr().unwrap();
+        let (files, starts, replacing) = (files.clone(), zero_starts.clone(), replacing.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = alternate.accept().await {
+                tokio::spawn(serve(
+                    stream,
+                    files.clone(),
+                    starts.clone(),
+                    replacing.clone(),
+                    mode,
+                    !completed_single,
+                    None,
+                ));
+            }
+        });
+        alternate_addr
+    } else {
+        addr
+    };
     {
-        let files = files.clone();
-        let zero_starts = zero_starts.clone();
+        let (files, starts, replacing) = (files.clone(), zero_starts.clone(), replacing.clone());
+        let segment_body_retry = segment_body_retry.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(serve(stream, files.clone(), zero_starts.clone()));
+                tokio::spawn(serve(
+                    stream,
+                    files.clone(),
+                    starts.clone(),
+                    replacing.clone(),
+                    mode,
+                    !completed_single && mode != Mode::OfflineAudio,
+                    segment_body_retry.clone(),
+                ));
             }
         });
     }
@@ -191,7 +425,13 @@ async fn run(name: &str, new_path: &str) -> (Vec<u8>, usize, i64) {
     let mut engine = Engine::new(config, Arc::new(NoopSink), Arc::new(NoopSelection))
         .await
         .expect("engine");
-    if let Some(mut rx) = engine.manager.take_progress_rx() {
+    if matches!(mode, Mode::InterruptedBody | Mode::RetrySegmentBody) {
+        engine.manager.set_max_auto_retries(0);
+    }
+    let mut progress_rx = engine.manager.take_progress_rx();
+    if segment_body_retry.is_none()
+        && let Some(mut rx) = progress_rx.take()
+    {
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
     }
     let mut done_rx = engine.manager.take_done_rx().expect("done receiver");
@@ -200,87 +440,780 @@ async fn run(name: &str, new_path: &str) -> (Vec<u8>, usize, i64) {
     let task_id = engine
         .manager
         .create_task(fluxdown_engine::download_manager::NewTaskSpec {
-            url: format!("http://{addr}/a.bin"),
+            url: format!("http://{addr}{original}"),
             save_dir: dir.clone(),
             file_name: "file.bin".to_string(),
-            segments: 4,
+            segments,
             hint_file_size: SIZE_A as i64,
+            checksum: if mode == Mode::ChecksumRecovery {
+                format!("sha256={:x}", Sha256::digest(body_a.as_slice()))
+            } else {
+                String::new()
+            },
+            start_paused: empty_segments
+                || matches!(mode, Mode::Fresh | Mode::OfflinePair | Mode::OfflineAudio),
+            method: (mode == Mode::PostCheckpoint).then(|| "POST".into()),
+            unattended_selection: offline,
+            audio_url: matches!(mode, Mode::OfflinePair | Mode::OfflineAudio)
+                .then(|| format!("http://{addr}/old-audio.bin")),
+            extra_headers: if offline {
+                HashMap::from([("X-Fd-Key".into(), "old".into())])
+            } else {
+                HashMap::new()
+            },
             ..Default::default()
         })
         .await
         .expect("create_task");
 
-    let mut waited = 0;
-    let downloaded_before = loop {
-        let downloaded: i64 = engine
+    let replacement = format!("http://{replacement_addr}{replacement}");
+    if mode == Mode::OfflineAudio {
+        engine.manager.set_use_server_time(true);
+        engine
             .db
-            .load_segments(&task_id)
+            .update_task_status(&task_id, 4, "expired issuance")
             .await
-            .unwrap_or_default()
-            .iter()
-            .map(|s| s.downloaded_bytes)
-            .sum();
-        if downloaded >= 512 * 1024 || waited >= 15_000 {
-            break downloaded;
+            .unwrap();
+        let old_source = |path: &str| OfflineDeliverySource {
+            url: format!("http://{addr}{path}"),
+            headers: HashMap::from([("X-Fd-Key".into(), "old".into())]),
+        };
+        assert_eq!(
+            engine
+                .manager
+                .renew_offline_delivery(
+                    &task_id,
+                    Some(old_source(original)),
+                    Some(old_source("/old-audio.bin")),
+                )
+                .await
+                .unwrap(),
+            OfflineRenewalOutcome::Renewed,
+        );
+        let done = tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        engine.manager.on_task_done(&done).await;
+        let failed = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
+        assert_eq!(failed.status, 4);
+        assert!(
+            failed.error_message.contains("403"),
+            "{}",
+            failed.error_message
+        );
+        assert_eq!(
+            engine
+                .db
+                .offline_audio_renewal_base(&task_id)
+                .await
+                .unwrap(),
+            Some(SIZE_A as i64)
+        );
+        assert_eq!(
+            tokio::fs::read(work_dir.join(&failed.file_name))
+                .await
+                .unwrap(),
+            *body_a
+        );
+
+        // Both old URLs are now unusable; the renewed audio uses a different
+        // origin and key. Not even a metadata request should hit old video.
+        replacing.store(true, Ordering::SeqCst);
+        zero_starts.store(0, Ordering::SeqCst);
+        let outcome = engine
+            .manager
+            .renew_offline_delivery(
+                &task_id,
+                None,
+                Some(OfflineDeliverySource {
+                    url: replacement,
+                    headers: HashMap::from([("X-Fd-Key".into(), "audio".into())]),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, OfflineRenewalOutcome::Renewed);
+        let done = tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        engine.manager.on_task_done(&done).await;
+        let completed = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
+        assert_eq!(completed.status, 3, "{}", completed.error_message);
+        assert_eq!(completed.file_name, failed.file_name);
+        assert_eq!(
+            zero_starts.load(Ordering::SeqCst),
+            1,
+            "only audio should be requested"
+        );
+        assert_eq!(
+            tokio::fs::read(work_dir.join(&completed.file_name))
+                .await
+                .unwrap(),
+            *body_a
+        );
+        let video_mtime: std::time::SystemTime =
+            chrono::DateTime::parse_from_rfc2822(VIDEO_LAST_MODIFIED)
+                .unwrap()
+                .into();
+        assert_eq!(
+            tokio::fs::metadata(work_dir.join(&completed.file_name))
+                .await
+                .unwrap()
+                .modified()
+                .unwrap(),
+            video_mtime,
+            "the final video must keep its original server timestamp, not audio's"
+        );
+        let artifacts = engine.db.load_task_artifacts(&task_id).await.unwrap();
+        let [audio] = artifacts.as_slice() else {
+            panic!("expected one audio artifact");
+        };
+        assert_eq!(
+            tokio::fs::read(work_dir.join(audio)).await.unwrap(),
+            gen_body(AUDIO_SIZE, 3)
+        );
+        drop(engine);
+        tokio::fs::remove_dir_all(work_dir).await.unwrap();
+        return;
+    }
+    if mode == Mode::Fresh {
+        engine
+            .manager
+            .change_task_url(&task_id, &replacement, None)
+            .await
+            .unwrap();
+        engine.manager.resume_task(&task_id).await;
+    }
+
+    let partial = work_dir.join(if hls {
+        "old.m3u8.fdownloading"
+    } else {
+        TEMP_FILE
+    });
+    if let Mode::EmptySegments { preallocated } = mode {
+        // Model the two on-disk layouts immediately after planning, before a
+        // worker receives a body. This is independent of the test filesystem.
+        let total = SIZE_A as i64;
+        engine
+            .db
+            .update_task_file_info(&task_id, "file.bin", total)
+            .await
+            .unwrap();
+        let plan = [(0, 0, total / 2 - 1), (1, total / 2, total - 1)];
+        let grow_plan = [(0, 0, total - 1)];
+        engine
+            .db
+            .insert_segments(&task_id, if preallocated { &plan } else { &grow_plan })
+            .await
+            .unwrap();
+        let file = tokio::fs::File::create(&partial).await.unwrap();
+        if preallocated {
+            file.set_len(SIZE_A as u64).await.unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        waited += 100;
-    };
-    assert!(downloaded_before > 0, "[{name}] 换源前应已有进度");
-
-    engine.manager.pause_task(&task_id).await;
-    let done = tokio::time::timeout(Duration::from_secs(10), done_rx.recv())
+    } else if mode == Mode::OfflinePair {
+        // The failed task left a staged file and a visible video; neither
+        // proves what byte sequence the renewed addresses will serve.
+        tokio::fs::write(work_dir.join("file.bin"), body_a.as_slice())
+            .await
+            .unwrap();
+        tokio::fs::write(&partial, &body_a[..32]).await.unwrap();
+        engine
+            .db
+            .update_task_progress(&task_id, SIZE_A as i64 + 32)
+            .await
+            .unwrap();
+    } else if completed_single {
+        let done = tokio::time::timeout(Duration::from_secs(8), done_rx.recv())
+            .await
+            .expect("original download must finish")
+            .expect("done channel open");
+        engine.manager.on_task_done(&done).await;
+        let task = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
+        assert_eq!(task.status, 3, "{}", task.error_message);
+        // Restore the synced writer's file to its pre-publication position,
+        // modeling a failed final rename without fabricating a checkpoint.
+        tokio::fs::rename(work_dir.join(&task.file_name), &partial)
+            .await
+            .unwrap();
+        engine
+            .db
+            .update_task_status(&task_id, 4, "final rename failed")
+            .await
+            .unwrap();
+    } else {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(mut file) = tokio::fs::File::open(&partial).await {
+                    let mut bytes = [0; 16];
+                    if file.read_exact(&mut bytes).await.is_ok() && bytes.as_slice() == prefix {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
         .await
-        .expect("pause should stop the downloader")
-        .expect("done channel open");
-    engine.manager.on_task_done(&done).await;
+        .expect("original transfer has written its partial file");
 
-    engine
-        .manager
-        .change_task_url(&task_id, &format!("http://{addr}{new_path}"), None)
+        engine.manager.pause_task(&task_id).await;
+        let done = tokio::time::timeout(Duration::from_secs(10), done_rx.recv())
+            .await
+            .expect("pause should stop the downloader")
+            .expect("done channel open");
+        engine.manager.on_task_done(&done).await;
+    }
+    if segments > 1 && matches!(mode, Mode::Full | Mode::ChangedTotal) {
+        tokio::fs::write(&partial, body_a.as_slice()).await.unwrap();
+        let middle = SIZE_A as i64 / 2;
+        engine.db.delete_segments(&task_id).await.unwrap();
+        engine
+            .db
+            .insert_segments(
+                &task_id,
+                &[(0, 0, middle - 1), (1, middle, SIZE_A as i64 - 1)],
+            )
+            .await
+            .unwrap();
+        for idx in [0, 1] {
+            engine
+                .db
+                .update_segment_progress(&task_id, idx, middle)
+                .await
+                .unwrap();
+        }
+        engine
+            .db
+            .update_task_progress(&task_id, SIZE_A as i64)
+            .await
+            .unwrap();
+    }
+    if segment_body_retry.is_some() {
+        // Keep the learned identity but make the resume layout deterministic:
+        // one unfinished interval with a nonzero durable prefix.
+        let mut file = tokio::fs::File::create(&partial).await.unwrap();
+        file.write_all(&body_a[..RETRY_PREFIX]).await.unwrap();
+        file.set_len(SIZE_A as u64).await.unwrap();
+        file.sync_data().await.unwrap();
+        engine.db.delete_segments(&task_id).await.unwrap();
+        engine
+            .db
+            .insert_segments(&task_id, &[(0, 0, SIZE_A as i64 - 1)])
+            .await
+            .unwrap();
+        engine
+            .db
+            .update_segment_progress(&task_id, 0, RETRY_PREFIX as i64)
+            .await
+            .unwrap();
+    }
+    if mode == Mode::LostSyncedBytes {
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&partial)
+            .await
+            .unwrap();
+        let size = file.metadata().await.unwrap().len();
+        file.set_len(size - 1).await.unwrap();
+    }
+    let checkpoint = tokio::fs::read(&partial).await.unwrap();
+    let persisted = engine
+        .db
+        .load_task_by_id(&task_id)
         .await
-        .expect("change url");
+        .unwrap()
+        .unwrap()
+        .downloaded_bytes;
+    let segment_progress = engine.db.load_segments(&task_id).await.unwrap();
+    if empty_segments {
+        assert_eq!(persisted, 0);
+        assert!(
+            segment_progress
+                .iter()
+                .all(|segment| segment.downloaded_bytes == 0)
+        );
+    } else {
+        assert!(
+            persisted > 0
+                || segment_progress
+                    .iter()
+                    .any(|segment| segment.downloaded_bytes > 0),
+            "{name}: checkpoint has no persisted progress"
+        );
+    }
+    if mode == Mode::PostCheckpoint {
+        assert_eq!(&checkpoint[..16], prefix.as_slice());
+        assert!(
+            checkpoint.len() < 1024 * 1024,
+            "test needs a sub-MiB prefix"
+        );
+    }
+    if mode == Mode::ChecksumRecovery {
+        // A corrupted byte within the saved prefix passes size and range
+        // checks but must cause the completed partial to be discarded.
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&partial)
+            .await
+            .unwrap();
+        file.write_all(&[checkpoint[0] ^ 1]).await.unwrap();
+        file.sync_data().await.unwrap();
+    } else if mode == Mode::MissingSegments {
+        tokio::fs::remove_file(&partial).await.unwrap();
+    }
+    if matches!(mode, Mode::Unrecorded | Mode::VolatileOnly) {
+        // A legacy database can have a live count and an identity but no proof
+        // of what survived on disk. Don't let either field stand in for a sync.
+        engine.db.update_task_progress(&task_id, 0).await.unwrap();
+        engine.db.delete_segments(&task_id).await.unwrap();
+        engine
+            .db
+            .update_task_progress_monotonic(&task_id, checkpoint.len() as i64)
+            .await
+            .unwrap();
+        if mode == Mode::VolatileOnly {
+            tokio::fs::remove_file(&partial).await.unwrap();
+        }
+    } else if mode == Mode::LiveAhead {
+        // Some unsynced tail survived, but less than the live progress reported.
+        // Junk in the tail ensures the retry cannot use physical length either.
+        let mut file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&partial)
+            .await
+            .unwrap();
+        file.write_all(b"volatile").await.unwrap();
+        file.flush().await.unwrap();
+        engine
+            .db
+            .update_task_progress_monotonic(&task_id, checkpoint.len() as i64 + 32)
+            .await
+            .unwrap();
+    }
+    let before = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
+
+    replacing.store(true, Ordering::SeqCst);
+    if offline {
+        engine
+            .db
+            .update_task_status(&task_id, 4, "HTTP 403")
+            .await
+            .unwrap();
+        let outcome = engine
+            .manager
+            .renew_offline_delivery(
+                &task_id,
+                Some(OfflineDeliverySource {
+                    url: replacement,
+                    headers: HashMap::from([("X-Fd-Key".into(), "new".into())]),
+                }),
+                (mode == Mode::OfflinePair).then(|| OfflineDeliverySource {
+                    url: format!("http://{addr}/audio.bin"),
+                    headers: HashMap::from([("X-Fd-Key".into(), "audio".into())]),
+                }),
+            )
+            .await
+            .expect("renew offline delivery");
+        assert_eq!(outcome, OfflineRenewalOutcome::Renewed);
+    } else if mode != Mode::Fresh {
+        engine
+            .manager
+            .change_task_url(&task_id, &replacement, None)
+            .await
+            .unwrap();
+    }
     zero_starts.store(0, Ordering::SeqCst);
-    engine.manager.resume_task(&task_id).await;
+    let attempts = if matches!(mode, Mode::Unrecorded | Mode::ChecksumRecovery) {
+        2
+    } else {
+        1
+    };
+    for attempt in 0..attempts {
+        if let Some(rx) = &mut progress_rx {
+            while rx.try_recv().is_ok() {}
+        }
+        if !offline {
+            engine.manager.resume_task(&task_id).await;
+        }
+        if let (Some(retry), Some(rx)) = (&segment_body_retry, &mut progress_rx) {
+            let saved = RETRY_PREFIX as i64;
+            let live = tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    let update = rx.recv().await.unwrap();
+                    if update.status == 1
+                        && update.downloaded_bytes > saved
+                        && update.downloaded_bytes < SIZE_A as i64
+                    {
+                        break update;
+                    }
+                }
+            })
+            .await
+            .expect("overall progress should advance before the held body ends");
+            let checkpoint = engine.db.load_segments(&task_id).await.unwrap();
+            assert_eq!(checkpoint[0].downloaded_bytes, saved);
+            retry.interrupt_first.notify_one();
 
-    let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
-        .await
-        .expect("resumed download must finish instead of hanging")
-        .expect("done channel open");
-    engine.manager.on_task_done(&done).await;
-    let task = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
-    assert_eq!(
-        task.status, 3,
-        "[{name}] 应完成，实际 error={}",
-        task.error_message
-    );
-
-    let output = tokio::fs::read(work_dir.join("file.bin")).await.unwrap();
-    let restarted = zero_starts.load(Ordering::SeqCst);
+            let rolled_back = tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    let update = rx.recv().await.unwrap();
+                    if update.status == 1 && update.downloaded_bytes == saved {
+                        break update;
+                    }
+                }
+            })
+            .await
+            .expect("failed range should roll back live progress before retrying");
+            let received = live.transfer_bytes.expect("live transfer count");
+            assert!(received > 0);
+            assert!(rolled_back.transfer_bytes.unwrap() >= received);
+            let checkpoint = engine.db.load_segments(&task_id).await.unwrap();
+            assert_eq!(checkpoint[0].downloaded_bytes, saved);
+            retry.serve_retry.notify_one();
+        }
+        let done = tokio::time::timeout(Duration::from_secs(8), done_rx.recv())
+            .await
+            .expect("resumed download must finish instead of hanging")
+            .expect("done channel open");
+        engine.manager.on_task_done(&done).await;
+        let task = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
+        if mode == Mode::ChecksumRecovery && attempt == 0 {
+            assert_eq!(task.status, 4);
+            assert!(
+                task.error_message.contains("checksum"),
+                "{}",
+                task.error_message
+            );
+            assert_eq!(
+                zero_starts.load(Ordering::SeqCst),
+                0,
+                "must have resumed the old ranges"
+            );
+            assert!(!partial.exists());
+            assert!(engine.db.load_segments(&task_id).await.unwrap().is_empty());
+            continue;
+        }
+        if empty_segments || mode == Mode::ChecksumRecovery {
+            assert!(
+                zero_starts.load(Ordering::SeqCst) > 0,
+                "must restart at zero"
+            );
+        } else if mode == Mode::VolatileOnly {
+            assert_eq!(
+                zero_starts.load(Ordering::SeqCst),
+                1,
+                "must start from zero"
+            );
+        } else if !offline && mode != Mode::Fresh {
+            assert_eq!(zero_starts.load(Ordering::SeqCst), 0, "must not restart");
+        }
+        if expect_verified {
+            assert_eq!(task.status, 3, "[{name}] {}", task.error_message);
+            if let Some(retry) = &segment_body_retry {
+                let expected = (RETRY_PREFIX, SIZE_A - 1);
+                assert_eq!(*retry.ranges.lock().unwrap(), [expected, expected]);
+            }
+            let output = tokio::fs::read(work_dir.join(&task.file_name))
+                .await
+                .unwrap();
+            let (size, seed) = if empty_segments {
+                assert_eq!(task.total_bytes, SIZE_B as i64);
+                (SIZE_B, 5)
+            } else {
+                (SIZE_A, if offline { 2 } else { 1 })
+            };
+            assert!(output == gen_body(size, seed), "finished bytes differ");
+            if mode == Mode::OfflinePair {
+                assert_eq!(
+                    tokio::fs::read(work_dir.join("file.bin")).await.unwrap(),
+                    *body_a
+                );
+                assert_eq!(tokio::fs::read(&partial).await.unwrap(), checkpoint);
+                let artifacts = engine.db.load_task_artifacts(&task_id).await.unwrap();
+                let [audio] = artifacts.as_slice() else {
+                    panic!("expected one audio artifact")
+                };
+                assert_eq!(
+                    tokio::fs::read(work_dir.join(audio)).await.unwrap(),
+                    gen_body(AUDIO_SIZE, 3)
+                );
+            }
+        } else {
+            assert_eq!(task.status, 4);
+            let reason = match (mode, segments) {
+                (Mode::RetryStatus, _) => "429",
+                (Mode::InterruptedBody, 1) => "incomplete download",
+                _ => "the existing partial file was kept",
+            };
+            assert!(
+                task.error_message.contains(reason),
+                "{}",
+                task.error_message
+            );
+            assert!(task.downloaded_bytes < SIZE_A as i64 || mode == Mode::ChangedTotal);
+            if mode == Mode::MissingSegments {
+                assert!(
+                    !partial.exists(),
+                    "validation must not recreate a missing partial"
+                );
+            } else if matches!(mode, Mode::TooShort | Mode::TooLong) && segments > 1 {
+                let after = engine.db.load_segments(&task_id).await.unwrap();
+                for segment in &segment_progress {
+                    let current = after.iter().find(|s| s.index == segment.index).unwrap();
+                    assert_eq!(
+                        current.downloaded_bytes, segment.downloaded_bytes,
+                        "invalid replacement body advanced segment {}",
+                        segment.index
+                    );
+                }
+            } else if !matches!(mode, Mode::TooShort | Mode::TooLong) {
+                assert_eq!(task.downloaded_bytes, before.downloaded_bytes);
+                assert_eq!(tokio::fs::read(&partial).await.unwrap(), checkpoint);
+            }
+            assert!(!work_dir.join("file.bin").exists());
+        }
+    }
     drop(engine);
     if let Err(error) = tokio::fs::remove_dir_all(&work_dir).await {
         eprintln!("cleanup {name}: {error}");
     }
-    (output, restarted, downloaded_before)
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "binds a local port; run with --ignored"]
-async fn switching_to_a_different_file_restarts_from_zero() {
-    let (output, restarted, _) = run("different", "/b.bin").await;
-    assert_eq!(output.len(), SIZE_B, "成品大小应为新文件大小");
-    assert!(
-        output == gen_body(SIZE_B, 2),
-        "成品必须逐字节等于新文件，不得拼接"
-    );
-    assert!(restarted > 0, "换成另一个文件后必须从字节 0 重新下载");
+async fn switching_to_same_size_different_version_preserves_partial() {
+    run("different", "/a.bin?edition=new", 1, false, Mode::Normal).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "binds a local port; run with --ignored"]
-async fn switching_to_a_resigned_link_of_the_same_file_keeps_progress() {
-    let (output, restarted, before) = run("resigned", "/a-resigned.bin").await;
-    assert!(output == gen_body(SIZE_A, 1), "成品必须等于原文件");
-    assert!(before > 0);
-    assert_eq!(restarted, 0, "同一文件换链应沿用进度，不从字节 0 重下");
+async fn a_new_entry_url_for_the_same_resource_accepts_chunked_segment_ranges() {
+    run("segment-alias", "/renew.bin", 4, true, Mode::Chunked).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn single_stream_resumes_an_alias_from_the_durable_offset() {
+    run("single-alias", "/renew.bin", 1, true, Mode::Chunked).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn post_response_cannot_become_a_get_checkpoint() {
+    run("post", "/renew.bin", 1, false, Mode::PostCheckpoint).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn zero_progress_grow_on_write_layout_replans_for_a_slightly_larger_link() {
+    run(
+        "empty-grow",
+        "/larger.bin",
+        4,
+        true,
+        Mode::EmptySegments {
+            preallocated: false,
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn zero_progress_preallocation_replans_for_a_slightly_larger_link() {
+    run(
+        "empty-preallocated",
+        "/larger.bin",
+        4,
+        true,
+        Mode::EmptySegments { preallocated: true },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn confirmed_plain_http_hls_fallback_can_change_link() {
+    run("hls-fallback", "/renew.bin", 1, true, Mode::HlsFallback).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn single_stream_alias_uses_synced_prefix_when_disk_is_shorter_than_live_progress() {
+    run("single-live-ahead", "/renew.bin", 1, true, Mode::LiveAhead).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn live_progress_without_a_synced_prefix_does_not_block_an_empty_restart() {
+    run(
+        "single-volatile-only",
+        "/renew.bin",
+        1,
+        true,
+        Mode::VolatileOnly,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn shortened_synced_prefix_cannot_be_reused_even_with_matching_identity() {
+    run(
+        "single-lost-prefix",
+        "/renew.bin",
+        1,
+        false,
+        Mode::LostSyncedBytes,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn strong_etag_from_another_resource_does_not_prove_reuse() {
+    run("unrelated", "/b.bin", 4, false, Mode::Normal).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn repeated_switch_retry_rejects_partial_without_durable_progress() {
+    run("unrecorded", "/renew.bin", 1, false, Mode::Unrecorded).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn signing_named_query_parameter_can_select_a_different_file() {
+    run(
+        "signing-query",
+        "/a.bin?X-Amz-Signature=new",
+        1,
+        false,
+        Mode::Normal,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn completed_checkpoints_verify_the_replacement_before_publication() {
+    for (valid, mode) in [(true, Mode::Full), (false, Mode::ChangedTotal)] {
+        for segments in [1, 4] {
+            run(
+                &format!("full-{valid}-{segments}"),
+                "/renew.bin",
+                segments,
+                valid,
+                mode,
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn chunked_replacement_ranges_reject_short_and_overlong_bodies() {
+    run("short", "/renew.bin", 1, false, Mode::TooShort).await;
+    run("short-segmented", "/renew.bin", 4, false, Mode::TooShort).await;
+    run("overlong", "/renew.bin", 4, false, Mode::TooLong).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn interrupted_segmented_replacement_reports_live_progress_and_retries_same_range() {
+    run(
+        "retry-segment-body",
+        "/renew.bin",
+        4,
+        true,
+        Mode::RetrySegmentBody,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn interrupted_replacement_body_does_not_advance_single_stream_checkpoint() {
+    run(
+        "interrupted-single",
+        "/renew.bin",
+        1,
+        false,
+        Mode::InterruptedBody,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn checksum_rejection_discards_segment_plan_so_retry_can_restart() {
+    run(
+        "checksum-recovery",
+        "/renew.bin",
+        4,
+        true,
+        Mode::ChecksumRecovery,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn validating_a_segment_checkpoint_does_not_create_a_missing_partial() {
+    run(
+        "missing-segments",
+        "/renew.bin",
+        4,
+        false,
+        Mode::MissingSegments,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn replacement_rate_limit_retains_http_error() {
+    run("retry-status", "/renew.bin", 1, false, Mode::RetryStatus).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn first_start_after_url_edit_can_resume_without_strong_etag() {
+    run("fresh", "/weak.bin", 1, true, Mode::Fresh).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn offline_domain_failover_restarts_with_new_scoped_credentials() {
+    for segments in [1, 4] {
+        run(
+            &format!("offline-{segments}"),
+            "/a.bin?edition=new",
+            segments,
+            true,
+            Mode::Offline,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn offline_track_renewal_restarts_both_tracks_without_reusing_the_old_video() {
+    run(
+        "offline-pair",
+        "/a.bin?edition=new",
+        4,
+        true,
+        Mode::OfflinePair,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn offline_audio_expiry_renews_only_audio_without_reprobing_video() {
+    run("offline-audio", "/audio.bin", 4, true, Mode::OfflineAudio).await;
 }

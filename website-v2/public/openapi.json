@@ -3547,7 +3547,7 @@
             }
           },
           "409": {
-            "description": "业务拒绝（message 为错误码 `task-active` / `task-completed` / `bt-unsupported` / `protocol-unsupported` / `protocol-mismatch`）",
+            "description": "业务拒绝（message 为错误码 `task-active` / `task-completed` / `bt-unsupported` / `protocol-unsupported` / `protocol-mismatch` / `credential-origin-mismatch` / `checkpoint-unsupported`）",
             "content": {
               "application/json": {
                 "schema": {

@@ -256,18 +256,22 @@ private struct TaskActionDialogs: ViewModifier {
                 presenting: actions.dialog
             ) { dialog in
                 if case let .changeUrl(task) = dialog {
-                    TextField(L("urlPlaceholder"), text: $text)
+                    TextField(L("webChangeUrlPlaceholder"), text: $text)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     Button(L("cancel"), role: .cancel) {}
                     Button(L("confirm")) { actions.submitChangeUrl(task, to: text) }
                 }
+            } message: { dialog in
+                if case let .changeUrl(task) = dialog {
+                    Text(L(task.protocol == .ftp ? "webChangeUrlRestartHint" : "webChangeUrlProgressHint"))
+                }
             }
             .onChange(of: actions.dialog?.id) {
                 switch actions.dialog {
                 case let .rename(task)?: text = task.fileName
-                case let .changeUrl(task)?: text = task.shareUrl
+                case .changeUrl?: text = ""
                 default: break
                 }
             }

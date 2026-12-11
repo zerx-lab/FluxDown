@@ -1,18 +1,83 @@
-//! 取回任务的下载地址续签：FluxCloud 签发的地址约 15 分钟过期，交付域名也可能故障。本机任务因此
-//! 失败（daemon 状态 4）时，按失败原因换发新地址（必要时排除故障域名）→ `daemon.task.changeUrl`
-//! → `daemon.task.resume`，已下载的分段保留。
+//! FluxCloud 文件的签名地址会过期，交付域名也可能故障。本机任务因此失败时，按失败原因换发
+//! 地址（必要时排除故障域名），再用 `daemon.task.renewOffline` 从新地址重新下载。
 //!
-//! 只由任务失败事件驱动，没有周期任务（空闲静默）；每个本机任务在时间窗内的换发次数有上限，
-//! 避免源头真的不可用时无限循环。
+//! 由失败事件驱动；只有 daemon 明确未修改任务且仍被其他操作占用时才会延后重试。
+//! 每个本机任务在时间窗内的换发次数有上限，避免源头真的不可用时无限循环。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::io::ErrorKind;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use fluxdown_protocol::daemon::OfflineDeliverySource;
+use fluxdown_protocol::{ApplicationErrorCode, ErrorReason, RpcErrorData, TaskDto};
+use tokio::time::Instant;
 
 /// 时间窗内单个本机任务最多换发的次数。
 const MAX_RENEWALS: usize = 6;
 /// 换发计数的时间窗。
 const RENEWAL_WINDOW: Duration = Duration::from_secs(30 * 60);
+
+pub(super) const FIRST_BUSY_RETRY_DELAY: Duration = Duration::from_millis(250);
+pub(super) const MAX_BUSY_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Renew again before the roughly 15-minute lifetime of the signed links elapses.
+pub(super) const MAX_PENDING_ISSUANCE_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Only these pre-commit conflicts guarantee that resending the same renewal is safe.
+pub(super) fn precommit_busy(error: &RpcErrorData) -> bool {
+    error.code == ApplicationErrorCode::Conflict
+        && error.retryable
+        && matches!(
+            error.reason,
+            Some(ErrorReason::OfflinePublicationBusy | ErrorReason::OfflineTaskBusy)
+        )
+}
+
+/// The legacy daemon can recover a checkpoint from disk even when the task row
+/// shows zero progress. Do not let changeUrl reuse such bytes from another source.
+pub(super) async fn legacy_source_safe(task: &TaskDto, source: &OfflineDeliverySource) -> bool {
+    fn plain_http(value: &str) -> Option<reqwest::Url> {
+        let url = reqwest::Url::parse(value).ok()?;
+        (matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && !Path::new(url.path())
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    ["m3u", "m3u8", "mpd"]
+                        .iter()
+                        .any(|kind| extension.eq_ignore_ascii_case(kind))
+                }))
+        .then_some(url)
+    }
+
+    let Some(old_url) = plain_http(&task.url) else {
+        return false;
+    };
+    let Some(url) = plain_http(&source.url) else {
+        return false;
+    };
+    let dir = Path::new(&task.save_dir);
+    // The legacy RPC preserves existing headers. Never send those credentials to a new origin.
+    if (!source.headers.is_empty() && old_url.origin() != url.origin())
+        || !dir.is_absolute()
+        || Path::new(&task.file_name)
+            .file_name()
+            .and_then(|name| name.to_str())
+            != Some(task.file_name.as_str())
+    {
+        return false;
+    }
+    let mut partial = dir.join(&task.file_name).into_os_string();
+    partial.push(".fdownloading");
+    matches!(
+        tokio::fs::symlink_metadata(std::path::PathBuf::from(partial)).await,
+        Err(error) if error.kind() == ErrorKind::NotFound
+    )
+}
 
 /// 本机任务失败的原因中可以靠换发地址解决的两类。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,18 +157,90 @@ impl Attempts {
     }
 }
 
-/// 合并同一本机任务的多条续签请求（保持首次出现的顺序）；交付侧故障优先，换发时要排除故障域名。
-pub(super) fn coalesce(jobs: Vec<(String, Failure)>) -> Vec<(String, Failure)> {
-    let mut out: Vec<(String, Failure)> = Vec::with_capacity(jobs.len());
-    for (local_id, failure) in jobs {
-        match out.iter_mut().find(|(id, _)| *id == local_id) {
-            Some((_, existing)) => {
-                if failure == Failure::Delivery {
-                    *existing = Failure::Delivery;
+#[derive(Default)]
+enum Indication {
+    #[default]
+    AwaitingFailure,
+    Queued(Failure),
+    Handled,
+}
+
+#[derive(Default)]
+struct TaskRenewal {
+    running: Option<tokio_util::sync::CancellationToken>,
+    indication: Indication,
+}
+
+/// A restart starts a new attempt, even while the previous renewal RPC is
+/// in flight. Only one renewal for a task can run at a time.
+#[derive(Default)]
+pub(super) struct Queue {
+    tasks: HashMap<Arc<str>, TaskRenewal>,
+    ready: VecDeque<Arc<str>>,
+}
+
+impl Queue {
+    pub(super) fn failed(&mut self, id: Arc<str>, failure: Failure) {
+        let task = self.tasks.entry(Arc::clone(&id)).or_default();
+        match &mut task.indication {
+            Indication::AwaitingFailure => {
+                task.indication = Indication::Queued(failure);
+                if task.running.is_none() {
+                    self.ready.push_back(id);
                 }
             }
-            None => out.push((local_id, failure)),
+            Indication::Queued(existing) if failure == Failure::Delivery => *existing = failure,
+            _ => {}
         }
     }
-    out
+
+    pub(super) fn restarted(&mut self, id: &str) {
+        if let Some(task) = self.tasks.get_mut(id) {
+            if let Some(ended) = &task.running {
+                ended.cancel();
+                task.indication = Indication::AwaitingFailure;
+            } else {
+                self.tasks.remove(id);
+            }
+        }
+    }
+
+    pub(super) fn lagged(&mut self) {
+        // A gap is not proof that a new failure superseded an ambiguous RPC.
+        // Abandon pre-commit work, but suppress duplicates until a restart is observed.
+        for task in self.tasks.values() {
+            if let Some(ended) = &task.running {
+                ended.cancel();
+            }
+        }
+    }
+
+    pub(super) fn completed(&mut self, id: Arc<str>) {
+        let Some(task) = self.tasks.get_mut(&id) else {
+            return;
+        };
+        task.running = None;
+        match task.indication {
+            Indication::Queued(_) => self.ready.push_back(id),
+            Indication::AwaitingFailure => {
+                self.tasks.remove(&id);
+            }
+            Indication::Handled => {}
+        }
+    }
+
+    pub(super) fn next(&mut self) -> Option<(Arc<str>, Failure, tokio_util::sync::CancellationToken)> {
+        while let Some(id) = self.ready.pop_front() {
+            if let Some(task) = self.tasks.get_mut(&id)
+                && task.running.is_none()
+                && let Indication::Queued(failure) = task.indication
+            {
+                let ended = tokio_util::sync::CancellationToken::new();
+                task.running = Some(ended.clone());
+                task.indication = Indication::Handled;
+                return Some((id, failure, ended));
+            }
+        }
+        None
+    }
 }

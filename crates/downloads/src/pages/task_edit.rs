@@ -206,7 +206,6 @@ impl UrlForm {
     ) -> Self {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value(current_url.clone())
                 .placeholder(strings.change_url_placeholder.clone())
         });
         let watch = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
@@ -241,16 +240,25 @@ impl UrlForm {
 
 impl Render for UrlForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.translator.read(cx);
+        let progress_hint = if url_has_prefix(&self.current_url, &["ftp://"]) {
+            "webChangeUrlRestartHint"
+        } else {
+            "webChangeUrlProgressHint"
+        };
+        let paste_hint: SharedString = t.text("webChangeUrlPasteHint").into();
+        let progress_hint: SharedString = t.text(progress_hint).into();
         form(cx)
             .child(form_field(
                 self.label.clone(),
                 Input::new(&self.input).control(cx).w_full(),
-                None,
+                Some(paste_hint),
                 cx,
             ))
             .when_some(self.error.clone(), |this, error| {
                 this.child(field_error(error, cx))
             })
+            .child(field_hint(progress_hint, cx))
     }
 }
 

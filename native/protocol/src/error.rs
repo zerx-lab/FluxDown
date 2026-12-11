@@ -114,6 +114,10 @@ pub enum ErrorReason {
     TaskFilesNotDeleted,
     /// 文件清理尚未完成，必须从原保存位置恢复清理后才能编辑路径。
     TaskFileClearPending,
+    /// The new origin cannot receive the task's stored request context.
+    ChangeUrlCredentialOrigin,
+    /// The task's saved download plan cannot be transferred to the new link.
+    ChangeUrlCheckpoint,
     /// 重新下载：浏览器接管的请求必须由浏览器重新发起。
     BrowserRequestRequired,
     /// Redownload was refused because the previous worker has not stopped.
@@ -233,12 +237,21 @@ pub enum ErrorReason {
     OfflineDeliveryMonthlyExceeded,
     /// 离线下载：今日取回流量达到每日上限（成本护栏，UTC 次日重置）。
     OfflineDeliveryDailyExceeded,
+    /// Offline renewal was blocked by an in-flight publication before making any changes.
+    OfflinePublicationBusy,
+    /// A failed offline task's previous operation is still finishing; nothing changed.
+    OfflineTaskBusy,
+    /// The retained-video decision changed; the supplied addresses were not installed.
+    OfflineTargetChanged,
     /// 云同步补填：请求头格式不正确（须为「名称: 值」行或字符串值的 JSON 对象）。
     SyncInvalidHeaders,
     /// 云同步补填：缺少必填的凭据，`field` 为缺少的字段名。
     SyncCredentialRequired,
     /// 云同步补填：本设备的下载服务不支持该类内容（版本过旧或功能未编入），无法创建。
     SyncFeatureMissing,
+    /// The RPC was sent but the connection closed before a reply arrived.
+    /// A mutating request may already have taken effect.
+    RpcReplyLost,
     /// 对端发送了本端不认识的原因。
     #[serde(other)]
     Unknown,

@@ -180,6 +180,8 @@ class TaskActions(
         "taskFilesInUse" -> s(R.string.errReasonTaskFilesInUse)
         "taskFilesNotDeleted" -> s(R.string.errReasonTaskFilesNotDeleted)
         "taskFileClearPending" -> s(R.string.errReasonTaskFileClearPending)
+        "changeUrlCredentialOrigin" -> s(R.string.errReasonChangeUrlCredentialOrigin)
+        "changeUrlCheckpoint" -> s(R.string.errReasonChangeUrlCheckpoint)
         "browserRequestRequired" -> s(R.string.taskErrorPostOnlyResume)
         else -> when (e.code) {
             HostErrorCode.Conflict -> s(R.string.localServiceConflict)
@@ -307,9 +309,18 @@ class TaskActions(
             FluxDialogSpec(
                 title = s(R.string.mobileChangeUrl),
                 icon = FluxIcons.Link,
+                message = s(
+                    if (task.shareUrl.startsWith("ftp://", ignoreCase = true)) {
+                        R.string.webChangeUrlRestartHint
+                    } else {
+                        R.string.webChangeUrlProgressHint
+                    },
+                ),
                 buttons = emptyList(),
-                body = { TextPrompt(task.shareUrl, s(R.string.urlPlaceholder), mono = true) { url ->
-                    run({ overlays.toast(s(R.string.mobileChangeUrlDone), FluxToastKind.Success) }) { changeUrl(task.taskId, url) }
+                body = { TextPrompt("", s(R.string.webChangeUrlPlaceholder), mono = true) { url ->
+                    if (url != task.shareUrl) {
+                        run({ overlays.toast(s(R.string.mobileChangeUrlDone), FluxToastKind.Success) }) { changeUrl(task.taskId, url) }
+                    }
                 } },
             ),
         )

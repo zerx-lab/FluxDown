@@ -30,6 +30,15 @@ pub(crate) fn file_name(path: &Path) -> io::Result<&str> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid output file name"))
 }
 
+pub(crate) async fn regular_file_bytes(path: &Path) -> io::Result<Option<i64>> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) if metadata.is_file() => Ok(i64::try_from(metadata.len()).ok()),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Track actual audio output, not the existence of a manifest or audio URL.
 pub(crate) async fn reserve_audio_partial(
     db: &Db,

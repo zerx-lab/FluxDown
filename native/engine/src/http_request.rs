@@ -76,10 +76,14 @@ pub(crate) struct HttpRequest<'s> {
     method: Method,
     spec: &'s RequestSpec,
     user_agent_spec: Option<&'s RequestSpec>,
-    /// 凭据锚点；`None` = 请求 URL 本身。
-    anchor: Option<String>,
+    anchor: Option<Anchor>,
     headers: Vec<(String, String)>,
     timeout: Option<Duration>,
+}
+
+enum Anchor {
+    Credentials(String),
+    CachedRedirect(String),
 }
 
 impl<'s> HttpRequest<'s> {
@@ -116,10 +120,25 @@ impl<'s> HttpRequest<'s> {
     }
 
     /// 凭据锚点：Cookie / Authorization 属于发往该 URL 的请求。请求 URL 不是凭据的
-    /// 原始归属时设置（HLS / DASH 分片锚定用户清单、分段直连已学到的重定向终点）。
+    /// 原始归属时设置（HLS / DASH 分片锚定用户清单）。
     pub(crate) fn anchor(mut self, anchor: impl Into<String>) -> Self {
-        self.anchor = Some(anchor.into());
+        self.anchor = Some(Anchor::Credentials(anchor.into()));
         self
+    }
+
+    /// Bypass a learned redirect without changing the request's original track or credentials.
+    pub(crate) fn cached_redirect_from(mut self, source: impl Into<String>) -> Self {
+        self.anchor = Some(Anchor::CachedRedirect(source.into()));
+        self
+    }
+
+    fn credential_anchor(&self, url: &Url) -> Option<Url> {
+        match &self.anchor {
+            Some(Anchor::Credentials(source) | Anchor::CachedRedirect(source)) => {
+                Url::parse(source).ok()
+            }
+            None => Some(url.clone()),
+        }
     }
 
     /// 发送并跟随重定向，返回最后一跳的响应（`Response::url` 为最终 URL）。
@@ -148,10 +167,19 @@ impl<'s> HttpRequest<'s> {
                 .send()
                 .await?);
         };
-        let anchor = match &self.anchor {
-            Some(anchor) => Url::parse(anchor).ok(),
-            None => Some(url.clone()),
+        let anchor = self.credential_anchor(&url);
+        let delivery_source = match &self.anchor {
+            Some(Anchor::CachedRedirect(_)) => anchor.as_ref(),
+            _ => Some(&url),
         };
+        let delivery = self.spec.offline_delivery.as_deref().and_then(|sources| {
+            let issued = delivery_source?.as_str();
+            sources.iter().find(|source| source.url == issued)
+        });
+        let delivery_url = delivery.and_then(|source| Url::parse(&source.url).ok());
+        let delivery = delivery
+            .map(|source| &source.headers)
+            .zip(delivery_url.as_ref());
         let deadline = self.timeout.map(|timeout| Instant::now() + timeout);
         let mut method = self.method.clone();
         let mut keeps_body = true;
@@ -165,6 +193,7 @@ impl<'s> HttpRequest<'s> {
                 method: &method,
                 keeps_body,
                 anchor: anchor.as_ref(),
+                delivery,
                 previous: previous.as_ref(),
                 learned: &learned,
                 deadline,
@@ -224,17 +253,15 @@ impl<'s> HttpRequest<'s> {
     #[cfg(test)]
     pub(crate) fn first_hop(&self) -> reqwest::Request {
         let url = Url::parse(&self.url).unwrap();
-        let anchor = self
-            .anchor
-            .as_deref()
-            .map_or_else(|| url.clone(), |anchor| Url::parse(anchor).unwrap());
+        let anchor = self.credential_anchor(&url);
         self.hop(
             &self.client,
             &Hop {
                 url: &url,
                 method: &self.method,
                 keeps_body: true,
-                anchor: Some(&anchor),
+                anchor: anchor.as_ref(),
+                delivery: None,
                 previous: None,
                 learned: &[],
                 deadline: None,
@@ -257,6 +284,7 @@ impl<'s> HttpRequest<'s> {
             method,
             keeps_body,
             anchor,
+            delivery,
             previous,
             learned,
             deadline,
@@ -332,7 +360,9 @@ impl<'s> HttpRequest<'s> {
             {
                 req = req.header(REFERER, value.clone());
             }
-        } else if let Some(previous) = previous {
+        } else if let Some(previous) = previous
+            && (delivery.is_none() || credential_scope::same_origin(previous, url))
+        {
             // 无原始来源页时与浏览器 / 原 reqwest 一致：以上一跳 URL 作 Referer。
             let mut referer = previous.clone();
             referer.set_fragment(None);
@@ -367,6 +397,11 @@ impl<'s> HttpRequest<'s> {
         for origin in headers.origin_headers() {
             req = crate::downloader::apply_extra_headers_where(req, origin, is_not_user_agent);
         }
+        if let Some((headers, issued)) = delivery
+            && credential_scope::same_origin(issued, url)
+        {
+            req = crate::downloader::apply_extra_headers_where(req, headers, is_not_user_agent);
+        }
 
         if keeps_body
             && *method != Method::GET
@@ -392,6 +427,7 @@ struct Hop<'a> {
     method: &'a Method,
     keeps_body: bool,
     anchor: Option<&'a Url>,
+    delivery: Option<(&'a std::collections::HashMap<String, String>, &'a Url)>,
     /// 上一跳 URL：无原始 Referer 时作为 Referer。
     previous: Option<&'a Url>,
     /// 本链内服务器下发的 Cookie（下发方 URL, `name=value`）。
@@ -629,7 +665,9 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::{MAX_REDIRECTS, Url, configure_download_client};
-    use crate::downloader::{RequestBodyDecoded, RequestSpec, build_request};
+    use crate::downloader::{
+        OfflineDeliverySource, RequestBodyDecoded, RequestSpec, build_request,
+    };
 
     /// 服务端看到的一次请求（头名小写）。
     #[derive(Clone, Debug)]
@@ -704,6 +742,122 @@ mod tests {
             }
         });
         (port, log)
+    }
+
+    #[tokio::test]
+    async fn offline_delivery_keys_are_scoped_to_the_issued_track_and_redirect_origin() {
+        fn route(seen: &Seen, port: u16) -> String {
+            match seen.path.as_str() {
+                "/video?auth_key=signed" => redirect("302 Found", "/video-data", ""),
+                "/video-data" => redirect(
+                    "302 Found",
+                    &format!("http://other.delivery.test:{port}/audio"),
+                    "",
+                ),
+                _ => response("200 OK", "", ""),
+            }
+        }
+
+        let (port, log) = serve(route).await;
+        let client = client(port, &["video.delivery.test", "other.delivery.test"]);
+        let video = format!("http://video.delivery.test:{port}/video?auth_key=signed");
+        let audio = format!("http://other.delivery.test:{port}/audio");
+        let spec = RequestSpec {
+            offline_delivery: Some(Arc::from([
+                OfflineDeliverySource {
+                    url: video.clone(),
+                    headers: HashMap::from([("X-Fd-Key".into(), "video-key".into())]),
+                },
+                OfflineDeliverySource {
+                    url: audio.clone(),
+                    headers: HashMap::from([("X-Fd-Key".into(), "audio-key".into())]),
+                },
+            ])),
+            ..Default::default()
+        };
+        for url in [&video, &audio] {
+            build_request(&client, url, reqwest::Method::GET, &spec)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+        build_request(&client, &audio, reqwest::Method::GET, &spec)
+            .cached_redirect_from(&video)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let seen = log.lock().unwrap();
+        assert_eq!(seen[0].header("x-fd-key"), Some("video-key"));
+        assert_eq!(seen[1].header("x-fd-key"), Some("video-key"));
+        assert_eq!(seen[2].path, "/audio");
+        assert_eq!(seen[2].header("x-fd-key"), None);
+        assert_eq!(seen[2].header("referer"), None);
+        assert_eq!(seen[3].header("x-fd-key"), Some("audio-key"));
+        assert_eq!(seen[4].header("x-fd-key"), None);
+    }
+
+    #[tokio::test]
+    async fn cached_same_origin_redirect_keeps_video_headers_at_the_audio_url() {
+        fn route(seen: &Seen, _: u16) -> String {
+            if seen.path == "/video" {
+                return redirect("302 Found", "/media", "");
+            }
+            let body = match (seen.path.as_str(), seen.header("x-fd-key")) {
+                ("/media", Some("video-key")) => "video",
+                ("/media", Some("audio-key")) => "audio",
+                _ => return response("403 Forbidden", "", ""),
+            };
+            response(
+                "206 Partial Content",
+                "Content-Range: bytes 0-4/5\r\n",
+                body,
+            )
+        }
+
+        let (port, log) = serve(route).await;
+        let client = client(port, &["tracks.delivery.test"]);
+        let video = format!("http://tracks.delivery.test:{port}/video");
+        let audio = format!("http://tracks.delivery.test:{port}/media");
+        let spec = RequestSpec {
+            offline_delivery: Some(Arc::from([
+                OfflineDeliverySource {
+                    url: video.clone(),
+                    headers: HashMap::from([("X-Fd-Key".into(), "video-key".into())]),
+                },
+                OfflineDeliverySource {
+                    url: audio.clone(),
+                    headers: HashMap::from([("X-Fd-Key".into(), "audio-key".into())]),
+                },
+            ])),
+            ..Default::default()
+        };
+        let range_request = |url: &str| {
+            build_request(&client, url, reqwest::Method::GET, &spec).header("Range", "bytes=0-4")
+        };
+        let first = range_request(&video).send().await.unwrap();
+        let target = first.url().clone();
+        assert_eq!(target.as_str(), audio);
+        assert_eq!(first.text().await.unwrap(), "video");
+        let cached = range_request(target.as_str())
+            .cached_redirect_from(&video)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cached.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(cached.text().await.unwrap(), "video");
+        let direct_audio = range_request(&audio).anchor(&video).send().await.unwrap();
+        assert_eq!(direct_audio.text().await.unwrap(), "audio");
+        assert_eq!(
+            hops(&log)
+                .iter()
+                .map(|hop| hop.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/video", "/media", "/media", "/media"]
+        );
     }
 
     #[tokio::test]
@@ -1736,6 +1890,12 @@ mod tests {
                 );
             }
             let content_type = "Content-Type: application/octet-stream\r\n";
+            // The identity test needs each transfer to publish its own output.
+            let body = match seen.path.as_str() {
+                "/probe-fallback.bin" => "meta",
+                "/data-fallback.bin" => "body",
+                _ => "data",
+            };
             match (seen.method.as_str(), seen.header("range")) {
                 ("HEAD", _) => format!(
                     "HTTP/1.1 200 OK\r\n{content_type}Content-Length: 4\r\nConnection: close\r\n\r\n"
@@ -1743,9 +1903,9 @@ mod tests {
                 ("GET", Some("bytes=0-0")) => response(
                     "206 Partial Content",
                     "Content-Range: bytes 0-0/4\r\nContent-Type: application/octet-stream\r\n",
-                    "d",
+                    &body[..1],
                 ),
-                _ => response("200 OK", content_type, "data"),
+                _ => response("200 OK", content_type, body),
             }
         }
 
