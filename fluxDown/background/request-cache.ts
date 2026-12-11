@@ -45,11 +45,12 @@ function onBeforeRedirectHandler(details: Browser.webRequest.OnBeforeRedirectDet
   );
 }
 
-function onDownloadResponse(details: Browser.webRequest.OnHeadersReceivedDetails): void {
+function onDownloadResponse(details: Browser.webRequest.OnHeadersReceivedDetails): undefined {
   if (details.statusCode < 200 || details.statusCode >= 300) return;
   const mime = details.responseHeaders?.find((header) => header.name.toLowerCase() === "content-type")
     ?.value?.split(";", 1)[0].trim().toLowerCase();
   requestRecordCache.recordResponse(details.requestId, details.url, details.method, details.timeStamp, mime, Date.now());
+  return undefined;
 }
 
 function onNavigationCompleted(details: Browser.webRequest.OnCompletedDetails): void {
