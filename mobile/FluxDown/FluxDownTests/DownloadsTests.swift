@@ -748,6 +748,23 @@ struct DownloadsSortTests {
         #expect(run() == ["tie-a", "tie-b", "older", "restarted", "undated"])
     }
 
+    @Test func completionSortKeepsTheActiveTransferSummaryAndRowOrder() throws {
+        let state = makeState([
+            makeTask("older", .downloading, created: 10, completedAt: 99),
+            makeTask("newer", .preparing, created: 20),
+            makeTask("finished", .completed, created: 30, completedAt: 50),
+        ], speeds: ["older": 400, "newer": 200, "finished": 900])
+        let result = derive(
+            state, order: ViewOrder(groupBy: .none, sortKey: .completedAt, ascending: false),
+            filter: DownloadsFilter(folder: .active)
+        )
+        let header = try #require(result.list.sections.first)
+        #expect(header.kind == .inFlight)
+        #expect(header.count == 2)
+        #expect(header.downSpeed == 600)
+        #expect(result.list.visibleIds == ["newer", "older"])
+    }
+
     @Test func statusKeyUsesSmartTier() {
         let state = makeState([makeTask("p", .paused), makeTask("d", .downloading), makeTask("f", .failed)])
         let asc = derive(state, order: ViewOrder(groupBy: .none, sortKey: .status, ascending: true))

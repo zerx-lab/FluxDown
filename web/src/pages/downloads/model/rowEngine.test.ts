@@ -494,6 +494,56 @@ describe('RowEngine 基本语义', () => {
     expect(restarted.rows[1]).toBe(first.rows[1])
   })
 
+  test('standalone completion updates rerank group folders without moving task rows', () => {
+    const standalone = task('standalone', { status: 3, createdAt: '2', completedAt: '20' })
+    const member = task('member', { status: 3, createdAt: '1', completedAt: '20', groupId: 'g1' })
+    const sort = { sortKey: 'completed_at' as const, sortDir: 'desc' as const }
+    const engine = new RowEngine()
+    let previous: RowSnapshot | undefined
+    let visible: string[] = []
+    const visibleKeys = (snapshot: RowSnapshot) => {
+      // Same cache keys as the task table's grouped layout.
+      if (previous?.rows !== snapshot.rows || previous.groupingVersion !== snapshot.groupingVersion) {
+        previous = snapshot
+        visible = buildVisibleRows({
+          rows: snapshot.rows,
+          groups: [{ groupId: 'g1', name: 'Group', saveDir: '/d/g1', sourceUrl: '', createdAt: '3' }],
+          compare: (left, right) => compareViews({ sort_key: sort.sortKey, sort_dir: sort.sortDir }, left, right),
+          bucketOf: null,
+          collapsedBuckets: NO_GROUP_MATCHES,
+          expanded: NO_GROUP_MATCHES,
+          dirCollapsed: NO_GROUP_MATCHES,
+          searching: false,
+        }).rows.map((row) => row.key)
+      }
+      return visible
+    }
+    const first = engine.update(base([standalone, member], sort), clock())
+    expect(keys(first)).toEqual(['l:standalone', 'l:member'])
+    expect(visibleKeys(first)).toEqual(['g:g1', 'l:standalone'])
+
+    const refreshed = engine.update(base([{ ...standalone, completedAt: '30' }, member], sort), clock())
+    expect(refreshed.rows).toBe(first.rows)
+    expect(visibleKeys(refreshed)).toEqual(['l:standalone', 'g:g1'])
+  })
+
+  test('local completion ordering treats malformed and out-of-range timestamps as undated', () => {
+    const rows = [
+      task('valid', { status: 3, completedAt: ' +20 ' }),
+      task('zero', { status: 3, completedAt: '0' }),
+      task('calendar', { status: 3, completedAt: '2026-01-01' }),
+      task('rfc3339', { status: 3, completedAt: '2026-01-01T00:00:00Z' }),
+      task('fraction', { status: 3, completedAt: '10.5' }),
+      task('oversized', { status: 3, completedAt: '9007199254740992' }),
+      task('negative', { status: 3, completedAt: '-1' }),
+    ]
+    for (const sortDir of ['asc', 'desc'] as const) {
+      const snapshot = new RowEngine().update(base(rows, { sortKey: 'completed_at', sortDir }), clock())
+      expect(keys(snapshot)[0]).toBe('l:valid')
+      expect(snapshot.rows.map(({ view }) => view.completedAtSecs)).toEqual([20, 0, 0, 0, 0, 0, 0])
+    }
+  })
+
   test('进度帧：行对象与数组身份不变，只换视图并递增内容版本', () => {
     const a = task('a', { status: 1, createdAt: '1' })
     const b = task('b', { status: 1, createdAt: '2' })

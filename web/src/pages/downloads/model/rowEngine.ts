@@ -735,10 +735,10 @@ export class RowEngine {
       this.tally(oldView, -1)
       this.tally(view, 1)
     }
-    // 组代理可能变了，即使其成员所在的任务行顺序未变。
+    // 组代理的位置取决于成员及周围独立行，即使任务行顺序未变。
     if (
       groupingDiffer(oldView, view) ||
-      (this.sortKey === 'completed_at' && view.groupId !== '' && oldView.completedAtSecs !== view.completedAtSecs)
+      (this.sortKey === 'completed_at' && oldView.completedAtSecs !== view.completedAtSecs)
     ) this.groupingDirty = true
   }
 

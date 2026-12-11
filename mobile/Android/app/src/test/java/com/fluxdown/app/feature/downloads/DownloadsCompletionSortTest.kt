@@ -7,6 +7,7 @@ import com.fluxdown.core.model.Task
 import com.fluxdown.core.model.TaskGroup
 import com.fluxdown.core.model.TaskStatus
 import com.fluxdown.core.store.HostState
+import com.fluxdown.core.store.LiveSpeed
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -36,6 +37,24 @@ class DownloadsCompletionSortTest {
         assertEquals(listOf("older", "tie-a", "tie-b", "restarted", "undated"), order(restarted, ascending = true))
         assertEquals(listOf("restarted", "tie-a", "tie-b", "older", "undated"), order(restarted.copy(status = TaskStatus.Completed, completedAt = 50)))
         assertEquals(listOf("tie-a", "tie-b", "older", "restarted", "undated"), order(restarted.copy(completedAt = 0)))
+    }
+
+    @Test
+    fun completionSortKeepsTheActiveTransferSummaryAndRowOrder() {
+        val state = HostState(
+            tasks = listOf(
+                task("older", TaskStatus.Downloading, 99, 10),
+                task("newer", TaskStatus.Preparing, 0, 20),
+                task("finished", TaskStatus.Completed, 50, 30),
+            ),
+            speeds = mapOf("older" to LiveSpeed(400, 50), "newer" to LiveSpeed(200, 0), "finished" to LiveSpeed(900, 0)),
+        )
+        val input = DeriveInput(
+            state, ViewPrefs(sortKey = SortKey.CompletedAt), DownloadsFilter(folder = StatusFolder.Active), emptySet(),
+        )
+        val list = derive(input, DeriveCache(), nowMs = 1000, interactionMs = 0).list
+        assertEquals(FlowHeaderEntry(count = 2, downSpeed = 600), list.entries.first())
+        assertEquals(listOf("newer", "older"), list.visibleIds)
     }
 
     @Test

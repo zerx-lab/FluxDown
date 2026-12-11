@@ -180,8 +180,8 @@ struct DownloadsDeriver {
         var visible: [String] = []
         visible.reserveCapacity(ordered.count)
         if order.groupBy == .none {
-            if order.sortKey == .completedAt {
-                // 显式按完成时间排序时，不让固定在前的「传输中」分区盖过排序。
+            if order.sortKey == .completedAt, f.folder != .active {
+                // 混合视图不要让「传输中」分区覆盖显式排序；活跃视图保留实时速度汇总。
                 if !ordered.isEmpty {
                     sections.append(DownloadsSection(
                         id: "completion", kind: .history, title: .history(f.folder), count: ordered.count,

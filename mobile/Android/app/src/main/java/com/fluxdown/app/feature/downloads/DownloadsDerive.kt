@@ -198,8 +198,8 @@ internal fun derive(input: DeriveInput, cache: DeriveCache, nowMs: Long, interac
     val entries = ArrayList<ListEntry>(ordered.size + 8)
     val visible = ArrayList<String>(ordered.size)
     if (p.groupBy == GroupBy.None) {
-        if (p.sortKey == SortKey.CompletedAt) {
-            // 显式按完成时间排序时，不让固定在前的「传输中」分区盖过排序。
+        if (p.sortKey == SortKey.CompletedAt && f.folder != StatusFolder.Active) {
+            // 混合视图不要让「传输中」分区覆盖显式排序；活跃视图保留实时速度汇总。
             if (ordered.isNotEmpty()) {
                 entries += HistoryHeaderEntry(ordered.size, f.folder)
                 ordered.forEachIndexed { i, item ->
