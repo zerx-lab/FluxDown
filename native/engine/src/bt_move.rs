@@ -3,8 +3,8 @@
 //! 一次搬移 = 把旧保存目录下属于任务的若干顶层条目挪到新保存目录下的同名位置。未完成任务
 //! 的条目是它的 staging 目录；已完成任务的条目是 `file_name` 与登记的产物（扁平落盘的其余
 //! 文件）。动手前先把意图记进 config 表（[`journal_key`]），新位置落库后删除；进程中途退出
-//! 时日志留存，下次启动据此把搬移继续做完——此时目标处的同名文件只可能是上次留下的半成品，
-//! 直接用源盖掉（见 [`move_entries`] 的 `resume`）。
+//! 时日志留存，下次启动据此把搬移继续做完。扁平落盘文件单独记录每次搬移的身份，
+//! 不能用源覆盖未经确认的目标。
 
 use std::path::Path;
 
@@ -111,9 +111,8 @@ fn move_entry(src: &Path, dst: &Path, resume: bool) -> Result<(), EntryFailure> 
 ///
 /// 同卷是重命名；跨卷逐文件复制后删除源。`resume = false`（用户刚发起）：调用方须已用
 /// [`find_conflict`] 确认目标处没有同名条目，这里仍以不覆盖的方式落盘，中途失败会把已挪的
-/// 条目挪回原处。`resume = true`（接着做上次中断的搬移）：已经不在 `from` 下的条目视为
-/// 挪完，目标处的同名文件用源覆盖；失败不回滚（上一次已经挪走的那部分本就回不到一个
-/// 一致的起点），由调用方保留日志下次再试。
+/// 挪回原处。`resume = true`（接着做上次中断的搬移）时，只对非扁平条目使用原有的
+/// 覆盖恢复逻辑；失败不回滚，由调用方保留日志下次再试。
 ///
 /// # Errors
 /// [`MoveError::RolledBack`]：失败且已恢复原状；[`MoveError::Split`]：数据分散在两处。
@@ -126,20 +125,55 @@ pub fn move_entries(
     move_entries_with_flat_journal(from, to, names, resume, None)
 }
 
+pub(crate) struct FlatMove<'a> {
+    pub paths: &'a mut FlatCompletionPaths,
+    pub stage: &'a Path,
+    pub save: &'a dyn Fn(&FlatCompletionPaths) -> std::io::Result<()>,
+    pub link: fn(&Path, &Path) -> std::io::Result<()>,
+}
+
 pub(crate) fn move_entries_with_flat_journal(
     from: &Path,
     to: &Path,
     names: &[String],
     resume: bool,
-    mut flat: Option<(&mut FlatCompletionPaths, &Path)>,
+    mut flat: Option<FlatMove<'_>>,
 ) -> Result<usize, MoveError> {
+    if let Some(flat) = &mut flat {
+        flat.paths
+            .recover_relocation(from, to, flat.save)
+            .map_err(|error| MoveError::Split(format!("recover flat file relocation: {error}")))?;
+    }
     let mut moved: Vec<&String> = Vec::new();
     for name in names {
         let src = from.join(name);
-        if let Some((paths, stage)) = &flat
-            && src != *stage
-            && !paths.owns_move_source(name, &src)
+        if let Some(flat) = &mut flat
+            && src != flat.stage
         {
+            let result = flat
+                .paths
+                .relocate_with(name, from, to, false, flat.save, flat.link)
+                .and_then(|moved| {
+                    if resume && !moved {
+                        flat.paths.check_relocated_source(name, from, to)?;
+                    }
+                    Ok(moved)
+                });
+            match result {
+                Ok(true) => moved.push(name),
+                Ok(false) => {}
+                Err(error) => {
+                    let reason = format!(
+                        "failed to move '{}' to '{}': {error}",
+                        src.display(),
+                        to.join(name).display()
+                    );
+                    if resume || flat.paths.relocation_pending() {
+                        return Err(MoveError::Split(reason));
+                    }
+                    return Err(roll_back(from, to, &moved, reason, Some(flat)));
+                }
+            }
             continue;
         }
         if std::fs::symlink_metadata(&src).is_err() {
@@ -147,14 +181,7 @@ pub(crate) fn move_entries_with_flat_journal(
         }
         let dst = to.join(name);
         match move_entry(&src, &dst, resume) {
-            Ok(()) => {
-                if let Some((paths, stage)) = &mut flat
-                    && src != *stage
-                {
-                    paths.record_relocated(name, &dst);
-                }
-                moved.push(name);
-            }
+            Ok(()) => moved.push(name),
             Err(failure) => {
                 let reason = format!(
                     "failed to move '{}' to '{}': {}",
@@ -168,7 +195,7 @@ pub(crate) fn move_entries_with_flat_journal(
                 if failure.ours_at_dst {
                     moved.push(name);
                 }
-                return Err(roll_back(from, to, &moved, reason));
+                return Err(roll_back(from, to, &moved, reason, flat.as_mut()));
             }
         }
     }
@@ -176,10 +203,30 @@ pub(crate) fn move_entries_with_flat_journal(
 }
 
 /// 把已挪到 `to` 的条目挪回 `from`（后挪的先回）。全部回去返回 `RolledBack`，否则 `Split`。
-fn roll_back(from: &Path, to: &Path, moved: &[&String], reason: String) -> MoveError {
+fn roll_back(
+    from: &Path,
+    to: &Path,
+    moved: &[&String],
+    reason: String,
+    mut flat: Option<&mut FlatMove<'_>>,
+) -> MoveError {
     let mut stuck = Vec::new();
     for name in moved.iter().rev() {
         let at_new = to.join(name);
+        if let Some(flat) = &mut flat
+            && from.join(name) != flat.stage
+        {
+            if flat.paths.relocation_pending() {
+                return MoveError::Split(format!("{reason}; could not finish flat file rollback"));
+            }
+            let result = flat
+                .paths
+                .relocate_with(name, from, to, true, flat.save, flat.link);
+            if !matches!(result, Ok(true)) {
+                stuck.push((*name).clone());
+            }
+            continue;
+        }
         if std::fs::symlink_metadata(&at_new).is_err() {
             continue;
         }
@@ -378,7 +425,13 @@ mod tests {
         // root 无视目录权限：这种环境下测不出放不回去的情况。
         let read_only = std::fs::write(d.from.join("probe"), b"").is_err();
         if read_only {
-            let error = roll_back(&d.from, &d.to, &[&"a.bin".to_owned()], "boom".to_owned());
+            let error = roll_back(
+                &d.from,
+                &d.to,
+                &[&"a.bin".to_owned()],
+                "boom".to_owned(),
+                None,
+            );
             match error {
                 MoveError::Split(message) => {
                     assert!(

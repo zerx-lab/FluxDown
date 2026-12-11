@@ -4077,6 +4077,15 @@ impl FlatPrivatePublication {
     }
 }
 
+/// At most one flat file is in flight per storage move, including rollback.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct FlatRelocation {
+    name: String,
+    reverse: bool,
+    source: FlatFileStamp,
+    copy: Option<FlatPrivatePublication>,
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 pub(crate) struct FlatCompletionPaths {
     info_hash: String,
@@ -4090,6 +4099,8 @@ pub(crate) struct FlatCompletionPaths {
     publishing: HashMap<String, FlatFileStamp>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     private_publications: HashMap<String, FlatPrivatePublication>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relocation: Option<FlatRelocation>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     rejected: HashSet<String>,
 }
@@ -4236,14 +4247,179 @@ impl FlatCompletionPaths {
             .is_ok_and(|stamp| stamp.is_some())
     }
 
-    pub(crate) fn record_relocated(&mut self, name: &str, dst: &Path) {
-        // Only call just after a successful move of the checked source. An
-        // interrupted move with no source cannot establish a new identity.
-        if let Ok(Some(stamp)) = FlatFileStamp::read(dst)
-            && let Some(published) = self.published_files.get_mut(name)
-        {
-            *published = stamp;
+    pub(crate) fn relocation_pending(&self) -> bool {
+        self.relocation.is_some()
+    }
+
+    pub(crate) fn recover_relocation(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        save: &dyn Fn(&Self) -> std::io::Result<()>,
+    ) -> std::io::Result<bool> {
+        let Some(pending) = &self.relocation else {
+            return Ok(false);
+        };
+        if !crate::naming::is_safe_filename_component(&pending.name) {
+            return Err(std::io::ErrorKind::InvalidData.into());
         }
+        let (from, to) = if pending.reverse {
+            (to, from)
+        } else {
+            (from, to)
+        };
+        let src = from.join(&pending.name);
+        let dst = to.join(&pending.name);
+        let private = pending.copy.as_ref().map(|copy| copy.path(to, from));
+        let copy_exists = private.as_deref().map(Path::try_exists).transpose()? == Some(true);
+        let destination = FlatFileStamp::read(&dst)?.filter(|dst| match &pending.copy {
+            None => pending.source.same_file(dst),
+            Some(copy) => copy.ready.as_ref().is_some_and(|ready| {
+                // Windows filesystems may change the ID on rename. As in
+                // completion, only a consumed private source can prove it.
+                ready.same_file(dst)
+                    || (cfg!(windows) && !copy_exists && ready.same_volume_and_metadata(dst))
+            }),
+        });
+        let source = FlatFileStamp::read(&src)?;
+        let source_unchanged = source
+            .as_ref()
+            .is_some_and(|src| pending.source.same_file(src));
+        if !source_unchanged
+            && (destination.is_none()
+                || source
+                    .as_ref()
+                    .is_some_and(|src| pending.source.same_owner(src)))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "flat move source changed before relocation could be confirmed",
+            ));
+        }
+        if copy_exists && let Some(private) = private {
+            // An unconsumed copy must never become evidence of publication
+            // through cleanup. Disarm it durably before deleting it.
+            if destination.is_none() {
+                self.relocation
+                    .as_mut()
+                    .and_then(|entry| entry.copy.as_mut())
+                    .expect("registered copy")
+                    .ready = None;
+                save(self)?;
+            }
+            std::fs::remove_file(private)?;
+        }
+        let published = destination.is_some();
+        if published && source_unchanged {
+            std::fs::remove_file(&src)?;
+        }
+        let pending = self.relocation.take().expect("relocation being reconciled");
+        if let Some(stamp) = destination {
+            self.published_files.insert(pending.name.clone(), stamp);
+        }
+        if let Err(error) = save(self) {
+            self.relocation = Some(pending);
+            return Err(error);
+        }
+        Ok(published)
+    }
+
+    pub(crate) fn relocate_with(
+        &mut self,
+        name: &str,
+        from: &Path,
+        to: &Path,
+        reverse: bool,
+        save: &dyn Fn(&Self) -> std::io::Result<()>,
+        link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> std::io::Result<bool> {
+        let (source_dir, dest_dir) = if reverse { (to, from) } else { (from, to) };
+        let src = source_dir.join(name);
+        let dst = dest_dir.join(name);
+        let Some(source) = self.owned_file(name, &src)? else {
+            return Ok(false);
+        };
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        self.relocation = Some(FlatRelocation {
+            name: name.to_owned(),
+            reverse,
+            source,
+            copy: None,
+        });
+        save(self)?;
+        // Link first when possible: both names keep a stable identity until
+        // the source is removed. Never reserve or write the public target.
+        let publication = match link(&src, &dst) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+            Err(_) => self.copy_relocation(&src, &dst, dest_dir, source_dir, save),
+        };
+        if self.recover_relocation(from, to, save)? {
+            return Ok(true);
+        }
+        publication?;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "flat move destination changed before publication could be confirmed",
+        ))
+    }
+
+    fn copy_relocation(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        dest_dir: &Path,
+        source_dir: &Path,
+        save: &dyn Fn(&Self) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let copy = FlatPrivatePublication {
+            token: *uuid::Uuid::new_v4().as_bytes(),
+            source: None,
+            ready: None,
+        };
+        let path = copy.path(dest_dir, source_dir);
+        self.relocation
+            .as_mut()
+            .expect("registered relocation")
+            .copy = Some(copy);
+        save(self)?;
+        copy_flat_private(src, &path)?;
+        let stamp = FlatFileStamp::read(&path)?.ok_or(std::io::ErrorKind::NotFound)?;
+        let pending = self.relocation.as_mut().expect("registered relocation");
+        let current = FlatFileStamp::read(src)?;
+        if stamp.len != pending.source.len
+            || !current
+                .as_ref()
+                .is_some_and(|src| pending.source.same_file(src))
+        {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        pending.copy.as_mut().expect("registered copy").ready = Some(stamp);
+        save(self)?;
+        publish_flat_path(&path, dst, false)
+    }
+
+    pub(crate) fn check_relocated_source(
+        &self,
+        name: &str,
+        from: &Path,
+        to: &Path,
+    ) -> std::io::Result<()> {
+        // An unowned replacement at the source is intentionally skipped.
+        // A missing source on resume is only success if its destination is
+        // still the task's file (older journals may lack a usable stamp).
+        if self.published_files.contains_key(name)
+            && !from.join(name).try_exists()?
+            && self.owned_file(name, &to.join(name))?.is_none()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing flat move source and no owned destination",
+            ));
+        }
+        Ok(())
     }
 
     fn can_verify_destination(&self, item: &CompletionMove) -> bool {
@@ -4535,14 +4711,17 @@ fn copy_flat_completion_item(
     // Copy on the destination volume, with the path recorded before any bytes
     // can be written. Never arm a short or interrupted copy for publication.
     let path = prepare_private_publication(item, journal, name, None, save)?;
+    copy_flat_private(&item.src, &path)?;
+    finish_private_publication(item, journal, name, &path, replace, save)
+}
+
+fn copy_flat_private(src: &Path, path: &Path) -> std::io::Result<()> {
     let copy = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)?;
-    std::fs::copy(&item.src, &path)?;
-    copy.sync_all()?;
-    drop(copy);
-    finish_private_publication(item, journal, name, &path, replace, save)
+        .open(path)?;
+    std::fs::copy(src, path)?;
+    copy.sync_all()
 }
 
 fn move_completion_item(
@@ -7579,6 +7758,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                         published_files: HashMap::new(),
                                         publishing: HashMap::new(),
                                         private_publications: HashMap::new(),
+                                        relocation: None,
                                         rejected: HashSet::new(),
                                     };
                                     if let Some(previous) = previous_flat {
@@ -8717,6 +8897,7 @@ pub fn probe_torrent_meta(probe_id: String, torrent_bytes: Vec<u8>) -> TorrentMe
 mod tests {
     use super::BtDisplayProgress;
     use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
 
     fn completion_files(paths: &[&str]) -> Vec<super::CompletionFileSpec> {
         paths
@@ -9400,6 +9581,7 @@ mod tests {
                         published_files: [(name.clone(), stamp)].into(),
                         publishing: Default::default(),
                         private_publications: Default::default(),
+                        relocation: None,
                         rejected: Default::default(),
                     }
                     .save(&db, task_id)
@@ -10515,6 +10697,7 @@ mod tests {
             published_files: Default::default(),
             publishing: std::collections::HashMap::new(),
             private_publications: Default::default(),
+            relocation: None,
             rejected: Default::default(),
         };
         let mut record = serde_json::to_value(&paths).unwrap();
@@ -10649,6 +10832,7 @@ mod tests {
             published_files: HashMap::new(),
             publishing: HashMap::new(),
             private_publications: HashMap::new(),
+            relocation: None,
             rejected: HashSet::new(),
         };
         journal.plan_publications(&moves);
@@ -10805,6 +10989,160 @@ mod tests {
         assert!(!retry.contains_key(&new_stage.join("c.bin")));
     }
 
+    struct FlatMoveFixture {
+        _root: tempfile::TempDir,
+        from: PathBuf,
+        to: PathBuf,
+        names: Vec<String>,
+        journal: super::FlatCompletionPaths,
+    }
+
+    impl FlatMoveFixture {
+        fn new(names: &[&str]) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let from = root.path().join("from");
+            let to = root.path().join("to");
+            std::fs::create_dir(&from).unwrap();
+            std::fs::create_dir(&to).unwrap();
+            let mut journal: super::FlatCompletionPaths =
+                serde_json::from_str(r#"{"info_hash":"fixture","names":{}}"#).unwrap();
+            for name in names {
+                let path = from.join(name);
+                std::fs::write(&path, name.as_bytes()).unwrap();
+                journal.published_files.insert(
+                    (*name).to_owned(),
+                    super::FlatFileStamp::read(&path).unwrap().unwrap(),
+                );
+            }
+            Self {
+                _root: root,
+                from,
+                to,
+                names: names.iter().map(|name| (*name).to_owned()).collect(),
+                journal,
+            }
+        }
+
+        fn run(
+            &mut self,
+            resume: bool,
+            save: &dyn Fn(&super::FlatCompletionPaths) -> std::io::Result<()>,
+        ) -> Result<usize, crate::bt_move::MoveError> {
+            crate::bt_move::move_entries_with_flat_journal(
+                &self.from,
+                &self.to,
+                &self.names,
+                resume,
+                Some(crate::bt_move::FlatMove {
+                    paths: &mut self.journal,
+                    stage: &self.from.join(".stage"),
+                    save,
+                    link: |_, _| Err(std::io::ErrorKind::CrossesDevices.into()),
+                }),
+            )
+        }
+    }
+
+    #[test]
+    fn resumed_flat_move_preserves_unrelated_destination() {
+        let mut fixture = FlatMoveFixture::new(&["a.bin"]);
+        let dst = fixture.to.join("a.bin");
+        std::fs::write(&dst, b"other").unwrap();
+        assert!(matches!(
+            fixture.run(true, &|_| Ok(())),
+            Err(crate::bt_move::MoveError::Split(_))
+        ));
+        assert_eq!(std::fs::read(dst).unwrap(), b"other");
+        assert_eq!(std::fs::read(fixture.from.join("a.bin")).unwrap(), b"a.bin");
+    }
+
+    #[test]
+    fn resumed_flat_move_discards_partial_copy_without_touching_foreign_target() {
+        let mut fixture = FlatMoveFixture::new(&["a.bin"]);
+        let copy = super::FlatPrivatePublication {
+            token: *uuid::Uuid::new_v4().as_bytes(),
+            source: None,
+            ready: None,
+        };
+        let scratch = copy.path(&fixture.to, &fixture.from);
+        let src = fixture.from.join("a.bin");
+        let dst = fixture.to.join("a.bin");
+        fixture.journal.relocation = Some(super::FlatRelocation {
+            name: "a.bin".into(),
+            reverse: false,
+            source: super::FlatFileStamp::read(&src).unwrap().unwrap(),
+            copy: Some(copy),
+        });
+        std::fs::write(&scratch, b"partial").unwrap();
+        std::fs::write(&dst, b"other").unwrap();
+        assert!(matches!(
+            fixture.run(true, &|_| Ok(())),
+            Err(crate::bt_move::MoveError::Split(_))
+        ));
+        assert_eq!(std::fs::read(&src).unwrap(), b"a.bin");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"other");
+        assert!(!scratch.exists());
+        std::fs::remove_file(&dst).unwrap();
+        assert_eq!(fixture.run(true, &|_| Ok(())), Ok(1));
+        assert_eq!(std::fs::read(dst).unwrap(), b"a.bin");
+    }
+
+    #[test]
+    fn resumed_flat_move_recovers_copied_identity_after_source_removal() {
+        let mut fixture = FlatMoveFixture::new(&["a.bin", "b.bin"]);
+        let saved = std::cell::RefCell::new(Vec::new());
+        let source_id = fixture.journal.published_files["a.bin"].identity;
+        // Leave only the pre-publication journal after the source is gone.
+        let result = fixture.run(false, &|journal| {
+            if !journal.relocation_pending() {
+                return Err(std::io::Error::other("interrupted before confirmation"));
+            }
+            *saved.borrow_mut() = serde_json::to_vec(journal).unwrap();
+            Ok(())
+        });
+        assert!(matches!(result, Err(crate::bt_move::MoveError::Split(_))));
+        assert!(!fixture.from.join("a.bin").exists());
+        assert!(fixture.from.join("b.bin").exists());
+        fixture.journal = serde_json::from_slice(&saved.into_inner()).unwrap();
+        assert_eq!(fixture.run(true, &|_| Ok(())), Ok(1));
+        let moved = fixture.to.join("a.bin");
+        assert_eq!(std::fs::read(&moved).unwrap(), b"a.bin");
+        assert_ne!(fixture.journal.published_files["a.bin"].identity, source_id);
+        assert!(fixture.journal.owns_move_source("a.bin", &moved));
+        assert!(
+            fixture
+                .journal
+                .owns_move_source("b.bin", &fixture.to.join("b.bin"))
+        );
+    }
+
+    #[test]
+    fn flat_move_rollback_persists_the_restored_copy_identity() {
+        let mut fixture = FlatMoveFixture::new(&["a.bin", "b.bin"]);
+        // Keep the original inode live so its ID cannot be recycled.
+        std::fs::hard_link(fixture.from.join("a.bin"), fixture.from.join("original")).unwrap();
+        let original = fixture.journal.published_files["a.bin"].identity;
+        let foreign = fixture.to.join("b.bin");
+        std::fs::write(&foreign, b"other").unwrap();
+        let saved = std::cell::RefCell::new(Vec::new());
+        let result = fixture.run(false, &|journal| {
+            *saved.borrow_mut() = serde_json::to_vec(journal).unwrap();
+            Ok(())
+        });
+        assert!(matches!(
+            result,
+            Err(crate::bt_move::MoveError::RolledBack(_))
+        ));
+        assert!(!fixture.to.join("a.bin").exists());
+        assert_eq!(std::fs::read(foreign).unwrap(), b"other");
+        let restored = fixture.from.join("a.bin");
+        assert_eq!(std::fs::read(&restored).unwrap(), b"a.bin");
+        let reloaded: super::FlatCompletionPaths =
+            serde_json::from_slice(&saved.into_inner()).unwrap();
+        assert_ne!(reloaded.published_files["a.bin"].identity, original);
+        assert!(reloaded.owns_move_source("a.bin", &restored));
+    }
+
     #[cfg(windows)]
     #[test]
     fn flat_torrent_publication_accepts_windows_long_paths() {
@@ -10835,6 +11173,7 @@ mod tests {
             published_files: HashMap::new(),
             publishing: HashMap::new(),
             private_publications: HashMap::new(),
+            relocation: None,
             rejected: HashSet::new(),
         };
         journal.plan_publications(std::slice::from_ref(&direct));

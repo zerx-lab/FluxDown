@@ -873,25 +873,31 @@ async fn execute_move(
     let to = PathBuf::from(&journal.to);
     let stage = bt_downloader::bt_stage_dir(&journal.from, task_id);
     let names = journal.names.clone();
-    let (moved, flat) = tokio::task::spawn_blocking(move || {
+    let db = db.clone();
+    let task_id = task_id.to_owned();
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let save = |paths: &bt_downloader::FlatCompletionPaths| {
+            runtime
+                .block_on(paths.save(&db, &task_id))
+                .map_err(std::io::Error::other)
+        };
         let mut flat = flat;
-        let moved = bt_move::move_entries_with_flat_journal(
+        bt_move::move_entries_with_flat_journal(
             &from,
             &to,
             &names,
             resume,
-            flat.as_mut().map(|paths| (paths, stage.as_path())),
-        )?;
-        Ok::<_, MoveError>((moved, flat))
+            flat.as_mut().map(|paths| bt_move::FlatMove {
+                paths,
+                stage: &stage,
+                save: &save,
+                link: |src, dst| std::fs::hard_link(src, dst),
+            }),
+        )
     })
     .await
-    .map_err(|error| MoveError::Split(format!("move worker failed: {error}")))??;
-    if let Some(flat) = flat {
-        flat.save(db, task_id)
-            .await
-            .map_err(|error| MoveError::Split(format!("save moved file identity: {error}")))?;
-    }
-    Ok(moved)
+    .map_err(|error| MoveError::Split(format!("move worker failed: {error}")))?
 }
 
 /// 目标目录不能落在要搬的条目里面（按规范化路径比较，挡住符号链接 / 大小写别名），也不能是
