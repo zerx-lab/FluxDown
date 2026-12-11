@@ -3543,6 +3543,7 @@
   "syncAutoInstallNotice": "Installed {count} plugin(s) synced from {device}",
   "downloadToDispatched": "Sent {count} task(s) to {device}",
   "downloadToDispatchedOffline": "Sent {count} task(s) to {device} — it is offline and will start them once it comes online",
+  "dispatchDeliveryUncertain": "Delivery could not be confirmed. Check the task list before sending again.",
   "downloadToPartial": "{ok} sent to {device}, {failed} failed",
   "downloadToOfflineHint": "This device is offline; the task starts once it comes online.",
   "downloadToRemoteOptionsIgnored": "Only the links, file name and folder are sent; other advanced options apply on this server only.",

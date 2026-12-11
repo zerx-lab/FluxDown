@@ -20,6 +20,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::{OfflineCaptures, OfflineDaemon, OfflineService};
+use crate::capture::CaptureOutcome;
 use crate::cloud::{CloudApi, CloudClient};
 use crate::event_hub::AgentEventHub;
 use crate::state::{AgentState, CloudCredentials, StateStore};
@@ -45,6 +46,7 @@ struct Mock {
     gone: AtomicBool,
     /// `POST tasks` 收到的正文。
     created: std::sync::Mutex<Vec<Value>>,
+    create_status: std::sync::Mutex<StatusCode>,
     /// 任务视图是视频 + 音频分轨任务（0 号文件 = 视频、1 号文件 = 音频）。
     track_pair: AtomicBool,
 }
@@ -103,12 +105,19 @@ async fn list(State(mock): State<Arc<Mock>>) -> Json<Value> {
     Json(json!({ "items": [task_json(false, pair)], "nextCursor": null }))
 }
 
-async fn create_task(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Json<Value> {
+async fn create_task(
+    State(mock): State<Arc<Mock>>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
     mock.calls.fetch_add(1, Ordering::SeqCst);
     mock.created.lock().unwrap().push(body);
+    let status = *mock.create_status.lock().unwrap();
+    if !status.is_success() {
+        return (status, Json(json!({ "code": "offline_quota_exceeded" })));
+    }
     let mut task = task_json(false, false);
     task["created"] = json!(true);
-    Json(task)
+    (status, Json(task))
 }
 
 async fn task(State(mock): State<Arc<Mock>>, Path(id): Path<String>) -> (StatusCode, Json<Value>) {
@@ -227,7 +236,7 @@ impl ScriptedDaemon {
 #[derive(Default)]
 struct FakeCaptures {
     pending: std::sync::Mutex<HashMap<String, DownloadRequest>>,
-    settled: std::sync::Mutex<Vec<(String, bool)>>,
+    settled: std::sync::Mutex<Vec<(String, CaptureOutcome)>>,
 }
 
 impl FakeCaptures {
@@ -241,7 +250,7 @@ impl FakeCaptures {
         captures
     }
 
-    fn settled(&self) -> Vec<(String, bool)> {
+    fn settled(&self) -> Vec<(String, CaptureOutcome)> {
         self.settled.lock().unwrap().clone()
     }
 }
@@ -256,11 +265,11 @@ impl OfflineCaptures for FakeCaptures {
             .ok_or_else(|| RpcErrorData::new(ApplicationErrorCode::NotFound, false))
     }
 
-    fn settle(&self, transaction_id: &str, created: bool) {
+    fn settle(&self, transaction_id: &str, outcome: CaptureOutcome) {
         self.settled
             .lock()
             .unwrap()
-            .push((transaction_id.to_owned(), created));
+            .push((transaction_id.to_owned(), outcome));
     }
 }
 
@@ -300,6 +309,7 @@ impl Fixture {
             gone: AtomicBool::new(false),
             track_pair: AtomicBool::new(false),
             created: std::sync::Mutex::new(Vec::new()),
+            create_status: std::sync::Mutex::new(StatusCode::OK),
         });
         let router = Router::new()
             .route("/api/v1/offline/quota", get(quota))
@@ -706,7 +716,10 @@ async fn captured_requests_reach_the_cloud_merged_with_the_form() {
     });
     let created = fixture.service.create(params, &captures).await.unwrap();
     assert!(created.created);
-    assert_eq!(captures.settled(), [("tx-1".to_owned(), true)]);
+    assert_eq!(
+        captures.settled(),
+        [("tx-1".to_owned(), CaptureOutcome::Accepted)]
+    );
 
     let body = fixture.mock.created.lock().unwrap()[0].clone();
     assert_eq!(body["source"], json!({ "kind": "http", "url": url }));
@@ -789,7 +802,10 @@ async fn captures_are_kept_when_signed_out_and_failed_when_unusable() {
     let created = fixture.service.create(params, &captures).await.unwrap();
     // 视频 + 音频轨成对的捕获：音频轨作为 `audioUrl` 发给云端，由离线节点分别取回两轨。
     assert!(created.created);
-    assert_eq!(captures.settled(), [("tx-pair".to_owned(), true)]);
+    assert_eq!(
+        captures.settled(),
+        [("tx-pair".to_owned(), CaptureOutcome::Accepted)]
+    );
     let body = fixture.mock.created.lock().unwrap()[0].clone();
     assert_eq!(
         body["source"],
@@ -827,7 +843,40 @@ async fn captures_are_kept_when_signed_out_and_failed_when_unusable() {
         .await
         .unwrap_err();
     assert_eq!(error.field.as_deref(), Some("request"));
-    assert_eq!(oversized.settled(), [("tx-big".to_owned(), false)]);
+    assert_eq!(
+        oversized.settled(),
+        [("tx-big".to_owned(), CaptureOutcome::Failed)]
+    );
+}
+
+#[tokio::test]
+async fn uncertain_offline_creation_does_not_release_the_original_download() {
+    use fluxdown_protocol::ErrorReason;
+
+    let fixture = Fixture::start(true).await;
+    let url = "https://example.com/a";
+    for (status, reason, outcome) in [
+        (
+            StatusCode::CONFLICT,
+            ErrorReason::OfflineQuotaExceeded,
+            CaptureOutcome::Failed,
+        ),
+        (
+            StatusCode::BAD_GATEWAY,
+            ErrorReason::DispatchDeliveryUncertain,
+            CaptureOutcome::Uncertain,
+        ),
+    ] {
+        *fixture.mock.create_status.lock().unwrap() = status;
+        let captures = FakeCaptures::with("tx", json!({ "url": url }));
+        let mut params = http_params(url);
+        params.capture_id = Some("tx".to_owned());
+        let error = fixture.service.create(params, &captures).await.unwrap_err();
+        assert_eq!(error.reason, Some(reason));
+        assert!(!error.retryable);
+        assert_eq!(captures.settled(), [("tx".to_owned(), outcome)]);
+    }
+    assert_eq!(fixture.mock.created.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -856,7 +905,10 @@ async fn captured_manifests_and_manifest_audio_tracks_fail_the_capture() {
             "{id}"
         );
         // 拒绝并记 failed：扩展据此回退到本机下载。
-        assert_eq!(captures.settled(), [(id.to_owned(), false)]);
+        assert_eq!(
+            captures.settled(),
+            [(id.to_owned(), CaptureOutcome::Failed)]
+        );
     }
     assert!(fixture.mock.created.lock().unwrap().is_empty());
 }
@@ -1134,7 +1186,10 @@ async fn plugin_task_captures_are_resolved_before_reaching_the_cloud() {
     params.capture_id = Some("tx-plugin".to_owned());
     let created = fixture.service.create(params, &captures).await.unwrap();
     assert!(created.created);
-    assert_eq!(captures.settled(), [("tx-plugin".to_owned(), true)]);
+    assert_eq!(
+        captures.settled(),
+        [("tx-plugin".to_owned(), CaptureOutcome::Accepted)]
+    );
 
     // 交给插件的是捕获的上下文。
     let asked = fixture
@@ -1165,7 +1220,10 @@ async fn plugin_task_captures_are_resolved_before_reaching_the_cloud() {
     params.capture_id = Some("tx-folder".to_owned());
     let error = fixture.service.create(params, &captures).await.unwrap_err();
     assert_eq!(error.reason, Some(ErrorReason::OfflineSourceUnsupported));
-    assert_eq!(captures.settled(), [("tx-folder".to_owned(), false)]);
+    assert_eq!(
+        captures.settled(),
+        [("tx-folder".to_owned(), CaptureOutcome::Failed)]
+    );
     assert_eq!(fixture.mock.created.lock().unwrap().len(), 1);
 }
 

@@ -1,6 +1,8 @@
 // 新建下载「下载到」目标：本服务器 / 云账号其他设备 / 已配对局域网设备的纯规则（校验、下发参数、汇总）。
 
 import { isAbsolutePath } from '../../../lib/rpc'
+import { RpcError, TRANSPORT_ERROR_CODE } from '../../../lib/rpc/error'
+import { INVALID_PARAMS_CODE, INVALID_REQUEST_CODE, METHOD_NOT_FOUND_CODE, PARSE_ERROR_CODE } from '../../../lib/rpc/protocol/error'
 import type {
   CloudDevice,
   LinkDeviceInfo,
@@ -98,23 +100,49 @@ export function linkDispatchParams(fingerprint: string, input: DispatchInput, sa
   return { fingerprint, url: input.url, ...optionalFields(input, saveDir) }
 }
 
+function isDispatchDeliveryUncertain(error: unknown): boolean {
+  if (!(error instanceof RpcError)) return true
+  if (error.replyLost || error.reason === 'dispatchDeliveryUncertain') return true
+  if (error.code === TRANSPORT_ERROR_CODE ||
+    error.reason === 'dispatchNotDelivered' || error.reason === 'targetDeviceOffline' ||
+    error.reason === 'rateLimited') return false
+  if (error.reason === 'pairingNotFluxDown' ||
+    (error.appCode === 'unauthorized' &&
+      (error.reason === 'peerNotPaired' || error.reason === 'peerClockSkew'))) return true
+  switch (error.appCode) {
+    case 'unavailable':
+    case 'timeout':
+    case 'cancelled':
+    case 'internal':
+      return true
+    case undefined:
+      // Only a known JSON-RPC rejection proves the method was not executed.
+      return ![PARSE_ERROR_CODE, INVALID_REQUEST_CODE, METHOD_NOT_FOUND_CODE, INVALID_PARAMS_CODE].includes(error.code)
+    default:
+      return false
+  }
+}
+
 /** Each dispatch uses the same serial gateway lane. Await its reply before sending the next. */
 export async function dispatchSequentially<T>(
   items: readonly T[],
-  send: (item: T) => Promise<unknown>,
+  send: (item: T) => Promise<string | undefined>,
   signal: AbortSignal,
   onProgress: (done: number, failed: number) => void,
 ) {
   const failed: { item: T; reason: unknown }[] = []
   let done = 0
+  let uncertain = 0
   for (const item of items) {
     if (signal.aborted) break
     try {
-      await send(item)
+      const id = await send(item)
+      if (typeof id !== 'string' || !id.trim()) uncertain += 1
     } catch (reason) {
-      failed.push({ item, reason })
+      if (isDispatchDeliveryUncertain(reason)) uncertain += 1
+      else failed.push({ item, reason })
     }
     onProgress(++done, failed.length)
   }
-  return { ok: done - failed.length, failed, unsent: items.slice(done) }
+  return { ok: done - failed.length - uncertain, uncertain, failed, unsent: items.slice(done) }
 }

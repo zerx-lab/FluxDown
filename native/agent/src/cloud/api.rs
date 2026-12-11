@@ -4,6 +4,7 @@ use reqwest::Method;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::client::CloudRequestFailure;
 use super::{CloudClient, CloudError};
 
 /// 分享嗅探规则的请求总超时：略小于扩展侧等待的 60 s。
@@ -106,8 +107,18 @@ impl CloudApi {
             .await
     }
 
-    pub async fn dispatch_remote<P: Serialize>(&self, body: &P) -> Result<Value, CloudError> {
-        self.authed(Method::POST, "/api/v1/tasks/dispatch", Some(body))
+    pub(crate) async fn dispatch_remote(
+        &self,
+        body: Value,
+    ) -> Result<Value, super::client::CloudRequestFailure> {
+        self.client
+            .authenticated_with_delivery(
+                Method::POST,
+                super::client::DISPATCH_PATH,
+                Some(super::client::RequestBody::Json(body)),
+                self.request_epoch(),
+                None,
+            )
             .await
     }
 
@@ -866,19 +877,10 @@ impl CloudApi {
         body: Option<&P>,
         epoch: super::client::RequestEpoch,
         timeout: Option<std::time::Duration>,
-    ) -> Result<R, CloudError> {
-        match timeout {
-            Some(timeout) => {
-                self.client
-                    .authenticated_timeout_epoch(method, path, body, epoch, timeout)
-                    .await
-            }
-            None => {
-                self.client
-                    .authenticated_epoch(method, path, body, epoch)
-                    .await
-            }
-        }
+    ) -> Result<R, CloudRequestFailure> {
+        self.client
+            .authenticated_json_with_delivery(method, path, body, epoch, timeout)
+            .await
     }
 }
 

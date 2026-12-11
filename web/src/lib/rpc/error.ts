@@ -9,6 +9,8 @@ export interface RpcErrorInit {
   data?: RpcErrorData
   /** 请求所属方法名，便于日志。 */
   method?: string
+  /** The request was sent but no reply was received. */
+  replyLost?: boolean
 }
 
 /** 传输层失败（未连接、超时、断线）使用的 JSON-RPC code，仅本地使用。 */
@@ -18,6 +20,7 @@ export class RpcError extends Error {
   readonly code: number
   readonly data: RpcErrorData | undefined
   readonly method: string | undefined
+  readonly replyLost: boolean
 
   constructor(init: RpcErrorInit) {
     super(init.message)
@@ -25,6 +28,7 @@ export class RpcError extends Error {
     this.code = init.code
     this.data = init.data
     this.method = init.method
+    this.replyLost = init.replyLost ?? false
   }
 
   /** 稳定应用错误码；传输层失败合成为 `unavailable` / `timeout`。 */
@@ -54,12 +58,13 @@ export class RpcError extends Error {
   }
 }
 
-export function transportError(message: string, appCode: 'unavailable' | 'timeout', method?: string): RpcError {
+export function transportError(message: string, appCode: 'unavailable' | 'timeout', method?: string, replyLost = false): RpcError {
   return new RpcError({
     code: TRANSPORT_ERROR_CODE,
     message,
     data: { code: appCode, retryable: true },
     method,
+    replyLost,
   })
 }
 

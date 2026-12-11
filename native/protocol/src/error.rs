@@ -108,6 +108,10 @@ pub enum ErrorReason {
     RemoteTaskGone,
     /// 保存目录在目标设备上不可用（路径风格不符 / 非绝对路径 / 无法创建）。
     SaveDirUnavailable,
+    /// A dispatch was definitively refused or never sent.
+    DispatchNotDelivered,
+    /// A dispatch may have been applied, but no reliable receipt was available. Do not replay.
+    DispatchDeliveryUncertain,
     /// 删除任务：文件正被其他程序占用，无法删除；任务记录已保留。
     TaskFilesInUse,
     /// 删除任务：任务文件无法删除（权限 / 磁盘 / 清理超时等）；任务记录已保留。
@@ -310,6 +314,52 @@ impl RpcErrorData {
         self.reason = Some(reason);
         self
     }
+
+    #[must_use]
+    pub const fn dispatch_delivery_uncertain() -> Self {
+        Self::new(ApplicationErrorCode::Unavailable, false)
+            .with_reason(ErrorReason::DispatchDeliveryUncertain)
+    }
+
+    #[must_use]
+    pub fn is_dispatch_delivery_uncertain(&self) -> bool {
+        self.reason == Some(ErrorReason::DispatchDeliveryUncertain)
+            || self.is_ambiguous_legacy_dispatch_failure()
+    }
+
+    /// Older hosts used these failures for both pre-send errors and invalid or lost receipts.
+    #[must_use]
+    pub fn is_ambiguous_legacy_dispatch_failure(&self) -> bool {
+        use ApplicationErrorCode as Code;
+        match self.reason {
+            Some(
+                ErrorReason::DispatchNotDelivered
+                | ErrorReason::DispatchDeliveryUncertain
+                | ErrorReason::TargetDeviceOffline
+                | ErrorReason::RateLimited,
+            ) => false,
+            Some(ErrorReason::PeerNotPaired | ErrorReason::PeerClockSkew)
+                if self.code == Code::Unauthorized =>
+            {
+                true
+            }
+            Some(ErrorReason::PairingNotFluxDown) => true,
+            _ => matches!(
+                self.code,
+                Code::Unavailable | Code::Timeout | Code::Cancelled | Code::Internal
+            ),
+        }
+    }
+
+    /// Disambiguate a proven rejection without hiding validation diagnostics.
+    #[must_use]
+    pub fn confirm_dispatch_rejection(self) -> Self {
+        if self.is_ambiguous_legacy_dispatch_failure() {
+            self.with_reason(ErrorReason::DispatchNotDelivered)
+        } else {
+            self
+        }
+    }
 }
 
 /// JSON-RPC 2.0 错误对象。
@@ -359,6 +409,38 @@ mod tests {
     use serde_json::json;
 
     use super::{ApplicationErrorCode, ErrorReason, RpcErrorData};
+
+    #[test]
+    fn known_rejections_are_not_mistaken_for_ambiguous_legacy_failures() {
+        use ApplicationErrorCode as Code;
+        use ErrorReason as Reason;
+        for (code, reason, uncertain) in [
+            (Code::Unavailable, None, true),
+            (Code::Timeout, None, true),
+            (Code::Internal, None, true),
+            (Code::Unavailable, Some(Reason::PeerOffline), true),
+            (Code::Unauthorized, Some(Reason::PeerNotPaired), true),
+            (Code::Unauthorized, Some(Reason::PeerClockSkew), true),
+            (
+                Code::InvalidArgument,
+                Some(Reason::PairingNotFluxDown),
+                true,
+            ),
+            (Code::Conflict, Some(Reason::PeerOffline), false),
+            (Code::Unavailable, Some(Reason::TargetDeviceOffline), false),
+            (Code::Unavailable, Some(Reason::RateLimited), false),
+            (Code::Unavailable, Some(Reason::DispatchNotDelivered), false),
+            (
+                Code::Unavailable,
+                Some(Reason::DispatchDeliveryUncertain),
+                true,
+            ),
+        ] {
+            let mut data = RpcErrorData::new(code, true);
+            data.reason = reason;
+            assert_eq!(data.is_dispatch_delivery_uncertain(), uncertain, "{data:?}");
+        }
+    }
 
     #[test]
     fn reason_is_optional_and_tolerates_unknown_values() {

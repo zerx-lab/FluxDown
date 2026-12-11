@@ -31,8 +31,8 @@ use uuid::Uuid;
 
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::cloud::{CloudApi, CloudError, CloudSocket};
-use crate::daemon_client::DaemonClient;
+use crate::cloud::{CloudApi, CloudError, CloudRequestFailure, CloudSocket};
+use crate::daemon_client::{DaemonCallFailure, DaemonClient};
 use crate::event_hub::AgentEventHub;
 use crate::link::{resolve_receive_dir, valid_file_name};
 use crate::state::{AgentState, StateStore};
@@ -1257,6 +1257,7 @@ impl RemoteTaskService {
         state
             .remote_bindings
             .insert(remote_id.to_owned(), local_id.to_owned());
+        state.remote_pending_creates.remove(remote_id);
         self.runtime
             .lock()
             .await
@@ -1443,15 +1444,35 @@ impl RemoteTaskService {
             })
             .collect::<Vec<_>>();
         for task in pending {
-            match self.binding(&task.id, epoch).await {
-                Ok(Some(_)) => continue,
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::debug!(%error, "discarding stale dispatch binding lookup");
-                    return;
+            let Ok(state) = self.cloud.lock_epoch(epoch).await else {
+                return;
+            };
+            let bound = state.remote_bindings.contains_key(&task.id);
+            let receipt_missing = state.remote_pending_creates.contains(&task.id);
+            drop(state);
+            if bound {
+                continue;
+            }
+            if receipt_missing {
+                let reported = self.runtime.lock().await.reported_statuses.get(&task.id)
+                    == Some(&RemoteTaskStatus::Failed);
+                if !reported {
+                    self.report_accept_failure_epoch(&task, UNCONFIRMED_LOCAL_CREATION, epoch)
+                        .await;
                 }
+                continue;
             }
             self.accept_one(&task, epoch).await;
+        }
+    }
+
+    async fn clear_pending_create(&self, id: &str, epoch: crate::cloud::RequestEpoch) {
+        if let Ok(mut state) = self.cloud.lock_epoch(epoch).await {
+            state.remote_pending_creates.remove(id);
+            drop(state);
+            if let Err(error) = self.store.persist(&self.state).await {
+                tracing::warn!(%error, "persisting remote create refusal failed");
+            }
         }
     }
 
@@ -1474,10 +1495,24 @@ impl RemoteTaskService {
                 "dispatched save directory is not usable on this device; using the default directory"
             );
         }
-        let created = create_with_directory_fallback(requested_dir, |dir| {
-            self.create_local_task(task, dir, epoch)
-        })
-        .await;
+        if !self.daemon.is_connected() {
+            return;
+        }
+        // Persist before making a non-idempotent call. Reconnect/restart may retry
+        // reporting its disposition, but must not retry task creation.
+        let Ok(mut state) = self.cloud.lock_epoch(epoch).await else {
+            return;
+        };
+        if !state.remote_pending_creates.insert(task.id.clone()) {
+            return;
+        }
+        drop(state);
+        if let Err(error) = self.store.persist(&self.state).await {
+            tracing::warn!(%error, "could not record remote create attempt before daemon call");
+            self.clear_pending_create(&task.id, epoch).await;
+            return;
+        }
+        let created = self.create_local_task(task, requested_dir, epoch).await;
         match created {
             Ok(local_id) => {
                 // 先持久化绑定再上报：上报失败 / 进程重启都不会重复建任务。
@@ -1521,13 +1556,16 @@ impl RemoteTaskService {
                     }
                 }
             }
-            Err(failure) if failure.transient => {
-                // daemon 暂时不可用（启动中 / 重连）：不是任务本身的问题，保持 pending，稍后重试。
-                tracing::info!(task = %task.id, error = %failure.message, "daemon is unavailable; will retry accepting the task");
+            Err(CreateFailure::NotSent) => {
+                self.clear_pending_create(&task.id, epoch).await;
             }
-            Err(failure) => {
-                tracing::warn!(task = %task.id, error = %failure.message, "accepting dispatched task failed");
-                self.report_accept_failure_epoch(task, &failure.message, epoch)
+            Err(CreateFailure::Refused(message)) => {
+                self.clear_pending_create(&task.id, epoch).await;
+                self.report_accept_failure_epoch(task, &message, epoch)
+                    .await;
+            }
+            Err(CreateFailure::Uncertain) => {
+                self.report_accept_failure_epoch(task, UNCONFIRMED_LOCAL_CREATION, epoch)
                     .await;
             }
         }
@@ -1539,43 +1577,43 @@ impl RemoteTaskService {
         save_dir: Option<String>,
         epoch: crate::cloud::RequestEpoch,
     ) -> Result<String, CreateFailure> {
-        let _state = self
-            .cloud
-            .lock_epoch(epoch)
-            .await
-            .map_err(|error| CreateFailure {
-                transient: true,
-                message: error.to_string(),
-            })?;
-        drop(_state);
+        drop(
+            self.cloud
+                .lock_epoch(epoch)
+                .await
+                .map_err(|_| CreateFailure::NotSent)?,
+        );
         let mut request = json!({ "url": task.url });
         let file_name = task.file_name.trim();
         if !file_name.is_empty() {
             if !valid_file_name(file_name) {
-                return Err(CreateFailure::permanent(
+                return Err(CreateFailure::Refused(
                     "dispatched file name is not a plain file name".to_owned(),
                 ));
             }
             request["fileName"] = json!(file_name);
         }
-        if let Some(dir) = &save_dir {
-            // daemon 不校验目录：先确认本机确实能用（能创建 / 已存在），否则交给上层去掉目录重试。
-            tokio::fs::create_dir_all(dir).await.map_err(|error| {
-                CreateFailure::permanent(format!("save directory `{dir}` is unavailable: {error}"))
-            })?;
-            request["saveDir"] = json!(dir);
-        }
-        let request = serde_json::from_value::<CreateTaskRequest>(request).map_err(|error| {
-            CreateFailure::permanent(format!("invalid dispatched task: {error}"))
-        })?;
+        // Fall back only before the daemon sees the creation request.
+        let save_dir = match save_dir {
+            Some(dir) => match tokio::fs::create_dir_all(&dir).await {
+                Ok(()) => {
+                    request["saveDir"] = json!(dir);
+                    Some(dir)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, task = %task.id, "requested directory unavailable; using the default");
+                    None
+                }
+            },
+            None => None,
+        };
+        let request = serde_json::from_value::<CreateTaskRequest>(request)
+            .map_err(|error| CreateFailure::Refused(format!("invalid dispatched task: {error}")))?;
         drop(
             self.cloud
                 .lock_epoch(epoch)
                 .await
-                .map_err(|error| CreateFailure {
-                    transient: true,
-                    message: error.to_string(),
-                })?,
+                .map_err(|_| CreateFailure::NotSent)?,
         );
         let category_route = if save_dir.is_none() {
             self.events.inspect(|snapshot| {
@@ -1586,7 +1624,7 @@ impl RemoteTaskService {
         };
         let result = self
             .daemon
-            .call_detailed::<DaemonCreateTaskParams, Value>(
+            .call_classified::<DaemonCreateTaskParams, Value>(
                 fluxdown_protocol::method::DAEMON_TASK_CREATE,
                 Some(DaemonCreateTaskParams {
                     request,
@@ -1598,17 +1636,27 @@ impl RemoteTaskService {
                 }),
             )
             .await
-            .map_err(|error| CreateFailure {
-                transient: error.data.as_ref().is_some_and(|data| {
-                    data.code == fluxdown_protocol::ApplicationErrorCode::Unavailable
-                }),
-                message: error.message,
+            .map_err(|failure| match failure {
+                DaemonCallFailure::NotSent(_) => CreateFailure::NotSent,
+                DaemonCallFailure::Rejected(error)
+                    if error.data.as_ref().is_some_and(|data| {
+                        data.code == fluxdown_protocol::ApplicationErrorCode::InvalidArgument
+                    }) =>
+                {
+                    CreateFailure::Refused(error.message)
+                }
+                failure => {
+                    let error = failure.into_object();
+                    tracing::warn!(task = %task.id, code = error.code, "local task receipt could not be verified");
+                    CreateFailure::Uncertain
+                }
             })?;
         result
             .get("taskId")
             .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
             .map(str::to_owned)
-            .ok_or_else(|| CreateFailure::permanent("daemon returned no taskId".to_owned()))
+            .ok_or(CreateFailure::Uncertain)
     }
 
     /// 接单失败：向云端上报 `failed` + 错误，让发起端看到原因而不是永远 pending。
@@ -1891,6 +1939,9 @@ impl RemoteTaskService {
             state
                 .remote_bindings
                 .retain(|remote_id, _| live.contains(remote_id.as_str()));
+            state
+                .remote_pending_creates
+                .retain(|remote_id| live.contains(remote_id.as_str()));
             let bindings = &state.remote_bindings;
             runtime
                 .bound_at
@@ -2020,16 +2071,32 @@ impl RemoteTaskService {
         let value = self
             .cloud
             .at_epoch(epoch)
-            .dispatch_remote(&json!({
+            .dispatch_remote(json!({
                 "deviceId": local_device,
                 "toDevice": params.to_device,
                 "url": params.url,
                 "fileName": file_name,
                 "saveDir": save_dir,
             }))
-            .await?;
-        let task_value = value.get("task").cloned().unwrap_or(value);
-        let task = serde_json::from_value::<RemoteTaskDto>(task_value)?;
+            .await
+            .map_err(|failure| match failure {
+                CloudRequestFailure::NotDelivered(error) => RemoteError::Cloud(error),
+                CloudRequestFailure::Uncertain(error) => {
+                    RemoteError::Cloud(error).with_uncertain_delivery()
+                }
+            })?;
+        let task_value = match value {
+            Value::Object(mut object) => object.remove("task").unwrap_or(Value::Object(object)),
+            value => value,
+        };
+        let task = serde_json::from_value::<RemoteTaskDto>(task_value)
+            .map_err(|error| RemoteError::Json(error).with_uncertain_delivery())?;
+        if task.id.trim().is_empty() {
+            return Err(
+                RemoteError::Protocol("empty task ID in dispatch receipt".to_owned())
+                    .with_uncertain_delivery(),
+            );
+        }
         // 立即进入投影：UI 不必等云端推送。
         match self.upsert_task(task.clone(), epoch).await {
             Ok(()) => {}
@@ -2037,7 +2104,7 @@ impl RemoteTaskService {
             Err(RemoteError::State(error)) => {
                 tracing::warn!(error = %error, "persisting the dispatched task failed");
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.with_uncertain_delivery()),
         }
         Ok(RemoteDispatchResult { task })
     }
@@ -2325,39 +2392,14 @@ fn accept_save_dir(requested: Option<&str>) -> Option<String> {
     resolve_receive_dir(requested?)
 }
 
-/// 建任务失败；`transient` = daemon 暂时不可用（不是任务本身的问题，不应上报为失败）。
-#[derive(Debug, Eq, PartialEq)]
-struct CreateFailure {
-    message: String,
-    transient: bool,
-}
+const UNCONFIRMED_LOCAL_CREATION: &str =
+    "Could not confirm task creation. Check the receiving device before sending again.";
 
-impl CreateFailure {
-    fn permanent(message: String) -> Self {
-        Self {
-            message,
-            transient: false,
-        }
-    }
-}
-
-/// 带目录建任务；目录类失败时去掉目录重试，仍失败返回最后一次的错误。
-async fn create_with_directory_fallback<F, Fut>(
-    directory: Option<String>,
-    mut create: F,
-) -> Result<String, CreateFailure>
-where
-    F: FnMut(Option<String>) -> Fut,
-    Fut: Future<Output = Result<String, CreateFailure>>,
-{
-    match create(directory.clone()).await {
-        Ok(id) => Ok(id),
-        Err(error) if directory.is_some() && !error.transient => {
-            tracing::warn!(error = %error.message, "creating the task in the requested directory failed; retrying with the default directory");
-            create(None).await
-        }
-        Err(error) => Err(error),
-    }
+#[derive(Debug)]
+enum CreateFailure {
+    NotSent,
+    Refused(String),
+    Uncertain,
 }
 
 /// 发起端校验：保存目录必须是目标设备路径风格下的绝对路径。
@@ -2525,6 +2567,8 @@ fn parse_list<T: serde::de::DeserializeOwned>(value: &Value, keys: &[&str], what
 pub enum RemoteError {
     #[error(transparent)]
     Cloud(#[from] CloudError),
+    #[error("remote dispatch delivery uncertain: {0}")]
+    DispatchDeliveryUncertain(#[source] Box<Self>),
     #[error("daemon remote command failed: {0:?}")]
     Daemon(RpcErrorData),
     /// 本机被同账号的另一台设备手动下线（`presence.kicked`）。
@@ -2553,6 +2597,10 @@ pub enum RemoteError {
 }
 
 impl RemoteError {
+    fn with_uncertain_delivery(self) -> Self {
+        Self::DispatchDeliveryUncertain(Box::new(self))
+    }
+
     /// 云端以 `online_device_limit` 拒绝（名额已满），或本机被手动下线：不是故障，30 秒后重试即可。
     fn is_online_limit(&self) -> bool {
         match self {
@@ -2567,6 +2615,11 @@ impl RemoteError {
         use fluxdown_protocol::ApplicationErrorCode as Code;
         match self {
             Self::Daemon(error) => error,
+            Self::DispatchDeliveryUncertain(error) => {
+                tracing::warn!(error = %error, "remote dispatch delivery uncertain");
+                RpcErrorData::new(Code::Unavailable, false)
+                    .with_reason(ErrorReason::DispatchDeliveryUncertain)
+            }
             Self::Cloud(error) => {
                 tracing::debug!(status = ?error.status, code = ?error.code, message = %error.message, "FluxCloud request failed");
                 error.to_rpc_error()
@@ -2677,10 +2730,9 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        BoundedIds, CreateFailure, IncomingCommand, MISSING_GRACE_ROUNDS, RemoteError,
-        RemoteTaskService, SseEnd, accept_save_dir, apply_progress_items,
-        create_with_directory_fallback, local_status, parse_task_list, progress_item,
-        validate_target_save_dir,
+        BoundedIds, IncomingCommand, MISSING_GRACE_ROUNDS, RemoteError, RemoteTaskService, SseEnd,
+        UNCONFIRMED_LOCAL_CREATION, accept_save_dir, apply_progress_items, local_status,
+        parse_task_list, progress_item, validate_target_save_dir,
     };
     use crate::state::{AgentState, CloudCredentials, StateStore};
 
@@ -2819,66 +2871,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn directory_failure_retries_without_directory_and_reports_the_last_error() {
-        // 带目录失败 → 去掉目录重试成功。
-        let attempts = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
-        let seen = attempts.clone();
-        let created = create_with_directory_fallback(Some("/bad".to_owned()), move |dir| {
-            let seen = seen.clone();
-            async move {
-                seen.lock().await.push(dir.clone());
-                match dir {
-                    Some(_) => Err(CreateFailure::permanent(
-                        "cannot create directory".to_owned(),
-                    )),
-                    None => Ok("local-1".to_owned()),
-                }
-            }
-        })
-        .await;
-        assert_eq!(created, Ok("local-1".to_owned()));
-        assert_eq!(*attempts.lock().await, vec![Some("/bad".to_owned()), None]);
+    async fn missing_daemon_receipt_is_persisted_and_never_replayed() {
+        let harness = Harness::with_daemon("unconfirmed_receipt", command_mock).await;
+        let task = remote_task(json!({
+            "id": "r1", "toDevice": "device-1", "fromDevice": "device-2",
+            "url": "https://example.com/a.bin", "status": "pending",
+            "saveDir": harness.dir.join("incoming"),
+        }));
+        harness.state.lock().await.remote_tasks.push(task);
 
-        // 不带目录也失败 → 返回最后一次错误（调用方据此上报 failed）。
-        let failed = create_with_directory_fallback(Some("/bad".to_owned()), |dir| async move {
-            Err::<String, _>(CreateFailure::permanent(format!("failed with {dir:?}")))
-        })
-        .await;
-        assert_eq!(
-            failed,
-            Err(CreateFailure::permanent("failed with None".to_owned()))
-        );
-
-        // daemon 暂时不可用是瞬时错误：不会拿去掉目录再试一遍。
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = calls.clone();
-        let transient = create_with_directory_fallback(Some("/bad".to_owned()), move |_| {
-            let counter = counter.clone();
-            async move {
-                counter.fetch_add(1, Ordering::SeqCst);
-                Err::<String, _>(CreateFailure {
-                    message: "daemon unavailable".to_owned(),
-                    transient: true,
-                })
-            }
-        })
-        .await;
-        assert!(transient.is_err_and(|failure| failure.transient));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        // 没有目录时不做多余重试。
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = calls.clone();
-        let failed = create_with_directory_fallback(None, move |_| {
-            let counter = counter.clone();
-            async move {
-                counter.fetch_add(1, Ordering::SeqCst);
-                Err::<String, _>(CreateFailure::permanent("no".to_owned()))
-            }
-        })
-        .await;
-        assert!(failed.is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The recording daemon answers create with an empty result.
+        harness.service.accept_pending_dispatches().await;
+        let saved = harness.store.load().await.expect("load receipt journal");
+        assert!(saved.remote_pending_creates.contains("r1"));
+        assert!(!saved.remote_bindings.contains_key("r1"));
+        harness.service.accept_pending_dispatches().await;
+        assert_eq!(harness.daemon_calls.lock().await.len(), 1);
+        let statuses = harness.mock.statuses.lock().await;
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].1["error"], UNCONFIRMED_LOCAL_CREATION);
+        drop(statuses);
+        harness.finish().await;
     }
 
     fn device(value: Value) -> CloudDevice {
@@ -5734,6 +5747,64 @@ mod tests {
                 ..
             })
         ));
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn cloud_dispatch_distinguishes_rejection_from_unverified_delivery() {
+        use fluxdown_protocol::ErrorReason;
+
+        let posts = Arc::new(AtomicUsize::new(0));
+        let request_count = posts.clone();
+        let harness = Harness::new("dispatch_receipt", move |router| {
+            router.route(
+                "/api/v1/tasks/dispatch",
+                post(move |axum::Json(body): axum::Json<Value>| {
+                    let request_count = request_count.clone();
+                    async move {
+                        request_count.fetch_add(1, Ordering::Relaxed);
+                        let status = match body["toDevice"].as_str().expect("target") {
+                            "offline" => {
+                                return (
+                                    StatusCode::CONFLICT,
+                                    axum::Json(json!({"code": "target_device_offline"})),
+                                );
+                            }
+                            "rejected" => StatusCode::FORBIDDEN,
+                            "timeout" => StatusCode::REQUEST_TIMEOUT,
+                            "gateway" => StatusCode::BAD_GATEWAY,
+                            "missing-id" => StatusCode::OK,
+                            other => panic!("unexpected dispatch target: {other}"),
+                        };
+                        (status, axum::Json(json!({"task": {"id": ""}})))
+                    }
+                }),
+            )
+        })
+        .await;
+
+        for (target, expected) in [
+            ("rejected", ErrorReason::DispatchNotDelivered),
+            ("offline", ErrorReason::TargetDeviceOffline),
+            ("timeout", ErrorReason::DispatchDeliveryUncertain),
+            ("gateway", ErrorReason::DispatchDeliveryUncertain),
+            ("missing-id", ErrorReason::DispatchDeliveryUncertain),
+        ] {
+            let error = harness
+                .service
+                .dispatch(RemoteDispatchParams {
+                    to_device: target.to_owned(),
+                    url: "https://example.test/file".to_owned(),
+                    file_name: None,
+                    save_dir: None,
+                })
+                .await
+                .expect_err("no verified receipt");
+            let data = error.into_rpc_error().confirm_dispatch_rejection();
+            assert_eq!(data.reason, Some(expected), "{target}");
+        }
+        assert_eq!(posts.load(Ordering::Relaxed), 5);
+        assert!(harness.service.tasks().await.is_empty());
         harness.finish().await;
     }
 

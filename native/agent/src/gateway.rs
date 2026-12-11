@@ -24,8 +24,8 @@ use axum::routing::get;
 use fluxdown_protocol::error::RSS_IMAGE_PROXY_UNVERIFIABLE_HEADER;
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
-    ApplicationErrorCode, ClientHello, EventFrame, RpcErrorData, RpcErrorObject, RpcRequest,
-    RpcResponse, ServiceHello, ServiceRole, validate_first_request,
+    ApplicationErrorCode, ClientHello, ErrorReason, EventFrame, RpcErrorData, RpcErrorObject,
+    RpcRequest, RpcResponse, ServiceHello, ServiceRole, validate_first_request,
 };
 use futures_util::StreamExt;
 use reqwest::Method;
@@ -569,6 +569,7 @@ impl GatewayService {
                 self.offline()?
                     .create(params, self.capture.as_ref())
                     .await
+                    .map_err(RpcErrorData::confirm_dispatch_rejection)
                     .and_then(to_value)
             }
             method::AGENT_OFFLINE_GET => {
@@ -832,7 +833,11 @@ impl GatewayService {
             method::AGENT_REMOTE_DISPATCH => {
                 let params =
                     parse_params::<fluxdown_protocol::RemoteDispatchParams>(request.params)?;
-                remote_value(self.remote.dispatch(params).await)
+                self.remote
+                    .dispatch(params)
+                    .await
+                    .map_err(|error| error.into_rpc_error().confirm_dispatch_rejection())
+                    .and_then(to_value)
             }
             method::AGENT_REMOTE_COMMAND => {
                 let params =
@@ -3170,21 +3175,25 @@ impl RequestLanes {
             Lane::Slow => &self.slow,
             Lane::Repair => &self.repair,
         };
-        let id = request.id.clone();
         match sender.try_send(request) {
             Ok(()) => None,
             Err(error) => {
                 tracing::warn!(error = %error, "RPC request lane rejected a request");
-                Some(RpcResponse::failure(
-                    id,
-                    RpcErrorObject::application(
-                        "agent RPC failed",
-                        RpcErrorData::new(ApplicationErrorCode::Unavailable, true),
-                    ),
-                ))
+                Some(rejected_request(error.into_inner()))
             }
         }
     }
+}
+
+fn rejected_request(request: RpcRequest) -> RpcResponse {
+    let mut data = RpcErrorData::new(ApplicationErrorCode::Unavailable, true);
+    if method::dispatch_task_id_pointer(&request.method).is_some() {
+        data = data.with_reason(ErrorReason::DispatchNotDelivered);
+    }
+    RpcResponse::failure(
+        request.id,
+        RpcErrorObject::application("agent RPC failed", data),
+    )
 }
 
 async fn receive_lane_exit(

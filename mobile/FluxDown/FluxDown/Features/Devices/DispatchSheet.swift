@@ -10,6 +10,7 @@ struct DispatchSummary {
     var failures = 0
     var firstError: HostError?
     var failedEntries: [UrlEntry] = []
+    var uncertain = 0
 }
 
 /// 下发的一条链接；`fileName` 为 nil 时由目标设备按 URL 推断。
@@ -35,9 +36,13 @@ enum Dispatcher {
                 try await dispatch(item, to: target, saveDir: saveDir, agent: agent)
                 summary.successes += 1
             } catch {
-                summary.failures += 1
-                summary.failedEntries.append(item.entry)
-                if summary.firstError == nil { summary.firstError = error }
+                if error.reason == "dispatchDeliveryUncertain" {
+                    summary.uncertain += 1
+                } else {
+                    summary.failures += 1
+                    summary.failedEntries.append(item.entry)
+                    if summary.firstError == nil { summary.firstError = error }
+                }
             }
             progress(index + 1)
         }
@@ -65,6 +70,13 @@ enum Dispatcher {
 
     /// 结果提示：全部成功 → 成功 Toast 并返回 nil；否则返回内联失败说明（部分失败另出警告 Toast）。
     static func announce(_ summary: DispatchSummary, target: DispatchTarget, toasts: ToastCenter) -> String? {
+        if summary.uncertain > 0 {
+            toasts.show(text: L("dispatchDeliveryUncertain"), tone: .warning)
+            if summary.failures == 0 {
+                FluxHaptic.warning.play()
+                return nil
+            }
+        }
         let device = target.name
         if summary.failures == 0 {
             let text: String
@@ -88,7 +100,7 @@ enum Dispatcher {
                 "downloadToPartial",
                 ["ok": summary.successes, "failed": summary.failures, "device": device]
             )
-            toasts.show(text: partial, tone: .warning)
+            if summary.uncertain == 0 { toasts.show(text: partial, tone: .warning) }
             FluxHaptic.warning.play()
             return partial + "\n" + reason
         }

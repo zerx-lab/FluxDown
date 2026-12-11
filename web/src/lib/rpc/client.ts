@@ -14,7 +14,8 @@
 
 import { applyAgentEvents, installQueue, installTasks, serviceEventReloadsTables, tablesLoading } from './apply'
 import { judgeFrame, type EventCursor } from './cursor'
-import { RpcError, TRANSPORT_ERROR_CODE, errorMessage, transportError } from './error'
+import { RpcError, errorMessage, transportError } from './error'
+import { INTERNAL_ERROR_CODE } from './protocol/error'
 import {
   CAPABILITY_CLIENT_SELECTIONS,
   CLOSE_REASON_SERVICE_QUIT,
@@ -572,7 +573,7 @@ class RpcConnection {
     this.cursor = null
     this.buffered = []
     this.discardPending()
-    this.rejectAll(transportError('connection closed', 'unavailable'))
+    this.rejectRequestsOnClose()
     if (!this.wanted) return
 
     if (event.reason === CLOSE_REASON_SERVICE_RESTART) {
@@ -645,7 +646,7 @@ class RpcConnection {
     this.cursor = null
     this.buffered = []
     this.discardPending()
-    this.rejectAll(transportError('connection closed', 'unavailable'))
+    this.rejectRequestsOnClose()
   }
 
   // ---- keepalive ---------------------------------------------------------
@@ -682,7 +683,7 @@ class RpcConnection {
     return new Promise<R>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        reject(transportError(`request timed out: ${method}`, 'timeout', method))
+        reject(transportError(`request timed out: ${method}`, 'timeout', method, true))
       }, timeoutMs)
       this.pending.set(id, { method, resolve: resolve as (value: unknown) => void, reject, timer })
       try {
@@ -706,7 +707,7 @@ class RpcConnection {
       const error = record.error as { code?: number; message?: string; data?: RpcErrorData }
       pending.reject(
         new RpcError({
-          code: error.code ?? TRANSPORT_ERROR_CODE,
+          code: typeof error.code === 'number' ? error.code : INTERNAL_ERROR_CODE,
           message: error.message ?? 'rpc error',
           data: error.data,
           method: pending.method,
@@ -717,7 +718,8 @@ class RpcConnection {
     pending.resolve(record.result)
   }
 
-  private rejectAll(error: RpcError): void {
+  private rejectRequestsOnClose(): void {
+    const error = transportError('connection closed', 'unavailable', undefined, true)
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer)
       pending.reject(error)

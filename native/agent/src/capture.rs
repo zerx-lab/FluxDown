@@ -37,10 +37,13 @@ const LAST_SAVE_DIR_PREF: &str = "download.last_save_dir";
 
 /// 确认事务的结局，供浏览器扩展判断被拒 / 失败后的回退。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CaptureOutcome {
+pub(crate) enum CaptureOutcome {
     Accepted,
     Rejected,
     Failed,
+    /// The offline provider may already have created the task. A legacy capture
+    /// poller consumes `unknown` without replaying the browser download.
+    Uncertain,
     /// 已出队、仍在处理（云端离线下载建任务要一次云端往返）：对扩展仍报 `pending`，
     /// 否则扩展把 `unknown` 当作结束而错过随后的 `failed`。
     InFlight,
@@ -53,6 +56,7 @@ impl CaptureOutcome {
             Self::Rejected => "rejected",
             Self::Failed => "failed",
             Self::InFlight => "pending",
+            Self::Uncertain => "unknown",
         }
     }
 }
@@ -692,13 +696,8 @@ impl CaptureService {
             .map(|transaction| transaction.request)
     }
 
-    /// 离线任务建成记 `accepted`，否则记 `failed`（浏览器扩展据此回退到浏览器下载）。
-    pub(crate) fn settle_offline(&self, transaction_id: &str, created: bool) {
-        let outcome = if created {
-            CaptureOutcome::Accepted
-        } else {
-            CaptureOutcome::Failed
-        };
+    /// Only a proven offline rejection allows the original capture to fall back.
+    pub(crate) fn settle_offline(&self, transaction_id: &str, outcome: CaptureOutcome) {
         self.record_outcome(transaction_id, outcome);
     }
 }
@@ -1673,8 +1672,13 @@ mod tests {
         assert!(capture.list().await.is_empty());
         // 出队后、云端往返结束前：扩展仍看到 pending，不会把它当作结束。
         assert_eq!(status(capture.clone(), id.clone()).await, "pending");
-        capture.settle_offline(&id, false);
+        capture.settle_offline(&id, CaptureOutcome::Failed);
         assert_eq!(status(capture.clone(), id.clone()).await, "failed");
+
+        let id = queued_capture(&capture, get_capture()).await;
+        capture.take_for_offline(&id).await.expect("take");
+        capture.settle_offline(&id, CaptureOutcome::Uncertain);
+        assert_eq!(status(capture.clone(), id).await, "unknown");
 
         let id = queued_capture(&capture, get_capture()).await;
         capture

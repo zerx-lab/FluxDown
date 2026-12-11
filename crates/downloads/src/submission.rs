@@ -591,6 +591,7 @@ pub struct SubmissionReport {
     cancelled: bool,
     /// 未提交（取消 / 连接中断后放弃）或结果无法确认的条目数。
     not_submitted: usize,
+    delivery_uncertain: bool,
 }
 
 /// 提交完成后给用户的提示。
@@ -611,7 +612,7 @@ impl SubmissionReport {
 
     #[must_use]
     pub fn failed(&self) -> bool {
-        self.summary.has_failure()
+        self.delivery_uncertain || self.summary.has_failure()
     }
 
     /// 用户取消了导入（已创建的任务保留）。
@@ -631,6 +632,12 @@ impl SubmissionReport {
     ///（按 `reason`，缺失再按码）。
     #[must_use]
     pub fn notice(&self, translator: &Translator) -> SubmitNotice {
+        if self.delivery_uncertain {
+            return SubmitNotice {
+                ok: false,
+                message: translator.text("dispatchDeliveryUncertain").to_owned(),
+            };
+        }
         let strings = NewDownloadStrings::from_translator(translator);
         let summary = &self.summary;
         let reason = summary
@@ -703,10 +710,24 @@ struct Run {
     created_task_ids: Vec<String>,
     cancelled: bool,
     not_submitted: usize,
+    delivery_uncertain: bool,
 }
 
 impl Run {
-    fn record_command(&mut self, creates: bool, result: Result<DownloadsResult, RpcErrorData>) {
+    fn record_command(
+        &mut self,
+        creates: bool,
+        dispatch: bool,
+        result: Result<DownloadsResult, RpcErrorData>,
+    ) {
+        if dispatch
+            && result
+                .as_ref()
+                .is_err_and(RpcErrorData::is_dispatch_delivery_uncertain)
+        {
+            self.delivery_uncertain = true;
+            return;
+        }
         self.summary.record(&result);
         if creates && let Ok(result) = &result {
             self.created_task_ids.extend(result.created_task_ids());
@@ -953,16 +974,21 @@ where
             break;
         }
         let creates = creates_local_task(&command);
+        let dispatch = matches!(
+            &command,
+            DownloadsCommand::RemoteDispatch(_) | DownloadsCommand::LinkDispatch(_)
+        );
         let rejection = capture_rejection(&command);
         let mut future = execute(command);
         match settle(&mut future, &cancel, &sleep).await {
-            Settled::Finished(result) => run.record_command(creates, result),
+            Settled::Finished(result) => run.record_command(creates, dispatch, result),
             Settled::Cancelled(settled) => {
                 run.cancelled = true;
                 match settled {
-                    Some(result) => run.record_command(creates, result),
+                    Some(result) => run.record_command(creates, dispatch, result),
                     None => {
                         run.not_submitted += 1;
+                        run.delivery_uncertain |= dispatch;
                         best_effort.extend(rejection);
                     }
                 }
@@ -997,6 +1023,7 @@ where
         remote,
         cancelled: run.cancelled,
         not_submitted: run.not_submitted,
+        delivery_uncertain: run.delivery_uncertain,
     }
 }
 
@@ -1137,6 +1164,48 @@ mod tests {
         );
         // 3 条下发 + 目标偏好 + 捕获清理均已执行。
         assert_eq!(calls.borrow().len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn a_lost_remote_receipt_is_not_reported_as_an_ordinary_failure() -> Result<(), I18nError> {
+        let catalog = I18nCatalog::load_embedded()?;
+        let translator = catalog.translator("en");
+        let calls = RefCell::new(Vec::new());
+        let report = block_on(run_submission(
+            NewDownloadSubmission::Remote(remote(
+                DispatchTarget::Paired("peer".to_owned()),
+                &["https://a/refused", "https://a/unconfirmed"],
+                None,
+            )),
+            |command| {
+                let result = match command {
+                    DownloadsCommand::LinkDispatch(params) => {
+                        let error = if params.url.ends_with("refused") {
+                            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                                .with_reason(ErrorReason::DispatchNotDelivered)
+                        } else {
+                            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                                .with_reason(ErrorReason::PeerOffline)
+                        };
+                        calls.borrow_mut().push(params.url);
+                        Err(error)
+                    }
+                    _ => Ok(DownloadsResult::Unit),
+                };
+                Box::pin(async move { result })
+            },
+            hooks(),
+        ));
+        assert_eq!(
+            calls.into_inner(),
+            ["https://a/refused", "https://a/unconfirmed"]
+        );
+        assert!(report.failed());
+        assert_eq!(
+            report.notice(&translator).message,
+            translator.text("dispatchDeliveryUncertain"),
+        );
         Ok(())
     }
 

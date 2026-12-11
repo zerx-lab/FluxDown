@@ -34,11 +34,25 @@ struct Batch {
     /// 云端返回的任务（新建的与已有的），放进列表最前 / 原位更新。
     tasks: Vec<OfflineTaskDto>,
     summary: CreateSummary,
-    /// 成功提交（含云端已有）的链接去重键，用来清掉输入框里对应的行。
+    /// Confirmed or uncertain submissions are removed from the retry draft.
     done_links: HashSet<String>,
     done_torrents: HashSet<PathBuf>,
     /// 提前结束整批的失败（未登录 / 未开通 / 限流 / 额度用尽 / 云端不可达）。
     stopped_by: Option<RpcErrorData>,
+}
+
+impl Batch {
+    fn remove_from_draft(&mut self, done: Done) {
+        match done {
+            Done::Link(key) => {
+                self.done_links.insert(key);
+            }
+            Done::Torrent(path) => {
+                self.done_torrents.insert(path);
+            }
+            Done::Nothing => {}
+        }
+    }
 }
 
 impl OfflineView {
@@ -150,7 +164,7 @@ impl OfflineView {
             .collect();
         let separator = self.t(strings::SUMMARY_SEPARATOR, cx);
         let joined = parts.join(separator.as_ref());
-        match summary.first_failure {
+        let summary_text = match summary.first_failure {
             Some(reason) => self.with(
                 strings::SUMMARY_WITH_REASON,
                 &[
@@ -160,6 +174,16 @@ impl OfflineView {
                 cx,
             ),
             None => SharedString::from(joined),
+        };
+        if summary.delivery_uncertain {
+            let warning = self.t("dispatchDeliveryUncertain", cx);
+            if summary_text.is_empty() {
+                warning
+            } else {
+                SharedString::from(format!("{warning}\n{summary_text}"))
+            }
+        } else {
+            summary_text
         }
     }
 
@@ -735,8 +759,8 @@ fn page_jobs(
 
 /// 逐条新建，按给定顺序一条条请求（不并发，避免撞限流）。
 ///
-/// 带外部捕获事务的条目：成功的由 agent 单次消费；请求失败或整批提前结束而没发出的，事务不一定
-/// 已被结束，这里逐条释放（`accepted: false`），浏览器扩展据此回退，agent 不留悬挂事务。
+/// Release only captures belonging to a proven refusal or an unsent job.
+/// An unconfirmed POST may already have created an offline task.
 async fn create_all(port: Arc<dyn OfflinePort>, jobs: Vec<(Done, OfflineCreateParams)>) -> Batch {
     let mut batch = Batch {
         tasks: Vec::new(),
@@ -753,15 +777,11 @@ async fn create_all(port: Arc<dyn OfflinePort>, jobs: Vec<(Done, OfflineCreatePa
             Ok(result) => {
                 batch.summary.record(create::outcome_of(&result));
                 batch.tasks.push(result.task);
-                match done {
-                    Done::Link(key) => {
-                        batch.done_links.insert(key);
-                    }
-                    Done::Torrent(path) => {
-                        batch.done_torrents.insert(path);
-                    }
-                    Done::Nothing => {}
-                }
+                batch.remove_from_draft(done);
+            }
+            Err(error) if error.is_dispatch_delivery_uncertain() => {
+                batch.summary.delivery_uncertain = true;
+                batch.remove_from_draft(done);
             }
             Err(error) => {
                 unresolved.extend(capture_id);
@@ -791,7 +811,7 @@ async fn release_captures(port: &Arc<dyn OfflinePort>, transaction_ids: Vec<Stri
     }
 }
 
-/// 成功后要从输入里清掉的东西。
+/// Item to remove once replay is unsafe or unnecessary.
 enum Done {
     Link(String),
     Torrent(PathBuf),
@@ -1019,5 +1039,29 @@ mod tests {
         assert!(batch.stopped_by.is_none());
         assert_eq!(port.created().len(), 2);
         assert_eq!(port.released(), ["tx-1"]);
+    }
+
+    #[test]
+    fn uncertain_creation_is_not_released_or_left_in_the_retry_draft() {
+        let error = RpcErrorData::dispatch_delivery_uncertain();
+        let refusal = RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
+            .with_reason(ErrorReason::OfflineSourceInvalid);
+        let port = FakePort::with(vec![Err(error), Err(refusal)]);
+        let jobs = [
+            ("https://a.example/lost", "tx-lost"),
+            ("https://a.example/refused", "tx-refused"),
+        ]
+        .into_iter()
+        .map(|(url, id)| {
+            let (_, params) = job_with_capture(url, Some(id));
+            (Done::Link(url.to_owned()), params)
+        })
+        .collect();
+        let batch = block_on(create_all(port.clone(), jobs));
+        assert!(batch.summary.delivery_uncertain);
+        assert_eq!(batch.summary.failed, 1);
+        assert!(batch.done_links.contains("https://a.example/lost"));
+        assert!(!batch.done_links.contains("https://a.example/refused"));
+        assert_eq!(port.released(), ["tx-refused"]);
     }
 }

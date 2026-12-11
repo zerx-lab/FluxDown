@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use fluxdown_protocol::error::RSS_IMAGE_PROXY_UNVERIFIABLE_HEADER;
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
-    AgentEvent, ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, DaemonEvent, EventFrame,
-    FrameVerdict, QueueOrderEntryDto, RequestId, RpcErrorData, RpcNotification, RpcRequest,
-    RpcResponse, ServiceEvent, ServiceHello, ServiceRole, Snapshot, SnapshotBody, TablePage,
-    TableSync, TaskDto, judge_frame,
+    AgentEvent, ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, DaemonEvent, ErrorReason,
+    EventFrame, FrameVerdict, QueueOrderEntryDto, RequestId, RpcErrorData, RpcNotification,
+    RpcRequest, RpcResponse, ServiceEvent, ServiceHello, ServiceRole, Snapshot, SnapshotBody,
+    TablePage, TableSync, TaskDto, judge_frame,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -243,10 +243,25 @@ impl AgentClient {
         let commands = self.commands.clone();
         let method_name = method_name.to_owned();
         Box::pin(async move {
+            let receipt = method::dispatch_task_id_pointer(&method_name);
+            let not_sent = |error: RpcErrorData| {
+                if receipt.is_some() {
+                    error.with_reason(ErrorReason::DispatchNotDelivered)
+                } else {
+                    error
+                }
+            };
+            let uncertain = |error: RpcErrorData| {
+                if receipt.is_some() && error.is_dispatch_delivery_uncertain() {
+                    RpcErrorData::dispatch_delivery_uncertain()
+                } else {
+                    error
+                }
+            };
             let params = params
                 .map(serde_json::to_value)
                 .transpose()
-                .map_err(|_| internal_error())?;
+                .map_err(|_| not_sent(internal_error()))?;
             let (ack, response) = oneshot::channel();
             commands
                 .send(ClientCommand {
@@ -255,9 +270,20 @@ impl AgentClient {
                     ack,
                 })
                 .await
-                .map_err(|_| unavailable_error())?;
-            let value = response.await.map_err(|_| unavailable_error())??;
-            serde_json::from_value(value).map_err(|_| internal_error())
+                .map_err(|_| not_sent(unavailable_error()))?;
+            let value = response
+                .await
+                .map_err(|_| uncertain(unavailable_error()))?
+                .map_err(uncertain)?;
+            if let Some(pointer) = receipt
+                && !value
+                    .pointer(pointer)
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.trim().is_empty())
+            {
+                return Err(RpcErrorData::dispatch_delivery_uncertain());
+            }
+            serde_json::from_value(value).map_err(|_| uncertain(internal_error()))
         })
     }
 

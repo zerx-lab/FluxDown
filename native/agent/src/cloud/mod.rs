@@ -14,4 +14,4 @@ pub(crate) use avatar::{
     resolve_value as resolve_avatar_value,
 };
 pub use client::{CloudClient, CloudError};
-pub(crate) use client::{CloudSocket, RequestEpoch};
+pub(crate) use client::{CloudRequestFailure, CloudSocket, OFFLINE_TASKS_PATH, RequestEpoch};

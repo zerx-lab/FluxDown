@@ -82,6 +82,8 @@ export type ErrorReason =
   | 'peerOffline'
   | 'peerOutdated'
   | 'linkUnavailable'
+  | 'dispatchNotDelivered'
+  | 'dispatchDeliveryUncertain'
   | 'elevationCancelled'
   | 'elevationUnavailable'
   | 'runningElevated'

@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use fluxdown_protocol::method::{SERVICE_EVENT, SYSTEM_PING};
+use fluxdown_protocol::method::{SERVICE_EVENT, SYSTEM_PING, dispatch_task_id_pointer};
 use fluxdown_protocol::{
-    CLOSE_REASON_SERVICE_QUIT, EventFrame, RequestId, RpcErrorObject, RpcRequest, RpcResponse,
-    ServiceHello,
+    ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, ErrorReason, EventFrame, INTERNAL_ERROR_CODE,
+    RequestId, RpcErrorData, RpcErrorObject, RpcRequest, RpcResponse, ServiceHello,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -275,8 +275,13 @@ struct RemoteCaller {
     next_id: AtomicI64,
 }
 
+fn uncertain_dispatch(message: impl Into<String>) -> FluxError {
+    RpcErrorObject::application(message, RpcErrorData::dispatch_delivery_uncertain()).into()
+}
+
 impl RemoteCaller {
     async fn round_trip(&self, request: RpcRequest) -> Result<RpcResponse, FluxError> {
+        let dispatch = dispatch_task_id_pointer(&request.method).is_some();
         let text = serde_json::to_string(&request)
             .map_err(|error| FluxError::internal(format!("encode request failed: {error}")))?;
         let (tx, rx) = oneshot::channel();
@@ -285,12 +290,25 @@ impl RemoteCaller {
             pending: &self.pending,
             id: request.id,
         };
-        self.out
-            .send(text)
-            .await
-            .map_err(|_| FluxError::transport("connection closed"))?;
-        rx.await
-            .map_err(|_| FluxError::transport("connection closed"))
+        self.out.send(text).await.map_err(|_| {
+            if dispatch {
+                RpcErrorObject::application(
+                    "connection closed before dispatch was queued",
+                    RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                        .with_reason(ErrorReason::DispatchNotDelivered),
+                )
+                .into()
+            } else {
+                FluxError::transport("connection closed")
+            }
+        })?;
+        rx.await.map_err(|_| {
+            if dispatch {
+                uncertain_dispatch("connection closed before the dispatch receipt")
+            } else {
+                FluxError::transport("connection closed")
+            }
+        })
     }
 }
 
@@ -298,8 +316,29 @@ impl RemoteCaller {
 impl Caller for RemoteCaller {
     async fn call(&self, method: &str, params: Option<Value>) -> Result<Value, FluxError> {
         let id = RequestId::Integer(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let receipt = dispatch_task_id_pointer(method);
         match self.round_trip(RpcRequest::new(id, method, params)).await? {
+            RpcResponse::Success(success)
+                if receipt.is_some_and(|pointer| {
+                    !success
+                        .result
+                        .pointer(pointer)
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.trim().is_empty())
+                }) =>
+            {
+                Err(uncertain_dispatch("dispatch receipt has no task ID"))
+            }
             RpcResponse::Success(success) => Ok(success.result),
+            RpcResponse::Failure(failure)
+                if receipt.is_some()
+                    && failure.error.data.as_ref().map_or(
+                        failure.error.code == INTERNAL_ERROR_CODE,
+                        RpcErrorData::is_ambiguous_legacy_dispatch_failure,
+                    ) =>
+            {
+                Err(uncertain_dispatch(failure.error.message))
+            }
             RpcResponse::Failure(failure) => Err(failure.error.into()),
         }
     }
@@ -428,6 +467,8 @@ async fn io_loop(
         }
     };
 
+    // Close the queue first so callers cannot register a new enqueued request after the drain.
+    drop(out_rx);
     pending.fail_all();
     // 尽力发送关闭帧；连接多半已断，失败无需处理。
     if let Err(error) = socket.close(None).await {
@@ -473,7 +514,40 @@ fn dispatch(
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_endpoint;
+    use super::*;
+    use fluxdown_protocol::method::AGENT_LINK_DISPATCH;
+
+    #[tokio::test]
+    async fn a_queued_dispatch_can_be_uncertain_but_a_closed_queue_proves_refusal() {
+        let (out, mut receiver) = mpsc::channel(1);
+        let caller = RemoteCaller {
+            out,
+            pending: Arc::new(PendingMap::default()),
+            next_id: AtomicI64::new(1),
+        };
+        let dispatch = caller.call(AGENT_LINK_DISPATCH, None);
+        let disconnect = async {
+            receiver.recv().await.expect("queued dispatch");
+            drop(receiver);
+            caller.pending.fail_all();
+        };
+        let (reply, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(dispatch, disconnect)
+        })
+        .await
+        .expect("dispatch completed");
+
+        assert!(matches!(
+            reply,
+            Err(FluxError::Rpc { reason: Some(reason), retryable: false, .. })
+                if reason == "dispatchDeliveryUncertain"
+        ));
+        assert!(matches!(
+            caller.call(AGENT_LINK_DISPATCH, None).await,
+            Err(FluxError::Rpc { reason: Some(reason), retryable: true, .. })
+                if reason == "dispatchNotDelivered"
+        ));
+    }
 
     fn norm(input: &str) -> String {
         normalize_endpoint(input).expect("valid endpoint")

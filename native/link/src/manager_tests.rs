@@ -818,7 +818,7 @@ async fn dispatch_dials_the_hint_first_skips_a_squatter_and_promotes_after_a_ver
 }
 
 #[tokio::test]
-async fn a_reply_that_cannot_be_opened_is_an_auth_failure_and_never_promotes_the_hint() {
+async fn unverifiable_dispatch_receipts_are_uncertain_and_never_promote_the_hint() {
     let secret = vec![7u8; 32];
     let storage = Arc::new(MemoryLinkStorage::default());
 
@@ -864,7 +864,11 @@ async fn a_reply_that_cannot_be_opened_is_an_auth_failure_and_never_promotes_the
             .await
             .unwrap_err();
         assert!(
-            matches!(error, LinkError::Unauthorized),
+            matches!(
+                &error,
+                LinkError::DispatchDeliveryUncertain(cause)
+                    if matches!(**cause, LinkError::Unauthorized)
+            ),
             "{label}: {error:?}"
         );
         // 攻击者靠冒用指纹得到的地址不能被写成首选候选。
@@ -872,6 +876,75 @@ async fn a_reply_that_cannot_be_opened_is_an_auth_failure_and_never_promotes_the
         assert_eq!(stored.candidates, vec![direct("127.0.0.1:1")], "{label}");
         assert!(mgr.hinted.lock().unwrap().contains_key(&fp), "{label}");
     }
+}
+
+#[tokio::test]
+async fn dispatch_does_not_replay_after_a_gateway_times_out() {
+    let secret = vec![7u8; 32];
+    let peer = FakePeer::start(
+        peer_fp(),
+        Some(2),
+        Arc::new(|_| status_reply(504, "gateway timed out")),
+    )
+    .await;
+    let fallback = FakePeer::start(peer_fp(), Some(2), honest_task_handler(secret.clone())).await;
+    let (mgr, fp, _rx) = mgr_with_events(
+        secret,
+        Arc::new(MemoryLinkStorage::default()),
+        vec![peer.candidate(), fallback.candidate()],
+    )
+    .await;
+
+    assert!(matches!(
+        mgr.dispatch(&fp, "https://example.com/f", None, None).await,
+        Err(LinkError::DispatchDeliveryUncertain(_))
+    ));
+    assert_eq!(peer.posts().len(), 1);
+    assert!(fallback.posts().is_empty());
+}
+
+#[tokio::test]
+async fn an_unsealed_validation_error_does_not_prove_non_delivery() {
+    let secret = vec![7u8; 32];
+    let peer = FakePeer::start(
+        peer_fp(),
+        Some(2),
+        Arc::new(|_| status_reply(400, r#"{"success":false,"message":"invalid fileName"}"#)),
+    )
+    .await;
+    let (mgr, fp, _rx) = mgr_with_events(
+        secret,
+        Arc::new(MemoryLinkStorage::default()),
+        vec![peer.candidate()],
+    )
+    .await;
+    let result = mgr.dispatch(&fp, "https://example.com/f", None, None).await;
+    assert!(matches!(
+        result,
+        Err(LinkError::DispatchDeliveryUncertain(_))
+    ));
+    assert_eq!(peer.posts().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unsigned_daemon_refusal_is_uncertain() {
+    let peer = FakePeer::start(
+        peer_fp(),
+        Some(2),
+        Arc::new(|_| status_reply(503, r#"{"validationError":"daemonNotSent"}"#)),
+    )
+    .await;
+    let (mgr, fp, _rx) = mgr_with_events(
+        vec![7u8; 32],
+        Arc::new(MemoryLinkStorage::default()),
+        vec![peer.candidate()],
+    )
+    .await;
+    assert!(matches!(
+        mgr.dispatch(&fp, "https://example.com/f", None, None).await,
+        Err(LinkError::DispatchDeliveryUncertain(_))
+    ));
+    assert_eq!(peer.posts().len(), 1);
 }
 
 #[tokio::test]
