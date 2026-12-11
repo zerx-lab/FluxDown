@@ -244,6 +244,8 @@ pub enum ErrorReason {
     RpcReplyLost,
     /// The peer rejected the RPC before submitting it for execution.
     RpcRequestNotSubmitted,
+    /// The peer rejected the RPC while draining for a capability refresh.
+    RpcCapabilitiesRefreshing,
     /// 对端发送了本端不认识的原因。
     #[serde(other)]
     Unknown,

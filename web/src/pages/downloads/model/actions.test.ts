@@ -196,4 +196,3 @@ describe('create from a completed torrent', () => {
     expect(readToasts()).toMatchObject([{ kind: 'error', text: `${t('localServiceInvalidArgument')}: ${message}` }])
   })
 })
-

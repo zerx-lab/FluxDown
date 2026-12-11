@@ -4009,6 +4009,40 @@ fn path_has_expected_file_len(path: &Path, expected_len: u64) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+struct FlatFileStamp {
+    identity: (u64, u64),
+    len: u64,
+    created: Option<SystemTime>,
+    modified: Option<SystemTime>,
+}
+
+impl FlatFileStamp {
+    fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        let identity = crate::file_hash::file_identity(&file)?;
+        if identity.1 == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "the filesystem does not report a usable file ID",
+            ));
+        }
+        Ok(Some(Self {
+            identity,
+            len: meta.len(),
+            created: meta.created().ok(),
+            modified: meta.modified().ok(),
+        }))
+    }
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 pub(crate) struct FlatCompletionPaths {
     info_hash: String,
@@ -4017,6 +4051,10 @@ pub(crate) struct FlatCompletionPaths {
     // Only successful publications establish ownership for Move storage.
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     published: HashSet<String>,
+    // Written before publishing an exact staged file, never inferred from a
+    // missing source or an occupied destination. The stamp survives a rename.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    publishing: HashMap<String, FlatFileStamp>,
 }
 
 impl FlatCompletionPaths {
@@ -4027,28 +4065,58 @@ impl FlatCompletionPaths {
             .and_then(|text| serde_json::from_str(&text).ok()))
     }
 
-    async fn save(&self, db: &Db, key: &str) -> Result<(), DownloadError> {
+    pub(crate) async fn save(&self, db: &Db, task_id: &str) -> Result<(), DownloadError> {
         let json = serde_json::to_string(self).map_err(|error| {
             DownloadError::Other(format!("record flat completion paths: {error}"))
         })?;
-        db.set_config(key, &json).await?;
+        db.set_config(&format!("bt_completion_flat_{task_id}"), &json)
+            .await?;
         Ok(())
     }
 
-    fn record_published(&mut self, dst: &Path) -> bool {
-        let name = dst.file_name().expect("flat completion basename");
-        self.published.insert(name.to_string_lossy().into_owned())
+    fn plan_publications(&mut self, moves: &[CompletionMove]) {
+        self.publishing.extend(moves.iter().filter_map(|item| {
+            let name = item.dst.file_name()?.to_str()?;
+            let stamp = FlatFileStamp::read(&item.src).ok()??;
+            (stamp.len == item.expected_len).then(|| (name.to_owned(), stamp))
+        }));
     }
 
-    pub(crate) fn moved_names(self) -> impl Iterator<Item = String> {
+    /// Promote interrupted publications before a storage move can change their
+    /// file identity (e.g. a cross-volume move). Plans never establish ownership.
+    pub(crate) fn reconcile(&mut self, save_dir: &Path) -> std::io::Result<bool> {
+        let intents = std::mem::take(&mut self.publishing);
+        let changed = !intents.is_empty();
+        for (name, stamp) in intents {
+            if crate::naming::is_safe_filename_component(&name)
+                && FlatFileStamp::read(&save_dir.join(&name))?.as_ref() == Some(&stamp)
+            {
+                self.published.insert(name);
+            }
+        }
+        Ok(changed)
+    }
+
+    fn record_published(&mut self, dst: &Path) -> bool {
+        let name = dst
+            .file_name()
+            .expect("flat completion basename")
+            .to_string_lossy();
+        let was_publishing = self.publishing.remove(name.as_ref()).is_some();
+        self.published.insert(name.into_owned()) || was_publishing
+    }
+
+    pub(crate) fn moved_names(&self) -> impl Iterator<Item = String> + '_ {
         self.published
-            .into_iter()
+            .iter()
             .filter(|name| crate::naming::is_safe_filename_component(name))
+            .cloned()
     }
 
     fn retry_paths(
         &self,
         selected: &[CompletionFileSpec],
+        save_dir: &Path,
         stage_dir: &Path,
         claimed: &HashSet<String>,
     ) -> HashMap<PathBuf, String> {
@@ -4060,8 +4128,9 @@ impl FlatCompletionPaths {
                 let folded = name.to_lowercase();
                 let src = stage_dir.join(&file.relative_path);
                 if !crate::naming::is_safe_filename_component(name)
+                    || !self.published.contains(name)
                     || claimed.contains(&folded)
-                    || src.exists()
+                    || !path_has_expected_file_len(&save_dir.join(name), file.len)
                     || !destinations.insert(folded)
                 {
                     return None;
@@ -4070,6 +4139,90 @@ impl FlatCompletionPaths {
             })
             .collect()
     }
+}
+
+fn publish_flat_completion_item(
+    item: &CompletionMove,
+    journal: &mut FlatCompletionPaths,
+    dst_verified: bool,
+    save: impl FnOnce(&FlatCompletionPaths) -> std::io::Result<()>,
+) -> std::io::Result<CompletionMoveOutcome> {
+    if dst_verified && path_has_expected_file_len(&item.dst, item.expected_len) {
+        if item.src.exists() {
+            remove_completion_src_residue(&item.src);
+        }
+        return Ok(CompletionMoveOutcome::PriorSuccess);
+    }
+    let Some(stamp) = FlatFileStamp::read(&item.src)? else {
+        return Ok(CompletionMoveOutcome::MissingSource);
+    };
+    let name = item.dst.file_name().expect("flat completion basename");
+    let name = name.to_string_lossy();
+    if journal.publishing.get(name.as_ref()) != Some(&stamp) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "staged file changed or could not be recorded before publication",
+        ));
+    }
+
+    let mut source = tempfile::TempPath::try_from_path(&item.src)?;
+    source.disable_cleanup(true);
+    let mut budget = RETRY_SLEEP_BUDGET;
+    let error = loop {
+        match source.persist_noclobber(&item.dst) {
+            Ok(()) => return Ok(CompletionMoveOutcome::Moved),
+            Err(failure) => {
+                if failure.error.kind() == std::io::ErrorKind::AlreadyExists {
+                    return Err(failure.error);
+                }
+                if !cfg!(windows)
+                    || !matches!(failure.error.raw_os_error(), Some(32 | 33))
+                    || budget == 0
+                {
+                    break failure.error;
+                }
+                budget -= 1;
+                source = failure.path;
+                std::thread::sleep(RETRY_DELAY);
+            }
+        }
+    };
+
+    log_info!(
+        "[BT] flat publication copying '{}' after rename failed: {error}",
+        item.src.display()
+    );
+    copy_flat_completion_item(item, journal, name.into_owned(), save)?;
+    remove_completion_src_residue(&item.src);
+    Ok(CompletionMoveOutcome::Moved)
+}
+
+fn copy_flat_completion_item(
+    item: &CompletionMove,
+    journal: &mut FlatCompletionPaths,
+    name: String,
+    save: impl FnOnce(&FlatCompletionPaths) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    // If a live handle or a mount boundary prevents rename, copy privately on
+    // the destination volume. A short or interrupted copy is never published.
+    let parent = item.dst.parent().expect("flat completion parent");
+    let copy = tempfile::Builder::new()
+        .prefix(".fluxdown-bt-copy-")
+        .tempfile_in(parent)?;
+    let len = std::fs::copy(&item.src, copy.path())?;
+    if len != item.expected_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "staged file length changed during copy",
+        ));
+    }
+    copy.as_file().sync_all()?;
+    let copy = copy.into_temp_path();
+    let stamp = FlatFileStamp::read(&copy)?.ok_or(std::io::ErrorKind::NotFound)?;
+    journal.publishing.insert(name, stamp);
+    save(journal)?;
+    copy.persist_noclobber(&item.dst)
+        .map_err(|failure| failure.error)
 }
 
 fn move_completion_item(
@@ -4807,17 +4960,16 @@ fn hash_file_span(
 fn resolve_completion_verify_path(
     staged_path: PathBuf,
     completion_moves: &[CompletionMove],
-    allow_dst_fallback: bool,
+    dst_fallbacks: &HashSet<PathBuf>,
 ) -> PathBuf {
-    if !allow_dst_fallback || staged_path.exists() {
+    if dst_fallbacks.is_empty() {
         return staged_path;
     }
-    if allow_dst_fallback
-        && let Some(dst) = completion_moves
-            .iter()
-            .find(|m| m.src == staged_path)
-            .map(|m| &m.dst)
-            .filter(|dst| dst.exists())
+    if let Some(dst) = completion_moves
+        .iter()
+        .find(|m| m.src == staged_path)
+        .map(|m| &m.dst)
+        .filter(|dst| dst_fallbacks.contains(*dst))
     {
         return dst.clone();
     }
@@ -4832,7 +4984,7 @@ async fn verify_staged_pieces(
     stage_dir: PathBuf,
     true_selection: Vec<i32>,
     completion_moves: Vec<CompletionMove>,
-    allow_dst_fallback: bool,
+    dst_fallbacks: HashSet<PathBuf>,
 ) -> Result<VerifyOutcome, String> {
     tokio::task::spawn_blocking(move || {
         let select_all = true_selection.is_empty() || true_selection.iter().any(|&i| i < 0);
@@ -4852,7 +5004,7 @@ async fn verify_staged_pieces(
                             VerifySource::File(resolve_completion_verify_path(
                                 staged_path,
                                 &completion_moves,
-                                allow_dst_fallback,
+                                &dst_fallbacks,
                             ))
                         },
                         offset: fi.offset_in_torrent,
@@ -7051,9 +7203,22 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                     } else {
                         None
                     };
-                    let flat_paths = previous_flat
-                        .as_ref()
-                        .map(|paths| paths.retry_paths(&selected_files, &stage_dir, &claimed));
+                    let previous_flat = if let Some(mut paths) = previous_flat {
+                        let save_path = save_path.clone();
+                        Some(
+                            tokio::task::spawn_blocking(move || {
+                                paths.reconcile(&save_path)?;
+                                Ok::<_, std::io::Error>(paths)
+                            })
+                            .await
+                            .map_err(|error| DownloadError::Other(error.to_string()))??,
+                        )
+                    } else {
+                        None
+                    };
+                    let flat_paths = previous_flat.as_ref().map(|paths| {
+                        paths.retry_paths(&selected_files, &save_path, &stage_dir, &claimed)
+                    });
                     let layout = compute_completion_layout(CompletionLayoutInput {
                         save_dir: &save_path,
                         stage_dir: &stage_dir,
@@ -7070,9 +7235,6 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                     match layout {
                         None => None,
                         Some(layout) => {
-                            if reuse_top.as_deref() != Some(layout.top_level_name.as_str()) {
-                                db.set_config(&sentinel_key, &layout.top_level_name).await?;
-                            }
                             let flat_journal =
                                 if !layout.task_owned_container && layout.moves.len() > 1 {
                                     // Record exact destinations before any file escapes staging. The
@@ -7094,8 +7256,9 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                         names,
                                         published: previous_flat
                                             .map_or_else(HashSet::new, |paths| paths.published),
+                                        publishing: HashMap::new(),
                                     };
-                                    paths.save(&db, &flat_key).await?;
+                                    paths.save(&db, &task_id).await?;
                                     Some(paths)
                                 } else {
                                     if previous_flat.is_some() {
@@ -7103,6 +7266,9 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     }
                                     None
                                 };
+                            if reuse_top.as_deref() != Some(layout.top_level_name.as_str()) {
+                                db.set_config(&sentinel_key, &layout.top_level_name).await?;
+                            }
                             // overwrite 模式:锁内快照「规划时点已作为普通文件存在
                             // 且被保留原名」的 dst(含容器顶层名)。移动阶段只删除
                             // 这份快照里的路径——规划后才出现的并发产物不在其列,
@@ -7115,7 +7281,12 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     set.insert(top);
                                 }
                                 for m in &layout.moves {
-                                    if m.src.exists() && m.dst.is_file() {
+                                    if m.src.exists()
+                                        && m.dst.is_file()
+                                        && !flat_paths
+                                            .as_ref()
+                                            .is_some_and(|paths| paths.contains_key(&m.src))
+                                    {
                                         set.insert(m.dst.clone());
                                     }
                                 }
@@ -7123,7 +7294,13 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             } else {
                                 HashSet::new()
                             };
-                            Some((layout, retrying_completion, overwrite_dsts, flat_journal))
+                            Some((
+                                layout,
+                                retrying_completion,
+                                overwrite_dsts,
+                                flat_journal,
+                                flat_paths,
+                            ))
                         }
                     }
                 };
@@ -7142,7 +7319,13 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                 Some("empty file selection".to_owned()),
                             )
                         }
-                        Some((layout, retrying_completion, overwrite_dsts, mut flat_journal)) => {
+                        Some((
+                            layout,
+                            retrying_completion,
+                            overwrite_dsts,
+                            mut flat_journal,
+                            flat_paths,
+                        )) => {
                             let move_count = layout.moves.len();
                             // 前置预检目标父目录：在跑分钟级的全量 SHA1 校验之前先验证
                             // 目标路径合法且可创建，非法路径/只读卷/权限不足等硬错 0 秒失败（#1349）。
@@ -7187,7 +7370,15 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                 layout
                                     .moves
                                     .iter()
-                                    .filter(|m| !m.src.exists() && m.dst.exists())
+                                    .filter(|m| {
+                                        if flat_journal.is_some() {
+                                            flat_paths
+                                                .as_ref()
+                                                .is_some_and(|paths| paths.contains_key(&m.src))
+                                        } else {
+                                            !m.src.exists() && m.dst.exists()
+                                        }
+                                    })
                                     .map(|m| m.dst.clone())
                                     .collect()
                             } else {
@@ -7242,7 +7433,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     stage_dir.clone(),
                                     true_selection.clone(),
                                     layout.moves.clone(),
-                                    retrying_completion,
+                                    dst_fallback_candidates.clone(),
                                 )
                                 .await
                                 {
@@ -7451,10 +7642,23 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     .collect()
                             };
                             let tid_for_move = task_id.clone();
+                            let db_for_move = db.clone();
+                            let runtime = tokio::runtime::Handle::current();
                             let move_result = tokio::task::spawn_blocking(move || {
                             let mut succeeded = 0usize;
                             let mut first_error: Option<String> = None;
                             let mut journal_changed = false;
+                            let save_flat = |paths: &FlatCompletionPaths| {
+                                runtime
+                                    .block_on(paths.save(&db_for_move, &tid_for_move))
+                                    .map_err(std::io::Error::other)
+                            };
+                            if let Some(paths) = &mut flat_journal {
+                                paths.plan_publications(&moves);
+                                if let Err(error) = save_flat(paths) {
+                                    return (0, Some(error.to_string()), None);
+                                }
+                            }
                             // overwrite 模式:先删规划时点快照到的旧最终文件(仍是
                             // 普通文件才删;已变目录/消失则跳过),给 move 的
                             // create_new 原子占名让路。删除失败不中止——对应 move
@@ -7479,14 +7683,19 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             }
                             for item in &moves {
                                 let dst_verified = verified_existing_dsts.contains(&item.dst);
-                                match move_completion_item(
-                                    &item.src,
-                                    &item.dst,
-                                    item.expected_len,
-                                    retrying_completion,
-                                    task_owned_container,
-                                    dst_verified,
-                                ) {
+                                let outcome = if let Some(paths) = &mut flat_journal {
+                                    publish_flat_completion_item(item, paths, dst_verified, &save_flat)
+                                } else {
+                                    move_completion_item(
+                                        &item.src,
+                                        &item.dst,
+                                        item.expected_len,
+                                        retrying_completion,
+                                        task_owned_container,
+                                        dst_verified,
+                                    )
+                                };
+                                match outcome {
                                     Ok(CompletionMoveOutcome::Moved) => {
                                         log_info!(
                                             "[BT] task={} moved '{}' → '{}'",
@@ -7556,7 +7765,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                 }
                             };
                             if let Some(paths) = updated_flat_journal {
-                                paths.save(&db, &flat_key).await?;
+                                paths.save(&db, &task_id).await?;
                             }
                             let all_ok = move_count > 0 && succeeded == move_count;
                             if all_ok {
@@ -9868,6 +10077,7 @@ mod tests {
             ]
             .into(),
             published: HashSet::new(),
+            publishing: std::collections::HashMap::new(),
         };
         let record = serde_json::to_string(&paths).unwrap();
         let legacy_paths: super::FlatCompletionPaths = serde_json::from_str(&record).unwrap();
@@ -9901,7 +10111,7 @@ mod tests {
         std::fs::rename(stage.join("renamed.bin"), stage.join("b.bin")).unwrap();
         let paths: super::FlatCompletionPaths = serde_json::from_str(&record).unwrap();
         let claimed = HashSet::new();
-        let reuse_flat = paths.retry_paths(&selected, &stage, &claimed);
+        let reuse_flat = paths.retry_paths(&selected, &save, &stage, &claimed);
         let layout = super::compute_completion_layout(super::CompletionLayoutInput {
             save_dir: &save,
             stage_dir: &stage,
@@ -9920,6 +10130,152 @@ mod tests {
         assert_eq!(layout.moves[0].dst, save.join("a (3).bin"));
         assert_eq!(layout.moves[1].dst, save.join("b.bin"));
         std::fs::remove_dir_all(save).unwrap();
+    }
+
+    #[tokio::test]
+    async fn move_storage_recovers_only_proven_flat_torrent_publications() {
+        use crate::download_manager::{BtMoveStart, DownloadManager, DownloadManagerConfig};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir().unwrap();
+        let old_dir = root.path().join("old");
+        let new_dir = root.path().join("new");
+        let old_path = old_dir.to_str().unwrap();
+        let new_path = new_dir.to_str().unwrap();
+        let task_id = "interrupted-flat";
+        let stage = super::bt_stage_dir(old_path, task_id);
+        std::fs::create_dir_all(&stage).unwrap();
+        let selected =
+            completion_files_with_len(&[("a.bin", 3), ("b.bin", 3), ("c.bin", 3), ("d.bin", 3)]);
+        let moves: Vec<_> = selected
+            .iter()
+            .map(|file| super::CompletionMove {
+                src: stage.join(&file.relative_path),
+                dst: old_dir.join(&file.relative_path),
+                expected_len: file.len,
+            })
+            .collect();
+        for (item, bytes) in moves.iter().zip([b"aaa", b"bbb", b"ccc", b"ddd"]) {
+            std::fs::write(&item.src, bytes).unwrap();
+        }
+
+        let db = super::Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        db.insert_task(
+            task_id,
+            "torrent-file://fixture.torrent",
+            "c.bin",
+            old_path,
+            1,
+            12,
+            "",
+            crate::model::MAIN_QUEUE_ID,
+            "",
+            4,
+        )
+        .await
+        .unwrap();
+        db.set_config(&format!("bt_completion_top_{task_id}"), "c.bin")
+            .await
+            .unwrap();
+        let mut journal = super::FlatCompletionPaths {
+            info_hash: "fixture".into(),
+            names: selected
+                .iter()
+                .map(|file| {
+                    (
+                        file.relative_path.clone(),
+                        file.relative_path.to_str().unwrap().to_owned(),
+                    )
+                })
+                .collect(),
+            published: HashSet::new(),
+            publishing: HashMap::new(),
+        };
+        journal.plan_publications(&moves);
+        journal.save(&db, task_id).await.unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let writer_db = db.clone();
+        tokio::task::spawn_blocking({
+            let moves = moves.clone();
+            move || {
+                assert_eq!(
+                    super::publish_flat_completion_item(&moves[0], &mut journal, false, |_| {
+                        unreachable!("same-volume rename needs no new proof")
+                    })
+                    .unwrap(),
+                    super::CompletionMoveOutcome::Moved
+                );
+                // Stop after the copy's atomic publication but before removing
+                // the staged source or recording either as published.
+                super::copy_flat_completion_item(
+                    &moves[1],
+                    &mut journal,
+                    "b.bin".into(),
+                    |paths| {
+                        assert!(!moves[1].dst.exists());
+                        runtime
+                            .block_on(paths.save(&writer_db, task_id))
+                            .map_err(std::io::Error::other)
+                    },
+                )
+                .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        // An unrelated destination can have exactly the same contents and the
+        // planned staged file can be gone without ever having been published.
+        std::fs::rename(&moves[2].src, stage.join("renamed.bin")).unwrap();
+        std::fs::write(&moves[2].dst, b"ccc").unwrap();
+
+        let mut manager = DownloadManager::new(
+            db.clone(),
+            DownloadManagerConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: old_path.to_owned(),
+                app_data_dir: String::new(),
+                data_dir: root.path().to_path_buf(),
+                bt_config: Default::default(),
+                proxy_config: Default::default(),
+                user_agent: String::new(),
+            },
+            Arc::new(crate::NoopSink),
+            Arc::new(crate::NoopSelection),
+        )
+        .unwrap();
+        let BtMoveStart::Started(job) = manager
+            .begin_bt_move(task_id, new_path, false)
+            .await
+            .unwrap()
+        else {
+            panic!("the stopped torrent should move immediately");
+        };
+        manager.finish_bt_move(job.await).await.unwrap();
+        assert!(!moves[0].dst.exists());
+        assert!(!moves[1].dst.exists());
+        assert_eq!(std::fs::read(&moves[2].dst).unwrap(), b"ccc");
+        assert!(!new_dir.join("c.bin").exists());
+        assert_eq!(std::fs::read(new_dir.join("a.bin")).unwrap(), b"aaa");
+        assert_eq!(std::fs::read(new_dir.join("b.bin")).unwrap(), b"bbb");
+        let new_stage = super::bt_stage_dir(new_path, task_id);
+        assert_eq!(std::fs::read(new_stage.join("d.bin")).unwrap(), b"ddd");
+        assert_eq!(std::fs::read(new_stage.join("b.bin")).unwrap(), b"bbb");
+        let reloaded = super::FlatCompletionPaths::load(&db, task_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let retry = reloaded.retry_paths(&selected, &new_dir, &new_stage, &HashSet::new());
+        for name in ["a.bin", "b.bin"] {
+            assert_eq!(
+                retry.get(&new_stage.join(name)).map(String::as_str),
+                Some(name)
+            );
+        }
+        assert!(!retry.contains_key(&new_stage.join("c.bin")));
     }
 
     // -------------------------------------------------------------------------
@@ -10889,7 +11245,7 @@ mod tests {
         let resolved = super::resolve_completion_verify_path(
             src.clone(),
             std::slice::from_ref(&completion_move),
-            true,
+            &HashSet::new(),
         );
         assert_eq!(resolved, src);
 
@@ -10898,12 +11254,12 @@ mod tests {
         let resolved = super::resolve_completion_verify_path(
             src.clone(),
             std::slice::from_ref(&completion_move),
-            true,
+            &HashSet::from([dst.clone()]),
         );
         assert_eq!(resolved, dst);
 
         let no_retry =
-            super::resolve_completion_verify_path(src.clone(), &[completion_move], false);
+            super::resolve_completion_verify_path(src.clone(), &[completion_move], &HashSet::new());
         assert_eq!(no_retry, stage.join("a.bin"));
 
         if let Err(error) = std::fs::remove_dir_all(&dir)

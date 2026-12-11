@@ -2711,7 +2711,10 @@ async fn run_socket(
                         && *torrent_import.borrow() != advertised_torrent_import)
                 {
                     refreshing_capabilities = true;
-                    let response = not_submitted(request.id);
+                    let response = not_submitted(
+                        request.id,
+                        fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing,
+                    );
                     if send_json(&out, &response).await.is_err() { break; }
                     continue;
                 }
@@ -2834,13 +2837,15 @@ async fn send_close(out: &tokio::sync::mpsc::Sender<Message>, code: u16, reason:
     }
 }
 
-fn not_submitted(id: fluxdown_protocol::RequestId) -> RpcResponse {
+fn not_submitted(
+    id: fluxdown_protocol::RequestId,
+    reason: fluxdown_protocol::ErrorReason,
+) -> RpcResponse {
     RpcResponse::failure(
         id,
         RpcErrorObject::application(
             "agent RPC request not submitted",
-            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
-                .with_reason(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted),
+            RpcErrorData::new(ApplicationErrorCode::Unavailable, true).with_reason(reason),
         ),
     )
 }
@@ -3232,7 +3237,10 @@ impl RequestLanes {
             Ok(()) => None,
             Err(error) => {
                 tracing::warn!(error = %error, "RPC request lane rejected a request");
-                Some(not_submitted(id))
+                Some(not_submitted(
+                    id,
+                    fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted,
+                ))
             }
         }
     }
@@ -5607,7 +5615,7 @@ mod tests {
             assert!(data.retryable);
             assert_eq!(
                 data.reason,
-                Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted)
+                Some(fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing)
             );
             assert!(matches!(
                 socket_request(&mut stale_ui, 2, method::SYSTEM_SNAPSHOT, json!({})).await,
@@ -5767,6 +5775,44 @@ mod tests {
             .inspect(|snapshot| snapshot.gateway.clone());
         assert!(published.lan_active);
         lan.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_saturated_torrent_submission_lane_rejects_without_requesting_reconnect() {
+        let harness = TestGateway::new("torrent-lane-full").await;
+        let (responses, mut receiver) = tokio::sync::mpsc::channel(1);
+        let session = super::SessionContext::local(true);
+        let lanes = super::RequestLanes::spawn(&harness.service, responses, &session);
+        let permits = lanes
+            .daemon
+            .try_reserve_many(super::LANE_QUEUE)
+            .expect("fill lane");
+        let create = || {
+            RpcRequest::new(
+                RequestId::Integer(1),
+                super::method::DAEMON_TASK_CREATE,
+                None,
+            )
+        };
+        let Some(RpcResponse::Failure(rejection)) = lanes.submit(create()) else {
+            panic!("saturated create must be rejected before dispatch");
+        };
+        let data = rejection.error.data.expect("application error");
+        assert_eq!(data.code, ApplicationErrorCode::Unavailable);
+        assert!(data.retryable);
+        assert_eq!(
+            data.reason,
+            Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted)
+        );
+        drop(permits);
+
+        assert!(lanes.submit(create()).is_none());
+        let reply = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .expect("same session should still process requests");
+        assert!(reply.is_some());
+        lanes.shutdown().await;
+        harness.finish().await;
     }
 
     #[test]

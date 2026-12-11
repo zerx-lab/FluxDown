@@ -98,7 +98,7 @@ object TorrentImport {
         return created
     }
 
-    /** A definite rejection keeps the external queue head until a newer host snapshot arrives. */
+    /** A capability refresh keeps the external queue head until a newer host snapshot arrives. */
     internal suspend fun createAfterSnapshot(
         beforeCreate: suspend (afterSnapshot: Long?) -> Long?,
         create: suspend () -> Boolean?,
@@ -109,7 +109,7 @@ object TorrentImport {
             try {
                 return create()
             } catch (error: HostException) {
-                if (error.reason != "rpcRequestNotSubmitted") throw error
+                if (error.reason != "rpcCapabilitiesRefreshing") throw error
                 afterSnapshot = generation
             }
         }

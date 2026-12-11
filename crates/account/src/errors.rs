@@ -178,6 +178,7 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         | ErrorReason::RssImageProxyUnverifiable
         | ErrorReason::RpcReplyLost
         | ErrorReason::RpcRequestNotSubmitted
+        | ErrorReason::RpcCapabilitiesRefreshing
         | ErrorReason::Unknown => return None,
     })
 }

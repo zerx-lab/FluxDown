@@ -268,7 +268,7 @@ fn definite_non_dispatch_does_not_suspend_downloads_after_reconnect() {
             let (socket, mut peer) = connected_pair().await;
             let first = tokio::spawn(port.execute(create_command("not-submitted")));
             let rejection = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
-                .with_reason(ErrorReason::RpcRequestNotSubmitted);
+                .with_reason(ErrorReason::RpcCapabilitiesRefreshing);
             let (_, session) = tokio::join!(
                 async {
                     let first = request(&mut peer, method::DAEMON_TASK_CREATE).await;

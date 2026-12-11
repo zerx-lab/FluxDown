@@ -22,6 +22,25 @@ class TorrentImportTest {
         assertEquals(1, attempts)
     }
 
+    @Test(timeout = 5_000)
+    fun saturatedRequestLaneDoesNotWaitForANewSnapshot() = runBlocking {
+        val rejection = HostException(
+            HostErrorCode.Unavailable,
+            reason = "rpcRequestNotSubmitted",
+            retryable = true,
+        )
+        val result = runCatching {
+            TorrentImport.createAfterSnapshot(
+                beforeCreate = { afterSnapshot ->
+                    check(afterSnapshot == null) { "A full lane does not reconnect" }
+                    1L
+                },
+                create = { throw rejection },
+            )
+        }
+        assertSame(rejection, result.exceptionOrNull())
+    }
+
     @Test fun unavailableWithoutLostReplyStillFails() = runBlocking {
         val rejection = HostException(HostErrorCode.Unavailable, retryable = true)
         val result = runCatching { TorrentImport.createOnce { throw rejection } }

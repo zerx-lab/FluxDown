@@ -287,7 +287,7 @@ impl DownloadManager {
         #[cfg(feature = "bt")]
         if super::is_bt_url(&old.url) {
             for name in self
-                .bt_move_names(old)
+                .bt_move_names(old, true)
                 .await
                 .map_err(|e| format!("move: {e:#}"))?
             {

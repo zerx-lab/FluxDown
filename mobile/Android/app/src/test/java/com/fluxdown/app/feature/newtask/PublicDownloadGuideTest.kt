@@ -128,7 +128,7 @@ class PublicDownloadGuideTest {
                         attempts++
                         throw HostException(
                             HostErrorCode.Unavailable,
-                            reason = if (attempts == 1) "rpcRequestNotSubmitted" else "rpcReplyLost",
+                            reason = if (attempts == 1) "rpcCapabilitiesRefreshing" else "rpcReplyLost",
                         )
                     }
                 },

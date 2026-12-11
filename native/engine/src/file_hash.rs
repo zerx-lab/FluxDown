@@ -145,11 +145,24 @@ pub(crate) fn hash_open_file(
 }
 
 pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result<bool> {
+    #[cfg(any(unix, windows))]
+    {
+        Ok(file_identity(a)? == file_identity(b)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        Ok(false)
+    }
+}
+
+#[cfg(any(unix, windows, feature = "bt"))]
+pub(crate) fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        let (a, b) = (a.metadata()?, b.metadata()?);
-        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+        let meta = file.metadata()?;
+        Ok((meta.dev(), meta.ino()))
     }
     #[cfg(windows)]
     {
@@ -157,29 +170,23 @@ pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result
         use windows_sys::Win32::Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
         };
-        let identity = |file: &std::fs::File| {
-            let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-            // SAFETY: the borrowed handle is live and the output is read only on success.
-            if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) }
-                == 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: GetFileInformationByHandle returned non-zero, which per its contract
-            // means it wrote the whole BY_HANDLE_FILE_INFORMATION behind `info`.
-            let info = unsafe { info.assume_init() };
-            Ok((
-                info.dwVolumeSerialNumber,
-                info.nFileIndexHigh,
-                info.nFileIndexLow,
-            ))
-        };
-        Ok(identity(a)? == identity(b)?)
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: the borrowed handle is live and the output is read only on success.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the API succeeded, so the output struct is initialized.
+        let info = unsafe { info.assume_init() };
+        Ok((
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        ))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (a, b);
-        Ok(false)
+        let _ = file;
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 

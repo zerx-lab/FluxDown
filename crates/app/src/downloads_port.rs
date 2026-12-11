@@ -229,7 +229,10 @@ impl DownloadsPort for AgentDownloadsPort {
             }
             if submission
                 && result.as_ref().is_err_and(|error| match error.reason {
-                    Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted) => false,
+                    Some(
+                        fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted
+                        | fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing,
+                    ) => false,
                     Some(fluxdown_protocol::ErrorReason::RpcReplyLost) => true,
                     _ => matches!(
                         error.code,
