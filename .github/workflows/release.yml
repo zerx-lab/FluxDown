@@ -537,6 +537,34 @@ jobs:
           }
           Get-ChildItem $stage
 
+      - name: Verify desktop EXE embeds Common Controls v6
+        working-directory: build/gpui/windows-${{ matrix.arch }}
+        shell: python
+        run: |
+          import os
+          import subprocess
+          import tempfile
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          sdk_bin = Path(os.environ["ProgramFiles(x86)"]) / "Windows Kits/10/bin"
+          # The SDK's x86 resource tool can read both x64 and ARM64 executables.
+          mt = max(sdk_bin.glob("10.*/x86/mt.exe"), default=None)
+          if mt is None:
+              raise SystemExit(f"Windows SDK mt.exe not found under {sdk_bin}")
+
+          exe = Path("fluxdown-desktop.exe").resolve()
+          with tempfile.TemporaryDirectory() as tmp:
+              manifest = Path(tmp) / "desktop.manifest"
+              subprocess.run([mt, "-nologo", f"-inputresource:{exe};#1", f"-out:{manifest}"], check=True)
+              root = ET.parse(manifest).getroot()
+
+          ns = {"": "urn:schemas-microsoft-com:asm.v1"}
+          dependency = ("./dependency/dependentAssembly/assemblyIdentity"
+                        "[@name='Microsoft.Windows.Common-Controls'][@version='6.0.0.0']")
+          if root.find(dependency, ns) is None:
+              raise SystemExit(f"{exe}: manifest #1 must declare Microsoft.Windows.Common-Controls 6.0.0.0")
+
       - name: Ensure Inno Setup is installed
         shell: pwsh
         run: |
