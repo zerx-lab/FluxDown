@@ -206,7 +206,7 @@ fn has_desktop_session(availability: TrayAvailability) -> bool {
     )
 }
 
-/// A negotiated desktop receives transient launches only while it owns them.
+/// Desktop launch delivery bounds. Unnegotiated peers begin with an open stream.
 pub(crate) struct DesktopLaunchGate {
     first_live: AtomicU64,
     through: AtomicU64,
@@ -234,6 +234,10 @@ impl DesktopLaunchGate {
         let first = self.first_live.load(Ordering::Acquire);
         first != u64::MAX && sequence >= first && sequence <= self.through.load(Ordering::Acquire)
     }
+
+    pub(crate) fn retire_through(&self, sequence: u64) {
+        self.through.store(sequence, Ordering::Release);
+    }
 }
 
 /// A desktop may receive live launch events only while this registration is held.
@@ -254,10 +258,7 @@ impl TaskWindowOwner {
         let mut launches = lock_launches(&shared);
         launches.ready_clients -= 1;
         if let Some(gate) = gate {
-            gate.through.store(
-                launches.last_live_sequence.unwrap_or_default(),
-                Ordering::Release,
-            );
+            gate.retire_through(launches.last_live_sequence.unwrap_or_default());
         }
         launches
             .last_live_sequence
@@ -498,7 +499,10 @@ impl ShellState {
             }
             through = Some(sequence);
         }
-        let replay = through.map(|through| LegacyTaskReplay { through, pending });
+        let replay = through.map(|through| {
+            launches.last_live_sequence = Some(through);
+            LegacyTaskReplay { through, pending }
+        });
         (owner, replay)
     }
 

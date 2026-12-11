@@ -2708,7 +2708,7 @@ async fn run_socket(
             // Stop admitting work, but keep reading the remote heartbeat.
             () = wait_torrent_import_change(&mut torrent_import, advertised_torrent_import), if ready && (!ui_client || ui_snapshot_sent) && !refreshing_capabilities => {
                 refreshing_capabilities = true;
-                let gate = ui_acknowledges_bootstrap.then(|| events.desktop_launch_gate());
+                let gate = (ui_acknowledges_bootstrap || legacy_desktop).then(|| events.desktop_launch_gate());
                 if start_capability_drain(&out, &mut launch_owner, gate).await.is_err() { break; }
             }
             written = wait_legacy_snapshot(&mut legacy_snapshot_ready), if !refreshing_capabilities => {
@@ -2716,6 +2716,7 @@ async fn run_socket(
                 if written && finish_legacy_bootstrap(
                     &out, &service.local.shell, &torrent_import, advertised_torrent_import,
                     &mut launch_owner, &mut refreshing_capabilities,
+                    events.desktop_launch_gate(),
                 ).await.is_err() { break; }
             }
             incoming = incoming_frames.next() => {
@@ -2732,7 +2733,7 @@ async fn run_socket(
                 {
                     if !refreshing_capabilities {
                         refreshing_capabilities = true;
-                        let gate = ui_acknowledges_bootstrap.then(|| events.desktop_launch_gate());
+                        let gate = (ui_acknowledges_bootstrap || legacy_desktop).then(|| events.desktop_launch_gate());
                         if start_capability_drain(&out, &mut launch_owner, gate).await.is_err() { break; }
                     }
                     let rejection = match request {
@@ -2943,7 +2944,8 @@ async fn run_socket(
         }
     }
     if let Some(owner) = launch_owner {
-        let gate = ui_acknowledges_bootstrap.then(|| events.desktop_launch_gate());
+        let gate =
+            (ui_acknowledges_bootstrap || legacy_desktop).then(|| events.desktop_launch_gate());
         let _ = owner.stop(gate);
     }
     finish_writer(out, writer).await;
@@ -3046,6 +3048,7 @@ async fn finish_legacy_bootstrap(
     advertised_torrent_import: bool,
     launch_owner: &mut Option<TaskWindowOwner>,
     refreshing_capabilities: &mut bool,
+    gate: &DesktopLaunchGate,
 ) -> Result<(), ()> {
     let replay = {
         let current = torrent_import.borrow();
@@ -3061,7 +3064,7 @@ async fn finish_legacy_bootstrap(
         }
     };
     if *refreshing_capabilities {
-        return start_capability_drain(out, launch_owner, None).await;
+        return start_capability_drain(out, launch_owner, Some(gate)).await;
     }
     out.send(WriterMessage::LegacyReady(replay))
         .await
@@ -3075,7 +3078,14 @@ async fn start_capability_drain(
 ) -> Result<(), ()> {
     // Retire synchronously before waiting for space. Captures that relied on
     // this connection before retirement must precede refresh rejections and close.
-    let through = launch_owner.take().and_then(|owner| owner.stop(gate));
+    let through = if let Some(owner) = launch_owner.take() {
+        owner.stop(gate)
+    } else {
+        if let Some(gate) = gate {
+            gate.retire_through(0);
+        }
+        None
+    };
     out.send(WriterMessage::CapabilityDrain(through))
         .await
         .map_err(|_| ())
@@ -6530,6 +6540,26 @@ mod tests {
                 .await,
                 RpcResponse::Success(_)
             ));
+            let legacy_patch_id = queue_page_id + 4;
+            // Keep this already-ready legacy socket open after retirement.
+            send_drain_request(
+                &mut reloading,
+                legacy_patch_id,
+                method::AGENT_GATEWAY_PATCH,
+                Some(json!({"corsEnabled": false})),
+            )
+            .await;
+            // Use a different RPC lane while the gateway patch holds this one.
+            assert!(matches!(
+                socket_request(
+                    &mut reloading,
+                    legacy_patch_id + 1,
+                    method::AGENT_DIAGNOSTICS_REPAIR,
+                    json!({})
+                )
+                .await,
+                RpcResponse::Failure(_)
+            ));
 
             drop_legacy.send(()).expect("drop old daemon");
             assert!(matches!(
@@ -6556,6 +6586,33 @@ mod tests {
             )
             .await;
             wait_for_drain_reader(&mut busy).await;
+            wait_for_drain_reader(&mut reloading).await;
+            let mut captures = hub.subscribe();
+            let task = "queued-after-legacy-retirement";
+            shell.announce_task_window(task.to_owned(), false);
+            let launch_sequence = loop {
+                let frame = captures.try_recv().expect("captured task published");
+                if matches!(&frame.event,
+                    fluxdown_protocol::ServiceEvent::Agent(
+                        fluxdown_protocol::AgentEvent::CaptureTasksStarted(ids)
+                    ) if ids == &[task]
+                ) {
+                    break frame.sequence;
+                }
+            };
+            loop {
+                let frame = next_event(&mut reloading).await;
+                if frame.sequence < launch_sequence {
+                    continue;
+                }
+                assert_eq!(frame.sequence, launch_sequence);
+                assert!(matches!(frame.event,
+                    fluxdown_protocol::ServiceEvent::Agent(
+                        fluxdown_protocol::AgentEvent::CaptureTasksStarted(ids)
+                    ) if ids.is_empty()
+                ));
+                break;
+            }
             drop(lock);
             assert!(
                 matches!(
@@ -6590,6 +6647,10 @@ mod tests {
             capability_close(&mut paging_ui).await;
             capability_close(&mut mobile).await;
             capability_close(&mut local_mobile).await;
+            assert!(matches!(
+                socket_response(&mut reloading, legacy_patch_id).await,
+                RpcResponse::Success(_)
+            ));
             capability_close(&mut reloading).await;
             capability_close(&mut busy).await;
             assert!(matches!(
@@ -6629,11 +6690,20 @@ mod tests {
             ));
             id += 1;
             let ready = acknowledge_bootstrap(&mut current, id).await;
-            assert_eq!(ready["taskWindowIds"], json!(["live-during-legacy-reload"]));
+            assert_eq!(
+                ready["taskWindowIds"],
+                json!([
+                    "live-during-legacy-reload",
+                    "queued-after-legacy-retirement"
+                ])
+            );
             assert_eq!(
                 ready["taskWindowLaunches"],
-                json!([{"kind": "resumed", "taskId": "live-during-legacy-reload"}]),
-                "only launches behind the interrupted reload must replay, preserving resume"
+                json!([
+                    {"kind": "resumed", "taskId": "live-during-legacy-reload"},
+                    {"kind": "started", "taskId": "queued-after-legacy-retirement"}
+                ]),
+                "interrupted reload and post-retirement launches replay once"
             );
             assert_eq!(
                 acknowledge_bootstrap(&mut current, id + 1).await["taskWindowIds"],
