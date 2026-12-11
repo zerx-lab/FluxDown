@@ -62,7 +62,11 @@ pub async fn run_add_local(args: AddArgs, json: bool, data_dir: &Path) -> Result
         ),
         other => ClientError::new(other.to_string(), ExitCode::Unknown),
     })?;
-    let save_dir = resolve_save_dir(args.dir.clone(), &db).await?;
+    let default_save_dir = resolve_default_save_dir(&db).await?;
+    let save_dir = args
+        .dir
+        .filter(|dir| !dir.trim().is_empty())
+        .unwrap_or_else(|| default_save_dir.clone());
 
     // 3) 构造引擎（NoopSink/NoopSelection：无 UI 交互，HLS 取最高码率、BT 全下）。
     let sink: Arc<dyn EventSink> = Arc::new(NoopSink);
@@ -70,7 +74,7 @@ pub async fn run_add_local(args: AddArgs, json: bool, data_dir: &Path) -> Result
         max_concurrent: 4,
         speed_limit_bps: 0,
         upload_limit_bps: 0,
-        default_save_dir: save_dir.clone(),
+        default_save_dir,
         app_data_dir: data_dir.to_string_lossy().into_owned(),
         bt_config: BtConfig::default(),
         proxy_config: ProxyConfig::default(),
@@ -205,20 +209,17 @@ pub async fn run_add_local(args: AddArgs, json: bool, data_dir: &Path) -> Result
     }
 }
 
-/// 解析落盘目录：`-d` > 共享库 `default_save_dir` 配置（与 App/server 一致）> 当前工作目录。
+/// Resolve the engine's default directory independently of the task's `-d` override.
+/// Untracked files may be reused from this root, not from arbitrary destinations.
 ///
-/// 引擎对空 `save_dir` 无回退（直接 `PathBuf::from`），故 CLI 侧显式解析一个非空目录。
 /// `db` 必须是已持有写入者租约的句柄，避免在别的引擎正在使用的库上执行 schema 初始化。
-async fn resolve_save_dir(dir_arg: Option<String>, db: &Db) -> Result<String, ClientError> {
-    let mut save_dir = dir_arg.unwrap_or_default();
-    if save_dir.trim().is_empty() {
-        save_dir = db
-            .get_config("default_save_dir")
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-    }
+async fn resolve_default_save_dir(db: &Db) -> Result<String, ClientError> {
+    let mut save_dir = db
+        .get_config("default_save_dir")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     if save_dir.trim().is_empty() {
         save_dir = std::env::current_dir()
             .map_err(|e| {
@@ -242,5 +243,145 @@ fn classify_error(msg: &str) -> ExitCode {
         ExitCode::Timeout
     } else {
         ExitCode::Unknown
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use clap::Parser;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::{Cli, Command};
+
+    struct TestDir(PathBuf);
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_add_uses_configured_reuse_root_with_custom_destination() {
+        let root = TestDir(std::env::temp_dir().join(format!(
+            "fluxdown-cli-reuse-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        let data_dir = root.0.join("data");
+        let configured = root.0.join("configured");
+        let destination = root.0.join("destination");
+        for dir in [&data_dir, &configured, &destination] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        {
+            let (db, _lease) = Db::open_exclusive(&data_dir).await.unwrap();
+            db.set_config("default_save_dir", configured.to_str().unwrap())
+                .await
+                .unwrap();
+        }
+        let original = configured.join("original.bin");
+        std::fs::write(&original, b"abc").unwrap();
+        std::fs::write(destination.join("untracked-cached.bin"), b"abc").unwrap();
+        std::fs::write(destination.join("untracked-fresh.bin"), b"a").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                if socket.read_line(&mut line).await.unwrap() == 0 {
+                    continue;
+                }
+                let head = line.starts_with("HEAD ");
+                let body: &[u8] = if line.contains("/cached.bin ") {
+                    b"abc"
+                } else {
+                    b"a"
+                };
+                loop {
+                    line.clear();
+                    if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                if !head {
+                    let _ = socket.write_all(body).await;
+                }
+            }
+        });
+
+        for (file, digest) in [
+            (
+                "cached.bin",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                "fresh.bin",
+                "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+            ),
+        ] {
+            let url = format!("http://{address}/{file}");
+            let checksum = format!("sha256={digest}");
+            let cli = Cli::try_parse_from([
+                "fluxdown",
+                "add",
+                "--local",
+                "-d",
+                destination.to_str().unwrap(),
+                "-o",
+                file,
+                "-s",
+                "1",
+                "--checksum",
+                &checksum,
+                &url,
+            ])
+            .unwrap();
+            let Command::Add(args) = cli.command else {
+                unreachable!();
+            };
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                run_add_local(*args, false, &data_dir),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+        server.abort();
+
+        let (db, _lease) = Db::open_exclusive(&data_dir).await.unwrap();
+        let tasks = db.load_all_tasks().await.unwrap();
+        let reused = tasks
+            .iter()
+            .find(|task| task.url.ends_with("/cached.bin"))
+            .unwrap();
+        assert!(reused.duplicate_download);
+        assert_eq!(
+            Path::new(&reused.save_dir).join(&reused.file_name),
+            original
+        );
+        assert!(!destination.join("cached.bin").exists());
+        let fresh = tasks
+            .iter()
+            .find(|task| task.url.ends_with("/fresh.bin"))
+            .unwrap();
+        assert!(!fresh.duplicate_download);
+        let path = Path::new(&fresh.save_dir).join(&fresh.file_name);
+        assert_eq!(path, destination.join("fresh.bin"));
+        assert_eq!(std::fs::read(path).unwrap(), b"a");
     }
 }

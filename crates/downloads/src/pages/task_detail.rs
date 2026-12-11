@@ -233,8 +233,8 @@ pub struct TaskDetailView {
     file_hash_noted: Option<String>,
     /// 非零 = 复制按钮显示「已复制」。
     file_hash_copied: u32,
-    /// 已为其排过「打开即计算」的任务 id：每次打开（含切换回来）只自动发起一次，失败后不反复重试。
-    file_hash_auto: Option<String>,
+    /// 每次打开（含切换回来）只自动发起一次；取消停留期不算发起，失败后不反复重试。
+    file_hash_auto_started: bool,
     /// 打开即计算正在停留期（尚未发起请求）：行内照样显示「计算中」。
     file_hash_pending: bool,
     /// 常规页「来源构成」的粒子进度环；独立小视图，动画帧只重建它自己。
@@ -379,7 +379,7 @@ impl TaskDetailView {
             file_hash_task: None,
             file_hash_noted: None,
             file_hash_copied: 0,
-            file_hash_auto: None,
+            file_hash_auto_started: false,
             file_hash_pending: false,
             source_ring: cx.new(|_| ParticleRing::new()),
             file_hash_expected,
@@ -456,7 +456,7 @@ impl TaskDetailView {
         self.file_hash_task = None;
         self.file_hash_noted = None;
         self.file_hash_copied = 0;
-        self.file_hash_auto = None;
+        self.file_hash_auto_started = false;
         self.file_hash_pending = false;
         self.file_hash_completion = None;
         self.invalidate_file_hash_verification();

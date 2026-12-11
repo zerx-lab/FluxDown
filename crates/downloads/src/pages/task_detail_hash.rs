@@ -102,6 +102,7 @@ impl TaskDetailView {
             InputEvent::Change => {
                 this.invalidate_file_hash_verification();
                 this.file_hash_pending = false;
+                this.schedule_auto_file_hash(cx);
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => this.verify_file_hash(cx),
@@ -131,10 +132,6 @@ impl TaskDetailView {
         if self.file_hash_completion != completion {
             self.file_hash_completion = completion;
             // A progress event can report completion before its persisted timestamp arrives.
-            // Only release the once-per-open guard if no hash request has started yet.
-            if self.file_hash_pending {
-                self.file_hash_auto = None;
-            }
             self.file_hash_pending = false;
             self.invalidate_file_hash_verification();
         }
@@ -161,11 +158,11 @@ impl TaskDetailView {
     }
 
     /// 打开即计算：可计算且尚无任何记录的任务，停留 [`AUTO_FILE_HASH_DELAY`] 后仍是当前任务
-    /// 才发起。每次打开只排一次（打开时还没完成的任务在完成那一刻排）。等待期间行内已显示
-    /// 「计算中」，不先闪一下「计算」按钮。
+    /// 才发起。每次打开最多发起一次。等待期间行内已显示「计算中」，不先闪一下「计算」按钮。
     fn schedule_auto_file_hash(&mut self, cx: &mut Context<Self>) {
         if file_hash_inflight(cx, &self.task_id)
-            || self.file_hash_auto.as_deref() == Some(&self.task_id)
+            || self.file_hash_pending
+            || self.file_hash_auto_started
             || self.file_hash_is_directory()
             || !self.file_hash_expected.read(cx).value().trim().is_empty()
         {
@@ -179,7 +176,6 @@ impl TaskDetailView {
         if !eligible {
             return;
         }
-        self.file_hash_auto = Some(self.task_id.clone());
         self.file_hash_pending = true;
         let task_id = self.task_id.clone();
         let generation = self.file_hash_generation;
@@ -194,6 +190,7 @@ impl TaskDetailView {
                 }
                 this.file_hash_pending = false;
                 if this.stored_file_hash().is_empty() {
+                    this.file_hash_auto_started = true;
                     this.compute_file_hash(None, None, cx);
                 }
                 cx.notify();
@@ -650,7 +647,7 @@ mod tests {
 
     use fluxdown_protocol::TaskDto;
     use fluxdown_ui_i18n::I18nCatalog;
-    use gpui::{AppContext as _, TestApp};
+    use gpui::{AppContext as _, TestApp, TestAppWindow};
 
     use crate::{
         controller::{DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture},
@@ -659,35 +656,46 @@ mod tests {
 
     use super::{AUTO_FILE_HASH_DELAY, TaskDetailView, TaskHashResult, VerifiedFileHash};
 
-    #[test]
-    fn completion_timestamp_reschedules_the_pending_automatic_hash() {
-        struct HashCounter(AtomicUsize);
-        impl DownloadsPort for HashCounter {
-            fn execute(&self, command: DownloadsCommand) -> PortFuture<DownloadsResult> {
-                if let DownloadsCommand::HashTask {
-                    task_id,
-                    expected_hex,
-                    ..
-                } = command
-                {
-                    assert_eq!(task_id, "report");
-                    assert!(expected_hex.is_none());
-                    self.0.fetch_add(1, Ordering::Relaxed);
-                }
-                Box::pin(async { Ok(DownloadsResult::Unit) })
-            }
-        }
+    #[derive(Default)]
+    struct HashCounter(AtomicUsize);
 
-        let mut task: TaskDto = serde_json::from_value(serde_json::json!({
+    impl DownloadsPort for HashCounter {
+        fn execute(&self, command: DownloadsCommand) -> PortFuture<DownloadsResult> {
+            if let DownloadsCommand::HashTask {
+                task_id,
+                expected_hex,
+                ..
+            } = command
+            {
+                assert_eq!(task_id, "report");
+                assert!(expected_hex.is_none());
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            Box::pin(async { Ok(DownloadsResult::Unit) })
+        }
+    }
+
+    fn completed_task() -> TaskDto {
+        serde_json::from_value(serde_json::json!({
             "taskId": "report", "url": "https://example.test/report.pdf",
             "fileName": "report.pdf", "saveDir": "/downloads", "status": 3,
             "downloadedBytes": 1, "totalBytes": 1, "createdAt": "1",
             "queueId": "main", "checksum": ""
         }))
-        .expect("completed task with no timestamp yet");
+        .expect("completed task with no timestamp yet")
+    }
+
+    fn open_hash_detail(
+        task: &TaskDto,
+    ) -> (
+        TestApp,
+        TestAppWindow<TaskDetailView>,
+        Rc<TaskStore>,
+        Arc<HashCounter>,
+    ) {
         let store = Rc::new(TaskStore::default());
-        store.replace_local(vec![DownloadTaskView::local(&task, None, false)]);
-        let port = Arc::new(HashCounter(AtomicUsize::new(0)));
+        store.replace_local(vec![DownloadTaskView::local(task, None, false)]);
+        let port = Arc::new(HashCounter::default());
         let mut app = TestApp::new();
         let translator = app.update(|cx| {
             gpui_component::init(cx);
@@ -695,7 +703,7 @@ mod tests {
             let catalog = I18nCatalog::load_embedded().expect("catalog");
             cx.new(|_| catalog.translator("en"))
         });
-        let mut win = app.open_window(|window, cx| {
+        let win = app.open_window(|window, cx| {
             TaskDetailView::new_docked(
                 translator,
                 task.task_id.clone(),
@@ -707,6 +715,13 @@ mod tests {
             )
         });
         app.run_until_parked();
+        (app, win, store, port)
+    }
+
+    #[test]
+    fn completion_timestamp_reschedules_the_pending_automatic_hash() {
+        let mut task = completed_task();
+        let (mut app, mut win, store, port) = open_hash_detail(&task);
         app.advance_clock(AUTO_FILE_HASH_DELAY / 2);
         task.completed_at = "2".to_owned();
         store.replace_local(vec![DownloadTaskView::local(&task, None, false)]);
@@ -721,6 +736,40 @@ mod tests {
             "the old timer was invalidated"
         );
         app.advance_clock(AUTO_FILE_HASH_DELAY / 2);
+        app.run_until_parked();
+        assert_eq!(port.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn clearing_the_expected_digest_reschedules_only_an_unstarted_automatic_hash() {
+        let (mut app, mut win, _, port) = open_hash_detail(&completed_task());
+        let edit = |win: &mut TestAppWindow<TaskDetailView>, value: &'static str| {
+            win.update(|view, window, cx| {
+                view.file_hash_expected
+                    .update(cx, |input, cx| input.replace_all(value, window, cx));
+            });
+        };
+
+        app.advance_clock(AUTO_FILE_HASH_DELAY / 2);
+        edit(&mut win, "a");
+        app.run_until_parked();
+        app.advance_clock(AUTO_FILE_HASH_DELAY / 4);
+        edit(&mut win, "");
+        app.run_until_parked();
+        app.advance_clock(AUTO_FILE_HASH_DELAY / 4);
+        app.run_until_parked();
+        assert_eq!(port.0.load(Ordering::Relaxed), 0, "old timer must not fire");
+
+        app.advance_clock(AUTO_FILE_HASH_DELAY * 3 / 4);
+        app.run_until_parked();
+        assert_eq!(port.0.load(Ordering::Relaxed), 1);
+
+        // The port deliberately leaves the persisted hash empty. Edits after
+        // a real attempt must not cause another automatic request.
+        edit(&mut win, "b");
+        edit(&mut win, "");
+        app.run_until_parked();
+        app.advance_clock(AUTO_FILE_HASH_DELAY);
         app.run_until_parked();
         assert_eq!(port.0.load(Ordering::Relaxed), 1);
     }

@@ -125,17 +125,21 @@ describe('Re-download', () => {
   })
 
   test('requests a fresh transfer after deleting the old task', async () => {
-    spyOn(rpc.daemon.task, 'delete').mockResolvedValue({ ok: true })
-    const create = spyOn(rpc.daemon.task, 'create').mockResolvedValue({ taskId: 'new' })
+    spyOn(rpc.daemon.task, 'delete').mockImplementation(async () => ({ ok: true }))
+    const creates: Parameters<typeof rpc.daemon.task.create>[0][] = []
+    spyOn(rpc.daemon.task, 'create').mockImplementation(async (params) => {
+      creates.push(params)
+      return { taskId: 'new' }
+    })
 
     expect(await redownloadViews([finished])).toBe(true)
-    expect(create).toHaveBeenCalledWith({
+    expect(creates).toEqual([{
       freshDownload: true,
       request: {
         url: dto.originUrl, fileName: dto.fileName, saveDir: dto.saveDir, queueId: dto.queueId,
         checksum: dto.checksum, referrer: dto.referrer, proxyUrl: dto.proxyUrl,
         ignoreTlsErrors: true, segments: 0, cookies: '', userAgent: '', startPaused: false,
       },
-    })
+    }])
   })
 })

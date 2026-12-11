@@ -438,7 +438,7 @@ describe('RowEngine 基本语义', () => {
     force: false,
     ...patch,
   })
-  const base = (tasks: TaskDto[], patch: Partial<RowEngineInput> = {}): RowEngineInput => ({
+  const base = (tasks: readonly TaskDto[], patch: Partial<RowEngineInput> = {}): RowEngineInput => ({
     tasks,
     speeds: {},
     uploads: {},

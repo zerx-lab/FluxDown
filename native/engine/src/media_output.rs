@@ -522,6 +522,16 @@ async fn produce_isolated(
     ffmpeg: &Path,
     spec: &MuxSpec,
 ) -> Result<Produced, DownloadError> {
+    // A manifest is not a self-contained result even if its references point
+    // at files already present in the workspace rather than newly written ones.
+    if matches!(
+        spec.format.as_str(),
+        "dash" | "hds" | "hls" | "smoothstreaming" | "webm_dash_manifest"
+    ) {
+        return Err(DownloadError::Other(
+            "muxer produces a manifest; a single self-contained output file is required".into(),
+        ));
+    }
     let workspace = inputs
         .workspace
         .ok_or_else(|| DownloadError::Other("plugin mux requires a remux workspace".into()))?;
@@ -534,6 +544,21 @@ async fn produce_isolated(
     tokio::fs::create_dir(&attempt_dir).await?;
     let relative = format!("{attempt}/mux.{}", spec.ext);
     let output = workspace.root().join(&relative);
+    // Custom arguments resolve against the whole workspace. Check for side
+    // outputs there, without mistaking existing plugin inputs for new outputs.
+    let before = {
+        let workspace = Arc::clone(workspace);
+        tokio::task::spawn_blocking(move || {
+            let mut entries = HashMap::new();
+            walk_mux_workspace(workspace.root(), |path, file_type| {
+                entries.insert(path.to_owned(), mux_entry_stamp(path, file_type)?);
+                Ok(())
+            })?;
+            Ok::<_, DownloadError>(entries)
+        })
+        .await
+        .map_err(io::Error::other)??
+    };
     ffmpeg_mux(
         ffmpeg,
         Path::new(workspace.video()),
@@ -545,12 +570,24 @@ async fn produce_isolated(
         inputs.cancel,
     )
     .await?;
-    let mut entries = tokio::fs::read_dir(attempt_dir).await?;
-    if entries.next_entry().await?.is_some() && entries.next_entry().await?.is_some() {
-        return Err(DownloadError::Other(
-            "muxer generated multiple files; a single output file is required".into(),
-        ));
-    }
+    let workspace_for_check = Arc::clone(workspace);
+    tokio::task::spawn_blocking(move || {
+        walk_mux_workspace(workspace_for_check.root(), |path, file_type| {
+            if path == output.as_path() {
+                return Ok(());
+            }
+            if let Some(expected) = before.get(path)
+                && *expected == mux_entry_stamp(path, file_type)?
+            {
+                return Ok(());
+            }
+            Err(DownloadError::Other(
+                "muxer wrote additional files; a single output file is required".into(),
+            ))
+        })
+    })
+    .await
+    .map_err(io::Error::other)??;
     let path = resolve_product(workspace, &relative)
         .await
         .map_err(DownloadError::Other)?;
@@ -558,6 +595,38 @@ async fn produce_isolated(
         path,
         ext: spec.ext.clone(),
     })
+}
+
+fn walk_mux_workspace(
+    root: &Path,
+    mut visit: impl FnMut(&Path, std::fs::FileType) -> Result<(), DownloadError>,
+) -> Result<(), DownloadError> {
+    let mut directories = vec![std::fs::read_dir(root)?];
+    while let Some(directory) = directories.last_mut() {
+        let Some(entry) = directory.next() else {
+            directories.pop();
+            continue;
+        };
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let path = entry.path();
+        visit(&path, file_type)?;
+        if file_type.is_dir() {
+            directories.push(std::fs::read_dir(path)?);
+        }
+    }
+    Ok(())
+}
+
+fn mux_entry_stamp(
+    path: &Path,
+    file_type: std::fs::FileType,
+) -> io::Result<(std::fs::FileType, Option<PersistentFileVersion>)> {
+    let version = file_type
+        .is_file()
+        .then(|| PersistentFileVersion::of(&std::fs::File::open(path)?))
+        .transpose()?;
+    Ok((file_type, version))
 }
 
 /// 记录输出格式回退的 warning 活动。
@@ -1823,7 +1892,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn declarative_remux_keeps_secondary_outputs_private() {
+    async fn declarative_remux_rejects_sidecars_and_manifests() {
         use std::os::unix::fs::PermissionsExt;
 
         let save = std::env::temp_dir().join(format!("fd-remux-plan-{}", uuid::Uuid::new_v4()));
@@ -1833,8 +1902,12 @@ mod tests {
             &ffmpeg,
             "#!/bin/sh\n\
              for output do :; done\n\
-             cat \"$4\" > \"$output\" && printf scratch > shared.bin || exit 1\n\
-             if [ \"${output##*.}\" = m3u8 ]; then printf segment > \"${output%/*}/mux0.ts\"; fi\n",
+             cat \"$4\" > \"$output\" || exit 1\n\
+             if [ \"$5\" = -vstats_file ]; then\n\
+                 sidecar=\"$6\"\n\
+                 if [ \"$sidecar\" = in-attempt ]; then sidecar=\"${output%/*}/stats.log\"; fi\n\
+                 printf stats > \"$sidecar\"\n\
+             fi\n",
         )
         .unwrap();
         std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1848,6 +1921,7 @@ mod tests {
         let workspace = RemuxWorkspace::new(&db, "custom", &save, &temp, None, &cancel)
             .await
             .unwrap();
+        std::fs::write(workspace.root().join("shared.bin"), b"scratch").unwrap();
         // HLS moves the source before a single-track conversion.
         std::fs::rename(temp, &published).unwrap();
         let global = plan("mp4");
@@ -1882,10 +1956,29 @@ mod tests {
         );
         assert_eq!(std::fs::read(shared).unwrap(), b"shared download");
 
-        // A plugin can select a multi-file muxer without any custom arguments.
-        // Keep its segments in scratch and fall back instead of publishing a
-        // playlist whose segment files will disappear with the workspace.
-        std::fs::remove_file(workspace.root().join("shared.bin")).unwrap();
+        // FFmpeg resolves a relative sidecar path against the workspace root,
+        // so it may write it inside the attempt, beside it, or over a prior file.
+        for sidecar in ["in-attempt", "output/stats.log", "shared.bin"] {
+            let custom = global
+                .with_override(
+                    Some("mkv"),
+                    None,
+                    Some(&["-vstats_file".into(), sidecar.into()]),
+                    true,
+                )
+                .unwrap()
+                .unwrap();
+            let (result, warning) = produce(
+                &inputs,
+                &plan_steps(&custom, &global, SourceFormat::Mp4, false, true),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, Produced::Keep { ext: Some("mp4") }));
+            assert!(warning.unwrap().contains("additional files"), "{sidecar}");
+        }
+
+        // A format override can select a dependent muxer even without custom args.
         let playlist = global
             .with_override(Some("m3u8"), Some("hls"), None, false)
             .unwrap()
@@ -1897,16 +1990,12 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(result, Produced::Keep { ext: Some("mp4") }));
-        assert!(warning.unwrap().contains("multiple files"));
-        assert_eq!(
-            std::fs::read(workspace.root().join("shared.bin")).unwrap(),
-            b"scratch"
-        );
+        assert!(warning.unwrap().contains("self-contained"));
         assert_eq!(
             std::fs::read(save.join("shared.bin")).unwrap(),
             b"shared download"
         );
-        assert!(!save.join("mux0.ts").exists());
+        assert!(!save.join("stats.log").exists());
         drop(workspace);
         std::fs::remove_dir_all(save).unwrap();
     }
