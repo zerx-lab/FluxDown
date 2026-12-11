@@ -67,7 +67,7 @@ impl MoveMarkerCleanup<'_> {
             }
             self.directories[index]
                 .as_ref()
-                .expect("verified cleanup directory")
+                .ok_or(std::io::ErrorKind::InvalidData)?
                 .clean_marker(dir, &self.token, role)?;
             self.removed[index] = true;
             save(self)?;

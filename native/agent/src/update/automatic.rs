@@ -280,7 +280,7 @@ mod tests {
             !service.silent_update_allowed(&shell),
             "visible UI prevents install"
         );
-        shell.ui_disconnected(false).await;
+        shell.ui_disconnected().await;
         assert!(service.silent_update_allowed(&shell));
         for values in [
             serde_json::json!({PREF_SILENT_UPDATE: true, PREF_AUTO_CHECK: false}),

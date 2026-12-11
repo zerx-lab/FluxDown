@@ -303,7 +303,7 @@ impl CaptureService {
     ) -> Result<Value, CaptureError> {
         let single_request = requests.len() == 1;
         let mut task_ids = Vec::with_capacity(requests.len());
-        let mut started = Vec::with_capacity(requests.len());
+        let mut started = Vec::with_capacity(if single_request { 0 } else { requests.len() });
         let mut outcome = Ok(());
         for request in requests {
             let plan = CategoryPlan::of(&request, route);
@@ -324,16 +324,17 @@ impl CaptureService {
                 }
             };
             let task_id = created.get("taskId").cloned().unwrap_or(Value::Null);
-            if let Some(id) = task_id.as_str() {
+            if !single_request && let Some(id) = task_id.as_str() {
                 started.push(id.to_owned());
             }
             task_ids.push(task_id);
         }
         // 批量只成功首项后失败，也不能被 UI 误认为单任务用户意图。
-        if !started.is_empty() && (single_request || started.len() > 1) {
-            if single_request && let [task_id] = started.as_slice() {
-                self.shell.launch_for_task_windows(task_id);
+        if single_request {
+            if let Some(task_id) = task_ids.first().and_then(Value::as_str) {
+                self.shell.announce_task_window(task_id.to_owned(), false);
             }
+        } else if started.len() > 1 {
             self.events
                 .publish(AgentEvent::CaptureTasksStarted(started));
         }
@@ -344,19 +345,11 @@ impl CaptureService {
     /// 登记：恰好一个任务开始时才拉起 / 通知官方 UI 弹提示窗口；新建发 `CaptureTasksStarted`，
     /// 恢复已有任务发 `CaptureTasksResumed`。一次开始多个与批量捕获一样不弹。
     pub fn announce_page_started(&self, created: &[String], resumed: &[String]) {
-        let (task_id, event) = match (created, resumed) {
-            ([task_id], []) => (
-                task_id,
-                AgentEvent::CaptureTasksStarted(vec![task_id.clone()]),
-            ),
-            ([], [task_id]) => (
-                task_id,
-                AgentEvent::CaptureTasksResumed(vec![task_id.clone()]),
-            ),
-            _ => return,
-        };
-        self.shell.launch_for_task_windows(task_id);
-        self.events.publish(event);
+        match (created, resumed) {
+            ([task_id], []) => self.shell.announce_task_window(task_id.clone(), false),
+            ([], [task_id]) => self.shell.announce_task_window(task_id.clone(), true),
+            _ => {}
+        }
     }
 
     /// 浏览器代管下载（POST / `blob:` / `data:`）使用的静默默认目录与分类路由，

@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use fluxdown_protocol::error::RSS_IMAGE_PROXY_UNVERIFIABLE_HEADER;
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
-    AgentEvent, ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, DaemonEvent, ErrorReason,
-    EventFrame, FrameVerdict, QueueOrderEntryDto, RequestId, RpcErrorData, RpcNotification,
-    RpcRequest, RpcResponse, ServiceEvent, ServiceHello, ServiceRole, Snapshot, SnapshotBody,
-    TablePage, TableSync, TaskDto, judge_frame,
+    AgentEvent, ApplicationErrorCode, CLOSE_REASON_CAPABILITIES_CHANGED, CLOSE_REASON_SERVICE_QUIT,
+    DaemonEvent, ErrorReason, EventFrame, FrameVerdict, QueueOrderEntryDto, RequestId,
+    RpcErrorData, RpcNotification, RpcRequest, RpcResponse, ServiceEvent, ServiceHello,
+    ServiceRole, Snapshot, SnapshotBody, TablePage, TableSync, TaskDto, judge_frame,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -55,8 +55,9 @@ pub enum AgentClientEvent {
     Snapshot(Box<Snapshot>),
     Event(Box<EventFrame>),
     Stale,
-    /// Queued task-window launches returned after bootstrap.
+    /// Queued or recovered task-window launches, independent of the table projection.
     CaptureLaunches(Vec<String>),
+    CaptureResumed(String),
     /// 本进程刚拉起了 agent（后台服务冷启动）：首个快照要等 agent 装配完成。
     ServiceStarting,
     Fatal(RpcErrorData),
@@ -1219,6 +1220,8 @@ async fn run_connected(
     .await?;
     let mut end = Err(());
     let mut ui_ready_deadline = None;
+    let mut owns_capture_launches = !acknowledge_ui_ready;
+    let mut refreshing_capabilities = false;
     loop {
         if acknowledge_ui_ready && load.is_none() {
             acknowledge_ui_ready = false;
@@ -1288,6 +1291,12 @@ async fn run_connected(
                         end = Ok(SessionEnd::ServiceQuit);
                         break;
                     }
+                    Some(Ok(Message::Close(Some(frame))))
+                        if frame.reason.as_str() == CLOSE_REASON_CAPABILITIES_CHANGED =>
+                    {
+                        refreshing_capabilities = true;
+                        break;
+                    }
                     Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
                     _ => break,
                 };
@@ -1330,6 +1339,7 @@ async fn run_connected(
                                 let Ok(UiReadyReply { task_window_ids: ids }) =
                                     serde_json::from_value(success.result)
                                 else { break; };
+                                owns_capture_launches = true;
                                 if !ids.is_empty()
                                     && events.send(AgentClientEvent::CaptureLaunches(ids)).await.is_err()
                                 {
@@ -1369,6 +1379,9 @@ async fn run_connected(
                                 break;
                             }
                             if load.as_ref().is_some_and(|active| active.request == Some(id)) {
+                                refreshing_capabilities = failure.error.data.as_ref().is_some_and(|data| {
+                                    data.reason == Some(ErrorReason::RpcCapabilitiesRefreshing)
+                                });
                                 log::warn!("table page request failed: {:?}", failure.error.data.as_ref().map(|data| data.code));
                                 break;
                             }
@@ -1384,6 +1397,14 @@ async fn run_connected(
             }
         }
     }
+    // A ready connection may already be reloading tables when it is asked to
+    // reconnect. Its flushed launch events are not part of the next snapshot.
+    if refreshing_capabilities
+        && owns_capture_launches
+        && let Some(active) = load
+    {
+        recover_capture_launches(active.sync, (&cursor.0, cursor.1), events).await;
+    }
     for (_, command) in pending {
         let error = interrupted_command(&command);
         if command.ack.send(Err(error)).is_err() {
@@ -1391,6 +1412,32 @@ async fn run_connected(
         }
     }
     end
+}
+
+async fn recover_capture_launches(
+    sync: TableSync,
+    (epoch, mut sequence): (&str, u64),
+    events: &mpsc::Sender<AgentClientEvent>,
+) {
+    for frame in sync.into_parts().backlog {
+        match judge_frame(epoch, sequence, &frame) {
+            FrameVerdict::Skip => continue,
+            FrameVerdict::Resync => break,
+            FrameVerdict::Accept => sequence = frame.sequence,
+        }
+        let event = match frame.event {
+            ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if ids.len() == 1 => {
+                AgentClientEvent::CaptureLaunches(ids)
+            }
+            ServiceEvent::Agent(AgentEvent::CaptureTasksResumed(mut ids)) if ids.len() == 1 => {
+                AgentClientEvent::CaptureResumed(ids.pop().expect("single resumed task"))
+            }
+            _ => continue,
+        };
+        if events.send(event).await.is_err() {
+            break;
+        }
+    }
 }
 
 async fn send_command(

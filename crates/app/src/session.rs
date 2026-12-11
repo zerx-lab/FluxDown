@@ -197,6 +197,11 @@ impl AgentSession {
                         }
                     });
                 }
+                AgentClientEvent::CaptureResumed(id) => {
+                    App::defer(cx, move |cx| {
+                        crate::progress_windows::external_resumed(id, cx)
+                    });
+                }
                 AgentClientEvent::Stale => self.go_stale(cx),
                 AgentClientEvent::TablesLoaded(loaded) => {
                     let installed = self

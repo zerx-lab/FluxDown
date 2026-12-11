@@ -32,6 +32,8 @@ pub(super) struct UiLaunches {
     hold_until: Option<Instant>,
     /// 自待确认交互上次变化以来为确认拉起的次数。
     prompt_attempts: u32,
+    pub(super) ready_clients: usize,
+    pub(super) last_live_sequence: Option<u64>,
     task_attempts: u32,
     pending_tasks: VecDeque<String>,
     dropped_tasks: usize,
@@ -92,6 +94,15 @@ impl UiLaunches {
         self.report_dropped_tasks();
         self.task_attempts = 0;
         std::mem::take(&mut self.pending_tasks)
+    }
+
+    /// Restore an interrupted replay ahead of any captures that arrived during the write.
+    pub(super) fn restore_tasks(&mut self, mut tasks: VecDeque<String>) {
+        tasks.append(&mut self.pending_tasks);
+        let overflow = tasks.len().saturating_sub(MAX_PENDING_TASKS);
+        drop(tasks.drain(..overflow));
+        self.dropped_tasks = self.dropped_tasks.saturating_add(overflow);
+        self.pending_tasks = tasks;
     }
 
     pub(super) fn clear_tasks(&mut self) {

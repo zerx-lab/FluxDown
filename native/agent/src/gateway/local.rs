@@ -147,7 +147,7 @@ impl LocalConnection {
         let ui_client = self.ui_client;
         self.ui_client = false;
         if ui_client {
-            self.service.ui_disconnected(false).await;
+            self.service.ui_disconnected().await;
         }
         if let Some(lanes) = lanes {
             lanes.shutdown().await;
@@ -165,7 +165,7 @@ impl Drop for LocalConnection {
         let service = Arc::clone(&self.service);
         self.runtime.spawn(async move {
             if ui_client {
-                service.ui_disconnected(false).await;
+                service.ui_disconnected().await;
             }
             if let Some(lanes) = lanes {
                 lanes.shutdown().await;

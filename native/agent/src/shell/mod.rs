@@ -205,12 +205,73 @@ fn has_desktop_session(availability: TrayAvailability) -> bool {
     )
 }
 
+/// A desktop may receive live launch events only while this registration is held.
+pub(crate) struct TaskWindowOwner {
+    launches: Option<Arc<Mutex<UiLaunches>>>,
+    since: Option<u64>,
+}
+
+impl TaskWindowOwner {
+    /// Capture publishes under the same lock. Everything before retirement may
+    /// have relied on this desktop; everything after can no longer rely on it.
+    pub(crate) fn stop(mut self) -> Option<u64> {
+        self.release()
+    }
+
+    fn release(&mut self) -> Option<u64> {
+        let shared = self.launches.take()?;
+        let mut launches = lock_launches(&shared);
+        launches.ready_clients -= 1;
+        launches
+            .last_live_sequence
+            .filter(|sequence| Some(*sequence) != self.since)
+    }
+}
+
+impl Drop for TaskWindowOwner {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
+/// Until the legacy writer flushes the sequenced replay, the intent is not spent.
+pub(crate) struct LegacyTaskReplay {
+    shell: Arc<ShellState>,
+    pub(crate) through: u64,
+    tasks: VecDeque<String>,
+}
+
+impl LegacyTaskReplay {
+    pub(crate) fn written(mut self) {
+        self.tasks.clear();
+    }
+}
+
+impl Drop for LegacyTaskReplay {
+    fn drop(&mut self) {
+        if self.tasks.is_empty() {
+            return;
+        }
+        let mut launches = self.shell.launches();
+        if self
+            .shell
+            .events
+            .inspect(|snapshot| task_windows_enabled(&snapshot.preferences))
+        {
+            launches.restore_tasks(std::mem::take(&mut self.tasks));
+        }
+        self.shell.changed.notify_one();
+    }
+}
+
+fn lock_launches(launches: &Mutex<UiLaunches>) -> MutexGuard<'_, UiLaunches> {
+    launches.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// gateway / capture / 控制器共享的外壳状态。
 pub struct ShellState {
     availability: TrayAvailability,
     ui_clients: AtomicUsize,
-    /// Official UIs that have finished bootstrap (or received the snapshot on older clients).
-    ready_ui_clients: AtomicUsize,
     resident: AtomicBool,
     tray_visible: AtomicBool,
     /// 为待确认交互 / 下载提示窗口拉起的桌面进程及待交付意图；回收线程在进程退出时更新。
@@ -238,7 +299,6 @@ impl ShellState {
         Arc::new(Self {
             availability,
             ui_clients: AtomicUsize::new(0),
-            ready_ui_clients: AtomicUsize::new(0),
             resident: AtomicBool::new(status.resident),
             tray_visible: AtomicBool::new(status.tray_available && status.resident),
             launches: Arc::new(Mutex::new(UiLaunches::default())),
@@ -289,39 +349,56 @@ impl ShellState {
         self.changed.notify_one();
     }
 
-    /// Legacy peers receive queued launches as events sequenced after their initial snapshot.
-    pub fn ui_snapshot_ready(&self) {
+    /// Legacy desktops consume the same sequenced events as before. Return
+    /// ownership of the replay to the WebSocket writer until they are written.
+    pub(crate) fn ui_snapshot_ready(
+        self: &Arc<Self>,
+    ) -> (TaskWindowOwner, Option<LegacyTaskReplay>) {
         let mut launches = self.launches();
-        for task_id in self.claim_task_launches(&mut launches) {
-            self.events
-                .publish(AgentEvent::CaptureTasksStarted(vec![task_id]));
+        let (owner, tasks) = self.claim_task_launches(&mut launches);
+        let mut through = None;
+        for task_id in &tasks {
+            through = Some(
+                self.events
+                    .publish(AgentEvent::CaptureTasksStarted(vec![task_id.clone()]))
+                    .sequence,
+            );
         }
+        let replay = through.map(|through| LegacyTaskReplay {
+            shell: Arc::clone(self),
+            through,
+            tasks,
+        });
+        (owner, replay)
     }
 
     /// Complete bootstrap and claim pending launches under the same lock used by capture.
-    pub(crate) fn ui_bootstrap_ready(&self) -> VecDeque<String> {
+    pub(crate) fn ui_bootstrap_ready(&self) -> (TaskWindowOwner, VecDeque<String>) {
         self.claim_task_launches(&mut self.launches())
     }
 
-    fn claim_task_launches(&self, launches: &mut UiLaunches) -> VecDeque<String> {
-        self.ready_ui_clients.fetch_add(1, Ordering::AcqRel);
+    fn claim_task_launches(
+        &self,
+        launches: &mut UiLaunches,
+    ) -> (TaskWindowOwner, VecDeque<String>) {
+        let owner = TaskWindowOwner {
+            launches: Some(Arc::clone(&self.launches)),
+            since: launches.last_live_sequence,
+        };
+        launches.ready_clients += 1;
         if !self
             .events
             .inspect(|snapshot| task_windows_enabled(&snapshot.preferences))
         {
             launches.clear_tasks();
-            return VecDeque::new();
         }
-        launches.take_tasks()
+        (owner, launches.take_tasks())
     }
 
     /// 官方 UI 断开。最后一个 UI 断开后留静默期给重连，之后若仍有待确认交互由控制循环拉起界面。
-    pub async fn ui_disconnected(&self, was_ready: bool) {
+    pub async fn ui_disconnected(&self) {
         {
             let mut launches = self.launches();
-            if was_ready {
-                self.ready_ui_clients.fetch_sub(1, Ordering::AcqRel);
-            }
             let previous = self
                 .ui_clients
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
@@ -370,7 +447,7 @@ impl ShellState {
     }
 
     fn launches(&self) -> MutexGuard<'_, UiLaunches> {
-        self.launches.lock().unwrap_or_else(PoisonError::into_inner)
+        lock_launches(&self.launches)
     }
 
     fn show_window_guard(&self) -> MutexGuard<'_, ShowWindowGuard> {
@@ -410,25 +487,33 @@ impl ShellState {
         }
     }
 
-    /// 单任务捕获需要进度或完成提示时登记意图；批量捕获不调用此入口。
-    /// UIs still bootstrapping need replay; ready UIs consume the original capture event.
-    pub fn launch_for_task_windows(&self, task_id: &str) {
-        if !has_desktop_session(self.availability) {
-            return;
-        }
-        {
-            let mut launches = self.launches();
-            if !self
+    /// Register the single-task launch and publish its live notification atomically
+    /// with respect to desktop bootstrap and retirement.
+    pub(crate) fn announce_task_window(&self, task_id: String, resumed: bool) {
+        let mut launches = self.launches();
+        let enabled = has_desktop_session(self.availability)
+            && self
                 .events
-                .inspect(|snapshot| task_windows_enabled(&snapshot.preferences))
-            {
-                launches.clear_tasks();
-                return;
-            }
-            if self.ready_ui_clients.load(Ordering::Acquire) > 0 {
-                return;
-            }
-            launches.queue_task(task_id);
+                .inspect(|snapshot| task_windows_enabled(&snapshot.preferences));
+        let queue = enabled && launches.ready_clients == 0;
+        if queue {
+            launches.queue_task(&task_id);
+        } else if !enabled {
+            launches.clear_tasks();
+        }
+        let ids = vec![task_id];
+        let event = if resumed {
+            AgentEvent::CaptureTasksResumed(ids)
+        } else {
+            AgentEvent::CaptureTasksStarted(ids)
+        };
+        let frame = self.events.publish(event);
+        if enabled && !queue {
+            launches.last_live_sequence = Some(frame.sequence);
+        }
+        drop(launches);
+        if !queue {
+            return;
         }
         self.reconcile_task_windows(Instant::now());
         self.changed.notify_one();
@@ -903,17 +988,12 @@ mod tests {
         // 首项已经在单飞启动队列里；hello 尚不足以消费它。
         state.launches().queue_task("before-hello");
         state.ui_connected().await;
-        let (mut receiver, _) = events.subscribe_and_snapshot();
-        state.launch_for_task_windows("during-hello");
+        state.announce_task_window("during-hello".to_owned(), false);
         // 握手后、快照前断线不能消费队列；下一条连接仍能取得全部意图。
-        state.ui_disconnected(false).await;
+        state.ui_disconnected().await;
         state.ui_connected().await;
-        let baseline = events.snapshot();
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(broadcast::error::TryRecvError::Empty)
-        ));
-        state.ui_snapshot_ready();
+        let (mut receiver, baseline) = events.subscribe_and_snapshot();
+        let (owner, replay) = state.ui_snapshot_ready();
         for (offset, task_id) in ["before-hello", "during-hello"].into_iter().enumerate() {
             let frame = receiver.try_recv().expect("replayed task intent");
             assert_eq!(frame.sequence, baseline.sequence + offset as u64 + 1);
@@ -922,12 +1002,16 @@ mod tests {
                 ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if *ids == [task_id]
             ));
         }
-        state.launch_for_task_windows("already-ready");
-        assert!(state.launches().take_tasks().is_empty());
-        state.ui_disconnected(true).await;
+        replay.expect("legacy replay").written();
+        state.announce_task_window("already-ready".to_owned(), false);
+        let live = receiver.try_recv().expect("live launch before drain");
+        assert_eq!(owner.stop(), Some(live.sequence));
+        // The transport is still present during drain, but it no longer owns launches.
+        state.announce_task_window("during-reconnect".to_owned(), false);
+        state.ui_disconnected().await;
         state.ui_connected().await;
-        state.launch_for_task_windows("during-reconnect");
-        state.ui_snapshot_ready();
+        let (mut receiver, _) = events.subscribe_and_snapshot();
+        let (owner, replay) = state.ui_snapshot_ready();
         let frame = receiver.try_recv().expect("new reconnect intent");
         assert!(matches!(
             &frame.event,
@@ -937,7 +1021,9 @@ mod tests {
             receiver.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
-        state.ui_disconnected(true).await;
+        replay.expect("reconnect replay").written();
+        drop(owner);
+        state.ui_disconnected().await;
     }
 
     #[tokio::test]
@@ -957,16 +1043,18 @@ mod tests {
         state.launches().queue_task("before-disabled");
         state.refresh().await;
         assert!(state.launches().take_tasks().is_empty());
-        state.launch_for_task_windows("while-disabled");
+        state.announce_task_window("while-disabled".to_owned(), false);
         assert!(state.launches().take_tasks().is_empty());
         let (mut receiver, _) = events.subscribe_and_snapshot();
         state.ui_connected().await;
-        state.ui_snapshot_ready();
+        let (owner, replay) = state.ui_snapshot_ready();
+        assert!(replay.is_none());
         assert!(matches!(
             receiver.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
-        state.ui_disconnected(true).await;
+        drop(owner);
+        state.ui_disconnected().await;
     }
 
     #[test]
@@ -1074,7 +1162,7 @@ mod tests {
             &mut idle_since,
             start + IDLE_EXIT_GRACE
         ));
-        state.ui_disconnected(false).await;
+        state.ui_disconnected().await;
         let reconnect = start + IDLE_EXIT_GRACE;
         assert!(!should_idle_exit(
             &state,

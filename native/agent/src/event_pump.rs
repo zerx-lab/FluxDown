@@ -14,14 +14,15 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use axum::extract::ws::{CloseFrame, Message};
 use fluxdown_protocol::coalesce::FrameQueue;
 use fluxdown_protocol::{EventFrame, JSONRPC_VERSION, method};
-use futures_util::SinkExt;
-use futures_util::stream::SplitSink;
+use futures_util::{Sink, SinkExt};
 use serde::Serialize;
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::JoinHandle;
+
+use crate::shell::LegacyTaskReplay;
 
 /// 合并后待发帧数上限。
 pub(crate) const MAX_PENDING_FRAMES: usize = 16_384;
@@ -198,18 +199,45 @@ fn event_text(frame: &EventFrame) -> Result<String, serde_json::Error> {
     })
 }
 
+pub(crate) enum WriterMessage {
+    Frame(Message),
+    // FIFO with responses and close; the replay restores its intents if not flushed.
+    FlushEvents(u64),
+    LegacyReplay(LegacyTaskReplay),
+}
+
 /// 套接字写端。`outbox` 的消息（应答 / Pong / 关闭帧）优先且保持入队顺序，事件按队列顺序
 /// 夹在其间；`outbox` 关闭（连接循环结束）或写失败即返回。
 pub(crate) async fn run_writer(
-    mut sink: SplitSink<WebSocket, Message>,
-    mut outbox: mpsc::Receiver<Message>,
+    mut sink: impl Sink<Message> + Unpin,
+    mut outbox: mpsc::Receiver<WriterMessage>,
     events: EventReader,
 ) {
+    let mut written = 0;
+    let mut barrier: Option<(u64, Option<LegacyTaskReplay>)> = None;
     loop {
+        if barrier
+            .as_ref()
+            .is_some_and(|(through, _)| written >= *through)
+            && let Some((_, Some(replay))) = barrier.take()
+        {
+            replay.written();
+        }
         tokio::select! {
             biased;
-            message = outbox.recv() => {
-                let Some(message) = message else { return };
+            message = outbox.recv(), if barrier.is_none() => {
+                let message = match message {
+                    Some(WriterMessage::Frame(message)) => message,
+                    Some(WriterMessage::FlushEvents(through)) => {
+                        barrier = Some((through, None));
+                        continue;
+                    }
+                    Some(WriterMessage::LegacyReplay(replay)) => {
+                        barrier = Some((replay.through, Some(replay)));
+                        continue;
+                    }
+                    None => return,
+                };
                 let closing = matches!(message, Message::Close(_));
                 if sink.send(message).await.is_err() || closing {
                     return;
@@ -227,6 +255,7 @@ pub(crate) async fn run_writer(
                     if sink.send(Message::Text(text.into())).await.is_err() {
                         return;
                     }
+                    written = frame.sequence;
                 }
                 Err(PumpEnd::Closed) => return,
                 Err(end) => {
@@ -246,9 +275,9 @@ pub(crate) async fn run_writer(
                         code: 4009,
                         reason: "event-gap".into(),
                     }));
-                    if let Err(error) = sink.send(close).await {
+                    if sink.send(close).await.is_err() {
                         // 对端可能已经断开；关闭帧 best effort。
-                        tracing::debug!(%error, close_code = 4009, "event-gap close frame was not delivered");
+                        tracing::debug!(close_code = 4009, "event-gap close frame was not delivered");
                     }
                     return;
                 }
@@ -258,22 +287,32 @@ pub(crate) async fn run_writer(
 }
 
 /// 结束写端：关闭 `outbox`，让已入队消息在限时内冲刷，超时则中止。
-pub(crate) async fn finish_writer(outbox: mpsc::Sender<Message>, mut writer: JoinHandle<()>) {
+pub(crate) async fn finish_writer(outbox: mpsc::Sender<WriterMessage>, mut writer: JoinHandle<()>) {
     drop(outbox);
     if tokio::time::timeout(WRITER_DRAIN_TIMEOUT, &mut writer)
         .await
         .is_err()
     {
         writer.abort();
+        if let Err(error) = writer.await
+            && !error.is_cancelled()
+        {
+            tracing::debug!(%error, "gateway writer failed during drain");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use fluxdown_protocol::{DaemonEvent, ServiceEvent, WsServerMsg, judge_frame};
-    use fluxdown_protocol::{DaemonRuntimeStatsDto, FrameVerdict};
+    use fluxdown_protocol::{
+        AgentEvent, AgentSnapshot, CLOSE_REASON_CAPABILITIES_CHANGED, DaemonEvent,
+        DaemonRuntimeStatsDto, FrameVerdict, ServiceEvent, WsServerMsg, judge_frame,
+    };
 
     use super::*;
+    use crate::daemon_client::DaemonClient;
+    use crate::event_hub::AgentEventHub;
+    use crate::shell::{ShellState, TrayAvailability};
 
     fn frame(sequence: u64, event: DaemonEvent) -> Arc<EventFrame> {
         Arc::new(EventFrame {
@@ -304,6 +343,141 @@ mod tests {
                 seeding_time_secs: 0,
             }),
         )
+    }
+
+    #[tokio::test]
+    async fn legacy_task_replay_precedes_capability_close_or_remains_queued() {
+        for fail_write in [false, true] {
+            let hub = AgentEventHub::new(AgentSnapshot::default());
+            let shell = ShellState::new(
+                TrayAvailability::Available,
+                Arc::new(DaemonClient::disconnected()),
+                hub.clone(),
+            );
+            shell.ui_connected().await;
+            shell.announce_task_window("first".to_owned(), false);
+            shell.announce_task_window("second".to_owned(), false);
+            let (receiver, snapshot) = hub.subscribe_and_snapshot();
+            let mut pump = EventPump::new();
+            let (out, outbox) = mpsc::channel(3);
+            assert!(
+                out.try_send(WriterMessage::Frame(Message::Text("snapshot reply".into())))
+                    .is_ok(),
+                "snapshot reply queued"
+            );
+            let (owner, replay) = shell.ui_snapshot_ready();
+            assert!(
+                out.try_send(WriterMessage::LegacyReplay(replay.expect("queued replay")))
+                    .is_ok(),
+                "replay barrier queued"
+            );
+            drop(owner);
+            assert!(
+                out.try_send(WriterMessage::Frame(Message::Close(Some(CloseFrame {
+                    code: 1001,
+                    reason: CLOSE_REASON_CAPABILITIES_CHANGED.into(),
+                }))))
+                .is_ok(),
+                "capability close queued before event pump runs"
+            );
+            pump.attach(receiver, MAX_PENDING_FRAMES);
+
+            let mut frames = Vec::new();
+            let sink = futures_util::sink::unfold(&mut frames, |frames, message: Message| {
+                let result = if fail_write && !frames.is_empty() {
+                    Err(())
+                } else {
+                    frames.push(message);
+                    Ok(frames)
+                };
+                std::future::ready(result)
+            });
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_writer(sink, outbox, pump.reader()),
+            )
+            .await
+            .expect("writer completed the queued close or hit the write failure");
+            assert!(matches!(&frames[0], Message::Text(text) if text.as_str() == "snapshot reply"));
+            let (_next_owner, remaining) = shell.ui_bootstrap_ready();
+            if fail_write {
+                assert_eq!(frames.len(), 1);
+                assert!(remaining.iter().map(String::as_str).eq(["first", "second"]));
+            } else {
+                assert_eq!(frames.len(), 4);
+                for (offset, id) in ["first", "second"].into_iter().enumerate() {
+                    let Message::Text(text) = &frames[offset + 1] else {
+                        panic!("replay must precede capability close");
+                    };
+                    let event: fluxdown_protocol::RpcNotification =
+                        serde_json::from_str(text).expect("event notification");
+                    assert_eq!(event.method, method::SERVICE_EVENT);
+                    let frame: EventFrame =
+                        serde_json::from_value(event.params.expect("event params"))
+                            .expect("event frame");
+                    assert_eq!(frame.sequence, snapshot.sequence + offset as u64 + 1);
+                    assert!(matches!(frame.event,
+                        ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if ids == [id]
+                    ));
+                }
+                assert!(matches!(&frames[3], Message::Close(Some(close))
+                    if close.reason == CLOSE_REASON_CAPABILITIES_CHANGED));
+                assert!(remaining.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn capability_drain_flushes_live_launch_before_rejecting_requests() {
+        let hub = AgentEventHub::new(AgentSnapshot::default());
+        let shell = ShellState::new(
+            TrayAvailability::Available,
+            Arc::new(DaemonClient::disconnected()),
+            hub.clone(),
+        );
+        let mut pump = EventPump::new();
+        pump.attach(hub.subscribe(), MAX_PENDING_FRAMES);
+        let (owner, pending) = shell.ui_bootstrap_ready();
+        assert!(pending.is_empty());
+        shell.announce_task_window("live".to_owned(), false);
+        let (out, outbox) = mpsc::channel(2);
+        assert!(
+            out.try_send(WriterMessage::FlushEvents(
+                owner.stop().expect("live sequence"),
+            ))
+            .is_ok(),
+            "flush queued"
+        );
+        assert!(
+            out.try_send(WriterMessage::Frame(Message::Text(
+                "refresh rejection".into(),
+            )))
+            .is_ok(),
+            "refresh rejection queued"
+        );
+        drop(out);
+        let mut written = Vec::new();
+        let sink = futures_util::sink::unfold(&mut written, |written, message| {
+            written.push(message);
+            std::future::ready(Ok::<_, ()>(written))
+        });
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_writer(sink, outbox, pump.reader()),
+        )
+        .await
+        .expect("drain flushed");
+        let [Message::Text(launch), Message::Text(rejection)] = written.as_slice() else {
+            panic!("launch and rejection must both be written");
+        };
+        let notification: fluxdown_protocol::RpcNotification =
+            serde_json::from_str(launch).expect("launch notification before rejection");
+        let frame: EventFrame = serde_json::from_value(notification.params.expect("event params"))
+            .expect("event frame");
+        assert!(matches!(frame.event,
+            ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if ids == ["live"]
+        ));
+        assert_eq!(rejection.as_str(), "refresh rejection");
     }
 
     /// 接收任务不被读端拖住：对端不取帧时积压被合并，之后取出的帧链按 `judge_frame` 无缺口，

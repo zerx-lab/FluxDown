@@ -295,7 +295,7 @@ pub fn user_started_on_launch(task_id: String, cx: &mut App) {
 
 /// 外部入口（插件页面脚本）恢复的已有任务：命令已在 daemon 成功，仍须见到命令后的新状态才
 /// 算本轮开始，与主窗口「继续」同一套证明。
-fn external_resumed(task_id: String, cx: &mut App) {
+pub(crate) fn external_resumed(task_id: String, cx: &mut App) {
     start(
         UserStartIntent::RestartRequested {
             task_id: task_id.clone(),

@@ -42,7 +42,7 @@ use crate::daemon_client::DaemonClient;
 use crate::diagnostics::{DiagnosticsError, DiagnosticsService};
 use crate::event_hub::AgentEventHub;
 use crate::event_pump::{
-    EventPump, MAX_PENDING_FRAMES, OUTBOX_CAPACITY, finish_writer, run_writer,
+    EventPump, MAX_PENDING_FRAMES, OUTBOX_CAPACITY, WriterMessage, finish_writer, run_writer,
 };
 use crate::game_mode::GameModeService;
 use crate::lifecycle::Lifecycle;
@@ -52,7 +52,7 @@ use crate::power::PowerService;
 use crate::private_plugin::PrivatePluginService;
 use crate::remote::{RemoteError, RemoteTaskService};
 use crate::server_mode::{AuthThrottle, ServerHandle};
-use crate::shell::ShellState;
+use crate::shell::{ShellState, TaskWindowOwner};
 use crate::sync::SyncService;
 use crate::update::{UpdateError, UpdateService};
 
@@ -1912,8 +1912,8 @@ impl GatewayService {
         self.local.shell.ui_connected().await;
     }
 
-    async fn ui_disconnected(&self, was_ready: bool) {
-        self.local.shell.ui_disconnected(was_ready).await;
+    async fn ui_disconnected(&self) {
+        self.local.shell.ui_disconnected().await;
     }
 }
 
@@ -2643,13 +2643,13 @@ async fn run_socket(
     let mut ready = false;
     let mut ui_client = false;
     let mut ui_snapshot_sent = false;
-    let mut ui_ready = false;
+    let mut launch_owner = None;
     let mut legacy_desktop = false;
     let mut ui_acknowledges_bootstrap = false;
     let mut torrent_import = service.daemon.torrent_import_support();
     let mut advertised_torrent_import = false;
     let (sink, mut incoming_frames) = socket.split();
-    let (out, outbox) = tokio::sync::mpsc::channel::<Message>(OUTBOX_CAPACITY);
+    let (out, outbox) = tokio::sync::mpsc::channel(OUTBOX_CAPACITY);
     let mut events = EventPump::new();
     let writer = tokio::spawn(run_writer(sink, outbox, events.reader()));
     // 请求按「通道」并发处理：同一通道内严格按到达顺序，慢的云端 RPC 不再阻塞事件转发
@@ -2693,6 +2693,7 @@ async fn run_socket(
             // Stop admitting requests, but keep reading and reply to every request seen during the drain.
             () = wait_torrent_import_change(&mut torrent_import, advertised_torrent_import), if ready && (!ui_client || ui_snapshot_sent) && !refreshing_capabilities => {
                 refreshing_capabilities = true;
+                if start_capability_drain(&out, &mut launch_owner).await.is_err() { break; }
             }
             incoming = incoming_frames.next() => {
                 let text = match incoming {
@@ -2713,7 +2714,10 @@ async fn run_socket(
                     || (ready && (!ui_client || ui_snapshot_sent)
                         && *torrent_import.borrow() != advertised_torrent_import)
                 {
-                    refreshing_capabilities = true;
+                    if !refreshing_capabilities {
+                        refreshing_capabilities = true;
+                        if start_capability_drain(&out, &mut launch_owner).await.is_err() { break; }
+                    }
                     let response = not_submitted(
                         request.id,
                         fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing,
@@ -2777,13 +2781,24 @@ async fn run_socket(
                     if succeeded {
                         ui_snapshot_sent = true;
                         if legacy_desktop {
-                            // A stale legacy bootstrap must leave the launches for the next UI.
-                            let current = torrent_import.borrow();
-                            if *current == advertised_torrent_import {
-                                service.local.shell.ui_snapshot_ready();
-                                ui_ready = true;
-                            } else {
-                                refreshing_capabilities = true;
+                            // Claim under the capability watch lock so a stale snapshot
+                            // leaves the replay queued. Any subsequent close is ordered
+                            // after the legacy writer's replay barrier.
+                            let replay = {
+                                let current = torrent_import.borrow();
+                                if *current == advertised_torrent_import {
+                                    let (owner, replay) = service.local.shell.ui_snapshot_ready();
+                                    launch_owner = Some(owner);
+                                    replay
+                                } else {
+                                    refreshing_capabilities = true;
+                                    None
+                                }
+                            };
+                            if let Some(replay) = replay
+                                && out.send(WriterMessage::LegacyReplay(replay)).await.is_err()
+                            {
+                                break;
                             }
                         }
                     }
@@ -2816,11 +2831,12 @@ async fn run_socket(
                         } else {
                             // Reply on the control outbox so a later capability close cannot
                             // overtake the launches as it could with the transient event stream.
-                            let launches = if ui_ready {
+                            let launches = if launch_owner.is_some() {
                                 Default::default()
                             } else {
-                                ui_ready = true;
-                                service.local.shell.ui_bootstrap_ready()
+                                let (owner, launches) = service.local.shell.ui_bootstrap_ready();
+                                launch_owner = Some(owner);
+                                launches
                             };
                             RpcResponse::success(request.id, serde_json::json!({
                                 "ok": true, "taskWindowIds": launches,
@@ -2828,7 +2844,18 @@ async fn run_socket(
                         }
                     };
                     let Ok(text) = serde_json::to_string(&response) else { break; };
-                    slot.send(Message::Text(text.into()));
+                    if refreshing_capabilities {
+                        // A repeated readiness request may have raced the watch
+                        // while waiting for outbox space. Flush before rejecting it.
+                        drop(slot);
+                        if start_capability_drain(&out, &mut launch_owner).await.is_err()
+                            || out.send(WriterMessage::Frame(Message::Text(text.into()))).await.is_err()
+                        {
+                            break;
+                        }
+                    } else {
+                        slot.send(WriterMessage::Frame(Message::Text(text.into())));
+                    }
                     continue;
                 }
                 if let Some(lanes) = &lanes {
@@ -2866,10 +2893,11 @@ async fn run_socket(
             }
         }
     }
+    drop(launch_owner);
     finish_writer(out, writer).await;
     drop(events);
     if ui_client {
-        service.ui_disconnected(ui_ready).await;
+        service.ui_disconnected().await;
     }
     drop(responses);
     if let Some(lanes) = lanes {
@@ -2877,21 +2905,41 @@ async fn run_socket(
     }
 }
 
+async fn start_capability_drain(
+    out: &tokio::sync::mpsc::Sender<WriterMessage>,
+    launch_owner: &mut Option<TaskWindowOwner>,
+) -> Result<(), ()> {
+    // Retire synchronously before waiting for space. Captures that relied on
+    // this connection before retirement must precede refresh rejections and close.
+    if let Some(through) = launch_owner.take().and_then(TaskWindowOwner::stop) {
+        out.send(WriterMessage::FlushEvents(through))
+            .await
+            .map_err(|_| ())?;
+    }
+    Ok(())
+}
+
 /// 应答序列化后放进出站通道；写端已退出时返回 `Err`。
 async fn send_json<T: serde::Serialize>(
-    out: &tokio::sync::mpsc::Sender<Message>,
+    out: &tokio::sync::mpsc::Sender<WriterMessage>,
     value: &T,
 ) -> Result<(), ()> {
     let text = serde_json::to_string(value).map_err(|_| ())?;
-    out.send(Message::Text(text.into())).await.map_err(|_| ())
+    out.send(WriterMessage::Frame(Message::Text(text.into())))
+        .await
+        .map_err(|_| ())
 }
 
-async fn send_close(out: &tokio::sync::mpsc::Sender<Message>, code: u16, reason: &'static str) {
+async fn send_close(
+    out: &tokio::sync::mpsc::Sender<WriterMessage>,
+    code: u16,
+    reason: &'static str,
+) {
     let close = Message::Close(Some(CloseFrame {
         code,
         reason: reason.into(),
     }));
-    if out.send(close).await.is_err() {
+    if out.send(WriterMessage::Frame(close)).await.is_err() {
         tracing::debug!(close_code = code, "gateway peer closed before close frame");
     }
 }
@@ -5532,6 +5580,23 @@ mod tests {
             page.result["nextCursor"].clone()
         }
 
+        async fn capability_close(socket: &mut TestSocket) {
+            loop {
+                match socket.next().await {
+                    Some(Ok(Message::Close(Some(close)))) => {
+                        assert_eq!(close.reason.as_str(), CLOSE_REASON_CAPABILITIES_CHANGED);
+                        return;
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        let event: fluxdown_protocol::RpcNotification =
+                            serde_json::from_str(&text).expect("only events may precede close");
+                        assert_eq!(event.method, method::SERVICE_EVENT);
+                    }
+                    _ => panic!("connection did not renegotiate capabilities"),
+                }
+            }
+        }
+
         async fn answer_ui_subscriptions(
             daemon: &mut crate::capture::tests::TestSocket,
             mut done: tokio::sync::oneshot::Receiver<()>,
@@ -5692,7 +5757,7 @@ mod tests {
                 .service
                 .local
                 .shell
-                .launch_for_task_windows("pending-window");
+                .announce_task_window("pending-window".to_owned(), false);
             let mut paging_ui = connect_rpc(gateway_address, "test-official-bearer")
                 .await
                 .expect("UI waiting for more task pages");
@@ -5718,12 +5783,21 @@ mod tests {
                 socket_request(&mut mobile, 2, method::SYSTEM_SNAPSHOT, json!({})).await,
                 RpcResponse::Success(_)
             ));
+            let mut local_mobile = connect_rpc(gateway_address, "test-official-bearer")
+                .await
+                .expect("selection-only mobile session with local platform permission");
+            selection_ui_hello(&mut local_mobile, "fluxdown-android", false).await;
+            assert!(matches!(
+                socket_request(&mut local_mobile, 2, method::SYSTEM_SNAPSHOT, json!({})).await,
+                RpcResponse::Success(_)
+            ));
+            assert_rpc_alive(&mut local_mobile, 3).await;
             assert_rpc_alive(&mut mobile, 3).await;
             harness
                 .service
                 .local
                 .shell
-                .launch_for_task_windows("window-after-mobile-snapshot");
+                .announce_task_window("window-after-mobile-snapshot".to_owned(), false);
 
             let mut busy = connect_rpc(gateway_address, "test-official-bearer")
                 .await
@@ -5754,10 +5828,7 @@ mod tests {
                 events.recv().await,
                 Some(DaemonClientEvent::Snapshot(_))
             ));
-            let Some(Ok(Message::Close(Some(close)))) = old.next().await else {
-                panic!("old daemon session should renegotiate after daemon replacement");
-            };
-            assert_eq!(close.reason.as_str(), CLOSE_REASON_CAPABILITIES_CHANGED);
+            capability_close(&mut old).await;
             let response = socket_request(
                 &mut busy,
                 4,
@@ -5779,27 +5850,16 @@ mod tests {
                 socket_request(&mut stale_ui, 2, method::SYSTEM_SNAPSHOT, json!({})).await,
                 RpcResponse::Success(_)
             ));
-            let Some(Ok(Message::Close(Some(close)))) = stale_ui.next().await else {
-                panic!("stale UI should close without consuming the window launch");
-            };
-            assert_eq!(close.reason.as_str(), CLOSE_REASON_CAPABILITIES_CHANGED);
-            let Some(Ok(Message::Close(Some(close)))) = paging_ui.next().await else {
-                panic!("refresh must close an unfinished bootstrap without waiting for readiness");
-            };
-            assert_eq!(close.reason.as_str(), CLOSE_REASON_CAPABILITIES_CHANGED);
-            let Some(Ok(Message::Close(Some(close)))) = mobile.next().await else {
-                panic!("mobile should also renegotiate after its snapshot");
-            };
-            assert_eq!(close.reason.as_str(), CLOSE_REASON_CAPABILITIES_CHANGED);
+            capability_close(&mut stale_ui).await;
+            capability_close(&mut paging_ui).await;
+            capability_close(&mut mobile).await;
+            capability_close(&mut local_mobile).await;
             drop(lock);
             assert!(matches!(
                 socket_response(&mut busy, 2).await,
                 RpcResponse::Success(_)
             ));
-            let Some(Ok(Message::Close(Some(close)))) = busy.next().await else {
-                panic!("busy session should renegotiate after reporting the mutation result");
-            };
-            assert_eq!(close.reason.as_str(), CLOSE_REASON_CAPABILITIES_CHANGED);
+            capability_close(&mut busy).await;
             assert!(matches!(
                 local
                     .call(RpcRequest::new(
@@ -5847,15 +5907,57 @@ mod tests {
                     .any(|item| item == capability)
             );
 
+            let lock = harness.service.gateway_patch_lock.lock().await;
+            let patch = RpcRequest::new(
+                RequestId::Integer(id + 2),
+                method::AGENT_GATEWAY_PATCH,
+                Some(json!({ "corsEnabled": false })),
+            );
+            current.send(Message::Text(serde_json::to_string(&patch).expect("patch JSON").into()))
+                .await
+                .expect("send patch to hold the ready desktop in drain");
+            assert!(matches!(
+                socket_request(&mut current, id + 3, method::AGENT_DIAGNOSTICS_REPAIR, json!({})).await,
+                RpcResponse::Failure(_)
+            ));
+            harness.service.local.shell.announce_task_window("window-before-drain".to_owned(), false);
+
             drop_current.send(()).expect("drop current daemon");
             assert!(matches!(
                 events.recv().await,
                 Some(DaemonClientEvent::Stale)
             ));
-            let Some(Ok(Message::Close(Some(close)))) = current.next().await else {
-                panic!("current daemon session should renegotiate after daemon loss");
-            };
-            assert_eq!(close.reason.as_str(), CLOSE_REASON_CAPABILITIES_CHANGED);
+            let probe = RpcRequest::new(RequestId::Integer(id + 4), method::SYSTEM_PING, None);
+            current
+                .send(Message::Text(serde_json::to_string(&probe).expect("probe JSON").into()))
+                .await
+                .expect("send probe while the ready connection drains");
+            let mut saw_launch = false;
+            loop {
+                let Some(Ok(Message::Text(text))) = current.next().await else {
+                    panic!("expected the live launch and drain rejection before close");
+                };
+                if let Ok(notification) = serde_json::from_str::<fluxdown_protocol::RpcNotification>(&text) {
+                    let frame: fluxdown_protocol::EventFrame = serde_json::from_value(notification.params.expect("event parameters")).expect("event frame");
+                    saw_launch |= matches!(frame.event,
+                        fluxdown_protocol::ServiceEvent::Agent(fluxdown_protocol::AgentEvent::CaptureTasksStarted(ids))
+                        if ids == ["window-before-drain"]
+                    );
+                } else {
+                    let RpcResponse::Failure(rejection) =
+                        serde_json::from_str(&text).expect("drain rejection") else {
+                            panic!("new requests must not be admitted during drain");
+                        };
+                    assert_eq!(rejection.id, Some(RequestId::Integer(id + 4)));
+                    assert_eq!(rejection.error.data.unwrap().reason, Some(fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing));
+                    break;
+                }
+            }
+            assert!(saw_launch, "live event must precede the drain rejection");
+            harness.service.local.shell.announce_task_window("window-during-drain".to_owned(), false);
+            drop(lock);
+            assert!(matches!(socket_response(&mut current, id + 2).await, RpcResponse::Success(_)));
+            capability_close(&mut current).await;
             assert!(matches!(
                 local.next_event().await,
                 Err(super::LocalEventError::CapabilitiesChanged)
@@ -5872,8 +5974,8 @@ mod tests {
             ));
             assert_eq!(
                 acknowledge_bootstrap(&mut disconnected, 3).await,
-                json!([]),
-                "a delivered launch must not replay again",
+                json!(["window-during-drain"]),
+                "the draining socket cannot consume a new launch or replay a delivered one",
             );
             disconnected
                 .close(None)
