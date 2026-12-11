@@ -41,6 +41,7 @@ enum CaptureOutcome {
     Accepted,
     Rejected,
     Failed,
+    Uncertain,
     /// 已出队、仍在处理（云端离线下载建任务要一次云端往返）：对扩展仍报 `pending`，
     /// 否则扩展把 `unknown` 当作结束而错过随后的 `failed`。
     InFlight,
@@ -52,6 +53,7 @@ impl CaptureOutcome {
             Self::Accepted => "accepted",
             Self::Rejected => "rejected",
             Self::Failed => "failed",
+            Self::Uncertain => "uncertain",
             Self::InFlight => "pending",
         }
     }
@@ -574,16 +576,17 @@ impl CaptureService {
         disable_category_route: bool,
         confirmed: Option<CreateTaskRequest>,
     ) -> Result<Value, CaptureError> {
+        let outcome = if accepted {
+            CaptureOutcome::InFlight
+        } else if failed {
+            CaptureOutcome::Failed
+        } else {
+            CaptureOutcome::Rejected
+        };
         let CaptureTransaction {
             request, category, ..
-        } = self.remove_pending(transaction_id).await?;
+        } = self.take_pending(transaction_id, outcome).await?;
         if !accepted {
-            let outcome = if failed {
-                CaptureOutcome::Failed
-            } else {
-                CaptureOutcome::Rejected
-            };
-            self.record_outcome(transaction_id, outcome);
             return Ok(json!({ "accepted": false }));
         }
         let mut spec = match confirmed {
@@ -608,7 +611,7 @@ impl CaptureService {
                 Ok(created)
             }
             Err(error) => {
-                self.record_outcome(transaction_id, CaptureOutcome::Failed);
+                self.record_outcome(transaction_id, CaptureOutcome::Uncertain);
                 Err(error)
             }
         }
@@ -643,20 +646,11 @@ impl CaptureService {
 }
 
 impl CaptureService {
-    /// 从确认队列取出事务（单次消费）并发布队列变更；正在建组的事务回 `Busy`。
-    async fn remove_pending(
-        &self,
-        transaction_id: &str,
-    ) -> Result<CaptureTransaction, CaptureError> {
-        self.take_pending(transaction_id, None).await
-    }
-
-    /// 同 [`remove_pending`](Self::remove_pending)；`interim` 在出队的同一把锁内记下，
-    /// 状态查询不会在出队与记结局之间看到 `unknown`。
+    /// 原子地取出确认事务并记录处理中或最终状态；正在建组的事务回 `Busy`。
     async fn take_pending(
         &self,
         transaction_id: &str,
-        interim: Option<CaptureOutcome>,
+        outcome: CaptureOutcome,
     ) -> Result<CaptureTransaction, CaptureError> {
         let transaction = {
             let mut pending = self.pending.lock().await;
@@ -672,9 +666,7 @@ impl CaptureService {
                 return Err(CaptureError::Busy);
             }
             let transaction = pending.remove(index).ok_or(CaptureError::NotFound)?;
-            if let Some(outcome) = interim {
-                self.record_outcome(transaction_id, outcome);
-            }
+            self.record_outcome(transaction_id, outcome);
             transaction
         };
         self.publish().await;
@@ -687,7 +679,7 @@ impl CaptureService {
         &self,
         transaction_id: &str,
     ) -> Result<DownloadRequest, CaptureError> {
-        self.take_pending(transaction_id, Some(CaptureOutcome::InFlight))
+        self.take_pending(transaction_id, CaptureOutcome::InFlight)
             .await
             .map(|transaction| transaction.request)
     }
@@ -1253,6 +1245,18 @@ mod tests {
         let result = capture.submit(captured(), CaptureOrigin::SystemOpen).await;
         assert!(matches!(result, Err(super::CaptureError::Daemon(_))));
         assert!(capture.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmed_capture_without_a_daemon_receipt_is_not_replayable() {
+        let capture = service(json!({}));
+        let id = queued_capture(&capture, captured()).await;
+
+        assert!(matches!(
+            capture.resolve(&id, true, false, false, None).await,
+            Err(super::CaptureError::Daemon(_))
+        ));
+        assert_eq!(capture.statuses(std::slice::from_ref(&id)).await[&id], "uncertain");
     }
 
     #[tokio::test]

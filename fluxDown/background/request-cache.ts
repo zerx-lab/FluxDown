@@ -1,127 +1,121 @@
 /**
  * 第一层：webRequest 缓存。
- * - 请求头（Cookie / Authorization 等）按 URL 缓存 60 s，供发送时携带认证信息；
- * - 导航请求的 method + body（form-POST 触发的下载）按 URL 缓存，供一比一回放。
+ * - 请求头按 URL 缓存，供手动发送和嗅探。
+ * - 自动接管使用同一请求 ID 的 method、正文标记和实际请求头；不保存请求正文。
  */
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { logWarn } from "@/utils/error-log";
-import { carryAcrossRedirect, recordCapturedRequest } from "./request-record";
-import type { CapturedBody, RequestRecordCache } from "./request-record";
+import { RequestRecordCache } from "./request-record";
+import type { CapturedRequestHeaders, RequestRecord } from "./request-record";
 
 // 请求头缓存（Cookie / Authorization）；兼作「该 URL 确有网络请求」的证据（见 sawNetworkRequest）。
-export const requestHeaderCache = new Map<
-  string,
-  { cookies: string; headers: Record<string, string>; ts: number; navigationPreload: boolean }
->();
+export const requestHeaderCache = new Map<string, CapturedRequestHeaders>();
 
-export const requestRecordCache: RequestRecordCache = new Map();
-// ArrayBuffer → base64 字符串（chrome.webRequest 抓到的 raw body 是 ArrayBuffer）。
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  let binary = "";
-  // 分块处理，避免对超大 body 触发 String.fromCharCode 栈溢出
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    const slice = bytes.subarray(i, Math.min(i + chunk, bytes.length));
-    binary += String.fromCharCode(...slice);
-  }
-  return btoa(binary);
-}
-
-// 仅当 method 非 GET 或带有 body 时才有捕获价值——单纯的 GET 请求与现有
-// URL 重发逻辑等价，缓存它会无谓占用内存。
-//
-// OPTIONS 必须排除：跨域下载 API（飞书云盘等）的浏览器 CORS 预检会先对
-// 同一 URL 发一个 OPTIONS，紧随其后的真实 GET 因"无捕获价值"不会写缓存，
-// 于是 OPTIONS 记录留存下来被 lookupRequestRecord 命中，App 端一比一回放
-// OPTIONS → 服务器返回 404/HTML，且非 GET 请求被引擎强制单线程下载。
-// 预检请求本身永远不可能触发下载，捕获它只有害处。
-function shouldCaptureRequest(
-  details: Browser.webRequest.OnBeforeRequestDetails,
-): boolean {
-  if (details.method === "OPTIONS") return false;
-  if (details.method !== "GET" && details.method !== "HEAD") return true;
-  if (details.requestBody && (details.requestBody.formData || details.requestBody.raw)) {
-    return true;
-  }
-  return false;
-}
-
-// 表单 POST 体通常只有几 KB；超过此上限的 raw 体不缓存。
-const MAX_CAPTURED_RAW_BODY_BYTES = 1024 * 1024;
-
-function captureBody(
-  details: Browser.webRequest.OnBeforeRequestDetails,
-): CapturedBody | undefined {
-  const body = details.requestBody;
-  if (!body) return undefined;
-  if (body.formData && Object.keys(body.formData).length > 0) {
-    const fields: Record<string, string[]> = {};
-    for (const [name, values] of Object.entries(body.formData)) {
-      fields[name] = values.filter((v): v is string => typeof v === "string");
-    }
-    return { kind: "formData", fields };
-  }
-  if (body.raw && body.raw.length > 0) {
-    // 只取首块 raw bytes——多块拼接对常见 form-urlencoded / JSON POST 不必要
-    const part = body.raw[0];
-    if (part?.bytes && part.bytes.byteLength <= MAX_CAPTURED_RAW_BODY_BYTES) {
-      return {
-        kind: "raw",
-        bytesB64: arrayBufferToBase64(part.bytes),
-        // chrome.webRequest 不直接暴露 Content-Type，留给后续 header 配对
-      };
-    }
-  }
-  return undefined;
-}
+export const requestRecordCache = new RequestRecordCache();
+const downloadRequestTypes = new Set<Browser.webRequest.OnSendHeadersDetails["type"]>(["main_frame", "sub_frame", "other"]);
 
 function onBeforeRequestHandler(
   details: Browser.webRequest.OnBeforeRequestDetails,
 ): Browser.webRequest.BlockingResponse | undefined {
-  if (!shouldCaptureRequest(details)) {
-    // 无 body 的 GET 是该 URL 的最新真实事务——清除同 URL 的陈旧非 GET
-    // 记录（如先前的 CORS 预检 OPTIONS 或已过期的 form POST），确保
-    // lookupRequestRecord 不会把旧事务误配给这次 GET 触发的下载。
-    if (details.method === "GET" && requestRecordCache.has(details.url)) {
-      requestRecordCache.delete(details.url);
-    }
-    return undefined;
+  if (details.method !== "OPTIONS") {
+    const body = details.requestBody;
+    requestRecordCache.record(
+      details.requestId,
+      details.url,
+      details.method,
+      body?.formData || body?.raw || body?.error ? true : undefined,
+      Date.now(),
+      details.timeStamp,
+    );
   }
-  recordCapturedRequest(requestRecordCache, details.url, details.method, captureBody(details), Date.now());
   return undefined;
 }
 
 function onBeforeRedirectHandler(details: Browser.webRequest.OnBeforeRedirectDetails): void {
-  carryAcrossRedirect(
-    requestRecordCache,
+  requestRecordCache.redirect(
+    details.requestId,
     details.url,
     details.redirectUrl,
+    details.method,
     details.statusCode,
     Date.now(),
   );
 }
 
+function onDownloadResponse(details: Browser.webRequest.OnHeadersReceivedDetails): undefined {
+  if (details.statusCode < 200 || details.statusCode >= 300) return;
+  const mime = details.responseHeaders?.find((header) => header.name.toLowerCase() === "content-type")
+    ?.value?.split(";", 1)[0].trim().toLowerCase();
+  requestRecordCache.recordResponse(details.requestId, details.url, details.method, details.timeStamp, mime, Date.now());
+  return undefined;
+}
+
+function onNavigationCompleted(details: Browser.webRequest.OnCompletedDetails): void {
+  // Only discard finished documents we recognize, not arbitrary completed requests:
+  // some attachment requests finish before the downloads API emits its event.
+  // A 304 can omit the cached representation's attachment header.
+  if (details.statusCode >= 300 && details.statusCode < 400) return;
+  let html = false;
+  for (const header of details.responseHeaders ?? []) {
+    const name = header.name.toLowerCase();
+    if (name === "content-disposition" && header.value?.split(";", 1)[0].trim().toLowerCase() !== "inline") return;
+    if (name === "content-type") {
+      const mime = header.value?.split(";", 1)[0].trim().toLowerCase();
+      if (mime !== "text/html" && mime !== "application/xhtml+xml") return;
+      html = true;
+    }
+  }
+  if (!html) return;
+
+  const record = requestRecordCache.getForRequest(details.url, details.requestId);
+  if (!record) return;
+  if (record.method === "GET") {
+    // An <a download> may serve HTML without Content-Disposition. Require
+    // positive document/iframe request evidence before retiring a GET.
+    let document = false;
+    const headers = record.sentHeaders?.headers;
+    if (!headers) return;
+    for (const name in headers) {
+      if (name.toLowerCase() !== "sec-fetch-dest") continue;
+      const dest = headers[name]?.toLowerCase();
+      document = dest === "document" || dest === "iframe" || dest === "frame";
+      break;
+    }
+    if (!document) return;
+  }
+  // Only retire the exact takeover candidate, not sniffing's URL header cache.
+  requestRecordCache.claim(record);
+}
+
 function onSendHeadersHandler(
   details: Browser.webRequest.OnSendHeadersDetails,
+  cookiesHidden = false,
 ) {
   if (!details.requestHeaders) return;
   const headers: Record<string, string> = {};
   let cookies = "";
+  let referrer: string | undefined;
   let navigationPreload = false;
   for (const h of details.requestHeaders) {
-    if (h.name && h.value) {
+    if (h.name.toLowerCase() === "cookie" && h.value === undefined) cookiesHidden = true;
+    if (h.name && h.value !== undefined) {
       headers[h.name] = h.value;
       const name = h.name.toLowerCase();
       if (name === "cookie") {
-        cookies = h.value;
+        cookies ||= h.value;
       } else if (name === "service-worker-navigation-preload") {
         navigationPreload = true;
+      } else if (name === "referer") {
+        referrer = h.value;
       }
     }
   }
-  requestHeaderCache.set(details.url, { cookies, headers, ts: Date.now(), navigationPreload });
+  const entry = { cookies, headers, ts: Date.now(), navigationPreload, cookiesHidden, referrer };
+  requestHeaderCache.set(details.url, entry);
+  if (details.method !== "OPTIONS" && downloadRequestTypes.has(details.type)) {
+    requestRecordCache.recordHeaders(details.requestId, details.url, details.method, entry, details.timeStamp);
+  }
 }
 
 /**
@@ -133,20 +127,18 @@ export function sawNetworkRequest(url: string): boolean {
   return entry !== undefined && !entry.navigationPreload;
 }
 
-/**
- * 只读查看某 URL 最近 60 s 内是否记录了非 GET/HEAD 导航请求（不消费缓存）。
- * 301/302/303 重定向后 `carryAcrossRedirect` 不传递原 POST，因此目标 GET 直链返回 undefined。
- */
-export function peekRequestRecord(url: string): { method?: string } | undefined {
-  const entry = requestRecordCache.get(url);
-  if (!entry) return undefined;
-  if (Date.now() - entry.ts > 60_000) {
-    requestRecordCache.delete(url);
-    return undefined;
+/** Consume the request and its network evidence before cancellation can yield. */
+export function claimRequest(record: RequestRecord): boolean {
+  if (!requestRecordCache.claim(record)) return false;
+  forgetRequestHeaders(record);
+  return true;
+}
+
+/** A takeover keeps the per-request response match, but its URL auth cache is no longer reusable. */
+export function forgetRequestHeaders(record: RequestRecord): void {
+  if (requestHeaderCache.get(record.url) === record.sentHeaders) {
+    requestHeaderCache.delete(record.url);
   }
-  return entry.method !== "GET" && entry.method !== "HEAD"
-    ? { method: entry.method }
-    : undefined;
 }
 
 // === 认证信息提取辅助 ===
@@ -180,16 +172,11 @@ const CROSS_ORIGIN_FALLBACK_HEADERS = [
   "sec-fetch-user",
 ];
 
-/** 缺少 User-Agent 时补上浏览器真实 UA；所有下载路径共用。 */
-export function withBrowserUserAgent(
-  headers: Record<string, string>,
-): Record<string, string> | undefined {
-  const merged = Object.keys(headers).some(
-    (k) => k.toLowerCase() === "user-agent",
-  )
+/** 缺少 User-Agent 时为手动发送补上浏览器 UA。 */
+export function withBrowserUserAgent(headers: Record<string, string>): Record<string, string> {
+  return Object.keys(headers).some((name) => name.toLowerCase() === "user-agent")
     ? headers
     : { ...headers, "User-Agent": navigator.userAgent };
-  return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
 /**
@@ -199,10 +186,7 @@ export function withBrowserUserAgent(
 export function extractAuthFromCache(
   url: string,
   fallbackUrl?: string,
-): {
-  cookies: string | undefined;
-  headers: Record<string, string> | undefined;
-} {
+) {
   let cached = requestHeaderCache.get(url);
   let crossOriginFallback = false;
   if (!cached && fallbackUrl && fallbackUrl !== url) {
@@ -220,10 +204,22 @@ export function extractAuthFromCache(
       // 无效 URL 不参与回退。
     }
   }
+  return extractCapturedAuth(cached, crossOriginFallback);
+}
+
+export function extractCapturedAuth(
+  cached: CapturedRequestHeaders | undefined,
+  crossOriginFallback = false,
+): {
+  cookies: string | undefined;
+  headers: Record<string, string> | undefined;
+  rangeHeaders?: { name: string; value: string }[];
+} {
   if (!cached) return { cookies: undefined, headers: undefined };
 
   const cookies = crossOriginFallback ? undefined : cached.cookies || undefined;
   const filtered: Record<string, string> = {};
+  let rangeHeaders: { name: string; value: string }[] | undefined;
   for (const [name, value] of Object.entries(cached.headers)) {
     const lowerName = name.toLowerCase();
     if (
@@ -232,20 +228,30 @@ export function extractAuthFromCache(
         : !SKIP_HEADERS.has(lowerName)
     ) {
       filtered[name] = value;
+    } else if (!crossOriginFallback && (lowerName === "range" || lowerName === "if-range")) {
+      // FluxDown handles its own ranges; browser recovery needs the original ones.
+      (rangeHeaders ??= []).push({ name, value });
     }
   }
   const headers = Object.keys(filtered).length > 0 ? filtered : undefined;
-  return { cookies, headers };
+  return { cookies, headers, ...(rangeHeaders ? { rangeHeaders } : {}) };
 }
 
 /** 同步注册 webRequest 监听与周期清理；由 startBackground 调用一次。 */
 export function installRequestCache(): void {
+  const navigationFilter: Browser.webRequest.RequestFilter = {
+    urls: ["<all_urls>"],
+    types: ["main_frame", "sub_frame"],
+  };
+  const downloadFilter: Browser.webRequest.RequestFilter = {
+    urls: ["<all_urls>"],
+    types: [...downloadRequestTypes],
+  };
   try {
-    // 只有导航（表单 POST 触发下载）才可能产生下载项；XHR/fetch 的请求体
-    // （上传分块、埋点）捕获后永远用不上，却要做 O(body) 的复制与 base64。
+    // Detect possible GET bodies without retaining any bytes or form fields.
     browser.webRequest.onBeforeRequest.addListener(
       onBeforeRequestHandler as any,
-      { urls: ["<all_urls>"], types: ["main_frame", "sub_frame"] },
+      downloadFilter,
       ["requestBody"] as any,
     );
     console.log(
@@ -259,32 +265,24 @@ export function installRequestCache(): void {
   }
 
   try {
-    browser.webRequest.onBeforeRedirect.addListener(onBeforeRedirectHandler, {
-      urls: ["<all_urls>"],
-      types: ["main_frame", "sub_frame"],
-    });
+    browser.webRequest.onBeforeRedirect.addListener(onBeforeRedirectHandler, downloadFilter);
   } catch (e) {
     logWarn("[FluxDown] Failed to register onBeforeRedirect listener:", e);
   }
 
-  // requestRecordCache 周期清理（与 requestHeaderCache 同步策略）
-  setInterval(() => {
-    const now = Date.now();
-    for (const [k, rec] of requestRecordCache) {
-      if (now - rec.ts > 60_000) {
-        requestRecordCache.delete(k);
-      }
-    }
-    if (requestRecordCache.size > 500) {
-      const excess = requestRecordCache.size - 400;
-      let deleted = 0;
-      for (const k of requestRecordCache.keys()) {
-        if (deleted >= excess) break;
-        requestRecordCache.delete(k);
-        deleted++;
-      }
-    }
-  }, 30_000);
+  try {
+    browser.webRequest.onHeadersReceived.addListener(onDownloadResponse, downloadFilter, ["responseHeaders"]);
+  } catch (e) {
+    logWarn("[FluxDown] Failed to register download response listener:", e);
+  }
+
+  try {
+    browser.webRequest.onCompleted.addListener(onNavigationCompleted, navigationFilter, ["responseHeaders"]);
+  } catch (e) {
+    logWarn("[FluxDown] Failed to register navigation completion listener:", e);
+  }
+
+  setInterval(() => requestRecordCache.prune(Date.now()), 30_000);
 
   // 只缓存可能产生下载 / 嗅探资源的请求类型：图片、脚本、样式、字体等占页面请求的绝大多数，
   // 带 extraHeaders 的监听会让浏览器为每个命中的请求多走一次请求头回调，且下载从不经由这些类型。
@@ -306,7 +304,9 @@ export function installRequestCache(): void {
   } catch {
     try {
       browser.webRequest.onSendHeaders.addListener(
-        onSendHeadersHandler,
+        // Chromium omits Cookie without extraHeaders. Its reduced view is
+        // still useful for sniffing, but cannot authorize automatic takeover.
+        (details) => onSendHeadersHandler(details, !import.meta.env.FIREFOX),
         sendHeadersFilter,
         sendHeadersOpts,
       );

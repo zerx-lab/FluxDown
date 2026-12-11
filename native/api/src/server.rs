@@ -5,7 +5,7 @@
 //! | 路由组 | 端点 | 开关 | 鉴权 |
 //! |---|---|---|---|
 //! | 探活 | `GET /ping` | 总开关 | 无 |
-//! | 脚本接管 | `POST /download`、`/download/batch` | `takeover_enabled` | `X-FluxDown-Client` 头 + 可选 token |
+//! | 脚本接管 | `POST /download`、`/download/batch`、`/download/status` | `takeover_enabled` | `X-FluxDown-Client` 头 + 可选 token |
 //! | aria2 兼容 | `POST /jsonrpc`、`GET /jsonrpc`（WS 升级） | `jsonrpc_enabled` | 可选 token（头或 `token:xxx`；WS 仅 `token:xxx`） |
 //! | 管理 API | `/api/v1/*` | `management_enabled` | **强制** token（Bearer 或头） |
 //!
@@ -25,8 +25,8 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header}
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post, put};
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -365,7 +365,8 @@ fn register_core(state: AppState) -> Router<AppState> {
     if state.config.route_registered(RouteGroup::Takeover) {
         router = router
             .route(routes::DOWNLOAD, post(takeover_download))
-            .route(routes::DOWNLOAD_BATCH, post(takeover_download_batch));
+            .route(routes::DOWNLOAD_BATCH, post(takeover_download_batch))
+            .route(routes::DOWNLOAD_STATUS, post(takeover_status));
     }
     if state.config.route_registered(RouteGroup::JsonRpc) {
         router = router.route(routes::JSONRPC, post(jsonrpc).get(jsonrpc_ws));
@@ -642,9 +643,16 @@ fn origin_allowed_for_local(origin: &str, host: Option<&str>) -> bool {
         .is_some_and(|(_, authority)| authority.eq_ignore_ascii_case(host))
 }
 
+fn is_takeover_path(path: &str) -> bool {
+    matches!(
+        path,
+        routes::DOWNLOAD | routes::DOWNLOAD_BATCH | routes::DOWNLOAD_STATUS
+    )
+}
+
 /// 是否是受浏览器来源门禁保护的端点（aria2 入口与接管入口）。
 fn is_browser_guarded_path(path: &str) -> bool {
-    path == routes::JSONRPC || path == routes::DOWNLOAD || path == routes::DOWNLOAD_BATCH
+    path == routes::JSONRPC || is_takeover_path(path)
 }
 
 /// 浏览器来源门禁：
@@ -685,7 +693,7 @@ async fn route_group_guard(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    let group = if path == routes::DOWNLOAD || path == routes::DOWNLOAD_BATCH {
+    let group = if is_takeover_path(path) {
         Some(RouteGroup::Takeover)
     } else if path == routes::JSONRPC {
         Some(RouteGroup::JsonRpc)
@@ -737,11 +745,21 @@ impl IntoResponse for ApiError {
         if let ApiError::LinkAuth(reason) = &self {
             return link_auth_failure(*reason);
         }
+        if matches!(self, ApiError::CaptureQueueFull) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({"success": false, "message": self.to_string(), "code": "queue_full"})),
+            )
+                .into_response();
+        }
         let status = match &self {
             ApiError::NotFound => StatusCode::NOT_FOUND,
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
-            ApiError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::Unavailable | ApiError::CaptureQueueFull => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             ApiError::Unauthorized | ApiError::LinkAuth(_) => StatusCode::UNAUTHORIZED,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -755,6 +773,8 @@ impl IntoResponse for ApiError {
             ApiError::NotFound
             | ApiError::BadRequest(_)
             | ApiError::Conflict(_)
+            | ApiError::CaptureQueueFull
+           
             | ApiError::Unauthorized
             | ApiError::LinkAuth(_) => {}
         }
@@ -955,9 +975,9 @@ where
 /// 接收设备下载任务
 #[utoipa::path(post, path = "/api/v1/link/tasks", tag = "link",
     description = "数据面（v2）：已配对设备下发下载任务（一次性投递）。**无 management token**，鉴权靠 `X-FluxLink-Device`/`X-FluxLink-Ts`/`X-FluxLink-Nonce`/`X-FluxLink-Tag`/`X-FluxLink-Enc: v2` 头：Tag 是每对设备独立密钥对 `fluxlink-v2\\n{METHOD}\\n{path}\\n{ts}\\n{nonce}\\n{sender_fp}\\n{receiver_fp}\\n{hex(sha256(密文 body))}` 的 HMAC-SHA256（绑定收发双方指纹）。\n\n\
-请求体是对明文 JSON 任务描述做 ChaCha20-Poly1305 加密后的**二进制密文**（`Content-Type: application/octet-stream`，AAD 绑定方向、方法、路径、收发双方指纹与 nonce），非普通 JSON。**成功响应同样是封装后的二进制密文**（响应头 `X-FluxLink-Enc: v2`，AAD 绑定方向与请求 nonce，明文为 `{\"taskId\":…}`），发起方解封失败按鉴权失败处理。`Enc` 缺失或不是 `v2`（含旧的 `v1`）一律 401。",
+请求体是对明文 JSON 任务描述做 ChaCha20-Poly1305 加密后的**二进制密文**（`Content-Type: application/octet-stream`，AAD 绑定方向、方法、路径、收发双方指纹与 nonce），非普通 JSON。创建成功或建任务前的验证拒绝也会以密文返回（响应头 `X-FluxLink-Enc: v2`，AAD 绑定方向与请求 nonce）。无法认证响应时，不应重发可能已创建的任务。`Enc` 缺失或不是 `v2`（含旧的 `v1`）一律 401。",
     responses(
-        (status = 200, description = "创建成功：封装后的 `{\"taskId\":…}`（二进制）"),
+        (status = 200, description = "封装的二进制回执：`{\"taskId\":…}` 表示已创建，`{\"validationError\":…}` 表示创建前拒绝"),
         (status = 400, description = "载荷非法（含解密失败）", body = fluxdown_protocol::daemon::ResultMessage),
         (status = 401, description = "鉴权失败。JSON `{\"reason\":\"notPaired\"|\"clockSkew\"|\"unauthorized\",\"serverTime\":秒}`，未认证、仅作诊断", body = fluxdown_protocol::daemon::ResultMessage),
     )
@@ -1460,17 +1480,21 @@ pub(crate) async fn takeover_download(
             );
         }
     };
-    submit_external(&state, dl).await
+    if dl.url.trim().is_empty() {
+        return result_response(StatusCode::BAD_REQUEST, false, "url is required");
+    }
+    submit_external(&state, vec![dl]).await
 }
 
 /// 批量提交下载请求
 ///
-/// 支持 `{"urls":[...]}` 与 `{"items":[{...}]}` 两种请求格式，
-/// 多个请求合并为一次确认。鉴权方式与 `/download` 相同。
+/// 支持共享下载上下文的 `{"urls":[...]}` 与逐项下载上下文的 `{"items":[{...}]}`。
+/// 鉴权方式与 `/download` 相同。
 #[utoipa::path(post, path = "/download/batch", tag = "takeover",
     responses(
-        (status = 200, description = "已受理", body = fluxdown_protocol::daemon::ResultMessage),
+        (status = 200, description = "已受理，返回接管事务或任务 ID", body = TakeoverReply),
         (status = 400, description = "载荷非法", body = fluxdown_protocol::daemon::ResultMessage),
+        (status = 503, description = "仅 code: queue_full（确认队列已满）确认整批未受理"),
     ),
     security(("tokenHeader" = []))
 )]
@@ -1483,22 +1507,85 @@ pub(crate) async fn takeover_download_batch(
         return result_response(status_from(code), false, msg);
     }
     match parse_batch(&body) {
-        Ok(dl) => {
-            let count = dl.url.split('\n').filter(|s| !s.trim().is_empty()).count();
-            tracing::info!(url_count = count, "received external download batch");
-            submit_external(&state, dl).await
-        }
+        Ok(requests) => submit_external(&state, requests).await,
         Err(e) => result_response(StatusCode::BAD_REQUEST, false, &e),
     }
 }
 
-async fn submit_external(state: &AppState, dl: DownloadRequest) -> Response {
-    if dl.url.trim().is_empty() {
-        return result_response(StatusCode::BAD_REQUEST, false, "url is required");
+async fn submit_external(state: &AppState, requests: Vec<DownloadRequest>) -> Response {
+    match state.host.submit_external(requests).await {
+        Ok(data) => takeover_response("download accepted", data),
+        Err(e) => e.into_response(),
     }
-    tracing::info!(url = %dl.url, "received external download");
-    match state.host.submit_external(dl).await {
-        Ok(()) => result_response(StatusCode::OK, true, "download accepted"),
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CaptureStatusRequest {
+    transaction_ids: Vec<String>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct TakeoverReply {
+    success: bool,
+    message: &'static str,
+    data: Value,
+}
+
+fn takeover_response(message: &'static str, data: Value) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(TakeoverReply {
+            success: true,
+            message,
+            data,
+        }),
+    )
+        .into_response()
+}
+
+/// 查询接管事务状态
+///
+/// 与 NMH `capture_status` 一致，未知事务 ID 返回 `unknown`。
+/// 鉴权方式与 `/download` 相同。
+#[utoipa::path(post, path = "/download/status", tag = "takeover",
+    request_body = CaptureStatusRequest,
+    responses(
+        (status = 200, description = "data.statuses 按事务 ID 返回状态", body = TakeoverReply),
+        (status = 400, description = "载荷非法或事务 ID 数量不在 1–256", body = fluxdown_protocol::daemon::ResultMessage),
+        (status = 401, description = "token 无效", body = fluxdown_protocol::daemon::ResultMessage),
+        (status = 403, description = "缺少 X-FluxDown-Client 头", body = fluxdown_protocol::daemon::ResultMessage),
+    ),
+    security(("tokenHeader" = []))
+)]
+pub(crate) async fn takeover_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err((code, msg)) = check_takeover_auth(&headers, &state.config.token.get()) {
+        return result_response(status_from(code), false, msg);
+    }
+    let request: CaptureStatusRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(e) => {
+            return result_response(
+                StatusCode::BAD_REQUEST,
+                false,
+                &format!("invalid capture status payload: {e}"),
+            );
+        }
+    };
+    let count = request.transaction_ids.len();
+    if !(1..=256).contains(&count) {
+        return result_response(
+            StatusCode::BAD_REQUEST,
+            false,
+            &format!("invalid transaction count: {count}"),
+        );
+    }
+    match state.host.capture_statuses(&request.transaction_ids).await {
+        Ok(statuses) => takeover_response("ok", json!({ "statuses": statuses })),
         Err(e) => e.into_response(),
     }
 }

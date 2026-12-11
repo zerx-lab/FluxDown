@@ -48,6 +48,13 @@ describe("cancelBeforeFilenameResolution", () => {
     await expect(h.run).resolves.toBe(true);
   });
 
+  test("a completed item is not claimed or erased even if cancel resolves", async () => {
+    const h = harness({ stateAfterCancel: "complete" });
+    h.settleCancel();
+    await expect(h.run).resolves.toBe(false);
+    expect(h.events).toEqual(["cancel", "state"]);
+  });
+
   test("does not claim a failed cancellation and releases an in-progress download", async () => {
     const h = harness({ cancelFails: true, stateAfterCancel: "in_progress" });
 

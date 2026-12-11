@@ -10,6 +10,8 @@ import { t } from "@/utils/i18n";
 import { candidateFilename, defaultCandidateVariant } from "@/utils/media-candidates";
 import type { BatchDownloadItem } from "@/utils/native-messaging";
 import { isAndroidPlatform } from "@/utils/platform";
+import { isAppKnownDown } from "./breaker";
+import { trackCaptureResponse } from "./capture-tracker";
 import { getCachedSettings } from "./settings-cache";
 import { notify, sleep } from "./notify";
 import { CANCELLED_SELECTION, createManualBatches } from "./manual-batches";
@@ -86,6 +88,7 @@ export async function downloadCandidate(
     success: result.success,
     message: result.success ? undefined : result.message ?? t("notify.sendFailed"),
     channel: result.channel,
+    deliveryUncertain: result.deliveryUncertain,
   };
 }
 
@@ -110,7 +113,9 @@ export async function downloadPlayingMedia(): Promise<void> {
     return;
   }
   const result = await downloadCandidate(tab.id, row.candidate.id, row.playingVariantId ?? undefined, channel);
-  if (!result.success) notify(t("shortcut.downloadTitle"), result.message ?? t("notify.sendFailed"));
+  if (!result.success && !result.deliveryUncertain) {
+    notify(t("shortcut.downloadTitle"), result.message ?? t("notify.sendFailed"));
+  }
 }
 
 interface BatchInput {
@@ -213,18 +218,30 @@ async function sendBatch(
   );
 
   const response = await sendBatchDownloadRequest(batchItems, channel);
-  const notifyOk = await shouldNotifyChannel(response.channel);
+  trackCaptureResponse(response, items, "manual");
+  const deliveryUncertain = response.deliveryUncertain;
+  if (deliveryUncertain) {
+    notify(t("notify.deliveryUncertain"), t("notify.deliveryUncertainDetail"));
+  }
+  const notifyOk = !deliveryUncertain && await shouldNotifyChannel(response.channel);
   if (response.success) {
     await incrementStat("sent");
     maybeArmTaskPollForChannel(response.channel);
     if (notifyOk) {
       notify(t("notify.downloadSent"), t("notify.batchSentDetail", { count: String(items.length) }));
     }
-    return { success: true, channel: response.channel };
+    return { success: true, channel: response.channel, deliveryUncertain: response.deliveryUncertain };
   }
   await incrementStat("failed");
-  if (notifyOk) notify(t("notify.sendFailed"), describeSendError(response.message));
-  return { success: false, message: response.message, channel: response.channel };
+  if (notifyOk) {
+    notify(t("notify.sendFailed"), describeSendError(response.message));
+  }
+  return {
+    success: false,
+    channel: response.channel,
+    message: response.message,
+    deliveryUncertain: response.deliveryUncertain,
+  };
 }
 
 /** 资源行下载：只有一条走 sendToFluxDown（可携带完整认证与请求事务），多条走批量。 */
@@ -253,7 +270,7 @@ export async function downloadResources(
       channel,
       pageHost,
     });
-    return { success: result.success, message: result.message, channel: result.channel };
+    return { success: result.success, message: result.message, channel: result.channel, deliveryUncertain: result.deliveryUncertain };
   }
   return sendBatch(
     resources.map((r) => ({
@@ -293,6 +310,7 @@ async function sendUrlChunk(
   referrer: string | undefined,
   tabId: number | undefined,
   channel: DispatchTarget | undefined,
+  origin?: "magnet",
 ): Promise<SendResult> {
   const pageUrl = tabId !== undefined && tabId >= 0 ? getTabPageUrl(tabId) : "";
   const effectiveReferrer = referrer || pageUrl || undefined;
@@ -307,8 +325,9 @@ async function sendUrlChunk(
       fileSize: 0,
       channel,
       pageHost,
+      origin,
     });
-    return { success: result.success, message: result.message, channel: result.channel };
+    return { success: result.success, message: result.message, channel: result.channel, deliveryUncertain: result.deliveryUncertain };
   }
 
   return sendBatch(
@@ -332,7 +351,10 @@ export function downloadInterceptedMagnet(
   referrer: string,
   tabId: number | undefined,
 ): Promise<SendResult> {
-  return sendUrlChunk([url.trim()], referrer, tabId, undefined);
+  // The content script delegates a definitive refusal to the system handler.
+  // Do not contact a route already known unavailable on behalf of this click.
+  if (isAppKnownDown()) return Promise.resolve({ success: false });
+  return sendUrlChunk([url.trim()], referrer, tabId, undefined, "magnet");
 }
 
 /** 把页面 URL 交给桌面端；命中解析插件时由桌面端选择清晰度。 */
@@ -353,6 +375,7 @@ export async function handoffPage(tabId: number): Promise<SendResult> {
     success: result.success,
     message: result.message,
     channel: result.channel,
+    deliveryUncertain: result.deliveryUncertain,
     taskId: result.channel === "local" ? createdTaskId(result.data) : undefined,
   };
 }

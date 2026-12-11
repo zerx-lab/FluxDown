@@ -15,9 +15,8 @@
  * download's pending filename decision is dropped by Chrome (erase removes the
  * item; otherwise its determiner timeout ends it).
  *
- * Resolves as soon as the cancellation settles. Erasing only removes the
- * cancelled entry from the browser's download list, so it runs in the
- * background instead of delaying the hand-off to FluxDown.
+ * Resolves once cancellation settles and the state query excludes a download
+ * that already completed. Erasing runs in the background.
  */
 export async function cancelBeforeFilenameResolution(
   downloadId: number,
@@ -34,12 +33,13 @@ export async function cancelBeforeFilenameResolution(
     return false;
   }
 
-  stateOf(downloadId).then(
+  const stateAfterCancel = stateOf(downloadId).then(
     (state) => {
       if (state === "in_progress") resolveFilename();
+      return state;
     },
     // Unknown state: release the pipeline rather than risk holding it.
-    () => resolveFilename(),
+    () => { resolveFilename(); return undefined; },
   );
 
   try {
@@ -47,6 +47,7 @@ export async function cancelBeforeFilenameResolution(
   } catch {
     return false;
   }
+  if (await stateAfterCancel === "complete") return false;
 
   Promise.resolve()
     .then(() => erase({ id: downloadId }))

@@ -23,15 +23,19 @@ export function createManualBatches({ chooseTarget, sendCandidate, sendResources
       if (target === null) return CANCELLED_SELECTION;
 
       let failure: SendResult | undefined;
+      let deliveryUncertain: true | undefined;
       for (const { candidateId, variantId } of candidates) {
         const result = await sendCandidate(tabId, candidateId, variantId, target);
+        deliveryUncertain ||= result.deliveryUncertain;
         if (!result.success) failure ??= result;
       }
       if (resourceIds.length > 0) {
         const result = await sendResources(tabId, resourceIds, target);
+        deliveryUncertain ||= result.deliveryUncertain;
         if (!result.success) failure ??= result;
       }
-      return failure ?? { success: true };
+      const result = failure ?? { success: true };
+      return deliveryUncertain ? { ...result, deliveryUncertain } : result;
     },
 
     async downloadManualUrls(
@@ -47,11 +51,13 @@ export function createManualBatches({ chooseTarget, sendCandidate, sendResources
 
       if (unique.length <= BATCH_LIMIT) return sendUrlChunk(unique, referrer, tabId, target);
       let result: SendResult = { success: true };
+      let deliveryUncertain: true | undefined;
       for (let i = 0; i < unique.length; i += BATCH_LIMIT) {
         result = await sendUrlChunk(unique.slice(i, i + BATCH_LIMIT), referrer, tabId, target);
-        if (!result.success) return result;
+        deliveryUncertain ||= result.deliveryUncertain;
+        if (!result.success) break;
       }
-      return result;
+      return deliveryUncertain ? { ...result, deliveryUncertain } : result;
     },
   };
 }
