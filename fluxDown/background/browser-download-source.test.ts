@@ -188,6 +188,29 @@ describe("browser download provenance", () => {
     expect(capture.peekDownloadPolicy(FINAL, FINAL, start())).toEqual(sourcePolicy);
   });
 
+  test("a response from before worker startup can exclude but does not identify download provenance", () => {
+    const { capture, start } = fixture();
+    capture.observeResponse(event(FINAL), true, () => PAGE);
+
+    expect(capture.peekDownloadPolicy(FIRST, FINAL, start())).toEqual({ ...sourcePolicy, exact: false });
+    expect(capture.peekDownloadPolicy(FIRST, FINAL, start(1_001))).toBeUndefined();
+    expect(capture.peekDownloadPage(FIRST, FINAL, PAGE, start())).toBeUndefined();
+    expect(capture.takeDownload(FIRST, FINAL, PAGE, start())).toBeUndefined();
+  });
+
+  test("a response-only exclusion cannot override a competing known tab", () => {
+    const { capture, start } = fixture();
+    capture.observeResponse(event(FINAL, "orphan", 2), true, () => PAGE);
+    capture.beginRequest({
+      ...event(FINAL),
+      ...chrome,
+      originUrl: "https://other.test/",
+    });
+    capture.observeResponse(event(FINAL), true);
+
+    expect(capture.peekDownloadPolicy(FINAL, FINAL, start())).toBeUndefined();
+  });
+
   test("Firefox blocking uses the initiating frame and the exact redirect request id", () => {
     const { capture } = fixture();
     const frame = { type: "sub_frame", frameId: 3, originUrl: `${PAGE}#active`, documentUrl: "https://embedder.test/" };

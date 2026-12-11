@@ -29,6 +29,35 @@ export function hasUnknownCaptureOutcome(data: unknown): boolean {
     "outcomeUnknown" in data && data.outcomeUnknown === true;
 }
 
+export interface CaptureReceipt {
+  taskIds: string[];
+  accepted: number;
+  createdCount: number;
+  creationUnknown: number;
+  rejected: number;
+  unknown: number;
+  unattempted: number;
+  unsafeToReplay?: true;
+}
+
+export function captureReceipt(data: unknown): CaptureReceipt | undefined {
+  return isCaptureReceipt(data) ? data : undefined;
+}
+
+function isCaptureReceipt(data: unknown): data is CaptureReceipt {
+  if (data === null || typeof data !== "object") return false;
+  const value = data as Record<string, unknown>;
+  const { taskIds, accepted, createdCount, creationUnknown, rejected, unknown, unattempted, unsafeToReplay } = value;
+  return Array.isArray(taskIds) && taskIds.every((id) => typeof id === "string") &&
+    isCount(accepted) && isCount(createdCount) && isCount(creationUnknown) &&
+    isCount(rejected) && isCount(unknown) && isCount(unattempted) &&
+    (unsafeToReplay === undefined || unsafeToReplay === true);
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 export interface SharedChannelOptions {
   /** 建立一条新的 NMH 连接（`runtime.connectNative`），API 不可用时抛错。 */
   connect: () => NmhPortLike;

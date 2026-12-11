@@ -24,7 +24,7 @@ import { browser } from "wxt/browser";
 import { recordConnectionDiagnostic } from "./connection-diagnostics";
 import type { DownloadNameHints } from "./download-name-hints";
 import type { NmhPortLike } from "./nmh-dedicated";
-import { createSharedChannel, hasUnknownCaptureOutcome } from "./nmh-shared";
+import { captureReceipt, createSharedChannel, hasUnknownCaptureOutcome, type CaptureReceipt } from "./nmh-shared";
 
 export const NMH_NAME = "com.fluxdown.nmh";
 
@@ -94,7 +94,12 @@ export interface ApiResponse {
   success: boolean;
   /** The request may have taken effect; do not retry or fall back. */
   outcomeUnknown?: true;
-  /** Number of items in later native chunks that were never submitted. */
+  /** Known partial acceptance also prohibits replay, without implying lost replies. */
+  unsafeToReplay?: true;
+  captureReceipt?: CaptureReceipt;
+  /** Confirmed acceptance across a batch, including any earlier chunks. */
+  acceptedBatchItems?: number;
+  /** Number of requests that never reached the daemon, including later chunks. */
   skippedBatchItems?: number;
   message?: string;
   taskId?: string;
@@ -186,9 +191,12 @@ async function sendMessage(
   timeoutMs: number = REQUEST_TIMEOUT_MS,
 ): Promise<ApiResponse> {
   const reply = await shared.send(action, payload, timeoutMs);
+  const receipt = captureReceipt(reply.data);
   return {
     success: reply.success === true,
     outcomeUnknown: hasUnknownCaptureOutcome(reply.data) ? true : undefined,
+    unsafeToReplay: receipt?.unsafeToReplay,
+    captureReceipt: receipt,
     message: typeof reply.message === "string" ? reply.message : undefined,
     taskId: typeof reply.taskId === "string" ? reply.taskId : undefined,
     tasks: Array.isArray(reply.tasks) ? (reply.tasks as TaskBrief[]) : undefined,
@@ -208,7 +216,7 @@ async function sendWithRetry(
   timeoutMs: number = REQUEST_TIMEOUT_MS,
 ): Promise<ApiResponse> {
   const result = await sendMessage(action, payload, timeoutMs);
-  if (result.success || result.outcomeUnknown) return result;
+  if (result.success || result.outcomeUnknown || result.unsafeToReplay) return result;
 
   // Retry once on transient failures (gets a fresh NMH process that auto-launches App)
   const retryable =
@@ -440,21 +448,24 @@ export async function nmhSendBatchDownloadRequest(
   for (const chunk of chunks) {
     const result = await sendWithRetry("batch_download", { items: chunk });
     if (result.outcomeUnknown || !result.success) {
-      const skipped = items.length - sentItems - chunk.length;
-      if (result.outcomeUnknown) {
-        return skipped > 0 ? { ...result, skippedBatchItems: skipped } : result;
-      }
-      // Never replay already-submitted chunks through legacy or remote delivery.
-      if (sentChunks === 0 && result.message?.includes("unknown action")) {
+      if (sentChunks === 0 && !result.outcomeUnknown && !result.unsafeToReplay &&
+          result.message?.includes("unknown action")) {
         return nmhSendBatchDownloadLegacy(items);
       }
-      const response = sentChunks === 0 ? result : {
-        success: false,
-        message: `partial batch: ${sentChunks}/${chunks.length} chunks sent, then: ${result.message}`,
-        data: quiet && hasQuietCaptureReceipt(result.data) ? { quiet: true } : undefined,
+      const receipt = result.captureReceipt;
+      const skipped = items.length - sentItems - chunk.length + (receipt?.unattempted ?? 0);
+      const accepted = sentItems + (receipt?.accepted ?? 0);
+      if (sentChunks === 0 && skipped === 0 && !accepted) return result;
+      return {
+        ...result,
+        unsafeToReplay: accepted > 0 ? true : result.unsafeToReplay,
+        acceptedBatchItems: accepted || undefined,
+        skippedBatchItems: skipped || undefined,
+        message: !receipt && sentChunks > 0 && !result.outcomeUnknown
+          ? `partial batch: ${sentChunks}/${chunks.length} chunks sent, then: ${result.message}`
+          : result.message,
+        data: quiet ? result.data : undefined,
       };
-      // Desktop receipts cannot cover chunks the native host never received.
-      return skipped > 0 ? { ...response, data: undefined, skippedBatchItems: skipped } : response;
     }
     sentChunks += 1;
     sentItems += chunk.length;

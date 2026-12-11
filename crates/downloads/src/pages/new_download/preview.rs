@@ -287,6 +287,8 @@ impl NewDownloadView {
             .extend(self.captures.extract_if(.., |capture| {
                 source.capture_ids.contains(&capture.transaction_id)
             }));
+        self.capture_names
+            .retain(|id, _| !source.capture_ids.contains(id));
         if remaining.is_empty() && self.captures.is_empty() {
             window.remove_window();
             return;

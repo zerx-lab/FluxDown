@@ -611,15 +611,21 @@ impl DaemonService {
                         .db
                         .load_task_by_id(&params.task.id)
                         .await
-                        .map_err(|_| internal_error("could not read browser source".to_owned()))?
+                        .map_err(|_| {
+                            internal_error("could not read task recreation metadata".to_owned())
+                        })?
                         .ok_or_else(not_found)?;
+                    let name_explicit = task.properties.name_explicit();
                     let browser_source = task.properties.browser_source.map(|source| {
                         fluxdown_protocol::daemon::BrowserSource {
                             page_url: source.page_url,
                             first_url: source.first_url,
                         }
                     });
-                    return Ok(json!({ "browserSource": browser_source }));
+                    return Ok(json!({
+                        "browserSource": browser_source,
+                        "nameExplicit": name_explicit,
+                    }));
                 }
                 let snapshot = fluxdown_engine::task_edit::snapshot(&self.db, &params.task.id)
                     .await
@@ -4106,7 +4112,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_source_projection_does_not_load_request_credentials() {
+    async fn redownload_projection_preserves_name_intent_without_loading_credentials() {
         use fluxdown_engine::{db::NewTaskRow, task_edit::BrowserSource};
         use fluxdown_protocol::method;
 
@@ -4123,8 +4129,15 @@ mod tests {
         row.url = "https://example.test/signed.bin";
         row.status = 4;
         row.browser_source = Some(&source);
+        row.file_name = "Browser hint.bin";
         row.extra_headers_json = "invalid stored headers";
-        db.insert_new_tasks(&[row], None)
+        let mut explicit = NewTaskRow::default();
+        explicit.id = "explicit";
+        explicit.url = "https://example.test/chosen.bin";
+        explicit.file_name = "Chosen name.bin";
+        explicit.name_explicit = true;
+        explicit.extra_headers_json = "invalid stored headers";
+        db.insert_new_tasks(&[row, explicit], None)
             .await
             .expect("insert task");
         let events = crate::event_hub::DaemonEventHub::new(Default::default(), 32);
@@ -4145,19 +4158,30 @@ mod tests {
             #[cfg(feature = "plugins")]
             None,
         );
-        let source = service
-            .call_inner(
-                "browser-source-test",
-                true,
-                method::DAEMON_TASK_EDIT_INFO,
-                Some(json!({"taskId": "failed", "browserSourceOnly": true})),
-            )
-            .await
-            .expect("browser provenance must not depend on stored request settings");
-        assert_eq!(
-            source,
-            json!({"browserSource": {"pageUrl": page_url, "firstUrl": first_url}})
-        );
+        for (task_id, expected) in [
+            (
+                "failed",
+                json!({
+                    "browserSource": {"pageUrl": page_url, "firstUrl": first_url},
+                    "nameExplicit": false,
+                }),
+            ),
+            (
+                "explicit",
+                json!({"browserSource": null, "nameExplicit": true}),
+            ),
+        ] {
+            let projection = service
+                .call_inner(
+                    "browser-source-test",
+                    true,
+                    method::DAEMON_TASK_EDIT_INFO,
+                    Some(json!({"taskId": task_id, "browserSourceOnly": true})),
+                )
+                .await
+                .expect("recreation metadata must not depend on stored request settings");
+            assert_eq!(projection, expected);
+        }
         drop(service);
         tokio::fs::remove_dir_all(dir)
             .await

@@ -85,6 +85,7 @@ async function localAvailable(withRetry: boolean): Promise<boolean> {
 
 /** fallback 模式下本机结果是否应改投远程：本机不可达，或 Android Intent 承载不了该请求。 */
 function shouldTryRemote(response: ApiResponse): boolean {
+  if (response.outcomeUnknown || response.unsafeToReplay) return false;
   return (
     isNmhUnreachable(response) ||
     (!response.success && response.message !== undefined && ANDROID_UNSUPPORTED_MESSAGES.has(response.message))
@@ -105,7 +106,7 @@ const NMH_UNREACHABLE_MESSAGES = new Set<string>([
 
 function isNmhUnreachable(response: ApiResponse): boolean {
   return (
-    !response.success && !response.outcomeUnknown &&
+    !response.success && !response.outcomeUnknown && !response.unsafeToReplay &&
     typeof response.message === "string" &&
     NMH_UNREACHABLE_MESSAGES.has(response.message)
   );
@@ -302,17 +303,26 @@ async function remoteSendBatchPreservingAudio(
   // 整批只有一个请求时原样返回，保留 remote_auth_failed 等稳定 message 前缀。
   if (results.length === 1) return results[0];
 
-  // 部分成功聚合语义对齐 NMH legacy 路径的 "x/y items sent (z failed)"：
-  // 任一条目失败都不能让已经建好的任务被上层判定为「整批失败」进而重试
-  // （background.ts 收到 success:false 后 incrementStat("failed") + 失败
-  // 通知，用户手动重试会把已接受的条目重复创建）。批量 POST 是单个 HTTP
-  // 调用，拿不到内部逐条结果，只能按该次调用的成败整体计数。
   let succeeded = 0;
+  let unattempted = 0;
+  let incomplete: ApiResponse | undefined;
   for (let i = 0; i < results.length; i++) {
     const result = results[i];
-    // A whole-batch retry is unsafe even if every other unit succeeded.
-    if (result.outcomeUnknown) return result;
-    if (result.success) succeeded += units[i].size;
+    if (result.success) {
+      succeeded += units[i].size;
+    } else {
+      succeeded += result.captureReceipt?.accepted ?? 0;
+      unattempted += result.captureReceipt?.unattempted ?? 0;
+      if (result.outcomeUnknown || (!incomplete && result.captureReceipt)) incomplete = result;
+    }
+  }
+  if (incomplete) {
+    return {
+      ...incomplete,
+      unsafeToReplay: succeeded > 0 ? true : incomplete.unsafeToReplay,
+      acceptedBatchItems: succeeded || undefined,
+      skippedBatchItems: unattempted || undefined,
+    };
   }
   const total = items.length;
   const failed = total - succeeded;

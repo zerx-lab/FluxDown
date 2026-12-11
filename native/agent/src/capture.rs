@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use base64::Engine;
+use fluxdown_api::service::CaptureReceipt;
 use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, ApplicationErrorCode, CategoryRouteDto, CreateGroupRequest,
     CreateGroupResponse, CreateTaskRequest, DaemonCreateTaskParams, DownloadRequest,
@@ -182,26 +183,18 @@ fn offered_save_dir(snapshot: &AgentSnapshot, policy: &ExternalPolicy) -> String
 }
 
 struct CreatedCaptures {
-    task_ids: Vec<Value>,
-    created_count: usize,
+    receipt: CaptureReceipt,
     error: Option<CaptureError>,
 }
 
-pub(crate) struct CaptureSubmission {
-    pub(crate) result: Result<Value, CaptureError>,
-    /// Whether the host took responsibility for the receipt.
-    pub(crate) quiet: bool,
-    /// Earlier items were accepted, or the last attempt may have been accepted.
-    pub(crate) unsafe_to_replay: bool,
-}
-
-#[derive(Default)]
-pub(crate) struct SystemOpenLinkReceipt {
-    pub(crate) task_ids: Vec<Value>,
-    pub(crate) created_count: usize,
-    pub(crate) rejected: usize,
-    pub(crate) unknown: usize,
-    pub(crate) unattempted: usize,
+pub(crate) enum CaptureSubmission {
+    Prompt(Result<Value, CaptureError>),
+    Quiet {
+        receipt: CaptureReceipt,
+        error: Option<CaptureError>,
+        /// Whether the host took responsibility for reporting the confirmed results.
+        quiet: bool,
+    },
 }
 
 pub(crate) enum SystemOpenBatchPolicy {
@@ -290,7 +283,13 @@ impl CaptureService {
         requests: Vec<DownloadRequest>,
         origin: CaptureOrigin,
     ) -> Result<Value, CaptureError> {
-        self.submit_with_receipt(requests, origin).await.result
+        match self.submit_with_receipt(requests, origin).await {
+            CaptureSubmission::Prompt(result) => result,
+            CaptureSubmission::Quiet { error, receipt, .. } => match error {
+                Some(error) => Err(error),
+                None => Ok(json!(receipt)),
+            },
+        }
     }
 
     pub(crate) async fn submit_with_receipt(
@@ -310,30 +309,18 @@ impl CaptureService {
             )
         });
         if requests.is_empty() {
-            return CaptureSubmission {
-                result: Ok(json!({ "taskIds": [] })),
-                quiet: false,
-                unsafe_to_replay: false,
-            };
+            return CaptureSubmission::Prompt(Ok(json!({ "taskIds": [] })));
         }
         if !policy.silent || origin == CaptureOrigin::Prompt {
             let result = self
                 .enqueue(requests, route.as_ref())
                 .await
                 .map(|ids| json!({ "transactionIds": ids }));
-            return CaptureSubmission {
-                result,
-                quiet: false,
-                unsafe_to_replay: false,
-            };
+            return CaptureSubmission::Prompt(result);
         }
         let external = origin == CaptureOrigin::External;
         let requested = requests.len();
-        let CreatedCaptures {
-            task_ids,
-            created_count,
-            error,
-        } = self
+        let CreatedCaptures { receipt, error } = self
             .create_all(
                 requests,
                 policy.remembered_save_dir.as_deref().filter(|_| external),
@@ -342,21 +329,14 @@ impl CaptureService {
                 origin == CaptureOrigin::SystemOpen || requested == 1,
             )
             .await;
-        // A lost daemon reply may mean the task was added. Only receipt the
-        // confirmed results and the items we did not attempt after that error.
-        let unknown = usize::from(error.as_ref().is_some_and(CaptureError::outcome_unknown));
-        let quiet = self
-            .shell
-            .record_quiet_batch(requested - unknown, created_count);
-        let unsafe_to_replay = error.is_some() && (!task_ids.is_empty() || unknown != 0);
-        let result = match error {
-            Some(error) => Err(error),
-            None => Ok(json!({ "taskIds": task_ids, "createdCount": created_count })),
-        };
-        CaptureSubmission {
-            result,
+        let quiet = self.shell.record_quiet_batch(
+            requested - receipt.unknown - receipt.creation_unknown,
+            receipt.created_count,
+        );
+        CaptureSubmission::Quiet {
+            receipt,
+            error,
             quiet,
-            unsafe_to_replay,
         }
     }
 
@@ -379,30 +359,12 @@ impl CaptureService {
         &self,
         request: DownloadRequest,
         skip_selection: bool,
-    ) -> SystemOpenLinkReceipt {
-        let requests = split_batch(request);
-        let requested = requests.len();
-        let CreatedCaptures {
-            task_ids,
-            created_count,
-            error,
-        } = self
-            .create_all(requests, None, skip_selection, None, false)
+    ) -> CaptureReceipt {
+        let CreatedCaptures { receipt, error } = self
+            .create_all(split_batch(request), None, skip_selection, None, false)
             .await;
-        let mut receipt = SystemOpenLinkReceipt {
-            task_ids,
-            created_count,
-            ..Default::default()
-        };
         if let Some(error) = error {
-            // One attempted URL failed; a lost reply does not prove it was rejected.
             tracing::debug!(%error, "system-open batch link stopped early");
-            if error.outcome_unknown() {
-                receipt.unknown = 1;
-            } else {
-                receipt.rejected = 1;
-            }
-            receipt.unattempted = requested - receipt.task_ids.len() - 1;
         }
         receipt
     }
@@ -418,9 +380,11 @@ impl CaptureService {
     ) -> CreatedCaptures {
         let requested = requests.len();
         let single_request = requested == 1;
-        let mut task_ids = Vec::with_capacity(requested);
+        let mut receipt = CaptureReceipt {
+            task_ids: Vec::with_capacity(requested),
+            ..Default::default()
+        };
         let mut started = Vec::new();
-        let mut created_count = 0;
         let mut error = None;
         for request in requests {
             let plan = CategoryPlan::of(&request, route);
@@ -436,34 +400,46 @@ impl CaptureService {
             let created = match self.create(create, None, unattended).await {
                 Ok(created) => created,
                 Err(err) => {
+                    receipt.outcome_unknown = err.outcome_unknown();
+                    receipt.unknown = usize::from(receipt.outcome_unknown);
+                    receipt.rejected = usize::from(!receipt.outcome_unknown);
+                    receipt.unattempted = requested - receipt.accepted - 1;
+                    receipt.unsafe_to_replay = receipt.accepted != 0 || receipt.outcome_unknown;
                     error = Some(err);
                     break;
                 }
             };
-            let task_id = created.get("taskId").cloned().unwrap_or(Value::Null);
-            if let Some(id) = task_id.as_str()
-                && created.get("created").and_then(Value::as_bool) != Some(false)
-            {
-                created_count += 1;
-                if allow_windows {
-                    started.push(id.to_owned());
-                }
+            receipt.accepted += 1;
+            let task_id = created["taskId"].as_str();
+            if let Some(id) = task_id {
+                receipt.task_ids.push(id.to_owned());
             }
-            task_ids.push(task_id);
+            match created["created"].as_bool() {
+                Some(true) => {
+                    receipt.created_count += 1;
+                    if let Some(id) = task_id {
+                        started.push(id.to_owned());
+                    }
+                }
+                Some(false) => {}
+                None => receipt.creation_unknown += 1,
+            }
         }
-        // 批量只成功首项后失败，也不能被 UI 误认为单任务用户意图。
-        if allow_windows && !started.is_empty() && (single_request || started.len() > 1) {
-            if single_request && let [task_id] = started.as_slice() {
+        if !started.is_empty() {
+            let window_intent = allow_windows && single_request;
+            if window_intent && let [task_id] = started.as_slice() {
                 self.shell.launch_for_task_windows(task_id);
             }
-            self.events
-                .publish(AgentEvent::CaptureTasksStarted(started));
+            // Keep the existing multi-ID notice, but never let one success
+            // from a batch masquerade as a single-download window intent.
+            let event = if window_intent || started.len() > 1 {
+                AgentEvent::CaptureTasksStarted(started)
+            } else {
+                AgentEvent::CaptureBatchTasksStarted(started)
+            };
+            self.events.publish(event);
         }
-        CreatedCaptures {
-            task_ids,
-            created_count,
-            error,
-        }
+        CreatedCaptures { receipt, error }
     }
 
     /// 插件页面脚本调用开始的任务（`daemon.plugin.pageInvoke` 应答）按单任务静默捕获同一规则
@@ -2276,7 +2252,7 @@ pub(crate) mod tests {
                     fluxdown_protocol::method::DAEMON_TASK_CREATE
                 );
                 reply
-                    .send(Ok(json!({ "taskId": "single" })))
+                    .send(Ok(json!({ "taskId": "single", "created": true })))
                     .expect("created single");
                 single
                     .await
@@ -2292,6 +2268,7 @@ pub(crate) mod tests {
                 (CaptureOrigin::SystemOpen, false),
                 (CaptureOrigin::SystemOpen, true),
                 (CaptureOrigin::External, false),
+                (CaptureOrigin::External, true),
             ] {
                 let batch = {
                     let capture = Arc::clone(&capture);
@@ -2307,7 +2284,7 @@ pub(crate) mod tests {
                     fluxdown_protocol::method::DAEMON_TASK_CREATE
                 );
                 reply
-                    .send(Ok(json!({ "taskId": "first" })))
+                    .send(Ok(json!({ "taskId": "first", "created": true })))
                     .expect("first created");
                 let (request, reply) = calls.recv().await.expect("batch second create");
                 assert_eq!(
@@ -2325,33 +2302,21 @@ pub(crate) mod tests {
                         batch.await.expect("batch caller"),
                         Err(CaptureError::Daemon(_))
                     ));
-                    assert!(
-                        matches!(
-                            events.try_recv(),
-                            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-                        ),
-                        "partial batch must not become a single-task window intent"
-                    );
+                    assert!(matches!(
+                        &events.try_recv().expect("partial batch notification").event,
+                        ServiceEvent::Agent(AgentEvent::CaptureBatchTasksStarted(ids))
+                            if *ids == ["first"]
+                    ));
                 } else {
                     reply
-                        .send(Ok(json!({ "taskId": "second" })))
+                        .send(Ok(json!({ "taskId": "second", "created": true })))
                         .expect("second created");
                     batch.await.expect("batch caller").expect("batch capture");
-                    if origin == CaptureOrigin::SystemOpen {
-                        assert!(matches!(
-                            &events.try_recv().expect("batch notification").event,
-                            ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids))
-                                if *ids == ["first", "second"]
-                        ));
-                    } else {
-                        assert!(
-                            matches!(
-                                events.try_recv(),
-                                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-                            ),
-                            "external batch must not request task windows"
-                        );
-                    }
+                    assert!(matches!(
+                        &events.try_recv().expect("batch notification").event,
+                        ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids))
+                            if *ids == ["first", "second"]
+                    ));
                 }
             }
             stop.send(()).expect("stop test daemon");
@@ -2400,7 +2365,7 @@ pub(crate) mod tests {
                     let (request, reply) = calls.recv().await.expect("silent create");
                     assert_eq!(request.method, DAEMON_TASK_CREATE);
                     reply
-                        .send(Ok(json!({"taskId": "external"})))
+                        .send(Ok(json!({"taskId": "external", "created": true})))
                         .expect("created task");
                 },
             );

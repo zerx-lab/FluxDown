@@ -42,6 +42,7 @@ import { createManualServerWriter } from "./manual-server-writes";
 import { chooseManualTarget } from "./manual-target";
 import { showBrowserDownload } from "./browser-downloads";
 import { browserDownloadSource } from "./browser-download-source";
+import { setRecent } from "./download-join-cache";
 import { downloadNameHints } from "./download-name-hints";
 import { getCapabilities, listSniffShares, shareSniffRule, withdrawSniffShare } from "./host";
 import { isInterceptActive, markPreempted } from "./intercept";
@@ -109,6 +110,8 @@ type Handler<A extends MessageAction> = (
 const DOM_HITS_PER_RULE = 200;
 const COLLECT_LINKS_TIMEOUT_MS = 3_000;
 const MAX_LINKS = 5000;
+const MAX_PENDING_DOWNLOAD_CLICKS = 64;
+const downloadClickConfirmations = new Map<number, { id: string; pageUrl: string; confirmed: boolean }>();
 
 function senderTabId(sender: Sender): number | undefined {
   const id = sender.tab?.id;
@@ -399,6 +402,7 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
     const tabId = senderTabId(sender);
     const pageUrl = sender.url;
     if (tabId === undefined || sender.frameId !== 0 || !pageUrl || !isInterceptActive() ||
+        typeof req.clickId !== "string" || !req.clickId ||
         typeof req.href !== "string" || req.href.length > MAX_DOWNLOAD_HINT_URL_LENGTH ||
         hasActiveBypass(req.href) || isAppKnownDown()) {
       return { ok: false };
@@ -419,10 +423,13 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
       return approved = currentSettings.enabled && !downloadHintSiteExcluded(currentProfiles, pageUrl, href) &&
         isInterceptActive() && !hasActiveBypass(href) && !isAppKnownDown();
     };
-    // Bind the click to its request now; a cold worker can see onBeforeRequest before
-    // storage loads. Neither hint nor click-derived provenance is usable until approved.
-    downloadNameHints.rememberClick(tabId, href, pageUrl, req.linkText, req.pageTitle, sender.tab?.url, pending);
-    browserDownloadSource.rememberClick(tabId, href, pageUrl, pending);
+    const click = { id: req.clickId, pageUrl, confirmed: false };
+    setRecent(downloadClickConfirmations, MAX_PENDING_DOWNLOAD_CLICKS, tabId, click);
+    // Match at request start even if the click is still dispatching or storage is cold.
+    // Neither name hints nor click-derived provenance can be used before both approvals.
+    const usable = () => click.confirmed && (pending?.() ?? true);
+    downloadNameHints.rememberClick(tabId, href, pageUrl, req.linkText, req.pageTitle, sender.tab?.url, usable);
+    browserDownloadSource.rememberClick(tabId, href, pageUrl, usable);
     if (!pending) return { ok: true };
     try {
       await Promise.all([getCachedSettings(), getCachedProfiles()]);
@@ -433,6 +440,16 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
       approved = false;
       throw error;
     }
+  },
+
+  async downloadLinkClickFinished(req, sender) {
+    const tabId = senderTabId(sender);
+    if (tabId === undefined || sender.frameId !== 0) return { ok: false };
+    const click = downloadClickConfirmations.get(tabId);
+    if (!click || click.id !== req.clickId || click.pageUrl !== sender.url) return { ok: false };
+    downloadClickConfirmations.delete(tabId);
+    click.confirmed = req.canceled === false;
+    return { ok: true };
   },
 
   async reloadTab(req, sender) {

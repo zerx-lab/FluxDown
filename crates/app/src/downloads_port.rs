@@ -1,29 +1,45 @@
 use std::sync::Arc;
 
 use base64::Engine as _;
-use fluxdown_protocol::{daemon::BrowserSource, method};
+use fluxdown_protocol::{CreateTaskRequest, DaemonCreateTaskParams, daemon::BrowserSource, method};
 use fluxdown_ui_downloads::{DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture};
 use serde_json::{Value, json};
 
 use crate::agent_client::AgentClient;
 
-#[derive(serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct BrowserSourceProjection {
+struct RedownloadProjection {
+    name_explicit: Option<bool>,
     browser_source: Option<BrowserSource>,
 }
 
-async fn load_browser_source(
+impl RedownloadProjection {
+    fn recreate(self, request: CreateTaskRequest) -> DaemonCreateTaskParams {
+        DaemonCreateTaskParams {
+            request,
+            torrent_blob_id: None,
+            unattended: false,
+            hint_file_size: None,
+            name_hint: None,
+            // Older daemons only report browserSource; keep their prior behavior.
+            name_is_hint: self.name_explicit == Some(false),
+            browser_source: self.browser_source,
+            category_route: None,
+        }
+    }
+}
+
+async fn load_redownload_projection(
     client: &AgentClient,
     task_id: &str,
-) -> Result<Option<BrowserSource>, fluxdown_protocol::RpcErrorData> {
-    let projection: BrowserSourceProjection = client
+) -> Result<RedownloadProjection, fluxdown_protocol::RpcErrorData> {
+    client
         .call(
             method::DAEMON_TASK_EDIT_INFO,
             Some(json!({ "taskId": task_id, "browserSourceOnly": true })),
         )
-        .await?;
-    Ok(projection.browser_source)
+        .await
 }
 
 pub struct AgentDownloadsPort {
@@ -249,14 +265,14 @@ impl DownloadsPort for AgentDownloadsPort {
             } else {
                 None
             };
-            // Read provenance before restartFile can delete the original. A lookup
-            // failure cannot have submitted a download, so don't suspend imports.
-            let browser_source = if let DownloadsCommand::Redownload(_, task_id) = &command {
-                load_browser_source(&client, task_id).await?
+            // Read naming intent and provenance before restartFile can delete the original.
+            // A lookup failure cannot have submitted a download, so don't suspend imports.
+            let projection = if let DownloadsCommand::Redownload(_, task_id) = &command {
+                load_redownload_projection(&client, task_id).await?
             } else {
-                None
+                RedownloadProjection::default()
             };
-            let result = Self::execute_rpc(client.clone(), command, browser_source).await;
+            let result = Self::execute_rpc(client.clone(), command, projection).await;
             if let Some(revision) = revision {
                 client
                     .submissions
@@ -289,7 +305,7 @@ impl AgentDownloadsPort {
     fn execute_rpc(
         client: Arc<AgentClient>,
         command: DownloadsCommand,
-        browser_source: Option<BrowserSource>,
+        projection: RedownloadProjection,
     ) -> PortFuture<DownloadsResult> {
         Box::pin(async move {
             let (method, params) = match command {
@@ -556,16 +572,7 @@ impl AgentDownloadsPort {
                     }
                     (
                         method::DAEMON_TASK_CREATE,
-                        serialize(fluxdown_protocol::DaemonCreateTaskParams {
-                            request: *request,
-                            torrent_blob_id: None,
-                            unattended: false,
-                            hint_file_size: None,
-                            name_hint: None,
-                            name_is_hint: false,
-                            browser_source,
-                            category_route: None,
-                        })?,
+                        serialize(projection.recreate(*request))?,
                     )
                 }
                 DownloadsCommand::MoveToQueue { task_id, queue_id } => (
@@ -1006,6 +1013,35 @@ mod tests {
     fn torrent_without_form_options_omits_them() {
         let params = torrent_file_params("/tmp/a.torrent".to_owned(), true, None, None, None);
         assert_eq!(params, json!({ "path": "/tmp/a.torrent", "silent": true }));
+    }
+
+    #[test]
+    fn redownload_recreates_with_the_stored_name_intent_and_provenance() {
+        let page_url = "https://example.test/page";
+        for (explicit, name_is_hint) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let mut response = json!({"browserSource": {"pageUrl": page_url}});
+            if let Some(explicit) = explicit {
+                response["nameExplicit"] = json!(explicit);
+            }
+            let projection: super::RedownloadProjection =
+                serde_json::from_value(response).expect("redownload metadata");
+            let request = serde_json::from_value(json!({
+                "url": "https://example.test/file",
+                "fileName": "Saved file.zip",
+            }))
+            .expect("saved task request");
+            let params = projection.recreate(request);
+            assert_eq!(params.request.file_name, "Saved file.zip");
+            assert_eq!(params.name_is_hint, name_is_hint);
+            assert_eq!(
+                params
+                    .browser_source
+                    .expect("original provenance")
+                    .page_url
+                    .as_deref(),
+                Some(page_url)
+            );
+        }
     }
 }
 

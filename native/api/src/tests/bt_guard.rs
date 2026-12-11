@@ -495,8 +495,11 @@ impl ApiHost for BareHost {
     async fn list_queues(&self) -> Result<Vec<QueueDto>, ApiError> {
         Ok(Vec::new())
     }
-    async fn submit_external(&self, _req: DownloadRequest) -> Result<(), ApiError> {
-        Ok(())
+    async fn submit_external(
+        &self,
+        _req: DownloadRequest,
+    ) -> Result<Option<crate::service::CaptureReceipt>, ApiError> {
+        Ok(None)
     }
     async fn get_config(&self) -> Result<HashMap<String, String>, ApiError> {
         Ok(HashMap::new())

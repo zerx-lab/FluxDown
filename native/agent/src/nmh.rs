@@ -187,29 +187,30 @@ impl PipeResponse {
         message: impl Into<String>,
         submission: crate::capture::CaptureSubmission,
     ) -> Self {
-        let crate::capture::CaptureSubmission {
-            result,
-            quiet,
-            unsafe_to_replay,
-        } = submission;
-        match result {
-            Ok(mut value) => {
+        use crate::capture::CaptureSubmission;
+        match submission {
+            CaptureSubmission::Prompt(Ok(value)) => Self::ok_data(msg_id, message, value),
+            CaptureSubmission::Prompt(Err(error)) => Self::error(msg_id, error.to_string()),
+            CaptureSubmission::Quiet {
+                receipt,
+                error,
+                quiet,
+            } => {
+                let mut data = serde_json::json!(receipt);
                 if quiet {
-                    value["quiet"] = Value::Bool(true);
+                    data["quiet"] = Value::Bool(true);
                 }
-                Self::ok_data(msg_id, message, value)
-            }
-            Err(_) if unsafe_to_replay => Self::error_with_data(
-                msg_id,
-                crate::notification::english_text("captureBatchResultUnknown", None),
-                serde_json::json!({ "outcomeUnknown": true }),
-            ),
-            Err(error) => {
-                let mut response = Self::error(msg_id, error.to_string());
-                if quiet {
-                    response.data = Some(serde_json::json!({ "quiet": true }));
+                match error {
+                    None => Self::ok_data(msg_id, message, data),
+                    Some(error) => {
+                        let message = if receipt.outcome_unknown {
+                            crate::notification::english_text("captureBatchResultUnknown", None)
+                        } else {
+                            error.to_string()
+                        };
+                        Self::error_with_data(msg_id, message, data)
+                    }
                 }
-                response
             }
         }
     }
@@ -3443,7 +3444,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lost_create_reply_is_not_a_native_rejection_or_a_tray_rejection() {
+    async fn native_capture_receipt_separates_rejection_lost_reply_and_legacy_creation() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use fluxdown_protocol::{
@@ -3464,8 +3465,13 @@ mod tests {
                         RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
                             .with_reason(ErrorReason::RpcReplyLost),
                     )),
-                    1 => Ok(json!({"taskId": "known-task", "created": true})),
-                    _ => panic!("unexpected create after unknown outcome"),
+                    1 | 3 => Ok(json!({"taskId": "known-task", "created": true})),
+                    4 => Err(RpcErrorObject::application(
+                        "invalid URL",
+                        RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false),
+                    )),
+                    5 | 6 => Ok(json!({"taskId": "existing-task"})),
+                    _ => panic!("unexpected create after batch stopped"),
                 }
             }
         }));
@@ -3487,26 +3493,67 @@ mod tests {
         ));
         let (mut client, server) = tokio::io::duplex(4096);
         let handler = tokio::spawn(handle_stream(server, NmhService::new(daemon, capture)));
-        for request in [
+        let lost = exchange(
+            &mut client,
             json!({"action": "download", "msg_id": 1, "url": "https://example.com/one"}),
-            json!({"action": "batch_download", "msg_id": 2, "items": [
-                {"url": "https://example.com/known"},
-                {"url": "https://example.com/unknown"},
-                {"url": "https://example.com/not-attempted"},
-            ]}),
-        ] {
-            let reply = exchange(&mut client, request).await;
+        )
+        .await;
+        assert_eq!(lost["success"], false);
+        assert_eq!(lost["data"]["outcomeUnknown"], true);
+        assert_eq!(lost["data"]["rejected"], 0);
+        assert_eq!(lost["data"]["unattempted"], 0);
+        assert!(lost["data"].get("quiet").is_none());
+
+        for (msg_id, unknown) in [(2, true), (3, false)] {
+            let reply = exchange(
+                &mut client,
+                json!({
+                    "action": "batch_download", "msg_id": msg_id, "items": [
+                        {"url": "https://example.com/known"},
+                        {"url": "https://example.com/failing"},
+                        {"url": "https://example.com/not-attempted"},
+                    ]
+                }),
+            )
+            .await;
             assert_eq!(reply["success"], false);
-            assert_eq!(reply["data"], json!({"outcomeUnknown": true}));
+            let receipt = &reply["data"];
+            assert_eq!(receipt["taskIds"], json!(["known-task"]));
+            assert_eq!(receipt["createdCount"], 1);
+            assert_eq!(receipt["rejected"], usize::from(!unknown));
+            assert_eq!(receipt["unknown"], usize::from(unknown));
+            assert_eq!(receipt["unattempted"], 1);
+            assert_eq!(receipt["unsafeToReplay"], true);
+            assert_eq!(receipt["outcomeUnknown"].as_bool(), unknown.then_some(true));
         }
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+        let legacy = exchange(
+            &mut client,
+            json!({
+                "action": "batch_download", "msg_id": 4, "items": [
+                    {"url": "https://example.com/existing"},
+                    {"url": "https://example.com/existing"},
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(legacy["success"], true);
+        assert_eq!(
+            legacy["data"]["taskIds"],
+            json!(["existing-task", "existing-task"])
+        );
+        assert_eq!(legacy["data"]["accepted"], 2);
+        assert_eq!(legacy["data"]["createdCount"], 0);
+        assert_eq!(legacy["data"]["creationUnknown"], 2);
+        assert!(legacy["data"].get("quiet").is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 7);
         if let Some(receipts) = shell.quiet_batches() {
             let batch = tokio::time::timeout(std::time::Duration::from_secs(2), receipts.next())
                 .await
                 .expect("confirmed outcomes appear in the tray");
             assert_eq!(
                 batch.label(|key, count| crate::notification::english_text(key, Some(count))),
-                "Added: 1 · Not added: 1",
+                "Added: 2 · Not added: 3",
             );
         }
         drop(client);

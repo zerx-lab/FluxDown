@@ -63,6 +63,7 @@ if (process.env[isolated] !== "1") {
   const profilesKey = "fluxdown_site_profiles";
   let settingsReady: Promise<void> | undefined;
   let profilesReady: Promise<void> | undefined;
+  let coldTabPage: Promise<string> | undefined;
   sync.get = async (key) => {
     await settingsReady;
     return syncGet(key);
@@ -107,6 +108,7 @@ if (process.env[isolated] !== "1") {
       },
       storage: { sync, local, onChanged },
       webRequest: { onBeforeRequest, onBeforeRedirect, onHeadersReceived, onCompleted, onErrorOccurred, onSendHeaders: event() },
+      tabs: { get: async () => ({ url: await coldTabPage }) },
       cookies: { getAll: async () => [] },
       notifications: {
         create: (opts: { title: string; message: string }) => { notices.push(opts); },
@@ -165,6 +167,7 @@ if (process.env[isolated] !== "1") {
     href = `https://press.test/get?id=${seq}`;
     file = `https://cdn.test/notice-${seq}.txt`;
     settingsReady = profilesReady = undefined;
+    coldTabPage = undefined;
     sync.data = { settings: { enabled: true, resourceSniffing: false, interceptMode: "all" } };
     local.data[profilesKey] = {};
     delete local.data[REMOTE_SETTINGS_KEY];
@@ -183,12 +186,20 @@ if (process.env[isolated] !== "1") {
     setInterceptListenersActive(true);
   });
 
-  function click(url = href, frameId = 0): Promise<unknown> {
+  const clickId = (frameId: number) => `click-${seq}-${frameId}`;
+  const clickSender = (frameId: number) => ({ url: PAGE, frameId, tab: { id: seq, url: PAGE } } as Sender);
+
+  function finishClick(canceled: boolean, frameId = 0): void {
+    onMessage.emit({ action: "downloadLinkClickFinished", clickId: clickId(frameId), canceled }, clickSender(frameId), () => {});
+  }
+
+  function click(url = href, frameId = 0, confirm = true): Promise<unknown> {
     return new Promise((resolve, reject) => {
       const reply = onMessage.emit({
-        action: "downloadLinkClick", href: url, linkText: "December notice", pageTitle: "Announcements",
+        action: "downloadLinkClick", clickId: clickId(frameId), href: url, linkText: "December notice", pageTitle: "Announcements",
         pageUrl: "https://not-the-sender.test/",
-      }, { url: PAGE, frameId, tab: { id: seq, url: PAGE } } as Sender, resolve);
+      }, clickSender(frameId), resolve);
+      if (confirm) finishClick(false, frameId);
       if (process.env.FIREFOX) Promise.resolve(reply).then(resolve, reject);
     });
   }
@@ -331,6 +342,25 @@ if (process.env[isolated] !== "1") {
     expect(nativeFrames.map((frame) => frame.action)).toEqual(["batch_download", "batch_download"]);
   });
 
+  test("a definite native partial batch preserves acceptance and counts both unsent tails", async () => {
+    const receipt = {
+      taskIds: ["known"], accepted: 1, createdCount: 1, creationUnknown: 0,
+      rejected: 1, unknown: 0, unattempted: 998, unsafeToReplay: true,
+    };
+    nativeBatchReplies = [{ success: false, message: "app_not_running", data: receipt }];
+    const urls = Array.from({ length: 1_001 }, (_, id) => `https://press.test/item/${id}`);
+
+    const result = await downloadManualUrls(urls, undefined, undefined, "local");
+    expect(result.success).toBe(false);
+    expect(result.outcomeUnknown).toBeUndefined();
+    expect(result.message).toContain(t("notify.batchSentDetail", { count: "1" }));
+    expect(result.message).toContain(t("notify.batchNotSubmitted", { count: "999" }));
+    expect(result.message).toContain("app_not_running");
+    expect(nativeFrames.map((frame) => frame.action).filter((action) => action !== "warmup"))
+      .toEqual(["batch_download"]);
+    expect(notices).toEqual([expect.objectContaining({ message: result.message })]);
+  });
+
   test("a rejected first batch reports its reason separately from the unsent tail", async () => {
     sync.data.settings = { ...sync.data.settings as object, notifyLocalTask: false };
     nativeBatchReplies = [{ ...rejection, data: { quiet: true } }];
@@ -415,6 +445,29 @@ if (process.env[isolated] !== "1") {
         ...(mixed ? [`${remote.remoteUrl}/download`] : []),
         `${remote.remoteUrl}/download/batch`,
       ]);
+    } finally {
+      remoteFetch.mockRestore();
+    }
+  });
+
+  test("a definite HTTP partial batch stays definite when another unit succeeds", async () => {
+    const items = [{ url: href }, { url: file }, { url: "https://press.test/untouched.zip" }];
+    const remote = { remoteUrl: "https://remote.test", remoteToken: "test-token" };
+    const receipt = {
+      taskIds: ["known"], accepted: 1, createdCount: 1, creationUnknown: 0,
+      rejected: 1, unknown: 0, unattempted: 1, unsafeToReplay: true,
+    };
+    const remoteFetch = spyOn(globalThis, "fetch").mockImplementation(async (input) =>
+      String(input).endsWith("/download/batch")
+        ? Response.json({ ...rejection, data: receipt }, { status: 503 })
+        : Response.json({ success: true }));
+    try {
+      const result = await sendBatchDownloadRequest([...items, { url: PAGE, filename: "page.txt" }], remote);
+      expect(result).toMatchObject({
+        success: false, unsafeToReplay: true, acceptedBatchItems: 2, skippedBatchItems: 1,
+        message: rejection.message, captureReceipt: receipt, channel: "remote",
+      });
+      expect(result.outcomeUnknown).toBeUndefined();
     } finally {
       remoteFetch.mockRestore();
     }
@@ -957,5 +1010,80 @@ if (process.env[isolated] !== "1") {
     expect(sent[0].referrer).toBeUndefined();
     expect(sent[0].browserSource).toBeUndefined();
     expect(sent[0].nameHints).toBeUndefined();
+  });
+
+  test.each(paths)("a restarted worker honors Never intercept for an orphaned cross-origin response (%s)", async (path) => {
+    local.data[profilesKey] = { "press.test": { intercept: "never" }, "cdn.test": { intercept: "always" } };
+    await currentPolicy();
+    await loadServiceWorkerScopes();
+    const page = Promise.withResolvers<string>();
+    coldTabPage = page.promise;
+    // The worker missed the original request and tab restoration; it can only see the headers.
+    headers({ ...request("main_frame", file), initiator: undefined }, attachment);
+
+    const decision = decideDownload(download(`https://mirror.test/get/${seq}`, file), path);
+    page.resolve(PAGE);
+    await decision;
+    expect(cancelled).toEqual([]);
+    expect(sent).toEqual([]);
+  });
+
+  test("a response-only tab match cannot force Always intercept", async () => {
+    sync.data.settings = { enabled: true, resourceSniffing: false, interceptMode: "smart" };
+    local.data[profilesKey] = { "press.test": { intercept: "always" } };
+    await currentPolicy();
+    await loadServiceWorkerScopes();
+    syncTabPageUrl(seq, PAGE, "document");
+    const url = `https://cdn.test/page-${seq}.html`;
+    headers(request("main_frame", url), [
+      { name: "Content-Disposition", value: "attachment" },
+      { name: "Content-Type", value: "text/html" },
+    ]);
+    await decideDownload({ ...download(url), mime: "text/html", filename: "page.html" }, "warm filename");
+    expect(cancelled).toEqual([]);
+    expect(sent).toEqual([]);
+  });
+
+  test.each(["canceled", "pending", "confirmed"])(
+    "a %s click can join a request but cannot supply evidence without final approval",
+    async (state) => {
+      await currentPolicy();
+      expect(await click(href, 0, false)).toEqual({ ok: true });
+      // A canceled link may be followed by an independent button downloading the same URL.
+      if (state === "canceled") finishClick(true);
+      const details = request("other", href);
+      onBeforeRequest.emit(details);
+      if (state === "confirmed") finishClick(false);
+      headers(details, [{ name: "Content-Type", value: "text/plain" }]);
+      const item = download(href, href, PAGE);
+      await decideDownload(item, "warm filename");
+      expect(cancelled).toEqual([item.id]);
+      expect(sent).toHaveLength(1);
+      expect(sent[0].nameHints).toEqual(state === "confirmed"
+        ? { linkText: "December notice", pageTitle: "Announcements" }
+        : undefined);
+      expect(sent[0].browserSource).toEqual(state === "confirmed" ? { pageUrl: PAGE } : undefined);
+    },
+  );
+
+  test.each([false, true])("an unlisted main-frame download MIME participates in name matching (competing=%s)", async (competing) => {
+    const url = `https://cdn.test/archive-${seq}.rar`;
+    expect(await click(url)).toEqual({ ok: true });
+    const labeled = request("main_frame", url);
+    onBeforeRequest.emit(labeled);
+    const rar = [{ name: "Content-Type", value: "application/vnd.rar" }];
+    if (competing) {
+      headers(labeled, attachment);
+      const unlabeled = { ...labeled, requestId: `unlabeled-${seq}`, tabId: seq + 1_000 };
+      onBeforeRequest.emit(unlabeled);
+      headers(unlabeled, rar);
+    } else {
+      headers(labeled, rar);
+    }
+    const item = { ...download(url, url, PAGE), mime: "application/vnd.rar", filename: "archive.rar" };
+    await decideDownload(item, "warm filename");
+    expect(cancelled).toEqual([item.id]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].nameHints).toEqual(competing ? undefined : { linkText: "December notice", pageTitle: "Announcements" });
   });
 }

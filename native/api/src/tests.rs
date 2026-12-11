@@ -400,9 +400,12 @@ impl ApiHost for MockHost {
         })
     }
 
-    async fn submit_external(&self, req: DownloadRequest) -> Result<(), ApiError> {
+    async fn submit_external(
+        &self,
+        req: DownloadRequest,
+    ) -> Result<Option<crate::service::CaptureReceipt>, ApiError> {
         self.inner.lock().unwrap().submitted.push(req);
-        Ok(())
+        Ok(None)
     }
 
     async fn get_config(&self) -> Result<HashMap<String, String>, ApiError> {

@@ -742,14 +742,14 @@ impl IntoResponse for ApiError {
                 tracing::warn!(error = %self, "local API host unavailable");
                 StatusCode::SERVICE_UNAVAILABLE
             }
-            ApiError::CaptureOutcomeUnknown => {
+            ApiError::CaptureFailed { message, receipt } => {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     [(header::CACHE_CONTROL, "no-store")],
                     Json(json!({
                         "success": false,
-                        "message": self.to_string(),
-                        "data": { "outcomeUnknown": true },
+                        "message": message,
+                        "data": receipt,
                     })),
                 )
                     .into_response();
@@ -1501,7 +1501,13 @@ async fn submit_external(state: &AppState, dl: DownloadRequest) -> Response {
     }
     tracing::info!(url = %dl.url, "received external download");
     match state.host.submit_external(dl).await {
-        Ok(()) => result_response(StatusCode::OK, true, "download accepted"),
+        Ok(Some(receipt)) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "success": true, "message": "download accepted", "data": receipt })),
+        )
+            .into_response(),
+        Ok(None) => result_response(StatusCode::OK, true, "download accepted"),
         Err(e) => e.into_response(),
     }
 }

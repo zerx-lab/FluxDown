@@ -223,7 +223,10 @@ impl ApiHost for AgentApiHost {
             .inspect(|snapshot| snapshot.daemon.queues.clone()))
     }
 
-    async fn submit_external(&self, request: DownloadRequest) -> Result<(), ApiError> {
+    async fn submit_external(
+        &self,
+        request: DownloadRequest,
+    ) -> Result<Option<fluxdown_api::service::CaptureReceipt>, ApiError> {
         if request.url.lines().all(|line| line.trim().is_empty()) {
             return Err(ApiError::BadRequest("url is required".to_owned()));
         }
@@ -231,10 +234,23 @@ impl ApiHost for AgentApiHost {
             .capture
             .submit_with_receipt(vec![request], crate::capture::CaptureOrigin::External)
             .await;
-        if submission.unsafe_to_replay {
-            return Err(ApiError::CaptureOutcomeUnknown);
+        match submission {
+            crate::capture::CaptureSubmission::Prompt(result) => {
+                result.map(|_| None).map_err(capture_error)
+            }
+            crate::capture::CaptureSubmission::Quiet { receipt, error, .. } => match error {
+                None => Ok(Some(receipt)),
+                Some(error) if receipt.unsafe_to_replay || receipt.unattempted != 0 => {
+                    let message = if receipt.outcome_unknown {
+                        crate::notification::english_text("captureBatchResultUnknown", None)
+                    } else {
+                        error.to_string()
+                    };
+                    Err(ApiError::CaptureFailed { message, receipt })
+                }
+                Some(error) => Err(capture_error(error)),
+            },
         }
-        submission.result.map(|_| ()).map_err(capture_error)
     }
 
     async fn get_config(&self) -> Result<HashMap<String, String>, ApiError> {

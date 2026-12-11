@@ -1661,23 +1661,18 @@ impl GatewayService {
         }
         // A link wrapper can expand into multiple downloads. Check the whole
         // batch before creating tasks, queuing confirmations, or importing files.
-        let mut remaining = SYSTEM_OPEN_BATCH_LIMIT - items.len();
-        for item in items.iter().filter(|item| item.get("path").is_none()) {
-            if let Some(url) = capture_request_value(item)
-                .get("url")
-                .and_then(Value::as_str)
-            {
-                let additional = batch_urls(url).skip(1).take(remaining + 1).count();
-                remaining = remaining
-                    .checked_sub(additional)
-                    .ok_or_else(|| invalid_field("items"))?;
-            }
+        let mut remaining = SYSTEM_OPEN_BATCH_LIMIT;
+        for item in &items {
+            remaining = remaining
+                .checked_sub(system_open_item_count(item))
+                .ok_or_else(|| invalid_field("items"))?;
         }
         let mut task_ids = Vec::new();
         let policy = self.capture.system_open_batch_policy();
         let mut confirmations = Vec::new();
         let (mut rejected, mut unknown, mut unattempted) = (0, 0, 0);
         let (mut quiet_requested, mut quiet_accepted) = (0, 0);
+        let mut creation_unknown = 0;
         let (mut quiet_rejected, mut quiet_unattempted) = (0, 0);
         let mut items = items.into_iter();
         while let Some(mut item) = items.next() {
@@ -1693,7 +1688,7 @@ impl GatewayService {
                     Ok(None) => continue,
                     Err(error) => {
                         tracing::debug!(code = ?error.code, "system-open batch item rejected");
-                        rejected += 1;
+                        rejected += system_open_item_count(&item);
                         continue;
                     }
                 };
@@ -1705,11 +1700,14 @@ impl GatewayService {
                     .capture
                     .submit_quiet_system_open_batch_link(request, *skip_selection)
                     .await;
-                quiet_requested += receipt.task_ids.len() + receipt.rejected + receipt.unattempted;
+                quiet_requested += receipt.accepted - receipt.creation_unknown
+                    + receipt.rejected
+                    + receipt.unattempted;
                 quiet_accepted += receipt.created_count;
+                creation_unknown += receipt.creation_unknown;
                 quiet_rejected += receipt.rejected;
                 quiet_unattempted += receipt.unattempted;
-                task_ids.extend(receipt.task_ids.into_iter().filter(Value::is_string));
+                task_ids.extend(receipt.task_ids.into_iter().map(Value::String));
                 rejected += receipt.rejected;
                 unknown += receipt.unknown;
                 unattempted += receipt.unattempted;
@@ -1734,14 +1732,18 @@ impl GatewayService {
                         .and_then(Value::as_bool)
                         .unwrap_or(false) =>
                 {
-                    let mut created = false;
+                    let created = value["created"].as_bool();
                     if let Value::String(id) = value["taskId"].take() {
                         task_ids.push(Value::String(id));
-                        created = value.get("created").and_then(Value::as_bool) != Some(false);
-                    }
-                    if quiet {
-                        quiet_requested += 1;
-                        quiet_accepted += usize::from(created);
+                        if quiet {
+                            match created {
+                                Some(created) => {
+                                    quiet_requested += 1;
+                                    quiet_accepted += usize::from(created);
+                                }
+                                None => creation_unknown += 1,
+                            }
+                        }
                     }
                 }
                 Ok(_) => {}
@@ -1767,16 +1769,7 @@ impl GatewayService {
         // No later wrapper was submitted. Count its full expansion, without
         // attributing it to the tray's receipt for attempted wrappers.
         unattempted += items
-            .map(|item| {
-                if item.get("path").is_some() {
-                    1
-                } else {
-                    capture_request_value(&item)
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .map_or(1, system_open_link_count)
-                }
-            })
+            .map(|item| system_open_item_count(&item))
             .sum::<usize>();
         let transaction_ids = match policy {
             SystemOpenBatchPolicy::Confirm(route) => {
@@ -1798,6 +1791,7 @@ impl GatewayService {
             "transactionIds": transaction_ids,
             "rejected": rejected,
             "unknown": unknown,
+            "creationUnknown": creation_unknown,
             "unattempted": unattempted,
             "unreportedRejected": if recorded { rejected - quiet_rejected } else { rejected },
             "unreportedUnattempted": if recorded { unattempted - quiet_unattempted } else { unattempted },
@@ -2112,6 +2106,17 @@ impl GatewayService {
 
 fn capture_request_value(params: &serde_json::Value) -> &serde_json::Value {
     params.get("request").unwrap_or(params)
+}
+
+fn system_open_item_count(item: &serde_json::Value) -> usize {
+    if item.get("path").is_some() {
+        1
+    } else {
+        capture_request_value(item)
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map_or(1, system_open_link_count)
+    }
 }
 
 fn capture_request(
@@ -2913,7 +2918,9 @@ async fn run_socket(
                             ui_client = declares_selection_ui(&hello);
                             if ui_client { service.ui_connected().await; }
                             let (receiver, session_lanes, response_rx) = service.open_session(&session);
-                            events.attach(receiver, MAX_PENDING_FRAMES);
+                            let batch_notices = hello.capabilities.iter().any(|capability|
+                                capability == method::CAPABILITY_CLIENT_CAPTURE_BATCH_NOTICES);
+                            events.attach(receiver, MAX_PENDING_FRAMES, batch_notices);
                             lanes = Some(session_lanes);
                             responses = Some(response_rx);
                             let result = match serde_json::to_value(service.session_hello(session.allow_local_platform)) {
@@ -4295,6 +4302,22 @@ mod tests {
         assert_eq!(response.result["transactionIds"], json!([]));
         assert_eq!(response.result["unreportedRejected"], 2);
         assert_eq!(harness.service.capture.list().await.len(), original);
+
+        let response = harness
+            .call(
+                AGENT_CAPTURE_SUBMIT,
+                json!({ "silent": true, "items": [{ "request": {
+                    "url": "https://example.test/a\n\nhttps://example.test/b",
+                    "filename": false
+                }}] }),
+            )
+            .await;
+        let RpcResponse::Success(response) = response else {
+            panic!("a malformed wrapper must return a batch receipt: {response:?}");
+        };
+        assert_eq!(response.result["transactionIds"], json!([]));
+        assert_eq!(response.result["unreportedRejected"], 2);
+        assert_eq!(harness.service.capture.list().await.len(), original);
         assert!(matches!(
             events.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
@@ -4433,7 +4456,7 @@ mod tests {
                 );
                 daemon_response(
                     &mut socket,
-                    RpcResponse::success(confirmed.id, json!({"taskId": "confirmed"})),
+                    RpcResponse::success(confirmed.id, json!({"taskId": "confirmed", "created": true})),
                 )
                 .await;
 
@@ -4637,7 +4660,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_capture_batch_marks_partial_acceptance_unsafe_to_replay() {
+    async fn http_capture_batch_preserves_partial_outcomes_without_replay() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use axum::http::StatusCode;
@@ -4691,12 +4714,12 @@ mod tests {
             .build()
             .expect("HTTP test client");
         let url = format!("http://{}/download/batch", harness.address().await);
-        for unknown in [None, Some(true), Some(true)] {
+        for (accepted, rejected, unknown) in [(0, 1, 0), (1, 1, 0), (0, 0, 1)] {
             let response = client
                 .post(&url)
                 .header("X-FluxDown-Client", "extension")
                 .json(&json!({
-                    "urls": ["https://example.test/one", "https://example.test/two"],
+                    "urls": ["https://example.test/one", "https://example.test/two", "https://example.test/three"],
                 }))
                 .send()
                 .await
@@ -4704,7 +4727,25 @@ mod tests {
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             let body: Value = response.json().await.expect("batch HTTP body");
             assert_eq!(body["success"], false);
-            assert_eq!(body["data"]["outcomeUnknown"].as_bool(), unknown);
+            assert_eq!(
+                body["data"]["outcomeUnknown"].as_bool(),
+                (unknown != 0).then_some(true)
+            );
+            assert_eq!(
+                body["data"]["unsafeToReplay"].as_bool(),
+                (accepted != 0 || unknown != 0).then_some(true)
+            );
+            assert_eq!(body["data"]["createdCount"], accepted);
+            assert_eq!(body["data"]["accepted"], accepted);
+            assert_eq!(body["data"]["rejected"], rejected);
+            assert_eq!(body["data"]["unknown"], unknown);
+            assert_eq!(
+                body["data"]["unattempted"],
+                3 - accepted - rejected - unknown
+            );
+            if accepted != 0 {
+                assert_eq!(body["data"]["taskIds"], json!(["accepted"]));
+            }
         }
         harness.finish().await;
     }

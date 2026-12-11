@@ -200,8 +200,11 @@ mod tests {
         async fn list_queues(&self) -> Result<Vec<QueueDto>, ApiError> {
             Ok(vec![])
         }
-        async fn submit_external(&self, _req: DownloadRequest) -> Result<(), ApiError> {
-            Ok(())
+        async fn submit_external(
+            &self,
+            _req: DownloadRequest,
+        ) -> Result<Option<crate::service::CaptureReceipt>, ApiError> {
+            Ok(None)
         }
     }
 

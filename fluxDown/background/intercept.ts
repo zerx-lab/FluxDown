@@ -382,6 +382,8 @@ async function handleResponseCacheHit(
 
   const dispositionFilename = await resolveResponseDispositionFilename(rc);
   const profiles = await getCachedProfiles();
+  const pendingPolicy = browserDownloadSource.pendingDownloadPolicy(fallbackAUrl);
+  if (pendingPolicy) await pendingPolicy;
   if (handledDownloads.has(downloadId)) return;
   const itemInfo: DownloadItemInfo = {
     url,
@@ -484,6 +486,8 @@ async function handleDownloadMetaHit(
   const firstUrl = fallbackFirstUrl(url, fallbackDownloadUrl);
   if (isBrowserOnly([url, fallbackDownloadUrl], await loadServiceWorkerScopes())) return;
   const profiles = await getCachedProfiles();
+  const pendingPolicy = browserDownloadSource.pendingDownloadPolicy(fallbackDownloadUrl);
+  if (pendingPolicy) await pendingPolicy;
   if (handledDownloads.has(downloadId)) return;
   // A fresh finalUrl can also match another tab's response; policy needs request-correlated evidence.
   itemInfo.requestPolicy = browserDownloadSource.peekDownloadPolicy(firstUrl, fallbackDownloadUrl, originalItem.startTime);
@@ -655,9 +659,6 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         mime,
         filename,
         referrerUrl: referrer,
-        requestPolicy: includeSource
-          ? browserDownloadSource.peekDownloadPolicy(url, downloadUrl, downloadItem.startTime)
-          : undefined,
         sourcePageUrl: includeSource
           ? browserDownloadSource.peekDownloadPage(url, downloadUrl, referrer, downloadItem.startTime)
           : undefined,
@@ -752,7 +753,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     }
   };
 
-  const resolveWithLoadedSettings = async () => {
+  const resolveWithLoadedSettings = async (pendingPolicy?: Promise<unknown>) => {
     try {
       // 冷启动：tab-state 快照恢复前页面 URL 为空
       await whenRestored();
@@ -768,7 +769,10 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       }
 
       const profiles = await getCachedProfiles();
+      pendingPolicy ??= browserDownloadSource.pendingDownloadPolicy(downloadUrl);
+      if (pendingPolicy) await pendingPolicy;
       const { itemInfo, referrer } = collectItemInfo(true);
+      itemInfo.requestPolicy = browserDownloadSource.peekDownloadPolicy(url, downloadUrl, downloadItem.startTime);
       const decision = downloadInterceptionDecision(itemInfo, settings, profiles);
       if (decision !== "intercept") {
         // A site exclusion is final; other decisions may need the fallback's fuller metadata.
@@ -926,7 +930,13 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       return;
     }
 
+    const pendingPolicy = browserDownloadSource.pendingDownloadPolicy(downloadUrl);
+    if (pendingPolicy) {
+      void resolveWithLoadedSettings(pendingPolicy);
+      return true;
+    }
     const { itemInfo, referrer } = collectItemInfo(true);
+    itemInfo.requestPolicy = browserDownloadSource.peekDownloadPolicy(url, downloadUrl, downloadItem.startTime);
     const decision = downloadInterceptionDecision(itemInfo, cachedSettings, cachedProfiles);
     if (decision === "intercept") {
       const nonGet = peekRequestRecord(downloadUrl);

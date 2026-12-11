@@ -65,6 +65,13 @@ pub struct TaskProperties {
     pub browser_source: Option<BrowserSource>,
 }
 
+impl TaskProperties {
+    /// Whether the user explicitly chose the basename.
+    pub fn name_explicit(&self) -> bool {
+        self.name_explicit
+    }
+}
+
 /// A validated partial update; omitted fields retain their existing values.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

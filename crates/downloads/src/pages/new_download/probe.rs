@@ -98,10 +98,6 @@ pub(super) enum RenameEdit {
     Automatic(SharedString),
     Cleared,
     Custom,
-    Capture {
-        transaction_id: SharedString,
-        name: SharedString,
-    },
 }
 
 /// 预探测状态。`generation` 每次目标变化递增，过期的异步结果据此丢弃。
@@ -150,6 +146,11 @@ impl LinkProbe {
         self.tasks.clear();
         self.target = target;
         self.status = status;
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.cache.clear();
+        self.retarget(None, ProbeStatus::Idle);
     }
 
     /// 链接自带的 `out=`（含浏览器捕获名）优先于探测名；不为批量链接预填名称。
@@ -304,17 +305,17 @@ impl NewDownloadView {
         cx.notify();
     }
 
-    /// Only an explicit single-download edit overrides the entry name or engine naming.
     pub(super) fn rename_value(&self, cx: &App) -> String {
-        if self.entries.len() == 1
-            && match &self.rename_edit {
-                RenameEdit::Custom => true,
-                RenameEdit::Capture { transaction_id, .. } => {
-                    self.is_current_capture(transaction_id)
-                }
-                _ => false,
-            }
-        {
+        if matches!(self.rename_edit, RenameEdit::Custom) {
+            return self.manual_rename(cx);
+        }
+        self.single_capture()
+            .and_then(|capture| self.capture_names.get(&capture.transaction_id))
+            .map_or_else(String::new, ToString::to_string)
+    }
+
+    pub(super) fn manual_rename(&self, cx: &App) -> String {
+        if self.entries.len() == 1 && matches!(self.rename_edit, RenameEdit::Custom) {
             self.rename.read(cx).value().trim().to_owned()
         } else {
             String::new()
@@ -329,11 +330,22 @@ impl NewDownloadView {
     pub(super) fn rename_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.rename.read(cx).value();
         let text = value.trim();
-        if text.is_empty() {
-            // Leave the field empty while the user is typing a replacement.
-            self.rename_edit = RenameEdit::Cleared;
-        } else if !matches!(&self.rename_edit, RenameEdit::Automatic(name) if text == name.trim()) {
-            self.rename_edit = RenameEdit::Custom;
+        if text.is_empty()
+            || !matches!(&self.rename_edit, RenameEdit::Automatic(name) if text == name.trim())
+        {
+            if !self.capture_names.is_empty()
+                && let Some(capture) = self.single_capture()
+                && self.capture_names.contains_key(&capture.transaction_id)
+            {
+                let id = capture.transaction_id.clone();
+                self.capture_names.remove(&id);
+            }
+            // Leave an empty field alone while the user is typing a replacement.
+            self.rename_edit = if text.is_empty() {
+                RenameEdit::Cleared
+            } else {
+                RenameEdit::Custom
+            };
         }
         self.sync_category(window, cx);
         self.sync_duplicate_hint(window, cx);
@@ -349,21 +361,16 @@ impl NewDownloadView {
 
     /// Refresh the editable suggestion without overwriting manual input.
     pub(super) fn sync_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let RenameEdit::Capture {
-            transaction_id,
-            name,
-        } = &self.rename_edit
-            && !self.is_current_capture(transaction_id)
-        {
-            self.rename_edit = RenameEdit::Automatic(name.clone());
-        }
-        if let RenameEdit::Automatic(previous) = &mut self.rename_edit {
-            let detected = self.probe.file_name(&self.entries);
+        if let RenameEdit::Automatic(previous) = &self.rename_edit {
+            let detected = self
+                .single_capture()
+                .and_then(|capture| self.capture_names.get(&capture.transaction_id))
+                .map_or_else(|| self.probe.file_name(&self.entries), SharedString::as_str);
             if detected != previous.as_str() {
-                *previous = SharedString::from(detected);
-                self.rename.update(cx, |input, cx| {
-                    input.set_value(previous.clone(), window, cx)
-                });
+                let name = SharedString::from(detected);
+                self.rename_edit = RenameEdit::Automatic(name.clone());
+                self.rename
+                    .update(cx, |input, cx| input.set_value(name, window, cx));
             }
         }
         self.sync_category(window, cx);
@@ -662,7 +669,8 @@ mod tests {
                         );
                         view.choose_capture_name("t".into(), CHOSEN.into(), window, cx);
                         view.refresh_entries(window, cx);
-                        assert_name(view, cx, CHOSEN, CHOSEN);
+                        assert_eq!(&*view.rename.read(cx).value(), CHOSEN);
+                        assert_eq!(view.rename_value(cx), CHOSEN);
                     });
                     if manual {
                         edit_name(win, TYPED);
@@ -859,33 +867,155 @@ mod tests {
     }
 
     #[test]
-    fn preview_fallback_keeps_the_out_name_when_its_capture_disappears() {
+    fn preview_fallback_preserves_name_intent_when_its_capture_disappears() {
         const NAME: &str = "Invoice.pdf";
+        for (explicit_out, chosen_name, expected_hint) in [
+            (false, false, true),
+            (false, true, true),
+            (true, false, false),
+        ] {
+            with_download_view(|win, app| {
+                let submitted = Rc::new(RefCell::new(None));
+                win.update(|view, window, cx| {
+                    if explicit_out {
+                        view.urls.update(cx, |input, cx| {
+                            input.set_value(format!("{URL}\n  out={NAME}"), window, cx);
+                        });
+                    }
+                    view.add_captures(vec![capture(URL, NAME, 0)], window, cx);
+                    if chosen_name {
+                        view.choose_capture_name("t".into(), "Chosen title.pdf".into(), window, cx);
+                    }
+                    view.save_dir
+                        .update(cx, |input, cx| input.set_value("/downloads", window, cx));
+                    let submitted = submitted.clone();
+                    view.on_submit = Rc::new(move |submission, _, _| {
+                        let NewDownloadSubmission::Tasks {
+                            mut items,
+                            captures,
+                            ..
+                        } = submission
+                        else {
+                            panic!("expected a task");
+                        };
+                        assert!(captures.is_empty());
+                        let item = items.pop().expect("fallback task");
+                        *submitted.borrow_mut() = Some((item.file_name, item.name_is_hint));
+                    });
+                    view.submit(false, None, window, cx);
+                    view.retain_captures(&[], window, cx);
+                });
+                app.run_until_parked();
+                assert_eq!(submitted.take(), Some((NAME.to_owned(), expected_hint)));
+            });
+        }
+    }
+
+    #[test]
+    fn batch_capture_confirmation_keeps_a_chosen_name_on_its_transaction() {
+        const CHOSEN: &str = "From the page title.zip";
         with_download_view(|win, app| {
-            let submitted = Rc::new(RefCell::new(None));
-            win.update(|view, window, cx| {
-                view.add_captures(vec![capture(URL, NAME, 0)], window, cx);
+            let confirmations = win.update(|view, window, cx| {
+                view.add_captures(vec![capture(URL, "First.zip", 0)], window, cx);
+                view.choose_capture_name("t".into(), CHOSEN.into(), window, cx);
+                let mut second = capture("https://example.com/second", "Second.pdf", 0);
+                second.transaction_id = "second".to_owned();
+                view.add_captures(vec![second], window, cx);
                 view.save_dir
                     .update(cx, |input, cx| input.set_value("/downloads", window, cx));
-                let submitted = submitted.clone();
-                view.on_submit = Rc::new(move |submission, _, _| {
-                    let NewDownloadSubmission::Tasks {
-                        mut items,
-                        captures,
-                        ..
-                    } = submission
-                    else {
-                        panic!("expected a task");
-                    };
-                    assert!(captures.is_empty());
-                    *submitted.borrow_mut() = Some(items.pop().expect("fallback task").file_name);
-                });
+                let confirmations = record_capture_resolutions(view);
                 view.submit(false, None, window, cx);
-                view.retain_captures(&[], window, cx);
+                confirmations
             });
             app.run_until_parked();
-            assert_eq!(submitted.take().as_deref(), Some(NAME));
+            let confirmations = confirmations.borrow();
+            let [first, second] = confirmations.as_slice() else {
+                panic!("expected both captures to be confirmed");
+            };
+            assert_eq!(first.transaction_id, "t");
+            assert!(first.file_name_explicit);
+            assert_eq!(
+                first.request.as_ref().expect("first download").file_name,
+                CHOSEN,
+            );
+            assert_eq!(second.transaction_id, "second");
+            assert!(!second.file_name_explicit);
+            assert_eq!(
+                second.request.as_ref().expect("second download").file_name,
+                "Second.pdf",
+            );
         });
+    }
+
+    #[test]
+    fn ordinary_probe_name_hint_matches_the_submission_queue_user_agent() {
+        use fluxdown_protocol::{LATER_QUEUE_ID, MAIN_QUEUE_ID};
+
+        use super::super::NewDownloadQueue;
+
+        for (later, queue_override, queue_id, expected_hint) in [
+            (false, None, "custom", None),
+            (true, None, LATER_QUEUE_ID, None),
+            (
+                false,
+                Some(MAIN_QUEUE_ID),
+                MAIN_QUEUE_ID,
+                Some("Detected.zip"),
+            ),
+            (
+                false,
+                Some("inheriting"),
+                "inheriting",
+                Some("Detected.zip"),
+            ),
+        ] {
+            with_download_view(|win, app| {
+                let submitted = Rc::new(RefCell::new(None));
+                win.update(|view, window, cx| {
+                    view.context.queue_id = "custom".to_owned();
+                    view.context.global_user_agent = "ZIP client".to_owned();
+                    view.context.queues = [
+                        (MAIN_QUEUE_ID, "ZIP client"),
+                        (LATER_QUEUE_ID, "PDF client"),
+                        ("custom", "PDF client"),
+                        ("inheriting", ""),
+                    ]
+                    .map(|(id, ua)| NewDownloadQueue {
+                        id: id.to_owned(),
+                        name: id.to_owned(),
+                        default_user_agent: ua.to_owned(),
+                    })
+                    .into();
+                    view.entries = vec![entry(URL)];
+                    view.auth_autofill.target = Some(URL.to_owned());
+                    view.auth_autofill.has_saved_credential = Some(false);
+                    view.save_dir
+                        .update(cx, |input, cx| input.set_value("/downloads", window, cx));
+                    apply_probe(view, "Detected.zip", window, cx);
+                    let submitted = submitted.clone();
+                    view.on_submit = Rc::new(move |submission, _, _| {
+                        let NewDownloadSubmission::Tasks {
+                            common, mut items, ..
+                        } = submission
+                        else {
+                            panic!("expected a task");
+                        };
+                        let item = items.pop().expect("ordinary task");
+                        *submitted.borrow_mut() =
+                            Some((common.queue_id, item.file_name, item.name_hint));
+                    });
+                });
+                edit_name(win, "Report");
+                win.update(|view, window, cx| {
+                    view.submit(later, queue_override.map(str::to_owned), window, cx);
+                });
+                app.run_until_parked();
+                let (queue, name, hint) = submitted.take().expect("submitted download");
+                assert_eq!(queue, queue_id);
+                assert_eq!(name, "Report");
+                assert_eq!(hint.as_deref(), expected_hint);
+            });
+        }
     }
 
     #[test]

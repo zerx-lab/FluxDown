@@ -24,12 +24,31 @@ impl NewDownloadView {
                 .all(|row| row.key.read(cx).value().trim().is_empty())
     }
 
-    pub(super) fn ordinary_name_hint(&self, url: &str, file_name: &str, cx: &App) -> Option<&str> {
+    fn inherits_probe_user_agent(&self, user_agent: &str) -> bool {
+        user_agent.is_empty() || user_agent == self.context.global_user_agent
+    }
+
+    fn queue_uses_probe_user_agent(&self, queue_id: &str) -> bool {
+        self.context
+            .queues
+            .iter()
+            .find(|queue| queue.id == queue_id)
+            .is_some_and(|queue| self.inherits_probe_user_agent(&queue.default_user_agent))
+    }
+
+    pub(super) fn ordinary_name_hint(
+        &self,
+        url: &str,
+        file_name: &str,
+        queue_id: &str,
+        cx: &App,
+    ) -> Option<&str> {
         if file_name.is_empty()
             || self.is_remote()
             || self.ignore_tls_errors
             || self.capture_for(url).is_some()
             || !self.ordinary_probe_matches_request(url, cx)
+            || !self.queue_uses_probe_user_agent(queue_id)
         {
             return None;
         }
@@ -47,10 +66,9 @@ impl NewDownloadView {
             return;
         }
         // Selecting a suggestion is explicit for this transaction, not a form-wide rename.
-        self.rename_edit = RenameEdit::Capture {
-            transaction_id,
-            name: name.clone(),
-        };
+        self.capture_names
+            .insert(transaction_id.to_string(), name.clone());
+        self.rename_edit = RenameEdit::Automatic(name.clone());
         self.rename
             .update(cx, |input, cx| input.set_value(name, window, cx));
         self.sync_category(window, cx);
@@ -65,7 +83,13 @@ impl NewDownloadView {
             self.probe.observed_file_name_for(&capture.url),
             !self.is_remote()
                 && !self.ignore_tls_errors
-                && self.ordinary_probe_matches_request(&capture.url, cx),
+                && self.ordinary_probe_matches_request(&capture.url, cx)
+                // The queue can still change via the submit menu after choosing a name.
+                && self
+                    .context
+                    .queues
+                    .iter()
+                    .all(|queue| self.inherits_probe_user_agent(&queue.default_user_agent)),
         )?;
         if names.link_text.is_none() && names.page_title.is_none() {
             return None;

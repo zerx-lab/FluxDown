@@ -773,15 +773,26 @@ pub(crate) struct BuiltRequests {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct CaptureNameChoice {
+    pub(crate) transaction_id: String,
+    pub(crate) name: gpui::SharedString,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct BuiltRequestItem {
     pub(crate) request: CreateTaskItem,
     pub(crate) file_name_explicit: bool,
+    pub(crate) capture_name: Option<CaptureNameChoice>,
 }
 
 impl BuiltRequests {
     /// 条目还原成完整的单条请求（单条预解析 / 外部捕获确认需要完整请求）。
     pub(crate) fn request_for(&self, item: &BuiltRequestItem) -> CreateTaskRequest {
-        compose_request(&self.common, item.request.clone())
+        let mut request = compose_request(&self.common, item.request.clone());
+        if let Some(choice) = &item.capture_name {
+            request.file_name = choice.name.to_string();
+        }
+        request
     }
 }
 
@@ -813,7 +824,7 @@ pub(crate) fn build_requests(entries: &[UrlEntry], options: &DraftOptions) -> Bu
                     url: entry.url.clone(),
                     file_name: file_name.to_owned(),
                     name_hint: None,
-                    name_is_hint: false,
+                    name_is_hint: !file_name_explicit && !file_name.is_empty(),
                     checksum: if single && !options.checksum.is_empty() {
                         options.checksum.clone()
                     } else {
@@ -821,6 +832,7 @@ pub(crate) fn build_requests(entries: &[UrlEntry], options: &DraftOptions) -> Bu
                     },
                 },
                 file_name_explicit,
+                capture_name: None,
             }
         })
         .collect();

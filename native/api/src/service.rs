@@ -51,6 +51,25 @@ impl LinkAuthReason {
     }
 }
 
+/// Confirmed and uncertain results of a silent external capture, including
+/// the untouched tail when the daemon stopped accepting requests.
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureReceipt {
+    pub task_ids: Vec<String>,
+    pub accepted: usize,
+    pub created_count: usize,
+    /// Accepted by an older daemon that did not report whether it inserted a task.
+    pub creation_unknown: usize,
+    pub rejected: usize,
+    pub unknown: usize,
+    pub unattempted: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outcome_unknown: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unsafe_to_replay: bool,
+}
+
 /// API 操作错误。由 HTTP 层映射为响应状态码。
 ///
 /// # Examples
@@ -73,9 +92,12 @@ pub enum ApiError {
     /// 宿主正在关闭（命令通道已断）→ 503。
     #[error("app shutting down")]
     Unavailable,
-    /// The capture may have been accepted, but the daemon did not confirm it → 503.
-    #[error("download outcome unknown; check the download list before retrying")]
-    CaptureOutcomeUnknown,
+    /// A silent capture failed or stopped early; return its receipt with the error.
+    #[error("{message}")]
+    CaptureFailed {
+        message: String,
+        receipt: CaptureReceipt,
+    },
     /// 业务状态冲突（如重命名活跃任务）→ 409。消息为稳定错误码字符串，
     /// 原样透传给客户端做 i18n 映射。
     #[error("{0}")]
@@ -154,9 +176,11 @@ pub trait ApiHost: Send + Sync {
 
     /// 提交一个外部下载请求（浏览器脚本接管 / aria2 兼容层）。
     ///
-    /// 语义与浏览器扩展 NMH 一致：进入宿主的「外部下载」流程
-    /// （桌面端会弹出快速下载确认框），**不**直接创建任务。
-    async fn submit_external(&self, req: DownloadRequest) -> Result<(), ApiError>;
+    /// 按宿主外部捕获策略进入确认流程或静默创建；后者返回逐项收据。
+    async fn submit_external(
+        &self,
+        req: DownloadRequest,
+    ) -> Result<Option<CaptureReceipt>, ApiError>;
 
     /// 读取全局配置表快照（config key → value，FluxDown 原生键名）。
     ///

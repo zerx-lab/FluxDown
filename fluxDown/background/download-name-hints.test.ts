@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { afterDownloadClickDispatch } from "@/utils/download-name-hints";
 import { DownloadNameHintCapture } from "./download-name-hints";
 
 const PAGE = "https://agency.test/notices?year=2026";
@@ -17,6 +18,20 @@ function fixture() {
     advance: (ms: number) => { now += ms; },
   };
 }
+
+test.each([false, true])("reports the final click cancellation state after the target listener (%s)", async (canceled) => {
+  const click = new Event("click", { cancelable: true });
+  let phase: number = Event.CAPTURING_PHASE;
+  Object.defineProperty(click, "eventPhase", { get: () => phase });
+  const result = Promise.withResolvers<boolean>();
+  afterDownloadClickDispatch(click, result.resolve);
+  // Simulate the browser checkpoint between the capture and target listeners.
+  await Promise.resolve();
+  phase = Event.AT_TARGET;
+  if (canceled) click.preventDefault();
+  phase = Event.NONE;
+  expect(await result.promise).toBe(canceled);
+});
 
 describe("browser download naming hints", () => {
   test("matches an exact original URL through a redirect, consumes the hints once", () => {

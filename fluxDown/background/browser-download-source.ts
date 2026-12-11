@@ -35,6 +35,7 @@ interface RequestSource {
   pageUrl?: string;
   tabPage?: string;
   policyOrigin?: string;
+  pendingPolicy?: Promise<void>;
   /** An independently observed origin may contradict a match without authorizing it. */
   observedOrigin?: string;
   redirected: boolean;
@@ -81,6 +82,7 @@ export class BrowserDownloadSourceCapture {
   private readonly evictedRequests = new LiveEvictions();
   private readonly evictedDownloadUrls = new LiveEvictions();
   private readonly unknownPolicyStarts = new LiveEvictions();
+  private pendingPolicyLookups = 0;
 
   constructor(private readonly now: () => number = () => Date.now()) {}
 
@@ -178,21 +180,46 @@ export class BrowserDownloadSourceCapture {
     }
   }
 
-  observeResponse(event: RequestEvent, policyAttachment = false): void {
+  observeResponse(
+    event: RequestEvent,
+    policyAttachment = false,
+    responsePage?: () => string | undefined | Promise<string | undefined>,
+  ): void {
     const url = httpUrl(event.url)?.href;
     if (!url) return;
     const at = this.now();
     const candidate = this.requests.get(event.requestId) ?? this.policyRequests.get(event.requestId) ??
       this.policyResponses.get(event.requestId);
-    const request = candidate?.tabId === event.tabId && candidate.currentUrl === url ? candidate : undefined;
+    let request = candidate?.tabId === event.tabId && candidate.currentUrl === url ? candidate : undefined;
     if (request?.consumed) return;
+    if (policyAttachment && !request?.initialUrl && !request?.policyOrigin && !request?.pendingPolicy && responsePage) {
+      // A restarted worker can receive headers without the first hop. The response's
+      // tab can establish a possible exclusion, never a first URL or a source page.
+      const page = responsePage();
+      const origin = typeof page === "string" ? httpUrl(page)?.origin : undefined;
+      if (origin || page instanceof Promise) {
+        const fallback: RequestSource = request ?? {
+          requestId: event.requestId, tabId: event.tabId, at, currentUrl: url, redirected: false,
+        };
+        request = fallback;
+        fallback.policyOrigin = origin;
+        if (page instanceof Promise) {
+          this.pendingPolicyLookups++;
+          fallback.pendingPolicy = page.then((pageUrl) => {
+            fallback.policyOrigin = httpUrl(pageUrl)?.origin;
+            fallback.pendingPolicy = undefined;
+            this.pendingPolicyLookups--;
+          });
+        }
+      }
+    }
     if (request) {
       request.responseAt = at;
     } else {
       // Without the request start, this response could belong to any earlier matching item.
       this.unknownPolicyStarts.remember(url, at + DOWNLOAD_START_GRACE_MS + 1);
     }
-    if (policyAttachment && request?.policyOrigin && request.initialUrl) {
+    if (policyAttachment && (request?.policyOrigin || request?.pendingPolicy)) {
       this.policyRequests.delete(event.requestId);
       const evicted = setRecent(this.policyResponses, MAX_REQUESTS, event.requestId, request);
       if (evicted && !this.requests.has(evicted[0])) this.rememberLostPolicy(evicted[1], at);
@@ -218,6 +245,17 @@ export class BrowserDownloadSourceCapture {
     const url = httpUrl(event.url)?.href;
     if (!url || !request || request.tabId !== event.tabId || request.currentUrl !== url) return undefined;
     return this.take(request);
+  }
+
+  /** Only the cold, response-only path needs to wait for a browser tab lookup. */
+  pendingDownloadPolicy(finalUrl: string): Promise<unknown> | undefined {
+    if (this.pendingPolicyLookups === 0) return undefined;
+    const url = httpUrl(finalUrl)?.href;
+    let pending: Promise<void>[] | undefined;
+    for (const response of this.policyResponses.values()) {
+      if (response.currentUrl === url && response.pendingPolicy) (pending ??= []).push(response.pendingPolicy);
+    }
+    return pending?.length === 1 ? pending[0] : pending && Promise.all(pending);
   }
 
   /** A possible site exclusion need not identify the initiating request. */
@@ -285,16 +323,16 @@ export class BrowserDownloadSourceCapture {
     const now = this.now();
     let response: RequestSource | undefined;
     for (const candidate of this.policyResponses.values()) {
-      if (now - candidate.responseAt! < JOIN_TTL_MS &&
+      if (candidate.policyOrigin && now - candidate.responseAt! < JOIN_TTL_MS &&
           couldMatchDownload(candidate, firstUrl, url, startedAt)) {
         response = candidate;
         break;
       }
     }
-    const origin = response?.policyOrigin;
-    if (!origin) return undefined;
+    if (!response?.policyOrigin) return undefined;
+    const origin = response.policyOrigin;
 
-    let exact = true;
+    let exact = response.initialUrl !== undefined;
     for (const other of this.policyResponses.values()) {
       if (other === response || !couldMatchDownload(other, firstUrl, url, startedAt)) continue;
       if (other.policyOrigin !== origin) return undefined;

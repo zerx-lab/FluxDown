@@ -557,8 +557,11 @@ mod tests {
             self.record(&format!("rss_delete:{id}"));
             Ok(())
         }
-        async fn submit_external(&self, _req: DownloadRequest) -> Result<(), ApiError> {
-            Ok(())
+        async fn submit_external(
+            &self,
+            _req: DownloadRequest,
+        ) -> Result<Option<crate::service::CaptureReceipt>, ApiError> {
+            Ok(None)
         }
     }
 

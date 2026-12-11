@@ -606,6 +606,8 @@ pub const CAPABILITY_AGENT_COPY_TASK_FILES: &str = "agent.copyTaskFiles";
 /// 宿主支持 FluxCloud 离线下载（`agent.offline.*`）；旧宿主没有，客户端据此隐藏入口。
 pub const CAPABILITY_AGENT_OFFLINE: &str = "agent.offline";
 pub const CAPABILITY_CLIENT_SELECTIONS: &str = "client.selections";
+/// Client understands the notice-only event for a batch with one confirmed creation.
+pub const CAPABILITY_CLIENT_CAPTURE_BATCH_NOTICES: &str = "client.captureBatchNotices";
 
 /// 规范ALL_METHODS。
 pub const ALL_METHODS: &[&str] = &[
@@ -1035,4 +1037,7 @@ pub const AGENT_CAPABILITIES: &[&str] = &[
 ];
 
 /// 规范CLIENT_CAPABILITIES。
-pub const CLIENT_CAPABILITIES: &[&str] = &[CAPABILITY_CLIENT_SELECTIONS];
+pub const CLIENT_CAPABILITIES: &[&str] = &[
+    CAPABILITY_CLIENT_SELECTIONS,
+    CAPABILITY_CLIENT_CAPTURE_BATCH_NOTICES,
+];

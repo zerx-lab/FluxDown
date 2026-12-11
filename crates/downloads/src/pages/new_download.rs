@@ -42,13 +42,13 @@ use crate::{
         devices::{DeviceEntry, DeviceKind, DispatchTarget, other_devices, resolve_target},
         dispatch::{RemoteDirCheck, check_remote_save_dir},
         new_download::{
-            BuiltRequests, DEFAULT_HASH_ALGORITHM, DraftOptions, MAX_THREADS, OfflineDraft,
-            ProxyChoice, SubfolderError, ThreadChoice, UA_PRESET_CUSTOM, UA_PRESET_DEFAULT,
-            UrlEntry, append_entries, append_entries_tracking_prefills, build_offline_items,
-            build_requests, capture_entry, captured_referrer, check_subfolder, checksum_spec,
-            compose_request, custom_segments, detect_ua_preset, is_http_link, manual_proxy_url,
-            parse_entries, parse_manual_input, retain_literal_urls, suggested_subfolder,
-            ua_preset_value,
+            BuiltRequests, CaptureNameChoice, DEFAULT_HASH_ALGORITHM, DraftOptions, MAX_THREADS,
+            OfflineDraft, ProxyChoice, SubfolderError, ThreadChoice, UA_PRESET_CUSTOM,
+            UA_PRESET_DEFAULT, UrlEntry, append_entries, append_entries_tracking_prefills,
+            build_offline_items, build_requests, capture_entry, captured_referrer, check_subfolder,
+            checksum_spec, compose_request, custom_segments, detect_ua_preset, is_http_link,
+            manual_proxy_url, parse_entries, parse_manual_input, retain_literal_urls,
+            suggested_subfolder, ua_preset_value,
         },
         save_dir_category::{
             CategoryMode, NewDownloadCategory, category_mode_preference, category_options,
@@ -106,6 +106,7 @@ const SAVE_DIR_MENU_MAX_HEIGHT: f32 = 320.;
 pub struct NewDownloadQueue {
     pub id: String,
     pub name: String,
+    pub default_user_agent: String,
 }
 
 /// 表单打开时的环境快照：默认值与下拉候选，由宿主从 daemon 快照 / 偏好投影。
@@ -123,6 +124,8 @@ pub struct NewDownloadContext {
     pub segments: i32,
     /// 队列清单（快照顺序）。
     pub queues: Vec<NewDownloadQueue>,
+    /// User-Agent used by the daemon's link probe, which does not select a queue.
+    pub global_user_agent: String,
     /// 全局手动代理 URL；空 = 未配置（对应下拉项置灰）。
     pub manual_proxy_url: String,
     /// 预填链接（拖放）。
@@ -269,8 +272,10 @@ pub(crate) fn build_new_download_context(
             .map(|queue| NewDownloadQueue {
                 id: queue.queue_id.clone(),
                 name: queue.name.clone(),
+                default_user_agent: queue.default_user_agent.clone(),
             })
             .collect(),
+        global_user_agent: config.get("global_user_agent").cloned().unwrap_or_default(),
         manual_proxy_url: manual_proxy_url(config),
         category_route: fluxdown_protocol::CategoryRouteDto::from_categories(&categories),
         category_options: category_options.clone(),
@@ -409,6 +414,7 @@ pub struct NewDownloadView {
     custom_threads: Entity<InputState>,
     rename: Entity<InputState>,
     rename_edit: RenameEdit,
+    capture_names: HashMap<String, SharedString>,
     advanced_open: bool,
     http_user: Entity<InputState>,
     http_password: Entity<InputState>,
@@ -536,6 +542,7 @@ impl NewDownloadView {
             threads: ThreadChoice::from_segments(context.segments),
             rename,
             rename_edit: RenameEdit::Automatic(SharedString::default()),
+            capture_names: HashMap::new(),
             http_user: Self::input(strings.http_auth_user.clone(), window, cx),
             referrer: Self::input(strings.referrer_placeholder.clone(), window, cx),
             referrer_filled: None,
@@ -976,6 +983,8 @@ impl NewDownloadView {
         self.captures.retain(&is_pending);
         self.discarded_captures.retain(is_pending);
         if self.captures.len() != before {
+            self.capture_names
+                .retain(|id, _| pending.iter().any(|capture| &capture.transaction_id == id));
             self.refresh_entries(window, cx);
         }
     }
@@ -1281,6 +1290,7 @@ impl NewDownloadView {
             queue_id,
             segments,
             queues,
+            global_user_agent,
             category_route,
             category_options,
             user_agent_presets,
@@ -1324,6 +1334,8 @@ impl NewDownloadView {
         self.context.queue_id = queue_id;
         self.context.segments = segments;
         self.context.queues = queues;
+        let probe_user_agent_changed = self.context.global_user_agent != global_user_agent;
+        self.context.global_user_agent = global_user_agent;
         self.context.category_route = category_route;
         self.context.category_options = category_options;
         self.context.user_agent_presets = user_agent_presets;
@@ -1358,7 +1370,12 @@ impl NewDownloadView {
             self.category_mode = CategoryMode::Auto;
         }
         self.context.manual_proxy_url = manual_proxy_url;
-        self.sync_category(window, cx);
+        if probe_user_agent_changed {
+            self.probe.invalidate();
+            self.sync_probe(window, cx);
+        } else {
+            self.sync_category(window, cx);
+        }
         cx.notify();
     }
 
@@ -1462,7 +1479,7 @@ impl NewDownloadView {
             ignore_tls_errors: self.ignore_tls_errors,
             headers: self.header_map(cx),
             start_paused: later,
-            rename: self.rename_value(cx),
+            rename: self.manual_rename(cx),
             http_user: self.http_user.read(cx).value().trim().to_owned(),
             http_password: self.http_password.read(cx).value().to_string(),
             save_site_auth: self.save_site_auth,
@@ -1494,6 +1511,18 @@ impl NewDownloadView {
         }
         let options = self.draft_options(later, queue_override, cx);
         let mut built = build_requests(&self.entries, &options);
+        if options.rename.is_empty() && !self.capture_names.is_empty() {
+            for item in &mut built.items {
+                if let Some(capture) = self.capture_for(&item.request.url)
+                    && let Some(name) = self.capture_names.get(&capture.transaction_id)
+                {
+                    item.capture_name = Some(CaptureNameChoice {
+                        transaction_id: capture.transaction_id.clone(),
+                        name: name.clone(),
+                    });
+                }
+            }
+        }
         let subfolder = self
             .use_subfolder
             .then(|| self.subfolder_target(cx))
@@ -1502,10 +1531,16 @@ impl NewDownloadView {
                 path,
                 category_mode: self.category_mode.clone(),
             });
-        if let [item] = built.items.as_mut_slice() {
-            let request = compose_request(&built.common, item.request.clone());
+        if built.items.len() == 1 {
+            let request = built.request_for(&built.items[0]);
+            let item = &mut built.items[0];
             item.request.name_hint = self
-                .ordinary_name_hint(&item.request.url, &item.request.file_name, cx)
+                .ordinary_name_hint(
+                    &item.request.url,
+                    &item.request.file_name,
+                    &options.queue_id,
+                    cx,
+                )
                 .map(str::to_owned);
             if crate::model::preview::previewable(&request) {
                 self.start_preview(built, request, subfolder, window, cx);
@@ -1560,9 +1595,13 @@ impl NewDownloadView {
             ([entry], [item]) => {
                 let rename = self.rename_value(cx);
                 let (name, explicit) = entry.effective_name(&rename);
+                let (submitted_name, submitted_explicit) = item.capture_name.as_ref().map_or(
+                    (item.request.file_name.as_str(), item.file_name_explicit),
+                    |choice| (choice.name.as_str(), true),
+                );
                 entry.url == item.request.url
-                    && item.request.file_name == name
-                    && item.file_name_explicit == explicit
+                    && submitted_name == name
+                    && submitted_explicit == explicit
             }
             _ => false,
         };
@@ -1614,7 +1653,8 @@ impl NewDownloadView {
         let mut captures = Vec::new();
         let single = items.len() == 1;
         for item in items {
-            let file_name_explicit = item.file_name_explicit;
+            let mut file_name_explicit = item.file_name_explicit;
+            let choice = item.capture_name;
             let mut item = item.request;
             match self
                 .captures
@@ -1625,6 +1665,12 @@ impl NewDownloadView {
                 }) {
                 Some(index) => {
                     let capture = self.captures.remove(index);
+                    if let Some(choice) =
+                        choice.filter(|choice| choice.transaction_id == capture.transaction_id)
+                    {
+                        item.file_name = choice.name.to_string();
+                        file_name_explicit = true;
+                    }
                     // Only omit the default when this exact capture will supply the name.
                     // The full draft must survive preview and any fallback to an ordinary task.
                     if single && !file_name_explicit && capture.file_name.trim() == item.file_name {
@@ -1788,17 +1834,34 @@ impl NewDownloadView {
             RemoteDirCheck::UseDefault => None,
             RemoteDirCheck::Explicit(dir) => Some(dir),
         };
-        let items = self.remote_items(cx);
+        let rename = self.manual_rename(cx);
         let mut captures = Vec::new();
-        for item in &items {
-            if let Some(index) = self
-                .captures
-                .iter()
-                .position(|capture| capture.url == item.url)
-            {
-                captures.push(self.captures.remove(index).transaction_id);
-            }
-        }
+        let items = self
+            .entries
+            .iter()
+            .map(|item| {
+                let capture_id = self
+                    .captures
+                    .iter()
+                    .position(|capture| capture.url == item.url)
+                    .map(|index| self.captures.remove(index).transaction_id);
+                let chosen_name = capture_id
+                    .as_ref()
+                    .and_then(|id| self.capture_names.get(id));
+                let name = if rename.is_empty() {
+                    chosen_name.map_or(item.file_name.as_str(), SharedString::as_str)
+                } else {
+                    &rename
+                };
+                if let Some(id) = capture_id {
+                    captures.push(id);
+                }
+                RemoteItem {
+                    url: item.url.clone(),
+                    file_name: (!name.is_empty()).then(|| name.to_owned()),
+                }
+            })
+            .collect();
         // 挂接直连且在线 → 局域网直连（一次性投递），否则云端 / 独立直连按条目本身。
         let route = entry.route();
         (self.on_submit)(
@@ -1817,23 +1880,6 @@ impl NewDownloadView {
         window.remove_window();
     }
 
-    /// 只发链接与文件名的条目：单条时用户改过的文件名优先，否则条目自带的（`out=` 等）。
-    fn remote_items(&self, cx: &App) -> Vec<RemoteItem> {
-        let single = self.entries.len() == 1;
-        let rename = self.rename_value(cx);
-        self.entries
-            .iter()
-            .map(|item| RemoteItem {
-                url: item.url.clone(),
-                file_name: if single && !rename.is_empty() {
-                    Some(rename.clone())
-                } else {
-                    Some(item.file_name.clone()).filter(|name| !name.is_empty())
-                },
-            })
-            .collect()
-    }
-
     /// 交给云端离线下载。http(s) 条目带上表单的取源请求上下文，并把各自的外部捕获事务从表单
     /// 摘出配对（`capture_id`，由离线下载结束事务，窗口释放时不再被忽略）；其余条目的捕获留在
     /// 表单里，随释放一并忽略。
@@ -1842,7 +1888,18 @@ impl NewDownloadView {
             return;
         };
         let draft = self.offline_draft(cx);
-        let items = build_offline_items(&self.entries, &mut self.captures, &draft);
+        let mut items = build_offline_items(&self.entries, &mut self.captures, &draft);
+        if draft.rename.is_empty() {
+            for item in &mut items {
+                if let Some(name) = item
+                    .capture_id
+                    .as_ref()
+                    .and_then(|id| self.capture_names.get(id))
+                {
+                    item.file_name = Some(name.to_string());
+                }
+            }
+        }
         on_offline_submit(items, window, cx);
         window.remove_window();
     }
@@ -1856,7 +1913,7 @@ impl NewDownloadView {
             headers: self.header_map(cx).into_iter().collect(),
             http_user: self.http_user.read(cx).value().trim().to_owned(),
             http_password: self.http_password.read(cx).value().to_string(),
-            rename: self.rename_value(cx),
+            rename: self.manual_rename(cx),
         }
     }
 

@@ -37,7 +37,7 @@ import { compileBundled, createClassifier } from "@/rules/engine";
 import { createFloatButton, type FloatButtonController } from "@/ui/features/FloatButton";
 import { createDownloadNotice } from "@/ui/features/DownloadNotice";
 import { normalizeDashManifest, parseDashManifestText } from "@/utils/dash-manifest";
-import { MAX_DOWNLOAD_HINT_URL_LENGTH, normalizeDownloadNameHints } from "@/utils/download-name-hints";
+import { afterDownloadClickDispatch, MAX_DOWNLOAD_HINT_URL_LENGTH, normalizeDownloadNameHints } from "@/utils/download-name-hints";
 import { isHttpUrl } from "@/utils/media-sniff";
 import { isMediaFragment } from "@/utils/media-candidates";
 import { installErrorCapture } from "@/utils/error-log";
@@ -652,6 +652,7 @@ export default defineContentScript({
       swallow(sendAction({ action: "linkPress", href, download: link.hasAttribute("download") }));
     }
 
+    let downloadClickSequence = 0;
     function onDownloadLinkClick(e: MouseEvent): void {
       if (config?.captureDownloadNameHints !== true || !e.isTrusted || e.defaultPrevented ||
           e.button !== 0 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
@@ -666,7 +667,11 @@ export default defineContentScript({
       if (href.length > MAX_DOWNLOAD_HINT_URL_LENGTH ||
           (!href.startsWith("http:") && !href.startsWith("https:"))) return;
       const hints = normalizeDownloadNameHints(link.innerText, document.title);
-      swallow(sendAction({ action: "downloadLinkClick", href, ...hints }));
+      const clickId = `${tracker.sid}:${++downloadClickSequence}`;
+      swallow(sendAction({ action: "downloadLinkClick", href, clickId, ...hints }));
+      afterDownloadClickDispatch(e, (canceled) => {
+        swallow(sendAction({ action: "downloadLinkClickFinished", clickId, canceled }));
+      });
     }
 
     function onVisibility(): void {

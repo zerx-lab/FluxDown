@@ -221,13 +221,16 @@ async function sendBatch(
   );
 
   const response = await sendBatchDownloadRequest(batchItems, channel);
-  const skipped = (response.skippedBatchItems ?? 0) + (response.success ? 0 : remaining);
-  const skippedMessage = skipped
-    ? t("notify.batchNotSubmitted", { count: String(skipped) })
-    : undefined;
+  const skipped = (response.skippedBatchItems ?? response.captureReceipt?.unattempted ?? 0)
+    + (response.success ? 0 : remaining);
+  const accepted = response.acceptedBatchItems ?? response.captureReceipt?.accepted ?? 0;
+  const details = [
+    accepted ? t("notify.batchSentDetail", { count: String(accepted) }) : undefined,
+    skipped ? t("notify.batchNotSubmitted", { count: String(skipped) }) : undefined,
+  ].filter(Boolean).join(" ");
   if (response.outcomeUnknown) {
     return {
-      success: false, outcomeUnknown: true, message: notifyCaptureOutcomeUnknown(skippedMessage), channel: response.channel,
+      success: false, outcomeUnknown: true, message: notifyCaptureOutcomeUnknown(details || undefined), channel: response.channel,
     };
   }
   const notifyOk = !hasQuietCaptureReceipt(response.data) && await shouldNotifyChannel(response.channel);
@@ -240,13 +243,12 @@ async function sendBatch(
     return { success: true, channel: response.channel };
   }
   await incrementStat("failed");
-  if (skippedMessage) {
-    // The receiver's failure covers the attempted chunk, not later unattempted links.
+  if (details) {
     const reason = response.message
       ? t("notify.batchSubmitFailed", { message: response.message })
       : t("notify.sendFailed");
-    const message = `${skippedMessage} ${reason}`;
-    notify(t("notify.sendFailed"), message);
+    const message = `${details} ${reason}`;
+    if (skipped || notifyOk) notify(t("notify.sendFailed"), message);
     return { success: false, message, channel: response.channel };
   }
   if (notifyOk) notify(t("notify.sendFailed"), describeSendError(response.message));

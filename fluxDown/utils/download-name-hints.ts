@@ -24,3 +24,12 @@ export function normalizeDownloadNameHints(link: unknown, title: unknown): Downl
   if (pageTitle) return { pageTitle };
   return undefined;
 }
+
+export function afterDownloadClickDispatch(event: Event, report: (canceled: boolean) => void): void {
+  const finish = () => report(event.defaultPrevented);
+  queueMicrotask(() => {
+    // For trusted browser events, a microtask checkpoint can run between listeners.
+    if (event.eventPhase === Event.NONE) finish();
+    else setTimeout(finish, 0);
+  });
+}
