@@ -3,6 +3,15 @@ import FluxUI
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct DownloadDraftHost {
+    let id: String
+    let captureSessionGeneration: UInt64?
+
+    func matches(_ container: AppContainer) -> Bool {
+        container.host.id == id && (captureSessionGeneration == nil || captureSessionGeneration == container.sessionGeneration)
+    }
+}
+
 /// N1 · 新建下载（`02-downloads.md` §11）+ N2 高级选项（同一 `NavigationStack` 内推入）。
 ///
 /// - 系统 `Form` 承载内容（不上玻璃）；玻璃只在底部浮层操作栏（§2.1 / §2.4）。
@@ -12,24 +21,31 @@ struct NewDownloadSheet: View {
     let prefill: String
 
     var capture: ExternalCapture? = nil
+    var captureSessionGeneration: UInt64? = nil
     var remainingGroups = 0
 
     @Environment(AppContainer.self) private var container
     @Environment(\.dismiss) private var dismiss
-    @State private var draft: (hostID: String, form: NewDownloadForm)?
+    @State private var draft: (host: DownloadDraftHost, form: NewDownloadForm)?
 
     var body: some View {
         Group {
             if let draft {
-                NewDownloadContent(form: draft.form, hostID: draft.hostID, remainingGroups: remainingGroups, close: { dismiss() })
+                NewDownloadContent(form: draft.form, draftHost: draft.host, remainingGroups: remainingGroups, close: { dismiss() })
             } else {
                 Color.clear
             }
         }
         .task {
             if draft == nil {
+                let host = DownloadDraftHost(id: container.host.id, captureSessionGeneration: captureSessionGeneration)
+                guard host.matches(container) else {
+                    container.toasts.show(text: L("mobileDownloadDraftHostChanged"), tone: .warning)
+                    dismiss()
+                    return
+                }
                 container.supersedeHostRestore()
-                draft = (container.host.id, NewDownloadForm(prefill: prefill, state: container.store.state, capture: capture))
+                draft = (host, NewDownloadForm(prefill: prefill, state: container.store.state, capture: capture))
             }
         }
         // 关闭 Sheet 即取消进行中的清单预解析（在途 RPC 的晚到结果被忽略）。
@@ -39,7 +55,7 @@ struct NewDownloadSheet: View {
 
 private struct NewDownloadContent: View {
     @Bindable var form: NewDownloadForm
-    let hostID: String
+    let draftHost: DownloadDraftHost
     let remainingGroups: Int
     let close: () -> Void
 
@@ -69,7 +85,7 @@ private struct NewDownloadContent: View {
     private static let hostTargetTag = "host"
 
     private var state: HostState { container.store.state }
-    private var isDraftHostLive: Bool { container.host.id == hostID && state.connection == .live }
+    private var isDraftHostLive: Bool { draftHost.matches(container) && state.connection == .live }
 
     /// 「下载到」候选：云账号其他设备 + 局域网已配对设备（快照实时投影）。
     private var dispatchTargets: [DispatchTarget] {
@@ -157,8 +173,8 @@ private struct NewDownloadContent: View {
                 case .advanced:
                     AdvancedOptionsView(form: form)
                 #if FULL_FLAVOR
-                case let .manifest(source, base):
-                    ManifestSelectView(source: source, base: base, hostID: hostID, close: close)
+                case let .manifest(preview, base):
+                    ManifestSelectView(preview: preview, base: base, draftHost: draftHost, close: close)
                 #endif
                 }
             }
@@ -454,7 +470,7 @@ private struct NewDownloadContent: View {
     private func destinationSection(_ entries: [UrlEntry]) -> some View {
         Section {
             if let options = liveCategoryOptions { categoryPicker(options) }
-            if hostID == HostRef.localId {
+            if draftHost.id == HostRef.localId {
                 LabeledContent(L("saveDir")) {
                     Text(form.saveDir.isEmpty ? LocalPaths.documents.path : form.saveDir)
                         .font(.footnote.monospaced())
@@ -812,7 +828,7 @@ private struct NewDownloadContent: View {
             return
         }
         guard !form.submitting, form.probe == nil else { return }
-        guard container.host.id == hostID else {
+        guard draftHost.matches(container) else {
             reject()
             container.toasts.show(text: L("mobileDownloadDraftHostChanged"), tone: .warning)
             return
@@ -849,8 +865,9 @@ private struct NewDownloadContent: View {
         #if FULL_FLAVOR
         // N5：单条 http(s) 链接先探测插件多文件清单；未命中 / 失败 / 超时都静默回退为普通建任务。
         // store 构建不含插件，不探测。
-        if requests.count == 1, let request = requests.first, shouldProbeManifest(request.url) {
-            probeManifest(request, requests: requests, startPaused: startPaused, queueId: queueId, manualProxy: manualProxy)
+        if requests.count == 1, let request = requests.first, shouldProbeManifest(request.url),
+           let base = ManifestBaseOptions(request: request, categoryMode: form.categoryState.mode) {
+            probeManifest(base, requests: requests, startPaused: startPaused)
             return
         }
         #endif
@@ -864,19 +881,16 @@ private struct NewDownloadContent: View {
 
     /// 行内进度（非阻塞）：探测期间表单保持可见，提交键禁用；关闭 Sheet 取消。
     private func probeManifest(
-        _ request: CreateTaskRequest,
+        _ base: ManifestBaseOptions,
         requests: [CreateTaskRequest],
-        startPaused: Bool,
-        queueId: String,
-        manualProxy: String
+        startPaused: Bool
     ) {
-        let url = request.url
-        let base = form.manifestBase(queue: queueId, manualProxy: manualProxy)
+        let url = base.previewRequest.url
         let session = container.session
         let probe = ManifestProbe(
             session: session,
             method: HostMethod.daemonGroupResolvePreview,
-            params: base.previewRequest(url: url),
+            params: base.previewRequest,
             host: URL(string: url)?.host ?? ""
         )
         form.probe = probe
@@ -894,7 +908,7 @@ private struct NewDownloadContent: View {
             }
             if case let .manifest(preview) = outcome {
                 FluxHaptic.soft.play()
-                path.append(.manifest(.daemon(preview: preview, sourceUrl: url), base))
+                path.append(.manifest(preview, base))
             } else {
                 createTasks(requests, startPaused: startPaused, categoryMode: base.categoryMode)
             }
@@ -945,7 +959,7 @@ private struct NewDownloadContent: View {
             container.toasts.show(text: L("captureRoutingContextRequired"), tone: .warning)
             return
         }
-        guard container.host.id == hostID else {
+        guard draftHost.matches(container) else {
             reject()
             container.toasts.show(text: L("mobileDownloadDraftHostChanged"), tone: .warning)
             return
@@ -1045,7 +1059,7 @@ private struct NewDownloadContent: View {
     /// N3：以表单当前保存目录与所选队列立即提交；表单里仍有链接时 N1 保留，否则关闭。
     private func importTorrents(_ urls: [URL]) async {
         guard !urls.isEmpty, !importingTorrent, !form.submitting else { return }
-        guard container.host.id == hostID else {
+        guard draftHost.matches(container) else {
             reject()
             container.toasts.show(text: L("mobileDownloadDraftHostChanged"), tone: .warning)
             return
@@ -1130,7 +1144,7 @@ nonisolated enum NewDownloadRoute: Hashable {
     case advanced
     #if FULL_FLAVOR
     /// 插件清单选择（N5）：来源 + 组级基础选项。
-    case manifest(ManifestSource, ManifestBaseOptions)
+    case manifest(ResolvePreviewResponse, ManifestBaseOptions)
     #endif
 }
 

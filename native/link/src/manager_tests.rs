@@ -818,7 +818,7 @@ async fn dispatch_dials_the_hint_first_skips_a_squatter_and_promotes_after_a_ver
 }
 
 #[tokio::test]
-async fn a_reply_that_cannot_be_opened_is_an_auth_failure_and_never_promotes_the_hint() {
+async fn a_reply_that_cannot_be_opened_never_confirms_delivery_or_promotes_the_hint() {
     let secret = vec![7u8; 32];
     let storage = Arc::new(MemoryLinkStorage::default());
 
@@ -863,10 +863,7 @@ async fn a_reply_that_cannot_be_opened_is_an_auth_failure_and_never_promotes_the
             .dispatch(&fp, "https://example.com/f.bin", None, None)
             .await
             .unwrap_err();
-        assert!(
-            matches!(error, LinkError::Unauthorized),
-            "{label}: {error:?}"
-        );
+        assert!(matches!(error, LinkError::Io(_)), "{label}: {error:?}");
         // 攻击者靠冒用指纹得到的地址不能被写成首选候选。
         let stored = mgr.store.get(&fp).await.unwrap().unwrap();
         assert_eq!(stored.candidates, vec![direct("127.0.0.1:1")], "{label}");

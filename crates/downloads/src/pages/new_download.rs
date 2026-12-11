@@ -820,21 +820,24 @@ impl NewDownloadView {
         if current.trim().is_empty()
             && !self.target_edited
             && fresh.iter().any(|capture| {
-                capture.routing_error.as_deref() == Some("captureRoutingContextRequired")
+                capture.save_dir_explicit
+                    || capture.routing_error.as_deref() == Some("captureRoutingContextRequired")
             })
         {
             self.target = DispatchTarget::Local;
+            self.refresh_remote_placeholder(window, cx);
         }
         if current.trim().is_empty()
-            && let Some(save_dir) = fresh
+            && !self.category_dir_manually_edited
+            && let Some(capture) = fresh
                 .iter()
-                .map(|capture| capture.save_dir.trim())
-                .find(|save_dir| !save_dir.is_empty())
+                .find(|capture| !capture.save_dir.trim().is_empty())
         {
-            let save_dir = save_dir.to_owned();
-            // 捕获方带来的系统目录（初始目录 / 分类目录）视为表单写入值：之后仍可跟随文件名
-            // 变化、提交照常路由；其他目录按用户选择处理。
-            if self
+            let save_dir = capture.save_dir.trim().to_owned();
+            if capture.save_dir_explicit {
+                self.category_dir_manually_edited = true;
+                self.category_written_dir = None;
+            } else if self
                 .context
                 .category_route
                 .as_ref()
@@ -884,21 +887,29 @@ impl NewDownloadView {
         self.refresh_entries(window, cx);
     }
 
-    /// 只保留 agent 仍在等待确认的捕获（其余已在别处处理 / agent 重启丢失）；对应链接行
-    /// 保留为普通链接。
+    /// 同步表单内捕获的状态；其余已在别处处理 / agent 重启丢失，对应链接行保留为普通链接。
     pub fn retain_captures(
         &mut self,
         pending: &[PendingCaptureDto],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let before = self.captures.len();
-        self.captures.retain(|capture| {
-            pending
+        let mut changed = false;
+        self.captures.retain_mut(|capture| {
+            let Some(update) = pending
                 .iter()
-                .any(|pending| pending.transaction_id == capture.transaction_id)
+                .find(|pending| pending.transaction_id == capture.transaction_id)
+            else {
+                changed = true;
+                return false;
+            };
+            if *update != *capture {
+                capture.clone_from(update);
+                changed = true;
+            }
+            true
         });
-        if self.captures.len() != before {
+        if changed {
             self.refresh_entries(window, cx);
         }
     }
@@ -1103,13 +1114,14 @@ impl NewDownloadView {
             || self.manifest.is_some()
             || self.entries.is_empty()
             || self.ranges.limit_exceeded
+            || self.capture_target_block().is_some()
         {
             return false;
         }
         if self.offline {
             return self.offline_available() && self.offline_unsupported_count() == 0;
         }
-        if self.capture_target_block().is_some() || !self.routed_advanced_options(cx).is_empty() {
+        if !self.routed_advanced_options(cx).is_empty() {
             return false;
         }
         match self.target_entry() {
@@ -1127,17 +1139,20 @@ impl NewDownloadView {
     }
 
     fn capture_target_block(&self) -> Option<&'static str> {
-        if self.target != DispatchTarget::Local && self.has_routed_capture() {
-            if self.target_entry().is_none() {
-                return Some("captureRoutingTargetUnavailable");
-            }
-            if self.entries.iter().any(|entry| {
-                self.capture_for(&entry.url).is_some_and(|capture| {
-                    capture.routing_error.as_deref() == Some("captureRoutingContextRequired")
-                })
-            }) {
-                return Some("captureRoutingContextRequired");
-            }
+        if let Some(error) =
+            capture_delegation_block(self.offline, &self.target, &self.entries, &self.captures)
+        {
+            return Some(error);
+        }
+        // Cloud Offline is explicitly selected and does not use the inferred device target.
+        if self.offline {
+            return None;
+        }
+        if self.target != DispatchTarget::Local
+            && self.target_entry().is_none()
+            && self.has_routed_capture()
+        {
+            return Some("captureRoutingTargetUnavailable");
         }
         if let Some((inferred, _)) = &self.inferred_capture_target {
             let raw = inferred.to_pref();
@@ -1813,14 +1828,25 @@ impl NewDownloadView {
                 }
             }
         }
-        // 挂接直连且在线 → 局域网直连（一次性投递），否则云端 / 独立直连按条目本身。
-        let route = entry.route();
+        // 捕获指定精确线路；普通、未绑定捕获的表单优先采用设备的在线直连。
+        let route = items
+            .iter()
+            .find_map(|item| {
+                let (_, target) = item.capture_route.as_ref()?;
+                DispatchTarget::from_pref(target)
+            })
+            .unwrap_or_else(|| entry.route());
+        let target_offline =
+            matches!(route, DispatchTarget::Cloud(_)) && entry.online == Some(false);
         (self.on_submit)(
             NewDownloadSubmission::Remote(RemoteSubmission {
-                target: route.clone(),
+                target: route,
+                remember_target: self
+                    .inferred_capture_target
+                    .is_none()
+                    .then(|| entry.target()),
                 device_label: entry.label.clone(),
-                target_offline: matches!(route, DispatchTarget::Cloud(_))
-                    && entry.online == Some(false),
+                target_offline,
                 items,
                 save_dir,
                 captures,
@@ -2694,9 +2720,8 @@ impl NewDownloadView {
         let tokens = active_theme(cx).tokens().clone();
         let advanced = self.routed_advanced_options(cx);
         let translator = self.translator.read(cx);
-        let route_issue = (!self.offline)
-            .then(|| self.capture_target_block())
-            .flatten()
+        let route_issue = self
+            .capture_target_block()
             .or_else(|| {
                 self.entries
                     .iter()
@@ -2860,6 +2885,26 @@ impl Render for NewDownloadView {
     }
 }
 
+fn capture_delegation_block(
+    offline: bool,
+    target: &DispatchTarget,
+    entries: &[UrlEntry],
+    captures: &[PendingCaptureDto],
+) -> Option<&'static str> {
+    const REASON: &str = "captureRoutingContextRequired";
+    ((offline || *target != DispatchTarget::Local)
+        && captures.iter().any(|capture| {
+            (capture.routing_error.as_deref() == Some(REASON)
+                || (!offline
+                    && (capture.save_dir_explicit
+                        || capture.has_cookies
+                        || !capture.referrer.trim().is_empty()
+                        || !capture.header_names.is_empty())))
+                && entries.iter().any(|entry| entry.url == capture.url)
+        }))
+    .then_some(REASON)
+}
+
 /// 扩展名匹配（忽略大小写），文件选择器不支持按类型过滤时在结果上兜底。
 fn has_extension(path: &std::path::Path, extensions: &[&str]) -> bool {
     path.extension()
@@ -2879,6 +2924,36 @@ mod context_tests {
 
     use super::*;
     use crate::model::devices::DeviceKind;
+
+    #[test]
+    fn context_required_capture_is_local_only_even_in_cloud_offline_mode() {
+        let blocked: PendingCaptureDto = serde_json::from_value(json!({
+            "transactionId": "blocked",
+            "url": "https://example.com/private.zip",
+            "createdAtUnixMs": 0,
+            "routingError": "captureRoutingContextRequired"
+        }))
+        .unwrap();
+        let captures = [blocked];
+        let mut entries = vec![capture_entry("https://example.com/public.zip", "")];
+        let local = DispatchTarget::Local;
+        assert_eq!(
+            capture_delegation_block(true, &local, &entries, &captures),
+            None
+        );
+
+        entries.push(capture_entry(&captures[0].url, ""));
+        for (offline, target) in [(true, local.clone()), (false, cloud("phone"))] {
+            assert_eq!(
+                capture_delegation_block(offline, &target, &entries, &captures),
+                Some("captureRoutingContextRequired")
+            );
+        }
+        assert_eq!(
+            capture_delegation_block(false, &local, &entries, &captures),
+            None
+        );
+    }
 
     fn device(id: &str) -> DeviceEntry {
         DeviceEntry {

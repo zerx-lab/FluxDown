@@ -178,7 +178,7 @@ async function handleMenuClick(info: Browser.contextMenus.OnClickData, tab?: Bro
         notify(t("notify.selectionInvalidTitle"), t("notify.selectionInvalidDetail"));
         return;
       }
-      const result = await sendToFluxDown({ url: selectionUrl, referrer, channel });
+      const result = await sendToFluxDown({ url: selectionUrl, referrer, pageReferrer: true, channel });
       if (!result.success) {
         // magnet:/ed2k: 无法回退浏览器原生下载，只提示失败。
         if (/^https?:/i.test(selectionUrl)) await fallbackAfterSendFailure(selectionUrl, undefined, false, channel);
@@ -227,7 +227,7 @@ async function handleMenuClick(info: Browser.contextMenus.OnClickData, tab?: Bro
     return;
   }
 
-  const result = await sendToFluxDown({ url: downloadUrl, referrer, channel });
+  const result = await sendToFluxDown({ url: downloadUrl, referrer, pageReferrer: true, channel });
   // 成功提示已收敛到 sendToFluxDown 内部统一发送，此处只处理失败回退。
   if (!result.success) {
     if (/^(https?|ftp):/i.test(downloadUrl)) await fallbackAfterSendFailure(downloadUrl, undefined, false, channel);

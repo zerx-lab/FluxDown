@@ -35,7 +35,9 @@ use crate::jsonrpc::handle_jsonrpc;
 use crate::jsonrpc_ws::run_session;
 use crate::mcp::handle_mcp;
 use crate::routes;
-use crate::service::{ApiError, ApiHost, LinkAuthReason, UNKNOWN_ENDPOINT_MESSAGE};
+use crate::service::{
+    ApiError, ApiHost, ExternalDownloadReceipt, LinkAuthReason, UNKNOWN_ENDPOINT_MESSAGE,
+};
 use crate::takeover::parse_batch;
 use fluxdown_protocol::daemon::{
     CreateGroupRequest, CreateGroupResponse, CreateTaskRequest, CreatedTask, DownloadRequest,
@@ -1428,14 +1430,23 @@ pub(crate) async fn api_link_device_tasks(
 // 脚本接管端点
 // ---------------------------------------------------------------------------
 
+/// Successful takeover acknowledgment. Terminal receipt counts are not a replay signal.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+struct ExternalDownloadResponse {
+    success: bool,
+    message: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<ExternalDownloadReceipt>,
+}
+
 /// 提交下载请求
 ///
-/// 提交单个外部下载请求，进入下载确认流程。
+/// 提交单个外部下载请求，进入下载确认或静默处理流程。
 /// 支持未设置 `application/json` Content-Type 的脚本请求。
 #[utoipa::path(post, path = "/download", tag = "takeover",
     request_body = DownloadRequest,
     responses(
-        (status = 200, description = "已受理，进入快速下载确认流程", body = fluxdown_protocol::daemon::ResultMessage),
+        (status = 200, description = "已受理；可附带终态计数，不应重试整批", body = ExternalDownloadResponse),
         (status = 400, description = "载荷非法或缺少 url", body = fluxdown_protocol::daemon::ResultMessage),
         (status = 401, description = "token 无效", body = fluxdown_protocol::daemon::ResultMessage),
         (status = 403, description = "缺少 X-FluxDown-Client 头", body = fluxdown_protocol::daemon::ResultMessage),
@@ -1469,7 +1480,7 @@ pub(crate) async fn takeover_download(
 /// 多个请求合并为一次确认。鉴权方式与 `/download` 相同。
 #[utoipa::path(post, path = "/download/batch", tag = "takeover",
     responses(
-        (status = 200, description = "已受理", body = fluxdown_protocol::daemon::ResultMessage),
+        (status = 200, description = "已受理；可附带终态计数，不应重试整批", body = ExternalDownloadResponse),
         (status = 400, description = "载荷非法", body = fluxdown_protocol::daemon::ResultMessage),
     ),
     security(("tokenHeader" = []))
@@ -1498,7 +1509,15 @@ async fn submit_external(state: &AppState, dl: DownloadRequest) -> Response {
     }
     tracing::info!(url = %dl.url, "received external download");
     match state.host.submit_external(dl).await {
-        Ok(()) => result_response(StatusCode::OK, true, "download accepted"),
+        Ok(data) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(ExternalDownloadResponse {
+                success: true,
+                message: "download accepted",
+                data,
+            }),
+        )
+            .into_response(),
         Err(e) => e.into_response(),
     }
 }

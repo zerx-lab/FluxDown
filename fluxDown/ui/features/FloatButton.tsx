@@ -421,7 +421,8 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
       if (res?.cancelled) {
         setState("idle");
         showToast(t("remote.manualCancelled"));
-      } else if (res?.success) flash("done");
+      } else if (res?.warning) flash("error", res.warning);
+      else if (res?.success) flash("done");
       else flash("error", res?.message);
     } catch (e) {
       flash("error", e instanceof Error ? e.message : undefined);
@@ -442,7 +443,7 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
       return;
     }
     if (rows.length === 0 && directSrc) {
-      void send(() => sendAction({ action: "downloadUrls", urls: [directSrc], referrer: location.href }));
+      void send(() => sendAction({ action: "downloadUrls", urls: [directSrc], pageUrl: location.href }));
       return;
     }
     setMenuOpen((open) => !open);

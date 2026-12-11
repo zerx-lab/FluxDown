@@ -738,8 +738,7 @@ fn restart_agent(lifecycle: &Arc<Lifecycle>) {
 /// [`OpenAssociation`]: fluxdown_protocol::capture_link::OpenAssociation
 async fn submit_opened_urls(gateway: &crate::gateway::GatewayService, urls: Vec<String>) {
     use fluxdown_protocol::capture_link::{
-        OpenAssociation, deep_link_file_name, is_capture_url, normalize_capture_url,
-        torrent_file_path,
+        OpenAssociation, is_capture_url, system_link_capture_params, torrent_file_path,
     };
     for url in urls {
         let result = if let Some(path) = torrent_file_path(&url) {
@@ -757,14 +756,7 @@ async fn submit_opened_urls(gateway: &crate::gateway::GatewayService, urls: Vec<
             gateway
                 .dispatch_local(
                     method::AGENT_CAPTURE_SUBMIT,
-                    serde_json::json!({
-                        "request": {
-                            "url": normalize_capture_url(&url),
-                            "filename": deep_link_file_name(&url).unwrap_or_default(),
-                        },
-                        "silent": true,
-                        "association": OpenAssociation::of_url(&url),
-                    }),
+                    system_link_capture_params(&url),
                 )
                 .await
         } else {

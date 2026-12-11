@@ -60,6 +60,8 @@ internal object Dispatcher {
                 dispatch(item, target, saveDir, session)
                 successes++
             } catch (e: HostException) {
+                // The agent returns Conflict for definite pre-send link failures. A generic
+                // Unavailable is not safe to retry: it can also mean a receipt was lost.
                 if (preserveUncertainty && (e.code == HostErrorCode.Unavailable || e.code == HostErrorCode.Timeout || e.code == HostErrorCode.Cancelled || e.code == HostErrorCode.Internal)) {
                     uncertain++
                 } else {

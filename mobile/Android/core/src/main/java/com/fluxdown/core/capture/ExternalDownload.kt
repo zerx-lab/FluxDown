@@ -45,8 +45,7 @@ data class ExternalDownload(
 
 /**
  * Intent 载荷 → [ExternalDownload]。只接收原始字符串（Android `Intent` 的读取在 `:app`）；
- * 超长输入按同一组上限截断，
- * 避免卡死界面。
+ * 本机沿用有界解析；任何丢失或有歧义的请求上下文都不能下发到其他设备。
  */
 object ExternalIntake {
     const val MAX_URL_LEN = 8192
@@ -63,6 +62,7 @@ object ExternalIntake {
     private const val PROTOCOL_PREFIX = "fluxdown://"
 
     private val ROUTING_FIELDS = setOf("url", "filename", "saveDir", "dir", "cookies", "referrer", "headers", "autoStart")
+    private val ROUTING_HINT_FIELDS = setOf("pageReferrer", "fallbackUserAgent")
     /** 首个可下载链接：magnet / ed2k / http(s) / ftp（空白含 Unicode 空格）。 */
     private val urlPattern = Regex(
         """(magnet:\?[^\s\p{Z}\uFEFF]+|ed2k://[^\s\p{Z}\uFEFF]+|(?:https?|ftp)://[^\s\p{Z}\uFEFF]+)""",
@@ -70,13 +70,14 @@ object ExternalIntake {
     )
 
     /** 分享文本（`EXTRA_TEXT` / ClipData）：提取其中首个链接（允许夹带描述文字）；无链接返回 null。 */
-    fun fromSharedText(text: String?): ExternalDownload? = normalize(text, "", "", "", emptyMap())
+    fun fromSharedText(text: String?): ExternalDownload? =
+        normalize(text, "", "", "", emptyMap(), requireExactUrl = false)
 
     /**
      * VIEW 的 data：`fluxdown://download?url=…&filename=…&cookies=…&referrer=…&headers=<JSON>` 走协议解析；
      * 其余（http(s) 直链 / magnet / ed2k）原样作为链接，X 浏览器等经 extra 附带的 [userAgent] / [cookie] /
-     * [referer] 随之带上；浏览器扩展的 Android Intent 另带 [fileName] 与完整请求头 [headersJson]
-     * （[userAgent] 只在请求头里没有 User-Agent 时补上）。
+     * [referer] 随之带上；浏览器扩展的 Android Intent 另带 [fileName]、[saveDir] 与完整请求头
+     * [headersJson]（[userAgent] 只在请求头里没有 User-Agent 时补上）。
      */
     fun fromView(
         data: String?,
@@ -86,23 +87,39 @@ object ExternalIntake {
         fileName: String? = null,
         headersJson: String? = null,
         routingHintsJson: String? = null,
+        saveDir: String? = null,
     ): ExternalDownload? {
         val raw = data?.trim().orEmpty()
         if (raw.isEmpty()) return null
-        if (raw.startsWith(PROTOCOL_PREFIX, ignoreCase = true)) return fromProtocol(raw)
-        val headerFields = headersJson?.takeIf { it.length <= MAX_HEADERS_JSON_LEN }?.let(Json::parseOrNull).objOrNull
-        val headers = decodeHeaderFields(headerFields)
-        val ua = userAgent?.trim().orEmpty()
-        if (ua.isNotEmpty() && headers.keys.none { it.equals("User-Agent", ignoreCase = true) } && headers.size < MAX_HEADERS) {
-            headers["User-Agent"] = ua.take(MAX_HEADER_VALUE_LEN)
+        if (raw.startsWith(PROTOCOL_PREFIX, ignoreCase = true)) {
+            val hasViewExtras = userAgent != null || cookie != null || referer != null || fileName != null ||
+                headersJson != null || routingHintsJson != null || saveDir != null
+            return fromProtocol(raw, hasViewExtras)
         }
-        val hints = routingHintsJson?.takeIf { it.length <= 128 }?.let(Json::parseOrNull).objOrNull
-        return normalize(raw, fileName.orEmpty(), cookie.orEmpty(), referer.orEmpty(), headers)?.copy(
-            hasUnusableRoutingContext = !headersJson.isNullOrBlank() &&
-                (headerFields == null ||
-                    headerFields.any { (name, value) -> value.stringOrNull == null || name !in headers }),
-            pageReferrerHint = hints?.get("pageReferrer").boolOrNull == true,
-            fallbackUserAgentHint = hints?.get("fallbackUserAgent").boolOrNull == true,
+        val (headers, lossyHeaders) = decodeHeaderEnvelope(headersJson)
+        val headerUa = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+        val ua = userAgent?.trim().orEmpty()
+        val lossyUa = when {
+            userAgent != null && !validHeaderValue(userAgent) -> true
+            ua.isEmpty() -> false
+            headerUa != null -> ua != headerUa
+            headers.size >= MAX_HEADERS -> true
+            else -> {
+                headers["User-Agent"] = ua.take(MAX_HEADER_VALUE_LEN)
+                ua.length > MAX_HEADER_VALUE_LEN
+            }
+        }
+        var duplicateHint = false
+        val hints = Json.parseOrNull(routingHintsJson?.takeIf { it.length <= 128 }) { duplicateHint = true }.objOrNull
+        val validHints = !duplicateHint && hints != null &&
+            hints.all { (key, value) -> key in ROUTING_HINT_FIELDS && value.boolOrNull != null }
+        return normalize(
+            raw, fileName.orEmpty(), cookie.orEmpty(), referer.orEmpty(), headers,
+            saveDir = saveDir,
+            lossy = lossyHeaders || lossyUa || (routingHintsJson != null && !validHints),
+        )?.copy(
+            pageReferrerHint = validHints && hints?.get("pageReferrer").boolOrNull == true,
+            fallbackUserAgentHint = validHints && headerUa != null && hints?.get("fallbackUserAgent").boolOrNull == true,
         )
     }
 
@@ -114,56 +131,65 @@ object ExternalIntake {
     }
 
     /**
-     * `headers` 参数（JSON 对象）→ 请求头：非对象 / 损坏为空；非字符串值与超长键跳过，值截断，
+     * `headers` 参数（JSON 对象）→ 请求头：非对象 / 损坏为空；无效请求头跳过，超长值截断，
      * 至多 [MAX_HEADERS] 项（保持出现顺序）。
      */
-    fun decodeHeaders(json: String?): Map<String, String> {
-        if (json.isNullOrEmpty() || json.length > MAX_HEADERS_JSON_LEN) return emptyMap()
-        return decodeHeaderFields(Json.parseOrNull(json).objOrNull)
-    }
+    fun decodeHeaders(json: String?): Map<String, String> = decodeHeaderEnvelope(json).headers
 
-    private fun decodeHeaderFields(fields: Map<String, JsonValue>?): LinkedHashMap<String, String> {
-        if (fields == null) return LinkedHashMap()
+    private data class HeaderEnvelope(val headers: LinkedHashMap<String, String>, val lossy: Boolean)
+
+    private fun decodeHeaderEnvelope(json: String?): HeaderEnvelope {
         val out = LinkedHashMap<String, String>()
+        if (json == null) return HeaderEnvelope(out, false)
+        if (json.length > MAX_HEADERS_JSON_LEN) return HeaderEnvelope(out, true)
+        var lossy = false
+        val fields = Json.parseOrNull(json) { lossy = true }.objOrNull ?: return HeaderEnvelope(out, true)
+        val names = if (fields.size > 1) HashSet<String>() else null
         for ((key, value) in fields) {
-            if (out.size >= MAX_HEADERS) break
-            val text = value.stringOrNull ?: continue
-            if (key.length > MAX_HEADER_KEY_LEN) continue
+            if (out.size >= MAX_HEADERS) return HeaderEnvelope(out, true)
+            val text = value.stringOrNull
+            if (text == null || !validHeaderName(key) || !validHeaderValue(text)) {
+                lossy = true
+                continue
+            }
+            if (names?.add(key.lowercase()) == false || text.length > MAX_HEADER_VALUE_LEN) lossy = true
             out[key] = text.take(MAX_HEADER_VALUE_LEN)
         }
-        return out
+        return HeaderEnvelope(out, lossy)
     }
 
+    private fun validHeaderName(name: String): Boolean = name.length in 1..MAX_HEADER_KEY_LEN && name.all {
+        it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "!#$%&'*+-.^_`|~"
+    }
+
+    private fun validHeaderValue(value: String): Boolean = value.none { (it < ' ' && it != '\t') || it == '\u007F' }
+
     /** `fluxdown://download?…`：主机必须是 `download`，`url` 必填。 */
-    private fun fromProtocol(raw: String): ExternalDownload? {
+    private fun fromProtocol(raw: String, hasViewExtras: Boolean): ExternalDownload? {
         val rest = raw.substring(PROTOCOL_PREFIX.length)
         val authorityEnd = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }.let { if (it < 0) rest.length else it }
-        val host = rest.substring(0, authorityEnd).substringAfterLast('@').substringBefore(':')
+        val authority = rest.substring(0, authorityEnd)
+        val host = authority.substringAfterLast('@').substringBefore(':')
         if (!host.equals("download", ignoreCase = true)) return null
-        val query = rest.substring(authorityEnd).substringBefore('#').substringAfter('?', "")
-        val params = UrlText.queryParameters(query)
-        val url = params["url"]?.trim().orEmpty()
-        if (url.isEmpty()) return null
-        val saveDir = (params["saveDir"] ?: params["dir"])?.trim()?.takeIf { it.isNotEmpty() }
-        val fileName = params["filename"].orEmpty()
+        val suffix = rest.substring(authorityEnd)
+        val path = suffix.substringBefore('?').substringBefore('#')
+        val query = suffix.substringBefore('#').substringAfter('?', "")
+        var duplicate = false
+        val params = UrlText.queryParameters(query) { duplicate = true }
+        val (headers, lossyHeaders) = decodeHeaderEnvelope(params["headers"])
+        val autoStart = params["autoStart"]
         return normalize(
-            text = url,
-            // 显式目录须是经校验的最终目录，不能由引擎再按文件名追加子目录。
-            fileName = if (saveDir != null) fileName.substringAfterLast('/').substringAfterLast('\\') else fileName,
+            text = params["url"],
+            fileName = params["filename"].orEmpty(),
             cookies = params["cookies"].orEmpty(),
             referrer = params["referrer"].orEmpty(),
-            headers = decodeHeaders(params["headers"]),
-        )
-            ?.copy(
-                saveDir = saveDir,
-                autoStart = params["autoStart"]?.let { it == "1" },
-                hasUnusableRoutingContext = params.keys.any {
-                    it !in ROUTING_FIELDS
-                } || (!params["headers"].isNullOrBlank() &&
-                    Json.parseOrNull(params["headers"]).objOrNull?.let { fields ->
-                        fields.values.any { it.stringOrNull == null }
-                    } != false),
-            )
+            headers = headers,
+            saveDir = params["saveDir"] ?: params["dir"],
+            lossy = hasViewExtras || lossyHeaders || duplicate || '#' in suffix ||
+                !authority.equals("download", ignoreCase = true) || (path.isNotEmpty() && path != "/") ||
+                (autoStart != null && autoStart != "0" && autoStart != "1") ||
+                ("saveDir" in params && "dir" in params) || params.keys.any { it !in ROUTING_FIELDS },
+        )?.copy(autoStart = autoStart?.let { it == "1" })
     }
 
     private fun normalize(
@@ -172,14 +198,25 @@ object ExternalIntake {
         cookies: String,
         referrer: String,
         headers: Map<String, String>,
+        saveDir: String? = null,
+        lossy: Boolean = false,
+        requireExactUrl: Boolean = true,
     ): ExternalDownload? {
         val url = extractUrl(text) ?: return null
+        val dir = saveDir?.trim()?.takeIf { it.isNotEmpty() }
+        // 显式目录须是经校验的最终目录，不能由引擎再按文件名追加子目录。
+        val name = (if (dir != null) fileName.substringAfterLast('/').substringAfterLast('\\') else fileName).trim()
+        val source = referrer.trim()
         return ExternalDownload(
             url = url.take(MAX_URL_LEN),
-            fileName = fileName.trim().take(MAX_NAME_LEN),
+            fileName = name.take(MAX_NAME_LEN),
             cookies = cookies.take(MAX_COOKIES_LEN),
-            referrer = referrer.trim().take(MAX_REFERRER_LEN),
+            referrer = source.take(MAX_REFERRER_LEN),
             headers = headers,
+            saveDir = dir,
+            hasUnusableRoutingContext = lossy || (requireExactUrl && url != text?.trim()) ||
+                url.length > MAX_URL_LEN || name.length > MAX_NAME_LEN || cookies.length > MAX_COOKIES_LEN ||
+                source.length > MAX_REFERRER_LEN || !validHeaderValue(cookies) || !validHeaderValue(referrer),
         )
     }
 }

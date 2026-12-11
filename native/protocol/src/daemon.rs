@@ -1917,6 +1917,18 @@ pub struct DownloadRequest {
     pub routing_hints: Option<CaptureRoutingHints>,
 }
 
+impl DownloadRequest {
+    /// Whether the URL field can be split or joined without losing a request-specific operation.
+    #[must_use]
+    pub fn allows_url_split(&self) -> bool {
+        self.method
+            .as_deref()
+            .is_none_or(|method| method.eq_ignore_ascii_case("GET"))
+            && self.body.is_none()
+            && self.audio_url.as_deref().is_none_or(str::is_empty)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 管理 API（/api/v1）资源类型
 // ---------------------------------------------------------------------------

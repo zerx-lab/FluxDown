@@ -6,30 +6,30 @@ import SwiftUI
 // N5 · 插件清单预解析 → 任务组（`02-downloads.md` §15）。
 // N1 单条 http(s) 链接经 `daemon.group.resolvePreview` 命中清单，数据已就绪后推入本页。
 
-/// 清单来源。
-nonisolated enum ManifestSource: Hashable {
-    case daemon(preview: ResolvePreviewResponse, sourceUrl: String)
-}
-
 nonisolated struct ManifestBaseOptions: Hashable {
-    var saveDir = ""
-    var offeredSaveDir: String?
-    var categoryMode: SaveDirCategoryMode = .auto
-    var queueId = ""
-    var segments: Int32 = 0
-    var cookies = ""
-    var referrer = ""
-    var userAgent = ""
-    var proxyUrl = ""
-    var headers: [String: String] = [:]
-    var ignoreTls = false
+    var saveDir: String
+    let offeredSaveDir: String?
+    let categoryMode: SaveDirCategoryMode
+    var queueId: String
+    let segments: Int32
+    let previewRequest: ResolvePreviewRequest
 
-    func previewRequest(url: String) -> ResolvePreviewRequest {
-        ResolvePreviewRequest(url: url, cookies: cookies, referrer: referrer, userAgent: userAgent, extraHeaders: headers)
+    init?(request: CreateTaskRequest, categoryMode: SaveDirCategoryMode) {
+        // Don't probe or create a group if those RPCs cannot preserve the effective task options.
+        guard request.httpUser.isEmpty, request.httpPassword.isEmpty, !request.saveSiteAuth,
+              request.checksum.isEmpty, request.proxyUrl.isEmpty, !request.ignoreTlsErrors else { return nil }
+        saveDir = request.saveDir
+        offeredSaveDir = request.offeredSaveDir
+        self.categoryMode = categoryMode
+        queueId = request.queueId
+        segments = request.segments
+        previewRequest = ResolvePreviewRequest(
+            url: request.url, cookies: request.cookies, referrer: request.referrer,
+            userAgent: request.userAgent, extraHeaders: request.headers
+        )
     }
 
     func groupRequest(
-        sourceUrl: String,
         groupName: String,
         queueId: String,
         startPaused: Bool,
@@ -38,17 +38,15 @@ nonisolated struct ManifestBaseOptions: Hashable {
         archiveMetadata: ArchiveMetadataDto?
     ) -> CreateGroupRequest {
         CreateGroupRequest(
-            sourceUrl: sourceUrl,
+            sourceUrl: previewRequest.url,
             groupName: groupName,
             saveDir: saveDir.trimmingCharacters(in: .whitespacesAndNewlines),
             queueId: queueId,
             segments: segments,
-            cookies: cookies,
-            referrer: referrer,
-            userAgent: userAgent,
-            proxyUrl: proxyUrl,
-            extraHeaders: headers,
-            ignoreTlsErrors: ignoreTls,
+            cookies: previewRequest.cookies,
+            referrer: previewRequest.referrer,
+            userAgent: previewRequest.userAgent,
+            extraHeaders: previewRequest.extraHeaders,
             startPaused: startPaused,
             items: items,
             resolverPluginId: resolverPluginId,
@@ -74,17 +72,15 @@ final class ManifestSelectModel {
     var search = ""
     private(set) var submitting = false
 
-    init(source: ManifestSource, base: ManifestBaseOptions) {
+    init(preview: ResolvePreviewResponse, base: ManifestBaseOptions) {
         self.base = base
-        switch source {
-        case let .daemon(preview, sourceUrl):
-            manifestName = preview.name
-            self.sourceUrl = sourceUrl
-            resolverPluginId = preview.pluginId
-            archiveMetadata = preview.archiveMetadata
-            selection = ManifestSelection(items: preview.items)
-            groupName = ManifestSelection.defaultGroupName(manifestName: preview.name, sourceUrl: sourceUrl)
-        }
+        manifestName = preview.name
+        let url = base.previewRequest.url
+        sourceUrl = url
+        resolverPluginId = preview.pluginId
+        archiveMetadata = preview.archiveMetadata
+        selection = ManifestSelection(items: preview.items)
+        groupName = ManifestSelection.defaultGroupName(manifestName: preview.name, sourceUrl: url)
     }
 
     var host: String { URL(string: sourceUrl)?.host ?? "" }
@@ -127,10 +123,10 @@ final class ManifestSelectModel {
     var canSubmit: Bool { !submitting && selection.count > 0 }
 
     /// 成功返回 `true`（调用方关闭整个 Sheet）；失败已 Toast 并保留页面。
-    func submit(startPaused: Bool, queueId: String, hostID: String, container: AppContainer) async -> Bool {
+    func submit(startPaused: Bool, queueId: String, draftHost: DownloadDraftHost, container: AppContainer) async -> Bool {
         guard canSubmit else { return false }
         let toasts = container.toasts
-        guard container.host.id == hostID else {
+        guard draftHost.matches(container) else {
             FluxHaptic.error.play()
             toasts.show(text: L("mobileDownloadDraftHostChanged"), tone: .warning)
             return false
@@ -147,7 +143,6 @@ final class ManifestSelectModel {
         submitting = true
         defer { submitting = false }
         let request = base.groupRequest(
-            sourceUrl: sourceUrl,
             groupName: groupName.isEmpty ? manifestName : groupName,
             queueId: queueId,
             startPaused: startPaused,
@@ -184,16 +179,16 @@ final class ManifestSelectModel {
 /// `close` 关闭承载它的整个 Sheet（建组成功后调用）。
 struct ManifestSelectView: View {
     let close: () -> Void
-    let hostID: String
+    let draftHost: DownloadDraftHost
 
     @Environment(AppContainer.self) private var container
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var model: ManifestSelectModel
     @State private var taskInfoExport: TaskInfoDocument?
 
-    init(source: ManifestSource, base: ManifestBaseOptions, hostID: String, close: @escaping () -> Void) {
-        _model = State(initialValue: ManifestSelectModel(source: source, base: base))
-        self.hostID = hostID
+    init(preview: ResolvePreviewResponse, base: ManifestBaseOptions, draftHost: DownloadDraftHost, close: @escaping () -> Void) {
+        _model = State(initialValue: ManifestSelectModel(preview: preview, base: base))
+        self.draftHost = draftHost
         self.close = close
     }
 
@@ -506,7 +501,7 @@ struct ManifestSelectView: View {
     private func run(startPaused: Bool, queueId: String) {
         guard model.canSubmit else { return }
         Task {
-            if await model.submit(startPaused: startPaused, queueId: queueId, hostID: hostID, container: container) { close() }
+            if await model.submit(startPaused: startPaused, queueId: queueId, draftHost: draftHost, container: container) { close() }
         }
     }
 }

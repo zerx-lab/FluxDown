@@ -1476,9 +1476,10 @@ impl LinkManager {
             == Some(LINK_ENC_V2);
         let body = resp.bytes().await.map_err(|e| send_failure(&e))?;
         if !enc_ok {
-            return Err(LinkError::Unauthorized);
+            return Err(LinkError::Io("missing authenticated link response".into()));
         }
-        open_link_body(&aead_key, &response_aad(&exchange), &body).ok_or(LinkError::Unauthorized)
+        open_link_body(&aead_key, &response_aad(&exchange), &body)
+            .ok_or_else(|| LinkError::Io("invalid authenticated link response".into()))
     }
 
     /// 组装本机经信息交换自报的 [`PeerInfo`]：名称 / 平台 / 版本 / 云设备 ID 取自本机自报信息，

@@ -31,7 +31,8 @@ export function QuickDownload(props: { onSent?: () => void; channel?: "remote" }
       if (res?.cancelled) {
         showToast(t("remote.manualCancelled"));
       } else if (res?.success) {
-        showToast(t("popup.quickDownload.sent"), "success");
+        if (res.warning) showToast(res.warning);
+        else showToast(t("popup.quickDownload.sent"), "success");
         setUrl("");
         props.onSent?.();
       } else {

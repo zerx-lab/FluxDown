@@ -91,6 +91,21 @@ pub fn deep_link_file_name(value: &str) -> Option<String> {
     deep_link_param(deep_link_rest(value)?, "filename").filter(|name| !name.trim().is_empty())
 }
 
+/// `agent.capture.submit` payload shared by the desktop and agent system-open handlers.
+#[must_use]
+pub fn system_link_capture_params(url: &str) -> serde_json::Value {
+    serde_json::json!({
+        "request": {
+            "url": normalize_capture_url(url),
+            "filename": deep_link_file_name(url).unwrap_or_default(),
+        },
+        "silent": true,
+        "association": OpenAssociation::of_url(url),
+        // These deep links carry a URL and name, not proof that the capture can be replayed remotely.
+        "contextUnknown": deep_link_rest(url).is_some(),
+    })
+}
+
 /// 去掉 `fluxdown:` 与其后的 `/`；不是深链时为 `None`。
 fn deep_link_rest(value: &str) -> Option<&str> {
     const SCHEME: &str = "fluxdown:";
@@ -233,6 +248,23 @@ mod tests {
         assert_eq!(deep_link_file_name(link).as_deref(), Some("中 1.bin"));
         assert_eq!(deep_link_file_name("fluxdown:https://a.b/c"), None);
         assert_eq!(deep_link_file_name("https://a.b/c?filename=x"), None);
+    }
+
+    #[test]
+    fn system_capture_does_not_infer_context_from_the_decoded_scheme() {
+        let magnet = "magnet:?xt=urn:btih:abc";
+        let direct = system_link_capture_params(magnet);
+        let deep_link = system_link_capture_params(
+            "FlUxDoWn://download?url=magnet%3A%3Fxt%3Durn%3Abtih%3Aabc&filename=a.zip",
+        );
+
+        assert_eq!(direct["association"], "magnet");
+        assert_eq!(direct["contextUnknown"], false);
+        assert_eq!(deep_link["request"]["url"], magnet);
+        assert_eq!(deep_link["request"]["filename"], "a.zip");
+        assert!(deep_link["association"].is_null());
+        assert_eq!(deep_link["contextUnknown"], true);
+        assert_eq!(deep_link["silent"], true);
     }
 
     #[test]

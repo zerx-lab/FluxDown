@@ -253,6 +253,8 @@ export interface SendResult {
   /** 用户取消选择目标，尚未投递。 */
   cancelled?: true;
   message?: string;
+  /** The app handled the request, but some deliveries failed or remain unconfirmed. Do not replay. */
+  warning?: string;
   channel?: SendChannel;
   /** 桌面端直接建好的任务 ID；交给桌面确认框（尚未建任务）或批量发送时为空。 */
   taskId?: string;
@@ -367,7 +369,7 @@ export interface MessageMap {
     res: SendResult;
   };
   downloadUrls: {
-    req: { urls: string[]; referrer?: string; tabId?: number; channel?: SendChannel };
+    req: { urls: string[]; pageUrl?: string; tabId?: number; channel?: SendChannel };
     res: SendResult;
   };
   interceptMagnet: { req: { url: string; referrer: string }; res: SendResult };

@@ -19,16 +19,26 @@ struct RootView: View {
     @State private var previousTab: AppTab = .downloads
     /// 最近一次呈现的 Sheet（`onDismiss` 时判断是否为被划走的选择请求）。
     @State private var presented: SheetRoute?
-    @State private var externalConfirmations: [(hostID: String, capture: ExternalCapture)] = []
+    @State private var externalCaptures: [PendingExternalCapture] = []
+    @State private var externalDispatchInFlight = false
+
+    private struct PendingExternalCapture {
+        let sessionGeneration: UInt64
+        var capture: ExternalCapture
+        var needsConfirmation = false
+    }
 
     var body: some View {
-        if let actions {
-            shell
-                .environment(actions)
-                .taskActionDialogs(actions)
-        } else {
-            Color.clear.onAppear { actions = TaskActions(container: container) }
+        Group {
+            if let actions {
+                shell
+                    .environment(actions)
+                    .taskActionDialogs(actions)
+            } else {
+                Color.clear.onAppear { actions = TaskActions(container: container) }
+            }
         }
+        .onOpenURL(perform: handle)
     }
 
     private var shell: some View {
@@ -45,7 +55,6 @@ struct RootView: View {
             #if FULL_FLAVOR
             .pluginAutoDisabledToasts()
             #endif
-            .onOpenURL(perform: handle)
             .onChange(of: router.tab) { _, new in
                 if new == .newTask {
                     router.tab = previousTab
@@ -56,6 +65,9 @@ struct RootView: View {
             }
             .onChange(of: state.selections.presentable.map(\.requestId), initial: true) { presentNextSelection() }
             .onChange(of: router.sheet == nil) { presentNextSelection() }
+            .onChange(of: state.connection) { presentNextSelection() }
+            .onChange(of: state.preferencesSnapshot != nil) { presentNextSelection() }
+            .onChange(of: container.sessionGeneration) { presentNextSelection() }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { container.rescanOnForeground() }
             }
@@ -105,8 +117,11 @@ struct RootView: View {
     private func sheetContent(_ route: SheetRoute) -> some View {
         switch route {
         case let .newDownload(prefill): NewDownloadSheet(prefill: prefill)
-        case let .externalDownload(capture, _):
-            NewDownloadSheet(prefill: capture.link, capture: capture, remainingGroups: externalConfirmations.count)
+        case let .externalDownload(capture, generation, _):
+            NewDownloadSheet(
+                prefill: capture.link, capture: capture, captureSessionGeneration: generation,
+                remainingGroups: externalCaptures.count
+            )
         case .activity: ActivitySheet()
         case .addHost: AddHostSheet()
         case let .moveToQueue(ids): MoveToQueueSheet(taskIds: ids)
@@ -125,17 +140,9 @@ struct RootView: View {
 
     /// 选择请求（X1–X3）排队：无其他 Sheet 时呈现第一个未被用户划走、且本构建可处理的请求。
     private func presentNextSelection() {
+        drainExternalCaptures()
         let router = container.router
-        guard router.sheet == nil else { return }
-        while !externalConfirmations.isEmpty {
-            let next = externalConfirmations.removeFirst()
-            guard next.hostID == container.host.id else {
-                container.toasts.show(text: L("mobileDownloadDraftHostChanged"), tone: .warning)
-                continue
-            }
-            router.sheet = .externalDownload(next.capture, UUID())
-            return
-        }
+        guard router.sheet == nil, presented == nil, !externalDispatchInFlight else { return }
         let pending = container.store.state.selections.presentable
         router.dismissedSelections.formIntersection(pending.map(\.requestId))
         if let next = pending.first(where: { !router.dismissedSelections.contains($0.requestId) }) {
@@ -145,7 +152,10 @@ struct RootView: View {
 
     /// 选择请求 Sheet 被划走而主机仍在等待：不再自动弹出（下载页横幅可重新打开；到期按默认处理）。
     private func sheetDismissed() {
-        defer { presented = nil }
+        defer {
+            presented = nil
+            presentNextSelection()
+        }
         let pending = container.store.state.selections
         switch presented {
         case let .selection(requestId)?:
@@ -157,11 +167,6 @@ struct RootView: View {
         default:
             break
         }
-    }
-
-    private func confirm(_ capture: ExternalCapture, hostID: String) {
-        externalConfirmations.append((hostID, capture))
-        presentNextSelection()
     }
 
     /// N4：`fluxdown://…?url=` 唤起 → 预填「新建下载」（full 另接 `magnet:` / `ed2k://`）；
@@ -177,57 +182,95 @@ struct RootView: View {
             #endif
             return
         }
-        var capture = ExternalCapture(url)
-        let state = container.store.state
-        let prefs = state.preferences
-        let rule = capture.route(prefs.string(CaptureDeviceRule.preferenceKey, default: ""))
-        let live = state.connection == .live
-        let targets = DeviceRules.dispatchTargets(
-            cloud: state.cloudDevices,
-            link: state.linkDevices,
-            cloudPresenceKnown: CloudPresence.isKnown(AgentSections().connection(state), localReady: live),
-            localReady: live, mergePaired: false
-        )
-        let target = capture.portable && live
-            ? rule.flatMap { DeviceRules.resolveTarget(id: $0, in: targets) } : nil
+        container.supersedeHostRestore()
         container.router.tab = .downloads
-        let hostID = container.host.id
-        if let target, capture.autoStart != false, prefs.bool("download.silent_download", default: false) {
-            let agent = container.agent
-            let item = DispatchItem(entry: UrlEntry(url: capture.link),
-                                    fileName: capture.fileName.isEmpty ? nil : capture.fileName)
-            Task {
-                guard container.host.id == hostID else {
-                    container.toasts.show(text: L("mobileDownloadDraftHostChanged"), tone: .warning)
-                    return
-                }
-                guard container.store.state.connection == .live else {
-                    var confirmation = capture
-                    confirmation.targetId = rule
-                    confirm(confirmation, hostID: hostID)
-                    return
-                }
-                let summary = await Dispatcher.run([item], to: target, saveDir: nil, agent: agent, preserveUncertainty: true)
-                if summary.failures > 0, container.host.id == hostID {
-                    var confirmation = capture
-                    confirmation.targetId = rule
-                    confirmation.routingIssue = .dispatchFailed
-                    confirm(confirmation, hostID: hostID)
-                    return
-                }
-                if summary.uncertain > 0 || summary.failures > 0 {
-                    container.toasts.show(text: L("captureRoutingDeliveryUncertain"), tone: .warning)
-                }
+        // A cold launch still has the startup placeholder. Only the first real session may inherit its links.
+        externalCaptures.append(PendingExternalCapture(
+            sessionGeneration: max(container.sessionGeneration, 1), capture: ExternalCapture(url)
+        ))
+        drainExternalCaptures()
+    }
+
+    private func drainExternalCaptures() {
+        guard !externalDispatchInFlight else { return }
+        let generation = container.sessionGeneration
+        guard generation != 0 else { return }
+        let state = container.store.state
+        let router = container.router
+        while var next = externalCaptures.first {
+            guard next.sessionGeneration == generation else {
+                externalCaptures.removeFirst()
+                container.toasts.show(text: L("mobileDownloadDraftHostChanged"), tone: .warning)
+                continue
             }
+            // Keep later captures behind an earlier confirmation or in-flight dispatch.
+            if case .externalDownload? = router.sheet { return }
+            if case .externalDownload? = presented { return }
+            if !next.needsConfirmation {
+                guard let plan = next.capture.plan(in: state) else {
+                    if case .failed = state.connection {
+                        externalCaptures.removeFirst()
+                        container.toasts.show(text: L("localServiceDisconnected"), tone: .warning)
+                        continue
+                    }
+                    return
+                }
+                next.capture = plan.capture
+                if plan.attemptSilent, let rule = plan.capture.targetId {
+                    let targets = DeviceRules.dispatchTargets(
+                        cloud: state.cloudDevices, link: state.linkDevices,
+                        cloudPresenceKnown: CloudPresence.isKnown(container.accountSections.connection(state), localReady: true),
+                        localReady: true, mergePaired: false
+                    )
+                    if let target = DeviceRules.resolveTarget(id: rule, in: targets) {
+                        externalCaptures.removeFirst()
+                        dispatchExternal(next, to: target)
+                        return
+                    }
+                }
+                next.needsConfirmation = true
+                externalCaptures[0] = next
+            }
+            guard router.sheet == nil, presented == nil else { return }
+            externalCaptures.removeFirst()
+            router.sheet = .externalDownload(next.capture, sessionGeneration: generation, UUID())
             return
         }
-        capture.targetId = capture.portable ? rule : nil
-        if rule != nil && !capture.portable { capture.routingIssue = .contextRequired }
-        if container.router.sheet == nil, rule == nil, capture.fileName.isEmpty, capture.saveDir.isEmpty,
-           capture.cookies.isEmpty, capture.referrer.isEmpty, capture.headers.isEmpty, !capture.unsupported {
-            container.router.openNewDownload(prefill: capture.link)
-        } else {
-            confirm(capture, hostID: hostID)
+    }
+
+    private func dispatchExternal(_ next: PendingExternalCapture, to target: DispatchTarget) {
+        let agent = container.agent
+        externalDispatchInFlight = true
+        Task {
+            defer {
+                externalDispatchInFlight = false
+                presentNextSelection()
+            }
+            guard container.sessionGeneration == next.sessionGeneration else {
+                container.toasts.show(text: L("mobileDownloadDraftHostChanged"), tone: .warning)
+                return
+            }
+            var confirmation = next
+            confirmation.needsConfirmation = true
+            guard container.store.state.connection == .live else {
+                externalCaptures.insert(confirmation, at: 0)
+                return
+            }
+            let capture = next.capture
+            let item = DispatchItem(
+                entry: UrlEntry(url: capture.link), fileName: capture.fileName.isEmpty ? nil : capture.fileName
+            )
+            let summary = await Dispatcher.run([item], to: target, saveDir: nil, agent: agent, preserveUncertainty: true)
+            if summary.uncertain > 0 {
+                container.toasts.show(text: L("captureRoutingDeliveryUncertain"), tone: .warning)
+            } else if summary.failures > 0 {
+                if container.sessionGeneration == next.sessionGeneration {
+                    confirmation.capture.routingIssue = .dispatchFailed
+                    externalCaptures.insert(confirmation, at: 0)
+                } else {
+                    container.toasts.show(text: L("mobileDownloadDraftHostChanged"), tone: .warning)
+                }
+            }
         }
     }
 }

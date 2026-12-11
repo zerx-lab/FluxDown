@@ -3,11 +3,13 @@
 //! 端点语义：请求进入宿主的「外部下载」流程（桌面端弹快速下载确认框），
 //! 与浏览器扩展 NMH 走完全相同的处理路径。
 
-use std::collections::HashMap;
-
+use serde::Deserialize;
 use serde_json::Value;
 
 use fluxdown_protocol::daemon::DownloadRequest;
+
+const UNSUPPORTED_BATCH_CONTEXT: &str =
+    "batch items cannot carry a non-GET method, body or audio track";
 
 /// 解析批量下载请求体。
 ///
@@ -18,7 +20,7 @@ use fluxdown_protocol::daemon::DownloadRequest;
 /// 统一合并为**单个** [`DownloadRequest`]，`url` 以换行符连接 —— 与 GPUI/Web 新建下载框
 /// 「按换行拆分批量创建」的既有约定一致，用户只需确认一次。
 pub(crate) fn parse_batch(body: &[u8]) -> Result<DownloadRequest, String> {
-    let v: Value = serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+    let mut v: Value = serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
 
     // 形态 A：urls 数组 + 共享字段
     if let Some(urls) = v.get("urls").and_then(|u| u.as_array()) {
@@ -31,37 +33,28 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<DownloadRequest, String> {
         if joined.is_empty() {
             return Err("urls is empty".to_string());
         }
-        let headers = v
-            .get("headers")
-            .and_then(|h| h.as_object())
-            .map(|obj| {
-                obj.iter()
-                    .filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string())))
-                    .collect::<HashMap<String, String>>()
-            })
-            .filter(|m| !m.is_empty());
-        return Ok(DownloadRequest {
-            url: joined,
-            filename: String::new(),
-            save_dir: str_field(&v, "saveDir"),
-            referrer: str_field(&v, "referrer"),
-            cookies: str_field(&v, "cookies"),
-            headers,
-            file_size: v.get("fileSize").and_then(|f| f.as_i64()),
-            mime_type: None,
-            method: None,
-            body: None,
-            audio_url: None,
-            routing_hints: None,
-        });
+        v["url"] = Value::String(joined);
+        let mut request: DownloadRequest = serde_json::from_value(v)
+            .map_err(|error| format!("invalid shared download fields: {error}"))?;
+        if !request.allows_url_split() {
+            return Err(UNSUPPORTED_BATCH_CONTEXT.to_owned());
+        }
+        request.filename.clear();
+        request.mime_type = None;
+        request.routing_hints = None;
+        return Ok(request);
     }
 
     // 形态 B：items 数组（每项是一个 DownloadRequest）
     if let Some(items) = v.get("items").and_then(|i| i.as_array()) {
         let parsed: Vec<DownloadRequest> = items
             .iter()
-            .filter_map(|item| serde_json::from_value::<DownloadRequest>(item.clone()).ok())
-            .collect();
+            .map(DownloadRequest::deserialize)
+            .collect::<Result<_, _>>()
+            .map_err(|error| format!("invalid batch item: {error}"))?;
+        if parsed.iter().any(|request| !request.allows_url_split()) {
+            return Err(UNSUPPORTED_BATCH_CONTEXT.to_owned());
+        }
         if parsed.is_empty() {
             return Err("items is empty or invalid".to_string());
         }
@@ -112,13 +105,6 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<DownloadRequest, String> {
     Err("expected `urls` array or `items` array".to_string())
 }
 
-fn str_field(v: &Value, key: &str) -> String {
-    v.get(key)
-        .and_then(|x| x.as_str())
-        .unwrap_or_default()
-        .to_string()
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -141,6 +127,18 @@ mod tests {
         assert_eq!(dl.url, "https://a.com/1.zip\nhttps://b.com/2.zip");
         assert_eq!(dl.cookies, "s=1");
         assert_eq!(dl.save_dir, "D:/dl");
+    }
+
+    #[test]
+    fn parse_batch_refuses_to_flatten_replay_request_context() {
+        let cases: &[&[u8]] = &[
+            br#"{"urls":["https://a.com/1.zip"],"method":"POST"}"#,
+            br#"{"items":[{"url":"https://a.com/1.zip","audioUrl":"https://a.com/audio"}]}"#,
+            br#"{"items":[{"url":"https://a.com/1.zip","headers":{"X-Test":2}}]}"#,
+        ];
+        for body in cases {
+            assert!(parse_batch(body).is_err(), "expected error for {body:?}");
+        }
     }
 
     #[test]

@@ -153,12 +153,21 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
     var draft by remember { mutableStateOf<Pair<String, NewDownloadState>?>(null) }
     LaunchedEffect(container, visible) {
         if (visible && draft == null) {
-            val host = container.hostSelection.hostForNewDownloadDraft()
+            val origin = route.origin
+            val host = origin?.host ?: container.hostSelection.hostForNewDownloadDraft()
+            if (origin != null && container.downloadOrigin.value !== origin) {
+                overlays.toast(context.str(R.string.mobileDownloadDraftHostChanged), FluxToastKind.Error)
+                onDismiss()
+                return@LaunchedEffect
+            }
             appliedRoute = route
             draft = host.id to NewDownloadState.create(route.prefill, container.store.state.value, route.external, route.targetId)
         }
     }
     val (draftHostId, form) = draft ?: return
+    val origin = appliedRoute.origin
+    fun isDraftCurrent(): Boolean = container.host.value.id == draftHostId &&
+        (origin == null || container.downloadOrigin.value === origin)
     val hostRef by container.host.collectAsStateWithLifecycle()
     val requestedLocalDir = form.saveDir.takeIf { form.hasExternalSaveDir && hostRef is HostRef.Local }
     var localConfirmation by remember(requestedLocalDir) { mutableStateOf<LocalDirectoryConfirmation?>(null) }
@@ -253,12 +262,12 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
             return
         }
         val state = container.store.state.value
-        if (container.host.value.id != draftHostId) {
+        if (!isDraftCurrent()) {
             haptics.reject()
             overlays.toast(context.str(R.string.mobileDownloadDraftHostChanged), FluxToastKind.Error)
             return
         }
-        val session = container.session
+        val session = origin?.session ?: container.session
         if (state.isReadOnly) {
             haptics.reject()
             overlays.toast(s.readOnly, FluxToastKind.Error, FluxIcons.WifiOff)
@@ -330,7 +339,7 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
             overlays.toast(s.readOnly, FluxToastKind.Error, FluxIcons.WifiOff)
             return
         }
-        if (container.host.value.id != draftHostId) {
+        if (!isDraftCurrent()) {
             haptics.reject()
             overlays.toast(context.str(R.string.mobileDownloadDraftHostChanged), FluxToastKind.Error)
             return
@@ -349,13 +358,13 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
             is DeviceRules.SaveDirCheck.Explicit -> check.dir
         }
         val items = form.dispatchItems()
-        val session = container.session
+        val session = origin?.session ?: container.session
         form.submitting = true
         form.dispatchFailure = null
         form.dispatchProgress = 0 to items.size
         container.appScope.launch {
             val summary = Dispatcher.run(items, target, saveDir, session,
-                isSessionCurrent = { container.session === session && container.host.value.id == draftHostId },
+                isSessionCurrent = { container.session === session && isDraftCurrent() },
                 preserveUncertainty = form.hasRoutedEntries,
             ) { done ->
                 form.dispatchProgress = done to items.size
@@ -400,7 +409,7 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
     ) {
         NewDownloadContent(
             form, targets, target,
-            draftHostId = draftHostId,
+            isDraftCurrent = ::isDraftCurrent,
             requestedLocalDir = requestedLocalDir,
             localConfirmation = localConfirmation,
             onOpenAdvanced = { advancedOpen = true },
@@ -475,7 +484,7 @@ private fun NewDownloadContent(
     form: NewDownloadState,
     targets: List<DispatchTarget>,
     target: DispatchTarget?,
-    draftHostId: String,
+    isDraftCurrent: () -> Boolean,
     requestedLocalDir: String?,
     localConfirmation: LocalDirectoryConfirmation?,
     onOpenAdvanced: () -> Unit,
@@ -535,7 +544,7 @@ private fun NewDownloadContent(
             haptics.reject()
             return@rememberLauncherForActivityResult
         }
-        if (container.host.value.id != draftHostId) {
+        if (!isDraftCurrent()) {
             haptics.reject()
             overlays.toast(context.str(R.string.mobileDownloadDraftHostChanged), FluxToastKind.Error)
             return@rememberLauncherForActivityResult
@@ -570,7 +579,7 @@ private fun NewDownloadContent(
         if (form.hasExternalSaveDir) externalLocalDirectory(context) else null
     }
     val pickDirectory = rememberLocalDirectoryPicker(externalDirectory) { path ->
-        if (container.host.value is HostRef.Local && target == null && !form.submitting) {
+        if (isDraftCurrent() && container.host.value is HostRef.Local && target == null && !form.submitting) {
             form.setSaveDirManually(path)
         }
     }
@@ -582,10 +591,11 @@ private fun NewDownloadContent(
             if (host.value.needsPublicDownloadGuide(hostRef, settings.downloadFolderGuideDone, appDir)) {
                 PublicDownloadGuide(
                     enabled = !busy && !importingTorrent,
+                    isCurrent = isDraftCurrent,
                     onSavingChange = { form.submitting = it },
                     onSaved = form::adoptDefaultSaveDir,
                     onSkip = {
-                        if (!form.submitting && !importingTorrent) {
+                        if (isDraftCurrent() && !form.submitting && !importingTorrent) {
                             container.store.state.value.skipPublicDownloadGuide(
                                 container.host.value, settings.downloadFolderGuideDone, appDir,
                                 settings::finishDownloadFolderGuide,
@@ -743,7 +753,7 @@ private fun NewDownloadContent(
         // 下载到：当前主机 / 云账号其他设备 / 局域网已配对设备
         val routeWarning = when {
             form.unavailableCaptureTarget(target) -> R.string.captureRoutingTargetUnavailable
-            form.routedContextRequired -> R.string.captureRoutingContextRequired
+            form.routedContextRequired || form.captureContextRequired -> R.string.captureRoutingContextRequired
             form.hasInferredTarget && form.entries.size > 1 -> R.string.captureRoutingMixedDraft
             target != null && !form.remoteContextSupported() -> R.string.captureRoutingContextRequired
             form.routedDispatchFailed -> R.string.captureRoutingDispatchFailed
@@ -922,6 +932,7 @@ private fun TargetSelect(
                     icon = if (t.isCloud) FluxIcons.Cloud else FluxIcons.Wifi,
                     hint = detail(t),
                     checked = t.id == selected?.id,
+                    enabled = !form.captureContextRequired,
                 ),
             )
         }

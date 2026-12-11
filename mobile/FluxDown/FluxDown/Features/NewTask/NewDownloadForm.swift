@@ -101,9 +101,7 @@ final class NewDownloadForm {
     let capture: ExternalCapture?
     var captureTargetEdited = false
 
-    var captureUnreadableContext: Bool {
-        capture?.unsupported == true && entries.contains { $0.url == capture?.link }
-    }
+    var captureUnreadableContext: Bool { capture?.unsupported == true }
 
     var inferredCaptureTarget: Bool {
         guard !captureTargetEdited, let capture, targetId != nil, targetId == capture.targetId else { return false }
@@ -153,7 +151,7 @@ final class NewDownloadForm {
             saveDir = restoredDir
         }
         if let capture, !capture.saveDir.isEmpty {
-            _ = categoryState.select(.none, offered: dir, options: options, predicted: nil)
+            _ = categoryState.select(.noCategory, offered: dir, options: options, predicted: nil)
             saveDir = capture.saveDir
         }
     }
@@ -279,18 +277,35 @@ final class NewDownloadForm {
 
     /// 为每条链接构造请求。单条：重命名优先于 `out=`、面板校验值优先于 `checksum=`、附带 HTTP 认证。
     func buildRequests(startPaused: Bool, queue: String, manualProxy: String) -> [CreateTaskRequest] {
+        guard !captureUnreadableContext else { return [] }
         let list = entries
         let single = list.count == 1
         let adv = advanced
         let proxy = adv.proxyChoice.wire(manualUrl: manualProxy, customUrl: adv.proxyCustom)
         let headers = adv.headerMap()
+        let editedHeaderNames = capture?.headers.isEmpty == false && !headers.isEmpty
+            ? Set(headers.keys.map { $0.lowercased() }) : []
         let panelChecksum = single ? checksumSpec(algorithm: adv.checksumAlgo, hash: adv.checksumHex) : ""
         let authOk = single && Self.isHttpLike(list[0].url)
         let renamed = single ? manualFilename : nil
         let threadsOk = Self.threadsApplicable(list)
         return list.map { e in
             let external = capture.flatMap { $0.link == e.url ? $0 : nil }
-            let capturedName = (external?.fileName).flatMap { $0.isEmpty ? nil : $0 }
+            let capturedName = external.flatMap { $0.fileName.isEmpty ? nil : $0.fileName }
+            let effectiveHeaders: [String: String]
+            if let external, !external.headers.isEmpty {
+                if headers.isEmpty {
+                    effectiveHeaders = external.headers
+                } else {
+                    var merged = headers
+                    for (name, value) in external.headers where !editedHeaderNames.contains(name.lowercased()) {
+                        merged[name] = value
+                    }
+                    effectiveHeaders = merged
+                }
+            } else {
+                effectiveHeaders = headers
+            }
             return CreateTaskRequest(
                 url: e.url,
                 fileName: renamed ?? capturedName ?? e.fileName,
@@ -304,7 +319,7 @@ final class NewDownloadForm {
                 proxyUrl: proxy,
                 checksum: panelChecksum.isEmpty ? e.checksum : panelChecksum,
                 ignoreTlsErrors: adv.ignoreTls,
-                headers: (external?.headers ?? [:]).merging(headers) { _, edited in edited },
+                headers: effectiveHeaders,
                 httpUser: authOk ? adv.httpUser.trimmingCharacters(in: .whitespacesAndNewlines) : "",
                 httpPassword: authOk ? adv.httpPassword : "",
                 saveSiteAuth: authOk && adv.saveSiteAuth,
@@ -312,26 +327,6 @@ final class NewDownloadForm {
             )
         }
     }
-
-    #if FULL_FLAVOR
-    /// 清单（任务组）的组级选项：沿用表单里的线程 / Cookie / UA / 代理 / 请求头 / TLS 设置。
-    func manifestBase(queue: String, manualProxy: String) -> ManifestBaseOptions {
-        let adv = advanced
-        return ManifestBaseOptions(
-            saveDir: saveDir.trimmingCharacters(in: .whitespacesAndNewlines),
-            offeredSaveDir: categoryState.offeredSaveDir(dir: saveDir, initial: initialSaveDir),
-            categoryMode: categoryState.mode,
-            queueId: queue,
-            segments: Int32(segments),
-            cookies: adv.cookie.trimmingCharacters(in: .whitespacesAndNewlines),
-            referrer: adv.referrer.trimmingCharacters(in: .whitespacesAndNewlines),
-            userAgent: adv.userAgent.trimmingCharacters(in: .whitespacesAndNewlines),
-            proxyUrl: adv.proxyChoice.wire(manualUrl: manualProxy, customUrl: adv.proxyCustom),
-            headers: adv.headerMap(),
-            ignoreTls: adv.ignoreTls
-        )
-    }
-    #endif
 
     /// 放弃进行中的清单预解析（用户取消 / 关闭 Sheet）。
     func cancelProbe() {

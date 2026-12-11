@@ -3,7 +3,7 @@
  * 扩展经 Intent URI 显式指定 FluxDown 包名唤起 App，不依赖 `fluxdown://` 自定义协议。
  *
  * 数据部分保持原始链接（http / https / magnet / ed2k），命中 App `ExternalDownloadActivity`
- * 已有的 VIEW 过滤器；Cookie / 来源页 / 请求头 / 文件名作为字符串 extra 随 Intent 投递，
+ * 已有的 VIEW 过滤器；Cookie / 来源页 / 请求头 / 文件名 / 保存目录作为字符串 extra 随 Intent 投递，
  * 键名与 `mobile/Android/app/.../ExternalDownloadActivity.kt` 读取的键一致。
  * 浏览器解析规则（Android `Intent.parseUri(URI_INTENT_SCHEME)`）：`S.<键>=<值>` 的键与值都经
  * `Uri.decode` 解码（不把 `+` 当空格），因此一律用 `encodeURIComponent` 编码。
@@ -25,12 +25,13 @@ export const ANDROID_EXTRA = {
   cookie: "Cookie",
   referer: "Referer",
   fileName: "com.fluxdown.extra.FILE_NAME",
+  saveDir: "com.fluxdown.extra.SAVE_DIR",
   /** 完整请求头，JSON 对象（`{"名字":"值"}`）。 */
   headers: "com.fluxdown.extra.HEADERS",
   routingHints: "com.fluxdown.extra.CAPTURE_ROUTING_HINTS",
 } as const;
 
-type AndroidHandoffRequest = Pick<DownloadRequest, "url" | "filename" | "cookies" | "referrer" | "headers" | "routingHints">;
+type AndroidHandoffRequest = Pick<DownloadRequest, "url" | "filename" | "cookies" | "referrer" | "headers" | "routingHints" | "saveDir">;
 
 /** App 的 VIEW 过滤器接收的 scheme（ftp 等其余 scheme 没有过滤器，不能经 Intent 投递）。 */
 const SCHEME_PATTERN = /^(https?|magnet|ed2k):/i;
@@ -71,6 +72,7 @@ export function buildAndroidIntentUrl(request: AndroidHandoffRequest): string | 
   const parts = [`scheme=${scheme}`, "action=android.intent.action.VIEW", `package=${ANDROID_PACKAGE}`];
   const filename = request.filename?.trim();
   if (filename) parts.push(extra(ANDROID_EXTRA.fileName, filename));
+  if (request.saveDir) parts.push(extra(ANDROID_EXTRA.saveDir, request.saveDir));
   if (request.cookies) parts.push(extra(ANDROID_EXTRA.cookie, request.cookies));
   if (request.referrer) parts.push(extra(ANDROID_EXTRA.referer, request.referrer));
   const userAgent = findHeader(headers, "User-Agent");

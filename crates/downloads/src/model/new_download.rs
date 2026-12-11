@@ -961,6 +961,7 @@ mod tests {
             file_size: 0,
             referrer: referrer.to_owned(),
             save_dir: String::new(),
+            save_dir_explicit: false,
             has_cookies: false,
             header_names: Vec::new(),
             suggested_target: None,

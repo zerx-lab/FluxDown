@@ -745,8 +745,8 @@ mod tests {
         async fn submit_external(
             &self,
             _req: fluxdown_protocol::daemon::DownloadRequest,
-        ) -> Result<(), ApiError> {
-            Ok(())
+        ) -> Result<Option<crate::service::ExternalDownloadReceipt>, ApiError> {
+            Ok(None)
         }
         async fn get_config(&self) -> Result<HashMap<String, String>, ApiError> {
             Ok(self.config.clone())

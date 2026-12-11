@@ -27,6 +27,15 @@ use fluxdown_protocol::daemon::{
 /// 两种 404 可被客户端区分，避免跨 crate 硬编码字符串漂移。
 pub const UNKNOWN_ENDPOINT_MESSAGE: &str = "unknown endpoint";
 
+/// Terminal outcomes recorded while accepting an external capture.
+#[derive(Debug, Clone, Copy, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalDownloadReceipt {
+    pub dispatched_count: u64,
+    pub failed_count: u64,
+    pub uncertain_count: u64,
+}
+
 /// 数据面链路鉴权失败的**诊断**原因（401 响应 JSON 的 `reason`）。响应本身未经认证，只用于排错，
 /// 调用方**不得**据此持久化任何状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,9 +160,12 @@ pub trait ApiHost: Send + Sync {
 
     /// 提交一个外部下载请求（浏览器脚本接管 / aria2 兼容层）。
     ///
-    /// 语义与浏览器扩展 NMH 一致：进入宿主的「外部下载」流程
-    /// （桌面端会弹出快速下载确认框），**不**直接创建任务。
-    async fn submit_external(&self, req: DownloadRequest) -> Result<(), ApiError>;
+    /// 进入宿主的「外部下载」流程（确认或静默处理）。`Ok` 表示宿主已受理；
+    /// 收据中的失败或不确定项不应导致调用方重试整批。
+    async fn submit_external(
+        &self,
+        req: DownloadRequest,
+    ) -> Result<Option<ExternalDownloadReceipt>, ApiError>;
 
     /// 读取全局配置表快照（config key → value，FluxDown 原生键名）。
     ///

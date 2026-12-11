@@ -95,6 +95,7 @@ impl OfflineCaptures for crate::capture::CaptureService {
                     data
                 }
                 CaptureError::Busy => RpcErrorData::new(ApplicationErrorCode::Conflict, true),
+                CaptureError::LocalContextRequired => invalid("captureId"),
                 other => {
                     tracing::warn!(error = %other, "offline capture take failed");
                     RpcErrorData::new(ApplicationErrorCode::Internal, false)

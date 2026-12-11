@@ -26,7 +26,8 @@ use crate::aria2;
 use crate::routes;
 use crate::server::{self, ApiRuntimeSwitches, ApiServerConfig};
 use crate::service::{
-    ApiError, ApiHost, LiveSpeed, TaskEvent, TaskEventKind, UNKNOWN_ENDPOINT_MESSAGE,
+    ApiError, ApiHost, ExternalDownloadReceipt, LiveSpeed, TaskEvent, TaskEventKind,
+    UNKNOWN_ENDPOINT_MESSAGE,
 };
 use fluxdown_protocol::daemon::{
     BtGuardEntriesAddParams, BtGuardEntriesListDto, BtGuardEntriesListParams, BtGuardEntryDto,
@@ -46,6 +47,7 @@ struct MockHostInner {
     tasks: Vec<TaskDto>,
     queues: Vec<QueueDto>,
     submitted: Vec<DownloadRequest>,
+    external_receipt: Option<ExternalDownloadReceipt>,
     created: Vec<CreateTaskRequest>,
     next_task_id: String,
     deleted: Vec<(String, bool)>,
@@ -400,9 +402,13 @@ impl ApiHost for MockHost {
         })
     }
 
-    async fn submit_external(&self, req: DownloadRequest) -> Result<(), ApiError> {
-        self.inner.lock().unwrap().submitted.push(req);
-        Ok(())
+    async fn submit_external(
+        &self,
+        req: DownloadRequest,
+    ) -> Result<Option<ExternalDownloadReceipt>, ApiError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.submitted.push(req);
+        Ok(inner.external_receipt)
     }
 
     async fn get_config(&self) -> Result<HashMap<String, String>, ApiError> {
@@ -778,6 +784,10 @@ async fn download_with_client_header_submits_without_token() {
         ))
         .await;
     assert_eq!(resp.status, 200);
+    assert_eq!(
+        resp.json(),
+        json!({ "success": true, "message": "download accepted" })
+    );
     let submitted = server.host.submitted();
     assert_eq!(submitted.len(), 1);
     assert_eq!(submitted[0].url, "https://example.com/f.zip");
@@ -805,8 +815,14 @@ async fn download_wrong_token_returns_401() {
 }
 
 #[tokio::test]
-async fn download_batch_joins_urls_and_submits() {
-    let server = TestServer::start(MockHost::new(), |_| {}).await;
+async fn download_batch_joins_urls_and_acknowledges_terminal_failures_without_replay() {
+    let host = MockHost::new();
+    host.inner.lock().unwrap().external_receipt = Some(ExternalDownloadReceipt {
+        dispatched_count: 0,
+        failed_count: 1,
+        uncertain_count: 1,
+    });
+    let server = TestServer::start(host, |_| {}).await;
     let body = json!({
         "urls": ["https://a/1.zip", "https://b/2.zip"],
         "referrer": "https://p/",
@@ -821,6 +837,14 @@ async fn download_batch_joins_urls_and_submits() {
         ))
         .await;
     assert_eq!(resp.status, 200);
+    assert_eq!(
+        resp.json(),
+        json!({
+            "success": true,
+            "message": "download accepted",
+            "data": { "dispatchedCount": 0, "failedCount": 1, "uncertainCount": 1 },
+        })
+    );
     let submitted = server.host.submitted();
     assert_eq!(submitted.len(), 1);
     assert_eq!(submitted[0].url, "https://a/1.zip\nhttps://b/2.zip");

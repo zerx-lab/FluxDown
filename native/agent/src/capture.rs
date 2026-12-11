@@ -41,9 +41,23 @@ enum CaptureOutcome {
     Accepted,
     Rejected,
     Failed,
+    Uncertain,
     /// 已出队、仍在处理（云端离线下载建任务要一次云端往返）：对扩展仍报 `pending`，
     /// 否则扩展把 `unknown` 当作结束而错过随后的 `failed`。
     InFlight,
+}
+
+fn task_create_definitely_rejected(error: &CaptureError) -> bool {
+    matches!(
+        error,
+        CaptureError::Daemon(error)
+            if matches!(
+                error.code,
+                ApplicationErrorCode::InvalidArgument
+                    | ApplicationErrorCode::NotFound
+                    | ApplicationErrorCode::Unsupported
+            )
+    )
 }
 
 impl CaptureOutcome {
@@ -52,6 +66,7 @@ impl CaptureOutcome {
             Self::Accepted => "accepted",
             Self::Rejected => "rejected",
             Self::Failed => "failed",
+            Self::Uncertain => "uncertain",
             Self::InFlight => "pending",
         }
     }
@@ -63,6 +78,8 @@ pub enum CaptureOrigin {
     /// 系统默认处理程序交来的链接（`magnet:` / `ed2k://` / 直链）：遵循「免打扰下载」偏好——
     /// 开启时直接建任务，二次选择由对应子开关决定；关闭时排入确认队列，由官方 UI 弹新建下载窗口。
     SystemOpen,
+    /// 只交来链接和文件名的系统深链，无法证明原请求可以交给其他设备。
+    SystemOpenUnknownContext,
     /// 浏览器扩展 / 用户脚本 / NMH 等外部接管：按「免打扰下载」偏好静默或确认。
     External,
     /// 需要用户过目的探测结果（剪贴板监听）：恒入确认队列。
@@ -182,6 +199,8 @@ fn offered_save_dir(snapshot: &AgentSnapshot, policy: &ExternalPolicy) -> String
 
 mod routing;
 
+const CONTEXT_REQUIRED: &str = "captureRoutingContextRequired";
+
 #[derive(Default)]
 struct RouteSuggestion {
     target: Option<String>,
@@ -222,14 +241,19 @@ impl CaptureService {
         self
     }
 
-    fn suggest_route(&self, rules: &str, request: &DownloadRequest) -> RouteSuggestion {
+    fn suggest_route(
+        &self,
+        rules: &str,
+        request: &DownloadRequest,
+        origin: CaptureOrigin,
+    ) -> RouteSuggestion {
         let Some(target) = routing::target(rules, request) else {
             return RouteSuggestion::default();
         };
-        if !routing::portable(request) {
+        if origin == CaptureOrigin::SystemOpenUnknownContext || !routing::portable(request) {
             return RouteSuggestion {
                 target: None,
-                error: Some("captureRoutingContextRequired"),
+                error: Some(CONTEXT_REQUIRED),
             };
         }
         let error = if !self.route_available(target) {
@@ -301,10 +325,11 @@ impl CaptureService {
         requests: Vec<DownloadRequest>,
         origin: CaptureOrigin,
     ) -> Result<Value, CaptureError> {
-        let requests = requests
-            .into_iter()
-            .flat_map(split_batch)
-            .collect::<Vec<_>>();
+        let mut split = Vec::with_capacity(requests.len());
+        for request in requests {
+            split_batch(request, &mut split)?;
+        }
+        let requests = split;
         let (policy, route) = self.events.inspect(|snapshot| {
             let preferences = &snapshot.preferences.values;
             (
@@ -331,7 +356,7 @@ impl CaptureService {
         if let Some(rules) = rules {
             let suggestions: Vec<_> = requests
                 .iter()
-                .map(|request| self.suggest_route(&rules, request))
+                .map(|request| self.suggest_route(&rules, request, origin))
                 .collect();
             if suggestions
                 .iter()
@@ -349,7 +374,11 @@ impl CaptureService {
                 })?;
             }
         }
-        if origin == CaptureOrigin::SystemOpen && policy.silent {
+        if matches!(
+            origin,
+            CaptureOrigin::SystemOpen | CaptureOrigin::SystemOpenUnknownContext
+        ) && policy.silent
+        {
             return self
                 .create_all(requests, None, policy.skip_selection, None, true)
                 .await;
@@ -393,6 +422,7 @@ impl CaptureService {
         }
         let mut task_ids = Vec::new();
         let mut dispatched = 0;
+        let mut failed = 0;
         let mut uncertain = 0;
         for id in &ids {
             let Some(target) = self
@@ -416,12 +446,15 @@ impl CaptureService {
             } else {
                 // Unmatched rows still honor the source host's silent defaults.
                 let Ok(transaction) = self
-                    .take_pending(id, Some(CaptureOutcome::InFlight), true)
+                    .take_pending(id, CaptureOutcome::InFlight, PendingUse::Silent)
                     .await
                 else {
                     continue;
                 };
-                let (dir, local_route) = if origin == CaptureOrigin::SystemOpen {
+                let (dir, local_route) = if matches!(
+                    origin,
+                    CaptureOrigin::SystemOpen | CaptureOrigin::SystemOpenUnknownContext
+                ) {
                     (None, None)
                 } else {
                     (
@@ -444,11 +477,14 @@ impl CaptureService {
                             .extend(result["taskIds"].as_array().into_iter().flatten().cloned());
                         self.record_outcome(id, CaptureOutcome::Accepted);
                     }
-                    // The baseline daemon transport has no delivery classification.
-                    // Never offer a replay after an admitted mixed batch mutation.
+                    Err(error) if task_create_definitely_rejected(&error) => {
+                        failed += 1;
+                        self.record_outcome(id, CaptureOutcome::Failed);
+                    }
+                    // No safe per-item replay when the transport might have lost a receipt.
                     Err(_) => {
                         uncertain += 1;
-                        self.record_outcome(id, CaptureOutcome::Accepted);
+                        self.record_outcome(id, CaptureOutcome::Uncertain);
                     }
                 }
             }
@@ -457,6 +493,7 @@ impl CaptureService {
             "transactionIds": ids,
             "taskIds": task_ids,
             "dispatchedCount": dispatched,
+            "failedCount": failed,
             "uncertainCount": uncertain,
         }))
     }
@@ -775,29 +812,46 @@ impl CaptureService {
         })?
     }
 
-    /// 确认/拒绝均只消费一次；确认时 `confirmed`（官方 UI 表单结果）经
-    /// [`merge_confirmed_request`] 合并进捕获原请求，`None` 按原请求建任务。
-    /// 不确认时 `failed` 区分「没能接管」（`failed`，扩展按失败回退）与用户拒绝（`rejected`）。
+    /// 确认用表单覆盖捕获原请求；有路由或显式目录的捕获在明确拒绝时保留原上下文，
+    /// 可修改表单后重试。丢失回执不重试。拒绝时用 `failed` 区分无法接管与主动取消。
     pub async fn resolve(
-        &self,
+        self: &Arc<Self>,
         transaction_id: &str,
         accepted: bool,
         failed: bool,
         disable_category_route: bool,
         confirmed: Option<CreateTaskRequest>,
     ) -> Result<Value, CaptureError> {
-        let CaptureTransaction {
-            request, category, ..
-        } = self.remove_pending(transaction_id).await?;
         if !accepted {
             let outcome = if failed {
                 CaptureOutcome::Failed
             } else {
                 CaptureOutcome::Rejected
             };
-            self.record_outcome(transaction_id, outcome);
+            self.take_pending(transaction_id, outcome, PendingUse::Confirmation)
+                .await?;
             return Ok(json!({ "accepted": false }));
         }
+        let (request, category, retryable, claim) = {
+            let mut pending = self.pending.lock().await;
+            let transaction = pending
+                .iter_mut()
+                .find(|tx| !tx.settling_silently && tx.public.transaction_id == transaction_id)
+                .ok_or(CaptureError::NotFound)?;
+            let claim = transaction
+                .group_creation
+                .get_or_insert_with(Default::default)
+                .clone()
+                .try_lock_owned()
+                .map_err(|_| CaptureError::Busy)?;
+            let retryable = transaction.public.retains_after_rejection();
+            (
+                transaction.request.clone(),
+                transaction.category.clone(),
+                retryable,
+                claim,
+            )
+        };
         let mut spec = match confirmed {
             Some(confirmed) => merge_confirmed_request(request, confirmed),
             None => captured_create_request(request),
@@ -814,16 +868,35 @@ impl CaptureService {
                 plan.apply(&mut spec, remembered.as_deref());
             }
         }
-        match self.create(spec, None, false).await {
-            Ok(created) => {
-                self.record_outcome(transaction_id, CaptureOutcome::Accepted);
-                Ok(created)
+        let service = Arc::clone(self);
+        let id = transaction_id.to_owned();
+        tokio::spawn(async move {
+            let _claim = claim;
+            let created = service.create(spec, None, false).await;
+            let outcome = match &created {
+                Ok(_) => CaptureOutcome::Accepted,
+                Err(error) if task_create_definitely_rejected(error) => {
+                    if retryable {
+                        return created;
+                    }
+                    CaptureOutcome::Failed
+                }
+                Err(_) => CaptureOutcome::Uncertain,
+            };
+            let mut pending = service.pending.lock().await;
+            pending.retain(|tx| tx.public.transaction_id != id);
+            service.record_outcome(&id, outcome);
+            service.publish_pending(&pending);
+            if outcome == CaptureOutcome::Uncertain {
+                Ok(json!({"accepted": true, "deliveryStatus": "uncertain"}))
+            } else {
+                created
             }
-            Err(error) => {
-                self.record_outcome(transaction_id, CaptureOutcome::Failed);
-                Err(error)
-            }
-        }
+        })
+        .await
+        .map_err(|_| {
+            CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::Internal, false))
+        })?
     }
 
     async fn create(
@@ -863,32 +936,35 @@ impl CaptureService {
     }
 }
 
-impl CaptureService {
-    /// 从确认队列取出事务（单次消费）并发布队列变更；正在建组的事务回 `Busy`。
-    async fn remove_pending(
-        &self,
-        transaction_id: &str,
-    ) -> Result<CaptureTransaction, CaptureError> {
-        self.take_pending(transaction_id, None, false).await
-    }
+#[derive(Clone, Copy)]
+enum PendingUse {
+    Confirmation,
+    Offline,
+    Silent,
+}
 
-    /// 同 [`remove_pending`](Self::remove_pending)；`interim` 在出队的同一把锁内记下，
-    /// 状态查询不会在出队与记结局之间看到 `unknown`。
+impl CaptureService {
+    /// 取出事务并发布队列变更；在同一把锁内记下结局，查询不会看到短暂的 `unknown`。
     async fn take_pending(
         &self,
         transaction_id: &str,
-        interim: Option<CaptureOutcome>,
-        silent: bool,
+        outcome: CaptureOutcome,
+        purpose: PendingUse,
     ) -> Result<CaptureTransaction, CaptureError> {
         let transaction = {
             let mut pending = self.pending.lock().await;
             let index = pending
                 .iter()
                 .position(|transaction| {
-                    transaction.settling_silently == silent
+                    transaction.settling_silently == matches!(purpose, PendingUse::Silent)
                         && transaction.public.transaction_id == transaction_id
                 })
                 .ok_or(CaptureError::NotFound)?;
+            if matches!(purpose, PendingUse::Offline)
+                && pending[index].public.routing_error.as_deref() == Some(CONTEXT_REQUIRED)
+            {
+                return Err(CaptureError::LocalContextRequired);
+            }
             if pending[index]
                 .group_creation
                 .as_ref()
@@ -897,9 +973,7 @@ impl CaptureService {
                 return Err(CaptureError::Busy);
             }
             let transaction = pending.remove(index).ok_or(CaptureError::NotFound)?;
-            if let Some(outcome) = interim {
-                self.record_outcome(transaction_id, outcome);
-            }
+            self.record_outcome(transaction_id, outcome);
             transaction
         };
         self.publish().await;
@@ -912,9 +986,13 @@ impl CaptureService {
         &self,
         transaction_id: &str,
     ) -> Result<DownloadRequest, CaptureError> {
-        self.take_pending(transaction_id, Some(CaptureOutcome::InFlight), false)
-            .await
-            .map(|transaction| transaction.request)
+        self.take_pending(
+            transaction_id,
+            CaptureOutcome::InFlight,
+            PendingUse::Offline,
+        )
+        .await
+        .map(|transaction| transaction.request)
     }
 
     /// 离线任务建成记 `accepted`，否则记 `failed`（浏览器扩展据此回退到浏览器下载）。
@@ -987,6 +1065,7 @@ fn pending_capture_dto(request: &DownloadRequest) -> PendingCaptureDto {
         file_size: request.file_size.unwrap_or(0).max(0),
         referrer: request.referrer.clone(),
         save_dir: request.save_dir.clone(),
+        save_dir_explicit: !request.save_dir.trim().is_empty(),
         has_cookies: !request.cookies.trim().is_empty() || cookie_header,
         header_names,
         suggested_target: None,
@@ -996,35 +1075,39 @@ fn pending_capture_dto(request: &DownloadRequest) -> PendingCaptureDto {
 
 /// `/download/batch` 把多个 URL 以换行连接成单个请求（`fluxdown_api::takeover::parse_batch`）；
 /// 建任务与确认事务都必须逐 URL 进行，否则 daemon 收到多行 URL，确认表单也会把它们拆成与事务
-/// 对不上的普通链接而丢掉 Cookie / Referer / 请求头。单 URL 原样保留；多 URL 只共享
-/// Cookie / Referer / 请求头 / 保存目录，文件名 / method / body / 音频轨 / 大小是单请求语义，丢弃。
-fn split_batch(request: DownloadRequest) -> Vec<DownloadRequest> {
+/// 对不上的普通链接而丢掉 Cookie / Referer / 请求头。多 URL 共享这些字段和保存目录，
+/// 但不能携带非 GET、请求体或音轨：不能把一个原始请求静默拆成可跨设备派发的 GET。
+fn split_batch(
+    request: DownloadRequest,
+    out: &mut Vec<DownloadRequest>,
+) -> Result<(), CaptureError> {
     let urls = request
         .url
         .lines()
         .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    if urls.len() <= 1 {
-        return vec![request];
+        .filter(|url| !url.is_empty());
+    if urls.clone().nth(1).is_none() {
+        out.push(request);
+        return Ok(());
     }
-    urls.into_iter()
-        .map(|url| DownloadRequest {
-            url,
-            filename: String::new(),
-            save_dir: request.save_dir.clone(),
-            referrer: request.referrer.clone(),
-            cookies: request.cookies.clone(),
-            headers: request.headers.clone(),
-            file_size: None,
-            mime_type: None,
-            method: None,
-            body: None,
-            audio_url: None,
-            routing_hints: None,
-        })
-        .collect()
+    if !request.allows_url_split() {
+        return Err(CaptureError::InvalidBatchContext);
+    }
+    out.extend(urls.map(|url| DownloadRequest {
+        url: url.to_owned(),
+        filename: String::new(),
+        save_dir: request.save_dir.clone(),
+        referrer: request.referrer.clone(),
+        cookies: request.cookies.clone(),
+        headers: request.headers.clone(),
+        file_size: None,
+        mime_type: None,
+        method: None,
+        body: None,
+        audio_url: None,
+        routing_hints: request.routing_hints,
+    }));
+    Ok(())
 }
 
 /// 建任务请求 + 不在 `CreateTaskRequest` 内的捕获附加信息（大小提示、参照文件名、分类路由）。
@@ -1247,6 +1330,10 @@ pub enum CaptureError {
     Busy,
     #[error("capture cannot create the selected group")]
     InvalidGroup,
+    #[error("a multi-URL capture cannot carry a request method, body or audio track")]
+    InvalidBatchContext,
+    #[error("capture requires local request context")]
+    LocalContextRequired,
     #[error("daemon capture create failed: {0:?}")]
     Daemon(fluxdown_protocol::RpcErrorData),
     #[error(transparent)]
@@ -1449,6 +1536,137 @@ mod tests {
         assert_eq!(pending[0].public.suggested_target, None);
         assert_eq!(pending[0].request.cookies, request.cookies);
         assert_eq!(pending[0].request.headers, request.headers);
+    }
+
+    #[tokio::test]
+    async fn context_blind_system_link_cannot_leave_local_confirmation() {
+        let capture = service(json!({
+            "download.silent_download": true,
+            "download.capture_device_rules": "zip=cloud:phone",
+        }));
+        let request =
+            serde_json::from_value(json!({"url": "https://example.com/app.zip"})).unwrap();
+        let result = capture
+            .submit(request, CaptureOrigin::SystemOpenUnknownContext)
+            .await
+            .expect("local confirmation");
+        let id = result["transactionIds"][0].as_str().unwrap();
+        assert!(matches!(
+            capture.take_for_offline(id).await,
+            Err(CaptureError::LocalContextRequired)
+        ));
+        assert!(matches!(
+            capture.resolve_routed(id, "cloud:phone".to_owned(), None).await,
+            Err(CaptureError::Daemon(error))
+                if error.code == ApplicationErrorCode::InvalidArgument
+        ));
+        let row = capture
+            .list()
+            .await
+            .pop()
+            .expect("still awaiting confirmation");
+        assert_eq!(row.transaction_id, id);
+        assert_eq!(row.routing_error.as_deref(), Some(super::CONTEXT_REQUIRED));
+        assert!(row.suggested_target.is_none());
+    }
+
+    #[tokio::test]
+    async fn rejected_local_confirmation_retains_request_context_for_correction() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (capture, mut calls, _events, stop, server) = daemon_service().await;
+            let submitted = capture
+                .submit(captured(), CaptureOrigin::External)
+                .await
+                .unwrap();
+            let id = submitted["transactionIds"][0].as_str().unwrap();
+            for reject in [true, false] {
+                let worker = {
+                    let capture = capture.clone();
+                    let id = id.to_owned();
+                    tokio::spawn(
+                        async move { capture.resolve(&id, true, false, false, None).await },
+                    )
+                };
+                let (call, reply) = calls.recv().await.unwrap();
+                let request: fluxdown_protocol::DaemonCreateTaskParams =
+                    serde_json::from_value(call.params.unwrap()).unwrap();
+                assert_eq!(request.request.cookies, "sid=1");
+                assert_eq!(request.request.method.as_deref(), Some("POST"));
+                assert_eq!(request.request.save_dir, "/captured");
+                if reject {
+                    reply
+                        .send(Err(RpcErrorData::new(
+                            ApplicationErrorCode::InvalidArgument,
+                            false,
+                        )))
+                        .unwrap();
+                    assert!(worker.await.unwrap().is_err());
+                    assert_eq!(capture.statuses(&[id.to_owned()]).await[id], "pending");
+                } else {
+                    reply.send(Ok(json!({"taskId":"created"}))).unwrap();
+                    assert_eq!(worker.await.unwrap().unwrap()["taskId"], "created");
+                    assert_eq!(capture.statuses(&[id.to_owned()]).await[id], "accepted");
+                }
+            }
+            stop.send(()).unwrap();
+            drop(capture);
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mixed_batch_reports_definite_rejection_without_replaying_uncertain_items() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (capture, mut calls, _events, stop, server) = daemon_service().await;
+            capture.events.publish(AgentEvent::PreferencesChanged(
+                fluxdown_protocol::AgentPreferencesDto {
+                    revision: 1,
+                    values: preferences(json!({
+                        "download.silent_download": true,
+                        "download.capture_device_rules": "zip=link:missing",
+                    })),
+                },
+            ));
+            let worker = {
+                let capture = capture.clone();
+                tokio::spawn(async move {
+                    let requests = ["waiting.zip", "rejected.bin", "unknown.bin"].map(|name| {
+                        serde_json::from_value(json!({
+                            "url": format!("https://example.com/{name}")
+                        }))
+                        .unwrap()
+                    });
+                    capture
+                        .submit_many(requests.into(), CaptureOrigin::External)
+                        .await
+                })
+            };
+            for code in [
+                ApplicationErrorCode::InvalidArgument,
+                ApplicationErrorCode::Unavailable,
+            ] {
+                let (_, reply) = calls.recv().await.expect("local create");
+                reply
+                    .send(Err(RpcErrorData::new(code, false)))
+                    .expect("daemon reply");
+            }
+            let result = worker.await.expect("worker").expect("batch receipt");
+            let ids: Vec<String> =
+                serde_json::from_value(result["transactionIds"].clone()).unwrap();
+            assert_eq!(result["failedCount"], 1);
+            assert_eq!(result["uncertainCount"], 1);
+            let statuses = capture.statuses(&ids).await;
+            assert_eq!(statuses[&ids[0]], "pending");
+            assert_eq!(statuses[&ids[1]], "failed");
+            assert_eq!(statuses[&ids[2]], "uncertain");
+            stop.send(()).expect("stop test daemon");
+            drop(capture);
+            server.await.expect("daemon server");
+        })
+        .await
+        .expect("mixed batch lifecycle");
     }
 
     #[tokio::test]
@@ -1748,7 +1966,16 @@ mod tests {
     fn batch_request_splits_per_url_sharing_only_request_context() {
         let mut batch = captured();
         batch.url = "https://example.com/a.bin\n\n  https://example.com/b.bin  \n".to_owned();
-        let split = split_batch(batch);
+        let mut split = Vec::new();
+        assert!(matches!(
+            split_batch(batch.clone(), &mut split),
+            Err(CaptureError::InvalidBatchContext)
+        ));
+        assert!(split.is_empty());
+        batch.method = None;
+        batch.body = None;
+        batch.audio_url = None;
+        split_batch(batch, &mut split).expect("split GET batch");
         assert_eq!(split.len(), 2);
         assert_eq!(split[0].url, "https://example.com/a.bin");
         assert_eq!(split[1].url, "https://example.com/b.bin");
@@ -1762,7 +1989,8 @@ mod tests {
             assert!(request.audio_url.is_none() && request.file_size.is_none());
         }
 
-        let single = split_batch(captured());
+        let mut single = Vec::new();
+        split_batch(captured(), &mut single).expect("single POST");
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].url, "https://example.com/a.bin");
         assert_eq!(single[0].filename, "a.bin");

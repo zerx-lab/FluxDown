@@ -1,4 +1,5 @@
 import FluxDomain
+import Foundation
 import Testing
 
 @testable import FluxDown
@@ -215,7 +216,7 @@ struct NewDownloadCategoryMemoryTests {
             #expect(request.offeredSaveDir == nil)
             #expect(request.saveDir == form.saveDir)
             #if FULL_FLAVOR
-            let base = form.manifestBase(queue: "", manualProxy: "")
+            let base = try #require(ManifestBaseOptions(request: request, categoryMode: form.categoryState.mode))
             #expect(base.categoryMode == mode)
             #expect(base.offeredSaveDir == nil)
             #expect(base.saveDir == form.saveDir)
@@ -233,6 +234,17 @@ struct NewDownloadCategoryMemoryTests {
         let none = NewDownloadForm(prefill: "", state: try state(mode: .string("none"), categories: []))
         #expect(none.categoryState.mode == .noCategory)
         #expect(none.saveDir == "/default")
+    }
+
+    @Test func capturedSaveDirectoryOverridesRememberedCategory() throws {
+        let capture = ExternalCapture(try #require(URL(string:
+            "fluxdown://download?url=https%3A%2F%2Fhost.test%2Fa.zip&saveDir=%2Fexplicit"
+        )))
+        let form = NewDownloadForm(prefill: capture.link, state: try state(mode: .string("category:" + category.id)), capture: capture)
+        let request = try #require(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first)
+        #expect(form.categoryState.mode == .noCategory)
+        #expect(request.saveDir == "/explicit")
+        #expect(request.offeredSaveDir == nil)
     }
 
     @Test func separateHostSnapshotsRestoreTheirOwnModes() throws {

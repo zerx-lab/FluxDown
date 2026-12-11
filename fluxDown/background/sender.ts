@@ -9,6 +9,8 @@ import type { DispatchTarget } from "@/utils/download-dispatch";
 import type { DownloadRequest } from "@/utils/native-messaging";
 import { extractCleanFilename } from "@/utils/filename";
 import { t } from "@/utils/i18n";
+import { captureDeliveryIssues } from "@/utils/capture-receipt";
+import type { CaptureDeliveryIssues } from "@/utils/capture-receipt";
 import { allowBypass, claimAppDownNotice, markAppDown, markAppUp, probeAppReachable } from "./breaker";
 import { notify } from "./notify";
 import type { SendResult } from "./protocol";
@@ -29,10 +31,31 @@ import { createSendDeduper, interceptDedupeKey } from "./send-dedupe";
  * 补上 request 阶段 headers 规则为该 URL 声明的请求头，只补缺失的名字（浏览器真实请求头优先）。
  * 单条与批量下载共用。
  */
-export function withRuleHeaders(url: string, pageUrl: string, headers: Record<string, string>): Record<string, string> {
+function withRuleHeaders(url: string, pageUrl: string, headers: Record<string, string>): Record<string, string> {
   const present = new Set(Object.keys(headers).map((name) => name.toLowerCase()));
   const missing = Object.entries(getEngine().requestHeaders(url, pageUrl)).filter(([name]) => !present.has(name));
   return missing.length > 0 ? { ...headers, ...Object.fromEntries(missing) } : headers;
+}
+
+/** Construct identical local replay context for single and batch sends. */
+export function browserReplayContext(
+  url: string, referrer: string | undefined, headers: Record<string, string>, fromPage?: boolean,
+): Pick<DownloadRequest, "referrer" | "headers" | "routingHints"> {
+  const ruleHeaders = withRuleHeaders(url, referrer || "", headers);
+  const replayHeaders = withBrowserUserAgent(ruleHeaders) ?? ruleHeaders;
+  const fallbackUserAgent = replayHeaders !== ruleHeaders;
+  const pageReferrer = Boolean(referrer && fromPage === true);
+  return {
+    referrer: referrer || "",
+    headers: Object.keys(replayHeaders).length > 0 ? replayHeaders : undefined,
+    routingHints: pageReferrer || fallbackUserAgent ? { pageReferrer, fallbackUserAgent } : undefined,
+  };
+}
+
+export function captureDeliveryWarning({ failedCount, uncertainCount }: CaptureDeliveryIssues): string | undefined {
+  return failedCount || uncertainCount
+    ? t("notify.deliveryReport", { failed: String(failedCount), uncertain: String(uncertainCount) })
+    : undefined;
 }
 
 /** 一次发送请求（单条下载）。 */
@@ -200,21 +223,11 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     extraHeaders = storedHeaders;
   }
 
-  // 策略 4：request 阶段 headers 规则为该 CDN 声明的请求头（Referer / Origin 等）。
-  extraHeaders = withRuleHeaders(url, referrer || "", extraHeaders);
-
-  // #610：所有下载路径统一兜底补上浏览器真实 UA。
-  const replayHeaders = withBrowserUserAgent(extraHeaders) ?? extraHeaders;
-  const fallbackUserAgent = replayHeaders !== extraHeaders;
-  const pageReferrer = Boolean(referrer && input.pageReferrer);
-
   const request: DownloadRequest = {
     url,
     filename: filename || "",
-    referrer: referrer || "",
     cookies: cookieString,
-    headers: Object.keys(replayHeaders).length > 0 ? replayHeaders : undefined,
-    routingHints: pageReferrer || fallbackUserAgent ? { pageReferrer, fallbackUserAgent } : undefined,
+    ...browserReplayContext(url, referrer, extraHeaders, input.pageReferrer),
     fileSize,
     mimeType,
     method: reqRecord.method,
@@ -229,16 +242,23 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   const notifyOk = await shouldNotifyChannel(response.channel);
 
   if (response.success) {
-    // 发送成功 → 本机 App 在线，立即解除可用性熔断；远程成功不代表本机在线。
+    // The receipt acknowledges handling even if remote dispatch was rejected or unconfirmed.
     if (response.channel !== "remote") markAppUp();
-    await incrementStat("sent");
-    maybeArmTaskPollForChannel(response.channel);
-    // notify 内置 5s 同文去重，密集拦截同一文件不会弹窗风暴。
-    if (notifyOk) {
-      const shownName = filename || extractCleanFilename(undefined, url) || url;
-      notify(t("notify.downloadSent"), t("notify.sentToFluxDown", { name: shownName }));
+    const issues = captureDeliveryIssues(response.data);
+    const warning = captureDeliveryWarning(issues);
+    if (warning) {
+      notify(t("notify.deliveryIssue"), warning);
+      // Only the capture tracker can replay a definitively rejected intercepted transaction.
+      if (issues.failedCount > 0) await incrementStat("failed");
+    } else {
+      await incrementStat("sent");
+      maybeArmTaskPollForChannel(response.channel);
+      if (notifyOk) {
+        const shownName = filename || extractCleanFilename(undefined, url) || url;
+        notify(t("notify.downloadSent"), t("notify.sentToFluxDown", { name: shownName }));
+      }
     }
-    const outcome: SendOutcome = { success: true, channel: response.channel, data: response.data };
+    const outcome: SendOutcome = { success: true, channel: response.channel, data: response.data, ...(warning ? { warning } : {}) };
     for (const observer of sendObservers) observer(input, outcome);
     return outcome;
   }

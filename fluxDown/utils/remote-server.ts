@@ -45,6 +45,27 @@ export interface RemotePingResult extends ApiResponse {
   version?: string;
 }
 
+interface RemoteDownloadReceipt {
+  dispatchedCount: number;
+  failedCount: number;
+  uncertainCount: number;
+}
+
+interface RemoteDownloadResult extends ApiResponse {
+  data?: RemoteDownloadReceipt;
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isDownloadReceipt(data: unknown): data is RemoteDownloadReceipt {
+  return !!data && typeof data === "object"
+    && "dispatchedCount" in data && isCount(data.dispatchedCount)
+    && "failedCount" in data && isCount(data.failedCount)
+    && "uncertainCount" in data && isCount(data.uncertainCount);
+}
+
 function buildHeaders(cfg: RemoteServerConfig): HeadersInit {
   return {
     "Content-Type": "application/json",
@@ -69,7 +90,7 @@ async function postJson(
   cfg: RemoteServerConfig,
   body: unknown,
   timeoutMs: number,
-): Promise<ApiResponse> {
+): Promise<RemoteDownloadResult> {
   if (!cfg.remoteUrl) {
     return { success: false, message: "remote_not_configured" };
   }
@@ -122,17 +143,19 @@ async function postJson(
     };
   }
 
-  return {
+  const result: RemoteDownloadResult = {
     success: true,
     message: typeof data.message === "string" ? data.message : undefined,
   };
+  if (isDownloadReceipt(data.data)) result.data = data.data;
+  return result;
 }
 
 /** 投递单个下载请求到远程服务器：POST {remoteUrl}/download */
 export async function remoteSendDownloadRequest(
   req: DownloadRequest,
   cfg: RemoteServerConfig,
-): Promise<ApiResponse> {
+): Promise<RemoteDownloadResult> {
   return postJson(`${cfg.remoteUrl}/download`, cfg, req, DOWNLOAD_TIMEOUT_MS);
 }
 
@@ -140,13 +163,145 @@ export async function remoteSendDownloadRequest(
 export async function remoteSendBatchDownloadRequest(
   items: BatchDownloadItem[],
   cfg: RemoteServerConfig,
-): Promise<ApiResponse> {
+): Promise<RemoteDownloadResult> {
   return postJson(
     `${cfg.remoteUrl}/download/batch`,
     cfg,
     { items },
     DOWNLOAD_TIMEOUT_MS,
   );
+}
+
+/** Run independent HTTP units without flooding the remote server. */
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  async function worker(): Promise<void> {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index]);
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, items.length) }, () => worker()),
+  );
+  return results;
+}
+
+const TRACK_PAIR_FANOUT_CONCURRENCY = 6;
+
+/**
+ * 服务端 /download/batch 把整批 URL 共用「首个非空」的 cookies/referrer/headers，
+ * 且丢弃 filename/fileSize/mimeType/method/body/audioUrl。因此只有上下文完全相同、
+ * 且不带这些逐条字段的条目才能安全合并为一次批量 POST；其余逐条 POST /download，
+ * 避免 A 站的 Cookie/Authorization 被发往批内其他主机。
+ */
+function batchContextKey(item: BatchDownloadItem): string | null {
+  if (
+    item.audioUrl ||
+    item.filename ||
+    item.mimeType ||
+    item.method ||
+    item.body ||
+    item.routingHints ||
+    (item.fileSize !== undefined && item.fileSize !== 0)
+  ) {
+    return null;
+  }
+  return JSON.stringify([
+    item.cookies ?? "",
+    item.referrer ?? "",
+    item.saveDir ?? "",
+    Object.entries(item.headers ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)),
+  ]);
+}
+
+export async function remoteSendBatchPreservingAudio(
+  items: BatchDownloadItem[],
+  cfg: RemoteServerConfig,
+): Promise<RemoteDownloadResult> {
+  const groups = new Map<string, BatchDownloadItem[]>();
+  const singles: BatchDownloadItem[] = [];
+  for (const item of items) {
+    const key = batchContextKey(item);
+    if (key === null) {
+      singles.push(item);
+      continue;
+    }
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
+  }
+  const units: Array<{ size: number; run: () => Promise<RemoteDownloadResult> }> = [];
+  for (const group of groups.values()) {
+    if (group.length === 1) singles.push(group[0]);
+    else
+      units.push({
+        size: group.length,
+        run: () => remoteSendBatchDownloadRequest(group, cfg),
+      });
+  }
+  for (const item of singles) {
+    units.push({ size: 1, run: () => remoteSendDownloadRequest(item, cfg) });
+  }
+
+  const results = await mapWithConcurrency(
+    units,
+    TRACK_PAIR_FANOUT_CONCURRENCY,
+    (unit) => unit.run(),
+  );
+  // Preserve stable error prefixes and the receipt for a single HTTP unit.
+  if (results.length === 1) return results[0];
+
+  // Acknowledged units must not be retried, even if every item has a terminal
+  // issue. Missing HTTP acknowledgments still count toward the delivery warning
+  // in a partially acknowledged batch.
+  let acknowledged = 0;
+  let hasReceipt = false;
+  const receipt: RemoteDownloadReceipt = {
+    dispatchedCount: 0,
+    failedCount: 0,
+    uncertainCount: 0,
+  };
+  results.forEach((result, i) => {
+    const size = units[i].size;
+    if (!result.success) {
+      hasReceipt = true;
+      if (result.message?.startsWith("remote_unreachable")
+        || result.message?.startsWith("remote_bad_response")) {
+        receipt.uncertainCount += size;
+      } else {
+        receipt.failedCount += size;
+      }
+      return;
+    }
+    acknowledged += size;
+    if (result.data) {
+      hasReceipt = true;
+      receipt.dispatchedCount += result.data.dispatchedCount;
+      receipt.failedCount += result.data.failedCount;
+      receipt.uncertainCount += result.data.uncertainCount;
+    }
+  });
+
+  if (acknowledged === 0 && receipt.uncertainCount === 0) {
+    return { success: false, message: `Batch failed: ${results[0]?.message ?? "All items failed"}` };
+  }
+  const total = items.length;
+  const failed = total - acknowledged;
+  return {
+    success: true,
+    message: acknowledged === 0
+      ? "delivery could not be confirmed"
+      : failed > 0
+        ? `${acknowledged}/${total} items sent (${failed} failed)`
+        : `${acknowledged} items sent`,
+    ...(hasReceipt && { data: receipt }),
+  };
 }
 
 type RemoteTask = Omit<import("./native-messaging").TaskBrief, "speed">;

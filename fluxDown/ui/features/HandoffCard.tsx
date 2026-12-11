@@ -85,8 +85,9 @@ export function HandoffCard({ handoff: h, canChoosePageTarget, tabId }: {
       if (res?.cancelled) {
         showToast(t("remote.manualCancelled"));
       } else if (res?.success) {
+        if (res.warning) showToast(res.warning);
         if (res.taskId) setResolving(res.taskId);
-        else showToast(t(res.channel === "remote" ? "notify.downloadSent" : "handoff.sent"), "success");
+        else if (!res.warning) showToast(t(res.channel === "remote" ? "notify.downloadSent" : "handoff.sent"), "success");
       } else showToast(res?.message || t("list.sendFailed"), "error");
     } catch {
       showToast(t("list.sendFailed"), "error");

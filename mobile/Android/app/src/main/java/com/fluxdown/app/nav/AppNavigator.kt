@@ -8,6 +8,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateSet
 import androidx.compose.runtime.staticCompositionLocalOf
 import com.fluxdown.core.capture.ExternalDownload
+import com.fluxdown.core.host.HostSession
 import com.fluxdown.core.model.HostRef
 
 /** 顶层目的地（浮动导航坞 / Rail）。 */
@@ -33,6 +34,8 @@ enum class SettingsPage {
 
 /** 浮动 Sheet（同时最多一个；X1–X3 选择请求由 shell 依据主机状态单独呈现）。 */
 sealed interface SheetRoute {
+    class DownloadOrigin(val host: HostRef, val session: HostSession)
+
     /**
      * N1：[prefill] = 预填链接（粘贴 / 扫码）；[external] = 外部唤起（浏览器外部下载器 / 分享 / 协议链接）的
      * 请求，带 Cookie / 来源页 / 请求头 / 建议文件名；[targetId] = 「下载到」预选的 [com.fluxdown.core.protocol.DispatchTarget.id]
@@ -42,6 +45,7 @@ sealed interface SheetRoute {
         val prefill: String = "",
         val external: ExternalDownload? = null,
         val targetId: String? = null,
+        val origin: DownloadOrigin? = null,
     ) : SheetRoute
     /** R3：新建（[sourceId] = null，[prefillUrl] 预填地址）/ 编辑订阅。 */
     data class RssEditor(val sourceId: String? = null, val prefillUrl: String = "") : SheetRoute

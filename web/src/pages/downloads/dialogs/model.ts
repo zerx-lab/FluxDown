@@ -250,6 +250,30 @@ export interface UrlDraft {
   literalUrls: ReadonlySet<string>
 }
 
+/** Remove whole captured URL rows without rewriting surviving commands or expanding ranges.
+ * The caller also excludes retired URLs when parsing, for URLs inside a range or mixed command. */
+export function removeDraftUrls(draft: UrlDraft, urls: ReadonlySet<string>): UrlDraft {
+  let removed = false
+  let droppingOptions = false
+  const kept = joinContinuations(draft.text).split('\n').filter((line) => {
+    const clean = line.replace(INVISIBLE, '')
+    const trimmed = clean.trim()
+    if (trimmed === '' || trimmed.startsWith('#')) return true
+    if (/^[ \t]/.test(clean) && !startsWithLink(rustTrim(clean))) return !droppingOptions
+    const url = LEADING_URL.exec(trimmed)?.[0]
+    const command = url ? null : parseCommand(rustTrim(clean))
+    droppingOptions = url ? urls.has(url) : Boolean(command?.entries.length &&
+      command.entries.every((entry) => urls.has(entry.url)))
+    removed ||= droppingOptions
+    return !droppingOptions
+  })
+  if (!removed) return draft
+  return {
+    text: kept.join('\n'),
+    literalUrls: new Set([...draft.literalUrls].filter((url) => !urls.has(url))),
+  }
+}
+
 /** Only newly inserted entries become literal; a skipped duplicate does not change a manual range. */
 export function appendLiteralEntries(draft: UrlDraft, entries: Iterable<UrlEntry>): UrlDraft {
   let literalUrls: Set<string> | undefined

@@ -67,6 +67,8 @@ async function loadStats(): Promise<CancelStats> {
 async function applyAction(action: CaptureAction): Promise<void> {
   if (action.kind === "fallback") {
     await fallbackToBrowserDownload(action.capture.url, action.capture.filename, true);
+  } else if (action.kind === "warnUncertain") {
+    notify(t("notify.deliveryIssue"), t("notify.deliveryReport", { failed: "0", uncertain: "1" }));
   } else if (action.kind === "recordReject") {
     const now = Date.now();
     const stats = pruneCancelStats(await loadStats(), now);

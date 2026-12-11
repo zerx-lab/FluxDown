@@ -436,7 +436,7 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
 
   async downloadUrls(req, sender) {
     const tabId = await resolveTabId(sender, req.tabId);
-    return downloadManualUrls(req.urls, req.referrer, tabId, req.channel);
+    return downloadManualUrls(req.urls, req.pageUrl, tabId, req.channel);
   },
 
   async interceptMagnet(req, sender) {

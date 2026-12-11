@@ -1,3 +1,4 @@
+import FluxDomain
 import Foundation
 
 nonisolated struct CaptureDeviceRule {
@@ -66,7 +67,8 @@ nonisolated struct ExternalCapture: Hashable {
     init(_ url: URL) {
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let query: [URLQueryItem]
-        if url.scheme?.lowercased() == "fluxdown", let encoded = components?.percentEncodedQuery {
+        let isEnvelope = url.scheme?.lowercased() == "fluxdown"
+        if isEnvelope, let encoded = components?.percentEncodedQuery {
             // Form encoding represents spaces with `+`; a literal plus is `%2B`.
             components?.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%20")
             query = components?.queryItems ?? []
@@ -74,7 +76,16 @@ nonisolated struct ExternalCapture: Hashable {
             query = []
         }
         let nestedURL = query.first(where: { $0.name == "url" })?.value
-        link = nestedURL.flatMap { $0.isEmpty ? nil : $0 } ?? url.absoluteString
+        link = nestedURL ?? url.absoluteString
+        if isEnvelope {
+            unsupported = components?.host?.lowercased() != "download"
+                || components?.user != nil || components?.password != nil || components?.port != nil
+                || (components?.path != "" && components?.path != "/") || components?.fragment != nil
+                || nestedURL == nil
+        }
+        // The captured source is a single URL, not an aria2 batch or a fragment of one.
+        let parsed = parseEntries(link)
+        if parsed.count != 1 || parsed.first?.url != link { unsupported = true }
         var seen = Set<String>()
         for field in query {
             let name = field.name == "dir" ? "saveDir" : field.name
@@ -86,16 +97,21 @@ nonisolated struct ExternalCapture: Hashable {
             case "dir", "saveDir": saveDir = value
             case "cookies": cookies = value
             case "referrer": referrer = value
-            case "autoStart": autoStart = value == "1"
+            case "autoStart":
+                if value != "0" && value != "1" { unsupported = true }
+                autoStart = value == "1"
             case "headers":
                 if !value.isEmpty {
-                    if let data = value.data(using: .utf8),
-                       let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+                    if let decoded = try? JSONDecoder().decode([String: String].self, from: Data(value.utf8)),
+                       Set(decoded.keys.map { $0.lowercased() }).count == decoded.count {
                         headers = decoded
                     } else { unsupported = true }
                 }
             default: unsupported = true
             }
+        }
+        if !cookies.isEmpty || !referrer.isEmpty || !headers.isEmpty {
+            if http == nil { unsupported = true }
         }
     }
 
@@ -111,6 +127,21 @@ nonisolated struct ExternalCapture: Hashable {
         guard let parts = http else { return false }
         return parts.user == nil && parts.password == nil && cookies.isEmpty && referrer.isEmpty
             && headers.isEmpty && !unsupported && saveDir.isEmpty
+    }
+
+    func plan(in state: HostState) -> (capture: Self, attemptSilent: Bool)? {
+        guard let prefs = state.preferencesSnapshot else { return nil }
+        var capture = self
+        if let rule = route(prefs.string(CaptureDeviceRule.preferenceKey, default: "")) {
+            if portable {
+                capture.targetId = rule
+            } else {
+                capture.routingIssue = .contextRequired
+            }
+        }
+        let attemptSilent = capture.targetId != nil && state.connection == .live && autoStart != false
+            && prefs.bool("download.silent_download", default: false)
+        return (capture, attemptSilent)
     }
 
     func route(_ wire: String) -> String? {

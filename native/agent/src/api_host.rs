@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use fluxdown_api::service::{ApiError, ApiHost, LiveSpeed, TaskEvent};
+use fluxdown_api::service::{ApiError, ApiHost, ExternalDownloadReceipt, LiveSpeed, TaskEvent};
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
     ApplicationErrorCode, BtGuardEntriesAddParams, BtGuardEntriesListDto, BtGuardEntriesListParams,
@@ -221,15 +221,25 @@ impl ApiHost for AgentApiHost {
             .inspect(|snapshot| snapshot.daemon.queues.clone()))
     }
 
-    async fn submit_external(&self, request: DownloadRequest) -> Result<(), ApiError> {
+    async fn submit_external(
+        &self,
+        request: DownloadRequest,
+    ) -> Result<Option<ExternalDownloadReceipt>, ApiError> {
         if request.url.lines().all(|line| line.trim().is_empty()) {
             return Err(ApiError::BadRequest("url is required".to_owned()));
         }
-        self.capture
+        let result = self
+            .capture
             .submit(request, crate::capture::CaptureOrigin::External)
             .await
-            .map(|_| ())
-            .map_err(capture_error)
+            .map_err(capture_error)?;
+        Ok(result
+            .get("dispatchedCount")
+            .map(|count| ExternalDownloadReceipt {
+                dispatched_count: count.as_u64().unwrap_or_default(),
+                failed_count: result["failedCount"].as_u64().unwrap_or_default(),
+                uncertain_count: result["uncertainCount"].as_u64().unwrap_or_default(),
+            }))
     }
 
     async fn get_config(&self) -> Result<HashMap<String, String>, ApiError> {
@@ -737,6 +747,7 @@ fn capture_error(error: CaptureError) -> ApiError {
             data,
         )),
         CaptureError::Full => ApiError::Unavailable,
+        CaptureError::InvalidBatchContext => ApiError::BadRequest(error.to_string()),
         other => ApiError::Internal(other.to_string()),
     }
 }

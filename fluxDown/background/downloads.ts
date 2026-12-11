@@ -7,6 +7,7 @@ import { sendBatchDownloadRequest, warmupNativeHost } from "@/utils/download-dis
 import type { DispatchTarget } from "@/utils/download-dispatch";
 import { extractCleanFilename } from "@/utils/filename";
 import { t } from "@/utils/i18n";
+import { captureDeliveryIssues } from "@/utils/capture-receipt";
 import { candidateFilename, defaultCandidateVariant } from "@/utils/media-candidates";
 import type { BatchDownloadItem } from "@/utils/native-messaging";
 import { isAndroidPlatform } from "@/utils/platform";
@@ -15,14 +16,16 @@ import { notify, sleep } from "./notify";
 import { CANCELLED_SELECTION, createManualBatches } from "./manual-batches";
 import { chooseManualTarget } from "./manual-target";
 import type { SendResult } from "./protocol";
-import { extractAuthFromCache, requestHeaderCache, withBrowserUserAgent } from "./request-cache";
+import { extractAuthFromCache, requestHeaderCache, requestRecordCache } from "./request-cache";
+import { lookupRequestRecord } from "./request-record";
 import {
+  browserReplayContext,
+  captureDeliveryWarning,
   describeSendError,
   openProtocolUrl,
   resolveSaveDir,
   sendToFluxDown,
   shouldNotifyChannel,
-  withRuleHeaders,
 } from "./sender";
 import { incrementStat } from "./stats";
 import { maybeArmTaskPollForChannel } from "./tasks";
@@ -77,6 +80,7 @@ export async function downloadCandidate(
     fileSize: variant.fileSize && variant.fileSize > 0 ? variant.fileSize : -1,
     mimeType: variant.mimeType,
     referrer: view.pageUrl,
+    pageReferrer: true,
     storedCookies: video?.cookies || audio?.cookies,
     storedHeaders: mergeStoredHeaders(video?.headers, audio?.headers),
     channel,
@@ -85,6 +89,7 @@ export async function downloadCandidate(
   return {
     success: result.success,
     message: result.success ? undefined : result.message ?? t("notify.sendFailed"),
+    warning: result.warning,
     channel: result.channel,
   };
 }
@@ -117,6 +122,7 @@ interface BatchInput {
   url: string;
   audioUrl?: string;
   referrer?: string;
+  pageReferrer?: boolean;
   filename?: string;
   fileSize?: number;
   mimeType?: string;
@@ -169,6 +175,8 @@ async function sendBatch(
 
   const batchItems: BatchDownloadItem[] = await Promise.all(
     items.map(async (item) => {
+      const reqRecord = lookupRequestRecord(requestRecordCache, item.url);
+      if (reqRecord.method || reqRecord.body) requestRecordCache.delete(item.url);
       const itemAuth = extractAuthFromCache(item.url);
       let cookieString = itemAuth.cookies || "";
       let extraHeaders: Record<string, string> = itemAuth.headers || {};
@@ -201,10 +209,11 @@ async function sendBatch(
       return {
         url: item.url,
         audioUrl: item.audioUrl,
-        referrer: item.referrer || "",
         filename: item.filename,
         cookies: cookieString,
-        headers: withBrowserUserAgent(withRuleHeaders(item.url, item.referrer || "", extraHeaders)),
+        ...browserReplayContext(item.url, item.referrer, extraHeaders, item.pageReferrer),
+        method: reqRecord.method,
+        body: reqRecord.body,
         fileSize: item.fileSize,
         mimeType: item.mimeType,
         saveDir: await resolveSaveDir({ url: item.url, referrer: item.referrer, pageHost }),
@@ -214,17 +223,23 @@ async function sendBatch(
 
   const response = await sendBatchDownloadRequest(batchItems, channel);
   const notifyOk = await shouldNotifyChannel(response.channel);
+  const issues = captureDeliveryIssues(response.data);
+  const warning = captureDeliveryWarning(issues);
   if (response.success) {
-    await incrementStat("sent");
-    maybeArmTaskPollForChannel(response.channel);
-    if (notifyOk) {
-      notify(t("notify.downloadSent"), t("notify.batchSentDetail", { count: String(items.length) }));
+    if (issues.failedCount + issues.uncertainCount < items.length) {
+      await incrementStat("sent");
+      maybeArmTaskPollForChannel(response.channel);
+    } else if (issues.failedCount > 0) {
+      await incrementStat("failed");
     }
-    return { success: true, channel: response.channel };
+    if (warning) notify(t("notify.deliveryIssue"), warning);
+    else if (notifyOk) notify(t("notify.downloadSent"), t("notify.batchSentDetail", { count: String(items.length) }));
+    return { success: true, channel: response.channel, ...(warning ? { warning } : {}) };
   }
   await incrementStat("failed");
-  if (notifyOk) notify(t("notify.sendFailed"), describeSendError(response.message));
-  return { success: false, message: response.message, channel: response.channel };
+  const detail = warning ? `${describeSendError(response.message)} ${warning}` : undefined;
+  if (detail || notifyOk) notify(t("notify.sendFailed"), detail ?? describeSendError(response.message));
+  return { success: false, message: detail ?? response.message, channel: response.channel };
 }
 
 /** 资源行下载：只有一条走 sendToFluxDown（可携带完整认证与请求事务），多条走批量。 */
@@ -244,6 +259,7 @@ export async function downloadResources(
     const result = await sendToFluxDown({
       url: r.url,
       referrer: r.pageUrl || pageUrl,
+      pageReferrer: true,
       filename: extractCleanFilename(r.filename, r.url, r.mimeType),
       // IDM/NDM 策略：嗅探来源跳过 probe（一次性 token URL 会被 probe 消耗）。
       fileSize: r.size > 0 ? r.size : -1,
@@ -253,12 +269,13 @@ export async function downloadResources(
       channel,
       pageHost,
     });
-    return { success: result.success, message: result.message, channel: result.channel };
+    return { success: result.success, message: result.message, warning: result.warning, channel: result.channel };
   }
   return sendBatch(
     resources.map((r) => ({
       url: r.url,
       referrer: r.pageUrl || pageUrl,
+      pageReferrer: true,
       filename: r.filename,
       fileSize: r.size > 0 ? r.size : -1,
       mimeType: r.mimeType,
@@ -290,12 +307,11 @@ function magnetName(url: string): string | undefined {
 /** 分块后的 URL 投递：单条仍走完整的单条发送，多条走批量。 */
 async function sendUrlChunk(
   urls: string[],
-  referrer: string | undefined,
+  pageUrl: string | undefined,
   tabId: number | undefined,
   channel: DispatchTarget | undefined,
 ): Promise<SendResult> {
-  const pageUrl = tabId !== undefined && tabId >= 0 ? getTabPageUrl(tabId) : "";
-  const effectiveReferrer = referrer || pageUrl || undefined;
+  const effectiveReferrer = pageUrl || (tabId !== undefined && tabId >= 0 ? getTabPageUrl(tabId) : undefined);
   const pageHost = hostOf(effectiveReferrer ?? "");
 
   if (urls.length === 1) {
@@ -303,16 +319,17 @@ async function sendUrlChunk(
     const result = await sendToFluxDown({
       url,
       referrer: effectiveReferrer,
+      pageReferrer: true,
       filename: magnetName(url),
       fileSize: 0,
       channel,
       pageHost,
     });
-    return { success: result.success, message: result.message, channel: result.channel };
+    return { success: result.success, message: result.message, warning: result.warning, channel: result.channel };
   }
 
   return sendBatch(
-    urls.map((url) => ({ url, referrer: effectiveReferrer, filename: magnetName(url), fileSize: 0 })),
+    urls.map((url) => ({ url, referrer: effectiveReferrer, pageReferrer: true, filename: magnetName(url), fileSize: 0 })),
     tabId,
     channel,
     pageHost,
@@ -348,18 +365,21 @@ export async function handoffPage(tabId: number): Promise<SendResult> {
   if (!pageUrl) return { success: false, message: "No page url" };
   const channel = await chooseManualTarget();
   if (channel === null) return CANCELLED_SELECTION;
-  const result = await sendToFluxDown({ url: pageUrl, referrer: pageUrl, fileSize: 0, channel });
+  const result = await sendToFluxDown({ url: pageUrl, referrer: pageUrl, pageReferrer: true, fileSize: 0, channel });
   return {
     success: result.success,
     message: result.message,
+    warning: result.warning,
     channel: result.channel,
     taskId: result.channel === "local" ? createdTaskId(result.data) : undefined,
   };
 }
 
-/** 本机 `download` 应答的 `data`：直接建任务时为 `{ taskId }`，进确认框时为 `{ transactionIds }`。 */
+/** A receipt can report new task IDs in taskIds; older agents report taskId. */
 function createdTaskId(data: unknown): string | undefined {
-  if (typeof data !== "object" || data === null || !("taskId" in data)) return undefined;
-  const taskId = data.taskId;
+  if (typeof data !== "object" || data === null) return undefined;
+  const taskId = "taskId" in data ? data.taskId
+    : "taskIds" in data && Array.isArray(data.taskIds) && data.taskIds.length === 1 ? data.taskIds[0]
+    : undefined;
   return typeof taskId === "string" && taskId ? taskId : undefined;
 }

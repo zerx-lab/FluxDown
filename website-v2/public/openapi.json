@@ -3573,7 +3573,7 @@
           "takeover"
         ],
         "summary": "提交下载请求",
-        "description": "提交单个外部下载请求，进入下载确认流程。\n支持未设置 `application/json` Content-Type 的脚本请求。",
+        "description": "提交单个外部下载请求，进入下载确认或静默处理流程。\n支持未设置 `application/json` Content-Type 的脚本请求。",
         "operationId": "takeover_download",
         "requestBody": {
           "content": {
@@ -3587,11 +3587,11 @@
         },
         "responses": {
           "200": {
-            "description": "已受理，进入快速下载确认流程",
+            "description": "已受理；可附带终态计数，不应重试整批",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ResultMessage"
+                  "$ref": "#/components/schemas/ExternalDownloadResponse"
                 }
               }
             }
@@ -3644,11 +3644,11 @@
         "operationId": "takeover_download_batch",
         "responses": {
           "200": {
-            "description": "已受理",
+            "description": "已受理；可附带终态计数，不应重试整批",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ResultMessage"
+                  "$ref": "#/components/schemas/ExternalDownloadResponse"
                 }
               }
             }
@@ -4632,6 +4632,58 @@
           },
           "url": {
             "type": "string"
+          }
+        }
+      },
+      "ExternalDownloadReceipt": {
+        "type": "object",
+        "description": "Terminal outcomes recorded while accepting an external capture.",
+        "required": [
+          "dispatchedCount",
+          "failedCount",
+          "uncertainCount"
+        ],
+        "properties": {
+          "dispatchedCount": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "failedCount": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "uncertainCount": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ExternalDownloadResponse": {
+        "type": "object",
+        "description": "Successful takeover acknowledgment. Terminal receipt counts are not a replay signal.",
+        "required": [
+          "success",
+          "message"
+        ],
+        "properties": {
+          "data": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExternalDownloadReceipt"
+              }
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
           }
         }
       },

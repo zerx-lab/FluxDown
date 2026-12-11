@@ -47,7 +47,7 @@ nonisolated enum AppIntent: Hashable {
 nonisolated enum SheetRoute: Identifiable, Hashable {
     /// N1：`prefill` = 预填链接（粘贴 / 分享 / magnet:// 唤起）。
     case newDownload(prefill: String)
-    case externalDownload(ExternalCapture, UUID)
+    case externalDownload(ExternalCapture, sessionGeneration: UInt64, UUID)
     /// D9：全局活动面板。
     case activity
     /// V2：添加远程（`--server`）主机。
@@ -68,7 +68,7 @@ nonisolated enum SheetRoute: Identifiable, Hashable {
     var id: String {
         switch self {
         case let .newDownload(prefill): "new:\(prefill)"
-        case let .externalDownload(_, id): "external:\(id)"
+        case let .externalDownload(_, _, id): "external:\(id)"
         case .activity: "activity"
         case .addHost: "addHost"
         case let .moveToQueue(ids): "move:\(ids.joined(separator: ","))"

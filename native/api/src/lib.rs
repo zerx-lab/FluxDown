@@ -17,7 +17,7 @@
 //! use std::sync::Arc;
 //! use async_trait::async_trait;
 //! use fluxdown_api::server::{ApiServerConfig, spawn_api_server};
-//! use fluxdown_api::service::{ApiError, ApiHost};
+//! use fluxdown_api::service::{ApiError, ApiHost, ExternalDownloadReceipt};
 //! use fluxdown_protocol::daemon::{CreateTaskRequest, DownloadRequest, QueueDto, TaskDto};
 //!
 //! struct MyHost;
@@ -35,7 +35,10 @@
 //!     async fn pause_all(&self) -> Result<(), ApiError> { Ok(()) }
 //!     async fn continue_all(&self) -> Result<(), ApiError> { Ok(()) }
 //!     async fn list_queues(&self) -> Result<Vec<QueueDto>, ApiError> { Ok(vec![]) }
-//!     async fn submit_external(&self, _req: DownloadRequest) -> Result<(), ApiError> { Ok(()) }
+//!     async fn submit_external(
+//!         &self,
+//!         _req: DownloadRequest,
+//!     ) -> Result<Option<ExternalDownloadReceipt>, ApiError> { Ok(None) }
 //! }
 //!
 //! # async fn run() {

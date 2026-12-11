@@ -96,7 +96,10 @@ impl ApiHost for LinkOnlyHost {
     async fn list_queues(&self) -> Result<Vec<QueueDto>, ApiError> {
         Ok(Vec::new())
     }
-    async fn submit_external(&self, _req: DownloadRequest) -> Result<(), ApiError> {
+    async fn submit_external(
+        &self,
+        _req: DownloadRequest,
+    ) -> Result<Option<fluxdown_api::service::ExternalDownloadReceipt>, ApiError> {
         Err(ApiError::Unavailable)
     }
 
@@ -966,6 +969,24 @@ async fn rpc_dispatch_maps_methods_and_errors() {
 }
 
 // ── 纯函数 ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn dispatch_distinguishes_offline_preflight_from_lost_receipt() {
+    use fluxdown_protocol::ApplicationErrorCode;
+
+    let offline = rpc_error(
+        &LinkOpError::Link(LinkError::Unreachable),
+        ErrorContext::Dispatch,
+    );
+    assert_eq!(offline.code, ApplicationErrorCode::Conflict);
+    assert_eq!(offline.reason, Some(ErrorReason::PeerOffline));
+
+    let lost_receipt = rpc_error(
+        &LinkOpError::Link(LinkError::Io("lost task response".into())),
+        ErrorContext::Dispatch,
+    );
+    assert_eq!(lost_receipt.code, ApplicationErrorCode::Unavailable);
+}
 
 #[test]
 fn receive_dir_only_accepts_local_style_absolute_paths() {

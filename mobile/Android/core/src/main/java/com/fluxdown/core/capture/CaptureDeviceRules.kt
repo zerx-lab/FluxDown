@@ -53,10 +53,17 @@ object CaptureDeviceRules {
     fun canDispatch(download: ExternalDownload): Boolean =
         authority(download.url)?.contains('@') == false &&
             download.url.none { it == '\\' || it.isWhitespace() || it.isISOControl() } &&
-            download.cookies.isBlank() && (download.referrer.isBlank() || download.pageReferrerHint) &&
-            (download.headers.isEmpty() ||
-                (download.fallbackUserAgentHint && download.headers.size == 1 && "User-Agent" in download.headers)) &&
-            !download.hasUnusableRoutingContext && download.saveDir.isNullOrBlank()
+            !hasLocalOptions(download)
+
+    /** Context that a URL-and-filename dispatch cannot reproduce on another device. */
+    fun requiresOrigin(download: ExternalDownload): Boolean =
+        hasLocalOptions(download) || authority(download.url)?.contains('@') == true
+
+    private fun hasLocalOptions(download: ExternalDownload): Boolean =
+        download.cookies.isNotBlank() || (download.referrer.isNotBlank() && !download.pageReferrerHint) ||
+            (download.headers.isNotEmpty() &&
+                !(download.fallbackUserAgentHint && download.headers.size == 1 && "User-Agent" in download.headers)) ||
+            download.hasUnusableRoutingContext || !download.saveDir.isNullOrBlank()
 
     fun targets(state: HostState): List<DispatchTarget> {
         val live = state.connection == Connection.Live

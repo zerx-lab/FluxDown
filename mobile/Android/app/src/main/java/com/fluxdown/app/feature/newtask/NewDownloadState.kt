@@ -138,6 +138,7 @@ internal class NewDownloadState(
 
     /** 「下载到」所选远端目标的 [DispatchTarget.id]；null = 当前主机。 */
     var targetId by mutableStateOf(initialTargetId)
+        private set
     private var inferredCapture by mutableStateOf<Pair<String, String>?>(null)
 
     val hasInferredTarget: Boolean
@@ -145,6 +146,9 @@ internal class NewDownloadState(
 
     val hasRoutedEntries: Boolean
         get() = entries.any { external[it.url]?.routingTargetId != null }
+
+    val captureContextRequired: Boolean
+        get() = hasExternalSaveDir || entries.any { external[it.url]?.let(CaptureDeviceRules::requiresOrigin) == true }
 
     val routedContextRequired: Boolean
         get() = entries.any { entry ->
@@ -163,6 +167,7 @@ internal class NewDownloadState(
         hasRoutedEntries && targetId != null && target == null && (inferredCapture == null || hasInferredTarget)
 
     fun chooseTarget(id: String?) {
+        if (id != null && captureContextRequired) return
         inferredCapture = null
         targetId = id
     }
@@ -227,7 +232,7 @@ internal class NewDownloadState(
     }
 
     fun remoteContextSupported(): Boolean {
-        if (routedContextRequired || (hasInferredTarget && entries.size != 1)) return false
+        if (captureContextRequired || routedContextRequired || (hasInferredTarget && entries.size != 1)) return false
         if (!hasRoutedEntries) return true
         if (advanced.saveSiteAuth || entries.any { it.checksum.isNotEmpty() }) return false
         val primary = primaryUrl?.let(external::get)?.takeIf { entries.any { entry -> entry.url == it.url } }

@@ -4,8 +4,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshots.Snapshot
 import com.fluxdown.app.ExternalTorrentGuide
 import com.fluxdown.app.ExternalTorrentQueue
-import com.fluxdown.app.awaitHostOutcome
-import com.fluxdown.app.awaitTorrentWrite
+import com.fluxdown.app.awaitExternalSnapshot
 import com.fluxdown.core.host.HostErrorCode
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.model.HostRef
@@ -61,21 +60,26 @@ class PublicDownloadGuideTest {
     }
 
     @Test(timeout = 5_000)
-    fun disconnectAtFinalWriteGateRetainsHeadAndFatalAbortsQueueAndCloses() = runBlocking {
+    fun disconnectAtFinalWriteGateRetainsHeadAndFatalDoesNotDropTheNextImport() = runBlocking {
         val first = Any()
         var closed = false
         var linger = false
         val queue = ExternalTorrentQueue<Any>({ closed = true }, { linger = true }, {}, { false })
+        val next = Any()
         queue.enqueue(first)
-        queue.enqueue(Any())
+        queue.enqueue(next)
+        val origin = Any()
+        val selected = MutableStateFlow<Any?>(origin)
         val state = MutableStateFlow(ready)
         val errors = mutableListOf<HostException>()
         val terminal = HostException(HostErrorCode.ProtocolIncompatible)
         val job = launch(start = CoroutineStart.UNDISPATCHED) {
-            suspend fun writable() = state.awaitTorrentWrite(
-                { queue.pending.firstOrNull() === first },
-                { error -> queue.fail(first) { errors.add(error) } },
-            )
+            suspend fun writable(): HostState? {
+                val result = awaitExternalSnapshot(origin, selected, state)
+                val failure = result?.connection as? Connection.Failed ?: return result
+                queue.fail(first) { errors.add(failure.error) }
+                return null
+            }
             assertSame(ready, writable())
             // Reading the file can span a connection loss after the initial check.
             state.value = ready.copy(connection = Connection.Stale)
@@ -88,7 +92,9 @@ class PublicDownloadGuideTest {
         job.join()
         queue.fail(first) { error("Stale callback must not restart the toast") }
         assertEquals(listOf(terminal), errors)
-        assertTrue(queue.pending.isEmpty())
+        assertSame(next, queue.pending.single())
+        assertFalse(linger)
+        queue.complete(next)
         assertTrue(linger)
         queue.closeIfIdle()
         assertTrue(closed)
@@ -96,9 +102,11 @@ class PublicDownloadGuideTest {
 
     @Test(timeout = 5_000)
     fun finalWriteGateResumesSameImportAfterReconnect() = runBlocking {
+        val origin = Any()
+        val selected = MutableStateFlow<Any?>(origin)
         val state = MutableStateFlow(ready.copy(connection = Connection.Stale))
         val handoff = async(start = CoroutineStart.UNDISPATCHED) {
-            state.awaitTorrentWrite({ true }) { error("Transient disconnect is not terminal") }
+            awaitExternalSnapshot(origin, selected, state)
         }
         assertFalse(handoff.isCompleted)
         state.value = ready
@@ -229,14 +237,16 @@ class PublicDownloadGuideTest {
 
     @Test(timeout = 5_000)
     fun waitingForTorrentHostReturnsFatalFailureWithoutReconnect() = runBlocking {
+        val origin = Any()
+        val selected = MutableStateFlow<Any?>(origin)
         val state = MutableStateFlow(ready.copy(connection = Connection.Stale))
-        val outcome = async(start = CoroutineStart.UNDISPATCHED) { state.awaitHostOutcome() }
+        val outcome = async(start = CoroutineStart.UNDISPATCHED) { awaitExternalSnapshot(origin, selected, state) }
         assertFalse(outcome.isCompleted)
 
         val failed = ready.copy(connection = Connection.Failed(HostException(HostErrorCode.Unauthorized)))
         state.value = failed
         assertSame(failed, outcome.await())
-        assertSame(failed, state.awaitHostOutcome())
+        assertSame(failed, awaitExternalSnapshot(origin, selected, state))
     }
 
     @Test(timeout = 5_000)

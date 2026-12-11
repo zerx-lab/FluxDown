@@ -38,7 +38,9 @@ nonisolated func parseEntries(_ text: String, loose: Bool = false) -> [UrlEntry]
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
         if let done = current { entries.append(done) }
-        if let magnet = trimmed.range(of: "magnet:?", options: .caseInsensitive) {
+        if !loose, let url = leadingHttpUrl(trimmed) {
+            current = UrlEntry(url: url)
+        } else if let magnet = trimmed.range(of: "magnet:?", options: .caseInsensitive) {
             current = UrlEntry(url: String(trimmed[magnet.lowerBound...]))
         } else if let ed2k = trimmed.range(of: "ed2k://", options: .caseInsensitive) {
             current = UrlEntry(url: String(trimmed[ed2k.lowerBound...]))
@@ -50,7 +52,7 @@ nonisolated func parseEntries(_ text: String, loose: Bool = false) -> [UrlEntry]
                 current = nil
             }
         } else {
-            current = leadingHttpUrl(trimmed).map { UrlEntry(url: $0) }
+            current = nil
         }
     }
     if let done = current { entries.append(done) }

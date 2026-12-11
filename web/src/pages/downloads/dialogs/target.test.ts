@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { RpcError, transportError } from '../../../lib/rpc/error'
 import type { CloudDevice, LinkDeviceInfo, PendingCaptureDto } from '../../../lib/rpc'
 import {
   buildRemoteTargets,
@@ -7,7 +8,9 @@ import {
   checkRemoteSaveDir,
   dispatchRoute,
   dispatchSequentially,
+  isDispatchRejection,
   linkDispatchParams,
+  reconcileCaptures,
   remainingCaptureGroups,
   remoteDispatchParams,
   resolveTargetValue,
@@ -69,6 +72,57 @@ test('capture dialogs defer different rule destinations without taking over manu
   expect(captureGroup([a, duplicate, b, plain], [], true)).toEqual([a])
   expect(remainingCaptureGroups([duplicate, b, plain])).toBe(3)
   expect(remainingCaptureGroups([a, duplicate, { ...a, url: 'https://host.test/b.zip' }])).toBe(2)
+})
+
+test('a sidebar device draft leaves captures for a separate confirmation, even before the first URL', () => {
+  const capture: PendingCaptureDto = {
+    transactionId: 'rule', url: 'https://host.test/a.zip', fileName: '',
+    createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '/sender',
+    hasCookies: false, headerNames: [], suggestedTarget: 'cloud:rule',
+  }
+  expect(captureGroup([capture], [], true, { explicitTarget: 'link:sidebar' })).toEqual([])
+  expect(captureGroup([capture], [], true, { explicitTarget: 'cloud:rule' })).toEqual([])
+  expect(captureGroup([capture], [], true)).toEqual([capture])
+})
+
+test('explicit capture folders do not take over a manual draft or mix with category prefills', () => {
+  const capture: PendingCaptureDto = {
+    transactionId: 'explicit', url: 'https://host.test/a.zip', fileName: '',
+    createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '/sender',
+    saveDirExplicit: true, hasCookies: false, headerNames: [],
+  }
+  const category = { ...capture, transactionId: 'category', url: 'https://host.test/b.zip', saveDirExplicit: false }
+  expect(captureGroup([capture], [], false)).toEqual([])
+  expect(captureGroup([capture, category], [], true)).toEqual([capture])
+  const targets = buildRemoteTargets([cloud({ deviceId: 'dev' })], [], { cloud: true, local: true })
+  expect(captureAllowsRemote(capture, targets[0]!, targets, true)).toBe(false)
+  expect(captureAllowsRemote(category, targets[0]!, targets, true)).toBe(true)
+})
+
+test('a lost routed receipt stays bound to a live transaction, not to a later capture of its URL', () => {
+  const capture: PendingCaptureDto = {
+    transactionId: 'sent', url: 'https://host.test/a.zip', fileName: '',
+    createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '',
+    hasCookies: false, headerNames: [], suggestedTarget: 'cloud:rule',
+  }
+  const next = { ...capture, transactionId: 'next' }
+  const rejected = { ...capture, routingError: 'captureRoutingDispatchFailed' as const }
+  const live = reconcileCaptures([capture], [next, rejected])
+  expect(live.captures).toEqual([rejected])
+  expect(live.retiredUrls.has(capture.url)).toBe(false)
+
+  const gone = reconcileCaptures(live.captures, [next])
+  expect(gone.captures).toEqual([])
+  expect(gone.retiredUrls).toEqual(new Set([capture.url]))
+  expect(captureGroup([next], gone.captures, true, { urlsAlreadyShown: new Set([capture.url]) })).toEqual([])
+  expect(captureGroup([next], [], true)).toEqual([next])
+})
+
+test('raw dispatch retries require a definite rejection, not a lost or unavailable receipt', () => {
+  const rpcError = (code: 'conflict' | 'unavailable') => new RpcError({ code: -32000, message: '', data: { code, retryable: true } })
+  expect(isDispatchRejection(rpcError('conflict'))).toBe(true)
+  expect(isDispatchRejection(rpcError('unavailable'))).toBe(false)
+  expect(isDispatchRejection(transportError('no receipt', 'timeout'))).toBe(false)
 })
 
 describe('远端保存目录校验', () => {
@@ -214,7 +268,7 @@ describe('目标列表', () => {
       if (url === urls[127]) throw failure
     }, new AbortController().signal, () => {})
     expect(seen).toEqual(urls)
-    expect(result).toEqual({ ok: 599, failed: [{ item: urls[127], reason: failure }], unsent: [] })
+    expect(result).toEqual({ ok: 599, failed: [{ item: urls[127], reason: failure }], uncertain: [], unsent: [] })
   })
 
   test('stops before the next RPC and reports the result of the in-flight request', async () => {
@@ -225,10 +279,13 @@ describe('目标列表', () => {
     const result = await dispatchSequentially(urls, async (url) => {
       sent.push(url)
       await Promise.resolve()
-      if (url === 'second') controller.abort()
+      if (url === 'second') {
+        controller.abort()
+        return 'uncertain'
+      }
     }, controller.signal, (done) => progress.push(done))
     expect(sent).toEqual(['first', 'second'])
     expect(progress).toEqual([1, 2])
-    expect(result).toEqual({ ok: 2, failed: [], unsent: ['third'] })
+    expect(result).toEqual({ ok: 1, failed: [], uncertain: ['second'], unsent: ['third'] })
   })
 })

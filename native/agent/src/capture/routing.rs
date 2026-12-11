@@ -69,12 +69,7 @@ pub(super) fn portable(request: &DownloadRequest) -> bool {
                     && headers.len() == 1
                     && headers.keys().all(|name| is_fallback_ua(name)))
         })
-        && request
-            .method
-            .as_deref()
-            .is_none_or(|method| method.eq_ignore_ascii_case("GET"))
-        && request.body.is_none()
-        && request.audio_url.as_deref().is_none_or(str::is_empty)
+        && request.allows_url_split()
 }
 
 pub(super) fn available(snapshot: &AgentSnapshot, target: &str) -> bool {
@@ -114,8 +109,12 @@ impl CaptureService {
         file_name: &str,
         save_dir: Option<&str>,
     ) -> Result<bool, CaptureError> {
-        let unavailable =
-            || CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::Unavailable, false));
+        let unavailable = || {
+            CaptureError::Daemon(
+                RpcErrorData::new(ApplicationErrorCode::Conflict, false)
+                    .with_reason(fluxdown_protocol::ErrorReason::TargetDeviceOffline),
+            )
+        };
         let dispatch = self.dispatch.as_ref().ok_or_else(unavailable)?;
         if !self.events.inspect(|snapshot| available(snapshot, target)) {
             return Err(unavailable());
@@ -131,18 +130,22 @@ impl CaptureService {
             match link.dispatch(id, request.url.trim(), name, save_dir).await {
                 Ok(_) => true,
                 Err(
-                    crate::link::LinkOpError::Invalid(_)
-                    | crate::link::LinkOpError::SaveDirUnavailable,
-                )
-                | Err(crate::link::LinkOpError::Link(
-                    fluxdown_link::LinkError::NotPaired
-                    | fluxdown_link::LinkError::PeerOutdated
-                    | fluxdown_link::LinkError::Unreachable
-                    | fluxdown_link::LinkError::Unavailable,
-                )) => {
-                    return Err(CaptureError::Daemon(RpcErrorData::new(
-                        ApplicationErrorCode::Unavailable,
-                        false,
+                    error @ (crate::link::LinkOpError::Invalid(_)
+                    | crate::link::LinkOpError::SaveDirUnavailable
+                    | crate::link::LinkOpError::Link(
+                        fluxdown_link::LinkError::NotPaired
+                        | fluxdown_link::LinkError::PeerOutdated
+                        | fluxdown_link::LinkError::IdentityMismatch(_)
+                        | fluxdown_link::LinkError::ClockSkew
+                        | fluxdown_link::LinkError::Unauthorized
+                        | fluxdown_link::LinkError::BadPayload(_)
+                        | fluxdown_link::LinkError::Unreachable
+                        | fluxdown_link::LinkError::Unavailable,
+                    )),
+                ) => {
+                    return Err(CaptureError::Daemon(crate::link::rpc_error(
+                        &error,
+                        crate::link::ErrorContext::Dispatch,
                     )));
                 }
                 Err(_) => false,
@@ -159,20 +162,24 @@ impl CaptureService {
                 .await
             {
                 Ok(_) => true,
-                Err(crate::remote::RemoteError::InvalidArgument { .. }) => {
-                    return Err(CaptureError::Daemon(RpcErrorData::new(
-                        ApplicationErrorCode::InvalidArgument,
-                        false,
-                    )));
+                Err(error @ crate::remote::RemoteError::InvalidArgument { .. }) => {
+                    return Err(CaptureError::Daemon(error.into_rpc_error()));
                 }
                 Err(crate::remote::RemoteError::Cloud(error))
                     if !error.unreachable
                         && matches!(error.status, Some(400 | 401 | 403 | 404 | 422)) =>
                 {
-                    return Err(CaptureError::Daemon(RpcErrorData::new(
-                        ApplicationErrorCode::Unavailable,
-                        false,
-                    )));
+                    let mut data = error.to_rpc_error();
+                    if !matches!(
+                        data.code,
+                        ApplicationErrorCode::InvalidArgument
+                            | ApplicationErrorCode::Unauthorized
+                            | ApplicationErrorCode::Conflict
+                    ) {
+                        data.code = ApplicationErrorCode::Conflict;
+                        data.retryable = false;
+                    }
+                    return Err(CaptureError::Daemon(data));
                 }
                 Err(_) => false,
             }
@@ -239,8 +246,8 @@ impl CaptureService {
                     tx.settling_silently == silent && tx.public.transaction_id == transaction_id
                 })
                 .ok_or(CaptureError::NotFound)?;
-            if (transaction.public.suggested_target.is_none()
-                && transaction.public.routing_error.is_none())
+            if transaction.public.suggested_target.is_none()
+                || transaction.public.routing_error.as_deref() == Some(super::CONTEXT_REQUIRED)
                 || !portable(&transaction.request)
             {
                 return Err(invalid());
@@ -279,8 +286,14 @@ impl CaptureService {
                 }
             };
             pending.retain(|tx| tx.public.transaction_id != id);
-            // Keep the existing terminal status vocabulary, without triggering browser replay.
-            service.record_outcome(&id, CaptureOutcome::Accepted);
+            service.record_outcome(
+                &id,
+                if delivered {
+                    CaptureOutcome::Accepted
+                } else {
+                    CaptureOutcome::Uncertain
+                },
+            );
             drop(claim);
             service.publish_pending(&pending);
             Ok(if !delivered {

@@ -68,6 +68,13 @@ describe("nextCaptureActions", () => {
     expect(done.keep).toEqual([]);
   });
 
+  test("uncertain delivery stops polling and warns without replay", () => {
+    const result = nextCaptureActions(
+      [capture("u")], { u: "uncertain" }, { ...settings, fallbackOnCancel: true, fallbackOnReject: true }, {}, NOW,
+    );
+    expect(result).toEqual({ actions: [{ kind: "warnUncertain" }], keep: [] });
+  });
+
   test("pending 与无状态保留；超时丢弃", () => {
     const p = capture("p");
     const stale = capture("s", { createdAt: NOW - PENDING_MAX_AGE_MS - 1 });

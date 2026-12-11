@@ -12,7 +12,7 @@ interface BatchDispatch {
   chooseTarget(channel?: SendChannel): Promise<Target | null>;
   sendCandidate(tabId: number, candidateId: string, variantId: string | undefined, target: Target): Promise<SendResult>;
   sendResources(tabId: number, resourceIds: string[], target: Target): Promise<SendResult>;
-  sendUrlChunk(urls: string[], referrer: string | undefined, tabId: number | undefined, target: Target): Promise<SendResult>;
+  sendUrlChunk(urls: string[], pageUrl: string | undefined, tabId: number | undefined, target: Target): Promise<SendResult>;
 }
 
 export function createManualBatches({ chooseTarget, sendCandidate, sendResources, sendUrlChunk }: BatchDispatch) {
@@ -23,20 +23,23 @@ export function createManualBatches({ chooseTarget, sendCandidate, sendResources
       if (target === null) return CANCELLED_SELECTION;
 
       let failure: SendResult | undefined;
+      let warning: string | undefined;
       for (const { candidateId, variantId } of candidates) {
         const result = await sendCandidate(tabId, candidateId, variantId, target);
         if (!result.success) failure ??= result;
+        warning ??= result.warning;
       }
       if (resourceIds.length > 0) {
         const result = await sendResources(tabId, resourceIds, target);
         if (!result.success) failure ??= result;
+        warning ??= result.warning;
       }
-      return failure ?? { success: true };
+      return failure ?? (warning ? { success: true, warning } : { success: true });
     },
 
     async downloadManualUrls(
       urls: string[],
-      referrer: string | undefined,
+      pageUrl: string | undefined,
       tabId: number | undefined,
       channel?: SendChannel,
     ): Promise<SendResult> {
@@ -45,13 +48,15 @@ export function createManualBatches({ chooseTarget, sendCandidate, sendResources
       const target = await chooseTarget(channel);
       if (target === null) return CANCELLED_SELECTION;
 
-      if (unique.length <= BATCH_LIMIT) return sendUrlChunk(unique, referrer, tabId, target);
+      if (unique.length <= BATCH_LIMIT) return sendUrlChunk(unique, pageUrl, tabId, target);
       let result: SendResult = { success: true };
+      let warning: string | undefined;
       for (let i = 0; i < unique.length; i += BATCH_LIMIT) {
-        result = await sendUrlChunk(unique.slice(i, i + BATCH_LIMIT), referrer, tabId, target);
+        result = await sendUrlChunk(unique.slice(i, i + BATCH_LIMIT), pageUrl, tabId, target);
         if (!result.success) return result;
+        warning ??= result.warning;
       }
-      return result;
+      return warning ? { ...result, warning } : result;
     },
   };
 }

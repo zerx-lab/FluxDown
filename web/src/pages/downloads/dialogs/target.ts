@@ -1,5 +1,6 @@
 // 新建下载「下载到」目标：本服务器 / 云账号其他设备 / 已配对局域网设备的纯规则（校验、下发参数、汇总）。
 
+import { RpcError } from '../../../lib/rpc/error'
 import { isAbsolutePath } from '../../../lib/rpc/protocol/agent'
 import type {
   CloudDevice,
@@ -63,15 +64,37 @@ export function captureAllowsRemote(
   targets: readonly RemoteTarget[],
   explicitChoice = false,
 ): boolean {
-  if (capture.suggestedTarget === undefined && capture.routingError === undefined) return true
-  if (capture.routingError === 'captureRoutingContextRequired' ||
+  if (capture.saveDirExplicit || capture.routingError === 'captureRoutingContextRequired' ||
     capture.hasCookies || capture.referrer.trim() || capture.headerNames.length > 0) return false
+  if (!isRoutedCapture(capture)) return true
   return explicitChoice || !capture.suggestedTarget ||
     resolveTargetValue(capture.suggestedTarget, targets)?.value === target.value
 }
 
+export function isRoutedCapture(capture: PendingCaptureDto): boolean {
+  return capture.suggestedTarget !== undefined || capture.routingError !== undefined
+}
+
+/** A pending transaction still owns its URL, even after a lost RPC reply. Only a ready
+ * agent snapshot can establish absence, and another capture of the URL is not the same transaction. */
+export function reconcileCaptures(current: PendingCaptureDto[], pending: readonly PendingCaptureDto[]) {
+  const retiredUrls = new Set<string>()
+  const remaining: PendingCaptureDto[] = []
+  for (const capture of current) {
+    const live = pending.find((item) => item.transactionId === capture.transactionId)
+    if (live) remaining.push(live)
+    else if (capture.saveDirExplicit || isRoutedCapture(capture)) retiredUrls.add(capture.url)
+  }
+  return {
+    captures: remaining.length === current.length && remaining.every((item, index) => item === current[index])
+      ? current
+      : remaining,
+    retiredUrls,
+  }
+}
+
 function captureGroupKey(capture: PendingCaptureDto): string {
-  return JSON.stringify([capture.suggestedTarget, capture.routingError, capture.saveDir])
+  return JSON.stringify([capture.suggestedTarget, capture.routingError, capture.saveDir, capture.saveDirExplicit === true])
 }
 
 /** Different rule destinations use successive openings of the existing dialog.
@@ -80,13 +103,18 @@ export function captureGroup(
   fresh: readonly PendingCaptureDto[],
   current: readonly PendingCaptureDto[],
   emptyDraft: boolean,
+  { explicitTarget, urlsAlreadyShown }: { explicitTarget?: string; urlsAlreadyShown?: ReadonlySet<string> } = {},
 ): PendingCaptureDto[] {
-  const anchor = current[0] ?? (emptyDraft ? fresh[0] : undefined)
+  // A device-specific draft is not a capture confirmation, even before the user types a URL.
+  if (fresh.length === 0 || (explicitTarget !== undefined && explicitTarget !== LOCAL_TARGET)) return []
+  const candidates = fresh.filter((capture) => !urlsAlreadyShown?.has(capture.url) &&
+    (explicitTarget === undefined || !isRoutedCapture(capture)))
+  const anchor = current[0] ?? (emptyDraft ? candidates[0] : undefined)
   const urls = new Set(current.map((capture) => capture.url))
-  return fresh.filter((capture) => {
+  return candidates.filter((capture) => {
     const matches = anchor
       ? captureGroupKey(capture) === captureGroupKey(anchor)
-      : capture.suggestedTarget === undefined && capture.routingError === undefined
+      : !isRoutedCapture(capture) && !capture.saveDirExplicit
     if (!matches || urls.has(capture.url)) return false
     urls.add(capture.url)
     return true
@@ -156,23 +184,39 @@ export function linkDispatchParams(fingerprint: string, input: DispatchInput, sa
   return { fingerprint, url: input.url, ...optionalFields(input, saveDir) }
 }
 
+/** Only definite rejections can be retried without a capture transaction. */
+export function isDispatchRejection(error: unknown): boolean {
+  if (!(error instanceof RpcError)) return false
+  switch (error.appCode) {
+    case 'invalidArgument':
+    case 'unauthorized':
+    case 'notFound':
+    case 'conflict':
+    case 'unsupported':
+      return true
+    default:
+      return false
+  }
+}
+
 /** Each dispatch uses the same serial gateway lane. Await its reply before sending the next. */
 export async function dispatchSequentially<T>(
   items: readonly T[],
-  send: (item: T) => Promise<unknown>,
+  send: (item: T) => Promise<void | 'uncertain'>,
   signal: AbortSignal,
   onProgress: (done: number, failed: number) => void,
 ) {
   const failed: { item: T; reason: unknown }[] = []
+  const uncertain: T[] = []
   let done = 0
   for (const item of items) {
     if (signal.aborted) break
     try {
-      await send(item)
+      if (await send(item) === 'uncertain') uncertain.push(item)
     } catch (reason) {
       failed.push({ item, reason })
     }
     onProgress(++done, failed.length)
   }
-  return { ok: done - failed.length, failed, unsent: items.slice(done) }
+  return { ok: done - failed.length - uncertain.length, failed, uncertain, unsent: items.slice(done) }
 }

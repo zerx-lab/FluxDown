@@ -10,13 +10,13 @@
 import { Outlet, useLocation } from '@tanstack/react-router'
 import { useEffect } from 'react'
 import { useT } from '../i18n'
-import { useDaemon } from '../lib/rpc'
-import type { SelectionRequestDto } from '../lib/rpc'
+import { useAgent, useConnection, useDaemon } from '../lib/rpc'
+import type { PendingCaptureDto, SelectionRequestDto } from '../lib/rpc'
 import { FileConflictDialog } from '../pages/downloads/dialogs/FileConflictDialog'
 import { NewDownloadDialog } from '../pages/downloads/dialogs/NewDownloadDialog'
 import { SeedLocalDialog } from '../pages/downloads/dialogs/SeedLocalDialog'
 import { SelectionHost } from '../pages/downloads/dialogs/SelectionDialogs'
-import { useDialogsState } from '../pages/downloads/dialogs/store'
+import { capturesShown, openNewDownload, useDialogsState } from '../pages/downloads/dialogs/store'
 import { isPluginEntryActive } from '../pages/plugins/contributions'
 import { usePluginActivityEntries, usePluginShellBridge } from '../pages/plugins/usePluginContributions'
 import { useIsMobile } from '../ui'
@@ -93,11 +93,18 @@ function useAssistantShortcut(): void {
 }
 
 const EMPTY_SELECTIONS: readonly SelectionRequestDto[] = []
+const EMPTY_CAPTURES: readonly PendingCaptureDto[] = []
 
 /** Keep task creation and its follow-up dialogs available across shell route changes. */
 function DownloadCreationHost() {
   const { newDownload, seedLocal } = useDialogsState()
   const selections = useDaemon((daemon) => daemon.pendingSelections, EMPTY_SELECTIONS)
+  const captures = useAgent((snapshot) => snapshot.pendingCaptures, EMPTY_CAPTURES)
+  const ready = useConnection().phase === 'ready'
+  const hasFreshCapture = captures.some((capture) => !capturesShown.has(capture.transactionId))
+  useEffect(() => {
+    if (ready && hasFreshCapture && newDownload === null) openNewDownload()
+  }, [ready, hasFreshCapture, newDownload])
   return (
     <>
       {newDownload ? <NewDownloadDialog key={newDownload.session} session={newDownload} /> : null}

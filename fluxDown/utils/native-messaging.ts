@@ -21,6 +21,7 @@
  */
 
 import { browser } from "wxt/browser";
+import { CaptureReceipt } from "./capture-receipt";
 import { recordConnectionDiagnostic } from "./connection-diagnostics";
 import type { NmhPortLike } from "./nmh-dedicated";
 import { createSharedChannel } from "./nmh-shared";
@@ -105,19 +106,7 @@ export interface ApiResponse {
  * DownloadRequest 完全一致，经 toBatchWireItem 精简后随 batch_download
  * action 一次性发出（含 method/body：与单条协议同构，App 侧按 URL 缓存恢复）。
  */
-export interface BatchDownloadItem {
-  url: string;
-  audioUrl?: string;
-  filename?: string;
-  referrer?: string;
-  cookies?: string;
-  headers?: Record<string, string>;
-  fileSize?: number;
-  mimeType?: string;
-  method?: string;
-  body?: RequestBody;
-  saveDir?: string;
-}
+export type BatchDownloadItem = DownloadRequest;
 
 /**
  * 任务面板简要信息（action:"tasks" 响应条目，字段与 Rust 端 camelCase 契约一一对应）。
@@ -282,6 +271,7 @@ function toBatchWireItem(item: BatchDownloadItem): Record<string, any> {
   if (item.headers && Object.keys(item.headers).length > 0) {
     wire.headers = item.headers;
   }
+  if (item.routingHints) wire.routingHints = item.routingHints;
   if (item.fileSize != null) wire.fileSize = item.fileSize;
   if (item.mimeType) wire.mimeType = item.mimeType;
   if (item.method) wire.method = item.method;
@@ -334,21 +324,7 @@ async function nmhSendBatchDownloadLegacy(
   items: BatchDownloadItem[],
 ): Promise<ApiResponse> {
   const results = await Promise.allSettled(
-    items.map((item) =>
-      nmhSendDownloadRequest({
-        url: item.url,
-        audioUrl: item.audioUrl,
-        filename: item.filename || "",
-        referrer: item.referrer || "",
-        cookies: item.cookies,
-        headers: item.headers,
-        fileSize: item.fileSize,
-        mimeType: item.mimeType,
-        method: item.method,
-        body: item.body,
-        saveDir: item.saveDir,
-      }),
-    ),
+    items.map(nmhSendDownloadRequest),
   );
 
   const succeeded = results.filter(
@@ -371,8 +347,13 @@ async function nmhSendBatchDownloadLegacy(
     return { success: false, message: `Batch failed: ${message}` };
   }
 
+  const receipt = new CaptureReceipt();
+  for (const result of results) {
+    if (result.status === "fulfilled" && result.value.success) receipt.add(result.value.data);
+  }
   return {
     success: true,
+    data: receipt.data(),
     message:
       failed > 0
         ? `${succeeded}/${results.length} items sent (${failed} failed)`
@@ -410,7 +391,7 @@ export async function nmhSendBatchDownloadRequest(
   const chunks = chunkBatchWireItems(items.map(toBatchWireItem));
 
   let sentChunks = 0;
-  const transactionIds: string[] = [];
+  const receipt = new CaptureReceipt();
   for (const chunk of chunks) {
     const result = await sendWithRetry("batch_download", { items: chunk });
     if (!result.success) {
@@ -420,6 +401,7 @@ export async function nmhSendBatchDownloadRequest(
         return {
           success: false,
           message: `partial batch: ${sentChunks}/${chunks.length} chunks sent, then: ${result.message}`,
+          data: receipt.data(),
         };
       }
       if (result.message?.includes("unknown action")) {
@@ -428,16 +410,13 @@ export async function nmhSendBatchDownloadRequest(
       return result;
     }
     sentChunks += 1;
-    const data = result.data;
-    if (data && typeof data === "object" && "transactionIds" in data && Array.isArray(data.transactionIds)) {
-      for (const id of data.transactionIds) if (typeof id === "string") transactionIds.push(id);
-    }
+    receipt.add(result.data);
   }
 
   return {
     success: true,
     message: `${items.length} items sent`,
-    data: transactionIds.length > 0 ? { transactionIds } : undefined,
+    data: receipt.data(),
   };
 }
 

@@ -6,8 +6,10 @@ import com.fluxdown.core.protocol.HostSection
 import com.fluxdown.core.protocol.jsonObject
 import com.fluxdown.core.store.HostState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NewDownloadStateCategoryTest {
@@ -41,6 +43,52 @@ class NewDownloadStateCategoryTest {
 
     private fun requestOffered(form: NewDownloadState) =
         form.buildRequests(startPaused = false, queue = "", manualProxy = "").single().offeredSaveDir
+
+    @Test fun manualDeviceSelectionCannotDiscardUnroutedCaptureContext() {
+        val link = ExternalDownload("https://example.com/payload.bin")
+        for (capture in listOf(
+            link.copy(saveDir = "/requested"),
+            link.copy(cookies = "session=private"),
+            link.copy(referrer = "https://example.com/signed"),
+            link.copy(headers = mapOf("Authorization" to "private")),
+            link.copy(url = "https://user:secret@example.com/payload.bin"),
+            link.copy(hasUnusableRoutingContext = true),
+        )) {
+            val form = NewDownloadState.create("", hostWithCategories(), capture)
+            form.chooseTarget("link:peer")
+            assertNull(form.targetId)
+            assertFalse(form.remoteContextSupported())
+        }
+    }
+
+    @Test fun captureAddedAfterDeviceSelectionCannotBeSentWithoutItsContext() {
+        val form = form("https://example.com/plain.bin")
+        form.chooseTarget("link:peer")
+        val url = "https://example.com/private.bin"
+        form.addExternal(ExternalDownload(url, cookies = "session=private"))
+        assertFalse(form.remoteContextSupported())
+
+        form.chooseTarget(null)
+        assertEquals("session=private", form.buildRequests(false, "", "").single { it.url == url }.cookies)
+        form.urlText = "https://example.com/plain.bin"
+        form.chooseTarget("link:peer")
+        assertEquals("link:peer", form.targetId)
+        assertTrue(form.remoteContextSupported())
+    }
+
+    @Test fun portableHintsDoNotPreventManualDeviceSelection() {
+        val capture = ExternalDownload(
+            "https://example.com/payload.bin",
+            referrer = "https://example.com/page",
+            headers = mapOf("User-Agent" to "Browser"),
+            pageReferrerHint = true,
+            fallbackUserAgentHint = true,
+        )
+        val form = NewDownloadState.create("", hostWithCategories(), capture)
+        form.chooseTarget("link:peer")
+        assertEquals("link:peer", form.targetId)
+        assertTrue(form.remoteContextSupported())
+    }
 
     @Test fun autoFollowsFileNameAndStopsAfterManualEdit() {
         val form = form("https://x.test/WeChatWin_4.1.15.exe")

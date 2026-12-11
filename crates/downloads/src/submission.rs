@@ -22,7 +22,7 @@ use std::{
 use fluxdown_protocol::{
     ApplicationErrorCode, CaptureResolveParams, CategoryRouteDto, CreateTaskItem,
     CreateTaskOutcome, CreateTaskRequest, DaemonCreateTasksParams, DaemonCreateTasksResult,
-    LinkDispatchParams, RemoteDispatchParams, RpcErrorData,
+    ErrorReason, LinkDispatchParams, RemoteDispatchParams, RpcErrorData,
 };
 use fluxdown_ui_i18n::Translator;
 
@@ -79,6 +79,8 @@ pub struct OfflineItem {
 pub struct RemoteSubmission {
     /// 必须是云设备或已配对设备（`Local` 走本机提交）。
     pub target: DispatchTarget,
+    /// The form's selected device (not the transport route); absent for rule-inferred targets.
+    pub remember_target: Option<DispatchTarget>,
     /// 提示文案用的目标显示名。
     pub device_label: String,
     /// 云设备当前离线（下发被云端排队，上线后才执行）。
@@ -211,11 +213,11 @@ impl NewDownloadSubmission {
         }
     }
 
-    fn target(&self) -> DispatchTarget {
+    fn remembered_target(&self) -> Option<String> {
         match self {
-            Self::Remote(remote) => remote.target.clone(),
+            Self::Remote(remote) => remote.remember_target.as_ref().map(DispatchTarget::to_pref),
             Self::Tasks { .. } | Self::Group { .. } | Self::TorrentFiles { .. } => {
-                DispatchTarget::Local
+                Some(DispatchTarget::Local.to_pref())
             }
         }
     }
@@ -255,10 +257,12 @@ impl NewDownloadSubmission {
     fn plan(self) -> SubmissionPlan {
         let mut best_effort = Vec::new();
         best_effort.extend(self.remember_save_dir_command());
-        best_effort.push(DownloadsCommand::SetLocalPreference {
-            key: LAST_DOWNLOAD_TARGET_PREF,
-            value: serde_json::Value::String(self.target().to_pref()),
-        });
+        if let Some(target) = self.remembered_target() {
+            best_effort.push(DownloadsCommand::SetLocalPreference {
+                key: LAST_DOWNLOAD_TARGET_PREF,
+                value: serde_json::Value::String(target),
+            });
+        }
         match self {
             Self::Tasks {
                 common,
@@ -336,6 +340,7 @@ impl NewDownloadSubmission {
             Self::Remote(remote) => {
                 let RemoteSubmission {
                     target,
+                    remember_target: _,
                     device_label,
                     target_offline,
                     items,
@@ -417,9 +422,11 @@ fn creates_local_task(command: &DownloadsCommand) -> bool {
     matches!(
         command,
         DownloadsCommand::Create(_)
-            | DownloadsCommand::CaptureResolve(_)
             | DownloadsCommand::SubmitTorrentFile { .. }
             | DownloadsCommand::SeedLocal(_)
+    ) || matches!(
+        command,
+        DownloadsCommand::CaptureResolve(params) if params.accepted && params.route_target.is_none()
     )
 }
 
@@ -614,6 +621,7 @@ pub struct SubmissionReport {
     /// 未提交（取消 / 连接中断后放弃）或结果无法确认的条目数。
     not_submitted: usize,
     delivery_uncertain: bool,
+    retryable_captures: Vec<String>,
 }
 
 /// 提交完成后给用户的提示。
@@ -634,7 +642,13 @@ impl SubmissionReport {
 
     #[must_use]
     pub fn failed(&self) -> bool {
-        self.summary.has_failure()
+        self.delivery_uncertain || self.summary.has_failure()
+    }
+
+    /// Routed captures rejected before dispatch; the host may re-present them if still pending.
+    #[must_use]
+    pub fn retryable_captures(&self) -> &[String] {
+        &self.retryable_captures
     }
 
     /// 用户取消了导入（已创建的任务保留）。
@@ -735,13 +749,36 @@ struct Run {
     cancelled: bool,
     not_submitted: usize,
     delivery_uncertain: bool,
+    retryable_captures: Vec<String>,
 }
 
 impl Run {
-    fn record_command(&mut self, creates: bool, result: Result<DownloadsResult, RpcErrorData>) {
+    fn record_command(
+        &mut self,
+        creates: bool,
+        capture_confirmation: Option<String>,
+        result: Result<DownloadsResult, RpcErrorData>,
+    ) {
         self.summary.record(&result);
-        if let Ok(DownloadsResult::Value(value)) = &result {
-            self.delivery_uncertain |= value["deliveryStatus"] == "uncertain";
+        if let Some(transaction_id) = capture_confirmation {
+            match &result {
+                Ok(DownloadsResult::Value(value)) => {
+                    self.delivery_uncertain |= value["deliveryStatus"] == "uncertain";
+                }
+                Err(error) if is_uncertain(error) => self.delivery_uncertain = true,
+                Err(error)
+                    if matches!(
+                        error.code,
+                        ApplicationErrorCode::Conflict
+                            | ApplicationErrorCode::InvalidArgument
+                            | ApplicationErrorCode::Unauthorized
+                    ) || (error.code == ApplicationErrorCode::NotFound
+                        && matches!(error.reason, Some(ErrorReason::PeerNotPaired))) =>
+                {
+                    self.retryable_captures.push(transaction_id);
+                }
+                _ => {}
+            }
         }
         if creates && let Ok(result) = &result {
             self.created_task_ids.extend(result.created_task_ids());
@@ -989,17 +1026,22 @@ where
             break;
         }
         let creates = creates_local_task(&command);
-        let rejection = capture_rejection(&command);
+        let capture_confirmation = match &command {
+            DownloadsCommand::CaptureResolve(params) if params.accepted => {
+                Some(params.transaction_id.clone())
+            }
+            _ => None,
+        };
         let mut future = execute(command);
         match settle(&mut future, &cancel, &sleep).await {
-            Settled::Finished(result) => run.record_command(creates, result),
+            Settled::Finished(result) => run.record_command(creates, capture_confirmation, result),
             Settled::Cancelled(settled) => {
                 run.cancelled = true;
                 match settled {
-                    Some(result) => run.record_command(creates, result),
+                    Some(result) => run.record_command(creates, capture_confirmation, result),
                     None => {
                         run.not_submitted += 1;
-                        best_effort.extend(rejection);
+                        run.delivery_uncertain |= capture_confirmation.is_some();
                     }
                 }
                 break;
@@ -1034,6 +1076,7 @@ where
         cancelled: run.cancelled,
         not_submitted: run.not_submitted,
         delivery_uncertain: run.delivery_uncertain,
+        retryable_captures: run.retryable_captures,
     }
 }
 
@@ -1063,6 +1106,7 @@ mod tests {
 
     fn remote(target: DispatchTarget, urls: &[&str], save_dir: Option<&str>) -> RemoteSubmission {
         RemoteSubmission {
+            remember_target: Some(target.clone()),
             target,
             device_label: "Mac".to_owned(),
             target_offline: false,
@@ -1113,6 +1157,115 @@ mod tests {
             DownloadsCommand::SetLocalPreference { key, value }
                 if *key == LAST_DOWNLOAD_TARGET_PREF && value == "cloud:dev-b"
         )));
+    }
+
+    #[test]
+    fn rule_inferred_target_does_not_overwrite_the_manual_last_target() {
+        let mut submission = remote(
+            DispatchTarget::Paired("fingerprint".to_owned()),
+            &["https://a/file.zip"],
+            None,
+        );
+        submission.captures.clear();
+        submission.items[0].capture_route = Some(("cap".to_owned(), "link:fingerprint".to_owned()));
+
+        for remember_target in [None, Some(DispatchTarget::Cloud("device".to_owned()))] {
+            submission.remember_target = remember_target.clone();
+            let stored = RefCell::new("cloud:last-manual-device".to_owned());
+            let report = block_on(run_submission(
+                NewDownloadSubmission::Remote(submission.clone()),
+                |command| {
+                    match command {
+                        DownloadsCommand::CaptureResolve(params) => {
+                            assert_eq!(params.route_target.as_deref(), Some("link:fingerprint"));
+                        }
+                        DownloadsCommand::SetLocalPreference {
+                            key: LAST_DOWNLOAD_TARGET_PREF,
+                            value,
+                        } => {
+                            *stored.borrow_mut() = value.as_str().unwrap().to_owned();
+                        }
+                        _ => unreachable!(),
+                    }
+                    Box::pin(async { Ok(DownloadsResult::Unit) })
+                },
+                hooks(),
+            ));
+            assert!(!report.failed());
+            assert_eq!(
+                stored.into_inner(),
+                remember_target.map_or_else(
+                    || "cloud:last-manual-device".to_owned(),
+                    |value| value.to_pref(),
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn only_definitely_rejected_routed_captures_are_retryable() {
+        let mut submission = remote(
+            DispatchTarget::Paired("fingerprint".to_owned()),
+            &[
+                "https://a/rejected",
+                "https://a/not-paired",
+                "https://a/missing",
+                "https://a/lost-reply",
+                "https://a/uncertain",
+                "https://a/delivered",
+            ],
+            None,
+        );
+        submission.captures.clear();
+        for (item, id) in submission.items.iter_mut().zip([
+            "rejected",
+            "not-paired",
+            "missing",
+            "lost-reply",
+            "uncertain",
+            "delivered",
+        ]) {
+            item.capture_route = Some((id.to_owned(), "link:fingerprint".to_owned()));
+        }
+        let report = block_on(run_submission(
+            NewDownloadSubmission::Remote(submission),
+            |command| {
+                let result = match command {
+                    DownloadsCommand::CaptureResolve(params) => {
+                        assert!(params.accepted);
+                        match params.transaction_id.as_str() {
+                            "rejected" => {
+                                Err(RpcErrorData::new(ApplicationErrorCode::Conflict, false))
+                            }
+                            "not-paired" => {
+                                Err(RpcErrorData::new(ApplicationErrorCode::NotFound, false)
+                                    .with_reason(ErrorReason::PeerNotPaired))
+                            }
+                            "missing" => {
+                                Err(RpcErrorData::new(ApplicationErrorCode::NotFound, false))
+                            }
+                            "lost-reply" => {
+                                Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true))
+                            }
+                            "uncertain" => Ok(DownloadsResult::Value(
+                                serde_json::json!({"deliveryStatus": "uncertain"}),
+                            )),
+                            "delivered" => Ok(DownloadsResult::Value(
+                                serde_json::json!({"taskId": "remote"}),
+                            )),
+                            _ => unreachable!(),
+                        }
+                    }
+                    _ => Ok(DownloadsResult::Unit),
+                };
+                Box::pin(async move { result })
+            },
+            hooks(),
+        ));
+
+        assert_eq!(report.retryable_captures(), ["rejected", "not-paired"]);
+        assert!(report.delivery_uncertain);
+        assert!(report.created_task_ids().is_empty());
     }
 
     #[test]

@@ -11,6 +11,22 @@ struct DispatchSummary {
     var firstError: HostError?
     var failedEntries: [UrlEntry] = []
     var uncertain = 0
+
+    mutating func recordFailure(_ error: HostError, entry: UrlEntry, preserveUncertainty: Bool) {
+        if preserveUncertainty {
+            switch error.code {
+            case .unavailable, .timeout, .cancelled, .internal:
+                // A lost response can conceal a successful delivery. Definite link preflight rejections use Conflict.
+                uncertain += 1
+                return
+            default:
+                break
+            }
+        }
+        failures += 1
+        failedEntries.append(entry)
+        if firstError == nil { firstError = error }
+    }
 }
 
 /// 下发的一条链接；`fileName` 为 nil 时由目标设备按 URL 推断。
@@ -37,13 +53,7 @@ enum Dispatcher {
                 try await dispatch(item, to: target, saveDir: saveDir, agent: agent)
                 summary.successes += 1
             } catch {
-                if preserveUncertainty && (error.code == .unavailable || error.code == .timeout || error.code == .cancelled || error.code == .internal) {
-                    summary.uncertain += 1
-                } else {
-                    summary.failures += 1
-                    summary.failedEntries.append(item.entry)
-                    if summary.firstError == nil { summary.firstError = error }
-                }
+                summary.recordFailure(error, entry: item.entry, preserveUncertainty: preserveUncertainty)
             }
             progress(index + 1)
         }

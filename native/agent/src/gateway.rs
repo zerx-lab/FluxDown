@@ -1608,7 +1608,15 @@ impl GatewayService {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
         let origin = if silent {
-            crate::capture::CaptureOrigin::SystemOpen
+            if params
+                .get("contextUnknown")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                crate::capture::CaptureOrigin::SystemOpenUnknownContext
+            } else {
+                crate::capture::CaptureOrigin::SystemOpen
+            }
         } else {
             crate::capture::CaptureOrigin::Prompt
         };
@@ -2042,7 +2050,11 @@ fn capture_value<T: serde::Serialize>(
             Err(RpcErrorData::new(ApplicationErrorCode::NotFound, false))
         }
         Err(CaptureError::Busy) => Err(RpcErrorData::new(ApplicationErrorCode::Conflict, true)),
-        Err(CaptureError::InvalidGroup) => Err(RpcErrorData::new(
+        Err(
+            CaptureError::InvalidGroup
+            | CaptureError::InvalidBatchContext
+            | CaptureError::LocalContextRequired,
+        ) => Err(RpcErrorData::new(
             ApplicationErrorCode::InvalidArgument,
             false,
         )),

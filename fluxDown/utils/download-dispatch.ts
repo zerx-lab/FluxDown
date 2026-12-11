@@ -50,7 +50,7 @@ import type {
 } from "./native-messaging";
 import {
   remoteSendDownloadRequest,
-  remoteSendBatchDownloadRequest,
+  remoteSendBatchPreservingAudio,
   remotePing,
 } from "./remote-server";
 import type { RemoteServerConfig } from "./remote-server";
@@ -208,122 +208,6 @@ export async function sendDownloadRequest(
   } catch {
     return stamp(await remoteSendDownloadRequest(request, cfg.remote), "remote");
   }
-}
-
-/**
- * 固定并发度分批执行一组异步任务，返回结果顺序与输入顺序一致。用于给
- * `remoteSendBatchPreservingAudio` 的音轨条目逐条 POST 加并发闸门——批量
- * 入口对条数唯一的约束是 NMH 侧的 1000（`MAX_BATCH_ITEMS`），远程路径此前
- * 没有任何闸门，用户「全选」多清晰度面板会瞬间发起数十~上百条并发连接，
- * 容易撞连接数/限流并让 `DOWNLOAD_TIMEOUT_MS` 虚假超时。
- */
-async function mapWithConcurrency<T, R>(
-  items: T[],
-  concurrency: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let next = 0;
-  async function worker(): Promise<void> {
-    while (next < items.length) {
-      const index = next++;
-      results[index] = await fn(items[index]);
-    }
-  }
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, items.length) }, () => worker()),
-  );
-  return results;
-}
-
-const TRACK_PAIR_FANOUT_CONCURRENCY = 6;
-
-/**
- * 服务端 /download/batch 把整批 URL 共用「首个非空」的 cookies/referrer/headers，
- * 且丢弃 filename/fileSize/mimeType/method/body/audioUrl。因此只有上下文完全相同、
- * 且不带这些逐条字段的条目才能安全合并为一次批量 POST；其余逐条 POST /download，
- * 避免 A 站的 Cookie/Authorization 被发往批内其他主机。
- */
-function batchContextKey(item: BatchDownloadItem): string | null {
-  if (
-    item.audioUrl ||
-    item.filename ||
-    item.mimeType ||
-    item.method ||
-    item.body ||
-    (item.fileSize !== undefined && item.fileSize > 0)
-  ) {
-    return null;
-  }
-  return JSON.stringify([
-    item.cookies ?? "",
-    item.referrer ?? "",
-    Object.entries(item.headers ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)),
-  ]);
-}
-
-async function remoteSendBatchPreservingAudio(
-  items: BatchDownloadItem[],
-  cfg: RemoteServerConfig,
-): Promise<ApiResponse> {
-  const groups = new Map<string, BatchDownloadItem[]>();
-  const singles: BatchDownloadItem[] = [];
-  for (const item of items) {
-    const key = batchContextKey(item);
-    if (key === null) {
-      singles.push(item);
-      continue;
-    }
-    const group = groups.get(key);
-    if (group) group.push(item);
-    else groups.set(key, [item]);
-  }
-  // 单条成组没有合并收益，走单条端点（保留 filename 之外的全部字段）。
-  const units: Array<{ size: number; run: () => Promise<ApiResponse> }> = [];
-  for (const group of groups.values()) {
-    if (group.length === 1) singles.push(group[0]);
-    else
-      units.push({
-        size: group.length,
-        run: () => remoteSendBatchDownloadRequest(group, cfg),
-      });
-  }
-  for (const item of singles) {
-    units.push({ size: 1, run: () => remoteSendDownloadRequest(item, cfg) });
-  }
-
-  // 各单元互相独立，受统一并发闸门约束（见 mapWithConcurrency）。
-  const results = await mapWithConcurrency(
-    units,
-    TRACK_PAIR_FANOUT_CONCURRENCY,
-    (unit) => unit.run(),
-  );
-  // 整批只有一个请求时原样返回，保留 remote_auth_failed 等稳定 message 前缀。
-  if (results.length === 1) return results[0];
-
-  // 部分成功聚合语义对齐 NMH legacy 路径的 "x/y items sent (z failed)"：
-  // 任一条目失败都不能让已经建好的任务被上层判定为「整批失败」进而重试
-  // （background.ts 收到 success:false 后 incrementStat("failed") + 失败
-  // 通知，用户手动重试会把已接受的条目重复创建）。批量 POST 是单个 HTTP
-  // 调用，拿不到内部逐条结果，只能按该次调用的成败整体计数。
-  let succeeded = 0;
-  results.forEach((result, i) => {
-    if (result.success) succeeded += units[i].size;
-  });
-  const total = items.length;
-  const failed = total - succeeded;
-
-  if (succeeded === 0) {
-    const firstFailureMessage =
-      results.find((result) => !result.success)?.message ?? "All items failed";
-    return { success: false, message: `Batch failed: ${firstFailureMessage}` };
-  }
-  return {
-    success: true,
-    message: failed > 0
-      ? `${succeeded}/${total} items sent (${failed} failed)`
-      : `${succeeded} items sent`,
-  };
 }
 
 export async function sendBatchDownloadRequest(

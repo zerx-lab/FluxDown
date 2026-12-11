@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
 import { createStorageArea } from "@/utils/storage-mock.test-util";
-import type { DownloadRequest } from "@/utils/native-messaging";
+import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
 
 const local = createStorageArea();
 const sync = createStorageArea();
@@ -16,6 +16,7 @@ mock.module("wxt/browser", () => ({
 // 显式列出 download-dispatch 的全部导出：bun 的 mock.module 进程内共享，其它测试文件
 // （host-page-scripts.test.ts）也会替换它，所以不能依赖「真实模块」的导出。
 const dispatched: DownloadRequest[] = [];
+let dispatchResponse: ApiResponse | undefined;
 mock.module("@/utils/download-dispatch", () => ({
   checkFluxDownAvailable: async () => true,
   checkFluxDownAvailableWithRetry: async () => true,
@@ -26,7 +27,7 @@ mock.module("@/utils/download-dispatch", () => ({
   warmupNativeHost: () => {},
   sendDownloadRequest: async (request: DownloadRequest) => {
     dispatched.push(request);
-    return { success: true, channel: "local" };
+    return dispatchResponse ?? { success: true, channel: "local" };
   },
 }));
 // breaker / tasks 只在发送成败后做熔断与轮询登记，与去重接线无关；mock 掉可避免把
@@ -41,7 +42,8 @@ mock.module("./breaker", () => ({
 mock.module("./tasks", () => ({ maybeArmTaskPollForChannel: () => {} }));
 
 // 必须先 mock 再加载被测模块（与 host-page-scripts.test.ts 同一约定），故此处动态导入。
-const { sendToFluxDown } = await import("./sender");
+const { browserReplayContext, sendToFluxDown } = await import("./sender");
+const { t } = await import("@/utils/i18n");
 const { extractAuthFromCache, requestHeaderCache, requestRecordCache } = await import("./request-cache");
 const { carryAcrossRedirect, recordCapturedRequest } = await import("./request-record");
 
@@ -54,8 +56,30 @@ const post = (id: string) => recordCapturedRequest(requestRecordCache, url, "POS
 beforeEach(() => {
   url = `https://oa.example.com/api/export?case=${(seq += 1)}`;
   dispatched.length = 0;
+  dispatchResponse = undefined;
   requestRecordCache.clear();
   requestHeaderCache.clear();
+});
+
+test("a real request referrer and UA are never inferred synthetic", () => {
+  const referrer = "https://oa.example.com/page";
+  const actual = browserReplayContext(url, referrer, { "user-agent": "site UA" });
+  expect(actual).toEqual({ referrer, headers: { "user-agent": "site UA" }, routingHints: undefined });
+
+  const synthetic = browserReplayContext(url, referrer, {}, true);
+  expect(synthetic).toEqual({
+    referrer,
+    headers: { "User-Agent": navigator.userAgent },
+    routingHints: { pageReferrer: true, fallbackUserAgent: true },
+  });
+});
+
+test("an unconfirmed single dispatch remains acknowledged but carries a warning", async () => {
+  dispatchResponse = { success: true, channel: "local", data: { uncertainCount: 1 } };
+  const outcome = await sendToFluxDown({ url, origin: "intercept" });
+  expect(outcome.success).toBe(true);
+  expect(outcome.warning).toBe(t("notify.deliveryReport", { failed: "0", uncertain: "1" }));
+  expect(dispatched.map((request) => request.url)).toEqual([url]);
 });
 
 describe("sendToFluxDown 自动拦截去重接线", () => {

@@ -14,7 +14,7 @@ export interface PendingCapture {
   createdAt: number;
 }
 
-export type CaptureState = "pending" | "accepted" | "rejected" | "failed" | "unknown";
+export type CaptureState = "pending" | "accepted" | "rejected" | "failed" | "uncertain" | "unknown";
 
 /** host → 被拒时间戳（只保留 7 天内）。 */
 export type CancelStats = Record<string, number[]>;
@@ -28,6 +28,8 @@ export interface CaptureSettings {
 export type CaptureAction =
   /** 回退浏览器下载。 */
   | { kind: "fallback"; capture: PendingCapture }
+  /** Notify without replay: the target may still have received the download. */
+  | { kind: "warnUncertain" }
   /** 记录一次被拒。 */
   | { kind: "recordReject"; host: string }
   /** 询问是否对该站点不再接管。 */
@@ -51,6 +53,7 @@ export function pruneCancelStats(stats: CancelStats, now: number): CancelStats {
  * 根据最新状态决定动作，并给出仍需继续轮询的条目。
  * - rejected：记入被拒统计；`fallbackOnCancel` 为真则回退；达到阈值且无站点配置时询问；
  * - failed：`fallbackOnReject` 为真则回退；
+ * - uncertain：提示投递结果未知，不重试；
  * - accepted / unknown：移除；pending 或没有状态：保留；超过 30 min：丢弃。
  */
 export function nextCaptureActions(
@@ -91,8 +94,10 @@ export function nextCaptureActions(
       }
     } else if (state === "failed") {
       if (settings.fallbackOnReject) actions.push({ kind: "fallback", capture });
+    } else if (state === "uncertain") {
+      actions.push({ kind: "warnUncertain" });
     }
-    // accepted / unknown：不再跟踪
+    // All terminal states stop polling.
   }
   return { actions, keep };
 }
