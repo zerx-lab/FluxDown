@@ -920,8 +920,6 @@ pub struct Db {
 pub(crate) struct DashRawVideo {
     pub(crate) bytes: i64,
     pub(crate) last_modified: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    source_id: String,
     version: crate::file_hash::PersistentFileVersion,
 }
 
@@ -947,13 +945,9 @@ impl DashRawVideo {
         Ok(self)
     }
 
-    fn source_id(url: &str) -> String {
-        use sha2::{Digest, Sha256};
-        hex::encode(Sha256::digest(url.as_bytes()))
-    }
-
-    pub(crate) fn matches_source(&self, url: &str) -> bool {
-        !self.source_id.is_empty() && self.source_id == Self::source_id(url)
+    pub(crate) async fn matches_file(&self, path: &Path) -> std::io::Result<bool> {
+        let current = crate::file_hash::PersistentFileVersion::capture(path).await?;
+        Ok(current.as_ref() == Some(&self.version))
     }
 
     pub(crate) async fn renamed(&self, target: &Path) -> Result<Self, DbError> {
@@ -964,7 +958,6 @@ impl DashRawVideo {
         Ok(Self {
             bytes: self.bytes,
             last_modified: self.last_modified.clone(),
-            source_id: self.source_id.clone(),
             version,
         })
     }
@@ -991,8 +984,7 @@ impl DashPairVideoCheckpoint {
         let Self::Raw(video) = self else {
             return Ok(None);
         };
-        let current = crate::file_hash::PersistentFileVersion::capture(path).await?;
-        Ok((current.as_ref() == Some(&video.version)).then_some(video))
+        Ok(video.matches_file(path).await?.then_some(video))
     }
 }
 
@@ -4340,7 +4332,6 @@ impl Db {
         path: &Path,
         bytes: i64,
         last_modified: &str,
-        source_url: &str,
     ) -> Result<(), DbError> {
         let name = crate::output::file_name(path)?;
         let version = crate::file_hash::PersistentFileVersion::capture(path)
@@ -4352,7 +4343,6 @@ impl Db {
         let video = DashRawVideo {
             bytes,
             last_modified: last_modified.to_owned(),
-            source_id: DashRawVideo::source_id(source_url),
             version,
         };
         self.record_dash_video_output(id, name, &video.encode()?)

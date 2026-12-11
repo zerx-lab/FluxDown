@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use futures_util::StreamExt;
 use reqwest::Client;
 use tokio::fs::File;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 
-use crate::db::DashPairVideoCheckpoint;
+use crate::db::{DashPairVideoCheckpoint, DashRawVideo};
 use crate::downloader::{
     DB_SAVE_INTERVAL_SECS, DownloadError, DownloadParams, DownloadSpec, ProgressUpdate,
     RequestSpec, TEMP_EXT,
@@ -952,17 +952,12 @@ async fn run_dash_download_inner(
 struct TrackProbe {
     /// `Content-Range` 全长；`None` = 未知（探测失败 / 服务器未给全长）。
     len: Option<i64>,
-    /// A successful full response may establish length, but does not support ranges.
-    full_response: Option<FullTrackResponse>,
+    /// A full response can verify a saved track, but does not prove range support.
+    verified_full_len: Option<i64>,
     /// 响应的 `Last-Modified`（空串 = 未提供或探测失败），供「使用服务器文件时间」。
     last_modified: String,
     rejected: Option<reqwest::StatusCode>,
     transport: Option<DownloadError>,
-}
-
-#[derive(Debug)]
-struct FullTrackResponse {
-    len: Option<i64>,
 }
 
 /// 用 `Range: bytes=0-0` 探测轨道全长（解析 `Content-Range: bytes 0-0/N` 的 N）
@@ -971,12 +966,34 @@ async fn probe_track(
     p: &DownloadParams,
     spec: &DownloadSpec,
     url: &str,
+    saved_video: Option<(&Path, &DashRawVideo)>,
 ) -> Result<TrackProbe, DownloadError> {
     // 轨自身即同源基准：探测按该轨的请求身份发出，不做跨源凭据过滤。
     let ctx = request_ctx(p, spec, url);
     match ctx.send(DashRequest::TrackProbe, url, Some("0-0")).await {
         Ok(resp) if resp.status().is_success() => {
-            Ok(track_probe_from_headers(resp.status(), resp.headers()))
+            let mut probe = track_probe_from_headers(resp.status(), resp.headers());
+            if resp.status() == reqwest::StatusCode::OK
+                && let Some((path, video)) = saved_video
+            {
+                // Neither the URL nor Content-Length identifies the representation.
+                // Use the probe body as evidence without rewriting the saved track.
+                let verification = tokio::select! {
+                    biased;
+                    _ = p.cancel_token.cancelled() => return Err(DownloadError::Cancelled),
+                    result = full_track_matches(p, resp, path, video) => result,
+                };
+                const UNVERIFIED: &str =
+                    "video source could not be verified: retained direct-pair checkpoints";
+                match verification {
+                    Ok(true) => probe.verified_full_len = Some(video.bytes),
+                    Ok(false) => return Err(DownloadError::Other(UNVERIFIED.to_string())),
+                    Err(error) => {
+                        return Err(DownloadError::Other(format!("{UNVERIFIED} ({error})")));
+                    }
+                }
+            }
+            Ok(probe)
         }
         Ok(resp) => Ok(TrackProbe {
             rejected: Some(resp.status()),
@@ -987,6 +1004,49 @@ async fn probe_track(
             ..TrackProbe::default()
         }),
         Err(SendFailure::Abort(e)) => Err(e),
+    }
+}
+
+async fn full_track_matches(
+    p: &DownloadParams,
+    response: reqwest::Response,
+    path: &Path,
+    video: &DashRawVideo,
+) -> std::io::Result<bool> {
+    let encoding = crate::downloader::detect_content_encoding(response.headers());
+    let mut remaining = video.bytes as u64;
+    if encoding.is_none() && response.content_length().is_some_and(|n| n != remaining) {
+        return Ok(false);
+    }
+    let mut file = BufReader::new(File::open(path).await?);
+    let mut stream = crate::downloader::maybe_decompress_stream(response.bytes_stream(), encoding);
+    loop {
+        let Some(chunk) = tokio::time::timeout(SEGMENT_IDLE_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "DASH video stalled"))?
+        else {
+            return Ok(remaining == 0 && video.matches_file(path).await?);
+        };
+        let chunk = chunk?;
+        let mut n = chunk.len() as u64;
+        if n > remaining {
+            return Ok(false);
+        }
+        remaining -= n;
+        while n != 0 {
+            n -= p.speed_limiter.consume(n).await;
+        }
+
+        let mut remote = chunk.as_ref();
+        while !remote.is_empty() {
+            let local = file.fill_buf().await?;
+            let n = local.len().min(remote.len());
+            if n == 0 || local[..n] != remote[..n] {
+                return Ok(false);
+            }
+            file.consume(n);
+            remote = &remote[n..];
+        }
     }
 }
 
@@ -1003,13 +1063,6 @@ fn track_probe_from_headers(
         .filter(|(range, _)| range.eq_ignore_ascii_case("bytes 0-0"))
         .and_then(|(_, total)| total.parse::<i64>().ok())
         .filter(|n| *n > 0);
-    let full_response = (status == reqwest::StatusCode::OK).then(|| FullTrackResponse {
-        len: headers
-            .get(reqwest::header::CONTENT_LENGTH)
-            .filter(|_| !headers.contains_key(reqwest::header::CONTENT_ENCODING))
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse().ok()),
-    });
     let last_modified = headers
         .get(reqwest::header::LAST_MODIFIED)
         .and_then(|v| v.to_str().ok())
@@ -1017,7 +1070,7 @@ fn track_probe_from_headers(
         .to_string();
     TrackProbe {
         len,
-        full_response,
+        verified_full_len: None,
         last_modified,
         rejected: None,
         transport: None,
@@ -1331,7 +1384,7 @@ async fn finalize_track_rename(
         p.db.record_dash_video_output(&p.task_id, &chosen, &checkpoint.encode())
             .await
     } else {
-        p.db.record_dash_pair_video_output(&p.task_id, &track, bytes, last_modified, &p.url)
+        p.db.record_dash_pair_video_output(&p.task_id, &track, bytes, last_modified)
             .await
     };
     if let Err(error) = recorded {
@@ -1471,17 +1524,15 @@ async fn run_track_pair_inner(
             last_modified: video.last_modified.clone(),
             ..TrackProbe::default()
         },
-        None => probe_track(p, spec, &p.url).await?,
+        None => {
+            let saved = validated.as_ref().map(|video| (dest_path.as_path(), video));
+            probe_track(p, spec, &p.url, saved).await?
+        }
     };
     if p.cancel_token.is_cancelled() {
         return Err(DownloadError::Cancelled);
     }
-    let video_len = video_probe.len.or_else(|| {
-        let video = validated.as_ref()?;
-        let full = video_probe.full_response.as_ref()?;
-        full.len
-            .or_else(|| video.matches_source(&p.url).then_some(video.bytes))
-    });
+    let video_len = video_probe.len.or(video_probe.verified_full_len);
     if published_video.is_some()
         && video_len.is_none()
         && p.db.has_segment_checkpoint(&p.task_id).await?
@@ -1500,7 +1551,7 @@ async fn run_track_pair_inner(
             "{reason}: retained direct-pair checkpoints"
         )));
     }
-    let mut audio_probe = probe_track(p, spec, audio_url).await?;
+    let mut audio_probe = probe_track(p, spec, audio_url, None).await?;
     if p.cancel_token.is_cancelled() {
         return Err(DownloadError::Cancelled);
     }
@@ -1556,7 +1607,6 @@ async fn run_track_pair_inner(
                 &dest_path,
                 v,
                 &video_probe.last_modified,
-                &p.url,
             )
             .await?;
         }
@@ -3755,6 +3805,28 @@ mod tests {
     async fn serve_with_headers(
         handler: impl Fn(&str) -> (u16, String, Vec<u8>) + Send + Sync + 'static,
     ) -> (std::net::SocketAddr, Hits) {
+        serve_response(move |request| {
+            let (status, headers, body) = handler(request);
+            let reason = match status {
+                200 => "OK",
+                206 => "Partial Content",
+                403 => "Forbidden",
+                _ => "Not Found",
+            };
+            let mut response = format!(
+                "HTTP/1.1 {status} {reason}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            response.extend(body);
+            response
+        })
+        .await
+    }
+
+    async fn serve_response(
+        handler: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static,
+    ) -> (std::net::SocketAddr, Hits) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -3776,20 +3848,8 @@ mod tests {
                         return;
                     };
                     let request = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    let (status, headers, body) = handler(&request);
+                    let response = handler(&request);
                     log.lock().expect("hits lock").push(request);
-                    let reason = match status {
-                        200 => "OK",
-                        206 => "Partial Content",
-                        403 => "Forbidden",
-                        _ => "Not Found",
-                    };
-                    let mut response = format!(
-                        "HTTP/1.1 {status} {reason}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    )
-                    .into_bytes();
-                    response.extend(body);
                     if let Err(error) = socket.write_all(&response).await {
                         tracing::debug!(%error, "DASH fixture client disconnected");
                     }
@@ -3985,7 +4045,7 @@ mod tests {
         p.overwrite = crate::file_exists::OverwritePolicy::Any;
         let video = dir.join("out.mp4");
         std::fs::write(&video, b"raw video").unwrap();
-        db.record_dash_pair_video_output(&p.task_id, &video, 9, "", &p.url)
+        db.record_dash_pair_video_output(&p.task_id, &video, 9, "")
             .await
             .unwrap();
         std::fs::rename(&video, dir.join("previous.mp4")).unwrap();
@@ -4309,7 +4369,7 @@ mod tests {
             super::fetch_and_parse_mpd(&p, &spec)
                 .await
                 .expect("manifest");
-            super::probe_track(&p, &spec, &format!("{origin}/track"))
+            super::probe_track(&p, &spec, &format!("{origin}/track"), None)
                 .await
                 .expect("track probe");
             let ctx = super::request_ctx(&p, &spec, &p.url);
@@ -4723,58 +4783,149 @@ mod tests {
         assert!(out_video_only.exists(), "out_video_only.mp4 产物应存在");
     }
 
+    fn no_range_pair_response(request: &str, known_length: bool, body: &str) -> Vec<u8> {
+        if matches!(request_target(request), "/video" | "/replacement") {
+            let length = if known_length {
+                format!("Content-Length: {}\r\n", body.len())
+            } else {
+                String::new()
+            };
+            format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n{body}").into_bytes()
+        } else {
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        }
+    }
+
     #[tokio::test]
     async fn direct_pair_audio_retry_reuses_video_when_server_ignores_range() {
-        let (address, hits) = serve(std::sync::Arc::new(|request| {
-            if request_target(request) == "/video" {
-                (200, b"raw video".to_vec())
-            } else {
-                (403, Vec::new())
+        for known_length in [true, false] {
+            let (address, hits) = serve_response(move |request| {
+                no_range_pair_response(request, known_length, "raw video")
+            })
+            .await;
+            let dir = scratch_dir("reuse_pair_video");
+            let db = dash_db(&dir).await;
+            let mut p = dash_params(
+                &format!("http://{address}/video"),
+                &dir,
+                &db,
+                std::sync::Arc::new(crate::intercept::NoopInterceptor),
+                false,
+            );
+            let audio_url = format!("http://{address}/audio");
+            for resume in [false, true] {
+                p.is_resume = resume;
+                let spec = run_spec(&p);
+                let error = super::run_track_pair_inner(&p, &spec, &audio_url)
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("403"), "{error}");
             }
-        }))
-        .await;
-        let dir = scratch_dir("reuse_pair_video");
-        let db = dash_db(&dir).await;
-        let mut p = dash_params(
-            &format!("http://{address}/video"),
-            &dir,
-            &db,
-            std::sync::Arc::new(crate::intercept::NoopInterceptor),
-            false,
-        );
-        let audio_url = format!("http://{address}/audio");
-        for resume in [false, true] {
-            p.is_resume = resume;
-            let spec = run_spec(&p);
-            let error = super::run_track_pair_inner(&p, &spec, &audio_url)
+            assert_eq!(std::fs::read(dir.join("out.mp4")).unwrap(), b"raw video");
+            assert_eq!(
+                db.load_task_by_id(&p.task_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .file_name,
+                "out.mp4"
+            );
+            let requests = hits.lock().unwrap();
+            let full_video_gets = requests
+                .iter()
+                .filter(|request| {
+                    request_target(request) == "/video"
+                        && !request
+                            .lines()
+                            .any(|line| line.to_ascii_lowercase().starts_with("range:"))
+                })
+                .count();
+            assert_eq!(
+                full_video_gets, 1,
+                "an audio failure must not publish another video"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_pair_audio_retry_retains_checkpoints_when_no_range_video_changes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        for (retry_path, known_length, body) in [
+            ("/video", true, "new video"),
+            ("/replacement", true, "new video"),
+            ("/video", false, "new video"),
+            ("/video", false, "raw video plus extra bytes"),
+            ("/video", false, "raw"),
+        ] {
+            let changed = Arc::new(AtomicBool::new(false));
+            let (address, hits) = serve_response({
+                let changed = changed.clone();
+                move |request| {
+                    let body = if changed.load(Ordering::Relaxed) {
+                        body
+                    } else {
+                        "raw video"
+                    };
+                    no_range_pair_response(request, known_length, body)
+                }
+            })
+            .await;
+            let dir = scratch_dir("unverified_pair_video");
+            let db = dash_db(&dir).await;
+            let mut p = dash_params(
+                &format!("http://{address}/video"),
+                &dir,
+                &db,
+                crate::intercept::noop(),
+                false,
+            );
+            let video = dir.join("out.mp4");
+            let audio_url = format!("http://{address}/audio");
+            let initial_error = super::run_track_pair_inner(&p, &run_spec(&p), &audio_url)
                 .await
                 .unwrap_err();
-            assert!(error.to_string().contains("403"), "{error}");
-        }
-        assert_eq!(std::fs::read(dir.join("out.mp4")).unwrap(), b"raw video");
-        assert_eq!(
-            db.load_task_by_id(&p.task_id)
+            assert!(initial_error.to_string().contains("403"), "{initial_error}");
+            let audio_name = "out.audio.m4a.fdownloading";
+            let audio = dir.join(audio_name);
+            std::fs::write(&audio, b"audio partial").unwrap();
+            db.record_audio_partial(&p.task_id, audio_name)
                 .await
-                .unwrap()
-                .unwrap()
-                .file_name,
-            "out.mp4"
-        );
-        let requests = hits.lock().unwrap();
-        let full_video_gets = requests
-            .iter()
-            .filter(|request| {
-                request_target(request) == "/video"
-                    && !request
-                        .lines()
-                        .any(|line| line.to_ascii_lowercase().starts_with("range:"))
-            })
-            .count();
-        assert_eq!(
-            full_video_gets, 1,
-            "an audio failure must not publish another video"
-        );
-        std::fs::remove_dir_all(dir).unwrap();
+                .unwrap();
+            db.insert_segments(&p.task_id, &[(0, 0, 19)]).await.unwrap();
+            db.update_segment_progress(&p.task_id, 0, 13).await.unwrap();
+
+            hits.lock().unwrap().clear();
+            changed.store(true, Ordering::Relaxed);
+            p.is_resume = true;
+            p.url = format!("http://{address}{retry_path}");
+            let error = super::run_track_pair_inner(&p, &run_spec(&p), &audio_url)
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("video source could not be verified"),
+                "{retry_path} (known length: {known_length}, body: {body:?}): {error}"
+            );
+            assert_eq!(hit_targets(&hits), [retry_path]);
+            assert_eq!(std::fs::read(&video).unwrap(), b"raw video");
+            assert_eq!(
+                db.validated_pair_video_bytes(&p.task_id, &video)
+                    .await
+                    .unwrap(),
+                Some(9)
+            );
+            assert_eq!(std::fs::read(audio).unwrap(), b"audio partial");
+            assert_eq!(db.audio_partial_name(&p.task_id).await.unwrap(), audio_name);
+            assert_eq!(
+                db.load_segments(&p.task_id).await.unwrap()[0].downloaded_bytes,
+                13
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

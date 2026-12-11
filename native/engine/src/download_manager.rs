@@ -25379,7 +25379,7 @@ mod tests {
             .unwrap();
         let video = dir.join("file.bin");
         std::fs::write(&video, b"video").unwrap();
-        db.record_dash_pair_video_output(id, &video, 5, "", "http://example.com/file.bin")
+        db.record_dash_pair_video_output(id, &video, 5, "")
             .await
             .unwrap();
         db.record_audio_partial(id, "file.audio.m4a.fdownloading")
@@ -30178,7 +30178,7 @@ mod tests {
         let audio_name = "old.audio.m4a.fdownloading";
         std::fs::write(&video, b"raw video").unwrap();
         std::fs::write(dir.join(audio_name), b"keep partial").unwrap();
-        db.record_dash_pair_video_output(id, &video, 9, "", "http://example.com/old.mp4")
+        db.record_dash_pair_video_output(id, &video, 9, "")
             .await
             .unwrap();
         db.record_audio_partial(id, audio_name).await.unwrap();
