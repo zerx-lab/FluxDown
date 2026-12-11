@@ -3964,8 +3964,11 @@ mod tests {
         assert_eq!(persisted["saveDir"], "/moved");
         let default = read(json!({"id": "artifact"})).await.unwrap();
         assert_eq!(default["saveDir"], "/original");
+        service.db.close().await;
         drop(service);
-        let _ = tokio::fs::remove_dir_all(dir).await;
+        tokio::fs::remove_dir_all(dir)
+            .await
+            .expect("remove task read directory");
     }
 
     #[tokio::test]

@@ -373,11 +373,7 @@ async fn skip_answer_adopts_existing_file_and_delete_recreate_keeps_it() {
     fx.mgr.set_file_exists_behavior(FileExistsBehavior::Skip);
     let mut replacement = fx.spec("a.bin");
     replacement.fresh_download = true;
-    let recreated = fx
-        .mgr
-        .create_task(replacement)
-        .await
-        .expect("recreate");
+    let recreated = fx.mgr.create_task(replacement).await.expect("recreate");
     assert_ne!(recreated, id);
     fx.pump_until_status(&recreated, 3).await;
     assert_eq!(fx.name(&recreated).await, "a (1).bin");
