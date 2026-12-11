@@ -14,7 +14,9 @@ let nativeDownloadReply: Record<string, unknown> | undefined;
 let heldNativeDownload: { url: string; reply?: () => void } | undefined;
 const cancel = mock(async (_id: number) => {});
 const availableDownloads = new Map<number, Browser.downloads.DownloadItem>();
+const erasedDownloads = new Set<number>();
 async function searchAvailableDownloads({ id }: Browser.downloads.DownloadQuery) {
+  if (id !== undefined && erasedDownloads.has(id)) return [];
   const item = id === undefined ? undefined : availableDownloads.get(id);
   return [item ?? { state: "in_progress" } as Browser.downloads.DownloadItem];
 }
@@ -73,7 +75,12 @@ mock.module("wxt/browser", () => ({
       download: browserDownload,
       cancel,
       search,
-      erase: async () => [],
+      erase: async ({ id }: Browser.downloads.DownloadQuery) => {
+        if (id === undefined) return [];
+        availableDownloads.delete(id);
+        erasedDownloads.add(id);
+        return [id];
+      },
       onChanged: { addListener: () => {} },
       onCreated: { addListener: addCreatedListener, removeListener: () => {} },
       onDeterminingFilename: { addListener: addFilenameListener, removeListener: () => {} },
