@@ -84,6 +84,14 @@ macro_rules! select_cleanup_tasks {
     };
 }
 
+/// Source metadata for the failed attempt selected by offline renewal.
+pub struct OfflineRenewalTarget {
+    pub audio_only: bool,
+    pub failure_revision: i64,
+    pub error_message: String,
+    pub domain: Option<crate::downloader::OfflineDeliveryDomain>,
+}
+
 /// [`Db::load_deletion_facts`] 的结果：批量删除决定逐任务删哪些文件所需的全部库内事实。
 #[derive(Debug, Default)]
 pub(crate) struct DeletionFacts {
@@ -7042,12 +7050,60 @@ impl Db {
             .bind(id)
             .fetch_one(&self.pool)
             .await?;
+        Self::decode_offline_delivery(&stored)
+    }
+
+    fn decode_offline_delivery(
+        stored: &str,
+    ) -> Result<Vec<crate::downloader::OfflineDeliverySource>, DbError> {
         if stored.is_empty() {
             Ok(Vec::new())
         } else {
-            serde_json::from_str(&stored)
+            serde_json::from_str(stored)
                 .map_err(|_| DbError::InvalidConfig("invalid stored offline delivery".into()))
         }
+    }
+
+    pub async fn offline_renewal_target(
+        &self,
+        id: &str,
+    ) -> Result<Option<OfflineRenewalTarget>, DbError> {
+        let revision: Option<i64> = sqlx::query_scalar(
+            "SELECT offline_failure_revision FROM tasks
+             WHERE id = $1 AND status = 4 AND error_message <> ''",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(failure_revision) = revision else {
+            return Ok(None);
+        };
+        let audio_only = self.offline_audio_renewal_base(id).await?.is_some();
+        // The source and error must still belong to the revision whose
+        // retained-video checkpoint we inspected.
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT error_message, CASE WHEN $3 <> 0 THEN audio_url ELSE url END,
+                    offline_delivery FROM tasks
+             WHERE id = $1 AND status = 4 AND error_message <> '' AND offline_failure_revision = $2",
+        )
+        .bind(id)
+        .bind(failure_revision)
+        .bind(i32::from(audio_only))
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((error_message, active_url, stored)) = row else {
+            return Ok(None);
+        };
+        let domain = Self::decode_offline_delivery(&stored)?
+            .into_iter()
+            .find(|source| source.url == active_url)
+            .and_then(|source| source.domain);
+        Ok(Some(OfflineRenewalTarget {
+            audio_only,
+            failure_revision,
+            error_message,
+            domain,
+        }))
     }
 
     /// The failed direct pair can resume from its independently published video.

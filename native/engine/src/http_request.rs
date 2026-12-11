@@ -767,10 +767,12 @@ mod tests {
                 OfflineDeliverySource {
                     url: video.clone(),
                     headers: HashMap::from([("X-Fd-Key".into(), "video-key".into())]),
+                    domain: None,
                 },
                 OfflineDeliverySource {
                     url: audio.clone(),
                     headers: HashMap::from([("X-Fd-Key".into(), "audio-key".into())]),
+                    domain: None,
                 },
             ])),
             ..Default::default()
@@ -827,10 +829,12 @@ mod tests {
                 OfflineDeliverySource {
                     url: video.clone(),
                     headers: HashMap::from([("X-Fd-Key".into(), "video-key".into())]),
+                    domain: None,
                 },
                 OfflineDeliverySource {
                     url: audio.clone(),
                     headers: HashMap::from([("X-Fd-Key".into(), "audio-key".into())]),
+                    domain: None,
                 },
             ])),
             ..Default::default()

@@ -147,6 +147,11 @@ pub enum DownloadError {
     /// This is a response-format mismatch, not a transport failure.
     #[error("{0}")]
     UnexpectedHtml(String),
+    #[error("HTTP status {status}: {context}; retained direct-track checkpoint")]
+    TrackProbeRejected {
+        status: reqwest::StatusCode,
+        context: &'static str,
+    },
     #[error("{0}")]
     Other(String),
 }
@@ -622,6 +627,14 @@ pub struct OriginHeaders {
 pub struct OfflineDeliverySource {
     pub url: String,
     pub headers: std::collections::HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<OfflineDeliveryDomain>,
+}
+
+/// Presence distinguishes a new issuance without a domain ID from legacy metadata.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct OfflineDeliveryDomain {
+    pub id: Option<String>,
 }
 
 impl std::fmt::Debug for OfflineDeliverySource {

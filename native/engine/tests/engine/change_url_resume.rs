@@ -520,6 +520,9 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
         let old_source = |path: &str| OfflineDeliverySource {
             url: format!("http://{addr}{path}"),
             headers: HashMap::from([("X-Fd-Key".into(), "old".into())]),
+            domain: Some(fluxdown_engine::downloader::OfflineDeliveryDomain {
+                id: Some(path.to_owned()),
+            }),
         };
         assert_eq!(
             engine
@@ -546,14 +549,15 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
             "{}",
             failed.error_message
         );
-        assert_eq!(
-            engine
-                .db
-                .offline_audio_renewal_base(&task_id)
-                .await
-                .unwrap(),
-            Some(SIZE_A as i64)
-        );
+        let target = engine
+            .db
+            .offline_renewal_target(&task_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(target.audio_only);
+        assert_eq!(target.failure_revision, failed.offline_failure_revision);
+        assert_eq!(target.domain.unwrap().id.as_deref(), Some("/old-audio.bin"));
         assert_eq!(
             tokio::fs::read(work_dir.join(&failed.file_name))
                 .await
@@ -574,6 +578,7 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
                 Some(OfflineDeliverySource {
                     url: replacement,
                     headers: HashMap::from([("X-Fd-Key".into(), "audio".into())]),
+                    domain: None,
                 }),
             )
             .await
@@ -915,10 +920,12 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
                 Some(OfflineDeliverySource {
                     url: replacement,
                     headers: HashMap::from([("X-Fd-Key".into(), "new".into())]),
+                    domain: None,
                 }),
                 (mode == Mode::OfflinePair).then(|| OfflineDeliverySource {
                     url: format!("http://{addr}/audio.bin"),
                     headers: HashMap::from([("X-Fd-Key".into(), "audio".into())]),
+                    domain: None,
                 }),
             )
             .await

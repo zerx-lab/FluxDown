@@ -1019,10 +1019,12 @@ mod tests {
             crate::downloader::OfflineDeliverySource {
                 url: issued_url.clone(),
                 headers: HashMap::from([("X-Fd-Key".into(), "video".into())]),
+                domain: None,
             },
             crate::downloader::OfflineDeliverySource {
                 url: audio_url.clone(),
                 headers: HashMap::from([("X-Fd-Key".into(), "audio".into())]),
+                domain: None,
             },
         ])
         .unwrap();

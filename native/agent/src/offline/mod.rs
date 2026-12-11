@@ -29,7 +29,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use base64::Engine as _;
-use fluxdown_protocol::daemon::{OfflineDeliverySource, RenewOfflineTaskParams};
+use fluxdown_protocol::daemon::{
+    OfflineDeliveryDomain, OfflineDeliverySource, OfflineRenewalTarget, RenewOfflineTaskParams,
+};
 use fluxdown_protocol::{
     APPLICATION_ERROR_CODE, AgentEvent, ApplicationErrorCode, ChangeTaskUrlParams,
     CreateGroupResponse, CreateTaskRequest, DaemonCreateTaskParams, DaemonEvent, DownloadRequest,
@@ -218,13 +220,6 @@ struct GroupMember {
     idx: u32,
     domain_id: Option<String>,
     item: GroupItemRequest,
-}
-
-struct RenewedDelivery {
-    params: RenewOfflineTaskParams,
-    // None means this track was not renewed; Some(None) means no domain was issued.
-    primary_domain: Option<Option<String>>,
-    audio_domain: Option<Option<String>>,
 }
 
 enum RenewalCommit {
@@ -1175,19 +1170,15 @@ impl OfflineService {
                 ) => result.ok()?,
             };
             if let Some(target) = target {
-                let Some(revision) = target.get("failureRevision").and_then(Value::as_i64) else {
+                let Ok(target) = serde_json::from_value::<OfflineRenewalTarget>(target) else {
                     self.renewal_requires_upgrade(local_id, job);
                     return None;
                 };
-                let failure = renew::classify(target.get("errorMessage")?.as_str()?)?;
-                if !job.match_revision(revision) {
+                let failure = renew::classify(&target.error_message)?;
+                if !job.match_revision(target.failure_revision) {
                     return None;
                 }
-                Some(Some((
-                    target.get("audioOnly")?.as_bool()?,
-                    revision,
-                    failure,
-                )))
+                Some(Some((target, failure)))
             } else {
                 Some(None)
             }
@@ -1209,11 +1200,14 @@ impl OfflineService {
                 Some(issuance @ (_, refresh_at)) if Instant::now() < refresh_at => issuance,
                 _ => {
                     let target = renewal_target().await?;
-                    let (audio_only, revision, failure) = match target {
-                        Some((audio_only, revision, failure)) => {
-                            (audio_only, Some(revision), failure)
-                        }
-                        None if binding.audio_file_idx.is_none() => (false, None, failure),
+                    let (audio_only, revision, failure, domain) = match target {
+                        Some((target, failure)) => (
+                            target.audio_only,
+                            Some(target.failure_revision),
+                            failure,
+                            target.domain,
+                        ),
+                        None if binding.audio_file_idx.is_none() => (false, None, failure, None),
                         None => {
                             if still_current().await {
                                 self.renewal_requires_upgrade(local_id, job);
@@ -1221,11 +1215,22 @@ impl OfflineService {
                             return None;
                         }
                     };
+                    let exclude = if failure == renew::Failure::Delivery {
+                        // The daemon may have committed an earlier renewal
+                        // whose reply (and binding update) was lost.
+                        match &domain {
+                            Some(domain) => domain.id.as_deref(),
+                            None if audio_only => binding.audio_domain_id.as_deref(),
+                            None => binding.domain_id.as_deref(),
+                        }
+                    } else {
+                        None
+                    };
                     let issued = tokio::select! {
                         biased;
                         () = cancel.cancelled() => return None,
                         () = failure_ended.cancelled() => return None,
-                        issued = self.issue_renewal(local_id, failure, &binding, audio_only, revision, epoch) => issued,
+                        issued = self.issue_renewal(local_id, exclude, &binding, audio_only, revision, epoch) => issued,
                     };
                     let issued = match issued {
                         Ok(issued) => issued,
@@ -1236,13 +1241,13 @@ impl OfflineService {
                 }
             };
             if binding.audio_file_idx.is_some() {
-                let Some((audio_only, _, _)) = renewal_target().await? else {
+                let Some((target, _)) = renewal_target().await? else {
                     if still_current().await {
                         self.renewal_requires_upgrade(local_id, job);
                     }
                     return None;
                 };
-                if audio_only != issued.params.primary.is_none() {
+                if target.audio_only != issued.primary.is_none() {
                     // The retained track changed before submission. Discard these URLs
                     // and spend another issuance only if the failure remains active.
                     continue;
@@ -1251,17 +1256,16 @@ impl OfflineService {
             if !still_current().await || cancel.is_cancelled() {
                 return None;
             }
-            let params = serde_json::to_value(&issued.params).ok()?;
+            let params = serde_json::to_value(&issued).ok()?;
             // Cancellation can abandon the reply, but an RPC that reached the daemon may commit.
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return None,
                 result = async {
-                    if issued.params.expected_failure_revision.is_none() {
-                        self.renew_legacy(&issued.params, still_current(), job).await
+                    if issued.expected_failure_revision.is_none() {
+                        self.renew_legacy(&issued, still_current(), job).await
                     } else {
-                        job.commit_possible.store(true, Ordering::Relaxed);
-                        match self.daemon.call_optional(method::DAEMON_TASK_RENEW_OFFLINE, params).await? {
+                        match self.call_renewal_mutation(method::DAEMON_TASK_RENEW_OFFLINE, params, job).await? {
                             Some(_) => Ok(RenewalCommit::Applied),
                             None => {
                                 job.commit_possible.store(false, Ordering::Relaxed);
@@ -1293,7 +1297,8 @@ impl OfflineService {
                     job.commit_possible.store(false, Ordering::Relaxed);
                     pending = Some((issued, refresh_at));
                 }
-                // A lost reply (or other error) does not prove that the task was unchanged.
+                // Only a transport rejection known to precede dispatch
+                // (recorded by call_renewal_mutation) can retry on reconnect.
                 Err(_) => return None,
             }
             tokio::select! {
@@ -1311,13 +1316,13 @@ impl OfflineService {
                 .filter(|current| **current == binding)
                 .is_some_and(|binding| {
                     let mut changed = false;
-                    if let Some(domain) = delivery.primary_domain {
-                        changed |= binding.domain_id != domain;
-                        binding.domain_id = domain;
+                    if let Some(domain) = delivery.primary.and_then(|source| source.domain) {
+                        changed |= binding.domain_id != domain.id;
+                        binding.domain_id = domain.id;
                     }
-                    if let Some(domain) = delivery.audio_domain {
-                        changed |= binding.audio_domain_id != domain;
-                        binding.audio_domain_id = domain;
+                    if let Some(domain) = delivery.audio.and_then(|source| source.domain) {
+                        changed |= binding.audio_domain_id != domain.id;
+                        binding.audio_domain_id = domain.id;
                     }
                     changed
                 }),
@@ -1342,7 +1347,28 @@ impl OfflineService {
                 // A disconnect can lose this reply, but a lookup cannot have
                 // changed the task. Park until a fresh daemon snapshot arrives.
                 if error.code == ApplicationErrorCode::Unavailable && error.retryable {
-                    job.retry_lookup.store(true, Ordering::Relaxed);
+                    job.retry_on_reconnect.store(true, Ordering::Relaxed);
+                }
+            })
+    }
+
+    async fn call_renewal_mutation(
+        &self,
+        method: &str,
+        params: Value,
+        job: &renew::Job,
+    ) -> Result<Option<Value>, RpcErrorData> {
+        job.commit_possible.store(true, Ordering::Relaxed);
+        self.daemon
+            .call_optional(method, params)
+            .await
+            .inspect_err(|error| {
+                if error.code == ApplicationErrorCode::Unavailable
+                    && error.retryable
+                    && error.reason == Some(ErrorReason::RpcNotDispatched)
+                {
+                    job.commit_possible.store(false, Ordering::Relaxed);
+                    job.retry_on_reconnect.store(true, Ordering::Relaxed);
                 }
             })
     }
@@ -1427,10 +1453,8 @@ impl OfflineService {
             url: primary.url.clone(),
             audio_url: None,
         });
-        job.commit_possible.store(true, Ordering::Relaxed);
         if self
-            .daemon
-            .call_optional(method::DAEMON_TASK_CHANGE_URL, change)
+            .call_renewal_mutation(method::DAEMON_TASK_CHANGE_URL, change, job)
             .await?
             .is_none()
         {
@@ -1447,17 +1471,12 @@ impl OfflineService {
     async fn issue_renewal(
         &self,
         local_id: &str,
-        failure: renew::Failure,
+        exclude: Option<&str>,
         binding: &OfflineBinding,
         audio_only: bool,
         revision: Option<i64>,
         epoch: RequestEpoch,
-    ) -> Result<RenewedDelivery, bool> {
-        let exclude = match failure {
-            renew::Failure::Delivery if audio_only => binding.audio_domain_id.as_deref(),
-            renew::Failure::Delivery => binding.domain_id.as_deref(),
-            renew::Failure::Expired => None,
-        };
+    ) -> Result<RenewOfflineTaskParams, bool> {
         if !self.attempts.allow(local_id, Instant::now()) {
             tracing::info!(
                 task = local_id,
@@ -1501,26 +1520,18 @@ impl OfflineService {
                 return Err(false);
             }
         };
-        let source = |issued: cloud::CloudFileUrl| {
-            (
-                OfflineDeliverySource {
-                    url: issued.url,
-                    headers: issued.headers.into_iter().collect(),
-                },
-                issued.domain_id,
-            )
+        let source = |issued: cloud::CloudFileUrl| OfflineDeliverySource {
+            url: issued.url,
+            headers: issued.headers.into_iter().collect(),
+            domain: Some(OfflineDeliveryDomain {
+                id: issued.domain_id,
+            }),
         };
-        let (primary, primary_domain) = primary.map(source).unzip();
-        let (audio, audio_domain) = audio.map(source).unzip();
-        Ok(RenewedDelivery {
-            params: RenewOfflineTaskParams {
-                task_id: local_id.to_owned(),
-                expected_failure_revision: revision,
-                primary,
-                audio,
-            },
-            primary_domain,
-            audio_domain,
+        Ok(RenewOfflineTaskParams {
+            task_id: local_id.to_owned(),
+            expected_failure_revision: revision,
+            primary: primary.map(source),
+            audio: audio.map(source),
         })
     }
 

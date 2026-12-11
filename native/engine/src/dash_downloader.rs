@@ -961,6 +961,19 @@ struct TrackProbe {
     transport: Option<DownloadError>,
 }
 
+fn retained_track_rejection(p: &DownloadParams, status: reqwest::StatusCode) -> DownloadError {
+    DownloadError::TrackProbeRejected {
+        status,
+        // The scheduler recognizes this marker and resumes through the
+        // resolver instead of treating the expired URL as a permanent 403.
+        context: if p.spec.offline_delivery.is_none() {
+            "track probe failed"
+        } else {
+            "delivery probe rejected"
+        },
+    }
+}
+
 /// 用 `Range: bytes=0-0` 探测轨道全长（解析 `Content-Range: bytes 0-0/N` 的 N）
 /// 并顺带记下 `Last-Modified`。探测失败时保留原因，让调用方在不能回退单流时上报。
 async fn probe_track(
@@ -1209,11 +1222,7 @@ async fn download_track_best_effort(
                     return Err(error);
                 }
                 if let Some(status) = probe.rejected {
-                    // Keep the checkpoint but expose the delivery error so the
-                    // offline agent can issue a new address for this track.
-                    return Err(DownloadError::Other(format!(
-                        "HTTP status {status}: retained direct-track checkpoint"
-                    )));
+                    return Err(retained_track_rejection(p, status));
                 }
                 return Err(DownloadError::Other(format!(
                     "track probe failed with {} resumable segment row(s) retained; \
@@ -1592,13 +1601,12 @@ async fn run_track_pair_inner(
         if let Some(error) = video_probe.transport.take() {
             return Err(error);
         }
-        let reason = match video_probe.rejected {
-            Some(status) => format!("HTTP status {status}"),
-            None => "video track length could not be verified".to_string(),
-        };
-        return Err(DownloadError::Other(format!(
-            "{reason}: retained direct-pair checkpoints"
-        )));
+        if let Some(status) = video_probe.rejected {
+            return Err(retained_track_rejection(p, status));
+        }
+        return Err(DownloadError::Other(
+            "video track length could not be verified: retained direct-pair checkpoints".into(),
+        ));
     }
     let mut audio_probe = probe_track(p, spec, audio_url, None).await?;
     if p.cancel_token.is_cancelled() {
@@ -4996,12 +5004,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_pair_probe_503_is_retriable_without_discarding_audio() {
-        for rejected in ["/audio", "/video"] {
+    async fn direct_pair_probe_status_is_retriable_without_discarding_audio() {
+        for (rejected, status) in [
+            ("/audio", reqwest::StatusCode::FORBIDDEN),
+            ("/video", reqwest::StatusCode::FORBIDDEN),
+            ("/audio", reqwest::StatusCode::SERVICE_UNAVAILABLE),
+            ("/video", reqwest::StatusCode::SERVICE_UNAVAILABLE),
+        ] {
             let (address, hits) = serve_response(move |request| {
                 if request_target(request) == rejected {
-                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        .to_vec()
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .into_bytes()
                 } else {
                     b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/9\r\nContent-Length: 1\r\nConnection: close\r\n\r\nr"
                         .to_vec()
@@ -5034,9 +5047,12 @@ mod tests {
             let error =
                 super::run_track_pair_inner(&p, &run_spec(&p), &format!("http://{address}/audio"))
                     .await
-                    .unwrap_err()
-                    .to_string();
-            assert!(error.contains("503"), "{error}");
+                    .unwrap_err();
+            assert!(
+                matches!(&error, super::DownloadError::TrackProbeRejected { status: actual, .. } if *actual == status),
+                "{error}"
+            );
+            let error = error.to_string();
             assert!(
                 crate::download_manager::is_retriable_error(&error),
                 "{error}"

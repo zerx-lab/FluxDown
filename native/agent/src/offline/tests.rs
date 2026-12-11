@@ -437,6 +437,7 @@ fn renewal_gap_requeues_only_work_that_cannot_have_committed() {
     queue.lagged();
     assert!(queued.ended.is_cancelled());
     queue.completed(dispatched);
+    queue.reconnected("dispatched");
     queue.completed(waiting);
     let (retry, _, new_job) = queue.next().unwrap();
     assert_eq!(&*retry, "waiting");

@@ -25336,6 +25336,7 @@ mod tests {
                     Some(downloader::OfflineDeliverySource {
                         url: "https://example.com/reissued.bin".into(),
                         headers: HashMap::new(),
+                        domain: None,
                     }),
                     None,
                 )
@@ -25388,6 +25389,7 @@ mod tests {
         let new_source = |url: &str| downloader::OfflineDeliverySource {
             url: url.into(),
             headers: HashMap::new(),
+            domain: None,
         };
         let result = manager
             .renew_offline_delivery(
@@ -25444,6 +25446,9 @@ mod tests {
         let new_source = |url: &str| downloader::OfflineDeliverySource {
             url: url.into(),
             headers: HashMap::new(),
+            domain: Some(downloader::OfflineDeliveryDomain {
+                id: Some(url.to_owned()),
+            }),
         };
         let stale = manager
             .renew_offline_delivery(
@@ -25503,6 +25508,16 @@ mod tests {
         assert_eq!(std::fs::read(video).unwrap(), b"other");
         assert_eq!(std::fs::read(unrelated).unwrap(), b"someone else's file");
         assert!(!audio.exists());
+        db.update_task_status(id, 4, "HTTP status 503")
+            .await
+            .unwrap();
+        let target = db.offline_renewal_target(id).await.unwrap().unwrap();
+        assert!(!target.audio_only);
+        assert_eq!(target.failure_revision, 2);
+        assert_eq!(
+            target.domain.unwrap().id.as_deref(),
+            Some("https://example.com/new-video")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -25534,6 +25549,7 @@ mod tests {
                 Some(downloader::OfflineDeliverySource {
                     url: replacement.into(),
                     headers: HashMap::new(),
+                    domain: None,
                 }),
                 None,
             )
@@ -25575,6 +25591,7 @@ mod tests {
                 Some(downloader::OfflineDeliverySource {
                     url: "https://example.com/reissued.bin".into(),
                     headers: HashMap::new(),
+                    domain: None,
                 }),
                 None,
             )
@@ -25610,6 +25627,7 @@ mod tests {
             Some(downloader::OfflineDeliverySource {
                 url: renewed_url.into(),
                 headers: HashMap::new(),
+                domain: None,
             })
         };
 

@@ -1,7 +1,7 @@
 //! FluxCloud 文件的签名地址会过期，交付域名也可能故障。本机任务因此失败时，按失败原因换发
 //! 地址（必要时排除故障域名），再用 `daemon.task.renewOffline` 从新地址重新下载。
 //!
-//! 由失败事件驱动；只重试明确未提交的冲突，以及重连后失败的只读查询。
+//! 由失败事件驱动；只重试明确未提交的写操作，以及重连后失败的只读查询。
 //! 每个本机任务在时间窗内的换发次数有上限，避免源头真的不可用时无限循环。
 
 use std::collections::{HashMap, VecDeque};
@@ -164,7 +164,7 @@ enum Indication {
     #[default]
     AwaitingFailure,
     Queued(Failure),
-    LookupFailed(Failure),
+    RetryOnReconnect(Failure),
     Handled,
 }
 
@@ -172,7 +172,7 @@ pub(super) struct Job {
     pub(super) ended: CancellationToken,
     revision: AtomicI64,
     pub(super) commit_possible: AtomicBool,
-    pub(super) retry_lookup: AtomicBool,
+    pub(super) retry_on_reconnect: AtomicBool,
 }
 
 impl Job {
@@ -181,7 +181,7 @@ impl Job {
             ended: CancellationToken::new(),
             revision: AtomicI64::new(revision.unwrap_or(-1)),
             commit_possible: AtomicBool::new(false),
-            retry_lookup: AtomicBool::new(false),
+            retry_on_reconnect: AtomicBool::new(false),
         }
     }
 
@@ -257,7 +257,7 @@ impl Queue {
         let id = Arc::clone(id);
         let task = self.tasks.get_mut(&id).expect("tracked task");
         task.reconnected = true;
-        if let Indication::LookupFailed(failure) = task.indication {
+        if let Indication::RetryOnReconnect(failure) = task.indication {
             task.indication = Indication::Queued(failure);
             self.ready.push_back(id);
         }
@@ -295,9 +295,10 @@ impl Queue {
         if matches!(task.indication, Indication::Handled) {
             task.revision = task.revision.or_else(|| job.revision());
             if !job.commit_possible.load(Ordering::Relaxed) {
-                if job.retry_lookup.load(Ordering::Relaxed) && !task.reconnected {
-                    task.indication = Indication::LookupFailed(failure);
-                } else if job.retry_lookup.load(Ordering::Relaxed) || job.ended.is_cancelled() {
+                let retry = job.retry_on_reconnect.load(Ordering::Relaxed);
+                if retry && !task.reconnected {
+                    task.indication = Indication::RetryOnReconnect(failure);
+                } else if retry || job.ended.is_cancelled() {
                     task.indication = Indication::Queued(failure);
                 }
             }
@@ -307,7 +308,7 @@ impl Queue {
             Indication::AwaitingFailure => {
                 self.tasks.remove(&id);
             }
-            Indication::Handled | Indication::LookupFailed(_) => {}
+            Indication::Handled | Indication::RetryOnReconnect(_) => {}
         }
     }
 

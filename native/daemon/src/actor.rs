@@ -1957,6 +1957,9 @@ async fn execute_operation(
                 fluxdown_engine::downloader::OfflineDeliverySource {
                     url: source.url,
                     headers: source.headers,
+                    domain: source.domain.map(|domain| {
+                        fluxdown_engine::downloader::OfflineDeliveryDomain { id: domain.id }
+                    }),
                 }
             }
             let outcome = engine

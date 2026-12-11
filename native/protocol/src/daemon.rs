@@ -2709,6 +2709,25 @@ pub struct OfflineDeliverySource {
     pub url: String,
     #[serde(default)]
     pub headers: std::collections::HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<OfflineDeliveryDomain>,
+}
+
+/// Present for issuances whose domain ID (or lack thereof) is known.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OfflineDeliveryDomain {
+    pub id: Option<String>,
+}
+
+/// The track and delivery domain to renew for this failed attempt.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineRenewalTarget {
+    pub audio_only: bool,
+    pub failure_revision: i64,
+    pub error_message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<OfflineDeliveryDomain>,
 }
 
 /// Internal `daemon.task.renewOffline` parameters; never forwarded by the agent gateway.
