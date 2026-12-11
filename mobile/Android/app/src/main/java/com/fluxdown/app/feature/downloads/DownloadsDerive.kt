@@ -94,7 +94,13 @@ private fun remoteItems(s: HostState, cache: DeriveCache): List<RemoteItem> {
     return cache.remote
 }
 
-private class Group(val key: String, val label: GroupLabel, val items: List<DownloadItem>, val extra: String? = null)
+private class Group(
+    val key: String,
+    val label: GroupLabel,
+    val items: List<DownloadItem>,
+    val extra: String? = null,
+    val completedSec: Long = 0L,
+)
 
 private class StatusBucket(val key: String, val res: Int, val bucket: Int)
 
@@ -192,9 +198,19 @@ internal fun derive(input: DeriveInput, cache: DeriveCache, nowMs: Long, interac
     val entries = ArrayList<ListEntry>(ordered.size + 8)
     val visible = ArrayList<String>(ordered.size)
     if (p.groupBy == GroupBy.None) {
-        sectioned(ordered, f.folder, entries, visible)
+        if (p.sortKey == SortKey.CompletedAt) {
+            // 显式按完成时间排序时，不让固定在前的「传输中」分区盖过排序。
+            if (ordered.isNotEmpty()) {
+                entries += HistoryHeaderEntry(ordered.size, f.folder)
+                ordered.forEachIndexed { i, item ->
+                    entries += rowEntry(item, RowZone.History, first = i == 0, last = i == ordered.lastIndex, visible)
+                }
+            }
+        } else {
+            sectioned(ordered, f.folder, entries, visible)
+        }
     } else {
-        for (g in groupsFor(ordered, p.groupBy, s, index, nowMs)) {
+        for (g in groupsFor(ordered, p, s, index, nowMs)) {
             val closed = g.key in input.collapsed
             entries += GroupHeaderEntry(g.key, g.label, g.items.size, g.extra, closed)
             if (!closed) {
@@ -352,6 +368,14 @@ private fun Segment.toUi(live: Boolean): FlowSegmentUi {
 }
 
 // ── 排序（本地与远程同一个比较器，键见 [DownloadItem]）──────────────────────
+private val DownloadItem.completedSec: Long
+    get() = if (this is TaskItem && task.status == TaskStatus.Completed) task.completedAt.coerceAtLeast(0L) else 0L
+
+private fun compareCompletion(left: Long, right: Long, ascending: Boolean): Int {
+    val missing = (left == 0L).compareTo(right == 0L)
+    if (missing != 0) return missing
+    return if (ascending) left.compareTo(right) else right.compareTo(left)
+}
 
 private fun comparatorFor(p: ViewPrefs): Comparator<DownloadItem> {
     val byId = Comparator<DownloadItem> { a, b -> a.id.compareTo(b.id) }
@@ -369,13 +393,16 @@ private fun comparatorFor(p: ViewPrefs): Comparator<DownloadItem> {
     }
     val key: Comparator<DownloadItem> = when (p.sortKey) {
         SortKey.Created -> Comparator { a, b -> a.createdSec.compareTo(b.createdSec) }
+        SortKey.CompletedAt -> Comparator { a, b ->
+            compareCompletion(a.completedSec, b.completedSec, p.ascending)
+        }
         SortKey.Name -> Comparator { a, b -> String.CASE_INSENSITIVE_ORDER.compare(a.sortName, b.sortName) }
         SortKey.Size -> Comparator { a, b -> a.sizeBytes.compareTo(b.sizeBytes) }
         SortKey.Progress -> Comparator { a, b -> (a.sortProgress ?: -1f).compareTo(b.sortProgress ?: -1f) }
         SortKey.Speed -> Comparator { a, b -> a.sortSpeed.compareTo(b.sortSpeed) }
-        else -> Comparator { a, b -> a.sortTier - b.sortTier }
+        SortKey.Status, SortKey.Smart -> Comparator { a, b -> a.sortTier - b.sortTier }
     }
-    val directed = if (p.ascending) key else key.reversed()
+    val directed = if (p.ascending || p.sortKey == SortKey.CompletedAt) key else key.reversed()
     return directed
         .then(Comparator { a, b -> b.createdSec.compareTo(a.createdSec) })
         .then(byId)
@@ -398,7 +425,7 @@ private fun sectioned(rows: List<DownloadItem>, folder: StatusFolder, out: Mutab
     }
 }
 
-private fun groupsFor(rows: List<DownloadItem>, by: GroupBy, s: HostState, index: CategoryIndex, nowMs: Long): List<Group> = when (by) {
+private fun groupsFor(rows: List<DownloadItem>, prefs: ViewPrefs, s: HostState, index: CategoryIndex, nowMs: Long): List<Group> = when (prefs.groupBy) {
     GroupBy.None -> emptyList()
     GroupBy.Status -> {
         val order = listOf(
@@ -483,10 +510,19 @@ private fun groupsFor(rows: List<DownloadItem>, by: GroupBy, s: HostState, index
         // 任务组是本机概念：远程行归「未分组」
         val byGroup = rows.filterIsInstance<TaskItem>().groupBy { it.task.groupId }
         val out = ArrayList<Group>()
-        for (g in s.groups.sortedBy { it.name.lowercase() }) {
+        val byCompletion = prefs.sortKey == SortKey.CompletedAt
+        val groups = if (byCompletion) s.groups else s.groups.sortedBy { it.name.lowercase() }
+        for (g in groups) {
             val items = byGroup[g.groupId] ?: continue
             val done = items.count { it.task.status == TaskStatus.Completed }
-            out += Group("group:${g.groupId}", GroupLabel(text = g.name), items, extra = "$done/${items.size}")
+            val completedSec = if (byCompletion) items.maxOf { it.completedSec } else 0L
+            out += Group("group:${g.groupId}", GroupLabel(text = g.name), items, "$done/${items.size}", completedSec)
+        }
+        if (byCompletion) {
+            out.sortWith { a, b ->
+                val key = compareCompletion(a.completedSec, b.completedSec, prefs.ascending)
+                if (key == 0) a.key.compareTo(b.key) else key
+            }
         }
         val known = s.groups.mapTo(HashSet()) { it.groupId }
         val loose = rows.filter { it !is TaskItem || it.task.groupId.isEmpty() || it.task.groupId !in known }

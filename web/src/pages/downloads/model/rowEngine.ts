@@ -86,7 +86,7 @@ export interface RowSnapshot {
   layoutVersion: number
   /** 任一行内容变化计数（行对象原位更新，靠它让消费者重新读取）。 */
   contentVersion: number
-  /** 分组归属相关字段（状态 / 创建时间 / 名称 / 队列 / 来源 / 任务组）变化计数。 */
+  /** 分组归属或任务组完成时间排序代理变化计数。 */
   groupingVersion: number
   /** 「命中筛选 + 搜索」集合变化计数。 */
   matchVersion: number
@@ -735,7 +735,11 @@ export class RowEngine {
       this.tally(oldView, -1)
       this.tally(view, 1)
     }
-    if (groupingDiffer(oldView, view)) this.groupingDirty = true
+    // 组代理可能变了，即使其成员所在的任务行顺序未变。
+    if (
+      groupingDiffer(oldView, view) ||
+      (this.sortKey === 'completed_at' && view.groupId !== '' && oldView.completedAtSecs !== view.completedAtSecs)
+    ) this.groupingDirty = true
   }
 
   /** 新增 / 删除一行对计数、任务组汇总、分组归属的影响。 */

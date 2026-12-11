@@ -180,9 +180,20 @@ struct DownloadsDeriver {
         var visible: [String] = []
         visible.reserveCapacity(ordered.count)
         if order.groupBy == .none {
-            Self.sectioned(ordered, folder: f.folder, into: &sections, visible: &visible)
+            if order.sortKey == .completedAt {
+                // 显式按完成时间排序时，不让固定在前的「传输中」分区盖过排序。
+                if !ordered.isEmpty {
+                    sections.append(DownloadsSection(
+                        id: "completion", kind: .history, title: .history(f.folder), count: ordered.count,
+                        doneOfTotal: nil, downSpeed: 0, collapsed: false, rows: ordered
+                    ))
+                    visible.append(contentsOf: ordered.lazy.map(\.id))
+                }
+            } else {
+                Self.sectioned(ordered, folder: f.folder, into: &sections, visible: &visible)
+            }
         } else {
-            for group in groups(for: ordered, by: order.groupBy, state: s, now: nowMs, calendar: calendar) {
+            for group in groups(for: ordered, order: order, state: s, now: nowMs, calendar: calendar) {
                 let closed = input.collapsed.contains(group.key)
                 sections.append(DownloadsSection(
                     id: group.key,
@@ -430,6 +441,8 @@ struct DownloadsDeriver {
         let tier: Int
         /// Unix 秒。
         let created: Int64
+        /// 0 = 未完成或时间未知。
+        let completed: Int64
         let name: String
         /// 未知大小 = 0。
         let size: Int64
@@ -455,6 +468,7 @@ struct DownloadsDeriver {
             id: item.id,
             tier: tier(item),
             created: item.task.createdAt,
+            completed: completionTime(item),
             name: item.task.fileName,
             size: item.task.totalBytes,
             progress: item.task.progress,
@@ -470,6 +484,7 @@ struct DownloadsDeriver {
             id: task.id,
             tier: tier(task.status),
             created: remote.createdAt,
+            completed: 0,
             name: task.displayName,
             size: task.totalBytes ?? 0,
             progress: task.status.isUnknown ? nil : task.progress,
@@ -501,6 +516,15 @@ struct DownloadsDeriver {
 
     private static func three<T: Comparable>(_ a: T, _ b: T) -> Int { a < b ? -1 : (a > b ? 1 : 0) }
 
+    private static func completionTime(_ item: TaskItem) -> Int64 {
+        item.task.status == .completed ? max(0, item.task.completedAt) : 0
+    }
+
+    private static func compareCompletion(_ a: Int64, _ b: Int64, ascending: Bool) -> Int {
+        if (a == 0) != (b == 0) { return a == 0 ? 1 : -1 }
+        return ascending ? three(a, b) : three(b, a)
+    }
+
     /// 三态比较：<0 → a 在前。
     private static func compare(_ a: SortProjection, _ b: SortProjection, order: ViewOrder) -> Int {
         if order.sortKey == .smart {
@@ -514,6 +538,8 @@ struct DownloadsDeriver {
         switch order.sortKey {
         case .created, .smart:
             key = three(a.created, b.created)
+        case .completedAt:
+            key = compareCompletion(a.completed, b.completed, ascending: order.ascending)
         case .name:
             switch a.name.caseInsensitiveCompare(b.name) {
             case .orderedAscending: key = -1
@@ -529,7 +555,7 @@ struct DownloadsDeriver {
         case .status:
             key = three(a.tier, b.tier)
         }
-        if !order.ascending { key = -key }
+        if !order.ascending, order.sortKey != .completedAt { key = -key }
         if key != 0 { return key }
         let newestFirst = three(b.created, a.created)
         return newestFirst != 0 ? newestFirst : three(a.id, b.id)
@@ -577,12 +603,14 @@ struct DownloadsDeriver {
         let title: SectionTitle
         let rows: [DownloadsRow]
         var doneOfTotal: DoneOfTotal?
+        let completed: Int64
 
-        init(key: String, title: SectionTitle, rows: [DownloadsRow], doneOfTotal: DoneOfTotal? = nil) {
+        init(key: String, title: SectionTitle, rows: [DownloadsRow], doneOfTotal: DoneOfTotal? = nil, completed: Int64 = 0) {
             self.key = key
             self.title = title
             self.rows = rows
             self.doneOfTotal = doneOfTotal
+            self.completed = completed
         }
     }
 
@@ -654,12 +682,12 @@ struct DownloadsDeriver {
 
     private func groups(
         for rows: [DownloadsRow],
-        by groupBy: GroupBy,
+        order: ViewOrder,
         state s: HostState,
         now nowMs: Int64,
         calendar: Calendar
     ) -> [Group] {
-        switch groupBy {
+        switch order.groupBy {
         case .none:
             return []
         case .status:
@@ -743,13 +771,22 @@ struct DownloadsDeriver {
             // 远程任务不属于任何本机任务组：归「未分组」。
             let byGroup = Dictionary(grouping: rows.compactMap(\.item)) { $0.task.groupId }
             var out: [Group] = []
-            for group in s.groups.sorted(by: { $0.name.lowercased() < $1.name.lowercased() }) {
+            let byCompletion = order.sortKey == .completedAt
+            let groups = byCompletion ? s.groups : s.groups.sorted { $0.name.lowercased() < $1.name.lowercased() }
+            for group in groups {
                 guard let members = byGroup[group.groupId] else { continue }
                 let done = members.filter { $0.task.status == .completed }.count
                 out.append(Group(
                     key: "group:\(group.groupId)", title: .text(group.name), rows: members.map(DownloadsRow.task),
-                    doneOfTotal: DoneOfTotal(done: done, total: members.count)
+                    doneOfTotal: DoneOfTotal(done: done, total: members.count),
+                    completed: byCompletion ? members.lazy.map(Self.completionTime).max() ?? 0 : 0
                 ))
+            }
+            if byCompletion {
+                out.sort {
+                    let key = Self.compareCompletion($0.completed, $1.completed, ascending: order.ascending)
+                    return key == 0 ? $0.key < $1.key : key < 0
+                }
             }
             let known = Set(s.groups.map(\.groupId))
             let loose = rows.filter { row in

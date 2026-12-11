@@ -410,7 +410,9 @@ impl DownloadTaskView {
             task.status,
             &task.url,
         );
-        view.completed_at_secs = parse_timestamp_secs(&task.completed_at);
+        if view.state == TaskState::Completed {
+            view.completed_at_secs = parse_timestamp_secs(&task.completed_at).max(0);
+        }
         view.queue_order = task.queue_order;
         view.origin_url.clone_from(&task.origin_url);
         view.referrer.clone_from(&task.referrer);

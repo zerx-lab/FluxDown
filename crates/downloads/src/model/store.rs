@@ -18,7 +18,7 @@ const CHANGE_LOG_LIMIT: usize = 4096;
 /// 而不是每次变更都整表重排。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowChange {
-    /// 行内容变化：`view` = 筛选 / 搜索 / 分组读取的字段变了；`sort` 是 `ViewSortKey::CYCLE`
+    /// 行内容变化：`view` = 筛选 / 搜索 / 分组读取的字段变了；`sort` 是 `ViewSortKey::OPTIONS`
     /// 下标位掩码，置位的排序键读取的值变了。
     Updated { ix: usize, view: bool, sort: u16 },
     /// 末尾追加了一行（下标 = 追加时的长度）。
@@ -398,7 +398,7 @@ impl TaskStore {
                 self.account(&row, true);
             }
             let mut sort = 0_u16;
-            for key in ViewSortKey::CYCLE {
+            for key in ViewSortKey::OPTIONS {
                 if !key.same_value(slot, &row) {
                     sort |= key.change_bit();
                 }
@@ -422,7 +422,7 @@ impl TaskStore {
         }
         row.queue_key = key;
         let mut sort = 0_u16;
-        for sort_key in ViewSortKey::CYCLE {
+        for sort_key in ViewSortKey::OPTIONS {
             if sort_key.orders_by_queue_key(row) {
                 sort |= sort_key.change_bit();
             }

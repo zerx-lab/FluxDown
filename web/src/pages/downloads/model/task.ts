@@ -205,7 +205,10 @@ const REMOTE_STATUS: Record<RemoteTaskDto['status'], number> = {
 export function parseTimestampSecs(value: string): number {
   const text = value.trim()
   if (text === '') return 0
-  if (/^\d+$/.test(text)) return Number(text)
+  if (/^[+-]?\d+$/.test(text)) {
+    const seconds = Number(text)
+    return Number.isSafeInteger(seconds) ? seconds : 0
+  }
   const ms = Date.parse(text)
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : 0
 }
@@ -244,7 +247,7 @@ export function buildLocalView(
     runtimeConnected,
     etaSeconds: base.etaSeconds,
     createdAtSecs: parseTimestampSecs(task.createdAt),
-    completedAtSecs: parseTimestampSecs(task.completedAt),
+    completedAtSecs: task.status === 3 ? Math.max(0, parseTimestampSecs(task.completedAt)) : 0,
     kind: fileKindOf(task.fileName),
     protocol: detectProtocol(task.url, task.fileName),
     progress: base.progress,
