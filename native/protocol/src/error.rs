@@ -320,9 +320,11 @@ impl RpcErrorData {
     pub fn is_ambiguous_legacy_dispatch_failure(&self) -> bool {
         use ApplicationErrorCode as Code;
         match self.reason {
-            Some(ErrorReason::DispatchNotDelivered | ErrorReason::DispatchDeliveryUncertain) => {
-                false
-            }
+            Some(
+                ErrorReason::DispatchNotDelivered
+                | ErrorReason::DispatchDeliveryUncertain
+                | ErrorReason::TargetDeviceOffline,
+            ) => false,
             Some(ErrorReason::PeerNotPaired) if self.code == Code::Unauthorized => true,
             Some(ErrorReason::PairingNotFluxDown) => true,
             _ => matches!(

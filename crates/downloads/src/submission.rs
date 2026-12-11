@@ -773,7 +773,7 @@ impl Run {
     ) {
         if let (Some(id), Err(error)) = (routed_capture, &result) {
             match (error.reason, error.code) {
-                (Some(ErrorReason::DispatchNotDelivered), _)
+                (Some(ErrorReason::DispatchNotDelivered | ErrorReason::TargetDeviceOffline), _)
                 | (
                     None,
                     ApplicationErrorCode::Conflict
