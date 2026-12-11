@@ -58,7 +58,7 @@ internal fun GlassSectionScope.captureDeviceRulesRow(ctx: SettingsCtx, onEdit: (
     }
 }
 
-private data class RuleEdit(val index: Int? = null, val rule: Rule? = null)
+private data class CaptureDeviceRuleEdit(val index: Int? = null, val rule: Rule? = null)
 
 @Composable
 internal fun CaptureDeviceRulesSheet(ctx: SettingsCtx, visible: Boolean, onDismiss: () -> Unit) {
@@ -74,10 +74,10 @@ internal fun CaptureDeviceRulesSheet(ctx: SettingsCtx, visible: Boolean, onDismi
     val rules = remember(wire) { CaptureDeviceRules.parse(wire) }
     val overlays = LocalFluxOverlays.current
     val conflict = str(R.string.localServiceConflict)
-    var edit by remember { mutableStateOf<RuleEdit?>(null) }
+    var edit by remember { mutableStateOf<CaptureDeviceRuleEdit?>(null) }
     LaunchedEffect(visible) { if (visible) edit = null }
 
-    fun save(draft: RuleEdit, value: Rule?) {
+    fun save(draft: CaptureDeviceRuleEdit, value: Rule?) {
         if (ctx.readOnly) return
         val index = draft.index
         if (index != null && rules.getOrNull(index) != draft.rule) {
@@ -113,7 +113,7 @@ internal fun CaptureDeviceRulesSheet(ctx: SettingsCtx, visible: Boolean, onDismi
                             subtitle = target?.name ?: str(R.string.captureRoutingDeviceUnavailable),
                             chevron = true,
                             enabled = !ctx.readOnly,
-                            onClick = { edit = RuleEdit(index, rule) },
+                            onClick = { edit = CaptureDeviceRuleEdit(index, rule) },
                         )
                     }
                 }
@@ -122,7 +122,7 @@ internal fun CaptureDeviceRulesSheet(ctx: SettingsCtx, visible: Boolean, onDismi
                         title = str(R.string.captureDeviceRuleAdd),
                         icon = FluxIcons.Plus,
                         enabled = !ctx.readOnly && targets.isNotEmpty(),
-                        onClick = { edit = RuleEdit() },
+                        onClick = { edit = CaptureDeviceRuleEdit() },
                     )
                 }
             }
