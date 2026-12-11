@@ -4033,7 +4033,7 @@ fn path_has_expected_file_len(path: &Path, expected_len: u64) -> bool {
         .unwrap_or(false)
 }
 
-#[derive(PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct FlatFileStamp {
     identity: (u64, u64),
     len: u64,
@@ -4949,10 +4949,7 @@ struct FlatOutputRetirement {
 #[cfg(windows)]
 impl FlatOutputRetirement {
     fn tombstone(&self, parent: &Path) -> PathBuf {
-        parent.join(format!(
-            ".fluxdown-bt-output-retired-{}",
-            uuid::Uuid::from_bytes(self.token)
-        ))
+        flat_output_tombstone(parent, self.token)
     }
 }
 
@@ -4978,6 +4975,144 @@ impl FlatOutputParent {
             _pin: pin,
         })
     }
+}
+
+#[cfg(windows)]
+const FLAT_OUTPUT_CLEANUP_PREFIX: &str = "bt_flat_output_cleanup_";
+
+#[cfg(windows)]
+#[derive(serde::Deserialize, serde::Serialize)]
+struct FlatOutputCleanup<'a> {
+    save_dir: Cow<'a, Path>,
+    proof: FlatOutputCleanupProof,
+}
+
+#[cfg(windows)]
+#[derive(serde::Deserialize, serde::Serialize)]
+struct FlatOutputCleanupProof {
+    token: [u8; 16],
+    parent: FlatMoveDir,
+    entry: FlatFileStamp,
+    // Force a durable write even when a replay is re-registering the same proof.
+    commit_nonce: [u8; 16],
+}
+
+#[cfg(windows)]
+impl FlatOutputCleanupProof {
+    fn key(&self) -> String {
+        format!(
+            "{FLAT_OUTPUT_CLEANUP_PREFIX}{}",
+            uuid::Uuid::from_bytes(self.token)
+        )
+    }
+}
+
+#[cfg(windows)]
+fn flat_output_tombstone(parent: &Path, token: [u8; 16]) -> PathBuf {
+    parent.join(format!(
+        ".fluxdown-bt-output-retired-{}",
+        uuid::Uuid::from_bytes(token)
+    ))
+}
+
+#[cfg(windows)]
+fn unlink_owned_output_tombstone(path: &Path, entry: &FlatFileStamp) -> std::io::Result<()> {
+    use crate::bt_durability::{delete_open_file, open_rename_file};
+
+    let file = match open_rename_file(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !entry.same_owner(&FlatFileStamp::from_file(&file)?) {
+        return Err(flat_publication_waiting());
+    }
+    // Unlink this binding, not the contents of the object: other hard
+    // links can still carry payload that does not belong to this task.
+    delete_open_file(file)
+}
+
+#[cfg(windows)]
+pub(crate) async fn recover_flat_output_cleanups(db: &Db) {
+    if let Err(error) = recover_flat_output_cleanups_with(db, |dir| {
+        crate::bt_durability::WindowsVolumeBarrier::open(dir)?.sync()
+    })
+    .await
+    {
+        log_warn!("[BT] recover retired flat outputs: {error}");
+    }
+}
+
+#[cfg(windows)]
+async fn recover_flat_output_cleanups_with(
+    db: &Db,
+    confirm_unlink: impl Fn(&Path) -> std::io::Result<()> + Send + 'static,
+) -> Result<(), DownloadError> {
+    let records = db
+        .list_config_with_prefix(FLAT_OUTPUT_CLEANUP_PREFIX)
+        .await?;
+    if records.is_empty() {
+        return Ok(());
+    }
+    let confirmed = tokio::task::spawn_blocking(move || {
+        let mut groups = HashMap::<PathBuf, Vec<(String, FlatOutputCleanupProof)>>::new();
+        for (key, text) in records {
+            match serde_json::from_str::<FlatOutputCleanup<'_>>(&text) {
+                Ok(cleanup) if cleanup.proof.key() == key => {
+                    groups
+                        .entry(cleanup.save_dir.into_owned())
+                        .or_default()
+                        .push((key, cleanup.proof));
+                }
+                Ok(_) => log_warn!("[BT] retired flat output receipt has a mismatched key: {key}"),
+                Err(error) => log_warn!("[BT] invalid retired flat output receipt {key}: {error}"),
+            }
+        }
+        let mut confirmed = Vec::new();
+        for (dir, batch) in groups {
+            let Ok(parent) = FlatOutputParent::pin(&dir) else {
+                continue;
+            };
+            let mut absent = Vec::new();
+            for (key, proof) in batch {
+                if proof.parent != parent.binding {
+                    continue;
+                }
+                let tombstone = flat_output_tombstone(&parent.path, proof.token);
+                if let Err(error) = unlink_owned_output_tombstone(&tombstone, &proof.entry) {
+                    log_warn!(
+                        "[BT] retain retired output cleanup for {}: {error}",
+                        tombstone.display()
+                    );
+                    continue;
+                }
+                if flat_path_missing(&tombstone).is_ok_and(std::convert::identity) {
+                    absent.push((key, tombstone));
+                }
+            }
+            // Ordinary NTFS accounts can reclaim the payload without a
+            // volume handle. Keep their receipts until an actual namespace
+            // barrier can confirm absence, including on later replay.
+            if absent.is_empty()
+                || confirm_unlink(&parent.path).is_err()
+                || !FlatMoveDir::read(&dir).is_ok_and(|current| current == parent.binding)
+            {
+                continue;
+            }
+            for (key, tombstone) in absent {
+                if flat_path_missing(&tombstone).is_ok_and(std::convert::identity) {
+                    confirmed.push(key);
+                }
+            }
+        }
+        confirmed
+    })
+    .await
+    .map_err(|error| DownloadError::Other(error.to_string()))?;
+    for key in confirmed {
+        db.delete_config(&key).await?;
+    }
+    Ok(())
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -5621,12 +5756,42 @@ impl FlatCompletionPaths {
         let db = db.clone();
         let stage_dir = bt_stage_dir(save_dir, task_id);
         let save_dir = PathBuf::from(save_dir);
-        let task_id = task_id.to_owned();
+        let journal_key = Self::config_key(task_id);
         tokio::task::spawn_blocking(move || {
+            #[cfg(windows)]
+            let mut registered_output = None;
             self.delete_flat_files(&save_dir, &stage_dir, disposition, |paths| {
                 let json = paths.encode().map_err(std::io::Error::other)?;
+                #[cfg(windows)]
+                if let Some(retired) = paths
+                    .output_retirement
+                    .as_ref()
+                    .filter(|retired| retired.settled && registered_output != Some(retired.token))
+                {
+                    let cleanup = FlatOutputCleanup {
+                        save_dir: Cow::Borrowed(save_dir.as_path()),
+                        proof: FlatOutputCleanupProof {
+                            token: retired.token,
+                            parent: retired.parent.clone(),
+                            entry: retired.entry.clone(),
+                            commit_nonce: *uuid::Uuid::new_v4().as_bytes(),
+                        },
+                    };
+                    let key = cleanup.proof.key();
+                    let proof = serde_json::to_string(&cleanup).map_err(std::io::Error::other)?;
+                    runtime
+                        .block_on(
+                            db.commit_config_cleanup_handoff([
+                                (&journal_key, &json),
+                                (&key, &proof),
+                            ]),
+                        )
+                        .map_err(std::io::Error::other)?;
+                    registered_output = Some(retired.token);
+                    return Ok(());
+                }
                 runtime
-                    .block_on(db.set_config_durable(&Self::config_key(&task_id), &json))
+                    .block_on(db.set_config_durable(&journal_key, &json))
                     .map_err(std::io::Error::other)
             })
         })
@@ -5877,7 +6042,7 @@ impl FlatCompletionPaths {
 
         let pending = self
             .output_retirement
-            .as_mut()
+            .as_ref()
             .ok_or(std::io::ErrorKind::InvalidData)?;
         if pending.parent != parent.binding
             || !crate::naming::is_safe_filename_component(&pending.name)
@@ -5886,15 +6051,10 @@ impl FlatCompletionPaths {
         }
         let tombstone = pending.tombstone(&parent.path);
         if pending.settled {
-            let file = match open_rename_file(&tombstone) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(error) => return Err(error),
-            };
-            if !pending.entry.same_owner(&FlatFileStamp::from_file(&file)?) {
-                return Err(flat_publication_waiting());
-            }
-            return delete_open_file(file);
+            // Also register a cleanup proof when replaying an older settled
+            // journal written before independent receipts were available.
+            save(self)?;
+            return unlink_owned_output_tombstone(&tombstone, &pending.entry);
         }
         let public = parent.path.join(&pending.name);
         let file = if let Some(file) = opened {
@@ -5916,9 +6076,14 @@ impl FlatCompletionPaths {
         if !flat_path_missing(&public)? {
             return Err(flat_publication_waiting());
         }
+        let pending = self
+            .output_retirement
+            .as_mut()
+            .ok_or(std::io::ErrorKind::InvalidData)?;
         pending.entry = FlatFileStamp::from_file(&file)?;
         pending.settled = true;
-        // Replay no longer needs this private name once the binding is durable.
+        // Commit the independent cleanup receipt with settlement before
+        // attempting an unlink that can be lost even after this task is gone.
         save(self)?;
         delete_open_file(file)
     }
@@ -14550,7 +14715,7 @@ mod tests {
                     FlatMoveDir::read(&stage_dir).unwrap();
                 assert!(
                     retry
-                        .delete_flat_files(save_dir, &stage_dir, disposition(), |_| unreachable!())
+                        .delete_flat_files(save_dir, &stage_dir, disposition(), |_| Ok(()))
                         .is_err()
                 );
                 assert_eq!(std::fs::read(&foreign).unwrap(), b"unrelated");
@@ -16217,6 +16382,144 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[tokio::test]
+    async fn flat_delete_ntfs_keeps_each_cleanup_receipt_after_task_erasure() {
+        use super::{
+            FLAT_OUTPUT_CLEANUP_PREFIX, FlatCompletionPaths, FlatDeletionDisposition,
+            FlatFileStamp, FlatOutputCleanup, flat_output_tombstone,
+            recover_flat_output_cleanups_with,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        crate::bt_durability::require_local_ntfs(dir).unwrap();
+        let save_dir = dir.to_str().unwrap();
+        let id = "multiple-output-retirements";
+        let names = ["first.bin", "second.bin"];
+        let mut paths: FlatCompletionPaths =
+            serde_json::from_str(r#"{"info_hash":"fixture","names":{}}"#).unwrap();
+        let mut links = Vec::new();
+        for name in names {
+            let public = dir.join(name);
+            let link = public.with_extension("keep");
+            std::fs::write(&public, b"torrent payload").unwrap();
+            std::fs::hard_link(&public, &link).unwrap();
+            paths.published_files.insert(
+                name.to_owned(),
+                FlatFileStamp::read(&public).unwrap().unwrap(),
+            );
+            links.push(link);
+        }
+        let files =
+            || FlatDeletionDisposition::Files(names.into_iter().map(str::to_owned).collect());
+        let db = super::Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        db.insert_task(
+            id,
+            "torrent-file://fixture.torrent",
+            names[0],
+            save_dir,
+            1,
+            0,
+            "",
+            crate::model::MAIN_QUEUE_ID,
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+        paths.save(&db, id).await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_output_handoff BEFORE INSERT ON config
+             WHEN NEW.key GLOB 'bt_flat_output_cleanup_*'
+             BEGIN SELECT RAISE(ABORT, 'injected cleanup handoff failure'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let error = paths
+            .cleanup_for_deletion(&db, id, save_dir, files())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("injected cleanup handoff failure")
+        );
+        let retry = FlatCompletionPaths::load(&db, id).await.unwrap().unwrap();
+        let pending = retry.output_retirement.as_ref().unwrap();
+        assert!(!pending.settled);
+        assert_eq!(
+            std::fs::read(pending.tombstone(dir)).unwrap(),
+            b"torrent payload"
+        );
+        assert!(
+            db.list_config_with_prefix(FLAT_OUTPUT_CLEANUP_PREFIX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        sqlx::query("DROP TRIGGER reject_output_handoff")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        retry
+            .cleanup_for_deletion(&db, id, save_dir, files())
+            .await
+            .unwrap();
+        for name in names {
+            assert!(!dir.join(name).exists());
+        }
+        db.delete_task(id).await.unwrap();
+        assert!(FlatCompletionPaths::load(&db, id).await.unwrap().is_none());
+        let receipts = db
+            .list_config_with_prefix(FLAT_OUTPUT_CLEANUP_PREFIX)
+            .await
+            .unwrap();
+        let [(owned_key, owned), (foreign_key, foreign)] = receipts.as_slice() else {
+            panic!("both outputs must retain independent receipts");
+        };
+        let owned: FlatOutputCleanup<'_> = serde_json::from_str(owned).unwrap();
+        let foreign: FlatOutputCleanup<'_> = serde_json::from_str(foreign).unwrap();
+        let owned_tombstone = flat_output_tombstone(dir, owned.proof.token);
+        let foreign_tombstone = flat_output_tombstone(dir, foreign.proof.token);
+        let link = links
+            .iter()
+            .find(|link| {
+                let current = FlatFileStamp::read(link).unwrap().unwrap();
+                owned.proof.entry.same_owner(&current)
+            })
+            .unwrap();
+
+        // Recreate the exact underlying file as if its unlink had not
+        // survived, and put an unrelated object at the other recorded name.
+        std::fs::hard_link(link, &owned_tombstone).unwrap();
+        std::fs::write(&foreign_tombstone, b"foreign").unwrap();
+        recover_flat_output_cleanups_with(
+            &db,
+            |_| Err(std::io::ErrorKind::PermissionDenied.into()),
+        )
+        .await
+        .unwrap();
+        assert!(!owned_tombstone.exists());
+        assert_eq!(std::fs::read(link).unwrap(), b"torrent payload");
+        assert_eq!(std::fs::read(&foreign_tombstone).unwrap(), b"foreign");
+        assert!(db.get_config(owned_key).await.unwrap().is_some());
+        assert!(db.get_config(foreign_key).await.unwrap().is_some());
+
+        std::fs::hard_link(link, &owned_tombstone).unwrap();
+        recover_flat_output_cleanups_with(&db, |_| Ok(()))
+            .await
+            .unwrap();
+        assert!(!owned_tombstone.exists());
+        assert_eq!(std::fs::read(link).unwrap(), b"torrent payload");
+        assert_eq!(std::fs::read(&foreign_tombstone).unwrap(), b"foreign");
+        assert!(db.get_config(owned_key).await.unwrap().is_none());
+        assert!(db.get_config(foreign_key).await.unwrap().is_some());
+    }
+
+    #[cfg(windows)]
     #[test]
     fn flat_delete_ntfs_requires_armed_and_settled_output_retirement() {
         use super::{FlatCompletionPaths, FlatDeletionDisposition, FlatFileStamp};
@@ -16290,7 +16593,7 @@ mod tests {
                     dir,
                     &stage,
                     FlatDeletionDisposition::KeepOutputs,
-                    |_| unreachable!(),
+                    |_| Ok(()),
                 )
                 .unwrap();
             assert_eq!(std::fs::read(&public).unwrap(), b"new foreign output");

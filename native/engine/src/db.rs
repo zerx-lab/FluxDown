@@ -4187,6 +4187,28 @@ impl Db {
         write.finish(result).await
     }
 
+    /// Commit a task journal and its independent cleanup proof together.
+    #[cfg(all(feature = "bt", windows))]
+    pub(crate) async fn commit_config_cleanup_handoff(
+        &self,
+        entries: [(&str, &str); 2],
+    ) -> Result<(), DbError> {
+        let mut write = self.durable_storage_write().await?;
+        let result = async {
+            let mut tx = write.begin().await?;
+            for (key, value) in entries {
+                sqlx::query(CONFIG_UPSERT)
+                    .bind(key)
+                    .bind(value)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await
+        }
+        .await;
+        write.finish(result).await
+    }
+
     /// 比较 revision 并在一个事务中提交全部配置值与下一 revision。
     pub async fn apply_config_patch_atomic(
         &self,

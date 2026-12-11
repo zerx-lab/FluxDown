@@ -206,7 +206,7 @@ fn rpc_import_pause_failure_disconnect_and_resume_preserve_unsent_order() {
     });
 }
 
-fn test_client(
+pub(super) fn test_client(
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> (Arc<AgentClient>, mpsc::Receiver<ClientCommand>) {
     let (commands, receiver) = mpsc::channel(64);

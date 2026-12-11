@@ -1792,6 +1792,11 @@ pub enum AgentClientError {
 mod submission_tests;
 
 #[cfg(test)]
+pub(crate) fn detached_test_client(runtime: &Arc<tokio::runtime::Runtime>) -> Arc<AgentClient> {
+    submission_tests::test_client(runtime).0
+}
+
+#[cfg(test)]
 #[path = "agent_client_connect_tests.rs"]
 mod connect_tests;
 

@@ -284,7 +284,7 @@ impl AgentSession {
 
     pub(crate) fn task_launch_bootstrap(&self) -> TaskLaunchBootstrap {
         if self.current_agent_snapshot().is_none() {
-            return if self.offline_notified && self.completed_resumes.pending.is_empty() {
+            return if self.offline_notified {
                 TaskLaunchBootstrap::Settled
             } else {
                 TaskLaunchBootstrap::Waiting
@@ -387,7 +387,6 @@ impl AgentSession {
                     }
                 }
                 AgentClientEvent::Fatal(error) => {
-                    self.completed_resumes.pending.clear();
                     self.notify_offline_now();
                     cx.emit(SessionSignal::Fatal(error));
                 }
@@ -396,7 +395,6 @@ impl AgentSession {
                     cx.emit(SessionSignal::ServiceStopped);
                 }
                 AgentClientEvent::ServiceFailed(failure) => {
-                    self.completed_resumes.pending.clear();
                     self.notify_offline_now();
                     cx.emit(SessionSignal::ServiceFailed(Arc::new(failure)));
                 }
@@ -498,6 +496,9 @@ impl AgentSession {
         self._client.submissions.set_ready(false);
         self.stale = true;
         self.offline_notified = true;
+        // The existing grace timer preserves proofs across a quick reconnect.
+        // Once it expires, no undelivered proof may keep a windowless UI alive.
+        self.completed_resumes.pending.clear();
         self.offline_generation = self.offline_generation.wrapping_add(1);
         if let Some(snapshot) = self.latest.as_mut()
             && let SnapshotBody::Agent(body) = &mut Arc::make_mut(snapshot).body
@@ -714,8 +715,11 @@ mod tests {
         SnapshotBody, TaskRuntimeDto,
     };
 
-    use super::{CompletedResumes, TaskLaunchBootstrap, apply_frame, install_tables};
-    use crate::agent_client::TablesLoaded;
+    use super::{
+        AgentSession, CompletedResumes, OFFLINE_NOTICE_GRACE, TaskLaunchBootstrap, apply_frame,
+        install_tables,
+    };
+    use crate::agent_client::{AgentClientEvent, TablesLoaded, detached_test_client};
 
     fn runtime_frame(epoch: &str, sequence: u64, active: u32) -> EventFrame {
         EventFrame {
@@ -962,6 +966,78 @@ mod tests {
             tracker.observe(&id, 3, WindowContext::default(), preferences),
             Some(ProgressWindowEffect::OpenCompletion)
         );
+    }
+
+    #[gpui::test]
+    fn cold_launch_proof_survives_quick_reconnect_but_expires_with_offline_grace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use fluxdown_protocol::TaskWindowLaunch;
+        use gpui::AppContext as _;
+        use std::sync::Arc;
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("detached client runtime"),
+        );
+        let client = detached_test_client(&runtime);
+        let session = cx.new(|cx| AgentSession::new(client, cx));
+        session.update(cx, |session, cx| {
+            session.ingest(
+                vec![
+                    AgentClientEvent::Capabilities(vec![
+                        fluxdown_protocol::method::CAPABILITY_CLIENT_UI_READY.to_owned(),
+                    ]),
+                    AgentClientEvent::Snapshot(Box::new(completed_task_snapshot(2, 5))),
+                    AgentClientEvent::UiReady(vec![TaskWindowLaunch::CompletedResume(
+                        resume_proof(),
+                    )]),
+                    AgentClientEvent::Stale,
+                ],
+                cx,
+            );
+            assert_eq!(
+                session.task_launch_bootstrap(),
+                TaskLaunchBootstrap::Waiting
+            );
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(OFFLINE_NOTICE_GRACE / 2);
+        cx.run_until_parked();
+
+        let mut reconnect = completed_task_snapshot(3, 8);
+        let SnapshotBody::Agent(body) = &mut reconnect.body else {
+            panic!("agent snapshot");
+        };
+        body.task_window_completed_runs
+            .insert("task".to_owned(), "a:6".to_owned());
+        body.daemon = body.daemon.paged_header();
+        session.update(cx, |session, cx| {
+            session.ingest(vec![AgentClientEvent::Snapshot(Box::new(reconnect))], cx);
+        });
+        // The first disconnect's timer must not expire a proof still waiting
+        // for the replacement connection's task page.
+        cx.executor().advance_clock(OFFLINE_NOTICE_GRACE);
+        cx.run_until_parked();
+        session.update(cx, |session, cx| {
+            assert_eq!(session.completed_resumes.pending, [resume_proof()]);
+            session.ingest(vec![AgentClientEvent::Stale], cx);
+            assert_eq!(
+                session.task_launch_bootstrap(),
+                TaskLaunchBootstrap::Waiting
+            );
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(OFFLINE_NOTICE_GRACE);
+        cx.run_until_parked();
+        session.update(cx, |session, _| {
+            assert!(session.completed_resumes.pending.is_empty());
+            assert_eq!(
+                session.task_launch_bootstrap(),
+                TaskLaunchBootstrap::Settled
+            );
+        });
     }
 
     fn resume_proof() -> CompletedTaskWindowResume {

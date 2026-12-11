@@ -19,7 +19,7 @@ use fluxdown_ui_shell::ShellView;
 use gpui::{App, AppContext as _, Entity, Global, WeakEntity};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::agent_client::{AgentClient, AgentClientConfig, AgentClientError};
+use crate::agent_client::{AgentClient, AgentClientConfig, AgentClientError, AgentClientEvent};
 use crate::assets::DesktopAssets;
 use crate::instance_ipc::{self, ActivateMessage, ActivationRequest, Endpoint};
 use crate::launch::{self, LaunchOptions};
@@ -358,17 +358,7 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
         // 事件泵：按帧批处理，一次 `update` 广播一批。
         let pump_session = session.clone();
         cx.spawn(async move |cx| {
-            loop {
-                let Some(first) = agent_events.recv().await else {
-                    break;
-                };
-                let mut batch = vec![first];
-                while batch.len() < EVENT_BATCH {
-                    match agent_events.try_recv() {
-                        Ok(event) => batch.push(event),
-                        Err(_) => break,
-                    }
-                }
+            while let Some(batch) = next_agent_batch(&mut agent_events).await {
                 cx.update(|cx| {
                     pump_session.update(cx, |session, cx| session.ingest(batch, cx));
                 });
@@ -473,6 +463,28 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
 
     Ok(RunOutcome::Completed)
 }
+
+async fn next_agent_batch(
+    events: &mut mpsc::Receiver<AgentClientEvent>,
+) -> Option<Vec<AgentClientEvent>> {
+    let mut batch = vec![events.recv().await?];
+    // The launch handler must see the projection up to the delivery, not a
+    // later row from the same UI update. Flush effects before folding that tail.
+    while batch.len() < EVENT_BATCH
+        && !matches!(
+            batch.last(),
+            Some(AgentClientEvent::UiReady(launches) | AgentClientEvent::CaptureLaunches(launches))
+                if launches.iter().any(|launch| matches!(launch, fluxdown_protocol::TaskWindowLaunch::Resumed(_)))
+        )
+    {
+        let Ok(event) = events.try_recv() else {
+            break;
+        };
+        batch.push(event);
+    }
+    Some(batch)
+}
+
 /// `lock_wait` 为 `Some`（`--after-update`、agent 拉起的确认 / 进度界面）时先轮询等待旧主实例
 /// 释放锁，而不是把请求转发给正在退出的旧主实例（它不会再处理请求）；超时后回退到常规的转发 /
 /// 重试路径。
@@ -1016,6 +1028,72 @@ fn agent_token_path() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queued_resume_is_applied_before_a_completion_already_in_the_channel() {
+        use fluxdown_protocol::{EventFrame, TaskWindowLaunch};
+
+        let task_status = |sequence, status| {
+            let task = serde_json::from_value(serde_json::json!({
+                "taskId": "resumed", "url": "https://example.test/task",
+                "fileName": "task", "saveDir": "/tmp", "status": status,
+                "downloadedBytes": 0, "totalBytes": 1, "createdAt": "1",
+            }))
+            .expect("task fixture");
+            AgentClientEvent::Event(Box::new(EventFrame {
+                epoch: "a".to_owned(),
+                sequence,
+                previous: None,
+                event: ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(task))),
+            }))
+        };
+        let status = |event: &AgentClientEvent| {
+            let AgentClientEvent::Event(frame) = event else {
+                panic!("expected task projection");
+            };
+            let ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(task))) =
+                &frame.event
+            else {
+                panic!("expected task status");
+            };
+            task.status
+        };
+        for recovered in [false, true] {
+            let (sender, mut events) = mpsc::channel(3);
+            let launches = vec![TaskWindowLaunch::Resumed("resumed".to_owned())];
+            sender.send(task_status(1, 1)).await.expect("active row");
+            sender
+                .send(if recovered {
+                    AgentClientEvent::CaptureLaunches(launches)
+                } else {
+                    AgentClientEvent::UiReady(launches)
+                })
+                .await
+                .expect("resume delivery");
+            sender
+                .send(task_status(2, 3))
+                .await
+                .expect("completion row");
+            drop(sender);
+
+            let first = next_agent_batch(&mut events).await.expect("resume batch");
+            let [active, launch] = first.as_slice() else {
+                panic!("completion must not reach the projection in the resume update");
+            };
+            assert_eq!(status(active), 1);
+            assert!(matches!(
+                launch,
+                AgentClientEvent::UiReady(_) | AgentClientEvent::CaptureLaunches(_)
+            ));
+            let tail = next_agent_batch(&mut events)
+                .await
+                .expect("completion batch");
+            let [completed] = tail.as_slice() else {
+                panic!("completion must follow the resume update");
+            };
+            assert_eq!(status(completed), 3);
+        }
+    }
 
     fn test_dir(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("fluxdown-app-{label}-{}", std::process::id()))
