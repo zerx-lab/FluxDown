@@ -490,7 +490,9 @@ pub enum ActorError {
     OfflinePublicationBusy,
     #[error("Offline delivery was not changed: the previous task operation is still finishing")]
     OfflineTaskBusy,
-    #[error("Offline delivery was not changed: the retained video no longer matches the renewal target")]
+    #[error(
+        "Offline delivery was not changed: the retained video no longer matches the renewal target"
+    )]
     OfflineTargetChanged,
     /// 删除被拒：任务文件删不掉，任务记录已保留（`in_use` = 文件正被其他程序占用）。
     #[error("{message}")]
@@ -1961,6 +1963,9 @@ async fn execute_operation(
                 .manager
                 .renew_offline_delivery(
                     &params.task_id,
+                    params.expected_failure_revision.ok_or_else(|| {
+                        ActorError::Operation("offline-failure-revision-required".into())
+                    })?,
                     params.primary.map(source),
                     params.audio.map(source),
                 )
@@ -1972,7 +1977,9 @@ async fn execute_operation(
                     return Err(ActorError::OfflinePublicationBusy);
                 }
                 OfflineRenewalOutcome::TaskBusy => return Err(ActorError::OfflineTaskBusy),
-                OfflineRenewalOutcome::TargetChanged => return Err(ActorError::OfflineTargetChanged),
+                OfflineRenewalOutcome::TargetChanged => {
+                    return Err(ActorError::OfflineTargetChanged);
+                }
             }
         }
         ActorOperation::SetTaskSegments { task_id, segments } => {

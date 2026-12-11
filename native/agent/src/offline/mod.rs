@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -949,6 +950,17 @@ impl OfflineService {
         let mut frames = self.events.subscribe_offline();
         let mut queue = renew::Queue::default();
         let mut pending = FuturesUnordered::new();
+        // Do not park the observer behind a state write while it owns the
+        // renewal futures that need to keep making progress.
+        let (save, mut dirty) = tokio::sync::watch::channel(());
+        let writer = tokio::spawn({
+            let service = Arc::clone(&self);
+            async move {
+                while dirty.changed().await.is_ok() {
+                    service.persist().await;
+                }
+            }
+        });
         'observe: loop {
             let first = tokio::select! {
                 () = cancel.cancelled() => break,
@@ -959,7 +971,7 @@ impl OfflineService {
                 Some((local_id, changed)) = pending.next() => {
                     queue.completed(local_id);
                     if changed == Some(true) {
-                        self.persist().await;
+                        save.send_replace(());
                     }
                     None
                 }
@@ -971,7 +983,11 @@ impl OfflineService {
                 .chain((0..buffered).map(|_| frames.try_recv()));
             for frame in batch {
                 match frame {
-                    Ok(frame) => self.observe(&frame.event, &mut queue).await,
+                    Ok(frame) => {
+                        if self.observe(&frame.event, &mut queue).await {
+                            save.send_replace(());
+                        }
+                    }
                     Err(TryRecvError::Lagged(skipped)) => {
                         queue.lagged();
                         tracing::debug!(skipped, "offline renewal observer lagged");
@@ -980,10 +996,10 @@ impl OfflineService {
                     Err(TryRecvError::Empty) => break,
                 }
             }
-            while let Some((local_id, failure, ended)) = queue.next() {
+            while let Some((local_id, failure, job)) = queue.next() {
                 let (this, cancel) = (&self, &cancel);
                 pending.push(async move {
-                    let changed = this.renew(&local_id, failure, cancel, &ended).await;
+                    let changed = this.renew(&local_id, failure, cancel, &job).await;
                     (local_id, changed)
                 });
             }
@@ -991,22 +1007,35 @@ impl OfflineService {
         cancel.cancel();
         while let Some((_, changed)) = pending.next().await {
             if changed == Some(true) {
-                self.persist().await;
+                save.send_replace(());
             }
+        }
+        drop(save);
+        if let Err(error) = writer.await {
+            tracing::warn!(%error, "offline binding writer stopped");
         }
     }
 
-    async fn observe(&self, event: &ServiceEvent, queue: &mut renew::Queue) {
+    async fn observe(&self, event: &ServiceEvent, queue: &mut renew::Queue) -> bool {
         match event {
             ServiceEvent::Agent(
                 AgentEvent::DaemonSnapshotReplaced(snapshot)
                 | AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(snapshot)),
             ) => {
-                // A reconnect may reveal a restart without an incremental progress event.
-                // Rows still failed are not evidence of a new attempt.
+                // A reconnect can already show a later attempt failed, even
+                // an audio-only attempt whose primary URL was never changed.
                 for task in &snapshot.tasks {
                     if task.status != 4 {
                         queue.restarted(&task.task_id);
+                    } else if queue.tracks(&task.task_id) {
+                        self.consider(
+                            &task.task_id,
+                            task.status,
+                            &task.error_message,
+                            task.offline_failure_revision,
+                            queue,
+                        )
+                        .await;
                     }
                 }
             }
@@ -1017,29 +1046,45 @@ impl OfflineService {
                     error_message,
                     ..
                 },
-            ))) => self.consider(task_id, *status, error_message, queue).await,
+            ))) => {
+                self.consider(task_id, *status, error_message, None, queue)
+                    .await
+            }
             ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(task))) => {
-                self.consider(&task.task_id, task.status, &task.error_message, queue)
-                    .await;
+                self.consider(
+                    &task.task_id,
+                    task.status,
+                    &task.error_message,
+                    task.offline_failure_revision,
+                    queue,
+                )
+                .await;
             }
             ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TasksChanged(tasks))) => {
                 for task in tasks {
-                    self.consider(&task.task_id, task.status, &task.error_message, queue)
-                        .await;
+                    self.consider(
+                        &task.task_id,
+                        task.status,
+                        &task.error_message,
+                        task.offline_failure_revision,
+                        queue,
+                    )
+                    .await;
                 }
             }
             ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskDeleted { task_id })) => {
                 queue.restarted(task_id);
-                self.unbind(std::slice::from_ref(task_id)).await;
+                return self.unbind(std::slice::from_ref(task_id)).await;
             }
             ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TasksDeleted { task_ids })) => {
                 for task_id in task_ids {
                     queue.restarted(task_id);
                 }
-                self.unbind(task_ids).await;
+                return self.unbind(task_ids).await;
             }
             _ => {}
         }
+        false
     }
 
     async fn consider(
@@ -1047,6 +1092,7 @@ impl OfflineService {
         local_id: &str,
         status: i32,
         error_message: &str,
+        revision: Option<i64>,
         queue: &mut renew::Queue,
     ) {
         if status != 4 {
@@ -1071,7 +1117,7 @@ impl OfflineService {
         {
             return;
         }
-        queue.failed(Arc::from(local_id), failure);
+        queue.failed(Arc::from(local_id), failure, revision);
     }
 
     fn renewable_task(&self, local_id: &str, must_exist: bool) -> Option<bool> {
@@ -1085,14 +1131,15 @@ impl OfflineService {
     }
 
     /// 换发地址 → 改任务地址 → 从新地址继续下载。
-    /// `Some` confirms daemon acceptance and says whether a binding needs persisting.
+    /// `Some(true)` means the binding changed and needs persisting.
     async fn renew(
         &self,
         local_id: &str,
         failure: renew::Failure,
         cancel: &CancellationToken,
-        failure_ended: &CancellationToken,
+        job: &renew::Job,
     ) -> Option<bool> {
+        let failure_ended = &job.ended;
         // 排队期间任务可能已被用户处理（删除 / 重新开始）：只在仍是可续签的失败时动手。
         let current = self.renewable_task(local_id, false);
         if current == Some(false) {
@@ -1127,9 +1174,18 @@ impl OfflineService {
                     method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET, json!({ "taskId": local_id }),
                 ) => result.ok()?,
             };
-            match target {
-                Some(target) => Some(Some(target.get("audioOnly")?.as_bool()?)),
-                None => Some(None),
+            if let Some(target) = target {
+                let Some(revision) = target.get("failureRevision").and_then(Value::as_i64) else {
+                    self.renewal_requires_upgrade(local_id);
+                    return None;
+                };
+                renew::classify(target.get("errorMessage")?.as_str()?)?;
+                if !job.match_revision(revision) {
+                    return None;
+                }
+                Some(Some((target.get("audioOnly")?.as_bool()?, revision)))
+            } else {
+                Some(None)
             }
         };
         let mut delay = renew::FIRST_BUSY_RETRY_DELAY;
@@ -1148,30 +1204,33 @@ impl OfflineService {
             let (issued, refresh_at) = match pending.take() {
                 Some(issuance @ (_, refresh_at)) if Instant::now() < refresh_at => issuance,
                 _ => {
-                    let audio_only = if binding.audio_file_idx.is_some() {
-                        let Some(audio_only) = renewal_target().await? else {
+                    let target = renewal_target().await?;
+                    let (audio_only, revision) = match target {
+                        Some((audio_only, revision)) => (audio_only, Some(revision)),
+                        None if binding.audio_file_idx.is_none() => (false, None),
+                        None => {
                             if still_current().await {
                                 self.renewal_requires_upgrade(local_id);
                             }
                             return None;
-                        };
-                        audio_only
-                    } else {
-                        false
+                        }
                     };
                     let issued = tokio::select! {
                         biased;
                         () = cancel.cancelled() => return None,
                         () = failure_ended.cancelled() => return None,
-                        issued = self.issue_renewal(local_id, failure, &binding, audio_only, epoch) => issued,
+                        issued = self.issue_renewal(local_id, failure, &binding, audio_only, revision, epoch) => issued,
                     };
-                    let issued = issued?;
+                    let issued = match issued {
+                        Ok(issued) => issued,
+                        Err(removed) => return removed.then_some(true),
+                    };
                     let refresh_at = Instant::now() + renew::MAX_PENDING_ISSUANCE_AGE;
                     (issued, refresh_at)
                 }
             };
             if binding.audio_file_idx.is_some() {
-                let Some(audio_only) = renewal_target().await? else {
+                let Some((audio_only, _)) = renewal_target().await? else {
                     if still_current().await {
                         self.renewal_requires_upgrade(local_id);
                     }
@@ -1192,9 +1251,17 @@ impl OfflineService {
                 biased;
                 () = cancel.cancelled() => return None,
                 result = async {
-                    match self.daemon.call_optional(method::DAEMON_TASK_RENEW_OFFLINE, params).await? {
-                        Some(_) => Ok(RenewalCommit::Applied),
-                        None => self.renew_legacy(&issued.params, still_current()).await,
+                    if issued.params.expected_failure_revision.is_none() {
+                        self.renew_legacy(&issued.params, still_current(), job).await
+                    } else {
+                        job.commit_possible.store(true, Ordering::Relaxed);
+                        match self.daemon.call_optional(method::DAEMON_TASK_RENEW_OFFLINE, params).await? {
+                            Some(_) => Ok(RenewalCommit::Applied),
+                            None => {
+                                job.commit_possible.store(false, Ordering::Relaxed);
+                                Ok(RenewalCommit::RequiresUpgrade)
+                            }
+                        }
                     }
                 } => result,
             };
@@ -1213,9 +1280,13 @@ impl OfflineService {
                         && error.retryable
                         && error.reason == Some(ErrorReason::OfflineTargetChanged) =>
                 {
+                    job.commit_possible.store(false, Ordering::Relaxed);
                     continue;
                 }
-                Err(error) if renew::precommit_busy(&error) => pending = Some((issued, refresh_at)),
+                Err(error) if renew::precommit_busy(&error) => {
+                    job.commit_possible.store(false, Ordering::Relaxed);
+                    pending = Some((issued, refresh_at));
+                }
                 // A lost reply (or other error) does not prove that the task was unchanged.
                 Err(_) => return None,
             }
@@ -1265,6 +1336,7 @@ impl OfflineService {
         &self,
         params: &RenewOfflineTaskParams,
         still_current: impl Future<Output = bool>,
+        job: &renew::Job,
     ) -> Result<RenewalCommit, RpcErrorData> {
         // Legacy changeUrl does not update credentials, cannot atomically change two
         // tracks, and can reuse old bytes without proving they match the new URL.
@@ -1332,12 +1404,14 @@ impl OfflineService {
             url: primary.url.clone(),
             audio_url: None,
         });
+        job.commit_possible.store(true, Ordering::Relaxed);
         if self
             .daemon
             .call_optional(method::DAEMON_TASK_CHANGE_URL, change)
             .await?
             .is_none()
         {
+            job.commit_possible.store(false, Ordering::Relaxed);
             return Ok(RenewalCommit::RequiresUpgrade);
         }
         // URL change has committed. Do not treat a failed resume as permission to replay it.
@@ -1353,8 +1427,9 @@ impl OfflineService {
         failure: renew::Failure,
         binding: &OfflineBinding,
         audio_only: bool,
+        revision: Option<i64>,
         epoch: RequestEpoch,
-    ) -> Option<RenewedDelivery> {
+    ) -> Result<RenewedDelivery, bool> {
         let exclude = match failure {
             renew::Failure::Delivery if audio_only => binding.audio_domain_id.as_deref(),
             renew::Failure::Delivery => binding.domain_id.as_deref(),
@@ -1365,7 +1440,7 @@ impl OfflineService {
                 task = local_id,
                 "offline download address renewal skipped (limit)"
             );
-            return None;
+            return Err(false);
         }
         let issued = if let Some(idx) = binding.audio_file_idx.filter(|_| audio_only) {
             self.issue_url(&binding.task_id, idx, exclude, epoch)
@@ -1393,17 +1468,14 @@ impl OfflineService {
                 );
                 // 云端任务 / 文件已不存在（删除或过期清理）：不再尝试。
                 if error.code == ApplicationErrorCode::NotFound {
-                    let removed = match self.cloud.lock_epoch(epoch).await {
+                    return Err(match self.cloud.lock_epoch(epoch).await {
                         Ok(mut state) if state.offline_bindings.get(local_id) == Some(binding) => {
                             state.offline_bindings.remove(local_id).is_some()
                         }
                         _ => false,
-                    };
-                    if removed {
-                        self.persist().await;
-                    }
+                    });
                 }
-                return None;
+                return Err(false);
             }
         };
         let source = |issued: cloud::CloudFileUrl| {
@@ -1417,9 +1489,10 @@ impl OfflineService {
         };
         let (primary, primary_domain) = primary.map(source).unzip();
         let (audio, audio_domain) = audio.map(source).unzip();
-        Some(RenewedDelivery {
+        Ok(RenewedDelivery {
             params: RenewOfflineTaskParams {
                 task_id: local_id.to_owned(),
+                expected_failure_revision: revision,
                 primary,
                 audio,
             },
@@ -1429,18 +1502,13 @@ impl OfflineService {
     }
 
     /// 本机任务已删除：去掉对应绑定。
-    async fn unbind(&self, local_ids: &[String]) {
-        let removed = {
-            let mut state = self.state.lock().await;
-            let mut removed = false;
-            for local_id in local_ids {
-                removed |= state.offline_bindings.remove(local_id).is_some();
-            }
-            removed
-        };
-        if removed {
-            self.persist().await;
+    async fn unbind(&self, local_ids: &[String]) -> bool {
+        let mut state = self.state.lock().await;
+        let mut removed = false;
+        for local_id in local_ids {
+            removed |= state.offline_bindings.remove(local_id).is_some();
         }
+        removed
     }
 
     async fn persist(&self) {

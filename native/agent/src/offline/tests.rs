@@ -391,36 +391,56 @@ fn renewal_attempts_are_capped_per_window() {
 #[test]
 fn renewal_jobs_coalesce_by_attempt_while_a_reply_is_in_flight() {
     let mut queue = Queue::default();
-    queue.failed("a".into(), Failure::Expired);
-    queue.failed("b".into(), Failure::Expired);
-    queue.failed("a".into(), Failure::Delivery);
-    queue.failed("a".into(), Failure::Expired);
+    queue.failed("a".into(), Failure::Expired, Some(1));
+    queue.failed("b".into(), Failure::Expired, None);
+    queue.failed("a".into(), Failure::Delivery, Some(1));
+    queue.failed("a".into(), Failure::Expired, None);
     let (first, failure, ended) = queue.next().unwrap();
     assert_eq!((&*first, failure), ("a", Failure::Delivery));
     let (second, failure, _) = queue.next().unwrap();
     assert_eq!((&*second, failure), ("b", Failure::Expired));
 
     // The original attempt's duplicate must not cause another renewal.
-    queue.failed(first.clone(), Failure::Delivery);
+    queue.failed(first.clone(), Failure::Delivery, Some(1));
     assert!(queue.next().is_none());
 
     // The reset/failure frames for the restarted transfer race ahead of the
     // original RPC reply. Retain the new failure, without renewing in parallel.
     queue.restarted(&first);
-    assert!(ended.is_cancelled());
-    queue.failed(first.clone(), Failure::Expired);
-    queue.failed(first.clone(), Failure::Delivery);
+    assert!(ended.ended.is_cancelled());
+    queue.failed(first.clone(), Failure::Expired, Some(2));
+    queue.failed(first.clone(), Failure::Delivery, Some(2));
     assert!(queue.next().is_none());
     queue.completed(first.clone());
     let (next, failure, ended) = queue.next().unwrap();
     assert_eq!((next, failure), (first.clone(), Failure::Delivery));
-    assert!(!ended.is_cancelled());
+    assert!(!ended.ended.is_cancelled());
 
     // An acknowledgement alone does not start another attempt.
     queue.completed(first.clone());
     // Neither a lost observation nor a duplicate failure proves a new attempt.
     queue.lagged();
-    queue.failed(first, Failure::Delivery);
+    queue.failed(first, Failure::Delivery, Some(2));
+    assert!(queue.next().is_none());
+}
+
+#[test]
+fn renewal_gap_requeues_only_work_that_cannot_have_committed() {
+    use std::sync::atomic::Ordering;
+
+    let mut queue = Queue::default();
+    queue.failed("dispatched".into(), Failure::Expired, Some(1));
+    queue.failed("waiting".into(), Failure::Expired, Some(1));
+    let (dispatched, _, rpc) = queue.next().unwrap();
+    let (waiting, _, queued) = queue.next().unwrap();
+    rpc.commit_possible.store(true, Ordering::Relaxed);
+    queue.lagged();
+    assert!(queued.ended.is_cancelled());
+    queue.completed(dispatched);
+    queue.completed(waiting);
+    let (retry, _, new_job) = queue.next().unwrap();
+    assert_eq!(&*retry, "waiting");
+    assert!(!new_job.ended.is_cancelled());
     assert!(queue.next().is_none());
 }
 

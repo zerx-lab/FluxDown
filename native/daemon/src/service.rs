@@ -582,13 +582,24 @@ impl DaemonService {
             method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET => {
                 require_local_agent(is_local_agent)?;
                 let params = parse_params::<IdParams>(params)?;
+                let task = self
+                    .db
+                    .load_task_by_id(&params.id)
+                    .await
+                    .map_err(|error| internal_error(error.to_string()))?
+                    .filter(|task| task.status == 4 && !task.error_message.is_empty())
+                    .ok_or_else(not_found)?;
                 let audio_only = self
                     .db
                     .offline_audio_renewal_base(&params.id)
                     .await
                     .map_err(|error| internal_error(error.to_string()))?
                     .is_some();
-                Ok(json!({ "audioOnly": audio_only }))
+                Ok(json!({
+                    "audioOnly": audio_only,
+                    "failureRevision": task.offline_failure_revision,
+                    "errorMessage": task.error_message,
+                }))
             }
             method::DAEMON_TASK_RENEW_OFFLINE => {
                 require_local_agent(is_local_agent)?;

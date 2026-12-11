@@ -148,6 +148,7 @@ pub struct TaskInfo {
     pub downloaded_bytes: i64,
     pub total_bytes: i64,
     pub error_message: String,
+    pub offline_failure_revision: i64,
     /// Unix seconds 时间戳
     pub created_at: String,
     /// 单任务代理 URL(空 = 使用全局代理)。

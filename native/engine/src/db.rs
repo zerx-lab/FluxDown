@@ -215,6 +215,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     http_resume_identity TEXT NOT NULL DEFAULT '',
     http_single_resume_bytes BIGINT NOT NULL DEFAULT 0,
     offline_delivery TEXT NOT NULL DEFAULT '',
+    offline_failure_revision BIGINT NOT NULL DEFAULT 0,
     category_route TEXT NOT NULL DEFAULT '',
     request_method TEXT NOT NULL DEFAULT '',
     edit_properties TEXT NOT NULL DEFAULT '{}',
@@ -524,6 +525,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     http_resume_identity TEXT NOT NULL DEFAULT '',
     http_single_resume_bytes BIGINT NOT NULL DEFAULT 0,
     offline_delivery TEXT NOT NULL DEFAULT '',
+    offline_failure_revision BIGINT NOT NULL DEFAULT 0,
     category_route TEXT NOT NULL DEFAULT '',
     request_method TEXT NOT NULL DEFAULT '',
     edit_properties TEXT NOT NULL DEFAULT '{}',
@@ -919,6 +921,29 @@ pub(crate) struct DashRawVideo {
     version: crate::file_hash::PersistentFileVersion,
 }
 
+impl DashRawVideo {
+    fn encode(&self) -> Result<String, DbError> {
+        let value = serde_json::to_string(self)
+            .map_err(|error| DbError::InvalidConfig(error.to_string()))?;
+        Ok(format!("{}{value}", Db::DASH_PAIR_VIDEO_PREFIX))
+    }
+
+    pub(crate) async fn relocated(mut self, source: &Path, target: &Path) -> Result<Self, DbError> {
+        if crate::file_hash::PersistentFileVersion::capture(source)
+            .await?
+            .as_ref()
+            != Some(&self.version)
+            || crate::output::regular_file_bytes(target).await? != Some(self.bytes)
+        {
+            return Err(std::io::Error::other("DASH video changed during relocation").into());
+        }
+        self.version = crate::file_hash::PersistentFileVersion::capture(target)
+            .await?
+            .ok_or_else(|| std::io::Error::other("relocated DASH video missing"))?;
+        Ok(self)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum DashPairVideoCheckpoint {
     Legacy,
@@ -961,6 +986,7 @@ fn task_from_row(row: &AnyRow) -> Result<TaskInfo, sqlx::Error> {
         downloaded_bytes: row.try_get("downloaded_bytes")?,
         total_bytes: row.try_get("total_bytes")?,
         error_message: row.try_get("error_message")?,
+        offline_failure_revision: row.try_get("offline_failure_revision")?,
         created_at: row.try_get("created_at")?,
         proxy_url: row.try_get("proxy_url").unwrap_or_default(),
         queue_id: row.try_get("queue_id").unwrap_or_default(),
@@ -1013,7 +1039,7 @@ fn task_from_row(row: &AnyRow) -> Result<TaskInfo, sqlx::Error> {
     })
 }
 
-const TASK_COLUMNS: &str = "id, url, file_name, save_dir, status, downloaded_bytes, total_bytes, error_message, created_at, proxy_url, queue_id, checksum, ignore_tls_errors, file_missing, completed_at, file_hash, segments, queue_order, uploaded_bytes, uploaded_at_completion, seeding_status, seeding_message, seeding_time_secs, seed_ratio_limit_milli, seed_post_ratio_limit_milli, seed_time_limit_minutes, seed_inactive_time_limit_minutes, seed_upload_limit_bps, bt_sequential, bt_first_last_pieces_first, bt_download_limit_bps, bt_super_seeding, referrer, group_id, rss_source_id, origin_url, auto_route, src_cdn_bytes, src_proxy_bytes, src_nic_bytes, edit_properties, html_only, request_method";
+const TASK_COLUMNS: &str = "id, url, file_name, save_dir, status, downloaded_bytes, total_bytes, error_message, created_at, proxy_url, queue_id, checksum, ignore_tls_errors, file_missing, completed_at, file_hash, segments, queue_order, uploaded_bytes, uploaded_at_completion, seeding_status, seeding_message, seeding_time_secs, seed_ratio_limit_milli, seed_post_ratio_limit_milli, seed_time_limit_minutes, seed_inactive_time_limit_minutes, seed_upload_limit_bps, bt_sequential, bt_first_last_pieces_first, bt_download_limit_bps, bt_super_seeding, referrer, group_id, rss_source_id, origin_url, auto_route, src_cdn_bytes, src_proxy_bytes, src_nic_bytes, edit_properties, html_only, request_method, offline_failure_revision";
 
 /// 新建任务的完整落库行（[`Db::insert_new_tasks`]）。
 ///
@@ -1953,6 +1979,12 @@ impl Db {
         .await?;
         self.add_column_if_missing("tasks", "offline_delivery", "TEXT NOT NULL DEFAULT ''")
             .await?;
+        self.add_column_if_missing(
+            "tasks",
+            "offline_failure_revision",
+            "BIGINT NOT NULL DEFAULT 0",
+        )
+        .await?;
         // 外部捕获的分类目录路由（JSON，见 `category_route.rs`；空 = 保存目录即最终目录）。
         self.add_column_if_missing("tasks", "category_route", "TEXT NOT NULL DEFAULT ''")
             .await?;
@@ -2484,6 +2516,9 @@ impl Db {
     ) -> Result<(), DbError> {
         sqlx::query(
             "UPDATE tasks SET status = $1, error_message = $2,
+                 offline_failure_revision = CASE
+                     WHEN unattended <> 0 AND $1 = 4 AND (status <> 4 OR error_message <> $2)
+                     THEN offline_failure_revision + 1 ELSE offline_failure_revision END,
                  completed_at = CASE
                      WHEN $1 = 3 AND completed_at = '' THEN $3
                      WHEN $1 IN (0, 1, 5) THEN ''
@@ -4245,10 +4280,8 @@ impl Db {
             last_modified: last_modified.to_owned(),
             version,
         };
-        let value = serde_json::to_string(&video)
-            .map_err(|error| DbError::InvalidConfig(error.to_string()))?;
-        let checkpoint = format!("{}{value}", Self::DASH_PAIR_VIDEO_PREFIX);
-        self.record_dash_video_output(id, name, &checkpoint).await
+        self.record_dash_video_output(id, name, &video.encode()?)
+            .await
     }
 
     /// Direct pairs use the same task-scoped key as MPD checkpoints, but do not
@@ -4269,15 +4302,33 @@ impl Db {
         if updated.rows_affected() == 0 {
             return Err(sqlx::Error::RowNotFound.into());
         }
+        Self::write_dash_video_checkpoint(&mut tx, id, checkpoint).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn relocate_dash_video_checkpoint(
+        tx: &mut sqlx::Transaction<'_, Any>,
+        id: &str,
+        video: &DashRawVideo,
+    ) -> Result<(), DbError> {
+        Self::write_dash_video_checkpoint(tx, id, &video.encode()?).await
+    }
+
+    async fn write_dash_video_checkpoint(
+        tx: &mut sqlx::Transaction<'_, Any>,
+        id: &str,
+        checkpoint: &str,
+    ) -> Result<(), DbError> {
+        // The caller commits this alongside the task's destination.
         sqlx::query(
             "INSERT INTO config (key, value) VALUES ($1, $2)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         )
         .bind(format!("hls_resume_{id}"))
         .bind(checkpoint)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        tx.commit().await?;
         Ok(())
     }
 
@@ -5004,10 +5055,10 @@ impl Db {
             .bind(task_id)
             .execute(&mut *tx)
             .await?;
-        // Also reset downloaded_bytes in the tasks table
+        // Discard representation evidence with the bytes it described.
         sqlx::query(
             "UPDATE tasks SET downloaded_bytes = 0, http_single_resume_bytes = 0,
-                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0
+                 http_resume_identity = '', src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0
              WHERE id = $1",
         )
         .bind(task_id)
@@ -5170,18 +5221,20 @@ impl Db {
 
     /// Reset all segment progress for a task back to zero.
     pub async fn reset_segments_progress(&self, task_id: &str) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE task_segments SET downloaded_bytes = 0 WHERE task_id = $1")
             .bind(task_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         sqlx::query(
             "UPDATE tasks SET downloaded_bytes = 0, http_single_resume_bytes = 0,
-                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0
+                 http_resume_identity = '', src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0
              WHERE id = $1",
         )
         .bind(task_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -6811,7 +6864,7 @@ impl Db {
     }
 
     /// A checkpoint is usable only if all contributing responses agree. `!` is
-    /// sticky until a full overwrite; legacy data without evidence is never backfilled.
+    /// sticky until its checkpoint is discarded; legacy evidence is not backfilled.
     pub(crate) async fn record_http_resume_identity(
         &self,
         task_id: &str,
@@ -6888,6 +6941,8 @@ impl Db {
     pub async fn update_task_url(&self, task_id: &str, url: &str) -> Result<(), DbError> {
         sqlx::query(
             "UPDATE tasks SET url = $1, source_changed = 1,
+                 offline_failure_revision = CASE WHEN unattended <> 0 AND status = 4
+                     THEN offline_failure_revision + 1 ELSE offline_failure_revision END,
                  http_resume_identity = CASE WHEN request_method <> '' THEN '!' ELSE http_resume_identity END,
                  request_method = '', resolver_plugin_id = '', offline_delivery = '' WHERE id = $2",
         )
@@ -6953,6 +7008,7 @@ impl Db {
     pub(crate) async fn reset_offline_delivery(
         &self,
         id: &str,
+        expected_revision: i64,
         url: &str,
         audio_url: &str,
         delivery: &str,
@@ -6970,7 +7026,7 @@ impl Db {
                  source_changed = 0, http_resume_identity = '', http_single_resume_bytes = 0,
                  resp_name = '', resp_mime = '',
                  http_partial_name = '', audio_partial_name = '', audio_output_name = ''
-             WHERE id = $4 AND status = 4 AND error_message <> ''",
+             WHERE id = $4 AND status = 4 AND error_message <> '' AND offline_failure_revision = $7",
         )
         .bind(url)
         .bind(audio_url)
@@ -6978,6 +7034,7 @@ impl Db {
         .bind(id)
         .bind(if video_bytes.is_some() { 0 } else { 4 })
         .bind(video_bytes.unwrap_or(0))
+        .bind(expected_revision)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -9512,6 +9569,28 @@ mod tests {
             "update_task_progress 必须能把进度复位到 0（不被 MAX 钳制）"
         );
 
+        close_test_db(&db, dir).await;
+    }
+
+    #[tokio::test]
+    async fn discarded_segment_plan_can_learn_a_validator_for_its_new_bytes() {
+        let (db, dir) = open_test_db().await;
+        let id = "clean-validator";
+        insert_task_with_size(&db, id, 2000).await;
+        db.insert_segments(id, &[(0, 0, 1999)]).await.unwrap();
+        db.record_http_resume_identity(id, "!", false)
+            .await
+            .unwrap();
+        db.update_segment_progress(id, 0, 500).await.unwrap();
+
+        db.delete_segments(id).await.unwrap();
+        db.insert_segments(id, &[(0, 0, 1999)]).await.unwrap();
+        let new_identity = r#"["https://example.test/file","\"v2\""]"#;
+        db.record_http_resume_identity(id, new_identity, false)
+            .await
+            .unwrap();
+        db.update_segment_progress(id, 0, 300).await.unwrap();
+        assert_eq!(db.http_resume_identity(id).await.unwrap(), new_identity);
         close_test_db(&db, dir).await;
     }
 

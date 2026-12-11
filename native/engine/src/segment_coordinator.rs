@@ -4191,7 +4191,7 @@ pub async fn run_coordinated_download(
         record_shutdown_worker_event(event, &mut final_error);
     }
     // Preserve range geometry after the last body reader leaves.
-    let (_, mut runtime) = sampled_http_runtime(
+    let (snapshot, mut runtime) = sampled_http_runtime(
         task_id,
         if scope.total_override > 0 {
             scope.total_override
@@ -4210,7 +4210,12 @@ pub async fn run_coordinated_download(
         source_base,
         &mut source_peak,
     );
-    sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+    let replacement_failure_geometry = if final_error.is_some() && spec.verifies_replacement() {
+        Some((snapshot, runtime))
+    } else {
+        sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+        None
+    };
 
     // 多路径：主导链路最终定论 + 各路径实测估计写入跨任务先验（成功与
     // 取消/失败同样有效——估计来自已发生的真实传输）。
@@ -4241,7 +4246,8 @@ pub async fn run_coordinated_download(
 
     if let Some(err) = final_error {
         // Report traffic from rejected attempts that arrived after the final UI tick.
-        if let Some(transfer_bytes) = byte_counts.received()
+        if let (Some(transfer_bytes), Some((snapshot, runtime))) =
+            (byte_counts.received(), replacement_failure_geometry)
             && progress_tx
                 .send(ProgressUpdate {
                     task_id: task_id.to_owned(),
@@ -4254,6 +4260,8 @@ pub async fn run_coordinated_download(
                         planned_total.load(Ordering::Relaxed)
                     },
                     status: 1,
+                    segment_details: Some(snapshot),
+                    runtime: Some(runtime),
                     ..Default::default()
                 })
                 .await

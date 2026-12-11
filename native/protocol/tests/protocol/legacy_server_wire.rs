@@ -157,6 +157,7 @@ fn sample_task_dto(id: &str) -> TaskDto {
         downloaded_bytes: 10,
         total_bytes: 100,
         error_message: String::new(),
+        offline_failure_revision: None,
         created_at: "1700000000".into(),
         proxy_url: String::new(),
         queue_id: "q1".into(),

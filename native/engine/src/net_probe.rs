@@ -1027,7 +1027,7 @@ mod tests {
         ])
         .unwrap();
         assert!(
-            db.reset_offline_delivery(id, &issued_url, &audio_url, &delivery, None)
+            db.reset_offline_delivery(id, 1, &issued_url, &audio_url, &delivery, None)
                 .await
                 .unwrap()
         );

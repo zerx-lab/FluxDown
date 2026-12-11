@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) const JOURNAL_PREFIX: &str = "task_edit_move_";
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct MovePlan {
     pub task_id: String,
     pub old_dir: String,
@@ -16,6 +16,8 @@ pub(crate) struct MovePlan {
     pub new_name: String,
     pub pairs: Vec<(PathBuf, PathBuf)>,
     pub created: Vec<PathBuf>,
+    #[serde(skip)]
+    pub raw_video: Option<crate::db::DashRawVideo>,
 }
 
 impl MovePlan {
@@ -47,6 +49,7 @@ impl MovePlan {
         tokio::fs::create_dir_all(&self.new_dir)
             .await
             .map_err(|e| format!("move: {e}"))?;
+        let primary = std::path::Path::new(&self.old_dir).join(&self.old_name);
         for (source, target) in &self.pairs {
             if cancel.is_cancelled() {
                 return Err("edit-cancelled".into());
@@ -62,7 +65,24 @@ impl MovePlan {
                 self.save(db).await?;
                 copy_directory(source, target, cancel).await?;
             } else {
-                let output = create_destination(source, target).await?;
+                let video = if source == &primary {
+                    db.dash_pair_video_checkpoint(&self.task_id)
+                        .await
+                        .map_err(|e| format!("move: {e}"))?
+                        .validated(source)
+                        .await
+                        .map_err(|e| format!("move: {e}"))?
+                } else {
+                    None
+                };
+                let output = if video.is_some() {
+                    // A hard link would change the source version on both
+                    // rollback and post-commit cleanup. The checkpoint needs
+                    // a stable copy when the metadata transaction commits.
+                    Some(create_copy_destination(target).await?)
+                } else {
+                    create_destination(source, target).await?
+                };
                 self.created.push(target.clone());
                 self.save(db).await?;
                 if let Some(output) = output {
@@ -70,6 +90,14 @@ impl MovePlan {
                         () = cancel.cancelled() => return Err("edit-cancelled".into()),
                         result = copy_file(source, output) => result?,
                     }
+                }
+                if let Some(video) = video {
+                    self.raw_video = Some(
+                        video
+                            .relocated(source, target)
+                            .await
+                            .map_err(|e| format!("move: {e}"))?,
+                    );
                 }
             }
         }
@@ -147,16 +175,19 @@ async fn create_destination(
                     | std::io::ErrorKind::PermissionDenied
             ) =>
         {
-            tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(target)
-                .await
-                .map(Some)
-                .map_err(|e| format!("move: {e}"))
+            create_copy_destination(target).await.map(Some)
         }
         Err(error) => Err(format!("move: {error}")),
     }
+}
+
+async fn create_copy_destination(target: &std::path::Path) -> Result<tokio::fs::File, String> {
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .await
+        .map_err(|e| format!("move: {e}"))
 }
 
 async fn copy_file(source: &std::path::Path, mut output: tokio::fs::File) -> Result<(), String> {

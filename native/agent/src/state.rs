@@ -758,6 +758,11 @@ impl StateStore {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) async fn hold_state_write(&self) -> tokio::sync::MutexGuard<'_, u64> {
+        self.written.lock().await
+    }
+
     async fn write_snapshot(&self, generation: u64, bytes: &[u8]) -> Result<(), StateError> {
         let mut written = self.written.lock().await;
         if generation < *written {

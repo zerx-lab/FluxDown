@@ -7,12 +7,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fluxdown_protocol::daemon::OfflineDeliverySource;
 use fluxdown_protocol::{ApplicationErrorCode, ErrorReason, RpcErrorData, TaskDto};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 /// 时间窗内单个本机任务最多换发的次数。
 const MAX_RENEWALS: usize = 6;
@@ -165,9 +167,38 @@ enum Indication {
     Handled,
 }
 
+pub(super) struct Job {
+    pub(super) ended: CancellationToken,
+    revision: AtomicI64,
+    pub(super) commit_possible: AtomicBool,
+}
+
+impl Job {
+    pub(super) fn new(revision: Option<i64>) -> Self {
+        Self {
+            ended: CancellationToken::new(),
+            revision: AtomicI64::new(revision.unwrap_or(-1)),
+            commit_possible: AtomicBool::new(false),
+        }
+    }
+
+    fn revision(&self) -> Option<i64> {
+        let revision = self.revision.load(Ordering::Relaxed);
+        (revision >= 0).then_some(revision)
+    }
+
+    pub(super) fn match_revision(&self, revision: i64) -> bool {
+        let previous =
+            self.revision
+                .compare_exchange(-1, revision, Ordering::Relaxed, Ordering::Relaxed);
+        previous.is_ok() || previous == Err(revision)
+    }
+}
+
 #[derive(Default)]
 struct TaskRenewal {
-    running: Option<tokio_util::sync::CancellationToken>,
+    running: Option<(Failure, Arc<Job>)>,
+    revision: Option<i64>,
     indication: Indication,
 }
 
@@ -180,8 +211,25 @@ pub(super) struct Queue {
 }
 
 impl Queue {
-    pub(super) fn failed(&mut self, id: Arc<str>, failure: Failure) {
+    pub(super) fn failed(&mut self, id: Arc<str>, failure: Failure, revision: Option<i64>) {
         let task = self.tasks.entry(Arc::clone(&id)).or_default();
+        if let Some(revision) = revision {
+            let previous = task
+                .revision
+                .or_else(|| task.running.as_ref()?.1.revision());
+            if previous.is_some_and(|previous| previous > revision) {
+                return;
+            }
+            if previous.is_some_and(|previous| previous < revision) {
+                if let Some((_, job)) = &task.running {
+                    job.ended.cancel();
+                }
+                task.indication = Indication::AwaitingFailure;
+            } else if let Some((_, job)) = &task.running {
+                job.match_revision(revision);
+            }
+            task.revision = Some(revision);
+        }
         match &mut task.indication {
             Indication::AwaitingFailure => {
                 task.indication = Indication::Queued(failure);
@@ -194,10 +242,15 @@ impl Queue {
         }
     }
 
+    pub(super) fn tracks(&self, id: &str) -> bool {
+        self.tasks.contains_key(id)
+    }
+
     pub(super) fn restarted(&mut self, id: &str) {
         if let Some(task) = self.tasks.get_mut(id) {
-            if let Some(ended) = &task.running {
-                ended.cancel();
+            if let Some((_, job)) = &task.running {
+                job.ended.cancel();
+                task.revision = None;
                 task.indication = Indication::AwaitingFailure;
             } else {
                 self.tasks.remove(id);
@@ -206,11 +259,11 @@ impl Queue {
     }
 
     pub(super) fn lagged(&mut self) {
-        // A gap is not proof that a new failure superseded an ambiguous RPC.
-        // Abandon pre-commit work, but suppress duplicates until a restart is observed.
+        // A gap is not proof of a new attempt. Cancel pre-commit work and
+        // consult the job on completion to distinguish it from an ambiguous RPC.
         for task in self.tasks.values() {
-            if let Some(ended) = &task.running {
-                ended.cancel();
+            if let Some((_, job)) = &task.running {
+                job.ended.cancel();
             }
         }
     }
@@ -219,7 +272,15 @@ impl Queue {
         let Some(task) = self.tasks.get_mut(&id) else {
             return;
         };
-        task.running = None;
+        let Some((failure, job)) = task.running.take() else {
+            return;
+        };
+        if matches!(task.indication, Indication::Handled) {
+            task.revision = task.revision.or_else(|| job.revision());
+            if job.ended.is_cancelled() && !job.commit_possible.load(Ordering::Relaxed) {
+                task.indication = Indication::Queued(failure);
+            }
+        }
         match task.indication {
             Indication::Queued(_) => self.ready.push_back(id),
             Indication::AwaitingFailure => {
@@ -229,16 +290,16 @@ impl Queue {
         }
     }
 
-    pub(super) fn next(&mut self) -> Option<(Arc<str>, Failure, tokio_util::sync::CancellationToken)> {
+    pub(super) fn next(&mut self) -> Option<(Arc<str>, Failure, Arc<Job>)> {
         while let Some(id) = self.ready.pop_front() {
             if let Some(task) = self.tasks.get_mut(&id)
                 && task.running.is_none()
                 && let Indication::Queued(failure) = task.indication
             {
-                let ended = tokio_util::sync::CancellationToken::new();
-                task.running = Some(ended.clone());
+                let job = Arc::new(Job::new(task.revision));
+                task.running = Some((failure, Arc::clone(&job)));
                 task.indication = Indication::Handled;
-                return Some((id, failure, ended));
+                return Some((id, failure, job));
             }
         }
         None

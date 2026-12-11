@@ -9,6 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::path::Path;
 
 pub(crate) mod storage;
 
@@ -490,6 +491,7 @@ impl Db {
         &self,
         edit: &PreparedEdit,
         moved: &[(std::path::PathBuf, std::path::PathBuf)],
+        raw_video: Option<&crate::db::DashRawVideo>,
     ) -> Result<(), DbError> {
         let props = serde_json::to_string(&edit.updated.properties)
             .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
@@ -506,6 +508,19 @@ impl Db {
                     && to.strip_suffix(crate::downloader::TEMP_EXT)
                         == Some(edit.updated.file_name.as_str())
             });
+        let audio_paths = if !moved.is_empty() && !edit.original.file_name.is_empty() {
+            let audio = crate::dash_downloader::build_audio_path(
+                &Path::new(&edit.original.save_dir).join(&edit.original.file_name),
+            );
+            let name = crate::output::file_name(&audio)?;
+            let partial = audio.with_file_name(format!("{name}{}", crate::downloader::TEMP_EXT));
+            Some((audio, partial))
+        } else {
+            None
+        };
+        let moved_audio_partial = audio_paths
+            .as_ref()
+            .is_some_and(|(_, partial)| moved.iter().any(|(old, _)| old == partial));
         let mut tx = self.pool().begin().await?;
         // An unchanged field must not overwrite a name concurrently bound by the start prelude.
         // Metadata-only edits do not change the output's collision policy.
@@ -536,7 +551,7 @@ impl Db {
                     .bind(old_partial)
                     .execute(&mut *tx)
                     .await?;
-            } else {
+            } else if !moved_audio_partial {
                 // The checkpoint describes bytes in the old directory, not a file with
                 // the same basename that happens to exist in the new directory.
                 sqlx::query(
@@ -562,8 +577,28 @@ impl Db {
                 .await?;
             }
         }
+        if let Some(video) = raw_video {
+            Self::relocate_dash_video_checkpoint(&mut tx, &edit.updated.task_id, video).await?;
+        }
         for (old, new) in moved {
             Self::rename_registered_artifact(&mut tx, &edit.updated.task_id, old, new).await?;
+            if audio_paths
+                .as_ref()
+                .is_some_and(|(audio, partial)| old == audio || old == partial)
+                && old.file_name() != new.file_name()
+            {
+                sqlx::query(
+                    "UPDATE tasks SET
+                         audio_output_name = CASE WHEN audio_output_name = $1 THEN $2 ELSE audio_output_name END,
+                         audio_partial_name = CASE WHEN audio_partial_name = $1 THEN $2 ELSE audio_partial_name END
+                     WHERE id = $3 AND (audio_output_name = $1 OR audio_partial_name = $1)",
+                )
+                .bind(crate::output::file_name(old)?)
+                .bind(crate::output::file_name(new)?)
+                .bind(&edit.updated.task_id)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
         if let Some(profile) = &edit.profile {
             insert_inline_credential(&mut tx, profile).await?;

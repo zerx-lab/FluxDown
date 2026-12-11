@@ -42,6 +42,7 @@ enum Mode {
     TooShort,
     InterruptedBody,
     RetrySegmentBody,
+    RetainedSegmentFailure,
     ChecksumRecovery,
     MissingSegments,
     RetryStatus,
@@ -245,7 +246,12 @@ async fn serve(
     } else {
         String::new()
     };
-    let chunked = replacing && matches!(mode, Mode::Chunked | Mode::TooLong | Mode::TooShort);
+    let rejected_segment = replacing && mode == Mode::RetainedSegmentFailure && start >= total / 2;
+    if rejected_segment && let Some(retry) = &segment_body_retry {
+        retry.serve_retry.notified().await;
+    }
+    let chunked = rejected_segment
+        || (replacing && matches!(mode, Mode::Chunked | Mode::TooLong | Mode::TooShort));
     let framing = if chunked {
         "Transfer-Encoding: chunked".to_owned()
     } else {
@@ -253,6 +259,7 @@ async fn serve(
     };
     let first_attempt = if let Some(retry) = &segment_body_retry
         && replacing
+        && mode == Mode::RetrySegmentBody
         && req.range.is_some()
         && chunk.len() > 1
     {
@@ -272,7 +279,7 @@ async fn serve(
         return;
     }
     if chunked {
-        let len = chunk.len() - usize::from(mode == Mode::TooShort);
+        let len = chunk.len() - usize::from(rejected_segment || mode == Mode::TooShort);
         if stream
             .write_all(format!("{len:X}\r\n").as_bytes())
             .await
@@ -296,8 +303,26 @@ async fn serve(
         retry.interrupt_first.notified().await;
         return;
     }
-    if replacing && mode == Mode::InterruptedBody {
-        let _ignored = stream.write_all(&chunk[..chunk.len() / 2]).await;
+    if replacing && mode == Mode::InterruptedBody && chunk.len() > 1 {
+        let interrupted_at = chunk.len() / 2;
+        if stream
+            .write_all(&chunk[..interrupted_at / 2])
+            .await
+            .is_err()
+        {
+            return;
+        }
+        // Single-stream snapshots are emitted when a chunk arrives after the
+        // sampling interval. Hold EOF until the test has seen that snapshot.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if stream
+            .write_all(&chunk[interrupted_at / 2..interrupted_at])
+            .await
+            .is_ok()
+            && let Some(retry) = &segment_body_retry
+        {
+            retry.interrupt_first.notified().await;
+        }
         return;
     }
     // The playlist parser must see EOF on the first request before falling back.
@@ -323,6 +348,15 @@ async fn serve(
             return;
         }
     }
+}
+
+async fn fixture_db(work_dir: &std::path::Path) -> sqlx::SqlitePool {
+    sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(work_dir.join("flux_down.db")),
+        )
+        .await
+        .unwrap()
 }
 
 async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool, mode: Mode) {
@@ -363,8 +397,11 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
     let files = Arc::new(files);
     let zero_starts = Arc::new(AtomicUsize::new(0));
     let replacing = Arc::new(AtomicBool::new(false));
-    let segment_body_retry =
-        (mode == Mode::RetrySegmentBody).then(|| Arc::new(SegmentBodyRetry::default()));
+    let segment_body_retry = matches!(
+        mode,
+        Mode::RetrySegmentBody | Mode::InterruptedBody | Mode::RetainedSegmentFailure
+    )
+    .then(|| Arc::new(SegmentBodyRetry::default()));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -425,7 +462,10 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
     let mut engine = Engine::new(config, Arc::new(NoopSink), Arc::new(NoopSelection))
         .await
         .expect("engine");
-    if matches!(mode, Mode::InterruptedBody | Mode::RetrySegmentBody) {
+    if matches!(
+        mode,
+        Mode::InterruptedBody | Mode::RetrySegmentBody | Mode::RetainedSegmentFailure
+    ) {
         engine.manager.set_max_auto_retries(0);
     }
     let mut progress_rx = engine.manager.take_progress_rx();
@@ -483,6 +523,7 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
                 .manager
                 .renew_offline_delivery(
                     &task_id,
+                    1,
                     Some(old_source(original)),
                     Some(old_source("/old-audio.bin")),
                 )
@@ -525,6 +566,7 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
             .manager
             .renew_offline_delivery(
                 &task_id,
+                failed.offline_failure_revision,
                 None,
                 Some(OfflineDeliverySource {
                     url: replacement,
@@ -666,20 +708,14 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
     }
     if segments > 1 && matches!(mode, Mode::Full | Mode::ChangedTotal) {
         tokio::fs::write(&partial, body_a.as_slice()).await.unwrap();
-        let middle = SIZE_A as i64 / 2;
-        engine.db.delete_segments(&task_id).await.unwrap();
-        engine
-            .db
-            .insert_segments(
-                &task_id,
-                &[(0, 0, middle - 1), (1, middle, SIZE_A as i64 - 1)],
-            )
-            .await
-            .unwrap();
-        for idx in [0, 1] {
+        for segment in engine.db.load_segments(&task_id).await.unwrap() {
             engine
                 .db
-                .update_segment_progress(&task_id, idx, middle)
+                .update_segment_progress(
+                    &task_id,
+                    segment.index,
+                    segment.end_byte - segment.start_byte + 1,
+                )
                 .await
                 .unwrap();
         }
@@ -689,22 +725,36 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
             .await
             .unwrap();
     }
-    if segment_body_retry.is_some() {
-        // Keep the learned identity but make the resume layout deterministic:
-        // one unfinished interval with a nonzero durable prefix.
+    if matches!(mode, Mode::RetrySegmentBody | Mode::RetainedSegmentFailure) {
+        // Install a deterministic layout for the transport fixture, retaining
+        // the representation evidence learned from the actual prefix bytes.
         let mut file = tokio::fs::File::create(&partial).await.unwrap();
         file.write_all(&body_a[..RETRY_PREFIX]).await.unwrap();
         file.set_len(SIZE_A as u64).await.unwrap();
         file.sync_data().await.unwrap();
-        engine.db.delete_segments(&task_id).await.unwrap();
+        let pool = fixture_db(&work_dir).await;
+        sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
+            .bind(&task_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let middle = SIZE_A as i64 / 2;
+        let last = SIZE_A as i64 - 1;
+        let layout = if mode == Mode::RetainedSegmentFailure {
+            vec![(0, 0, middle - 1), (1, middle, last)]
+        } else {
+            vec![(0, 0, last)]
+        };
+        engine.db.insert_segments(&task_id, &layout).await.unwrap();
         engine
             .db
-            .insert_segments(&task_id, &[(0, 0, SIZE_A as i64 - 1)])
+            .update_segment_progress(&task_id, 0, RETRY_PREFIX as i64)
             .await
             .unwrap();
         engine
             .db
-            .update_segment_progress(&task_id, 0, RETRY_PREFIX as i64)
+            .update_task_progress(&task_id, RETRY_PREFIX as i64)
             .await
             .unwrap();
     }
@@ -766,7 +816,13 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
         // A legacy database can have a live count and an identity but no proof
         // of what survived on disk. Don't let either field stand in for a sync.
         engine.db.update_task_progress(&task_id, 0).await.unwrap();
-        engine.db.delete_segments(&task_id).await.unwrap();
+        let pool = fixture_db(&work_dir).await;
+        sqlx::query("UPDATE tasks SET http_single_resume_bytes = 0 WHERE id = $1")
+            .bind(&task_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
         engine
             .db
             .update_task_progress_monotonic(&task_id, checkpoint.len() as i64)
@@ -800,10 +856,12 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
             .update_task_status(&task_id, 4, "HTTP 403")
             .await
             .unwrap();
+        let failed = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
         let outcome = engine
             .manager
             .renew_offline_delivery(
                 &task_id,
+                failed.offline_failure_revision,
                 Some(OfflineDeliverySource {
                     url: replacement,
                     headers: HashMap::from([("X-Fd-Key".into(), "new".into())]),
@@ -836,8 +894,26 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
         if !offline {
             engine.manager.resume_task(&task_id).await;
         }
-        if let (Some(retry), Some(rx)) = (&segment_body_retry, &mut progress_rx) {
-            let saved = RETRY_PREFIX as i64;
+        if mode == Mode::RetainedSegmentFailure {
+            // The other worker cannot fail until this range's commit is durable.
+            tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    let committed = engine.db.load_segments(&task_id).await.unwrap();
+                    if committed[0].downloaded_bytes == SIZE_A as i64 / 2 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("first replacement range must commit before second fails");
+            segment_body_retry
+                .as_ref()
+                .unwrap()
+                .serve_retry
+                .notify_one();
+        } else if let (Some(retry), Some(rx)) = (&segment_body_retry, &mut progress_rx) {
+            let saved = persisted;
             let live = tokio::time::timeout(Duration::from_secs(4), async {
                 loop {
                     let update = rx.recv().await.unwrap();
@@ -851,14 +927,19 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
             })
             .await
             .expect("overall progress should advance before the held body ends");
-            let checkpoint = engine.db.load_segments(&task_id).await.unwrap();
-            assert_eq!(checkpoint[0].downloaded_bytes, saved);
+            if mode == Mode::RetrySegmentBody {
+                let checkpoint = engine.db.load_segments(&task_id).await.unwrap();
+                assert_eq!(checkpoint[0].downloaded_bytes, saved);
+            }
             retry.interrupt_first.notify_one();
 
             let rolled_back = tokio::time::timeout(Duration::from_secs(4), async {
                 loop {
                     let update = rx.recv().await.unwrap();
-                    if update.status == 1 && update.downloaded_bytes == saved {
+                    if update.status == 1
+                        && update.downloaded_bytes == saved
+                        && update.transfer_bytes.is_some_and(|bytes| bytes > 0)
+                    {
                         break update;
                     }
                 }
@@ -868,9 +949,19 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
             let received = live.transfer_bytes.expect("live transfer count");
             assert!(received > 0);
             assert!(rolled_back.transfer_bytes.unwrap() >= received);
-            let checkpoint = engine.db.load_segments(&task_id).await.unwrap();
-            assert_eq!(checkpoint[0].downloaded_bytes, saved);
-            retry.serve_retry.notify_one();
+            if mode == Mode::InterruptedBody {
+                let segments = rolled_back.segment_details.unwrap();
+                assert_eq!(segments[0].downloaded_bytes, saved);
+                assert_eq!(segments[0].active, Some(false));
+                assert_eq!(
+                    rolled_back.runtime.unwrap().segments[0].downloaded_bytes,
+                    saved
+                );
+            } else {
+                let checkpoint = engine.db.load_segments(&task_id).await.unwrap();
+                assert_eq!(checkpoint[0].downloaded_bytes, saved);
+                retry.serve_retry.notify_one();
+            }
         }
         let done = tokio::time::timeout(Duration::from_secs(8), done_rx.recv())
             .await
@@ -910,7 +1001,9 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
         }
         if expect_verified {
             assert_eq!(task.status, 3, "[{name}] {}", task.error_message);
-            if let Some(retry) = &segment_body_retry {
+            if let Some(retry) = &segment_body_retry
+                && mode == Mode::RetrySegmentBody
+            {
                 let expected = (RETRY_PREFIX, SIZE_A - 1);
                 assert_eq!(*retry.ranges.lock().unwrap(), [expected, expected]);
             }
@@ -967,6 +1060,11 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
                         segment.index
                     );
                 }
+            } else if mode == Mode::RetainedSegmentFailure {
+                let rows = engine.db.load_segments(&task_id).await.unwrap();
+                assert_eq!(rows[0].downloaded_bytes, SIZE_A as i64 / 2);
+                assert_eq!(rows[1].downloaded_bytes, 0);
+                assert_eq!(task.downloaded_bytes, SIZE_A as i64 / 2);
             } else if !matches!(mode, Mode::TooShort | Mode::TooLong) {
                 assert_eq!(task.downloaded_bytes, before.downloaded_bytes);
                 assert_eq!(tokio::fs::read(&partial).await.unwrap(), checkpoint);
@@ -1142,6 +1240,19 @@ async fn interrupted_replacement_body_does_not_advance_single_stream_checkpoint(
         1,
         false,
         Mode::InterruptedBody,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn failed_segmented_replacement_reports_already_committed_ranges() {
+    run(
+        "retained-segment",
+        "/renew.bin",
+        4,
+        false,
+        Mode::RetainedSegmentFailure,
     )
     .await;
 }

@@ -5811,7 +5811,8 @@ async fn run_download_inner(
             Err(error @ DownloadError::ChecksumMismatch(_)) => {
                 let cleanup = async {
                     if version.is_some()
-                        && crate::file_hash::PersistentFileVersion::capture(temp_path).await? == version
+                        && crate::file_hash::PersistentFileVersion::capture(temp_path).await?
+                            == version
                     {
                         tokio::fs::remove_file(temp_path).await?;
                         if range_restart.is_none() {
@@ -5825,7 +5826,11 @@ async fn run_download_inner(
                     Ok::<(), DownloadError>(())
                 };
                 if let Err(cleanup_error) = cleanup.await {
-                    crate::logger::report_warning("http-download", "discard checksum-invalid partial", &cleanup_error);
+                    crate::logger::report_warning(
+                        "http-download",
+                        "discard checksum-invalid partial",
+                        &cleanup_error,
+                    );
                 }
                 return Err(error);
             }
@@ -7147,7 +7152,11 @@ async fn download_single_once(
     let raw_stream = resp.bytes_stream();
     let received = AtomicI64::new(0);
     let staged = !persist_checkpoint;
-    let mut stream = if staged {
+    // A replacement range is also provisional until its exact body and EOF
+    // are verified. Keep transferred bytes separate from retained progress.
+    let provisional_range = spec.verifies_replacement();
+    let staged_progress = staged || provisional_range;
+    let mut stream = if staged_progress {
         // Measure response bytes before decoding so discarded bytes still count.
         maybe_decompress_stream(
             raw_stream.inspect(|chunk| {
@@ -7160,7 +7169,7 @@ async fn download_single_once(
     } else {
         maybe_decompress_stream(raw_stream, encoding)
     };
-    let staged_bytes = || staged.then(|| received.load(Ordering::Relaxed));
+    let staged_bytes = || staged_progress.then(|| received.load(Ordering::Relaxed));
 
     // When decompression is active, the probe's total_bytes is the *compressed*
     // size — the actual decompressed bytes written to disk will differ.
@@ -7171,12 +7180,8 @@ async fn download_single_once(
     let body_start = downloaded;
     let declared_end =
         (encoding.is_none() && response_content_length >= 0).then_some(response_content_length);
-    // Unlike a normal append, this entire response is provisional until its
-    // exact range and EOF have been verified. Neither writer nor reporter may
-    // persist its progress earlier.
-    let provisional_range = spec.verifies_replacement();
+    // Neither writer nor reporter may persist an unverified range.
     let persist_partial_progress = persist_checkpoint && !provisional_range;
-    let staged_progress = staged || provisional_range;
     let mut verified_remaining = provisional_range.then(|| request_end - request_start + 1);
     let reading = TransferTracker::new().start(0);
     // This is an authoritative baseline, not a lossy UI sample: the actual
@@ -7345,19 +7350,20 @@ async fn download_single_once(
             }
         }
     };
-    if provisional_range
-        && body_result.is_err()
-        && let Some(file) = file.take()
-    {
-        // Drop buffered bytes before truncating any writes already on disk.
-        // The unchanged DB checkpoint also protects retries after a crash.
-        if let Err(error) = file.into_inner().set_len(body_start as u64).await {
-            crate::logger::report_warning("http-download", "discard rejected range", &error);
+    if provisional_range && body_result.is_err() {
+        if let Some(file) = file.take() {
+            // Drop buffered bytes before truncating any writes already on disk.
+            // The unchanged DB checkpoint also protects retries after a crash.
+            if let Err(error) = file.into_inner().set_len(body_start as u64).await {
+                crate::logger::report_warning("http-download", "discard rejected range", &error);
+            }
         }
+        // Replace both cached geometries before the terminal frame is sent.
+        downloaded = body_start;
     }
     let staged_error = match body_result {
         Ok(()) => None,
-        Err(error) if staged => Some(error),
+        Err(error) if staged_progress => Some(error),
         Err(error) => return Err(error),
     };
 
@@ -7492,15 +7498,15 @@ async fn download_multi_segment(
         multi_nic,
     )
     .await;
-    // 暂停终态帧在 TaskDone 后读 tasks.downloaded_bytes：退出前按已落库分段对齐，
-    // 否则显示上一个周期写入的旧值（开头几秒内暂停即为 0%）。只在活跃下载器被
-    // 取消时执行一次（并发上限内），排队 / 已暂停任务不经过此处。
-    if matches!(outcome, Err(DownloadError::Cancelled))
+    // A cancelled transfer or a failed replacement can retain bytes committed
+    // by individual workers since the last task-level save.
+    if (matches!(outcome, Err(DownloadError::Cancelled))
+        || (spec.verifies_replacement() && outcome.is_err()))
         && let Err(error) = db
             .sync_task_progress_from_segments(task_id, spawn_gen)
             .await
     {
-        crate::logger::report_warning("http-download", "sync paused progress", &error);
+        crate::logger::report_warning("http-download", "sync retained segment progress", &error);
     }
     outcome
 }

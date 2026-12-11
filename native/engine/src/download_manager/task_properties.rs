@@ -210,7 +210,8 @@ impl DownloadManager {
         } = session;
         let id = edit.updated.task_id.clone();
         let moved = plan.as_ref().map_or(&[][..], |plan| plan.pairs.as_slice());
-        if let Err(error) = self.db.commit_task_edit(&edit, moved).await {
+        let raw_video = plan.as_ref().and_then(|plan| plan.raw_video.as_ref());
+        if let Err(error) = self.db.commit_task_edit(&edit, moved, raw_video).await {
             let mut error = format!("db: {error:#}");
             if let Some(plan) = &plan
                 && let Err(rollback) = plan.rollback(&self.db).await
@@ -404,6 +405,7 @@ impl DownloadManager {
             new_name: new.file_name.clone(),
             pairs,
             created: Vec::new(),
+            raw_video: None,
         })
     }
 

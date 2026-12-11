@@ -1921,6 +1921,9 @@ pub struct TaskDto {
     pub total_bytes: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error_message: String,
+    /// Distinguishes failures of successive attempts at the same delivery URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_failure_revision: Option<i64>,
     /// Unix 秒级时间戳（字符串）。
     pub created_at: String,
     /// 单任务代理 URL（空 = 使用全局代理）。
@@ -2713,6 +2716,9 @@ pub struct OfflineDeliverySource {
 #[serde(rename_all = "camelCase")]
 pub struct RenewOfflineTaskParams {
     pub task_id: String,
+    /// Absent only for legacy-daemon negotiation; current daemons require it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_failure_revision: Option<i64>,
     /// Omitted only when renewing the outstanding audio of a direct pair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary: Option<OfflineDeliverySource>,
