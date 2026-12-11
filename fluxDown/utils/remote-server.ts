@@ -267,7 +267,7 @@ export async function remoteSendBatchPreservingAudio(
     failedCount: 0,
     uncertainCount: 0,
   };
-  results.forEach((result, i) => {
+  for (const [i, result] of results.entries()) {
     const size = units[i].size;
     if (!result.success) {
       hasReceipt = true;
@@ -277,7 +277,7 @@ export async function remoteSendBatchPreservingAudio(
       } else {
         receipt.failedCount += size;
       }
-      return;
+      continue;
     }
     acknowledged += size;
     if (result.data) {
@@ -286,7 +286,7 @@ export async function remoteSendBatchPreservingAudio(
       receipt.failedCount += result.data.failedCount;
       receipt.uncertainCount += result.data.uncertainCount;
     }
-  });
+  }
 
   if (acknowledged === 0 && receipt.uncertainCount === 0) {
     return { success: false, message: `Batch failed: ${results[0]?.message ?? "All items failed"}` };
