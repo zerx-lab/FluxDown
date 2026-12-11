@@ -3176,10 +3176,7 @@ impl RequestLanes {
                 tracing::warn!(error = %error, "RPC request lane rejected a request");
                 Some(RpcResponse::failure(
                     id,
-                    RpcErrorObject::application(
-                        "agent RPC failed",
-                        RpcErrorData::new(ApplicationErrorCode::Unavailable, true),
-                    ),
+                    RpcErrorObject::application("agent RPC failed", RpcErrorData::not_dispatched()),
                 ))
             }
         }
@@ -5669,6 +5666,35 @@ mod tests {
                 "remote connections must not advertise {capability}"
             );
         }
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn disconnected_daemon_edit_reports_not_dispatched_over_gateway_socket() {
+        let harness = TestGateway::new("disconnected_daemon_edit").await;
+        let mut socket = connect_rpc(harness.address().await, "test-official-bearer")
+            .await
+            .expect("official socket");
+        let _capabilities = rpc_hello(&mut socket, 1).await;
+        let response = socket_request(
+            &mut socket,
+            2,
+            fluxdown_protocol::method::DAEMON_TASK_EDIT,
+            serde_json::json!({
+                "taskId": "completed",
+                "expectedRevision": "revision",
+                "saveDir": "/destination",
+            }),
+        )
+        .await;
+        let RpcResponse::Failure(failure) = response else {
+            panic!("disconnected daemon must reject edit: {response:?}");
+        };
+        assert_eq!(
+            failure.error.data,
+            Some(fluxdown_protocol::RpcErrorData::not_dispatched())
+        );
+        socket.close(None).await.expect("close socket");
         harness.finish().await;
     }
 

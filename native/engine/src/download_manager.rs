@@ -18688,6 +18688,86 @@ impl DownloadManager {
         ])
     }
 
+    async fn check_rename_destination(
+        old: &Path,
+        new: &Path,
+        source_present: bool,
+    ) -> Result<(), String> {
+        async fn is_case_alias(
+            old: &Path,
+            new: &Path,
+            target: &std::fs::Metadata,
+        ) -> std::io::Result<bool> {
+            let (Some(dir), Some(old_name), Some(new_name)) =
+                (old.parent(), old.file_name(), new.file_name())
+            else {
+                return Ok(false);
+            };
+            let folded = new_name.to_string_lossy().to_lowercase();
+            if new.parent() != Some(dir) || old_name.to_string_lossy().to_lowercase() != folded {
+                return Ok(false);
+            }
+
+            #[cfg(not(unix))]
+            let _ = target;
+            #[cfg(unix)]
+            let same_file = {
+                use std::os::unix::fs::MetadataExt as _;
+                let source = tokio::fs::symlink_metadata(old).await?;
+                (source.dev(), source.ino()) == (target.dev(), target.ino())
+            };
+            #[cfg(windows)]
+            let same_file = {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+                };
+                let (old, new) = (old.to_owned(), new.to_owned());
+                tokio::task::spawn_blocking(move || {
+                    let mut options = std::fs::OpenOptions::new();
+                    options
+                        .access_mode(0)
+                        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+                    crate::file_hash::same_file(&options.open(old)?, &options.open(new)?)
+                })
+                .await??
+            };
+            #[cfg(not(any(unix, windows)))]
+            let same_file = false;
+            if !same_file {
+                return Ok(false);
+            }
+
+            // Identity alone would also accept two hard links. A true case alias
+            // has only one directory entry for the two spellings.
+            let mut entries = tokio::fs::read_dir(dir).await?;
+            let mut found = false;
+            while let Some(entry) = entries.next_entry().await? {
+                if entry.file_name().to_string_lossy().to_lowercase() == folded {
+                    if found {
+                        return Ok(false);
+                    }
+                    found = true;
+                }
+            }
+            Ok(found)
+        }
+
+        match tokio::fs::symlink_metadata(new).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("rename: {error}")),
+            Ok(target)
+                if source_present
+                    && is_case_alias(old, new, &target)
+                        .await
+                        .map_err(|error| format!("rename: {error}"))? =>
+            {
+                Ok(())
+            }
+            Ok(_) => Err("target-exists".into()),
+        }
+    }
+
     async fn rename_task_files(&self, t: &TaskInfo, new_name: &str) -> Result<(), String> {
         let task_id = &t.task_id;
         async fn rollback_rename(
@@ -18722,21 +18802,7 @@ impl DownloadManager {
         let new_temp = old_temp
             .as_ref()
             .map(|_| download_temp_path(&t.save_dir, new_name));
-        let case_only = t.file_name.to_lowercase() == new_name.to_lowercase();
-        if !case_only
-            && (tokio::fs::try_exists(&new_path)
-                .await
-                .map_err(|error| format!("rename: {error}"))?
-                || if let Some(new_temp) = &new_temp {
-                    tokio::fs::try_exists(new_temp)
-                        .await
-                        .map_err(|error| format!("rename: {error}"))?
-                } else {
-                    false
-                })
-        {
-            return Err("target-exists".to_string());
-        }
+        let safe_source = is_safe_file_name(&t.file_name);
         let [audio, audio_partial] = self.registered_audio_moves(t, &dir, new_name).await?;
         let paths: [Option<(&Path, &Path)>; 4] = [
             Some((&old_path, &new_path)),
@@ -18750,56 +18816,44 @@ impl DownloadManager {
         ];
         let mut present = [false; 4];
         let mut moved = [false; 4];
-        if is_safe_file_name(&t.file_name) {
-            // 先校对全部源/目标，任何 sidecar 冲突都不能先迁移主文件。
-            for (index, pair) in paths.iter().enumerate() {
-                if let Some((old, new)) = pair
-                    && old != new
-                {
-                    present[index] = tokio::fs::try_exists(old)
+        // Validate every destination before moving any source.
+        for (index, pair) in paths.iter().enumerate() {
+            if let Some((old, new)) = pair
+                && old != new
+            {
+                present[index] = safe_source
+                    && tokio::fs::try_exists(old)
                         .await
                         .map_err(|error| format!("rename: {error}"))?;
+                // Primary names must also be unoccupied for a DB-only rename.
+                if index >= 2 {
                     if !present[index] {
                         continue;
                     }
-                    if index >= 2 {
-                        let excluded = std::slice::from_ref(task_id);
-                        let old_name =
-                            crate::output::file_name(old).map_err(|_| "invalid-original-name")?;
-                        let new_name = crate::output::file_name(new).map_err(|_| "invalid-name")?;
-                        if file_name_claimed_by_others(&self.db, &t.save_dir, old_name, excluded)
-                            .await
-                        {
-                            return Err("shared-source-file".into());
-                        }
-                        if file_name_claimed_by_others(&self.db, &t.save_dir, new_name, excluded)
-                            .await
-                        {
-                            return Err("target-exists".into());
-                        }
-                    }
-                    let case_only = old.to_string_lossy().to_lowercase()
-                        == new.to_string_lossy().to_lowercase();
-                    if !case_only
-                        && tokio::fs::try_exists(new)
-                            .await
-                            .map_err(|error| format!("rename: {error}"))?
+                    let excluded = std::slice::from_ref(task_id);
+                    let old_name =
+                        crate::output::file_name(old).map_err(|_| "invalid-original-name")?;
+                    let new_name = crate::output::file_name(new).map_err(|_| "invalid-name")?;
+                    if file_name_claimed_by_others(&self.db, &t.save_dir, old_name, excluded).await
                     {
-                        return Err("target-exists".to_string());
+                        return Err("shared-source-file".into());
+                    }
+                    if file_name_claimed_by_others(&self.db, &t.save_dir, new_name, excluded).await
+                    {
+                        return Err("target-exists".into());
                     }
                 }
+                Self::check_rename_destination(old, new, present[index]).await?;
             }
-            for (index, pair) in paths.iter().enumerate() {
-                if present[index]
-                    && let Some((old, new)) = pair
-                {
-                    if let Err(error) = tokio::fs::rename(old, new).await {
-                        return Err(
-                            rollback_rename(&paths, &moved, format!("rename: {error}")).await
-                        );
-                    }
-                    moved[index] = true;
+        }
+        for (index, pair) in paths.iter().enumerate() {
+            if present[index]
+                && let Some((old, new)) = pair
+            {
+                if let Err(error) = tokio::fs::rename(old, new).await {
+                    return Err(rollback_rename(&paths, &moved, format!("rename: {error}")).await);
                 }
+                moved[index] = true;
             }
         }
         let renamed: [_; 4] = std::array::from_fn(|i| if moved[i] { paths[i] } else { None });
@@ -27862,6 +27916,106 @@ mod tests {
             // Windows 上 DB 句柄可能仍持有目录；清理不改变行为断言结果。
             crate::logger::report_warning("download-manager-test", "remove test directory", &error);
         }
+    }
+
+    #[tokio::test]
+    async fn rename_task_case_only_renames_primary_and_registered_audio() {
+        let dir = FiletrackTestDir::new("rename_case_only");
+        let db = Db::connect("sqlite::memory:")
+            .await
+            .expect("connect mem db");
+        insert_task_at_status(&db, "rename-case", &dir.0.to_string_lossy(), "Clip.mp4", 3).await;
+        db.record_audio_output("rename-case", "Clip.audio.m4a")
+            .await
+            .expect("register audio");
+        std::fs::write(dir.0.join("Clip.mp4"), b"video").expect("write video");
+        std::fs::write(dir.0.join("Clip.audio.m4a"), b"audio").expect("write audio");
+
+        let mut manager = sched_manager(&db, 1);
+        manager
+            .rename_task("rename-case", "clip.mp4")
+            .await
+            .expect("rename video and audio");
+        let mut names: Vec<_> = std::fs::read_dir(&dir.0)
+            .expect("list renamed files")
+            .map(|entry| entry.expect("directory entry").file_name())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                std::ffi::OsString::from("clip.audio.m4a"),
+                std::ffi::OsString::from("clip.mp4"),
+            ]
+        );
+        assert_eq!(
+            std::fs::read(dir.0.join("clip.mp4")).expect("video"),
+            b"video"
+        );
+        assert_eq!(
+            std::fs::read(dir.0.join("clip.audio.m4a")).expect("audio"),
+            b"audio"
+        );
+        let task = db
+            .load_task_by_id("rename-case")
+            .await
+            .expect("load task")
+            .expect("task");
+        assert_eq!(task.file_name, "clip.mp4");
+        let cleanup = db
+            .load_cleanup_task("rename-case")
+            .await
+            .expect("load cleanup record")
+            .expect("cleanup record");
+        assert_eq!(cleanup.audio_output_name, "clip.audio.m4a");
+    }
+
+    #[tokio::test]
+    async fn rename_task_case_only_rejects_distinct_primary_and_sidecar_targets() {
+        let dir = FiletrackTestDir::new("rename_case_collision");
+        std::fs::write(dir.0.join("Clip.mp4"), b"video").expect("write video");
+        if dir.0.join("clip.mp4").try_exists().expect("check casing") {
+            // This filesystem treats the two spellings as one entry.
+            return;
+        }
+        std::fs::write(dir.0.join("Clip.audio.m4a"), b"audio").expect("write audio");
+        let db = Db::connect("sqlite::memory:")
+            .await
+            .expect("connect mem db");
+        insert_task_at_status(&db, "rename-case", &dir.0.to_string_lossy(), "Clip.mp4", 3).await;
+        db.record_audio_output("rename-case", "Clip.audio.m4a")
+            .await
+            .expect("register audio");
+        let mut manager = sched_manager(&db, 1);
+
+        for target in ["clip.audio.m4a", "clip.mp4"] {
+            let target = dir.0.join(target);
+            std::fs::write(&target, b"unrelated").expect("write collision");
+            assert_eq!(
+                manager.rename_task("rename-case", "clip.mp4").await,
+                Err("target-exists".into()),
+                "{}",
+                target.display()
+            );
+            assert_eq!(std::fs::read(&target).expect("foreign file"), b"unrelated");
+            assert_eq!(
+                std::fs::read(dir.0.join("Clip.mp4")).expect("original video"),
+                b"video"
+            );
+            assert_eq!(
+                std::fs::read(dir.0.join("Clip.audio.m4a")).expect("original audio"),
+                b"audio"
+            );
+            std::fs::remove_file(target).expect("reset collision");
+        }
+        assert_eq!(
+            db.load_task_by_id("rename-case")
+                .await
+                .expect("load task")
+                .expect("task")
+                .file_name,
+            "Clip.mp4"
+        );
     }
 
     /// 换源成功面：暂停/错误任务可换同协议新地址，进度/分段不受影响；

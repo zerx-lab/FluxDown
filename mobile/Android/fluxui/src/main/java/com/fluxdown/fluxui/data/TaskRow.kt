@@ -155,7 +155,7 @@ fun TaskRow(
     ringContentDescription: String,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    onRingClick: () -> Unit,
+    onRingClick: (() -> Unit)?,
     onTileClick: () -> Unit,
     modifier: Modifier = Modifier,
     flowSegments: List<FlowSegmentUi>? = null,
@@ -259,13 +259,18 @@ fun TaskRow(
             }
         },
         ring = {
-            RingControl(
-                progress = ringProgress,
-                kind = ringKind,
-                onClick = { if (selecting) onTileClick() else onRingClick() },
-                contentDescription = ringContentDescription,
-                size = if (compact) RingSize.Sm else RingSize.Md,
-            )
+            val ringAction = if (selecting) onTileClick else onRingClick
+            if (ringAction != null) {
+                RingControl(
+                    progress = ringProgress,
+                    kind = ringKind,
+                    onClick = ringAction,
+                    contentDescription = ringContentDescription,
+                    size = if (compact) RingSize.Sm else RingSize.Md,
+                )
+            } else {
+                Spacer(Modifier)
+            }
         },
         flow = {
             FlowStrip(

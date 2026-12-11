@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from 'bun:test'
 import { call, retryConnection, startConnection, stopConnection, subscribeServiceEvents } from './client'
+import { rpc } from './methods'
+import { METHOD } from './protocol/method'
 import { rpcStore } from './store'
 
 type Request = { id: number; method: string }
@@ -229,6 +231,16 @@ describe('RPC connection lifecycle', () => {
     ws.reply('test.read', 'ok')
     expect(await next).toBe('ok')
     expect(rpcStore.peek().connection.phase).toBe('ready')
+  })
+
+  test('re-download still accepts a recreation receipt after the normal RPC deadline', async () => {
+    const ws = start()
+    await ready(ws)
+    const pending = rpc.daemon.task.restartFile({ taskId: 'completed', recreateIfPresent: true })
+      .catch((error: unknown) => error)
+    jest.advanceTimersByTime(31_000)
+    ws.reply(METHOD.DAEMON_TASK_RESTART_FILE, true)
+    expect(await pending).toBe(true)
   })
 
   test('a queued snapshot continuation cannot publish ready after socket close', async () => {

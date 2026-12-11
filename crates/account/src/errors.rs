@@ -177,6 +177,7 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         | ErrorReason::SoundUnplayable
         | ErrorReason::RssImageProxyUnverifiable
         | ErrorReason::Unknown => return None,
+        ErrorReason::RequestNotDispatched => return None,
     })
 }
 

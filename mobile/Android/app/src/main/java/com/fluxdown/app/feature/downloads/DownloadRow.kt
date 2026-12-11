@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.fluxdown.app.actions.LocalFileAvailability
 import com.fluxdown.app.actions.LocalTaskActions
+import com.fluxdown.app.actions.canRedownload
 import com.fluxdown.app.actions.rememberLocalFileAvailability
 import com.fluxdown.app.data.CardField
 import com.fluxdown.app.data.Density
@@ -37,6 +38,7 @@ import com.fluxdown.app.ui.TaskVisualState
 import com.fluxdown.app.ui.fileCategory
 import com.fluxdown.app.ui.ringKind
 import com.fluxdown.app.ui.tileIcon
+import com.fluxdown.core.model.Task
 import com.fluxdown.core.model.TaskStatus
 import com.fluxdown.fluxui.data.TaskRow
 import com.fluxdown.fluxui.data.TaskRowDensity
@@ -87,6 +89,13 @@ internal fun downloadRowTap(selecting: Boolean, file: LocalFileAvailability): Do
     selecting -> DownloadRowTap.ToggleSelection
     file.canTryOpen -> DownloadRowTap.TryOpenFile
     else -> DownloadRowTap.Details
+}
+
+internal fun Task.hasDownloadRowPrimaryAction(): Boolean = when (status) {
+    TaskStatus.Completed -> !fileMissing || canRedownload
+    TaskStatus.Failed -> canResume
+    TaskStatus.Unknown -> false
+    else -> true
 }
 
 private fun ringLabelOf(t: RowText, v: TaskVisualState, opensFile: Boolean): String = when (v) {
@@ -164,20 +173,19 @@ internal fun DownloadRow(
     val coords = remember { arrayOfNulls<LayoutCoordinates>(1) }
 
     val file by rememberLocalFileAvailability(item.task, view.localHost)
-    val opensFile = file == LocalFileAvailability.RegularFile
     val tryOpenFile = file.canTryOpen
-    val browserOnlyFailed = item.task.status == TaskStatus.Failed && item.task.isBrowserOnlyUrl
-    val startActions = remember(item.visual, item.boosted, browserOnlyFailed, text, actions, tryOpenFile) {
+    val hasPrimaryAction = item.task.hasDownloadRowPrimaryAction()
+    val canBoost = item.task.status == TaskStatus.Downloading || item.task.status == TaskStatus.Pending
+    val startActions = remember(item.visual, item.boosted, hasPrimaryAction, canBoost, text, actions, tryOpenFile) {
         buildList {
-            if (!browserOnlyFailed) {
+            if (hasPrimaryAction) {
                 add(
                     FluxSwipeAction(ringLabelOf(text, item.visual, tryOpenFile), primaryIconOf(item.visual, tryOpenFile), FluxSwipeTone.Accent) {
                         actions.primary(latest.task, tryOpenFile)
                     },
                 )
             }
-            val st = item.task.status
-            if (st == TaskStatus.Downloading || st == TaskStatus.Pending) {
+            if (canBoost) {
                 add(
                     FluxSwipeAction(if (item.boosted) text.cancelBoost else text.boost, FluxIcons.Zap, FluxSwipeTone.Warn) {
                         actions.boost(latest.task, latest.boosted)
@@ -262,7 +270,7 @@ internal fun DownloadRow(
                             actions.showTaskMenu(anchor, cur.task, cur.boosted, file, onSelect)
                         }
                     },
-                    onRingClick = { actions.primary(latest.task, tryOpenFile) },
+                    onRingClick = if (hasPrimaryAction) ({ actions.primary(latest.task, tryOpenFile) }) else null,
                     onTileClick = {
                         if (nav.selecting) {
                             nav.toggleSelected(id)

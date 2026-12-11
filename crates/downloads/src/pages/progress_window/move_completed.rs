@@ -367,9 +367,11 @@ async fn move_storage(
                 read_committed_task(port, task_id).await,
             )))
         }
-        // A pending request can receive Unavailable when its connection drops.
-        // Unlike a definite rejection, this does not prove the edit did not run.
-        Err(error) if is_uncertain(&error) => {
+        // Only a typed pre-dispatch rejection proves that an unavailable
+        // transport did not run the edit. A lost reply still guards drag.
+        Err(error)
+            if is_uncertain(&error) && error.reason != Some(ErrorReason::RequestNotDispatched) =>
+        {
             Ok(Some(MoveOutcome::Indeterminate(MoveError::Rpc(error))))
         }
         Err(error) => Err(MoveError::Rpc(error)),
@@ -738,6 +740,37 @@ mod tests {
         finish_read.send(()).expect("read still pending");
         cx.run_until_parked();
         cx.read(|cx| assert!(view.read(cx).row().is_none()));
+    }
+
+    #[gpui::test]
+    async fn completed_move_rejected_before_dispatch_allows_drag_after_reconnect(
+        cx: &mut TestAppContext,
+    ) {
+        let view = window_view(
+            cx,
+            Arc::new(Port {
+                storage_allowed: true,
+                edit_error: Some(RpcErrorData::not_dispatched()),
+                ..Port::default()
+            }),
+        );
+        begin_move(cx, &view);
+        choose_project(cx);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.apply_event(
+                    &ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::Engine(
+                        WsServerMsg::TasksSnapshot {
+                            tasks: vec![task(SOURCE)],
+                        },
+                    ))),
+                    cx,
+                );
+                let existing = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+                assert_eq!(view.row().expect("completed row").save_dir, SOURCE);
+                assert!(view.resolve_drag_payload(&existing, true, cx).is_some());
+            });
+        });
     }
 
     #[gpui::test]

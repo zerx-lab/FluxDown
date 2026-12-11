@@ -255,7 +255,7 @@ impl AgentClient {
                     ack,
                 })
                 .await
-                .map_err(|_| unavailable_error())?;
+                .map_err(|_| RpcErrorData::not_dispatched())?;
             let value = response.await.map_err(|_| unavailable_error())??;
             serde_json::from_value(value).map_err(|_| internal_error())
         })
