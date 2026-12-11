@@ -152,9 +152,14 @@ export function resolveResponseDispositionFilename(
 }
 
 const observedDownloads = new Map<string, Map<number, Browser.downloads.DownloadItem>>();
+interface PendingFilename {
+  item: Browser.downloads.DownloadItem;
+  cancel: () => Promise<boolean>;
+  release: () => void;
+}
 // primary / fallback：该层已接管；released：主拦截已按完整信息放行，兜底层不再重判。
 // 投递失败也保留已取消下载的认领：浏览器回退会创建新 ID，另一层不能重新接管旧 ID。
-const handledDownloads = new Map<number, "primary" | "fallback" | "released">();
+const handledDownloads = new Map<number, PendingFilename | "primary" | "fallback" | "released">();
 // 预抢占 URL 表：URL → {expiry: 过期时间戳, ruleId: DNR 规则 ID}
 // 当 AJAX 拦截器在浏览器发起 CDN GET 之前检测到一次性下载 URL 时填入。
 // onDeterminingFilename 检查此表，避免重复发送给 FluxDown。
@@ -201,23 +206,32 @@ function enrollObservedSiblings(takeover: Takeover, request: CapturedGetRequest,
   // Enroll siblings now: admission must not depend on which timer resumes first.
   const siblings = observedDownloads.get(request.originalUrl);
   if (!siblings) return;
-  for (const item of siblings.values()) {
-    if (item.id === ownerId || item.state === "interrupted") continue;
+  for (const observed of siblings.values()) {
+    if (observed.id === ownerId || observed.state === "interrupted") continue;
+    const handled = handledDownloads.get(observed.id);
+    const pending = typeof handled === "object" ? handled : undefined;
+    const item = pending?.item ?? observed;
     const url = (item as any).finalUrl || item.url;
     if (matchDownloadRequest(item, url, scopes) !== request || linkCapture.owns(item)) continue;
-    if (item.state === "complete" || handledDownloads.has(item.id)) {
+    if (observed.state === "complete" || item.state === "complete" || typeof handled === "string") {
       // The browser has completed or independently kept this copy. Let it
       // finish rather than either replacing it or also creating an app task.
       takeover.failed = true;
       return;
     }
-    handledDownloads.set(item.id, "fallback");
-    // Enroll synchronously but let the owner queue its cancellation before
-    // touching siblings, so Chrome's filename decision can be released.
+    // A provisional filename claim has not kept a browser copy. Enroll it
+    // using its own cancel-before-suggest callback, and prevent its suspended
+    // settings path from deciding the same item when it resumes.
+    handledDownloads.set(item.id, pending ? "primary" : "fallback");
+    // Queue both cancellation paths without waiting for either filename
+    // pipeline to settle; admission waits for the whole group afterwards.
     void trackCancellation(takeover, async () => {
       await Promise.resolve();
-      const canceled = !takeover.failed && await cancelFallbackDownload(item);
-      if (!canceled) handledDownloads.set(item.id, "released");
+      const canceled = !takeover.failed && await (pending ? pending.cancel() : cancelFallbackDownload(item));
+      if (!canceled) {
+        if (pending) pending.release();
+        else handledDownloads.set(item.id, "released");
+      }
       return canceled;
     });
   }
@@ -828,6 +842,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       releaseToBrowser();
       return;
     }
+    handledDownloads.set(downloadItem.id, "primary");
     await interceptAfterCancellation(itemInfo, referrer, request, { scopes });
   };
 
@@ -836,6 +851,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       // 冷启动：tab-state 快照恢复前页面 URL 为空
       await whenRestored();
       const settings = await getCachedSettings();
+      if (!isFilenamePending()) return;
       if (
         !settings.enabled ||
         hasActiveBypass(url) ||
@@ -846,7 +862,9 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       }
 
       const { itemInfo, referrer } = collectItemInfo();
-      if (!shouldIntercept(itemInfo, settings, await getCachedProfiles())) {
+      const profiles = await getCachedProfiles();
+      if (!isFilenamePending()) return;
+      if (!shouldIntercept(itemInfo, settings, profiles)) {
         // 元数据不全时的「不拦截」不是最终结论：留给兜底层拿到完整元数据后重判
         if (itemInfo.mime || itemInfo.filename) releaseToBrowser();
         else handBackToFallback();
@@ -861,13 +879,14 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         fileSize: itemInfo.fileSize,
         mode: settings.interceptMode,
       });
-      await interceptAutomatically(itemInfo, referrer, await loadServiceWorkerScopes(), settings);
+      const scopes = await loadServiceWorkerScopes();
+      if (isFilenamePending()) await interceptAutomatically(itemInfo, referrer, scopes, settings);
     } catch (error) {
       logError(
         "[FluxDown] failed while resolving interception settings:",
         error,
       );
-      if (!filenameResolved) handBackToFallback();
+      if (isFilenamePending()) handBackToFallback();
     }
   };
 
@@ -964,10 +983,6 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     );
   }
 
-  // Claim before any await so onCreated cannot send a second capture while
-  // Chrome waits for the filename decision.
-  handledDownloads.set(downloadItem.id, "primary");
-
   const cachedSettings = peekCachedSettings();
   const cachedProfiles = peekCachedProfiles();
   if (cachedSettings !== null && cachedProfiles !== null && cachedScopes !== null) {
@@ -1005,6 +1020,13 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
   // Chrome may surface Save As before onCreated. Keep the filename pipeline
   // pending for cold-start/metadata-empty decisions; it is the only path that
   // can cancel before the chooser is scheduled.
+  const pendingFilename: PendingFilename = {
+    item: downloadItem,
+    cancel: downloadItem.state === "in_progress" ? cancelBeforeResolvingFilename : async () => false,
+    release: releaseToBrowser,
+  };
+  const isFilenamePending = () => handledDownloads.get(downloadItem.id) === pendingFilename;
+  handledDownloads.set(downloadItem.id, pendingFilename);
   void resolveWithLoadedSettings();
   return true;
 };

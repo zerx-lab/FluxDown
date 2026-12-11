@@ -3,7 +3,7 @@
 //! Cookie / 请求头 / 请求体只留在事务里；官方 UI 只拿到 [`PendingCaptureDto`] 摘要，
 //! 确认时提交表单产出的 [`CreateTaskRequest`]，由 [`merge_confirmed_request`] 以捕获原请求为底合并。
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use base64::Engine;
@@ -37,14 +37,11 @@ const LAST_SAVE_DIR_PREF: &str = "download.last_save_dir";
 
 /// 确认事务的结局，供浏览器扩展判断被拒 / 失败后的回退。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CaptureOutcome {
+pub(crate) enum CaptureOutcome {
     Accepted,
     Rejected,
     Failed,
     Uncertain,
-    /// 已出队、仍在处理（云端离线下载建任务要一次云端往返）：对扩展仍报 `pending`，
-    /// 否则扩展把 `unknown` 当作结束而错过随后的 `failed`。
-    InFlight,
 }
 
 impl CaptureOutcome {
@@ -54,8 +51,58 @@ impl CaptureOutcome {
             Self::Rejected => "rejected",
             Self::Failed => "failed",
             Self::Uncertain => "uncertain",
-            Self::InFlight => "pending",
         }
+    }
+}
+
+#[derive(Default)]
+struct CaptureOutcomes {
+    in_flight: HashSet<String>,
+    settled: VecDeque<(String, CaptureOutcome)>,
+}
+
+impl CaptureOutcomes {
+    fn record(&mut self, id: &str, outcome: Option<CaptureOutcome>) {
+        let Some(outcome) = outcome else {
+            self.in_flight.insert(id.to_owned());
+            return;
+        };
+        let id = self.in_flight.take(id).unwrap_or_else(|| id.to_owned());
+        if self.settled.len() >= CAPTURE_OUTCOME_CAPACITY {
+            self.settled.pop_front();
+        }
+        self.settled.push_back((id, outcome));
+    }
+
+    fn status(&self, id: &str) -> &'static str {
+        if self.in_flight.contains(id) {
+            return "pending";
+        }
+        self.settled
+            .iter()
+            .rev()
+            .find(|(outcome_id, _)| outcome_id == id)
+            .map_or("unknown", |(_, outcome)| outcome.as_str())
+    }
+}
+
+struct Confirming<'a> {
+    capture: &'a CaptureService,
+    id: &'a str,
+    queued: bool,
+    accepted: bool,
+}
+
+impl Drop for Confirming<'_> {
+    fn drop(&mut self) {
+        let outcome = if self.accepted {
+            CaptureOutcome::Accepted
+        } else if self.queued {
+            CaptureOutcome::Uncertain
+        } else {
+            CaptureOutcome::Failed
+        };
+        self.capture.record_outcome(self.id, Some(outcome));
     }
 }
 
@@ -187,8 +234,8 @@ pub struct CaptureService {
     /// 静默建成单个任务且没有就绪 UI 时按需拉起官方 UI 承载进度 / 完成提示（待确认捕获的
     /// 拉起由外壳控制循环按快照电平触发，见 `shell::prompt_launch`）。
     shell: Arc<ShellState>,
-    /// 最近的事务结局（最新在队尾）；std 锁只在内存操作期间短持有，不跨 await。
-    outcomes: std::sync::Mutex<VecDeque<(String, CaptureOutcome)>>,
+    /// 处理中与最近的已结束事务分别保留，避免处理中占用最终结局的容量。
+    outcomes: std::sync::Mutex<CaptureOutcomes>,
 }
 
 impl CaptureService {
@@ -199,19 +246,15 @@ impl CaptureService {
             events,
             pending: Mutex::new(VecDeque::new()),
             shell,
-            outcomes: std::sync::Mutex::new(VecDeque::new()),
+            outcomes: std::sync::Mutex::default(),
         }
     }
 
-    fn record_outcome(&self, id: &str, outcome: CaptureOutcome) {
-        let mut outcomes = self
-            .outcomes
+    fn record_outcome(&self, id: &str, outcome: Option<CaptureOutcome>) {
+        self.outcomes
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if outcomes.len() >= CAPTURE_OUTCOME_CAPACITY {
-            outcomes.pop_front();
-        }
-        outcomes.push_back((id.to_owned(), outcome));
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(id, outcome);
     }
 
     /// 按事务 ID 查询状态：待确认为 `pending`，已结束取最新结局，查不到为 `unknown`。
@@ -229,11 +272,7 @@ impl CaptureService {
                 {
                     "pending"
                 } else {
-                    outcomes
-                        .iter()
-                        .rev()
-                        .find(|(outcome_id, _)| outcome_id == id)
-                        .map_or("unknown", |(_, outcome)| outcome.as_str())
+                    outcomes.status(id)
                 };
                 (id.clone(), Value::from(status))
             })
@@ -318,7 +357,7 @@ impl CaptureService {
                     }
                 }
             }
-            let created = match self.create(create, None, unattended).await {
+            let created = match self.create(create, None, unattended, None).await {
                 Ok(created) => created,
                 Err(error) => {
                     outcome = Err(error);
@@ -424,7 +463,8 @@ impl CaptureService {
                 let policy = ExternalPolicy::from_preferences(&snapshot.preferences.values);
                 policy.silent && policy.skip_selection
             });
-        self.create(spec, Some(torrent_blob_id), unattended).await
+        self.create(spec, Some(torrent_blob_id), unattended, None)
+            .await
     }
 
     pub async fn list(&self) -> Vec<PendingCaptureDto> {
@@ -541,7 +581,7 @@ impl CaptureService {
                     .position(|transaction| transaction.public.transaction_id == transaction_id)
                     .ok_or(CaptureError::NotFound)?;
                 pending.remove(index).ok_or(CaptureError::NotFound)?;
-                service.record_outcome(&transaction_id, CaptureOutcome::Accepted);
+                service.record_outcome(&transaction_id, Some(CaptureOutcome::Accepted));
             }
             service.publish().await;
             if let Some(save_auth) = save_auth
@@ -577,11 +617,11 @@ impl CaptureService {
         confirmed: Option<CreateTaskRequest>,
     ) -> Result<Value, CaptureError> {
         let outcome = if accepted {
-            CaptureOutcome::InFlight
+            None
         } else if failed {
-            CaptureOutcome::Failed
+            Some(CaptureOutcome::Failed)
         } else {
-            CaptureOutcome::Rejected
+            Some(CaptureOutcome::Rejected)
         };
         let CaptureTransaction {
             request, category, ..
@@ -605,16 +645,17 @@ impl CaptureService {
                 plan.apply(&mut spec, remembered.as_deref());
             }
         }
-        match self.create(spec, None, false).await {
-            Ok(created) => {
-                self.record_outcome(transaction_id, CaptureOutcome::Accepted);
-                Ok(created)
-            }
-            Err(error) => {
-                self.record_outcome(transaction_id, CaptureOutcome::Uncertain);
-                Err(error)
-            }
-        }
+        let mut confirming = Confirming {
+            capture: self,
+            id: transaction_id,
+            queued: false,
+            accepted: false,
+        };
+        let created = self
+            .create(spec, None, false, Some(&mut confirming.queued))
+            .await?;
+        confirming.accepted = true;
+        Ok(created)
     }
 
     async fn create(
@@ -622,9 +663,10 @@ impl CaptureService {
         spec: CaptureCreate,
         torrent_blob_id: Option<String>,
         unattended: bool,
+        queued: Option<&mut bool>,
     ) -> Result<Value, CaptureError> {
         self.daemon
-            .call(
+            .call_with_delivery(
                 fluxdown_protocol::method::DAEMON_TASK_CREATE,
                 Some(DaemonCreateTaskParams {
                     request: spec.request,
@@ -634,6 +676,7 @@ impl CaptureService {
                     name_hint: spec.name_hint,
                     category_route: spec.category_route,
                 }),
+                queued,
             )
             .await
             .map_err(CaptureError::Daemon)
@@ -650,7 +693,7 @@ impl CaptureService {
     async fn take_pending(
         &self,
         transaction_id: &str,
-        outcome: CaptureOutcome,
+        outcome: Option<CaptureOutcome>,
     ) -> Result<CaptureTransaction, CaptureError> {
         let transaction = {
             let mut pending = self.pending.lock().await;
@@ -667,9 +710,11 @@ impl CaptureService {
             }
             let transaction = pending.remove(index).ok_or(CaptureError::NotFound)?;
             self.record_outcome(transaction_id, outcome);
+            self.events.publish(AgentEvent::PendingCapturesChanged(
+                pending.iter().map(|entry| entry.public.clone()).collect(),
+            ));
             transaction
         };
-        self.publish().await;
         Ok(transaction)
     }
 
@@ -679,19 +724,13 @@ impl CaptureService {
         &self,
         transaction_id: &str,
     ) -> Result<DownloadRequest, CaptureError> {
-        self.take_pending(transaction_id, CaptureOutcome::InFlight)
+        self.take_pending(transaction_id, None)
             .await
             .map(|transaction| transaction.request)
     }
 
-    /// 离线任务建成记 `accepted`，否则记 `failed`（浏览器扩展据此回退到浏览器下载）。
-    pub(crate) fn settle_offline(&self, transaction_id: &str, created: bool) {
-        let outcome = if created {
-            CaptureOutcome::Accepted
-        } else {
-            CaptureOutcome::Failed
-        };
-        self.record_outcome(transaction_id, outcome);
+    pub(crate) fn settle_offline(&self, transaction_id: &str, outcome: CaptureOutcome) {
+        self.record_outcome(transaction_id, Some(outcome));
     }
 }
 
@@ -1173,6 +1212,13 @@ mod tests {
     /// 断开的 daemon：静默路径的建任务调用必然失败，从而可观察「没有入确认队列」。
     fn service(prefs: serde_json::Value) -> CaptureService {
         let daemon = std::sync::Arc::new(crate::daemon_client::DaemonClient::disconnected());
+        service_with_daemon(prefs, daemon)
+    }
+
+    fn service_with_daemon(
+        prefs: Value,
+        daemon: Arc<crate::daemon_client::DaemonClient>,
+    ) -> CaptureService {
         let mut snapshot = AgentSnapshot::default();
         snapshot.preferences.values = preferences(prefs);
         let events = crate::event_hub::AgentEventHub::new(snapshot);
@@ -1248,15 +1294,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn confirmed_capture_without_a_daemon_receipt_is_not_replayable() {
-        let capture = service(json!({}));
-        let id = queued_capture(&capture, captured()).await;
+    async fn confirmed_capture_distinguishes_daemon_failure_before_and_after_queueing() {
+        let disconnected = service(json!({}));
+        let unavailable = crate::daemon_client::DaemonClient::answering(|_| {
+            Err(RpcErrorObject::application(
+                "daemon unavailable",
+                RpcErrorData::new(ApplicationErrorCode::Unavailable, true),
+            ))
+        });
+        let after_queue = service_with_daemon(json!({}), Arc::new(unavailable));
+        for (capture, expected) in [(&disconnected, "failed"), (&after_queue, "uncertain")] {
+            let id = queued_capture(capture, captured()).await;
+            assert!(matches!(
+                capture.resolve(&id, true, false, false, None).await,
+                Err(CaptureError::Daemon(error))
+                    if error.code == ApplicationErrorCode::Unavailable
+            ));
+            assert_eq!(
+                capture.statuses(std::slice::from_ref(&id)).await[&id],
+                expected
+            );
+        }
+    }
 
-        assert!(matches!(
-            capture.resolve(&id, true, false, false, None).await,
-            Err(super::CaptureError::Daemon(_))
-        ));
-        assert_eq!(capture.statuses(std::slice::from_ref(&id)).await[&id], "uncertain");
+    #[tokio::test]
+    async fn confirmation_retains_the_latest_terminal_statuses_by_transaction() {
+        let daemon = crate::daemon_client::DaemonClient::answering(|_| {
+            Ok(json!({ "taskId": "local-task" }))
+        });
+        let capture = service_with_daemon(json!({}), Arc::new(daemon));
+        let mut oldest = Vec::new();
+        for index in 0..=super::CAPTURE_OUTCOME_CAPACITY {
+            let id = queued_capture(&capture, captured()).await;
+            capture
+                .resolve(&id, true, false, false, None)
+                .await
+                .expect("daemon received the capture");
+            if index < 2 {
+                oldest.push(id);
+            }
+            if index + 1 == super::CAPTURE_OUTCOME_CAPACITY {
+                assert_eq!(capture.statuses(&oldest).await[&oldest[0]], "accepted");
+            }
+        }
+        let statuses = capture.statuses(&oldest).await;
+        assert_eq!(statuses[&oldest[0]], "unknown");
+        assert_eq!(statuses[&oldest[1]], "accepted");
     }
 
     #[tokio::test]
@@ -1677,7 +1760,7 @@ mod tests {
         assert!(capture.list().await.is_empty());
         // 出队后、云端往返结束前：扩展仍看到 pending，不会把它当作结束。
         assert_eq!(status(capture.clone(), id.clone()).await, "pending");
-        capture.settle_offline(&id, false);
+        capture.settle_offline(&id, super::CaptureOutcome::Failed);
         assert_eq!(status(capture.clone(), id.clone()).await, "failed");
 
         let id = queued_capture(&capture, get_capture()).await;

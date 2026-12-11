@@ -9,7 +9,7 @@ import type { DispatchTarget } from "@/utils/download-dispatch";
 import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
 import { extractCleanFilename } from "@/utils/filename";
 import { t } from "@/utils/i18n";
-import { allowBypass, claimAppDownNotice, markAppDown, markAppUp, probeAppReachable } from "./breaker";
+import { allowBypass, claimAppDownNotice, isAppKnownDown, markAppDown, markAppUp, probeAppReachable } from "./breaker";
 import { notify } from "./notify";
 import type { SendResult } from "./protocol";
 import { extractAuthFromCache, extractCapturedAuth, requestHeaderCache, SKIP_HEADERS, withBrowserUserAgent } from "./request-cache";
@@ -131,25 +131,61 @@ const browserMetadataHeaders = new Set([
   "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
 ]);
 
-function isCapturedBrowserDefault(name: string, value: string, capturedHeaders?: Record<string, string>): boolean {
+const firefoxDocumentAccept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+
+function isFirefoxDefaultAcceptLanguage(value: string): boolean {
+  const { languages, userAgent } = navigator;
+  const version = Number(/\bFirefox\/(\d+)/.exec(userAgent)?.[1]);
+  if (!languages.length || !version) return false;
+  const captured = value.toLowerCase().split(",");
+  if (captured.length !== languages.length) return false;
+  return languages.every((language, index) => {
+    const tag = language.toLowerCase();
+    if (index === 0) return captured[index] === tag;
+    // Gecko 147 switched from evenly distributing weights to 0.1 steps.
+    const percent = version >= 147
+      ? Math.max(10, 100 - index * 10)
+      : Math.round(100 * (1 - index / languages.length));
+    const weight = languages.length < 10 ? Math.round(percent / 10) / 10 : percent / 100;
+    return captured[index] === (percent >= 100 ? tag : `${tag};q=${weight}`);
+  });
+}
+
+function isCapturedBrowserDefault(
+  name: string,
+  value: string,
+  capturedHeaders: Record<string, string> | undefined,
+  tabNavigation: boolean,
+): boolean {
+  if (capturedHeaders?.[name] !== value) return false;
   const lower = name.toLowerCase();
-  return capturedHeaders?.[name] === value &&
-    (browserMetadataHeaders.has(lower) ||
-      (lower === "sec-fetch-dest" && value === "empty") ||
-      (lower === "sec-fetch-mode" && value === "navigate") ||
-      // A download started by the extension cannot inherit the original page's site relation.
-      (lower === "sec-fetch-site" && value === "none") ||
-      (lower === "user-agent" && value === navigator.userAgent));
+  if (tabNavigation) {
+    // Firefox Android restores a top-level navigation. Gecko's extension
+    // principal is same-origin for hosts the extension can access; the
+    // blocking listener can only capture a response on such a host.
+    if (lower === "accept") return value === firefoxDocumentAccept;
+    if (lower === "accept-language") return isFirefoxDefaultAcceptLanguage(value);
+    if (lower === "sec-fetch-dest") return value === "document";
+    if (lower === "sec-fetch-site") return value === "same-origin";
+    if (lower === "upgrade-insecure-requests") return value === "1";
+    // tabs.create does not carry the original click's Sec-Fetch-User gesture.
+  }
+  return (!tabNavigation && browserMetadataHeaders.has(lower)) ||
+    (lower === "sec-fetch-dest" && value === "empty") ||
+    (lower === "sec-fetch-mode" && value === "navigate") ||
+    (lower === "sec-fetch-site" && value === "none") ||
+    (lower === "user-agent" && value === navigator.userAgent);
 }
 
 function browserReplayHeaders(
   extraHeaders: Record<string, string>,
   captured: ReturnType<typeof extractAuthFromCache>,
+  tabNavigation = false,
 ): BrowserDownloadHeaders | null {
   const headers = captured.rangeHeaders ?? [];
   for (const [name, value] of Object.entries(extraHeaders)) {
     const lower = name.toLowerCase();
-    if (isCapturedBrowserDefault(name, value, captured.headers)) continue;
+    if (isCapturedBrowserDefault(name, value, captured.headers, tabNavigation)) continue;
     if (isForbiddenDownloadHeader(name, value)) return null;
     if ((lower === "range" || lower === "if-range") &&
       headers.some((header) => header.name.toLowerCase() === lower)) continue;
@@ -168,12 +204,16 @@ function canUseProtocol(capturedRequest: CapturedGetRequest | undefined): boolea
 export function canTakeOverDownload(request: RequestRecord | null | undefined): request is CapturedGetRequest {
   if (!isBodylessGet(request)) return false;
   const sent = request.sentHeaders;
-  // downloads.download cannot restore the original Cookie context.
+  // An open-tab recovery can only start a URL-only GET. With downloads.download
+  // we can also replay settable headers, including Range and If-Range.
   if (!sent || sent.navigationPreload || sent.cookiesHidden || sent.cookies) return false;
-  return !Object.entries(sent.headers).some(([name, value]) =>
-    !SKIP_HEADERS.has(name.toLowerCase()) &&
-    !isCapturedBrowserDefault(name, value, sent.headers) && isForbiddenDownloadHeader(name, value),
-  );
+  const canDownload = hasDownloadsApi();
+  return !Object.entries(sent.headers).some(([name, value]) => {
+    const lower = name.toLowerCase();
+    if (SKIP_HEADERS.has(lower)) return !canDownload && (lower === "range" || lower === "if-range");
+    return !isCapturedBrowserDefault(name, value, sent.headers, !canDownload) &&
+      (!canDownload || isForbiddenDownloadHeader(name, value));
+  });
 }
 
 interface FailedSend {
@@ -238,6 +278,10 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
       }
       // The browser declined navigation; nothing was submitted to the app.
       protocolLaunchFailed = true;
+    } else if (input.origin === "magnet" && isAppKnownDown()) {
+      // Only NMH/HTTP routing is covered by the breaker. A refused magnet
+      // handoff lets the content script delegate to the system handler.
+      return { success: false };
     }
   }
 
@@ -306,7 +350,8 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   };
   // The source page URL is useful to FluxDown/rules, but is not a captured
   // Referer header. Only use headers actually captured or explicitly supplied.
-  const headers = browserReplayHeaders(extraHeaders, authFromCache);
+  const tabNavigation = browserCapture && capturedRequest !== undefined && !hasDownloadsApi();
+  const headers = browserReplayHeaders(extraHeaders, authFromCache, tabNavigation);
   if (response.data !== undefined) {
     const requiresReplay = Boolean(
       request.cookies || request.audioUrl || headers === null || headers.length,

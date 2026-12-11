@@ -3426,10 +3426,10 @@ mod tests {
         use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, RpcErrorObject};
 
         let mut snapshot = fluxdown_protocol::AgentSnapshot::default();
-        snapshot.preferences.values.insert(
-            crate::capture::SILENT_DOWNLOAD_PREF.into(),
-            json!(true),
-        );
+        snapshot
+            .preferences
+            .values
+            .insert(crate::capture::SILENT_DOWNLOAD_PREF.into(), json!(true));
         let daemon = DaemonClient::answering(|_| {
             Err(RpcErrorObject::application(
                 "daemon cannot confirm creation",

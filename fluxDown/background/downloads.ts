@@ -10,7 +10,6 @@ import { t } from "@/utils/i18n";
 import { candidateFilename, defaultCandidateVariant } from "@/utils/media-candidates";
 import type { BatchDownloadItem } from "@/utils/native-messaging";
 import { isAndroidPlatform } from "@/utils/platform";
-import { isAppKnownDown } from "./breaker";
 import { trackCaptureResponse } from "./capture-tracker";
 import { getCachedSettings } from "./settings-cache";
 import { notify, sleep } from "./notify";
@@ -351,9 +350,6 @@ export function downloadInterceptedMagnet(
   referrer: string,
   tabId: number | undefined,
 ): Promise<SendResult> {
-  // The content script delegates a definitive refusal to the system handler.
-  // Do not contact a route already known unavailable on behalf of this click.
-  if (isAppKnownDown()) return Promise.resolve({ success: false });
   return sendUrlChunk([url.trim()], referrer, tabId, undefined, "magnet");
 }
 

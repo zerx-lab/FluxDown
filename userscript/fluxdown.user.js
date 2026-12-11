@@ -421,24 +421,53 @@
   }
 
   // A recent failed ping can bypass a future click, not prove an earlier POST was refused.
-  let lastPing = { alive: null, ts: 0 };
-  async function ping() {
+  let lastPing = { origin: '', alive: null, ts: 0 };
+  let pingInFlight;
+  function ping() {
+    const origin = base();
+    if (pingInFlight?.origin === origin) return pingInFlight.result;
+    const previous = lastPing;
+    const probe = { origin, result: probeConnection(origin, previous) };
+    pingInFlight = probe;
+    void probe.result.then(() => {
+      if (pingInFlight === probe) pingInFlight = undefined;
+    });
+    return probe.result;
+  }
+  async function probeConnection(origin, previous) {
     let alive = false;
+    let timer;
     try {
-      const r = await gmRequest({ method: 'GET', url: `${base()}/ping`, timeout: 1500 });
-      alive = r.status >= 200 && r.status < 300;
+      // Tampermonkey can ignore its own timeout in fetch mode.
+      const timeout = 1500;
+      const r = await Promise.race([
+        gmRequest({ method: 'GET', url: `${origin}/ping`, timeout, redirect: 'error' }),
+        new Promise((resolve) => { timer = setTimeout(() => resolve(null), timeout); }),
+      ]);
+      alive = r !== null && r.status >= 200 && r.status < 300;
     } catch (_) {
       alive = false;
+    } finally {
+      clearTimeout(timer);
     }
-    lastPing = { alive, ts: Date.now() };
+    if (origin === base() && lastPing === previous) {
+      lastPing = { origin, alive, ts: Date.now() };
+    }
     return alive;
   }
   function knownOffline() {
-    return lastPing.alive === false && Date.now() - lastPing.ts < 30000;
+    return lastPing.origin === base() && lastPing.alive === false && Date.now() - lastPing.ts < 30000;
+  }
+
+  function unconfirmedAdmission(origin) {
+    // Probe only for future clicks. A failed ping says nothing about this POST.
+    if (origin === base()) void ping();
+    return { outcome: 'uncertain' };
   }
 
   async function sendAdmission(path, payload) {
-    const endpoint = `${base()}${path}`;
+    const origin = base();
+    const endpoint = `${origin}${path}`;
     try {
       const r = await gmRequest({
         method: 'POST',
@@ -447,12 +476,12 @@
         data: JSON.stringify(payload),
         redirect: 'error',
       });
-      if (r.finalUrl && r.finalUrl !== endpoint) return { outcome: 'uncertain' };
+      if (r.finalUrl && r.finalUrl !== endpoint) return unconfirmedAdmission(origin);
       let reply;
       try { reply = JSON.parse(r.responseText); } catch (_) { /* Not an admission receipt. */ }
       const { status } = r;
       if (status >= 200 && status < 300 && reply?.success === true) {
-        lastPing = { alive: true, ts: Date.now() };
+        if (origin === base()) lastPing = { origin, alive: true, ts: Date.now() };
         return { outcome: 'accepted' };
       }
       // Only known pre-admission failures prove browser fallback is safe.
@@ -461,10 +490,10 @@
           (reply?.success === false && reply.code == null && [400, 401, 403, 404].includes(status))) {
         return { outcome: 'refused', status, code: reply.code };
       }
-      return { outcome: 'uncertain' };
+      return unconfirmedAdmission(origin);
     } catch (e) {
       console.warn('[FluxDown] no admission receipt:', e);
-      return { outcome: 'uncertain' };
+      return unconfirmedAdmission(origin);
     }
   }
 

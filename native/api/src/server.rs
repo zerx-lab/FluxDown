@@ -757,9 +757,7 @@ impl IntoResponse for ApiError {
             ApiError::NotFound => StatusCode::NOT_FOUND,
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
-            ApiError::Unavailable | ApiError::CaptureQueueFull => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            ApiError::Unavailable | ApiError::CaptureQueueFull => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Unauthorized | ApiError::LinkAuth(_) => StatusCode::UNAUTHORIZED,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -774,7 +772,6 @@ impl IntoResponse for ApiError {
             | ApiError::BadRequest(_)
             | ApiError::Conflict(_)
             | ApiError::CaptureQueueFull
-           
             | ApiError::Unauthorized
             | ApiError::LinkAuth(_) => {}
         }

@@ -106,11 +106,11 @@ let checkFluxDownAvailableWithRetry: Mock<typeof probeLiveRoutes>;
 let restoreWarmup: () => void;
 
 // Load after installing the browser fixture; dispatch spies are scoped to each test.
-const { fallbackAfterSendFailure, sendToFluxDown } = await import("./sender");
+const { canTakeOverDownload, fallbackAfterSendFailure, sendToFluxDown } = await import("./sender");
 const nativeMessaging = await import("@/utils/native-messaging");
 const { extractAuthFromCache, installRequestCache, requestHeaderCache, requestRecordCache, sawNetworkRequest } = await import("./request-cache");
 const { isBodylessGet } = await import("./request-record");
-const { isAppKnownDown, markAppUp } = await import("./breaker");
+const { isAppKnownDown, markAppDown, markAppUp } = await import("./breaker");
 const { getCachedSettings } = await import("./settings-cache");
 let restoreSettings: () => void;
 
@@ -350,6 +350,59 @@ test("a source page and captured browser defaults do not block public GET recove
   expect(browserDownload.mock.calls).toEqual([[{ url }]]);
 });
 
+test.each([[140, "en-US,en;q=0.5"], [147, "en-US,en;q=0.9"]] as const)(
+  "Firefox %i can reopen a normal tab navigation but not one requiring unreplayable context",
+  async (version, languageHeader) => {
+    const { browser } = await import("wxt/browser");
+    const platform = await import("@/utils/platform");
+    const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator")!;
+    const userAgent = `Mozilla/5.0 (Android 14; Mobile; rv:${version}.0) Gecko/${version}.0 Firefox/${version}.0`;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { userAgent, language: "en-US", languages: ["en-US", "en"] },
+    });
+    const downloadsApi = spyOn(platform, "hasDownloadsApi").mockReturnValue(false);
+    const navigate = spyOn(browser.tabs, "create").mockResolvedValue({} as Browser.tabs.Tab);
+    try {
+      const headers = {
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": languageHeader,
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "same-origin",
+        "Upgrade-Insecure-Requests": "1",
+        "User-Agent": userAgent,
+      };
+      const publicGet = capturedGet("public", headers);
+      expect(canTakeOverDownload(publicGet)).toBe(true);
+      const required: Record<string, string>[] = [
+        { Authorization: "Bearer session" },
+        { Range: "bytes=0-2047", "If-Range": '"version-1"' },
+        { Accept: "application/zip" },
+        { "Accept-Language": "en-US,en;q=0.3" },
+        { "Sec-Fetch-Dest": "iframe" },
+        { "Sec-Fetch-Site": "cross-site" },
+        { "Sec-Fetch-User": "?1" },
+        { "Upgrade-Insecure-Requests": "0" },
+      ];
+      for (const [index, override] of required.entries()) {
+        expect(canTakeOverDownload(capturedGet(`required-${index}`, { ...headers, ...override }))).toBe(false);
+      }
+
+      response = { success: false, channel: "local", deliveryNotSent: true };
+      await sendToFluxDown({ url, origin: "intercept", capturedRequest: publicGet });
+
+      expect(dispatched[0]?.headers).toEqual(headers);
+      expect(navigate.mock.calls).toEqual([[{ url, active: true }]]);
+      expect(browserDownload).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(globalThis, "navigator", navigatorDescriptor);
+      downloadsApi.mockRestore();
+      navigate.mockRestore();
+    }
+  },
+);
+
 test.each([
   ["Referer", "https://oa.example.com/auth"],
   ["Sec-Fetch-Site", "same-origin"],
@@ -491,6 +544,55 @@ test.each(["filename", "created"] as const)(
     expect(dispatched.map((request) => request.headers?.Authorization)).toEqual(["Bearer first", "Bearer second"]);
   },
 );
+
+test("cold filename decisions cancel sibling copies without blocking an independent same-URL GET", async () => {
+  const { onFilename, onCreated } = await listenForDownloadEvents();
+  const settingsCache = await import("./settings-cache");
+  const settings = await settingsCache.getCachedSettings();
+  const loaded = Promise.withResolvers<typeof settings>();
+  const peek = spyOn(settingsCache, "peekCachedSettings").mockReturnValue(null);
+  const load = spyOn(settingsCache, "getCachedSettings").mockReturnValue(loaded.promise);
+  observeGet("shared-response", { Authorization: "Bearer shared" });
+  observeGet("independent-response", { Authorization: "Bearer independent" }, "", responseTime + 500);
+  const first = downloadItem(147000 + seq);
+  const sibling = downloadItem(148000 + seq);
+  const independent = downloadItem(149000 + seq, url, undefined, responseTime + 501);
+  const filenamesResolved = Promise.withResolvers<void>();
+  const finishSiblingCancel = Promise.withResolvers<void>();
+  let resolved = 0;
+  const resolveFilename = () => { if (++resolved === 2) filenamesResolved.resolve(); };
+  const suggestFirst = mock(resolveFilename);
+  const suggestSibling = mock(resolveFilename);
+  cancel.mockImplementation(async (id) => {
+    if (id !== independent.id) await filenamesResolved.promise;
+    if (id === sibling.id) await finishSiblingCancel.promise;
+  });
+
+  try {
+    for (const item of [first, sibling, independent]) onCreated(item);
+    onFilename(first, suggestFirst);
+    onFilename(sibling, suggestSibling);
+    onFilename(independent, () => {});
+    loaded.resolve(settings);
+    await Bun.sleep(0);
+
+    expect(suggestFirst).toHaveBeenCalledTimes(1);
+    expect(suggestSibling).toHaveBeenCalledTimes(1);
+    expect(cancel.mock.calls.map(([id]) => id).sort()).toEqual([first.id, sibling.id, independent.id]);
+    expect(dispatched.map((request) => request.headers?.Authorization)).toEqual(["Bearer independent"]);
+
+    finishSiblingCancel.resolve();
+    await Bun.sleep(0);
+    expect(dispatched.map((request) => request.headers?.Authorization)).toEqual(["Bearer independent", "Bearer shared"]);
+  } finally {
+    loaded.resolve(settings);
+    filenamesResolved.resolve();
+    finishSiblingCancel.resolve();
+    cancel.mockImplementation(async () => {});
+    load.mockRestore();
+    peek.mockRestore();
+  }
+});
 
 test("a duplicate that finishes before cancellation prevents automatic admission", async () => {
   const { onFilename, onCreated } = await listenForDownloadEvents();
@@ -1125,6 +1227,27 @@ test("an uncertain magnet opens the breaker and only future clicks delegate to t
   expect(bypassed).toEqual({ success: false });
   expect(dispatched.map((request) => request.url)).toEqual([first]);
   expect(browserDownload).not.toHaveBeenCalled();
+});
+
+test("a magnet still opens the configured FluxDown protocol during NMH cooldown", async () => {
+  const { downloadInterceptedMagnet } = await import("./downloads");
+  const { browser } = await import("wxt/browser");
+  const magnet = "magnet:?xt=urn:btih:0000000000000000000000000000000000000003&dn=archive";
+  const settings = await getCachedSettings();
+  settings.enableFluxdownProtocol = true;
+  const navigate = spyOn(browser.tabs, "create").mockResolvedValue({} as Browser.tabs.Tab);
+  markAppDown();
+  try {
+    expect(await downloadInterceptedMagnet(magnet, url, undefined)).toMatchObject({ success: true, channel: "local" });
+    expect(navigate.mock.calls).toEqual([[
+      { url: `fluxdown://download?${new URLSearchParams({ url: magnet, filename: "archive" })}`, active: true },
+    ]]);
+    expect(dispatched).toEqual([]);
+    expect(isAppKnownDown()).toBe(true);
+  } finally {
+    markAppUp();
+    navigate.mockRestore();
+  }
 });
 
 test("candidate, single resource, and page handoff preserve uncertain delivery", async () => {

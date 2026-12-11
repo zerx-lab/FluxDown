@@ -44,16 +44,16 @@ export function createManualBatches({ chooseTarget, sendCandidate, sendResources
       tabId: number | undefined,
       channel?: SendChannel,
     ): Promise<SendResult> {
-      const unique = [...new Set(urls.map((url) => url.trim()).filter(Boolean))];
-      if (unique.length === 0) return { success: false, message: "No items" };
+      const uniqueUrls = [...new Set(urls.map((url) => url.trim()).filter(Boolean))];
+      if (uniqueUrls.length === 0) return { success: false, message: "No items" };
       const target = await chooseTarget(channel);
       if (target === null) return CANCELLED_SELECTION;
 
-      if (unique.length <= BATCH_LIMIT) return sendUrlChunk(unique, referrer, tabId, target);
+      if (uniqueUrls.length <= BATCH_LIMIT) return sendUrlChunk(uniqueUrls, referrer, tabId, target);
       let result: SendResult = { success: true };
       let deliveryUncertain: true | undefined;
-      for (let i = 0; i < unique.length; i += BATCH_LIMIT) {
-        result = await sendUrlChunk(unique.slice(i, i + BATCH_LIMIT), referrer, tabId, target);
+      for (let i = 0; i < uniqueUrls.length; i += BATCH_LIMIT) {
+        result = await sendUrlChunk(uniqueUrls.slice(i, i + BATCH_LIMIT), referrer, tabId, target);
         deliveryUncertain ||= result.deliveryUncertain;
         if (!result.success) break;
       }
