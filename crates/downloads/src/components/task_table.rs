@@ -2640,7 +2640,7 @@ impl DownloadTableDelegate {
             FileKind::Image => &strings.category_image,
             FileKind::Archive | FileKind::DiskImage => &strings.category_archive,
             FileKind::Application | FileKind::Mobile => &strings.category_program,
-            FileKind::Other => &strings.category_other,
+            FileKind::Other | FileKind::Directory => &strings.category_other,
         }
         .clone()
     }

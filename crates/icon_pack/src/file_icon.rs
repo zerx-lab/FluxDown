@@ -143,6 +143,7 @@ pub fn file_icon(
     };
     let fallback = match choice {
         FileIconChoice::Pack(icon) => icon,
+        FileIconChoice::System { fallback } if kind == FileKind::Directory => fallback,
         FileIconChoice::System { fallback } => {
             let physical = (f32::from(size) * window.scale_factor()).ceil() as u32;
             let key = system_key(physical);

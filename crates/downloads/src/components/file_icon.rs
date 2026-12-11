@@ -110,3 +110,41 @@ pub(crate) fn named_file_icon(
 ) -> AnyElement {
     pack_file_icon(lower_name, kind, size, window, cx)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{FileKind, Window, file_icon};
+
+    struct IconTest;
+
+    impl gpui::Render for IconTest {
+        fn render(
+            &mut self,
+            _: &mut Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::div()
+        }
+    }
+
+    #[test]
+    fn directory_skips_default_system_file_icon_lookup() {
+        let mut app = gpui::TestApp::new();
+        app.update(|cx| {
+            gpui_component::init(cx);
+            fluxdown_ui_theme::init(cx);
+        });
+        let mut win = app.open_window(|_, _| IconTest);
+        win.update(|_, window, cx| {
+            drop(file_icon(
+                "shows.mkv",
+                FileKind::Directory,
+                |_| panic!("directory must not request an extension-based icon"),
+                false,
+                gpui::px(16.0),
+                window,
+                cx,
+            ));
+        });
+    }
+}
