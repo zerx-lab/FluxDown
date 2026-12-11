@@ -83,7 +83,7 @@ export function ChromeZoneView({ zone, className, keepEmpty = false }: { zone: C
       {items.map((id) => {
         const entry = ACTIVITY_ENTRIES.find((item) => item.id === id)
         const prefKey = entry?.prefKey
-        const hidden = prefKey !== undefined ? !entryVisible(entry) : isHidden(layout, id)
+        const hidden = entry !== undefined && prefKey !== undefined ? !entryVisible(entry) : isHidden(layout, id)
         const hideable = catalog.some((spec) => spec.id === id && !spec.fixed)
         const toggleLabel = t(hidden ? 'chromeLayoutShowItem' : 'chromeLayoutHideItem')
         const toggleHidden = () => {
