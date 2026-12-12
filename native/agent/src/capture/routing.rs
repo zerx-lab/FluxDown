@@ -110,6 +110,7 @@ impl CaptureService {
         request: &DownloadRequest,
         file_name: &str,
         save_dir: Option<&str>,
+        may_have_sent: &mut bool,
     ) -> Result<bool, CaptureError> {
         let unavailable = || {
             CaptureError::Daemon(
@@ -129,19 +130,18 @@ impl CaptureService {
         let name = (!name.is_empty()).then_some(name);
         let delivered = if let Some(id) = target.strip_prefix("link:") {
             let link = dispatch.link.as_ref().ok_or_else(unavailable)?;
-            match link.dispatch(id, request.url.trim(), name, save_dir).await {
+            match link
+                .dispatch_with_delivery(
+                    id,
+                    request.url.trim(),
+                    name,
+                    save_dir,
+                    Some(&mut *may_have_sent),
+                )
+                .await
+            {
                 Ok(_) => true,
-                Err(
-                    error @ (crate::link::LinkOpError::Invalid(_)
-                    | crate::link::LinkOpError::SaveDirUnavailable
-                    | crate::link::LinkOpError::Link(
-                        fluxdown_link::LinkError::NotPaired
-                        | fluxdown_link::LinkError::PeerOutdated
-                        | fluxdown_link::LinkError::IdentityMismatch(_)
-                        | fluxdown_link::LinkError::Unreachable
-                        | fluxdown_link::LinkError::Unavailable,
-                    )),
-                ) => {
+                Err(error) if !*may_have_sent => {
                     return Err(CaptureError::Daemon(crate::link::rpc_error(
                         &error,
                         crate::link::ErrorContext::Dispatch,
@@ -150,7 +150,6 @@ impl CaptureService {
                 Err(_) => false,
             }
         } else if let Some(id) = target.strip_prefix("cloud:") {
-            let mut may_have_sent = false;
             match dispatch
                 .remote
                 .dispatch_with_delivery(
@@ -160,23 +159,13 @@ impl CaptureService {
                         file_name: name.map(str::to_owned),
                         save_dir: save_dir.map(str::to_owned),
                     },
-                    Some(&mut may_have_sent),
+                    Some(&mut *may_have_sent),
                 )
                 .await
             {
                 Ok(_) => true,
-                Err(error) if !may_have_sent => {
-                    let mut data = error.into_rpc_error();
-                    if !matches!(
-                        data.code,
-                        ApplicationErrorCode::InvalidArgument
-                            | ApplicationErrorCode::Unauthorized
-                            | ApplicationErrorCode::Conflict
-                    ) {
-                        data.code = ApplicationErrorCode::Conflict;
-                        data.retryable = false;
-                    }
-                    return Err(CaptureError::Daemon(data));
+                Err(error) if !*may_have_sent => {
+                    return Err(CaptureError::Daemon(error.into_dispatch_rpc_error(false)));
                 }
                 Err(_) => false,
             }
@@ -287,15 +276,20 @@ impl CaptureService {
                 .as_ref()
                 .map(|form| form.save_dir.trim())
                 .filter(|dir| !dir.is_empty());
+            let mut may_have_sent = false;
             let result = if tokio::time::Instant::now() >= deadline {
                 Err(CaptureError::NotDelivered)
             } else {
-                tokio::time::timeout_at(
+                match tokio::time::timeout_at(
                     deadline,
-                    service.dispatch_routed(&target, &request, name, dir),
+                    service.dispatch_routed(&target, &request, name, dir, &mut may_have_sent),
                 )
                 .await
-                .unwrap_or(Ok(false))
+                {
+                    Ok(result) => result,
+                    Err(_) if may_have_sent => Ok(false),
+                    Err(_) => Err(CaptureError::NotDelivered),
+                }
             };
             let mut pending = service.pending.lock().await;
             let delivered = match result {

@@ -211,13 +211,14 @@ struct NewDownloadCategoryMemoryTests {
         for mode: SaveDirCategoryMode in [.noCategory, .category(category.id)] {
             let form = NewDownloadForm(prefill: "https://example.com/movie.mp4", state: try state(mode: mode.preferenceValue))
             #expect(form.categoryState.mode == mode)
+            #expect(form.categoryModeToRemember == mode)
             #expect(form.saveDir == (mode == .noCategory ? "/default" : category.saveDir))
             let request = try #require(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first)
             #expect(request.offeredSaveDir == nil)
             #expect(request.saveDir == form.saveDir)
             #if FULL_FLAVOR
-            let base = try #require(ManifestBaseOptions(request: request, categoryMode: form.categoryState.mode))
-            #expect(base.categoryMode == mode)
+            let base = try #require(ManifestBaseOptions(request: request, categoryModeToRemember: form.categoryModeToRemember))
+            #expect(base.categoryModeToRemember == mode)
             #expect(base.offeredSaveDir == nil)
             #expect(base.saveDir == form.saveDir)
             #endif
@@ -236,7 +237,7 @@ struct NewDownloadCategoryMemoryTests {
         #expect(none.saveDir == "/default")
     }
 
-    @Test func capturedSaveDirectoryOverridesRememberedCategory() throws {
+    @Test func capturedSaveDirectoryDoesNotReplaceRememberedCategoryUnlessCategoryChanges() throws {
         let capture = ExternalCapture(try #require(URL(string:
             "fluxdown://download?url=https%3A%2F%2Fhost.test%2Fa.zip&saveDir=%2Fexplicit"
         )))
@@ -248,6 +249,19 @@ struct NewDownloadCategoryMemoryTests {
         #expect(form.categoryState.mode == .noCategory)
         #expect(request.saveDir == "/explicit")
         #expect(request.offeredSaveDir == nil)
+        #expect(form.categoryModeToRemember == nil)
+        #if FULL_FLAVOR
+        let base = try #require(ManifestBaseOptions(request: request, categoryModeToRemember: form.categoryModeToRemember))
+        #expect(base.categoryModeToRemember == nil)
+        #endif
+
+        let session = UnavailableSession(HostError(.unavailable))
+        form.selectCategory(.category("deleted"), options: [category], session: session)
+        #expect(form.categoryModeToRemember == nil)
+        form.selectCategory(.category(category.id), options: [category], session: session)
+        #expect(form.categoryModeToRemember == .category(category.id))
+        form.selectCategory(.noCategory, options: [category], session: session)
+        #expect(form.categoryModeToRemember == .noCategory)
     }
 
     @Test func separateHostSnapshotsRestoreTheirOwnModes() throws {

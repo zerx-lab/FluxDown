@@ -9,18 +9,18 @@ import SwiftUI
 nonisolated struct ManifestBaseOptions: Hashable {
     var saveDir: String
     let offeredSaveDir: String?
-    let categoryMode: SaveDirCategoryMode
+    let categoryModeToRemember: SaveDirCategoryMode?
     var queueId: String
     let segments: Int32
     let previewRequest: ResolvePreviewRequest
 
-    init?(request: CreateTaskRequest, categoryMode: SaveDirCategoryMode) {
+    init?(request: CreateTaskRequest, categoryModeToRemember: SaveDirCategoryMode?) {
         // Don't probe or create a group if those RPCs cannot preserve the effective task options.
         guard request.httpUser.isEmpty, request.httpPassword.isEmpty, !request.saveSiteAuth,
               request.checksum.isEmpty, request.proxyUrl.isEmpty, !request.ignoreTlsErrors else { return nil }
         saveDir = request.saveDir
         offeredSaveDir = request.offeredSaveDir
-        self.categoryMode = categoryMode
+        self.categoryModeToRemember = categoryModeToRemember
         queueId = request.queueId
         segments = request.segments
         previewRequest = ResolvePreviewRequest(
@@ -155,7 +155,7 @@ final class ManifestSelectModel {
         let created: CreateGroupResponse
         do throws(HostError) {
             created = try await session.createGroup(request, offeredSaveDir: base.offeredSaveDir)
-            await session.rememberCategoryMode(base.categoryMode)
+            await session.rememberCategoryMode(base.categoryModeToRemember)
         } catch {
             FluxHaptic.error.play()
             toasts.show(text: ErrorText.describe(error), tone: .error, systemImage: "exclamationmark.circle")

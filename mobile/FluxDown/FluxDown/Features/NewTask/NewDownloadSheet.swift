@@ -863,16 +863,17 @@ private struct NewDownloadContent: View {
         }
         let manualProxy = manualProxyUrl(state.config)
         let requests = form.buildRequests(startPaused: startPaused, queue: queueId, manualProxy: manualProxy)
+        let categoryModeToRemember = form.categoryModeToRemember
         #if FULL_FLAVOR
         // N5：单条 http(s) 链接先探测插件多文件清单；未命中 / 失败 / 超时都静默回退为普通建任务。
         // store 构建不含插件，不探测。
         if requests.count == 1, let request = requests.first, shouldProbeManifest(request.url),
-           let base = ManifestBaseOptions(request: request, categoryMode: form.categoryState.mode) {
+           let base = ManifestBaseOptions(request: request, categoryModeToRemember: categoryModeToRemember) {
             probeManifest(base, requests: requests, startPaused: startPaused)
             return
         }
         #endif
-        createTasks(requests, startPaused: startPaused, categoryMode: form.categoryState.mode)
+        createTasks(requests, startPaused: startPaused, categoryModeToRemember: categoryModeToRemember)
     }
 
     #if FULL_FLAVOR
@@ -911,13 +912,15 @@ private struct NewDownloadContent: View {
                 FluxHaptic.soft.play()
                 path.append(.manifest(preview, base))
             } else {
-                createTasks(requests, startPaused: startPaused, categoryMode: base.categoryMode)
+                createTasks(requests, startPaused: startPaused, categoryModeToRemember: base.categoryModeToRemember)
             }
         }
     }
     #endif
 
-    private func createTasks(_ requests: [CreateTaskRequest], startPaused: Bool, categoryMode: SaveDirCategoryMode) {
+    private func createTasks(
+        _ requests: [CreateTaskRequest], startPaused: Bool, categoryModeToRemember: SaveDirCategoryMode?
+    ) {
         form.submitting = true
         let session = container.session
         let toasts = container.toasts
@@ -950,7 +953,7 @@ private struct NewDownloadContent: View {
                 }
             }
             if isCapture, !draftHost.matches(container) { return }
-            if successes > 0 { await session.rememberCategoryMode(categoryMode) }
+            if successes > 0 { await session.rememberCategoryMode(categoryModeToRemember) }
             if isCapture, !draftHost.matches(container) { return }
             if let failure {
                 reject()
@@ -1108,7 +1111,7 @@ private struct NewDownloadContent: View {
         }
         importingTorrent = true
         defer { importingTorrent = false }
-        let categoryMode = form.categoryState.mode
+        let categoryModeToRemember = form.categoryModeToRemember
         let session = container.session
         let outcome = await TorrentImport.submit(
             urls,
@@ -1117,7 +1120,7 @@ private struct NewDownloadContent: View {
             queueId: currentQueueId(state.queues),
             startPaused: false
         )
-        if outcome.created > 0 { await session.rememberCategoryMode(categoryMode) }
+        if outcome.created > 0 { await session.rememberCategoryMode(categoryModeToRemember) }
         if outcome.created > 0, form.urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             close()
         }

@@ -2573,6 +2573,23 @@ impl RemoteError {
         }
     }
 
+    /// The tracked dispatch contract exposes only explicit refusals as safe to retry.
+    pub(crate) fn into_dispatch_rpc_error(self, may_have_sent: bool) -> RpcErrorData {
+        use fluxdown_protocol::ApplicationErrorCode as Code;
+        let mut data = self.into_rpc_error();
+        if may_have_sent {
+            return RpcErrorData::new(Code::Unavailable, false);
+        }
+        if !matches!(
+            data.code,
+            Code::InvalidArgument | Code::Unauthorized | Code::Conflict
+        ) {
+            data.code = Code::Conflict;
+            data.retryable = false;
+        }
+        data
+    }
+
     /// 本机 RPC 错误详情（网关单指令与批量指令共用）；原始消息只进日志。
     pub(crate) fn into_rpc_error(self) -> RpcErrorData {
         use fluxdown_protocol::ApplicationErrorCode as Code;
@@ -3257,37 +3274,54 @@ mod tests {
         use crate::capture::{CaptureOrigin, CaptureService};
         use axum::http::StatusCode;
 
+        let refresh_started = Arc::new(tokio::sync::Notify::new());
+        let finish_refresh = Arc::new(tokio::sync::Notify::new());
+        let started = refresh_started.clone();
+        let finish = finish_refresh.clone();
         let harness = Harness::new("capture_suffix_route", |router| {
-            router.route(
-                "/api/v1/tasks/dispatch",
-                post(
-                    |State(state): State<Arc<RemoteMockState>>,
-                     axum::Json(request): axum::Json<Value>| async move {
-                        state.commands.lock().await.push(request.clone());
-                        let (status, body) = match request["url"].as_str() {
-                            Some("https://example.test/offline.zip") => (
-                                StatusCode::CONFLICT,
-                                json!({"code": "target_device_offline"}),
-                            ),
-                            Some("https://example.test/proxy.zip") => (
-                                StatusCode::NOT_FOUND,
-                                json!({"message": "proxy has no upstream route"}),
-                            ),
-                            _ => (
-                                StatusCode::OK,
-                                json!({
-                                    "id": "routed-task",
-                                    "url": request["url"],
-                                    "fromDevice": request["deviceId"],
-                                    "toDevice": request["toDevice"],
-                                    "status": "pending",
-                                }),
-                            ),
-                        };
-                        (status, axum::Json(body))
-                    },
-                ),
-            )
+            router
+                .route(
+                    "/api/v1/auth/refresh",
+                    post(move || {
+                        let started = started.clone();
+                        let finish = finish.clone();
+                        async move {
+                            started.notify_one();
+                            finish.notified().await;
+                            StatusCode::UNAUTHORIZED
+                        }
+                    }),
+                )
+                .route(
+                    "/api/v1/tasks/dispatch",
+                    post(
+                        |State(state): State<Arc<RemoteMockState>>,
+                         axum::Json(request): axum::Json<Value>| async move {
+                            state.commands.lock().await.push(request.clone());
+                            let (status, body) = match request["url"].as_str() {
+                                Some("https://example.test/offline.zip") => (
+                                    StatusCode::CONFLICT,
+                                    json!({"code": "target_device_offline"}),
+                                ),
+                                Some("https://example.test/proxy.zip") => (
+                                    StatusCode::NOT_FOUND,
+                                    json!({"message": "proxy has no upstream route"}),
+                                ),
+                                _ => (
+                                    StatusCode::OK,
+                                    json!({
+                                        "id": "routed-task",
+                                        "url": request["url"],
+                                        "fromDevice": request["deviceId"],
+                                        "toDevice": request["toDevice"],
+                                        "status": "pending",
+                                    }),
+                                ),
+                            };
+                            (status, axum::Json(body))
+                        },
+                    ),
+                )
         })
         .await;
         let events = harness.service.events.clone();
@@ -3385,6 +3419,52 @@ mod tests {
                 "saveDir": null,
             }))
         );
+        // Expire the next capture's budget while credential refresh is in flight,
+        // before any task POST can be constructed. Keep its confirmation available.
+        harness
+            .state
+            .lock()
+            .await
+            .credentials
+            .as_mut()
+            .unwrap()
+            .expires_at_unix = 1;
+        let refresh_url = "https://example.test/after-refresh.zip";
+        let capture_job = {
+            let capture = capture.clone();
+            tokio::spawn(async move {
+                let request = serde_json::from_value(json!({"url": refresh_url})).unwrap();
+                capture
+                    .submit(request, CaptureOrigin::External)
+                    .await
+                    .unwrap()
+            })
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            refresh_started.notified(),
+        )
+        .await
+        .expect("capture started credential refresh");
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(25)).await;
+        let receipt = capture_job.await.unwrap();
+        tokio::time::resume();
+        let pending = capture.list().await;
+        let row = pending.iter().find(|row| row.url == refresh_url).unwrap();
+        assert_eq!(receipt["transactionIds"], json!([row.transaction_id]));
+        assert_eq!(receipt["pendingCount"], 1);
+        assert_eq!(receipt["uncertainCount"], 0);
+        assert!(
+            harness
+                .mock
+                .commands
+                .lock()
+                .await
+                .iter()
+                .all(|request| request["url"] != refresh_url)
+        );
+        finish_refresh.notify_one();
         drop(capture);
         harness.finish().await;
     }

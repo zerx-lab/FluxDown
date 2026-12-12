@@ -32,6 +32,20 @@ test("a lost later NMH reply retains earlier receipts and their original URL pos
   ]);
 });
 
+test("settled modern receipts remain pollable without inflating the pending count of legacy chunks", async () => {
+  const response = await sendNmhBatch(
+    [["modern"], ["legacy", "rejected"]],
+    async ([item]) => item === "modern"
+      ? { success: true, data: { transactionIds: ["settled"], pendingCount: 0 } }
+      : { success: true, data: { transactionIds: ["waiting", null] } },
+    unexpectedLegacy,
+  );
+  expect(response.data).toMatchObject({ pendingCount: 1 });
+  expect(captureReceiptsOf(response.data)).toEqual([
+    { id: "settled", itemIndex: 0 }, { id: "waiting", itemIndex: 1 },
+  ]);
+});
+
 test("an action rejection after admission does not replay the prefix through legacy delivery", async () => {
   const response = await sendNmhBatch(
     [["first"], ["second"]],

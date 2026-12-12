@@ -1370,6 +1370,18 @@ impl LinkService {
         file_name: Option<&str>,
         save_dir: Option<&str>,
     ) -> Result<String, LinkOpError> {
+        self.dispatch_with_delivery(fingerprint, url, file_name, save_dir, None)
+            .await
+    }
+
+    pub(crate) async fn dispatch_with_delivery(
+        &self,
+        fingerprint: &str,
+        url: &str,
+        file_name: Option<&str>,
+        save_dir: Option<&str>,
+        may_have_sent: Option<&mut bool>,
+    ) -> Result<String, LinkOpError> {
         let url = url.trim();
         if !valid_url(url) {
             return Err(LinkOpError::Invalid("url"));
@@ -1412,7 +1424,7 @@ impl LinkService {
             }
         }
         Ok(manager
-            .dispatch(fingerprint, url, save_dir, file_name)
+            .dispatch_with_delivery(fingerprint, url, save_dir, file_name, may_have_sent)
             .await?)
     }
 

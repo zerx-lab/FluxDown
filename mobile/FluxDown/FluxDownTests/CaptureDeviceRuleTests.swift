@@ -75,17 +75,25 @@ struct CaptureDeviceRuleTests {
         }
     }
 
-    @Test @MainActor func definitiveLinkRejectionIsRetainedButUncertainDeliveryIsNeverOfferedForRetry() {
-        let rejected = UrlEntry(url: "https://host.test/rejected.zip")
-        let ambiguous = UrlEntry(url: "https://host.test/ambiguous.zip")
-        var summary = DispatchSummary()
-        for code: HostErrorCode in [.unavailable, .timeout, .cancelled, .internal] {
-            summary.recordFailure(HostError(code, retryable: true), entry: ambiguous, preserveUncertainty: true)
+    @Test @MainActor func onlyDefiniteDispatchRejectionsAreOfferedForCaptureRetry() async {
+        let entry = UrlEntry(url: "https://host.test/dispatch.zip")
+        let items = [DispatchItem(entry: entry, fileName: nil)]
+        var target = DispatchTarget(kind: .cloud, deviceId: "peer", name: "Peer", online: true, defaultSaveDir: nil, pathStyle: nil)
+        target.linkFingerprint = "peer-link"
+        for viaLink in [false, true] {
+            target.linkOnline = viaLink
+            for capture in [false, true] {
+                for code: HostErrorCode in [.conflict, .notFound, .unavailable, .timeout, .cancelled, .internal] {
+                    let error = HostError(code, reason: code == .conflict ? "target_device_offline" : nil)
+                    let agent = AgentAPI(session: UnavailableSession(error))
+                    let summary = await Dispatcher.run(items, to: target, saveDir: nil, agent: agent, preserveUncertainty: capture)
+                    let uncertain = capture && code != .conflict && (code != .notFound || !viaLink)
+                    #expect(summary.uncertain == (uncertain ? 1 : 0))
+                    #expect(summary.failedEntries == (uncertain ? [] : [entry]))
+                    #expect(summary.firstError == (uncertain ? nil : error))
+                }
+            }
         }
-        summary.recordFailure(HostError(.conflict), entry: rejected, preserveUncertainty: true)
-        #expect(summary.uncertain == 4)
-        #expect(summary.failedEntries == [rejected])
-        #expect(summary.firstError?.code == .conflict)
     }
 
     #if FULL_FLAVOR
@@ -104,7 +112,7 @@ struct CaptureDeviceRuleTests {
         form.advanced.userAgent = "custom-agent"
         form.advanced.headers = [HeaderDraft(id: 0, key: "x-old", value: "new")]
         let request = try #require(form.buildRequests(startPaused: true, queue: "main", manualProxy: "").first)
-        let base = try #require(ManifestBaseOptions(request: request, categoryMode: form.categoryState.mode))
+        let base = try #require(ManifestBaseOptions(request: request, categoryModeToRemember: form.categoryModeToRemember))
 
         let preview = base.previewRequest
         let group = base.groupRequest(
@@ -131,7 +139,7 @@ struct CaptureDeviceRuleTests {
             CreateTaskRequest(url: url, httpUser: "test"),
             CreateTaskRequest(url: url, checksum: "md5=abcdef")
         ] {
-            #expect(ManifestBaseOptions(request: request, categoryMode: .auto) == nil)
+            #expect(ManifestBaseOptions(request: request, categoryModeToRemember: .auto) == nil)
         }
     }
     #endif

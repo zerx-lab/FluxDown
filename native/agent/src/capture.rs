@@ -1035,9 +1035,7 @@ impl CaptureService {
         {
             return Err(CaptureError::Busy);
         }
-        let transaction = pending
-            .remove(index)
-            .expect("capture index points to a pending row");
+        let transaction = pending.remove(index).ok_or(CaptureError::NotFound)?;
         self.record_outcome(&transaction.public.transaction_id, outcome);
         self.publish_pending(pending);
         Ok(transaction)

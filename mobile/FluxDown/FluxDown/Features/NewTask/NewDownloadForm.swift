@@ -137,6 +137,12 @@ final class NewDownloadForm {
     private(set) var categoryState: SaveDirCategoryState
     /// 第一条链接预测出的分类目录（nil = 未命中）；只用于触发器的「已匹配」文案。
     private(set) var predictedCategoryDir: String?
+    private var captureCategoryOverride = false
+
+    /// An explicit capture directory overrides routing for this form only.
+    var categoryModeToRemember: SaveDirCategoryMode? {
+        captureCategoryOverride ? nil : categoryState.mode
+    }
 
     @ObservationIgnored private let initialSaveDir: String
     @ObservationIgnored private let initialQueueId: String
@@ -176,6 +182,7 @@ final class NewDownloadForm {
             saveDir = restoredDir
         }
         if let confirmation, !confirmation.saveDir.isEmpty {
+            captureCategoryOverride = true
             _ = categoryState.select(.noCategory, offered: dir, options: options, predicted: nil)
             saveDir = confirmation.saveDir
         }
@@ -242,9 +249,11 @@ final class NewDownloadForm {
 
     /// 用户在下拉里选了新模式：目录框立即改写（切回「自动」按当前输入重算）。
     func selectCategory(_ mode: SaveDirCategoryMode, options: [CustomCategoryDto], session: any HostSession) {
+        let previousMode = categoryState.mode
         let predicted = predictCategoryDir(session: session)
         predictedCategoryDir = predicted
         if let dir = categoryState.select(mode, offered: initialSaveDir, options: options, predicted: predicted) {
+            if categoryState.mode != previousMode { captureCategoryOverride = false }
             saveDir = dir
         }
     }

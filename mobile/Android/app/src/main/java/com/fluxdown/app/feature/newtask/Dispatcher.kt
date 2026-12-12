@@ -65,12 +65,10 @@ internal object Dispatcher {
                 break
             }
             try {
-                dispatch(item, target, saveDir, session)
+                dispatch(item, target, saveDir, session, preserveUncertainty)
                 successes++
             } catch (e: HostException) {
-                // The agent returns Conflict for definite pre-send link failures. A generic
-                // Unavailable is not safe to retry: it can also mean a receipt was lost.
-                if (preserveUncertainty && (e.code == HostErrorCode.Unavailable || e.code == HostErrorCode.Timeout || e.code == HostErrorCode.Cancelled || e.code == HostErrorCode.Internal)) {
+                if (preserveUncertainty && e.code.receiptUncertain(viaCloud = !target.routesViaLink)) {
                     uncertain++
                 } else {
                     failed += item.entry
@@ -82,14 +80,28 @@ internal object Dispatcher {
         return DispatchSummary(successes, failed.size, firstError, failed, uncertain)
     }
 
-    private suspend fun dispatch(item: DispatchItem, target: DispatchTarget, saveDir: String?, session: HostSession) {
+    private fun HostErrorCode.receiptUncertain(viaCloud: Boolean): Boolean = when (this) {
+        HostErrorCode.Unavailable, HostErrorCode.Timeout, HostErrorCode.Cancelled, HostErrorCode.Internal -> true
+        // Legacy agents can surface a cloud proxy's 404 even when delivery is unknown.
+        HostErrorCode.NotFound -> viaCloud
+        else -> false
+    }
+
+    private suspend fun dispatch(
+        item: DispatchItem,
+        target: DispatchTarget,
+        saveDir: String?,
+        session: HostSession,
+        preserveUncertainty: Boolean,
+    ) {
         val url = item.entry.url
         // 独立直连条目 / 挂接且直连在线的云条目走局域网（一次性投递），其余走云
         val fingerprint = target.linkRouteFingerprint
         if (fingerprint != null) {
             session.callUnit(HostMethod.agentLinkDispatch, LinkDispatchParams(fingerprint, url, item.fileName, saveDir).toJson())
         } else {
-            session.callUnit(HostMethod.agentRemoteDispatch, RemoteDispatchParams(target.deviceId, url, item.fileName, saveDir).toJson())
+            val params = RemoteDispatchParams(target.deviceId, url, item.fileName, saveDir, preserveUncertainty)
+            session.callUnit(HostMethod.agentRemoteDispatch, params.toJson())
         }
     }
 

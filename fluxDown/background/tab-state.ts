@@ -21,7 +21,7 @@ import type {
 import type { ElementState, HooksInfo } from "./protocol";
 import { computeConfidence, isWorthShowing } from "./resource-policy";
 import { getEngine } from "./rules-store";
-import { mergeRestoredTab } from "./tab-restore";
+import { mergeRestoredTab, resourceForSession } from "./tab-restore";
 import type { PersistedTab } from "./tab-restore";
 import { logWarn } from "@/utils/error-log";
 import { SNIFF_MAX_RESOURCES_DEFAULT, normalizeSniffMaxResources } from "@/utils/sniff-limit";
@@ -801,7 +801,7 @@ function snapshotOf(tabId: number): PersistedTab | null {
     pageUrl: state.pageUrl,
     resources: getResources(tabId)
       .slice(0, Math.min(MAX_PERSISTED_RESOURCES, Math.max(MIN_PERSISTED_RESOURCES, sniffLimit)))
-      .map(({ cookies: _cookies, ...rest }) => rest),
+      .map(resourceForSession),
     manifests: getManifests(tabId),
     hlsPlaylists: getHlsPlaylists(tabId),
     elements: [...state.elements.values()],

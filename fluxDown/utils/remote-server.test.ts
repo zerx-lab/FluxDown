@@ -29,6 +29,43 @@ test("remote admission preserves receipts for single and structured batch reques
   }
 });
 
+test("both HTTP admission endpoints allow the agent's full receipt window plus network time", async () => {
+  const cfg = { ...config, remoteUrl: "https://slow-agent.invalid" };
+  const request = { url: "https://downloads.invalid/report" };
+  const deadlines = new WeakMap<AbortSignal, number>();
+  const timeout = spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    const signal = new AbortController().signal;
+    deadlines.set(signal, ms);
+    return signal;
+  });
+  const fetch = spyOn(globalThis, "fetch").mockImplementation(async (target, init) => {
+    const deadline = deadlines.get(init!.signal!);
+    if (target === `${cfg.remoteUrl}/download/status`) {
+      expect(deadline).toBe(4_000);
+    } else if (target === `${cfg.remoteUrl}/api/v1/tasks`) {
+      expect(deadline).toBe(15_000);
+      return Response.json([]);
+    } else if ((deadline ?? 0) <= 25_000) {
+      // A receipt that arrives after 24 seconds of agent work plus a second in transit.
+      throw new DOMException("Admission timed out", "TimeoutError");
+    }
+    return Response.json({ success: true, data: { transactionIds: ["slow-receipt"] } });
+  });
+  try {
+    expect(await remoteSendDownloadRequest(request, cfg)).toMatchObject({
+      success: true, data: { transactionIds: ["slow-receipt"] },
+    });
+    expect(await remoteSendBatchDownloadRequest([request], cfg)).toMatchObject({
+      success: true, data: { transactionIds: ["slow-receipt"] },
+    });
+    expect((await remoteCaptureStatus(["slow-receipt"], cfg)).success).toBe(true);
+    await remoteListTasks(cfg);
+  } finally {
+    fetch.mockRestore();
+    timeout.mockRestore();
+  }
+});
+
 test("remote capture status polls the admitting server without following redirects", async () => {
   const data = { statuses: { "capture-1": "pending", missing: "unknown" } };
   const fetch = spyOn(globalThis, "fetch")
@@ -96,12 +133,18 @@ test("only explicit refusal markers make a 503 a definite admission refusal", as
     .mockResolvedValueOnce(new Response("Service unavailable", { status: 503 }))
     .mockResolvedValueOnce(Response.json({ success: false, message: "queue full" }, { status: 503 }))
     .mockResolvedValueOnce(Response.json({ success: false, code: "queue_full" }, { status: 503 }))
-    .mockResolvedValueOnce(Response.json({ success: false, code: "queue_full" }, { status: 502 }));
+    .mockResolvedValueOnce(Response.json({ success: false, code: "queue_full" }, { status: 502 }))
+    .mockResolvedValueOnce(Response.json({ success: false, code: "capture_not_admitted" }, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ success: false, code: "capture_not_admitted" }, { status: 400 }))
+    .mockResolvedValueOnce(Response.json({ success: false, code: "capture_rejected" }, { status: 503 }));
   try {
     expect(await remoteSendDownloadRequest(request, config)).toMatchObject({ success: false, deliveryUncertain: true });
     expect(await remoteSendDownloadRequest(request, config)).toMatchObject({ success: false, deliveryUncertain: true });
     expect(await remoteSendDownloadRequest(request, config)).toEqual({ success: false, message: "HTTP 503" });
     expect(await remoteSendBatchDownloadRequest([request], config)).toMatchObject({ success: false, deliveryUncertain: true });
+    expect(await remoteSendBatchDownloadRequest([request], config)).toEqual({ success: false, message: "HTTP 503" });
+    expect(await remoteSendDownloadRequest(request, config)).toMatchObject({ success: false, deliveryUncertain: true });
+    expect(await remoteSendDownloadRequest(request, config)).toMatchObject({ success: false, deliveryUncertain: true });
   } finally {
     fetch.mockRestore();
   }

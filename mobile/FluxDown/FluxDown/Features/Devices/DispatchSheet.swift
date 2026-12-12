@@ -12,20 +12,17 @@ struct DispatchSummary {
     var failedEntries: [UrlEntry] = []
     var uncertain = 0
 
-    mutating func recordFailure(_ error: HostError, entry: UrlEntry, preserveUncertainty: Bool) {
-        if preserveUncertainty, Self.receiptUncertain(error) {
-            uncertain += 1
-            return
-        }
+    mutating func recordFailure(_ error: HostError, entry: UrlEntry) {
         failures += 1
         failedEntries.append(entry)
         if firstError == nil { firstError = error }
     }
 
-    static func receiptUncertain(_ error: HostError) -> Bool {
+    static func receiptUncertain(_ error: HostError, viaCloud: Bool = false) -> Bool {
         switch error.code {
-        // A lost response can conceal a successful delivery. Definite link preflight rejections use Conflict.
         case .unavailable, .timeout, .cancelled, .internal: true
+        // Legacy agents can surface a cloud proxy's 404 even when delivery is unknown.
+        case .notFound: viaCloud
         default: false
         }
     }
@@ -56,15 +53,19 @@ enum Dispatcher {
                 // These items never entered the transport and can be retried on the same draft.
                 let error = HostError(.unavailable)
                 for pending in items[index...] {
-                    summary.recordFailure(error, entry: pending.entry, preserveUncertainty: false)
+                    summary.recordFailure(error, entry: pending.entry)
                 }
                 break
             }
             do throws(HostError) {
-                try await dispatch(item, to: target, saveDir: saveDir, agent: agent)
+                try await dispatch(item, to: target, saveDir: saveDir, agent: agent, preserveUncertainty: preserveUncertainty)
                 summary.successes += 1
             } catch {
-                summary.recordFailure(error, entry: item.entry, preserveUncertainty: preserveUncertainty)
+                if preserveUncertainty, DispatchSummary.receiptUncertain(error, viaCloud: !target.routesViaLink) {
+                    summary.uncertain += 1
+                } else {
+                    summary.recordFailure(error, entry: item.entry)
+                }
             }
             progress(index + 1)
         }
@@ -75,7 +76,8 @@ enum Dispatcher {
         _ item: DispatchItem,
         to target: DispatchTarget,
         saveDir: String?,
-        agent: AgentAPI
+        agent: AgentAPI,
+        preserveUncertainty: Bool
     ) async throws(HostError) {
         let url = item.entry.url
         // 独立直连条目 / 挂接直连在线的云条目走局域网直连（一次性投递），否则走云。
@@ -85,7 +87,10 @@ enum Dispatcher {
             )
         } else {
             _ = try await agent.remoteDispatch(
-                RemoteDispatchParams(toDevice: target.deviceId, url: url, fileName: item.fileName, saveDir: saveDir)
+                RemoteDispatchParams(
+                    toDevice: target.deviceId, url: url, fileName: item.fileName, saveDir: saveDir,
+                    preserveUncertainty: preserveUncertainty ? true : nil
+                )
             )
         }
     }

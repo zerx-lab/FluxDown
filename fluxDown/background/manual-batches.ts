@@ -15,6 +15,24 @@ interface BatchDispatch {
   sendUrlChunk(urls: string[], referrer: string | undefined, tabId: number | undefined, target: Target): Promise<SendResult>;
 }
 
+type BatchIssue = Pick<SendResult, "deliveryUncertain" | "warning">;
+
+function recordIssue(issue: BatchIssue, { deliveryUncertain, warning }: SendResult): void {
+  if (deliveryUncertain && !issue.deliveryUncertain) {
+    issue.deliveryUncertain = true;
+    // Without a specific uncertainty warning, let the UI show its uncertainty fallback.
+    issue.warning = warning;
+  } else if (deliveryUncertain === issue.deliveryUncertain && warning) {
+    issue.warning ??= warning;
+  }
+}
+
+function withIssue(result: SendResult, issue: BatchIssue): SendResult {
+  const summary = { ...result, ...issue };
+  if (summary.warning === undefined) delete summary.warning;
+  return summary;
+}
+
 export function createManualBatches({ chooseTarget, sendCandidate, sendResources, sendUrlChunk }: BatchDispatch) {
   return {
     async downloadSelection(tabId: number, candidates: CandidateSelection[], resourceIds: string[]): Promise<SendResult> {
@@ -23,26 +41,18 @@ export function createManualBatches({ chooseTarget, sendCandidate, sendResources
       if (target === null) return CANCELLED_SELECTION;
 
       let failure: SendResult | undefined;
-      let deliveryUncertain: true | undefined;
-      let warning: string | undefined;
+      const issue: BatchIssue = {};
       for (const { candidateId, variantId } of candidates) {
         const result = await sendCandidate(tabId, candidateId, variantId, target);
-        deliveryUncertain ||= result.deliveryUncertain;
-        warning ??= result.warning;
+        recordIssue(issue, result);
         if (!result.success) failure ??= result;
       }
       if (resourceIds.length > 0) {
         const result = await sendResources(tabId, resourceIds, target);
-        deliveryUncertain ||= result.deliveryUncertain;
-        warning ??= result.warning;
+        recordIssue(issue, result);
         if (!result.success) failure ??= result;
       }
-      const result = failure ?? { success: true };
-      return {
-        ...result,
-        ...(deliveryUncertain ? { deliveryUncertain } : {}),
-        ...(warning ? { warning } : {}),
-      };
+      return withIssue(failure ?? { success: true }, issue);
     },
 
     async downloadManualUrls(
@@ -58,19 +68,13 @@ export function createManualBatches({ chooseTarget, sendCandidate, sendResources
 
       if (uniqueUrls.length <= BATCH_LIMIT) return sendUrlChunk(uniqueUrls, referrer, tabId, target);
       let result: SendResult = { success: true };
-      let deliveryUncertain: true | undefined;
-      let warning: string | undefined;
+      const issue: BatchIssue = {};
       for (let i = 0; i < uniqueUrls.length; i += BATCH_LIMIT) {
         result = await sendUrlChunk(uniqueUrls.slice(i, i + BATCH_LIMIT), referrer, tabId, target);
-        deliveryUncertain ||= result.deliveryUncertain;
-        warning ??= result.warning;
+        recordIssue(issue, result);
         if (!result.success) break;
       }
-      return {
-        ...result,
-        ...(deliveryUncertain ? { deliveryUncertain } : {}),
-        ...(warning ? { warning } : {}),
-      };
+      return withIssue(result, issue);
     },
   };
 }

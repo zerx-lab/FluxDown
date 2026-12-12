@@ -389,7 +389,7 @@
   // ==========================================================================
 
   function gmRequest(opts) {
-    const timeout = opts.timeout ?? 8000;
+    const { timeout } = opts;
     return new Promise((resolve, reject) => {
       const settle = (finish, value) => {
         if (timer === undefined) return;
@@ -467,6 +467,9 @@
     return { outcome: 'uncertain' };
   }
 
+  // Silent routing can take 24 seconds before the agent returns an admission receipt.
+  const ADMISSION_TIMEOUT_MS = 35_000;
+
   async function sendAdmission(path, payload) {
     const origin = base();
     const endpoint = `${origin}${path}`;
@@ -476,6 +479,7 @@
         url: endpoint,
         headers: authHeaders(),
         data: JSON.stringify(payload),
+        timeout: ADMISSION_TIMEOUT_MS,
         redirect: 'error',
       });
       if (r.finalUrl && r.finalUrl !== endpoint) return unconfirmedAdmission(origin);
@@ -488,7 +492,7 @@
       }
       // Only known pre-admission failures prove browser fallback is safe.
       if (reply?.success === false &&
-          ((status === 503 && reply.code === 'queue_full') ||
+          ((status === 503 && (reply.code === 'queue_full' || reply.code === 'capture_not_admitted')) ||
            (reply.code === 'capture_rejected' &&
             (status === 400 || status === 401 || status === 403 || status === 404)))) {
         return { outcome: 'refused', status, code: reply.code };

@@ -859,11 +859,19 @@ async fn a_reply_that_cannot_be_opened_never_confirms_delivery_or_promotes_the_h
             .lock()
             .unwrap()
             .insert(fp.clone(), peer.candidate());
+        let mut may_have_sent = false;
         let error = mgr
-            .dispatch(&fp, "https://example.com/f.bin", None, None)
+            .dispatch_with_delivery(
+                &fp,
+                "https://example.com/f.bin",
+                None,
+                None,
+                Some(&mut may_have_sent),
+            )
             .await
             .unwrap_err();
         assert!(matches!(error, LinkError::Io(_)), "{label}: {error:?}");
+        assert!(may_have_sent, "{label}: the peer received the task POST");
         // 攻击者靠冒用指纹得到的地址不能被写成首选候选。
         let stored = mgr.store.get(&fp).await.unwrap().unwrap();
         assert_eq!(stored.candidates, vec![direct("127.0.0.1:1")], "{label}");
@@ -887,10 +895,19 @@ async fn peers_with_an_older_data_plane_are_refused_before_any_request() {
             vec![peer.candidate()],
         )
         .await;
+        let mut may_have_sent = false;
         assert!(matches!(
-            mgr.dispatch(&fp, "https://example.com/f", None, None).await,
+            mgr.dispatch_with_delivery(
+                &fp,
+                "https://example.com/f",
+                None,
+                None,
+                Some(&mut may_have_sent),
+            )
+            .await,
             Err(LinkError::PeerOutdated)
         ));
+        assert!(!may_have_sent, "the protocol check preceded the task POST");
         assert!(matches!(
             mgr.exchange_peer_info(&fp, &PeerInfo::default()).await,
             Err(LinkError::PeerOutdated)

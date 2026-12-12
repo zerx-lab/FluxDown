@@ -48,6 +48,15 @@ test("a mixed selection preserves uncertain resource delivery despite an earlier
     .toEqual({ ...rejected, deliveryUncertain: true });
 });
 
+test("an uncertain resource warning takes precedence over an earlier pending candidate warning", async () => {
+  const { actions, sendCandidate, sendResources } = setup(remote);
+  sendCandidate.mockResolvedValueOnce({ ...sent, warning: "Waiting for confirmation" });
+  sendResources.mockResolvedValueOnce({ ...sent, deliveryUncertain: true, warning: "Check before retrying" });
+
+  expect(await actions.downloadSelection(tabId, candidates, resourceIds))
+    .toMatchObject({ deliveryUncertain: true, warning: "Check before retrying" });
+});
+
 test("cancelling a mixed resource selection sends neither candidates nor files", async () => {
   const { actions, chooseTarget, sendCandidate, sendResources } = setup(null);
 
@@ -75,6 +84,17 @@ test("a later successful link chunk does not erase earlier delivery uncertainty"
   expect(await actions.downloadManualUrls(links, referrer, tabId))
     .toEqual({ ...sent, deliveryUncertain: true });
   expect(sendUrlChunk).toHaveBeenCalledTimes(2);
+});
+
+test("a pending link chunk cannot mask the uncertainty fallback for another chunk", async () => {
+  const { actions, sendUrlChunk } = setup(remote);
+  sendUrlChunk
+    .mockResolvedValueOnce({ ...sent, deliveryUncertain: true })
+    .mockResolvedValueOnce({ ...sent, warning: "Waiting for confirmation" });
+
+  const result = await actions.downloadManualUrls(links, referrer, tabId);
+  expect(result.deliveryUncertain).toBe(true);
+  expect(result.warning).toBeUndefined();
 });
 
 test("cancelling a multi-chunk link selection sends no chunks", async () => {

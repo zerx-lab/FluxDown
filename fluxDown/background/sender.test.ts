@@ -2,14 +2,18 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test, vi, type Mo
 import { createStorageArea } from "@/utils/storage-mock.test-util";
 import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
 import type { Browser } from "wxt/browser";
+import type { PersistedTab } from "./tab-restore";
 
 const local = createStorageArea();
 const sync = createStorageArea();
+const storage = { local, sync, session: undefined as ReturnType<typeof createStorageArea> | undefined };
 const browserDownload = mock(async (_options: Browser.downloads.DownloadOptions) => 1);
 const notification = mock((_options: { message: string }) => {});
 const remoteUrl = "https://handoff.example.com";
 const remoteToken = "connection-for-routing-test";
 const nativeDownloadUrls: string[] = [];
+const nativeTaskReplies: Record<string, unknown>[] = [];
+const nativeTaskPosts: { action: string; taskId?: string; op?: string; connection: object }[] = [];
 let nativeDownloadReply: Record<string, unknown> | undefined;
 let heldNativeDownload: { url: string; reply?: () => void } | undefined;
 const availableDownloads = new Map<number, Browser.downloads.DownloadItem>();
@@ -47,21 +51,27 @@ const settingsFixture = {
 } as const;
 mock.module("wxt/browser", () => ({
   browser: {
-    storage: { local, sync },
+    storage,
     runtime: {
       id: "test-extension",
       getPlatformInfo: async () => ({ os: "linux" }),
       connectNative: () => {
+        const connection = {};
         let onMessage: (reply: object) => void;
         let connected = true;
         return {
           onMessage: { addListener: (listener: typeof onMessage) => { onMessage = listener; } },
           onDisconnect: { addListener: () => {} },
           disconnect: () => { connected = false; },
-          postMessage: ({ action, url, msg_id }: { action: string; url?: string; msg_id: number }) => {
+          postMessage: ({ action, url, msg_id, taskId, op }: {
+            action: string; url?: string; msg_id: number; taskId?: string; op?: string;
+          }) => {
             if (action === "download" && url) nativeDownloadUrls.push(url);
-            // A timeout after the host received the download, and two failed ping attempts.
-            const reply = action === "download" ? nativeDownloadReply : undefined;
+            let reply = action === "download" ? nativeDownloadReply : undefined;
+            if (action === "task_op" || action === "open_file" || action === "reveal_file") {
+              nativeTaskPosts.push({ action, taskId, op, connection });
+              reply = nativeTaskReplies.shift();
+            }
             const receive = () => {
               if (connected) onMessage({ success: false, message: "timeout", ...reply, msg_id });
             };
@@ -78,7 +88,10 @@ mock.module("wxt/browser", () => ({
       getAll: async () => [],
       getAllCookieStores: async () => [{ id: "test-store", tabIds: [11, 1293] }],
     },
-    tabs: { create: async () => { throw new Error("Browser refused protocol navigation"); } },
+    tabs: {
+      create: async () => { throw new Error("Browser refused protocol navigation"); },
+      query: async () => [] as Browser.tabs.Tab[],
+    },
     downloads: {
       download: browserDownload,
       cancel,
@@ -233,6 +246,8 @@ beforeEach(async () => {
   restoreSettings = () => Object.assign(settings, previous);
   url = `https://oa.example.com/api/export?case=${(seq += 1)}`;
   dispatched.length = 0;
+  nativeTaskPosts.length = 0;
+  nativeTaskReplies.length = 0;
   responseTime = Date.now();
   response = { success: true, channel: "local" };
   browserDownload.mockClear();
@@ -1162,11 +1177,11 @@ test("only a definite native pre-send refusal can fall back to the configured re
   }
 });
 
-test("HTTP confirmation queue refusal restores a public browser download once", async () => {
+test.each(["queue_full", "capture_not_admitted"])("HTTP %s refusal restores a public browser download once", async (code) => {
   const remote = spyOn(globalThis, "fetch").mockImplementation(async (target, init) => {
     if (target !== `${remoteUrl}/download`) throw new Error(`Unexpected fetch: ${target}`);
     expect(init?.redirect).toBe("error");
-    return Response.json({ success: false, code: "queue_full" }, { status: 503 });
+    return Response.json({ success: false, code }, { status: 503 });
   });
   nativeDownloadReply = { message: "app_not_reached" };
   sendDownloadRequest.mockImplementation(sendViaLiveRoutes);
@@ -1491,18 +1506,117 @@ test("an unverified context is delivered locally by default without discarding a
   }
 });
 
+test("restored observed resources keep cookie provenance in single and batch remote sends", async () => {
+  const { browser } = await import("wxt/browser");
+  const { downloadResources } = await import("./downloads");
+  const pageUrl = "https://files.example.com/gallery";
+  const bareUrl = `${pageUrl}/public.zip`;
+  const privateUrl = `${pageUrl}/private.zip`;
+  const tabId = 21855;
+  const session = storage.session = createStorageArea();
+  const key = `fluxdown_tab_${tabId}`;
+  const query = spyOn(browser.tabs, "query").mockResolvedValueOnce([{ id: tabId, url: pageUrl } as Browser.tabs.Tab]);
+  const cookieStores = spyOn(browser.cookies, "getAllCookieStores")
+    .mockResolvedValue([{ id: "live-store", tabIds: [tabId] }]);
+  const cookies = spyOn(browser.cookies, "getAll")
+    .mockResolvedValue([{ name: "session", value: "replacement" } as Browser.cookies.Cookie]);
+  const batch = spyOn(dispatch, "sendBatchDownloadRequest").mockResolvedValue({ success: true, channel: "remote" });
+  vi.useFakeTimers();
+  try {
+    tabState.syncTabPageUrl(tabId, pageUrl, "tab");
+    for (const [target, captured] of [[bareUrl, ""], [privateUrl, "session=do-not-persist"]]) {
+      tabState.ingestResources(tabId, pageUrl, [{
+        url: target, type: "archive", detectedBy: "webRequest", isAttachment: true,
+      }], { cookies: captured, contextUnknown: false });
+    }
+    vi.advanceTimersByTime(1_000);
+    await flushBrowserEvents();
+
+    const saved = session.data[key] as PersistedTab;
+    expect(saved.resources.find((item) => item.url === bareUrl)?.cookies).toBe("");
+    expect(saved.resources.find((item) => item.url === privateUrl)).toMatchObject({ contextUnknown: true });
+    expect(JSON.stringify(saved)).not.toContain("do-not-persist");
+    tabState.removeTab(tabId);
+    await session.set({ [key]: saved });
+    await tabState.restoreTabState();
+
+    const resources = tabState.getResources(tabId);
+    for (const item of resources) await downloadResources(tabId, [item.id], "remote");
+    await downloadResources(tabId, resources.map((item) => item.id), "remote");
+    expect(cookieStores).not.toHaveBeenCalled();
+    expect(cookies).not.toHaveBeenCalled();
+    for (const requests of [dispatched, batch.mock.calls[0]![0]]) {
+      expect(requests.find((request) => request.url === bareUrl)?.cookies).toBe("");
+      expect(requests.find((request) => request.url === bareUrl)?.routingHints?.contextUnknown).toBeUndefined();
+      expect(requests.find((request) => request.url === privateUrl)).toMatchObject({
+        cookies: "", routingHints: { contextUnknown: true },
+      });
+    }
+  } finally {
+    tabState.removeTab(tabId);
+    storage.session = undefined;
+    batch.mockRestore();
+    cookies.mockRestore();
+    cookieStores.mockRestore();
+    query.mockRestore();
+  }
+});
+
+test("a settled capture receipt stays pollable without telling the user to wait", async () => {
+  const data = { transactionIds: ["settled-confirmation"], dispatchedCount: 1, pendingCount: 0 };
+  response = { success: true, channel: "remote", data };
+  const result = await sendToFluxDown({ url, capturedRequest: capturedGet("settled") });
+  expect(result.data).toEqual(data);
+  expect(result.warning).toBeUndefined();
+});
+
 test("acknowledged dispatch issues and deferred confirmations remain handled", async () => {
-  for (const data of [
-    { dispatchedCount: 0, uncertainCount: 1 },
-    { transactionIds: ["pending-confirmation"], pendingCount: 1 },
-  ]) {
+  for (const [data, uncertain] of [
+    [{ dispatchedCount: 0, uncertainCount: 1 }, true],
+    [{ transactionIds: ["pending-confirmation"], pendingCount: 1 }, undefined],
+    [{ transactionIds: ["legacy-pending-confirmation"] }, undefined],
+  ] as const) {
     response = { success: true, channel: "local", data };
     const result = await sendToFluxDown({ url, capturedRequest: capturedGet("public") });
     expect(result).toMatchObject({ success: true, data, warning: expect.any(String) });
+    expect(result.deliveryUncertain).toBe(uncertain);
     await fallbackAfterSendFailure(result);
   }
   expect(browserDownload).not.toHaveBeenCalled();
 });
+
+for (const [action, send] of [
+  ["task_op", (taskId: string) => nativeMessaging.nmhTaskOp("remove", taskId)],
+  ["open_file", nativeMessaging.nmhOpenFile],
+  ["reveal_file", nativeMessaging.nmhRevealFile],
+] as const) {
+  test(`${action} reconnects once after explicit non-delivery`, async () => {
+    const notSent = { success: false, message: "native_request_not_delivered" };
+    nativeTaskReplies.push(notSent, { success: true });
+    expect((await send("task-1")).success).toBe(true);
+    expect(nativeTaskPosts.map(({ action, taskId, op }) => ({ action, taskId, op }))).toEqual([
+      { action, taskId: "task-1", op: action === "task_op" ? "remove" : undefined },
+      { action, taskId: "task-1", op: action === "task_op" ? "remove" : undefined },
+    ]);
+    expect(nativeTaskPosts[0].connection).not.toBe(nativeTaskPosts[1].connection);
+
+    nativeTaskPosts.length = 0;
+    nativeTaskReplies.push(notSent, notSent);
+    expect(await send("task-2")).toMatchObject({ ...notSent, deliveryNotSent: true });
+    expect(nativeTaskPosts.map(({ taskId }) => taskId)).toEqual(["task-2", "task-2"]);
+  });
+
+  test(`${action} is not replayed after an uncertain or ambiguous failure`, async () => {
+    for (const message of ["native_delivery_uncertain", "app_not_running", "timeout"]) {
+      nativeTaskPosts.length = 0;
+      nativeTaskReplies.push({ success: false, message });
+      const result = await send("task-1");
+      expect(result).toMatchObject({ success: false, message });
+      if (message === "native_delivery_uncertain") expect(result.deliveryUncertain).toBe(true);
+      expect(nativeTaskPosts.map(({ taskId }) => taskId)).toEqual(["task-1"]);
+    }
+  });
+}
 
 test("remote fan-out preserves save directories and original receipt positions on an ambiguous partial batch", async () => {
   const items = [

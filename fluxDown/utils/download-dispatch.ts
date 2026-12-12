@@ -236,7 +236,7 @@ export async function sendDownloadRequest(
  * `remoteSendBatchPreservingAudio` 的音轨条目逐条 POST 加并发闸门——批量
  * 入口对条数唯一的约束是 NMH 侧的 1000（`MAX_BATCH_ITEMS`），远程路径此前
  * 没有任何闸门，用户「全选」多清晰度面板会瞬间发起数十~上百条并发连接，
- * 容易撞连接数/限流并让 `DOWNLOAD_TIMEOUT_MS` 虚假超时。
+ * 容易撞连接数/限流并让请求虚假超时。
  */
 async function mapWithConcurrency<T, R>(
   items: T[],

@@ -850,18 +850,25 @@ async fn only_pre_admission_errors_authorize_replay() {
         assert_eq!(invalid.json()["code"], "capture_rejected");
     }
     assert!(server.host.submitted().is_empty());
-    server.host.inner.lock().unwrap().submit_error =
-        Some(ApiError::BadRequest("host error".into()));
-    let resp = server
-        .send(&request(
-            "POST",
-            routes::DOWNLOAD_BATCH,
-            &[("X-FluxDown-Client", "extension")],
-            r#"{"items":[{"url":"https://example.com/file"}]}"#,
-        ))
-        .await;
-    assert_eq!(resp.status, 400);
-    assert!(resp.json().get("code").is_none());
+    for (error, expected_code) in [
+        (ApiError::BadRequest("host error".into()), Value::Null),
+        (
+            ApiError::CaptureRejected("invalid batch context".into()),
+            json!("capture_rejected"),
+        ),
+    ] {
+        server.host.inner.lock().unwrap().submit_error = Some(error);
+        let resp = server
+            .send(&request(
+                "POST",
+                routes::DOWNLOAD_BATCH,
+                &[("X-FluxDown-Client", "extension")],
+                r#"{"items":[{"url":"https://example.com/file"}]}"#,
+            ))
+            .await;
+        assert_eq!(resp.status, 400);
+        assert_eq!(resp.json()["code"], expected_code);
+    }
 }
 
 #[tokio::test]
@@ -879,6 +886,7 @@ async fn takeover_503_only_marks_explicit_admission_refusals() {
     ] {
         for (error, expected_code) in [
             (ApiError::CaptureQueueFull, json!("queue_full")),
+            (ApiError::CaptureNotAdmitted, json!("capture_not_admitted")),
             (ApiError::Unavailable, Value::Null),
         ] {
             server.host.inner.lock().unwrap().submit_error = Some(error);

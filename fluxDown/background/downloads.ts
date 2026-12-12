@@ -65,7 +65,8 @@ export async function downloadCandidate(
   // 同一 CDN 上的鉴权头（Referer / Origin / 自定义签名头）通常一致。Cookie 不跨域名借用。
   const ids = new Set(candidate.rawResourceIds);
   const sibling = (url: string) => stored.find((r) => ids.has(r.id) && sameOrigin(r.url, url) && r.headers);
-  const video = findStoredResource(stored, variant.videoUrl) ?? sibling(variant.videoUrl);
+  const observedVideo = findStoredResource(stored, variant.videoUrl);
+  const video = observedVideo ?? sibling(variant.videoUrl);
   const audio =
     variant.audioUrl && sameOrigin(variant.videoUrl, variant.audioUrl)
       ? findStoredResource(stored, variant.audioUrl)
@@ -81,7 +82,8 @@ export async function downloadCandidate(
     tabId,
     storedCookies: video?.url === variant.videoUrl ? video.cookies : undefined,
     storedHeaders: mergeStoredHeaders(video?.headers, audio?.headers),
-    contextUnknown: video?.contextUnknown || audio?.contextUnknown,
+    contextUnknown: video?.contextUnknown || audio?.contextUnknown ||
+      (observedVideo !== undefined && observedVideo.url !== variant.videoUrl),
     channel,
     pageHost: view.site.host,
   });
@@ -163,14 +165,13 @@ async function sendBatch(
   if (!useProtocol && (!channel || channel === "local")) warmupNativeHost();
   const cookiesOf = browserCookieContext(tabId);
   const batchItems: BatchDownloadItem[] = await Promise.all(items.map(async (item) => {
-    const { cookies, contextUnknown } = await cookiesOf(item.url, item.storedCookies);
+    const { cookies, contextUnknown } = await cookiesOf(item.url, item.storedCookies, item.contextUnknown);
     return {
       url: item.url,
       audioUrl: item.audioUrl,
       filename: item.filename,
       cookies,
-      ...manualReplayContext(item.url, item.referrer, item.storedHeaders ?? {}, true,
-        item.contextUnknown || contextUnknown ? true : undefined),
+      ...manualReplayContext(item.url, item.referrer, item.storedHeaders ?? {}, true, contextUnknown),
       fileSize: item.fileSize,
       mimeType: item.mimeType,
       saveDir: await resolveSaveDir({ url: item.url, referrer: item.referrer, pageHost }),
@@ -210,7 +211,7 @@ async function sendBatch(
     else notify(t("notify.sendFailed"), describeSendError(response.message));
   }
   return {
-    success, channel: deliveredChannel, deliveryUncertain,
+    success, channel: deliveredChannel, deliveryUncertain: deliveryUncertain || (uncertainCount ? true : undefined),
     ...(!success ? { message: response.message } : {}),
     ...(warning ? { warning } : {}),
   };

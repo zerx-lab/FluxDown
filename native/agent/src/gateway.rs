@@ -830,9 +830,17 @@ impl GatewayService {
             }
             method::AGENT_REMOTE_LIST => remote_value(self.remote.refresh_snapshot().await),
             method::AGENT_REMOTE_DISPATCH => {
-                let params =
-                    parse_params::<fluxdown_protocol::RemoteDispatchParams>(request.params)?;
-                remote_value(self.remote.dispatch(params).await)
+                let params = parse_params::<RemoteDispatchRpcParams>(request.params)?;
+                if params.preserve_uncertainty {
+                    let mut may_have_sent = false;
+                    self.remote
+                        .dispatch_with_delivery(params.dispatch, Some(&mut may_have_sent))
+                        .await
+                        .map_err(|error| error.into_dispatch_rpc_error(may_have_sent))
+                        .and_then(to_value)
+                } else {
+                    remote_value(self.remote.dispatch(params.dispatch).await)
+                }
             }
             method::AGENT_REMOTE_COMMAND => {
                 let params =
@@ -2243,6 +2251,15 @@ pub(crate) fn ensure_exposed_auth_token(state: &mut crate::state::AgentState) ->
     false
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteDispatchRpcParams {
+    #[serde(default)]
+    preserve_uncertainty: bool,
+    #[serde(flatten)]
+    dispatch: fluxdown_protocol::RemoteDispatchParams,
+}
+
 fn remote_value<T: serde::Serialize>(
     result: Result<T, RemoteError>,
 ) -> Result<serde_json::Value, RpcErrorData> {
@@ -3313,6 +3330,74 @@ mod tests {
         cancel: tokio_util::sync::CancellationToken,
         server_task: tokio::task::JoinHandle<Result<(), std::io::Error>>,
         cleanup: GatewayTestDirectory,
+    }
+
+    #[tokio::test]
+    async fn cloud_dispatch_opt_in_distinguishes_refusal_from_an_uncertain_write() {
+        use axum::{Json, http::StatusCode, routing::post};
+        use serde_json::{Value, json};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/api/v1/tasks/dispatch",
+            post(|Json(body): Json<Value>| async move {
+                if body["toDevice"] == "offline" {
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({"code": "target_device_offline"})),
+                    )
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"message": "proxy returned no upstream route"})),
+                    )
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let gateway = TestGateway::new("cloud_dispatch_uncertainty").await;
+        gateway
+            .service
+            .cloud
+            .set_endpoint(&format!("http://{address}"))
+            .await
+            .unwrap();
+        gateway.state.lock().await.credentials = Some(crate::state::CloudCredentials {
+            access_token: "access".into(),
+            refresh_token: "refresh".into(),
+            expires_at_unix: i64::MAX,
+            session: None,
+            issuer: String::new(),
+        });
+
+        for (params, expected_code, reason) in [
+            (
+                json!({"toDevice": "other", "url": "https://example.test/file"}),
+                ApplicationErrorCode::NotFound,
+                None,
+            ),
+            (
+                json!({"toDevice": "other", "url": "https://example.test/file", "preserveUncertainty": true}),
+                ApplicationErrorCode::Unavailable,
+                None,
+            ),
+            (
+                json!({"toDevice": "offline", "url": "https://example.test/file", "preserveUncertainty": true}),
+                ApplicationErrorCode::Conflict,
+                Some(fluxdown_protocol::ErrorReason::TargetDeviceOffline),
+            ),
+        ] {
+            let error = gateway
+                .service
+                .dispatch_local(fluxdown_protocol::method::AGENT_REMOTE_DISPATCH, params)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, expected_code);
+            assert_eq!(error.reason, reason);
+        }
+        gateway.finish().await;
+        server.abort();
     }
 
     #[tokio::test]

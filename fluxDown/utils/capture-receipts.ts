@@ -41,12 +41,16 @@ export class CaptureReceiptBatch {
   constructor(private readonly size: number) {}
 
   add(data: unknown, length: number, indexOf: (index: number) => number): void {
+    const counts = captureDeliveryCounts(data);
     const receipts = captureReceiptsOf(data);
+    let legacyPendingCount = 0;
     if (receipts.length || (data && typeof data === "object" &&
         "transactionIds" in data && Array.isArray(data.transactionIds))) {
       const ids = this.transactionIds ??= Array(this.size).fill(null);
       for (const { id, itemIndex } of receipts) {
-        if (itemIndex < length) ids[indexOf(itemIndex)] = id;
+        if (itemIndex >= length) continue;
+        ids[indexOf(itemIndex)] = id;
+        legacyPendingCount++;
       }
     }
     if (data && typeof data === "object") {
@@ -59,7 +63,9 @@ export class CaptureReceiptBatch {
         }
       }
     }
-    this.addCounts(captureDeliveryCounts(data));
+    // Legacy replies expose pending confirmations only as positional receipts.
+    if (counts.pendingCount === undefined && legacyPendingCount) counts.pendingCount = legacyPendingCount;
+    this.addCounts(counts);
   }
 
   addCounts(counts: DeliveryCounts): void {

@@ -53,10 +53,11 @@ export function manualReplayContext(
   };
 }
 
-/** Resolve the source tab's cookie store once per send/batch; never substitute a different store. */
+/** Fresh requests use the source tab's cookie store; observed captures never substitute credentials. */
 export function browserCookieContext(tabId?: number) {
   let store: Promise<string> | undefined;
-  return async (url: string, captured?: string): Promise<{ cookies: string; contextUnknown?: true }> => {
+  return async (url: string, captured?: string, contextUnknown?: boolean): Promise<{ cookies: string; contextUnknown?: true }> => {
+    if (contextUnknown) return { cookies: captured ?? "", contextUnknown: true };
     if (captured !== undefined) return { cookies: captured };
     if (!/^https?:/i.test(url)) return { cookies: "" };
 
@@ -110,7 +111,7 @@ export function captureDeliveryWarning({
 /** Main/legacy hosts can report pending confirmations through IDs alone. */
 export function captureOutcomeDetails({ data, deliveryUncertain }: ApiResponse) {
   const counts = captureDeliveryCounts(data);
-  const pendingCount = Math.max(counts.pendingCount ?? 0, captureReceiptsOf(data).length);
+  const pendingCount = counts.pendingCount ?? captureReceiptsOf(data).length;
   let warning = captureDeliveryWarning({ ...counts, pendingCount });
   if (deliveryUncertain && !counts.uncertainCount) {
     const uncertain = t("notify.deliveryUncertainDetail");
@@ -350,7 +351,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
         cookies: captured?.cookies ?? "",
         contextUnknown: !captured || captured.cookiesHidden || captured.incomplete || captured.navigationPreload ? true as const : undefined,
       }
-    : await browserCookieContext(input.tabId)(url, storedCookies);
+    : await browserCookieContext(input.tabId)(url, storedCookies, input.contextUnknown);
   const contextUnknown = input.contextUnknown || unknownCookies ? true : undefined;
 
   // A matched browser transaction supplies its own headers; page metadata is
@@ -399,7 +400,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     ...(response.taskId ? { taskId: response.taskId } : {}),
     ...(warning ? { warning } : {}),
     ...(response.message && !response.success ? { message: response.message } : {}),
-    ...(response.deliveryUncertain ? { deliveryUncertain: response.deliveryUncertain } : {}),
+    ...(response.deliveryUncertain || uncertainCount ? { deliveryUncertain: true } : {}),
     ...(response.deliveryNotSent ? { deliveryNotSent: response.deliveryNotSent } : {}),
   };
   // The source page URL is useful to FluxDown/rules, but is not a captured
@@ -412,7 +413,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     );
     for (const observer of sendObservers) observer(input, outcome, requiresReplay);
   }
-  if (response.deliveryUncertain) {
+  if (response.deliveryUncertain || (!response.success && outcome.deliveryUncertain)) {
     notify(t("notify.deliveryUncertain"), t("notify.deliveryUncertainDetail"));
     await incrementStat("failed");
     // 探测自动路由只影响后续拦截，不能作为重发这次请求的依据。

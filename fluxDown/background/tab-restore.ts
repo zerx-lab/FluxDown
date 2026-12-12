@@ -13,6 +13,18 @@ import { pageUrlKey } from "@/utils/page-nav";
 import type { DetectedResource } from "@/utils/resource-types";
 import type { ElementState, HooksInfo } from "./protocol";
 
+/** Keep known-empty cookies, never cookie values. Old captures without either are ambiguous. */
+export function resourceForSession(resource: DetectedResource): DetectedResource {
+  if (resource.cookies === "" ||
+      (resource.cookies === undefined && (resource.contextUnknown === true ||
+        (resource.contextUnknown === undefined && resource.detectedBy !== "webRequest")))) {
+    return resource;
+  }
+  const { cookies: _cookies, ...rest } = resource;
+  rest.contextUnknown = true;
+  return rest;
+}
+
 /** `storage.session` 中每个 tab 的快照。 */
 export interface PersistedTab {
   pageUrl: string;
@@ -55,7 +67,7 @@ export function mergeRestoredTab(
   if (savedUrl && liveUrl && pageUrlKey(savedUrl) !== pageUrlKey(liveUrl)) return false;
   if (!state.pageUrl) state.pageUrl = savedUrl;
   for (const resource of saved.resources ?? []) {
-    if (!state.resources.has(resource.id)) state.resources.set(resource.id, resource);
+    if (!state.resources.has(resource.id)) state.resources.set(resource.id, resourceForSession(resource));
   }
   for (const entry of saved.manifests ?? []) {
     if (state.manifests.has(entry.url)) continue;

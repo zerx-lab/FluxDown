@@ -71,9 +71,15 @@ pub enum ApiError {
     /// 请求参数非法 → 400。
     #[error("{0}")]
     BadRequest(String),
+    /// 接管请求在受理前被拒绝 → 400（`capture_rejected`）。
+    #[error("{0}")]
+    CaptureRejected(String),
     /// 宿主正在关闭（命令通道已断）→ 503。
     #[error("app shutting down")]
     Unavailable,
+    /// 接管服务在受理前停止或未能投递 → 503（`capture_not_admitted`）。
+    #[error("app shutting down")]
+    CaptureNotAdmitted,
     /// 整批请求未受理：接管确认队列容量不足 → 503（`queue_full`）。
     #[error("capture confirmation queue is full")]
     CaptureQueueFull,

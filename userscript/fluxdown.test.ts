@@ -72,6 +72,7 @@ test.each([
   ["unmarked 403", receipt(403, { success: false })],
   ["unmarked 503", receipt(503, { success: false })],
   ["queue code on 403", receipt(403, { success: false, code: "queue_full" })],
+  ["not-admitted code on 403", receipt(403, { success: false, code: "capture_not_admitted" })],
   ["capture refusal code on 503", receipt(503, { success: false, code: "capture_rejected" })],
   ["refusal code without explicit failure", receipt(403, { code: "capture_rejected" })],
   ["uncertain server reply", receipt(500, { success: false, message: "download admission uncertain" })],
@@ -92,7 +93,7 @@ test("userscript bounds a stalled POST and ignores a late refusal", async () => 
   app.window.open(target);
 
   const request = await app.stalled;
-  app.expireDeadline(8000);
+  app.expireDeadline(35000);
   const message = await app.toast;
   expect(message).toContain("may have received");
 
@@ -150,6 +151,7 @@ test.each([
   [403, "capture_rejected", "missing or wrong token"],
   [404, "capture_rejected", "capture is turned off"],
   [503, "queue_full", "confirmation queue is full"],
+  [503, "capture_not_admitted", "returned status 503"],
 ] as const)("userscript reopens the browser on proven refusal %i (%s)", async (status, code, reason) => {
   const app = loadUserscript([receipt(status, { success: false, code })]);
   app.window.open(target);
@@ -194,7 +196,7 @@ test("userscript stops a batch on a POST deadline and ignores late acceptance", 
   const done = app.runMenu("Download all links");
 
   const request = await app.stalled;
-  app.expireDeadline(8000);
+  app.expireDeadline(35000);
   await done;
   const message = await app.toast;
   expect(message).toContain("50/110 confirmed; the last batch may have been received");
