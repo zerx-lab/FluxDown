@@ -383,10 +383,19 @@ struct Incoming {
     method: Option<String>,
     #[serde(default)]
     params: Option<Value>,
-    #[serde(default)]
-    result: Value,
-    #[serde(default)]
-    error: Option<RpcErrorObject>,
+    #[serde(default, deserialize_with = "present_field")]
+    result: Option<Value>,
+    #[serde(default, deserialize_with = "present_field")]
+    error: Option<Option<RpcErrorObject>>,
+}
+
+// A present JSON null still counts when checking result/error exclusivity.
+fn present_field<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 fn close_info(frame: Option<CloseFrame>) -> CloseInfo {
@@ -509,9 +518,16 @@ fn dispatch(
         };
     }
     let id = frame.id?;
-    let response = match frame.error {
-        Some(error) => RpcResponse::failure(id.clone(), error),
-        None => RpcResponse::success(id.clone(), frame.result),
+    let response = match (frame.result, frame.error) {
+        (None, Some(Some(error))) => RpcResponse::failure(id.clone(), error),
+        (Some(result), None) => RpcResponse::success(id.clone(), result),
+        _ => RpcResponse::failure(
+            id.clone(),
+            RpcErrorObject::application(
+                "invalid RPC response envelope",
+                RpcErrorData::new(ApplicationErrorCode::Internal, false),
+            ),
+        ),
     };
     if let Some(waiter) = pending.take(&id)
         && waiter.send(response).is_err()
@@ -556,6 +572,48 @@ mod tests {
                 ..
             }) if reason.as_deref() != Some("dispatchDeliveryUncertain")
         ));
+    }
+
+    #[tokio::test]
+    async fn dispatch_retries_only_an_unambiguous_refusal() {
+        let refusal = serde_json::json!({"code": -32602, "message": "invalid params"});
+        for (mut frame, uncertain) in [
+            (serde_json::json!({"error": refusal}), false),
+            (serde_json::json!({"result": {}}), true),
+            (serde_json::json!({"result": null, "error": refusal}), true),
+            (
+                serde_json::json!({"result": {"taskId": "created"}, "error": refusal}),
+                true,
+            ),
+            (
+                serde_json::json!({"result": {"taskId": "created"}, "error": null}),
+                true,
+            ),
+        ] {
+            let (caller, mut receiver) = single_slot_send_queue();
+            let request = caller.call(AGENT_LINK_DISPATCH, None);
+            tokio::pin!(request);
+            assert!(poll!(&mut request).is_pending());
+            let text = receiver.try_recv().expect("queued dispatch").begin_write();
+            let sent: serde_json::Value = serde_json::from_str(&text).expect("request");
+            frame["id"] = sent["id"].clone();
+            let (events, _rx) = mpsc::channel(1);
+            assert!(
+                super::dispatch(
+                    serde_json::from_value(frame).expect("response"),
+                    &caller.pending,
+                    &events,
+                )
+                .is_none()
+            );
+            let Err(FluxError::Rpc { reason, .. }) = request.await else {
+                panic!("expected RPC failure");
+            };
+            assert_eq!(
+                reason.as_deref() == Some("dispatchDeliveryUncertain"),
+                uncertain
+            );
+        }
     }
 
     #[tokio::test]
