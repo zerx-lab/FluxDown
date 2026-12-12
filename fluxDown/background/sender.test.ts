@@ -84,7 +84,11 @@ mock.module("wxt/browser", () => ({
       },
     },
     cookies: { getAll: async () => [] },
-    tabs: { create: async () => { throw new Error("Browser refused protocol navigation"); } },
+    tabs: {
+      query: async () => [{ id: 1, url: "https://site.example/watch" }],
+      create: async () => { throw new Error("Browser refused protocol navigation"); },
+    },
+    scripting: { executeScript: async () => [] },
     downloads: {
       download: browserDownload,
       cancel,
@@ -1582,6 +1586,25 @@ test("无后缀 HLS 的自动档、指定画质和资源行均保留签名、类
   } finally {
     navigate.mockRestore();
     tabState.removeTab(tab);
+  }
+});
+
+test("Android 单条和批量交接只标记明确选择的 HLS 媒体", async () => {
+  const { androidSendDownloadRequest, androidSendBatchDownloadRequest } = await import("./android-handoff");
+  const { browser } = await import("wxt/browser");
+  const navigate = spyOn(browser.scripting, "executeScript");
+  const media = { url: "https://cdn.example/play?sign=a%2Fb", filename: "clip.mp4", hlsHint: true };
+  const file = { url: "https://cdn.example/export", filename: "stations.m3u", mimeType: "audio/x-mpegurl" };
+  try {
+    expect((await androidSendDownloadRequest(media)).success).toBe(true);
+    expect((await androidSendBatchDownloadRequest([file, media])).success).toBe(true);
+    const intents = navigate.mock.calls.map(([call]) => call.args?.[0] as string);
+    expect(intents[0]).toContain("intent://cdn.example/play?sign=a%2Fb#Intent;");
+    expect(intents[0]).toContain(";S.com.fluxdown.extra.HLS_HINT=1;");
+    expect(intents[1]).not.toContain("HLS_HINT");
+    expect(intents[2]).toBe(intents[0]);
+  } finally {
+    navigate.mockRestore();
   }
 });
 

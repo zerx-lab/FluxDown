@@ -831,6 +831,7 @@ fn validate_item(item: &ItemArgs) -> Result<CreateTaskItem, String> {
         url: url.to_owned(),
         file_name: file_name.to_owned(),
         checksum: checksum.to_owned(),
+        hls_hint: false,
     })
 }
 

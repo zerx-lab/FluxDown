@@ -1674,6 +1674,9 @@ pub struct CreateTaskItem {
     /// Checksum spec，格式 `algo=hexhash`（空 = 跳过校验）。
     #[serde(default)]
     pub checksum: String,
+    /// 浏览器识别出的 HLS 媒体意图，语义同 [`DaemonCreateTaskParams::hls_hint`]，仅作用于本条。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hls_hint: bool,
 }
 
 /// `daemon.task.createMany` 结果：`results` 与请求 `items` 逐条同序对应。

@@ -245,6 +245,7 @@ pub(crate) fn routed_create_params(
     route: Option<&CategoryRouteDto>,
 ) -> DaemonCreateTaskParams {
     let unattended = request.unattended;
+    let hls_hint = request.hls_hint;
     let (request, category_route) = routed_request(request, route);
     DaemonCreateTaskParams {
         request,
@@ -252,7 +253,7 @@ pub(crate) fn routed_create_params(
         // 交互式：声明了 client.selections，需要选择时请求会推到本 UI；免打扰由调用方声明。
         unattended,
         hint_file_size: None,
-        hls_hint: false,
+        hls_hint,
         name_hint: None,
         category_route,
     }
@@ -591,6 +592,7 @@ mod tests {
             save_site_auth: true,
             unattended: false,
             offered_save_dir: None,
+            hls_hint: false,
         }
     }
 
@@ -760,6 +762,7 @@ mod tests {
         let create = &calls[0];
         assert_eq!(create.0, "daemon.task.create");
         assert_eq!(create.1["request"]["url"], "https://example.com/a.zip");
+        assert!(create.1.get("hlsHint").is_none());
         assert_eq!(create.1["request"]["queueId"], "later");
         assert_eq!(create.1["request"]["startPaused"], true);
         assert_eq!(create.1["request"]["httpUser"], "u");
@@ -1070,6 +1073,7 @@ mod tests {
                     url: "https://x/1".to_owned(),
                     file_name: "one.bin".to_owned(),
                     checksum: "sha256=ab".to_owned(),
+                    hls_hint: true,
                 },
                 ImportItemDto {
                     url: "bad".to_owned(),
@@ -1101,6 +1105,9 @@ mod tests {
         assert_eq!(params["items"][0]["url"], "https://x/1");
         assert_eq!(params["items"][0]["fileName"], "one.bin");
         assert_eq!(params["items"][0]["checksum"], "sha256=ab");
+        assert_eq!(params["items"][0]["hlsHint"], true);
+        assert!(params["common"].get("hlsHint").is_none());
+        assert!(params["items"][1].get("hlsHint").is_none());
         assert_eq!(params["items"][1]["url"], "bad");
     }
 }

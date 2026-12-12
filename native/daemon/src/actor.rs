@@ -1865,6 +1865,7 @@ async fn execute_operation(
                     user_agent: common.user_agent.clone(),
                     queue_id: queue_id.clone(),
                     checksum: item.checksum,
+                    hls_hint: item.hls_hint,
                     ignore_tls_errors: common.ignore_tls_errors,
                     extra_headers: extra_headers.clone(),
                     start_paused: common.start_paused,
@@ -5990,6 +5991,7 @@ mod tests {
             url: url.to_owned(),
             file_name: String::new(),
             checksum: checksum.to_owned(),
+            hls_hint: false,
         };
         let operation = || ActorOperation::CreateTasks {
             batch_id: "batch-1".to_owned(),
@@ -6103,6 +6105,7 @@ mod tests {
             url: url.to_owned(),
             file_name: String::new(),
             checksum: String::new(),
+            hls_hint: false,
         };
         let operation = ActorOperation::CreateTasks {
             batch_id: "route-batch".to_owned(),

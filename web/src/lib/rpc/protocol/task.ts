@@ -381,6 +381,8 @@ export interface CreateTaskItem {
   fileName?: string;
   /** `algo=hexhash`（空 = 跳过校验）。 */
   checksum?: string;
+  /** 仅此链接由浏览器识别为 HLS 媒体；缺省沿用 URL 判断。 */
+  hlsHint?: boolean;
 }
 
 /** `daemon.task.createMany` 结果：`results` 与请求 `items` 逐条同序对应。 */

@@ -46,6 +46,23 @@ class NewDownloadStateFilenameTest {
         assertEquals("capture.zip", form.dispatchItems().single().fileName)
     }
 
+    @Test fun mediaIntentFollowsEachCapturedUrlAcrossRenameRetryAndReplacement() {
+        val form = form("")
+        val first = "https://cdn.example/play?sign=a%2Fb"
+        val second = "https://cdn.example/play?sign=second"
+        form.addExternal(ExternalDownload(first, hlsHint = true))
+        form.rename = "renamed.mp4"
+        assertEquals(true, form.buildRequests(false, "", "").single().hlsHint)
+
+        form.addExternal(ExternalDownload("https://cdn.example/clip.mp4"))
+        form.addExternal(ExternalDownload(second, hlsHint = true))
+        assertEquals(listOf(true, false, true), form.buildRequests(true, "", "").map { it.hlsHint })
+        form.keepOnly(setOf(second))
+        assertEquals(true, form.buildRequests(false, "", "").single().hlsHint)
+        form.urlText = "https://cdn.example/play?sign=changed"
+        assertEquals(false, form.buildRequests(false, "", "").single().hlsHint)
+    }
+
     @Test fun batchPreservesPerEntryNamesEvenAfterEditingSingleton() {
         val url = "https://example.com/one.zip"
         val form = form("$url\n  out=one-custom.zip")

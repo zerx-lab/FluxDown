@@ -114,12 +114,29 @@ fn parse_range(head: &str, len: u64) -> Option<(u64, u64)> {
     (start <= end).then_some((start, end))
 }
 
+const PLAYLIST: &str = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n\
+    #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\nsegment\n#EXT-X-ENDLIST\n";
+
 async fn serve(mut stream: TcpStream) -> std::io::Result<()> {
     let head = read_head(&mut stream).await?;
     let request_line = head.lines().next().unwrap_or_default();
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let path = parts.next().unwrap_or_default();
+    let fixture = match path {
+        "/play?sign=a%2Fb" | "/play?sign=c%2Fd" | "/export" => Some(PLAYLIST),
+        "/init.mp4" => Some("init"),
+        "/segment" => Some("video"),
+        _ => None,
+    };
+    if let Some(body) = fixture {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            if method == "HEAD" { "" } else { body },
+        );
+        return stream.write_all(response.as_bytes()).await;
+    }
     let (len, throttled) = match path {
         "/fast.bin" => (FAST_LEN, false),
         "/slow.bin" => (SLOW_LEN, true),
@@ -227,6 +244,7 @@ fn create_request(url: String) -> CreateTaskRequestDto {
         save_site_auth: false,
         unattended: false,
         offered_save_dir: None,
+        hls_hint: false,
     }
 }
 
@@ -509,6 +527,81 @@ async fn local_host_downloads_then_pauses_resumes_and_deletes() {
     core.shutdown_local().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_host_preserves_hls_intent_for_silent_create_and_mixed_import() {
+    let dirs = Dirs::new("hls");
+    let server = HttpServer::start().await;
+    let core = FluxCore::new().expect("core");
+    let session = core.open_local(dirs.config()).await.expect("open local");
+    first_snapshot(&session).await;
+
+    let mut silent = create_request(server.url("play?sign=a%2Fb"));
+    silent.file_name = "silent.mp4".to_owned();
+    silent.unattended = true;
+    silent.hls_hint = true;
+    let id = session.create_task(silent).await.expect("silent capture");
+    wait_task(&session, &id, "silent HLS", |s| {
+        s.status == STATUS_COMPLETED
+    })
+    .await;
+    assert_file(&dirs.save().join("silent.mp4"), b"initvideo");
+
+    // 同一份正文，媒体条目应拼接分片，普通附件应保留清单。稍后下载还要经过持久化恢复。
+    let mut common = create_request(String::new());
+    common.start_paused = true;
+    let items = vec![
+        ImportItemDto {
+            url: server.url("play?sign=c%2Fd"),
+            file_name: "confirmed.mp4".to_owned(),
+            hls_hint: true,
+            ..Default::default()
+        },
+        ImportItemDto {
+            url: server.url("export"),
+            file_name: "stations.m3u".to_owned(),
+            ..Default::default()
+        },
+    ];
+    let handle = session.start_import(vec![ImportBatchDto { common, items }]);
+    let summary = tokio::time::timeout(STEP, async {
+        loop {
+            if let ImportUpdateDto::Finished { summary } =
+                handle.next_update().await.expect("update")
+            {
+                break summary;
+            }
+        }
+    })
+    .await
+    .expect("import finished");
+    assert_eq!(summary.succeeded, 2, "{summary:?}");
+
+    let json = session
+        .call("daemon.task.list".to_owned(), None)
+        .await
+        .expect("list");
+    let tasks: Vec<fluxdown_protocol::TaskDto> = serde_json::from_str(&json).expect("tasks");
+    for (name, expected) in [
+        ("confirmed.mp4", b"initvideo".as_slice()),
+        ("stations.m3u", PLAYLIST.as_bytes()),
+    ] {
+        let task = tasks
+            .iter()
+            .find(|t| t.file_name == name)
+            .expect("imported task");
+        assert_eq!(task.status, STATUS_PAUSED);
+        session.resume(task.task_id.clone()).await.expect("resume");
+        wait_task(&session, &task.task_id, name, |s| {
+            s.status == STATUS_COMPLETED
+        })
+        .await;
+        assert_file(&dirs.save().join(name), expected);
+    }
+
+    session.disconnect();
+    core.shutdown_local().await;
+}
+
 /// 真实本机主机：`start_import` 跨两块（256 + 44）经 `daemon.task.createMany` 建任务，单条非法校验值被逐条拒绝，
 /// 其余全部落库并经事件到达 UI。任务以「暂停」创建，不触发下载。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -525,6 +618,7 @@ async fn local_host_imports_chunked_batches_with_per_item_rejection() {
         .map(|index| ImportItemDto {
             url: server.url(&format!("import-{index}.bin")),
             file_name: String::new(),
+            hls_hint: false,
             // 第 7 条的校验值非法：只拒绝它，不影响同块其余条目。
             checksum: if index == 7 {
                 "not-a-checksum".to_owned()
