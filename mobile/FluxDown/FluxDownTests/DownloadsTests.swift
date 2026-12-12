@@ -1116,6 +1116,33 @@ struct DownloadsRowModelTests {
         #expect(try item(makeTask("a", .paused, downloaded: 5, total: 10)).ringProgress == 0.5)
     }
 
+    @Test func missingFilesOfferRingAndVoiceOverActionsOnlyForReplayableLinks() throws {
+        func row(_ url: String, missing: Bool = true) throws -> TaskItem {
+            try firstItem(derive(makeState([makeTask("a", .completed, url: url, missing: missing)])))
+        }
+        func expectNoRedownload(_ url: String) throws {
+            let item = try row(url)
+            #expect(item.visual == .missing)
+            #expect(item.ring == nil)
+            #expect(item.accessibilityRingAction == nil)
+            #expect(try row(url, missing: false).ring == .open)
+        }
+        for url in ["blob:https://example.com/test", "data:text/plain,test", "torrent-file://test"] {
+            try expectNoRedownload(url)
+        }
+        #if !FULL_FLAVOR
+        try expectNoRedownload("magnet:?xt=urn:btih:0123456789012345678901234567890123456789")
+        #endif
+
+        let replayable = try row("https://example.com/test")
+        #expect(replayable.ring == .redownload)
+        #expect(replayable.accessibilityRingAction == .redownload)
+
+        let loading = try firstItem(derive(makeState([makeTask("a", .preparing)])))
+        #expect(loading.ring == .preparing)
+        #expect(loading.accessibilityRingAction == nil)
+    }
+
     @Test func etaOnlyWhileDownloadingWithKnownSpeedAndSize() throws {
         let task = makeTask("a", .downloading, downloaded: 100, total: 1100)
         #expect(try firstItem(derive(makeState([task], speeds: ["a": 100]))).eta == 10)

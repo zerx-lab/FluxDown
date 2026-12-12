@@ -286,6 +286,8 @@ export interface DaemonCreateTaskParams {
   /** 一次性 blob 引用（与 `request.torrentB64` 互斥）。 */
   torrentBlobId?: string | null;
   unattended?: boolean;
+  /** Explicit re-download bypasses duplicate URLs and existing-file adoption. */
+  freshDownload?: boolean;
   /** 已知文件大小（字节，>0 才生效）。 */
   hintFileSize?: number | null;
   /** 参照文件名（浏览器捕获的原始名）：显式名缺扩展名时借它的扩展名补全。 */

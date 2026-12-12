@@ -126,6 +126,7 @@ impl LinkTaskCreator for DaemonTaskCreator {
                     torrent_blob_id: None,
                     // 对端下发的任务没有人在本机确认选择框：全选文件直接开始。
                     unattended: true,
+                    fresh_download: false,
                     hint_file_size: None,
                     name_hint: None,
                     category_route,

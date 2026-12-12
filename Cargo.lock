@@ -3952,6 +3952,7 @@ dependencies = [
  "fluxdown_ui_i18n",
  "fluxdown_ui_icon_pack",
  "fluxdown_ui_theme",
+ "futures-channel",
  "gpui-base",
  "gpui-component",
  "gpui-fast",

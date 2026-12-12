@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Environment
 import android.os.storage.StorageManager
+import android.provider.DocumentsContract
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -87,6 +88,43 @@ internal fun storageLayout(context: Context): StorageLayout {
     val appRoots = externalFiles.mapNotNull { it.parentFile } + context.filesDir + context.cacheDir
     val withPrimary = if (volumes.any { it.path == primary.path }) volumes else listOf(StorageRoot(internalLabel, primary.path, false)) + volumes
     return StorageLayout(primary, withPrimary, appRoots)
+}
+
+private val hiddenExternalStorageSubtrees = arrayOf("Android/data", "Android/obb", "Android/sandbox")
+
+internal fun StorageLayout.folderDocumentId(path: String, restrictAppDirectories: Boolean = true): String? {
+    val normalizedPath = sharedStoragePath(path, primary)?.path ?: return null
+    val volume = volumes.firstOrNull { normalizedPath == it.path || normalizedPath.startsWith("${it.path}/") } ?: return null
+    val relativePath = normalizedPath.removePrefix(volume.path).trimStart('/')
+    // The system viewer cannot list these app subtrees, including this app's own external files.
+    if (restrictAppDirectories && hiddenExternalStorageSubtrees.any {
+            relativePath.startsWith(it, ignoreCase = true) && (relativePath.length == it.length || relativePath[it.length] == '/')
+        }
+    ) return null
+    val volumeId = if (volume.path == primary.path) "primary" else File(volume.path).name
+    return "$volumeId:$relativePath"
+}
+
+internal fun Context.folderDocumentId(path: String): String? =
+    storageLayout(this).folderDocumentId(path, restrictAppDirectories = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+
+/** Opens an external storage directory in the system viewer, if supported. */
+internal fun Context.openFolder(path: String): Boolean {
+    val documentId = folderDocumentId(path) ?: return false
+    val uri = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", documentId)
+    val view = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    return try {
+        startActivity(view)
+        true
+    } catch (e: ActivityNotFoundException) {
+        android.util.Log.i("FluxDown", "no directory viewer: ${e.message}")
+        false
+    } catch (e: SecurityException) {
+        android.util.Log.w("FluxDown", "directory viewer denied access: ${e.message}")
+        false
+    }
 }
 
 /** 按路径写入共享存储的授权：Android 11+ 为「所有文件访问」，更低版本为存储运行时权限（Android 10 另靠 legacy 存储）。 */

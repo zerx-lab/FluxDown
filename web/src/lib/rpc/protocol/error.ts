@@ -59,6 +59,7 @@ export type ErrorReason =
   | 'targetDeviceOffline'
   | 'remoteTaskGone'
   | 'taskStateConflict'
+  | 'requestNotDispatched'
   | 'taskDeviceMismatch'
   | 'saveDirUnavailable'
   | 'taskFilesInUse'

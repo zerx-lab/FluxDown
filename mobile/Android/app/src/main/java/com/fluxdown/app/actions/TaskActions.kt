@@ -14,6 +14,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.core.content.FileProvider
 import com.fluxdown.app.R
@@ -21,6 +22,9 @@ import com.fluxdown.app.i18n.str
 import com.fluxdown.app.nav.AppNavigator
 import com.fluxdown.app.nav.SheetRoute
 import com.fluxdown.app.shell.LocalAppearance
+import com.fluxdown.app.ui.folderDocumentId
+import com.fluxdown.app.ui.openFolder
+import com.fluxdown.core.host.CreateTaskRequest
 import com.fluxdown.core.host.HostErrorCode
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.host.HostSession
@@ -53,10 +57,24 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-internal enum class LocalFileAvailability {
-    Pending, RegularFile, Unavailable;
+/** Re-download uses the connected host. Browser-only and torrent-file URLs cannot be replayed. */
+internal val Task.canRedownload: Boolean
+    get() = (status == TaskStatus.Completed || status == TaskStatus.Failed) &&
+        !isBrowserOnlyUrl && !url.startsWith("torrent-file://")
 
-    val canTryOpen: Boolean get() = this != Unavailable
+/** Recreate from the current source, not the original link retained for sharing. */
+internal fun Task.redownloadRequest(): CreateTaskRequest = CreateTaskRequest(
+    url = url,
+    fileName = fileName,
+    saveDir = saveDir,
+    queueId = queueId,
+)
+
+internal enum class LocalFileAvailability {
+    Pending, RegularFile, Directory, Unavailable;
+
+    val canTryOpen: Boolean get() = this == Pending || this == RegularFile
+    val canOpen: Boolean get() = this == RegularFile || this == Directory
 }
 
 internal fun Task.initialLocalFileAvailability(localHost: Boolean): LocalFileAvailability =
@@ -66,24 +84,34 @@ internal fun Task.initialLocalFileAvailability(localHost: Boolean): LocalFileAva
         LocalFileAvailability.Unavailable
     }
 
-/** 普通文件才能交给系统查看器；多文件 BT 的顶层路径可能是目录。 */
-internal fun Task.openableLocalFile(localHost: Boolean): File? =
-    if (initialLocalFileAvailability(localHost).canTryOpen) {
-        File(saveDir, fileName).takeIf { it.isFile }
-    } else {
-        null
-    }
+/** Only multi-file torrent tasks can produce folders. Always check the actual artifact on disk. */
+internal fun Task.openableLocalFile(
+    localHost: Boolean,
+    canOpenFolder: (String) -> Boolean = { false },
+): File? {
+    if (initialLocalFileAvailability(localHost) == LocalFileAvailability.Unavailable) return null
+    val file = File(saveDir, fileName)
+    return file.takeIf { it.isFile || (protocol == TaskProtocol.Bt && it.isDirectory && canOpenFolder(it.path)) }
+}
 
-internal fun Task.probeLocalFileAvailability(localHost: Boolean): LocalFileAvailability =
-    if (openableLocalFile(localHost) != null) LocalFileAvailability.RegularFile else LocalFileAvailability.Unavailable
+internal fun Task.probeLocalFileAvailability(
+    localHost: Boolean,
+    canOpenFolder: (String) -> Boolean = { false },
+): LocalFileAvailability {
+    val file = openableLocalFile(localHost, canOpenFolder) ?: return LocalFileAvailability.Unavailable
+    return if (file.isDirectory) LocalFileAvailability.Directory else LocalFileAvailability.RegularFile
+}
 
 @Composable
 internal fun rememberLocalFileAvailability(task: Task, localHost: Boolean): State<LocalFileAvailability> {
+    val context = LocalContext.current
     val initial = task.initialLocalFileAvailability(localHost)
-    val result = remember(task.taskId, task.saveDir, task.fileName, initial) { mutableStateOf(initial) }
+    val result = remember(task.taskId, task.saveDir, task.fileName, task.protocol, initial) { mutableStateOf(initial) }
     if (initial == LocalFileAvailability.Pending) {
         LaunchedEffect(result) {
-            result.value = withContext(Dispatchers.IO) { task.probeLocalFileAvailability(localHost) }
+            result.value = withContext(Dispatchers.IO) {
+                task.probeLocalFileAvailability(localHost) { context.folderDocumentId(it) != null }
+            }
         }
     }
     return result
@@ -93,9 +121,10 @@ internal suspend fun dispatchLocalFile(
     task: Task,
     isCurrent: () -> Boolean,
     onUnavailable: () -> Unit,
+    canOpenFolder: (String) -> Boolean = { false },
     onOpen: (File) -> Unit,
 ) {
-    val file = withContext(Dispatchers.IO) { task.openableLocalFile(localHost = true) }
+    val file = withContext(Dispatchers.IO) { task.openableLocalFile(localHost = true, canOpenFolder) }
     if (!isCurrent()) return
     if (file == null) onUnavailable() else onOpen(file)
 }
@@ -106,12 +135,14 @@ internal suspend fun showProbingTaskMenu(
     isCurrent: () -> Boolean,
     open: FluxMenuItem.Action,
     rest: List<FluxMenuItem>,
+    canOpenFolder: (String) -> Boolean = { false },
+    openFolder: FluxMenuItem.Action = open,
     show: (State<List<FluxMenuItem>>) -> Unit,
 ) {
     val items = mutableStateOf<List<FluxMenuItem>>(listOf(open.copy(visible = false)) + rest)
     show(items)
-    dispatchLocalFile(task, isCurrent, onUnavailable = {}) {
-        items.value = listOf(open) + rest
+    dispatchLocalFile(task, isCurrent, onUnavailable = {}, canOpenFolder = canOpenFolder) { file ->
+        items.value = listOf(if (file.isDirectory) openFolder else open) + rest
     }
 }
 
@@ -138,19 +169,22 @@ class TaskActions(
         onSelect: (() -> Unit)? = null,
     ) {
         if (file != LocalFileAvailability.Pending || !isLocalHost()) {
-            overlays.showMenu(anchor, menuItems(task, boosted, file == LocalFileAvailability.RegularFile, onSelect))
+            overlays.showMenu(anchor, menuItems(task, boosted, file, onSelect))
             return
         }
-        val open = openMenuAction(task)
-        val rest = menuItems(task, boosted, opensFile = false, onSelect = onSelect)
+        val rest = menuItems(task, boosted, LocalFileAvailability.Unavailable, onSelect)
         // The owning shell outlives the originating lazy row and its probe.
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            showProbingTaskMenu(task, isLocalHost, open, rest) { overlays.showMenu(anchor, it) }
+            showProbingTaskMenu(task, isLocalHost, openMenuAction(task), rest, ::canOpenFolder, openMenuAction(task, directory = true)) {
+                overlays.showMenu(anchor, it)
+            }
         }
     }
 
-    private fun openMenuAction(task: Task) =
-        FluxMenuItem.Action(s(R.string.openFile), { open(task) }, FluxIcons.ExternalLink)
+    private fun openMenuAction(task: Task, directory: Boolean = false) =
+        FluxMenuItem.Action(s(if (directory) R.string.openFolder else R.string.openFile), { open(task) }, FluxIcons.ExternalLink)
+
+    internal fun canOpenFolder(path: String): Boolean = context.folderDocumentId(path) != null
 
     private fun s(id: Int, vararg args: Pair<String, Any?>) = context.str(id, *args)
 
@@ -181,6 +215,8 @@ class TaskActions(
         "taskFilesNotDeleted" -> s(R.string.errReasonTaskFilesNotDeleted)
         "taskFileClearPending" -> s(R.string.errReasonTaskFileClearPending)
         "browserRequestRequired" -> s(R.string.taskErrorPostOnlyResume)
+        "taskRestartTimeout" -> s(R.string.errReasonTaskRestartTimeout)
+        "saveDirUnavailable" -> s(R.string.errReasonSaveDirUnavailable)
         else -> when (e.code) {
             HostErrorCode.Conflict -> s(R.string.localServiceConflict)
             HostErrorCode.InvalidArgument -> s(R.string.localServiceInvalidArgument)
@@ -248,18 +284,15 @@ class TaskActions(
         onDone()
     }) { if (ids.size == 1) delete(ids[0], withFiles) else deleteMany(ids, withFiles) }
 
-    /** 可重新下载：本地任务且 url 不是 `torrent-file://` 哨兵（与 GPUI `redownload_commands` 同规则）。 */
-    fun canRedownload(task: Task): Boolean =
-        (task.status == TaskStatus.Completed || task.status == TaskStatus.Failed) && !task.url.startsWith("torrent-file://")
-
-    /** 重新下载需确认：删除任务与已有文件后按原参数重建（GPUI `DownloadsCommand::Redownload` 同语义）。 */
+    /** The task's host decides whether to restart in place or recreate. */
     fun confirmRedownload(task: Task) {
         if (!guard()) return
-        if (!canRedownload(task)) {
+        if (!task.canRedownload) {
             haptics.reject()
             overlays.toast(s(R.string.mobileFileNotFound), FluxToastKind.Warn, FluxIcons.FileWarning)
             return
         }
+        val owner = session()
         overlays.showDialog(
             FluxDialogSpec(
                 title = s(R.string.redownloadTask),
@@ -267,24 +300,19 @@ class TaskActions(
                 icon = FluxIcons.RotateCw,
                 buttons = listOf(
                     FluxDialogButton(s(R.string.cancel)),
-                    FluxDialogButton(s(R.string.redownloadTask), FluxDialogButtonStyle.Primary) { redownload(task) },
+                    FluxDialogButton(s(R.string.redownloadTask), FluxDialogButtonStyle.Primary) { redownload(task, owner) },
                 ),
             ),
         )
     }
 
-    private fun redownload(task: Task) = run({
-        overlays.toast(s(R.string.mobileDownloadStarted), FluxToastKind.Accent, FluxIcons.RotateCw)
-    }) {
-        delete(task.taskId, true)
-        createTask(
-            com.fluxdown.core.host.CreateTaskRequest(
-                url = task.url,
-                fileName = task.fileName,
-                saveDir = task.saveDir,
-                queueId = task.queueId,
-            ),
-        )
+    private fun redownload(task: Task, owner: HostSession) {
+        if (session() !== owner) return
+        run({
+            overlays.toast(s(R.string.mobileDownloadStarted), FluxToastKind.Accent, FluxIcons.RotateCw)
+        }) {
+            owner.redownloadTask(task.taskId, task.redownloadRequest())
+        }
     }
 
     fun rename(task: Task) {
@@ -362,6 +390,17 @@ class TaskActions(
      */
     fun openLocalFile(task: Task) = openLocalFile(task, requireCurrentLocalHost = false)
 
+    internal fun openContainingFolder(task: Task) {
+        if (isLocalHost()) openLocalFolder(task.saveDir)
+    }
+
+    private fun openLocalFolder(path: String) {
+        if (!context.openFolder(path)) {
+            haptics.reject()
+            overlays.toast(s(R.string.mobileLocalFolderReadFailed), FluxToastKind.Warn)
+        }
+    }
+
     private fun openLocalFile(task: Task, requireCurrentLocalHost: Boolean, onUnavailable: (() -> Unit)? = null) {
         scope.launch {
             dispatchLocalFile(task, { !requireCurrentLocalHost || isLocalHost() }, onUnavailable = {
@@ -371,7 +410,9 @@ class TaskActions(
                     haptics.reject()
                     overlays.toast(s(R.string.mobileFileNotFound), FluxToastKind.Warn, FluxIcons.FileWarning)
                 }
-            }, onOpen = ::viewLocalFile)
+            }, canOpenFolder = { onUnavailable == null && canOpenFolder(it) }) { file ->
+                if (file.isDirectory) openLocalFolder(file.path) else viewLocalFile(file)
+            }
         }
     }
 
@@ -419,9 +460,9 @@ class TaskActions(
      * 位于重新下载与复制链接之前。顺序是单选（最稀有优先 / 按顺序下载，混选都不点亮）；
      * 首尾文件块是独立复选框（全部开启才勾上，点击设为反值）。
      */
-    fun menuItems(task: Task, boosted: Boolean, opensFile: Boolean, onSelect: (() -> Unit)? = null): List<FluxMenuItem> = buildList {
+    internal fun menuItems(task: Task, boosted: Boolean, file: LocalFileAvailability, onSelect: (() -> Unit)? = null): List<FluxMenuItem> = buildList {
         val st = task.status
-        if (opensFile && isLocalHost()) add(openMenuAction(task))
+        if (file.canOpen && isLocalHost()) add(openMenuAction(task, directory = file == LocalFileAvailability.Directory))
         if (st == TaskStatus.Completed && onSelect != null) {
             add(FluxMenuItem.Action(s(R.string.mobileTaskDetail), { showDetails(task) }, FluxIcons.Info))
         }
@@ -444,7 +485,7 @@ class TaskActions(
             if (items.isNotEmpty() && size > beforeEdit) add(FluxMenuItem.Divider)
             addAll(items)
         }
-        if (canRedownload(task)) add(FluxMenuItem.Action(s(R.string.redownloadTask), { confirmRedownload(task) }, FluxIcons.RotateCw))
+        if (task.canRedownload) add(FluxMenuItem.Action(s(R.string.redownloadTask), { confirmRedownload(task) }, FluxIcons.RotateCw))
         add(FluxMenuItem.Action(s(R.string.copyUrl), { copyLink(task) }, FluxIcons.Copy))
         add(FluxMenuItem.Action(s(R.string.mobileShareLink), { shareLink(task) }, FluxIcons.Share2))
         if (st != TaskStatus.Completed) add(FluxMenuItem.Action(s(R.string.moveToQueueAction), { moveToQueue(listOf(task.taskId)) }, FluxIcons.Rows3))

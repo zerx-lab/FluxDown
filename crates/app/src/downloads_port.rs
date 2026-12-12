@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use base64::Engine as _;
-use fluxdown_protocol::method;
+use fluxdown_protocol::{daemon::TaskRestartFileOutcome, method};
 use fluxdown_ui_downloads::{DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture};
 use serde_json::{Value, json};
 
@@ -254,11 +254,44 @@ impl DownloadsPort for AgentDownloadsPort {
     }
 }
 
+async fn persisted_task(
+    client: &AgentClient,
+    task_id: String,
+) -> Result<fluxdown_protocol::TaskDto, fluxdown_protocol::RpcErrorData> {
+    client
+        .call(
+            method::DAEMON_TASK_GET,
+            Some(json!({ "taskId": task_id, "persisted": true })),
+        )
+        .await
+}
+
+#[cfg(any(windows, test))]
+pub(crate) async fn shell_task_args(
+    client: &AgentClient,
+    task_id: String,
+    reveal: bool,
+) -> Result<[String; 3], fluxdown_protocol::RpcErrorData> {
+    use fluxdown_protocol::shell_open::{OPEN_TASK_ARG, REVEAL_TASK_ARG};
+
+    let task = persisted_task(client, task_id).await?;
+    let flag = if reveal {
+        REVEAL_TASK_ARG
+    } else {
+        OPEN_TASK_ARG
+    };
+    Ok([flag.to_owned(), task.save_dir, task.file_name])
+}
+
 impl AgentDownloadsPort {
     fn execute_rpc(&self, command: DownloadsCommand) -> PortFuture<DownloadsResult> {
         let client = self.client.clone();
         Box::pin(async move {
             let (method, params) = match command {
+                DownloadsCommand::ReadPersistedTask { task_id } => {
+                    let task = persisted_task(&client, task_id).await?;
+                    return Ok(DownloadsResult::PersistedTask(Box::new(task)));
+                }
                 DownloadsCommand::TaskEditInfo { task_id } => {
                     let snapshot: fluxdown_protocol::TaskEditSnapshot = client
                         .call(
@@ -511,14 +544,14 @@ impl AgentDownloadsPort {
                     (method::DAEMON_QUEUE_BOOST, json!({ "id": task_id }))
                 }
                 DownloadsCommand::Redownload(request, task_id) => {
-                    let recreate: bool = client
+                    let outcome: TaskRestartFileOutcome = client
                         .call(
                             method::DAEMON_TASK_RESTART_FILE,
                             Some(json!({ "taskId": task_id, "recreateIfPresent": true })),
                         )
                         .await?;
-                    if !recreate {
-                        return Ok(DownloadsResult::Unit);
+                    if outcome == TaskRestartFileOutcome::RestartedInPlace {
+                        return Ok(DownloadsResult::RestartedInPlace);
                     }
                     (
                         method::DAEMON_TASK_CREATE,
@@ -526,6 +559,7 @@ impl AgentDownloadsPort {
                             request: *request,
                             torrent_blob_id: None,
                             unattended: false,
+                            fresh_download: true,
                             hint_file_size: None,
                             name_hint: None,
                             category_route: None,

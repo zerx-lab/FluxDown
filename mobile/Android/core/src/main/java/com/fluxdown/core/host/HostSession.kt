@@ -33,6 +33,8 @@ interface HostSession {
 
     // daemon.task.*
     suspend fun createTask(request: CreateTaskRequest): String
+    /** Restart on the owning host; [request] is used only if the host requires recreation. */
+    suspend fun redownloadTask(taskId: String, request: CreateTaskRequest): String
     suspend fun pause(taskId: String)
     suspend fun resume(taskId: String)
     suspend fun delete(taskId: String, deleteFiles: Boolean)

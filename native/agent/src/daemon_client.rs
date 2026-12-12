@@ -483,7 +483,7 @@ impl DaemonClient {
             }
         }
         if !self.is_connected() {
-            return Err(unavailable_object());
+            return Err(not_dispatched_object());
         }
         let params = match params {
             Some(params) => Some(
@@ -500,7 +500,7 @@ impl DaemonClient {
                 ack,
             })
             .await
-            .map_err(|_| unavailable_object())?;
+            .map_err(|_| not_dispatched_object())?;
         if let Some(queued) = queued {
             *queued = true;
         }
@@ -918,7 +918,7 @@ async fn relaunch_or_poll(
 
 fn fail_queued_commands(commands: &mut mpsc::Receiver<ClientCommand>) {
     while let Ok(command) = commands.try_recv() {
-        if command.ack.send(Err(unavailable_object())).is_err() {
+        if command.ack.send(Err(not_dispatched_object())).is_err() {
             tracing::trace!("queued daemon caller dropped its response receiver");
         }
     }
@@ -1750,6 +1750,10 @@ fn unavailable_object() -> RpcErrorObject {
     RpcErrorObject::application("daemon unavailable", unavailable_error())
 }
 
+fn not_dispatched_object() -> RpcErrorObject {
+    RpcErrorObject::application("daemon unavailable", RpcErrorData::not_dispatched())
+}
+
 fn internal_error() -> RpcErrorData {
     RpcErrorData::new(ApplicationErrorCode::Internal, false)
 }
@@ -1793,13 +1797,12 @@ mod tests {
         let client = DaemonClient::disconnected();
         let result = client
             .call::<serde_json::Value, serde_json::Value>(
-                fluxdown_protocol::method::DAEMON_TASK_CREATE,
+                fluxdown_protocol::method::DAEMON_TASK_EDIT,
                 Some(serde_json::json!({})),
             )
             .await;
         let error = result.expect_err("disconnected command must fail");
-        assert_eq!(error.code, ApplicationErrorCode::Unavailable);
-        assert!(error.retryable);
+        assert_eq!(error, fluxdown_protocol::RpcErrorData::not_dispatched());
     }
 
     fn pending_client() -> (

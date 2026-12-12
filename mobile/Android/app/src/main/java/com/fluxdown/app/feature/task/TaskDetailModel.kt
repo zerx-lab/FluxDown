@@ -1,6 +1,7 @@
 package com.fluxdown.app.feature.task
 
 import androidx.compose.runtime.Immutable
+import com.fluxdown.app.actions.canRedownload
 import com.fluxdown.app.ui.TaskVisualState
 import com.fluxdown.app.ui.visualState
 import com.fluxdown.core.model.Category
@@ -33,6 +34,7 @@ internal data class DetailModel(
     val boosted: Boolean,
 ) {
     val isTransferring: Boolean get() = task.status == TaskStatus.Downloading
+    val showsMissingFileRedownload: Boolean get() = visual == TaskVisualState.Missing && task.canRedownload
     val hlsFragments get() = runtime?.hlsFragments?.takeIf { it.fraction != null }
     val progress: Float? get() = hlsFragments?.fraction ?: task.progress
 

@@ -147,6 +147,7 @@ impl ApiHost for AgentApiHost {
                     request,
                     torrent_blob_id: None,
                     unattended: false,
+                    fresh_download: false,
                     hint_file_size: None,
                     name_hint: None,
                     category_route: None,

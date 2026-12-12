@@ -423,6 +423,7 @@ nonisolated final class UnavailableSession: HostSession {
 
     func categorySaveDir(fileName: String, url: String) -> String? { nil }
     func createTask(_ request: CreateTaskRequest) async throws(HostError) -> String { throw error }
+    func redownloadTask(_ taskId: String, request: CreateTaskRequest) async throws(HostError) -> String { throw error }
     func pause(_ taskId: String) async throws(HostError) { throw error }
     func resume(_ taskId: String) async throws(HostError) { throw error }
     func delete(_ taskId: String, deleteFiles: Bool) async throws(HostError) { throw error }

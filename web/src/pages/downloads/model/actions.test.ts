@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { canCopyTaskFiles, canOpenTaskFile, canRevealTaskFile, isDownloadable } from './actions'
+import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from 'bun:test'
+import { canCopyTaskFiles, canOpenTaskFile, canRedownload, canRevealTaskFile, isDownloadable, redownloadViews } from './actions'
 import type { DownloadTaskView } from './task'
-import { CAPABILITY_AGENT_COPY_TASK_FILES, CAPABILITY_AGENT_OPEN_TASK_FILES, rpcStore } from '../../../lib/rpc'
+import { CAPABILITY_AGENT_COPY_TASK_FILES, CAPABILITY_AGENT_OPEN_TASK_FILES, rpc, rpcStore } from '../../../lib/rpc'
 import type { ServiceHello } from '../../../lib/rpc'
 
 function mockHello(capabilities: string[]): ServiceHello {
@@ -21,6 +21,7 @@ function view(overrides: Partial<DownloadTaskView> = {}): DownloadTaskView {
     source: 'local',
     state: 'completed',
     fileMissing: false,
+    requestMethod: '',
     ...overrides,
   } as unknown as DownloadTaskView
 }
@@ -107,4 +108,49 @@ describe('actions task file permissions', () => {
       expect(canCopyTaskFiles([view({}), view({ taskId: 't2', source: 'remote' })])).toBe(false)
     })
   })
+})
+
+test('re-download never replaces a task on a legacy in-place receipt', async () => {
+  const restarts: Parameters<typeof rpc.daemon.task.restartFile>[0][] = []
+  const creates: Parameters<typeof rpc.daemon.task.create>[0][] = []
+  spyOn(rpc.daemon.task, 'restartFile').mockImplementation(async (params) => {
+    restarts.push(params)
+    return restarts.length === 1 ? { ok: true } : true
+  })
+  spyOn(rpc.daemon.task, 'create').mockImplementation(async (params) => {
+    creates.push(params)
+    return { taskId: 'replacement' }
+  })
+  try {
+    const url = 'https://example.test/report.pdf'
+    const dto = { taskId: 't1', url, originUrl: '', fileName: 'report.pdf', saveDir: '/reports' } as NonNullable<DownloadTaskView['dto']>
+    const tasks = [view({ url, dto })]
+    expect(await redownloadViews(tasks)).toBe(true)
+    expect(creates).toHaveLength(0)
+    expect(await redownloadViews(tasks)).toBe(true)
+    const restart = { taskId: 't1', recreateIfPresent: true }
+    expect(restarts).toEqual([restart, restart])
+    expect(creates).toHaveLength(1)
+    expect(creates[0]).toMatchObject({
+      request: { url, fileName: 'report.pdf', saveDir: '/reports' },
+      freshDownload: true,
+    })
+  } finally {
+    jest.restoreAllMocks()
+  }
+})
+
+test('browser-only artifacts cannot be redownloaded from the host', () => {
+  expect(canRedownload(view({ url: 'blob:https://example.test/id' }))).toBe(false)
+  expect(canRedownload(view({ url: 'https://example.test/report.pdf', originUrl: 'data:text/plain,hi' }))).toBe(false)
+})
+
+test('re-download requires a replayable request even when the file is missing', () => {
+  const url = 'https://example.test/report.pdf'
+  for (const state of ['completed', 'failed'] as const) {
+    for (const fileMissing of [false, true]) {
+      expect(canRedownload(view({ url, state, fileMissing }))).toBe(true)
+      expect(canRedownload(view({ url, state, fileMissing, requestMethod: 'POST' }))).toBe(false)
+    }
+  }
 })

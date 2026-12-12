@@ -89,6 +89,31 @@ class LocalDirectoryFilesTest {
     }
 
     @Test
+    fun folderViewerUsesTheActualVolumeAndRejectsPrivateSubtrees() {
+        val sd = "/storage/ABCD-1234"
+        val layout = StorageLayout(
+            primary,
+            listOf(StorageRoot("Internal", primary.path, false), StorageRoot("SD", sd, true)),
+            appRoots,
+        )
+        assertEquals("primary:", layout.folderDocumentId(primary.path))
+        assertEquals("primary:Download/My Folder", layout.folderDocumentId("/sdcard/Download/My Folder"))
+        assertEquals("ABCD-1234:我的 下载/batch", layout.folderDocumentId("$sd/我的 下载/batch"))
+        assertEquals(null, layout.folderDocumentId("/data/user/0/com.fluxdown.app/files/downloads"))
+        assertEquals(null, layout.folderDocumentId("/storage/emulated/01/Download/batch"))
+        for (root in listOf(primary.path, sd)) {
+            assertEquals(null, layout.folderDocumentId("$root/Android/./data/com.fluxdown.app"))
+            assertEquals(null, layout.folderDocumentId("$root/Android/OBB/other.app"))
+            assertEquals(null, layout.folderDocumentId("$root/android/sandbox"))
+            assertTrue(layout.folderDocumentId("$root/Android/media/app") != null)
+        }
+        assertEquals(
+            "primary:Android/data/com.fluxdown.app",
+            layout.folderDocumentId("${primary.path}/Android/data/com.fluxdown.app", restrictAppDirectories = false),
+        )
+    }
+
+    @Test
     fun enumeratesOnlyVisibleImmediateDirectoriesInStableCaseInsensitiveOrder() {
         val parent = temporary.newFolder("listing")
         for (name in listOf("zoo", "Beta", ".hidden", "alpha", "中文")) {

@@ -302,10 +302,19 @@ impl DaemonService {
                 )
             }
             method::DAEMON_TASK_GET => {
-                let params = parse_params::<IdParams>(params)?;
+                let params = parse_params::<GetTaskParams>(params)?;
+                if params.persisted {
+                    let task = self
+                        .db
+                        .load_task_by_id(&params.task.id)
+                        .await
+                        .map_err(|_| internal_error("could not read saved task".to_owned()))?
+                        .ok_or_else(not_found)?;
+                    return to_value(fluxdown_engine_protocol::task_info_to_dto(task));
+                }
                 let task = self
                     .events
-                    .inspect(|snapshot| snapshot.task(&params.id).cloned())
+                    .inspect(|snapshot| snapshot.task(&params.task.id).cloned())
                     .ok_or_else(not_found)?;
                 to_value(task)
             }
@@ -2277,6 +2286,7 @@ impl DaemonService {
                 hint_file_size: params.hint_file_size.filter(|size| *size > 0).unwrap_or(0),
                 name_hint: params.name_hint.unwrap_or_default(),
                 unattended: params.unattended,
+                fresh_download: params.fresh_download,
                 category_route: params.category_route,
             })
             .await;
@@ -3114,6 +3124,15 @@ struct IdParams {
 }
 
 #[derive(Deserialize)]
+struct GetTaskParams {
+    #[serde(flatten)]
+    task: IdParams,
+    /// File actions need the saved artifact path, not live progress.
+    #[serde(default)]
+    persisted: bool,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RestartFileParams {
     #[serde(alias = "taskId", alias = "queueId", alias = "groupId")]
@@ -3881,6 +3900,75 @@ mod tests {
         );
         assert!(match_site_auth(store, "magnet:?xt=urn:btih:abc").is_none());
         assert!(match_site_auth("not json", "https://example.com/a.bin").is_none());
+    }
+
+    #[tokio::test]
+    async fn persisted_task_read_uses_the_committed_path_without_changing_default_task_reads() {
+        use fluxdown_protocol::{DaemonSnapshot, method};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("fluxdown_task_read_{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let db = fluxdown_engine::db::Db::open(&dir).await.unwrap();
+        db.insert_task(
+            "artifact",
+            "https://example.com/a",
+            "file.bin",
+            "/moved",
+            1,
+            0,
+            "",
+            "",
+            "",
+            3,
+        )
+        .await
+        .unwrap();
+        let mut projected = db.load_task_by_id("artifact").await.unwrap().unwrap();
+        projected.save_dir = "/original".to_owned();
+        let events = crate::event_hub::DaemonEventHub::new(
+            DaemonSnapshot {
+                tasks: vec![fluxdown_engine_protocol::task_info_to_dto(projected)],
+                ..DaemonSnapshot::default()
+            },
+            32,
+        );
+        let selections = crate::selection::DaemonSelection::new(events.clone());
+        let blobs = Arc::new(
+            crate::blob_store::BlobStore::open(dir.join("blobs"))
+                .await
+                .unwrap(),
+        );
+        let service = DaemonService::new(
+            crate::service_hello("task-read-test", Vec::new()),
+            events,
+            selections,
+            blobs,
+            crate::actor::DaemonActorHandle::disconnected(),
+            db,
+            dir.clone(),
+            #[cfg(feature = "plugins")]
+            None,
+        );
+        let read = |params| {
+            service.call_inner(
+                "task-read-test",
+                true,
+                method::DAEMON_TASK_GET,
+                Some(params),
+            )
+        };
+        let persisted = read(json!({"taskId": "artifact", "persisted": true}))
+            .await
+            .unwrap();
+        assert_eq!(persisted["saveDir"], "/moved");
+        let default = read(json!({"id": "artifact"})).await.unwrap();
+        assert_eq!(default["saveDir"], "/original");
+        service.db.close().await;
+        drop(service);
+        tokio::fs::remove_dir_all(dir)
+            .await
+            .expect("remove task read directory");
     }
 
     #[tokio::test]

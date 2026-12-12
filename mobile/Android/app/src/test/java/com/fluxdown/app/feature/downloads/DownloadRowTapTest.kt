@@ -27,6 +27,22 @@ class DownloadRowTapTest {
         "test", "torrent-file://test", "", path.name, path.parentFile!!.path, TaskStatus.Completed, 1, 1,
     )
 
+    @Test fun missingFilesOfferRowActionsOnlyForReplayableLinks() {
+        val missing = completed(File("/downloads/test")).copy(fileMissing = true)
+        for (url in listOf("blob:https://example.com/test", "data:text/plain,test", "torrent-file://test")) {
+            val task = missing.copy(url = url)
+            assertEquals(url, false, task.hasDownloadRowPrimaryAction())
+            assertEquals(url, true, task.copy(fileMissing = false).hasDownloadRowPrimaryAction())
+        }
+        assertEquals(true, missing.copy(url = "https://example.com/test").hasDownloadRowPrimaryAction())
+    }
+
+    @Test fun browserOnlyFailureHasNoRetryButStillOffersPauseWhilePreparing() {
+        val task = completed(File("/downloads/test")).copy(url = "blob:https://example.com/test")
+        assertEquals(false, task.copy(status = TaskStatus.Failed).hasDownloadRowPrimaryAction())
+        assertEquals(true, task.copy(status = TaskStatus.Preparing).hasDownloadRowPrimaryAction())
+    }
+
     @Test fun completedRegularFileOpensUnlessSelecting() {
         val file = files.newFile("single.iso")
         val openable = completed(file).openableLocalFile(localHost = true)

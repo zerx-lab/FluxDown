@@ -29,6 +29,7 @@ struct BtGuardStoresTests {
         func close() {}
         func categorySaveDir(fileName _: String, url _: String) -> String? { nil }
         func createTask(_: CreateTaskRequest) async throws(HostError) -> String { "" }
+        func redownloadTask(_: String, request _: CreateTaskRequest) async throws(HostError) -> String { "" }
         func pause(_: String) async throws(HostError) {}
         func resume(_: String) async throws(HostError) {}
         func delete(_: String, deleteFiles _: Bool) async throws(HostError) {}

@@ -225,12 +225,125 @@ fn test_client(
     )
 }
 
+#[test]
+fn windows_open_and_reveal_use_committed_paths_before_projection_catches_up() {
+    use fluxdown_protocol::shell_open::{OPEN_TASK_ARG, REVEAL_TASK_ARG};
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    runtime.block_on(async {
+        let (client, mut commands) = test_client(&runtime);
+        for (reveal, flag) in [(false, OPEN_TASK_ARG), (true, REVEAL_TASK_ARG)] {
+            let lookup = crate::downloads_port::shell_task_args(&client, "t".into(), reveal);
+            let respond = async {
+                let command = commands.recv().await.unwrap();
+                assert_eq!(command.method, method::DAEMON_TASK_GET);
+                let params = command.params.unwrap();
+                assert_eq!(params["taskId"], "t");
+                let (dir, name) = if params["persisted"] == true {
+                    (r"C:\moved", "new.mp4")
+                } else {
+                    (r"C:\old", "old.mp4")
+                };
+                command
+                    .ack
+                    .send(Ok(json!({
+                        "taskId": "t", "url": "https://example.test/movie",
+                        "fileName": name, "saveDir": dir, "status": 3,
+                        "downloadedBytes": 1, "totalBytes": 1, "createdAt": "1"
+                    })))
+                    .unwrap();
+            };
+            let (args, ()) = tokio::join!(lookup, respond);
+            assert_eq!(args.unwrap(), [flag, r"C:\moved", "new.mp4"]);
+        }
+    });
+}
+
+#[test]
+fn edit_rpc_distinguishes_pre_dispatch_rejection_from_lost_reply() {
+    use fluxdown_protocol::{
+        ApplicationErrorCode, EditTaskParams, RequestId, RpcErrorData, RpcErrorObject, RpcResponse,
+    };
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, mut command_rx) = test_client(&runtime);
+            let port = AgentDownloadsPort::new(client.clone());
+            let (events, _event_rx) = mpsc::channel(16);
+            let (socket, mut peer) = connected_pair().await;
+            let mut transport = SubmissionTransport::new(client.submissions.clone());
+            let connection = tokio::spawn(async move {
+                run_connected(
+                    socket,
+                    &mut command_rx,
+                    &events,
+                    Bootstrap::at("edit", 0),
+                    PreferenceWrites::new(0),
+                    &mut transport,
+                )
+                .await
+            });
+            let edit = || {
+                DownloadsCommand::EditTask(Box::new(EditTaskParams {
+                    task_id: "completed".into(),
+                    expected_revision: "revision".into(),
+                    save_dir: Some("/destination".into()),
+                    ..EditTaskParams::default()
+                }))
+            };
+
+            let rejected = tokio::spawn(port.execute(edit()));
+            let sent = request(&mut peer, method::DAEMON_TASK_EDIT).await;
+            let response = RpcResponse::failure(
+                RequestId::Integer(sent["id"].as_i64().expect("request id")),
+                RpcErrorObject::application("daemon unavailable", RpcErrorData::not_dispatched()),
+            );
+            peer.send(Message::Text(
+                serde_json::to_string(&response)
+                    .expect("encode reply")
+                    .into(),
+            ))
+            .await
+            .expect("send rejection");
+            assert_eq!(
+                rejected
+                    .await
+                    .expect("caller")
+                    .err()
+                    .expect("rejected edit"),
+                RpcErrorData::not_dispatched()
+            );
+
+            let lost = tokio::spawn(port.execute(edit()));
+            request(&mut peer, method::DAEMON_TASK_EDIT).await;
+            drop(peer);
+            let lost = lost.await.expect("caller").err().expect("lost reply");
+            assert_eq!(
+                lost,
+                RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+            );
+            assert!(connection.await.expect("connection task").is_err());
+            assert_eq!(
+                port.execute(edit())
+                    .await
+                    .err()
+                    .expect("closed command queue"),
+                RpcErrorData::not_dispatched()
+            );
+        })
+        .await
+        .expect("edit RPC test deadline");
+    });
+}
+
 fn create_command(name: &str) -> DownloadsCommand {
     DownloadsCommand::Create(Box::new(fluxdown_protocol::DaemonCreateTaskParams {
         request: serde_json::from_value(json!({"url": format!("https://example.test/{name}")}))
             .expect("create request"),
         torrent_blob_id: None,
         unattended: false,
+        fresh_download: false,
         hint_file_size: None,
         name_hint: None,
         category_route: None,

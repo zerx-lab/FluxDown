@@ -5,13 +5,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
+use fluxdown_protocol::daemon::TaskRestartFileOutcome;
 use fluxdown_protocol::method::{
     CAPABILITY_CLIENT_SELECTIONS, DAEMON_CONFIG_PATCH, DAEMON_QUEUE_BOOST, DAEMON_QUEUE_MOVE_TASK,
     DAEMON_RSS_LIST_SOURCES, DAEMON_RSS_REFRESH_SOURCE, DAEMON_RSS_UPDATE_SOURCE,
     DAEMON_SELECTION_RESOLVE, DAEMON_TASK_CHANGE_URL, DAEMON_TASK_CREATE, DAEMON_TASK_CREATE_MANY,
     DAEMON_TASK_DELETE, DAEMON_TASK_DELETE_MANY, DAEMON_TASK_PAUSE, DAEMON_TASK_PAUSE_ALL,
-    DAEMON_TASK_PAUSE_MANY, DAEMON_TASK_RENAME, DAEMON_TASK_RESCAN, DAEMON_TASK_RESUME,
-    DAEMON_TASK_RESUME_ALL, DAEMON_TASK_RESUME_MANY, SYSTEM_HELLO,
+    DAEMON_TASK_PAUSE_MANY, DAEMON_TASK_RENAME, DAEMON_TASK_RESCAN, DAEMON_TASK_RESTART_FILE,
+    DAEMON_TASK_RESUME, DAEMON_TASK_RESUME_ALL, DAEMON_TASK_RESUME_MANY, SYSTEM_HELLO,
 };
 use fluxdown_protocol::{
     APP_VERSION, CategoryRouteDto, ClientHello, CreateTaskRequest, CreatedTask, DaemonConfigPatch,
@@ -196,6 +197,13 @@ impl HostSession {
     async fn unit_bare(&self, method: &str) -> Result<(), FluxError> {
         self.rpc_bare(method).await.map(drop)
     }
+
+    async fn submit_create(&self, params: DaemonCreateTaskParams) -> Result<String, FluxError> {
+        let value = self
+            .rpc(DAEMON_TASK_CREATE, encode(&params, "create task")?)
+            .await?;
+        Ok(decode::<CreatedTask>(value, "create task result")?.task_id)
+    }
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: Value, what: &str) -> Result<T, FluxError> {
@@ -251,6 +259,7 @@ pub(crate) fn routed_create_params(
         torrent_blob_id: None,
         // 交互式：声明了 client.selections，需要选择时请求会推到本 UI；免打扰由调用方声明。
         unattended,
+        fresh_download: false,
         hint_file_size: None,
         name_hint: None,
         category_route,
@@ -350,10 +359,30 @@ impl HostSession {
     pub async fn create_task(&self, request: CreateTaskRequestDto) -> Result<String, FluxError> {
         let route = self.routes.borrow().clone();
         let params = routed_create_params(request, route.as_ref());
-        let value = self
-            .rpc(DAEMON_TASK_CREATE, encode(&params, "create task")?)
+        self.submit_create(params).await
+    }
+
+    /// Let the host use the original task when possible; only recreate on an explicit receipt.
+    pub async fn redownload_task(
+        &self,
+        task_id: String,
+        request: CreateTaskRequestDto,
+    ) -> Result<String, FluxError> {
+        let result = self
+            .rpc(
+                DAEMON_TASK_RESTART_FILE,
+                json!({ "taskId": task_id, "recreateIfPresent": true }),
+            )
             .await?;
-        Ok(decode::<CreatedTask>(value, "create task result")?.task_id)
+        if decode::<TaskRestartFileOutcome>(result, "restart file result")?
+            == TaskRestartFileOutcome::RestartedInPlace
+        {
+            return Ok(task_id);
+        }
+
+        let mut params = routed_create_params(request, None);
+        params.fresh_download = true;
+        self.submit_create(params).await
     }
 
     pub async fn pause(&self, task_id: String) -> Result<(), FluxError> {
@@ -711,6 +740,45 @@ mod tests {
         let (session, link) = session_with_recorder().await;
         let recorder = Arc::clone(&link.recorder);
         (session, recorder, link)
+    }
+
+    #[tokio::test]
+    async fn redownload_recreates_only_if_explicitly_requested_by_the_host() {
+        use fluxdown_protocol::method::{DAEMON_TASK_CREATE, DAEMON_TASK_RESTART_FILE};
+
+        for (reply, recreate) in [
+            (json!({"ok": true}), false),
+            (json!(false), false),
+            (json!(true), true),
+        ] {
+            let (session, recorder, _link) = ready().await;
+            recorder.reply(DAEMON_TASK_RESTART_FILE, Ok(reply));
+            recorder.reply(DAEMON_TASK_CREATE, Ok(json!({ "taskId": "replacement" })));
+            let mut original = request("https://example.com/saved.zip");
+            original.file_name = "archive.zip".to_owned();
+            original.save_dir = "/archive".to_owned();
+            let actual = session
+                .redownload_task("finished".to_owned(), original)
+                .await
+                .unwrap();
+            assert_eq!(actual, if recreate { "replacement" } else { "finished" });
+            let calls = recorder.calls();
+            assert_eq!(
+                calls[0],
+                (
+                    DAEMON_TASK_RESTART_FILE.to_owned(),
+                    json!({"taskId": "finished", "recreateIfPresent": true}),
+                )
+            );
+            if recreate {
+                let (method, params) = &calls[1];
+                assert_eq!(method, DAEMON_TASK_CREATE);
+                assert_eq!(params["freshDownload"], true);
+                assert_eq!(params["request"]["fileName"], "archive.zip");
+                assert_eq!(params["request"]["saveDir"], "/archive");
+            }
+            assert_eq!(calls.len(), if recreate { 2 } else { 1 });
+        }
     }
 
     #[tokio::test]
