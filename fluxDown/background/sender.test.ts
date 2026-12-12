@@ -1435,9 +1435,9 @@ describe("HLS 清单的浏览器请求上下文", () => {
         { name: "Authorization", value: `Bearer ${token}` }, { name: "Range", value: "bytes=0-4" },
       ] : [];
       send({ ...req, requestHeaders } as Parameters<SendHeaders>[0]);
-      return (statusCode = 200, contentType = mime) => receive({
+      return (statusCode = 200, contentType = mime, size = 20487) => receive({
         ...req, statusCode, responseHeaders: [
-          { name: "Content-Type", value: contentType }, { name: "Content-Length", value: "20487" },
+          { name: "Content-Type", value: contentType }, { name: "Content-Length", value: String(size) },
         ],
       } as Parameters<HeadersReceived>[0]);
     }
@@ -1449,6 +1449,28 @@ describe("HLS 清单的浏览器请求上下文", () => {
   }
 
   afterEach(() => tabState.removeTab(tabId));
+
+  test("同站换页后只由新请求替换预取清单，面板与投递切回 MP4 直链", async () => {
+    const { start, body, downloadCandidate, downloadResources } = await setup();
+    const { buildTabView } = await import("./tab-view");
+    const { allRows } = await import("./view-model");
+    start("playlist")();
+    const { id } = body();
+    const late = start("late");
+    tabState.syncTabPageUrl(tabId, page + "/next", "push");
+    late(200, "video/mp4");
+    expect(tabState.getResources(tabId)[0]).toMatchObject({ carried: true, cookies: "session=playlist" });
+    start("current")(206, "video/mp4", 8_200_000);
+    const [row] = allRows(await buildTabView(tabId, { withHandoff: false }));
+    expect(row.candidate.source).toBe("direct");
+    await downloadCandidate(tabId, row.candidate.id, undefined, "local");
+    await downloadResources(tabId, [id], "local");
+    expect(dispatched).toHaveLength(2);
+    for (const item of dispatched) {
+      expect(item).toMatchObject({ url: target, cookies: "session=current", fileSize: 8_200_000, mimeType: "video/mp4" });
+      expect(item.hlsHint).toBeUndefined();
+    }
+  });
 
   test("仅正文识别时重复下载与缓存淘汰后均保留过滤后的认证头", async () => {
     const { start, body, downloadCandidate, downloadResources } = await setup();

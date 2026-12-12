@@ -12,6 +12,7 @@ import type { DashManifestEntry } from "@/utils/media-candidates";
 import { pageUrlKey } from "@/utils/page-nav";
 import type { DetectedResource } from "@/utils/resource-types";
 import type { ElementState, HooksInfo } from "./protocol";
+import { carriedHlsAction } from "./resource-policy";
 
 /** `storage.session` 中每个 tab 的快照。 */
 export interface PersistedTab {
@@ -42,7 +43,7 @@ export interface RestorableState {
 /**
  * 把快照合并进实时状态；返回是否采用了快照（false = 快照属于另一个页面，已丢弃）。
  * - 实时页面 URL（`state.pageUrl`，其次 tab 当前 URL `currentUrl`）与快照换了页：丢弃快照；
- * - 同一页面：快照里的资源 / 清单 / 元素只补实时状态里没有的项。
+ * - 同一页面：优先使用实时记录。预取清单与实时线索按正常入库策略决定归属。
  */
 export function mergeRestoredTab(
   state: RestorableState,
@@ -54,8 +55,18 @@ export function mergeRestoredTab(
   const liveUrl = state.pageUrl || currentUrl || "";
   if (savedUrl && liveUrl && pageUrlKey(savedUrl) !== pageUrlKey(liveUrl)) return false;
   if (!state.pageUrl) state.pageUrl = savedUrl;
+  // 换页后保存的快照仍可能含上一页预取的正文。实时响应已取代清单时，关联也必须一起丢弃。
+  const superseded = new Set<string>();
   for (const resource of saved.resources ?? []) {
-    if (!state.resources.has(resource.id)) state.resources.set(resource.id, resource);
+    const live = state.resources.get(resource.id);
+    if (!live) {
+      state.resources.set(resource.id, resource);
+    } else if (resource.carried && !state.hlsPlaylists.has(resource.id)) {
+      const hasPlaylist = saved.hlsPlaylists?.some((entry) => entry.url === resource.id) ?? false;
+      const action = carriedHlsAction(resource, hasPlaylist, live);
+      if (action === "replace") superseded.add(resource.id);
+      if (action === "keep") state.resources.set(resource.id, resource);
+    }
   }
   for (const entry of saved.manifests ?? []) {
     if (state.manifests.has(entry.url)) continue;
@@ -65,7 +76,7 @@ export function mergeRestoredTab(
     if (entry.carried) state.carriedManifests.add(entry.url);
   }
   for (const entry of saved.hlsPlaylists ?? []) {
-    if (state.hlsPlaylists.has(entry.url)) continue;
+    if (superseded.has(entry.url) || state.hlsPlaylists.has(entry.url)) continue;
     const playlist = normalizeHlsPlaylist(entry.playlist);
     if (playlist) state.hlsPlaylists.set(entry.url, playlist);
   }

@@ -82,6 +82,7 @@ function requestContext(scope: RequestScope, sent?: CapturedRequestHeaders): Ing
   return {
     frameId: scope.frameId,
     documentId: requestDocumentId(scope),
+    requestPageUrl: sent?.sourcePageUrl,
     auth: sent && extractCapturedAuth(sent),
   };
 }

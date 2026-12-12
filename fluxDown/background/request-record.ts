@@ -23,6 +23,8 @@ export interface RequestSource extends RequestScope {
 
 export interface CapturedRequestHeaders {
   source?: RequestSource;
+  /** 请求发出时的顶层页面，用于识别 SPA 换页后迟到的响应。 */
+  sourcePageUrl?: string;
   cookies: string;
   headers: Record<string, string>;
   ts: number;

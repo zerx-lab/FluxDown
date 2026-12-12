@@ -170,6 +170,7 @@ function onSendHeadersHandler(
   const entry = {
     cookies, headers, ts: Date.now(), navigationPreload, cookiesHidden, incomplete, referrer,
     source: { tabId, frameId, requestId, type, method, documentId: requestDocumentId(details) },
+    sourcePageUrl: getTabPageUrl(tabId),
   };
   requestHeaderCache.set(details.url, entry);
   if (downloadRequest) {

@@ -75,6 +75,27 @@ describe("mergeRestoredTab", () => {
     expect([...state.elements.keys()].sort()).toEqual(["e1", "e2"]);
   });
 
+  test("恢复预取清单时尊重先到的实时媒体，弱线索不会把预取升级为本页清单", () => {
+    const id = "https://cdn.example/encfile";
+    const prior = { ...resource(id), url: id, carried: true, type: "stream", mimeType: "application/vnd.apple.mpegurl" } as const;
+    const snapshot: PersistedTab = {
+      ...saved, resources: [prior], hlsPlaylists: [{ url: id, playlist: { children: [], segmentDirs: ["https://cdn.example/"] } }],
+    };
+    for (const detectedBy of ["webRequest", "dom-scan"] as const) {
+      const state = emptyState(PAGE);
+      const live = { ...resource(id), url: id, type: "video", mimeType: "video/mp4", detectedBy } as const;
+      state.resources.set(id, live);
+      expect(mergeRestoredTab(state, snapshot, PAGE, identity)).toBe(true);
+      if (detectedBy === "webRequest") {
+        expect(state.resources.get(id)).toBe(live);
+        expect(state.hlsPlaylists.has(id)).toBe(false);
+      } else {
+        expect(state.resources.get(id)?.carried).toBe(true);
+        expect(state.hlsPlaylists.has(id)).toBe(true);
+      }
+    }
+  });
+
   test("快照属于另一个页面：丢弃，不污染当前页", () => {
     const state = emptyState("https://example.com/other");
     expect(mergeRestoredTab(state, saved, undefined, identity)).toBe(false);

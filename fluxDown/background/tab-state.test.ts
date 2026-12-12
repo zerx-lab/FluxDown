@@ -254,6 +254,116 @@ describe("无后缀 HLS 资源合并", () => {
       .toEqual([video("trailer.mp4").url]);
   });
 
+  const nextPage = page + "/next";
+  const mp4 = { url, type: "video", mimeType: "video/mp4", size: 8_200_000, detectedBy: "webRequest" } as const;
+  function prefetchedTab(withBody = true) {
+    const tab = nextTab++;
+    syncTabPageUrl(tab, page, "document");
+    ingestResources(tab, page, [{
+      url, type: "stream", mimeType: HLS_MIME, detectedBy: "webRequest", size: 123, filename: "old.m3u8",
+    }], { frameId: 0, auth: { cookies: "old" }, ruleIds: ["old"] });
+    if (withBody) addHlsPlaylist(tab, url, playlist, page);
+    syncTabPageUrl(tab, nextPage, "push");
+    return tab;
+  }
+
+  function candidatesFor(tab: number) {
+    return buildMediaCandidates(getResources(tab), {
+      fallbackTitle: "Video", pageUrl: nextPage, key: engine.dedupeKey, hlsPlaylists: getHlsPlaylists(tab),
+    });
+  }
+
+  test("同站换页后复用清单地址的媒体沿用新响应，旧正文、大小、文件名和凭据一起失效", () => {
+    for (const withBody of [true, false]) {
+      for (const detectedBy of ["webRequest", "fetch-intercept", "xhr-intercept"] as const) {
+        const tab = prefetchedTab(withBody);
+        const current = { ...mp4, detectedBy, url: detectedBy === "xhr-intercept" ? url.replace("cb=1", "cb=2") : url };
+        expect(ingestResources(tab, nextPage, [current], { ruleIds: ["new"] })).toBe(0);
+        const [resource] = getResources(tab);
+        expect(resource).toMatchObject({ ...current, pageUrl: nextPage, ruleIds: ["new"] });
+        expect(resource.cookies).toBeUndefined();
+        expect(resource.filename).not.toBe("old.m3u8");
+        expect(getHlsPlaylists(tab)).toHaveLength(0);
+        expect(candidatesFor(tab)).toMatchObject([{
+          source: "direct", variants: [{ videoUrl: current.url, fileSize: mp4.size, mimeType: mp4.mimeType }],
+        }]);
+      }
+    }
+  });
+
+  test("DOM、API 和通用响应不能确认预取清单，也不阻止迟到的实际视频响应纠正类型", () => {
+    const tab = prefetchedTab();
+    ingestResources(tab, nextPage, [
+      { ...mp4, detectedBy: "dom-scan", elementKey: "player" }, { ...mp4, detectedBy: "api-scan" }, generic,
+    ]);
+    expect(getResources(tab)[0]).toMatchObject({ elementKey: "player", carried: true });
+    expect(candidatesFor(tab)).toMatchObject([{ source: "hls", provisional: true }]);
+    ingestResources(tab, nextPage, [mp4]);
+    expect(candidatesFor(tab)).toMatchObject([{ source: "direct" }]);
+    const unused = prefetchedTab();
+    ingestResources(unused, nextPage, [generic]);
+    syncTabPageUrl(unused, page, "pop");
+    expect(getResources(unused)).toHaveLength(0);
+    expect(getHlsPlaylists(unused)).toHaveLength(0);
+  });
+
+  test("自动连播只请求分片仍可下载预取的完整视频，本页确认清单后不被重复响应降级", () => {
+    const tab = prefetchedTab();
+    ingestResources(tab, nextPage, [{ ...mp4, url: "https://cdn.example/seg.ts", mimeType: "video/mp2t" }]);
+    expect(candidatesFor(tab)).toMatchObject([{ source: "hls", provisional: true, downloadable: true, fragmentCount: 1 }]);
+    addHlsPlaylist(tab, url, playlist, nextPage);
+    ingestResources(tab, nextPage, [mp4, generic]);
+    const [candidate] = candidatesFor(tab);
+    expect(candidate.source).toBe("hls");
+    expect(candidate.provisional).toBeUndefined();
+    expect(candidate.fragmentCount).toBe(1);
+  });
+
+  test("换页后的 fMP4 由当前清单认领，正文晚于视频响应也能重新确认 HLS", () => {
+    const tab = prefetchedTab();
+    const master = "https://cdn.example/current.m3u8";
+    addHlsPlaylist(tab, master, { children: [], segmentDirs: [], segmentUrls: [url] }, nextPage);
+    ingestResources(tab, nextPage, [mp4]);
+    expect(candidatesFor(tab)).toMatchObject([{ source: "hls", fragmentCount: 1, variants: [{ videoUrl: master }] }]);
+    const second = prefetchedTab();
+    ingestResources(second, nextPage, [mp4]);
+    addHlsPlaylist(second, url, playlist, nextPage);
+    expect(candidatesFor(second)).toMatchObject([{ source: "hls", downloadable: true }]);
+  });
+
+  test("上一页主列表不能继续认领已变为 MP4 的子列表，其他预取画质仍可用", () => {
+    const tab = nextTab++;
+    const master = "https://cdn.example/master.m3u8";
+    const hd = "https://cdn.example/hd";
+    const sd = "https://cdn.example/sd";
+    const children = [url, hd, sd];
+    syncTabPageUrl(tab, page, "document");
+    addHlsPlaylist(tab, master, {
+      children, segmentDirs: [], variants: children.map((url, i) => ({ url, height: [1080, 720, 480][i] })),
+    }, page);
+    addHlsPlaylist(tab, url, playlist, page);
+    syncTabPageUrl(tab, nextPage, "push");
+    ingestResources(tab, nextPage, [mp4]);
+    const candidates = candidatesFor(tab);
+    const hls = candidates.find((c) => c.source === "hls")!;
+    expect(hls.variants.map((v) => v.videoUrl)).toEqual([master, hd, sd]);
+    expect(hls.rawResourceIds).not.toContain(engine.dedupeKey(url, nextPage));
+    expect(candidates.find((c) => c.source === "direct")?.variants[0].fileSize).toBe(mp4.size);
+    addHlsPlaylist(tab, url, playlist, nextPage);
+    expect(candidatesFor(tab)[0].variants.map((v) => v.videoUrl)).toEqual([master, url, hd, sd]);
+  });
+
+  test("预取资源被淘汰时同步释放清单，后续同址响应不会被孤立正文重新标记", () => {
+    const tab = prefetchedTab();
+    ingestResources(tab, nextPage, Array.from({ length: 500 }, (_, i) => ({
+      ...mp4, url: `https://cdn.example/video-${i}.mp4`,
+    })));
+    expect(getResources(tab).some((r) => r.url === url)).toBe(false);
+    expect(getHlsPlaylists(tab)).toHaveLength(0);
+    ingestResources(tab, nextPage, [mp4]);
+    expect(getResources(tab).find((r) => r.url === url)).toMatchObject(mp4);
+  });
+
   test("直播滑窗保留已观察的 fMP4，未请求的旧地址释放，分片不能挤掉主列表与独立视频", () => {
     const tab = nextTab++;
     syncTabPageUrl(tab, page, "document");
