@@ -375,7 +375,7 @@ private struct TaskDetailHero: View {
 
     private var header: some View {
         HStack(alignment: typeSize.isAccessibilitySize ? .top : .center, spacing: 14) {
-            KindIcon(kind: FileKind.from(fileName: task.fileName), size: 72, dimmed: visual == .missing, badge: badge)
+            KindIcon(kind: FileKind.from(fileName: task.fileName, isDirectory: task.isDirectory), size: 72, dimmed: visual == .missing, badge: badge)
             VStack(alignment: .leading, spacing: 6) {
                 Text(task.fileName)
                     .font(.title3.bold())

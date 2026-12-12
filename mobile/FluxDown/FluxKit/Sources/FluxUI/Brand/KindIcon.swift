@@ -2,12 +2,13 @@ import SwiftUI
 
 /// 文件类别（图标 + 类别色，§3.C / §6.2 / §6.4）。
 public nonisolated enum FileKind: Sendable, Hashable, CaseIterable {
-    case video, audio, document, image, program, archive, ebook, diskImage, application, torrent, other
+    case directory, video, audio, document, image, program, archive, ebook, diskImage, application, torrent, other
 
     /// SF Symbol：行内类别图标（§6.4）。只用当前名称、不用受限符号（`video` 仅指 FaceTime，故视频用 `film`）；
     /// 种子与 BT 设置 / 协议同用 `FluxSymbol.bitTorrent`。
     public var symbolName: String {
         switch self {
+        case .directory: FluxSymbol.folder
         case .video: "film"
         case .audio: "music.note"
         case .document: "text.document"
@@ -32,12 +33,13 @@ public nonisolated enum FileKind: Sendable, Hashable, CaseIterable {
         case .program, .application, .torrent: .fdKindProgram
         case .archive, .diskImage: .fdKindArchive
         case .ebook: .fdKindEbook
-        case .other: .fdKindOther
+        case .directory, .other: .fdKindOther
         }
     }
 
-    /// 按文件扩展名推断类别（纯函数，大小写不敏感；无扩展名 / 未知 → `.other`）。
-    public nonisolated static func from(fileName: String) -> FileKind {
+    /// 目录优先；文件按扩展名推断类别（大小写不敏感；无扩展名 / 未知 → `.other`）。
+    public nonisolated static func from(fileName: String, isDirectory: Bool = false) -> FileKind {
+        if isDirectory { return .directory }
         guard let dot = fileName.lastIndex(of: "."), dot != fileName.startIndex else { return .other }
         let ext = fileName[fileName.index(after: dot)...].lowercased()
         return extensionTable[ext] ?? .other

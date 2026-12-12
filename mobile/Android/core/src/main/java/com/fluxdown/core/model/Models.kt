@@ -59,6 +59,8 @@ data class Task(
     val groupId: String = "",
     val rssSourceId: String = "",
     val fileMissing: Boolean = false,
+    /** 主机确认的目录产物，不从协议或文件名推断。 */
+    val isDirectory: Boolean = false,
     val autoRoute: String = "",
     val sourceBytes: SourceBytes = SourceBytes(),
     val uploadedBytes: Long = 0,
