@@ -1555,23 +1555,10 @@ enum BatchDeleteMode {
 }
 
 #[cfg(feature = "bt")]
-async fn load_flat_deletion_journal(
-    db: &Db,
-    task_id: &str,
+fn flat_deletion_journal(
+    flat: Option<bt_downloader::FlatCompletionPaths>,
     cleanup_stage: bool,
 ) -> Result<Option<bt_downloader::FlatCompletionPaths>, crate::db::DbError> {
-    let flat: Option<bt_downloader::FlatCompletionPaths> = db
-        .get_config(&bt_downloader::FlatCompletionPaths::config_key(task_id))
-        .await?
-        .map(|journal| {
-            // A corrupt flat journal is not permission to delete by basename.
-            serde_json::from_str(&journal).map_err(|error| {
-                crate::db::DbError::InvalidConfig(format!(
-                    "flat completion journal for {task_id}: {error}"
-                ))
-            })
-        })
-        .transpose()?;
     if cleanup_stage {
         return Ok(flat);
     }
@@ -10318,7 +10305,6 @@ impl DownloadManager {
             self.recover_bt_moves().await;
             if let Err(error) = crate::task_edit::storage::recover(&self.db).await {
                 crate::log_error!("[task-edit] recover file relocation: {error}");
-                return;
             }
         }
 
@@ -15802,7 +15788,15 @@ impl DownloadManager {
         task_id: &str,
         delete_files: bool,
     ) -> Result<(), DeleteTaskError> {
-        if self.bt_move_running(task_id) {
+        if self.bt_move_running(task_id)
+            || self.edit_jobs.is_running(task_id)
+            || self
+                .db
+                .get_config(&crate::task_edit::storage::MovePlan::journal_key(task_id))
+                .await
+                .map_err(|error| DeleteTaskError::Record(error.into()))?
+                .is_some()
+        {
             return Err(DeleteTaskError::Cleanup(downloader::DownloadError::Other(
                 "the task's data is being moved; delete it when the move has finished".to_owned(),
             )));
@@ -15907,7 +15901,10 @@ impl DownloadManager {
                 is_bt && cleanup_named_temps && (delete_files || !task_owns_final_file(t.status));
             #[cfg(feature = "bt")]
             let flat = if is_bt {
-                match load_flat_deletion_journal(&self.db, task_id, cleanup_bt_stage).await {
+                match bt_downloader::FlatCompletionPaths::load(&self.db, task_id)
+                    .await
+                    .and_then(|flat| flat_deletion_journal(flat, cleanup_bt_stage))
+                {
                     Ok(flat) => flat,
                     Err(error) => {
                         self.drain_queue().await;
@@ -16203,7 +16200,18 @@ impl DownloadManager {
             .iter()
             .filter_map(|(key, _)| key.strip_prefix(crate::bt_move::JOURNAL_PREFIX))
             .collect();
+        let edits = self
+            .db
+            .list_config_with_prefix(crate::task_edit::storage::JOURNAL_PREFIX)
+            .await?;
+        let pending_edits: HashSet<_> = edits
+            .iter()
+            .filter_map(|(key, _)| key.strip_prefix(crate::task_edit::storage::JOURNAL_PREFIX))
+            .collect();
         let can_delete = |id: &str| {
+            if pending_edits.contains(id) || self.edit_jobs.is_running(id) {
+                return false;
+            }
             #[cfg(feature = "bt")]
             if pending.contains(id) {
                 return false;
@@ -16533,28 +16541,31 @@ impl DownloadManager {
             let flat_deletion = if is_bt {
                 use bt_downloader::FlatDeletionDisposition;
 
-                load_flat_deletion_journal(&self.db, &task.task_id, cleanup_bt_stage)
-                    .await
-                    .map(|flat| {
-                        flat.map(|paths| {
-                            let disposition = if delete_outputs {
-                                let names = paths
-                                    .tracked_deletion_names()
-                                    .filter(|name| {
-                                        !unowned_path
-                                            && is_safe_file_name(name)
-                                            && !claimed_by_other(&task, name)
-                                            && !self.output_name_reserved(&task.save_dir, name)
-                                    })
-                                    .map(str::to_owned)
-                                    .collect();
-                                FlatDeletionDisposition::Files(names)
-                            } else {
-                                FlatDeletionDisposition::KeepOutputs
-                            };
-                            (paths, disposition)
-                        })
+                bt_downloader::FlatCompletionPaths::decode(
+                    &task.task_id,
+                    facts.flat_journals.get(&task.task_id).map(String::as_str),
+                )
+                .and_then(|flat| flat_deletion_journal(flat, cleanup_bt_stage))
+                .map(|flat| {
+                    flat.map(|paths| {
+                        let disposition = if delete_outputs {
+                            let names = paths
+                                .tracked_deletion_names()
+                                .filter(|name| {
+                                    !unowned_path
+                                        && is_safe_file_name(name)
+                                        && !claimed_by_other(&task, name)
+                                        && !self.output_name_reserved(&task.save_dir, name)
+                                })
+                                .map(str::to_owned)
+                                .collect();
+                            FlatDeletionDisposition::Files(names)
+                        } else {
+                            FlatDeletionDisposition::KeepOutputs
+                        };
+                        (paths, disposition)
                     })
+                })
             } else {
                 Ok(None)
             };
@@ -22596,6 +22607,8 @@ mod tests {
         std::fs::write(&output, b"unverified").unwrap();
 
         let mut manager = sched_manager(&db, 1);
+        let task = db.load_task_by_id(id).await.unwrap().unwrap();
+        assert!(manager.bt_move_names(&task, true).await.is_err());
         assert!(manager.delete_task(id, true).await.is_err());
         insert_task_at_status(&db, "sibling", save_dir, "sibling.bin", 4).await;
         let outcome = manager

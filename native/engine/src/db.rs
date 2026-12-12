@@ -143,6 +143,8 @@ macro_rules! select_cleanup_tasks {
 #[derive(Debug, Default)]
 pub(crate) struct DeletionFacts {
     pub tasks: Vec<DeletionTask>,
+    #[cfg(feature = "bt")]
+    pub flat_journals: HashMap<String, String>,
     /// 任务 → 已登记的衍生产物文件名。
     pub artifacts: HashMap<String, Vec<String>>,
     /// Directory → registered filename → all task IDs that claim it.
@@ -3741,6 +3743,21 @@ impl Db {
             }
             for row in query.fetch_all(&self.pool).await? {
                 facts.tasks.push(DeletionTask::from_row(row)?);
+            }
+            #[cfg(feature = "bt")]
+            {
+                let sql = format!(
+                    "SELECT t.id, c.value FROM tasks t JOIN config c ON c.key = 'bt_completion_flat_' || t.id WHERE t.id IN ({placeholders})"
+                );
+                let mut query = sqlx::query(AssertSqlSafe(sql));
+                for id in chunk {
+                    query = query.bind(id.as_str());
+                }
+                for row in query.fetch_all(&self.pool).await? {
+                    facts
+                        .flat_journals
+                        .insert(row.try_get("id")?, row.try_get("value")?);
+                }
             }
 
             let sql = format!(

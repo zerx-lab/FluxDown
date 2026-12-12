@@ -59,6 +59,8 @@ pub(crate) struct FlatEditCopies {
 struct FlatEditFile {
     source: FlatFileStamp,
     target: FlatFileStamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy_digest: Option<String>,
     #[cfg(windows)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     windows: Option<WindowsFlatEdit>,
@@ -87,6 +89,62 @@ impl WindowsFlatEdit {
     fn sibling(&self, path: &Path, role: &str) -> PathBuf {
         let id = uuid::Uuid::from_bytes(self.token);
         path.with_file_name(format!(".fluxdown-flat-edit-{id}-{role}"))
+    }
+}
+
+#[cfg(feature = "bt")]
+struct CopyProof {
+    source: FlatFileStamp,
+    target: FlatFileStamp,
+    digest: Option<String>,
+}
+
+#[cfg(feature = "bt")]
+impl FlatEditFile {
+    fn proof(&self) -> CopyProof {
+        let digest = self.copy_digest.as_ref();
+        #[cfg(windows)]
+        let digest = digest.or_else(|| {
+            self.windows
+                .as_ref()?
+                .publication
+                .as_ref()
+                .map(|p| &p.digest)
+        });
+        CopyProof {
+            source: self.source.clone(),
+            target: self.target.clone(),
+            digest: digest.cloned(),
+        }
+    }
+}
+
+#[cfg(feature = "bt")]
+impl CopyProof {
+    fn verify(&self, source: &Path, target: &Path) -> std::io::Result<FlatFileStamp> {
+        use crate::bt_downloader::flat_move_digest;
+        let observed = FlatFileStamp::read(target)?
+            .filter(|stamp| self.target.same_owner(stamp))
+            .ok_or_else(flat_target_changed)?;
+        // Hard links are the same object. A separately copied file needs proof
+        // of the bytes, not merely the identity of the initially empty output.
+        if !self.source.same_owner(&observed) {
+            let actual = flat_move_digest(target, &observed)?;
+            if self.digest.as_ref().is_some_and(|digest| *digest != actual) {
+                return Err(flat_target_changed());
+            }
+            if let Some(original) =
+                FlatFileStamp::read(source)?.filter(|stamp| self.source.same_owner(stamp))
+            {
+                if flat_move_digest(source, &original)? != actual {
+                    return Err(flat_target_changed());
+                }
+            } else if self.digest.is_none() {
+                // An older copy journal can only be upgraded from an intact source.
+                return Err(flat_target_changed());
+            }
+        }
+        Ok(observed)
     }
 }
 
@@ -131,9 +189,11 @@ impl FlatEditCopies {
         let mut journal: FlatCompletionPaths = serde_json::from_str(&old)
             .map_err(|e| format!("flat torrent ownership journal: {e}"))?;
         for (path, file) in &self.files {
-            let stamp = owned_stamp(path, &file.target)
-                .await?
-                .ok_or("published flat torrent target changed")?;
+            let source =
+                Path::new(from).join(path.file_name().ok_or("invalid flat torrent target name")?);
+            let destination = path.clone();
+            let proof = file.proof();
+            let stamp = flat_io(move || proof.verify(&source, &destination)).await?;
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -284,17 +344,21 @@ impl MovePlan {
                 self.save_flat_proof(db).await?;
                 #[cfg(not(windows))]
                 if let Some(output) = output {
-                    tokio::select! {
-                        () = cancel.cancelled() => return Err("edit-cancelled".into()),
-                        result = copy_open_file(input, output) => result?,
-                    }
+                    let digest = copy_flat_file(input, output, cancel).await?;
+                    let file = self
+                        .flat
+                        .files
+                        .get_mut(target)
+                        .ok_or("missing flat copy proof")?;
+                    file.copy_digest = Some(digest);
+                    self.save_flat_proof(db).await?;
                 } else {
                     input.sync_all().await.map_err(|e| format!("move: {e}"))?;
                 }
                 #[cfg(windows)]
                 {
                     let output = output.ok_or("missing flat copy handle")?;
-                    let digest = copy_windows_flat_file(input, output, cancel).await?;
+                    let digest = copy_flat_file(input, output, cancel).await?;
                     let (handle, private_stamp, identity) = flat_io(move || {
                         let handle = open_rename_file(&private)?;
                         let stamp = FlatFileStamp::from_file(&handle)?;
@@ -550,9 +614,7 @@ impl MovePlan {
         sync_directory(from)?;
         for (source, target) in &self.pairs {
             if let Some(file) = self.flat.files.get(target) {
-                if !owns_file(target, &file.target)? {
-                    return Err(flat_target_changed());
-                }
+                file.proof().verify(source, target)?;
                 if owns_file(source, &file.source)? {
                     verify_flat_directories(from, to, directories)?;
                     match std::fs::remove_file(source) {
@@ -620,11 +682,9 @@ impl MovePlan {
             .files
             .get_mut(target)
             .ok_or_else(flat_target_changed)?;
-        let windows = file.windows.as_mut().ok_or_else(flat_directories_changed)?;
         verify_flat_directories(from, to, directories)?;
-        if !owns_file(target, &file.target)? {
-            return Err(flat_target_changed());
-        }
+        file.proof().verify(source, target)?;
+        let windows = file.windows.as_mut().ok_or_else(flat_directories_changed)?;
         let tombstone = windows.sibling(source, "retired");
         let reasserted = if require_local_ntfs(from).is_ok() {
             reassert_windows_flat_binding(&tombstone, source, |path, stamp| {
@@ -713,33 +773,47 @@ pub(crate) async fn recover_with(
     db: &Db,
     #[cfg(feature = "bt")] sync_directory: SyncDir,
 ) -> Result<(), String> {
-    for (_, raw) in db
+    let mut first_error = None;
+    for (key, raw) in db
         .list_config_with_prefix(JOURNAL_PREFIX)
         .await
         .map_err(|e| format!("move recovery: {e:#}"))?
     {
-        let plan: MovePlan =
-            serde_json::from_str(&raw).map_err(|_| "invalid task relocation journal")?;
-        let task = db
-            .load_task_by_id(&plan.task_id)
-            .await
-            .map_err(|e| format!("move recovery: {e:#}"))?;
-        let committed =
-            task.is_some_and(|t| t.save_dir == plan.new_dir && t.file_name == plan.new_name);
-        #[cfg(feature = "bt")]
-        let committed = committed || plan.flat.cleanup_armed;
-        if committed {
-            plan.clean_sources_with(
-                db,
-                #[cfg(feature = "bt")]
-                sync_directory,
-            )
-            .await?;
-        } else {
-            plan.rollback(db).await?;
+        let result: Result<(), String> = async {
+            let plan: MovePlan =
+                serde_json::from_str(&raw).map_err(|_| "invalid task relocation journal")?;
+            if plan.key() != key {
+                return Err("mismatched task relocation journal".into());
+            }
+            let task = db
+                .load_task_by_id(&plan.task_id)
+                .await
+                .map_err(|e| format!("move recovery: {e:#}"))?;
+            let committed =
+                task.is_some_and(|t| t.save_dir == plan.new_dir && t.file_name == plan.new_name);
+            #[cfg(feature = "bt")]
+            if plan.flat.cleanup_armed && !committed {
+                return Err("armed task relocation has no matching committed task".into());
+            }
+            if committed {
+                plan.clean_sources_with(
+                    db,
+                    #[cfg(feature = "bt")]
+                    sync_directory,
+                )
+                .await?;
+            } else {
+                plan.rollback(db).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            crate::log_error!("[task-edit] retain journal {key}: {error}");
+            first_error.get_or_insert(error);
         }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 async fn remove_entry(path: &std::path::Path) -> Result<(), std::io::Error> {
@@ -1049,6 +1123,7 @@ async fn create_flat_destination(
             FlatEditFile {
                 source: from,
                 target: to,
+                copy_digest: None,
                 #[cfg(windows)]
                 windows: None,
             },
@@ -1102,8 +1177,8 @@ async fn copy_open_file(
     finish_copy(&input, &mut output).await
 }
 
-#[cfg(all(feature = "bt", windows))]
-async fn copy_windows_flat_file(
+#[cfg(feature = "bt")]
+async fn copy_flat_file(
     mut input: tokio::fs::File,
     mut output: tokio::fs::File,
     cancel: &CancellationToken,

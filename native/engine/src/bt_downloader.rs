@@ -3372,6 +3372,15 @@ fn dedup_name_in_dir(
     if !directory_or_missing {
         return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory));
     }
+    // A flat torrent can supply a raw basename, bypassing custom-name sanitization.
+    let name = if name
+        .trim_end_matches([' ', '.'])
+        .eq_ignore_ascii_case(FLAT_STORAGE_ANCHOR)
+    {
+        "fluxdown-bt-storage-anchor"
+    } else {
+        name
+    };
     crate::downloader::dedup_name_by_probe(
         dir,
         name,
@@ -4670,7 +4679,7 @@ fn create_flat_move_marker(dir: &Path, path: &Path) -> std::io::Result<()> {
     sync_flat_move_dir(dir)
 }
 
-fn flat_move_digest(path: &Path, stamp: &FlatFileStamp) -> std::io::Result<String> {
+pub(crate) fn flat_move_digest(path: &Path, stamp: &FlatFileStamp) -> std::io::Result<String> {
     let (digest, file) =
         crate::file_hash::hash_open_file(path, crate::file_hash::HashAlgorithm::Sha256, || false)
             .map_err(std::io::Error::other)?;
@@ -5160,10 +5169,22 @@ pub(crate) enum FlatDeletionDisposition {
 
 impl FlatCompletionPaths {
     pub(crate) async fn load(db: &Db, task_id: &str) -> Result<Option<Self>, crate::db::DbError> {
-        Ok(db
-            .get_config(&Self::config_key(task_id))
-            .await?
-            .and_then(|text| serde_json::from_str(&text).ok()))
+        let raw = db.get_config(&Self::config_key(task_id)).await?;
+        Self::decode(task_id, raw.as_deref())
+    }
+
+    pub(crate) fn decode(
+        task_id: &str,
+        raw: Option<&str>,
+    ) -> Result<Option<Self>, crate::db::DbError> {
+        raw.map(|text| {
+            serde_json::from_str(text).map_err(|error| {
+                crate::db::DbError::InvalidConfig(format!(
+                    "flat completion journal for {task_id}: {error}"
+                ))
+            })
+        })
+        .transpose()
     }
 
     pub(crate) async fn save(&self, db: &Db, task_id: &str) -> Result<(), DownloadError> {
@@ -6772,7 +6793,14 @@ impl FlatCompletionPaths {
             }
         }
         #[cfg(windows)]
-        if !published && existing_private.is_some() {
+        let local_scratch = !published
+            && private.is_some()
+            && !pending.rename_to_private
+            && crate::bt_durability::require_local_ntfs(to).is_ok();
+        #[cfg(not(windows))]
+        let local_scratch = false;
+        #[cfg(windows)]
+        if !published && existing_private.is_some() && !local_scratch {
             sync_dir(to)?;
         }
         if let Some(private) = existing_private {
@@ -6807,9 +6835,19 @@ impl FlatCompletionPaths {
                     .ready = None;
                 save(self)?;
             }
-            std::fs::remove_file(private)?;
+            if !local_scratch {
+                std::fs::remove_file(private)?;
+            }
         }
-        if existing_private.is_some() || !published {
+        #[cfg(windows)]
+        if local_scratch {
+            // The original still owns the bytes. Reassert retirement of the
+            // reserved scratch binding even if the previous unlink is visible.
+            discard_windows_flat_scratch(
+                private.as_deref().ok_or(std::io::ErrorKind::InvalidData)?,
+            )?;
+        }
+        if !local_scratch && (existing_private.is_some() || !published) {
             // If the private name was already missing on replay, the
             // publication sync above also covers an earlier unlink.
             sync_dir(to)?;
@@ -7340,14 +7378,14 @@ impl FlatCompletionPaths {
         Ok(())
     }
 
-    fn can_verify_destination(&self, item: &CompletionMove) -> bool {
-        let Ok(name) = item.flat_name() else {
-            return false;
-        };
-        !self.rejected.contains(name.as_ref())
-            && self
-                .owned_file(&name, &item.dst)
-                .is_ok_and(|stamp| stamp.is_some_and(|stamp| stamp.len == item.expected_len))
+    fn verification_stamp(&self, item: &CompletionMove) -> Option<FlatFileStamp> {
+        let name = item.flat_name().ok()?;
+        if self.rejected.contains(name.as_ref()) {
+            return None;
+        }
+        self.owned_file(&name, &item.dst)
+            .ok()?
+            .filter(|stamp| stamp.len == item.expected_len && stamp.modified.is_some())
     }
 
     fn reject_destinations(&mut self, paths: &HashSet<PathBuf>) {
@@ -7830,21 +7868,21 @@ fn finish_private_publication(
 fn publish_flat_completion_item(
     item: &CompletionMove,
     journal: &mut FlatCompletionPaths,
-    dst_verified: bool,
+    verified: Option<&FlatFileStamp>,
     replace: bool,
     save: &impl Fn(&FlatCompletionPaths) -> std::io::Result<()>,
 ) -> std::io::Result<CompletionMoveOutcome> {
     let name = item.flat_name()?;
-    if dst_verified || replace {
+    if verified.is_some() || replace {
         let owned = journal.owned_file(&name, &item.dst)?;
-        if !owned.is_some_and(|stamp| !dst_verified || stamp.len == item.expected_len) {
+        if !owned.is_some_and(|stamp| verified.is_none_or(|before| before.same_file(&stamp))) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "flat completion destination changed during retry",
             ));
         }
     }
-    if dst_verified {
+    if verified.is_some() {
         if item.src.exists() {
             remove_completion_src_residue(&item.src);
         }
@@ -11130,16 +11168,23 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     );
                                 }
                             };
+                            let mut verification_stamps = HashMap::new();
                             let dst_fallback_candidates: HashSet<PathBuf> = if retrying_completion {
                                 layout
                                     .moves
                                     .iter()
                                     .filter(|m| {
                                         if let Some(journal) = &flat_journal {
-                                            flat_paths
+                                            if flat_paths
                                                 .as_ref()
                                                 .is_some_and(|paths| paths.contains_key(&m.src))
-                                                && journal.can_verify_destination(m)
+                                                && let Some(stamp) = journal.verification_stamp(m)
+                                            {
+                                                verification_stamps.insert(m.dst.clone(), stamp);
+                                                true
+                                            } else {
+                                                false
+                                            }
                                         } else {
                                             !m.src.exists() && m.dst.exists()
                                         }
@@ -11472,7 +11517,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                                 .is_some_and(|dst| dst == name.as_str())
                                         });
                                     publish_flat_completion_item(
-                                        item, paths, dst_verified, replace, &save_flat,
+                                        item, paths, verification_stamps.get(&item.dst), replace, &save_flat,
                                     )
                                     .and_then(|outcome| {
                                         if outcome == CompletionMoveOutcome::Moved {
@@ -13947,6 +13992,69 @@ mod tests {
     }
 
     #[test]
+    fn flat_retry_rechecks_the_version_before_retiring_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let item = super::CompletionMove {
+            src: root.path().join("stage"),
+            dst: root.path().join("published"),
+            expected_len: 4,
+        };
+        std::fs::write(&item.src, b"good").unwrap();
+        std::fs::write(&item.dst, b"good").unwrap();
+        let mut paths: super::FlatCompletionPaths =
+            serde_json::from_str(r#"{"info_hash":"fixture","names":{}}"#).unwrap();
+        paths.published_files.insert(
+            "published".into(),
+            super::FlatFileStamp::read(&item.dst).unwrap().unwrap(),
+        );
+        let verified = paths.verification_stamp(&item).unwrap();
+        std::fs::write(&item.dst, b"edit").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&item.dst)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000))
+            .unwrap();
+        assert!(
+            super::publish_flat_completion_item(&item, &mut paths, Some(&verified), true, &|_| Ok(
+                ()
+            ))
+            .is_err()
+        );
+        assert_eq!(std::fs::read(item.src).unwrap(), b"good");
+    }
+
+    #[test]
+    fn flat_overwrite_preserves_another_publications_storage_anchor() {
+        let root = tempfile::tempdir().unwrap();
+        let save = root.path();
+        let stage = save.join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        let storage = super::FlatPublicationStorage::register(save, &stage, true).unwrap();
+        let selected = completion_files(&[super::FLAT_STORAGE_ANCHOR, "other.bin"]);
+        let layout = super::compute_completion_layout(super::CompletionLayoutInput {
+            save_dir: save,
+            stage_dir: &stage,
+            selected_files: &selected,
+            all_selected: false,
+            is_multi_file_torrent: true,
+            custom_name: "",
+            torrent_root_name: "Torrent",
+            reuse_top: None,
+            reuse_flat: None,
+            allow_overwrite: true,
+            claimed: &HashSet::new(),
+        })
+        .unwrap()
+        .unwrap();
+        assert!(!layout.task_owned_container);
+        for item in layout.moves {
+            std::fs::write(item.dst, b"payload").unwrap();
+        }
+        assert!(!storage.verify(save, &stage, true).unwrap());
+    }
+
+    #[test]
     fn flat_bt_completion_retry_keeps_the_exact_prior_destination() {
         use std::path::PathBuf;
 
@@ -13993,7 +14101,7 @@ mod tests {
             .plan_publications(std::slice::from_ref(&item))
             .unwrap();
         assert_eq!(
-            super::publish_flat_completion_item(&item, &mut paths, false, false, &|_| Ok(()))
+            super::publish_flat_completion_item(&item, &mut paths, None, false, &|_| Ok(()))
                 .unwrap(),
             super::CompletionMoveOutcome::Moved
         );
@@ -14131,7 +14239,7 @@ mod tests {
                     super::publish_flat_completion_item(
                         &moves[0],
                         &mut journal,
-                        false,
+                        None,
                         false,
                         &save
                     )
@@ -14182,14 +14290,8 @@ mod tests {
                 journal.private_publications.get_mut("e.bin").unwrap().ready = Some(stamp);
                 for item in &moves[5..] {
                     assert_eq!(
-                        super::publish_flat_completion_item(
-                            item,
-                            &mut journal,
-                            false,
-                            false,
-                            &save
-                        )
-                        .unwrap(),
+                        super::publish_flat_completion_item(item, &mut journal, None, false, &save)
+                            .unwrap(),
                         super::CompletionMoveOutcome::Moved
                     );
                     journal.record_published(item).unwrap();
@@ -15647,6 +15749,57 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn flat_move_windows_unpublished_scratch_does_not_require_volume_access() {
+        for bytes in [None, Some(&b"a"[..]), Some(&b"a.bin"[..])] {
+            let mut fixture = FlatMoveFixture::new(&["a.bin"]);
+            let from = fixture.from.as_path();
+            let to = fixture.to.as_path();
+            let saved = std::cell::RefCell::new(None);
+            let interrupted = fixture.journal.relocate(
+                "a.bin",
+                from,
+                to,
+                false,
+                &|journal| {
+                    if let Some(pending) = &journal.relocation
+                        && pending.private.as_ref().is_some_and(|p| p.ready.is_none())
+                    {
+                        *saved.borrow_mut() = Some(serde_json::to_vec(journal).unwrap());
+                        return Err(std::io::Error::other("before scratch copy"));
+                    }
+                    Ok(())
+                },
+                true,
+            );
+            assert!(interrupted.is_err());
+            fixture.journal = serde_json::from_slice(&saved.into_inner().unwrap()).unwrap();
+            let private = fixture
+                .journal
+                .relocation
+                .as_ref()
+                .unwrap()
+                .private
+                .as_ref()
+                .unwrap()
+                .path(to, from);
+            if let Some(bytes) = bytes {
+                std::fs::write(&private, bytes).unwrap();
+            }
+            assert!(
+                !fixture
+                    .journal
+                    .recover_relocation_with_sync(from, to, &|_| Ok(()), |_| {
+                        Err(std::io::ErrorKind::PermissionDenied.into())
+                    })
+                    .unwrap()
+            );
+            assert_eq!(std::fs::read(from.join("a.bin")).unwrap(), b"a.bin");
+            assert!(!private.exists() && !to.join("a.bin").exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn flat_move_windows_write_through_copy_retires_source_without_volume_flush() {
         let mut fixture = FlatMoveFixture::new(&["a.bin"]);
         let from = fixture.from.as_path();
@@ -16669,7 +16822,7 @@ mod tests {
                 .plan_publications(std::slice::from_ref(&item))
                 .unwrap();
             let writes = Cell::new(0);
-            let err = super::publish_flat_completion_item(&item, &mut paths, false, false, &|p| {
+            let err = super::publish_flat_completion_item(&item, &mut paths, None, false, &|p| {
                 writes.set(writes.get() + 1);
                 let pending = &p.private_publications["test.bin"];
                 assert!(!item.dst.exists());
@@ -16807,7 +16960,7 @@ mod tests {
             .plan_publications(std::slice::from_ref(&direct))
             .unwrap();
         assert_eq!(
-            super::publish_flat_completion_item(&direct, &mut journal, false, false, &|_| Ok(()))
+            super::publish_flat_completion_item(&direct, &mut journal, None, false, &|_| Ok(()))
                 .unwrap(),
             super::CompletionMoveOutcome::Moved
         );

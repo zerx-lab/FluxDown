@@ -680,6 +680,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn flat_properties_changed_copy_never_retires_original() {
+        for committed in [false, true] {
+            for bytes in [&b"bad"[..], &b"changed"[..]] {
+                let root = tempfile::tempdir().unwrap();
+                let from = root.path().join("from");
+                let edited = root.path().join("edited");
+                let (mut manager, _) = flat_properties_fixture(root.path(), &from).await;
+                let db = manager.db.clone();
+                let mut outcome =
+                    publish_flat_copy(&manager, save_dir_patch(&db, &edited).await).await;
+                let key = outcome.plan.key();
+                if committed {
+                    db.commit_task_edit(&outcome.session.edit, Some(&mut outcome.plan))
+                        .await
+                        .unwrap();
+                }
+                let target = edited.join("extra.bin");
+                let modified = target.metadata().unwrap().modified().unwrap();
+                std::fs::write(&target, bytes).unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&target)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+                if committed {
+                    drop(outcome);
+                    assert!(task_edit::storage::recover(&db).await.is_err());
+                    assert!(db.get_config(&key).await.unwrap().is_some());
+                } else {
+                    assert!(manager.finish_task_edit(outcome).await.is_err());
+                    assert_eq!(
+                        db.load_task_by_id(TASK_ID).await.unwrap().unwrap().save_dir,
+                        from.to_string_lossy()
+                    );
+                }
+                assert_eq!(std::fs::read(from.join("extra.bin")).unwrap(), b"torrent");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn flat_properties_offline_destination_isolates_startup_and_deletion() {
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        let edited = root.path().join("edited");
+        let (mut manager, _) = flat_properties_fixture(root.path(), &from).await;
+        let db = manager.db.clone();
+        let mut outcome = publish_flat_copy(&manager, save_dir_patch(&db, &edited).await).await;
+        let key = outcome.plan.key();
+        db.commit_task_edit(&outcome.session.edit, Some(&mut outcome.plan))
+            .await
+            .unwrap();
+        drop(outcome);
+        std::fs::rename(&edited, root.path().join("offline")).unwrap();
+        db.insert_task(
+            "other",
+            "https://example.org/other",
+            "other",
+            from.to_str().unwrap(),
+            1,
+            1,
+            "",
+            "",
+            "",
+            2,
+        )
+        .await
+        .unwrap();
+        manager.load_and_send_all_tasks().await;
+        assert!(manager.startup_reset_done);
+        assert!(manager.delete_task(TASK_ID, false).await.is_err());
+        let result = manager
+            .delete_tasks_batch(&[TASK_ID.to_owned(), "other".to_owned()], true)
+            .await
+            .unwrap();
+        assert_eq!((result.deleted, result.failed), (1, 1));
+        assert!(db.load_task_by_id("other").await.unwrap().is_none());
+        assert!(db.get_config(&key).await.unwrap().is_some());
+        assert_eq!(std::fs::read(from.join("extra.bin")).unwrap(), b"torrent");
+    }
+
+    #[tokio::test]
     async fn flat_properties_copy_preserves_ownership_for_move_storage() {
         let root = tempfile::tempdir().unwrap();
         let from = root.path().join("from");
