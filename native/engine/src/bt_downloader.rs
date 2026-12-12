@@ -16148,7 +16148,12 @@ mod tests {
         std::fs::remove_file(&dst).unwrap();
         assert_eq!(fixture.run(true, &|_| Ok(())), Ok(0));
         assert_eq!(std::fs::read(&dst).unwrap(), b"a.bin");
-        assert!(source.same_file(&super::FlatFileStamp::read(&dst).unwrap().unwrap()));
+        assert!(!src.exists());
+        // NTFS can reuse the deleted collision's creation time on rename.
+        // The volume and file IDs, unlike the full stamp, still prove no copy.
+        let destination = super::FlatFileStamp::read(&dst).unwrap().unwrap();
+        assert_eq!(source.identity, destination.identity);
+        assert!(fixture.journal.owns_move_source("a.bin", &dst));
     }
 
     #[test]
