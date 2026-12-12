@@ -4441,8 +4441,8 @@ mod tests {
                     RpcResponse::failure(
                         rejected.id,
                         RpcErrorObject::application(
-                            "unavailable",
-                            RpcErrorData::new(ApplicationErrorCode::Unavailable, true),
+                            "invalid download request",
+                            RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false),
                         ),
                     ),
                 )
