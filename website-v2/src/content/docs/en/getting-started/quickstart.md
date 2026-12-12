@@ -13,6 +13,10 @@ Click **New Task** in the toolbar or press <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>N
 
 ![New Download window with three URLs pasted: a zip, an mp4, and a magnet link](/docs/desktop/new-download.en.webp)
 
+For a single download captured from your browser, desktop and Web offer **Link text** and **Page title** when available. Choose one to rename the file while keeping its known extension, or leave the detected name unchanged.
+
+The form warns if an unfinished task already uses the link or a file or folder with the same name exists at the destination. You can still submit the task. FluxDown checks for conflicts again when saving.
+
 Fields, top to bottom:
 
 | Field | What it does |
@@ -46,6 +50,12 @@ The buttons at the bottom:
 - **Export task information (.txt)** - shown when more than one URL is entered; saves the parsed list to a text file.
 - **Cancel** - closes the window.
 
+### Reusing an existing file
+
+For ordinary HTTP(S) downloads, FluxDown looks for matching files in the default download folder and among files recorded by completed tasks. It checks the file's current SHA-256, not just its name or size. If the full-file SHA-256 is available early, a match can save the transfer. Otherwise, FluxDown checks after downloading, before keeping a second copy.
+
+A **Duplicate download** points to the existing file, which may be in another folder. **Re-download** requests a fresh copy. Deleting one task and its file leaves the file in place if another task still uses it.
+
 ## Controlling Tasks
 
 - **Double-click** a row - opens a completed task's file; for other tasks it opens the detail panel.
@@ -53,12 +63,22 @@ The buttons at the bottom:
 - **Right-click** a row for the full menu: **Pause** / **Resume**, **Boost Download**, **Open File**, **Open Folder**, **Copy URL**, **Move to Queue**, **Delete Task**, **Delete Task & File**, and more. The items depend on the task's state and protocol.
 - **Several tasks at once** - <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+click or <kbd>Shift</kbd>+click rows, press <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>A</kbd> for all, or choose **Select** in the menu. A selection bar then offers pause/resume, open, **Copy task information**, **Export task information (.txt)**, delete, and **Deselect All**. <kbd>Space</kbd> pauses or resumes the selection; <kbd>Esc</kbd> clears it.
 - **Everything at once** - **Pause All**, **Resume All**, and **Retry failed tasks** in the toolbar. **Resume All** skips stopped queues.
+- Sort by **Completion time** to find recently finished downloads. Tasks without a completion time appear last.
+- In the desktop completion window, choose **Move to…** to move the file and update the task's location without overwriting another file.
+
+To verify a finished single file, open its details, select the hash algorithm, paste the publisher's expected hash, and choose **Check file**. FluxDown reads the file again and reports a match, a mismatch, or why it couldn't verify the file.
 
 ### Edit task properties
 
-Choose **Edit task** from a task's right-click menu to change its save directory, download limit, connection settings, User-Agent, headers, cookies, authentication reference, category, tags, and an optional one-shot start time. The URL is read-only; use **Change link** to replace a source.
+Choose **Edit task** from the right-click menu or the **General** tab in task details. Depending on the protocol and task state, you can change the folder, file name, proxy, download limit, connection count, User-Agent, headers, cookies, authentication reference, category, tags, and one-time start time. To rename individual files in a torrent, use its file list.
 
-Connection changes reconnect an active task immediately, and sources that cannot resume may restart. File changes pause, move, and resume the task. Cookies are write-only: once configured they are never shown again, only cleared with **Clear cookies**. A property a task does not support shows a notice instead of being changed.
+Changing request settings reconnects an active download. Moving a file pauses and resumes the task; a destination conflict stops the move. Sources without resume support may restart, and live recordings may have gaps. Changing only the limit or tags doesn't reconnect. A future start time pauses the task until then; a stopped queue still needs to be started.
+
+Cookies are write-only; use **Clear cookies** to remove them. Leave masked headers unchanged to keep their values. Credentials must belong to the task's origin.
+
+### Replace an expired link
+
+The URL in **Edit task** is read-only. Choose **Change link** instead. If FluxDown saved the source page, open it to get a fresh link to the same file. Paste the link and resume the task if paused. If FluxDown can't verify that the HTTP source is the same version, it keeps the partial file. To start over with the new link, use **New Download**.
 
 ## Queues and Speed Limits
 
@@ -105,6 +125,10 @@ Need one file now? Right-click an unfinished task and choose **Boost Download**.
 
 ## After a Download Completes
 
+To find recent downloads, sort by **Completion time**. Tasks without a completion time stay below those with one.
+
+On desktop, choose **Move to…** in the completion window to move a file without losing track of it. FluxDown won't overwrite a file with the same name at the destination.
+
 Under **Settings → Notifications** you can control what happens when a task finishes:
 
 - **Completion Notifications** - a system notification.
@@ -112,3 +136,5 @@ Under **Settings → Notifications** you can control what happens when a task fi
 - **Show download progress window** - when you add a download while not looking at the main window, a separate progress window opens without taking focus. Closing it does not stop the download.
 
 You can always double-click a finished task to open it, or right-click it for **Open File** / **Open Folder**.
+
+With silent downloads enabled, desktop skips the new download window for each incoming file. Check the tray for the latest batch's added and not-added counts, active and waiting totals, and **Failed Downloads**. System notifications follow your notification settings.
