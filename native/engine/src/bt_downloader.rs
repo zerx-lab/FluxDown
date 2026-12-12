@@ -4008,14 +4008,10 @@ fn path_has_expected_file_len(path: &Path, expected_len: u64) -> bool {
 }
 
 async fn completion_path_busy(db: &Db, path: &Path) -> bool {
-    if db.is_bt_move_path(path).await || db.intermediate_outputs.overlaps(path).await {
-        return true;
-    }
+    let busy = db.is_bt_move_path(path).await || db.intermediate_outputs.overlaps(path).await;
     #[cfg(feature = "plugins")]
-    if db.completion_hook_outputs.overlaps(path).await {
-        return true;
-    }
-    false
+    let busy = busy || db.completion_hook_outputs.overlaps(path).await;
+    busy
 }
 
 async fn plan_completion_outputs(

@@ -5182,6 +5182,7 @@ mod tests {
         assert_eq!((owner.status, owner.file_name.as_str()), (3, "shared.bin"));
         assert_eq!(tokio::fs::read(&original).await.unwrap(), b"original");
         engine.manager.shutdown().await;
+        engine.db.close().await;
         drop(engine);
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }

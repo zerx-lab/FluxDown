@@ -12,7 +12,9 @@ struct TestDir(PathBuf);
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("CLI test directory cleanup failed: {error}");
+        }
     }
 }
 
@@ -45,11 +47,15 @@ async fn local_add_uses_absolute_destination_without_a_working_directory() {
                     break;
                 }
             }
-            let _ = socket
+            if let Err(error) = socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n")
-                .await;
-            if !head {
-                let _ = socket.write_all(b"abc").await;
+                .await
+            {
+                eprintln!("CLI fixture response headers could not be sent: {error}");
+                continue;
+            }
+            if !head && let Err(error) = socket.write_all(b"abc").await {
+                eprintln!("CLI fixture response body could not be sent: {error}");
             }
         }
     });
